@@ -23,6 +23,7 @@ import { toSafeError } from '@1agents/acp-service/runtime';
 import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRestore, requestWhenAdmitted } from './process-admission.js';
 import type { ProcessQuestionInput, ProcessRequestClient, ProcessRequestView } from './process-requests.js';
 import { AgentSessionSettings, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
+import { isForwardableSource, selectPromptInput, sourceOf } from './prompt-input.js';
 
 // Owned by dsh-sandbox-policy, which this plugin does not link: the last logged sandbox/mode switch, or null.
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -724,17 +725,20 @@ export class AcpAdapter implements LlmAdapter {
   private async run(agent: Agent, options: GenerateOptions, signal: AbortSignal, queue: Queue<StreamChunk>): Promise<void> {
     const cwd = agent.session.header.cwd;
     if (!cwd) throw new Error('Create the ACP session in a workspace first');
+    if (this.agentName(agent) !== options.model) throw new Error('ACP is available only in its matching Agent preset; start a new ACP session');
     // Only newly admitted input goes to the stateful remote Agent. Its native
     // conversation already owns prior turns and tool results.
-    let start = options.messages.length - 1;
-    while (start >= 0 && options.messages[start].role !== 'assistant') start--;
-    if (this.agentName(agent) !== options.model) throw new Error('ACP is available only in its matching Agent preset; start a new ACP session');
     const importedIds = new Set(this.state.get(agent.id)?.imported?.messageIds ?? []);
-    const isForwardableSource = (kind: unknown): boolean => kind === 'user' || kind === '1agents-acp';
-    const input = options.messages.slice(start + 1).filter(m => m.role === 'user' && isForwardableSource(m.source?.kind) && (m.id === undefined || !importedIds.has(m.id)));
-    const blocks = input.flatMap(m => m.content);
-    if (!blocks.length || blocks.some(b => b.type !== 'text')) throw new Error('This ACP plugin currently accepts text prompts only');
-    const text = blocks.map(b => (b as { text: string }).text).join('\n\n');
+    const selection = selectPromptInput(options.messages, importedIds);
+    if (selection.kind === 'noop') {
+      // This step carries only a DSH-injected user message, such as the `user-approval` notice that follows a
+      // mid-turn policy change. Nothing is forwarded and nothing failed: finishing the step lets DSH complete
+      // the turn and consume the next queued message instead of aborting it with a misleading prompt error.
+      queue.push({ type: 'finish', reason: { kind: 'stop' } });
+      return;
+    }
+    const input = selection.input;
+    const text = selection.text;
     const requestId = 'dsh-' + createHash('sha256').update(JSON.stringify([agent.id, input.map(m => m.id)])).digest('hex');
     const endpoint = new URL(`/agents/${encodeURIComponent(options.model)}`, this.config.serviceUrl); endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
     let binding = this.state.get(agent.id);
@@ -815,16 +819,21 @@ export class AcpAdapter implements LlmAdapter {
         diagnosticId = await this.diagnostics!.begin({ sessionId: agent.id, turn,
           turnStartSeq, stepStartSeq: boundary?.lastStepStartSeq ?? 0, nativeRequestId: requestId,
           messageIds: [...new Set(admitted.flatMap(m => m.id === undefined ? [] : [m.id]))],
-          requestIds: [...new Set(admitted.flatMap(m => m.role === 'user' && m.source && isForwardableSource(m.source.kind) && 'rpcId' in m.source
-            && typeof m.source.rpcId === 'string' ? [m.source.rpcId] : []))],
+          requestIds: [...new Set(admitted.flatMap(m => {
+            const source = sourceOf(m);
+            return m.role === 'user' && isForwardableSource(source?.kind) && typeof source?.rpcId === 'string' ? [source.rpcId] : [];
+          }))],
         });
       });
       for (let attempt = 0; ; attempt++) {
         signal.throwIfAborted();
         try {
           this.output.set(agent.id, update);
-          const capacityId = input.flatMap(message => message.role === 'user' && message.source?.kind === 'user' && 'rpcId' in message.source
-            && typeof message.source.rpcId === 'string' && message.source.rpcId.startsWith('a2a-') ? [message.source.rpcId] : [])[0];
+          const capacityId = input.flatMap(message => {
+            const source = sourceOf(message);
+            return message.role === 'user' && source?.kind === 'user' && typeof source.rpcId === 'string'
+              && source.rpcId.startsWith('a2a-') ? [source.rpcId] : [];
+          })[0];
           try {
             active = await this.connection(agent, capacityId, signal);
             noteProcessReady(agent.id);

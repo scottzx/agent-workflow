@@ -1,14 +1,63 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "worker": {
-    "provider": "magpie-responses",
-    "model": "grok/grok-4.7@500k",
-    "deliveryMode": "workspace_git"
+    "primary": {
+      "provider": "magpie",
+      "model": "group/deepseek-v4.1",
+      "deliveryMode": "workspace_git",
+      "family": "deepseek"
+    },
+    "fallbacks": [
+      {
+        "provider": "deepseek-account",
+        "model": "deepseek-flash",
+        "deliveryMode": "workspace_git",
+        "family": "deepseek"
+      },
+      {
+        "provider": "magpie-responses",
+        "model": "grok/grok-4.7@500k",
+        "deliveryMode": "workspace_git",
+        "family": "grok"
+      },
+      {
+        "provider": "magpie",
+        "model": "minimax-cn/MiniMax-M3.1-Flash",
+        "deliveryMode": "workspace_git",
+        "family": "minimax"
+      }
+    ],
+    "fallbackOn": ["quota", "rate_limit", "http_429", "http_5xx", "timeout"],
+    "maxFallbackDurationMs": 60000
   },
   "reviewer": {
-    "provider": "magpie",
-    "model": "group/deepseek-v4.1",
-    "deliveryMode": "none",
-    "readOnly": true
+    "primary": {
+      "provider": "magpie",
+      "model": "minimax-cn/MiniMax-M3.1-Flash",
+      "deliveryMode": "none",
+      "readOnly": true,
+      "family": "minimax"
+    },
+    "fallbacks": [
+      {
+        "provider": "spark",
+        "model": "qwen3.8-flash-next-nvfp4-nvfp4-qad",
+        "deliveryMode": "none",
+        "readOnly": true,
+        "family": "qwen"
+      },
+      {
+        "provider": "magpie",
+        "model": "group/deepseek-v4.1",
+        "deliveryMode": "none",
+        "readOnly": true,
+        "family": "deepseek"
+      }
+    ],
+    "fallbackOn": ["quota", "rate_limit", "http_429", "http_5xx", "timeout"],
+    "maxFallbackDurationMs": 60000
+  },
+  "canary": {
+    "required": true
   }
 }
