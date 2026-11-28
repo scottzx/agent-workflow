@@ -4,6 +4,7 @@
  * DSH's `configEditor` service.
  */
 import type { Context } from '@deepseek-ai/cordis';
+import { normalizeHiddenAgents } from './preset-visibility.js';
 
 const PACKAGE = '@1agents/acp-service';
 const SERVICE = 'acpRowConfig';
@@ -74,6 +75,12 @@ export function validateRowConfig(
       'serviceUrl',
     );
     const next: Record<string, unknown> = { ...base, serviceMode: mode, serviceUrl };
+
+    if ('hiddenAgents' in raw) {
+      const hidden = normalizeHiddenAgents(raw.hiddenAgents);
+      if (hidden.length > 0) next.hiddenAgents = hidden;
+      else delete next.hiddenAgents;
+    }
 
     if ('serviceManagerLabel' in raw) {
       const label = typeof raw.serviceManagerLabel === 'string' ? raw.serviceManagerLabel.trim() : '';

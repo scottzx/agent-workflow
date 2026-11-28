@@ -27,6 +27,7 @@ import { runHandoffTool } from './handoff-executor.js';
 import { TICKET_PATH } from './ticket-spec.js';
 import { createSessionDeliverHandler, SESSION_DELIVER_PATH } from './session-notice.js';
 import { registerRowConfigRpc } from './row-config.js';
+import { normalizeHiddenAgents, partitionPresets, presetCatalog, presetVisibilityFile, readPresetVisibility, sameHidden, writePresetVisibility } from './preset-visibility.js';
 import { loadDshTools } from './host-runtime.js';
 export type { DshA2AOptions } from './a2a.js';
 
@@ -36,7 +37,7 @@ export const inject = ['llm', 'agents', 'approval', 'userQuestions', 'commands',
 
 type Stop = () => void | Promise<void>;
 
-export async function apply(ctx: Context, input: Partial<Config & ServiceOptions> & { a2a?: DshA2AOptions; diagnosticsDirectory?: string } = {}): Promise<void> {
+export async function apply(ctx: Context, input: Partial<Config & ServiceOptions> & { a2a?: DshA2AOptions; diagnosticsDirectory?: string; hiddenAgents?: unknown } = {}): Promise<void> {
   registerRowConfigRpc(ctx);
   // One plugin install updates the global acp-service CLI. A failure must not stop DSH.
   try {
@@ -50,9 +51,17 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
   const home = homePath ? homePath() : process.env.DSH_HOME || join(homedir(), '.dsh');
   const service = resolveServiceOptions(input);
   const { serviceUrl } = service;
-  const presets = input.agents === undefined
+  let presets = input.agents === undefined
     ? await discoverPresets(serviceUrl)
     : [...new Set(input.agents)].map(id => ({ id, label: id }));
+  // Hidden presets keep their Agent usable for existing sessions and explicit
+  // `agents` configuration, but never appear in the new-session picker. The CLI owns
+  // the visibility file; the row config only seeds it the first time, so `acp-service
+  // presets …` and a hand-written config never fight over the same setting.
+  const visibilityFile = presetVisibilityFile(home);
+  const fileHidden = readPresetVisibility(visibilityFile);
+  let hiddenAgents = fileHidden ?? normalizeHiddenAgents(input.hiddenAgents);
+  if (fileHidden === undefined) writePresetVisibility(visibilityFile, hiddenAgents);
   const config: Config = {
     serviceUrl, agents: presets.map(preset => preset.id),
     stateDirectory: input.stateDirectory ?? join(home, 'plugins', '1agents-acp', 'sessions'),
@@ -137,6 +146,10 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
       try {
+        if (url.pathname === '/api/1agents-acp/presets' && req.method === 'GET') {
+          res.end(JSON.stringify({ agents: presetCatalog(presets, hiddenAgents) }));
+          return;
+        }
         if (url.pathname !== '/api/1agents-acp/session' || !['GET', 'POST'].includes(req.method!)) { res.statusCode = 404; res.end('{}'); return; }
         const id = url.searchParams.get('id');
         if (!id || id.length > 256) throw new Error('Session id required');
@@ -152,18 +165,71 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
         res.end(JSON.stringify(await adapter.configure(agent, value.configId, value.value)));
       } catch (error) { res.statusCode = 400; res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) })); }
     } }));
-    for (const { id: agent, label } of presets) {
-      track(await ctx.agentPresets.register({
-        id: `oneagents-acp-${agent}`,
-        name: `ACP · ${label}`,
-        description: `当前会话直接连接 ${agent}；切换 Agent 请新建会话。`,
-        order: 20,
-        plugins: [
-          { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: '', complete: true, includeRuntimeContext: false } },
-          { id: 'acp-session', name: '@1agents/acp-service/dsh/preset', config: { agent } },
-        ],
-      }));
-    }
+    const registeredPresets = new Map<string, Stop>();
+    const syncPresets = async (hidden: string[]) => {
+      const visible = partitionPresets(presets, hidden).visible;
+      const wanted = new Set(visible.map(preset => preset.id));
+      for (const [agent, dispose] of [...registeredPresets]) {
+        if (wanted.has(agent)) continue;
+        registeredPresets.delete(agent);
+        await dispose();
+      }
+      for (const { id: agent, label } of visible) {
+        if (registeredPresets.has(agent)) continue;
+        const dispose = await ctx.agentPresets.register({
+          id: `oneagents-acp-${agent}`,
+          name: `ACP · ${label}`,
+          description: `当前会话直接连接 ${agent}；切换 Agent 请新建会话。`,
+          order: 20,
+          plugins: [
+            { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: '', complete: true, includeRuntimeContext: false } },
+            { id: 'acp-session', name: '@1agents/acp-service/dsh/preset', config: { agent } },
+          ],
+        });
+        registeredPresets.set(agent, dispose);
+      }
+    };
+    await syncPresets(hiddenAgents);
+    stops.push(async () => {
+      const pending = [...registeredPresets.values()];
+      registeredPresets.clear();
+      for (const dispose of pending) await dispose();
+    });
+    // The CLI writes the visibility file; poll it so `acp-service presets …` applies
+    // without touching the profile patch or restarting the host.
+    const visibilityPoll = setInterval(() => {
+      let next: string[] | undefined;
+      try { next = readPresetVisibility(visibilityFile); } catch (error) {
+        console.warn(`oneagents-acp: preset visibility ignored: ${error instanceof Error ? error.message : error}`);
+        return;
+      }
+      if (next === undefined || sameHidden(next, hiddenAgents)) return;
+      hiddenAgents = next;
+      void rediscover();
+      void syncPresets(hiddenAgents).catch(error => {
+        console.warn(`oneagents-acp: preset resync failed: ${error instanceof Error ? error.message : error}`);
+      });
+    }, 1000);
+    visibilityPoll.unref?.();
+    stops.push(() => clearInterval(visibilityPoll));
+    // `acp-service profile add|remove` changes the service's Agent list, not the patch.
+    // Re-discover so a new profile becomes a preset (hidden by default) without a restart.
+    const agentSignature = (list: ReadonlyArray<{ id: string; label: string }>) =>
+      list.map(preset => `${preset.id}\u0000${preset.label}`).sort().join('\u0001');
+    const rediscover = async () => {
+      if (input.agents !== undefined) return;
+      try {
+        const next = await discoverPresets(serviceUrl);
+        if (agentSignature(next) === agentSignature(presets)) return;
+        presets = next;
+        await syncPresets(hiddenAgents);
+      } catch (error) {
+        console.warn(`oneagents-acp: preset rediscovery failed: ${error instanceof Error ? error.message : error}`);
+      }
+    };
+    const rediscoveryPoll = setInterval(() => { void rediscover(); }, 15_000);
+    rediscoveryPoll.unref?.();
+    stops.push(() => clearInterval(rediscoveryPoll));
     // A preset chosen on a session that is already running is composed onto its
     // live agent instead of creating one, so the route the preset proposes is
     // never recorded and the next step rejects it. Record it here.

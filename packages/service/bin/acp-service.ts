@@ -64,6 +64,7 @@ function printUnifiedHelp(binName: string) {
   roles sync|check --profile <file> --cwd <dir> [--source <dir>]   Copy role skills into <dir>/.agents/skills and link .claude/skills
   roles project --role-dir <dir> --worktree <dir> [--skills-source <dir>]   Project a role package into a git worktree
   profile list|show|init|path             Inspect or prepare session-level Agent profiles (same CLI, another account)
+  presets list|hide|show|only|reset       Choose which discovered ACP Agents appear as new-session presets
   a2a gateway --config <file>             Start persistent remote-agent tools and completion inbox
   a2a invoke <method>                     Invoke local remote-agent tools (JSON params on stdin)
   rsi run --role <dir> --case <id> ...    Run a role case: executor, program checks, send failures back
@@ -187,6 +188,11 @@ async function main() {
   if (rawArgs[0] === 'profile') {
     const { runProfileCli } = await import('./profile.js');
     await runProfileCli(rawArgs.slice(1));
+    return;
+  }
+  if (rawArgs[0] === 'presets') {
+    const { runPresetsCli } = await import('./presets.js');
+    await runPresetsCli(rawArgs.slice(1));
     return;
   }
   if (rawArgs.includes('--skill')) {

@@ -6,6 +6,7 @@ import { WebSocketServer } from "ws";
 import { attachAcpConnection } from "./acp-connection.js";
 import { createServiceAgentRegistry } from "./catalog.js";
 import { resolveAgentLaunchSafe, resolveAgentProfileSafe } from "./agent-profiles.js";
+import { unlockProfileKeychain } from "./profile-keychain.js";
 import { CapacityQueue } from "./capacity-queue.js";
 import { createCapacityLifecycle } from "./capacity-lifecycle.js";
 import {
@@ -1740,6 +1741,9 @@ export async function dispatchCommand(ws, payload) {
           const launchPlan = resolveAgentLaunchSafe(agentType, sessionOptions.env, { ensureHome: true });
           const agentLaunch = launchPlan.agent;
           if (launchPlan.env) sessionOptions.env = launchPlan.env;
+          // An isolated account keeps its credentials in its own keychain, which locks on
+          // reboot. Unlock it here (real-home context) before the child reads it.
+          if (launchPlan.home) unlockProfileKeychain(launchPlan.home, agentType);
 
           const launchArgv = Array.isArray(launch?.argv)
             ? launch.argv.filter((value) => typeof value === "string" && value.length > 0)
