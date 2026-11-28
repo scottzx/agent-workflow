@@ -43,6 +43,18 @@ acp-service --cwd /absolute/project codex set <config-key> <advertised-value> -s
 
 更多 runtime 选项以 `acp-service <agent> --help`、`acp-service --skill show acpx` 为准；阅读内嵌 `acpx` 技能中的示例时，此统一包使用 `acp-service` 命令和 `@1agents/acp-service/runtime`、`/flows` 导入路径。
 
+## 预设可见性（新会话下拉框）
+
+```sh
+acp-service presets list                      # 已安装 Agent 与是否可见
+acp-service presets only antigravity grok-build  # 只保留这些（内置名 + grok）
+acp-service presets hide claude               # 隐藏一个
+acp-service presets show claude               # 恢复
+acp-service presets reset                     # 全部恢复
+```
+
+命令写 `<DSH_HOME>/plugins/1agents-acp/preset-visibility.json`（`--file` / `ACP_PRESET_VISIBILITY_FILE` 覆盖），DSH 里的 `oneagents-acp` 插件每秒轮询该文件并重新注册预设，约 1 秒生效、无需改 patch 或重启；`--service-url` / `ACP_SERVICE_URL` 指定服务地址，未知 Agent id 直接报错。隐藏只影响新会话下拉框，已有会话与 A2A 绑定不受影响。
+
 ## Agent profile（同一 CLI 多账号）
 
 内置 Agent 一个 id 对应一份安装和一个账号。需要同一原生 CLI 承载多个账号时，在 `$DSH_HOME/plugins/1agents-acp/profiles.json`（或用 `ACP_PROFILES_FILE` 指定）声明 profile：
@@ -51,9 +63,9 @@ acp-service --cwd /absolute/project codex set <config-key> <advertised-value> -s
 { "profiles": { "agy2": { "agent": "antigravity", "label": "Antigravity · 账号2", "home": "~/.1agents/acp-profiles/agy2" } } }
 ```
 
-`GET /agents` 会把 profile 与底层 Agent 并列返回，客户端用 profile id 建会话即可；服务端只替换启动所用 Agent，并给该子进程注入 profile 的 `HOME` 等环境变量（profile 值优先于客户端传入的 `env`）。`acp-service profile list|show|init|path` 负责查看与准备；`init` 会建目录、建并解锁 macOS 独立 login keychain、链接 dotfiles。
+`GET /agents` 会把 profile 与底层 Agent 并列返回，客户端用 profile id 建会话即可；服务端只替换启动所用 Agent，并给该子进程注入 profile 的 `HOME` 等环境变量（profile 值优先于客户端传入的 `env`）。`acp-service profile add <id> --agent <agent>` 一条命令完成声明、隔离 HOME、独立 keychain 与 dotfiles 链接；`profile login <id> --rt <file>` 用 refresh token 接入账号（免浏览器），`profile remove [--purge --yes]` 回收。新加的 profile **默认隐藏**，`acp-service presets show <id>` 才出现在新建会话下拉框；插件会自行重新发现 `/agents`（1 秒可见性轮询 + 15 秒目录轮询），新增账号无需改 patch 或重启。
 
-账号隔离取决于凭据本身，不是配置开关：Antigravity CLI 的 token 在 macOS login keychain（service `gemini`、account `antigravity`），只改数据目录不会换账号，改 `HOME` 才会；文件型凭据的 CLI（如 Codex 的 `CODEX_HOME`）只需 `env`。切换 preset 等于新建会话，已有会话保持创建时的 Agent。
+账号隔离取决于凭据本身，不是配置开关：Antigravity CLI 的 token 在 macOS keychain（service `gemini`、account `antigravity`），只改数据目录不会换账号，改 `HOME` 才会；文件型凭据的 CLI（如 Codex 的 `CODEX_HOME`）只需 `env`。`profile init` 会建 `<home>/Library/Keychains/acp-<id>.keychain-db` 并把随机口令写入 `<home>/.secrets/keychain.pass`（0600），关闭 5 分钟闲置锁，并在该 HOME 的搜索列表里注册；会话启动前再解锁一次（重启后会锁）。不要把它命名为 `login.keychain-db`——macOS 会按名字解析到真实 login keychain，写入会报 `Unable to obtain authorization`。切换 preset 等于新建会话，已有会话保持创建时的 Agent。
 
 ## 常驻 HTTP/WebSocket 服务
 

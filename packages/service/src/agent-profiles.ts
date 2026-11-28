@@ -225,15 +225,16 @@ export function resolveAgentLaunch(
   id: string,
   sessionEnv?: Record<string, string>,
   options: AgentProfileOptions & { ensureHome?: boolean } = {},
-): { agent: string; env?: Record<string, string> } {
+): { agent: string; env?: Record<string, string>; home?: string } {
   const profile = resolveAgentProfile(id, options);
   if (!profile) return { agent: id };
   // A profile home that does not exist yet must not turn into a CLI that writes its
   // state into the wrong place, so create it before the first spawn.
   if (options.ensureHome && profile.home) mkdirSync(profile.home, { recursive: true, mode: 0o700 });
   const overlay = profileEnvironment(profile);
-  if (Object.keys(overlay).length === 0) return { agent: profile.agent, ...(sessionEnv ? { env: sessionEnv } : {}) };
-  return { agent: profile.agent, env: { ...(sessionEnv ?? {}), ...overlay } };
+  const home = profile.home ? { home: profile.home } : {};
+  if (Object.keys(overlay).length === 0) return { agent: profile.agent, ...(sessionEnv ? { env: sessionEnv } : {}), ...home };
+  return { agent: profile.agent, env: { ...(sessionEnv ?? {}), ...overlay }, ...home };
 }
 
 interface ProfileCache {
@@ -292,6 +293,7 @@ export function resolveAgentLaunchSafe(
   if (!profile) return { agent: id };
   if (options.ensureHome && profile.home) mkdirSync(profile.home, { recursive: true, mode: 0o700 });
   const overlay = profileEnvironment(profile);
-  if (Object.keys(overlay).length === 0) return { agent: profile.agent, ...(sessionEnv ? { env: sessionEnv } : {}) };
-  return { agent: profile.agent, env: { ...(sessionEnv ?? {}), ...overlay } };
+  const home = profile.home ? { home: profile.home } : {};
+  if (Object.keys(overlay).length === 0) return { agent: profile.agent, ...(sessionEnv ? { env: sessionEnv } : {}), ...home };
+  return { agent: profile.agent, env: { ...(sessionEnv ?? {}), ...overlay }, ...home };
 }

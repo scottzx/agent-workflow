@@ -101,7 +101,19 @@ This plugin supports **text prompts**. Attachments and tool kinds the host has n
 
 ## Configuration
 
-The bundle's `oneagents-acp` row accepts `serviceUrl`, `serviceMode`, `serviceStartupTimeoutMs`, `serviceShutdownTimeoutMs`, `agents`, `stateDirectory`, `diagnosticsDirectory`, `reconnectAttempts` and `reconnectDelayMs`. Change it through the profile's `cordis.patch.yml`, not the DSH repository. Use a new session after changing endpoint or workspace. When `agents` is omitted, plugin startup fetches `GET /agents` from acp-service and registers presets for entries with `chat_ready: true`, using their service-provided names. Discovery runs on the service host. Restart the plugin after installing or removing a harness. An explicit `agents` list bypasses discovery and preserves manual registry selection; `[]` registers no presets. Service startup, connection errors and invalid inventory responses fail plugin initialization instead of selecting fallback agents.
+The bundle's `oneagents-acp` row accepts `serviceUrl`, `serviceMode`, `serviceStartupTimeoutMs`, `serviceShutdownTimeoutMs`, `agents`, `hiddenAgents`, `stateDirectory`, `diagnosticsDirectory`, `reconnectAttempts` and `reconnectDelayMs`. Change it through the profile's `cordis.patch.yml`, not the DSH repository. Use a new session after changing endpoint or workspace. When `agents` is omitted, plugin startup fetches `GET /agents` from acp-service and registers presets for entries with `chat_ready: true`, using their service-provided names. Discovery runs on the service host. Restart the plugin after installing or removing a harness. An explicit `agents` list bypasses discovery and preserves manual registry selection; `[]` registers no presets. Service startup, connection errors and invalid inventory responses fail plugin initialization instead of selecting fallback agents.
+
+`hiddenAgents` hides individual presets without uninstalling or excluding the Agent: listed ids keep working for existing sessions and for an explicit `agents` list, they simply do not appear in the new-session picker. The CLI owns that setting:
+
+```sh
+acp-service presets list             # every installed Agent and whether it has a preset
+acp-service presets only antigravity grok-build   # keep these, hide the rest
+acp-service presets hide claude      # hide one preset
+acp-service presets show claude      # bring it back
+acp-service presets reset            # show everything again
+```
+
+The command writes `<DSH_HOME>/plugins/1agents-acp/preset-visibility.json` (`--file` and `ACP_PRESET_VISIBILITY_FILE` override the path; `--service-url` or `ACP_SERVICE_URL` select the service). The running plugin polls that file once a second and re-registers presets, so the picker follows within a second without a patch edit or a restart. The row's `hiddenAgents` only seeds the file the first time it is missing; afterwards the file wins, so a hand-written config and the CLI never fight. Hidden agents must still be installed: the CLI validates ids against `GET /agents` and rejects unknown ones. `GET /api/1agents-acp/presets` returns the effective catalog (`id`, `label`, `hidden`) for other clients.
 
 Silent-session archiving is **not** part of the plugin. It runs as a manual command, `acp-service dsh archive`, so nothing periodic is installed into DSH; see the [service README](../../service/README.md#archiving-silent-dsh-sessions). The plugin row has no archive configuration and installs no timer.
 

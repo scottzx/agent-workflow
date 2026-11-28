@@ -40,6 +40,8 @@ acp-service --help
 acp-service serve --host 127.0.0.1 --port 36812 --no-report
 ```
 
+`acp-service presets list|hide|show|only|reset` chooses which discovered ACP Agents appear as new-session presets in DSH. It writes `<DSH_HOME>/plugins/1agents-acp/preset-visibility.json`, which the running plugin polls once a second, so a change applies without editing the profile patch or restarting anything. `--service-url` (`ACP_SERVICE_URL`) selects the service, `--file` (`ACP_PRESET_VISIBILITY_FILE`) the state file, and unknown Agent ids are rejected against `GET /agents`.
+
 The service uses **ACP v1 JSON-RPC 2.0 over WebSocket**. DSH is unnecessary for the standalone entry points. A2A delegation is opt-in and disabled by default; its configuration is documented below. Waking a calling system's main Agent after task completion requires that system's receiving host adapter.
 
 ## Archiving silent DSH sessions
@@ -323,7 +325,6 @@ A built-in Agent is one installation and therefore one account. When the same na
 ```json
 {
   "profiles": {
-    "agy1": { "agent": "antigravity", "label": "Antigravity · 账号1" },
     "agy2": {
       "agent": "antigravity",
       "label": "Antigravity · 账号2",
@@ -334,17 +335,26 @@ A built-in Agent is one installation and therefore one account. When the same na
 }
 ```
 
+The first account keeps the built-in Agent name (`antigravity`, `codex`, …) and needs no profile; additional accounts are numbered from `2` (`agy2`, `agy3`, …) so the preset list never carries two names for one account.
+
 The file is `$DSH_HOME/plugins/1agents-acp/profiles.json`; `ACP_PROFILES_FILE` overrides the location, and `acp-service profile path` prints it. Fields are `agent` (required, a built-in registry id), `label`, `home` (expands `~/`, injected as the child's `HOME`) and `env` for additional credential/home variables. Unknown fields, unknown Agents, id collisions with built-ins, and variables that would change how the adapter itself is launched (`PATH`, `NODE_OPTIONS`, `DYLD_*`, …) are rejected when the file is read, not ignored. `HOME` from the profile wins over any client-supplied `env`; the underlying Agent's argv is untouched.
 
-`GET /agents` lists each profile beside its built-in Agent with the profile id and label and the same readiness as the underlying CLI, so DSH shows one preset per profile (`ACP · Antigravity · 账号2`). Prepare an isolated account with:
+`GET /agents` lists each profile beside its built-in Agent with the profile id and label and the same readiness as the underlying CLI, so DSH shows one preset per profile (`ACP · Antigravity · 账号2`). Create and attach one from the CLI:
 
 ```sh
-acp-service profile init agy2   # creates the home, an isolated macOS login keychain, and dotfile links
-HOME=~/.1agents/acp-profiles/agy2 agy   # complete the browser login once, in that home
-acp-service profile list        # id, label, underlying Agent, readiness, home
+acp-service profile add agy2 --agent antigravity          # declaration + isolated HOME + keychain + dotfiles
+acp-service profile login agy2 --rt ~/.secrets/agy2.rt    # attach an existing account (no browser needed)
+#   or:  HOME=~/.1agents/acp-profiles/agy2 agy             # complete the browser login once, in that home
+acp-service presets show agy2                             # make its preset appear in the new-session picker
+acp-service profile list                                  # id, label, agent, readiness, visibility, e-mail, home
+acp-service profile remove agy2 [--purge --yes]           # drop the declaration, optionally the whole environment
 ```
 
-Account isolation is a property of the credentials, not of this configuration. Antigravity's CLI keeps its OAuth token in the **macOS login keychain** (service `gemini`, account `antigravity`) and only falls back to files that are not authoritative: changing `JETSKI_APP_DATA_DIR` or a data directory does not change the account, while changing `HOME` does, because the login keychain is resolved per home. `profile init` therefore creates a default keychain inside the profile home and unlocks it with an empty password before each session; without that, both profiles would read and overwrite the same keychain item. File-based CLIs (for example Codex with `CODEX_HOME`) need only `env` and no keychain step. Switching preset means starting a new session: an existing session keeps the Agent it was created with, and A2A session restore rejects cwd or preset changes.
+A newly added profile is **hidden by default**: its preset is registered but stays out of the new-session picker until `presets show` runs, so a half-prepared account cannot be picked by mistake. The plugin re-discovers `/agents` on its own (1 s visibility poll plus a 15 s catalog poll), so a new profile appears without editing the profile patch or restarting DSH. `--label`, `--home`, `--no-keychain` (file-based credential CLIs such as Codex) and `--visible` adjust the defaults; `--rt` on `add` logs in immediately.
+
+Account isolation is a property of the credentials, not of this configuration. Antigravity's CLI keeps its OAuth token in the **macOS keychain** (service `gemini`, account `antigravity`) and only falls back to files that are not authoritative: changing `JETSKI_APP_DATA_DIR` or a data directory does not change the account, while changing `HOME` does, because the search list is resolved per home. `profile init` therefore creates `<home>/Library/Keychains/acp-<id>.keychain-db`, stores its random password in `<home>/.secrets/keychain.pass` (0600), turns off the five-minute idle lock, and registers the keychain in that home's search list; sessions unlock it again before every spawn, because a custom keychain is locked after a reboot.
+
+Do not name that file `login.keychain-db`: macOS resolves that name to the user's real login keychain, so creating, unlocking or writing it from a profile home fails with `Unable to obtain authorization`. `profile init` migrates and removes such a legacy file when it finds one. File-based CLIs (for example Codex with `CODEX_HOME`) need only `env` and no keychain step. Switching preset means starting a new session: an existing session keeps the Agent it was created with, and A2A session restore rejects cwd or preset changes.
 
 ## Remote DSH tools and completion inbox
 

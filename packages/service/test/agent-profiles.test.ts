@@ -126,7 +126,7 @@ test('a session reaches the underlying Agent with the profile environment merged
   const options = { file: f.file, env: { HOME: f.home }, agents: AGENTS };
   assert.deepEqual(
     resolveAgentLaunch('agy2', { HOME: '/client/home', CUSTOM_FLAG: '1' }, options),
-    { agent: 'antigravity', env: { HOME: join(f.home, 'h2'), CUSTOM_FLAG: '1' } },
+    { agent: 'antigravity', env: { HOME: join(f.home, 'h2'), CUSTOM_FLAG: '1' }, home: join(f.home, 'h2') },
   );
   // A built-in id passes through untouched, so the session keeps its own environment.
   assert.deepEqual(resolveAgentLaunch('antigravity', { HOME: '/client/home' }, options), {
