@@ -14,7 +14,8 @@
  *   fork (`forkTrialFromFormal`) and instant rollback (`rollbackFormalSnapshot`).
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { LIFECYCLE_MODES, type ActorKind, type LifecycleMode } from '@1agents/dreammate-network';
 import { z } from 'zod';
@@ -656,18 +657,25 @@ export async function verifyRoleFormalLifecycle(input: {
     const relativeSnapshot = path.relative(storeDirectory, snapshotPath).split(path.sep).join('/');
     let bytes: Buffer;
     let mode: number;
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
-      const info = await stat(snapshotPath);
+      // O_NOFOLLOW refuses symlinks atomically and fstat+readFile share one fd (no TOCTOU window).
+      handle = await open(snapshotPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const info = await handle.stat();
       if (!info.isFile()) {
         result.reasons.push(`${key}: formal snapshot ${relativeSnapshot} is not a regular file`);
         continue;
       }
       mode = info.mode;
-      bytes = await readFile(snapshotPath);
+      bytes = await handle.readFile();
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      result.reasons.push(`${key}: formal snapshot ${relativeSnapshot} is missing (${code ?? 'unreadable'})`);
+      result.reasons.push(code === 'ELOOP'
+        ? `${key}: formal snapshot ${relativeSnapshot} is a symlink (symlinks are refused)`
+        : `${key}: formal snapshot ${relativeSnapshot} is missing (${code ?? 'unreadable'})`);
       continue;
+    } finally {
+      await handle?.close();
     }
     if ((mode & 0o222) !== 0) {
       result.reasons.push(`${key}: formal snapshot ${relativeSnapshot} is writable (mode ${(mode & 0o777).toString(8)})`);

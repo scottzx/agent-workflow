@@ -53,8 +53,7 @@ import { agentNamePattern, listAgentFiles } from '../execution/agent-files.js';
 import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverable, advancePptDelivery, pptDeliveryInputSchema, pptDeliveryPolicySchema, pptDeliveryRecoveryInputSchema,
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
-import { assertSafeRoleId } from '../roles/role-rules.js';
-import { assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/asset-lifecycle.js';
+import { assertSafeRoleId, assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/index.js';
 import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
 import {
   assertCrossModelFamily,
@@ -221,7 +220,7 @@ function takeLifecycleModeInput(input: Record<string, unknown>): { mode?: Lifecy
 const EXECUTION_METHODS = {
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
-  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求目标已发布 formal 或角色 formal 快照经只读核验，否则 fail-closed；合法值只投影到 DelegationMirror.lifecycle_mode。', parameters: z.toJSONSchema(executionSubmitSchema) },
+  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
   execution_continue: { description: '同任务显式继续或返工，新建执行轮次；旧终态不重新打开，受理未知/关闭时禁止新派发。沿用既有 lifecycleMode，传入不同档位会被拒绝（跨档位须用 replacesJobRef 开新任务）。PPT仅重试验收用input:{recoveryMode:"review_only",reviewTargetId,sourceSnapshotDirectory?}，复用冻结成稿，不派制作。', parameters: z.toJSONSchema(executionContinueSchema) },
   execution_cancel: { description: '持久关闭任务并取消执行；PPT交付默认级联全部子任务，通用任务可显式cascade=true。未知受理或失联保留未决状态，确认全部停止后才完成关闭。', parameters: z.toJSONSchema(executionCancelSchema) },
   execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
@@ -508,9 +507,18 @@ export class RemoteAgentGateway {
     resolved: ExecutionTargetSnapshot; development?: DevelopmentAdmission; declared: Record<string, unknown>;
   }): Promise<void> {
     if (input.development?.channel === 'trial') throw new Error('Formal lifecycleMode refused: target is in trial channel');
-    const explicitRole = input.declared.roleId === undefined ? undefined : string.parse(input.declared.roleId);
-    const routingRole = input.declared.routingRoleId === undefined ? undefined : string.parse(input.declared.routingRoleId);
-    const roleId = explicitRole ?? routingRole ?? input.resolved.target.binding.roleId;
+    // Verify the exact role that will actually execute on the host (same resolution as dispatch):
+    // `routingRoleId` only selects routing.json and must never redirect formal verification onto
+    // another role, and a non-`loadRole` binding.roleId is only a label, not an executed role.
+    const boundRole = input.resolved.target.binding.loadRole ? input.resolved.target.binding.roleId : undefined;
+    let explicitRole: string | undefined;
+    if (input.resolved.target.kind === 'agent_host' && input.declared.roleId !== undefined) {
+      if (typeof input.declared.roleId !== 'string' || !input.declared.roleId.trim()) {
+        throw new Error('Formal lifecycleMode refused: input.roleId must be a non-empty string');
+      }
+      explicitRole = input.declared.roleId.trim();
+    }
+    const roleId = explicitRole ?? boundRole;
     if (roleId !== undefined && input.resolved.cwd) {
       assertSafeRoleId(roleId);
       const storeFile = path.join(roleAssetLifecycleDirectory(input.resolved.cwd, roleId), 'asset-lifecycle.json');

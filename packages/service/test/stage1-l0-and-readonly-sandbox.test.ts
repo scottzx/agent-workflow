@@ -7,7 +7,7 @@
  * matching case fail.
  */
 import assert from 'node:assert/strict';
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -460,7 +460,8 @@ class PendingBackend implements A2ABackend {
   release(): void { while (this.pending.length) this.pending.pop()!(); }
 }
 
-async function startRemoteA2A(t: TestContext, backend: A2ABackend & { release?: () => void }, directory: string): Promise<string> {
+async function startRemoteA2A(t: TestContext, backend: A2ABackend & { release?: () => void }, directory: string,
+  roleSkills?: { profiles: Record<string, string> }): Promise<string> {
   const capacity = testCapacity(directory);
   let a2a: Awaited<ReturnType<typeof createA2AServer>>;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -471,6 +472,7 @@ async function startRemoteA2A(t: TestContext, backend: A2ABackend & { release?: 
   a2a = await createA2AServer({
     backend, capacity, publicUrl: url, stateDirectory: join(directory, 'remote-a2a'),
     token: 'remote-secret-token', defaultAgentPreset: 'standard',
+    ...(roleSkills ? { roleSkills } : {}),
   });
   // Release the backend's pending runs before closing, so teardown can never wait on a synthetic turn.
   t.after(async () => { backend.release?.(); await a2a.close(); await stop(server); });
@@ -600,8 +602,8 @@ class ImmediateBackend implements A2ABackend {
 
 /** A drill gateway wired to one stand-in remote host; nothing else is configured. */
 async function drillGateway(t: TestContext, backend: A2ABackend & { release?: () => void }, directory: string,
-  extra: Partial<A2AGatewayConfig> = {}): Promise<{ gateway: RemoteAgentGateway; prepareCount: () => number }> {
-  const remoteUrl = await startRemoteA2A(t, backend, directory);
+  extra: Partial<A2AGatewayConfig> = {}, roleSkills?: { profiles: Record<string, string> }): Promise<{ gateway: RemoteAgentGateway; prepareCount: () => number }> {
+  const remoteUrl = await startRemoteA2A(t, backend, directory, roleSkills);
   const preparedLength = (): number => (backend as { prepared?: A2APrepareInput[] }).prepared?.length ?? 0;
   const gateway = new RemoteAgentGateway({
     stateDirectory: join(directory, 'gateway'), port: 0, pollIntervalMs: 60_000,
@@ -698,9 +700,11 @@ test('formal lifecycleMode is refused on a trial channel target before anything 
 test('formal lifecycleMode needs a published formal target or a verified formal role snapshot', { timeout: 30_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'stage1-lifecycle-formal-'));
   const workDir = join(dir, 'work');
-  await mkdir(workDir, { recursive: true });
+  const roleId = 'pr-delivery-checks';
+  await mkdir(join(workDir, '.agents', 'skills'), { recursive: true });
+  await cp(join(prDeliveryRoleDir, 'skills', 'pr-three-green-delivery'), join(workDir, '.agents', 'skills', 'pr-three-green-delivery'), { recursive: true });
   const backend = new PendingBackend();
-  const { gateway } = await drillGateway(t, backend, dir);
+  const { gateway } = await drillGateway(t, backend, dir, {}, { profiles: { [roleId]: join(prDeliveryRoleDir, 'profile.json') } });
 
   // 1. A standalone target with neither a published formal admission nor a role store cannot claim formal.
   await assert.rejects(
@@ -720,46 +724,86 @@ test('formal lifecycleMode needs a published formal target or a verified formal 
   assert.equal(residentMirror.lifecycle_mode, 'formal', 'the published formal admission proves itself');
 
   // 3. A role store with only trial records proves nothing, so formal is still refused.
-  const roleId = 'pr-delivery-checks';
   const roleDir = join(workDir, '.1agents', 'roles', roleId);
   const store = new AssetLifecycleStore(roleDir);
   await store.saveTrialAsset({ kind: 'check', id: 'l1-gate', content: 'check v1', relativePath: 'checks/l1-gate.mjs', version: '1.0.0', actor: 'coach' });
   await assert.rejects(
     gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
-      input: { cwd: workDir, routingRoleId: roleId, prompt: 'formal, still trial', agentPreset: 'standard', lifecycleMode: 'formal' } }),
+      input: { cwd: workDir, roleId, prompt: 'formal, still trial', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /Formal lifecycleMode refused: role pr-delivery-checks has no verified formal lifecycle \(no formal asset record/,
   );
 
   // 4. A person promotes the check to formal: the read-only snapshot on disk now proves the tier.
   await store.promoteTrialToFormal({ kind: 'check', id: 'l1-gate', actor: 'person', evidence: 'L1 gate calibrated' });
   const verified = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
-    input: { cwd: workDir, routingRoleId: roleId, prompt: 'formal, verified', agentPreset: 'standard', lifecycleMode: 'formal' } }) as
+    input: { cwd: workDir, roleId, prompt: 'formal, verified', agentPreset: 'standard', lifecycleMode: 'formal' } }) as
     { jobId: string; error?: string };
   assert.equal(verified.error, undefined, verified.error);
   assert.equal((await mirrorOf(gateway, verified.jobId)).lifecycle_mode, 'formal');
+
+  // 4b. MUST-1 & MUST-2 bypass guards: `routingRoleId` alone cannot vouch for an unverified target or
+  // redirect verification away from a resident target's actual `loadRole: true` bound trial role.
+  await assert.rejects(
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+      input: { cwd: workDir, routingRoleId: roleId, prompt: 'formal via routingRoleId only', agentPreset: 'standard', lifecycleMode: 'formal' } }),
+    /Formal lifecycleMode requires a published formal target or a verified formal role snapshot/,
+  );
+  const trialRoleDir = join(workDir, '.1agents', 'roles', 'trial-bound-role');
+  const trialStore = new AssetLifecycleStore(trialRoleDir);
+  await trialStore.saveTrialAsset({ kind: 'check', id: 'l1-gate', content: 'trial only', relativePath: 'checks/l1-gate.mjs', version: '0.1.0', actor: 'coach' });
+  await gateway.invoke('execution_target_create', { targetId: 'resident-trial-role', kind: 'resident_agent', name: 'Resident trial role',
+    connectionId: 'remote:drill', enabled: true, capabilities: { query: true, cancel: true, continue: true, reconcile: true },
+    binding: { cwd: workDir, agentPreset: 'standard', roleId: 'trial-bound-role', loadRole: true } });
+  await assert.rejects(
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'resident-trial-role',
+      input: { prompt: 'formal on trial-bound role', lifecycleMode: 'formal' } }),
+    /Formal lifecycleMode refused: role trial-bound-role has no verified formal lifecycle/,
+  );
+  await assert.rejects(
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'resident-trial-role',
+      input: { prompt: 'formal bypass attempt via routingRoleId', routingRoleId: roleId, lifecycleMode: 'formal' } }),
+    /Formal lifecycleMode refused: role trial-bound-role has no verified formal lifecycle/,
+  );
+  // Non-string input.roleId fails closed with a clear message instead of a raw ZodError.
+  await assert.rejects(
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+      input: { cwd: workDir, roleId: 42, prompt: 'bad roleId type', agentPreset: 'standard', lifecycleMode: 'formal' } }),
+    /Formal lifecycleMode refused: input\.roleId must be a non-empty string/,
+  );
 
   // 5. An unpromoted trial candidate would supersede the formal snapshot, so the role is no longer provably formal.
   await store.saveTrialAsset({ kind: 'check', id: 'l1-gate', content: 'check v2, unpromoted', relativePath: 'checks/l1-gate.mjs', version: '1.1.0', actor: 'coach' });
   await assert.rejects(
     gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
-      input: { cwd: workDir, routingRoleId: roleId, prompt: 'formal, dirty', agentPreset: 'standard', lifecycleMode: 'formal' } }),
+      input: { cwd: workDir, roleId, prompt: 'formal, dirty', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /unpromoted trial candidate/,
   );
 
-  // 6. Rewriting the read-only snapshot breaks the digest: a tampered role is refused, never "repaired".
+  // 6. Rewriting or symlinking the read-only snapshot fails verification, never "repairs".
   const snapshot = join(roleDir, 'snapshots', 'formal', 'check', 'l1-gate', `${computeAssetDigest('check v1')}.snapshot`);
   await chmod(snapshot, 0o644);
   await assert.rejects(
     gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
-      input: { cwd: workDir, routingRoleId: roleId, prompt: 'formal, writable snapshot', agentPreset: 'standard', lifecycleMode: 'formal' } }),
+      input: { cwd: workDir, roleId, prompt: 'formal, writable snapshot', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /Formal lifecycleMode refused: role pr-delivery-checks has no verified formal lifecycle \(.*is writable/,
   );
   await writeFile(snapshot, 'tampered bytes');
   await chmod(snapshot, 0o444);
   await assert.rejects(
     gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
-      input: { cwd: workDir, routingRoleId: roleId, prompt: 'formal, tampered', agentPreset: 'standard', lifecycleMode: 'formal' } }),
+      input: { cwd: workDir, roleId, prompt: 'formal, tampered', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /does not hash to the recorded digest/,
+  );
+  const decoy = join(workDir, 'decoy.snapshot');
+  await writeFile(decoy, 'check v1');
+  await chmod(decoy, 0o444);
+  await chmod(snapshot, 0o644);
+  await rm(snapshot);
+  await symlink(decoy, snapshot);
+  await assert.rejects(
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+      input: { cwd: workDir, roleId, prompt: 'formal, symlink snapshot', agentPreset: 'standard', lifecycleMode: 'formal' } }),
+    /is a symlink/,
   );
 });
 
