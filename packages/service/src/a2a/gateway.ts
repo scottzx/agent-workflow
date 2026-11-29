@@ -53,6 +53,7 @@ import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverab
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
 import { assertSafeRoleId } from '../roles/role-rules.js';
+import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
 import {
   assertCrossModelFamily,
   classifyFallbackTrigger,
@@ -2146,7 +2147,9 @@ export class RemoteAgentGateway {
     }
     if (Object.hasOwn(TICKET_METHODS, method)) {
       const ticket = invokeTicket(this.ledger, method, params);
-      const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string } : {};
+      const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
+      // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
+      if (method === 'ticket_proposal' && body.jobId && body.proposalId) await this.scheduleAcceptedProposal(ticket, body.jobId, body.proposalId);
       if (method === 'ticket_close' && body.status === 'closed' && body.originSessionId && body.jobId) continueByConvention(this.ledger, body.originSessionId, body.jobId);
       return ticket;
     }
@@ -2594,6 +2597,27 @@ export class RemoteAgentGateway {
     return readRoleRsi(roots, roleId);
   }
   /**
+   * An accepted proposal is scheduled work, not a constraint: it lands in `docs/solutions/backlog.jsonl`
+   * for the companion evolver. The root is only the configured project — guessing the process cwd would
+   * write into whatever directory the gateway happened to start in. `sourceRef` keeps a replayed decision
+   * from adding a second row. Because the ticket ledger has already recorded the settlement before this
+   * runs, a non-directory `roleId` is omitted and a corrupt backlog file warns instead of breaking the RPC.
+   */
+  private async scheduleAcceptedProposal(ticket: Ticket, jobId: string, proposalId: string): Promise<void> {
+    const repoRoot = this.config.workbench?.projectRoot;
+    if (!repoRoot) return;
+    const trimmedId = proposalId.trim();
+    const proposal = ticket.proposals.find(item => item.id === trimmedId);
+    if (!proposal || proposal.state !== 'accepted') return;
+    const safeRoleId = isSafeBacklogRoleId(ticket.roleId) ? ticket.roleId.trim() : undefined;
+    try {
+      await enqueueAcceptedProposal({ repoRoot, jobId, ...(safeRoleId ? { roleId: safeRoleId } : {}), proposal });
+    } catch (error) {
+      // Ledger settlement is already durable; do not fail the RPC because of a broken docs/solutions/backlog.jsonl.
+      console.warn(`Backlog enqueue skipped for job=${jobId} proposal=${trimmedId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  /**
    * Settle one ticket proposal as the person on the page. The body cannot name `by`: the route writes it,
    * so an agent holding the bearer token cannot claim a person decided.
    */
@@ -2603,6 +2627,7 @@ export class RemoteAgentGateway {
       const parsed = z.object({ state: z.enum(['accepted', 'rejected', 'done']), note: z.string().trim().max(2000).optional() }).strict().parse(input);
       const ticket = invokeTicket(this.ledger, 'ticket_proposal', { originSessionId: scope.originSessionId, jobId, proposalId,
         state: parsed.state, ...(parsed.note ? { note: parsed.note } : {}), by: { kind: 'person' as const, via } });
+      await this.scheduleAcceptedProposal(ticket, jobId, proposalId);
       return { ticket, task: this.workbenchTask(jobId) };
     });
   }

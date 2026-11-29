@@ -48,9 +48,30 @@ paths:
 
 ## `backlog.jsonl` 演进优化清单约定
 
-- `backlog.jsonl` 按行持久化跨会话待排期的系统改造与程序化硬锁优化项（每行一条独立 JSON，包含 `id`、`title`、`kind`、`layer`、`priority`、`status`、`source`、`createdAt`、`acceptance` 以及可选 `linkedPr`）。
+- `backlog.jsonl` 按行持久化跨会话待排期的系统改造与程序化硬锁优化项（每行一条独立 JSON，包含 `id`、`title`、`kind`、`layer`、`priority`、`status`、`source`、`createdAt`、`acceptance` 以及可选 `roleId`、`sourceRef`、`updatedAt`、`linkedPr`、`mergeCommit`、`note`）。
+- `kind` 取值 `feature | harden_check | fix | governance | proposal | refactor | docs`；`priority` 取值 `P0 | P1 | P2 | P3`；`status` 取值 `open | in_progress | done | dropped`；`createdAt` / `updatedAt` 必须是带 `Z` 或数值偏移的 ISO-8601 UTC 瞬间。
 - 与经验卡片（活跃避坑约束）严格分离：`compileKnowledgeIndex` / `learnings_lookup` **不索引** `backlog.jsonl`，避免把尚未实现的待办需求误召回为开工约束。
 - 对应 PR 合入 `main` 后将条目标记为 `status: "done"` 并记录 `linkedPr`，同时把新固化的约束沉淀为经验卡片或 L1 检查。
+
+### CLI（`acp-service rsi backlog`）
+
+```sh
+# 新增一条待排期项（--kind 默认 feature、--layer 默认 A5、--priority 默认 P2）
+acp-service rsi backlog add --title "给伴生会话的事件队列" --source "session-xxxx" \
+  --acceptance "接受后能按事件消费" --kind feature --layer A5 --priority P2 \
+  --role-id pr-delivery --source-ref "ticket:job-1:R1-1" --note "本轮" --repo . --json
+
+# 按状态 / 角色 / 优先级 / 类别筛选
+acp-service rsi backlog list --status open --role-id pr-delivery --priority P1 --json
+
+# 收口一条（默认 status done），可同时记 PR 与合并提交
+acp-service rsi backlog done --id BL-005 --pr 43 --commit <sha> --note "三绿合入" --json
+```
+
+- `--repo` 省略时按向上查找最近 `.git` 的方式定位仓库根；找不到 `.git` 时直接失败（fail-closed，不像 `rsi lookup` 回退到当前目录），绝不猜测写入路径。
+- 可选 `roleId`：该条目归属的角色（`.1agents/roles/<roleId>` 的目录名，禁止分隔符），伴生优化子会话按角色筛选消费。
+- 可选 `sourceRef`：幂等来源键（如 `ticket:<jobId>:<proposalId>`）。同一 `sourceRef` 再次 `add` 返回已存条目且 `created: false`，不会重复追加；所有读写变更均通过进程内队列与跨进程锁文件串行化，防止并发丢行。
+- 提案被裁决为 `accepted` 时（含工作台页面与 `/invoke` 的 `ticket_proposal`），网关在显式配置 `workbench.projectRoot` 的前提下自动按上述 `sourceRef` 幂等入列一条 `open` 条目：`eval_change | permission_escalation | promote_formal` → `governance` / `P0`，`check | locked` → `harden_check` / `P1`，`role | qa` → `proposal` / `P1`；非目录安全格式的 `roleId` 会自动省略，未配置 `projectRoot` 时不写入任何目录，且若台账文件被外部改坏仅告警而不回滚已落账的提案裁决。
 
 ## 开工前检索
 
