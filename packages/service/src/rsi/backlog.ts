@@ -129,11 +129,25 @@ export async function loadBacklog(repoRoot: string): Promise<BacklogEntry[]> {
   return entries;
 }
 
+export interface BacklogLockOptions {
+  /** How long to keep retrying before reporting `timed out waiting for backlog lock`. Defaults to 5s. */
+  timeoutMs?: number;
+  /** A lock file whose mtime is older than this is left behind by a dead process. Defaults to 30s. */
+  staleMs?: number;
+}
+
 /**
  * Serialize read-modify-write mutations both within this process (Promise queue) and across
  * processes (`O_CREAT | O_EXCL | O_NOFOLLOW` lock file with bounded retries and stale-lock cleanup).
+ *
+ * The retry loop is bounded in wall-clock time, not in iterations: the deadline is checked before every
+ * retry decision, and only a *successful* `unlink` of a stale lock earns an immediate retry. A lock that
+ * cannot be removed (a read-only directory, a directory wearing the lock name) backs off like any other
+ * busy lock and then times out, so a stuck lock can never become a 100% CPU spin.
  */
-async function withBacklogLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
+async function withBacklogLock<T>(repoRoot: string, fn: () => Promise<T>, lock: BacklogLockOptions = {}): Promise<T> {
+  const timeoutMs = Math.max(0, lock.timeoutMs ?? LOCK_TIMEOUT_MS);
+  const staleMs = Math.max(0, lock.staleMs ?? LOCK_STALE_MS);
   const file = backlogPath(repoRoot);
   const directory = path.dirname(file);
   const lockFile = path.join(directory, '.backlog.jsonl.lock');
@@ -146,7 +160,7 @@ async function withBacklogLock<T>(repoRoot: string, fn: () => Promise<T>): Promi
   let acquired = false;
   try {
     await mkdir(directory, { recursive: true });
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
     for (let attempt = 0; ; attempt += 1) {
       try {
         const handle = await open(lockFile, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -155,13 +169,16 @@ async function withBacklogLock<T>(repoRoot: string, fn: () => Promise<T>): Promi
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const info = await stat(lockFile).catch(() => undefined);
-        if (info && Date.now() - info.mtimeMs > LOCK_STALE_MS) {
-          await unlink(lockFile).catch(() => {});
-          continue;
-        }
         if (Date.now() >= deadline) {
           throw new Error(`timed out waiting for backlog lock ${lockFile}`);
+        }
+        const info = await stat(lockFile).catch(() => undefined);
+        if (info && Date.now() - info.mtimeMs > staleMs) {
+          // `unlink` is the only way to break a stale lock, and it can legitimately fail: `ENOENT` when
+          // the owner released it first is harmless, but `EPERM`/`EISDIR`/`EACCES` mean this process will
+          // never remove it. Retrying immediately would spin; back off and let the deadline decide.
+          const removed = await unlink(lockFile).then(() => true, () => false);
+          if (removed) continue;
         }
         await delay(Math.min(10 + attempt * 5, 50));
       }
@@ -229,6 +246,8 @@ export interface AddBacklogEntryOptions {
   sourceRef?: string;
   note?: string;
   now?: () => Date;
+  /** Test seam: shorter lock patience without waiting the production 5s. */
+  lock?: BacklogLockOptions;
 }
 
 export interface BacklogWriteResult { entry: BacklogEntry; created: boolean; path: string }
@@ -263,7 +282,7 @@ export async function addBacklogEntry(options: AddBacklogEntryOptions): Promise<
     });
     await saveBacklogAtomic(options.repoRoot, [...entries, entry]);
     return { entry, created: true, path: file };
-  });
+  }, options.lock);
 }
 
 export interface ListBacklogOptions {
@@ -294,6 +313,8 @@ export interface UpdateBacklogStatusOptions {
   mergeCommit?: string;
   note?: string;
   now?: () => Date;
+  /** Test seam: shorter lock patience without waiting the production 5s. */
+  lock?: BacklogLockOptions;
 }
 
 /** Move one row to another state. An id nobody stored is an error: a typo must not look like success. */
@@ -321,7 +342,7 @@ export async function updateBacklogStatus(options: UpdateBacklogStatusOptions): 
     next[index] = updated;
     await saveBacklogAtomic(options.repoRoot, next);
     return { entry: updated, created: false, path: backlogPath(options.repoRoot) };
-  });
+  }, options.lock);
 }
 
 /** How an accepted proposal kind lands on the backlog: governance first, then hard locks, then role work. */
