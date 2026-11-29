@@ -46,4 +46,4 @@ PPT 产物：[下载美化后的演示稿](http://100.88.227.56:36818/artifacts/
 - scoped model 插件 4 项原生测试通过，下载服务 5 项真实 HTTP 测试通过；全局模型默认前后均为既有 DeepSeek route。
 - 本次部署备份、技能来源、模型路由及原始验收证据保存在服务私有 state 与 job 目录。不要把其中的宿主凭据复制到报告或消息。
 
-[完整脱敏验收记录](ppt-beautifier-deployment-20261020.json) · [可复用配置](../examples/ppt-beautifier/README.md)
+[完整脱敏验收记录](ppt-beautifier-deployment-20261020.json) · [可复用配置](../../../examples/ppt-beautifier/README.md)

@@ -61,7 +61,7 @@ node scripts/local-deployment.mjs rollback --receipt-path /absolute/path/to/rele
 
 若包槽位或完整安装的文件指纹已被其他操作改变，rollback 拒绝覆盖。网关将入口切回上一完整 release。回滚后重新启动并检查健康状态。回滚不删除任务状态或产物，也不能代替正在执行任务的无损迁移。
 
-本机有正在运行的 DSH 时，测试应将 `DSH_HOME` 与 `ACP_STATE_DIR` 指向独立的临时测试目录，避免测试默认诊断存储与真实 profile 争用租约。本轮记录在 `docs/dreammate-chain-deployment-20261021.json`，完整证据保存在其中的 evidenceDirectory。
+本机有正在运行的 DSH 时，测试应将 `DSH_HOME` 与 `ACP_STATE_DIR` 指向独立的临时测试目录，避免测试默认诊断存储与真实 profile 争用租约。本轮记录在 `docs/archive/deployments/dreammate-chain-deployment-20261021.json`，完整证据保存在其中的 evidenceDirectory。
 
 ## dev / test 两个固定环境
 

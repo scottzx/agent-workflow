@@ -2,7 +2,7 @@
 
 - 日期：2026-10-27（Asia/Shanghai）
 - 状态（2026-10-31 更新）：任务与智能体两个模块、试跑/正式标记、草稿/命名发布、网关自带的独立页面、DSH 内嵌工作台，以及只能从页面发起的发布和验收决定，都已合进 `main` 和 `develop`。本机测试环境（网关 :36814 的 `/workbench/ui/`，DSH web 里的插件）在 2026-10-31 11:53 用当天 11:51 的 `develop` 构建重启。发布名字还没有同步进 DSH 的 `agent-session-settings.json`，执行宿主仍回放该工作区和 ACP Agent 最近一次已接受的设置。父应用 1agents_app 里的旧工作台页面和 Go 代理没动。
-- 相关：[任务工作台](task-workbench-implementation-20261022.md)、[Grok 权限模式与工作台的两类人工事项](grok-mode-and-workbench-requests-20261027.md)
+- 相关：[任务工作台](../archive/validations/task-workbench-implementation-20261022.md)、[Grok 权限模式与工作台的两类人工事项](grok-mode-and-workbench-requests-20261027.md)
 
 工作台仍是一个入口。里面两个同级模块：任务、智能体。智能体有开发阶段和运行阶段。试跑任务和正式任务都进任务清单，也都进同一个人的审核。
 

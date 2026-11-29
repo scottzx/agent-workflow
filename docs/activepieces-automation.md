@@ -112,12 +112,12 @@ Save results before removing its piece, connection or flows.
 
 ## Verified WSL deployment
 
-The [initial verification receipt](activepieces-automation-proof.json) records a genuine
+The [initial verification receipt](archive/validations/activepieces-automation-proof.json) records a genuine
 scheduled PRODUCTION run, Codex execution and successful result processing.
 It also verifies that a gateway restart preserves the Task and that duplicate
 submission/notification processing does not create new work.
 
-The [final-answer verification receipt](activepieces-final-answer-proof.json)
+The [final-answer verification receipt](archive/validations/activepieces-final-answer-proof.json)
 records the follow-up run with separate commentary and final-answer phases. It
 checks the saved DSH journal against the actual Activepieces report and verifies
 that A2A completion and business acknowledgement follow the DSH turn ending.
