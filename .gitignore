@@ -36,3 +36,6 @@ packages/*/.tmp/
 /.claude/
 **/AGENTS.local.md
 **/CLAUDE.local.md
+
+# Cross-process write lock for docs/solutions/backlog.jsonl; a stale one is never a source file.
+docs/solutions/.backlog.jsonl.lock

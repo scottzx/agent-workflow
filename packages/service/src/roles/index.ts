@@ -6,6 +6,6 @@ export { assertAllowedRoleProjectPath, assertSafeRoleId, readRoleRules, resolveP
   roleRoutingSchema, roleRulesPhaseSchema, type RoleRouting, type RoleRules, type RoleRulesPhase } from './role-rules.js';
 export { ASSET_KINDS, ASSET_LIFECYCLES, assetKindSchema, assetLifecycleSchema, assetDependencySchema, assetRecordSchema,
   AssetLifecycleError, AssetLifecycleStore, assetKey, computeAssetDigest, isEvalExamPath, assertAssetWriteAllowed,
-  validateFormalDependencyClosure,
+  validateFormalDependencyClosure, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle,
   type AssetKind, type AssetLifecycle, type LifecycleActor, type AssetDependency, type AssetRecord,
-  type AssetLifecycleErrorCode, type DependencyClosureResult } from './asset-lifecycle.js';
+  type AssetLifecycleErrorCode, type DependencyClosureResult, type RoleFormalLifecycleVerification } from './asset-lifecycle.js';

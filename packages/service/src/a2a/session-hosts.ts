@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { z } from 'zod';
+import { SESSION_DELIVERY_MODES, type SessionDeliveryMode as L0SessionDeliveryMode } from '@1agents/dreammate-network';
 
 const value = z.string().min(1).max(4096).refine(text => !text.includes('\0'), 'NUL is not allowed');
 const timeoutMs = z.number().int().min(1).max(300_000).default(15_000);
@@ -50,21 +51,61 @@ export class SessionDeliveryError extends Error {
   }
 }
 
-export type SessionDeliveryMode = 'queue' | 'steer';
+/**
+ * The L0 `SessionDeliveryMode` vocabulary (0.8.1, protocol §15-16) is the only delivery mode this
+ * service understands: `queue` waits behind the current work, `steer` interrupts and is never merged.
+ *
+ * Re-exported directly from `@1agents/dreammate-network` so there is zero local copy to drift.
+ */
+export { SESSION_DELIVERY_MODES };
+export type SessionDeliveryMode = L0SessionDeliveryMode;
 export const sessionNoticeSchema = z.discriminatedUnion('form', [
   z.object({ form: z.literal('notice'), summary: z.string().trim().min(1).max(240).refine(text => !text.includes('\0'), 'NUL is not allowed') }).strict(),
   z.object({ form: z.literal('relay') }).strict(),
 ]);
 export type SessionNoticeMeta = z.output<typeof sessionNoticeSchema>;
-type Message = { sessionId: string; messageId: string; text: string; mode?: SessionDeliveryMode; notice?: SessionNoticeMeta; fromSessionId?: string };
+/**
+ * Which context a message belongs to. The vocabulary is the DreamMate Network L0
+ * `MessageCorrelation` (0.6.0, protocol §13): a session can carry a group chat, a private
+ * thread and an approval at the same time, and this is what keeps them apart.
+ *
+ * Every field is an optional short, printable, non-empty string; unknown keys are rejected so a
+ * caller cannot smuggle an untyped payload into the host envelope. `a2a_task_id` is the remote's
+ * opaque task id — never the local Task id.
+ */
+const correlationValue = z.string().trim().min(1).max(512)
+  .refine(text => !/[\u0000-\u001f\u007f]/.test(text), 'Correlation values must be printable');
+export const messageCorrelationSchema = z.object({
+  ticket_id: correlationValue.optional(),
+  team_id: correlationValue.optional(),
+  job_id: correlationValue.optional(),
+  a2a_task_id: correlationValue.optional(),
+  pending_approval_id: correlationValue.optional(),
+}).strict();
+export type MessageCorrelation = z.output<typeof messageCorrelationSchema>;
+/** Compile-time proof this stays a value-compatible subset of the L0 vocabulary. */
+const correlationFitsL0: (value: MessageCorrelation) => import('@1agents/dreammate-network').MessageCorrelation = value => value;
+void correlationFitsL0;
+/**
+ * `correlation: {}` names no context at all. DSH `session-notice.ts` and L0 `protocol.md` §13 both
+ * treat "no context" as an absent key, so an empty object is normalised to `undefined` instead of
+ * being persisted into `session-delivery.json` or forwarded inside the host envelope.
+ */
+export function normalizeCorrelation(correlation: MessageCorrelation | undefined): MessageCorrelation | undefined {
+  return correlation && Object.values(correlation).some(value => value !== undefined) ? correlation : undefined;
+}
+type Message = { sessionId: string; messageId: string; text: string; mode?: SessionDeliveryMode; notice?: SessionNoticeMeta;
+  fromSessionId?: string; correlation?: MessageCorrelation };
 const messageSchema = z.object({
   sessionId: value,
   messageId: value,
   text: z.string().min(1).refine(text => !text.includes('\0')),
-  mode: z.enum(['queue', 'steer']).optional(),
+  mode: z.enum(SESSION_DELIVERY_MODES).optional(),
   notice: sessionNoticeSchema.optional(),
   /** Optional sender identity; older DSH hosts ignore it because the body already names the sender. */
   fromSessionId: z.string().trim().min(1).max(512).optional(),
+  /** Optional context tags; older DSH hosts ignore the key because it is absent from their schema. */
+  correlation: messageCorrelationSchema.optional(),
 });
 const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const uuidPattern = new RegExp(`^${uuid}$`, 'i');
@@ -208,6 +249,8 @@ async function deliverDsh(
   host: Extract<SessionHost, { kind: 'dsh' }>, input: Message, signal?: AbortSignal,
 ): Promise<{ hostReceiptId: string }> {
   if (input.notice) {
+    // An empty `correlation: {}` carries no context; the envelope omits the key entirely.
+    const correlation = normalizeCorrelation(input.correlation);
     const structured = await deliverDshRpc(
       host,
       '/api/1agents-acp/session/deliver',
@@ -223,6 +266,7 @@ async function deliverDsh(
           form: input.notice.form,
           ...(input.notice.form === 'notice' ? { summary: input.notice.summary } : {}),
           ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+          ...(correlation ? { correlation } : {}),
         } } },
       },
       input.messageId,

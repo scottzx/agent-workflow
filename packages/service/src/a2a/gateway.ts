@@ -10,11 +10,13 @@ import { CancelTaskRequest, GetTaskRequest, SendMessageRequest, Task } from '@a2
 import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client } from '@a2a-js/sdk/client';
 import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-node/client';
 import { z } from 'zod';
+import type { LifecycleMode } from '@1agents/dreammate-network';
 import { FileA2AStore } from './store.js';
 import { A2ADispatchRejectedError } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
 import { isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
+import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
 import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
@@ -32,7 +34,8 @@ import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '.
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
 import { JobLedger, type AttemptRoutingRecord, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation } from '../execution/ledger.js';
-import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS } from '../execution/ticket.js';
+import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
+import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
 import { caseOpenSchema, CaseError, openCase, projectCase, requireCase } from '../execution/cases.js';
@@ -45,12 +48,13 @@ import { workbenchSnapshot, listWorkbenchTasks, listWorkbenchAgents, getWorkbenc
 import { workbenchCases, getWorkbenchCase } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
-import { AgentRegistry, AgentRegistryError, readDevelopment } from '../execution/agent-registry.js';
+import { AgentRegistry, AgentRegistryError, readDevelopment, type DevelopmentAdmission } from '../execution/agent-registry.js';
 import { agentNamePattern, listAgentFiles } from '../execution/agent-files.js';
 import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverable, advancePptDelivery, pptDeliveryInputSchema, pptDeliveryPolicySchema, pptDeliveryRecoveryInputSchema,
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
-import { assertSafeRoleId } from '../roles/role-rules.js';
+import { assertSafeRoleId, assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/index.js';
+import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
 import {
   assertCrossModelFamily,
   classifyFallbackTrigger,
@@ -152,7 +156,7 @@ const sessionsSchema = z.object({}).strict();
 const inboxSchema = z.object(originFields).strict();
 const ackSchema = z.object({ ...originFields, noticeId: string }).strict();
 /** Cross-session message: the sender must name itself, and the receiving session sees msg_from_session_id. */
-const sessionDeliveryModeSchema = z.enum(['queue', 'steer']);
+const sessionDeliveryModeSchema = z.enum(SESSION_DELIVERY_MODES);
 const sessionMessageSendSchema = z.object({
   fromSessionId: string,
   toSessionId: string,
@@ -161,6 +165,8 @@ const sessionMessageSendSchema = z.object({
   text: z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim()), 'message text must contain text'),
   mode: sessionDeliveryModeSchema.optional(),
   summary: z.string().trim().min(1).max(240).optional(),
+  /** Optional L0 `MessageCorrelation` tags carried to the DSH host envelope; unknown keys are rejected. */
+  correlation: messageCorrelationSchema.optional(),
 }).strict();
 const executionSubmitSchema = z.object({ ...originFields, targetId: string, input: z.record(z.string(), z.unknown()),
   clientRequestId: string.optional(), title: string.optional(), parentJobRef: z.object({ sourceId: string, jobId: string }).strict().optional(),
@@ -169,6 +175,8 @@ const executionSubmitSchema = z.object({ ...originFields, targetId: string, inpu
   replacesJobRef: z.object({ sourceId: string, jobId: string }).strict().optional(), initiatedBy: actorSchema.optional(),
   notifySessions: notifySessionsSchema }).strict();
 const executionJobSchema = z.object({ ...originFields, jobId: string }).strict();
+/** `execution_get` may also project the read-only L0 delegation mirror; it stays opt-in so the default view is unchanged. */
+const executionGetSchema = executionJobSchema.extend({ includeDelegationMirror: z.boolean().optional() }).strict();
 const executionCancelSchema = executionJobSchema.extend({ cascade: z.boolean().optional() }).strict();
 const executionListSchema = z.object({ ...originFields, targetId: string.optional(), executionStatus: string.optional(),
   limit: z.number().int().min(1).max(200).default(50), offset: z.number().int().min(0).default(0) }).strict();
@@ -191,13 +199,31 @@ const executionPendingApprovalsSchema = z.object({
   includeResolved: z.boolean().optional(),
   limit: z.number().int().min(1).max(200).default(50),
 }).strict();
+/**
+ * `input.lifecycleMode` is a gateway-side governance parameter, never a dispatch parameter.
+ * It is validated here with the L0-derived `assetLifecycleSchema` (no third copy of the vocabulary),
+ * removed from `input` so it can never reach a host's strict `metadata.1agents` whitelist, and only
+ * re-appears as `targetSnapshot.lifecycleMode` and `DelegationMirror.lifecycle_mode`.
+ * An unparseable value fails closed, before anything is prepared.
+ */
+function takeLifecycleModeInput(input: Record<string, unknown>): { mode?: LifecycleMode; rest: Record<string, unknown> } {
+  if (input.lifecycleMode === undefined) return { rest: input };
+  const parsed = assetLifecycleSchema.safeParse(input.lifecycleMode);
+  if (!parsed.success) {
+    const received = JSON.stringify(input.lifecycleMode) ?? String(input.lifecycleMode);
+    throw new Error(`input.lifecycleMode must be "trial" or "formal" (got ${received})`);
+  }
+  const { lifecycleMode: _notForwarded, ...rest } = input;
+  return { mode: parsed.data, rest };
+}
+
 const EXECUTION_METHODS = {
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
-  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 notifySessions 登记该任务或所属 case 的只读订阅。', parameters: z.toJSONSchema(executionSubmitSchema) },
-  execution_continue: { description: '同任务显式继续或返工，新建执行轮次；旧终态不重新打开，受理未知/关闭时禁止新派发。PPT仅重试验收用input:{recoveryMode:"review_only",reviewTargetId,sourceSnapshotDirectory?}，复用冻结成稿，不派制作。', parameters: z.toJSONSchema(executionContinueSchema) },
+  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
+  execution_continue: { description: '同任务显式继续或返工，新建执行轮次；旧终态不重新打开，受理未知/关闭时禁止新派发。沿用既有 lifecycleMode，传入不同档位会被拒绝（跨档位须用 replacesJobRef 开新任务）。PPT仅重试验收用input:{recoveryMode:"review_only",reviewTargetId,sourceSnapshotDirectory?}，复用冻结成稿，不派制作。', parameters: z.toJSONSchema(executionContinueSchema) },
   execution_cancel: { description: '持久关闭任务并取消执行；PPT交付默认级联全部子任务，通用任务可显式cascade=true。未知受理或失联保留未决状态，确认全部停止后才完成关闭。', parameters: z.toJSONSchema(executionCancelSchema) },
-  execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。', parameters: z.toJSONSchema(executionJobSchema) },
+  execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
   execution_list: { description: '按来源范围、目标与状态分页列出统一任务。', parameters: z.toJSONSchema(executionListSchema) },
   execution_events: { description: '读取本来源范围内持久任务事件，不派单。', parameters: z.toJSONSchema(executionEventsSchema) },
   execution_review: { description: '保存绑定当前执行轮次、结果版本和hash的业务接受/退回；decidedBy 必填，写明是人还是教练；不等于通知ack。', parameters: z.toJSONSchema(executionReviewSchema) },
@@ -458,6 +484,55 @@ export class RemoteAgentGateway {
     const attempt = job ? this.ledger.snapshot().attempts[job.currentAttemptId] : undefined;
     return readDevelopment(attempt?.targetSnapshot?.development);
   }
+  /**
+   * The lifecycle tier a job is already running under: an explicitly frozen `lifecycleMode` wins over
+   * the development channel the target was admitted from. `execution_continue` reads it to refuse a
+   * cross-tier reuse of the same `jobId`.
+   */
+  private attemptLifecycleMode(jobId: string): LifecycleMode | undefined {
+    const job = this.ledger.snapshot().jobs[jobId];
+    const snapshot = job ? this.ledger.snapshot().attempts[job.currentAttemptId]?.targetSnapshot as
+      { lifecycleMode?: unknown; development?: unknown } | undefined : undefined;
+    if (snapshot?.lifecycleMode === 'trial' || snapshot?.lifecycleMode === 'formal') return snapshot.lifecycleMode;
+    const channel = readDevelopment(snapshot?.development)?.channel;
+    return channel === 'trial' || channel === 'formal' ? channel : undefined;
+  }
+  /**
+   * `formal` is a promise about somebody else's assets, so it is admitted only when the bytes prove it:
+   * a `trial` channel is refused outright, a role that keeps an `asset-lifecycle.json` must prove every
+   * formal snapshot on disk, and otherwise the target itself must already be published as formal.
+   * Every refusal happens before `ledger.prepare`, so a refused mode never leaves an orphan attempt.
+   */
+  private async assertFormalLifecycleAdmissible(input: {
+    resolved: ExecutionTargetSnapshot; development?: DevelopmentAdmission; declared: Record<string, unknown>;
+  }): Promise<void> {
+    if (input.development?.channel === 'trial') throw new Error('Formal lifecycleMode refused: target is in trial channel');
+    // Verify the exact role that will actually execute on the host (same resolution as dispatch):
+    // `routingRoleId` only selects routing.json and must never redirect formal verification onto
+    // another role, and a non-`loadRole` binding.roleId is only a label, not an executed role.
+    const boundRole = input.resolved.target.binding.loadRole ? input.resolved.target.binding.roleId : undefined;
+    let explicitRole: string | undefined;
+    if (input.resolved.target.kind === 'agent_host' && input.declared.roleId !== undefined) {
+      if (typeof input.declared.roleId !== 'string' || !input.declared.roleId.trim()) {
+        throw new Error('Formal lifecycleMode refused: input.roleId must be a non-empty string');
+      }
+      explicitRole = input.declared.roleId.trim();
+    }
+    const roleId = explicitRole ?? boundRole;
+    if (roleId !== undefined && input.resolved.cwd) {
+      assertSafeRoleId(roleId);
+      const storeFile = path.join(roleAssetLifecycleDirectory(input.resolved.cwd, roleId), 'asset-lifecycle.json');
+      if (existsSync(storeFile)) {
+        const verified = await verifyRoleFormalLifecycle({ projectRoot: input.resolved.cwd, roleId });
+        if (!verified.ok) {
+          throw new Error(`Formal lifecycleMode refused: role ${roleId} has no verified formal lifecycle (${verified.reasons.join('; ')})`);
+        }
+        return;
+      }
+    }
+    if (input.development?.channel === 'formal') return;
+    throw new Error('Formal lifecycleMode requires a published formal target or a verified formal role snapshot');
+  }
   private targetSnapshot(resolved: ExecutionTargetSnapshot) {
     return { targetId: resolved.target.targetId, targetKind: resolved.target.kind, targetName: resolved.target.name,
       configVersion: resolved.configVersion, connectionId: resolved.connection.connectionId,
@@ -465,7 +540,7 @@ export class RemoteAgentGateway {
       roleId: resolved.target.binding.roleId, binding: resolved.target.binding, remote: resolved.remote, endpoint: resolved.endpoint, cwd: resolved.cwd,
       agentPreset: resolved.agentPreset, capabilities: resolved.target.capabilities };
   }
-  private ledgerView(originSessionId: string, jobId: string) {
+  private ledgerView(originSessionId: string, jobId: string, options?: { delegationMirror?: boolean }) {
     const view = this.ledger.get(originSessionId, jobId);
     const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId)!;
     const raw = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
@@ -479,9 +554,37 @@ export class RemoteAgentGateway {
       ...(attempt.routing ? { routing: structuredClone(attempt.routing) } : {}),
       resultSummary: view.result?.resultSummary, artifactLinks: view.result?.artifactLinks ?? [],
       resultDigest: view.result?.resultDigest, resultRevision: view.result?.resultRevision ?? view.resultRevision,
+      ...(options?.delegationMirror ? { delegationMirror: this.delegationMirrorOf(view, attempt, raw?.taskId) } : {}),
       ...(raw ? { remote: raw.remote, taskId: raw.taskId, contextId: raw.contextId,
         sessionId: Task.fromJSON(raw.task).metadata?.['1agents']?.sessionId,
         resultMetadata: Task.fromJSON(raw.task).metadata?.['1agents']?.result } : {}) };
+  }
+  /**
+   * The read-only L0 `DelegationMirror` of one job. Purely derived: it reads the ledger, the job's ticket
+   * and its pending process request, and never writes an execution fact back.
+   */
+  private delegationMirrorOf(view: ReturnType<JobLedger['get']>, attempt: ReturnType<JobLedger['get']>['attempts'][number], a2aTaskId: string | undefined) {
+    let ticket: Ticket | undefined;
+    try { ticket = this.ledger.ticket(view.originSessionId, view.jobId); }
+    catch (error) { if (!(error instanceof TicketError)) throw error; }
+    const snapshot = attempt.targetSnapshot as { lifecycleMode?: unknown; development?: { channel?: unknown } } | undefined;
+    const development = snapshot?.development;
+    // An explicitly admitted `input.lifecycleMode` is the caller's own record; the development channel is
+    // only the fallback for a target that was admitted from the agent registry.
+    const lifecycleMode = snapshot?.lifecycleMode === 'trial' || snapshot?.lifecycleMode === 'formal' ? snapshot.lifecycleMode
+      : development?.channel === 'trial' || development?.channel === 'formal' ? development.channel : undefined;
+    const pendingApprovalId = this.state.processRequests?.find(item => item.jobId === view.jobId && item.status === 'pending')?.requestId;
+    return projectDelegationMirror({
+      job: view,
+      attempt,
+      ...(view.businessAcceptance ? { acceptance: view.businessAcceptance } : {}),
+      ...(ticket ? { ticket } : {}),
+      ...(pendingApprovalId ? { pendingApprovalId } : {}),
+      ...(lifecycleMode ? { lifecycleMode } : {}),
+      // The remote's own A2A task id travels as `a2a_task_id`; it is never the local Task id.
+      ...(a2aTaskId ? { a2aTaskId } : {}),
+      updatedAt: view.updatedAt,
+    });
   }
   /**
    * Freeze the bytes a handoff talks about. The files are copied into the gateway's snapshot store and addressed
@@ -636,6 +739,10 @@ export class RemoteAgentGateway {
       ...(failure ? { error: noticeErrorSummary(failure) } : {}) });
   }
   private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown } = {}) {
+    // Read `input.lifecycleMode` once and drop it from the forwarded input: it is a governance gate,
+    // not a dispatch parameter, and an older host would reject the unknown metadata key.
+    const lifecycleInput = takeLifecycleModeInput(input.input);
+    input = { ...input, input: lifecycleInput.rest };
     if (input.handoffId) {
       const handoff = this.ledger.findHandoff(input.originSessionId, input.handoffId);
       if (!handoff || handoff.status === 'rejected' || handoff.status === 'proposed') throw new Error('Handoff must be accepted before it opens a job');
@@ -664,7 +771,11 @@ export class RemoteAgentGateway {
     this.validateSubscriptions(input.originSessionId, input.notifySessions, {
       scope: 'job', jobId: options.jobId, caseId: input.caseId, pendingJob: !options.jobId,
     });
-    const replay = this.ledger.replay({ ...input, requestDigestInput: options.requestDigestInput, jobId: options.jobId, operation: options.jobId ? 'continue' : 'submit', targetSnapshot: { targetId: input.targetId } });
+    // The lifecycle mode is part of what the caller asked for, even though it is never dispatched:
+    // two requests that differ only by tier must not look like one idempotent request.
+    const requestDigestInput = options.requestDigestInput
+      ?? (lifecycleInput.mode !== undefined ? { ...lifecycleInput.rest, lifecycleMode: lifecycleInput.mode } : undefined);
+    const replay = this.ledger.replay({ ...input, requestDigestInput, jobId: options.jobId, operation: options.jobId ? 'continue' : 'submit', targetSnapshot: { targetId: input.targetId } });
     if (replay) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: replay.job.jobId, caseId: replay.job.caseId ?? input.caseId });
       return { ...this.ledgerView(input.originSessionId, replay.job.jobId), attemptId: replay.attempt.attemptId, requestedAttempt: replay.attempt };
@@ -816,7 +927,16 @@ export class RemoteAgentGateway {
     }
 
     const development = this.developmentFor(resolved.target, options.jobId);
-    const prepared = this.ledger.prepare({ ...input, requestDigestInput: options.requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
+    // A continuation keeps the tier it was opened with, and may not switch tiers under the same jobId.
+    const previousLifecycleMode = options.jobId ? this.attemptLifecycleMode(options.jobId) : undefined;
+    if (lifecycleInput.mode !== undefined && previousLifecycleMode !== undefined && previousLifecycleMode !== lifecycleInput.mode) {
+      throw new Error(`Cannot change lifecycleMode on execution_continue (${previousLifecycleMode} -> ${lifecycleInput.mode}); open a new job with replacesJobRef`);
+    }
+    if (lifecycleInput.mode === 'formal') {
+      await this.assertFormalLifecycleAdmissible({ resolved, ...(development ? { development } : {}), declared: resolved.input });
+    }
+    const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
+    const prepared = this.ledger.prepare({ ...input, requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: prepared.job.jobId, caseId: prepared.job.caseId ?? input.caseId });
@@ -968,6 +1088,9 @@ export class RemoteAgentGateway {
             ...(explicitRole ? { roleId: explicitRole } : !options.previous && boundRole ? { roleId: boundRole } : {}),
             ...(hop.requirements ? { preflight: hop.requirements } : {}), ...(hop.resultContract ? { resultContract: hop.resultContract } : {}),
             ...(routeProvider && routeModel ? { provider: routeProvider, model: routeModel } : {}),
+            // A read-only routing candidate (e.g. routing.json's `readOnly: true` reviewer slot) must not
+            // rely on the prompt asking nicely: the host is told to enforce an OS-level read-only sandbox.
+            ...(readOnly === true ? { sandboxMode: 'read-only' } : {}),
             execution: { jobId: job.jobId, attemptId: attempt.attemptId } } },
           configuration: { returnImmediately: true, ...(this.config.callback ? { taskPushNotificationConfig: { url: this.config.callback.url,
             authentication: { scheme: 'Bearer', credentials: this.config.callback.token } } } : {}) } }), this.auth(resolved.remote));
@@ -1970,16 +2093,21 @@ export class RemoteAgentGateway {
     const summary = rawSummary.length <= 240 ? rawSummary : `${rawSummary.slice(0, 239)}…`;
     const notice = { form: 'notice' as const, summary };
     const owner = this.sessions.originForTarget(toHost, toSessionId);
+    const correlation = normalizeCorrelation(input.correlation);
     if (owner) {
-      const receipt = this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId, notice });
+      const receipt = this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId, notice,
+        ...(correlation ? { correlation } : {}) });
       void this.reconcile().catch(() => {});
-      return { messageId, fromSessionId, toHost, toSessionId, mode, status: receipt.status, queuedOn: 'owner' as const, receipt };
+      return { messageId, fromSessionId, toHost, toSessionId, mode, status: receipt.status, queuedOn: 'owner' as const,
+        ...(correlation ? { correlation } : {}), receipt };
     }
     const receipt = this.sessions.enqueueTarget({
       targetKey: `session-msg:${toHost}:${toSessionId}`, host: toHost, sessionId: toSessionId, messageId, text, mode, fromSessionId, notice,
+      ...(correlation ? { correlation } : {}),
     });
     void this.reconcile().catch(() => {});
-    return { messageId, fromSessionId, toHost, toSessionId, mode, status: receipt.status, queuedOn: 'target' as const, receipt };
+    return { messageId, fromSessionId, toHost, toSessionId, mode, status: receipt.status, queuedOn: 'target' as const,
+      ...(correlation ? { correlation } : {}), receipt };
   }
   async invoke(method: string, params: unknown): Promise<unknown> {
     if (this.closed) throw new Error('Gateway is closed');
@@ -2064,10 +2192,10 @@ export class RemoteAgentGateway {
       return submitted;
     }
     if (method === 'execution_get') {
-      const input = executionJobSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
+      const input = executionGetSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
       const raw = this.state.jobs.find(item => item.attemptId === job.currentAttemptId);
       if (raw) await this.refresh(raw);
-      return this.ledgerView(input.originSessionId, input.jobId);
+      return this.ledgerView(input.originSessionId, input.jobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined);
     }
     if (method === 'execution_cancel') {
       const input = executionCancelSchema.parse(params);
@@ -2108,7 +2236,9 @@ export class RemoteAgentGateway {
     }
     if (Object.hasOwn(TICKET_METHODS, method)) {
       const ticket = invokeTicket(this.ledger, method, params);
-      const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string } : {};
+      const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
+      // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
+      if (method === 'ticket_proposal' && body.jobId && body.proposalId) await this.scheduleAcceptedProposal(ticket, body.jobId, body.proposalId);
       if (method === 'ticket_close' && body.status === 'closed' && body.originSessionId && body.jobId) continueByConvention(this.ledger, body.originSessionId, body.jobId);
       return ticket;
     }
@@ -2556,6 +2686,27 @@ export class RemoteAgentGateway {
     return readRoleRsi(roots, roleId);
   }
   /**
+   * An accepted proposal is scheduled work, not a constraint: it lands in `docs/solutions/backlog.jsonl`
+   * for the companion evolver. The root is only the configured project — guessing the process cwd would
+   * write into whatever directory the gateway happened to start in. `sourceRef` keeps a replayed decision
+   * from adding a second row. Because the ticket ledger has already recorded the settlement before this
+   * runs, a non-directory `roleId` is omitted and a corrupt backlog file warns instead of breaking the RPC.
+   */
+  private async scheduleAcceptedProposal(ticket: Ticket, jobId: string, proposalId: string): Promise<void> {
+    const repoRoot = this.config.workbench?.projectRoot;
+    if (!repoRoot) return;
+    const trimmedId = proposalId.trim();
+    const proposal = ticket.proposals.find(item => item.id === trimmedId);
+    if (!proposal || proposal.state !== 'accepted') return;
+    const safeRoleId = isSafeBacklogRoleId(ticket.roleId) ? ticket.roleId.trim() : undefined;
+    try {
+      await enqueueAcceptedProposal({ repoRoot, jobId, ...(safeRoleId ? { roleId: safeRoleId } : {}), proposal });
+    } catch (error) {
+      // Ledger settlement is already durable; do not fail the RPC because of a broken docs/solutions/backlog.jsonl.
+      console.warn(`Backlog enqueue skipped for job=${jobId} proposal=${trimmedId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  /**
    * Settle one ticket proposal as the person on the page. The body cannot name `by`: the route writes it,
    * so an agent holding the bearer token cannot claim a person decided.
    */
@@ -2565,6 +2716,7 @@ export class RemoteAgentGateway {
       const parsed = z.object({ state: z.enum(['accepted', 'rejected', 'done']), note: z.string().trim().max(2000).optional() }).strict().parse(input);
       const ticket = invokeTicket(this.ledger, 'ticket_proposal', { originSessionId: scope.originSessionId, jobId, proposalId,
         state: parsed.state, ...(parsed.note ? { note: parsed.note } : {}), by: { kind: 'person' as const, via } });
+      await this.scheduleAcceptedProposal(ticket, jobId, proposalId);
       return { ticket, task: this.workbenchTask(jobId) };
     });
   }
@@ -2650,12 +2802,21 @@ export class RemoteAgentGateway {
             ...(created.questions ? { questions: created.questions } : {}),
             deadlineAt: created.deadlineAt,
           };
+          const rawJob = this.state.jobs.find(item => item.attemptId === created.attemptId);
+          // The wakeup names its context: which job, which remote A2A task, and which approval is waiting,
+          // so the receiving session can tell this `steer` apart from an unrelated chat turn.
+          const correlation: MessageCorrelation = {
+            job_id: created.jobId,
+            ...(rawJob?.taskId ? { a2a_task_id: rawJob.taskId } : {}),
+            pending_approval_id: created.requestId,
+          };
           this.sessions.enqueue({
             originSessionId: scope.originSessionId,
             messageId: `process-request:${created.requestId}`,
             mode: 'steer',
             notice: { form: 'notice', summary: formatProcessRequestSummary(noticePayload) },
             text: formatProcessRequestNotice(noticePayload),
+            correlation,
           });
           void this.sessions.reconcile().catch(() => {});
         } catch { /* Best-effort origin wakeup must not hide the durable workbench request. */ }

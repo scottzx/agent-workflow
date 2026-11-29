@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { addBacklogEntry, formatBacklogText, listBacklogEntries, updateBacklogStatus, type BacklogKind, type BacklogPriority } from '../src/rsi/backlog.js';
 import { calibrateRole, calibrationPath } from '../src/rsi/calibrate.js';
 import { checkGate, writeCrEvalReport } from '../src/rsi/gate.js';
 import { formatLearningsLookupText, lookupLearnings } from '../src/rsi/learnings-lookup.js';
@@ -32,6 +33,9 @@ const USAGE = `Usage: acp-service rsi run --role DIR --case ID --project REPO [o
        acp-service rsi scorecard --role DIR [--workspace DIR] [--since VER] [--json]
        acp-service rsi lookup --paths FILE1,FILE2 [--repo DIR] [--limit N] [--json]
        acp-service rsi eval-cr --role DIR [--repo DIR] [--results FILE] [--workspace DIR] [--lint] [--json]
+       acp-service rsi backlog add --title TEXT --source TEXT --acceptance TEXT [options]
+       acp-service rsi backlog list [--status S] [--role-id ID] [--priority P] [--kind K] [--repo DIR] [--json]
+       acp-service rsi backlog done --id BL-NNN [--pr N] [--commit SHA] [--note TEXT] [--repo DIR] [--json]
 
 Runs one case of a product-intro outline role: exports the pinned commit, dispatches the
 executor, runs the role's program checks and sends failures back to the same session.
@@ -66,6 +70,16 @@ unless promotionReady: every negative defect was caught, every positive sample i
 and both kinds are present. Without --results the mode is verify-only and does not claim promotion.
 --repo defaults to the nearest .git above --role.
 
+rsi backlog keeps docs/solutions/backlog.jsonl: the changes still to be scheduled, one JSON line each,
+kept apart from the experience cards so learnings_lookup never recalls them as rules. add appends an
+open row (--kind defaults to feature, --layer to A5, --priority to P2); with --source-ref a row that
+already carries that key is returned instead of written twice. list filters by status, role, priority
+and kind. done marks one row done and records the PR and merge commit that closed it; an
+id nobody stored is an error. --repo defaults to the nearest .git above the current directory.
+
+A proposal accepted on a ticket (state=accepted, via /invoke or workbench) becomes one open row by itself when the gateway
+knows its project root, keyed ticket:<jobId>:<proposalId> so a repeated decision adds nothing.
+
 Options:
   --target ID            agent_host target on the gateway (default legacy:ppt-beautifier)
   --preset ID            DSH agent preset for the executor (default standard)
@@ -82,7 +96,21 @@ Options:
   --qa-max-revisions N   times QA issues go back to the executor (default 3)
   --phase dev|test       test needs a committed role directory, --qa and an open gate (default dev)
   --resume DIR           go on with the run recorded in this run directory
-  --only IDS             calibrate only these checklist item ids, comma-separated (P15,P14)`;
+  --only IDS             calibrate only these checklist item ids, comma-separated (P15,P14)
+  --title TEXT           backlog add: what the change is (required)
+  --source TEXT          backlog add: where the need came from (required)
+  --acceptance TEXT      backlog add: how it will be judged done (required)
+  --kind K               backlog add: feature|harden_check|fix|governance|proposal|refactor|docs (default feature)
+  --layer L              backlog add: architecture layer (default A5)
+  --priority P           backlog add/list: P0|P1|P2|P3 (default P2)
+  --role-id ID           backlog add/list: the role the row belongs to
+  --source-ref REF       backlog add: idempotency key; a repeated key returns the stored row
+  --status S             backlog list: open|in_progress|done|dropped
+  --id BL-NNN            backlog done: the row to move (required)
+  --pr N                 backlog done: the pull request that closed it
+  --commit SHA           backlog done: the merge commit that closed it (7..64 hex)
+  --note TEXT            backlog add/done: one line of context
+  --json                 print the machine-readable result per command`;
 
 /** Calls methods on the local gateway's /invoke route. */
 export function gatewayInvoke(url: string) {
@@ -104,6 +132,7 @@ export async function runRsiCli(argv: string[]): Promise<void> {
   if (argv[0] === 'lookup') return runLookup(argv.slice(1));
   if (argv[0] === 'eval-cr') return runEvalCr(argv.slice(1));
   if (argv[0] === 'pairwise') return runPairwise(argv.slice(1));
+  if (argv[0] === 'backlog') return runBacklog(argv.slice(1));
   if (argv[0] !== 'run') throw new Error('Unknown rsi command; use rsi --help');
   const { values } = parseArgs({ args: argv.slice(1), strict: true, options: {
     role: { type: 'string' }, case: { type: 'string' }, project: { type: 'string' },
@@ -375,4 +404,84 @@ async function runPairwise(argv: string[]): Promise<void> {
     console.log(`回归报告：${pairwiseRegressionPath(workspace, report.roleId)}`);
   }
   if (!report.passed) process.exitCode = 1;
+}
+
+const BACKLOG_USAGE = `Usage: acp-service rsi backlog add --title TEXT --source TEXT --acceptance TEXT [--kind K] [--layer L] [--priority P]
+                                  [--role-id ID] [--source-ref REF] [--note TEXT] [--repo DIR] [--json]
+       acp-service rsi backlog list [--status S] [--role-id ID] [--priority P] [--kind K] [--repo DIR] [--json]
+       acp-service rsi backlog done --id BL-NNN [--pr N] [--commit SHA] [--note TEXT] [--repo DIR] [--json]`;
+
+/** The repository whose backlog a write lands in: a write never falls back to a guessed directory. */
+async function backlogRepoRoot(repo: string | undefined): Promise<string> {
+  return repo ? resolve(repo) : findRepoRoot(process.cwd());
+}
+
+async function runBacklog(argv: string[]): Promise<void> {
+  const sub = argv[0];
+  const rest = argv.slice(1);
+  if (sub === 'add') {
+    const { values } = parseArgs({ args: rest, strict: true, options: {
+      title: { type: 'string' }, source: { type: 'string' }, acceptance: { type: 'string' },
+      kind: { type: 'string' }, layer: { type: 'string' }, priority: { type: 'string' },
+      'role-id': { type: 'string' }, 'source-ref': { type: 'string' }, note: { type: 'string' },
+      repo: { type: 'string' }, json: { type: 'boolean', default: false },
+    } });
+    for (const [flag, value] of [['--title', values.title], ['--source', values.source], ['--acceptance', values.acceptance]] as const) {
+      if (!value?.trim()) throw new Error(`${flag} is required\n\n${BACKLOG_USAGE}`);
+    }
+    const result = await addBacklogEntry({
+      repoRoot: await backlogRepoRoot(values.repo),
+      title: values.title!, source: values.source!, acceptance: values.acceptance!,
+      ...(values.kind ? { kind: values.kind as BacklogKind } : {}),
+      ...(values.layer ? { layer: values.layer } : {}),
+      ...(values.priority ? { priority: values.priority as BacklogPriority } : {}),
+      ...(values['role-id'] ? { roleId: values['role-id'] } : {}),
+      ...(values['source-ref'] ? { sourceRef: values['source-ref'] } : {}),
+      ...(values.note ? { note: values.note } : {}),
+    });
+    if (values.json) console.log(JSON.stringify(result));
+    else console.log(`${result.created ? '已新增' : '已存在（sourceRef 命中，未重复写入）'} [${result.entry.id}] ${result.entry.status} ${result.entry.priority} ${result.entry.kind} ${result.entry.title}\n${result.path}`);
+    return;
+  }
+  if (sub === 'list') {
+    const { values } = parseArgs({ args: rest, strict: true, options: {
+      status: { type: 'string' }, 'role-id': { type: 'string' }, priority: { type: 'string' }, kind: { type: 'string' },
+      repo: { type: 'string' }, json: { type: 'boolean', default: false },
+    } });
+    const entries = await listBacklogEntries({
+      repoRoot: await backlogRepoRoot(values.repo),
+      ...(values.status ? { status: values.status } : {}),
+      ...(values['role-id'] ? { roleId: values['role-id'] } : {}),
+      ...(values.priority ? { priority: values.priority } : {}),
+      ...(values.kind ? { kind: values.kind } : {}),
+    });
+    if (values.json) console.log(JSON.stringify(entries));
+    else console.log(formatBacklogText(entries));
+    return;
+  }
+  if (sub === 'done') {
+    const { values } = parseArgs({ args: rest, strict: true, options: {
+      id: { type: 'string' }, pr: { type: 'string' }, commit: { type: 'string' },
+      note: { type: 'string' }, repo: { type: 'string' }, json: { type: 'boolean', default: false },
+    } });
+    if (!values.id?.trim()) throw new Error(`--id is required\n\n${BACKLOG_USAGE}`);
+    let linkedPr: number | undefined;
+    if (values.pr !== undefined) {
+      const parsed = Number(values.pr);
+      if (!Number.isInteger(parsed) || parsed <= 0) throw new Error(`--pr must be a positive integer: ${values.pr}`);
+      linkedPr = parsed;
+    }
+    const result = await updateBacklogStatus({
+      repoRoot: await backlogRepoRoot(values.repo),
+      id: values.id,
+      status: 'done',
+      ...(linkedPr !== undefined ? { linkedPr } : {}),
+      ...(values.commit ? { mergeCommit: values.commit } : {}),
+      ...(values.note ? { note: values.note } : {}),
+    });
+    if (values.json) console.log(JSON.stringify(result));
+    else console.log(`已更新 [${result.entry.id}] ${result.entry.status}${result.entry.linkedPr ? ` PR #${result.entry.linkedPr}` : ''}${result.entry.mergeCommit ? ` ${result.entry.mergeCommit.slice(0, 8)}` : ''}\n${result.path}`);
+    return;
+  }
+  throw new Error(`Unknown rsi backlog command: ${sub ?? '(missing)'}\n\n${BACKLOG_USAGE}`);
 }

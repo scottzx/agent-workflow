@@ -151,3 +151,142 @@ test('resolveA2AToken and resolveA2AWorkbench load 0600 secret files and reject 
   chmodSync(gwFile, 0o640);
   await assert.rejects(resolveA2AWorkbench({ url: 'http://127.0.0.1:36814' }, gwFile), /must not be accessible/);
 });
+
+test('prepare enforces sandboxMode read-only through the host permission presets and fails closed without them', async t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-sandbox-')));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+  // 1. The host exposes permissionPresets: the preset is installed on this agent's session before any prompt.
+  const enforced = currentDsh(cwd);
+  const calls = [];
+  enforced.ctx.permissionPresets = { set: (session, preset) => { calls.push([session, preset]); } };
+  const backend = new DshA2ABackend(enforced.ctx);
+  const target = await backend.prepare({ sessionId: 'stored', sandboxMode: 'read-only' });
+  assert.equal(target.sessionId, 'stored');
+  assert.equal(calls.length, 1, 'exactly one permission preset call');
+  assert.equal(calls[0][1], 'read-only');
+  assert.deepEqual(calls[0][0], { id: 'stored', header: { id: 'stored', cwd, agentPreset: 'standard' } },
+    'the preset applies to the prepared agent session');
+
+  // 2. A host without permission presets refuses instead of silently running writable work.
+  const absent = currentDsh(cwd);
+  delete absent.ctx.permissionPresets;
+  await assert.rejects(
+    new DshA2ABackend(absent.ctx).prepare({ sessionId: 'stored', sandboxMode: 'read-only' }),
+    error => error.code === 'SANDBOX_UNAVAILABLE' && /read-only sandbox/.test(error.message),
+    'a missing permissionPresets service must fail closed',
+  );
+
+  // 3. A preset call that throws also fails closed, with the host error kept as the cause.
+  const broken = currentDsh(cwd);
+  const hostError = new Error('permission preset service is unavailable');
+  broken.ctx.permissionPresets = { set: () => { throw hostError; } };
+  await assert.rejects(
+    new DshA2ABackend(broken.ctx).prepare({ sessionId: 'stored', sandboxMode: 'read-only' }),
+    error => error.code === 'SANDBOX_UNAVAILABLE' && error.cause === hostError,
+    'a refused preset must not be downgraded to workspace-write',
+  );
+
+  // 4. Without sandboxMode nothing is touched: a writable task keeps its host default.
+  const untouched = currentDsh(cwd);
+  const untouchedCalls = [];
+  untouched.ctx.permissionPresets = { set: (session, preset) => { untouchedCalls.push([session, preset]); } };
+  await new DshA2ABackend(untouched.ctx).prepare({ sessionId: 'stored' });
+  assert.deepEqual(untouchedCalls, [], 'a task without sandboxMode never changes permissions');
+});
+
+test('a Cordis proxy that throws on the permissionPresets property still fails closed through ctx.get', async t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-sandbox-proxy-')));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+
+  // 1. The service lookup finds nothing and the plain property read throws a Cordis trap error.
+  //    The prepared task must still report SANDBOX_UNAVAILABLE instead of leaking the trap error.
+  const missing = currentDsh(cwd);
+  Object.defineProperty(missing.ctx, 'permissionPresets', {
+    configurable: true,
+    get() { throw new Error('cordis: service "permissionPresets" is not registered'); },
+  });
+  await assert.rejects(
+    new DshA2ABackend(missing.ctx).prepare({ sessionId: 'stored', sandboxMode: 'read-only' }),
+    error => error.code === 'SANDBOX_UNAVAILABLE' && /read-only sandbox/.test(error.message),
+    'a throwing property read must not escape the fail-closed error contract',
+  );
+
+  // 2. Both lookups throw for the preset service: the same stable code and message come back, never
+  //    the host error. Other services keep resolving, so the task reaches the sandbox step.
+  const broken = currentDsh(cwd);
+  const originalGet = broken.ctx.get;
+  broken.ctx.get = name => {
+    if (name === 'permissionPresets') throw new Error('cordis: lookup of permissionPresets failed');
+    return originalGet(name);
+  };
+  Object.defineProperty(broken.ctx, 'permissionPresets', {
+    configurable: true,
+    get() { throw new Error('cordis: property trap fired'); },
+  });
+  await assert.rejects(
+    new DshA2ABackend(broken.ctx).prepare({ sessionId: 'stored', sandboxMode: 'read-only' }),
+    error => error.code === 'SANDBOX_UNAVAILABLE' && !/property trap/.test(error.message),
+    'neither a throwing lookup nor a throwing trap may surface its own error code',
+  );
+
+  // 3. ctx.get() resolves the service, so the property trap is never read and the preset is installed.
+  const viaGet = currentDsh(cwd);
+  const calls = [];
+  const resolveService = viaGet.ctx.get;
+  viaGet.ctx.get = name => name === 'permissionPresets'
+    ? { set: (session, preset) => { calls.push([session, preset]); } }
+    : resolveService(name);
+  Object.defineProperty(viaGet.ctx, 'permissionPresets', {
+    configurable: true,
+    get() { throw new Error('the proxy property must not be read when ctx.get() resolves the service'); },
+  });
+  const target = await new DshA2ABackend(viaGet.ctx).prepare({ sessionId: 'stored', sandboxMode: 'read-only' });
+  assert.equal(target.sessionId, 'stored');
+  assert.equal(calls.length, 1, 'exactly one permission preset call');
+  assert.equal(calls[0][1], 'read-only');
+
+  // 4. ctx.get() returns a host proxy whose `set` getter throws; still converges to SANDBOX_UNAVAILABLE.
+  const setTrap = currentDsh(cwd);
+  const resolveSetTrap = setTrap.ctx.get;
+  setTrap.ctx.get = name => name === 'permissionPresets'
+    ? Object.defineProperty({}, 'set', {
+        enumerable: true,
+        get() { throw new Error('cordis: trap on set property'); },
+      })
+    : resolveSetTrap(name);
+  await assert.rejects(
+    new DshA2ABackend(setTrap.ctx).prepare({ sessionId: 'stored', sandboxMode: 'read-only' }),
+    error => error.code === 'SANDBOX_UNAVAILABLE',
+    'a throwing getter on host.set must also converge to SANDBOX_UNAVAILABLE',
+  );
+});
+
+test('a brand-new read-only session also gets the preset, and a refused preset prevents the session from running', async t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-sandbox-new-')));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const f = currentDsh(cwd);
+  const freshSession = { id: 'fresh', header: { id: 'fresh', cwd, agentPreset: 'standard' } };
+  const freshAgent = { id: 'fresh', session: freshSession };
+  const calls = [];
+  f.ctx.permissionPresets = { set: (session, preset) => { calls.push([session, preset]); } };
+  f.ctx.sessionController.create = async () => ({ sessionId: 'fresh', agentPreset: 'standard' });
+  const resolve = f.ctx.sessionController.resolveAgent;
+  f.ctx.sessionController.resolveAgent = async id => id === 'fresh' ? { agent: freshAgent } : resolve(id);
+
+  const target = await new DshA2ABackend(f.ctx).prepare({ cwd, agentPreset: 'standard', sandboxMode: 'read-only' });
+  assert.equal(target.sessionId, 'fresh');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], freshSession);
+  assert.equal(calls[0][1], 'read-only');
+
+  // The same new-session path fails closed when the host cannot set the preset.
+  const g = currentDsh(cwd);
+  g.ctx.sessionController.create = async () => ({ sessionId: 'fresh', agentPreset: 'standard' });
+  const resolveFresh = g.ctx.sessionController.resolveAgent;
+  g.ctx.sessionController.resolveAgent = async id => id === 'fresh' ? { agent: freshAgent } : resolveFresh(id);
+  await assert.rejects(
+    new DshA2ABackend(g.ctx).prepare({ cwd, agentPreset: 'standard', sandboxMode: 'read-only' }),
+    error => error.code === 'SANDBOX_UNAVAILABLE',
+  );
+});
