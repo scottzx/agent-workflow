@@ -1,5 +1,5 @@
 /**
- * Stage 1: L0 `@1agents/dreammate-network@0.6.0` vocabulary alignment, `MessageCorrelation` pass-through,
+ * Stage 1: L0 `@1agents/dreammate-network` vocabulary alignment, `MessageCorrelation` pass-through,
  * and BL-002 (`routing.json` `readOnly: true` -> OS-level read-only sandbox).
  *
  * Every case drives the real modules: the installed L0 package, the real gateway, a real
@@ -94,17 +94,17 @@ async function recordingSessionHost(t: TestContext): Promise<{ calls: HostAdmiss
   return { calls, url: `http://127.0.0.1:${address.port}` };
 }
 
-test('the installed L0 package is 0.8.1 and its schemas and runtime enum tuples are the single source of truth', async () => {
+test('the installed L0 package is 0.10.0 and its schemas and runtime enum tuples are the single source of truth', async () => {
   const installed = JSON.parse(await readFile(require.resolve('@1agents/dreammate-network/package.json'), 'utf8')) as { version: string };
-  assert.equal(installed.version, '0.8.1', 'the workspace must resolve the published 0.8.1, never a file: link');
-  assert.equal(PROTOCOL_VERSION, '0.8.1');
-  assert.equal(SERVICE_PROTOCOL_VERSION, '0.8.1', 'the service manifest reports the same L0 version it is built against');
-  // 0.8.1 CJS require() export check: consumers using createRequire must resolve the same runtime exports.
+  assert.equal(installed.version, '0.10.0', 'the workspace must resolve the published 0.10.0, never a file: link');
+  assert.equal(PROTOCOL_VERSION, '0.10.0');
+  assert.equal(SERVICE_PROTOCOL_VERSION, '0.10.0', 'the service manifest reports the same L0 version it is built against');
+  // 0.10.0 CJS require() export check: consumers using createRequire must resolve the same runtime exports.
   const cjs = require('@1agents/dreammate-network') as { PROTOCOL_VERSION: string; SESSION_DELIVERY_MODES: readonly string[] };
-  assert.equal(cjs.PROTOCOL_VERSION, '0.8.1');
+  assert.equal(cjs.PROTOCOL_VERSION, '0.10.0');
   assert.deepEqual([...cjs.SESSION_DELIVERY_MODES], [...L0_SESSION_DELIVERY_MODES]);
 
-  // 0.8.1 single-source identity check: 1acp re-exports the exact L0 runtime tuples with zero local copies.
+  // 0.10.0 single-source identity check: 1acp re-exports the exact L0 runtime tuples with zero local copies.
   assert.equal(SESSION_DELIVERY_MODES, L0_SESSION_DELIVERY_MODES);
   assert.equal(GOVERNANCE_PROPOSAL_KINDS, L0_GOVERNANCE_PROPOSAL_KINDS);
   assert.equal(ASSET_LIFECYCLES, L0_LIFECYCLE_MODES);
@@ -128,6 +128,20 @@ test('the installed L0 package is 0.8.1 and its schemas and runtime enum tuples 
   assert.deepEqual(schema.required, ['job_id', 'updated_at']);
   assert.equal(Object.hasOwn(schema.properties, 'a2a_task_id'), true);
   assert.equal(Object.hasOwn(schema.properties, 'task_id'), false, 'L0 deliberately has no task_id inside a delegation');
+
+  // 0.10.0 published the rule the node agent always enforced: `parameters` must be a JSON Schema
+  // object with `type: "object"`. The gateway mirrors that rule in `methodContractViolations`, so the
+  // published document has to say it — otherwise the local check could silently drift from the node.
+  const serviceSchema = JSON.parse(await readFile(
+    require.resolve('@1agents/dreammate-network/schemas/service.schema.json'), 'utf8')) as {
+      properties: { methods: { additionalProperties: { required: string[];
+        properties: { parameters: { required: string[]; properties: { type: { const?: unknown } } } } } } };
+    };
+  const methodSchema = serviceSchema.properties.methods.additionalProperties;
+  assert.deepEqual([...methodSchema.required].sort(), ['description', 'parameters']);
+  assert.ok(methodSchema.properties.parameters.required.includes('type'),
+    '0.10.0 requires parameters.type; the gateway registers nothing weaker');
+  assert.equal(methodSchema.properties.parameters.properties.type.const, 'object');
 
   // 0.7.0+: `DelegationSpec.mode` is optional and nullable — "no tier concept" is not "trial".
   const spec = schema.$defs.delegationSpec;

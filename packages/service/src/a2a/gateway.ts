@@ -12,6 +12,7 @@ import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-nod
 import { z } from 'zod';
 import type { LifecycleMode } from '@1agents/dreammate-network';
 import { FileA2AStore } from './store.js';
+import { attachMethodReturns } from './method-returns.js';
 import { A2ADispatchRejectedError } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
@@ -217,7 +218,7 @@ function takeLifecycleModeInput(input: Record<string, unknown>): { mode?: Lifecy
   return { mode: parsed.data, rest };
 }
 
-const EXECUTION_METHODS = {
+const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
   execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
@@ -238,9 +239,9 @@ const EXECUTION_METHODS = {
   case_get: { description: '读取一件事：目标、共享产物空间、其下的任务、交接、约定和待确认。不派单，不决定。', parameters: z.toJSONSchema(caseGetSchema) },
   ...TICKET_METHODS,
   ...HANDOFF_METHODS,
-};
+});
 
-export const REMOTE_AGENT_METHODS = {
+export const REMOTE_AGENT_METHODS = attachMethodReturns({
   ...EXECUTION_METHODS,
   remote_agent_preflight: { description: '在执行宿主检查真实 cwd、任务可写目录和指定运行时依赖，不创建会话、不调用模型。ok=false 时修复检查项后再派单；spawn 的 preflight 还会在受理前重检。', parameters: z.toJSONSchema(preflightSchema) },
   remote_agent_model_catalog: { description: '读取执行宿主 standard 预设当前可选的 provider 与 model，含默认路由和 routing group。不创建会话、不调用模型。填 remote_agent_spawn 或 remote_agent_message 时，provider 用 groups[].id，model 用其中的 models[].id。', parameters: z.toJSONSchema(modelCatalogQuerySchema) },
@@ -262,7 +263,7 @@ export const REMOTE_AGENT_METHODS = {
   notification_subscribe: { description: '为主归属登记一个任务级或 case 级只读订阅。省略 events 时按角色给默认事件：coordinator 含进度/终态/交接，downstream 含终态/交接，observer 仅终态；process_request 必须显式列入。默认 mode 为 queue。同一归属不可把 originSessionId 改成数组。', parameters: z.toJSONSchema(notificationSubscribeSchema) },
   notification_unsubscribe: { description: '按 subscriptionId 取消本主归属的一条订阅。不影响主归属绑定，也不删除已经入队的通知。', parameters: z.toJSONSchema(notificationUnsubscribeSchema) },
   notification_subscriptions: { description: '只读列出本主归属的订阅。可按 jobId 或 caseId 过滤。不返回宿主凭据或消息正文。', parameters: z.toJSONSchema(notificationListSchema) },
-};
+});
 
 interface Job {
   remote: string;
@@ -3167,7 +3168,7 @@ async function stop(server: http.Server): Promise<void> {
 // The node rejects the whole registration when a method descriptor breaks its
 // contract, and its HTTP reason hides the offending method. Mirror the rule
 // here so the operator learns which method to fix.
-function methodContractViolations(methods: Record<string, { description?: unknown; parameters?: unknown }>): string[] {
+export function methodContractViolations(methods: Record<string, { description?: unknown; parameters?: unknown; returns?: unknown }>): string[] {
   return Object.entries(methods).flatMap(([name, method]) => {
     const description = typeof method?.description === 'string' ? method.description.trim() : '';
     const parameters = method?.parameters as { type?: unknown } | undefined;
@@ -3175,14 +3176,81 @@ function methodContractViolations(methods: Record<string, { description?: unknow
     if (!parameters || typeof parameters !== 'object' || parameters.type !== 'object') {
       return [`method "${name}" parameters must be an object schema with type: "object"`];
     }
+    // `returns` stays optional, but a declared one must be a real object schema.
+    // dsh-superagent validates the value against it with a light Draft 2020-12
+    // subset that never expands `$ref`, so a reference is a broken contract.
+    if (method.returns !== undefined) {
+      const returns = method.returns;
+      if (!isPlainSchemaObject(returns) || Object.keys(returns).length === 0 || returns.type !== 'object') {
+        return [`method "${name}" returns must be a non-empty object schema with type: "object"`];
+      }
+      const reference = firstSchemaReference(returns);
+      if (reference) return [`method "${name}" returns must not use ${reference}; consumers do not expand schema references`];
+    }
     return [];
   });
+}
+
+function isPlainSchemaObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** The first `$ref` / `$defs` / `definitions` key anywhere in a schema, as a dotted path. */
+function firstSchemaReference(schema: unknown, at = ''): string | undefined {
+  if (!isPlainSchemaObject(schema)) return Array.isArray(schema) ? schema.flatMap((item, index) => firstSchemaReference(item, `${at}[${index}]`)).find(Boolean) : undefined;
+  for (const [key, value] of Object.entries(schema)) {
+    const path = at ? `${at}.${key}` : key;
+    if (key === '$ref' || key === '$defs' || key === 'definitions') return path;
+    const nested = firstSchemaReference(value, path);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+/**
+ * The L0 0.10.0 `Service` this gateway reports — to the local DreamMate node through `POST /services`
+ * and to anyone reading `GET /manifest` — built from one definition so the two can never disagree.
+ *
+ * It carries the *real* listening port (including the ephemeral one a `port: 0` test binds), the
+ * method contracts with their `returns`, and nothing else: no remote URL, token, cookie or state path.
+ */
+export interface GatewayServiceManifest {
+  id: 'a2a-gateway';
+  name: string;
+  kind: 'agent_runtime';
+  execution: 'http';
+  /** The port the HTTP server really bound, never the configured `0` of a test. */
+  port: number;
+  reachability: 'localhost';
+  health: string;
+  access: { protocol: 'http'; base_url: string; endpoint: string }[];
+  capabilities: string[];
+  methods: Record<string, { description: string; parameters: Record<string, unknown>; returns?: Record<string, unknown> }>;
+  metadata: { local_only_methods: string[] };
+}
+
+export function buildGatewayServiceManifest(port: number): GatewayServiceManifest {
+  return {
+    id: 'a2a-gateway',
+    name: 'DSH 远端智能体',
+    kind: 'agent_runtime',
+    execution: 'http',
+    port,
+    reachability: 'localhost',
+    health: '/health',
+    access: [{ protocol: 'http', base_url: `http://127.0.0.1:${port}`, endpoint: '/invoke' }],
+    capabilities: Object.keys(REMOTE_AGENT_METHODS),
+    methods: REMOTE_AGENT_METHODS,
+    metadata: { local_only_methods: [...Object.keys(TARGET_METHODS), ...Object.keys(DISCOVERY_METHODS)] },
+  };
 }
 
 export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean } = {}) {
   const gateway = new RemoteAgentGateway(input);
   const workbenchUi = gateway.config.workbench ? new WorkbenchUi(gateway.config.workbench.token) : undefined;
   const callbackHealth: { state?: 'pending' | 'listening' } = {};
+  // Only known after `listen()`; `GET /manifest` reports the port the socket really bound.
+  let manifestPort: number | undefined;
   const server = http.createServer((req, res) => { void (async () => {
     try {
       if (req.method === 'GET' && req.url === '/health') {
@@ -3196,6 +3264,12 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           ...(callbackHealth.state === 'pending' ? { callback: 'pending' } : {}) });
       }
       const url = new URL(req.url ?? '/', 'http://localhost');
+      // Read-only service manifest: the same definition the DreamMate node gets, no credential in it.
+      if (url.pathname === '/manifest') {
+        if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+        if (manifestPort === undefined) return json(res, 503, { error: 'Gateway is starting' });
+        return json(res, 200, buildGatewayServiceManifest(manifestPort));
+      }
       const page = url.pathname === WORKBENCH_UI_PATH || url.pathname.startsWith(`${WORKBENCH_UI_PATH}/`);
       if (page || url.pathname.startsWith('/workbench/')) {
         if (!gateway.config.workbench || !workbenchUi) return json(res, 503, { error: 'Workbench is not configured' });
@@ -3431,6 +3505,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
   };
   try {
     const port = await listen(server, gateway.config.port, '127.0.0.1');
+    manifestPort = port;
     if (gateway.config.callback) {
       const callback = gateway.config.callback;
       try {
@@ -3453,9 +3528,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       automationServer = createAutomationServer(gateway.automation);
       automationPort = await listen(automationServer, gateway.config.automation.port, gateway.config.automation.host);
     }
-    const entry = { id: 'a2a-gateway', name: 'DSH 远端智能体', kind: 'agent_runtime' as const,
-      capabilities: Object.keys(REMOTE_AGENT_METHODS), execution: 'http' as const, port, reachability: 'localhost' as const, health: '/health', methods: REMOTE_AGENT_METHODS,
-      metadata: { local_only_methods: [...Object.keys(TARGET_METHODS), ...Object.keys(DISCOVERY_METHODS)] } };
+    const entry = buildGatewayServiceManifest(port);
     const contractViolations = methodContractViolations(REMOTE_AGENT_METHODS);
     if (contractViolations.length) console.error(`[a2a-gateway] DreamMate registration contract violated: ${contractViolations.join('; ')}`);
     const registration = options.report === false ? undefined : await reportAndHoldRegistration(entry);
