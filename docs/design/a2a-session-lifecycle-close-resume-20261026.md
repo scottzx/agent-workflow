@@ -37,7 +37,7 @@
 | `FileA2AStore.saveTarget(contextId, target)`（store.ts:279） | 持久保存 contextId → `{sessionId, cwd, agentPreset, roleSkills}`。 | 「同一 contextId 再来消息就回到同一会话」的映射已经存在。 |
 | `DshA2ABackend.prepare`（a2a-executor.ts:82） | 带 sessionId 时 `sessionController.inspect` 找回原会话，并校验 cwd 和 preset 不能变。不带时 `sessionController.create` 新建。 | 续聊的身份校验已有现成实现。 |
 | `capacity-lifecycle.ts` | 「The runtime owns child termination; capacity remains reserved until its exit is observed」，只在 `onExit` 时释放进程名额。 | 进程不退出，名额就永远不放。 |
-| `docs/device-capacity-queue-20261023.md` | 明确写了「本层不会为腾空间强杀运行任务，亦不强制回收空闲的持久会话。持久进程达到上限时需要关闭不再需要的会话」。 | 设计上本来就要求有人去关会话，只是网关没给调用方关的入口。 |
+| `docs/design/device-capacity-queue-20261023.md` | 明确写了「本层不会为腾空间强杀运行任务，亦不强制回收空闲的持久会话。持久进程达到上限时需要关闭不再需要的会话」。 | 设计上本来就要求有人去关会话，只是网关没给调用方关的入口。 |
 | acp-connection.ts `ensure()`（约 293–420 行） | `session/new` 新建；`session/load` 和 `session/resume` 重新附着已有会话。已删除返回 `-32003 Session was deleted`；找不到返回 `-32001`；cwd 或 Agent 变化返回 invalidParams；load 缺完整回放返回 `-32000 … use session/resume`。 | 恢复和报错语义都现成。 |
 | acp-connection.ts `session/close`（约 459 行） | `close_session` 后从 attached 移除，并把挂起的 prompt 结束为 `cancelled`。**不删除记录**，之后还能 load 或 resume。 | close = 释放进程，保留历史。 |
 | acp-connection.ts `session/delete`（约 478 行） | 先 close，再 `delete_session`，然后标记 `deleted: true`。 | delete = 彻底删除，不能再恢复。 |
@@ -323,4 +323,4 @@ status?(target: A2ATarget): Promise<{ attached: boolean; activeTurn: boolean; la
 - `packages/dsh-plugin/src/a2a-executor.ts`：`DshA2ABackend.prepare`。
 - `packages/dsh-plugin/src/adapter.ts`：`session/new` 与 `restoreMethod ?? 'session/load'` 恢复、链路退役逻辑。
 - `@a2a-js/sdk` 1.3.0 `cancelTask`：终态（CANCELED 除外）抛 `TaskNotCancelableError`。
-- `docs/device-capacity-queue-20261023.md`：「不强制回收空闲的持久会话」。
+- `docs/design/device-capacity-queue-20261023.md`：「不强制回收空闲的持久会话」。
