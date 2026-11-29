@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { z } from 'zod';
-import type { SessionDeliveryMode as L0SessionDeliveryMode } from '@1agents/dreammate-network';
+import { SESSION_DELIVERY_MODES, type SessionDeliveryMode as L0SessionDeliveryMode } from '@1agents/dreammate-network';
 
 const value = z.string().min(1).max(4096).refine(text => !text.includes('\0'), 'NUL is not allowed');
 const timeoutMs = z.number().int().min(1).max(300_000).default(15_000);
@@ -52,18 +52,13 @@ export class SessionDeliveryError extends Error {
 }
 
 /**
- * The L0 `SessionDeliveryMode` vocabulary (0.6.0, protocol §15) is the only delivery mode this
+ * The L0 `SessionDeliveryMode` vocabulary (0.8.1, protocol §15-16) is the only delivery mode this
  * service understands: `queue` waits behind the current work, `steer` interrupts and is never merged.
  *
- * The runtime tuple is pinned bi-directionally against the L0 type (both `satisfies` and `AssertSame`),
- * so widening or narrowing relative to the published vocabulary stops compiling, and the type itself is
- * never re-declared here.
+ * Re-exported directly from `@1agents/dreammate-network` so there is zero local copy to drift.
  */
-type AssertSame<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
-export const SESSION_DELIVERY_MODES = ['queue', 'steer'] as const satisfies readonly L0SessionDeliveryMode[];
+export { SESSION_DELIVERY_MODES };
 export type SessionDeliveryMode = L0SessionDeliveryMode;
-const _assertDeliveryModesMatchL0: AssertSame<(typeof SESSION_DELIVERY_MODES)[number], L0SessionDeliveryMode> = true;
-void _assertDeliveryModesMatchL0;
 export const sessionNoticeSchema = z.discriminatedUnion('form', [
   z.object({ form: z.literal('notice'), summary: z.string().trim().min(1).max(240).refine(text => !text.includes('\0'), 'NUL is not allowed') }).strict(),
   z.object({ form: z.literal('relay') }).strict(),

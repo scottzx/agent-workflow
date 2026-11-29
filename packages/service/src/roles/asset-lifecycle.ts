@@ -16,27 +16,24 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { ActorKind, LifecycleMode } from '@1agents/dreammate-network';
+import { LIFECYCLE_MODES, type ActorKind, type LifecycleMode } from '@1agents/dreammate-network';
 import { z } from 'zod';
 
 export const ASSET_KINDS = ['preset', 'check', 'rubric', 'dag'] as const;
 export type AssetKind = (typeof ASSET_KINDS)[number];
 
 /**
- * `trial / formal` is the DreamMate Network L0 `LifecycleMode` vocabulary (L0 0.6.0, protocol §15):
- * 1acp keeps its own export names and runtime semantics, but does not keep a second copy of the words.
+ * `trial / formal` is the DreamMate Network L0 `LifecycleMode` vocabulary (L0 0.8.1, protocol §15-16):
+ * 1acp keeps its own export name `ASSET_LIFECYCLES` as a direct re-export of L0 `LIFECYCLE_MODES`.
  */
-export const ASSET_LIFECYCLES = ['trial', 'formal'] as const;
+export const ASSET_LIFECYCLES = LIFECYCLE_MODES;
 export type AssetLifecycle = LifecycleMode;
 /** 1acp only ever acts as these three; L0 `ActorKind` additionally has `qa` / `host` / `application`. */
 export type LifecycleActor = Extract<ActorKind, 'person' | 'coach' | 'executor'>;
 
-/** Compile-time proof that both sides name the same set of lifecycles, so neither drifts silently. */
 type AssertSame<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
-const assetLifecycleVocabularyIsL0: AssertSame<(typeof ASSET_LIFECYCLES)[number], LifecycleMode> = true;
-const assetLifecycleIsL0: AssertSame<AssetLifecycle, LifecycleMode> = true;
 const lifecycleActorIsL0Subset: AssertSame<LifecycleActor, Extract<ActorKind, LifecycleActor>> = true;
-void assetLifecycleVocabularyIsL0; void assetLifecycleIsL0; void lifecycleActorIsL0Subset;
+void lifecycleActorIsL0Subset;
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
@@ -600,4 +597,93 @@ export class AssetLifecycleStore {
     await rm(this.trialCandidatePath(kind, id), { force: true });
     await this.saveState(state);
   }
+}
+
+/** Where one role keeps its own `trial / formal` asset store inside a project. */
+export function roleAssetLifecycleDirectory(projectRoot: string, roleId: string): string {
+  return path.join(path.resolve(projectRoot), '.1agents', 'roles', roleId);
+}
+
+export interface RoleFormalLifecycleVerification {
+  ok: boolean;
+  roleId: string;
+  storeDirectory: string;
+  /** `kind:id` of every formal record that proved itself on disk. */
+  formalAssets: string[];
+  /** Why the role may not be treated as `formal`; empty exactly when `ok`. */
+  reasons: string[];
+}
+
+/**
+ * Read-only proof that a role really sits at the `formal` tier.
+ *
+ * `formal` is not a label a caller may assert about somebody else's role, so the check is the bytes:
+ * at least one formal record exists, every active formal snapshot is still on disk, still read-only
+ * (`(mode & 0o222) === 0`) and still hashes to the recorded digest, and no newer trial candidate is
+ * waiting to overwrite one of them. A missing store, a tampered snapshot and an unpromoted trial are
+ * all `ok: false`, which a caller turns into a fail-closed refusal.
+ *
+ * It never writes and never repairs; a damaged store must stay visible.
+ */
+export async function verifyRoleFormalLifecycle(input: {
+  projectRoot: string;
+  roleId: string;
+}): Promise<RoleFormalLifecycleVerification> {
+  const storeDirectory = roleAssetLifecycleDirectory(input.projectRoot, input.roleId);
+  const result: RoleFormalLifecycleVerification = { ok: false, roleId: input.roleId, storeDirectory, formalAssets: [], reasons: [] };
+  if (!SAFE_ID.test(input.roleId)) {
+    result.reasons.push(`role id "${input.roleId}" is not one directory name under .1agents/roles`);
+    return result;
+  }
+  const store = new AssetLifecycleStore(storeDirectory);
+  let state: StoredLifecycleState;
+  try {
+    state = storedStateSchema.parse(JSON.parse(await readFile(path.join(storeDirectory, 'asset-lifecycle.json'), 'utf8')));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    result.reasons.push(code === 'ENOENT'
+      ? 'no asset-lifecycle.json (the role has no lifecycle records)'
+      : `unreadable asset-lifecycle.json (${code ?? (error as Error).message})`);
+    return result;
+  }
+  const formal = Object.entries(state.formal);
+  if (!formal.length) {
+    result.reasons.push('no formal asset record (every recorded asset is still trial)');
+    return result;
+  }
+  for (const [key, record] of formal) {
+    const snapshotPath = store.formalSnapshotPath(record.kind, record.id, record.digest);
+    const relativeSnapshot = path.relative(storeDirectory, snapshotPath).split(path.sep).join('/');
+    let bytes: Buffer;
+    let mode: number;
+    try {
+      const info = await stat(snapshotPath);
+      if (!info.isFile()) {
+        result.reasons.push(`${key}: formal snapshot ${relativeSnapshot} is not a regular file`);
+        continue;
+      }
+      mode = info.mode;
+      bytes = await readFile(snapshotPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      result.reasons.push(`${key}: formal snapshot ${relativeSnapshot} is missing (${code ?? 'unreadable'})`);
+      continue;
+    }
+    if ((mode & 0o222) !== 0) {
+      result.reasons.push(`${key}: formal snapshot ${relativeSnapshot} is writable (mode ${(mode & 0o777).toString(8)})`);
+      continue;
+    }
+    if (computeAssetDigest(bytes) !== record.digest) {
+      result.reasons.push(`${key}: formal snapshot ${relativeSnapshot} does not hash to the recorded digest ${record.digest.slice(0, 12)}`);
+      continue;
+    }
+    const trial = state.trial[key];
+    if (trial && trial.digest !== record.digest) {
+      result.reasons.push(`${key}: unpromoted trial candidate ${trial.digest.slice(0, 12)} would supersede formal ${record.digest.slice(0, 12)}`);
+      continue;
+    }
+    result.formalAssets.push(key);
+  }
+  result.ok = result.reasons.length === 0;
+  return result;
 }

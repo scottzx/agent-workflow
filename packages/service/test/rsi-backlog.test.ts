@@ -7,7 +7,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -54,10 +54,14 @@ test('the repository backlog parses, and no backlog row is ever indexed as a kno
   assert.match(bl004?.note ?? '', /3d04522e/, 'and the cross-model review round');
 
   const bl005 = entries.find(entry => entry.id === 'BL-005');
-  assert.equal(bl005?.status, 'in_progress', 'BL-005 is not done before it merges');
+  assert.equal(bl005?.status, 'done', 'BL-005 is closed after PR #43 merged');
+  assert.equal(bl005?.linkedPr, 43);
+  assert.equal(bl005?.mergeCommit, '12102e6862153dca585a6a1cf3ac4a79342425dd');
+  assert.match(bl005?.note ?? '', /46206699956/, 'the note carries the Round 2 CI run that was green');
+  assert.match(bl005?.note ?? '', /4173e408/, 'and the Round 2 cross-model review');
 
   const bl006 = entries.find(entry => entry.id === 'BL-006');
-  assert.equal(bl006?.status, 'open');
+  assert.equal(bl006?.status, 'in_progress', 'BL-006 is not done before it merges');
   assert.equal(bl006?.priority, 'P1');
   assert.equal(bl006?.kind, 'harden_check');
   assert.equal(bl006?.layer, 'A1/A3');
@@ -430,4 +434,53 @@ test('nextBacklogId handles huge numbers via BigInt and composeAcceptance preser
   assert.ok(written.entry.acceptance.length <= 2000);
   assert.match(written.entry.acceptance, /证据：关键回归证据-KEEP/);
   assert.match(written.entry.acceptance, /裁决说明：人工裁决说明-KEEP/);
+});
+
+test('a stale backlog lock that cannot be removed times out in bounded time instead of spinning', { timeout: 20_000 }, async t => {
+  const dir = await tempRepo(t, 'rsi-backlog-stale-lock-');
+  const lock = join(dir, 'docs', 'solutions', '.backlog.jsonl.lock');
+  // A *directory* wearing the lock name: `open(O_CREAT|O_EXCL)` still reports EEXIST, but `unlink` can
+  // never remove it (EPERM on macOS, EISDIR on Linux). The old retry loop treated that as "stale, retry"
+  // and re-attempted the same failing unlink forever, burning 100% of a core.
+  await mkdir(lock, { recursive: true });
+  const stale = new Date(Date.now() - 10 * 60_000);
+  await utimes(lock, stale, stale);
+
+  const started = Date.now();
+  await assert.rejects(
+    addBacklogEntry({ repoRoot: dir, title: '写不进去', source: 'session-stale', acceptance: '可验收',
+      lock: { timeoutMs: 250, staleMs: 1_000 } }),
+    /timed out waiting for backlog lock/,
+    'an unremovable stale lock must be reported as a timeout, not waited on forever',
+  );
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 200, `the caller waited out its deadline (${elapsed}ms)`);
+  assert.ok(elapsed < 10_000, `and gave up in bounded time instead of spinning (${elapsed}ms)`);
+
+  // The refusal is clean: nothing was written, and the stale lock it could not remove is untouched.
+  assert.deepEqual(await loadBacklog(dir), []);
+  assert.equal((await stat(lock)).isDirectory(), true);
+  assert.equal((await readdir(join(dir, 'docs', 'solutions'))).filter(name => name.includes('.tmp')).length, 0);
+});
+
+test('two CLI processes adding at the same time both succeed with distinct ids (cross-process O_EXCL lock)', { timeout: 120_000 }, async t => {
+  const dir = await tempRepo(t, 'rsi-backlog-cross-process-');
+  // Two real OS processes, not two promises: only a real file lock can serialize their read-modify-write.
+  const [first, second] = await Promise.all([
+    runCli(['rsi', 'backlog', 'add', '--repo', dir, '--title', '进程甲写入', '--source', 'cli-a', '--acceptance', '甲可验收', '--json']),
+    runCli(['rsi', 'backlog', 'add', '--repo', dir, '--title', '进程乙写入', '--source', 'cli-b', '--acceptance', '乙可验收', '--json']),
+  ]);
+  const a = JSON.parse(first.stdout) as { created: boolean; entry: { id: string; title: string } };
+  const b = JSON.parse(second.stdout) as { created: boolean; entry: { id: string; title: string } };
+  assert.equal(a.created, true);
+  assert.equal(b.created, true);
+  assert.deepEqual([a.entry.id, b.entry.id].sort(), ['BL-001', 'BL-002'], 'neither process read a file the other was still writing');
+
+  const entries = await loadBacklog(dir);
+  assert.equal(entries.length, 2, 'both rows survived: the second writer read the first writer\'s row');
+  assert.deepEqual(entries.map(entry => entry.title).sort(), ['进程甲写入', '进程乙写入'].sort());
+  const raw = await readFile(backlogPath(dir), 'utf8');
+  assert.equal(raw.trimEnd().split('\n').length, 2, 'exactly two JSON lines reach the file');
+  assert.equal((await readdir(join(dir, 'docs', 'solutions'))).filter(name => name !== 'backlog.jsonl').length, 0,
+    'the lock file is released and no temporary file is left behind');
 });

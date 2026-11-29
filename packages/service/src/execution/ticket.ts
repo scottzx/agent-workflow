@@ -7,16 +7,15 @@
  */
 import { rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import type { GovernanceProposalKind as L0GovernanceProposalKind } from '@1agents/dreammate-network';
+import { GOVERNANCE_PROPOSAL_KINDS, type GovernanceProposalKind as L0GovernanceProposalKind } from '@1agents/dreammate-network';
 import { z } from 'zod';
 import type { JobLedger } from './ledger.js';
 
 /**
  * The three two-key governance kinds are the DreamMate Network L0 `GovernanceProposalKind` vocabulary
- * (L0 0.6.0, protocol §15). 1acp keeps its own export name and its legacy kinds alongside it, but the
- * three governance words come from L0 instead of being written a second time.
+ * (L0 0.8.1, protocol §15-16), re-exported directly from L0 with zero local copy.
  */
-export const GOVERNANCE_PROPOSAL_KINDS: readonly L0GovernanceProposalKind[] = ['eval_change', 'permission_escalation', 'promote_formal'];
+export { GOVERNANCE_PROPOSAL_KINDS };
 export type GovernanceProposalKind = L0GovernanceProposalKind;
 export const LEGACY_PROPOSAL_KINDS = ['check', 'role', 'qa', 'locked'] as const;
 export const ALL_PROPOSAL_KINDS = [...LEGACY_PROPOSAL_KINDS, ...GOVERNANCE_PROPOSAL_KINDS] as const;
