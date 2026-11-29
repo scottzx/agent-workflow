@@ -90,13 +90,20 @@ const routingRecord = object({
 const safeError = object({ category: str, message: str, retryable: bool, outcomeUnknown: bool,
   providerCode: str, code: str, detailCode: str, origin: str }, ['message']);
 
+/**
+ * Normal ledger failures carry a structured `SafeErrorSummary` object, while `execution_submit` and
+ * `execution_continue` dispatch-catch responses overlay a diagnostic string (`gateway.ts` catch path).
+ */
+const ledgerError: JsonSchema = { anyOf: [safeError, str] };
+
 const businessAcceptance = object({
   attemptId: str, resultRevision: str, resultDigest: str, reviewStatus, note: str, recordedAt: str, decidedBy: ledgerActor,
 }, ['attemptId', 'resultRevision', 'resultDigest', 'reviewStatus', 'recordedAt']);
 
 /**
- * The L0 `DelegationMirror` (`delegation.schema.json`): 14 `snake_case` keys, every absent fact an
- * explicit `null` instead of a missing key. `pending_proposal_count` is the only integer.
+ * The L0 `DelegationMirror` (`delegation.schema.json`) as emitted by this gateway: all 14 L0
+ * `snake_case` keys are always present (absent values rendered as explicit `null`), and
+ * `pending_proposal_count` is always a non-negative integer (a strict subset of L0's schema).
  */
 const delegationMirror = object({
   job_id: str,
@@ -140,7 +147,7 @@ const ledgerJob = object({
 const ledgerJobView = object({
   ...ledgerJob.properties as Record<string, JsonSchema>,
   attempts: array(ledgerAttempt), children: array(ledgerJob), result: ledgerResult, resultHistory: array(ledgerResult),
-  error: safeError, businessAcceptance, acceptanceHistory: array(businessAcceptance),
+  error: ledgerError, businessAcceptance, acceptanceHistory: array(businessAcceptance),
 }, ['sourceId', 'jobId', 'originSessionId', 'targetId', 'currentAttemptId', 'executionStatus', 'attempts', 'children',
   'resultHistory', 'acceptanceHistory']);
 

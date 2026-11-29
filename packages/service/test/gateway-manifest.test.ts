@@ -52,6 +52,14 @@ function validateAgainst(schema: Schema, value: unknown, path = '$'): string[] {
     && !schema.enum.some(candidate => JSON.stringify(candidate) === JSON.stringify(value))) {
     errors.push(`${path}: ${JSON.stringify(value)} is not one of ${JSON.stringify(schema.enum)}`);
   }
+  if (typeof value === 'number' && typeof schema.minimum === 'number' && value < schema.minimum) {
+    errors.push(`${path}: ${value} is less than minimum ${schema.minimum}`);
+  }
+  if (Array.isArray(schema.anyOf)) {
+    const branches = schema.anyOf as Schema[];
+    const matched = branches.some(branch => validateAgainst(branch, value, path).length === 0);
+    if (!matched) errors.push(`${path}: does not match anyOf`);
+  }
   if (Array.isArray(value) && schema.items && typeof schema.items === 'object') {
     value.forEach((item, index) => errors.push(...validateAgainst(schema.items as Schema, item, `${path}[${index}]`)));
   }
@@ -94,8 +102,14 @@ function schemaReferences(value: unknown, at = ''): string[] {
 // ---------------------------------------------------------------------------------------------
 class Backend implements A2ABackend {
   readonly preflights: A2APreflightInput[] = [];
+  failNextPreflight?: string;
   async preflight(input: A2APreflightInput) {
     this.preflights.push(structuredClone(input));
+    if (this.failNextPreflight) {
+      const reason = this.failNextPreflight;
+      this.failNextPreflight = undefined;
+      return { ok: false, cwd: input.cwd, checkedAt: new Date().toISOString(), checks: [{ id: 'fixture-host', ok: false, detail: reason }] };
+    }
     return { ok: true, cwd: input.cwd, checkedAt: new Date().toISOString(), checks: [{ id: 'fixture-host', ok: true }] };
   }
   readonly runs: Array<{ target: A2ATarget; prompt: string; signal: AbortSignal; finish: (result: A2ARunResult) => void }> = [];
@@ -119,7 +133,12 @@ async function recordingSessionHost(t: TestContext): Promise<string> {
     void (async () => {
       let raw = '';
       for await (const chunk of req) raw += chunk;
-      const body = JSON.parse(raw) as { rpcId?: string };
+      const body = JSON.parse(raw) as { rpcId?: string; params?: { text?: string } };
+      if (raw.includes('FORCE_REJECT')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: false } }));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { accepted: true } } }));
     })().catch(() => { if (!res.headersSent) { res.writeHead(400); res.end(); } });
@@ -346,7 +365,7 @@ test('the manifest satisfies the installed L0 0.10.0 service.schema.json and sta
   assert.deepEqual(schemaReferences(REMOTE_AGENT_METHODS), []);
 
   const bytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
-  assert.ok(bytes < 256 * 1024, `manifest is ${bytes} bytes, over the 256 KiB budget dsh-superagent allows`);
+  assert.ok(bytes < 256 * 1024, `manifest is ${bytes} bytes, over the 256 KiB safety headroom (half of dreammate-node 512 KiB /services limit)`);
   assert.ok(bytes < 512 * 1024, 'the node rejects registrations over 512 KiB');
 });
 
@@ -390,6 +409,17 @@ test('every core cross-repository RPC returns a value its declared returns schem
   expectReturns('session_message_send', crossSession);
   assert.equal(crossSession.queuedOn, 'owner');
   assert.equal(crossSession.mode, 'queue');
+
+  // Force one rejected session delivery so `session_delivery_resolve` is also runtime-reconciled.
+  await invoke('session_send', { originSessionId: origin, messageId: 'msg-reject', text: 'FORCE_REJECT delivery' });
+  await until(
+    () => invoke('session_delivery_get', { originSessionId: origin, messageId: 'msg-reject' }),
+    value => value.status === 'rejected', 'the forced-reject delivery to reach rejected status');
+  const resolvedDelivery = await invoke('session_delivery_resolve', {
+    originSessionId: origin, messageId: 'msg-reject', accepted: true, note: 'confirmed externally',
+  });
+  expectReturns('session_delivery_resolve', resolvedDelivery);
+  assert.equal(resolvedDelivery.status, 'accepted');
 
   // --- execution ------------------------------------------------------------------------------
   const submitted = await invoke('execution_submit', { originSessionId: origin, targetId: 'legacy:local',
@@ -437,6 +467,10 @@ test('every core cross-repository RPC returns a value its declared returns schem
   expectReturns('ticket_get', read);
   assert.equal(read.items.length, 0);
 
+  const shown = await invoke('ticket_show', { jobId, attemptId, sessionId });
+  expectReturns('ticket_show', shown);
+  assert.equal(shown.status, 'drafting');
+
   const selfChecked = await invoke('ticket_self_check', { jobId, attemptId, sessionId, checkId: 'S1', status: 'pass', note: 'ran the suite' });
   expectReturns('ticket_self_check', selfChecked);
   assert.equal(selfChecked.selfChecks[0].state, 'pass');
@@ -444,6 +478,32 @@ test('every core cross-repository RPC returns a value its declared returns schem
   const ticketSubmitted = await invoke('ticket_submit', { jobId, attemptId, sessionId });
   expectReturns('ticket_submit', ticketSubmitted);
   assert.equal(ticketSubmitted.status, 'ready_for_review');
+
+  const checkedTicket = await invoke('ticket_checks', {
+    originSessionId: origin, jobId, results: [{ itemId: 'C1', pass: true, evidence: ['ok'] }],
+  });
+  expectReturns('ticket_checks', checkedTicket);
+  assert.equal(checkedTicket.status, 'in_review');
+
+  const reviewedTicket = await invoke('ticket_review', {
+    originSessionId: origin, jobId,
+    review: {
+      verdict: 'revise', summary: 'fix one item', scores: { quality: 3 },
+      issues: [{ where: 'gateway.ts', problem: 'missing check', suggestion: 'add check', severity: 'must' }],
+    },
+  });
+  expectReturns('ticket_review', reviewedTicket);
+  assert.equal(reviewedTicket.items.length, 1);
+
+  const revisedTicket = await invoke('ticket_revise', { originSessionId: origin, jobId, note: 'please fix' });
+  expectReturns('ticket_revise', revisedTicket);
+  assert.equal(revisedTicket.status, 'in_revision');
+
+  const markedTicket = await invoke('ticket_mark', {
+    jobId, attemptId, sessionId, itemId: reviewedTicket.items[0].id, state: 'done', note: 'fixed',
+  });
+  expectReturns('ticket_mark', markedTicket);
+  assert.equal(markedTicket.items[0].state, 'done');
 
   const raised = await invoke('ticket_proposal_raise', { originSessionId: origin, jobId, kind: 'eval_change',
     text: 'cover the manifest endpoint in the eval set', evidence: 'gateway-manifest.test.ts' });
@@ -519,14 +579,45 @@ test('every core cross-repository RPC returns a value its declared returns schem
   expectReturns('execution_cancel', canceled);
   assert.equal(canceled.cancellation.status, 'completed');
 
-  // The reconciliation must have looked at every method the task requires, not a convenient subset.
-  const required = ['execution_submit', 'execution_continue', 'execution_cancel', 'execution_get', 'execution_list',
-    'execution_events', 'execution_review', 'execution_rewatch', 'execution_unwatch', 'execution_process_requests',
-    'execution_process_answer', 'execution_pending_approvals', 'execution_inbox', 'session_bind', 'session_send',
-    'session_message_send', 'session_delivery_get', 'session_binding_get', 'ticket_get', 'ticket_open', 'ticket_self_check',
-    'ticket_submit', 'ticket_proposal_raise', 'ticket_proposal', 'ticket_close', 'ticket_reopen'];
-  assert.deepEqual(required.filter(method => !validated.includes(method)), []);
-  assert.ok(validated.length >= required.length);
+  // Seed one real execution notice so both non-empty `execution_inbox` and `execution_ack` are runtime-reconciled.
+  (served.gateway as unknown as {
+    executionNotice: (run: Record<string, unknown>, summary: string, links: unknown[]) => void;
+  }).executionNotice({
+    sourceId: completed.sourceId, jobId, attemptId: completed.attemptId, originSessionId: origin,
+    revision: 'r1', executionStatus: 'completed', phase: 'done', input: { projectName: 'manifest-drill' },
+    diagnostics: [],
+  }, 'delivery complete', []);
+  const populatedInbox = await invoke('execution_inbox', { originSessionId: origin });
+  expectReturns('execution_inbox', populatedInbox);
+  assert.equal(populatedInbox.notices.length, 1);
+  const acked = await invoke('execution_ack', { originSessionId: origin, noticeId: populatedInbox.notices[0].noticeId });
+  expectReturns('execution_ack', acked);
+  assert.equal(acked.acknowledged, true);
+
+  // M1 regression: real dispatch failures on `execution_submit` and `execution_continue` return
+  // `{ ...ledgerView, error: diagnosticString }` (`gateway.ts` catch path); the declared `returns`
+  // schema must accept that real string `error` instead of triggering `INVALID_RETURNS` on consumers.
+  backend.failNextPreflight = 'simulated host preflight refusal';
+  const failedSubmit = await invoke('execution_submit', {
+    originSessionId: origin, targetId: 'legacy:local',
+    input: { cwd: '/project', prompt: 'trigger preflight failure', agentPreset: 'standard', deliveryMode: 'none', preflight: {} },
+  });
+  assert.equal(typeof failedSubmit.error, 'string', 'dispatch failure overlays a diagnostic string');
+  assert.match(String(failedSubmit.error), /Remote preflight rejected dispatch/);
+  expectReturns('execution_submit', failedSubmit);
+
+  backend.failNextPreflight = 'simulated continue preflight refusal';
+  const failedContinue = await invoke('execution_continue', {
+    originSessionId: origin, jobId: failedSubmit.jobId, input: { prompt: 'retry while preflight fails', deliveryMode: 'none', preflight: {} },
+  });
+  assert.equal(typeof failedContinue.error, 'string', 'continue dispatch failure overlays a diagnostic string');
+  assert.match(String(failedContinue.error), /Remote preflight rejected dispatch/);
+  expectReturns('execution_continue', failedContinue);
+
+  // Every single one of the 33 core methods must be runtime-reconciled (zero unverified gaps).
+  assert.deepEqual(CORE_RETURNS_METHODS.filter(method => !validated.includes(method)), [],
+    'every declared core returns method must be reconciled against a real runtime response');
+  assert.equal(new Set(validated).size, CORE_RETURNS_METHODS.length);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -552,6 +643,11 @@ test('the returns validator rejects a tampered required field or a wrong type in
   assert.match(validateAgainst(ledgerReturns, wrongType).join('\n'), /\.attempts: expected array/);
   // The domain `result` property is not an RPC envelope: a wrapper is not what the gateway returns.
   assert.match(validateAgainst(ledgerReturns, { result: submitted }).join('\n'), /\.jobId: required/);
+  // `error` accepts a SafeErrorSummary object or a dispatch diagnostic string, never a number or empty object.
+  assert.deepEqual(validateAgainst(ledgerReturns, { ...submitted, error: 'preflight failed' }), []);
+  assert.deepEqual(validateAgainst(ledgerReturns, { ...submitted, error: { message: 'timed out', retryable: true } }), []);
+  assert.match(validateAgainst(ledgerReturns, { ...submitted, error: 123 }).join('\n'), /\.error: does not match anyOf/);
+  assert.match(validateAgainst(ledgerReturns, { ...submitted, error: {} }).join('\n'), /\.error: does not match anyOf/);
 
   const ticketReturns = manifest.methods.ticket_get!.returns!;
   assert.deepEqual(validateAgainst(ticketReturns, opened), []);
