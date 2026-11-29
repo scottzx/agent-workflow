@@ -48,9 +48,30 @@ paths:
 
 ## `backlog.jsonl` 演进优化清单约定
 
-- `backlog.jsonl` 按行持久化跨会话待排期的系统改造与程序化硬锁优化项（每行一条独立 JSON，包含 `id`、`title`、`kind`、`layer`、`priority`、`status`、`source`、`createdAt`、`acceptance` 以及可选 `linkedPr`）。
+- `backlog.jsonl` 按行持久化跨会话待排期的系统改造与程序化硬锁优化项（每行一条独立 JSON，包含 `id`、`title`、`kind`、`layer`、`priority`、`status`、`source`、`createdAt`、`acceptance` 以及可选 `roleId`、`sourceRef`、`updatedAt`、`linkedPr`、`mergeCommit`、`note`）。
+- `kind` 取值 `feature | harden_check | fix | governance | proposal | refactor | docs`；`priority` 取值 `P0 | P1 | P2 | P3`；`status` 取值 `open | in_progress | done | dropped`；`createdAt` / `updatedAt` 必须是带 `Z` 或数值偏移的 ISO-8601 UTC 瞬间。
 - 与经验卡片（活跃避坑约束）严格分离：`compileKnowledgeIndex` / `learnings_lookup` **不索引** `backlog.jsonl`，避免把尚未实现的待办需求误召回为开工约束。
 - 对应 PR 合入 `main` 后将条目标记为 `status: "done"` 并记录 `linkedPr`，同时把新固化的约束沉淀为经验卡片或 L1 检查。
+
+### CLI（`acp-service rsi backlog`）
+
+```sh
+# 新增一条待排期项（--kind 默认 feature、--layer 默认 A5、--priority 默认 P2）
+acp-service rsi backlog add --title "给伴生会话的事件队列" --source "session-xxxx" \
+  --acceptance "接受后能按事件消费" --kind feature --layer A5 --priority P2 \
+  --role-id pr-delivery --source-ref "ticket:job-1:R1-1" --note "本轮" --repo . --json
+
+# 按状态 / 角色 / 优先级 / 类别筛选
+acp-service rsi backlog list --status open --role-id pr-delivery --priority P1 --json
+
+# 收口一条（默认 status done），可同时记 PR 与合并提交
+acp-service rsi backlog done --id BL-005 --pr 43 --commit <sha> --note "三绿合入" --json
+```
+
+- `--repo` 省略时取当前目录向上最近的 `.git`（与 `rsi lookup` 一致）；写入不会回退到猜测目录，找不到仓库直接失败。
+- 可选 `roleId`：该条目归属的角色（`.1agents/roles/<roleId>` 的目录名，禁止分隔符），伴生优化子会话按角色筛选消费。
+- 可选 `sourceRef`：幂等来源键（如 `ticket:<jobId>:<proposalId>`）。同一 `sourceRef` 再次 `add` 返回已存条目且 `created: false`，不会重复追加。
+- 工作台把提案裁决为 `accepted` 时，网关在配置了 `workbench.projectRoot` 的前提下自动按上述 `sourceRef` 幂等入列一条 `open` 条目：`eval_change | permission_escalation | promote_formal` → `governance` / `P0`，`check | locked` → `harden_check` / `P1`，`role | qa` → `proposal` / `P1`；未配置 `projectRoot` 时不写入任何目录。
 
 ## 开工前检索
 

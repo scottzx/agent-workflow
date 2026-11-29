@@ -53,6 +53,7 @@ import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverab
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
 import { assertSafeRoleId } from '../roles/role-rules.js';
+import { enqueueAcceptedProposal } from '../rsi/backlog.js';
 import {
   assertCrossModelFamily,
   classifyFallbackTrigger,
@@ -2146,7 +2147,9 @@ export class RemoteAgentGateway {
     }
     if (Object.hasOwn(TICKET_METHODS, method)) {
       const ticket = invokeTicket(this.ledger, method, params);
-      const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string } : {};
+      const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
+      // A person's accept also schedules the work: the settled proposal becomes one open backlog row.
+      if (method === 'ticket_proposal' && body.jobId && body.proposalId) await this.scheduleAcceptedProposal(ticket, body.jobId, body.proposalId);
       if (method === 'ticket_close' && body.status === 'closed' && body.originSessionId && body.jobId) continueByConvention(this.ledger, body.originSessionId, body.jobId);
       return ticket;
     }
@@ -2594,6 +2597,20 @@ export class RemoteAgentGateway {
     return readRoleRsi(roots, roleId);
   }
   /**
+   * An accepted proposal is scheduled work, not a constraint: it lands in `docs/solutions/backlog.jsonl`
+   * for the companion evolver. The root is only the configured project — guessing the process cwd would
+   * write into whatever directory the gateway happened to start in. `sourceRef` keeps a replayed decision
+   * from adding a second row. A settlement that cannot be recorded fails loudly instead of pretending.
+   */
+  private async scheduleAcceptedProposal(ticket: Ticket, jobId: string, proposalId: string): Promise<void> {
+    const repoRoot = this.config.workbench?.projectRoot;
+    if (!repoRoot) return;
+    const trimmedId = proposalId.trim();
+    const proposal = ticket.proposals.find(item => item.id === trimmedId);
+    if (!proposal || proposal.state !== 'accepted') return;
+    await enqueueAcceptedProposal({ repoRoot, jobId, roleId: ticket.roleId, proposal });
+  }
+  /**
    * Settle one ticket proposal as the person on the page. The body cannot name `by`: the route writes it,
    * so an agent holding the bearer token cannot claim a person decided.
    */
@@ -2603,6 +2620,7 @@ export class RemoteAgentGateway {
       const parsed = z.object({ state: z.enum(['accepted', 'rejected', 'done']), note: z.string().trim().max(2000).optional() }).strict().parse(input);
       const ticket = invokeTicket(this.ledger, 'ticket_proposal', { originSessionId: scope.originSessionId, jobId, proposalId,
         state: parsed.state, ...(parsed.note ? { note: parsed.note } : {}), by: { kind: 'person' as const, via } });
+      await this.scheduleAcceptedProposal(ticket, jobId, proposalId);
       return { ticket, task: this.workbenchTask(jobId) };
     });
   }
