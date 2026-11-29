@@ -3,9 +3,9 @@
 - 日期：2026-10-22（Asia/Shanghai）。
 - 状态：下一阶段计划，尚未实施或部署；本文不表示报告交付或通用交付接口已经可用。
 - 本次动作：保存阶段边界与实施计划，不修改执行代码、生产配置或运行服务。
-- 前置快照：[本阶段收尾记录](a2a-workbench-stage-checkpoint-20261022.md)。
+- 前置快照：[本阶段收尾记录](../archive/validations/a2a-workbench-stage-checkpoint-20261022.md)。
 - 设计依据：[统一执行服务与任务账本方案](a2a-job-ledger-plan.md)、[人工参与及任务工作台设计](human-in-the-loop-design-20261022.md)。
-- 现有源码和验证范围：[任务工作台与人工审核实施记录](task-workbench-implementation-20261022.md)；主会话调用约束见[通知驱动调用记录](a2a-notification-driven-caller-20261022.md)。
+- 现有源码和验证范围：[任务工作台与人工审核实施记录](../archive/validations/task-workbench-implementation-20261022.md)；主会话调用约束见[通知驱动调用记录](../archive/validations/a2a-notification-driven-caller-20261022.md)。
 
 ## 1. 目标与实施顺序
 
@@ -28,7 +28,7 @@
 
 ### 2.1 已知待修项
 
-[human-review.ts](../packages/service/src/execution/human-review.ts) 的 `humanReviewPreviewSchema.slides` 仍使用 `.length(6)`；[ppt-delivery.ts](../packages/service/src/execution/ppt-delivery.ts) 已接受可选 `slideCount`，未指定时允许作者选择正整数页数。该冲突可能使非六页脚本在创建人工审核预览时失败。
+[human-review.ts](../../packages/service/src/execution/human-review.ts) 的 `humanReviewPreviewSchema.slides` 仍使用 `.length(6)`；[ppt-delivery.ts](../../packages/service/src/execution/ppt-delivery.ts) 已接受可选 `slideCount`，未指定时允许作者选择正整数页数。该冲突可能使非六页脚本在创建人工审核预览时失败。
 
 下一阶段应将人工预览校验与 PPT 输入合同对齐：不指定页数时接受有效动态页数；指定时继续核验准确页数。预览和批准必须绑定同一份脚本字节，不能仅通过放宽预览数组长度绕过内容合同。本次仅记录问题，不修改代码。
 
@@ -124,10 +124,10 @@
 
 ## 8. 修改入口与后续衔接
 
-- 目标与路由：[targets.ts](../packages/service/src/execution/targets.ts)、[gateway.ts](../packages/service/src/a2a/gateway.ts)。
-- 现有 PPT 协调和版本合同：[ppt-delivery.ts](../packages/service/src/execution/ppt-delivery.ts)。
-- 人工决定及版本绑定：[human-review.ts](../packages/service/src/execution/human-review.ts)。
-- 只读进展与任务工作台：[delivery-progress.ts](../packages/service/src/execution/delivery-progress.ts)、[workbench.ts](../packages/service/src/execution/workbench.ts)。
-- 父应用前端与代理路径、配置及验证方式：[任务工作台实施记录](task-workbench-implementation-20261022.md)。
+- 目标与路由：[targets.ts](../../packages/service/src/execution/targets.ts)、[gateway.ts](../../packages/service/src/a2a/gateway.ts)。
+- 现有 PPT 协调和版本合同：[ppt-delivery.ts](../../packages/service/src/execution/ppt-delivery.ts)。
+- 人工决定及版本绑定：[human-review.ts](../../packages/service/src/execution/human-review.ts)。
+- 只读进展与任务工作台：[delivery-progress.ts](../../packages/service/src/execution/delivery-progress.ts)、[workbench.ts](../../packages/service/src/execution/workbench.ts)。
+- 父应用前端与代理路径、配置及验证方式：[任务工作台实施记录](../archive/validations/task-workbench-implementation-20261022.md)。
 
 本计划与本阶段快照随本次 Git 提交保存。提交后再单独讨论合并、下一阶段开发和部署安排；本文不执行这些操作。

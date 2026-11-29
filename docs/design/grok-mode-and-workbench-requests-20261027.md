@@ -2,7 +2,7 @@
 
 - 日期：2026-10-27（Asia/Shanghai）
 - 状态：模式行为按当前源码核对。过程请求已写入网关状态、工作台投影和 DSH 插件竞速。试跑接受的 ACP 设置按工作区与 Agent 记在插件里，新建会话自动回放。源码测试已通过。未重启 DSH，未部署。
-- 相关实现：[任务工作台](task-workbench-implementation-20261022.md)、[人工审核设计](human-in-the-loop-design-20261022.md)
+- 相关实现：[任务工作台](../archive/validations/task-workbench-implementation-20261022.md)、[人工审核设计](human-in-the-loop-design-20261022.md)
 
 ## Grok 的 mode
 

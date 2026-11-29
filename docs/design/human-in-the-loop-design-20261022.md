@@ -1,7 +1,7 @@
 # agent-workflow 人工审核节点与异步确认机制调整思路
 
 - 整理日期：2026-10-22（Asia/Shanghai）
-- 状态：首版已实现并完成隔离验证，尚未切换生产服务；见 [实施记录](task-workbench-implementation-20261022.md)。
+- 状态：首版已实现并完成隔离验证，尚未切换生产服务；见 [实施记录](../archive/validations/task-workbench-implementation-20261022.md)。
 - 适用范围：先在现有 PPT 交付流程补齐中间阶段人工确认，再用于选题、文稿、视频制作等固定职能。
 - 项目目录：`/Users/scott/Documents/01-开发项目/1agents/1agents_app/modules/1acp`
 
@@ -164,10 +164,10 @@ flowchart TD
 
 以下路径用于定位前序检查结论。agent-workflow 内部路径相对本文件所在的 `docs` 目录。
 
-- [PPT 交付编排](../packages/service/src/execution/ppt-delivery.ts)：`validateSummary`、`advancePptDelivery`、`revise`、执行预算和最终收据。
-- [任务账本](../packages/service/src/execution/ledger.ts)：`BusinessAcceptance`、`acceptance`、完成状态与版本摘要校验。
-- [A2A 网关](../packages/service/src/a2a/gateway.ts)：`execution_review`、`execution_inbox`、`execution_ack` 与现有继续执行入口。
-- [进度投影](../packages/service/src/execution/delivery-progress.ts)：阶段和进度展示；它本身不承担调度。
+- [PPT 交付编排](../../packages/service/src/execution/ppt-delivery.ts)：`validateSummary`、`advancePptDelivery`、`revise`、执行预算和最终收据。
+- [任务账本](../../packages/service/src/execution/ledger.ts)：`BusinessAcceptance`、`acceptance`、完成状态与版本摘要校验。
+- [A2A 网关](../../packages/service/src/a2a/gateway.ts)：`execution_review`、`execution_inbox`、`execution_ack` 与现有继续执行入口。
+- [进度投影](../../packages/service/src/execution/delivery-progress.ts)：阶段和进度展示；它本身不承担调度。
 - [单一任务账本既有方案](a2a-job-ledger-plan.md)：后续实现应保持任务事实来源一致。
 
 相邻代码的参考位置位于父仓库 `1agents_app`：
@@ -179,4 +179,4 @@ flowchart TD
 
 前序核对的运行包路径为 `/Users/scott/.local/share/1agents/a2a-gateway/releases/20261021-progress-cancel-01/runtime/node_modules/@1agents/acp-service`；对应编译文件位于 `dist/src/`。运行包、项目源码和相邻前端的部署状态应分别核实。
 
-本次方案已按后续确认扩展为多维任务表格、统一任务详情、血缘关系、阶段进展和人工审核。源码及隔离验证结果见 [实施记录](task-workbench-implementation-20261022.md)；生产启用仍需部署并配置独立工作台连接。
+本次方案已按后续确认扩展为多维任务表格、统一任务详情、血缘关系、阶段进展和人工审核。源码及隔离验证结果见 [实施记录](../archive/validations/task-workbench-implementation-20261022.md)；生产启用仍需部署并配置独立工作台连接。

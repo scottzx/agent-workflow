@@ -139,7 +139,7 @@ Version 0.10.0 loads role skills from the session's working directory instead of
 
 Version 0.7.0 includes the runtime, CLI, service and DSH plugin in one tarball. Runtime and DSH source modules stay private; there is one public version to bump and one package to publish.
 
-Version 0.7.0 adds [Activepieces scheduled tasks](docs/activepieces-automation.md) through the existing A2A gateway, with durable occurrence admission, result claims and acknowledgement. Codex commentary stays in DSH execution logs while A2A reports contain the final answer; explicit empty answers survive replay. The [scheduled-chain verification](docs/activepieces-final-answer-proof.json) records the completed WSL deployment test.
+Version 0.7.0 adds [Activepieces scheduled tasks](docs/activepieces-automation.md) through the existing A2A gateway, with durable occurrence admission, result claims and acknowledgement. Codex commentary stays in DSH execution logs while A2A reports contain the final answer; explicit empty answers survive replay. The [scheduled-chain verification](docs/archive/validations/activepieces-final-answer-proof.json) records the completed WSL deployment test.
 
 Version 0.6.0 adds DSH A2A 1.0 execution, remote-agent gateway tools, a durable completion inbox and the bundled ACP Service usage skill. Tasks return IDs before completion, run in the selected remote workspace and preset, and support standard queries, subscriptions and allowed completion callbacks. The gateway reconciles remote status after reconnect or restart; main-model wake-up still requires a receiving host adapter.
 

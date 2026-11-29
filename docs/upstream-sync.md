@@ -30,7 +30,7 @@ git merge -X find-renames upstream/v0.21.1
 git merge-tree --write-tree --merge-base=969972c -X subtree=packages/runtime HEAD upstream/main
 ```
 
-That command writes a tree; it does not update the worktree by itself. Details of that import are in [upstream-sync-2026-10-21.md](upstream-sync-2026-10-21.md). The earlier 228-commit import is in [upstream-sync-2026-09-30.md](upstream-sync-2026-09-30.md).
+That command writes a tree; it does not update the worktree by itself. Details of that import are in [upstream-sync-2026-10-21.md](archive/upstream-sync/upstream-sync-2026-10-21.md). The earlier 228-commit import is in [upstream-sync-2026-09-30.md](archive/upstream-sync/upstream-sync-2026-09-30.md).
 
 Keep these identities while merging:
 
