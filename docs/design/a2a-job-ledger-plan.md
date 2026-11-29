@@ -41,7 +41,7 @@ Session Reader 同样为可选集成：临时任务的 PWD 可手动填写，也
 | 模块依赖 | 无 AP SDK 运行依赖，`automation` 按配置启用；AP Piece 位于示例目录 | 保持可选边界，AP 表结构与连接逻辑留在适配侧 |
 | 执行后端 | `A2ABackend` 面向文本提示、DSH 会话与单轮结果；现有 AP 流程用于触发 A2A 派单和处理结果 | 在其上新增面向任务的 Provider 合同；AP 工作流执行 Provider 不冒充现有 A2ABackend |
 
-现有 AP 结果认领接口会寻找对应的 automation run。普通任务没有该记录，直接发送到现有结果流不足以完成通用留痕接入。现有计划任务说明见 [Activepieces 自动化](activepieces-automation.md)。
+现有 AP 结果认领接口会寻找对应的 automation run。普通任务没有该记录，直接发送到现有结果流不足以完成通用留痕接入。现有计划任务说明见 [Activepieces 自动化](../activepieces-automation.md)。
 
 ## 3. 模块边界
 
@@ -654,16 +654,16 @@ R1 是独立可选交付线，不是给网关增加通用工作流引擎，也�
 
 ### 现有仓库材料
 
-- [网关任务、通知、派发与回执](../packages/service/src/a2a/gateway.ts)
-- [计划发生项与结果处理确认](../packages/service/src/a2a/automation.ts)
-- [A2A 服务与网关使用说明](../packages/service/README.md)
-- [现有 AP 接入与部署验收范围](activepieces-automation.md)
-- [AP Piece 的派发、认领与确认](../examples/activepieces/piece/src/index.ts)
-- [AP Piece 独立依赖](../examples/activepieces/piece/package.json)
-- [服务包运行依赖](../packages/service/package.json)
-- [DSH ACP Profile 与可选 A2A 分别挂载](../packages/dsh-plugin/src/index.ts)
-- [DSH A2A 后端的目录、Profile 与会话行为](../packages/dsh-plugin/src/a2a-executor.ts)
-- [现有 A2ABackend 的文本/会话合同](../packages/service/src/a2a/types.ts)
+- [网关任务、通知、派发与回执](../../packages/service/src/a2a/gateway.ts)
+- [计划发生项与结果处理确认](../../packages/service/src/a2a/automation.ts)
+- [A2A 服务与网关使用说明](../../packages/service/README.md)
+- [现有 AP 接入与部署验收范围](../activepieces-automation.md)
+- [AP Piece 的派发、认领与确认](../../examples/activepieces/piece/src/index.ts)
+- [AP Piece 独立依赖](../../examples/activepieces/piece/package.json)
+- [服务包运行依赖](../../packages/service/package.json)
+- [DSH ACP Profile 与可选 A2A 分别挂载](../../packages/dsh-plugin/src/index.ts)
+- [DSH A2A 后端的目录、Profile 与会话行为](../../packages/dsh-plugin/src/a2a-executor.ts)
+- [现有 A2ABackend 的文本/会话合同](../../packages/service/src/a2a/types.ts)
 
 设计另参考相邻 dreammate-node 仓库的 `src/mcp-sources.ts` 持久来源管理与 `src/registry.ts` 动态报备探测实现：复用“持久配置派生运行视图”的思路，不直接复制临时服务清退语义。这里只读取现状，本方案不修改 Node 源码或 MCP 配置。
 

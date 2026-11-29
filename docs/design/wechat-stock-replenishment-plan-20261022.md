@@ -1,7 +1,7 @@
 # 公众号内容补库业务方案
 
 - 日期：2026-10-22（Asia/Shanghai）。
-- 2026-10-23补充：由AP承载监测与条件触发，agent-workflow 继续提供执行与任务事实；技术接点见[实施方案](wechat-stock-replenishment-implementation-20261023.md)。
+- 2026-10-23补充：由AP承载监测与条件触发，agent-workflow 继续提供执行与任务事实；技术接点见[实施方案](../archive/validations/wechat-stock-replenishment-implementation-20261023.md)。
 - 2026-10-23实施补充：已补齐真实业务接点，参数为低于10篇启动、补足15篇，每30分钟检查。公众号暂留空使用候补内容池；正式启用与派单证据见实施记录，原规则演练草稿保持禁用。
 
 第一版只负责一件事：当指定公众号的可发布库存低于下限时，按既定篇目顺序调用“公众号系列编辑”制作文章发布包；生产量补足后等待，发布消耗库存后再次检查。把已经跑通的单篇制作能力，接成一个可以持续工作的补库闭环。
@@ -134,4 +134,4 @@ AP负责持续检查和规则分支；“什么算一篇可发布公众号文章
 
 第一版衡量的是补库是否准确、连续、可恢复。公众号经营效果与策略优化，作为后续独立范围评估。
 
-相关约定：[统一执行与任务账本](a2a-job-ledger-plan.md)、[通知驱动调用](a2a-notification-driven-caller-20261022.md)、[结果版本与业务验收](a2a-result-version-validation-20261022.md)。现有公众号制作角色的业务说明位于老板IP项目 `工作台/docs/公众号系列编辑智能体.md`。
+相关约定：[统一执行与任务账本](a2a-job-ledger-plan.md)、[通知驱动调用](../archive/validations/a2a-notification-driven-caller-20261022.md)、[结果版本与业务验收](../archive/validations/a2a-result-version-validation-20261022.md)。现有公众号制作角色的业务说明位于老板IP项目 `工作台/docs/公众号系列编辑智能体.md`。

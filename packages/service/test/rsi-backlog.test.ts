@@ -61,11 +61,21 @@ test('the repository backlog parses, and no backlog row is ever indexed as a kno
   assert.match(bl005?.note ?? '', /4173e408/, 'and the Round 2 cross-model review');
 
   const bl006 = entries.find(entry => entry.id === 'BL-006');
-  assert.equal(bl006?.status, 'in_progress', 'BL-006 is not done before it merges');
+  assert.equal(bl006?.status, 'done', 'BL-006 is closed after PR #44 merged');
+  assert.equal(bl006?.linkedPr, 44);
+  assert.equal(bl006?.mergeCommit, '26cd7753638423f202da81a0244ff16da794ca9f');
+  assert.match(bl006?.note ?? '', /46210460206/, 'the note carries the Round 2 CI run that was green');
+  assert.match(bl006?.note ?? '', /119d51b4/, 'and the Round 2 cross-model review');
   assert.equal(bl006?.priority, 'P1');
   assert.equal(bl006?.kind, 'harden_check');
   assert.equal(bl006?.layer, 'A1/A3');
   assert.match(String(bl006?.acceptance), /lifecycleMode/);
+
+  const bl007 = entries.find(entry => entry.id === 'BL-007');
+  assert.equal(bl007?.status, 'open');
+  assert.equal(bl007?.kind, 'proposal');
+  assert.equal(bl007?.priority, 'P2');
+  assert.match(bl007?.note ?? '', /docs\/proposals\/exemplar-capture-distill-reproduce-20261129\.md/);
 
   // The knowledge layer must never recall a scheduled change as an active rule.
   const index = await compileKnowledgeIndex(repoRoot);

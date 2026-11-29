@@ -20,8 +20,8 @@
 - [最终可编辑 PPTX](http://100.88.227.56:36818/artifacts/2f367547-1d18-4dbc-a530-48e5a71bc45a/revision-5/project-overview.pptx)
 - [六页预览图](http://100.88.227.56:36818/artifacts/2f367547-1d18-4dbc-a530-48e5a71bc45a/revision-5/preview.png)
 - [完整验收、故障修复与步骤统计](a2a-job-ledger-validation-20261021.md)
-- [P0/P1 及后续分期方案](a2a-job-ledger-plan.md)
-- [本机可复现部署与回滚](local-reproducible-deployment.md)
+- [P0/P1 及后续分期方案](../../design/a2a-job-ledger-plan.md)
+- [本机可复现部署与回滚](../../local-reproducible-deployment.md)
 
 常驻设计技能、授权 PPT 模板和图表素材、私密配置、依赖镜像及完整运行证据继续保存在本机各自的版本快照目录；不将素材或凭据纳入源码提交。示例中的路径与模型路由须按部署环境配置，历史部署记录不替代当前运行状态。
 

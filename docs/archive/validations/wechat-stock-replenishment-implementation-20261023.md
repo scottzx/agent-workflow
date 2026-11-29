@@ -26,7 +26,7 @@
 | agent-workflow | 复用已有 `execution_submit/get/review` 和通知确认，不增加通用自动调度 API |
 | 公众号系列编辑 | 固定目标 `wechat-series-editor`，沿用现有宿主、模型策略、网络技能与任务锁 |
 
-源码及部署方法见[示例目录](../examples/activepieces/wechat-stock/README.md)。AP 流程角色使用 [ROLE.md](../.1agents/roles/wechat-stock-replenisher/ROLE.md) 与 `role.example.json` 声明，不假装成模型宿主原生 profile，也不登记尚不支持的 workflow Provider。
+源码及部署方法见[示例目录](../../../examples/activepieces/wechat-stock/README.md)。AP 流程角色使用 [ROLE.md](../../../.1agents/roles/wechat-stock-replenisher/ROLE.md) 与 `role.example.json` 声明，不假装成模型宿主原生 profile，也不登记尚不支持的 workflow Provider。
 
 ## 规则与候补内容池
 

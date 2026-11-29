@@ -52,4 +52,4 @@ DSH_NOTICE_BODY_ARTIFACT_OK_20261020
 - 新部署备份：`/Users/scott/.local/state/1agents/a2a-gateway/deployment-20261020-notice-body`。
 - DSH 已有登录凭据有效至 2026-11-19；本次不改动认证配置。
 
-[完整脱敏证据](notice-body-deployment-20261020.json) · [配置与恢复说明](session-delivery.md)
+[完整脱敏证据](notice-body-deployment-20261020.json) · [配置与恢复说明](../../session-delivery.md)

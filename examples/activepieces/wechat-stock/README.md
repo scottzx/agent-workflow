@@ -12,7 +12,7 @@
 
 AP 每 30 分钟读取真实飞书工作台，执行固定条件流程：可发布库存少于 10 篇启动，逐篇补到 15 篇；待审和在途占位，最多一个在途制作。公众号暂留空，使用独立的候补内容池。已定稿报告按原文直接封装，成品必须人工审核。
 
-[角色声明](../../../.1agents/roles/wechat-stock-replenisher/ROLE.md) · [配置示例](../../../.1agents/config/wechat-stock.example.json) · [部署与验收](../../../docs/wechat-stock-replenishment-implementation-20261023.md)
+[角色声明](../../../.1agents/roles/wechat-stock-replenisher/ROLE.md) · [配置示例](../../../.1agents/config/wechat-stock.example.json) · [部署与验收](../../../docs/archive/validations/wechat-stock-replenishment-implementation-20261023.md)
 
 ## 分工与入口
 

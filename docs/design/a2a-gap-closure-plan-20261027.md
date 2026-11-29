@@ -13,15 +13,15 @@
 | --- | --- | --- | --- |
 | G1 | 任务变成完成后，远端 DSH/ACP 会话和 grok 子进程不关闭，进程名额一直被占。终态任务不能 `remote_agent_cancel`。网关没有 close。容量层写明不回收空闲持久会话，但没有给调用方关闭入口。见 [会话生命周期核对](a2a-session-lifecycle-close-resume-20261026.md)、[容量与队列](device-capacity-queue-20261023.md) | runtime 和 ACP 服务已经能普通关闭并在下次附着时接回。缺口是 A2A 路径没有调用这次关闭：`REMOTE_AGENT_METHODS` 仍没有 close；`A2ABackend` 没有 close；executor 结束只释放任务名额；DSH 适配器只在新建失败时发 `session/close` | **本轮补上调用，不重写 runtime。** 关闭和 60 秒拆分在 P1 一起做，可观测性在 P1.5，接回在 P2，空闲回收在 P3 |
 | G2 | 开机时 Tailscale 地址还不可用，回调 `listen` 失败会让整个网关起不来。2026-10-25 变更日志写明「开机时的服务启动顺序问题本轮未处理」 | `serveA2AGateway` 先听 `127.0.0.1`，再 `await listen(receiver, callback.port, callback.host)`，成功后才登记 DreamMate。回调绑定失败会中断这次启动 | **本轮先做，** 与会话关闭互不依赖 |
-| G3 | 人工审核预览仍是 `slides.length(6)`，和可选页数的 PPT 合同冲突。源码隔离验证过，未部署。见 [阶段保存](a2a-workbench-stage-checkpoint-20261022.md)、[扩展计划](multi-agent-expansion-plan-20261022.md) | `packages/service/src/execution/human-review.ts` 的预览 schema 仍是 `.length(6)` | **不并进本轮。** 部署人审之前必须单独修，并补非六页回归。沿用扩展计划第 2 节 |
+| G3 | 人工审核预览仍是 `slides.length(6)`，和可选页数的 PPT 合同冲突。源码隔离验证过，未部署。见 [阶段保存](../archive/validations/a2a-workbench-stage-checkpoint-20261022.md)、[扩展计划](multi-agent-expansion-plan-20261022.md) | `packages/service/src/execution/human-review.ts` 的预览 schema 仍是 `.length(6)` | **不并进本轮。** 部署人审之前必须单独修，并补非六页回归。沿用扩展计划第 2 节 |
 | G4 | 交付驱动、审核载荷、进度投影仍绑在 PPT 上；报告交付未做 | 未在本轮改这些模块。阶段保存已记录网关只有 `ppt_delivery` 分支 | **不启动。** 顺序仍是扩展计划：先收口 PPT 人审，再做报告试点 |
-| G5 | 目标可以登记 workflow，执行 Provider 没有实现。通用 DAG 和 Activepieces 台账投影也没有。见 [账本验收](a2a-job-ledger-validation-20261021.md) | 未新增 workflow 执行 Provider | **继续不做。** 不能因为目标类型里有 workflow 就宣称能执行工作流 |
+| G5 | 目标可以登记 workflow，执行 Provider 没有实现。通用 DAG 和 Activepieces 台账投影也没有。见 [账本验收](../archive/validations/a2a-job-ledger-validation-20261021.md) | 未新增 workflow 执行 Provider | **继续不做。** 不能因为目标类型里有 workflow 就宣称能执行工作流 |
 | G6 | 项目探查已上线。一键填入任务 cwd、自动登记、工作台选择器仍未做。见 [探查验收](project-role-discovery-20261023.md)、[账本方案 §4.5](a2a-job-ledger-plan.md) | 仍是 `execution_project_scan/list` 与探查配置读写。扫描不创建目标或任务 | **继续不做。** 手填 cwd 保持可用 |
 | G7 | 任务工作台源码在，生产未启用 | 网关有 `/workbench/` 路由，未配置时返回 503 | **本轮不部署，不改工作台协议** |
 | G8 | 2026-10-27 口播封面：Codex 桌面端没开时，`session_send` 仍返回 accepted，消息只进了 Codex 队列，没有开始执行。31 号封面因此停住 | `deliverCodex` 在 `codex queue` 退出码为 0 且回执线程匹配时，把投递记为 `accepted`。这个状态表示 CLI 已入队，不表示桌面端正在跑 | **不并进这次发布。** 单独立项，见 §4.7 和 §7 |
 | G9 | 训练师核实：`standard` 派单不能指定模型，新会话用的是 DSH 当时的默认模型。DeepSeek 在 DSH 里有，经 1acp 派单选不到，因此有两份派单还没跑 | `defaultAgentPreset` 示例是 `standard`。`remote_agent_spawn` 和 `metadata.1agents` 只有 cwd、preset 等字段，没有 provider 或 model。`prepare` 的 `sessionController.create` 只传 cwd 和 agentPreset。执行器不调用 `selectModel`。把模型名写进 prompt 不会改会话模型 | **先记下，不排进 P0–P3。** 见 §4.10 |
 
-主会话「3–5 次工具调用」没有达到，记录在 [阶段收尾](a2a-stage-closeout-20261021.md)。那是调用方式的测量目标，不是本方案要补的接口。
+主会话「3–5 次工具调用」没有达到，记录在 [阶段收尾](../archive/validations/a2a-stage-closeout-20261021.md)。那是调用方式的测量目标，不是本方案要补的接口。
 
 ## 2. 本轮要完成的事
 

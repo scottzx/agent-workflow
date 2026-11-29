@@ -23,4 +23,4 @@ AP 负责时间触发、规则和动作衔接；受限业务桥接负责真实�
 
 本角色使用 `role.example.json` 描述流程依赖，不是模型宿主原生 `profile.json`，无需注册尚不支持的 workflow Provider。
 
-源码与配置见[补库实现](../../../examples/activepieces/wechat-stock/README.md)，运行与验收范围见[实施记录](../../../docs/wechat-stock-replenishment-implementation-20261023.md)。本机运行配置、任务锁、回执、状态及产物保存在项目 `.1agents/` 的忽略目录，不提交凭据或实时任务数据。
+源码与配置见[补库实现](../../../examples/activepieces/wechat-stock/README.md)，运行与验收范围见[实施记录](../../../docs/archive/validations/wechat-stock-replenishment-implementation-20261023.md)。本机运行配置、任务锁、回执、状态及产物保存在项目 `.1agents/` 的忽略目录，不提交凭据或实时任务数据。

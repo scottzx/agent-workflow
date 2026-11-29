@@ -34,4 +34,4 @@ Codex 与 DSH 的真实派单、查询、自动通知、原会话继续执行和
 - 旧配置中的 Windows 转发地址仍存在 Card origin 不一致问题；正常部署应保留本次确认的 WSL 直连地址。
 
 完整脱敏证据：[JSON 验收记录](session-delivery-deployment-20261020.json)。
-配置与恢复契约：[使用说明](session-delivery.md)。
+配置与恢复契约：[使用说明](../../session-delivery.md)。

@@ -1,6 +1,6 @@
 # 将消息投递到原 Codex / DSH 会话
 
-这是可选的宿主会话投递能力。2026-10-20 已部署到本机 A2A 网关；首次验收见 [部署验收记录](session-delivery-deployment-20261020.md)，正文与产物链接升级见 [最新验收记录](notice-body-deployment-20261020.md)。以下示例仅说明配置和调用方法。已有安装需要先更新并检查 gateway 工具契约；旧的 A2A 任务、收件箱和 webhook 路径保持兼容。
+这是可选的宿主会话投递能力。2026-10-20 已部署到本机 A2A 网关；首次验收见 [部署验收记录](archive/deployments/session-delivery-deployment-20261020.md)，正文与产物链接升级见 [最新验收记录](archive/deployments/notice-body-deployment-20261020.md)。以下示例仅说明配置和调用方法。已有安装需要先更新并检查 gateway 工具契约；旧的 A2A 任务、收件箱和 webhook 路径保持兼容。
 
 gateway 负责持久化投递记录、绑定原会话、核对受理结果及恢复；Codex 和 DSH 负责各自的宿主队列与模型执行。`accepted` 表示宿主接受排队，不表示模型已经执行，更不表示业务已经完成。
 
