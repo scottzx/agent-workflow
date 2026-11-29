@@ -221,8 +221,8 @@ importers:
         specifier: npm:@agentclientprotocol/sdk@^1.9.0
         version: '@agentclientprotocol/sdk@1.9.0(zod@4.6.7)'
       '@1agents/dreammate-network':
-        specifier: ^0.8.1
-        version: 0.8.1
+        specifier: ^0.10.0
+        version: 0.10.0
       '@1agents/dreammate-node':
         specifier: ^0.15.0
         version: 0.15.0(supports-color@7.2.0)(zod@4.6.7)
@@ -281,13 +281,13 @@ importers:
 
 packages:
 
+  '@1agents/dreammate-network@0.10.0':
+    resolution: {integrity: sha512-i6OLZXwSsNOIbk7jFwqDjjm5IamOMG2eQG/fpoj/ZVAWeZl861pel5BANQQ92meEwwW+sAIkLdKPkSwHIENxkg==}
+    engines: {node: '>=22.12'}
+
   '@1agents/dreammate-network@0.5.0':
     resolution: {integrity: sha512-2zbsna1jZt4bogNRpfJpvrK0xzu8jE1xf9P83LYKLN1E3AUqxk9SOmfzID7Y3c5w59FNQv0FFQBsYPp/R3M5IA==}
     engines: {node: '>=22.5'}
-
-  '@1agents/dreammate-network@0.8.1':
-    resolution: {integrity: sha512-gL8nl69t1BpYhmKTLo5SpRBIieiUPLU/3ZEp1k4M6KSllrN+F1oUBBJdY848mG7eIi0dKzch0z6pGTtneQj3hw==}
-    engines: {node: '>=22.12'}
 
   '@1agents/dreammate-node@0.15.0':
     resolution: {integrity: sha512-ouhovUf8Pq+nSf5xhO8Y7Yg3mkwh6jEnZ5PaUseLw7d45OPir4E2ODFDd7hnrTttO0Es/oZSWkFtn2wlUbL3vg==}
@@ -3778,9 +3778,9 @@ packages:
 
 snapshots:
 
-  '@1agents/dreammate-network@0.5.0': {}
+  '@1agents/dreammate-network@0.10.0': {}
 
-  '@1agents/dreammate-network@0.8.1': {}
+  '@1agents/dreammate-network@0.5.0': {}
 
   '@1agents/dreammate-node@0.15.0(supports-color@7.2.0)(zod@4.6.7)':
     dependencies:
