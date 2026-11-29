@@ -68,10 +68,10 @@ acp-service rsi backlog list --status open --role-id pr-delivery --priority P1 -
 acp-service rsi backlog done --id BL-005 --pr 43 --commit <sha> --note "三绿合入" --json
 ```
 
-- `--repo` 省略时取当前目录向上最近的 `.git`（与 `rsi lookup` 一致）；写入不会回退到猜测目录，找不到仓库直接失败。
+- `--repo` 省略时按向上查找最近 `.git` 的方式定位仓库根；找不到 `.git` 时直接失败（fail-closed，不像 `rsi lookup` 回退到当前目录），绝不猜测写入路径。
 - 可选 `roleId`：该条目归属的角色（`.1agents/roles/<roleId>` 的目录名，禁止分隔符），伴生优化子会话按角色筛选消费。
-- 可选 `sourceRef`：幂等来源键（如 `ticket:<jobId>:<proposalId>`）。同一 `sourceRef` 再次 `add` 返回已存条目且 `created: false`，不会重复追加。
-- 工作台把提案裁决为 `accepted` 时，网关在配置了 `workbench.projectRoot` 的前提下自动按上述 `sourceRef` 幂等入列一条 `open` 条目：`eval_change | permission_escalation | promote_formal` → `governance` / `P0`，`check | locked` → `harden_check` / `P1`，`role | qa` → `proposal` / `P1`；未配置 `projectRoot` 时不写入任何目录。
+- 可选 `sourceRef`：幂等来源键（如 `ticket:<jobId>:<proposalId>`）。同一 `sourceRef` 再次 `add` 返回已存条目且 `created: false`，不会重复追加；所有读写变更均通过进程内队列与跨进程锁文件串行化，防止并发丢行。
+- 提案被裁决为 `accepted` 时（含工作台页面与 `/invoke` 的 `ticket_proposal`），网关在显式配置 `workbench.projectRoot` 的前提下自动按上述 `sourceRef` 幂等入列一条 `open` 条目：`eval_change | permission_escalation | promote_formal` → `governance` / `P0`，`check | locked` → `harden_check` / `P1`，`role | qa` → `proposal` / `P1`；非目录安全格式的 `roleId` 会自动省略，未配置 `projectRoot` 时不写入任何目录，且若台账文件被外部改坏仅告警而不回滚已落账的提案裁决。
 
 ## 开工前检索
 

@@ -74,10 +74,10 @@ rsi backlog keeps docs/solutions/backlog.jsonl: the changes still to be schedule
 kept apart from the experience cards so learnings_lookup never recalls them as rules. add appends an
 open row (--kind defaults to feature, --layer to A5, --priority to P2); with --source-ref a row that
 already carries that key is returned instead of written twice. list filters by status, role, priority
-and kind. done moves one row to another state and records the PR and merge commit that closed it; an
+and kind. done marks one row done and records the PR and merge commit that closed it; an
 id nobody stored is an error. --repo defaults to the nearest .git above the current directory.
 
-A proposal a person accepts on the ticket (#accepted) becomes one open row by itself when the gateway
+A proposal accepted on a ticket (state=accepted, via /invoke or workbench) becomes one open row by itself when the gateway
 knows its project root, keyed ticket:<jobId>:<proposalId> so a repeated decision adds nothing.
 
 Options:

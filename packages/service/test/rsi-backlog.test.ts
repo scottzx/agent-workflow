@@ -14,7 +14,7 @@ import test, { type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { serveA2AGateway } from '../src/a2a/gateway.js';
 import { openTicket, type TicketProposal } from '../src/execution/ticket.js';
-import { backlogEntrySchema, backlogPath, addBacklogEntry, formatBacklogText, listBacklogEntries, loadBacklog, nextBacklogId, saveBacklogAtomic, updateBacklogStatus, type BacklogEntry } from '../src/rsi/backlog.js';
+import { backlogEntrySchema, backlogPath, addBacklogEntry, enqueueAcceptedProposal, formatBacklogText, listBacklogEntries, loadBacklog, nextBacklogId, saveBacklogAtomic, updateBacklogStatus, type BacklogEntry } from '../src/rsi/backlog.js';
 import { compileKnowledgeIndex } from '../src/rsi/compile.js';
 
 const exec = promisify(execFile);
@@ -352,4 +352,82 @@ test('without a configured project root the decision still works and no backlog 
     assert.equal(after, snapshot.get(file), `an unconfigured project root must never write ${file.split(sep).slice(-4).join('/')}`);
   }
   assert.equal((await readdir(f.root)).filter(name => name === 'docs').length, 0, 'nothing was created under the state root');
+});
+
+test('concurrent backlog writes never drop rows and keep sourceRef idempotent', async t => {
+  const dir = await tempRepo(t, 'rsi-backlog-concurrency-');
+  const [first, second] = await Promise.all([
+    addBacklogEntry({ repoRoot: dir, title: 'first', source: 's1', acceptance: 'a1', sourceRef: 'ref:1' }),
+    addBacklogEntry({ repoRoot: dir, title: 'second', source: 's2', acceptance: 'a2', sourceRef: 'ref:2' }),
+  ]);
+  assert.deepEqual([first.entry.id, second.entry.id].sort(), ['BL-001', 'BL-002']);
+  assert.equal(first.created, true);
+  assert.equal(second.created, true);
+  const afterDistinct = await loadBacklog(dir);
+  assert.equal(afterDistinct.length, 2, 'concurrent distinct adds must persist both rows');
+
+  const [sameA, sameB] = await Promise.all([
+    addBacklogEntry({ repoRoot: dir, title: 'winner', source: 's3', acceptance: 'a3', sourceRef: 'ref:same' }),
+    addBacklogEntry({ repoRoot: dir, title: 'loser', source: 's3', acceptance: 'a3', sourceRef: 'ref:same' }),
+  ]);
+  assert.equal(sameA.entry.id, sameB.entry.id);
+  assert.deepEqual([sameA.created, sameB.created].sort(), [false, true], 'only one concurrent caller creates the row');
+  const afterSame = await loadBacklog(dir);
+  assert.equal(afterSame.length, 3, 'concurrent duplicate sourceRef must write only one row');
+  assert.equal(afterSame[2]?.title, 'winner');
+});
+
+test('non-directory ticket roleId and a hand-corrupted backlog file never break proposal settlement', async t => {
+  const f = await gatewayFixture(t);
+  const prepared = f.gateway.ledger.prepare({ originSessionId: 'owner', title: '非目录角色名任务', caseId: 'case-bad-role',
+    targetSnapshot: { targetId: 'executor', provider: 'a2a' }, input: { prompt: '交稿' } });
+  f.gateway.ledger.changeTicket(prepared.job.originSessionId, prepared.job.jobId, () => {
+    const opened = openTicket('bad role/名', 'case-bad-role');
+    opened.ticket.proposals.push(
+      proposal({ id: 'R1-1', kind: 'check', text: '非目录角色名也应能正常结算并入列' }),
+      proposal({ id: 'R1-2', kind: 'role', text: '坏台账下仍应完成提案结算' }),
+    );
+    return opened;
+  });
+
+  // 1. Non-directory roleId settles cleanly and omits roleId on the backlog row instead of throwing.
+  const settled = await f.gateway.invoke('ticket_proposal', {
+    originSessionId: prepared.job.originSessionId, jobId: prepared.job.jobId,
+    proposalId: 'R1-1', state: 'accepted', by: { kind: 'person' },
+  }) as { proposals: TicketProposal[] };
+  assert.equal(settled.proposals.find(p => p.id === 'R1-1')?.state, 'accepted');
+  const rows = await loadBacklog(f.project);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.roleId, undefined, 'unsafe ticket roleId is omitted instead of failing settlement');
+
+  // 2. A corrupt backlog.jsonl warns instead of turning a committed ledger decision into an RPC error.
+  await writeFile(f.backlogFile, '{ not json }\n', 'utf8');
+  const settledCorrupt = await f.gateway.decideWorkbenchProposal(prepared.job.jobId, 'R1-2', { state: 'accepted' }, 'page');
+  assert.equal(settledCorrupt.ticket.proposals.find(p => p.id === 'R1-2')?.state, 'accepted');
+});
+
+test('nextBacklogId handles huge numbers via BigInt and composeAcceptance preserves evidence and note', async t => {
+  const dir = await tempRepo(t, 'rsi-backlog-edges-');
+  const hugeId = nextBacklogId([{
+    id: 'BL-99999999999999999999999', title: 'x', kind: 'feature', layer: 'A5', priority: 'P2',
+    status: 'open', source: 's', createdAt: '2026-11-29T00:00:00Z', acceptance: 'a',
+  }]);
+  assert.equal(hugeId, 'BL-100000000000000000000000');
+  assert.doesNotMatch(hugeId, /e\+/i);
+
+  const written = await enqueueAcceptedProposal({
+    repoRoot: dir,
+    jobId: 'job-long',
+    roleId: 'pr-delivery',
+    proposal: {
+      id: 'R1-9',
+      kind: 'eval_change',
+      text: '长提案正文'.repeat(500),
+      evidence: '关键回归证据-KEEP',
+      note: '人工裁决说明-KEEP',
+    },
+  });
+  assert.ok(written.entry.acceptance.length <= 2000);
+  assert.match(written.entry.acceptance, /证据：关键回归证据-KEEP/);
+  assert.match(written.entry.acceptance, /裁决说明：人工裁决说明-KEEP/);
 });

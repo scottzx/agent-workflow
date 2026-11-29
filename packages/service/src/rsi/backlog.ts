@@ -11,8 +11,9 @@
  */
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { ProposalKind, TicketProposal } from '../execution/ticket.js';
 
@@ -29,8 +30,15 @@ const ISO_8601_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z
 /** A role id names one directory under `.1agents/roles`, so no separator or leading dot may appear in it. */
 const SAFE_ROLE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+export function isSafeBacklogRoleId(value: string | undefined): value is string {
+  return typeof value === 'string' && SAFE_ROLE_ID.test(value.trim());
+}
+
 const BACKLOG_ID = /^BL-\d{3,}$/;
 const MERGE_COMMIT = /^[0-9a-f]{7,64}$/i;
+const LOCK_STALE_MS = 30_000;
+const LOCK_TIMEOUT_MS = 5_000;
+const inProcessLocks = new Map<string, Promise<void>>();
 
 const instantSchema = z.string().trim()
   .regex(ISO_8601_INSTANT, 'must be an ISO-8601 instant ending in Z or a numeric offset')
@@ -102,7 +110,7 @@ export async function loadBacklog(repoRoot: string): Promise<BacklogEntry[]> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
-  const label = path.join('docs', 'solutions', 'backlog.jsonl');
+  const label = 'docs/solutions/backlog.jsonl';
   const entries: BacklogEntry[] = [];
   const lines = raw.split(/\r?\n/);
   for (let index = 0; index < lines.length; index += 1) {
@@ -119,6 +127,51 @@ export async function loadBacklog(repoRoot: string): Promise<BacklogEntry[]> {
     entries.push(parsed.data);
   }
   return entries;
+}
+
+/**
+ * Serialize read-modify-write mutations both within this process (Promise queue) and across
+ * processes (`O_CREAT | O_EXCL | O_NOFOLLOW` lock file with bounded retries and stale-lock cleanup).
+ */
+async function withBacklogLock<T>(repoRoot: string, fn: () => Promise<T>): Promise<T> {
+  const file = backlogPath(repoRoot);
+  const directory = path.dirname(file);
+  const lockFile = path.join(directory, '.backlog.jsonl.lock');
+  const previous = inProcessLocks.get(file) ?? Promise.resolve();
+  let releaseQueue!: () => void;
+  const current = new Promise<void>(resolve => { releaseQueue = resolve; });
+  const tail = previous.then(() => current, () => current);
+  inProcessLocks.set(file, tail);
+  await previous.catch(() => {});
+  let acquired = false;
+  try {
+    await mkdir(directory, { recursive: true });
+    const deadline = Date.now() + LOCK_TIMEOUT_MS;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const handle = await open(lockFile, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        try { await handle.writeFile(`${process.pid} ${new Date().toISOString()}\n`); } finally { await handle.close(); }
+        acquired = true;
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const info = await stat(lockFile).catch(() => undefined);
+        if (info && Date.now() - info.mtimeMs > LOCK_STALE_MS) {
+          await unlink(lockFile).catch(() => {});
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`timed out waiting for backlog lock ${lockFile}`);
+        }
+        await delay(Math.min(10 + attempt * 5, 50));
+      }
+    }
+    return await fn();
+  } finally {
+    if (acquired) await unlink(lockFile).catch(() => {});
+    releaseQueue();
+    if (inProcessLocks.get(file) === tail) inProcessLocks.delete(file);
+  }
 }
 
 /**
@@ -140,20 +193,27 @@ export async function saveBacklogAtomic(repoRoot: string, entries: readonly Back
     handle = undefined;
     // rename replaces a pre-existing symlink itself rather than following it.
     await rename(temporary, file);
+    try {
+      const dirHandle = await open(directory, constants.O_RDONLY);
+      try { await dirHandle.sync(); } finally { await dirHandle.close(); }
+    } catch { /* Best-effort: some filesystems do not allow fsync on a directory handle. */ }
   } finally {
     await handle?.close();
     await unlink(temporary).catch(() => {});
   }
 }
 
-/** The next free `BL-NNN`: one past the largest number already used, never a number already taken. */
+/** The next free `BL-NNN`: one past the largest number already used, using BigInt to avoid scientific notation. */
 export function nextBacklogId(entries: readonly BacklogEntry[]): string {
-  let largest = 0;
+  let largest = 0n;
   for (const entry of entries) {
     const match = BACKLOG_ID.exec(entry.id);
-    if (match) largest = Math.max(largest, Number(entry.id.slice(3)));
+    if (match) {
+      const value = BigInt(entry.id.slice(3));
+      if (value > largest) largest = value;
+    }
   }
-  return `BL-${String(largest + 1).padStart(3, '0')}`;
+  return `BL-${(largest + 1n).toString().padStart(3, '0')}`;
 }
 
 export interface AddBacklogEntryOptions {
@@ -178,30 +238,32 @@ export interface BacklogWriteResult { entry: BacklogEntry; created: boolean; pat
  * `created: false`, which is what makes a replayed approval safe.
  */
 export async function addBacklogEntry(options: AddBacklogEntryOptions): Promise<BacklogWriteResult> {
-  const file = backlogPath(options.repoRoot);
-  const entries = await loadBacklog(options.repoRoot);
-  const sourceRef = options.sourceRef?.trim() || undefined;
-  if (sourceRef) {
-    const existing = entries.find(entry => entry.sourceRef === sourceRef);
-    if (existing) return { entry: existing, created: false, path: file };
-  }
-  const clock = options.now ?? (() => new Date());
-  const entry = parseEntry({
-    id: nextBacklogId(entries),
-    title: options.title,
-    kind: optionalEnum(BACKLOG_KINDS, options.kind, 'kind') ?? 'feature',
-    layer: options.layer ?? 'A5',
-    priority: optionalEnum(BACKLOG_PRIORITIES, options.priority, 'priority') ?? 'P2',
-    status: 'open',
-    source: options.source,
-    createdAt: clock().toISOString(),
-    acceptance: options.acceptance,
-    ...(options.roleId ? { roleId: options.roleId } : {}),
-    ...(sourceRef ? { sourceRef } : {}),
-    ...(options.note ? { note: options.note } : {}),
+  return withBacklogLock(options.repoRoot, async () => {
+    const file = backlogPath(options.repoRoot);
+    const entries = await loadBacklog(options.repoRoot);
+    const sourceRef = options.sourceRef?.trim() || undefined;
+    if (sourceRef) {
+      const existing = entries.find(entry => entry.sourceRef === sourceRef);
+      if (existing) return { entry: existing, created: false, path: file };
+    }
+    const clock = options.now ?? (() => new Date());
+    const entry = parseEntry({
+      id: nextBacklogId(entries),
+      title: options.title,
+      kind: optionalEnum(BACKLOG_KINDS, options.kind, 'kind') ?? 'feature',
+      layer: options.layer ?? 'A5',
+      priority: optionalEnum(BACKLOG_PRIORITIES, options.priority, 'priority') ?? 'P2',
+      status: 'open',
+      source: options.source,
+      createdAt: clock().toISOString(),
+      acceptance: options.acceptance,
+      ...(options.roleId ? { roleId: options.roleId } : {}),
+      ...(sourceRef ? { sourceRef } : {}),
+      ...(options.note ? { note: options.note } : {}),
+    });
+    await saveBacklogAtomic(options.repoRoot, [...entries, entry]);
+    return { entry, created: true, path: file };
   });
-  await saveBacklogAtomic(options.repoRoot, [...entries, entry]);
-  return { entry, created: true, path: file };
 }
 
 export interface ListBacklogOptions {
@@ -239,25 +301,27 @@ export async function updateBacklogStatus(options: UpdateBacklogStatusOptions): 
   const id = options.id?.trim() ?? '';
   if (!BACKLOG_ID.test(id)) throw new Error(`backlog id must look like BL-007: ${options.id}`);
   const status = requiredEnum(BACKLOG_STATUSES, options.status, 'status');
-  const entries = await loadBacklog(options.repoRoot);
-  const index = entries.findIndex(entry => entry.id === id);
-  if (index < 0) throw new Error(`no backlog entry ${id} in ${backlogPath(options.repoRoot)}`);
   if (options.linkedPr !== undefined && (!Number.isInteger(options.linkedPr) || options.linkedPr <= 0)) {
     throw new Error(`linkedPr must be a positive integer: ${options.linkedPr}`);
   }
-  const clock = options.now ?? (() => new Date());
-  const updated = parseEntry({
-    ...entries[index]!,
-    status,
-    updatedAt: clock().toISOString(),
-    ...(options.linkedPr !== undefined ? { linkedPr: options.linkedPr } : {}),
-    ...(options.mergeCommit ? { mergeCommit: options.mergeCommit } : {}),
-    ...(options.note ? { note: options.note } : {}),
+  return withBacklogLock(options.repoRoot, async () => {
+    const entries = await loadBacklog(options.repoRoot);
+    const index = entries.findIndex(entry => entry.id === id);
+    if (index < 0) throw new Error(`no backlog entry ${id} in ${backlogPath(options.repoRoot)}`);
+    const clock = options.now ?? (() => new Date());
+    const updated = parseEntry({
+      ...entries[index]!,
+      status,
+      updatedAt: clock().toISOString(),
+      ...(options.linkedPr !== undefined ? { linkedPr: options.linkedPr } : {}),
+      ...(options.mergeCommit ? { mergeCommit: options.mergeCommit } : {}),
+      ...(options.note ? { note: options.note } : {}),
+    });
+    const next = entries.slice();
+    next[index] = updated;
+    await saveBacklogAtomic(options.repoRoot, next);
+    return { entry: updated, created: false, path: backlogPath(options.repoRoot) };
   });
-  const next = entries.slice();
-  next[index] = updated;
-  await saveBacklogAtomic(options.repoRoot, next);
-  return { entry: updated, created: false, path: backlogPath(options.repoRoot) };
 }
 
 /** How an accepted proposal kind lands on the backlog: governance first, then hard locks, then role work. */
@@ -284,11 +348,19 @@ const singleLine = (value: string, limit: number): string => {
   return collapsed.length <= limit ? collapsed : `${collapsed.slice(0, limit - 1)}…`;
 };
 
-/** The proposal body, its evidence and the decision note, inside the schema's 2000 characters. */
+const clip = (value: string, limit: number): string =>
+  value.length <= limit ? value : `${value.slice(0, Math.max(1, limit - 1))}…`;
+
+/** The proposal body, its evidence and the decision note, budgeted per section so long text never drops evidence/note. */
 function composeAcceptance(proposal: EnqueueAcceptedProposalOptions['proposal']): string {
-  const parts = [`提案正文：${proposal.text.trim()}`];
-  if (proposal.evidence?.trim()) parts.push(`证据：${proposal.evidence.trim()}`);
-  if (proposal.note?.trim()) parts.push(`裁决说明：${proposal.note.trim()}`);
+  const evidence = proposal.evidence?.trim();
+  const note = proposal.note?.trim();
+  const extraParts: string[] = [];
+  if (evidence) extraParts.push(`证据：${clip(evidence, note ? 500 : 700)}`);
+  if (note) extraParts.push(`裁决说明：${clip(note, 400)}`);
+  const reserved = extraParts.length ? extraParts.join('\n').length + 1 : 0;
+  const bodyBudget = Math.max(200, 2000 - reserved - '提案正文：'.length);
+  const parts = [`提案正文：${clip(proposal.text.trim(), bodyBudget)}`, ...extraParts];
   const text = parts.join('\n');
   return text.length <= 2000 ? text : `${text.slice(0, 1999)}…`;
 }
