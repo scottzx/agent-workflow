@@ -10,6 +10,7 @@ import path from 'node:path';
 import { GOVERNANCE_PROPOSAL_KINDS, type GovernanceProposalKind as L0GovernanceProposalKind } from '@1agents/dreammate-network';
 import { z } from 'zod';
 import type { JobLedger } from './ledger.js';
+import { attachMethodReturns } from '../a2a/method-returns.js';
 
 /**
  * The three two-key governance kinds are the DreamMate Network L0 `GovernanceProposalKind` vocabulary
@@ -401,7 +402,7 @@ const executorSchema = executorBase.refine(attested, attestation);
 const markSchema = executorBase.extend({ itemId: id, state: z.enum(['done', 'disputed']), note: z.string().max(4000) }).strict().refine(attested, attestation);
 const selfCheckSchema = executorBase.extend({ checkId: id, status: z.enum(['pass', 'na']), note: z.string().max(4000) }).strict().refine(attested, attestation);
 
-export const TICKET_METHODS = {
+export const TICKET_METHODS = attachMethodReturns({
   ticket_get: { description: '读取执行者任务上的任务单（意见、状态、轮次、提议、历史）。每次改动都在 execution_events 里留有 ticket.* 事件。', parameters: z.toJSONSchema(jobSchema) },
   ticket_open: { description: '宿主：在执行者任务上开任务单，一个任务一张。exportPath 为只读导出的绝对路径，之后每次改动都会重写。可选 artifacts 与 selfChecks，自检项初始为 pending。', parameters: z.toJSONSchema(openSchema) },
   ticket_checks: { description: '宿主：执行者交稿后合并本轮程序检查结果。未通过的阻断项成为或重开意见，通过的核实；执行者曾把同一阻断项自检为 pass 时写入 self_vs_program 对校分歧。observeItemIds 中的观察项失败仅记录在 ticket.checked 事件，不开 must 意见且不阻断进入审阅。全部阻断项通过则进入审阅。', parameters: z.toJSONSchema(checksSchema) },
@@ -415,7 +416,7 @@ export const TICKET_METHODS = {
   ticket_proposal: { description: '人或教练：把一条提议标为 accepted、rejected 或 done，可写说明；运行结束后也可以。普通提议缺省为人；治理提议必须显式声明 by={kind:"person"}，禁止教练或未声明身份者自批。', parameters: z.toJSONSchema(proposalSchema) },
   ticket_close: { description: '宿主：运行结束时关单，通过为 closed，否则为 stopped 并写停止原因。', parameters: z.toJSONSchema(closeSchema) },
   ticket_reopen: { description: '宿主：停下的运行接着跑时，把 stopped 的任务单放回停止前的状态。', parameters: z.toJSONSchema(reopenSchema) },
-};
+});
 
 /** An explicit continue gives the executor another go, so a stopped ticket opens with it; a job without a ticket has nothing to do. */
 export function reopenForContinue(ledger: JobLedger, originSessionId: string, jobId: string): void {

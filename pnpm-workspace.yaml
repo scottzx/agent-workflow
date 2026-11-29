@@ -8,6 +8,7 @@ minimumReleaseAgeExclude:
   - "@1agents/dreammate-network@0.5.0"
   - "@1agents/dreammate-network@0.6.0"
   - "@1agents/dreammate-network@0.8.1"
+  - "@1agents/dreammate-network@0.10.0"
   - "@openclaw/fs-safe@0.18.1"
   - "@openclaw/fs-safe-darwin-arm64@0.18.1"
   - "@openclaw/fs-safe-darwin-x64@0.18.1"
