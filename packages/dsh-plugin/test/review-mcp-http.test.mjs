@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import {
+  __resetLightNodeCache,
+  __setLightNodeProbe,
   isHttpMcpAgent,
   resolveLightNode,
   ReviewHandBack,
@@ -93,7 +96,7 @@ test('review MCP HTTP endpoint speaks JSON-RPC: initialize, notifications, ping,
   assert.deepEqual(init.json.result.serverInfo, { name: 'oneagents-review', version: '1.0.0' });
 
   const initDefault = await send({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} });
-  assert.equal(initDefault.json.result.protocolVersion, '2025-03-26');
+  assert.equal(initDefault.json.result.protocolVersion, '2025-06-18');
 
   const notified = await send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   assert.equal(notified.status, 202);
@@ -104,7 +107,7 @@ test('review MCP HTTP endpoint speaks JSON-RPC: initialize, notifications, ping,
 
   const discover = await send({ jsonrpc: '2.0', id: 4, method: 'server/discover', params: { query: 'oneagents-review' } });
   assert.equal(discover.status, 200, 'server/discover must not 500');
-  assert.deepEqual(discover.json, { jsonrpc: '2.0', id: 4, error: { code: -32601, message: 'Method not found' } });
+  assert.deepEqual(discover.json, { jsonrpc: '2.0', id: 4, error: { code: -32601, message: 'Method not found: server/discover' } });
 
   const listed = await send({ jsonrpc: '2.0', id: 5, method: 'tools/list' });
   assert.equal(listed.json.result.tools.length, 8);
@@ -166,9 +169,9 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   assert.match(hostRejected.json.result.content[0].text, /gateway rejected/);
 });
 
-test('mcpServer routes HTTP-capable agents (and profiles) to the in-process endpoint', async t => {
+test('mcpServer routes only exact built-in agents to the in-process HTTP endpoint', async t => {
   const { review, token } = await openReview(t);
-  for (const agent of ['antigravity', 'agy', 'agy2', 'claude', 'codex', 'claude-work', 'codex-2']) {
+  for (const agent of ['antigravity', 'agy', 'claude', 'codex']) {
     const server = review.mcpServer(SESSION, ORIGIN, { agent });
     assert.equal(server.type, 'http', `${agent} should use HTTP`);
     assert.equal(server.name, 'oneagents-review');
@@ -178,8 +181,9 @@ test('mcpServer routes HTTP-capable agents (and profiles) to the in-process endp
       { name: 'X-Oneagents-Session', value: SESSION },
     ]);
   }
-  for (const agent of ['gemini', 'grok', 'unknown-agent', 'cursor', undefined]) {
-    assert.equal(isHttpMcpAgent(agent), false);
+  // Aliases are never guessed into HTTP: they would fail the ACP handshake.
+  for (const agent of ['agy2', 'claude-work', 'codex-2', 'codex-temp', 'gemini', 'grok', 'unknown-agent', 'cursor', undefined]) {
+    assert.equal(isHttpMcpAgent(agent), false, `${agent} must not be treated as HTTP`);
   }
 });
 
@@ -219,15 +223,163 @@ test('ONEAGENTS_REVIEW_MCP_TRANSPORT and explicit options override agent dispatc
   }
 });
 
-test('DSH_ACP_NODE overrides the stdio launcher', async t => {
+test('M2: capability negotiation and the explicit allowlist decide auto dispatch', async t => {
+  const { review } = await openReview(t);
+  __resetLightNodeCache();
+  const previous = process.env.ONEAGENTS_REVIEW_MCP_HTTP_AGENTS;
+  try {
+    // Aliases with no advertised capability stay on stdio; only exact built-ins go HTTP.
+    for (const agent of ['codex-temp', 'claude-work', 'agy2', 'codex-2']) {
+      assert.equal('type' in review.mcpServer(SESSION, ORIGIN, { agent }), false, `${agent} must default to stdio`);
+    }
+    for (const agent of ['claude', 'codex', 'agy', 'antigravity']) {
+      assert.equal(review.mcpServer(SESSION, ORIGIN, { agent }).type, 'http', `${agent} must default to HTTP`);
+    }
+
+    // An explicit capability false forces stdio even for built-in agents (never send HTTP when unsupported).
+    for (const agent of ['claude', 'codex', 'agy']) {
+      assert.equal('type' in review.mcpServer(SESSION, ORIGIN, { agent, mcpCapabilities: { http: false } }), false,
+        `${agent} with http:false must be stdio`);
+    }
+
+    // An explicit capability true selects HTTP for any agent id, even unknown aliases.
+    for (const agent of ['gemini', 'codex-temp', undefined]) {
+      assert.equal(review.mcpServer(SESSION, ORIGIN, { agent, mcpCapabilities: { http: true } }).type, 'http',
+        `${agent} with http:true must be HTTP`);
+    }
+
+    // The explicit allowlist enables a known custom profile, but an explicit false still wins.
+    process.env.ONEAGENTS_REVIEW_MCP_HTTP_AGENTS = 'agy2';
+    assert.equal(isHttpMcpAgent('agy2'), true);
+    assert.equal(review.mcpServer(SESSION, ORIGIN, { agent: 'agy2' }).type, 'http');
+    assert.equal('type' in review.mcpServer(SESSION, ORIGIN, { agent: 'agy2', mcpCapabilities: { http: false } }), false);
+  } finally {
+    if (previous === undefined) delete process.env.ONEAGENTS_REVIEW_MCP_HTTP_AGENTS;
+    else process.env.ONEAGENTS_REVIEW_MCP_HTTP_AGENTS = previous;
+  }
+});
+
+test('DSH_ACP_NODE overrides the stdio launcher and uses the safe probe for electron', async t => {
   const { review } = await openReview(t);
   const previous = process.env.DSH_ACP_NODE;
   try {
     process.env.DSH_ACP_NODE = '/custom/light/node';
+    // A confirmed plain node is not Electron.
+    __setLightNodeProbe(() => '22.13.0');
     assert.deepEqual(resolveLightNode(), { command: '/custom/light/node', electron: false });
     assert.equal(review.mcpServer(SESSION, ORIGIN, { agent: 'gemini' }).command, '/custom/light/node');
+    // An Electron shell (probe prints "electron") stays conservative.
+    __setLightNodeProbe(() => 'electron');
+    assert.deepEqual(resolveLightNode(), { command: '/custom/light/node', electron: true });
+    // A failed probe also stays conservative.
+    __setLightNodeProbe(() => undefined);
+    assert.deepEqual(resolveLightNode(), { command: '/custom/light/node', electron: true });
   } finally {
+    __setLightNodeProbe(undefined);
+    __resetLightNodeCache();
     if (previous === undefined) delete process.env.DSH_ACP_NODE;
     else process.env.DSH_ACP_NODE = previous;
   }
+});
+
+/** Create a fake executable named `node` in a fresh temp dir and return { root, binDir, candidate }. */
+function makeFakeNode(prefix) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const binDir = join(root, 'bin');
+  mkdirSync(binDir);
+  const candidate = join(binDir, process.platform === 'win32' ? 'node.exe' : 'node');
+  writeFileSync(candidate, '#!/bin/sh\nexit 0\n');
+  chmodSync(candidate, 0o755);
+  return { root, binDir, candidate };
+}
+
+test('resolveLightNode rejects an Electron candidate and falls back to execPath with ELECTRON_RUN_AS_NODE', async () => {
+  const { root, binDir } = makeFakeNode('review-node-electron-');
+  const previousPath = process.env.PATH;
+  const previousOverride = process.env.DSH_ACP_NODE;
+  try {
+    delete process.env.DSH_ACP_NODE;
+    process.env.PATH = binDir;
+    __resetLightNodeCache();
+    __setLightNodeProbe(() => 'electron');
+    const node = resolveLightNode();
+    assert.equal(node.command, process.execPath, 'an Electron shell on PATH must be skipped');
+    assert.equal(node.electron, true);
+    // Even though process.execPath does not contain .app/Contents/MacOS/, ELECTRON_RUN_AS_NODE must be injected.
+    const review = await ReviewHandBack.open(join(root, 'review.secret'));
+    const server = review.mcpServer(SESSION, ORIGIN, { transport: 'stdio' });
+    const env = Object.fromEntries(server.env.map(item => [item.name, item.value]));
+    assert.equal(env.ELECTRON_RUN_AS_NODE, '1', 'execPath fallback must always set ELECTRON_RUN_AS_NODE=1');
+  } finally {
+    __setLightNodeProbe(undefined);
+    __resetLightNodeCache();
+    process.env.PATH = previousPath;
+    if (previousOverride === undefined) delete process.env.DSH_ACP_NODE;
+    else process.env.DSH_ACP_NODE = previousOverride;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveLightNode rejects a Node below 22.13.0', async () => {
+  const { root, binDir } = makeFakeNode('review-node-old-');
+  const previousPath = process.env.PATH;
+  const previousOverride = process.env.DSH_ACP_NODE;
+  try {
+    delete process.env.DSH_ACP_NODE;
+    process.env.PATH = binDir;
+    __resetLightNodeCache();
+    __setLightNodeProbe(() => '22.12.9');
+    const node = resolveLightNode();
+    assert.equal(node.command, process.execPath, 'a too-old node must be skipped');
+    assert.equal(node.electron, true);
+  } finally {
+    __setLightNodeProbe(undefined);
+    __resetLightNodeCache();
+    process.env.PATH = previousPath;
+    if (previousOverride === undefined) delete process.env.DSH_ACP_NODE;
+    else process.env.DSH_ACP_NODE = previousOverride;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveLightNode accepts a modern non-Electron Node candidate', async () => {
+  const { root, binDir, candidate } = makeFakeNode('review-node-modern-');
+  const previousPath = process.env.PATH;
+  const previousOverride = process.env.DSH_ACP_NODE;
+  try {
+    delete process.env.DSH_ACP_NODE;
+    process.env.PATH = binDir;
+    __resetLightNodeCache();
+    __setLightNodeProbe(() => '22.13.0');
+    assert.deepEqual(resolveLightNode(), { command: candidate, electron: false });
+  } finally {
+    __setLightNodeProbe(undefined);
+    __resetLightNodeCache();
+    process.env.PATH = previousPath;
+    if (previousOverride === undefined) delete process.env.DSH_ACP_NODE;
+    else process.env.DSH_ACP_NODE = previousOverride;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('review MCP HTTP endpoint handles protocol boundaries', async t => {
+  const { review, token } = await openReview(t);
+  const { handler } = makeHandler(review);
+  const send = body => invoke(handler, { headers: authHeaders(token), body });
+
+  // Malformed JSON and an empty body are both 400.
+  assert.equal((await send('{not-json')).status, 400);
+  assert.equal((await send('')).status, 400);
+
+  // tools/call with missing params is an invalid-params JSON-RPC error, not a crash.
+  const missing = await send({ jsonrpc: '2.0', id: 1, method: 'tools/call' });
+  assert.equal(missing.status, 200);
+  assert.equal(missing.json.error.code, -32602);
+
+  // An unsupported protocolVersion negotiates down to the default instead of echoing it.
+  const unknown = await send({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '1999-01-01' } });
+  assert.equal(unknown.json.result.protocolVersion, '2025-06-18');
+  // A supported client version is echoed back unchanged.
+  const supported = await send({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2025-11-25' } });
+  assert.equal(supported.json.result.protocolVersion, '2025-11-25');
 });

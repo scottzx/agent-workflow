@@ -240,7 +240,7 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
       track(mcpRegistry.registerInternal({
         id: 'oneagents-review',
         order: 0,
-        resolve: ({ sessionId, agent }) => (mountedReview.host ? [mountedReview.mcpServer(sessionId, origin, { agent })] : []),
+        resolve: ({ sessionId, agent, mcpCapabilities }) => (mountedReview.host ? [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities })] : []),
       }));
       // bindEffect false: this fiber's single disposer below owns A2A close. A second
       // ctx.effect would race it, because Cordis unloads sibling effects concurrently.

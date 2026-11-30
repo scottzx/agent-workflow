@@ -425,7 +425,10 @@ export class AcpAdapter implements LlmAdapter {
         // initialModeId below still selects an advertised native mode.
         const lifecycle = binding ? 'restore' : 'new';
         const mcpServers = this.mcpServersFor
-          ? await this.mcpServersFor({ sessionId: agent.id, agent: name, cwd, lifecycle })
+          ? await this.mcpServersFor({
+            sessionId: agent.id, agent: name, cwd, lifecycle,
+            ...(link.mcpCapabilities ? { mcpCapabilities: link.mcpCapabilities } : {}),
+          })
           : [];
         this.lifetime.signal.throwIfAborted();
         callerSignal?.throwIfAborted();
