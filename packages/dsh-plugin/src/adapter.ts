@@ -24,6 +24,7 @@ import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRe
 import type { ProcessQuestionInput, ProcessRequestClient, ProcessRequestView } from './process-requests.js';
 import { AgentSessionSettings, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
 import { isForwardableSource, selectPromptInput, sourceOf } from './prompt-input.js';
+import type { AcpMcpSessionContext } from './mcp-registry.js';
 
 // Owned by dsh-sandbox-policy, which this plugin does not link: the last logged sandbox/mode switch, or null.
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -163,8 +164,8 @@ export class AcpAdapter implements LlmAdapter {
   private output = new Map<string, (update: SessionUpdate) => void>();
   private lifetime = new AbortController();
   private readonly sessionSettings: AgentSessionSettings;
-  /** MCP servers offered when a session is created or restored, such as the A2A hand-back tool. */
-  mcpServersFor?: (sessionId: string) => McpServer[];
+  /** MCP servers offered when a session is created or restored, aggregated from built-in and plugin providers. */
+  mcpServersFor?: (context: AcpMcpSessionContext) => McpServer[] | Promise<McpServer[]>;
   constructor(private ctx: Context, private config: Config, private readonly diagnostics?: DiagnosticLog, private readonly processRequests?: ProcessRequestClient) {
     this.state = new State(config.stateDirectory);
     this.sessionSettings = new AgentSessionSettings(config.stateDirectory);
@@ -422,7 +423,12 @@ export class AcpAdapter implements LlmAdapter {
         // sent. Mode and reasoning effort come from ACP 设置: session/set_mode,
         // session/set_config_option, or the settings kept by a native import.
         // initialModeId below still selects an advertised native mode.
-        const mcpServers = this.mcpServersFor?.(agent.id) ?? [];
+        const lifecycle = binding ? 'restore' : 'new';
+        const mcpServers = this.mcpServersFor
+          ? await this.mcpServersFor({ sessionId: agent.id, agent: name, cwd, lifecycle })
+          : [];
+        this.lifetime.signal.throwIfAborted();
+        callerSignal?.throwIfAborted();
         const params: NewSessionRequest = { cwd, mcpServers, ...(capacityId ? { _meta: { '1agents': { capacityId } } } : {}) };
         const admit = <T>(request: () => Promise<T>): Promise<T> => capacityId
           ? requestWhenAdmitted({

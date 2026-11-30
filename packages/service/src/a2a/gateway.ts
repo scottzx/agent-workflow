@@ -561,6 +561,12 @@ export class RemoteAgentGateway {
     const report = this.state.reportReviews?.[attempt.attemptId];
     const pendingRequests = this.activePendingProcessRequests(view.jobId, attempt.attemptId, attempt.executionStatus);
     const latestPending = pendingRequests[0];
+    const canAnswerLatest = Boolean(
+      latestPending
+      && latestPending.status === 'pending'
+      && latestPending.attemptId === attempt.attemptId
+      && !['completed', 'failed', 'canceled', 'rejected'].includes(attempt.executionStatus),
+    );
     return { ...view, ...(delivery ? { deliveryProgress: deliveryProgress(delivery) } : {}),
       ...(this.state.artifactSpaceRefusals?.[jobId] ? { artifactSpaceRefusal: this.state.artifactSpaceRefusals[jobId] } : {}),
       ...(report ? { reportProgress: { stage: report.stage, phase: report.phase, reportPath: report.reportPath, fileCheck: report.fileCheck, humanReview: report.humanReviews.at(-1) } } : {}),
@@ -570,7 +576,7 @@ export class RemoteAgentGateway {
       resultSummary: view.result?.resultSummary, artifactLinks: view.result?.artifactLinks ?? [],
       resultDigest: view.result?.resultDigest, resultRevision: view.result?.resultRevision ?? view.resultRevision,
       pendingProcessRequestCount: pendingRequests.length,
-      ...(latestPending ? { pendingApprovalId: latestPending.requestId, pendingProcessRequest: { ...structuredClone(latestPending), canAnswer: true } } : {}),
+      ...(latestPending ? { pendingApprovalId: latestPending.requestId, pendingProcessRequest: { ...structuredClone(latestPending), canAnswer: canAnswerLatest } } : {}),
       ...(options?.delegationMirror ? { delegationMirror: this.delegationMirrorOf(view, attempt, raw?.taskId, latestPending?.requestId) } : {}),
       ...(raw ? { remote: raw.remote, taskId: raw.taskId, contextId: raw.contextId,
         sessionId: Task.fromJSON(raw.task).metadata?.['1agents']?.sessionId,
