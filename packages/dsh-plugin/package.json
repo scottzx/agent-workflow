@@ -75,10 +75,10 @@
     "dsh-zod": "npm:zod@4.4.3"
   },
   "devDependencies": {
-    "@types/node": "^22.10.2",
-    "@types/ws": "^8.5.14",
+    "@types/node": "^26.6.6",
+    "@types/ws": "^8.18.2",
     "esbuild": "^0.28.2",
-    "typescript": "^5.7.2"
+    "typescript": "^6.0.2"
   },
   "homepage": "https://scottzx.github.io/agent-workflow/",
   "bugs": {
