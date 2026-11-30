@@ -329,6 +329,11 @@ export async function runRoundDag(options: RunRoundDagOptions): Promise<RoundDag
       };
       try {
         if (!handler) {
+          if (node.type === 'qa_rubric_observe') {
+            // An unregistered observe handler is a non-blocking skip, never a hard failure.
+            settle({ round: options.round, nodeId: node.id, inputDigest, status: 'skipped', startedAt, finishedAt: now().toISOString(), skipReason: 'no_observe_handler' });
+            return;
+          }
           settle({ round: options.round, nodeId: node.id, inputDigest, status: 'failed', startedAt, finishedAt: now().toISOString(), error: `no handler for ${node.id}`, blockingFailure: true });
           return;
         }
@@ -351,7 +356,8 @@ export async function runRoundDag(options: RunRoundDagOptions): Promise<RoundDag
           round: options.round, nodeId: node.id, inputDigest, status, startedAt, finishedAt: now().toISOString(),
           ...(finalOutput !== undefined ? { output: finalOutput } : {}),
           ...(result.error ? { error: result.error } : {}),
-          ...(status === 'failed' ? { blockingFailure: true } : {}),
+          // Observe-only nodes never carry a blocking failure, even when their handler reports failed.
+          ...(status === 'failed' && node.type !== 'qa_rubric_observe' ? { blockingFailure: true } : {}),
         };
         if (status === 'failed' && node.type === 'program_check' && typeof result.bounceFeedback === 'string' && result.bounceFeedback.trim()) {
           bounceByNode.set(node.id, result.bounceFeedback);
@@ -359,6 +365,11 @@ export async function runRoundDag(options: RunRoundDagOptions): Promise<RoundDag
         settle(record);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (node.type === 'qa_rubric_observe') {
+          // A throwing observe handler must never abort the round or block the human gate.
+          settle({ round: options.round, nodeId: node.id, inputDigest, status: 'failed', startedAt, finishedAt: now().toISOString(), error: message });
+          return;
+        }
         settle({ round: options.round, nodeId: node.id, inputDigest, status: 'failed', startedAt, finishedAt: now().toISOString(), error: message, blockingFailure: true });
         await save();
         throw error;
@@ -368,8 +379,11 @@ export async function runRoundDag(options: RunRoundDagOptions): Promise<RoundDag
   }
 
   const records = nodes.map(node => done.get(node.id)!);
-  const blocked = records.some(record => record.blockingFailure === true || record.status === 'failed');
-  const checksPassed = records.every(record => record.status === 'completed' && !record.blockingFailure);
+  // `qa_rubric_observe` is strictly observe-only: its own failed/skipped status never counts
+  // toward `blocked` or `checksPassed`, so it can never block the human gate.
+  const blockingRecords = records.filter((record, index) => nodes[index]!.type !== 'qa_rubric_observe');
+  const blocked = blockingRecords.some(record => record.blockingFailure === true || record.status === 'failed');
+  const checksPassed = blockingRecords.every(record => record.status === 'completed' && !record.blockingFailure);
   const bounceFeedbackList = nodes
     .map(node => bounceByNode.get(node.id))
     .filter((feedback): feedback is string => Boolean(feedback));

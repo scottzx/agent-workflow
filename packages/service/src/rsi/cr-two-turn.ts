@@ -101,7 +101,21 @@ function splitH2Sections(markdown: string): H2Section[] {
     const heading = /^##(?!#)\s+(.+?)\s*$/.exec(line);
     if (heading) {
       flush();
-      current = { title: heading[1]!.trim(), lines: [] };
+      const raw = heading[1]!.trim();
+      const label = canonicalLabel(raw);
+      const inlineBody: string[] = [];
+      let title = raw;
+      if (label) {
+        // Support inline section bodies such as `## VERDICT: PASS` / `## MUST: 无` by peeling the
+        // content after the first colon into the section body (the label keeps its canonical form).
+        const inline = /^([^:：]+)[:：]\s*(.*)$/.exec(raw);
+        if (inline && canonicalLabel(inline[1]!.trim()) === label) {
+          title = inline[1]!.trim();
+          const rest = inline[2]!.trim();
+          if (rest) inlineBody.push(rest);
+        }
+      }
+      current = { title, lines: inlineBody };
       continue;
     }
     if (current) current.lines.push(line);
@@ -132,8 +146,11 @@ function isClearPhrase(value: string): boolean {
 }
 
 function mustBodyIsClear(body: string): boolean {
-  const lines = stripFences(body).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  if (!lines.length) return true;
+  // Do NOT strip fences here: a real blocker hidden inside a fenced block must stay visible to the
+  // gate (stripping would fail-open). Any fence marker or fenced line is itself a non-clear phrase,
+  // so it fails closed. A blank `## MUST` is not a positive "no blocker" statement either.
+  const lines = body.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (!lines.length) return false;
   return lines.every(line => isClearPhrase(normalizeMustLine(line)));
 }
 
@@ -214,8 +231,13 @@ export function buildRubricObserveFollowUpPrompt(options: { rubricPath?: string 
 
 const BEARER_TOKEN = /(\bbearer\s+)[A-Za-z0-9._~+/=-]+/gi;
 const AUTH_HEADER = /(\bauthorization\s*[:=]\s*)([^\r\n]+)/gi;
+// Sensitive keys may carry arbitrary prefixes/suffixes (`access_token`, `GITHUB_TOKEN`,
+// `AWS_SECRET_ACCESS_KEY`, `db_password`, `client_secret`, ...), so match the keyword anywhere
+// inside a run of key characters instead of relying on a word boundary. The value may contain
+// spaces and runs to the end of the line or the next `,`/`;` separator, so a multi-word secret
+// such as `password=my secret NNN` is fully redacted instead of leaking `secret NNN`.
 const SENSITIVE_KEY_VALUE =
-  /(\b(?:token|secret|password|passwd|pwd|cookie|api[_-]?key|access[_-]?key|private[_-]?key)\b\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi;
+  /([A-Za-z0-9_.-]*(?:token|secret|password|passwd|pwd|api[-_]?key|access[-_]?key|private[-_]?key|cookie)[A-Za-z0-9_.-]*[ \t]*[:=][ \t]*)("[^"]*"|'[^']*'|[^\r\n,;]+)/gi;
 
 /** Deterministic redaction: every sensitive key/value and bearer credential becomes `[REDACTED]`. */
 function redactSecrets(text: string): string {

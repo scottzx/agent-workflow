@@ -243,3 +243,164 @@ test('the tracked pr-delivery workflow loads rubric_observe as observe-only and 
   assert.equal(calls.includes('ready_for_human'), true);
   assert.equal(result.blocked, false);
 });
+
+test('sanitizeBounceLog redacts prefixed credential keys and multi-word secret values', () => {
+  const dirty = [
+    'access_token=plainaccess123',
+    'refresh_token: plainrefresh456',
+    'GITHUB_TOKEN=plaingithub789',
+    'AWS_SECRET_ACCESS_KEY=plainaws000',
+    'client_secret=plainclient111',
+    'db_password= plaindb222',
+    'api_token=plainapi333',
+    'password=my secret NNN',
+    'Authorization: Bearer plainbearer444',
+    'normal tail line',
+  ].join('\n');
+  const clean = sanitizeBounceLog(dirty);
+  for (const leaked of [
+    'plainaccess123',
+    'plainrefresh456',
+    'plaingithub789',
+    'plainaws000',
+    'plainclient111',
+    'plaindb222',
+    'plainapi333',
+    'my secret NNN',
+    'secret NNN',
+    'plainbearer444',
+  ]) {
+    assert.doesNotMatch(clean, new RegExp(leaked.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), `leaked: ${leaked}`);
+  }
+  assert.match(clean, /\[REDACTED\]/);
+  assert.match(clean, /normal tail line/);
+  // Deterministic.
+  assert.equal(sanitizeBounceLog(dirty), clean);
+});
+
+test('validateCrStage1Gate supports inline `## VERDICT: VALUE` headings and still rejects dual/illegal values', () => {
+  const inlinePass = ['## VERDICT: PASS', '## MUST: 无', '## VERIFIED_CHECKS: - l1-gate exit 0'].join('\n');
+  const ok = validateCrStage1Gate(inlinePass);
+  assert.equal(ok.passed, true);
+  assert.equal(ok.verdict, 'PASS');
+  assert.equal(ok.mustClear, true);
+  assert.equal(ok.verifiedChecksCount, 1);
+
+  const inlineChanges = ['## VERDICT: CHANGES_REQUESTED', '## MUST: 无', '## VERIFIED_CHECKS: - 读了 diff'].join('\n');
+  const c = validateCrStage1Gate(inlineChanges);
+  assert.equal(c.passed, false);
+  assert.equal(c.verdict, 'CHANGES_REQUESTED');
+  assert.match(c.reason ?? '', /verdict_not_pass/);
+
+  const inlineDual = ['## VERDICT: PASS CHANGES_REQUESTED', '## MUST: 无', '## VERIFIED_CHECKS: - x'].join('\n');
+  const d = validateCrStage1Gate(inlineDual);
+  assert.equal(d.passed, false);
+  assert.match(d.reason ?? '', /dual|verdict/i);
+
+  const duplicateInline = ['## VERDICT: PASS', '## VERDICT: CHANGES_REQUESTED', '## MUST: 无', '## VERIFIED_CHECKS: - x'].join('\n');
+  assert.equal(validateCrStage1Gate(duplicateInline).passed, false);
+  assert.match(validateCrStage1Gate(duplicateInline).reason ?? '', /duplicate|verdict/i);
+
+  const illegalInline = ['## VERDICT: LGTM', '## MUST: 无', '## VERIFIED_CHECKS: - x'].join('\n');
+  const illegal = validateCrStage1Gate(illegalInline);
+  assert.equal(illegal.passed, false);
+  assert.equal(illegal.verdict, undefined);
+  assert.match(illegal.reason ?? '', /verdict_value_missing/);
+});
+
+test('validateCrStage1Gate fails closed on fenced blockers and blank `## MUST`', () => {
+  const fencedBlocker = [
+    '## VERDICT',
+    'PASS',
+    '## MUST',
+    '```',
+    '- **[M1]** packages/service/src/x.ts 绕过校验',
+    '```',
+    '## VERIFIED_CHECKS',
+    '- 读了 diff',
+  ].join('\n');
+  const fenced = validateCrStage1Gate(fencedBlocker);
+  assert.equal(fenced.passed, false);
+  assert.equal(fenced.mustClear, false);
+  assert.equal(fenced.reason, 'must_not_clear');
+
+  const blankMust = ['## VERDICT', 'PASS', '## MUST', '', '## VERIFIED_CHECKS', '- 读了 diff'].join('\n');
+  const blank = validateCrStage1Gate(blankMust);
+  assert.equal(blank.passed, false);
+  assert.equal(blank.mustClear, false);
+  assert.equal(blank.reason, 'must_not_clear');
+
+  // A clear-nothing phrase inside a fence is still non-clear because the fence itself is non-clear.
+  const fencedNone = ['## VERDICT', 'PASS', '## MUST', '```', 'none', '```', '## VERIFIED_CHECKS', '- x'].join('\n');
+  const fn = validateCrStage1Gate(fencedNone);
+  assert.equal(fn.passed, false);
+  assert.equal(fn.reason, 'must_not_clear');
+});
+
+function observeGraph() {
+  return graph([
+    { id: 'cross_model_cr', type: 'qa_session_review' },
+    { id: 'rubric_observe', type: 'qa_rubric_observe', dependsOn: ['cross_model_cr'], when: 'cr_passed', continueSessionFrom: 'cross_model_cr' },
+    { id: 'ready_for_human', type: 'ticket_apply_review', dependsOn: ['cross_model_cr'] },
+  ], 'cross_model_cr');
+}
+
+test('qa_rubric_observe is observe-only: handler `failed` never blocks the round or the human gate', async t => {
+  const dir = await tempDir(t);
+  const result = await runRoundDag({
+    workflow: observeGraph(),
+    round: 1,
+    workDirectory: dir,
+    mode: 'formal',
+    handlersById: {
+      cross_model_cr: async () => ({ status: 'completed', crStage1Passed: true }),
+      rubric_observe: async () => ({ status: 'failed', error: 'rubric parse failed' }),
+      ready_for_human: async () => ({ status: 'completed' }),
+    },
+  });
+  const observe = result.records.find(record => record.nodeId === 'rubric_observe');
+  assert.equal(observe?.status, 'failed');
+  assert.notEqual(observe?.blockingFailure, true);
+  assert.equal(result.blocked, false);
+  assert.equal(result.records.find(record => record.nodeId === 'ready_for_human')?.status, 'completed');
+});
+
+test('qa_rubric_observe is observe-only: a throwing handler never aborts runRoundDag or blocks the human gate', async t => {
+  const dir = await tempDir(t);
+  const result = await runRoundDag({
+    workflow: observeGraph(),
+    round: 1,
+    workDirectory: dir,
+    mode: 'formal',
+    handlersById: {
+      cross_model_cr: async () => ({ status: 'completed', crStage1Passed: true }),
+      rubric_observe: async () => { throw new Error('observe exploded'); },
+      ready_for_human: async () => ({ status: 'completed' }),
+    },
+  });
+  const observe = result.records.find(record => record.nodeId === 'rubric_observe');
+  assert.equal(observe?.status, 'failed');
+  assert.notEqual(observe?.blockingFailure, true);
+  assert.match(observe?.error ?? '', /observe exploded/);
+  assert.equal(result.blocked, false);
+  assert.equal(result.records.find(record => record.nodeId === 'ready_for_human')?.status, 'completed');
+});
+
+test('qa_rubric_observe is observe-only: a missing handler records skipped/no_observe_handler and never blocks', async t => {
+  const dir = await tempDir(t);
+  const result = await runRoundDag({
+    workflow: observeGraph(),
+    round: 1,
+    workDirectory: dir,
+    mode: 'formal',
+    handlersById: {
+      cross_model_cr: async () => ({ status: 'completed', crStage1Passed: true }),
+      ready_for_human: async () => ({ status: 'completed' }),
+    },
+  });
+  const observe = result.records.find(record => record.nodeId === 'rubric_observe');
+  assert.equal(observe?.status, 'skipped');
+  assert.equal(observe?.skipReason, 'no_observe_handler');
+  assert.equal(result.blocked, false);
+  assert.equal(result.records.find(record => record.nodeId === 'ready_for_human')?.status, 'completed');
+});
