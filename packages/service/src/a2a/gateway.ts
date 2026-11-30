@@ -359,6 +359,9 @@ function requestedDeliveryMode(field: unknown, declared: DeliveryMode | undefine
   return deliveryModeSchema.parse(field ?? declared);
 }
 
+/** Beyond this size the cold archive is read on demand instead of pinning a full parsed copy in memory. */
+const ARCHIVE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+
 export class RemoteAgentGateway {
   readonly config: Config;
   readonly automation?: A2AAutomation;
@@ -509,7 +512,8 @@ export class RemoteAgentGateway {
       const stat = statSync(this.archiveFile);
       if (this.archiveCache && this.archiveCache.mtimeMs === stat.mtimeMs && this.archiveCache.size === stat.size) return this.archiveCache.data;
       const data = JSON.parse(readFileSync(this.archiveFile, 'utf8'));
-      this.archiveCache = { mtimeMs: stat.mtimeMs, size: stat.size, data };
+      // A large archive must not pin a full parsed copy in memory: read it on demand and drop the cache.
+      this.archiveCache = stat.size <= ARCHIVE_CACHE_MAX_BYTES ? { mtimeMs: stat.mtimeMs, size: stat.size, data } : undefined;
       return data;
     } catch { return undefined; }
   }
@@ -1607,14 +1611,19 @@ export class RemoteAgentGateway {
     };
     try {
       if (existsSync(this.archiveFile)) {
-        existing = JSON.parse(readFileSync(this.archiveFile, "utf8"));
+        const parsed = JSON.parse(readFileSync(this.archiveFile, "utf8"));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid gateway archive file');
+        existing = parsed;
         existing.jobs ??= [];
         existing.notices ??= [];
         existing.cancellations ??= {};
         existing.pptRuns ??= {};
         existing.reportRuns ??= {};
       }
-    } catch {}
+    } catch (error) {
+      // Fail-closed: an existing archive we cannot parse must never be silently replaced with a fresh object.
+      throw new Error(`Cannot extend gateway archive: ${error instanceof Error ? error.message : String(error)}`);
+    }
 
     const jobKeys = new Set(existing.jobs.map(j => `${j.remote}:${j.taskId}:${j.originSessionId}`));
     for (const j of data.jobs) {
@@ -1657,8 +1666,8 @@ export class RemoteAgentGateway {
     existing.archivedAt = new Date(this.now()).toISOString();
 
     atomicJson(this.archiveFile, existing);
-    // Refresh the read-through cache to what we just wrote, keyed by the new file identity.
-    try { const stat = statSync(this.archiveFile); this.archiveCache = { mtimeMs: stat.mtimeMs, size: stat.size, data: existing }; }
+    // Refresh the read-through cache to what we just wrote, keyed by the new file identity (unless oversized).
+    try { const stat = statSync(this.archiveFile); this.archiveCache = stat.size <= ARCHIVE_CACHE_MAX_BYTES ? { mtimeMs: stat.mtimeMs, size: stat.size, data: existing } : undefined; }
     catch { this.archiveCache = undefined; }
   }
 
@@ -1767,7 +1776,8 @@ export class RemoteAgentGateway {
       for (const job of this.state.jobs) if (job.ledgerJobId && activeCancellationTaskIds.has(job.ledgerJobId)) protectedLedgerJobIds.add(job.ledgerJobId);
     }
 
-    const ledgerCold = this.ledger.archiveCold(cutoffIso, { protectedJobIds: protectedLedgerJobIds });
+    // Phase 1: plan only. Nothing is mutated or persisted until the archive file is durable.
+    const ledgerPlan = this.ledger.planColdArchive(cutoffIso, { protectedJobIds: protectedLedgerJobIds });
 
     const remainingProcessRequests: ProcessRequest[] = [];
     const coldProcessRequests: ProcessRequest[] = [];
@@ -1791,25 +1801,37 @@ export class RemoteAgentGateway {
       archivedCancellations: Object.keys(coldCancellations).length,
       archivedPptRuns: Object.keys(coldPptRuns).length,
       archivedReportRuns: Object.keys(coldReportRuns).length,
-      archivedLedgerJobs: ledgerCold.jobIds.length,
-      archivedLedgerAttempts: Object.keys(ledgerCold.attempts).length,
-      archivedLedgerEvents: ledgerCold.events.length,
+      archivedLedgerJobs: ledgerPlan.jobIds.length,
+      archivedLedgerAttempts: Object.keys(ledgerPlan.attempts).length,
+      archivedLedgerEvents: ledgerPlan.events.length,
       archivedProcessRequests: coldProcessRequests.length,
       archivedExecutionNotices: coldExecutionNotices.length,
     };
 
     const anyCold = coldJobs.length || coldNotices.length || Object.keys(coldCancellations).length || Object.keys(coldPptRuns).length
-      || Object.keys(coldReportRuns).length || ledgerCold.jobIds.length || ledgerCold.trimmedAttempts
+      || Object.keys(coldReportRuns).length || ledgerPlan.jobIds.length
       || coldProcessRequests.length || coldExecutionNotices.length;
     if (anyCold) {
-      this.writeArchive({
-        jobs: coldJobs, notices: coldNotices, cancellations: coldCancellations, pptRuns: coldPptRuns, reportRuns: coldReportRuns,
-        ...(Object.keys(ledgerCold.jobs).length ? { ledgerJobs: ledgerCold.jobs } : {}),
-        ...(Object.keys(ledgerCold.attempts).length ? { ledgerAttempts: ledgerCold.attempts } : {}),
-        ...(ledgerCold.events.length ? { ledgerEvents: ledgerCold.events } : {}),
-        ...(coldProcessRequests.length ? { processRequests: coldProcessRequests } : {}),
-        ...(coldExecutionNotices.length ? { executionNotices: coldExecutionNotices } : {}),
-      });
+      try {
+        // Phase 2: durably extend the archive file first (fail-closed if it cannot be parsed or written).
+        this.writeArchive({
+          jobs: coldJobs, notices: coldNotices, cancellations: coldCancellations, pptRuns: coldPptRuns, reportRuns: coldReportRuns,
+          ...(Object.keys(ledgerPlan.jobs).length ? { ledgerJobs: ledgerPlan.jobs } : {}),
+          ...(Object.keys(ledgerPlan.attempts).length ? { ledgerAttempts: ledgerPlan.attempts } : {}),
+          ...(ledgerPlan.events.length ? { ledgerEvents: ledgerPlan.events } : {}),
+          ...(coldProcessRequests.length ? { processRequests: coldProcessRequests } : {}),
+          ...(coldExecutionNotices.length ? { executionNotices: coldExecutionNotices } : {}),
+        });
+      } catch {
+        // The archive could not be durably extended (corrupt/read-only file): keep every hot record intact and
+        // skip this pass rather than deleting facts that were never saved.
+        return {
+          archivedJobs: 0, archivedNotices: 0, archivedCancellations: 0, archivedPptRuns: 0, archivedReportRuns: 0,
+          archivedLedgerJobs: 0, archivedLedgerAttempts: 0, archivedLedgerEvents: 0, archivedProcessRequests: 0, archivedExecutionNotices: 0,
+        };
+      }
+      // Phase 3: only now that the archive is durable, drop the hot copies. `commitColdArchive` persists the
+      // ledger; when no ledger job moved, persist the gateway arrays ourselves.
       this.state.jobs = remainingJobs;
       this.state.notices = remainingNotices;
       this.state.executionCancellations = remainingCancellations;
@@ -1817,7 +1839,7 @@ export class RemoteAgentGateway {
       this.state.reportReviews = remainingReportRuns;
       this.state.processRequests = remainingProcessRequests;
       this.state.executionNotices = remainingExecutionNotices;
-      this.save();
+      if (ledgerPlan.jobIds.length) this.ledger.commitColdArchive(ledgerPlan.jobIds); else this.save();
     }
 
     return archivedCount;
@@ -2018,7 +2040,9 @@ export class RemoteAgentGateway {
     try {
       const archive = this.readArchive();
       if (archive && Array.isArray(archive.jobs)) {
-        return archive.jobs.find((value: Job) => value.remote === params.remote && value.taskId === params.taskId && value.originSessionId === params.originSessionId);
+        const job = archive.jobs.find((value: Job) => value.remote === params.remote && value.taskId === params.taskId && value.originSessionId === params.originSessionId);
+        // Never hand out the mutable cache reference: a caller (or update()) must not poison the parsed archive.
+        return job ? structuredClone(job) : undefined;
       }
     } catch {}
     return undefined;
@@ -2081,6 +2105,8 @@ export class RemoteAgentGateway {
     const meta = task.metadata?.['1agents'] as { sessionId?: unknown } | undefined;
     if (typeof meta?.sessionId === 'string' && meta.sessionId && meta.sessionId !== job.sessionId) { job.sessionId = meta.sessionId; dirty = true; }
     const state = taskState(job);
+    // A job that has just entered a terminal state has nothing left to back off for.
+    if (terminal.has(state)) this.refreshBackoff.delete(this.jobRefreshKey(job));
     if (actionable.has(state)) {
       const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
       const failure = failureOf(task);
@@ -2094,9 +2120,13 @@ export class RemoteAgentGateway {
     }
     if (job.attemptId) {
       const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}) };
-      if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
-        { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed);
-      else this.ledger.observe(job.attemptId, observed);
+      let persisted = false;
+      if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') { this.ledger.accept(job.attemptId,
+        { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed); persisted = true; }
+      else persisted = this.ledger.observe(job.attemptId, observed).persisted;
+      // The task snapshot may change without any core attempt fact changing (so `observe` skipped its write).
+      // Persist gateway.json here so a restart cannot roll the job back to the pre-poll snapshot.
+      if (dirty && !persisted) this.save();
     } else if (dirty) this.save();
     if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
     try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
@@ -2544,7 +2574,16 @@ export class RemoteAgentGateway {
       return this.view(raw);
     }
     if (method === 'remote_agent_get' || method === 'remote_agent_cancel') {
-      const job = this.job(taskSchema.parse(params));
+      const input = taskSchema.parse(params);
+      const job = this.state.jobs.find(value => value.remote === input.remote && value.taskId === input.taskId && value.originSessionId === input.originSessionId);
+      if (!job) {
+        // An archived job is a terminal cold record. Serve a read-only projection directly: refreshing,
+        // observing or updating it would touch attempt facts that no longer live in the hot ledger (and would
+        // crash on `Attempt not found`), and there is nothing to cancel on a finished task.
+        const archived = this.findArchivedJob(input);
+        if (!archived) throw new Error('Task not found for this origin session');
+        return this.view(archived);
+      }
       this.resetRefreshBackoff(job);
       if (method === 'remote_agent_cancel') {
         if (job.attemptId) this.ledger.requestCancellation(job.attemptId);

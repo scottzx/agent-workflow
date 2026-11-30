@@ -14,6 +14,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, wr
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { Task } from '@a2a-js/sdk';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import { RemoteAgentGateway } from '../src/a2a/gateway.js';
 import { SessionDelivery } from '../src/a2a/session-delivery.js';
@@ -153,9 +154,12 @@ test('ledger archiveCold(): keeps request keys replayable and serves archived jo
   ledger.markDispatching(withoutRequest.attempt.attemptId);
   ledger.accept(withoutRequest.attempt.attemptId, { taskId: 'run-b' }, { executionStatus: 'completed', resultSummary: 'cold' });
   const future = iso(Date.now() + 10 * 365 * 24 * 3600 * 1000);
-  const archived = ledger.archiveCold(future, {});
-  assert.ok(archived.jobIds.includes(withoutRequest.job.jobId), 'an unreferenced terminal job moves cold');
-  assert.ok(!archived.jobIds.includes(withRequest.job.jobId), 'a request-referenced job stays hot so replay works');
+  // Two-phase archiving: plan then commit. The plan is pure (no mutation), so the caller can write the
+  // archive first and only then drop the hot copies.
+  const plan = ledger.planColdArchive(future, {});
+  assert.ok(plan.jobIds.includes(withoutRequest.job.jobId), 'an unreferenced terminal job is planned cold');
+  assert.ok(!plan.jobIds.includes(withRequest.job.jobId), 'a request-referenced job stays hot so replay works');
+  ledger.commitColdArchive(plan.jobIds);
   assert.ok(Object.keys(ledger.snapshot().requests).length >= 1, 'requests are never deleted');
   const replay = ledger.replay({ ...input, clientRequestId: 'keep-ref' });
   assert.equal(replay?.idempotent, true);
@@ -289,4 +293,161 @@ test('session delivery: an admitted delivery drops its body but keeps textSha256
   assert.equal(target.text, '');
   assert.equal(target.textSha256, sha256(body));
   assert.throws(() => sessions.enqueueTarget({ targetKey: 'sub:1', host: 'dsh', sessionId: 'sess-target', messageId: 'msg-target', text: 'other body' }), /different content/);
+});
+
+// A minimal, old, terminal ledger job/attempt pair reused by the M1/M2 gateway tests.
+function terminalLedgerState(sourceId: string): LedgerState {
+  const old = iso(Date.now() - 10 * 24 * 3600 * 1000);
+  return {
+    version: 1, sourceId,
+    jobs: { 'job-old': { sourceId, jobId: 'job-old', originSessionId: 'sess-old', accessScopeRef: 'sess-old', originKind: 'session',
+      originRef: 'sess-old', targetId: 'target-1', currentAttemptId: 'att-old', executionStatus: 'completed', inFlightAttemptIds: [],
+      unresolvedAttemptIds: [], jobVersion: 1, createdAt: old, updatedAt: old, provenance: 'native' } },
+    attempts: { 'att-old': { attemptId: 'att-old', jobId: 'job-old', operation: 'submit', requestDigest: '', targetId: 'target-1',
+      provider: 'a2a', targetSnapshot: { targetId: 'target-1' }, input: {}, submissionStatus: 'accepted', executionStatus: 'completed',
+      stale: false, createdAt: old, updatedAt: old,
+      result: { attemptId: 'att-old', resultSummary: 'archived-done', artifactLinks: [], resultAvailable: true, observedAt: old,
+        resultDigest: 'e'.repeat(64), resultRevision: 'result-1' } } },
+    requests: {}, events: [{ eventId: 'ev-old', sourceId, sequence: 1, jobId: 'job-old', jobVersion: 1, type: 'job.created', observedAt: old }],
+    nextSequence: 2, acceptances: {}, tickets: {}, handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [],
+  };
+}
+function terminalGatewayJob() {
+  const old = iso(Date.now() - 10 * 24 * 3600 * 1000);
+  return { remote: 'test-remote', originSessionId: 'sess-old', taskId: 'task-old', contextId: 'ctx-old', cwd: '/workspace',
+    ledgerJobId: 'job-old', attemptId: 'att-old',
+    task: { id: 'task-old', contextId: 'ctx-old', status: { state: 'TASK_STATE_COMPLETED' } }, checkedAt: old, closedAt: old };
+}
+
+// ⑦ (M1) ---------------------------------------------------------------------------------------------------
+test('M1: a corrupt archive fails cold archiving closed, keeping every hot ledger and gateway.json record', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'a2a-archive-fail-'));
+  try {
+    const now = Date.now(), stateFile = path.join(dir, 'gateway.json'), archiveFile = path.join(dir, 'gateway-archive.json');
+    writeFileSync(stateFile, JSON.stringify({ version: 2, jobs: [terminalGatewayJob()], notices: [], ledger: terminalLedgerState('src-m1') }), 'utf8');
+    // A pre-existing but corrupt archive: parsing it must fail closed, never be overwritten with `{}`.
+    writeFileSync(archiveFile, '{ this is not valid json', 'utf8');
+    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
+    try {
+      const onDisk = JSON.parse(readFileSync(stateFile, 'utf8'));
+      assert.ok(onDisk.jobs.some((job: any) => job.taskId === 'task-old'), 'the hot gateway job survives a failed archive write');
+      assert.ok(onDisk.ledger.jobs['job-old'], 'the hot ledger job survives a failed archive write');
+      assert.equal(onDisk.ledger.attempts['att-old']?.result?.resultSummary, 'archived-done', 'the hot attempt result survives');
+      assert.deepEqual(onDisk.ledger.events.map((event: any) => event.eventId), ['ev-old'], 'the hot ledger event survives');
+      assert.equal(readFileSync(archiveFile, 'utf8'), '{ this is not valid json', 'the corrupt archive is never overwritten');
+      // Nothing is lost in-process either: the records are still hot and readable.
+      assert.equal(gateway.ledger.getAttempt('att-old').result?.resultSummary, 'archived-done');
+      assert.equal(gateway.ledger.get('sess-old', 'job-old').jobId, 'job-old');
+    } finally { await gateway.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ⑧ (M2) ---------------------------------------------------------------------------------------------------
+test('M2: an archived terminal job/attempt is served read-only by get/cancel/events without throwing Attempt not found', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'a2a-arch-read-'));
+  try {
+    const now = Date.now(), stateFile = path.join(dir, 'gateway.json'), archiveFile = path.join(dir, 'gateway-archive.json');
+    writeFileSync(stateFile, JSON.stringify({ version: 2, jobs: [terminalGatewayJob()], notices: [], ledger: terminalLedgerState('src-m2') }), 'utf8');
+    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
+    try {
+      // Both the gateway wrapper job and the real ledger job/attempt moved cold.
+      const archive = JSON.parse(readFileSync(archiveFile, 'utf8'));
+      assert.ok(archive.jobs.some((job: any) => job.taskId === 'task-old'), 'gateway job archived');
+      assert.ok(archive.ledgerJobs['job-old'] && archive.ledgerAttempts['att-old'], 'ledger job/attempt archived with their real ids');
+      const params = { remote: 'test-remote', taskId: 'task-old', originSessionId: 'sess-old' };
+      const got = await gateway.invoke('remote_agent_get', params) as any;
+      assert.equal(got.taskId, 'task-old');
+      assert.equal(got.state, 'TASK_STATE_COMPLETED');
+      assert.equal(got.resultRevision, 'result-1');
+      // Cancel on a finished archived task must be a graceful no-op view, not a 500.
+      const canceled = await gateway.invoke('remote_agent_cancel', params) as any;
+      assert.equal(canceled.taskId, 'task-old');
+      const exec = await gateway.invoke('execution_get', { originSessionId: 'sess-old', jobId: 'job-old' }) as any;
+      assert.equal(exec.jobId, 'job-old');
+      assert.equal(exec.resultSummary, 'archived-done');
+      const events = await gateway.invoke('execution_events', { originSessionId: 'sess-old', jobId: 'job-old' }) as any;
+      assert.ok(events.events.some((event: any) => event.eventId === 'ev-old'), 'archived events are read through');
+      // Direct ledger read-throughs that previously threw `Attempt not found`.
+      assert.equal(gateway.ledger.getAttempt('att-old').attemptId, 'att-old');
+      assert.equal(gateway.ledger.observe('att-old', { executionStatus: 'completed' }).attempt.attemptId, 'att-old');
+      assert.equal(gateway.ledger.requestCancellation('att-old').attemptId, 'att-old');
+      assert.deepEqual(gateway.ledger.handoffsFor('sess-old', 'job-old'), []);
+    } finally { await gateway.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ⑨ (M2 replay) ---------------------------------------------------------------------------------------------
+test('M2: replay idempotently resolves a cold request whose job/attempt only live in the archive', () => {
+  const ledger = new JobLedger(undefined, () => {});
+  const prepared = ledger.prepare({ ...input, clientRequestId: 'cold-replay' });
+  ledger.markDispatching(prepared.attempt.attemptId);
+  ledger.accept(prepared.attempt.attemptId, { taskId: 'run-cold' }, { executionStatus: 'completed', resultSummary: 'done' });
+  const snap = ledger.snapshot();
+  const job = snap.jobs[prepared.job.jobId]!, attempt = snap.attempts[prepared.attempt.attemptId]!;
+  // Keep the durable request key, but drop the job/attempt from hot state and expose them only via the archive.
+  const cold = new JobLedger({ ...snap, jobs: {}, attempts: {} }, () => {});
+  cold.setArchivedLedgerSource(() => ({ jobs: { [job.jobId]: job }, attempts: { [attempt.attemptId]: attempt }, events: [] }));
+  const replay = cold.replay({ ...input, clientRequestId: 'cold-replay' });
+  assert.equal(replay?.idempotent, true);
+  assert.equal(replay?.job.jobId, job.jobId);
+  assert.equal(replay?.attempt.attemptId, attempt.attemptId);
+});
+
+// ⑩ (S2) ----------------------------------------------------------------------------------------------------
+test('S2: fixed-point parent protection keeps a whole ancestor chain hot regardless of insertion order', () => {
+  const old = iso(Date.now() - 10 * 24 * 3600 * 1000), cutoff = iso(Date.now() + 24 * 3600 * 1000), src = 'src-s2';
+  const mk = (jobId: string, parentJobId?: string): any => ({ sourceId: src, jobId, originSessionId: 'o', accessScopeRef: 'o', originKind: 'session',
+    originRef: 'o', targetId: 't', currentAttemptId: 'x', executionStatus: 'completed', inFlightAttemptIds: [], unresolvedAttemptIds: [],
+    jobVersion: 0, createdAt: old, updatedAt: old, provenance: 'native', ...(parentJobId ? { parentJobRef: { sourceId: src, jobId: parentJobId } } : {}) });
+  // Child-first insertion order: a naive single pass would archive A while B (still hot) points at it.
+  const jobs: Record<string, any> = { C: mk('C', 'B'), B: mk('B', 'A'), A: mk('A') };
+  const state: LedgerState = { version: 1, sourceId: src, jobs, attempts: {}, requests: {}, events: [], nextSequence: 1,
+    acceptances: {}, tickets: {}, handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [] };
+  const ledger = new JobLedger(state, () => {});
+  const plan = ledger.planColdArchive(cutoff, { protectedJobIds: ['C'] });
+  assert.deepEqual(plan.jobIds, [], 'A and B stay hot because the hot C transitively references them through B');
+  // Sanity: without the protection the whole chain is eligible to go cold.
+  const allCold = ledger.planColdArchive(cutoff, {});
+  assert.deepEqual([...allCold.jobIds].sort(), ['A', 'B', 'C']);
+});
+
+// ⑪ (S8) ----------------------------------------------------------------------------------------------------
+test('S8: prototype names never masquerade as attempts (getAttempt("constructor") throws Attempt not found)', () => {
+  const ledger = new JobLedger(undefined, () => {});
+  assert.throws(() => ledger.getAttempt('constructor'), /Attempt not found/);
+  assert.equal(ledger.findAttemptReadonly('constructor'), undefined, 'prototype names do not resolve to a hot attempt');
+  assert.equal(ledger.findAttemptReadonly('__proto__'), undefined);
+  const cold = new JobLedger(undefined, () => {});
+  cold.setArchivedLedgerSource(() => ({ jobs: {}, attempts: {}, events: [] }));
+  assert.throws(() => cold.getAttempt('constructor'), /Attempt not found/);
+  assert.throws(() => cold.getAttempt('__proto__'), /Attempt not found/);
+});
+
+// ⑫ (S1/S5) -------------------------------------------------------------------------------------------------
+test('S1/S5: a dirty task snapshot is persisted even when observe() is a no-op, and terminal jobs leave the backoff map', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'a2a-dirty-save-'));
+  const stateFile = path.join(dir, 'gateway.json');
+  try {
+    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
+    const internals = gateway as any;
+    clearInterval(internals.timer);
+    try {
+      const prepared = gateway.ledger.prepare({ originSessionId: 'sess', targetSnapshot: { targetId: 'target-1', provider: 'a2a' }, input: { prompt: 'work' } });
+      gateway.ledger.markDispatching(prepared.attempt.attemptId);
+      const job = { remote: 'r', originSessionId: 'sess', taskId: 'task-1', contextId: 'ctx-1', cwd: '/w',
+        ledgerJobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId,
+        task: { id: 'task-1', contextId: 'ctx-1', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-01-01T00:00:00.000Z' } }, checkedAt: iso(Date.now()) };
+      internals.state.jobs.push(job);
+      // First poll establishes acceptance and baseline attempt facts.
+      internals.update(job, Task.fromJSON({ id: 'task-1', contextId: 'ctx-1', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-01-01T00:00:00.000Z' } }));
+      // Second poll: same core facts (observe() is a no-op), but the task bytes changed (new status timestamp).
+      internals.update(job, Task.fromJSON({ id: 'task-1', contextId: 'ctx-1', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-01-01T00:05:00.000Z' } }));
+      const persisted = JSON.parse(readFileSync(stateFile, 'utf8')).jobs.find((value: any) => value.taskId === 'task-1');
+      assert.equal(persisted?.task?.status?.timestamp, '2026-01-01T00:05:00.000Z', 'a dirty task snapshot is written even when observe() skipped its ledger write');
+      // Entering the terminal state drops the in-memory backoff entry immediately.
+      internals.refreshBackoff.set('r:task-1', { failures: 3, nextAt: 0 });
+      internals.update(job, Task.fromJSON({ id: 'task-1', contextId: 'ctx-1', status: { state: 'TASK_STATE_COMPLETED', timestamp: '2026-01-01T00:06:00.000Z' } }));
+      assert.equal(internals.refreshBackoff.has('r:task-1'), false, 'a terminal job is removed from refreshBackoff immediately');
+    } finally { await gateway.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -155,6 +155,8 @@ const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'r
 const failedExecutionStatuses = new Set<ExecutionStatus>(['failed', 'canceled', 'rejected']);
 const statuses = new Set<ExecutionStatus>(['not_started', 'submitted', 'working', 'input_required', 'auth_required', 'completed', 'failed', 'canceled', 'rejected', 'unknown']);
 const clone = <T>(value: T): T => structuredClone(value);
+/** Own-property test: prototype names such as `constructor` must never masquerade as stored records. */
+const owns = (record: Record<string, unknown> | undefined, key: string): boolean => record !== undefined && Object.hasOwn(record, key);
 const now = () => new Date().toISOString();
 const resultContent = (result: LedgerResult) => canonical({ resultSummary: result.resultSummary,
   structuredResultRef: result.structuredResultRef, artifactLinks: result.artifactLinks, resultArtifacts: result.resultArtifacts ?? [] });
@@ -211,8 +213,16 @@ export class JobLedger {
   /** The gateway supplies the archived terminal records so historical reads can pass through to cold storage. */
   setArchivedLedgerSource(read: () => ArchivedLedgerRecords | undefined): void { this.archiveSource = read; }
   private archivedRecords(): ArchivedLedgerRecords | undefined { try { return this.archiveSource?.(); } catch { return undefined; } }
-  private archivedJob(jobId: string): LedgerJob | undefined { return this.archivedRecords()?.jobs[jobId]; }
-  private archivedAttempt(attemptId: string): LedgerAttempt | undefined { return this.archivedRecords()?.attempts[attemptId]; }
+  private hotJob(jobId: string): LedgerJob | undefined { return Object.hasOwn(this.state.jobs, jobId) ? this.state.jobs[jobId] : undefined; }
+  private hotAttempt(attemptId: string): LedgerAttempt | undefined { return Object.hasOwn(this.state.attempts, attemptId) ? this.state.attempts[attemptId] : undefined; }
+  private archivedJob(jobId: string): LedgerJob | undefined {
+    const jobs = this.archivedRecords()?.jobs;
+    return owns(jobs, jobId) ? jobs![jobId] : undefined;
+  }
+  private archivedAttempt(attemptId: string): LedgerAttempt | undefined {
+    const attempts = this.archivedRecords()?.attempts;
+    return owns(attempts, attemptId) ? attempts![attemptId] : undefined;
+  }
   private attemptsFor(jobId: string): LedgerAttempt[] {
     const hot = Object.values(this.state.attempts).filter(attempt => attempt.jobId === jobId);
     if (hot.length) return hot;
@@ -220,19 +230,19 @@ export class JobLedger {
   }
   /** A single hot (or archived) attempt clone, without cloning the whole ledger. */
   findAttemptReadonly(attemptId: string): LedgerAttempt | undefined {
-    const attempt = this.state.attempts[attemptId] ?? this.archivedAttempt(attemptId);
+    const attempt = this.hotAttempt(attemptId) ?? this.archivedAttempt(attemptId);
     return attempt ? clone(attempt) : undefined;
   }
   /** Identity-only job summary for hot read paths (retention/telemetry), never a whole-ledger clone. */
   getJobSummary(jobId: string): LedgerJobSummary | undefined {
-    const job = this.state.jobs[jobId] ?? this.archivedJob(jobId);
+    const job = this.hotJob(jobId) ?? this.archivedJob(jobId);
     if (!job) return undefined;
     return { jobId: job.jobId, originSessionId: job.originSessionId, currentAttemptId: job.currentAttemptId,
       executionStatus: job.executionStatus, targetId: job.targetId, ...(job.title ? { title: job.title } : {}), updatedAt: job.updatedAt };
   }
   /** Trusted adapter use only; public reads must call scoped get/list. */
   getAttempt(attemptId: string): LedgerAttempt {
-    const attempt = this.state.attempts[attemptId] ?? this.archivedAttempt(attemptId);
+    const attempt = this.hotAttempt(attemptId) ?? this.archivedAttempt(attemptId);
     if (!attempt) throw new Error('Attempt not found');
     return clone(attempt);
   }
@@ -464,29 +474,43 @@ export class JobLedger {
     return { status: item.executionStatus, providerState: item.providerState, phase: item.phase, stale: item.stale,
       diagnostic: item.diagnostic, error: item.error, result: item.result ? { ...item.result, observedAt: undefined } : undefined };
   }
-  observe(attemptId: string, input: LedgerObservation): LedgerAttempt {
-    const existing = this.attempt(this.state, attemptId);
+  observe(attemptId: string, input: LedgerObservation): { attempt: LedgerAttempt; persisted: boolean } {
+    const existing = this.hotAttempt(attemptId);
+    // A terminal attempt already moved cold is read-only: serve the archived clone without touching hot state
+    // or the cold bytes, so historical reads never crash on `Attempt not found`.
+    if (!existing) {
+      const archived = this.archivedAttempt(attemptId);
+      if (archived && terminal.has(archived.executionStatus)) return { attempt: clone(archived), persisted: false };
+      throw new Error('Attempt not found');
+    }
     if (existing.submissionStatus !== 'accepted') throw new Error('Observe requires confirmed backend acceptance');
     // Dry-run the observation on a single-attempt clone: only a real fact change is worth cloning the whole
     // ledger and rewriting the (multi-megabyte) state file. Repeated idle polling just refreshes checkedAt.
     const candidate = clone(existing), conflict = this.applyObservation(candidate, input);
     if (canonical(this.observationFacts(existing)) === canonical(this.observationFacts(candidate))) {
       existing.checkedAt = candidate.checkedAt;
-      return clone(existing);
+      return { attempt: clone(existing), persisted: false };
     }
-    return this.mutate(state => {
-      const attempt = this.attempt(state, attemptId);
-      const previous = clone(attempt);
-      this.applyObservation(attempt, input);
-      this.event(state, state.jobs[attempt.jobId]!, attemptId,
-        conflict ? 'attempt.observation_conflict' : previous.executionStatus !== attempt.executionStatus ? 'attempt.state_changed' : 'attempt.result_updated',
-        attempt.result?.resultRevision && previous.result?.resultRevision !== attempt.result.resultRevision
-          ? { resultRevision: attempt.result.resultRevision, resultDigest: attempt.result.resultDigest, previousResultRevision: previous.result?.resultRevision } : undefined);
-      return attempt;
+    const attempt = this.mutate(state => {
+      const live = this.attempt(state, attemptId);
+      const previous = clone(live);
+      this.applyObservation(live, input);
+      this.event(state, state.jobs[live.jobId]!, attemptId,
+        conflict ? 'attempt.observation_conflict' : previous.executionStatus !== live.executionStatus ? 'attempt.state_changed' : 'attempt.result_updated',
+        live.result?.resultRevision && previous.result?.resultRevision !== live.result.resultRevision
+          ? { resultRevision: live.result.resultRevision, resultDigest: live.result.resultDigest, previousResultRevision: previous.result?.resultRevision } : undefined);
+      return live;
     });
+    return { attempt, persisted: true };
   }
   requestCancellation(attemptId: string): LedgerAttempt {
-    const existing = this.attempt(this.state, attemptId);
+    const existing = this.hotAttempt(attemptId);
+    if (!existing) {
+      // A terminal attempt already moved cold is idempotent: hand back the archived record without mutating it.
+      const archived = this.archivedAttempt(attemptId);
+      if (archived && terminal.has(archived.executionStatus)) return clone(archived);
+      throw new Error('Attempt not found');
+    }
     if (existing.cancellationRequestedAt) return clone(existing);
     return this.mutate(state => {
       const attempt = this.attempt(state, attemptId);
@@ -569,6 +593,9 @@ export class JobLedger {
     });
   }
   handoffsFor(originSessionId: string, jobId: string): Handoff[] {
+    // A job that only lives in the cold archive keeps no live handoff edges (Open/Proposed handoffs are
+    // never archived), so answer with an empty list instead of throwing on the missing hot job.
+    if (!this.hotJob(jobId)) return [];
     this.job(this.state, originSessionId, jobId);
     return clone((this.state.handoffs ?? []).filter(item => item.fromJobId === jobId || item.childJobId === jobId));
   }
@@ -776,18 +803,17 @@ export class JobLedger {
     }));
   }
   /**
-   * Move cold terminal facts out of the hot state so the frequently persisted ledger stops carrying them.
-   * The returned records are the caller's to persist into the gateway archive; they are also served back on
-   * demand through `setArchivedLedgerSource` for read-through lookups.
+   * Phase 1 of cold archiving: compute which terminal jobs are eligible to move cold and the exact
+   * `{ jobs, attempts, events }` payload for them. This is pure — it never mutates the hot state and never
+   * calls `persist`, so the caller can durably write the archive file first and only then commit.
    *
    * Never touched by archiving: `requests` (old `clientRequestId`s must still replay), and `nextSequence`
    * (stays monotonic). A job is kept hot when it is a request key target, has an unclosed ticket, is the
-   * source/child of a still-`proposed` handoff, is named by the caller's protected set, or is the parent of a
-   * job that stays hot.
+   * source/child of a still-`proposed` handoff, is named by the caller's protected set, or is (transitively)
+   * the parent of a job that stays hot.
    */
-  archiveCold(cutoffIso: string, options: { protectedJobIds?: Iterable<string> } = {}): {
-    jobs: Record<string, LedgerJob>; attempts: Record<string, LedgerAttempt>; events: LedgerEvent[];
-    jobIds: string[]; trimmedAttempts: number;
+  planColdArchive(cutoffIso: string, options: { protectedJobIds?: Iterable<string> } = {}): {
+    jobs: Record<string, LedgerJob>; attempts: Record<string, LedgerAttempt>; events: LedgerEvent[]; jobIds: string[];
   } {
     const protectedIds = new Set<string>(options.protectedJobIds ?? []);
     for (const record of Object.values(this.state.requests)) protectedIds.add(record.jobId);
@@ -802,38 +828,37 @@ export class JobLedger {
       return true;
     };
     const coldIds = new Set(Object.values(this.state.jobs).filter(eligible).map(job => job.jobId));
-    // Keep any job that a remaining (hot) job still points at as its parent.
-    for (const job of Object.values(this.state.jobs)) {
-      if (job.parentJobRef && !coldIds.has(job.jobId)) coldIds.delete(job.parentJobRef.jobId);
-    }
-    const jobs: Record<string, LedgerJob> = {}, attempts: Record<string, LedgerAttempt> = {}, events: LedgerEvent[] = [];
-    const hotAttemptIds = new Set<string>();
-    for (const jobId of coldIds) {
-      jobs[jobId] = clone(this.state.jobs[jobId]!);
-      for (const [attemptId, attempt] of Object.entries(this.state.attempts)) if (attempt.jobId === jobId) { attempts[attemptId] = clone(attempt); hotAttemptIds.add(attemptId); }
-      for (const event of this.state.events) if (event.jobId === jobId) events.push(clone(event));
-    }
-    // Terminal attempts that stay hot keep only their newest result version; the full history leaves with the
-    // archived copies when the whole job is cold. This is the "trim the hot tail" half of the retention rule.
-    let trimmedAttempts = 0;
-    for (const attempt of Object.values(this.state.attempts)) {
-      if (hotAttemptIds.has(attempt.attemptId)) continue;
-      if (terminal.has(attempt.executionStatus) && (attempt.resultHistory?.length ?? 0) > 1) trimmedAttempts++;
-    }
-    if (!coldIds.size && !trimmedAttempts) return { jobs: {}, attempts: {}, events: [], jobIds: [], trimmedAttempts: 0 };
-    return this.mutate(state => {
-      for (const jobId of coldIds) delete state.jobs[jobId];
-      for (const attemptId of hotAttemptIds) delete state.attempts[attemptId];
-      if (events.length) state.events = state.events.filter(event => !coldIds.has(event.jobId));
-      let trimmed = 0;
-      for (const attempt of Object.values(state.attempts)) {
-        if (terminal.has(attempt.executionStatus) && (attempt.resultHistory?.length ?? 0) > 1) {
-          const latest = attempt.resultHistory![attempt.resultHistory!.length - 1]!;
-          attempt.resultHistory = [clone(latest)];
-          trimmed++;
+    // Keep every job that a remaining (hot) job still points at (transitively) as its parent. Fixed-point
+    // iteration makes the result insertion-order independent for chains like A <- B <- C where C stays hot.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const job of Object.values(this.state.jobs)) {
+        if (job.parentJobRef && !coldIds.has(job.jobId) && coldIds.has(job.parentJobRef.jobId)) {
+          coldIds.delete(job.parentJobRef.jobId); changed = true;
         }
       }
-      return { jobs, attempts, events, jobIds: [...coldIds], trimmedAttempts: trimmed };
+    }
+    const jobs: Record<string, LedgerJob> = {}, attempts: Record<string, LedgerAttempt> = {}, events: LedgerEvent[] = [];
+    for (const jobId of coldIds) {
+      jobs[jobId] = clone(this.state.jobs[jobId]!);
+      for (const [attemptId, attempt] of Object.entries(this.state.attempts)) if (attempt.jobId === jobId) attempts[attemptId] = clone(attempt);
+      for (const event of this.state.events) if (event.jobId === jobId) events.push(clone(event));
+    }
+    return { jobs, attempts, events, jobIds: [...coldIds] };
+  }
+  /**
+   * Phase 3 of cold archiving: once the archive file has been durably extended with `planColdArchive`'s
+   * payload, drop those jobs/attempts/events from the hot state. This is the only step that mutates and
+   * persists the ledger, so a failed archive write can never lose a record.
+   */
+  commitColdArchive(jobIds: Iterable<string>): void {
+    const cold = new Set(jobIds);
+    if (!cold.size) return;
+    this.mutate(state => {
+      for (const jobId of cold) delete state.jobs[jobId];
+      for (const [attemptId, attempt] of Object.entries(state.attempts)) if (cold.has(attempt.jobId)) delete state.attempts[attemptId];
+      if (state.events.length) state.events = state.events.filter(event => !cold.has(event.jobId));
     });
   }
 }
