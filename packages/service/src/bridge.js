@@ -7,7 +7,7 @@ import { attachAcpConnection } from "./acp-connection.js";
 import { createServiceAgentRegistry } from "./catalog.js";
 import { resolveAgentLaunchSafe, resolveAgentProfileSafe } from "./agent-profiles.js";
 import { CapacityQueue } from "./capacity-queue.js";
-import { capacitySourceForOrigin, createCapacityLifecycle, resolveLaunchSource } from "./capacity-lifecycle.js";
+import { capacitySourceForOrigin, createCapacityLifecycle } from "./capacity-lifecycle.js";
 import {
   createAcpRuntime,
   createRuntimeStore,
@@ -116,6 +116,15 @@ const sessionBackgroundTasks = new Map();
 
 // Setup session runtime manager options
 const processCapacity = new CapacityQueue();
+
+/**
+ * Read the availability an incoming launch of a given capacity source must clear. Interactive
+ * (person-opened) sessions are admitted against the reserved `hard - soft` headroom via
+ * `availableInteractive`; automatic work only ever uses `availableAutomatic`.
+ */
+function capacityAvailableForSource(snapshot, source) {
+  return source === "interactive" ? snapshot.availableInteractive : snapshot.availableAutomatic;
+}
 let capacityLaunchAbort = new AbortController();
 const sessionLaunchControllers = new Map();
 const initializingSessionControllers = new Map();
@@ -159,24 +168,42 @@ const DEFAULT_BG_TASK_MAX_PROTECT_MS = 15 * 60 * 1000;
 // grow the per-session list without bound.
 const MAX_COMPLETED_BACKGROUND_TASKS = 64;
 
-function bgTaskMaxProtectMs() {
-  const raw = process.env.ACP_BG_TASK_MAX_PROTECT_MS;
-  if (raw === undefined || raw === "") return DEFAULT_BG_TASK_MAX_PROTECT_MS;
-  const value = Number(raw);
-  if (!Number.isFinite(value)) return DEFAULT_BG_TASK_MAX_PROTECT_MS;
-  return value <= 0 ? 0 : value;
+/**
+ * Parse ACP_BG_TASK_MAX_PROTECT_MS, failing CLOSED to the default protection window. Only the exact
+ * string `0` disables the window; blank/whitespace, negatives, NaN and non-finite values all fall
+ * back to {@link DEFAULT_BG_TASK_MAX_PROTECT_MS} so a typo can never silently switch protection off.
+ * Exported so the fail-closed matrix can be unit tested directly.
+ */
+export function bgTaskMaxProtectMs(raw = process.env.ACP_BG_TASK_MAX_PROTECT_MS) {
+  if (raw === undefined) return DEFAULT_BG_TASK_MAX_PROTECT_MS;
+  const trimmed = raw.trim();
+  if (trimmed === "") return DEFAULT_BG_TASK_MAX_PROTECT_MS;
+  if (trimmed === "0") return 0;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_BG_TASK_MAX_PROTECT_MS;
+  return value;
 }
 
 function isRunningBackgroundStatus(status) {
   return RUNNING_BACKGROUND_TASK_STATUSES.has(status);
 }
 
-/** Keep every running task and only the most recent completed tasks, in insertion order. */
+/**
+ * Keep every running task and only the most recent completed tasks. The cap is enforced by
+ * evicting the OLDEST completed entries by `updatedAt` (missing stamps count as oldest), never by
+ * array position — a task that finished earlier can be re-delivered later and must not survive
+ * ahead of a genuinely newer one.
+ */
 function trimCompletedBackgroundTasks(tasks) {
   const completed = tasks.filter((task) => !isRunningBackgroundStatus(task?.status));
   if (completed.length <= MAX_COMPLETED_BACKGROUND_TASKS) return tasks;
-  const dropFirst = completed.length - MAX_COMPLETED_BACKGROUND_TASKS;
-  const dropped = new Set(completed.slice(0, dropFirst));
+  const excess = completed.length - MAX_COMPLETED_BACKGROUND_TASKS;
+  const byAge = [...completed].sort((a, b) => {
+    const aAt = typeof a?.updatedAt === "number" ? a.updatedAt : 0;
+    const bAt = typeof b?.updatedAt === "number" ? b.updatedAt : 0;
+    return aAt - bAt;
+  });
+  const dropped = new Set(byAge.slice(0, excess));
   return tasks.filter((task) => !dropped.has(task));
 }
 
@@ -223,6 +250,9 @@ function clearHandshake(launchId) {
   preparedByLaunch.delete(launchId);
 }
 const launchOrigins = new Map();
+// Non-`capacityId` launches keep the origin/main behaviour: they are admitted through the automatic
+// FIFO. The reserved interactive headroom is applied on the `capacityId` preflight/tryAdmit path
+// below, which is what a person opening a DSH session actually uses (`import:<session>`).
 const capacityLifecycle = createCapacityLifecycle({
   acquire: request => {
     const prepared = preparedByLaunch.get(request.id);
@@ -232,7 +262,7 @@ const capacityLifecycle = createCapacityLifecycle({
       signal: capacityLaunchSignals.get(request.id) || capacityLaunchAbort.signal,
     });
   },
-}, resolveLaunchSource);
+});
 /** Runtime session key -> the MCP servers its ensure_session asked for. */
 const sessionMcpServers = new Map();
 const runtime = createAcpRuntime({
@@ -264,9 +294,11 @@ const runtime = createAcpRuntime({
       let evictCheckMs = 0;
       if (!preparedByLaunch.has(launch.launchId) && pressureEvictEnabled()) {
         const tEvict = performance.now();
+        // These non-capacityId launches are admitted through the automatic FIFO, so they free a
+        // slot by evicting idle sessions only when the automatic class is full.
         const snapshot = await processCapacity.snapshot("process");
         if (snapshot.availableAutomatic < 1) {
-          await evictIdleSessionsForCapacity({ excludeSessionId: sessionKey, signal });
+          await evictIdleSessionsForCapacity({ excludeSessionId: sessionKey, signal, source: "automatic" });
           signal.throwIfAborted();
         }
         evictCheckMs = performance.now() - tEvict;
@@ -478,6 +510,33 @@ function hasPendingInteraction(sessionId) {
   return false;
 }
 
+/**
+ * Settle and drop every pending interaction owned by a session (used by delete_session). The timer
+ * is cleared before the promise is resolved with the same cancel outcome the timeout/abort paths
+ * use, then the entry is removed. This prevents a dangling promise and a later spurious
+ * permission_timeout firing against a session that no longer exists.
+ */
+function settlePendingInteractionsForSession(sessionId) {
+  for (const [requestId, pending] of pendingPermissions) {
+    if (pending?.sessionId !== sessionId) continue;
+    clearTimeout(pending.timer);
+    pending.resolve({ outcome: "cancel" });
+    pendingPermissions.delete(requestId);
+  }
+  for (const [requestId, pending] of pendingAskUserQuestions) {
+    if (pending?.sessionId !== sessionId) continue;
+    clearTimeout(pending.timer);
+    pending.resolve({ outcome: "cancelled" });
+    pendingAskUserQuestions.delete(requestId);
+  }
+  for (const [requestId, pending] of pendingExitPlanModes) {
+    if (pending?.sessionId !== sessionId) continue;
+    clearTimeout(pending.timer);
+    pending.resolve({ outcome: "abandoned" });
+    pendingExitPlanModes.delete(requestId);
+  }
+}
+
 function isSessionBusy(sessionId, session) {
   return Boolean(
     session.activeTurn ||
@@ -494,18 +553,22 @@ function isSessionBusy(sessionId, session) {
  */
 export function collectBusyReasons() {
   const now = Date.now();
-  const reasons = { activeTurn: 0, promptQueue: 0, pendingInteraction: 0, runningBackgroundTask: 0 };
+  const reasons = { activeTurn: 0, promptQueue: 0, pendingInteraction: 0, runningBackgroundTask: 0, initializing: 0 };
   let busySessions = 0;
   for (const [sessionId, session] of activeSessions.entries()) {
     const activeTurn = Boolean(session?.activeTurn);
     const promptQueue = Array.isArray(session?.promptQueue) && session.promptQueue.length > 0;
     const pendingInteraction = hasPendingInteraction(sessionId);
     const runningBackgroundTask = hasRunningBackgroundTask(sessionId, now);
+    // Keep this identical to isSessionBusy(): a session still initializing counts as busy even
+    // before its first turn, so busy_sessions and idle-reaper eligibility never disagree.
+    const initializing = initializingSessions.has(sessionId);
     if (activeTurn) reasons.activeTurn++;
     if (promptQueue) reasons.promptQueue++;
     if (pendingInteraction) reasons.pendingInteraction++;
     if (runningBackgroundTask) reasons.runningBackgroundTask++;
-    if (activeTurn || promptQueue || pendingInteraction || runningBackgroundTask) busySessions++;
+    if (initializing) reasons.initializing++;
+    if (activeTurn || promptQueue || pendingInteraction || runningBackgroundTask || initializing) busySessions++;
   }
   return { busySessions, ...reasons };
 }
@@ -628,7 +691,7 @@ async function reapIdleSessions() {
   }
 }
 
-async function evictIdleSessionsForCapacity({ excludeSessionId, signal } = {}) {
+async function evictIdleSessionsForCapacity({ excludeSessionId, signal, source = "automatic" } = {}) {
   if (!pressureEvictEnabled() || activeSessions.size === 0) return [];
   const run = async () => {
     signal?.throwIfAborted();
@@ -650,7 +713,9 @@ async function evictIdleSessionsForCapacity({ excludeSessionId, signal } = {}) {
     for (const candidate of candidates) {
       signal?.throwIfAborted();
       const snapshot = await processCapacity.snapshot("process");
-      if (snapshot.availableAutomatic >= 1) break;
+      // Stop as soon as the incoming source can start: an interactive launch is satisfied by the
+      // reserved headroom even while automatic slots are still full.
+      if (capacityAvailableForSource(snapshot, source) >= 1) break;
       const reaped = await reclaimIdleSession(candidate.sessionId, {
         minIdleMs: graceMs,
         reason: "capacity_evicted",
@@ -2203,34 +2268,40 @@ export async function dispatchCommand(ws, payload) {
               break;
             }
             const origin = sessionOrigin;
+            const launchSource = capacitySourceForOrigin(origin);
             // A person opening a session must be told why it cannot start instead of joining an
             // unbounded queue behind other work and failing much later with a transport error.
             // Background jobs (origin "job") keep waiting in FIFO order.
             // Before rejecting or queueing, evict eligible idle sessions to free capacity on demand.
-            if (origin === "user-opened") {
+            if (launchSource === "interactive") {
               let capacity = await processCapacity.snapshot("process");
-              if (capacity.availableAutomatic < 1) {
+              // Interactive sessions draw on the reserved hard - soft headroom. An automatic
+              // session that fills the soft slot must not reject a person while a reserved slot
+              // is still free.
+              if (capacityAvailableForSource(capacity, launchSource) < 1) {
                 const evicted = await evictIdleSessionsForCapacity({
                   excludeSessionId: sessionId,
                   signal: initializationSignal,
+                  source: launchSource,
                 });
                 if (evicted.length > 0) {
                   capacity = await processCapacity.snapshot("process");
                 }
               }
-              if (capacity.availableAutomatic < 1) {
-                sendCapacityExhausted(ws, sessionId, capacity);
+              if (capacityAvailableForSource(capacity, launchSource) < 1) {
+                sendCapacityExhausted(ws, sessionId, capacity, launchSource);
                 break;
               }
             }
             let admission = await processCapacity.tryAdmit(
-              { kind: "process", source: capacitySourceForOrigin(origin), id: capacityId, origin },
+              { kind: "process", source: launchSource, id: capacityId, origin },
               { signal: initializationSignal },
             );
             if (admission?.pending === true) {
               const evicted = await evictIdleSessionsForCapacity({
                 excludeSessionId: sessionId,
                 signal: initializationSignal,
+                source: launchSource,
               });
               if (evicted.length > 0) {
                 admission = await processCapacity.tryAdmit(
@@ -3227,15 +3298,9 @@ export async function dispatchCommand(ws, payload) {
               if (runtimeSessionKey !== undefined) preparedProcessLeases.delete(runtimeSessionKey);
               sessionLaunchControllers.delete(runtimeSessionKey);
               initializingSessionControllers.delete(sessionId);
-              for (const [requestId, pending] of pendingPermissions) {
-                if (pending?.sessionId === sessionId) pendingPermissions.delete(requestId);
-              }
-              for (const [requestId, pending] of pendingAskUserQuestions) {
-                if (pending?.sessionId === sessionId) pendingAskUserQuestions.delete(requestId);
-              }
-              for (const [requestId, pending] of pendingExitPlanModes) {
-                if (pending?.sessionId === sessionId) pendingExitPlanModes.delete(requestId);
-              }
+              // Settle pending permissions / questions / exit-plan promises instead of just dropping
+              // them, so no dangling promise survives and no timer fires permission_timeout later.
+              settlePendingInteractionsForSession(sessionId);
             }
             clearSessionHistoryPush(sessionId);
 
@@ -3476,17 +3541,21 @@ function notifySessionTakenOver(previousWs, nextWs, sessionId) {
  * A capacity refusal is a control-plane answer, not a turn failure: it is composed here
  * from the live governor reading so the person sees the reason and the way out immediately.
  */
-function sendCapacityExhausted(ws, sessionId, snapshot) {
+function sendCapacityExhausted(ws, sessionId, snapshot, source = "automatic") {
   const gib = value => `${(value / (1024 ** 3)).toFixed(1)} GB`;
   const memoryBound = snapshot.memory.availableSlots < 1;
+  // Interactive launches are admitted up to the hard limit (the reserved headroom); automatic
+  // launches are capped at the soft limit. Report the slot the caller actually hit.
+  const limit = source === "interactive" ? snapshot.limits.hard : snapshot.limits.soft;
   const code = memoryBound
     ? "ACP_CAPACITY_MEMORY_LIMIT"
     : snapshot.used >= snapshot.limits.hard
       ? "ACP_CAPACITY_HARD_LIMIT"
       : "ACP_CAPACITY_SOFT_LIMIT";
+  const slotLabel = source === "interactive" ? "interactive" : "automatic";
   const message = memoryBound
     ? `ACP capacity is unavailable: ${gib(snapshot.memory.availableBytes)} of reclaimable memory is below the ${gib(snapshot.memory.reserveBytes)} startup reserve. Close an idle ACP session or free memory, then retry.`
-    : `ACP capacity is full: ${snapshot.used} of ${snapshot.used >= snapshot.limits.hard ? snapshot.limits.hard : snapshot.limits.soft} process slots are in use. Archive or close an ACP session, then retry.`;
+    : `ACP capacity is full: ${snapshot.used} of ${limit} ${slotLabel} process slots are in use. Archive or close an ACP session, then retry.`;
   ws.send(JSON.stringify({
     event: "error",
     sessionId,
@@ -3496,8 +3565,10 @@ function sendCapacityExhausted(ws, sessionId, snapshot) {
     terminal: true,
     data: {
       used: snapshot.used,
-      limit: snapshot.limits.soft,
+      limit,
       hardLimit: snapshot.limits.hard,
+      softLimit: snapshot.limits.soft,
+      source,
       availableSlots: snapshot.memory.availableSlots,
       availableBytes: snapshot.memory.availableBytes,
     },

@@ -114,16 +114,18 @@ async function bootstrap(options: ServiceOptions, domain: string): Promise<boole
 /**
  * Lightweight V8 caps for the managed worker, so a long-lived host does not hand a
  * full desktop heap to a background ACP service on a 16 GB device. `0` disables one
- * flag; a missing / empty env var keeps the default.
+ * flag; a missing / empty env var keeps the default, and an invalid value only warns
+ * and falls back to the default so a typo can never make the managed service fail to start.
  */
-const DEFAULT_WORKER_MAX_OLD_SPACE_MB = 256;
+const DEFAULT_WORKER_MAX_OLD_SPACE_MB = 512;
 const DEFAULT_WORKER_MAX_SEMI_SPACE_MB = 8;
 
 function workerV8Flag(raw: string | undefined, fallbackMb: number, flag: string): string | undefined {
-  const value = raw === undefined || raw.trim() === '' ? fallbackMb : Number(raw);
+  const value = raw === undefined || raw.trim() === '' ? fallbackMb : Number(raw.trim());
   if (value === 0) return undefined;
   if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
-    throw new Error(`ACP worker ${flag} must be a non-negative integer number of MB`);
+    console.warn(`[acp-service] ignoring invalid ${flag.replace(/^--/, '')} value ${JSON.stringify(raw)}; using default ${fallbackMb} MB`);
+    return `${flag}=${fallbackMb}`;
   }
   return `${flag}=${value}`;
 }

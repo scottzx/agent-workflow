@@ -36,6 +36,9 @@ function killCapturedDescendants(): void {
       process.kill(pid, "SIGKILL");
     } catch {
       // ESRCH: already gone. Any other failure is not actionable from a last-resort sweep.
+    } finally {
+      // Drop the PID the instant we signal it so a reaped PID is never signalled twice (S6).
+      capturedDescendantPids.delete(pid);
     }
   }
 }
@@ -347,9 +350,12 @@ for (const detached of [false, true]) {
     );
     const pidFile = path.join(dir, "descendant.pid");
     const controller = new AbortController();
-    // The probe makes the descendant self-terminate the instant its parent disappears, even when
-    // it ignores SIGTERM and even if our kill list misses it after a reparent to PID 1.
-    const descendant = `const parent=process.ppid;process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{try{process.kill(parent,0);}catch{process.exit(0);}},50)`;
+    // The descendant ignores SIGTERM and never self-terminates when its parent disappears, so the
+    // abort assertion genuinely proves the runtime killed the (possibly reparented) detached tree.
+    // A 5-minute absolute self-destruct is the last-resort fuse: far longer than this test's few
+    // seconds (so it never weakens the assertion), yet it guarantees that even a SIGKILL'd test
+    // runner cannot leave the historical 12-day orphan behind.
+    const descendant = `process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setTimeout(()=>process.exit(0),300000);setInterval(()=>{},1000)`;
     const wrapper = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore',detached:${detached}});setInterval(()=>{},1000)`;
     const wrapperFile = path.join(dir, "wrapper.cjs");
     await fs.writeFile(wrapperFile, wrapper);
@@ -370,16 +376,9 @@ for (const detached of [false, true]) {
     t.after(async () => {
       controller.abort();
       await rejected;
+      // Every captured descendant PID is recorded, so killCapturedDescendants reaps it and drops it
+      // from the registry in one place. Never signal a reaped PID a second time here (S6).
       killCapturedDescendants();
-      if (pid) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-            throw error;
-          }
-        }
-      }
       await fs.rm(dir, { recursive: true, force: true });
     });
     {

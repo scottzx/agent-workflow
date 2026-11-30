@@ -254,15 +254,15 @@ test('corrupt capacity records fail closed without exposing disk paths', async t
 
 test('host configuration validates limits, preserves manual room and supports memory environment settings', async t => {
   const names = ['ACP_CAPACITY_DIRECTORY', 'ACP_CAPACITY_SOFT_LIMIT', 'ACP_CAPACITY_HARD_LIMIT',
-    'ACP_CAPACITY_MEMORY_RESERVE_MB', 'ACP_CAPACITY_INSTANCE_MEMORY_MB'];
+    'ACP_CAPACITY_LIMIT_MODE', 'ACP_CAPACITY_MEMORY_RESERVE_MB', 'ACP_CAPACITY_INSTANCE_MEMORY_MB'];
   const previous = names.map(name => process.env[name]);
   for (const name of names) delete process.env[name];
   t.after(() => names.forEach((name, index) => { if (previous[index] === undefined) delete process.env[name]; else process.env[name] = previous[index]; }));
   const estimated = estimateCapacityLimits();
   assert.equal(estimated.basis, 'hardware-estimate'); assert.ok(estimated.soft >= 1); assert.ok(estimated.hard > estimated.soft);
   const packaged = new CapacityGovernor({ directory: fixture(t).directory, memoryProvider: () => ({ totalBytes: 10 * 1024 ** 2, availableBytes: 10 * 1024 ** 2 }) });
-  // Unconfigured hosts now derive limits from the hardware estimate, not the legacy package values.
-  assert.deepEqual((await packaged.snapshot('task')).limits, { soft: estimated.soft, hard: estimated.hard, basis: 'hardware-estimate' });
+  // Unconfigured hosts keep the shipped package limits so an upgrade never strands existing leases.
+  assert.deepEqual((await packaged.snapshot('task')).limits, { soft: 8, hard: 12, basis: 'package' });
   for (const options of [{ softLimit: 0 }, { softLimit: -1 }, { hardLimit: 1 }, { softLimit: 3, hardLimit: 3 },
     { hardLimit: 2.5 }, { softLimit: NaN }, { hardLimit: Infinity }, { softLimit: Number.MAX_SAFE_INTEGER },
     { memoryReserveBytes: -1 }, { estimatedInstanceBytes: 0 }, { directory: '' }]) {
@@ -281,4 +281,50 @@ test('host configuration validates limits, preserves manual room and supports me
   process.env.ACP_CAPACITY_SOFT_LIMIT = '1';
   process.env.ACP_CAPACITY_INSTANCE_MEMORY_MB = 'NaN';
   assert.throws(() => new CapacityGovernor());
+});
+
+test('default limits stay on packageCapacityLimits and hardware mode is an explicit opt-in', async t => {
+  const names = ['ACP_CAPACITY_DIRECTORY', 'ACP_CAPACITY_SOFT_LIMIT', 'ACP_CAPACITY_HARD_LIMIT',
+    'ACP_CAPACITY_LIMIT_MODE', 'ACP_CAPACITY_MEMORY_RESERVE_MB', 'ACP_CAPACITY_INSTANCE_MEMORY_MB'];
+  const previous = names.map(name => process.env[name]);
+  for (const name of names) delete process.env[name];
+  t.after(() => names.forEach((name, index) => { if (previous[index] === undefined) delete process.env[name]; else process.env[name] = previous[index]; }));
+
+  const bigMemory = () => ({ totalBytes: 1024 ** 3, availableBytes: 1024 ** 3 });
+  const baseOptions: CapacityOptions = { memoryReserveBytes: 0, estimatedInstanceBytes: 1024, memoryProvider: bigMemory };
+
+  // (a) Default (package) mode is unchanged and matches an existing policy.json written by an older
+  // binary. Simulate the advertised upgrade: five live leases + {soft:8,hard:12} policy must survive.
+  const { directory: legacyDir } = fixture(t);
+  const legacy = new CapacityGovernor({ ...baseOptions, directory: legacyDir });
+  assert.deepEqual((await legacy.snapshot('process')).limits, { soft: 8, hard: 12, basis: 'package' });
+  const leases = await Promise.all(Array.from({ length: 5 }, (_, index) => legacy.acquire(auto('process', `legacy-${index}`))));
+  const upgraded = new CapacityGovernor({ ...baseOptions, directory: legacyDir });
+  const upgradedSnapshot = await upgraded.snapshot('process');
+  assert.deepEqual(upgradedSnapshot.limits, { soft: 8, hard: 12, basis: 'package' });
+  assert.equal(upgradedSnapshot.used, 5, 'existing live leases must be reused, not stranded');
+  await Promise.all(leases.map(lease => lease.release()));
+
+  // (b) Hardware mode is opt-in via the explicit option and derives from the device estimate.
+  const estimated = estimateCapacityLimits();
+  const { directory: hardwareDir } = fixture(t);
+  const hardware = new CapacityGovernor({ ...baseOptions, directory: hardwareDir, limitMode: 'hardware' });
+  assert.deepEqual((await hardware.snapshot('task')).limits,
+    { soft: estimated.soft, hard: estimated.hard, basis: 'hardware-estimate' });
+
+  // (c) The environment variable selects hardware mode only when no explicit limit is supplied.
+  Object.assign(process.env, { ACP_CAPACITY_DIRECTORY: fixture(t).directory, ACP_CAPACITY_LIMIT_MODE: 'hardware' });
+  const fromEnvironment = new CapacityGovernor(baseOptions);
+  assert.deepEqual((await fromEnvironment.snapshot('task')).limits,
+    { soft: estimated.soft, hard: estimated.hard, basis: 'hardware-estimate' });
+
+  // (d) An explicit limit always wins over hardware mode and keeps the shipped {8,12} fallback.
+  const { directory: partialDir } = fixture(t);
+  const partial = new CapacityGovernor({ ...baseOptions, directory: partialDir, limitMode: 'hardware', softLimit: 3, hardLimit: 5 });
+  assert.deepEqual((await partial.snapshot('task')).limits, { soft: 3, hard: 5, basis: 'configured' });
+
+  // (e) An explicit package mode overrides a stray hardware environment variable.
+  Object.assign(process.env, { ACP_CAPACITY_DIRECTORY: fixture(t).directory, ACP_CAPACITY_LIMIT_MODE: 'hardware' });
+  const explicitPackage = new CapacityGovernor({ ...baseOptions, limitMode: 'package' });
+  assert.deepEqual((await explicitPackage.snapshot('task')).limits, { soft: 8, hard: 12, basis: 'package' });
 });

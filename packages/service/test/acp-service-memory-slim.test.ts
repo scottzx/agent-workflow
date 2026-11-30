@@ -95,28 +95,88 @@ test('acp-service memory / idle regression suite', { timeout: 60_000 }, async t 
     assert.equal(seen.has(`key-${TOOLS_SEEN_LIMIT + 9}`), true);
   });
 
-  await t.test('delete_session retires the MCP server list and pending interactions for the session', async () => {
+  await t.test('ACP_BG_TASK_MAX_PROTECT_MS fails closed to the 15 minute default', () => {
+    const defaultValue = 15 * 60 * 1000;
+    // Unset, blank, whitespace, negatives, NaN, non-finite and non-numeric all fall back to default.
+    for (const raw of [undefined, '', '   ', '\t', '-1', '-60000', 'NaN', 'Infinity', '-Infinity', 'not-a-number']) {
+      assert.equal(bridge.bgTaskMaxProtectMs(raw), defaultValue, `raw=${JSON.stringify(raw)} must not disable protection`);
+    }
+    // Only the exact string '0' disables the window; a valid positive value is honoured.
+    assert.equal(bridge.bgTaskMaxProtectMs('0'), 0);
+    assert.equal(bridge.bgTaskMaxProtectMs('1000'), 1000);
+    assert.equal(bridge.bgTaskMaxProtectMs('900000'), 900000);
+  });
+
+  await t.test('workerExecArgv caps heap with defaults, override, 0-disable and invalid fallback', async () => {
+    // Dynamic import avoids a static cross-package specifier that would violate this package's rootDir
+    // during tsc, while still exercising the real implementation under tsx at runtime.
+    const serviceProcessUrl = new URL('../../dsh-plugin/src/service-process.ts', import.meta.url).href;
+    const { workerExecArgv } = await import(serviceProcessUrl) as { workerExecArgv: (env?: NodeJS.ProcessEnv) => string[] };
+    // Default: 512 MB old space, 8 MB semi space.
+    assert.deepEqual(workerExecArgv({}), ['--max-old-space-size=512', '--max-semi-space-size=8']);
+    // Explicit override.
+    assert.deepEqual(workerExecArgv({ ACP_WORKER_MAX_OLD_SPACE_MB: '1024', ACP_WORKER_MAX_SEMI_SPACE_MB: '16' }),
+      ['--max-old-space-size=1024', '--max-semi-space-size=16']);
+    // '0' disables exactly that one flag.
+    assert.deepEqual(workerExecArgv({ ACP_WORKER_MAX_OLD_SPACE_MB: '0' }), ['--max-semi-space-size=8']);
+    assert.deepEqual(workerExecArgv({ ACP_WORKER_MAX_SEMI_SPACE_MB: '0' }), ['--max-old-space-size=512']);
+    // An invalid value warns and falls back to the default instead of throwing (a typo must not
+    // stop the managed service from starting).
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+    try {
+      assert.deepEqual(workerExecArgv({ ACP_WORKER_MAX_OLD_SPACE_MB: 'not-a-number' }),
+        ['--max-old-space-size=512', '--max-semi-space-size=8']);
+      assert.deepEqual(workerExecArgv({ ACP_WORKER_MAX_SEMI_SPACE_MB: '-4' }),
+        ['--max-old-space-size=512', '--max-semi-space-size=8']);
+      assert.ok(warnings.some(line => line.includes('max-old-space-size')), 'invalid value must warn');
+    } finally {
+      console.warn = originalWarn;
+    }
+  });
+
+  await t.test('delete_session retires the MCP server list and settles pending interactions for the session', async () => {
     const originalDelete = bridge.runtime.deleteSession;
     Reflect.set(bridge.runtime, 'deleteSession', async () => undefined);
+    const timers: NodeJS.Timeout[] = [];
+    let settledPermission: unknown;
+    let settledQuestion: unknown;
+    let settledExitPlan: unknown;
     try {
       const socket = openSocket();
       bridge.activeSessions.set('del-sess', {
         handle: { sessionKey: 'del-sess', backendSessionId: 'be-del-sess' }, activeTurn: null, promptQueue: [], ws: socket, lastActivityAt: Date.now(),
       });
       bridge.sessionMcpServers.set('del-sess', [{ name: 'demo', command: 'demo-mcp' }]);
-      bridge.pendingPermissions.set('perm-del', { sessionId: 'del-sess' });
+      const permTimer = setTimeout(() => { throw new Error('settled permission timer must be cleared'); }, 60_000);
+      const askTimer = setTimeout(() => { throw new Error('settled question timer must be cleared'); }, 60_000);
+      const exitTimer = setTimeout(() => { throw new Error('settled exit-plan timer must be cleared'); }, 60_000);
+      timers.push(permTimer, askTimer, exitTimer);
+      bridge.pendingPermissions.set('perm-del', { sessionId: 'del-sess', timer: permTimer, resolve: (value: unknown) => { settledPermission = value; } });
+      bridge.pendingAskUserQuestions.set('ask-del', { sessionId: 'del-sess', timer: askTimer, resolve: (value: unknown) => { settledQuestion = value; } });
+      bridge.pendingExitPlanModes.set('exit-del', { sessionId: 'del-sess', timer: exitTimer, resolve: (value: unknown) => { settledExitPlan = value; } });
 
       await bridge.dispatchCommand(socket, { action: 'delete_session', sessionId: 'del-sess', requestId: 'req-del' });
 
       assert.equal(bridge.activeSessions.has('del-sess'), false);
       assert.equal(bridge.sessionMcpServers.has('del-sess'), false, 'delete_session must clear sessionMcpServers');
       assert.equal(bridge.pendingPermissions.has('perm-del'), false, 'delete_session must clear pending interactions');
+      assert.equal(bridge.pendingAskUserQuestions.has('ask-del'), false);
+      assert.equal(bridge.pendingExitPlanModes.has('exit-del'), false);
+      // Every pending promise is settled with the same cancel outcome its abort path uses.
+      assert.deepEqual(settledPermission, { outcome: 'cancel' }, 'pending permission must be resolved, not dropped');
+      assert.deepEqual(settledQuestion, { outcome: 'cancelled' }, 'pending question must be resolved, not dropped');
+      assert.deepEqual(settledExitPlan, { outcome: 'abandoned' }, 'pending exit-plan must be resolved, not dropped');
       assert.ok(socket.sent.some(event => event.type === 'session_deleted' && event.sessionId === 'del-sess'));
     } finally {
+      for (const timer of timers) clearTimeout(timer);
       Reflect.set(bridge.runtime, 'deleteSession', originalDelete);
       bridge.activeSessions.delete('del-sess');
       bridge.sessionMcpServers.delete('del-sess');
       bridge.pendingPermissions.delete('perm-del');
+      bridge.pendingAskUserQuestions.delete('ask-del');
+      bridge.pendingExitPlanModes.delete('exit-del');
     }
   });
 
@@ -128,7 +188,8 @@ test('acp-service memory / idle regression suite', { timeout: 60_000 }, async t 
         return { async recheck() {}, async spawned() {}, async release() {} };
       },
     };
-    // resolveLaunchSource is the exact resolver bridge installs on its capacity lifecycle.
+    // resolveLaunchSource is the per-launch classifier; the capacityId path derives the same
+    // interactive-vs-automatic decision from a session origin via capacitySourceForOrigin.
     const lifecycle = createCapacityLifecycle(governor, resolveLaunchSource);
     await lifecycle.onBeforeSpawn!(makeLaunch('user', { kind: 'runtime-session', sessionKey: 'session-user-1' }));
     await lifecycle.onBeforeSpawn!(makeLaunch('prewarm', { kind: 'runtime-session', sessionKey: 'prewarm_grok_1' }));
@@ -169,6 +230,8 @@ test('acp-service memory / idle regression suite', { timeout: 60_000 }, async t 
       assert.equal(body.busyReasons.promptQueue, 1);
       assert.equal(body.busyReasons.pendingInteraction, 1);
       assert.equal(body.busyReasons.runningBackgroundTask, 1);
+      // `initializing` is part of the same accounting so busy_sessions matches isSessionBusy().
+      assert.equal(body.busyReasons.initializing, 0);
       // De-identified: no session id leaks through the payload.
       assert.equal(JSON.stringify(body).includes('h-turn'), false);
     } finally {

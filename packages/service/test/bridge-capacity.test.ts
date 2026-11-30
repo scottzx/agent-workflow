@@ -77,8 +77,11 @@ test('bridge cancels pending session launches, including profile keys and late s
     });
   }
 
-  await t.test('an interactive open refuses at once with its reason instead of joining the FIFO', async () => {
-    const occupied = await governor.acquire({ kind: 'process', source: 'automatic', id: 'occupied-interactive' });
+  await t.test('an interactive open refuses at once at the hard limit instead of joining the FIFO', async () => {
+    // Interactive sessions draw on the reserved hard - soft headroom, so one automatic occupant is
+    // not enough to refuse a person: exhaust BOTH slots before the refusal is expected.
+    const occupiedAutomatic = await governor.acquire({ kind: 'process', source: 'automatic', id: 'occupied-interactive-auto' });
+    const occupiedInteractive = await governor.acquire({ kind: 'process', source: 'interactive', id: 'occupied-interactive-user' });
     const ws = peer();
     try {
       await deadline(bridge.dispatchCommand(ws, { action: 'ensure_session', sessionId: 'interactive-refused',
@@ -86,13 +89,44 @@ test('bridge cancels pending session launches, including profile keys and late s
       const refusal = ws.events.find(event => typeof event.code === 'string' && event.code.startsWith('ACP_CAPACITY_'));
       assert.ok(refusal, 'a person opening a session must get an explicit capacity reason');
       assert.equal(refusal.terminal, true);
-      assert.match(String(refusal.message), /ACP capacity is full: 1 of 1 process slots are in use\./);
+      assert.equal(refusal.code, 'ACP_CAPACITY_HARD_LIMIT');
+      assert.match(String(refusal.message), /ACP capacity is full: 2 of 2 interactive process slots are in use\./);
       assert.match(String(refusal.message), /Archive or close an ACP session, then retry\./);
-      assert.equal((refusal.data as { used?: number }).used, 1);
+      assert.equal((refusal.data as { used?: number }).used, 2);
       assert.equal(queueEntries().length, 0, 'an interactive open must not create a queue entry');
       assert.equal(ws.events.some(event => event.event === 'session_ready'), false);
       assert.equal(bridge.activeSessions.has('interactive-refused'), false);
-    } finally { await occupied.release(); }
+    } finally { await occupiedAutomatic.release(); await occupiedInteractive.release(); }
+  });
+
+  await t.test('the reserved interactive slot admits a user-opened session while automatic work waits', async () => {
+    // soft = 1, hard = 2: one automatic lease fills the soft limit but leaves the reserved slot.
+    const occupied = await governor.acquire({ kind: 'process', source: 'automatic', id: 'occupied-reserved-slot' });
+    try {
+      // Automatic (background job) work is refused the slot and waits in the FIFO instead.
+      const autoWs = peer();
+      await deadline(bridge.dispatchCommand(autoWs, { action: 'ensure_session', sessionId: 'auto-waits',
+        workspacePath: directory, agentType: 'codex', responsePolicy: 'summary', capacityId: 'a2a-auto-waits' }));
+      assert.ok(autoWs.events.some(event => event.code === 'CAPACITY_PENDING'),
+        'automatic work must wait once the soft slot is taken, never tapping the reserved headroom');
+      assert.equal(autoWs.events.some(event => event.event === 'session_ready'), false);
+      await deadline(bridge.dispatchCommand(autoWs, { action: 'capacity_cancel', sessionId: 'auto-waits', capacityId: 'a2a-auto-waits' }));
+      assert.equal(queueEntries().length, 0);
+
+      // A person opening a session clears the interactive preflight and actually starts.
+      const userWs = peer();
+      await deadline(bridge.dispatchCommand(userWs, { action: 'ensure_session', sessionId: 'user-admitted',
+        workspacePath: directory, agentType: 'codex', responsePolicy: 'summary', capacityId: 'user-admitted' }));
+      assert.ok(userWs.events.some(event => event.event === 'session_ready'), JSON.stringify(userWs.events));
+      assert.equal(userWs.events.some(event => typeof event.code === 'string' && event.code.startsWith('ACP_CAPACITY_')), false);
+      assert.equal((await governor.snapshot('process')).used, 2, 'the interactive session consumes the reserved hard slot');
+      await deadline(bridge.dispatchCommand(userWs, { action: 'close_session', sessionId: 'user-admitted' }));
+      await delay(300);
+      assert.equal((await governor.snapshot('process')).used, 1, 'closing the interactive session frees its reserved slot');
+    } finally {
+      bridge.activeSessions.delete('user-admitted');
+      await occupied.release();
+    }
   });
 
   await t.test('a late ensure result is closed before cancellation returns', async () => {

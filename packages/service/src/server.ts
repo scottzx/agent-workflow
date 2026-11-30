@@ -63,6 +63,7 @@ export function createAcpServer(): {
               promptQueue: busy.promptQueue,
               pendingInteraction: busy.pendingInteraction,
               runningBackgroundTask: busy.runningBackgroundTask,
+              initializing: busy.initializing,
             },
             uptime: process.uptime(),
           });
