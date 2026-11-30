@@ -665,7 +665,7 @@ test('every core cross-repository RPC returns a value its declared returns schem
   expectReturns('exemplar_get', fetchedExemplar);
   assert.equal(fetchedExemplar.digest, capturedExemplar.digest);
 
-  const listedExemplars = await invoke('exemplar_list', { businessLine: 'eng-build' });
+  const listedExemplars = await invoke('exemplar_list', {});
   expectReturns('exemplar_list', listedExemplars);
   assert.equal(listedExemplars.total, 1);
   assert.equal(listedExemplars.exemplars[0].exemplarId, 'pkg-builder-manifest-test');

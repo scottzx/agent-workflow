@@ -15,8 +15,8 @@ const statusLabel = (status: string) =>
 
 function answerError(error: unknown): string {
     if (error instanceof AcpTaskApiError) {
-        if (error.code === 'expired') return text('这则过程请求已经过期', 'This process request has expired');
-        if (error.code === 'already_decided') return text('这则过程请求已经处理过', 'This process request was already handled');
+        if (error.code === 'expired') return text('这则执行求助已经过期', 'This runtime request has expired');
+        if (error.code === 'already_decided') return text('这则执行求助已经处理过', 'This runtime request was already handled');
         if (error.code === 'idempotency_conflict') return text('这次提交和上次记录不一致', 'This submit does not match the recorded answer');
     }
     return error instanceof Error ? error.message : String(error);
@@ -124,7 +124,7 @@ export function ProcessRequestPanel({
     };
     return (
         <section class="acp-detail-section">
-            <h3>{text('过程请求', 'Process requests')}</h3>
+            <h3>{text('执行求助', 'Runtime requests')}</h3>
             {error && <p class="acp-muted">{error}</p>}
             {items.map(request => {
                 const ready =
