@@ -74,20 +74,20 @@ export const exemplarListSchema = z.object({
   businessLine: safeId.optional(),
   targetRoleId: safeId.optional(),
   sourceKind: z.enum(['job', 'dsh_session']).optional(),
-  limit: z.number().int().min(1).max(200).default(50),
+  limit: z.number().int().min(1).max(200).optional(),
 }).strict();
 
 export const EXEMPLAR_METHODS = {
   exemplar_capture: {
-    description: '确定性冻结只读标杆包（无模型）：支持从网关 job（自动带出已登记产物并可合并 artifactPaths）或本地 DSH session（需配置 exemplar.dshHome）剥离噪音并冻结只读快照，仅返回紧凑摘要与 digest，不回传原始会话正文。',
+    description: '收藏样板（确定性冻结只读标杆包，无模型）：支持从网关 job（自动带出已登记产物并可合并 artifactPaths）或本地 DSH session（需配置 exemplar.dshHome）剥离噪音并冻结只读快照，仅返回紧凑摘要与 digest，不回传原始会话正文。',
     parameters: z.toJSONSchema(exemplarCaptureSchema),
   },
   exemplar_get: {
-    description: '按 exemplarId 读取已冻结标杆包的紧凑摘要、观测成本与信号产物哈希清单，不回传原始会话正文。',
+    description: '按 exemplarId 读取已收藏样板（只读标杆包）的紧凑摘要、观测成本与信号产物哈希清单，不回传原始会话正文。',
     parameters: z.toJSONSchema(exemplarGetSchema),
   },
   exemplar_list: {
-    description: '列出已冻结只读标杆包索引，支持按 businessLine、targetRoleId 与 sourceKind 筛选。',
+    description: '列出已收藏样板（只读标杆包）索引，支持按 businessLine、targetRoleId 与 sourceKind 筛选；limit 可选，默认 50。',
     parameters: z.toJSONSchema(exemplarListSchema),
   },
 };
@@ -692,6 +692,7 @@ export class ExemplarStore {
 
   async list(raw: unknown): Promise<{ exemplars: ExemplarSummary[]; total: number }> {
     const input = exemplarListSchema.parse(raw ?? {});
+    const limit = input.limit ?? 50;
     const entries = await readdir(this.directory, { withFileTypes: true }).catch(() => []);
     const all: ExemplarSummary[] = [];
     for (const entry of entries) {
@@ -721,7 +722,7 @@ export class ExemplarStore {
       });
     }
     all.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt) || a.exemplarId.localeCompare(b.exemplarId));
-    return { exemplars: all.slice(0, input.limit), total: all.length };
+    return { exemplars: all.slice(0, limit), total: all.length };
   }
 
   async capture(

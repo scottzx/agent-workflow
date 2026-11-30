@@ -3,28 +3,20 @@ import { acpCaseService, acpTaskService, AcpTaskApiError } from './api';
 import { approvalsEmptyText, filterApprovalQueue } from './approvals-queue';
 import { approvalKey, readSeen, rememberSeen } from './approvals-sync';
 import { ProcessRequestPanel } from './ProcessRequests';
+import {
+    approvalKindLabel,
+    isGovernanceProposalKind,
+    proposalGroupLabel,
+    proposalKindLabel as formatProposalKindLabel,
+    stageFilterLabel,
+} from './glossary';
 import type { AcpApprovalItem, AcpApprovalKind, AcpApprovals, AcpTaskDetail } from './types';
-import { channelLabel, date, ErrorState, errorText, language, text } from './ui';
+import { date, ErrorState, errorText, language, stageLabel, text } from './ui';
 
-const kindLabel = (kind: AcpApprovalKind | 'all') =>
-    ({
-        all: text('全部', 'All'),
-        process_request: text('过程请求', 'Process'),
-        review: text('产物审核', 'Review'),
-        handoff: text('交接提议', 'Handoff'),
-        proposal: text('规范提议', 'Proposal'),
-    })[kind];
-
-const proposalKindLabel = (kind: NonNullable<AcpApprovalItem['proposalKind']>) =>
-    ({
-        locked: text('红线', 'Locked'),
-        check: text('检查', 'Check'),
-        role: text('角色', 'Role'),
-        qa: text('质检', 'QA'),
-        eval_change: text('考卷变更', 'Eval Change'),
-        permission_escalation: text('越权申请', 'Escalation'),
-        promote_formal: text('晋升 Formal', 'Promote Formal'),
-    })[kind];
+const kindLabel = (kind: AcpApprovalKind | 'all') => approvalKindLabel(kind, language);
+const proposalKindLabel = (kind: NonNullable<AcpApprovalItem['proposalKind']>) => formatProposalKindLabel(kind, language);
+const itemKindLabel = (item: AcpApprovalItem) =>
+    item.kind === 'proposal' ? proposalGroupLabel(item.proposalKind, language) : kindLabel(item.kind);
 
 function urgent(item: AcpApprovalItem, now: number): boolean {
     if (!item.deadlineAt) return false;
@@ -145,7 +137,11 @@ export function ApprovalsModule({
         setBusy(true);
         try {
             await acpTaskService.decideProposal(selected.jobId, selected.proposalId, { state, note: note.trim() });
-            finish(text('规范提议已记录。', 'Proposal recorded.'));
+            finish(
+                isGovernanceProposalKind(selected.proposalKind)
+                    ? text('治理审批已记录。', 'Governance decision recorded.')
+                    : text('规则建议已记录。', 'Rule suggestion recorded.')
+            );
         } catch (err) { fail(err); }
         finally { setBusy(false); }
     };
@@ -162,7 +158,7 @@ export function ApprovalsModule({
                 <span class="acp-filter-gap" />
                 {(['all', 'formal', 'trial'] as const).map(value => (
                     <button key={value} type="button" aria-pressed={channel === value} onClick={() => setChannel(value)}>
-                        {value === 'all' ? text('全部渠道', 'All channels') : value === 'formal' ? text('正式', 'Formal') : text('试跑', 'Trial')}
+                        {stageFilterLabel(value, language)}
                     </button>
                 ))}
             </div>
@@ -181,11 +177,11 @@ export function ApprovalsModule({
                                             <strong class="acp-approval-title">{item.title}</strong>
                                             <span class="acp-approval-meta">
                                                 {item.proposalKind && (
-                                                    <span class="acp-kind-tag">{proposalKindLabel(item.proposalKind)}</span>
+                                                    <span class={`acp-kind-tag${isGovernanceProposalKind(item.proposalKind) ? ' is-locked' : ''}`}>{proposalKindLabel(item.proposalKind)}</span>
                                                 )}
-                                                <span>{kindLabel(item.kind)}</span>
+                                                <span>{itemKindLabel(item)}</span>
                                                 <span aria-hidden="true">·</span>
-                                                <span>{channelLabel(item.channel)}</span>
+                                                <span>{stageLabel(item.channel)}</span>
                                                 <span aria-hidden="true">·</span>
                                                 <span>{date(item.createdAt)}</span>
                                             </span>
@@ -213,12 +209,12 @@ export function ApprovalsModule({
                                 <div class="acp-approval-heading">
                                     <h2>{selected.title}</h2>
                                     <p class="acp-approval-meta">
-                                        <span class="acp-kind-tag">{kindLabel(selected.kind)}</span>
+                                        <span class={`acp-kind-tag${selected.kind === 'proposal' && isGovernanceProposalKind(selected.proposalKind) ? ' is-locked' : ''}`}>{itemKindLabel(selected)}</span>
                                         {selected.proposalKind && (
                                             <span class="acp-kind-tag">{proposalKindLabel(selected.proposalKind)}</span>
                                         )}
                                         {selected.roleId && <span>{selected.roleId}</span>}
-                                        <span>{channelLabel(selected.channel)}</span>
+                                        <span>{stageLabel(selected.channel)}</span>
                                         <span aria-hidden="true">·</span>
                                         <span>{date(selected.createdAt)}</span>
                                     </p>
@@ -230,7 +226,7 @@ export function ApprovalsModule({
                                     </button>
                                     {selected.caseId && (
                                         <button type="button" class="acp-link" onClick={() => onOpenCase(selected.caseId!, selected.originSessionId)}>
-                                            {text('打开所属事情', 'Open case')}
+                                            {text('打开所属事项', 'Open case')}
                                         </button>
                                     )}
                                 </div>
@@ -239,7 +235,7 @@ export function ApprovalsModule({
                             {notice && <p class="acp-decision-message">{notice}</p>}
                             {selected.kind === 'process_request' && selected.processRequest && (
                                 <>
-                                    <ProcessRequestPanel jobId={selected.jobId} requests={[selected.processRequest]} onReload={() => finish(text('过程请求已处理。', 'Request handled.'))} />
+                                    <ProcessRequestPanel jobId={selected.jobId} requests={[selected.processRequest]} onReload={() => finish(text('执行求助已处理。', 'Request handled.'))} />
                                 </>
                             )}
                             {selected.kind === 'review' && (
