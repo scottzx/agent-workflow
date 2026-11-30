@@ -17,6 +17,7 @@ function answerError(error: unknown): string {
     if (error instanceof AcpTaskApiError) {
         if (error.code === 'expired') return text('这则执行求助已经过期', 'This runtime request has expired');
         if (error.code === 'already_decided') return text('这则执行求助已经处理过', 'This runtime request was already handled');
+        if (error.code === 'stale') return text('这个执行求助属于上一执行轮次，已经失效；请刷新后再处理。', 'This runtime request belongs to an earlier round and is out of date. Refresh and try again.');
         if (error.code === 'idempotency_conflict') return text('这次提交和上次记录不一致', 'This submit does not match the recorded answer');
     }
     return error instanceof Error ? error.message : String(error);
@@ -81,10 +82,13 @@ function QuestionFields({
 export function ProcessRequestPanel({
     jobId,
     requests,
+    ticketRound,
     onReload,
 }: {
     jobId: string;
     requests?: AcpProcessRequest[];
+    /** When the task has a QA sheet, its current round lets an old-round card fail closed. */
+    ticketRound?: number;
     onReload: () => void;
 }) {
     const items = requests ?? [];
@@ -111,6 +115,9 @@ export function ProcessRequestPanel({
             await acpTaskService.answerProcessRequest(jobId, request.requestId, {
                 clientRequestId: clientRequestId(request.requestId),
                 outcome,
+                /** The card remembers the attempt it belongs to; a stale tap is refused rather than answered. */
+                expectedAttemptId: request.attemptId,
+                ...(ticketRound !== undefined ? { expectedRound: ticketRound } : {}),
                 ...(withAnswers ? { answers: answers[request.requestId] ?? {} } : {}),
                 ...(note ? { note } : {}),
                 ...(stopTask ? { stopTask: true as const } : {}),

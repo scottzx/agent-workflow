@@ -73,6 +73,7 @@
 | `targetSnapshot` | **派单环境快照** | Dispatch Snapshot | 派单瞬间锁定的目标配置、路径、模型与版本阶段，防事后漂移 | `targetSnapshot` |
 | `delegationMirror` | **执行进度镜像** | Execution Status View | 供上游业务主理只读读取的标准化任务状态卡片 | `delegationMirror` |
 | `reconcile` | **状态同步** | Status Sync | 后台定期拉取远端执行端真实进度，补齐遗漏状态 | `reconcile()` |
+| `evolution-guard` 状态 | **监测中 / 优化中 / 灰度中 / 休眠中** | **Monitor / Optimize / Gray / Sleeping** | 角色 RSI 进化守门所处的状态：持续监测、正在优化、灰度放量、休眠暂停 | `monitor` / `optimize` / `gray` / `sleeping` |
 | `Channel`（仅限通讯侧） | **通讯渠道** | Channel | 飞书、企微、钉钉、GitHub 等消息收发与回复通道 | `dsh-superagent` `Channel` |
 
 ---
