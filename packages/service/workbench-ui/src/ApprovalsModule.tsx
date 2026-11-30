@@ -65,7 +65,7 @@ export function ApprovalsModule({
     }, [kind, channel]);
 
     useEffect(() => {
-        if (!selected || selected.kind !== 'review') {
+        if (!selected || (selected.kind !== 'review' && selected.kind !== 'proposal')) {
             setDetail(null);
             return;
         }
@@ -136,7 +136,13 @@ export function ApprovalsModule({
         }
         setBusy(true);
         try {
-            await acpTaskService.decideProposal(selected.jobId, selected.proposalId, { state, note: note.trim() });
+            await acpTaskService.decideProposal(selected.jobId, selected.proposalId, {
+                state,
+                note: note.trim(),
+                /** Pass the loaded task's live attempt/round so an old-round card fails closed. */
+                ...(detail?.currentAttemptId ? { expectedAttemptId: detail.currentAttemptId } : {}),
+                ...(detail?.ticket?.round !== undefined ? { expectedRound: detail.ticket.round } : {}),
+            });
             finish(
                 isGovernanceProposalKind(selected.proposalKind)
                     ? text('治理审批已记录。', 'Governance decision recorded.')

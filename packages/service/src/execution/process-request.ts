@@ -29,6 +29,10 @@ export const processRequestAnswerSchema = z.object({
     .refine(by => by.kind === 'coach' || (!by.agent && !by.sessionId), 'Only a coach names an agent session').optional(),
   /** Reject and cancel the task, so the agent cannot retry the tool another way. */
   stopTask: z.literal(true).optional(),
+  /** Optional fail-closed guard: refuses the answer if it targets a different attempt than the request belongs to. */
+  expectedAttemptId: id.optional(),
+  /** Optional fail-closed guard: the ticket round the person saw when opening the card. */
+  expectedRound: z.number().int().min(1).optional(),
 }).strict();
 export type ProcessRequestAnswerInput = z.infer<typeof processRequestAnswerSchema>;
 
@@ -97,7 +101,7 @@ export const processRequestSchema = z.object({
 }).strict().superRefine(assertBody);
 
 export class ProcessRequestError extends Error {
-  constructor(readonly code: 'forbidden' | 'expired' | 'already_decided' | 'idempotency_conflict' | 'not_found' | 'invalid', message: string) { super(message); }
+  constructor(readonly code: 'forbidden' | 'expired' | 'already_decided' | 'idempotency_conflict' | 'not_found' | 'invalid' | 'stale', message: string) { super(message); }
 }
 
 function stable(value: unknown): string {
@@ -154,10 +158,16 @@ function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput)
 /** A repeated clientRequestId returns the recorded answer. A late answer does not change an expired request. */
 export function answerProcessRequest(request: ProcessRequest, input: ProcessRequestAnswerInput, at = new Date()): { request: ProcessRequest; idempotent: boolean } {
   const parsed = processRequestAnswerSchema.parse(input);
+  const replay = request.answer?.clientRequestId === parsed.clientRequestId;
+  // A fresh (non-replay) answer that names a different attempt is stale: fail closed before recording it.
+  // A replay carries the original clientRequestId, so it never trips this guard.
+  if (!replay && parsed.expectedAttemptId !== undefined && parsed.expectedAttemptId !== request.attemptId) {
+    throw new ProcessRequestError('stale', 'This process request belongs to a different attempt');
+  }
   assertAnswer(request, parsed);
-  if (request.answer?.clientRequestId === parsed.clientRequestId) {
-    if (request.answer.outcome !== parsed.outcome || stable(request.answer.answers ?? null) !== stable(parsed.answers ?? null)
-      || (request.answer.note ?? '') !== (parsed.note ?? '') || Boolean(request.answer.stopTask) !== Boolean(parsed.stopTask)) {
+  if (replay) {
+    if (request.answer!.outcome !== parsed.outcome || stable(request.answer!.answers ?? null) !== stable(parsed.answers ?? null)
+      || (request.answer!.note ?? '') !== (parsed.note ?? '') || Boolean(request.answer!.stopTask) !== Boolean(parsed.stopTask)) {
       throw new ProcessRequestError('idempotency_conflict', 'clientRequestId conflicts with a recorded answer');
     }
     return { request: structuredClone(request), idempotent: true };

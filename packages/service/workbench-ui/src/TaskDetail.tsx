@@ -740,6 +740,7 @@ function TaskOverview({
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status === 'pending')}
+                ticketRound={detail.ticket?.round}
                 onReload={onReload}
             />
             {detail.executionStatus === 'completed' && <AcceptanceSection detail={detail} />}
@@ -814,6 +815,7 @@ function TaskProgress({
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status !== 'pending')}
+                ticketRound={detail.ticket?.round}
                 onReload={onReload}
             />
             {!!detail.workflowRun?.nodes?.length && <MicroDag nodes={detail.workflowRun.nodes} />}

@@ -38,7 +38,13 @@ export function TicketPanel({ detail, onChanged }: { detail: AcpTaskDetail; onCh
         setBusy(proposal.id);
         setError('');
         try {
-            await acpTaskService.decideProposal(detail.jobId, proposal.id, { state, note });
+            await acpTaskService.decideProposal(detail.jobId, proposal.id, {
+                state,
+                note,
+                /** The card remembers the attempt and round it was opened in; a stale tap is refused. */
+                expectedAttemptId: detail.currentAttemptId,
+                expectedRound: ticket.round,
+            });
             onChanged();
         } catch (err) {
             setError(err instanceof AcpTaskApiError && err.status === 409
