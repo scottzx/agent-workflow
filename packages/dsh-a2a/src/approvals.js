@@ -23,7 +23,14 @@ export async function requestApproval(workbench, execution, sessionId, params, s
       signal.throwIfAborted();
       const view = await send(`/${requestId}`, 'GET');
       if (view.requestId !== requestId || view.jobId !== execution.jobId) throw new Error('Approval identity mismatch');
-      if (view.status === 'answered') return { outcome: view.answer?.outcome === 'approved' ? 'allowed-once' : view.answer?.outcome === 'rejected' ? 'rejected' : 'cancelled' };
+      if (view.status === 'answered') {
+        const outcome = view.answer?.outcome === 'approved' ? 'allowed-once' : view.answer?.outcome === 'rejected' ? 'rejected' : 'cancelled';
+        const result = { outcome };
+        const note = typeof view.answer?.note === 'string' ? view.answer.note.trim() : '';
+        if (note) result.note = note;
+        if (view.answer?.stopTask === true) result.stopTask = true;
+        return result;
+      }
       if (view.status !== 'pending' || !Number.isFinite(Date.parse(view.deadlineAt)) || Date.parse(view.deadlineAt) <= Date.now()) break;
       await delay(workbench.pollMs ?? 200, undefined, { signal });
     }

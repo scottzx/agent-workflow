@@ -21,7 +21,8 @@ import { mergeTool, type RemoteTool } from './tool-events.js';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRestore, requestWhenAdmitted } from './process-admission.js';
-import type { ProcessQuestionInput, ProcessRequestClient, ProcessRequestView } from './process-requests.js';
+import { acpFromProcessView, type ProcessQuestionInput, type ProcessRequestClient } from './process-requests.js';
+import { steerApprovalRejectionNote } from './native-approvals.js';
 import { AgentSessionSettings, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
 import { isForwardableSource, selectPromptInput, sourceOf } from './prompt-input.js';
 import type { AcpMcpSessionContext } from './mcp-registry.js';
@@ -141,14 +142,8 @@ class Queue<T> {
   }
 }
 
-function acpFromProcessView(kind: 'question' | 'plan' | 'permission', view: ProcessRequestView): JsonObject {
-  const outcome = view.answer?.outcome;
-  const closed = view.status === 'expired' || view.status === 'cancelled' || outcome === 'cancelled' || outcome === 'abandoned';
-  if (kind === 'permission') return { outcome: !closed && (outcome === 'approved' || outcome === 'rejected') ? outcome : 'cancelled' };
-  if (kind === 'plan') return { outcome: !closed && (outcome === 'approved' || outcome === 'rejected') ? outcome : 'abandoned' };
-  if (!closed && outcome === 'accepted' && view.answer?.answers) return { outcome: 'accepted', answers: view.answer.answers };
-  return { outcome: 'cancelled' };
-}
+/** Re-exported so the workbench→ACP view mapping can be unit tested without a linked DeepSeek Harness install. */
+export { acpFromProcessView };
 
 export class AcpAdapter implements LlmAdapter {
   private state: State;
@@ -638,12 +633,17 @@ export class AcpAdapter implements LlmAdapter {
     const reason = JSON.stringify(params.toolCall.rawInput ?? params.toolCall.content ?? {}, null, 2);
     // An A2A turn also offers the approval to the workbench; the first answer wins. The tool call id keeps
     // each call its own request, so an earlier approval never covers a later identical command.
-    const result = await this.withProcessRequest(agent, signal, { kind: 'permission', body: [params.toolCall.toolCallId, toolName, reason],
+    const { value: result, requestId } = await this.withProcessRequest(agent, signal, { kind: 'permission', body: [params.toolCall.toolCallId, toolName, reason],
       toolTitle: toolName.slice(0, 500), toolDetail: reason.slice(0, 16 * 1024),
       local: async localSignal => {
         const decision = await this.ctx.approval.request({ agent, toolName, reason, signal: localSignal });
         return { outcome: decision === 'allowed-once' ? 'approved' : decision === 'rejected' ? 'rejected' : 'cancelled' };
       } });
+    // A workbench rejection without stopTask carries a reason: forward it into the child session so it can adjust
+    // instead of blindly retrying. The local UI path has no requestId and no note, so it keeps its old behavior.
+    if (requestId && result.outcome === 'rejected' && !result.stopTask && typeof result.note === 'string' && result.note.trim()) {
+      steerApprovalRejectionNote(agent, { requestId, toolName, note: result.note });
+    }
     const selected = result.outcome === 'approved' ? allow : result.outcome === 'rejected' ? deny : undefined;
     return { outcome: selected ? { outcome: 'selected', optionId: selected.optionId } : { outcome: 'cancelled' } };
   }
@@ -669,30 +669,32 @@ export class AcpAdapter implements LlmAdapter {
   }
   private async question(agent: Agent, p: JsonObject, signal: AbortSignal): Promise<JsonObject> {
     const questions = this.questionsOf(p);
-    return this.withProcessRequest(agent, signal, { kind: 'question', body: questions, questions, local: askSignal => this.askQuestions(agent, questions, askSignal) });
+    const { value } = await this.withProcessRequest(agent, signal, { kind: 'question', body: questions, questions, local: askSignal => this.askQuestions(agent, questions, askSignal) });
+    return value;
   }
   private async plan(agent: Agent, p: JsonObject, signal: AbortSignal): Promise<JsonObject> {
     const planContent = String(p.planContent ?? '');
-    return this.withProcessRequest(agent, signal, { kind: 'plan', body: planContent, planContent, local: askSignal => this.askPlan(agent, planContent, askSignal) });
+    const { value } = await this.withProcessRequest(agent, signal, { kind: 'plan', body: planContent, planContent, local: askSignal => this.askPlan(agent, planContent, askSignal) });
+    return value;
   }
   /** The workbench answer completes this wait. A later A2A user message does not. */
   private async withProcessRequest(agent: Agent, signal: AbortSignal, spec: {
     kind: 'question' | 'plan' | 'permission'; body: unknown; questions?: ProcessQuestionInput[]; planContent?: string;
     toolTitle?: string; toolDetail?: string;
     local: (signal: AbortSignal) => Promise<JsonObject>;
-  }): Promise<JsonObject> {
+  }): Promise<{ value: JsonObject; requestId?: string }> {
     const fallback = spec.kind === 'plan' ? 'abandoned' : 'cancelled';
-    if (!this.processRequests) return spec.local(signal);
+    if (!this.processRequests) return { value: await spec.local(signal) };
     const binding = currentA2AExecution(agent.id);
-    if (!binding) return spec.local(signal);
+    if (!binding) return { value: await spec.local(signal) };
     const requestId = `prc-${createHash('sha256').update(JSON.stringify([binding.jobId, binding.attemptId, spec.kind, spec.body])).digest('hex').slice(0, 32)}`;
     let opened: { requestId: string };
     try { opened = await this.processRequests.open({ requestId, jobId: binding.jobId, attemptId: binding.attemptId, sessionId: agent.id, kind: spec.kind, questions: spec.questions, planContent: spec.planContent,
       ...(spec.toolTitle ? { toolTitle: spec.toolTitle, toolDetail: spec.toolDetail } : {}) }); }
-    catch { return spec.local(signal); }
+    catch { return { value: await spec.local(signal) }; }
     if (signal.aborted) {
       void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
-      return { outcome: fallback };
+      return { value: { outcome: fallback }, requestId: opened.requestId };
     }
     const child = new AbortController(), waitAbort = new AbortController();
     const stop = () => { child.abort(signal.reason); waitAbort.abort(signal.reason); };
@@ -711,15 +713,15 @@ export class AcpAdapter implements LlmAdapter {
         const outcome = typeof winner.value.outcome === 'string' ? winner.value.outcome : fallback;
         const answers = winner.value.answers as Record<string, string | string[]> | undefined;
         void this.reportProcess(binding.jobId, opened.requestId, outcome, answers, outcome === 'cancelled' || outcome === 'abandoned' ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`);
-        return winner.value;
+        return { value: winner.value, requestId: opened.requestId };
       }
       child.abort();
-      return acpFromProcessView(spec.kind, winner.value);
+      return { value: acpFromProcessView(spec.kind, winner.value), requestId: opened.requestId };
     } catch (error) {
       child.abort(); waitAbort.abort();
       if (signal.aborted) {
         void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
-        return { outcome: fallback };
+        return { value: { outcome: fallback }, requestId: opened.requestId };
       }
       void this.reportProcess(binding.jobId, opened.requestId, fallback, undefined, `dsh-cancel:${opened.requestId}`);
       throw error;
