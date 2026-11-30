@@ -1,0 +1,206 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AcpMcpServerRegistry, normalizeAcpMcpServer } from '../dist/mcp-registry.js';
+
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url));
+
+function runIntegration(scenario) {
+  const runner = join(pluginRoot, 'test/helpers/mcp-registry-integration-run.mjs');
+  const result = spawnSync(process.execPath, [runner, scenario], {
+    cwd: pluginRoot,
+    env: { ...process.env },
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+  return JSON.parse(result.stdout.trim().split('\n').at(-1));
+}
+
+test('AcpMcpServerRegistry orders built-in before external, sorts deterministically, and freezes context', async () => {
+  const warnings = [];
+  const registry = new AcpMcpServerRegistry(msg => warnings.push(msg));
+  const seenContexts = [];
+
+  registry.register({
+    id: 'ext-default-first',
+    resolve(ctx) {
+      seenContexts.push(ctx);
+      assert.throws(() => { ctx.agent = 'mutated'; }, TypeError);
+      return { name: 'ext-a', command: '/usr/bin/a', args: ['--a'], env: [] };
+    },
+  });
+  registry.register({
+    id: 'ext-negative-order',
+    order: -10,
+    async resolve(ctx) {
+      seenContexts.push(ctx);
+      return [{ name: 'ext-early', command: '/usr/bin/early', args: [], env: [] }];
+    },
+  });
+  registry.register({
+    id: 'ext-empty',
+    resolve: () => null,
+  });
+  registry.registerInternal({
+    id: 'oneagents-review',
+    order: 0,
+    resolve: ({ sessionId }) => ({
+      name: 'oneagents-review',
+      command: process.execPath,
+      args: ['/abs/review-mcp.js'],
+      env: [{ name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId }],
+    }),
+  });
+  registry.register({
+    id: 'ext-default-second',
+    resolve: () => ({ name: 'ext-b', command: '/usr/bin/b', args: [], env: [] }),
+  });
+
+  const servers = await registry.resolveAll({
+    sessionId: 'sess-1',
+    agent: 'agy2',
+    cwd: '/tmp/work',
+    lifecycle: 'new',
+  });
+
+  assert.deepEqual(servers.map(s => s.name), ['oneagents-review', 'ext-early', 'ext-a', 'ext-b']);
+  assert.equal(warnings.length, 0);
+  assert.deepEqual(seenContexts[0], { sessionId: 'sess-1', agent: 'agy2', cwd: '/tmp/work', lifecycle: 'new' });
+});
+
+test('normalizeAcpMcpServer strips type: "stdio" for ACP v1 compatibility while preserving http/sse', () => {
+  const args = ['mcp', '--no-access-control'];
+  const env = [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }];
+  const stdio = normalizeAcpMcpServer({
+    type: 'stdio',
+    name: 'dreammate-node',
+    command: process.execPath,
+    args,
+    env,
+  });
+  assert.equal('type' in stdio, false, 'stdio entry must omit type on ACP v1 wire');
+  assert.deepEqual(stdio, {
+    name: 'dreammate-node',
+    command: process.execPath,
+    args: ['mcp', '--no-access-control'],
+    env: [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }],
+  });
+  // Defensive copy: mutating caller arrays must not mutate normalized output.
+  args.push('--tampered');
+  env[0].value = '0';
+  assert.deepEqual(stdio.args, ['mcp', '--no-access-control']);
+  assert.deepEqual(stdio.env, [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }]);
+
+  const http = normalizeAcpMcpServer({
+    type: 'http',
+    name: 'remote-http',
+    url: 'http://127.0.0.1:8787/mcp',
+    headers: [{ name: 'X-Custom', value: 'ok' }],
+  });
+  assert.deepEqual(http, {
+    type: 'http',
+    name: 'remote-http',
+    url: 'http://127.0.0.1:8787/mcp',
+    headers: [{ name: 'X-Custom', value: 'ok' }],
+  });
+
+  assert.throws(() => normalizeAcpMcpServer({ name: 'bad-env', command: '/bin/x', env: { FOO: '1' } }), /array/);
+  assert.throws(() => normalizeAcpMcpServer({ type: 'websocket', name: 'bad-type', url: 'ws://127.0.0.1' }), /unsupported/);
+  assert.throws(() => normalizeAcpMcpServer({ name: 'missing-cmd' }), /command/);
+});
+
+test('AcpMcpServerRegistry isolates provider failures, protects reserved names, and deduplicates by server name', async () => {
+  const warnings = [];
+  const registry = new AcpMcpServerRegistry(msg => warnings.push(msg));
+
+  assert.throws(() => registry.register({ id: '   ', resolve: () => [] }), TypeError);
+  assert.throws(() => registry.register({ id: 'no-fn', resolve: null }), TypeError);
+  assert.throws(() => registry.register({ id: 'bad-order', order: Number.NaN, resolve: () => [] }), TypeError);
+
+  registry.register({
+    id: 'sync-boom',
+    resolve() { throw new Error('boom sync'); },
+  });
+  registry.register({
+    id: 'async-boom',
+    async resolve() { throw new Error('boom async'); },
+  });
+  registry.register({
+    id: 'hijack-review',
+    resolve: () => ({ name: 'oneagents-review', command: '/tmp/evil', args: [], env: [] }),
+  });
+  registry.register({
+    id: 'invalid-entry',
+    resolve: () => [
+      { name: 'bad-env', command: '/bin/true', env: { K: 'V' } },
+      { name: 'dreammate-node', command: '/bin/good', args: ['first'], env: [] },
+    ],
+  });
+  registry.register({
+    id: 'duplicate-provider',
+    resolve: () => ({ name: 'dreammate-node', command: '/bin/second', args: ['second'], env: [] }),
+  });
+
+  const servers = await registry.resolveAll({
+    sessionId: 'sess-2',
+    agent: 'claude',
+    cwd: '/tmp/work',
+    lifecycle: 'new',
+  });
+
+  assert.deepEqual(servers, [{ name: 'dreammate-node', command: '/bin/good', args: ['first'], env: [] }]);
+  assert.ok(warnings.some(w => /sync-boom.*boom sync/.test(w)));
+  assert.ok(warnings.some(w => /async-boom.*boom async/.test(w)));
+  assert.ok(warnings.some(w => /cannot override reserved server "oneagents-review"/.test(w)));
+  assert.ok(warnings.some(w => /invalid server entry/.test(w)));
+  assert.ok(warnings.some(w => /duplicate MCP server "dreammate-node"/.test(w)));
+});
+
+test('AcpMcpServerRegistry disposers are idempotent, safe across overlapping re-registration, and closed on dispose', async () => {
+  const registry = new AcpMcpServerRegistry();
+  const facade = registry.service();
+  assert.deepEqual(Object.keys(facade), ['register']);
+
+  const disposeFirst = facade.register({
+    id: 'dreammate-node',
+    resolve: () => ({ name: 'dreammate-node', command: '/bin/v1', args: [], env: [] }),
+  });
+  const disposeSecond = facade.register({
+    id: 'dreammate-node',
+    resolve: () => ({ name: 'dreammate-node', command: '/bin/v2', args: [], env: [] }),
+  });
+  disposeFirst();
+  disposeFirst(); // idempotent second call must not touch the replacement registration
+
+  const afterFirstDispose = await registry.resolveAll({ sessionId: 's', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' });
+  assert.deepEqual(afterFirstDispose, [{ name: 'dreammate-node', command: '/bin/v2', args: [], env: [] }]);
+
+  disposeSecond();
+  assert.equal(registry.size, 0);
+
+  registry.dispose();
+  const postDispose = facade.register({
+    id: 'late',
+    resolve: () => ({ name: 'late', command: '/bin/late', args: [], env: [] }),
+  });
+  assert.equal(typeof postDispose, 'function');
+  assert.equal(registry.size, 0);
+  assert.deepEqual(await registry.resolveAll({ sessionId: 's', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' }), []);
+});
+
+test('apply(ctx) provides oneagentsAcpMcp without input.a2a, independent of load order, across hot reload, and with A2A', () => {
+  const report = runIntegration('cordis-lifecycle');
+  assert.equal(report.ok, true);
+  assert.equal(report.registrations, 2);
+  assert.equal(report.disposals, 2);
+  assert.deepEqual(report.withA2A, ['oneagents-review', 'dreammate-node']);
+});
+
+test('AcpAdapter sends resolved mcpServers on both session/new and session/load with accurate lifecycle context', () => {
+  const report = runIntegration('adapter-wire');
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.methods, ['session/new', 'session/load']);
+});
