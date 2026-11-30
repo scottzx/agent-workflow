@@ -1,17 +1,39 @@
 /** Bind runtime launch admission to durable device capacity reservations. */
-import type { AcpProcessLifecycle } from '@1agents/acp-service/runtime';
-import type { CapacityGovernor, CapacityLease, CapacitySource } from './capacity.js';
+import type { AcpProcessLaunch, AcpProcessLifecycle } from '@1agents/acp-service/runtime';
+import type { CapacityGovernor, CapacityLease, CapacitySource, ProcessLeaseOrigin } from './capacity.js';
 
 interface LaunchReservation {
   lease: Promise<CapacityLease>;
   releasing?: Promise<void>;
 }
 
+/** Interactive user-opened sessions use the reserved `hard - soft` headroom; everything else is automatic. */
+export function capacitySourceForOrigin(origin: ProcessLeaseOrigin | undefined): CapacitySource {
+  return origin === 'user-opened' ? 'interactive' : 'automatic';
+}
+
+/**
+ * A launch belongs to the interactive class unless it is a prewarm (or has no runtime session at
+ * all, e.g. a probe/client launch). Background `job`/`prewarm` launches keep `automatic` so the
+ * interactive reservation stays free for a person.
+ */
+export function resolveLaunchSource(launch: AcpProcessLaunch): CapacitySource {
+  const sessionKey = launch.scope.kind === 'runtime-session' ? launch.scope.sessionKey : undefined;
+  const origin: ProcessLeaseOrigin | undefined =
+    typeof sessionKey === 'string' && sessionKey.startsWith('prewarm_grok_')
+      ? 'prewarm'
+      : sessionKey
+        ? 'user-opened'
+        : undefined;
+  return capacitySourceForOrigin(origin);
+}
+
 /** The runtime owns child termination; capacity remains reserved until its exit is observed. */
 export function createCapacityLifecycle(
   governor: Pick<CapacityGovernor, 'acquire'>,
-  source: CapacitySource = 'automatic',
+  source: CapacitySource | ((launch: AcpProcessLaunch) => CapacitySource) = 'automatic',
 ): AcpProcessLifecycle {
+  const sourceFor = typeof source === 'function' ? source : () => source;
   const reservations = new Map<string, LaunchReservation>();
 
   const release = (launchId: string): Promise<void> => {
@@ -37,9 +59,12 @@ export function createCapacityLifecycle(
   return {
     async onBeforeSpawn(launch) {
       if (reservations.has(launch.launchId)) throw new Error('ACP process launch already has a capacity reservation');
-      // Install the entry before awaiting admission so concurrent duplicate callbacks cannot leak a slot.
+      // Resolve the source per launch so a user-opened session reaches the interactive reservation
+      // while a background prewarm/job stays automatic. Install the entry before awaiting admission
+      // so concurrent duplicate callbacks cannot leak a slot.
+      const launchSource = sourceFor(launch);
       const entry: LaunchReservation = {
-        lease: Promise.resolve().then(() => governor.acquire({ kind: 'process', source, id: launch.launchId })),
+        lease: Promise.resolve().then(() => governor.acquire({ kind: 'process', source: launchSource, id: launch.launchId })),
       };
       reservations.set(launch.launchId, entry);
       try { await entry.lease; }

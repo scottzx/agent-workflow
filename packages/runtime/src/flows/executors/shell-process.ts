@@ -116,6 +116,11 @@ async function forceKnownProcesses(root: number, owned: Set<number>): Promise<vo
 async function stopPosixTree(pid: number, signal: NodeJS.Signals): Promise<void> {
   const owned = new Set([pid]);
   try {
+    // Freeze the descendant PID list before any signal reaches the root. A wrapper that execs
+    // into the root, or exits on the first signal, lets detached descendants reparent to PID 1;
+    // from then on the parent-chain walk in rememberOwnedProcesses can no longer rediscover them
+    // and they escape the later SIGKILL. Snapshotting here closes that race.
+    rememberOwnedProcesses(await readPosixProcesses(), pid, owned);
     await signalOwned(pid, owned, signal);
     if (await waitForOwned(pid, owned)) {
       return;

@@ -111,10 +111,37 @@ async function bootstrap(options: ServiceOptions, domain: string): Promise<boole
   return loaded || await running(new URL(options.serviceUrl), 2_000).catch(() => false);
 }
 
+/**
+ * Lightweight V8 caps for the managed worker, so a long-lived host does not hand a
+ * full desktop heap to a background ACP service on a 16 GB device. `0` disables one
+ * flag; a missing / empty env var keeps the default.
+ */
+const DEFAULT_WORKER_MAX_OLD_SPACE_MB = 256;
+const DEFAULT_WORKER_MAX_SEMI_SPACE_MB = 8;
+
+function workerV8Flag(raw: string | undefined, fallbackMb: number, flag: string): string | undefined {
+  const value = raw === undefined || raw.trim() === '' ? fallbackMb : Number(raw);
+  if (value === 0) return undefined;
+  if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
+    throw new Error(`ACP worker ${flag} must be a non-negative integer number of MB`);
+  }
+  return `${flag}=${value}`;
+}
+
+/** Exec args injected into the managed worker fork; exported for tests. */
+export function workerExecArgv(env: NodeJS.ProcessEnv = process.env): string[] {
+  const args: string[] = [];
+  const oldSpace = workerV8Flag(env.ACP_WORKER_MAX_OLD_SPACE_MB, DEFAULT_WORKER_MAX_OLD_SPACE_MB, '--max-old-space-size');
+  const semiSpace = workerV8Flag(env.ACP_WORKER_MAX_SEMI_SPACE_MB, DEFAULT_WORKER_MAX_SEMI_SPACE_MB, '--max-semi-space-size');
+  if (oldSpace) args.push(oldSpace);
+  if (semiSpace) args.push(semiSpace);
+  return args;
+}
+
 async function start(options: ServiceOptions, url: URL): Promise<() => Promise<void>> {
   if (await running(url, options.serviceStartupTimeoutMs)) return async () => {};
   const child = fork(fileURLToPath(new URL('./service-worker.js', import.meta.url)), [], {
-    execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    execArgv: workerExecArgv(), stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
   });
   const ready = Promise.withResolvers<void>();

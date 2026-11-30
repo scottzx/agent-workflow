@@ -19,6 +19,29 @@ import {
   type FlowHostReport,
 } from "./fixtures/flow-shell-host.js";
 
+// Every descendant PID this module captures is remembered so a crashed or interrupted run can
+// never leak a long-lived orphan (the historical 12-day stray process). The registry is drained on
+// each test's t.after and again unconditionally on process exit.
+const capturedDescendantPids = new Set<number>();
+
+function registerCapturedDescendant(pid: number | undefined): void {
+  if (typeof pid === "number" && Number.isInteger(pid) && pid > 1) {
+    capturedDescendantPids.add(pid);
+  }
+}
+
+function killCapturedDescendants(): void {
+  for (const pid of capturedDescendantPids) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // ESRCH: already gone. Any other failure is not actionable from a last-resort sweep.
+    }
+  }
+}
+
+process.on("exit", killCapturedDescendants);
+
 type HostResult = {
   pid: number | undefined;
   exitCode: number | null;
@@ -324,7 +347,9 @@ for (const detached of [false, true]) {
     );
     const pidFile = path.join(dir, "descendant.pid");
     const controller = new AbortController();
-    const descendant = `process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`;
+    // The probe makes the descendant self-terminate the instant its parent disappears, even when
+    // it ignores SIGTERM and even if our kill list misses it after a reparent to PID 1.
+    const descendant = `const parent=process.ppid;process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{try{process.kill(parent,0);}catch{process.exit(0);}},50)`;
     const wrapper = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore',detached:${detached}});setInterval(()=>{},1000)`;
     const wrapperFile = path.join(dir, "wrapper.cjs");
     await fs.writeFile(wrapperFile, wrapper);
@@ -345,6 +370,7 @@ for (const detached of [false, true]) {
     t.after(async () => {
       controller.abort();
       await rejected;
+      killCapturedDescendants();
       if (pid) {
         try {
           process.kill(pid, "SIGKILL");
@@ -363,6 +389,7 @@ for (const detached of [false, true]) {
           const candidate = Number(await fs.readFile(pidFile, "utf8"));
           if (Number.isInteger(candidate) && candidate > 1) {
             pid = candidate;
+            registerCapturedDescendant(pid);
             break;
           }
         } catch (error) {

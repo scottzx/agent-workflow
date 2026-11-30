@@ -661,8 +661,12 @@ const BACKGROUND_TASK_STATUSES: ReadonlySet<AcpRuntimeBackgroundTask["status"]> 
 ]);
 
 function normalizeBackgroundTaskStatus(value: unknown): AcpRuntimeBackgroundTask["status"] {
-  const raw = asTrimmedString(value) as AcpRuntimeBackgroundTask["status"];
-  return BACKGROUND_TASK_STATUSES.has(raw) ? raw : "running";
+  const raw = asTrimmedString(value);
+  // Unknown statuses must not masquerade as a running task: doing so keeps an idle session
+  // "busy" forever and blocks process reclamation. Keep them out of the running set instead.
+  return (
+    BACKGROUND_TASK_STATUSES.has(raw as AcpRuntimeBackgroundTask["status"]) ? raw : "unknown"
+  ) as AcpRuntimeBackgroundTask["status"];
 }
 
 function normalizeBackgroundTask(entry: unknown): AcpRuntimeBackgroundTask | undefined {

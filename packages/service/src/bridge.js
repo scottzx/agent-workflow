@@ -7,7 +7,7 @@ import { attachAcpConnection } from "./acp-connection.js";
 import { createServiceAgentRegistry } from "./catalog.js";
 import { resolveAgentLaunchSafe, resolveAgentProfileSafe } from "./agent-profiles.js";
 import { CapacityQueue } from "./capacity-queue.js";
-import { createCapacityLifecycle } from "./capacity-lifecycle.js";
+import { capacitySourceForOrigin, createCapacityLifecycle, resolveLaunchSource } from "./capacity-lifecycle.js";
 import {
   createAcpRuntime,
   createRuntimeStore,
@@ -150,6 +150,36 @@ const DEFAULT_IDLE_SESSION_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_IDLE_JOB_TTL_MS = 60 * 1000;
 const DEFAULT_PRESSURE_EVICT_GRACE_MS = 15 * 1000;
 const RUNNING_BACKGROUND_TASK_STATUSES = new Set(["running", "in_progress", "pending"]);
+// A task that reports a running status can go silent when its agent never emits a completion
+// reminder (agy does not). Without an aging limit such a task pins the session busy forever and
+// the idle reaper can never reclaim its process. After this protection window a running task is
+// treated as stale and stops blocking reclamation. `0` disables the limit for special hosts.
+const DEFAULT_BG_TASK_MAX_PROTECT_MS = 15 * 60 * 1000;
+// Completed/failed tasks accumulate for the client snapshot; cap them so a long session cannot
+// grow the per-session list without bound.
+const MAX_COMPLETED_BACKGROUND_TASKS = 64;
+
+function bgTaskMaxProtectMs() {
+  const raw = process.env.ACP_BG_TASK_MAX_PROTECT_MS;
+  if (raw === undefined || raw === "") return DEFAULT_BG_TASK_MAX_PROTECT_MS;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return DEFAULT_BG_TASK_MAX_PROTECT_MS;
+  return value <= 0 ? 0 : value;
+}
+
+function isRunningBackgroundStatus(status) {
+  return RUNNING_BACKGROUND_TASK_STATUSES.has(status);
+}
+
+/** Keep every running task and only the most recent completed tasks, in insertion order. */
+function trimCompletedBackgroundTasks(tasks) {
+  const completed = tasks.filter((task) => !isRunningBackgroundStatus(task?.status));
+  if (completed.length <= MAX_COMPLETED_BACKGROUND_TASKS) return tasks;
+  const dropFirst = completed.length - MAX_COMPLETED_BACKGROUND_TASKS;
+  const dropped = new Set(completed.slice(0, dropFirst));
+  return tasks.filter((task) => !dropped.has(task));
+}
+
 
 function idleSessionTtlMs() {
   const raw = process.env.ACP_IDLE_SESSION_TTL_MS;
@@ -202,7 +232,7 @@ const capacityLifecycle = createCapacityLifecycle({
       signal: capacityLaunchSignals.get(request.id) || capacityLaunchAbort.signal,
     });
   },
-});
+}, resolveLaunchSource);
 /** Runtime session key -> the MCP servers its ensure_session asked for. */
 const sessionMcpServers = new Map();
 const runtime = createAcpRuntime({
@@ -306,8 +336,8 @@ const runtime = createAcpRuntime({
       return;
     }
     if (updateTag === "background_task" && Array.isArray(update?.tasks)) {
-      sessionBackgroundTasks.set(sessionKey, update.tasks);
-      touchSessionActivity(session);
+      storeBackgroundTasks(sessionKey, update.tasks);
+      touchSessionActivityIfConnected(session);
       scheduleIdleReap();
       // Background-task snapshots can arrive between turns (a task finishing
       // long after the turn that started it). Forward the full snapshot so
@@ -332,7 +362,7 @@ const runtime = createAcpRuntime({
       const task = parseBackgroundTaskReminder(update);
       if (task) {
         const tasks = upsertBackgroundTask(sessionKey, task);
-        touchSessionActivity(session);
+        touchSessionActivityIfConnected(session);
         scheduleIdleReap();
         const ws = session.ws;
         if (ws && ws.readyState === 1 /* OPEN */) {
@@ -350,7 +380,10 @@ const runtime = createAcpRuntime({
       void sendSessionMeta(session.ws, sessionKey, session.handle);
     }
     if (HISTORY_UPDATE_TAGS.has(updateTag)) {
-      touchSessionActivity(session);
+      // Only a still-connected session may extend its own idle lifetime. Refreshing activity after
+      // the WebSocket dropped would let out-of-turn background reminders keep a dead session's
+      // process alive forever, defeating idle reclamation.
+      touchSessionActivityIfConnected(session);
       scheduleSessionHistoryPush(sessionKey);
     }
   },
@@ -369,20 +402,67 @@ function touchSessionActivity(session) {
   if (session) session.lastActivityAt = Date.now();
 }
 
-function upsertBackgroundTask(sessionId, task) {
-  const existing = sessionBackgroundTasks.get(sessionId) ?? [];
-  const next = [...existing];
-  const idx = task?.id ? next.findIndex((item) => item?.id === task.id) : -1;
-  if (idx >= 0) next[idx] = { ...next[idx], ...task };
-  else next.push(task);
-  sessionBackgroundTasks.set(sessionId, next);
-  return next;
+/** Refresh idle age only while the client connection is live; a dropped WS must age out. */
+function touchSessionActivityIfConnected(session) {
+  if (session && session.ws && session.ws.readyState === 1) {
+    session.lastActivityAt = Date.now();
+  }
 }
 
-function hasRunningBackgroundTask(sessionId) {
+function upsertBackgroundTask(sessionId, task) {
+  const now = Date.now();
+  const existing = sessionBackgroundTasks.get(sessionId) ?? [];
+  const next = existing.map((item) => ({ ...item }));
+  const idx = task?.id ? next.findIndex((item) => item?.id === task.id) : -1;
+  if (idx >= 0) {
+    const previous = next[idx];
+    // Refresh the age stamp only when the task actually changed state; a repeated snapshot of the
+    // same running task must not extend its protection window indefinitely.
+    const changed = task?.status !== previous?.status;
+    next[idx] = {
+      ...previous,
+      ...task,
+      updatedAt: changed || previous?.updatedAt === undefined ? now : previous.updatedAt,
+    };
+  } else {
+    next.push({ updatedAt: now, ...task });
+  }
+  const trimmed = trimCompletedBackgroundTasks(next);
+  sessionBackgroundTasks.set(sessionId, trimmed);
+  return trimmed;
+}
+
+/** Replace a session's task list from a full runtime snapshot while preserving age stamps. */
+function storeBackgroundTasks(sessionId, tasks) {
+  if (!Array.isArray(tasks)) return;
+  const now = Date.now();
+  const previous = new Map(
+    (sessionBackgroundTasks.get(sessionId) ?? []).map((task) => [task?.id, task]),
+  );
+  const merged = tasks.map((task) => {
+    const prior = previous.get(task?.id);
+    const changed = !prior || prior.status !== task?.status;
+    const updatedAt = changed || prior?.updatedAt === undefined
+      ? now
+      : prior.updatedAt;
+    return { ...task, updatedAt: task?.updatedAt ?? updatedAt };
+  });
+  sessionBackgroundTasks.set(sessionId, trimCompletedBackgroundTasks(merged));
+}
+
+function hasRunningBackgroundTask(sessionId, now = Date.now()) {
   const tasks = sessionBackgroundTasks.get(sessionId);
   if (!Array.isArray(tasks) || tasks.length === 0) return false;
-  return tasks.some((task) => RUNNING_BACKGROUND_TASK_STATUSES.has(task?.status));
+  const running = tasks.filter((task) => isRunningBackgroundStatus(task?.status));
+  if (running.length === 0) return false;
+  const maxProtectMs = bgTaskMaxProtectMs();
+  if (maxProtectMs <= 0) return true;
+  // A running task with no recorded age (e.g. injected directly) is treated as just-started and
+  // stays protected. Only tasks whose age exceeds the window are considered stale.
+  return running.some((task) => {
+    const updatedAt = typeof task?.updatedAt === "number" ? task.updatedAt : now;
+    return now - updatedAt <= maxProtectMs;
+  });
 }
 
 function hasPendingInteraction(sessionId) {
@@ -406,6 +486,28 @@ function isSessionBusy(sessionId, session) {
       hasPendingInteraction(sessionId) ||
       hasRunningBackgroundTask(sessionId),
   );
+}
+
+/**
+ * De-identified busy accounting for the /health endpoint. Counts sessions per busy category and
+ * the distinct number of busy sessions; never returns a session id, prompt text or credential.
+ */
+export function collectBusyReasons() {
+  const now = Date.now();
+  const reasons = { activeTurn: 0, promptQueue: 0, pendingInteraction: 0, runningBackgroundTask: 0 };
+  let busySessions = 0;
+  for (const [sessionId, session] of activeSessions.entries()) {
+    const activeTurn = Boolean(session?.activeTurn);
+    const promptQueue = Array.isArray(session?.promptQueue) && session.promptQueue.length > 0;
+    const pendingInteraction = hasPendingInteraction(sessionId);
+    const runningBackgroundTask = hasRunningBackgroundTask(sessionId, now);
+    if (activeTurn) reasons.activeTurn++;
+    if (promptQueue) reasons.promptQueue++;
+    if (pendingInteraction) reasons.pendingInteraction++;
+    if (runningBackgroundTask) reasons.runningBackgroundTask++;
+    if (activeTurn || promptQueue || pendingInteraction || runningBackgroundTask) busySessions++;
+  }
+  return { busySessions, ...reasons };
 }
 
 function isSessionIdleEligible(sessionId, session, minIdleMs, now = Date.now()) {
@@ -2122,7 +2224,7 @@ export async function dispatchCommand(ws, payload) {
               }
             }
             let admission = await processCapacity.tryAdmit(
-              { kind: "process", source: "automatic", id: capacityId, origin },
+              { kind: "process", source: capacitySourceForOrigin(origin), id: capacityId, origin },
               { signal: initializationSignal },
             );
             if (admission?.pending === true) {
@@ -2132,7 +2234,7 @@ export async function dispatchCommand(ws, payload) {
               });
               if (evicted.length > 0) {
                 admission = await processCapacity.tryAdmit(
-                  { kind: "process", source: "automatic", id: capacityId, origin },
+                  { kind: "process", source: capacitySourceForOrigin(origin), id: capacityId, origin },
                   { signal: initializationSignal },
                 );
               }
@@ -3117,6 +3219,23 @@ export async function dispatchCommand(ws, payload) {
             if (activeSession) {
               activeSessions.delete(sessionId);
               sessionBackgroundTasks.delete(sessionId);
+              // Retire everything keyed by this session's handle so a deleted session cannot keep
+              // an MCP list, agent mapping, prepared lease or pending interaction alive.
+              unregisterAgentSessionMapping(activeSession.handle);
+              const runtimeSessionKey = activeSession.handle?.sessionKey;
+              sessionMcpServers.delete(runtimeSessionKey);
+              if (runtimeSessionKey !== undefined) preparedProcessLeases.delete(runtimeSessionKey);
+              sessionLaunchControllers.delete(runtimeSessionKey);
+              initializingSessionControllers.delete(sessionId);
+              for (const [requestId, pending] of pendingPermissions) {
+                if (pending?.sessionId === sessionId) pendingPermissions.delete(requestId);
+              }
+              for (const [requestId, pending] of pendingAskUserQuestions) {
+                if (pending?.sessionId === sessionId) pendingAskUserQuestions.delete(requestId);
+              }
+              for (const [requestId, pending] of pendingExitPlanModes) {
+                if (pending?.sessionId === sessionId) pendingExitPlanModes.delete(requestId);
+              }
             }
             clearSessionHistoryPush(sessionId);
 
@@ -3724,7 +3843,7 @@ async function runPromptTurn(session, sessionId, promptItem) {
             payload: { entries: event.planEntries },
           });
         } else if (event.type === "background_task" && Array.isArray(event.tasks)) {
-          sessionBackgroundTasks.set(sessionId, event.tasks);
+          storeBackgroundTasks(sessionId, event.tasks);
           sendRuntimeTurnEvent(targetWs, sessionId, turn, {
             event: "background_task",
             payload: { tasks: event.tasks },
@@ -4308,6 +4427,19 @@ async function killAllManagedAgents() {
   activeSessions.clear();
   sessionBackgroundTasks.clear();
   agentSessionToClientSession.clear();
+  // Drop every per-session auxiliary map too. Leaving these behind after a full shutdown keeps
+  // MCP server lists, launch controllers and prepared capacity leases reachable and leaks memory
+  // across service restarts on a long-lived host.
+  sessionMcpServers.clear();
+  initializingSessionControllers.clear();
+  sessionLaunchControllers.clear();
+  preparedProcessLeases.clear();
+  preparedByLaunch.clear();
+  preparedLaunches.clear();
+  launchOrigins.clear();
+  capacityLaunchSignals.clear();
+  for (const timer of handshakeTimers.values()) clearTimeout(timer);
+  handshakeTimers.clear();
 }
 
 let isShuttingDown = false;
@@ -4350,6 +4482,8 @@ export {
   runtime,
   activeSessions,
   sessionBackgroundTasks,
+  sessionMcpServers,
+  hasRunningBackgroundTask,
   killAllManagedAgents,
   gracefulExit,
   prewarmGrokSession,

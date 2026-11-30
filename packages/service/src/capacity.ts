@@ -79,7 +79,13 @@ const pidIsValid = (value: unknown): value is number => Number.isSafeInteger(val
 const validKind = (value: unknown): value is CapacityKind => value === 'process' || value === 'task';
 const validSource = (value: unknown): value is CapacitySource => value === 'automatic' || value === 'interactive';
 
-/** Shipped admission limits. Every host sharing one capacity directory uses these unless it sets the same override. */
+/**
+ * Legacy fallback admission limits, retained only so external imports keep working.
+ * They are no longer the default: an unconfigured governor now derives its limits from
+ * {@link estimateCapacityLimits} so a 16 GB / 8-core device gets `soft: 4, hard: 8`
+ * instead of the fixed package values. Explicit `softLimit`/`hardLimit` options or the
+ * `ACP_CAPACITY_SOFT_LIMIT` / `ACP_CAPACITY_HARD_LIMIT` env vars still win.
+ */
 export const packageCapacityLimits = { soft: 8, hard: 12 } as const;
 
 /** Allow roughly one automatic agent per two CPUs and 3 GiB, then keep at least one manual slot. */
@@ -178,10 +184,15 @@ export class CapacityGovernor {
     this.directory = resolveCapacityDirectory(options);
     const soft = limit(options.softLimit ?? process.env.ACP_CAPACITY_SOFT_LIMIT, 'ACP capacity soft limit');
     const hard = limit(options.hardLimit ?? process.env.ACP_CAPACITY_HARD_LIMIT, 'ACP capacity hard limit');
+    // Unconfigured hosts fall back to the hardware estimate so multi-host devices are not
+    // stuck on the old fixed package values. Partial configuration keeps the estimate for
+    // the missing side; a partially configured host that resolves inconsistently still fails
+    // the hard>soft validation below.
+    const estimated = estimateCapacityLimits();
     this.limits = {
-      soft: soft ?? packageCapacityLimits.soft,
-      hard: hard ?? packageCapacityLimits.hard,
-      basis: soft === undefined && hard === undefined ? 'package' : 'configured',
+      soft: soft ?? estimated.soft,
+      hard: hard ?? estimated.hard,
+      basis: soft === undefined && hard === undefined ? 'hardware-estimate' : 'configured',
     };
     if (this.limits.soft < 1 || this.limits.hard <= this.limits.soft || !Number.isSafeInteger(this.limits.hard)) {
       throw new Error('ACP capacity hard limit must exceed the soft limit and reserve at least one interactive slot');
