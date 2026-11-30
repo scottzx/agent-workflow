@@ -175,6 +175,7 @@ try {
     await assert.rejects(host.tools.get('ticket_show').execute({}, {}), /owning agent session/);
     assert.equal(host.presets.has('oneagents-acp-codex'), true);
     assert.equal(host.ctx.oneagentsA2aHost?.current == null, false);
+    assert.equal(typeof host.ctx.oneagentsAcpMcp?.register, 'function', `${label} missing oneagentsAcpMcp`);
   };
   const assertReleased = async (label) => {
     assert.equal(host.routes.size, 0, `${label} routes survived`);

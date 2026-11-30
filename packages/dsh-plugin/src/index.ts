@@ -29,8 +29,16 @@ import { createSessionDeliverHandler, SESSION_DELIVER_PATH } from './session-not
 import { registerRowConfigRpc } from './row-config.js';
 import { registerPrCoachPreset } from './preset.js';
 import { loadDshTools } from './host-runtime.js';
+import { ACP_MCP_SERVICE_NAME, AcpMcpServerRegistry } from './mcp-registry.js';
 export type { DshA2AOptions } from './a2a.js';
 export { PR_COACH_PRESET_ID, PR_COACH_ROLE_ID, PR_COACH_SKILLS, prCoachPresetDefinition, registerPrCoachPreset } from './preset.js';
+export {
+  ACP_MCP_SERVICE_NAME,
+  type AcpMcpProvider,
+  type AcpMcpProviderResult,
+  type AcpMcpRegistry,
+  type AcpMcpSessionContext,
+} from './mcp-registry.js';
 
 /** Kept identical to packages/service/src/dsh.ts. Do not re-export them from the package root: that cycle breaks HMR. */
 export const name = 'oneagents-acp';
@@ -109,6 +117,16 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
     const adapter = new AcpAdapter(ctx, config, diagnostics, processRequests);
     disposeAdapter = async () => { await adapter.dispose(); };
     const track = (dispose: unknown) => { if (typeof dispose === 'function') stops.push(dispose as Stop); };
+    const mcpRegistry = new AcpMcpServerRegistry();
+    adapter.mcpServersFor = context => mcpRegistry.resolveAll(context);
+    stops.push(() => { mcpRegistry.dispose(); });
+    const mcpService = mcpRegistry.service();
+    const reflect = (ctx as unknown as { reflect?: { provide?: (serviceName: string, value: unknown) => () => void } }).reflect;
+    if (typeof reflect?.provide === 'function') {
+      track(reflect.provide(ACP_MCP_SERVICE_NAME, mcpService));
+    } else {
+      ctx.provide(ACP_MCP_SERVICE_NAME, mcpService);
+    }
     track(ctx.llm.registerAdapter(['1agents-acp'], adapter));
     // Archiving a Session in DSH stops its work but never reaches the service daemon, where the
     // ACP process and its device capacity slot live. Sweep the Host's archive set so an archived
@@ -209,11 +227,15 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
           handler: review.handoffHandler((sessionId, tool, args) => runHandoffTool(gateway, sessionId, tool, args, 'mcp')) }));
       }
       const origin = `${(ctx.webServer as { protocol?: string }).protocol ?? 'http:'}//127.0.0.1:${ctx.webServer.port}`;
-      adapter.mcpServersFor = sessionId => review?.host ? [review.mcpServer(sessionId, origin)] : [];
       // bindEffect false: this fiber's single disposer below owns A2A close. A second
       // ctx.effect would race it, because Cordis unloads sibling effects concurrently.
       const mountedReview = review;
       const mountedHost = a2aHost;
+      track(mcpRegistry.registerInternal({
+        id: 'oneagents-review',
+        order: 0,
+        resolve: ({ sessionId }) => (mountedReview.host ? [mountedReview.mcpServer(sessionId, origin)] : []),
+      }));
       closeA2A = await mountDshA2A(ctx, input.a2a, join(home, 'plugins', '1agents-acp', 'a2a'), diagnostics, {
         release: sessionId => adapter.releaseSession(sessionId),
         delete: sessionId => adapter.deleteSession(sessionId),
