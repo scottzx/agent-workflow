@@ -42,7 +42,7 @@
     "mermaid": "^11.4.1"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^22.10.2",
     "preact": "10.29.2",
     "tsx": "^4.23.15",
     "typescript": "^6.0.2"
