@@ -426,7 +426,41 @@ test('pre-validation rejects outside paths, symlinks, and sensitive files with Z
     }, jobLookup),
     (err: unknown) => err instanceof ExemplarError && err.code === 'sensitive_artifact',
   );
+  // M1 regression: a job_registered artifact sitting under `<cwd>/.1agents/config/*` or external `.aws/*`
+  // must STILL be refused as `sensitive_artifact` (never hidden by a deeper dirname fallback).
+  const awsDir = join(root, 'external', '.aws');
+  await mkdir(awsDir, { recursive: true });
+  const awsConfig = join(awsDir, 'config');
+  await writeFile(awsConfig, '[default]\nregion=us-east-1\n');
+  for (const sensitiveRegistered of [wsSecret, awsConfig]) {
+    await assert.rejects(
+      jobStore.capture({
+        originSessionId: 'session-pm',
+        source: { kind: 'job', jobId: 'job-scope-1' },
+        annotation: { whyWorthDistilling: 'registered sensitive file must be refused' },
+      }, (origin, jobId) => fakeJobContext({
+        jobId, originSessionId: origin, cwd: wsDir, jobDirectory: wsJobDir, registeredPaths: [sensitiveRegistered],
+      })),
+      (err: unknown) => err instanceof ExemplarError && err.code === 'sensitive_artifact',
+    );
+  }
   assert.deepEqual(await readdir(jobStore.directory), []);
+
+  // S2 regression: noise files with the same basename in different subdirectories are counted separately.
+  const subA = join(admitted, 'sub-a'), subB = join(admitted, 'sub-b');
+  await mkdir(subA, { recursive: true });
+  await mkdir(subB, { recursive: true });
+  const noiseA = join(subA, 'out_run.txt'), noiseB = join(subB, 'out_run.txt');
+  await writeFile(noiseA, 'a\n');
+  await writeFile(noiseB, 'b\n');
+  const noiseCaptured = await store.capture({
+    exemplarId: 'noise-subdirs-test',
+    source: { kind: 'dsh_session', sessionId },
+    artifactPaths: [okFile, noiseA, noiseB],
+    annotation: { whyWorthDistilling: 'verify distinct subdir noise paths' },
+  }, () => { throw new Error('unused'); });
+  assert.equal(noiseCaptured.discardedNoiseCount, 2);
+  assert.deepEqual(noiseCaptured.discardedNoise.files, ['sub-a/out_run.txt', 'sub-b/out_run.txt']);
 });
 
 test('exemplar_get and exemplar_list remain backwards compatible with Phase 0 0.1.0-phase0 frozen packs', async t => {

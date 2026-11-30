@@ -207,6 +207,8 @@ const SENSITIVE_BASENAMES = new Set([
 ]);
 const SENSITIVE_EXTS = new Set(['.pem', '.key', '.p12', '.pfx', '.jks', '.kdbx']);
 const SENSITIVE_SEGMENTS = new Set(['.git', '.1agents', '.ssh', '.gnupg', '.aws']);
+/** Path segments that are never valid inside an external host-verified artifactSpace either. */
+const ALWAYS_SENSITIVE_SEGMENTS = new Set(['.git', '.ssh', '.gnupg', '.aws']);
 
 const NOISE_PATTERNS = [
   /\.expect$/i,
@@ -329,6 +331,11 @@ function canonicalJson(value: unknown): string {
   return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(rec[k])}`).join(',')}}`;
 }
 
+/**
+ * Content-identity fingerprint for idempotent replay / conflict detection.
+ * Intentionally covers content dimensions (source identity, annotation, signal hashes, discarded noise)
+ * and excludes volatile telemetry (`observedCost` / projcache counters).
+ */
 function idempotencyFingerprint(record: {
   businessLine?: string;
   targetRoleId?: string;
@@ -816,26 +823,31 @@ export class ExemplarStore {
     const noiseFilesSet = new Set<string>();
 
     for (const candidate of candidateArtifacts) {
-      // A job-registered artifact already verified by the host may live in a dedicated artifactSpace;
-      // admit its parent directory strictly for that exact registered entry without widening caller `artifactPaths`.
+      // A job-registered artifact already verified by the host may live in a dedicated external artifactSpace;
+      // only fall back to its parent directory when it is NOT already inside an admitted root (so a registered
+      // path under `<cwd>/.1agents/config/*` still matches `cwd` and is refused as sensitive).
       let candidateRoots = admittedRoots;
+      let usedExternalFallback = false;
       if (candidate.origin === 'job_registered') {
         const regReal = await realpath(candidate.filePath).catch(() => undefined);
-        if (regReal && jobRegisteredExact.has(regReal)) {
-          candidateRoots = [...new Set([path.dirname(regReal), ...admittedRoots])].sort((a, b) => b.length - a.length);
+        if (regReal && jobRegisteredExact.has(regReal) && !admittedRoots.some(root => strictlyWithin(root, regReal))) {
+          candidateRoots = [path.dirname(regReal), ...admittedRoots];
+          usedExternalFallback = true;
         }
       }
       const { canonical, matchedRoot } = await resolveScopedFile(candidateRoots, candidate.filePath);
       if (seenCanonical.has(canonical)) continue;
       seenCanonical.add(canonical);
 
-      if (isSensitiveArtifact(matchedRoot, canonical)) {
+      if (isSensitiveArtifact(matchedRoot, canonical)
+          || (usedExternalFallback && canonical.split(path.sep).some(part => ALWAYS_SENSITIVE_SEGMENTS.has(part)))) {
         throw new ExemplarError('sensitive_artifact', `Refusing sensitive artifact path: ${candidate.filePath}`);
       }
 
       const name = path.basename(canonical);
       if (isNoiseFilename(name)) {
-        noiseFilesSet.add(name);
+        const relNoise = path.relative(matchedRoot, canonical).split(path.sep).join('/');
+        noiseFilesSet.add(relNoise && !relNoise.startsWith('..') ? relNoise : name);
         continue;
       }
 
