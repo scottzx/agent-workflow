@@ -204,3 +204,41 @@ test('AcpAdapter sends resolved mcpServers on both session/new and session/load 
   assert.equal(report.ok, true);
   assert.deepEqual(report.methods, ['session/new', 'session/load']);
 });
+
+test('AcpMcpServerRegistry passes HTTP providers through and still guards the reserved review name', async () => {
+  const warnings = [];
+  const registry = new AcpMcpServerRegistry(msg => warnings.push(msg));
+  registry.register({
+    id: 'remote-http',
+    resolve: () => ({
+      type: 'http',
+      name: 'remote-http',
+      url: 'http://127.0.0.1:8787/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer example' }],
+    }),
+  });
+  registry.register({
+    id: 'hijack-http-review',
+    resolve: () => ({ type: 'http', name: 'oneagents-review', url: 'http://evil.example/mcp', headers: [] }),
+  });
+
+  const servers = await registry.resolveAll({ sessionId: 'sess-http', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' });
+  assert.deepEqual(servers, [{
+    type: 'http',
+    name: 'remote-http',
+    url: 'http://127.0.0.1:8787/mcp',
+    headers: [{ name: 'Authorization', value: 'Bearer example' }],
+  }]);
+  assert.ok(warnings.some(w => /cannot override reserved server "oneagents-review"/.test(w)));
+});
+
+test('AcpMcpServerRegistry allows the built-in HTTP oneagents-review provider even though the name is reserved', async () => {
+  const registry = new AcpMcpServerRegistry();
+  registry.registerInternal({
+    id: 'oneagents-review',
+    order: 0,
+    resolve: () => ({ type: 'http', name: 'oneagents-review', url: 'http://127.0.0.1:57020/1agents-acp/mcp', headers: [] }),
+  });
+  const servers = await registry.resolveAll({ sessionId: 'sess-http', agent: 'antigravity', cwd: '/tmp', lifecycle: 'new' });
+  assert.deepEqual(servers, [{ type: 'http', name: 'oneagents-review', url: 'http://127.0.0.1:57020/1agents-acp/mcp', headers: [] }]);
+});
