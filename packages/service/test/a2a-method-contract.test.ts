@@ -3,6 +3,7 @@ import test from 'node:test';
 import { REMOTE_AGENT_METHODS } from '../src/a2a/gateway.js';
 import { TARGET_METHODS } from '../src/execution/targets.js';
 import { DISCOVERY_METHODS } from '../src/execution/project-discovery.js';
+import { EXEMPLAR_METHODS } from '../src/execution/exemplar.js';
 
 interface MethodDescriptor {
   description?: unknown;
@@ -40,6 +41,11 @@ test('TARGET_METHODS satisfy the node registration contract', () => {
 
 test('DISCOVERY_METHODS satisfy the node registration contract', () => {
   const violations = contractViolations(DISCOVERY_METHODS);
+  assert.deepEqual(violations, [], violations.join('\n'));
+});
+
+test('EXEMPLAR_METHODS satisfy the node registration contract', () => {
+  const violations = contractViolations(EXEMPLAR_METHODS);
   assert.deepEqual(violations, [], violations.join('\n'));
 });
 

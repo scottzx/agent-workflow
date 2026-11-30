@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 2,
+  "roleId": "role-distiller",
+  "artifacts": ["role_draft", "business_card", "golden_baseline"],
+  "items": [
+    {
+      "id": "exemplar_readonly",
+      "kind": "self",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "rule": "只读读取已冻结的 Exemplar 标杆包，未修改或解除其只读属性，也未触碰任何业务目录、formal 快照或 evals/ 考卷"
+    },
+    {
+      "id": "env_parameterized",
+      "kind": "self_and_qa",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "rule": "本机专有路径、挂载点、工具路径与超时阈值均已抽为入参或确定性探测步骤，未硬编码进通用角色规范"
+    },
+    {
+      "id": "skill_frontmatter_valid",
+      "kind": "self_and_qa",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "rule": "产出的 profile.json 与 skills/<roleId>/SKILL.md 符合 frontmatter 规范（kebab-case name 与目录名一致、description 非空、无 BOM、无禁用字段）"
+    },
+    {
+      "id": "business_card_compact",
+      "kind": "self_and_qa",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "rule": "business-card-draft.md 控制在 500 字以内，明确分离本机环境档案、用户红线与历史索引，无原始过程日志或凭据残留"
+    },
+    {
+      "id": "golden_baseline_ready",
+      "kind": "self_and_qa",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "rule": "golden-baseline.md 记录了原标杆观测成本，并给出可供干净上下文复现验证的必命中检查项与至少 1 个降级变体场景"
+    }
+  ]
+}

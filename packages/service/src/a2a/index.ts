@@ -26,6 +26,8 @@ export type {
   DelegationMirror, L0ExecutionStatus, L0LifecycleMode, L0ReviewStatus, ProjectDelegationMirrorParams,
 } from '../execution/delegation-mirror.js';
 export { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
+export { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, exemplarCaptureSchema, exemplarGetSchema, exemplarListSchema, ExemplarError } from '../execution/exemplar.js';
+export type { ExemplarConfig, ExemplarConfigInput, ExemplarCaptureInput, ExemplarErrorCode, ExemplarObservedCost, ExemplarRecord, ExemplarSignalArtifact, ExemplarSourceRecord, ExemplarSummary, JobLookupContext } from '../execution/exemplar.js';
 export { A2AAutomation } from './automation.js';
 export type { A2AAutomationConfig, AutomationRun, AutomationRunStatus } from './automation.js';
 export { DirectoryLease, isStorageBusy } from './lease.js';

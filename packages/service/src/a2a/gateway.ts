@@ -33,6 +33,7 @@ import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
 import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '../execution/targets.js';
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
+import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, type JobLookupContext } from '../execution/exemplar.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
 import { JobLedger, type AttemptRoutingRecord, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
@@ -87,6 +88,7 @@ const configSchema = z.object({
   sessionHosts: z.record(string, sessionHostSchema).default({}),
   automation: automationConfigSchema.optional(),
   projectDiscovery: projectDiscoveryConfigSchema.optional(),
+  exemplar: exemplarConfigSchema.optional(),
   pollIntervalMs: z.number().int().min(50).max(60_000).default(3000),
   pptDelivery: pptDeliveryPolicySchema.optional(),
   reportReview: reportReviewPolicySchema.optional(),
@@ -221,6 +223,7 @@ function takeLifecycleModeInput(input: Record<string, unknown>): { mode?: Lifecy
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
+  ...EXEMPLAR_METHODS,
   execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
   execution_continue: { description: '同任务显式继续或返工，新建执行轮次；旧终态不重新打开，受理未知/关闭时禁止新派发。沿用既有 lifecycleMode，传入不同档位会被拒绝（跨档位须用 replacesJobRef 开新任务）。PPT仅重试验收用input:{recoveryMode:"review_only",reviewTargetId,sourceSnapshotDirectory?}，复用冻结成稿，不派制作。', parameters: z.toJSONSchema(executionContinueSchema) },
   execution_cancel: { description: '持久关闭任务并取消执行；PPT交付默认级联全部子任务，通用任务可显式cascade=true。未知受理或失联保留未决状态，确认全部停止后才完成关闭。', parameters: z.toJSONSchema(executionCancelSchema) },
@@ -361,6 +364,7 @@ export class RemoteAgentGateway {
   readonly targets: TargetDirectory;
   readonly agents: AgentRegistry;
   readonly projectDiscovery?: ProjectRoleDiscovery;
+  readonly exemplars: ExemplarStore;
   readonly ledger: JobLedger;
   private readonly lease: FileA2AStore;
   private readonly stateFile: string;
@@ -416,6 +420,7 @@ export class RemoteAgentGateway {
       this.targets = new TargetDirectory(this.config.stateDirectory, this.config.remotes);
       this.targets.ensureLegacyRemotes();
       this.agents = new AgentRegistry(this.config.stateDirectory);
+      this.exemplars = new ExemplarStore({ stateDirectory: this.config.stateDirectory, config: this.config.exemplar });
       this.ledger = new JobLedger(this.state.ledger, next => {
         atomicJson(this.stateFile, { ...this.state, version: 2, ledger: next });
         this.state.ledger = next; this.state.version = 2;
@@ -466,6 +471,22 @@ export class RemoteAgentGateway {
     this.timer = setInterval(() => { void this.reconcile().catch(() => {}); }, this.config.pollIntervalMs);
     this.timer.unref();
     void this.reconcile().catch(() => {});
+  }
+
+  private lookupJobForExemplar(originSessionId: string, jobId: string): JobLookupContext {
+    const job = this.ledger.get(originSessionId, jobId);
+    const attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId) ?? job.attempts.at(-1);
+    const rawJob = this.state.jobs.find(item => item.attemptId === attempt?.attemptId)
+      ?? this.state.jobs.find(item => item.ledgerJobId === job.jobId);
+    const snapCwd = typeof attempt?.targetSnapshot?.cwd === 'string' ? attempt.targetSnapshot.cwd : undefined;
+    const inputObj = (attempt?.input && typeof attempt.input === 'object' ? attempt.input : undefined) as Record<string, unknown> | undefined;
+    const inputCwd = typeof inputObj?.cwd === 'string' ? inputObj.cwd : undefined;
+    const preflightObj = (inputObj?.preflight && typeof inputObj.preflight === 'object' ? inputObj.preflight : undefined) as Record<string, unknown> | undefined;
+    const jobDirectory = typeof preflightObj?.jobDirectory === 'string'
+      ? preflightObj.jobDirectory
+      : (rawJob?.cwd ? resolveDefaultJobDirectory(rawJob.cwd, job.jobId) : undefined);
+    const cwd = rawJob?.cwd ?? snapCwd ?? inputCwd;
+    return { job, ...(cwd ? { cwd } : {}), ...(jobDirectory ? { jobDirectory } : {}) };
   }
 
   private save(): void { atomicJson(this.stateFile, this.state); }
@@ -2143,6 +2164,11 @@ export class RemoteAgentGateway {
       if (!this.projectDiscovery) throw new Error('Project discovery is disabled; configure projectDiscovery in the trusted gateway configuration');
       return this.projectDiscovery.invoke(method, params);
     }
+    if (Object.hasOwn(EXEMPLAR_METHODS, method)) {
+      if (method === 'exemplar_get') return this.exemplars.get(params);
+      if (method === 'exemplar_list') return this.exemplars.list(params);
+      return this.exemplars.capture(params, (originSessionId, jobId) => this.lookupJobForExemplar(originSessionId, jobId));
+    }
     if (Object.hasOwn(TARGET_METHODS, method)) {
       if (method === 'execution_target_probe') return this.probeTarget(z.object({ targetId: string }).strict().parse(params).targetId);
       return this.targets.invoke(method, params);
@@ -3264,7 +3290,7 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
     access: [{ protocol: 'http', base_url: `http://127.0.0.1:${port}`, endpoint: '/invoke' }],
     capabilities: Object.keys(REMOTE_AGENT_METHODS),
     methods: REMOTE_AGENT_METHODS,
-    metadata: { local_only_methods: [...Object.keys(TARGET_METHODS), ...Object.keys(DISCOVERY_METHODS)] },
+    metadata: { local_only_methods: [...Object.keys(TARGET_METHODS), ...Object.keys(DISCOVERY_METHODS), ...Object.keys(EXEMPLAR_METHODS)] },
   };
 }
 

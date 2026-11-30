@@ -22,6 +22,7 @@ import {
 } from '../src/a2a/gateway.js';
 import { CORE_RETURNS_METHODS, TICKET_RETURNS } from '../src/a2a/method-returns.js';
 import { DISCOVERY_METHODS } from '../src/execution/project-discovery.js';
+import { EXEMPLAR_METHODS } from '../src/execution/exemplar.js';
 import { TARGET_METHODS } from '../src/execution/targets.js';
 import type { A2ABackend, A2APrepareInput, A2APreflightInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 import { testCapacity } from './capacity-fixture.js';
@@ -249,7 +250,7 @@ test('GET /manifest serves the same definition the node is registered with, on t
   assert.deepEqual(body.capabilities, Object.keys(REMOTE_AGENT_METHODS));
   assert.deepEqual(Object.keys(body.methods), Object.keys(REMOTE_AGENT_METHODS));
   assert.deepEqual(body.metadata.local_only_methods,
-    [...Object.keys(TARGET_METHODS), ...Object.keys(DISCOVERY_METHODS)]);
+    [...Object.keys(TARGET_METHODS), ...Object.keys(DISCOVERY_METHODS), ...Object.keys(EXEMPLAR_METHODS)]);
 
   // Read-only: a write verb is refused instead of silently treated as a read.
   const post = await fetch(`${base}/manifest`, { method: 'POST' });
@@ -643,7 +644,33 @@ test('every core cross-repository RPC returns a value its declared returns schem
   expectReturns('execution_project_scan', projectScan);
   assert.ok(['complete', 'partial', 'error'].includes(projectScan.snapshot.status));
 
-  // Every single one of the 38 core methods must be runtime-reconciled (zero unverified gaps).
+  // --- exemplar capture / get / list (3 deterministic RPCs) -----------------------------------
+  const capturedExemplar = await invoke('exemplar_capture', {
+    originSessionId: origin,
+    source: { kind: 'job', jobId },
+    annotation: {
+      whyWorthDistilling: 'Reproducible package build baseline',
+      humanRedlines: ['Never mutate outside workspace'],
+    },
+    businessLine: 'eng-build',
+    targetRoleId: 'pkg-builder',
+    exemplarId: 'pkg-builder-manifest-test',
+  });
+  expectReturns('exemplar_capture', capturedExemplar);
+  assert.equal(capturedExemplar.exemplarId, 'pkg-builder-manifest-test');
+  assert.equal(capturedExemplar.lifecycle, 'frozen_readonly');
+  assert.equal(capturedExemplar.idempotentReplay, false);
+
+  const fetchedExemplar = await invoke('exemplar_get', { exemplarId: 'pkg-builder-manifest-test' });
+  expectReturns('exemplar_get', fetchedExemplar);
+  assert.equal(fetchedExemplar.digest, capturedExemplar.digest);
+
+  const listedExemplars = await invoke('exemplar_list', { businessLine: 'eng-build' });
+  expectReturns('exemplar_list', listedExemplars);
+  assert.equal(listedExemplars.total, 1);
+  assert.equal(listedExemplars.exemplars[0].exemplarId, 'pkg-builder-manifest-test');
+
+  // Every single one of the 41 core methods must be runtime-reconciled (zero unverified gaps).
   assert.deepEqual(CORE_RETURNS_METHODS.filter(method => !validated.includes(method)), [],
     'every declared core returns method must be reconciled against a real runtime response');
   assert.equal(new Set(validated).size, CORE_RETURNS_METHODS.length);
