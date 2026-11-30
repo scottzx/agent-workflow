@@ -42,9 +42,16 @@ export const executionTargetBindingSchema = z.object({
   /** The sandbox this target runs commands in. Only a target that runs commands needs one. */
   sandbox: sandboxProfileSchema.optional(),
 }).strict();
+const targetMetadata = z.record(id, z.string().max(1024))
+  .refine(value => Object.keys(value).length <= 32, 'At most 32 metadata entries');
+
 export const executionTargetConfigSchema = z.object({
   targetId: id, kind: z.enum(['agent_host', 'resident_agent', 'workflow']), name: text,
   description: text.optional(), connectionId: id, enabled: z.boolean().default(true),
+  lifecycle: z.enum(['trial', 'formal']).optional(),
+  domain: id.optional(),
+  tags: z.array(id).max(32).optional(),
+  metadata: targetMetadata.optional(),
   inputSchema: jsonObject.optional(), outputSchema: jsonObject.optional(),
   capabilities: z.object({ query: z.boolean().default(true), cancel: z.boolean().default(true),
     continue: z.boolean().default(true), reconcile: z.boolean().default(false) }).strict().optional(),

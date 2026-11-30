@@ -160,6 +160,15 @@ const ledgerView = object({
   ...ledgerJobView.properties as Record<string, JsonSchema>,
   attemptId: str, submissionStatus, backendRunRef, phase: str, stale: bool, routing: routingRecord,
   resultSummary: str, artifactLinks: array(opaque), resultDigest: str, resultRevision: str,
+  pendingProcessRequestCount: { type: 'integer', minimum: 0 },
+  pendingApprovalId: nullableStr,
+  pendingProcessRequest: object({
+    requestId: str, jobId: str, attemptId: str, sessionId: str,
+    kind: { type: 'string', enum: ['question', 'plan', 'permission'] },
+    toolTitle: str, toolDetail: str,
+    status: { type: 'string', enum: ['pending', 'answered', 'cancelled', 'expired'] },
+    createdAt: str, deadlineAt: str, updatedAt: str, canAnswer: bool,
+  }, ['requestId', 'jobId', 'attemptId', 'sessionId', 'kind', 'status', 'createdAt', 'deadlineAt', 'updatedAt', 'canAnswer']),
   delegationMirror, remote: str, taskId: str, contextId: str, sessionId: nullableStr, resultMetadata: opaque,
   deliveryProgress: object({}), artifactSpaceRefusal: object({ at: str, path: str, reason: str }, ['path', 'reason']),
   reportProgress: object({}), cancellation: object({ status: str, targets: array(opaque) }, ['status']),
@@ -259,10 +268,55 @@ const deliveryCounts = object({
   total: num, pending: num, dispatching: num, retrying: num, accepted: num, unknown: num, rejected: num,
 }, ['total', 'pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
 
+const targetHealth = object({
+  targetId: str, configVersion: num, connectionId: str, connectionVersion: num,
+  connectionStatus: { type: 'string', enum: ['unknown', 'reachable', 'unreachable', 'auth_required'] },
+  targetStatus: { type: 'string', enum: ['unknown', 'ready', 'misconfigured', 'unavailable'] },
+  checkedAt: str, validUntil: str, checkedScope: array(str),
+  lastSuccessAt: str, reasonCode: str, failureCount: num, nextCheckAt: str,
+  capacity: { type: 'string', enum: ['busy', 'available', 'unknown'] },
+}, ['targetId', 'configVersion', 'connectionId', 'connectionVersion', 'connectionStatus', 'targetStatus', 'checkedScope']);
+
+const executionTargetView = object({
+  targetId: str,
+  kind: { type: 'string', enum: ['agent_host', 'resident_agent', 'workflow'] },
+  name: str, description: str, connectionId: str, enabled: bool,
+  lifecycle: { type: 'string', enum: [...LIFECYCLE_MODES] },
+  domain: str, tags: array(str), metadata: object({}),
+  capabilities: object({ query: bool, cancel: bool, continue: bool, reconcile: bool }),
+  binding: object({
+    remote: str, cwd: str, agentPreset: str, roleId: str, skillRefs: array(str),
+    loadRole: bool, allowedDirectories: array(str), allowedPresets: array(str),
+    flowId: str, flowVersion: str, driver: str, agentFile: str, provider: str, model: str,
+  }),
+  configVersion: num, createdAt: str, updatedAt: str,
+  connectionVersion: num, providerSupported: bool, health: targetHealth, connectionEnabled: bool,
+}, ['targetId', 'kind', 'name', 'connectionId', 'enabled', 'binding', 'configVersion', 'createdAt', 'updatedAt',
+  'connectionVersion', 'providerSupported', 'health', 'connectionEnabled']);
+
+const discoveryCandidate = object({
+  key: str, projectRoot: str, roleDirectory: str, profilePath: str,
+  roleId: str, roleVersion: str,
+  skillRefs: array(object({ key: str, name: str }, ['key', 'name'])),
+  status: { type: 'string', enum: ['candidate', 'invalid', 'missing', 'stale'] },
+  reasonCode: str, lastSeenAt: str,
+}, ['key', 'projectRoot', 'roleDirectory', 'profilePath', 'status']);
+
+const discoveryView = object({
+  config: object({ mode: { type: 'string', enum: ['manual', 'interval'] }, intervalMs: num }, ['mode']),
+  snapshot: object({
+    status: { type: 'string', enum: ['idle', 'complete', 'partial', 'error'] },
+    scannedAt: str,
+    candidates: array(discoveryCandidate),
+    diagnostics: array(object({ code: str, path: str }, ['code'])),
+  }, ['status', 'candidates', 'diagnostics']),
+}, ['config', 'snapshot']);
+
 /**
- * The `returns` contract of every core cross-repository RPC: 14 execution, 6 session and 13 ticket
- * methods. The gateway attaches these to `REMOTE_AGENT_METHODS` (and `TICKET_METHODS`) so both
- * `GET /manifest` and the DreamMate node registration describe what a call actually returns.
+ * The `returns` contract of every core cross-repository RPC: 19 execution (14 job/approval + 3
+ * target directory + 2 project discovery), 6 session and 13 ticket methods. The gateway attaches
+ * these to `REMOTE_AGENT_METHODS` (and `TICKET_METHODS`) so both `GET /manifest` and the
+ * DreamMate node registration describe what a call actually returns.
  */
 export const METHOD_RETURNS: Record<string, JsonSchema> = {
   // Execution — every ledger read returns the flat ledger view, never an RPC envelope.
@@ -292,6 +346,14 @@ export const METHOD_RETURNS: Record<string, JsonSchema> = {
   }, ['counts', 'processRequests', 'ticketProposals', 'openTickets']),
   execution_inbox: object({ notices: array(executionNotice) }, ['notices']),
   execution_ack: object({ acknowledged: bool, noticeId: str, processedAt: str }, ['acknowledged', 'noticeId', 'processedAt']),
+  execution_target_list: object({ targets: array(executionTargetView) }, ['targets']),
+  execution_target_get: executionTargetView,
+  execution_target_probe: object({
+    ...executionTargetView.properties as Record<string, JsonSchema>,
+    performed: bool, probeRequired: bool, checks: array(str), remote: str, unverified: array(str),
+  }, [...executionTargetView.required as string[], 'performed', 'probeRequired', 'checks', 'remote']),
+  execution_project_scan: discoveryView,
+  execution_project_list: discoveryView,
 
   // Session delivery — the durable binding and its receipt, no host credential.
   session_bind: sessionBinding,
@@ -328,7 +390,7 @@ export const METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_reopen: ticket,
 };
 
-/** The 33 core cross-repository methods, in the order the three families are documented. */
+/** The 38 core cross-repository methods, in the order the three families are documented. */
 export const CORE_RETURNS_METHODS = Object.keys(METHOD_RETURNS);
 
 /** The ticket-family subset, so `TICKET_METHODS` can attach its own returns without importing names. */
