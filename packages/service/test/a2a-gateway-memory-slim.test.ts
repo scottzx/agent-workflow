@@ -399,16 +399,22 @@ test('S2: fixed-point parent protection keeps a whole ancestor chain hot regardl
   const mk = (jobId: string, parentJobId?: string): any => ({ sourceId: src, jobId, originSessionId: 'o', accessScopeRef: 'o', originKind: 'session',
     originRef: 'o', targetId: 't', currentAttemptId: 'x', executionStatus: 'completed', inFlightAttemptIds: [], unresolvedAttemptIds: [],
     jobVersion: 0, createdAt: old, updatedAt: old, provenance: 'native', ...(parentJobId ? { parentJobRef: { sourceId: src, jobId: parentJobId } } : {}) });
-  // Child-first insertion order: a naive single pass would archive A while B (still hot) points at it.
-  const jobs: Record<string, any> = { C: mk('C', 'B'), B: mk('B', 'A'), A: mk('A') };
-  const state: LedgerState = { version: 1, sourceId: src, jobs, attempts: {}, requests: {}, events: [], nextSequence: 1,
-    acceptances: {}, tickets: {}, handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [] };
-  const ledger = new JobLedger(state, () => {});
-  const plan = ledger.planColdArchive(cutoff, { protectedJobIds: ['C'] });
-  assert.deepEqual(plan.jobIds, [], 'A and B stay hot because the hot C transitively references them through B');
-  // Sanity: without the protection the whole chain is eligible to go cold.
-  const allCold = ledger.planColdArchive(cutoff, {});
-  assert.deepEqual([...allCold.jobIds].sort(), ['A', 'B', 'C']);
+  // Parent-first insertion order ({ A, B, C }, matching normal prepare() creation order): a naive single pass
+  // inspects B before C removes B from coldIds, so it fails to protect A and wrongly archives ['A'].
+  // Also assert child-first order ({ C, B, A }) so both orders are pinned to return [].
+  for (const [label, jobs] of [
+    ['parent-first (A, B, C)', { A: mk('A'), B: mk('B', 'A'), C: mk('C', 'B') }],
+    ['child-first (C, B, A)', { C: mk('C', 'B'), B: mk('B', 'A'), A: mk('A') }],
+  ] as const) {
+    const state: LedgerState = { version: 1, sourceId: src, jobs, attempts: {}, requests: {}, events: [], nextSequence: 1,
+      acceptances: {}, tickets: {}, handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [] };
+    const ledger = new JobLedger(state, () => {});
+    const plan = ledger.planColdArchive(cutoff, { protectedJobIds: ['C'] });
+    assert.deepEqual(plan.jobIds, [], `${label}: A and B stay hot because hot C transitively references them through B`);
+    // Sanity: without the protection the whole chain is eligible to go cold.
+    const allCold = ledger.planColdArchive(cutoff, {});
+    assert.deepEqual([...allCold.jobIds].sort(), ['A', 'B', 'C']);
+  }
 });
 
 // ⑪ (S8) ----------------------------------------------------------------------------------------------------

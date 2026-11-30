@@ -519,10 +519,10 @@ export class JobLedger {
     });
   }
   get(originSessionId: string, jobId: string): LedgerJobView {
-    const job = this.state.jobs[jobId] ?? this.archivedJob(jobId);
+    const job = this.hotJob(jobId) ?? this.archivedJob(jobId);
     if (!job || job.originSessionId !== originSessionId) throw new Error('Job not found in origin scope');
     const attempts = this.attemptsFor(jobId), current = attempts.find(item => item.attemptId === job.currentAttemptId);
-    const history = this.state.acceptances[jobId] ?? [];
+    const history = Object.hasOwn(this.state.acceptances, jobId) ? this.state.acceptances[jobId]! : [];
     const acceptance = current?.executionStatus === 'completed' && current.result?.resultAvailable && [...history].reverse().find(item => item.attemptId === current.attemptId
       && item.resultRevision === current.result?.resultRevision && item.resultDigest === current.result?.resultDigest);
     return clone({ ...job, attempts,
@@ -535,13 +535,14 @@ export class JobLedger {
     return Object.values(this.state.jobs).filter(job => job.originSessionId === originSessionId).map(job => this.get(originSessionId, job.jobId));
   }
   events(originSessionId: string, jobId?: string, afterSequence = 0): LedgerEvent[] {
-    const hotJob = jobId ? this.state.jobs[jobId] : undefined;
+    const hotJob = jobId ? this.hotJob(jobId) : undefined;
     const archived = jobId && !hotJob ? this.archivedRecords() : undefined;
-    const job = hotJob ?? (jobId ? archived?.jobs[jobId] : undefined);
+    const job = hotJob ?? (jobId && archived && Object.hasOwn(archived.jobs, jobId) ? archived.jobs[jobId] : undefined);
     if (jobId && (!job || job.originSessionId !== originSessionId)) throw new Error('Job not found in origin scope');
     const pool = jobId && archived ? [...this.state.events, ...archived.events] : this.state.events;
     return clone(pool.filter(event => event.sequence > afterSequence && (!jobId || event.jobId === jobId)
-      && (this.state.jobs[event.jobId]?.originSessionId === originSessionId || archived?.jobs[event.jobId]?.originSessionId === originSessionId)));
+      && (this.hotJob(event.jobId)?.originSessionId === originSessionId
+        || (archived && Object.hasOwn(archived.jobs, event.jobId) && archived.jobs[event.jobId]?.originSessionId === originSessionId))));
   }
   findByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined {
     if (!ref.taskId && !ref.flowRunId) throw new Error('Backend lookup requires a run ID');
@@ -593,9 +594,13 @@ export class JobLedger {
     });
   }
   handoffsFor(originSessionId: string, jobId: string): Handoff[] {
-    // A job that only lives in the cold archive keeps no live handoff edges (Open/Proposed handoffs are
-    // never archived), so answer with an empty list instead of throwing on the missing hot job.
-    if (!this.hotJob(jobId)) return [];
+    // A job that only lives in the cold archive keeps no live proposed handoff edges, so verify origin scope
+    // against the archive and answer with an empty list instead of throwing on the missing hot job.
+    if (!this.hotJob(jobId)) {
+      const archived = this.archivedJob(jobId);
+      if (!archived || archived.originSessionId !== originSessionId) throw new Error('Job not found in origin scope');
+      return [];
+    }
     this.job(this.state, originSessionId, jobId);
     return clone((this.state.handoffs ?? []).filter(item => item.fromJobId === jobId || item.childJobId === jobId));
   }
