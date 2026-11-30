@@ -312,11 +312,51 @@ const discoveryView = object({
   }, ['status', 'candidates', 'diagnostics']),
 }, ['config', 'snapshot']);
 
+const exemplarSignalArtifact = object({
+  name: str, sourcePath: str, bytes: num, sha256: str, copiedSnapshot: nullableStr,
+  origin: { type: 'string', enum: ['job_registered', 'caller'] },
+}, ['name', 'sourcePath', 'bytes', 'sha256', 'copiedSnapshot', 'origin']);
+
+const exemplarRecord = object({
+  schemaVersion: str, exemplarId: str, capturedAt: str,
+  lifecycle: { type: 'string', enum: ['frozen_readonly'] },
+  businessLine: str, targetRoleId: str,
+  source: object({
+    kind: { type: 'string', enum: ['job', 'dsh_session'] },
+    jobId: str, originSessionId: str, targetId: str, roleId: str, resultRevision: str, resultDigest: str,
+    sessionId: str, host: str, cwd: str, provider: str, model: str, agentPreset: str, title: str,
+    sessionFileBytes: num, sessionFileSha256: str,
+  }, ['kind']),
+  observedCost: object({
+    turns: num, steps: num, attempts: num, totalTokens: num, cacheReadTokens: num, decodeTokens: num,
+    uncachedInputTokens: num, outputTokens: num, llmMs: num, toolMs: num, durationMs: num,
+  }),
+  annotation: object({ whyWorthDistilling: str, humanRedlines: array(str) }, ['whyWorthDistilling', 'humanRedlines']),
+  signalArtifactCount: { type: 'integer', minimum: 0 },
+  discardedNoiseCount: { type: 'integer', minimum: 0 },
+  signalArtifacts: array(exemplarSignalArtifact),
+  discardedNoise: object({ filesCount: { type: 'integer', minimum: 0 }, files: array(str) }, ['filesCount', 'files']),
+  exemplarDir: str, manifestPath: str, digest: str, idempotentReplay: bool,
+}, ['schemaVersion', 'exemplarId', 'capturedAt', 'lifecycle', 'source', 'observedCost', 'annotation',
+  'signalArtifactCount', 'discardedNoiseCount', 'signalArtifacts', 'discardedNoise',
+  'exemplarDir', 'manifestPath', 'digest', 'idempotentReplay']);
+
+const exemplarSummary = object({
+  exemplarId: str, schemaVersion: str, capturedAt: str,
+  lifecycle: { type: 'string', enum: ['frozen_readonly'] },
+  businessLine: str, targetRoleId: str,
+  sourceKind: { type: 'string', enum: ['job', 'dsh_session'] },
+  signalArtifactCount: { type: 'integer', minimum: 0 },
+  discardedNoiseCount: { type: 'integer', minimum: 0 },
+  digest: str, whyWorthDistilling: str,
+}, ['exemplarId', 'schemaVersion', 'capturedAt', 'lifecycle', 'sourceKind',
+  'signalArtifactCount', 'discardedNoiseCount', 'digest', 'whyWorthDistilling']);
+
 /**
- * The `returns` contract of every core cross-repository RPC: 19 execution (14 job/approval + 3
- * target directory + 2 project discovery), 6 session and 13 ticket methods. The gateway attaches
- * these to `REMOTE_AGENT_METHODS` (and `TICKET_METHODS`) so both `GET /manifest` and the
- * DreamMate node registration describe what a call actually returns.
+ * The `returns` contract of every core cross-repository RPC: 22 execution (14 job/approval + 3
+ * target directory + 2 project discovery + 3 exemplar capture/read), 6 session and 13 ticket methods.
+ * The gateway attaches these to `REMOTE_AGENT_METHODS` (and `TICKET_METHODS`) so both `GET /manifest`
+ * and the DreamMate node registration describe what a call actually returns.
  */
 export const METHOD_RETURNS: Record<string, JsonSchema> = {
   // Execution — every ledger read returns the flat ledger view, never an RPC envelope.
@@ -354,6 +394,9 @@ export const METHOD_RETURNS: Record<string, JsonSchema> = {
   }, [...executionTargetView.required as string[], 'performed', 'probeRequired', 'checks', 'remote']),
   execution_project_scan: discoveryView,
   execution_project_list: discoveryView,
+  exemplar_capture: exemplarRecord,
+  exemplar_get: exemplarRecord,
+  exemplar_list: object({ exemplars: array(exemplarSummary), total: { type: 'integer', minimum: 0 } }, ['exemplars', 'total']),
 
   // Session delivery — the durable binding and its receipt, no host credential.
   session_bind: sessionBinding,
@@ -390,7 +433,7 @@ export const METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_reopen: ticket,
 };
 
-/** The 38 core cross-repository methods, in the order the three families are documented. */
+/** The 41 core cross-repository methods, in the order the three families are documented. */
 export const CORE_RETURNS_METHODS = Object.keys(METHOD_RETURNS);
 
 /** The ticket-family subset, so `TICKET_METHODS` can attach its own returns without importing names. */
