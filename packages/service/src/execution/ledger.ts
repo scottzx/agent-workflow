@@ -139,6 +139,16 @@ export interface LedgerJobView extends LedgerJob {
   /** The whitelisted failure facts of the current round. */
   error?: SafeErrorSummary;
 }
+/** Terminal job facts moved out of the hot ledger into the gateway archive file, read back on demand. */
+export interface ArchivedLedgerRecords {
+  jobs: Record<string, LedgerJob>;
+  attempts: Record<string, LedgerAttempt>;
+  events: LedgerEvent[];
+}
+/** A lightweight identity-only projection for hot read paths that must not clone the whole ledger. */
+export interface LedgerJobSummary {
+  jobId: string; originSessionId: string; currentAttemptId: string; executionStatus: ExecutionStatus; targetId: string; title?: string; updatedAt: string;
+}
 
 const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
 /** The statuses that may carry failure facts. */
@@ -178,6 +188,8 @@ function safeSnapshot(value: LedgerTargetSnapshot): void {
 
 export class JobLedger {
   private state: LedgerState;
+  /** Cold terminal records (jobs/attempts/events) archived elsewhere; queried read-only for historical lookups. */
+  private archiveSource?: () => ArchivedLedgerRecords | undefined;
   constructor(initial: LedgerState | undefined, private readonly persist: (next: LedgerState) => void) {
     if (initial) {
       if (initial.version !== 1 || !initial.sourceId || !initial.jobs || !initial.attempts || !initial.requests || !Array.isArray(initial.events)
@@ -191,8 +203,39 @@ export class JobLedger {
     }
   }
   snapshot(): LedgerState { return clone(this.state); }
+  /**
+   * A read-only view of the in-memory hot state for in-process projections (workbench reads). Callers must
+   * never mutate it; it exists to avoid cloning the whole multi-megabyte ledger on every projection.
+   */
+  readonlyState(): LedgerState { return this.state; }
+  /** The gateway supplies the archived terminal records so historical reads can pass through to cold storage. */
+  setArchivedLedgerSource(read: () => ArchivedLedgerRecords | undefined): void { this.archiveSource = read; }
+  private archivedRecords(): ArchivedLedgerRecords | undefined { try { return this.archiveSource?.(); } catch { return undefined; } }
+  private archivedJob(jobId: string): LedgerJob | undefined { return this.archivedRecords()?.jobs[jobId]; }
+  private archivedAttempt(attemptId: string): LedgerAttempt | undefined { return this.archivedRecords()?.attempts[attemptId]; }
+  private attemptsFor(jobId: string): LedgerAttempt[] {
+    const hot = Object.values(this.state.attempts).filter(attempt => attempt.jobId === jobId);
+    if (hot.length) return hot;
+    return Object.values(this.archivedRecords()?.attempts ?? {}).filter(attempt => attempt.jobId === jobId);
+  }
+  /** A single hot (or archived) attempt clone, without cloning the whole ledger. */
+  findAttemptReadonly(attemptId: string): LedgerAttempt | undefined {
+    const attempt = this.state.attempts[attemptId] ?? this.archivedAttempt(attemptId);
+    return attempt ? clone(attempt) : undefined;
+  }
+  /** Identity-only job summary for hot read paths (retention/telemetry), never a whole-ledger clone. */
+  getJobSummary(jobId: string): LedgerJobSummary | undefined {
+    const job = this.state.jobs[jobId] ?? this.archivedJob(jobId);
+    if (!job) return undefined;
+    return { jobId: job.jobId, originSessionId: job.originSessionId, currentAttemptId: job.currentAttemptId,
+      executionStatus: job.executionStatus, targetId: job.targetId, ...(job.title ? { title: job.title } : {}), updatedAt: job.updatedAt };
+  }
   /** Trusted adapter use only; public reads must call scoped get/list. */
-  getAttempt(attemptId: string): LedgerAttempt { return clone(this.attempt(this.state, attemptId)); }
+  getAttempt(attemptId: string): LedgerAttempt {
+    const attempt = this.state.attempts[attemptId] ?? this.archivedAttempt(attemptId);
+    if (!attempt) throw new Error('Attempt not found');
+    return clone(attempt);
+  }
   get sourceId(): string { return this.state.sourceId; }
   /** A crash during dispatch proves neither acceptance nor rejection; never silently send it again. */
   recoverAfterRestart(): string[] {
@@ -260,7 +303,13 @@ export class JobLedger {
     const existing = requestKey ? this.state.requests[requestKey] : undefined;
     if (existing) {
       if (existing.digest !== digest) throw new Error('clientRequestId conflicts with an existing request');
-      return { job: clone(this.job(this.state, input.originSessionId, existing.jobId)), attempt: clone(this.state.attempts[existing.attemptId]!), idempotent: true };
+      // A request key is a durable promise: its job/attempt stay hot, but fall back to cold storage if a legacy
+      // archive already holds them, so an old clientRequestId still replays idempotently.
+      const job = this.state.jobs[existing.jobId] ?? this.archivedJob(existing.jobId);
+      const attempt = this.state.attempts[existing.attemptId] ?? this.archivedAttempt(existing.attemptId);
+      if (!job || job.originSessionId !== input.originSessionId) throw new Error('Job not found in origin scope');
+      if (!attempt) throw new Error('Attempt not found');
+      return { job: clone(job), attempt: clone(attempt), idempotent: true };
     }
     return undefined;
   }
@@ -410,15 +459,26 @@ export class JobLedger {
     }
     return conflict;
   }
+  /** The core facts an observation can change; `checkedAt`/`observedAt` are deliberately excluded. */
+  private observationFacts(item: LedgerAttempt) {
+    return { status: item.executionStatus, providerState: item.providerState, phase: item.phase, stale: item.stale,
+      diagnostic: item.diagnostic, error: item.error, result: item.result ? { ...item.result, observedAt: undefined } : undefined };
+  }
   observe(attemptId: string, input: LedgerObservation): LedgerAttempt {
+    const existing = this.attempt(this.state, attemptId);
+    if (existing.submissionStatus !== 'accepted') throw new Error('Observe requires confirmed backend acceptance');
+    // Dry-run the observation on a single-attempt clone: only a real fact change is worth cloning the whole
+    // ledger and rewriting the (multi-megabyte) state file. Repeated idle polling just refreshes checkedAt.
+    const candidate = clone(existing), conflict = this.applyObservation(candidate, input);
+    if (canonical(this.observationFacts(existing)) === canonical(this.observationFacts(candidate))) {
+      existing.checkedAt = candidate.checkedAt;
+      return clone(existing);
+    }
     return this.mutate(state => {
       const attempt = this.attempt(state, attemptId);
-      if (attempt.submissionStatus !== 'accepted') throw new Error('Observe requires confirmed backend acceptance');
-      const previous = clone(attempt), conflict = this.applyObservation(attempt, input);
-      // Repeated polling with no changed facts updates checkedAt without growing the immutable event log.
-      const relevant = (item: LedgerAttempt) => ({ status: item.executionStatus, providerState: item.providerState, phase: item.phase, stale: item.stale,
-        diagnostic: item.diagnostic, error: item.error, result: item.result ? { ...item.result, observedAt: undefined } : undefined });
-      if (canonical(relevant(previous)) !== canonical(relevant(attempt))) this.event(state, state.jobs[attempt.jobId]!, attemptId,
+      const previous = clone(attempt);
+      this.applyObservation(attempt, input);
+      this.event(state, state.jobs[attempt.jobId]!, attemptId,
         conflict ? 'attempt.observation_conflict' : previous.executionStatus !== attempt.executionStatus ? 'attempt.state_changed' : 'attempt.result_updated',
         attempt.result?.resultRevision && previous.result?.resultRevision !== attempt.result.resultRevision
           ? { resultRevision: attempt.result.resultRevision, resultDigest: attempt.result.resultDigest, previousResultRevision: previous.result?.resultRevision } : undefined);
@@ -435,23 +495,29 @@ export class JobLedger {
     });
   }
   get(originSessionId: string, jobId: string): LedgerJobView {
-    const job = this.job(this.state, originSessionId, jobId), current = this.state.attempts[job.currentAttemptId]!;
+    const job = this.state.jobs[jobId] ?? this.archivedJob(jobId);
+    if (!job || job.originSessionId !== originSessionId) throw new Error('Job not found in origin scope');
+    const attempts = this.attemptsFor(jobId), current = attempts.find(item => item.attemptId === job.currentAttemptId);
     const history = this.state.acceptances[jobId] ?? [];
-    const acceptance = current.executionStatus === 'completed' && current.result?.resultAvailable && [...history].reverse().find(item => item.attemptId === current.attemptId
+    const acceptance = current?.executionStatus === 'completed' && current.result?.resultAvailable && [...history].reverse().find(item => item.attemptId === current.attemptId
       && item.resultRevision === current.result?.resultRevision && item.resultDigest === current.result?.resultDigest);
-    return clone({ ...job, attempts: Object.values(this.state.attempts).filter(item => item.jobId === jobId),
+    return clone({ ...job, attempts,
       children: Object.values(this.state.jobs).filter(item => item.parentJobRef?.sourceId === this.sourceId && item.parentJobRef.jobId === jobId),
-      ...(current.result ? { result: current.result } : {}), resultHistory: current.resultHistory ?? [],
-      ...(current.error ? { error: current.error } : {}),
+      ...(current?.result ? { result: current.result } : {}), resultHistory: current?.resultHistory ?? [],
+      ...(current?.error ? { error: current.error } : {}),
       ...(acceptance ? { businessAcceptance: acceptance } : {}), acceptanceHistory: history });
   }
   list(originSessionId: string): LedgerJobView[] {
     return Object.values(this.state.jobs).filter(job => job.originSessionId === originSessionId).map(job => this.get(originSessionId, job.jobId));
   }
   events(originSessionId: string, jobId?: string, afterSequence = 0): LedgerEvent[] {
-    if (jobId) this.job(this.state, originSessionId, jobId);
-    return clone(this.state.events.filter(event => event.sequence > afterSequence && (!jobId || event.jobId === jobId)
-      && this.state.jobs[event.jobId]?.originSessionId === originSessionId));
+    const hotJob = jobId ? this.state.jobs[jobId] : undefined;
+    const archived = jobId && !hotJob ? this.archivedRecords() : undefined;
+    const job = hotJob ?? (jobId ? archived?.jobs[jobId] : undefined);
+    if (jobId && (!job || job.originSessionId !== originSessionId)) throw new Error('Job not found in origin scope');
+    const pool = jobId && archived ? [...this.state.events, ...archived.events] : this.state.events;
+    return clone(pool.filter(event => event.sequence > afterSequence && (!jobId || event.jobId === jobId)
+      && (this.state.jobs[event.jobId]?.originSessionId === originSessionId || archived?.jobs[event.jobId]?.originSessionId === originSessionId)));
   }
   findByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined {
     if (!ref.taskId && !ref.flowRunId) throw new Error('Backend lookup requires a run ID');
@@ -708,5 +774,66 @@ export class JobLedger {
       this.event(state, job, attemptId, 'job.migrated', { remote: record.remote, taskId: record.taskId });
       return { remote: record.remote, taskId: record.taskId, jobId, attemptId };
     }));
+  }
+  /**
+   * Move cold terminal facts out of the hot state so the frequently persisted ledger stops carrying them.
+   * The returned records are the caller's to persist into the gateway archive; they are also served back on
+   * demand through `setArchivedLedgerSource` for read-through lookups.
+   *
+   * Never touched by archiving: `requests` (old `clientRequestId`s must still replay), and `nextSequence`
+   * (stays monotonic). A job is kept hot when it is a request key target, has an unclosed ticket, is the
+   * source/child of a still-`proposed` handoff, is named by the caller's protected set, or is the parent of a
+   * job that stays hot.
+   */
+  archiveCold(cutoffIso: string, options: { protectedJobIds?: Iterable<string> } = {}): {
+    jobs: Record<string, LedgerJob>; attempts: Record<string, LedgerAttempt>; events: LedgerEvent[];
+    jobIds: string[]; trimmedAttempts: number;
+  } {
+    const protectedIds = new Set<string>(options.protectedJobIds ?? []);
+    for (const record of Object.values(this.state.requests)) protectedIds.add(record.jobId);
+    const eligible = (job: LedgerJob): boolean => {
+      if (!terminal.has(job.executionStatus)) return false;
+      if (!(job.updatedAt < cutoffIso)) return false;
+      if (protectedIds.has(job.jobId)) return false;
+      const ticket = this.state.tickets?.[job.jobId];
+      if (ticket && ticket.status !== 'closed') return false;
+      if ((this.state.handoffs ?? []).some(handoff => handoff.status === 'proposed'
+        && (handoff.fromJobId === job.jobId || handoff.childJobId === job.jobId))) return false;
+      return true;
+    };
+    const coldIds = new Set(Object.values(this.state.jobs).filter(eligible).map(job => job.jobId));
+    // Keep any job that a remaining (hot) job still points at as its parent.
+    for (const job of Object.values(this.state.jobs)) {
+      if (job.parentJobRef && !coldIds.has(job.jobId)) coldIds.delete(job.parentJobRef.jobId);
+    }
+    const jobs: Record<string, LedgerJob> = {}, attempts: Record<string, LedgerAttempt> = {}, events: LedgerEvent[] = [];
+    const hotAttemptIds = new Set<string>();
+    for (const jobId of coldIds) {
+      jobs[jobId] = clone(this.state.jobs[jobId]!);
+      for (const [attemptId, attempt] of Object.entries(this.state.attempts)) if (attempt.jobId === jobId) { attempts[attemptId] = clone(attempt); hotAttemptIds.add(attemptId); }
+      for (const event of this.state.events) if (event.jobId === jobId) events.push(clone(event));
+    }
+    // Terminal attempts that stay hot keep only their newest result version; the full history leaves with the
+    // archived copies when the whole job is cold. This is the "trim the hot tail" half of the retention rule.
+    let trimmedAttempts = 0;
+    for (const attempt of Object.values(this.state.attempts)) {
+      if (hotAttemptIds.has(attempt.attemptId)) continue;
+      if (terminal.has(attempt.executionStatus) && (attempt.resultHistory?.length ?? 0) > 1) trimmedAttempts++;
+    }
+    if (!coldIds.size && !trimmedAttempts) return { jobs: {}, attempts: {}, events: [], jobIds: [], trimmedAttempts: 0 };
+    return this.mutate(state => {
+      for (const jobId of coldIds) delete state.jobs[jobId];
+      for (const attemptId of hotAttemptIds) delete state.attempts[attemptId];
+      if (events.length) state.events = state.events.filter(event => !coldIds.has(event.jobId));
+      let trimmed = 0;
+      for (const attempt of Object.values(state.attempts)) {
+        if (terminal.has(attempt.executionStatus) && (attempt.resultHistory?.length ?? 0) > 1) {
+          const latest = attempt.resultHistory![attempt.resultHistory!.length - 1]!;
+          attempt.resultHistory = [clone(latest)];
+          trimmed++;
+        }
+      }
+      return { jobs, attempts, events, jobIds: [...coldIds], trimmedAttempts: trimmed };
+    });
   }
 }
