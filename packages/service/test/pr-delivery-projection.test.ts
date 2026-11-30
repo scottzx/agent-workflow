@@ -7,7 +7,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { roleSkillProfileSchema } from '../src/roles/skills.js';
 import { deliveryInstructions } from '../src/a2a/job-directory.js';
-import { AGENTS_LOCAL_GENERATED_HEADER, projectRoleToWorktree, readRoleRules, validateSkillFrontmatter } from '../src/roles/index.js';
+import { AGENTS_LOCAL_GENERATED_HEADER, agentsLocalGeneratedHeader, projectRoleToWorktree, readRoleRules, validateSkillFrontmatter } from '../src/roles/index.js';
 import { loadChecklist } from '../src/rsi/checklist.js';
 import { loadWorkflow, runRoundDag } from '../src/rsi/engine.js';
 import { createLearningsLookupHandler, type LearningsLookupReport } from '../src/rsi/learnings-lookup.js';
@@ -659,4 +659,48 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
   assert.equal(formalFail.blocked, true, 'formal enforceObserveAsBlock must block on learnings_lookup failure');
   assert.equal(formalCalls.includes('implement'), false, 'implement must be skipped when formal learnings_lookup fails');
   assert.equal(formalFail.records.find(r => r.nodeId === 'implement')?.status, 'skipped');
+});
+
+test('projectRoleToWorktree parameterizes AGENTS.local header by roleId for non-pr-delivery roles', async t => {
+  const { parent, worktree } = await initRepo();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+
+  const customRoleDir = join(parent, 'custom-role');
+  const skillDir = join(customRoleDir, 'skills', 'mac-storage-slim');
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(join(customRoleDir, 'profile.json'), JSON.stringify({
+    id: 'mac-storage-slim',
+    version: '0.1.0-trial',
+    instructionsPath: 'ROLE.md',
+    skills: [{ key: 'mac-storage-slim', name: 'mac-storage-slim' }],
+    entrySkill: 'mac-storage-slim',
+  }));
+  await writeFile(join(customRoleDir, 'ROLE.md'), '# Mac Storage Slim\n');
+  await writeFile(join(skillDir, 'SKILL.md'), '---\nname: mac-storage-slim\ndescription: Read-only Mac storage audit.\n---\n# Guide\n');
+
+  // A template carrying pr-delivery's header must be rejected for another roleId.
+  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${AGENTS_LOCAL_GENERATED_HEADER}\n\nwrong header\n`);
+  await assert.rejects(
+    projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree }),
+    /auto-generated header/,
+  );
+
+  // Using agentsLocalGeneratedHeader(roleId) succeeds and allows idempotent re-projection.
+  const expectedHeader = agentsLocalGeneratedHeader('mac-storage-slim');
+  assert.equal(expectedHeader, '<!-- AUTO-GENERATED FROM .1agents/roles/mac-storage-slim — DO NOT EDIT -->');
+  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${expectedHeader}\n\n# Mac Storage Slim Local Rules\n`);
+  const projected = await projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree });
+  assert.equal(projected.roleId, 'mac-storage-slim');
+  assert.equal((await readFile(join(worktree, 'AGENTS.local.md'), 'utf8')).split(/\r?\n/, 1)[0], expectedHeader);
+
+  // Re-projection succeeds while handwritten AGENTS.local.md is still refused.
+  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${expectedHeader}\n\n# Updated\n`);
+  await projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree });
+  assert.match(await readFile(join(worktree, 'AGENTS.local.md'), 'utf8'), /# Updated/);
+
+  await writeFile(join(worktree, 'AGENTS.local.md'), '# Handwritten\n');
+  await assert.rejects(
+    projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree }),
+    /handwritten AGENTS\.local\.md/,
+  );
 });

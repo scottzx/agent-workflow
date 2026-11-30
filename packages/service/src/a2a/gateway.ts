@@ -479,7 +479,7 @@ export class RemoteAgentGateway {
     catch { return { targetId: `legacy:${job.remote}`, provider: 'a2a', remote: job.remote, cwd: job.cwd, agentPreset: job.agentPreset, historicalConfigUnknown: true }; }
   }
   /** A continuation keeps the channel frozen on its current attempt. A new task is admitted from the registry. */
-  private developmentFor(target: { targetId: string; kind: string; name: string }, jobId?: string) {
+  private developmentFor(target: { targetId: string; kind: string; name: string; lifecycle?: 'trial' | 'formal' }, jobId?: string) {
     if (!jobId) return this.agents.admit(target);
     const job = this.ledger.snapshot().jobs[jobId];
     const attempt = job ? this.ledger.snapshot().attempts[job.currentAttemptId] : undefined;
@@ -538,8 +538,20 @@ export class RemoteAgentGateway {
     return { targetId: resolved.target.targetId, targetKind: resolved.target.kind, targetName: resolved.target.name,
       configVersion: resolved.configVersion, connectionId: resolved.connection.connectionId,
       connectionVersion: resolved.connectionVersion, provider: resolved.target.binding.driver === 'ppt_delivery' ? 'resident_role' : 'a2a',
+      ...(resolved.target.lifecycle ? { lifecycle: resolved.target.lifecycle } : {}),
+      ...(resolved.target.domain ? { domain: resolved.target.domain } : {}),
+      ...(resolved.target.tags?.length ? { tags: resolved.target.tags } : {}),
       roleId: resolved.target.binding.roleId, binding: resolved.target.binding, remote: resolved.remote, endpoint: resolved.endpoint, cwd: resolved.cwd,
       agentPreset: resolved.agentPreset, capabilities: resolved.target.capabilities };
+  }
+  /** Active, unexpired process requests waiting on the current round (empty once the round is terminal). */
+  private activePendingProcessRequests(jobId: string, attemptId: string, executionStatus: string, now = Date.now()): ProcessRequest[] {
+    if (['completed', 'failed', 'canceled', 'rejected'].includes(executionStatus)) return [];
+    return (this.state.processRequests ?? [])
+      .filter(item => item.jobId === jobId && item.attemptId === attemptId)
+      .map(item => projectProcessRequest(item, now))
+      .filter(item => item.status === 'pending')
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   private ledgerView(originSessionId: string, jobId: string, options?: { delegationMirror?: boolean }) {
     const view = this.ledger.get(originSessionId, jobId);
@@ -547,6 +559,8 @@ export class RemoteAgentGateway {
     const raw = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
     const delivery = this.state.pptDeliveries?.runs[attempt.attemptId] as PptDeliveryRun | undefined;
     const report = this.state.reportReviews?.[attempt.attemptId];
+    const pendingRequests = this.activePendingProcessRequests(view.jobId, attempt.attemptId, attempt.executionStatus);
+    const latestPending = pendingRequests[0];
     return { ...view, ...(delivery ? { deliveryProgress: deliveryProgress(delivery) } : {}),
       ...(this.state.artifactSpaceRefusals?.[jobId] ? { artifactSpaceRefusal: this.state.artifactSpaceRefusals[jobId] } : {}),
       ...(report ? { reportProgress: { stage: report.stage, phase: report.phase, reportPath: report.reportPath, fileCheck: report.fileCheck, humanReview: report.humanReviews.at(-1) } } : {}),
@@ -555,7 +569,9 @@ export class RemoteAgentGateway {
       ...(attempt.routing ? { routing: structuredClone(attempt.routing) } : {}),
       resultSummary: view.result?.resultSummary, artifactLinks: view.result?.artifactLinks ?? [],
       resultDigest: view.result?.resultDigest, resultRevision: view.result?.resultRevision ?? view.resultRevision,
-      ...(options?.delegationMirror ? { delegationMirror: this.delegationMirrorOf(view, attempt, raw?.taskId) } : {}),
+      pendingProcessRequestCount: pendingRequests.length,
+      ...(latestPending ? { pendingApprovalId: latestPending.requestId, pendingProcessRequest: { ...structuredClone(latestPending), canAnswer: true } } : {}),
+      ...(options?.delegationMirror ? { delegationMirror: this.delegationMirrorOf(view, attempt, raw?.taskId, latestPending?.requestId) } : {}),
       ...(raw ? { remote: raw.remote, taskId: raw.taskId, contextId: raw.contextId,
         sessionId: Task.fromJSON(raw.task).metadata?.['1agents']?.sessionId,
         resultMetadata: Task.fromJSON(raw.task).metadata?.['1agents']?.result } : {}) };
@@ -564,7 +580,7 @@ export class RemoteAgentGateway {
    * The read-only L0 `DelegationMirror` of one job. Purely derived: it reads the ledger, the job's ticket
    * and its pending process request, and never writes an execution fact back.
    */
-  private delegationMirrorOf(view: ReturnType<JobLedger['get']>, attempt: ReturnType<JobLedger['get']>['attempts'][number], a2aTaskId: string | undefined) {
+  private delegationMirrorOf(view: ReturnType<JobLedger['get']>, attempt: ReturnType<JobLedger['get']>['attempts'][number], a2aTaskId: string | undefined, activePendingApprovalId?: string) {
     let ticket: Ticket | undefined;
     try { ticket = this.ledger.ticket(view.originSessionId, view.jobId); }
     catch (error) { if (!(error instanceof TicketError)) throw error; }
@@ -574,7 +590,7 @@ export class RemoteAgentGateway {
     // only the fallback for a target that was admitted from the agent registry.
     const lifecycleMode = snapshot?.lifecycleMode === 'trial' || snapshot?.lifecycleMode === 'formal' ? snapshot.lifecycleMode
       : development?.channel === 'trial' || development?.channel === 'formal' ? development.channel : undefined;
-    const pendingApprovalId = this.state.processRequests?.find(item => item.jobId === view.jobId && item.status === 'pending')?.requestId;
+    const pendingApprovalId = activePendingApprovalId ?? this.activePendingProcessRequests(view.jobId, attempt.attemptId, attempt.executionStatus)[0]?.requestId;
     return projectDelegationMirror({
       job: view,
       attempt,
@@ -2621,7 +2637,8 @@ export class RemoteAgentGateway {
   workbenchAgents() {
     const residents = this.targets.listTargets().filter(target => target.kind === 'resident_agent').map(target => ({
       targetId: target.targetId, name: target.name, ...(target.binding.roleId ? { roleId: target.binding.roleId } : {}),
-      ...(target.binding.agentPreset ? { agentPreset: target.binding.agentPreset } : {}) }));
+      ...(target.binding.agentPreset ? { agentPreset: target.binding.agentPreset } : {}),
+      ...(target.lifecycle ? { lifecycle: target.lifecycle } : {}) }));
     const connections = this.targets.listConnections().filter(connection => connection.enabled && connection.provider === 'a2a')
       .map(connection => ({ connectionId: connection.connectionId, remote: connection.remote }));
     return { ...listWorkbenchAgents(this.workbenchProjection(), this.agents.snapshot(), residents), connections };
