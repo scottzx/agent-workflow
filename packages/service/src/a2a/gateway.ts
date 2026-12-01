@@ -12,6 +12,7 @@ import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-nod
 import { z } from 'zod';
 import type { LifecycleMode } from '@1agents/dreammate-network';
 import { FileA2AStore } from './store.js';
+import { createGatewayStorage, type GatewayStorage, type GatewayWrapperState } from './gateway-storage.js';
 import { attachMethodReturns } from './method-returns.js';
 import { A2ADispatchRejectedError } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
@@ -422,6 +423,10 @@ export class RemoteAgentGateway {
   /** Coalesced-write bookkeeping: `dirty` means an atomic write is pending; the timer batches saves. */
   private dirty = false;
   private flushTimer?: NodeJS.Timeout;
+  /** Storage backend abstraction: the historical JSON files by default, or the unified gateway.sqlite. */
+  private readonly storage: GatewayStorage;
+  /** In SQLite mode the ledger's hot state loaded from `gateway.sqlite`; unused for JSON. */
+  private readonly initialLedgerState?: LedgerState;
 
   constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
     this.config = configSchema.parse(input);
@@ -435,42 +440,54 @@ export class RemoteAgentGateway {
     this.archiveFile = path.join(this.config.stateDirectory, 'gateway-archive.json');
     this.archivedRequestsFile = path.join(this.config.stateDirectory, 'gateway-archived-requests.json');
     this.snapshots = new SnapshotStore(path.join(this.config.stateDirectory, 'handoff-snapshots'));
+    // Resolve the effective backend: an explicit config value wins; otherwise an A2A_GATEWAY_STORAGE
+    // environment override may select 'json' | 'sqlite'. The default is and stays 'json'.
+    const explicitBackend = (input as { storageBackend?: unknown }).storageBackend;
+    const envBackend = process.env.A2A_GATEWAY_STORAGE;
+    const storageKind = explicitBackend === undefined && (envBackend === 'json' || envBackend === 'sqlite')
+      ? envBackend : this.config.storageBackend;
     try {
-      this.state = JSON.parse(readFileSync(this.stateFile, 'utf8')) as State;
-      if (![1, 2].includes(this.state.version) || !Array.isArray(this.state.jobs) || !Array.isArray(this.state.notices)) throw new Error('Invalid gateway state');
-      for (const job of this.state.jobs) {
-        string.parse(job.originSessionId); string.parse(job.remote); string.parse(job.taskId);
-        if (Task.fromJSON(job.task).id !== job.taskId) throw new Error('Invalid gateway task ID');
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { this.lease.close(); throw error; }
-      this.state = { version: 1, jobs: [], notices: [] };
-    }
+      this.storage = createGatewayStorage({ kind: storageKind, stateDirectory: this.config.stateDirectory });
+    } catch (error) { this.lease.close(); throw error; }
+    try {
+      const loaded = this.loadInitialState();
+      this.state = loaded.state;
+      this.initialLedgerState = loaded.ledger;
+    } catch (error) { this.storage.close(); this.lease.close(); throw error; }
     try {
       // Default backend stays 'json'; the SQLite store is only loaded when explicitly configured, so
-      // ordinary gateways never touch node:sqlite.
-      this.sessions = new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: this.config.storageBackend });
+      // ordinary gateways never touch node:sqlite. In SQLite mode SessionDelivery shares gateway.sqlite.
+      this.sessions = this.storage.kind === 'sqlite'
+        ? new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: 'sqlite', db: this.storage.db! })
+        : new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: 'json' });
+      // S1: mark the unified DB as owning the session queues only AFTER SessionDelivery has been
+      // constructed successfully, so a failed session-store start never leaves a bogus session_present marker.
+      if (this.storage.kind === 'sqlite') this.storage.markSessionUnified?.();
       this.targets = new TargetDirectory(this.config.stateDirectory, this.config.remotes);
       this.targets.ensureLegacyRemotes();
       this.agents = new AgentRegistry(this.config.stateDirectory);
       this.exemplars = new ExemplarStore({ stateDirectory: this.config.stateDirectory, config: this.config.exemplar });
-      this.ledger = new JobLedger(this.state.ledger, next => {
-        // Route ledger mutations through the same coalesced writer as the rest of gateway.json: keep the
-        // mirrored reference live, then let one atomic write persist it on the next flush.
-        this.state.ledger = next; this.state.version = 2; this.save();
-      });
-      // Historical lookups (execution_get / remote_agent_get) pass through to terminal records moved cold.
-      this.ledger.setArchivedLedgerSource(() => {
-        const archive = this.readArchive();
-        if (!archive) return undefined;
-        return { jobs: archive.ledgerJobs ?? {}, attempts: archive.ledgerAttempts ?? {}, events: archive.ledgerEvents ?? {},
-          requests: archive.ledgerRequests ?? {} };
-      });
-      // Load (or one-time rebuild) the O(1) archived-request index, then hand it to the ledger so a hot miss on
-      // the submit path never re-parses the big archive. Only a real archived-key hit dereferences the archive.
-      this.loadArchivedRequestsIndex();
-      this.ledger.setArchivedRequestLookup(requestKey =>
-        Object.hasOwn(this.archivedRequestsIndex, requestKey) ? this.archivedRequestsIndex[requestKey] : undefined);
+      const ledgerBackend = this.storage.ledgerBackend;
+      this.ledger = new JobLedger(this.storage.kind === 'sqlite' ? this.initialLedgerState : this.state.ledger, next => {
+        // JSON mode: route ledger mutations through the same coalesced writer as the rest of gateway.json.
+        // SQLite mode: the backend already persisted the delta; only the in-memory mirror needs updating.
+        this.state.version = 2;
+        if (this.storage.kind === 'json') { this.state.ledger = next; this.save(); }
+      }, ledgerBackend);
+      if (this.storage.kind === 'json') {
+        // Historical lookups (execution_get / remote_agent_get) pass through to terminal records moved cold.
+        this.ledger.setArchivedLedgerSource(() => {
+          const archive = this.readArchive();
+          if (!archive) return undefined;
+          return { jobs: archive.ledgerJobs ?? {}, attempts: archive.ledgerAttempts ?? {}, events: archive.ledgerEvents ?? {},
+            requests: archive.ledgerRequests ?? {} };
+        });
+        // Load (or one-time rebuild) the O(1) archived-request index, then hand it to the ledger so a hot miss on
+        // the submit path never re-parses the big archive. Only a real archived-key hit dereferences the archive.
+        this.loadArchivedRequestsIndex();
+        this.ledger.setArchivedRequestLookup(requestKey =>
+          Object.hasOwn(this.archivedRequestsIndex, requestKey) ? this.archivedRequestsIndex[requestKey] : undefined);
+      }
       this.ledger.recoverAfterRestart();
       this.ledger.migrateLegacy(this.state.jobs.filter(job => !job.ledgerJobId).map(job => ({ ...job,
         executionStatus: this.standardState(taskState(job)), providerState: taskState(job), createdAt: null,
@@ -487,7 +504,8 @@ export class RemoteAgentGateway {
             { ...this.resultObservation(Task.fromJSON(job.task)), checkedAt: job.checkedAt, stale: job.stale ?? false });
         }
       }
-      this.state.ledger = this.ledger.snapshot(); this.state.version = 2;
+      if (this.storage.kind === 'json') this.state.ledger = this.ledger.snapshot();
+      this.state.version = 2;
       this.state.executionNotices ??= [];
       this.state.reportReviews ??= {};
       this.state.executionCancellations ??= {};
@@ -506,6 +524,7 @@ export class RemoteAgentGateway {
         }
       }
       this.save();
+      this.flush();
       this.archiveColdState();
       this.flush();
       if (this.config.automation) this.automation = new A2AAutomation(this, this.config.automation);
@@ -514,10 +533,36 @@ export class RemoteAgentGateway {
         this.projectDiscovery.start();
       }
     }
-    catch (error) { void this.projectDiscovery?.close().catch(() => {}); this.lease.close(); throw error; }
+    catch (error) { void this.projectDiscovery?.close().catch(() => {}); try { this.storage.close(); } catch { /* best effort */ } this.lease.close(); throw error; }
     this.timer = setInterval(() => { void this.reconcile().catch(() => {}); }, this.config.pollIntervalMs);
     this.timer.unref();
     void this.reconcile().catch(() => {});
+  }
+
+  /** Load the initial in-memory state (hot only) from the configured backend with the historical validation. */
+  private loadInitialState(): { state: State; ledger?: LedgerState } {
+    if (this.storage.kind === 'sqlite') {
+      const loaded = this.storage.loadHotState!();
+      const state = loaded.state as unknown as State;
+      this.validateState(state);
+      return { state, ...(loaded.ledger ? { ledger: loaded.ledger } : {}) };
+    }
+    try {
+      const state = JSON.parse(readFileSync(this.stateFile, 'utf8')) as State;
+      this.validateState(state);
+      return { state };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return { state: { version: 1, jobs: [], notices: [] } };
+    }
+  }
+
+  private validateState(state: State): void {
+    if (![1, 2].includes(state.version) || !Array.isArray(state.jobs) || !Array.isArray(state.notices)) throw new Error('Invalid gateway state');
+    for (const job of state.jobs) {
+      string.parse(job.originSessionId); string.parse(job.remote); string.parse(job.taskId);
+      if (Task.fromJSON(job.task).id !== job.taskId) throw new Error('Invalid gateway task ID');
+    }
   }
 
   private lookupJobForExemplar(originSessionId: string, jobId: string): JobLookupContext {
@@ -556,10 +601,13 @@ export class RemoteAgentGateway {
   flush(): void {
     if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined; }
     if (!this.dirty) return;
-    atomicJson(this.stateFile, this.state);
+    if (this.storage.kind === 'sqlite') this.storage.persistGatewayState(this.state as unknown as GatewayWrapperState);
+    else atomicJson(this.stateFile, this.state);
     // Clear only after a successful write so a failed write stays pending for the next attempt.
     this.dirty = false;
   }
+  /** Fail-closed storage health for `/health`; false once an outermost SQL transaction failed. */
+  get storageHealthy(): boolean { return this.storage.healthy; }
   /** Read the cold archive through an mtime+size cache so misses never re-parse the whole multi-MB file. */
   private readArchive(): any | undefined {
     try {
@@ -1937,6 +1985,32 @@ export class RemoteAgentGateway {
       || Object.keys(coldReportRuns).length || ledgerPlan.jobIds.length
       || coldProcessRequests.length || coldExecutionNotices.length;
     if (anyCold) {
+      if (this.storage.kind === 'sqlite') {
+        // Single-database logical archive: move the wrapper rows AND the ledger rows to the cold partition
+        // in one transaction. Only after the commit do we drop the hot copies from memory, so a failed
+        // transaction leaves hot state untouched (zero data loss).
+        try {
+          this.storage.archiveColdBatch!({
+            nowIso: new Date(this.now()).toISOString(),
+            jobs: coldJobs, notices: coldNotices, cancellations: coldCancellations, pptRuns: coldPptRuns, reportRuns: coldReportRuns,
+            processRequests: coldProcessRequests, executionNotices: coldExecutionNotices, ledgerJobIds: ledgerPlan.jobIds,
+          });
+        } catch {
+          return {
+            archivedJobs: 0, archivedNotices: 0, archivedCancellations: 0, archivedPptRuns: 0, archivedReportRuns: 0,
+            archivedLedgerJobs: 0, archivedLedgerAttempts: 0, archivedLedgerEvents: 0, archivedLedgerRequests: 0, archivedProcessRequests: 0, archivedExecutionNotices: 0,
+          };
+        }
+        this.state.jobs = remainingJobs;
+        this.state.notices = remainingNotices;
+        this.state.executionCancellations = remainingCancellations;
+        if (this.state.pptDeliveries?.runs) this.state.pptDeliveries.runs = remainingPptRuns;
+        this.state.reportReviews = remainingReportRuns;
+        this.state.processRequests = remainingProcessRequests;
+        this.state.executionNotices = remainingExecutionNotices;
+        if (ledgerPlan.jobIds.length) this.ledger.discardHotRecords(ledgerPlan.jobIds);
+        this.dirty = true;
+      } else {
       try {
         // Phase 2: durably extend the archive file first (fail-closed if it cannot be parsed or written).
         this.writeArchive({
@@ -1973,6 +2047,7 @@ export class RemoteAgentGateway {
       this.state.processRequests = remainingProcessRequests;
       this.state.executionNotices = remainingExecutionNotices;
       if (ledgerPlan.jobIds.length) this.ledger.commitColdArchive(ledgerPlan.jobIds); else this.save();
+      }
     }
     // Archiving is a durable checkpoint: make the trimmed hot state (and any pending write) hit disk now.
     this.flush();
@@ -2173,6 +2248,9 @@ export class RemoteAgentGateway {
     if (!report.ok) throw new Error(`Remote preflight rejected dispatch: ${report.checks.filter(check => !check.ok).map(check => check.id).join(', ')}`);
   }
   private findArchivedJob(params: z.output<typeof taskSchema>): Job | undefined {
+    if (this.storage.kind === 'sqlite') {
+      return this.storage.findColdJob?.({ originSessionId: params.originSessionId, remote: params.remote, taskId: params.taskId }) as Job | undefined;
+    }
     try {
       const archive = this.readArchive();
       if (archive && Array.isArray(archive.jobs)) {
@@ -3536,6 +3614,9 @@ export class RemoteAgentGateway {
     // Delivery promises release their controllers after abort; HTTP requests
     // may have already succeeded, so any retry keeps the stable notice ID.
     try { this.flush(); } catch { /* storage already gone */ }
+    // Close the storage backend (checkpointing and closing gateway.sqlite) BEFORE releasing the lease so the
+    // durability boundary is still owned while the database is finalized.
+    try { this.storage.close(); } catch { /* best effort on teardown */ }
     this.lease.close();
   }
 }
@@ -3700,9 +3781,11 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
     try {
       if (req.method === 'GET' && req.url === '/health') {
         const slots = await gateway.capacityReport();
-        return json(res, gateway.sessions.healthy ? 200 : 503, {
-          status: gateway.sessions.healthy ? 'ok' : 'degraded', service: 'a2a-gateway', remotes: Object.keys(gateway.config.remotes),
+        const healthy = gateway.storageHealthy && gateway.sessions.healthy;
+        return json(res, healthy ? 200 : 503, {
+          status: healthy ? 'ok' : 'degraded', service: 'a2a-gateway', remotes: Object.keys(gateway.config.remotes),
           sessionDelivery: gateway.sessions.healthy ? 'ok' : 'storage-unavailable',
+          ...(healthy ? {} : { storage: 'storage-unavailable' }),
           sessionDeliveryStats: gateway.sessions.summary(),
           ...(slots ? { taskSlot: slots.taskSlot, processSlot: slots.processSlot } : {}),
           sessions: gateway.lifecycleReport(),

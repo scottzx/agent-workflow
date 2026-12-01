@@ -7,6 +7,7 @@ import { caseKey } from './cases.js';
 import type { CaseFact, CaseReceipt } from './externals.js';
 import { TicketError, type Ticket, type TicketChange } from './ticket.js';
 import type { SafeErrorSummary } from '../safe-error-summary.js';
+import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
 
 export type ExecutionStatus = 'not_started' | 'submitted' | 'working' | 'input_required' | 'auth_required' | 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown';
 export type SubmissionStatus = 'prepared' | 'dispatching' | 'accepted' | 'known_not_submitted' | 'submission_unknown';
@@ -157,6 +158,8 @@ const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'r
 const failedExecutionStatuses = new Set<ExecutionStatus>(['failed', 'canceled', 'rejected']);
 const statuses = new Set<ExecutionStatus>(['not_started', 'submitted', 'working', 'input_required', 'auth_required', 'completed', 'failed', 'canceled', 'rejected', 'unknown']);
 const clone = <T>(value: T): T => structuredClone(value);
+/** Structural equality for plain ledger records (stable-ordered JSON of internally-built objects). */
+const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 /** Own-property test: prototype names such as `constructor` must never masquerade as stored records. */
 const owns = (record: Record<string, unknown> | undefined, key: string): boolean => record !== undefined && Object.hasOwn(record, key);
 const now = () => new Date().toISOString();
@@ -193,13 +196,323 @@ function safeSnapshot(value: LedgerTargetSnapshot): void {
   inspect(value); canonical(value);
 }
 
+// -------------------------------------------------------------------------------------------------
+// SQLite-mode copy-on-write overlay.
+//
+// The live `LedgerState` is NEVER cloned or mutated while a mutation runs. Instead a tiny overlay is
+// built around it: reading or writing one record clones only that record into the overlay, appending
+// an event records only the new event, and the small side collections (handoffs/conventions/cases/...)
+// are lazily cloned only when an operation actually touches them. The delta persisted is built from
+// exactly the touched records (`O(touched)`, not `O(ledger)`), and the live state is merged back from
+// the overlay only after the backend transaction commits. Any failure discards the overlay, so memory
+// is untouched and rollback is free — no dirty job/attempt, orphan request key or drifted sequence.
+// -------------------------------------------------------------------------------------------------
+
+const ARRAY_FIELDS = ['handoffs', 'conventions', 'artifactSpaces', 'receipts', 'facts'] as const;
+type ArrayField = (typeof ARRAY_FIELDS)[number];
+
+/** Copy-on-write view over one live `Record<string,V>` map: reads clone only the touched record. */
+class CowMap<V extends object> {
+  private readonly dirty = new Map<string, V>();
+  private readonly removed = new Set<string>();
+  constructor(private readonly live: Record<string, V>) {}
+  get(key: string): V | undefined {
+    if (this.dirty.has(key)) return this.dirty.get(key);
+    if (this.removed.has(key)) return undefined;
+    if (!owns(this.live, key)) return undefined;
+    const copy = clone(this.live[key]);
+    this.dirty.set(key, copy);
+    return copy;
+  }
+  peek(key: string): V | undefined {
+    if (this.dirty.has(key)) return this.dirty.get(key);
+    if (this.removed.has(key)) return undefined;
+    return owns(this.live, key) ? this.live[key] : undefined;
+  }
+  set(key: string, value: V): void { this.dirty.set(key, value); this.removed.delete(key); }
+  delete(key: string): void { this.dirty.delete(key); if (owns(this.live, key)) this.removed.add(key); }
+  has(key: string): boolean { return this.dirty.has(key) || (!this.removed.has(key) && owns(this.live, key)); }
+  ownKeys(): string[] {
+    const keys = Object.keys(this.live).filter(key => !this.removed.has(key));
+    for (const key of this.dirty.keys()) if (!owns(this.live, key) && !this.removed.has(key)) keys.push(key);
+    return keys;
+  }
+  changedEntries(): Array<[string, V]> { return [...this.dirty.entries()]; }
+  removedKeys(): string[] { return [...this.removed]; }
+}
+
+/** Present a {@link CowMap} as a plain `Record` so `state.jobs[key]` / `Object.hasOwn` behave normally. */
+function cowMapProxy<V extends object>(map: CowMap<V>): Record<string, V> {
+  return new Proxy(Object.create(null) as Record<string, V>, {
+    get: (_target, prop) => {
+      if (typeof prop !== 'string') return prop === Symbol.toStringTag ? 'Object' : undefined;
+      return map.get(prop);
+    },
+    set: (_target, prop, value) => { if (typeof prop === 'string') { map.set(prop, value as V); return true; } return false; },
+    deleteProperty: (_target, prop) => { if (typeof prop === 'string') { map.delete(prop); return true; } return false; },
+    has: (_target, prop) => (typeof prop === 'string' ? map.has(prop) : false),
+    ownKeys: () => map.ownKeys(),
+    getOwnPropertyDescriptor: (_target, prop) => {
+      if (typeof prop === 'string' && map.has(prop)) return { configurable: true, enumerable: true, writable: true, value: map.peek(prop) };
+      return undefined;
+    },
+  });
+}
+
+/** Append-only view over the live event log: a normal mutation only records the newly pushed events. */
+class EventLogOverlay {
+  private appended: LedgerEvent[] = [];
+  private replaced?: LedgerEvent[];
+  constructor(private readonly live: LedgerEvent[]) {}
+  get length(): number { return this.replaced ? this.replaced.length : this.live.length + this.appended.length; }
+  push(...items: LedgerEvent[]): number {
+    if (this.replaced) this.replaced.push(...items); else this.appended.push(...items);
+    return this.length;
+  }
+  private view(): readonly LedgerEvent[] {
+    return this.replaced ? this.replaced : (this.appended.length ? [...this.live, ...this.appended] : this.live);
+  }
+  map<T>(fn: (event: LedgerEvent, index: number) => T): T[] { return this.view().map(fn); }
+  filter(fn: (event: LedgerEvent, index: number) => boolean): LedgerEvent[] { return [...this.view()].filter(fn); }
+  some(fn: (event: LedgerEvent) => boolean): boolean { return this.view().some(fn); }
+  forEach(fn: (event: LedgerEvent) => void): void { this.view().forEach(fn); }
+  [Symbol.iterator](): Iterator<LedgerEvent> { return this.view()[Symbol.iterator](); }
+  replaceWith(events: LedgerEvent[]): void { this.replaced = events; this.appended = []; }
+  get appendedEvents(): LedgerEvent[] { return this.replaced ? [] : this.appended; }
+  get replacedEvents(): LedgerEvent[] | undefined { return this.replaced; }
+}
+
+/** A whole-mutation working view over one live `LedgerState` that persists only what it touches. */
+class LedgerOverlay {
+  readonly facade: LedgerState;
+  private readonly jobs: CowMap<LedgerJob>;
+  private readonly attempts: CowMap<LedgerAttempt>;
+  private readonly requests: CowMap<RequestRecord>;
+  private readonly acceptances: CowMap<BusinessAcceptance[]>;
+  private readonly tickets: CowMap<Ticket>;
+  private readonly cases: CowMap<CaseRecord>;
+  private readonly events: EventLogOverlay;
+  private readonly jobsProxy: Record<string, LedgerJob>;
+  private readonly attemptsProxy: Record<string, LedgerAttempt>;
+  private readonly requestsProxy: Record<string, RequestRecord>;
+  private readonly acceptancesProxy: Record<string, BusinessAcceptance[]>;
+  private readonly ticketsProxy: Record<string, Ticket>;
+  private readonly casesProxy: Record<string, CaseRecord>;
+  private readonly arrayValues = new Map<ArrayField, unknown[]>();
+  private readonly scalars: { version: LedgerState['version']; sourceId: string; nextSequence: number };
+
+  constructor(private readonly liveState: LedgerState, private readonly attemptsByJob: Map<string, Set<string>>) {
+    this.jobs = new CowMap(liveState.jobs);
+    this.attempts = new CowMap(liveState.attempts);
+    this.requests = new CowMap(liveState.requests);
+    this.acceptances = new CowMap(liveState.acceptances);
+    this.tickets = new CowMap(liveState.tickets ?? {});
+    this.cases = new CowMap(liveState.cases ?? {});
+    this.events = new EventLogOverlay(liveState.events);
+    this.jobsProxy = cowMapProxy(this.jobs);
+    this.attemptsProxy = cowMapProxy(this.attempts);
+    this.requestsProxy = cowMapProxy(this.requests);
+    this.acceptancesProxy = cowMapProxy(this.acceptances);
+    this.ticketsProxy = cowMapProxy(this.tickets);
+    this.casesProxy = cowMapProxy(this.cases);
+    this.scalars = { version: liveState.version, sourceId: liveState.sourceId, nextSequence: liveState.nextSequence };
+    this.facade = this.buildFacade();
+  }
+
+  private buildFacade(): LedgerState {
+    return new Proxy({} as LedgerState, {
+      get: (_target, prop) => this.read(prop),
+      set: (_target, prop, value) => { this.write(prop, value); return true; },
+      has: (_target, prop) => typeof prop === 'string',
+      ownKeys: () => ['version', 'sourceId', 'jobs', 'attempts', 'requests', 'events', 'nextSequence',
+        'acceptances', 'tickets', 'handoffs', 'conventions', 'artifactSpaces', 'cases', 'receipts', 'facts'],
+      getOwnPropertyDescriptor: (_target, prop) => {
+        if (typeof prop === 'string') return { configurable: true, enumerable: true, writable: true, value: this.read(prop) };
+        return undefined;
+      },
+    });
+  }
+
+  private read(prop: string | symbol): unknown {
+    if (typeof prop !== 'string') return prop === Symbol.toStringTag ? 'Object' : undefined;
+    switch (prop) {
+      case 'version': return this.scalars.version;
+      case 'sourceId': return this.scalars.sourceId;
+      case 'nextSequence': return this.scalars.nextSequence;
+      case 'jobs': return this.jobsProxy;
+      case 'attempts': return this.attemptsProxy;
+      case 'requests': return this.requestsProxy;
+      case 'acceptances': return this.acceptancesProxy;
+      case 'tickets': return this.ticketsProxy;
+      case 'cases': return this.casesProxy;
+      case 'events': return this.events;
+      case 'handoffs': case 'conventions': case 'artifactSpaces': case 'receipts': case 'facts':
+        return this.arrayValue(prop);
+      default: return undefined;
+    }
+  }
+
+  private write(prop: string | symbol, value: unknown): void {
+    if (typeof prop !== 'string') return;
+    switch (prop) {
+      case 'nextSequence': this.scalars.nextSequence = Number(value); return;
+      case 'version': this.scalars.version = value as LedgerState['version']; return;
+      case 'sourceId': this.scalars.sourceId = value as string; return;
+      case 'events': this.events.replaceWith(value as LedgerEvent[]); return;
+      case 'handoffs': case 'conventions': case 'artifactSpaces': case 'receipts': case 'facts':
+        this.arrayValues.set(prop, value as unknown[]); return;
+      default:
+        // Maps are mutated through their proxy, never reassigned wholesale; ignore any stray write.
+        return;
+    }
+  }
+
+  private arrayValue(name: ArrayField): unknown[] | undefined {
+    if (this.arrayValues.has(name)) return this.arrayValues.get(name);
+    const live = (this.liveState as unknown as Record<string, unknown>)[name] as unknown[] | undefined;
+    if (live === undefined) return undefined;
+    const copy = clone(live);
+    this.arrayValues.set(name, copy);
+    return copy;
+  }
+
+  /** The attempts of one job, from the O(1) index plus any attempt this mutation created/changed. */
+  attemptsForJob(jobId: string): LedgerAttempt[] {
+    const ids = new Set<string>(this.attemptsByJob.get(jobId) ?? []);
+    const removed = new Set(this.attempts.removedKeys());
+    for (const [attemptId, attempt] of this.attempts.changedEntries()) if (attempt.jobId === jobId && !removed.has(attemptId)) ids.add(attemptId);
+    for (const attemptId of removed) ids.delete(attemptId);
+    const output: LedgerAttempt[] = [];
+    for (const attemptId of ids) { const attempt = this.attempts.peek(attemptId); if (attempt && attempt.jobId === jobId) output.push(attempt); }
+    return output;
+  }
+
+  /** Every attempt visible to this mutation without cloning untouched records (used by legacy migration). */
+  peekAllAttempts(): LedgerAttempt[] {
+    const removed = new Set(this.attempts.removedKeys());
+    const output: LedgerAttempt[] = [];
+    const seen = new Set<string>();
+    for (const attemptId of Object.keys(this.liveState.attempts)) {
+      if (removed.has(attemptId)) continue;
+      const attempt = this.attempts.peek(attemptId);
+      if (attempt) { output.push(attempt); seen.add(attemptId); }
+    }
+    for (const [attemptId, attempt] of this.attempts.changedEntries()) if (!seen.has(attemptId) && !removed.has(attemptId)) output.push(attempt);
+    return output;
+  }
+
+  peekJob(jobId: string): LedgerJob | undefined { return this.jobs.peek(jobId); }
+
+  /** Build the incremental delta from exactly the records this mutation touched. */
+  buildDelta(rehydratedEventIds?: Set<string>): LedgerDelta {
+    const live = this.liveState;
+    const upsertJobs = this.changed(this.jobs, live.jobs);
+    const deleteJobIds = this.jobs.removedKeys();
+    const upsertAttempts = this.changed(this.attempts, live.attempts);
+    const deleteAttemptIds = this.attempts.removedKeys();
+    const upsertRequests: Record<string, RequestRecord> = {};
+    for (const [key, record] of this.requests.changedEntries()) {
+      const previous = owns(live.requests, key) ? live.requests[key] : undefined;
+      if (!previous || !sameJson(previous, record)) upsertRequests[key] = record;
+    }
+    const deleteRequestKeys = this.requests.removedKeys();
+    const appendEvents = this.events.appendedEvents.filter(event => !(rehydratedEventIds?.has(event.eventId) ?? false));
+    const replaceEvents = this.events.replacedEvents;
+
+    const acceptances: Record<string, BusinessAcceptance[]> = {};
+    for (const [key, list] of this.acceptances.changedEntries()) {
+      const previous = owns(live.acceptances, key) ? live.acceptances[key] : undefined;
+      if (!previous || !sameJson(previous, list)) acceptances[key] = list;
+    }
+    const liveTickets = live.tickets ?? {}, liveCases = live.cases ?? {};
+    const tickets: Record<string, Ticket> = {};
+    for (const [key, ticket] of this.tickets.changedEntries()) {
+      const previous = owns(liveTickets, key) ? liveTickets[key] : undefined;
+      if (!previous || !sameJson(previous, ticket)) tickets[key] = ticket;
+    }
+    const cases: Record<string, CaseRecord> = {};
+    for (const [key, record] of this.cases.changedEntries()) {
+      const previous = owns(liveCases, key) ? liveCases[key] : undefined;
+      if (!previous || !sameJson(previous, record)) cases[key] = record;
+    }
+    const arrayDelta = (name: ArrayField): { changed: boolean; value: unknown[] } => {
+      const value = this.arrayValues.get(name);
+      if (value === undefined) return { changed: false, value: [] };
+      const previous = (live as unknown as Record<string, unknown>)[name] as unknown[] | undefined;
+      return { changed: !sameJson(value, previous ?? []), value };
+    };
+    const handoffs = arrayDelta('handoffs'), conventions = arrayDelta('conventions'), artifactSpaces = arrayDelta('artifactSpaces');
+    const receipts = arrayDelta('receipts'), facts = arrayDelta('facts');
+    return {
+      sourceId: this.scalars.sourceId, nextSequence: this.scalars.nextSequence,
+      upsertJobs, deleteJobIds, upsertAttempts, deleteAttemptIds, upsertRequests, deleteRequestKeys,
+      appendEvents, ...(replaceEvents ? { replaceEvents } : {}),
+      acceptancesChanged: Object.keys(acceptances).length > 0, acceptances,
+      ticketsChanged: Object.keys(tickets).length > 0, tickets,
+      handoffsChanged: handoffs.changed, handoffs: handoffs.value as Handoff[],
+      conventionsChanged: conventions.changed, conventions: conventions.value as HandoffConvention[],
+      artifactSpacesChanged: artifactSpaces.changed, artifactSpaces: artifactSpaces.value as ArtifactSpace[],
+      casesChanged: Object.keys(cases).length > 0, cases,
+      receiptsChanged: receipts.changed, receipts: receipts.value as CaseReceipt[],
+      factsChanged: facts.changed, facts: facts.value as CaseFact[],
+    };
+  }
+
+  private changed<V extends object>(map: CowMap<V>, live: Record<string, V>): V[] {
+    const output: V[] = [];
+    for (const [key, value] of map.changedEntries()) {
+      const previous = owns(live, key) ? live[key] : undefined;
+      if (!previous || !sameJson(previous, value)) output.push(value);
+    }
+    return output;
+  }
+
+  /** Merge the touched records into the live state and keep the attempts-by-job index in sync. */
+  commit(): void {
+    const state = this.liveState;
+    const removedAttempts = new Set(this.attempts.removedKeys());
+    for (const attemptId of removedAttempts) { const attempt = state.attempts[attemptId]; if (attempt) this.unindex(attempt.jobId, attemptId); }
+    for (const jobId of this.jobs.removedKeys()) delete state.jobs[jobId];
+    for (const [jobId, job] of this.jobs.changedEntries()) state.jobs[jobId] = job;
+    for (const attemptId of removedAttempts) delete state.attempts[attemptId];
+    for (const [attemptId, attempt] of this.attempts.changedEntries()) { state.attempts[attemptId] = attempt; this.index(attempt.jobId, attemptId); }
+    for (const key of this.requests.removedKeys()) delete state.requests[key];
+    for (const [key, record] of this.requests.changedEntries()) state.requests[key] = record;
+    for (const [key, list] of this.acceptances.changedEntries()) state.acceptances[key] = list;
+    if (this.tickets.changedEntries().length) { state.tickets ??= {}; for (const [key, ticket] of this.tickets.changedEntries()) state.tickets[key] = ticket; }
+    if (this.cases.changedEntries().length) { state.cases ??= {}; for (const [key, record] of this.cases.changedEntries()) state.cases[key] = record; }
+    for (const name of ARRAY_FIELDS) if (this.arrayValues.has(name)) (state as unknown as Record<string, unknown>)[name] = this.arrayValues.get(name);
+    if (this.events.replacedEvents) state.events = this.events.replacedEvents;
+    else if (this.events.appendedEvents.length) state.events.push(...this.events.appendedEvents);
+    state.nextSequence = this.scalars.nextSequence;
+    state.version = this.scalars.version;
+  }
+
+  private index(jobId: string, attemptId: string): void {
+    let set = this.attemptsByJob.get(jobId);
+    if (!set) { set = new Set(); this.attemptsByJob.set(jobId, set); }
+    set.add(attemptId);
+  }
+
+  private unindex(jobId: string, attemptId: string): void {
+    const set = this.attemptsByJob.get(jobId);
+    if (set) { set.delete(attemptId); if (!set.size) this.attemptsByJob.delete(jobId); }
+  }
+}
+
 export class JobLedger {
   private state: LedgerState;
   /** Cold terminal records (jobs/attempts/events) archived elsewhere; queried read-only for historical lookups. */
   private archiveSource?: () => ArchivedLedgerRecords | undefined;
   /** O(1) in-memory index of archived idempotency keys, supplied by the gateway so a hot miss never re-parses the archive. */
   private archivedRequestLookup?: (requestKey: string) => RequestRecord | undefined;
-  constructor(initial: LedgerState | undefined, private readonly persist: (next: LedgerState) => void) {
+  /** Per-mutation set of event ids that a {@link LedgerBackend.rehydrateJob} already placed in the hot table. */
+  private rehydratedEventIds?: Set<string>;
+  /** O(1) index from a job id to the ids of its hot attempts, so `refresh()` never scans the whole attempts map. */
+  private readonly attemptsByJob = new Map<string, Set<string>>();
+  /** Maps the current SQLite-mode mutation facade back to its overlay, so `refresh()` can use the index. */
+  private readonly overlayOf = new WeakMap<object, LedgerOverlay>();
+  constructor(initial: LedgerState | undefined, private readonly persist: (next: LedgerState) => void, private readonly backend?: LedgerBackend) {
     if (initial) {
       if (initial.version !== 1 || !initial.sourceId || !initial.jobs || !initial.attempts || !initial.requests || !Array.isArray(initial.events)
         || !Number.isSafeInteger(initial.nextSequence) || !initial.acceptances) throw new Error('Invalid execution ledger state');
@@ -210,6 +523,16 @@ export class JobLedger {
       this.state = { version: 1, sourceId: randomUUID(), jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1, acceptances: {}, tickets: {},
         handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [] };
     }
+    for (const [attemptId, attempt] of Object.entries(this.state.attempts)) this.indexAttempt(attempt.jobId, attemptId);
+  }
+  private indexAttempt(jobId: string, attemptId: string): void {
+    let set = this.attemptsByJob.get(jobId);
+    if (!set) { set = new Set(); this.attemptsByJob.set(jobId, set); }
+    set.add(attemptId);
+  }
+  private unindexAttempt(jobId: string, attemptId: string): void {
+    const set = this.attemptsByJob.get(jobId);
+    if (set) { set.delete(attemptId); if (!set.size) this.attemptsByJob.delete(jobId); }
   }
   snapshot(): LedgerState { return clone(this.state); }
   /**
@@ -240,6 +563,26 @@ export class JobLedger {
     const requests = this.archivedRecords()?.requests;
     return owns(requests, requestKey) ? requests![requestKey] : undefined;
   }
+  /** A job record from the SQLite cold/hot partitions (backend mode) or the JSON archive. */
+  private externalJob(jobId: string): LedgerJob | undefined {
+    if (this.backend) return this.backend.findJob(jobId);
+    return this.archivedJob(jobId);
+  }
+  /** An attempt record from the SQLite cold/hot partitions (backend mode) or the JSON archive. */
+  private externalAttempt(attemptId: string): LedgerAttempt | undefined {
+    if (this.backend) return this.backend.findAttempt(attemptId);
+    return this.archivedAttempt(attemptId);
+  }
+  /** A request key from SQLite (both partitions) or the JSON archive index. */
+  private externalRequest(requestKey: string): RequestRecord | undefined {
+    if (this.backend) return this.backend.findRequest(requestKey);
+    return this.archivedRequestLookup ? this.archivedRequestLookup(requestKey) : this.archivedRequest(requestKey);
+  }
+  /** All attempts of a job from the SQLite backend (hot or cold) — never materializes the whole cold zone. */
+  private externalAttemptsFor(jobId: string): LedgerAttempt[] {
+    if (this.backend) return this.backend.findAttemptsByJob(jobId);
+    return Object.values(this.archivedRecords()?.attempts ?? {}).filter(attempt => attempt.jobId === jobId);
+  }
   /**
    * Pull an archived terminal job (with its attempts and events) back into the hot state, so it can be
    * continued, replaced or referenced by a new task. A no-op when the job is already hot or absent from the
@@ -247,6 +590,18 @@ export class JobLedger {
    */
   private rehydrateInto(state: LedgerState, jobId: string): void {
     if (Object.hasOwn(state.jobs, jobId)) return;
+    if (this.backend) {
+      // Move the cold rows back to hot inside the caller's transaction and load them into hot memory.
+      const rehydrated = this.backend.rehydrateJob(jobId);
+      if (!rehydrated) return;
+      state.jobs[jobId] = clone(rehydrated.job);
+      for (const attempt of rehydrated.attempts)
+        if (!Object.hasOwn(state.attempts, attempt.attemptId)) state.attempts[attempt.attemptId] = clone(attempt);
+      const seen = new Set(state.events.map(event => event.eventId));
+      for (const event of rehydrated.events)
+        if (!seen.has(event.eventId)) { state.events.push(clone(event)); seen.add(event.eventId); this.rehydratedEventIds?.add(event.eventId); }
+      return;
+    }
     const archived = this.archivedRecords();
     if (!archived || !owns(archived.jobs, jobId)) return;
     state.jobs[jobId] = clone(archived.jobs[jobId]!);
@@ -259,23 +614,23 @@ export class JobLedger {
   private attemptsFor(jobId: string): LedgerAttempt[] {
     const hot = Object.values(this.state.attempts).filter(attempt => attempt.jobId === jobId);
     if (hot.length) return hot;
-    return Object.values(this.archivedRecords()?.attempts ?? {}).filter(attempt => attempt.jobId === jobId);
+    return this.externalAttemptsFor(jobId);
   }
   /** A single hot (or archived) attempt clone, without cloning the whole ledger. */
   findAttemptReadonly(attemptId: string): LedgerAttempt | undefined {
-    const attempt = this.hotAttempt(attemptId) ?? this.archivedAttempt(attemptId);
+    const attempt = this.hotAttempt(attemptId) ?? this.externalAttempt(attemptId);
     return attempt ? clone(attempt) : undefined;
   }
   /** Identity-only job summary for hot read paths (retention/telemetry), never a whole-ledger clone. */
   getJobSummary(jobId: string): LedgerJobSummary | undefined {
-    const job = this.hotJob(jobId) ?? this.archivedJob(jobId);
+    const job = this.hotJob(jobId) ?? this.externalJob(jobId);
     if (!job) return undefined;
     return { jobId: job.jobId, originSessionId: job.originSessionId, currentAttemptId: job.currentAttemptId,
       executionStatus: job.executionStatus, targetId: job.targetId, ...(job.title ? { title: job.title } : {}), updatedAt: job.updatedAt };
   }
   /** Trusted adapter use only; public reads must call scoped get/list. */
   getAttempt(attemptId: string): LedgerAttempt {
-    const attempt = this.hotAttempt(attemptId) ?? this.archivedAttempt(attemptId);
+    const attempt = this.hotAttempt(attemptId) ?? this.externalAttempt(attemptId);
     if (!attempt) throw new Error('Attempt not found');
     return clone(attempt);
   }
@@ -295,14 +650,51 @@ export class JobLedger {
     });
   }
   private mutate<T>(operation: (next: LedgerState) => T): T {
-    // Mutate a single working clone. The live state is replaced only after `operation` succeeds, so a throw
-    // leaves memory untouched; the caller persists this clone (no second full-state clone) and receives a
-    // deep copy of the value so callers never share references with the live state.
-    const next = clone(this.state);
-    const value = operation(next);
-    this.persist(next);
-    this.state = next;
-    return clone(value);
+    // Default JSON mode: mutate a single full working clone, persist it, then publish it. Unchanged for
+    // compatibility; the SQLite path below never pays this whole-state clone.
+    if (!this.backend) {
+      const next = clone(this.state);
+      const value = operation(next);
+      this.persist(next);
+      this.state = next;
+      return clone(value);
+    }
+    // SQLite mode: run the mutation over a lightweight copy-on-write overlay and persist only the touched
+    // records in one transaction. The live state is merged from the overlay ONLY after the transaction
+    // commits, so any failure (the operation or a SQL statement) discards the overlay and leaves memory
+    // and disk consistent — no dirty job/attempt, orphan request key or drifted nextSequence.
+    const overlay = new LedgerOverlay(this.state, this.attemptsByJob);
+    this.overlayOf.set(overlay.facade, overlay);
+    this.rehydratedEventIds = new Set();
+    try {
+      const value = this.backend.transaction(() => {
+        const result = operation(overlay.facade);
+        this.backend!.persistDelta(overlay.buildDelta(this.rehydratedEventIds));
+        return result;
+      });
+      overlay.commit();
+      return clone(value);
+    } finally {
+      this.rehydratedEventIds = undefined;
+      this.overlayOf.delete(overlay.facade);
+    }
+  }
+  /** The attempts of one job: O(touched) through the overlay index, or a filtered scan for an in-memory clone. */
+  private attemptsOf(state: LedgerState, jobId: string): LedgerAttempt[] {
+    const overlay = this.overlayOf.get(state as object);
+    if (overlay) return overlay.attemptsForJob(jobId);
+    return Object.values(state.attempts).filter(attempt => attempt.jobId === jobId);
+  }
+  /** Every attempt visible to the current mutation without cloning untouched records (legacy migration). */
+  private peekAllAttempts(state: LedgerState): LedgerAttempt[] {
+    const overlay = this.overlayOf.get(state as object);
+    if (overlay) return overlay.peekAllAttempts();
+    return Object.values(state.attempts);
+  }
+  private peekJob(state: LedgerState, jobId: string): LedgerJob | undefined {
+    const overlay = this.overlayOf.get(state as object);
+    if (overlay) return overlay.peekJob(jobId);
+    return Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
   }
   private job(state: LedgerState, origin: string, jobId: string): LedgerJob {
     const job = state.jobs[jobId];
@@ -322,8 +714,10 @@ export class JobLedger {
       attemptId, jobVersion: job.jobVersion, type, observedAt: timestamp, ...(data === undefined ? {} : { data: clone(data) }) });
   }
   private refresh(state: LedgerState, job: LedgerJob): void {
-    const attempts = Object.values(state.attempts).filter(attempt => attempt.jobId === job.jobId);
-    job.executionStatus = state.attempts[job.currentAttemptId]!.executionStatus;
+    const attempts = this.attemptsOf(state, job.jobId);
+    const current = attempts.find(attempt => attempt.attemptId === job.currentAttemptId);
+    if (!current) throw new Error('Current attempt not found for job');
+    job.executionStatus = current.executionStatus;
     job.inFlightAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'accepted' && !terminal.has(attempt.executionStatus)).map(attempt => attempt.attemptId);
     job.unresolvedAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'submission_unknown' || attempt.executionStatus === 'unknown').map(attempt => attempt.attemptId);
   }
@@ -351,12 +745,12 @@ export class JobLedger {
     // index, consult only that on a hot miss (no archive re-parse for every new submit); otherwise fall
     // back to the archive source for direct ledger users. A real hit is the only path that reads the archive.
     const existing = requestKey
-      ? (this.state.requests[requestKey] ?? (this.archivedRequestLookup ? this.archivedRequestLookup(requestKey) : this.archivedRequest(requestKey)))
+      ? (this.state.requests[requestKey] ?? this.externalRequest(requestKey))
       : undefined;
     if (existing) {
       if (existing.digest !== digest) throw new Error('clientRequestId conflicts with an existing request');
-      const job = this.state.jobs[existing.jobId] ?? this.archivedJob(existing.jobId);
-      const attempt = this.state.attempts[existing.attemptId] ?? this.archivedAttempt(existing.attemptId);
+      const job = this.state.jobs[existing.jobId] ?? this.externalJob(existing.jobId);
+      const attempt = this.state.attempts[existing.attemptId] ?? this.externalAttempt(existing.attemptId);
       if (!job || job.originSessionId !== input.originSessionId) throw new Error('Job not found in origin scope');
       if (!attempt) throw new Error('Attempt not found');
       return { job: clone(job), attempt: clone(attempt), idempotent: true };
@@ -376,7 +770,7 @@ export class JobLedger {
         this.rehydrateInto(state, input.jobId);
         job = this.job(state, input.originSessionId, input.jobId);
         if (job.targetId !== input.targetSnapshot.targetId) throw new Error('Continue must preserve the original target');
-        if (Object.values(state.attempts).some(attempt => attempt.jobId === job.jobId && attempt.submissionStatus === 'submission_unknown')) {
+        if (this.attemptsOf(state, job.jobId).some(attempt => attempt.submissionStatus === 'submission_unknown')) {
           throw new Error('Job has submission_unknown; reconcile before dispatching another attempt');
         }
         if (input.parentJobRef && canonical(input.parentJobRef) !== canonical(job.parentJobRef ?? null)
@@ -523,7 +917,7 @@ export class JobLedger {
     // A terminal attempt already moved cold is read-only: serve the archived clone without touching hot state
     // or the cold bytes, so historical reads never crash on `Attempt not found`.
     if (!existing) {
-      const archived = this.archivedAttempt(attemptId);
+      const archived = this.externalAttempt(attemptId);
       if (archived && terminal.has(archived.executionStatus)) return { attempt: clone(archived), persisted: false };
       throw new Error('Attempt not found');
     }
@@ -551,7 +945,7 @@ export class JobLedger {
     const existing = this.hotAttempt(attemptId);
     if (!existing) {
       // A terminal attempt already moved cold is idempotent: hand back the archived record without mutating it.
-      const archived = this.archivedAttempt(attemptId);
+      const archived = this.externalAttempt(attemptId);
       if (archived && terminal.has(archived.executionStatus)) return clone(archived);
       throw new Error('Attempt not found');
     }
@@ -563,7 +957,7 @@ export class JobLedger {
     });
   }
   get(originSessionId: string, jobId: string): LedgerJobView {
-    const job = this.hotJob(jobId) ?? this.archivedJob(jobId);
+    const job = this.hotJob(jobId) ?? this.externalJob(jobId);
     if (!job || job.originSessionId !== originSessionId) throw new Error('Job not found in origin scope');
     const attempts = this.attemptsFor(jobId), current = attempts.find(item => item.attemptId === job.currentAttemptId);
     const history = Object.hasOwn(this.state.acceptances, jobId) ? this.state.acceptances[jobId]! : [];
@@ -580,6 +974,13 @@ export class JobLedger {
   }
   events(originSessionId: string, jobId?: string, afterSequence = 0): LedgerEvent[] {
     const hotJob = jobId ? this.hotJob(jobId) : undefined;
+    // SQLite mode: a cold job's events are answered by the backend point query, never by loading the
+    // whole cold partition into memory.
+    if (jobId && !hotJob && this.backend) {
+      const job = this.backend.findJob(jobId);
+      if (!job || job.originSessionId !== originSessionId) throw new Error('Job not found in origin scope');
+      return clone(this.backend.findEventsByJob(jobId).filter(event => event.sequence > afterSequence));
+    }
     const archived = jobId && !hotJob ? this.archivedRecords() : undefined;
     const job = hotJob ?? (jobId && archived && Object.hasOwn(archived.jobs, jobId) ? archived.jobs[jobId] : undefined);
     if (jobId && (!job || job.originSessionId !== originSessionId)) throw new Error('Job not found in origin scope');
@@ -590,6 +991,10 @@ export class JobLedger {
   }
   findByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined {
     if (!ref.taskId && !ref.flowRunId) throw new Error('Backend lookup requires a run ID');
+    if (this.backend) {
+      const found = this.backend.findAttemptByBackend(originSessionId, ref);
+      return found ? clone(found) : undefined;
+    }
     const attempt = Object.values(this.state.attempts).find(item => this.state.jobs[item.jobId]?.originSessionId === originSessionId
       && Object.entries(ref).every(([key, value]) => value === undefined || item.backendRunRef?.[key] === value));
     return attempt ? clone({ job: this.state.jobs[attempt.jobId]!, attempt }) : undefined;
@@ -648,7 +1053,7 @@ export class JobLedger {
     // A job that only lives in the cold archive keeps no live proposed handoff edges, so verify origin scope
     // against the archive and answer with an empty list instead of throwing on the missing hot job.
     if (!this.hotJob(jobId)) {
-      const archived = this.archivedJob(jobId);
+      const archived = this.externalJob(jobId);
       if (!archived || archived.originSessionId !== originSessionId) throw new Error('Job not found in origin scope');
       return [];
     }
@@ -832,7 +1237,7 @@ export class JobLedger {
   migrateLegacy(records: LegacyLedgerRecord[]): Array<{ remote: string; taskId: string; jobId: string; attemptId: string }> {
     return this.mutate(state => records.map(record => {
       nonempty(record.originSessionId, 'originSessionId'); nonempty(record.remote, 'remote'); nonempty(record.taskId, 'taskId');
-      const existing = Object.values(state.attempts).find(item => state.jobs[item.jobId]?.originSessionId === record.originSessionId
+      const existing = this.peekAllAttempts(state).find(item => this.peekJob(state, item.jobId)?.originSessionId === record.originSessionId
         && item.backendRunRef?.remote === record.remote && item.backendRunRef?.taskId === record.taskId);
       if (existing) return { remote: record.remote, taskId: record.taskId, jobId: existing.jobId, attemptId: existing.attemptId };
       const timestamp = now(), jobId = randomUUID(), attemptId = randomUUID();
@@ -923,9 +1328,38 @@ export class JobLedger {
     if (!cold.size) return;
     this.mutate(state => {
       for (const jobId of cold) delete state.jobs[jobId];
-      for (const [attemptId, attempt] of Object.entries(state.attempts)) if (cold.has(attempt.jobId)) delete state.attempts[attemptId];
+      // S8: in backend (SQLite) mode delete each cold job's attempts through the O(attempts-of-this-job)
+      // index instead of scanning the whole attempts table (`Object.entries(state.attempts)`), which over
+      // the copy-on-write overlay would touch every hot attempt for a handful of cold jobs. The index is
+      // kept authoritative on every backend commit, so iterating it deletes exactly the cold jobs'
+      // attempts. JSON mode has no overlay (its `mutate` already clone-replaces the whole state) and does
+      // not maintain this index, so it keeps the authoritative scan over the working clone.
+      if (this.backend) {
+        for (const jobId of cold) {
+          const attemptIds = this.attemptsByJob.get(jobId);
+          if (!attemptIds) continue;
+          for (const attemptId of attemptIds) delete state.attempts[attemptId];
+        }
+      } else {
+        for (const [attemptId, attempt] of Object.entries(state.attempts)) if (cold.has(attempt.jobId)) delete state.attempts[attemptId];
+      }
       if (state.events.length) state.events = state.events.filter(event => !cold.has(event.jobId));
       for (const [key, record] of Object.entries(state.requests)) if (cold.has(record.jobId)) delete state.requests[key];
     });
+  }
+  /**
+   * SQLite mode: drop already-archived records from hot memory after `SqliteGatewayStorage.archiveColdBatch`
+   * has durably moved their rows to the cold partition in one transaction. This is memory-only — it never
+   * re-persists (the rows are already cold), so it cannot resurrect or duplicate the cold copies.
+   */
+  discardHotRecords(jobIds: Iterable<string>): void {
+    const cold = new Set(jobIds);
+    if (!cold.size) return;
+    for (const jobId of cold) delete this.state.jobs[jobId];
+    for (const [attemptId, attempt] of Object.entries(this.state.attempts)) {
+      if (cold.has(attempt.jobId)) { delete this.state.attempts[attemptId]; this.unindexAttempt(attempt.jobId, attemptId); }
+    }
+    if (this.state.events.length) this.state.events = this.state.events.filter(event => !cold.has(event.jobId));
+    for (const [key, record] of Object.entries(this.state.requests)) if (cold.has(record.jobId)) delete this.state.requests[key];
   }
 }
