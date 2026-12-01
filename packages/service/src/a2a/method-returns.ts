@@ -317,6 +317,27 @@ const exemplarSignalArtifact = object({
   origin: { type: 'string', enum: ['job_registered', 'caller'] },
 }, ['name', 'sourcePath', 'bytes', 'sha256', 'copiedSnapshot', 'origin']);
 
+/**
+ * Compact pointer to the redacted `1session trajectory --view brief` frozen next to an exemplar.
+ * Optional on the record: packs captured before Batch 3B simply omit it, and the markdown body is
+ * never part of the RPC value — `role-distiller` reads `artifacts/trajectory-brief.md` from disk.
+ */
+const exemplarTrajectoryBrief = object({
+  status: { type: 'string', enum: ['captured', 'unavailable'] },
+  schemaVersion: str,
+  view: { type: 'string', enum: ['brief'] },
+  redacted: bool,
+  redactionCount: num,
+  totalTurns: num,
+  includedTurns: num,
+  droppedNoiseEvents: num,
+  truncated: bool,
+  markdownFile: str,
+  jsonFile: str,
+  sha256: str,
+  reason: str,
+}, ['status']);
+
 const exemplarRecord = object({
   schemaVersion: str, exemplarId: str, capturedAt: str,
   lifecycle: { type: 'string', enum: ['frozen_readonly'] },
@@ -336,6 +357,7 @@ const exemplarRecord = object({
   discardedNoiseCount: { type: 'integer', minimum: 0 },
   signalArtifacts: array(exemplarSignalArtifact),
   discardedNoise: object({ filesCount: { type: 'integer', minimum: 0 }, files: array(str) }, ['filesCount', 'files']),
+  trajectoryBrief: exemplarTrajectoryBrief,
   exemplarDir: str, manifestPath: str, digest: str, idempotentReplay: bool,
 }, ['schemaVersion', 'exemplarId', 'capturedAt', 'lifecycle', 'source', 'observedCost', 'annotation',
   'signalArtifactCount', 'discardedNoiseCount', 'signalArtifacts', 'discardedNoise',

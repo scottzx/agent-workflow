@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "roleId": "role-distiller",
-  "artifacts": ["role_draft", "business_card", "golden_baseline"],
+  "artifacts": ["role_draft", "business_card", "improvement_backlog", "golden_baseline"],
   "items": [
     {
       "id": "exemplar_readonly",
@@ -9,7 +9,7 @@
       "severity": "must",
       "locked": true,
       "selfCheck": true,
-      "rule": "只读读取已冻结的 Exemplar 标杆包，未修改或解除其只读属性，也未触碰任何业务目录、formal 快照或 evals/ 考卷"
+      "rule": "只读读取已冻结的收藏样板标杆包（含 trajectory-brief.json 与 artifacts/trajectory-brief.md），未修改或解除其只读属性，也未触碰任何业务目录、正式版资产快照或评测考卷（evals/）"
     },
     {
       "id": "env_parameterized",
@@ -33,7 +33,7 @@
       "severity": "must",
       "locked": true,
       "selfCheck": true,
-      "rule": "business-card-draft.md 控制在 500 字以内，明确分离本机环境档案、用户红线与历史索引，无原始过程日志或凭据残留"
+      "rule": "business-card-draft.md 控制在 500 字以内，明确分离本机环境档案、用户红线与历史样板索引，无原始过程日志或凭据残留"
     },
     {
       "id": "golden_baseline_ready",
@@ -41,7 +41,25 @@
       "severity": "must",
       "locked": true,
       "selfCheck": true,
-      "rule": "golden-baseline.md 记录了原标杆观测成本，并给出可供干净上下文复现验证的必命中检查项与至少 1 个降级变体场景"
+      "rule": "golden-baseline.md 记录了原样板观测成本，并给出可供干净上下文复现验证的必命中检查项与至少 1 个降级变体场景"
+    },
+    {
+      "id": "trajectory_brief_consumed",
+      "kind": "self_and_qa",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "source": "Batch 3B: exemplar_capture 接入 1session trajectory --view brief 脱敏精简轨迹",
+      "rule": "先读取收藏样板的 trajectory-brief.json 与 artifacts/trajectory-brief.md 提取高信号脉络（goal/turns/deliverables/pitfalls/stats），仅在 trajectoryBrief.status 为 unavailable 时降级读 artifacts/ 快照并显式标注 DEGRADED 与脱敏原因；所有交付物均不得整段复制 markdown 正文或回传原始会话"
+    },
+    {
+      "id": "improvement_backlog_ready",
+      "kind": "self_and_qa",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "source": "Batch 3B: role-distiller Skill-First 冷启动抢救改进待办",
+      "rule": "improvement-backlog.md 按模块与优先级（P0/P1/P2）给出可供业务主理分派多个执行工位协同执行的待办清单，每条含目标、输入与验收口径；若历史会话确无未来改进计划，则明确写明「无」"
     }
   ]
 }

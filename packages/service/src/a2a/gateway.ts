@@ -195,6 +195,7 @@ const caseGetSchema = z.object({ originSessionId: string, caseId: string }).stri
 /** The coach answers an executor's process request: the same answer as the workbench page, naming who decided and why. */
 const processAnswerSchema = executionJobSchema.extend({ requestId: string, clientRequestId: string,
   outcome: z.enum(['accepted', 'cancelled', 'approved', 'rejected', 'abandoned']), answers: processRequestAnswerSchema.shape.answers, note: string.optional(), stopTask: z.literal(true).optional(),
+  expectedAttemptId: string.optional(), expectedRound: z.number().int().min(1).optional(),
   decidedBy: actorSchema.optional() }).strict();
 const executionPendingApprovalsSchema = z.object({
   originSessionId: string.optional(),
@@ -263,7 +264,7 @@ export const REMOTE_AGENT_METHODS = attachMethodReturns({
   session_delivery_get: { description: '查询本主会话的消息投递状态。unknown 必须先核实宿主是否已接收，不能盲目重发。', parameters: z.toJSONSchema(sessionMessageSchema) },
   session_delivery_resolve: { description: '核实 unknown 或处理 rejected 投递并记录依据。accepted=true 表示已确认入队；false 仅用于已证实未入队且已处理阻碍后释放重试。note 必填，不等于任务业务处理确认。', parameters: z.toJSONSchema(sessionResolveSchema) },
   session_binding_get: { description: '只读查询主会话是否已绑定宿主，以及该归属的投递计数和是否阻塞。不返回宿主凭据、hostFingerprint 或消息正文。unknown 或 rejected 大于 0 时 blocked 为 true。', parameters: z.toJSONSchema(sessionOriginSchema) },
-  notification_subscribe: { description: '为主归属登记一个任务级或 case 级只读订阅。省略 events 时按角色给默认事件：coordinator 含进度/终态/交接，downstream 含终态/交接，observer 仅终态；process_request 必须显式列入。默认 mode 为 queue。同一归属不可把 originSessionId 改成数组。', parameters: z.toJSONSchema(notificationSubscribeSchema) },
+  notification_subscribe: { description: '为主归属登记一个任务级或 case 级只读订阅。省略 events 时按角色给默认事件：coordinator 含进度/终态/交接，downstream 含终态/交接，observer 仅终态；process_request 必须显式列入。默认 mode 为 queue。默认不推送给主归属会话自身；如需让主归属（originSessionId 绑定的会话）也收到自己任务的订阅推送，显式设置 includeOwner: true。同一归属不可把 originSessionId 改成数组。', parameters: z.toJSONSchema(notificationSubscribeSchema) },
   notification_unsubscribe: { description: '按 subscriptionId 取消本主归属的一条订阅。不影响主归属绑定，也不删除已经入队的通知。', parameters: z.toJSONSchema(notificationUnsubscribeSchema) },
   notification_subscriptions: { description: '只读列出本主归属的订阅。可按 jobId 或 caseId 过滤。不返回宿主凭据或消息正文。', parameters: z.toJSONSchema(notificationListSchema) },
 });
@@ -739,9 +740,13 @@ export class RemoteAgentGateway {
       try {
         const resolved = this.sessions.resolveTarget(sub.target);
         const key = `${resolved.host}\0${resolved.sessionId}`;
+        // The owner session is skipped unless the subscription explicitly asked to include it.
+        // Decide the skip BEFORE de-duplicating: an owner-target default subscription must not
+        // mark the key as seen and swallow another `includeOwner: true` subscription to the same target.
+        const isOwner = Boolean(owner && owner.host === resolved.host && owner.sessionId === resolved.sessionId);
+        if (isOwner && !sub.includeOwner) continue;
         if (seen.has(key)) continue;
         seen.add(key);
-        if (owner && owner.host === resolved.host && owner.sessionId === resolved.sessionId) continue;
         const notice: SubscriberNotice = {
           role: sub.role, event: input.event, originSessionId: input.originSessionId, status: input.status,
           ...(input.caseId ? { caseId: input.caseId } : {}), ...(input.jobId ? { jobId: input.jobId } : {}),
@@ -2763,7 +2768,15 @@ export class RemoteAgentGateway {
   async decideWorkbenchProposal(jobId: string, proposalId: string, input: unknown, via: 'page' | 'relay') {
     return this.workbench(async () => {
       const scope = this.workbenchTask(jobId);
-      const parsed = z.object({ state: z.enum(['accepted', 'rejected', 'done']), note: z.string().trim().max(2000).optional() }).strict().parse(input);
+      const parsed = z.object({ state: z.enum(['accepted', 'rejected', 'done']), note: z.string().trim().max(2000).optional(),
+        expectedAttemptId: string.optional(), expectedRound: z.number().int().min(1).optional() }).strict().parse(input);
+      // A card opened in an earlier execution round or QA-sheet round must not approve the new one by accident.
+      if (parsed.expectedAttemptId !== undefined && parsed.expectedAttemptId !== scope.currentAttemptId) {
+        throw new TicketError('当前任务已进入新执行轮次，请刷新后再审批提议。');
+      }
+      if (parsed.expectedRound !== undefined && scope.ticket?.round !== parsed.expectedRound) {
+        throw new TicketError('当前质检单已进入新轮次，请刷新后再审批提议。');
+      }
       const ticket = invokeTicket(this.ledger, 'ticket_proposal', { originSessionId: scope.originSessionId, jobId, proposalId,
         state: parsed.state, ...(parsed.note ? { note: parsed.note } : {}), by: { kind: 'person' as const, via } });
       await this.scheduleAcceptedProposal(ticket, jobId, proposalId);
@@ -2896,6 +2909,18 @@ export class RemoteAgentGateway {
       const stored = this.state.processRequests?.find(item => item.requestId === requestId && item.jobId === jobId);
       if (!stored) throw new ProcessRequestError('not_found', 'Process request not found in authorized task');
       const parsed = processRequestAnswerSchema.parse(input);
+      const replay = stored.answer?.clientRequestId === parsed.clientRequestId;
+      if (!replay) {
+        // Fail closed on a stale card: the request's attempt is no longer the running one, or the page's
+        // expected attempt/round no longer matches the live scope. A recorded idempotent replay skips this.
+        if (scope.currentAttemptId !== stored.attemptId) throw new ProcessRequestError('stale', 'This process request belongs to a superseded attempt');
+        if (parsed.expectedAttemptId !== undefined && parsed.expectedAttemptId !== scope.currentAttemptId) {
+          throw new ProcessRequestError('stale', 'This process request attempt does not match the current attempt');
+        }
+        if (parsed.expectedRound !== undefined && scope.ticket?.round !== parsed.expectedRound) {
+          throw new ProcessRequestError('stale', 'This process request round does not match the current ticket round');
+        }
+      }
       if (stored.status === 'pending' && Date.parse(stored.deadlineAt) <= Date.now() && stored.answer?.clientRequestId !== parsed.clientRequestId) {
         this.writeProcessRequest(expireProcessRequest(stored));
         if (this.sessions.healthy) try { this.sessions.acknowledgeProcessRequest(scope.originSessionId, requestId); } catch {}
