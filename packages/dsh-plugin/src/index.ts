@@ -14,9 +14,11 @@ import { mountDshA2A, resolveA2AWorkbench, type A2AHostRef, type DshA2AOptions }
 import { createWorkbenchProcessClient } from './process-requests.js';
 import { selectAcpRoute } from './preset-route.js';
 import { registerNativeApprovals } from './native-approvals.js';
+import { registerNativeUserQuestions } from './native-user-questions.js';
 import type {} from '@deepseek-ai/dsh-tools';
 import type { ExecutorTicketArgs } from '@1agents/acp-service/a2a';
-import { REVIEW_MCP_HTTP_PATH, REVIEW_SUBMIT_PATH, ReviewHandBack, SUBMIT_DESCRIPTION, SUBMIT_TOOL, SUMMARY_DESCRIPTION } from './review.js';
+import { currentA2AExecution } from '@1agents/acp-service/a2a';
+import { CONVERSATION_SEND_PATH, CONVERSATION_SEND_TOOL, REVIEW_MCP_HTTP_PATH, REVIEW_SUBMIT_PATH, ReviewHandBack, SESSION_BIND_PATH, SESSION_BIND_TOOL, SUBMIT_DESCRIPTION, SUBMIT_TOOL, SUMMARY_DESCRIPTION, type ConversationSendArgs, type SessionBindArgs } from './review.js';
 import { ROLE_RULES_PATH, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
@@ -29,11 +31,12 @@ import { createSessionDeliverHandler, SESSION_DELIVER_PATH } from './session-not
 import { registerRowConfigRpc } from './row-config.js';
 import { registerPrCoachPreset } from './preset.js';
 import { loadDshTools } from './host-runtime.js';
-import { ACP_MCP_SERVICE_NAME, AcpMcpServerRegistry } from './mcp-registry.js';
+import { ACP_MCP_SERVICE_NAME, AcpMcpServerRegistry, CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
 export type { DshA2AOptions } from './a2a.js';
 export { PR_COACH_PRESET_ID, PR_COACH_ROLE_ID, PR_COACH_SKILLS, prCoachPresetDefinition, registerPrCoachPreset } from './preset.js';
 export {
   ACP_MCP_SERVICE_NAME,
+  CONVERSATION_MCP_SERVER_NAME,
   type AcpMcpProvider,
   type AcpMcpProviderResult,
   type AcpMcpRegistry,
@@ -148,6 +151,7 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
       stops.push(() => clearInterval(timer));
     }
     if (processRequests) track(registerNativeApprovals(ctx, processRequests, { bypassApprovalMode: input.a2a?.bypassApprovalMode }));
+    if (processRequests) track(registerNativeUserQuestions(ctx, processRequests));
     const nativeSessions = new NativeSessions(ctx, adapter, config);
     disposeNativeSessions = async () => { await nativeSessions.dispose(); };
     ctx.provide('oneagentsAcpSessions', nativeSessions);
@@ -203,6 +207,7 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
       const reviewServer = await ReviewHandBack.open(join(home, 'plugins', '1agents-acp', 'review.secret'), workbench);
       review = reviewServer;
       const origin = `${(ctx.webServer as { protocol?: string }).protocol ?? 'http:'}//127.0.0.1:${ctx.webServer.port}`;
+      const defaultHost = process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
       const runRoleRules = (sessionId: string, args: { roleId: string; phase?: RoleRulesPhaseName }) => readSessionRoleRules({
         sessionId,
         roleId: args.roleId,
@@ -223,26 +228,78 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
           return { message: await reviewServer.submit(exec.agent.id, args.summary) };
         },
       })));
-      // The stdio callbacks and the in-process HTTP endpoint run the same ticket/handoff logic; only the workbench
-      // exposes them, so they stay undefined otherwise (the tools are still listed, calls report unavailable).
+      // The stdio callbacks and the in-process HTTP endpoint run the same ticket/handoff/conversation logic; only
+      // the workbench exposes them, so they stay undefined otherwise (the tools are still listed, calls report unavailable).
       let runTicket: ((sessionId: string, tool: TicketTool, args: Record<string, unknown>) => Promise<string>) | undefined;
       let runHandoff: ((sessionId: string, tool: HandoffTool, args: Record<string, unknown>) => Promise<string>) | undefined;
+      let runConversationSend: ((sessionId: string, args: ConversationSendArgs) => Promise<string>) | undefined;
+      let runSessionBind: ((sessionId: string, args: SessionBindArgs) => Promise<string>) | undefined;
       if (workbench) {
         const gateway = createTicketGateway(workbench);
+        runConversationSend = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_send', {
+          fromSessionId: sessionId,
+          toSessionId: args.toSessionId,
+          text: args.text,
+          ...(args.toHost ? { toHost: args.toHost } : {}),
+          ...(args.summary ? { summary: args.summary } : {}),
+          ...(args.mode ? { mode: args.mode } : {}),
+          ...(args.messageId ? { messageId: args.messageId } : {}),
+        }));
+        runSessionBind = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_bind', {
+          originSessionId: sessionId,
+          host: args.host?.trim() || defaultHost,
+          sessionId,
+        }));
         for (const tool of ticketTools(gateway, defineTool)) track(ctx.tools.register(tool));
         for (const tool of handoffTools(gateway, defineTool)) track(ctx.tools.register(tool));
+        // Native `standard` DSH sessions get the same identity-anchor tools, bound from `exec.agent.id`.
+        track(ctx.tools.register(defineTool({
+          name: CONVERSATION_SEND_TOOL,
+          description: '跨对话留言：把一句话送到另一个会话。发件方身份由当前会话自动锁定，不接受调用方传 fromSessionId。',
+          parameters: {
+            toSessionId: { type: 'string', required: true, description: '接收消息的会话 ID。' },
+            text: { type: 'string', required: true, description: '留言正文。' },
+            toHost: { type: 'string', description: '可选：目标会话所在宿主。' },
+            summary: { type: 'string', description: '可选：给接收方看的摘要。' },
+            mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' },
+            messageId: { type: 'string', description: '可选：稳定幂等键。' },
+          },
+          output: { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
+            render: (_args: unknown, value: { message: string }) => [{ type: 'text', text: value.message }] },
+          async execute(args: ConversationSendArgs, exec: { agent?: { id: string } }) {
+            if (!exec.agent) throw new Error(`${CONVERSATION_SEND_TOOL} requires an owning agent session`);
+            // The sender is always the owning session; a caller-supplied sender id is never accepted.
+            return { message: await runConversationSend!(exec.agent.id, args) };
+          },
+        })));
+        track(ctx.tools.register(defineTool({
+          name: SESSION_BIND_TOOL,
+          description: '一键把当前会话绑定到宿主，以便自动接收 A2A 完成通知与跨会话留言。originSessionId 与 sessionId 均由当前会话自动锁定。',
+          parameters: { host: { type: 'string', description: '可选：目标宿主名，省略用默认宿主。' } },
+          output: { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
+            render: (_args: unknown, value: { message: string }) => [{ type: 'text', text: value.message }] },
+          async execute(args: SessionBindArgs, exec: { agent?: { id: string } }) {
+            if (!exec.agent) throw new Error(`${SESSION_BIND_TOOL} requires an owning agent session`);
+            return { message: await runSessionBind!(exec.agent.id, { ...(args.host ? { host: args.host } : {}) }) };
+          },
+        })));
         runTicket = (sessionId, tool, args) => runTicketTool(gateway, sessionId, tool, args as ExecutorTicketArgs, 'mcp');
         runHandoff = (sessionId, tool, args) => runHandoffTool(gateway, sessionId, tool, args, 'mcp');
         track(ctx.webServer.register({ kind: 'exact', path: TICKET_PATH, handler: reviewServer.ticketHandler(runTicket) }));
         track(ctx.webServer.register({ kind: 'exact', path: HANDOFF_PATH, handler: reviewServer.handoffHandler(runHandoff) }));
+        track(ctx.webServer.register({ kind: 'exact', path: CONVERSATION_SEND_PATH, handler: reviewServer.conversationSendHandler(runConversationSend) }));
+        track(ctx.webServer.register({ kind: 'exact', path: SESSION_BIND_PATH, handler: reviewServer.sessionBindHandler(runSessionBind) }));
       }
       // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
       track(ctx.webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH,
-        handler: reviewServer.mcpHttpHandler({ origin, runTicket, runHandoff, runRoleRules }) }));
+        handler: reviewServer.mcpHttpHandler({
+          origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runSessionBind,
+          hasA2AExecution: id => Boolean(currentA2AExecution(id)),
+        }) }));
       const mountedReview = reviewServer;
       const mountedHost = a2aHost;
       track(mcpRegistry.registerInternal({
-        id: 'oneagents-review',
+        id: CONVERSATION_MCP_SERVER_NAME,
         order: 0,
         resolve: ({ sessionId, agent, mcpCapabilities }) => (mountedReview.host ? [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities })] : []),
       }));
