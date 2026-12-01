@@ -137,6 +137,12 @@ export interface GatewayStorage {
   findColdJob?(params: { originSessionId: string; remote: string; taskId: string }): unknown | undefined;
   /** Move the batch's hot rows to the cold partition in one transaction (SQLite only). */
   archiveColdBatch?(batch: ColdArchiveBatch): void;
+  /**
+   * S1: mark the unified database as owning the SessionDelivery queues. Called only after
+   * `SessionDelivery` has been successfully constructed on this database, so a failed start never
+   * leaves a stale `session_present='1'` marker behind. No-op for the JSON backend.
+   */
+  markSessionUnified?(): void;
   close(): void;
 }
 

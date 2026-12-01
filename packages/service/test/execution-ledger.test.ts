@@ -381,3 +381,27 @@ test('a failing backend transaction rolls back without leaving a dirty job, orph
   const recovered = ledger.prepare({ ...input, clientRequestId: 'rollback-3' });
   assert.notEqual(recovered.job.jobId, first.job.jobId);
 });
+
+test('commitColdArchive drops the archived jobs\' attempts from hot state and keeps live ones (JSON mode)', () => {
+  const { ledger } = fixture();
+  const completed = (prompt: string) => {
+    const prepared = ledger.prepare({ ...input, input: { prompt } });
+    ledger.markDispatching(prepared.attempt.attemptId);
+    ledger.accept(prepared.attempt.attemptId, { provider: 'a2a', remote: 'dsh', taskId: prepared.attempt.attemptId }, { executionStatus: 'completed' });
+    return prepared;
+  };
+  const a = completed('a'), b = completed('b');
+  const live = ledger.prepare({ ...input, input: { prompt: 'live' } });
+  const plan = ledger.planColdArchive(new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString(), {});
+  assert.deepEqual([...plan.jobIds].sort(), [a.job.jobId, b.job.jobId].sort());
+  ledger.commitColdArchive(plan.jobIds);
+
+  const state = ledger.readonlyState();
+  assert.equal(Object.keys(state.jobs).length, 1, 'only the still-live job remains');
+  assert.ok(state.jobs[live.job.jobId]);
+  assert.equal(Object.keys(state.attempts).length, 1, 'the archived jobs\' attempts are dropped from hot state');
+  assert.ok(state.attempts[live.attempt.attemptId]);
+  assert.equal(state.attempts[a.attempt.attemptId], undefined);
+  assert.equal(state.attempts[b.attempt.attemptId], undefined);
+  for (const attempt of Object.values(state.attempts)) assert.ok(state.jobs[attempt.jobId], 'no orphan attempts remain in hot state');
+});

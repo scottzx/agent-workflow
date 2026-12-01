@@ -17,11 +17,12 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { createA2AServer } from '../src/a2a/server.js';
-import { RemoteAgentGateway } from '../src/a2a/gateway.js';
+import { RemoteAgentGateway, serveA2AGateway } from '../src/a2a/gateway.js';
 import { SessionDelivery } from '../src/a2a/session-delivery.js';
 import { sessionHostSchema } from '../src/a2a/session-hosts.js';
 import { openGatewaySqlite } from '../src/a2a/sqlite-db.js';
 import { exportSqliteToJson } from '../src/a2a/sqlite-migration.js';
+import { buildRowValues, gatewayTable, insertSql, rowToRecord } from '../src/a2a/sqlite-schema.js';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import { testCapacity } from './capacity-fixture.js';
 import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
@@ -483,4 +484,156 @@ test('9: JSON vs SQLite write-path benchmark (500 jobs / 5,000 events)', async t
   // is "strictly faster" (a robust, meaningful bound) while the log records the true factor.
   assert.ok(sqliteMs < jsonMs,
     `SQLite observe must be faster than JSON after the O(1) overlay (JSON ${jsonMs.toFixed(1)}ms, SQLite ${sqliteMs.toFixed(1)}ms)`);
+});
+
+// =================================================================================================
+// 10. M1 regression: a business-validation rejection must NEVER poison storage health
+// =================================================================================================
+/** A RemoteAgentGateway in SQLite mode served over real HTTP so `/health` can be asserted on the wire. */
+async function startSqliteGateway(t: TestContext, label: string): Promise<{ host: Awaited<ReturnType<typeof serveA2AGateway>>; stateDir: string }> {
+  const root = mkdtempSync(join(tmpdir(), `gw-${label}-`));
+  const capacity = testCapacity(root);
+  const stateDir = join(root, 'client');
+  const host = await serveA2AGateway({
+    stateDirectory: stateDir, port: 0, remotes: {}, pollIntervalMs: 60_000,
+    capacityDirectory: capacity.directory, storageBackend: 'sqlite',
+  }, { report: false });
+  t.after(async () => { await host.close(); rmSync(root, { recursive: true, force: true }); });
+  return { host, stateDir };
+}
+
+test('10: a business-validation rejection does not poison storage health (/health stays 200), including a rolled-back cold-job rehydrate', async t => {
+  const { host, stateDir } = await startSqliteGateway(t, 'm1-health');
+  const gateway = host.gateway;
+  const dbPath = stateDbPath(stateDir);
+  const healthStatus = async (): Promise<number> => (await fetch(`http://127.0.0.1:${host.port}/health`)).status;
+
+  // A normal write keeps storage healthy and /health 200.
+  const running = gateway.ledger.prepare({ originSessionId: 'origin', targetSnapshot: TERMINAL_JOB_TARGET, input: { prompt: 'normal' }, clientRequestId: 'normal-1' });
+  gateway.ledger.markDispatching(running.attempt.attemptId);
+  gateway.ledger.accept(running.attempt.attemptId, { provider: 'a2a', taskId: 'run-normal' }, { executionStatus: 'working' });
+  gateway.ledger.observe(running.attempt.attemptId, { executionStatus: 'working', phase: 'p1' });
+  assert.equal(gateway.storageHealthy, true, 'a normal write keeps storage healthy');
+  assert.equal(await healthStatus(), 200);
+
+  // 1) prepare({ jobId: 'nonexistent' }) -> "Job not found in origin scope" (inside the transaction).
+  assert.throws(() => gateway.ledger.prepare({ originSessionId: 'origin', jobId: 'nonexistent', targetSnapshot: TERMINAL_JOB_TARGET, input: { prompt: 'x' } }), /Job not found in origin scope/);
+  assert.equal(gateway.storageHealthy, true, 'a missing-job rejection must not poison health');
+  assert.equal(await healthStatus(), 200);
+
+  // 2) accept() on a not-yet-dispatching attempt -> "Attempt is not awaiting backend acceptance".
+  const prepared = gateway.ledger.prepare({ originSessionId: 'origin', targetSnapshot: TERMINAL_JOB_TARGET, input: { prompt: 'accept-me' } });
+  assert.throws(() => gateway.ledger.accept(prepared.attempt.attemptId, { provider: 'a2a', taskId: 'run-x' }), /not awaiting backend acceptance/);
+  assert.equal(gateway.storageHealthy, true, 'an accept rejection must not poison health');
+  // 3) acceptance() on a non-completed job -> "Acceptance must reference the current completed attempt ...".
+  assert.throws(() => gateway.ledger.acceptance('origin', prepared.job.jobId, { attemptId: prepared.attempt.attemptId, resultRevision: 'r', resultDigest: 'd', reviewStatus: 'accepted' }), /current completed attempt/);
+  assert.equal(gateway.storageHealthy, true, 'an acceptance rejection must not poison health');
+  assert.equal(await healthStatus(), 200);
+
+  // 4) A cold job: prepare() rehydrates it (real SQL UPDATEs) then a business rejection must roll it all back.
+  const coldJob = makeCompletedJob(gateway.ledger, 'origin', 'cold-health');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const round = gateway.archiveColdState(0);
+  assert.ok(round.archivedLedgerJobs >= 1, 'the completed job moved cold');
+  const partitionOf = (): string | undefined => readPartitions(dbPath, 'ledger_jobs').find(row => row.id === coldJob.job.jobId)?.partition;
+  assert.equal(partitionOf(), 'cold', 'the completed job is in the cold partition after archiving');
+
+  assert.throws(() => gateway.ledger.prepare({ originSessionId: 'origin', jobId: coldJob.job.jobId, targetSnapshot: { targetId: 'different-target', provider: 'a2a' }, input: { prompt: 'retarget' } }), /Continue must preserve the original target/);
+  assert.equal(partitionOf(), 'cold', 'the rehydrate SQL is rolled back: the job stays cold in the database');
+  assert.equal(gateway.storageHealthy, true, 'a business rejection after rehydrate must not poison health');
+  assert.equal(await healthStatus(), 200);
+
+  // Normal writes still succeed after every rejection.
+  const after = gateway.ledger.prepare({ originSessionId: 'origin', targetSnapshot: TERMINAL_JOB_TARGET, input: { prompt: 'after' } });
+  assert.ok(after.job.jobId);
+  assert.equal(gateway.storageHealthy, true);
+  assert.equal(await healthStatus(), 200);
+});
+
+// =================================================================================================
+// 11. M1 regression: a genuine SQLite failure still fails closed (/health 503)
+// =================================================================================================
+test('11: a genuine SQLite BEGIN / statement / COMMIT failure still flips storage unhealthy and makes /health return 503', async t => {
+  const prep = { originSessionId: 'origin', targetSnapshot: TERMINAL_JOB_TARGET, input: { prompt: 'boom' } };
+
+  // (a) BEGIN IMMEDIATE failure: db.transaction() itself throws before the callback runs.
+  {
+    const { host } = await startSqliteGateway(t, 'm1-begin');
+    const gateway = host.gateway;
+    const db = (gateway as any).storage.db;
+    (db as any).transaction = () => { throw new Error('simulated SQLite BEGIN failure'); };
+    try {
+      assert.throws(() => gateway.ledger.prepare(prep), /simulated SQLite BEGIN failure/);
+      assert.equal(gateway.storageHealthy, false, 'a BEGIN failure flips storage unhealthy');
+      assert.equal((await fetch(`http://127.0.0.1:${host.port}/health`)).status, 503);
+    } finally { delete (db as any).transaction; }
+  }
+
+  // (b) A real SQL statement failure inside the callback (ledger_jobs write) is tagged and fails closed.
+  {
+    const { host } = await startSqliteGateway(t, 'm1-stmt');
+    const gateway = host.gateway;
+    const db = (gateway as any).storage.db;
+    const realPrepare = db.prepare.bind(db);
+    (db as any).prepare = (sql: string) => {
+      if (String(sql).includes('INSERT OR REPLACE INTO ledger_jobs')) throw new Error('simulated SQL statement failure');
+      return realPrepare(sql);
+    };
+    try {
+      assert.throws(() => gateway.ledger.prepare(prep), /simulated SQL statement failure/);
+      assert.equal(gateway.storageHealthy, false, 'a SQL statement failure flips storage unhealthy');
+      assert.equal((await fetch(`http://127.0.0.1:${host.port}/health`)).status, 503);
+    } finally { delete (db as any).prepare; }
+  }
+
+  // (c) COMMIT failure after the callback produced its writes still fails closed. The driver issues
+  // COMMIT on the RAW `DatabaseSync` handle, so patch that handle's `exec` (not the wrapper's).
+  {
+    const { host } = await startSqliteGateway(t, 'm1-commit');
+    const gateway = host.gateway;
+    const raw = (gateway as any).storage.db.db;
+    const realExec = raw.exec.bind(raw);
+    raw.exec = (sql: string) => {
+      if (sql === 'COMMIT') throw new Error('simulated COMMIT failure');
+      return realExec(sql);
+    };
+    try {
+      assert.throws(() => gateway.ledger.prepare(prep), /simulated COMMIT failure/);
+      assert.equal(gateway.storageHealthy, false, 'a COMMIT failure flips storage unhealthy');
+      assert.equal((await fetch(`http://127.0.0.1:${host.port}/health`)).status, 503);
+    } finally { delete (raw as any).exec; }
+  }
+});
+
+// =================================================================================================
+// 12. S6 regression: rehydrate never duplicates an event that already exists hot under the same eventId
+// =================================================================================================
+test('12: rehydrating a cold job never creates a duplicate event row for an eventId that already exists hot', async t => {
+  const f = await hostFixture(t);
+  const now = Date.now() + 10 * 24 * 3600 * 1000;
+  const gateway = f.newGateway({ storageBackend: 'sqlite' }, { now: () => now });
+  const coldJob = makeCompletedJob(gateway.ledger, 'origin', 'dup-events');
+  gateway.archiveColdState(7);
+  assert.equal(readPartitions(stateDbPath(f.root + '/client'), 'ledger_jobs').find(row => row.id === coldJob.job.jobId)?.partition, 'cold');
+
+  const db = (gateway as any).storage.db;
+  const spec = gatewayTable('ledger_events');
+  const insertSeed = (partition: 'hot' | 'cold'): void => {
+    const maxRow = db.get('SELECT COALESCE(MAX(ord), -1) AS m FROM ledger_events WHERE partition = ?', partition);
+    const ord = Number(maxRow.m) + 1;
+    const record = { eventId: 'dup-event', sourceId: gateway.ledger.sourceId, sequence: 9000 + (partition === 'hot' ? 1 : 0),
+      jobId: coldJob.job.jobId, attemptId: coldJob.attempt.attemptId, jobVersion: 1, type: 'seed', observedAt: new Date().toISOString() };
+    db.prepare(insertSql(spec)).run(...buildRowValues(spec, record, { ord, archivedAt: partition === 'cold' ? '2020-01-01T00:00:00.000Z' : null }));
+  };
+  insertSeed('cold');
+  insertSeed('hot');
+  const countHotDup = (): number => db.all("SELECT * FROM ledger_events WHERE job_id = ? AND partition = 'hot'", coldJob.job.jobId)
+    .map((row: Record<string, unknown>) => rowToRecord(spec, row)).filter((event: Record<string, unknown>) => event.eventId === 'dup-event').length;
+  assert.equal(countHotDup(), 1, 'exactly one hot dup-event row before rehydrate');
+
+  (gateway as any).storage.transaction(() => (gateway as any).storage.ledgerBackend.rehydrateJob(coldJob.job.jobId));
+
+  assert.equal(countHotDup(), 1, 'rehydrate must not duplicate the eventId that was already hot');
+  const jobPartition = readPartitions(stateDbPath(f.root + '/client'), 'ledger_jobs').find(row => row.id === coldJob.job.jobId)?.partition;
+  assert.equal(jobPartition, 'hot', 'the job itself was rehomed to hot');
 });

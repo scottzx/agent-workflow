@@ -1328,7 +1328,21 @@ export class JobLedger {
     if (!cold.size) return;
     this.mutate(state => {
       for (const jobId of cold) delete state.jobs[jobId];
-      for (const [attemptId, attempt] of Object.entries(state.attempts)) if (cold.has(attempt.jobId)) delete state.attempts[attemptId];
+      // S8: in backend (SQLite) mode delete each cold job's attempts through the O(attempts-of-this-job)
+      // index instead of scanning the whole attempts table (`Object.entries(state.attempts)`), which over
+      // the copy-on-write overlay would touch every hot attempt for a handful of cold jobs. The index is
+      // kept authoritative on every backend commit, so iterating it deletes exactly the cold jobs'
+      // attempts. JSON mode has no overlay (its `mutate` already clone-replaces the whole state) and does
+      // not maintain this index, so it keeps the authoritative scan over the working clone.
+      if (this.backend) {
+        for (const jobId of cold) {
+          const attemptIds = this.attemptsByJob.get(jobId);
+          if (!attemptIds) continue;
+          for (const attemptId of attemptIds) delete state.attempts[attemptId];
+        }
+      } else {
+        for (const [attemptId, attempt] of Object.entries(state.attempts)) if (cold.has(attempt.jobId)) delete state.attempts[attemptId];
+      }
       if (state.events.length) state.events = state.events.filter(event => !cold.has(event.jobId));
       for (const [key, record] of Object.entries(state.requests)) if (cold.has(record.jobId)) delete state.requests[key];
     });

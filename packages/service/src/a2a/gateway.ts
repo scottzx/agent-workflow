@@ -460,6 +460,9 @@ export class RemoteAgentGateway {
       this.sessions = this.storage.kind === 'sqlite'
         ? new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: 'sqlite', db: this.storage.db! })
         : new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: 'json' });
+      // S1: mark the unified DB as owning the session queues only AFTER SessionDelivery has been
+      // constructed successfully, so a failed session-store start never leaves a bogus session_present marker.
+      if (this.storage.kind === 'sqlite') this.storage.markSessionUnified?.();
       this.targets = new TargetDirectory(this.config.stateDirectory, this.config.remotes);
       this.targets.ensureLegacyRemotes();
       this.agents = new AgentRegistry(this.config.stateDirectory);

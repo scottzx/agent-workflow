@@ -236,7 +236,7 @@ function taskStateOf(record: Record<string, unknown>): SqlValue {
 }
 
 /** The stable notice id lives inside `record.notice`; keep it as a real column for cheap lookups. */
-function noticeIdOf(record: Record<string, unknown>): SqlValue {
+export function noticeIdOf(record: Record<string, unknown>): SqlValue {
   const notice = record.notice as { noticeId?: unknown; id?: unknown } | undefined;
   const id = notice?.noticeId ?? notice?.id;
   return typeof id === 'string' ? id : null;

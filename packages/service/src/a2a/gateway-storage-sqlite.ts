@@ -26,7 +26,7 @@ import { openGatewaySqlite, GATEWAY_SQLITE_FILENAME, type GatewaySqliteDatabase 
 import { migrateJsonStateToSqlite } from './sqlite-migration.js';
 import {
   SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, buildRowValues, canonicalInsertColumns, gatewayTable, getMeta, insertSql,
-  rowMapKey, rowToRecord, setMeta, type SqlValue,
+  noticeIdOf, rowMapKey, rowToRecord, setMeta, type SqlValue,
 } from './sqlite-schema.js';
 import type {
   BusinessAcceptance, LedgerAttempt, LedgerEvent, LedgerJob, LedgerState, RequestRecord,
@@ -57,6 +57,30 @@ interface StorageHooks {
 const encodeKey = (key: string): string => JSON.stringify(String(key));
 const asString = (value: unknown): string | undefined => (value === undefined || value === null ? undefined : String(value));
 
+// -------------------------------------------------------------------------------------------------
+// Storage-failure classification (M1).
+//
+// `SqliteGatewayStorage.transaction()` rolls back the whole outermost transaction on ANY throw, but a
+// plain business-validation rejection from the ledger callback (e.g. `Job not found in origin scope`,
+// `Attempt is not awaiting backend acceptance`, `Continue must preserve the original target`) is NOT a
+// storage failure and must never permanently flip the gateway to `/health` 503. To tell the two apart,
+// every operation that genuinely touches SQLite is run through {@link runStorage}, which tags the thrown
+// error in this WeakSet; the transaction catch then only marks the storage failed for tagged errors, for
+// BEGIN/COMMIT failures (the callback never ran), or when ROLLBACK replaced the callback's own error.
+// A WeakSet keeps the tag on the exact object identity that `GatewaySqliteDatabase.transaction`
+// re-throws, and never leaks memory for errors that outlive the call.
+// -------------------------------------------------------------------------------------------------
+const storageErrors = new WeakSet<object>();
+const isStorageError = (error: unknown): boolean => typeof error === 'object' && error !== null && storageErrors.has(error);
+function tagStorageError(error: unknown): void {
+  if (typeof error === 'object' && error !== null) storageErrors.add(error);
+}
+
+/** Run one SQLite-touching operation, tagging any thrown error as a storage failure before rethrowing. */
+function runStorage<T>(operation: () => T): T {
+  try { return operation(); } catch (error) { tagStorageError(error); throw error; }
+}
+
 export class SqliteLedgerBackend implements LedgerBackend {
   readonly kind = 'sqlite' as const;
   /** Local prepared-statement cache keyed by SQL text, so a hot write path never re-prepares per row. */
@@ -72,6 +96,7 @@ export class SqliteLedgerBackend implements LedgerBackend {
   transaction<T>(fn: () => T): T { return this.hooks.transaction(fn); }
 
   persistDelta(delta: LedgerDelta): void {
+    return runStorage(() => {
     const db = this.db;
     // 1) Jobs / attempts: INSERT OR REPLACE into the hot partition (map hot/cold tables key on
     //    `(naturalKey, partition)`, so a hot upsert can never overwrite the cold twin).
@@ -140,6 +165,7 @@ export class SqliteLedgerBackend implements LedgerBackend {
     setMeta(db, 'ledger_version', '1');
     setMeta(db, 'ledger_next_sequence', String(delta.nextSequence));
     this.hooks.markLiveWrites();
+    });
   }
 
   private upsertAcceptances(acceptances: Record<string, BusinessAcceptance[]>): void {
@@ -165,38 +191,49 @@ export class SqliteLedgerBackend implements LedgerBackend {
   }
 
   findRequest(requestKey: string): RequestRecord | undefined {
+    return runStorage(() => {
     const spec = gatewayTable('ledger_requests');
     const row = this.db.get('SELECT * FROM ledger_requests WHERE request_key = ?', encodeKey(requestKey));
     if (!row) return undefined;
     const record = rowToRecord(spec, row) as Record<string, unknown>;
     return { digest: String(record.digest ?? ''), jobId: String(record.jobId ?? ''), attemptId: String(record.attemptId ?? '') };
+    });
   }
 
   findJob(jobId: string): LedgerJob | undefined {
+    return runStorage(() => {
     const spec = gatewayTable('ledger_jobs');
     const row = this.db.get("SELECT * FROM ledger_jobs WHERE job_id = ? ORDER BY CASE WHEN partition = 'hot' THEN 0 ELSE 1 END LIMIT 1", jobId);
     return row ? rowToRecord(spec, row) as unknown as LedgerJob : undefined;
+    });
   }
 
   findAttempt(attemptId: string): LedgerAttempt | undefined {
+    return runStorage(() => {
     const spec = gatewayTable('ledger_attempts');
     const row = this.db.get("SELECT * FROM ledger_attempts WHERE attempt_id = ? ORDER BY CASE WHEN partition = 'hot' THEN 0 ELSE 1 END LIMIT 1", attemptId);
     return row ? rowToRecord(spec, row) as unknown as LedgerAttempt : undefined;
+    });
   }
 
   findAttemptsByJob(jobId: string): LedgerAttempt[] {
+    return runStorage(() => {
     const spec = gatewayTable('ledger_attempts');
     return this.db.all('SELECT * FROM ledger_attempts WHERE job_id = ? ORDER BY ord', jobId)
       .map(row => rowToRecord(spec, row) as unknown as LedgerAttempt);
+    });
   }
 
   findEventsByJob(jobId: string): LedgerEvent[] {
+    return runStorage(() => {
     const spec = gatewayTable('ledger_events');
     return this.db.all('SELECT * FROM ledger_events WHERE job_id = ? ORDER BY sequence', jobId)
       .map(row => rowToRecord(spec, row) as unknown as LedgerEvent);
+    });
   }
 
   findAttemptByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined {
+    return runStorage(() => {
     const spec = gatewayTable('ledger_attempts');
     const needle = ref.taskId !== undefined ? ref.taskId : ref.flowRunId;
     if (needle === undefined) return undefined;
@@ -210,9 +247,11 @@ export class SqliteLedgerBackend implements LedgerBackend {
       return { job, attempt };
     }
     return undefined;
+    });
   }
 
   rehydrateJob(jobId: string): { job: LedgerJob; attempts: LedgerAttempt[]; events: LedgerEvent[] } | undefined {
+    return runStorage(() => {
     const db = this.db;
     // Guard against a stale double-partition row (an abnormal migration or interrupted archive could leave
     // both a hot and a cold row for the same job id). A hot copy is already authoritative, so drop the cold
@@ -234,6 +273,7 @@ export class SqliteLedgerBackend implements LedgerBackend {
     const events = this.rehomeEventsToHot(jobId);
     const job = this.findJob(jobId);
     return job ? { job, attempts, events } : undefined;
+    });
   }
 
   /**
@@ -247,9 +287,20 @@ export class SqliteLedgerBackend implements LedgerBackend {
     if (!coldRows.length) return [];
     const events = coldRows.map(row => rowToRecord(spec, row) as unknown as LedgerEvent);
     this.db.run("DELETE FROM ledger_events WHERE job_id = ? AND partition = 'cold'", jobId);
+    // Dedupe by `eventId` against any hot twin that already exists for this job (an abnormal migration or
+    // an interrupted archive can leave the same logical event in both partitions). Re-inserting it would
+    // create a duplicate event row in the hot partition, so skip any event whose id is already hot.
+    const existingHotEventIds = new Set(
+      this.db.all("SELECT * FROM ledger_events WHERE job_id = ? AND partition = 'hot'", jobId)
+        .map(row => (rowToRecord(spec, row) as unknown as LedgerEvent).eventId),
+    );
     const statement = this.stmt(insertSql(spec));
     let ord = this.maxHotEventOrd() + 1;
-    for (const event of events) statement.run(...buildRowValues(spec, event as unknown as Record<string, unknown>, { ord: ord++, archivedAt: null }));
+    for (const event of events) {
+      if (existingHotEventIds.has(event.eventId)) continue;
+      statement.run(...buildRowValues(spec, event as unknown as Record<string, unknown>, { ord: ord++, archivedAt: null }));
+      existingHotEventIds.add(event.eventId);
+    }
     return events;
   }
 }
@@ -288,10 +339,10 @@ export class SqliteGatewayStorage implements GatewayStorage {
     this.db = openGatewaySqlite(dbPath);
     try {
       applyGatewaySqliteSchema(this.db);
-      // The unified database always owns the SessionDelivery queues; mark them present so a JSON export
-      // round-trip restores session-delivery.json (PR #76's import marker / migration_receipt stays authoritative).
-      if (getMeta(this.db, 'session_present') !== '1') setMeta(this.db, 'session_present', '1');
-      if (getMeta(this.db, 'session_present_keys') === undefined) setMeta(this.db, 'session_present_keys', JSON.stringify(['version', 'bindings', 'deliveries', 'targetDeliveries']));
+      // S1: do NOT eagerly mark the SessionDelivery queues present here; the marker is written by
+      // `markSessionUnified()` only after `gateway.ts` has successfully constructed `SessionDelivery` on
+      // this database. Writing it before that could leave a failed start with a bogus session-present
+      // marker (a later JSON export would then invent an empty session-delivery.json).
     } catch (error) {
       try { this.db.close(); } catch { /* ignore */ }
       throw error;
@@ -328,16 +379,45 @@ export class SqliteGatewayStorage implements GatewayStorage {
 
   get healthy(): boolean { return !this.storageFailed; }
 
-  private markLiveWrites(): void { if (getMeta(this.db, 'live_sqlite_writes') !== '1') setMeta(this.db, 'live_sqlite_writes', '1'); }
+  /**
+   * S1: record that the unified database now owns the SessionDelivery queues. `gateway.ts` calls this
+   * only AFTER `new SessionDelivery(..., { storageBackend: 'sqlite', db })` has succeeded, so a failed
+   * session-store startup never leaves a `session_present='1'` marker behind. Idempotent, and preserves
+   * any `session_present_keys` already written by a one-time JSON import.
+   */
+  markSessionUnified(): void {
+    runStorage(() => {
+      if (getMeta(this.db, 'session_present') !== '1') setMeta(this.db, 'session_present', '1');
+      if (getMeta(this.db, 'session_present_keys') === undefined) setMeta(this.db, 'session_present_keys', JSON.stringify(['version', 'bindings', 'deliveries', 'targetDeliveries']));
+    });
+  }
+
+  private markLiveWrites(): void { runStorage(() => { if (getMeta(this.db, 'live_sqlite_writes') !== '1') setMeta(this.db, 'live_sqlite_writes', '1'); }); }
 
   transaction<T>(fn: () => T): T {
     if (this.closed) throw new Error('Gateway storage is closed');
     const outer = this.txDepth === 0;
     this.txDepth += 1;
+    // M1: distinguish a business-validation rejection thrown by the callback (which must NOT flip the
+    // gateway unhealthy) from a genuine SQLite failure (BEGIN/statement/COMMIT/ROLLBACK, which must
+    // fail-closed). The callback's own error object is captured by identity; `GatewaySqliteDatabase`
+    // re-throws that exact object, so `error === callbackError` when only the callback threw. A SQL
+    // failure inside the callback is tagged by `runStorage`, so `isStorageError(error)` catches it.
+    let callbackThrew = false;
+    let callbackError: unknown;
     try {
-      return this.db.transaction(fn);
+      return this.db.transaction(() => {
+        try {
+          return fn();
+        } catch (error) {
+          callbackThrew = true;
+          callbackError = error;
+          throw error;
+        }
+      });
     } catch (error) {
-      if (outer) this.storageFailed = true;
+      const isTrueStorageFailure = !callbackThrew || error !== callbackError || isStorageError(error);
+      if (outer && isTrueStorageFailure) this.storageFailed = true;
       throw error;
     } finally {
       this.txDepth -= 1;
@@ -393,11 +473,14 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const jobs = this.readHotMap('ledger_jobs') as Record<string, LedgerJob>;
     const attempts = this.readHotMap('ledger_attempts') as Record<string, LedgerAttempt>;
     const hotJobIds = new Set(Object.keys(jobs));
-    // Only idempotency keys of currently-hot jobs are loaded into memory; cold keys are answered by
-    // `findRequest`/the archived-request path, so the cold partition is never materialized.
-    const requests = this.readAllMap('ledger_requests') as Record<string, RequestRecord>;
+    // S3: only idempotency keys of currently-hot jobs are loaded into memory. Filter on the SQL side by
+    // joining the hot `ledger_jobs` partition, so the cold partition's keys are never read into memory
+    // only to be discarded — a cold job's keys are answered by `findRequest`/the archived-request path.
+    const requestsSpec = gatewayTable('ledger_requests');
     const hotRequests: Record<string, RequestRecord> = {};
-    for (const [key, record] of Object.entries(requests)) if (hotJobIds.has(record.jobId)) hotRequests[key] = record;
+    for (const row of this.db.all("SELECT r.* FROM ledger_requests r INNER JOIN ledger_jobs j ON r.job_id = j.job_id WHERE j.partition = 'hot' ORDER BY r.rowid")) {
+      hotRequests[rowMapKey(requestsSpec, row)] = rowToRecord(requestsSpec, row) as unknown as RequestRecord;
+    }
     const events = this.readHotArray('ledger_events') as LedgerEvent[];
     const acceptances = this.readMapOfArrays('ledger_acceptances', hotJobIds) as Record<string, BusinessAcceptance[]>;
     const tickets = this.filterByHotJob(this.readAllMap('ledger_tickets'), hotJobIds);
@@ -466,12 +549,12 @@ export class SqliteGatewayStorage implements GatewayStorage {
     consider('report_review_runs', reportRuns, () => this.replaceHotMap('report_review_runs', reportRuns));
     consider('subscriptions', subscriptions, () => this.replaceAllArray('subscriptions', subscriptions));
     consider('artifact_space_refusals', refusals, () => this.replaceAllMap('artifact_space_refusals', refusals));
-    this.transaction(() => {
+    this.transaction(() => runStorage(() => {
       for (const item of pending) item.apply();
       if (state.pptDeliveries?.version !== undefined) setMeta(this.db, 'ppt_deliveries_version', String(state.pptDeliveries.version));
       setMeta(this.db, 'gateway_version', String(state.version));
       this.markLiveWrites();
-    });
+    }));
     // Remember fingerprints only after the write committed, so a failed transaction leaves them stale and
     // the next flush retries every table instead of skipping a table that was never actually written.
     for (const item of pending) this.wrapperFingerprints.set(item.table, item.fingerprint);
@@ -513,12 +596,14 @@ export class SqliteGatewayStorage implements GatewayStorage {
   }
 
   findColdJob(params: { originSessionId: string; remote: string; taskId: string }): unknown | undefined {
+    return runStorage(() => {
     const spec = gatewayTable('a2a_jobs');
     const row = this.db.get(
       "SELECT * FROM a2a_jobs WHERE origin_session_id = ? AND remote = ? AND task_id = ? AND archived_at IS NOT NULL ORDER BY ord DESC LIMIT 1",
       params.originSessionId, params.remote, params.taskId,
     );
     return row ? rowToRecord(spec, row) : undefined;
+    });
   }
 
   /**
@@ -527,7 +612,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
    * insert allocates a fresh `ord` after the current cold max — repeated archives never collide.
    */
   archiveColdBatch(batch: ColdArchiveBatch): void {
-    this.transaction(() => {
+    this.transaction(() => runStorage(() => {
       this.moveArrayHotToCold('a2a_jobs', batch.jobs as Array<Record<string, unknown>>, batch.nowIso);
       this.moveArrayHotToCold('a2a_notices', batch.notices as Array<Record<string, unknown>>, batch.nowIso);
       this.moveArrayHotToCold('execution_notices', batch.executionNotices as Array<Record<string, unknown>>, batch.nowIso);
@@ -539,7 +624,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
       setMeta(this.db, 'archive_present', '1');
       setMeta(this.db, 'archive_archived_at', batch.nowIso);
       this.markLiveWrites();
-    });
+    }));
   }
 
   private moveArrayHotToCold(table: string, records: Array<Record<string, unknown>>, nowIso: string): void {
@@ -556,7 +641,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
     // Natural identity columns available for a hot/cold array table, all present as real columns.
     const keys: Array<[string, string]> = [];
     if (table === 'a2a_jobs') keys.push(['origin_session_id', String(record.originSessionId)], ['remote', String(record.remote)], ['task_id', String(record.taskId)]);
-    else if (table === 'a2a_notices') keys.push(['notice_id', String((record.notice as { noticeId?: string } | undefined)?.noticeId ?? '')]);
+    else if (table === 'a2a_notices') keys.push(['notice_id', String(noticeIdOf(record) ?? '')]);
     else if (table === 'execution_notices') keys.push(['notice_id', String(record.noticeId)]);
     else if (table === 'process_requests') keys.push(['request_id', String(record.requestId)]);
     if (!keys.length) return;
