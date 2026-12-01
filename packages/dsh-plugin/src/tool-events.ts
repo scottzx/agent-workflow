@@ -107,6 +107,44 @@ function compactRawInput(rawInput: unknown): unknown {
   return out;
 }
 
+function compactEmbeddedContent(
+  inner: Record<string, unknown>,
+  remaining: number,
+): { value: Record<string, unknown>; consumed: number } {
+  const type = inner.type;
+  if (type === 'image' || type === 'audio') {
+    const out: Record<string, unknown> = { type };
+    if (typeof inner.mimeType === 'string') out.mimeType = truncateText(inner.mimeType, 128);
+    if (typeof inner.uri === 'string') out.uri = truncateText(inner.uri, 512);
+    if (typeof inner.data === 'string') out.data = `[omitted, ${inner.data.length} chars]`;
+    const serialized = JSON.stringify(out).length;
+    return { value: out, consumed: Math.max(128, Math.min(remaining, serialized)) };
+  }
+  if (type === 'resource' && inner.resource && typeof inner.resource === 'object' && !Array.isArray(inner.resource)) {
+    const res = inner.resource as Record<string, unknown>;
+    const outRes: Record<string, unknown> = {};
+    let consumed = 128;
+    if (typeof res.uri === 'string') outRes.uri = truncateText(res.uri, 512);
+    if (typeof res.mimeType === 'string') outRes.mimeType = truncateText(res.mimeType, 128);
+    if (typeof res.text === 'string') {
+      const limit = Math.min(MAX_TOOL_TEXT_CHARS, Math.max(0, remaining - consumed));
+      outRes.text = truncateText(res.text, limit);
+      consumed += Math.min(res.text.length, limit);
+    }
+    if (typeof res.blob === 'string') {
+      outRes.blob = `[omitted, ${res.blob.length} chars]`;
+    }
+    return { value: { type: 'resource', resource: outRes }, consumed: Math.min(remaining, consumed) };
+  }
+  const bounded = compactJsonValue(inner, {
+    maxStringChars: Math.min(512, remaining),
+    maxDepth: 3,
+    maxArrayItems: 16,
+    maxObjectKeys: 16,
+  }) as Record<string, unknown>;
+  return { value: bounded, consumed: Math.max(128, Math.min(remaining, JSON.stringify(bounded).length)) };
+}
+
 function compactContent(content: ToolUpdate['content']): { content: ToolUpdate['content']; hasDisplayContent: boolean } {
   if (!Array.isArray(content) || content.length === 0) return { content: undefined, hasDisplayContent: false };
   const compacted: NonNullable<ToolUpdate['content']> = [];
@@ -117,13 +155,16 @@ function compactContent(content: ToolUpdate['content']): { content: ToolUpdate['
     if (!item || typeof item !== 'object') continue;
     if (item.type === 'content' && item.content && typeof item.content === 'object') {
       if (item.content.type === 'text' && typeof item.content.text === 'string') {
+        if (item.content.text.trim() === '') continue;
         const limit = Math.min(MAX_TOOL_TEXT_CHARS, remaining);
         const text = truncateText(item.content.text, limit);
         remaining -= Math.min(item.content.text.length, limit);
         compacted.push({ ...item, content: { ...item.content, text } });
         hasDisplayContent = true;
       } else {
-        compacted.push(item);
+        const { value, consumed } = compactEmbeddedContent(item.content as Record<string, unknown>, remaining);
+        remaining -= consumed;
+        compacted.push({ ...item, content: value as typeof item.content });
       }
       continue;
     }
@@ -133,11 +174,18 @@ function compactContent(content: ToolUpdate['content']): { content: ToolUpdate['
       const newText = typeof item.newText === 'string' ? truncateText(item.newText, half) : item.newText;
       remaining -= Math.min(typeof item.oldText === 'string' ? item.oldText.length : 0, half)
         + Math.min(typeof item.newText === 'string' ? item.newText.length : 0, half);
-      compacted.push({ ...item, oldText, newText });
+      compacted.push({ ...item, path: truncateText(item.path, 512), oldText, newText });
       hasDisplayContent = true;
       continue;
     }
-    compacted.push(item);
+    const bounded = compactJsonValue(item, {
+      maxStringChars: Math.min(MAX_TOOL_TEXT_CHARS, remaining),
+      maxDepth: 3,
+      maxArrayItems: 16,
+      maxObjectKeys: 16,
+    });
+    remaining -= Math.max(128, Math.min(remaining, JSON.stringify(bounded).length));
+    compacted.push(bounded as NonNullable<ToolUpdate['content']>[number]);
   }
   return { content: compacted.length > 0 ? compacted : undefined, hasDisplayContent };
 }

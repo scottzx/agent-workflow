@@ -129,3 +129,39 @@ test('shouldEmitToolUpdate deduplicates identical snapshots and suppresses regre
   const staleAfterCompleted = compactRemoteTool({ ...completed, status: 'in_progress' });
   assert.equal(shouldEmitToolUpdate(completed, staleAfterCompleted), false);
 });
+
+test('compactRemoteTool strictly bounds non-text content payloads (image, audio, resource blob, terminal)', () => {
+  const mega = 'A'.repeat(3_000_000);
+  const tool = {
+    toolCallId: 'call-binary',
+    status: 'completed',
+    content: [
+      { type: 'content', content: { type: 'image', mimeType: 'image/png', data: mega } },
+      { type: 'content', content: { type: 'audio', mimeType: 'audio/wav', data: mega } },
+      { type: 'content', content: { type: 'resource', resource: { uri: 'file:///a.bin', blob: mega, text: mega } } },
+      { type: 'terminal', terminalId: 'term-1', output: mega },
+    ],
+  };
+
+  const compacted = compactRemoteTool(tool);
+  const serializedBytes = JSON.stringify(compacted).length;
+  assert.ok(serializedBytes < 16_384, `expected bounded payload < 16 KiB, got ${serializedBytes}`);
+  assert.equal(compacted.content[0].content.data, '[omitted, 3000000 chars]');
+  assert.equal(compacted.content[1].content.data, '[omitted, 3000000 chars]');
+  assert.equal(compacted.content[2].content.resource.blob, '[omitted, 3000000 chars]');
+  assert.ok(compacted.content[2].content.resource.text.length < MAX_TOOL_TEXT_CHARS + 64);
+  assert.ok(compacted.content[3].output.length < MAX_TOOL_TEXT_CHARS + 64);
+  // Original tool object is never mutated.
+  assert.equal(tool.content[0].content.data.length, 3_000_000);
+});
+
+test('compactRemoteTool preserves rawOutput when content only carries empty text blocks', () => {
+  const compacted = compactRemoteTool({
+    toolCallId: 'call-empty-text',
+    status: 'completed',
+    content: [{ type: 'content', content: { type: 'text', text: '   ' } }],
+    rawOutput: 'FULL OUTPUT',
+  });
+  assert.equal(compacted.content, undefined);
+  assert.equal(compacted.rawOutput, 'FULL OUTPUT');
+});

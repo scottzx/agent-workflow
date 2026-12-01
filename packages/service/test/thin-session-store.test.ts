@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRuntimeStore } from '@1agents/acp-service/runtime';
 import {
   compactSessionRecordForThinIndex,
   createThinSessionStore,
@@ -50,10 +54,28 @@ function heavySessionRecord(resumable: boolean) {
     acpSessionId: 'native-1',
     agentCommand: '/usr/local/bin/agy acp',
     cwd: '/repo',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    lastUsedAt: '2026-12-01T00:01:00.000Z',
+    lastSeq: 12,
+    closed: false,
+    title: null,
+    eventLog: {
+      active_path: '/tmp/rec-1.stream.ndjson',
+      segment_count: 1,
+      max_segment_bytes: 10_485_760,
+      max_segments: 1,
+    },
+    updated_at: '2026-12-01T00:01:00.000Z',
+    cumulative_token_usage: {},
+    request_token_usage: {},
     agentCapabilities: resumable ? { sessionCapabilities: { resume: {} } } : { loadSession: true },
     acpx: {
       turn_results: {
-        'dsh-req-11': { status: 'completed', prompt_message_id: 'dsh-req-11' },
+        'dsh-req-11': {
+          status: 'completed',
+          prompt_message_id: 'dsh-req-11',
+          started_at: '2026-12-01T00:00:10.000Z',
+        },
       },
     },
     messages,
@@ -134,4 +156,49 @@ test('createThinSessionStore compacts on save and rebind, passes load through, a
   const fullStore = createThinSessionStore(inner, { mode: 'full' });
   await fullStore.save(source);
   assert.equal(saved[1], source);
+});
+
+test('compactSessionRecordForThinIndex is idempotent and honors ACP_SESSION_STORE_MODE=full env var', async () => {
+  const source = heavySessionRecord(true);
+  const once = compactSessionRecordForThinIndex(source, { mode: 'thin' });
+  const twice = compactSessionRecordForThinIndex(once, { mode: 'thin' });
+  assert.deepEqual(twice, once);
+
+  const prev = process.env.ACP_SESSION_STORE_MODE;
+  process.env.ACP_SESSION_STORE_MODE = 'full';
+  try {
+    const saved: unknown[] = [];
+    const envStore = createThinSessionStore({
+      async load() { return undefined; },
+      async save(record: Record<string, unknown>) { saved.push(record); },
+    });
+    await envStore.save(source);
+    assert.equal(saved[0], source);
+  } finally {
+    if (prev === undefined) delete process.env.ACP_SESSION_STORE_MODE;
+    else process.env.ACP_SESSION_STORE_MODE = prev;
+  }
+});
+
+test('thin session records round-trip through real FileSessionStore serialize/parse without returning undefined', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'thin-session-store-'));
+  try {
+    const runtimeStore = createRuntimeStore({ stateDir });
+    const thinStore = createThinSessionStore(runtimeStore, { mode: 'thin' });
+    const source = heavySessionRecord(true);
+
+    await thinStore.save(source as never);
+    const loaded = await thinStore.load('rec-1');
+
+    assert.ok(loaded, 'FileSessionStore.load must parse thin compacted record instead of returning undefined');
+    assert.equal(loaded.acpxRecordId, 'rec-1');
+    assert.equal(loaded.acpSessionId, 'native-1');
+    assert.equal(loaded.messages.length, 20);
+    assert.deepEqual(loaded.acpx, source.acpx);
+    const lastAgent = loaded.messages.at(-1) as { Agent: { content: unknown[]; tool_results: Record<string, unknown> } };
+    assert.deepEqual(lastAgent.Agent.content, [{ Text: 'Final answer 11' }]);
+    assert.deepEqual(lastAgent.Agent.tool_results, {});
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 });
