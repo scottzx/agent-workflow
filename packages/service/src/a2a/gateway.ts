@@ -85,7 +85,11 @@ const configSchema = z.object({
   stateDirectory: string,
   /**
    * Storage engine for the gateway state. Defaults to the existing JSON files so behavior is unchanged.
-   * 'sqlite' is a foundation-layer option for upcoming PRs and is not yet wired into the read/write paths.
+   * Since PR-C2 the 'sqlite' option wires the `SessionDelivery` durable queues to their own
+   * `session-delivery.sqlite` (pilot): it is *not* written back to `session-delivery.json`, so
+   * switching back to 'json' resumes from the pre-pilot `session-delivery.json` snapshot. `JobLedger`
+   * and the rest of the gateway main state still live in JSON until PR-C3 unifies them into
+   * `gateway.sqlite` and ships the `export-json` rollback path.
    */
   storageBackend: z.enum(['json', 'sqlite']).default('json'),
   port: z.number().int().min(0).max(65535).default(36814),

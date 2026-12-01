@@ -311,7 +311,6 @@ export interface SessionDeliveryStore {
   readonly healthy: boolean;
   loadBindings(): StoredBinding[];
   upsertBinding(binding: StoredBinding): void;
-  deleteBinding?(originSessionId: string): void;
   findDelivery(originSessionId: string, messageId: string): Delivery | undefined;
   insertDelivery(delivery: Delivery): void;
   updateDeliveries(deliveries: readonly Delivery[]): void;
@@ -382,12 +381,6 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
       this.state.bindings.push(binding);
       try { this.save(); } catch (error) { this.state.bindings.pop(); throw error; }
     }
-  }
-  deleteBinding(originSessionId: string): void {
-    const index = this.state.bindings.findIndex(value => value.originSessionId === originSessionId);
-    if (index < 0) return;
-    const [previous] = this.state.bindings.splice(index, 1);
-    try { this.save(); } catch (error) { this.state.bindings.splice(index, 0, previous!); throw error; }
   }
   findDelivery(originSessionId: string, messageId: string): Delivery | undefined {
     return this.state.deliveries.find(value => value.originSessionId === originSessionId && value.messageId === messageId);
@@ -610,12 +603,13 @@ export class SessionDelivery {
     this.requireWritable();
     const delivery = this.find(input);
     if (!['unknown', 'rejected'].includes(delivery.status)) throw new Error('Only unknown or rejected host admission can be resolved');
-    delivery.status = input.accepted ? 'accepted' : 'pending';
-    delivery.resolutionNote = input.note;
-    if (input.hostReceiptId) delivery.hostReceiptId = input.hostReceiptId;
-    delivery.updatedAt = new Date().toISOString();
-    delete delivery.error; delete delivery.nextAttemptAt;
-    this.store.transaction(() => this.store.updateDeliveries([delivery]));
+    this.mutateAndPersist([delivery], 'owner', () => {
+      delivery.status = input.accepted ? 'accepted' : 'pending';
+      delivery.resolutionNote = input.note;
+      if (input.hostReceiptId) delivery.hostReceiptId = input.hostReceiptId;
+      delivery.updatedAt = new Date().toISOString();
+      delete delivery.error; delete delivery.nextAttemptAt;
+    });
     return receipt(delivery);
   }
   acknowledgeNotice(originSessionId: string, noticeId: string): void {
@@ -628,8 +622,9 @@ export class SessionDelivery {
     this.requireWritable();
     const delivery = this.store.findDelivery(originSessionId, messageId);
     if (delivery && !delivery.processedAt) {
-      delivery.processedAt = new Date().toISOString(); delivery.updatedAt = delivery.processedAt;
-      this.store.transaction(() => this.store.updateDeliveries([delivery]));
+      this.mutateAndPersist([delivery], 'owner', () => {
+        delivery.processedAt = new Date().toISOString(); delivery.updatedAt = delivery.processedAt;
+      });
     }
   }
   /** One FIFO entry: an owner delivery or a subscriber/direct target delivery. */
@@ -681,6 +676,27 @@ export class SessionDelivery {
     });
   }
   /**
+   * Apply in-place mutations to `entries` and persist them as one batch. The entries are live objects
+   * shared with the store's in-memory state, so a failed write must not leave them mutated: every
+   * entry's own properties are snapshotted first and restored exactly (new fields removed, dropped
+   * fields like `nextAttemptAt`/`error`/`text` reinstated) if the transaction rejects. Otherwise a
+   * storage failure would strand a delivery in `dispatching` or leak a half-applied status.
+   */
+  private mutateAndPersist(entries: readonly (Delivery | TargetDelivery)[], kind: 'owner' | 'target', mutate: () => void): void {
+    const snapshots = entries.map(entry => ({ entry, snapshot: { ...entry } as Record<string, unknown> }));
+    mutate();
+    try {
+      this.persistBatch(entries, kind);
+    } catch (error) {
+      for (const { entry, snapshot } of snapshots) {
+        const target = entry as unknown as Record<string, unknown>;
+        for (const key of Object.keys(target)) if (!(key in snapshot)) delete target[key];
+        Object.assign(target, snapshot);
+      }
+      throw error;
+    }
+  }
+  /**
    * Deliver the head of one FIFO plus its mergeable queue tail. `scopeId` is the owner origin or the
    * subscriber target key, never mixed. A single message keeps its historical host message ID.
    */
@@ -691,8 +707,11 @@ export class SessionDelivery {
     if (head.nextAttemptAt && Date.parse(head.nextAttemptAt) > Date.now()) return;
     const host = this.hosts[head.host];
     if (!host || fingerprint(host) !== head.hostFingerprint) {
-      head.status = 'unknown'; head.error = 'Saved host configuration is missing or its destination changed';
-      head.updatedAt = new Date().toISOString(); this.persistBatch([head], kind); return;
+      this.mutateAndPersist([head], kind, () => {
+        head.status = 'unknown'; head.error = 'Saved host configuration is missing or its destination changed';
+        head.updatedAt = new Date().toISOString();
+      });
+      return;
     }
     const batch = this.collectBatch(head, fifo);
     const text = batch.length === 1 ? batch[0]!.text : formatMergedBatchText(batch);
@@ -700,16 +719,18 @@ export class SessionDelivery {
     const mode = batch.length > 1 ? 'queue' : (batch[0]!.mode ?? 'queue');
     const startedAt = new Date().toISOString();
     // Mark the whole batch in flight atomically before the host call, so a restart never re-sends part of it.
-    for (const entry of batch) {
-      entry.status = 'dispatching'; entry.attempts++; entry.updatedAt = startedAt;
-      delete entry.nextAttemptAt; delete entry.error;
-    }
-    this.persistBatch(batch, kind);
+    this.mutateAndPersist(batch, kind, () => {
+      for (const entry of batch) {
+        entry.status = 'dispatching'; entry.attempts++; entry.updatedAt = startedAt;
+        delete entry.nextAttemptAt; delete entry.error;
+      }
+    });
     let failure: { status: SessionDeliveryStatus; error: string; retryable: boolean } | undefined;
+    let result: Awaited<ReturnType<typeof deliverSessionMessage>> | undefined;
     try {
       // Host deduplication keeps the ledger scope; a merged batch hashes every message ID in order.
       const hostMessageId = `1agents-session:${createHash('sha256').update(JSON.stringify([scopeId, ...batch.map(entry => entry.messageId)])).digest('hex')}`;
-      const result = await deliverSessionMessage(host, {
+      result = await deliverSessionMessage(host, {
         sessionId: head.sessionId, messageId: hostMessageId, text,
         ...(mode === 'steer' ? { mode } : {}),
         ...(notice ? { notice } : {}),
@@ -717,14 +738,6 @@ export class SessionDelivery {
         // A merged segment carries several contexts, so only a single message can name one honestly.
         ...(batch.length === 1 && batch[0]!.correlation ? { correlation: batch[0]!.correlation } : {}),
       }, this.controller.signal);
-      const updatedAt = new Date().toISOString();
-      for (const entry of batch) {
-        entry.status = 'accepted'; entry.hostReceiptId = result.hostReceiptId; entry.updatedAt = updatedAt;
-        delete entry.error;
-        // Admitted and confirmed in the host queue: the body is no longer needed for a resend. Keep only a
-        // 64-byte digest so a repeat of the same messageId can still be told apart from different content.
-        if (entry.text) { entry.textSha256 = textDigest(entry.text); entry.text = ''; }
-      }
     } catch (error) {
       failure = error instanceof SessionDeliveryError && error.retryable && !error.outcomeUnknown
         ? { status: 'retrying', retryable: true, error: error.message }
@@ -735,17 +748,31 @@ export class SessionDelivery {
         };
     }
     if (failure) {
+      const failed = failure;
       const updatedAt = new Date().toISOString();
-      for (const entry of batch) {
-        entry.status = failure.status;
-        if (failure.retryable) {
-          entry.nextAttemptAt = new Date(Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(entry.attempts - 1, 6))).toISOString();
+      this.mutateAndPersist(batch, kind, () => {
+        for (const entry of batch) {
+          entry.status = failed.status;
+          if (failed.retryable) {
+            entry.nextAttemptAt = new Date(Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(entry.attempts - 1, 6))).toISOString();
+          }
+          entry.error = failed.error;
+          entry.updatedAt = updatedAt;
         }
-        entry.error = failure.error;
-        entry.updatedAt = updatedAt;
-      }
+      });
+      return;
     }
-    this.persistBatch(batch, kind);
+    const admitted = result!;
+    const updatedAt = new Date().toISOString();
+    this.mutateAndPersist(batch, kind, () => {
+      for (const entry of batch) {
+        entry.status = 'accepted'; entry.hostReceiptId = admitted.hostReceiptId; entry.updatedAt = updatedAt;
+        delete entry.error;
+        // Admitted and confirmed in the host queue: the body is no longer needed for a resend. Keep only a
+        // 64-byte digest so a repeat of the same messageId can still be told apart from different content.
+        if (entry.text) { entry.textSha256 = textDigest(entry.text); entry.text = ''; }
+      }
+    });
   }
   async reconcile(): Promise<void> {
     if (this.closed || !this.store.healthy) return;

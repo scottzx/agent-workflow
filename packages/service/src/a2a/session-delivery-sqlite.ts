@@ -11,6 +11,20 @@
  * `seq` so FIFO order survives a restart. The store keeps the full retained history in memory (the
  * JSON backend always did) but answers `/health` from incremental O(1) counters instead of scanning
  * hundreds of accepted rows on every probe.
+ *
+ * Pilot rollback boundary (PR-C2): for the duration of the pilot the `SessionDelivery` durable queues
+ * are written to their own `session-delivery.sqlite` and are NOT mirrored back into
+ * `session-delivery.json`. If the gateway is switched back to `storageBackend: 'json'`, it resumes
+ * from the last `session-delivery.json` snapshot taken before the pilot — deliveries admitted while
+ * SQLite was active live only in the SQLite file. Unifying the whole gateway state into one
+ * `gateway.sqlite` and shipping the `export-json` rollback path lands in PR-C3.
+ *
+ * Correctness of the incremental state: every write path keeps the in-memory arrays, the O(1) counters
+ * and SQLite in lockstep. Inside a transaction the counter deltas are *staged* and only applied after
+ * the outermost `COMMIT` succeeds, while memory mutations record undo operations that are reversed if
+ * the transaction rolls back (BEGIN/statement/COMMIT failure). A single-statement write updates memory
+ * only after SQLite accepted it. Any failure flips `healthy` to false so `/health` fails closed, exactly
+ * like `JsonSessionDeliveryStore`.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -33,6 +47,10 @@ export interface SqliteSessionDeliveryStoreOptions {
 
 const SESSION_TABLES = ['session_bindings', 'session_deliveries', 'session_target_deliveries'] as const;
 const DATABASE_FILENAME = 'session-delivery.sqlite';
+/** Meta marker proving `session-delivery.json` was already imported, so it is never re-imported. */
+const IMPORT_META_KEY = 'session_delivery_imported_at';
+const DELIVERY_STATUSES: readonly SessionDeliveryStatus[] = ['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected'];
+const VALID_STATUSES = new Set<string>(DELIVERY_STATUSES);
 
 const emptyCounts = (): SessionDeliveryCounts => ({ total: 0, pending: 0, dispatching: 0, retrying: 0, accepted: 0, unknown: 0, rejected: 0 });
 const deliveryKey = (originSessionId: string, messageId: string): string => JSON.stringify([originSessionId, messageId]);
@@ -48,6 +66,12 @@ function applyBlocked(blocked: BlockedCounts, set: Set<string>, scope: string, s
   blocked.set(scope, counts);
 }
 
+/** Per-store-transaction staging: staged counter deltas and memory undo operations. */
+interface TxFrame {
+  counterOps: Array<() => void>;
+  undoOps: Array<() => void>;
+}
+
 export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   private readonly db: GatewaySqliteDatabase;
   private readonly ownsDb: boolean;
@@ -57,7 +81,6 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   private closed = false;
 
   private bindingCount = 0;
-  private readonly bindingOrigins = new Set<string>();
   private readonly deliveryStatusByKey = new Map<string, SessionDeliveryStatus>();
   private readonly targetStatusByKey = new Map<string, SessionDeliveryStatus>();
   private readonly deliveryCounts = emptyCounts();
@@ -67,7 +90,14 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   private readonly blockedOrigins = new Set<string>();
   private readonly blockedTargets = new Set<string>();
 
+  /** Depth of nested `transaction()` calls; mirrors the nested savepoints in `sqlite-db.ts`. */
+  private txDepth = 0;
+  private readonly txFrames: TxFrame[] = [];
+
   constructor(options: SqliteSessionDeliveryStoreOptions) {
+    if (!options.db && !options.dbPath && !(typeof options.directory === 'string' && options.directory.trim())) {
+      throw new Error('SqliteSessionDeliveryStore requires one of db, dbPath, or directory');
+    }
     this.directory = options.directory;
     this.db = options.db ?? openGatewaySqlite(options.dbPath ?? path.join(options.directory!, DATABASE_FILENAME));
     this.ownsDb = !options.db;
@@ -75,23 +105,33 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
 
     let state: SessionDeliveryState;
     const jsonPath = options.directory ? path.join(options.directory, 'session-delivery.json') : undefined;
-    if (jsonPath && this.tablesEmpty() && existsSync(jsonPath)) {
-      // First launch on a state directory written by the JSON backend: import once, in array order so
-      // autoincrement `seq` preserves FIFO exactly. The source file is only ever read, never rewritten.
-      const parsed = parseSessionDeliveryState(JSON.parse(readFileSync(jsonPath, 'utf8')));
-      normalizeLoadedSessionDeliveryState(parsed);
-      this.db.transaction(() => this.importState(parsed));
-      state = parsed;
+    const alreadyImported = Boolean(getMeta(this.db, IMPORT_META_KEY) ?? getMeta(this.db, 'migration_receipt'));
+    if (jsonPath && existsSync(jsonPath)) {
+      if (!alreadyImported && this.tablesEmpty()) {
+        // First launch on a state directory written by the JSON backend: import once, in array order so
+        // autoincrement `seq` preserves FIFO exactly, and stamp the import marker in the same transaction
+        // so a later restart can never resurrect the (possibly stale) source queue. The file is read-only.
+        const parsed = parseSessionDeliveryState(JSON.parse(readFileSync(jsonPath, 'utf8')));
+        normalizeLoadedSessionDeliveryState(parsed);
+        this.db.transaction(() => {
+          this.importState(parsed);
+          setMeta(this.db, IMPORT_META_KEY, new Date().toISOString());
+        });
+        state = parsed;
+      } else if (!alreadyImported) {
+        // SQLite already holds session data but nothing records an import. Silently ignoring the JSON file
+        // (or re-importing over existing rows) would lose whichever side the operator meant to keep.
+        throw new Error(
+          'Refusing to import session-delivery.json: the SQLite session tables already contain data but no ' +
+          `import marker (${IMPORT_META_KEY}) is recorded. Resolve the conflicting state explicitly before starting the gateway.`,
+        );
+      } else {
+        state = this.loadState();
+        this.persistFixups(normalizeLoadedSessionDeliveryState(state));
+      }
     } else {
       state = this.loadState();
-      const changed = normalizeLoadedSessionDeliveryState(state);
-      // Persist the loader fixups (crashed `dispatching` rows -> `unknown`, empty correlations dropped).
-      if (changed.deliveries.length || changed.targets.length) {
-        this.db.transaction(() => {
-          for (const delivery of changed.deliveries) this.updateRow('session_deliveries', delivery, 'origin_session_id', 'message_id', delivery.originSessionId, delivery.messageId);
-          for (const delivery of changed.targets) this.updateRow('session_target_deliveries', delivery, 'target_key', 'message_id', delivery.targetKey, delivery.messageId);
-        });
-      }
+      this.persistFixups(normalizeLoadedSessionDeliveryState(state));
     }
     this.state = state;
     this.buildCounters();
@@ -144,17 +184,40 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     const bindings = this.db.all('SELECT * FROM session_bindings ORDER BY ord')
       .map(row => rowToRecord(gatewayTable('session_bindings'), row) as unknown as StoredBinding);
     const deliveries = this.db.all('SELECT * FROM session_deliveries ORDER BY seq')
-      .map(row => rowToRecord(gatewayTable('session_deliveries'), row) as unknown as Delivery);
+      .map(row => {
+        const record = rowToRecord(gatewayTable('session_deliveries'), row) as unknown as Delivery;
+        this.assertValidStatus('session_deliveries', record);
+        return record;
+      });
     const targetDeliveries = this.db.all('SELECT * FROM session_target_deliveries ORDER BY seq')
-      .map(row => rowToRecord(gatewayTable('session_target_deliveries'), row) as unknown as TargetDelivery);
+      .map(row => {
+        const record = rowToRecord(gatewayTable('session_target_deliveries'), row) as unknown as TargetDelivery;
+        this.assertValidStatus('session_target_deliveries', record);
+        return record;
+      });
     return { version: 1, bindings, deliveries, targetDeliveries };
+  }
+
+  /** Fail closed on a row whose `status` is outside the legal enum, instead of counting it into `NaN`. */
+  private assertValidStatus(table: string, record: { status?: unknown }): void {
+    const status = record.status;
+    if (typeof status !== 'string' || !VALID_STATUSES.has(status)) {
+      throw new Error(`Corrupt ${table} row: invalid delivery status ${JSON.stringify(status)}; refusing to start the gateway with unusable delivery counters`);
+    }
+  }
+
+  /** Persist the loader-time fixups (crashed `dispatching` -> `unknown`, empty correlations dropped). */
+  private persistFixups(changed: { deliveries: Delivery[]; targets: TargetDelivery[] }): void {
+    if (!changed.deliveries.length && !changed.targets.length) return;
+    this.db.transaction(() => {
+      for (const delivery of changed.deliveries) this.updateRow('session_deliveries', delivery, 'origin_session_id', 'message_id', delivery.originSessionId, delivery.messageId);
+      for (const delivery of changed.targets) this.updateRow('session_target_deliveries', delivery, 'target_key', 'message_id', delivery.targetKey, delivery.messageId);
+    });
   }
 
   /** Build the O(1) counters and status maps once from the retained state (a single startup scan). */
   private buildCounters(): void {
     this.bindingCount = this.state.bindings.length;
-    this.bindingOrigins.clear();
-    for (const binding of this.state.bindings) this.bindingOrigins.add(binding.originSessionId);
 
     Object.assign(this.deliveryCounts, emptyCounts());
     this.deliveryStatusByKey.clear(); this.deliveryBlocked.clear(); this.blockedOrigins.clear();
@@ -195,6 +258,29 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     );
   }
 
+  /** Record an in-memory rollback step; only meaningful inside a store transaction. */
+  private recordUndo(fn: () => void): void {
+    if (this.txFrames.length) this.txFrames[this.txFrames.length - 1]!.undoOps.push(fn);
+  }
+
+  /** Stage a counter/blocked-set delta; apply it immediately when running outside a transaction. */
+  private stageCounter(fn: () => void): void {
+    if (this.txFrames.length) this.txFrames[this.txFrames.length - 1]!.counterOps.push(fn);
+    else fn();
+  }
+
+  /** Update a status map now (so later deltas in the same transaction read the right previous value), undoing it on rollback. */
+  private noteStatus(statusByKey: Map<string, SessionDeliveryStatus>, key: string, status: SessionDeliveryStatus): void {
+    if (this.txFrames.length) {
+      const had = statusByKey.has(key);
+      const previous = statusByKey.get(key);
+      this.txFrames[this.txFrames.length - 1]!.undoOps.push(() => {
+        if (had) statusByKey.set(key, previous!); else statusByKey.delete(key);
+      });
+    }
+    statusByKey.set(key, status);
+  }
+
   loadBindings(): StoredBinding[] { return this.state.bindings; }
 
   upsertBinding(binding: StoredBinding): void {
@@ -204,36 +290,28 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     const values = buildRowValues(spec, binding as unknown as Record<string, unknown>, { ord: this.bindingCount });
     const byColumn = new Map(columns.map((column, index) => [column, values[index]] as const));
     const index = this.state.bindings.findIndex(value => value.originSessionId === binding.originSessionId);
-    try {
-      if (index >= 0) {
+    if (index >= 0) {
+      const previous = this.state.bindings[index]!;
+      try {
         this.db.run('UPDATE session_bindings SET host = ?, session_id = ?, extra_json = ? WHERE origin_session_id = ?',
           (byColumn.get('host') ?? null) as SqlValue, (byColumn.get('session_id') ?? null) as SqlValue,
           (byColumn.get('extra_json') ?? null) as SqlValue, binding.originSessionId);
-        this.state.bindings[index] = binding;
-      } else {
-        this.db.prepare(insertSql(spec)).run(...values);
-        this.state.bindings.push(binding);
-        this.bindingOrigins.add(binding.originSessionId);
-        this.bindingCount += 1;
+      } catch (error) {
+        this.storageFailed = true;
+        throw error;
       }
-    } catch (error) {
-      this.storageFailed = true;
-      throw error;
-    }
-  }
-
-  deleteBinding(originSessionId: string): void {
-    this.assertOpen();
-    const index = this.state.bindings.findIndex(value => value.originSessionId === originSessionId);
-    if (index < 0) return;
-    try {
-      this.db.run('DELETE FROM session_bindings WHERE origin_session_id = ?', originSessionId);
-      this.state.bindings.splice(index, 1);
-      this.bindingOrigins.delete(originSessionId);
-      this.bindingCount -= 1;
-    } catch (error) {
-      this.storageFailed = true;
-      throw error;
+      this.state.bindings[index] = binding;
+      this.recordUndo(() => { const at = this.state.bindings.indexOf(binding); if (at >= 0) this.state.bindings[at] = previous; });
+    } else {
+      try {
+        this.db.prepare(insertSql(spec)).run(...values);
+      } catch (error) {
+        this.storageFailed = true;
+        throw error;
+      }
+      this.state.bindings.push(binding);
+      this.recordUndo(() => { const at = this.state.bindings.lastIndexOf(binding); if (at >= 0) this.state.bindings.splice(at, 1); });
+      this.stageCounter(() => { this.bindingCount += 1; });
     }
   }
 
@@ -245,10 +323,14 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     this.assertOpen();
     try { this.insertRow('session_deliveries', delivery); } catch (error) { this.storageFailed = true; throw error; }
     this.state.deliveries.push(delivery);
+    this.recordUndo(() => { const at = this.state.deliveries.lastIndexOf(delivery); if (at >= 0) this.state.deliveries.splice(at, 1); });
     const key = deliveryKey(delivery.originSessionId, delivery.messageId);
-    this.deliveryCounts.total += 1; this.deliveryCounts[delivery.status] += 1;
-    this.deliveryStatusByKey.set(key, delivery.status);
-    applyBlocked(this.deliveryBlocked, this.blockedOrigins, delivery.originSessionId, delivery.status, 1);
+    const status = delivery.status;
+    this.noteStatus(this.deliveryStatusByKey, key, status);
+    this.stageCounter(() => {
+      this.deliveryCounts.total += 1; this.deliveryCounts[status] += 1;
+      applyBlocked(this.deliveryBlocked, this.blockedOrigins, delivery.originSessionId, status, 1);
+    });
   }
 
   updateDeliveries(deliveries: readonly Delivery[]): void {
@@ -273,10 +355,14 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     this.assertOpen();
     try { this.insertRow('session_target_deliveries', delivery); } catch (error) { this.storageFailed = true; throw error; }
     this.state.targetDeliveries.push(delivery);
+    this.recordUndo(() => { const at = this.state.targetDeliveries.lastIndexOf(delivery); if (at >= 0) this.state.targetDeliveries.splice(at, 1); });
     const key = targetKey(delivery.targetKey, delivery.messageId);
-    this.targetCounts.total += 1; this.targetCounts[delivery.status] += 1;
-    this.targetStatusByKey.set(key, delivery.status);
-    applyBlocked(this.targetBlocked, this.blockedTargets, delivery.targetKey, delivery.status, 1);
+    const status = delivery.status;
+    this.noteStatus(this.targetStatusByKey, key, status);
+    this.stageCounter(() => {
+      this.targetCounts.total += 1; this.targetCounts[status] += 1;
+      applyBlocked(this.targetBlocked, this.blockedTargets, delivery.targetKey, status, 1);
+    });
   }
 
   updateTargetDeliveries(deliveries: readonly TargetDelivery[]): void {
@@ -293,17 +379,22 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   listActiveTargetDeliveries(): TargetDelivery[] { return this.state.targetDeliveries; }
   listTargetDeliveriesByTarget(key: string): TargetDelivery[] { return this.state.targetDeliveries.filter(value => value.targetKey === key); }
 
+  /** Apply a status transition to the O(1) counters (and blocked sets), staging the delta inside a transaction. */
   private recordStatusChange(counts: SessionDeliveryCounts, statusByKey: Map<string, SessionDeliveryStatus>, blocked: BlockedCounts, blockedSet: Set<string>, key: string, scope: string, status: SessionDeliveryStatus): void {
     const previous = statusByKey.get(key);
+    this.noteStatus(statusByKey, key, status);
     if (previous === undefined) {
-      counts.total += 1; counts[status] += 1;
-      applyBlocked(blocked, blockedSet, scope, status, 1);
+      this.stageCounter(() => {
+        counts.total += 1; counts[status] += 1;
+        applyBlocked(blocked, blockedSet, scope, status, 1);
+      });
     } else if (previous !== status) {
-      counts[previous] -= 1; counts[status] += 1;
-      applyBlocked(blocked, blockedSet, scope, previous, -1);
-      applyBlocked(blocked, blockedSet, scope, status, 1);
+      this.stageCounter(() => {
+        counts[previous] -= 1; counts[status] += 1;
+        applyBlocked(blocked, blockedSet, scope, previous, -1);
+        applyBlocked(blocked, blockedSet, scope, status, 1);
+      });
     }
-    statusByKey.set(key, status);
   }
 
   summaryCounts(): SessionDeliverySummary {
@@ -316,7 +407,43 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     };
   }
 
-  transaction<T>(fn: () => T): T { return this.db.transaction(fn); }
+  /**
+   * Run `fn` atomically. O(1) counter deltas are staged and applied only after the outermost commit,
+   * in-memory array/status-map changes are recorded as undo operations, and any outermost failure
+   * (BEGIN, a statement inside the body, COMMIT or ROLLBACK) clears the staged deltas, reverses the
+   * memory changes and flips `healthy` to false so `/health` fails closed like the JSON backend.
+   * Nested calls map to SAVEPOINTs: a nested success folds into its parent, a nested failure only
+   * unwinds its own frame.
+   */
+  transaction<T>(fn: () => T): T {
+    this.assertOpen();
+    const frame: TxFrame = { counterOps: [], undoOps: [] };
+    this.txFrames.push(frame);
+    this.txDepth += 1;
+    try {
+      const result = this.db.transaction(fn);
+      this.txFrames.pop();
+      this.txDepth -= 1;
+      if (this.txFrames.length === 0) {
+        // Outermost COMMIT succeeded: publish the staged counter deltas in order.
+        for (const op of frame.counterOps) op();
+      } else {
+        const parent = this.txFrames[this.txFrames.length - 1]!;
+        parent.counterOps.push(...frame.counterOps);
+        parent.undoOps.push(...frame.undoOps);
+      }
+      return result;
+    } catch (error) {
+      this.txFrames.pop();
+      this.txDepth -= 1;
+      // SQLite already rolled back (or never started). Reverse this frame's memory changes.
+      for (let index = frame.undoOps.length - 1; index >= 0; index -= 1) {
+        try { frame.undoOps[index]!(); } catch { /* best effort: keep unwinding */ }
+      }
+      if (this.txFrames.length === 0) this.storageFailed = true;
+      throw error;
+    }
+  }
 
   close(): void {
     if (this.closed) return;

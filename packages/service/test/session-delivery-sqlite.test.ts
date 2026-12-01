@@ -14,7 +14,8 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { SessionDelivery, type SessionDeliveryCounts } from '../src/a2a/session-delivery.js';
-import { openGatewaySqlite } from '../src/a2a/sqlite-db.js';
+import { SqliteSessionDeliveryStore } from '../src/a2a/session-delivery-sqlite.js';
+import { openGatewaySqlite, type GatewaySqliteDatabase } from '../src/a2a/sqlite-db.js';
 import { sessionHostSchema } from '../src/a2a/session-hosts.js';
 
 const execFileAsync = promisify(execFile);
@@ -297,4 +298,161 @@ test('SQLite: the default json backend never loads node:sqlite or prints an Expe
   assert.match(stdout, /total=1/);
   assert.equal(stderr.includes('ExperimentalWarning'), false, `default json mode must not warn: ${stderr}`);
   assert.equal(stderr.includes('node:sqlite'), false, `default json mode must not load sqlite: ${stderr}`);
+});
+
+/**
+ * A delegating SQLite wrapper used to inject transaction failures. `begin` throws before the body runs
+ * (a failing `BEGIN IMMEDIATE`); `commit` runs the body against the real connection inside a manual
+ * transaction, then `ROLLBACK`s and throws so SQLite's rows are exactly the pre-transaction values
+ * while the in-memory state machine had already executed the statement (a failing `COMMIT`). `skip`
+ * lets the first N transactions (e.g. the `dispatching` write) succeed so the failure lands later.
+ */
+class FailingDb {
+  failMode: 'none' | 'begin' | 'commit' = 'none';
+  skip = 0;
+  constructor(private readonly inner: GatewaySqliteDatabase) {}
+  prepare(sql: string) { return this.inner.prepare(sql); }
+  run(sql: string, ...params: Array<string | number | bigint | null>) { return this.inner.run(sql, ...params); }
+  get(sql: string, ...params: Array<string | number | bigint | null>) { return this.inner.get(sql, ...params); }
+  all(sql: string, ...params: Array<string | number | bigint | null>) { return this.inner.all(sql, ...params); }
+  exec(sql: string) { return this.inner.exec(sql); }
+  close() { return this.inner.close(); }
+  transaction<T>(fn: () => T): T {
+    if (this.failMode === 'none' || this.skip > 0) {
+      if (this.failMode !== 'none') this.skip -= 1;
+      return this.inner.transaction(fn);
+    }
+    if (this.failMode === 'begin') throw Object.assign(new Error('SQLITE_BUSY: database is locked (BEGIN failed)'), { code: 'SQLITE_BUSY' });
+    this.inner.exec('BEGIN IMMEDIATE');
+    let bodyError: unknown;
+    try { fn(); } catch (error) { bodyError = error; }
+    try { this.inner.exec('ROLLBACK'); } catch { /* the transaction may already be gone */ }
+    if (bodyError) throw bodyError;
+    throw Object.assign(new Error('SQLITE_BUSY: cannot COMMIT transaction'), { code: 'SQLITE_BUSY' });
+  }
+}
+
+/** The same tallies a healthy `getBindingStatus()` would report, read straight from the live store memory. */
+function memoryDeliveryCounts(sessions: SessionDelivery, originSessionId: string): SessionDeliveryCounts {
+  const store = (sessions as unknown as { store: { listDeliveriesByOrigin(id: string): Array<{ status: string }> } }).store;
+  const rows = store.listDeliveriesByOrigin(originSessionId);
+  const counts: SessionDeliveryCounts = { total: 0, pending: 0, dispatching: 0, retrying: 0, accepted: 0, unknown: 0, rejected: 0 };
+  for (const row of rows) { counts.total += 1; counts[row.status as keyof SessionDeliveryCounts] += 1; }
+  return counts;
+}
+
+test('SQLite M1+M2: a failing BEGIN rolls back to pending and keeps memory, counters and DB in agreement', async t => {
+  const root = await makeRoot(t);
+  const real = openGatewaySqlite(dbPathOf(root));
+  const failing = new FailingDb(real);
+  const sessions = new SessionDelivery(root, hostsFor('http://127.0.0.1:9'), { storageBackend: 'sqlite', db: failing as unknown as GatewaySqliteDatabase });
+  t.after(() => real.close());
+  t.after(() => sessions.close());
+  sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'm1', text: 'must not be stranded in dispatching' });
+  assert.equal(sessions.getBindingStatus('parent').deliveries.pending, 1, 'precondition: pending before reconcile');
+
+  // The pumpQueue dispatch transaction cannot even BEGIN.
+  failing.failMode = 'begin';
+  await sessions.reconcile();
+
+  assert.equal(sessions.healthy, false, 'a transaction-level write failure flips healthy to false (fail-closed)');
+  // Never stuck in `dispatching`: the in-memory delivery was restored to its pre-write value.
+  assert.deepEqual(memoryDeliveryCounts(sessions, 'parent'), { total: 1, pending: 1, dispatching: 0, retrying: 0, accepted: 0, unknown: 0, rejected: 0 });
+  // Three-way agreement: O(1) summary == live memory == full DB table scan.
+  assert.deepEqual(sessions.summary().deliveries, memoryDeliveryCounts(sessions, 'parent'));
+  assert.deepEqual(sessions.summary(), fullScan(dbPathOf(root)));
+  assert.equal(sessions.summary().deliveries.pending, 1);
+});
+
+test('SQLite M1+M2: a failing COMMIT after the statement executed rolls back with no counter drift', async t => {
+  const root = await makeRoot(t);
+  const host = await startHost(t);
+  const real = openGatewaySqlite(dbPathOf(root));
+  const failing = new FailingDb(real);
+  const sessions = new SessionDelivery(root, hostsFor(host.url), { storageBackend: 'sqlite', db: failing as unknown as GatewaySqliteDatabase });
+  t.after(() => real.close());
+  t.after(() => sessions.close());
+  sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'm1', text: 'accepted then rollback' });
+
+  // Let the `dispatching` transaction commit, then fail the `accepted` transaction at COMMIT time:
+  // its UPDATE ran against real SQLite, was rolled back, so the row must still say `dispatching`.
+  failing.failMode = 'commit';
+  failing.skip = 1;
+  await sessions.reconcile();
+
+  assert.equal(sessions.healthy, false, 'a COMMIT failure flips healthy to false');
+  assert.equal(host.calls.length, 1, 'the host did admit the batch before the persistence COMMIT failed');
+  // DB is the pre-transaction value (`dispatching` from the earlier committed transaction) — not accepted.
+  const scanned = fullScan(dbPathOf(root));
+  assert.equal(scanned.deliveries.dispatching, 1);
+  assert.equal(scanned.deliveries.accepted, 0);
+  // Memory restored to the pre-rollback `dispatching` value; text is reinstated (the accepted strip was undone).
+  assert.deepEqual(memoryDeliveryCounts(sessions, 'parent'), { total: 1, pending: 0, dispatching: 1, retrying: 0, accepted: 0, unknown: 0, rejected: 0 });
+  // O(1) counters never advanced to `accepted`: summary == DB full scan, byte for byte.
+  assert.deepEqual(sessions.summary(), scanned);
+  assert.equal(sessions.summary().deliveries.accepted, 0, 'no counter drift toward accepted');
+});
+
+test('SQLite S1(a): a one-time import records a durable marker and never re-imports a stale session-delivery.json', async t => {
+  const root = await makeRoot(t);
+  const hosts = hostsFor('http://127.0.0.1:9');
+  const jsonSessions = new SessionDelivery(root, hosts);
+  jsonSessions.bind({ originSessionId: 'o', host: 'dsh', sessionId: 's' });
+  for (const id of ['a', 'b']) jsonSessions.enqueue({ originSessionId: 'o', messageId: id, text: `body ${id}` });
+  await jsonSessions.close();
+
+  const first = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  assert.equal(first.summary().deliveries.total, 2, 'the JSON queue was imported once');
+  await first.close();
+  const ro = openGatewaySqlite(dbPathOf(root), { readOnly: true });
+  const marker = ro.get("SELECT value FROM meta WHERE key = 'session_delivery_imported_at'");
+  ro.close();
+  assert.ok(marker && String(marker.value).length > 0, 'the import marker is persisted in meta');
+
+  // Operator clears the SQLite queue; the source JSON is still sitting next to it.
+  const rw = openGatewaySqlite(dbPathOf(root));
+  rw.exec('DELETE FROM session_deliveries'); rw.exec('DELETE FROM session_target_deliveries'); rw.exec('DELETE FROM session_bindings');
+  rw.close();
+
+  const again = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  t.after(() => again.close());
+  assert.equal(again.summary().deliveries.total, 0, 'the stale session-delivery.json is not resurrected once the marker exists');
+});
+
+test('SQLite S1(b): populated tables with no import marker plus a session-delivery.json fail closed', async t => {
+  const root = await makeRoot(t);
+  const hosts = hostsFor('http://127.0.0.1:9');
+  const seeded = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  seeded.bind({ originSessionId: 'o', host: 'dsh', sessionId: 's' });
+  seeded.enqueue({ originSessionId: 'o', messageId: 'live', text: 'live row already in sqlite' });
+  await seeded.close();
+
+  const iso = new Date().toISOString();
+  await writeFile(join(root, 'session-delivery.json'), JSON.stringify({
+    version: 1,
+    bindings: [{ originSessionId: 'o', host: 'dsh', sessionId: 's', createdAt: iso, hostFingerprint: 'fp' }],
+    deliveries: [],
+  }));
+  assert.throws(() => new SessionDelivery(root, hosts, { storageBackend: 'sqlite' }), /already contain data|import marker|Refusing to import/i);
+});
+
+test('SQLite S6: the constructor rejects options without db, dbPath or a non-empty directory', () => {
+  assert.throws(() => new SqliteSessionDeliveryStore({}), /db, dbPath, or directory/);
+  assert.throws(() => new SqliteSessionDeliveryStore({ directory: '   ' }), /db, dbPath, or directory/);
+});
+
+test('SQLite S7: an out-of-enum status row fails the restart closed instead of producing NaN counters', async t => {
+  const root = await makeRoot(t);
+  const hosts = hostsFor('http://127.0.0.1:9');
+  const seeded = new SessionDelivery(root, hosts, { storageBackend: 'sqlite' });
+  seeded.bind({ originSessionId: 'o', host: 'dsh', sessionId: 's' });
+  seeded.enqueue({ originSessionId: 'o', messageId: 'm', text: 'body' });
+  await seeded.close();
+
+  const db = openGatewaySqlite(dbPathOf(root));
+  db.run("UPDATE session_deliveries SET status = 'corrupt' WHERE message_id = 'm'");
+  db.close();
+  assert.throws(() => new SessionDelivery(root, hosts, { storageBackend: 'sqlite' }), /invalid delivery status|Corrupt/i);
 });
