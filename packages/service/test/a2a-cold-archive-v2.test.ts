@@ -5,11 +5,16 @@
  *  ③ cold archiving carries a job's request keys into the archive;
  *  ④ a repeat submit replays idempotently from cold storage; a different digest still conflicts;
  *  ⑤ continue / query / parent+replace against an archived job work (rehydrate or read-through);
- *  ⑥ coldRetentionDays defaults to 1 day and the gateway/ledger "time since last activity" rule agrees.
+ *  ⑥ coldRetentionDays defaults to 1 day and the gateway/ledger "time since last activity" rule agrees;
+ *  ⑦ (M1) a brand-new clientRequestId submit never re-parses the cold archive (O(1) index), a real
+ *     archived id still replays idempotently / conflicts;
+ *  ⑧ (M2) cancelExecution durably writes its cancellation record before contacting a backend;
+ *  ⑨ (M3) attachSubscriptions rolls memory back and rethrows when the write fails;
+ *  ⑩ (S5) a coalesced save auto-flushes to disk within the save window with no manual flush.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Task } from '@a2a-js/sdk';
@@ -197,6 +202,160 @@ test('coldRetentionDays defaults to 1 day and the gateway and ledger agree on "t
       const hot = JSON.parse(readFileSync(stateFile, 'utf8'));
       assert.ok(!hot.jobs.some((j: any) => j.taskId === 'g-old') && hot.jobs.some((j: any) => j.taskId === 'g-new'));
       assert.ok(!hot.ledger.jobs['l-old'] && hot.ledger.jobs['l-new']);
+    } finally { await gateway.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ⑦ (M1) ------------------------------------------------------------------------------------------------
+test('M1: a brand-new clientRequestId submit never re-parses the cold archive; an archived id replays idempotently', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'a2a-archive-index-'));
+  try {
+    const now = Date.now();
+    // Build a terminal job with an idempotency key, then plan it cold.
+    const ledger = new JobLedger(undefined, () => {});
+    const prepared = ledger.prepare({ ...submit, clientRequestId: 'archived-client' });
+    ledger.markDispatching(prepared.attempt.attemptId);
+    ledger.accept(prepared.attempt.attemptId, { taskId: 'run-archived' }, { executionStatus: 'completed', resultSummary: 'archived done' });
+    const plan = ledger.planColdArchive(iso(now + 365 * DAY), {});
+    assert.ok(plan.jobIds.includes(prepared.job.jobId));
+    assert.equal(Object.keys(plan.requests).length, 1, 'the archived payload carries the request key');
+
+    // A hot ledger with the job already cold and its request keys removed (only the archive holds them).
+    const hotLedger: LedgerState = { ...ledger.snapshot(), jobs: {}, attempts: {}, requests: {}, events: [] };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify({ version: 2, jobs: [], notices: [], ledger: hotLedger }), 'utf8');
+    // A > ARCHIVE_CACHE_MAX_BYTES (8 MB) archive: readArchive() never caches it, so every read re-parses and is observable.
+    const filler = 'x'.repeat(9 * 1024 * 1024);
+    writeFileSync(path.join(dir, 'gateway-archive.json'), JSON.stringify({
+      version: 1, jobs: [], notices: [], cancellations: {}, pptRuns: {}, reportRuns: {}, archivedAt: iso(now),
+      ledgerJobs: plan.jobs, ledgerAttempts: plan.attempts, ledgerEvents: plan.events, ledgerRequests: plan.requests, filler,
+    }), 'utf8');
+
+    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, coldRetentionDays: 365 }, { now: () => now });
+    try {
+      // The upgrade path rebuilt the small index from the big archive and persisted it.
+      assert.ok(existsSync(path.join(dir, 'gateway-archived-requests.json')), 'the small archived-request index is written');
+      // Count reads only from the submit path, after construction.
+      const internals = gateway as any;
+      let reads = 0; const realRead = internals.readArchive.bind(internals);
+      internals.readArchive = (...args: any[]) => { reads++; return realRead(...args); };
+
+      // A brand-new clientRequestId: replay() is called twice per fresh submit and must never read the archive.
+      assert.equal(gateway.ledger.replay({ ...submit, clientRequestId: 'brand-new-1' }), undefined);
+      assert.equal(gateway.ledger.replay({ ...submit, clientRequestId: 'brand-new-1' }), undefined);
+      assert.equal(reads, 0, 'a fresh submit path triggers 0 gateway-archive.json reads/parses');
+
+      // A real archived clientRequestId: idempotent original job/attempt, reading the archive on demand only then.
+      const replay = gateway.ledger.replay({ ...submit, clientRequestId: 'archived-client' });
+      assert.equal(replay?.idempotent, true);
+      assert.equal(replay?.job.jobId, prepared.job.jobId);
+      assert.equal(replay?.attempt.attemptId, prepared.attempt.attemptId);
+      assert.ok(reads >= 1, 'a real archived-key hit reads the archive on demand');
+      // Same clientRequestId with a different digest still conflicts (detected from the O(1) index alone).
+      assert.throws(() => gateway.ledger.replay({ ...submit, input: { prompt: 'DIFFERENT' }, clientRequestId: 'archived-client' }), /conflicts/);
+    } finally { await gateway.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ⑧ (M2) ------------------------------------------------------------------------------------------------
+test('M2: cancelExecution persists the cancellation record to disk before contacting a backend', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'a2a-cancel-flush-'));
+  const stateFile = path.join(dir, 'gateway.json');
+  try {
+    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
+    const internals = gateway as any;
+    clearInterval(internals.timer);
+    try {
+      gateway.flush();
+      const prepared = gateway.ledger.prepare({ originSessionId: 'sess', targetSnapshot: { targetId: 't', provider: 'a2a' }, input: { prompt: 'work' } });
+      gateway.ledger.markDispatching(prepared.attempt.attemptId);
+      gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'run-1' }, { executionStatus: 'working' });
+      internals.state.jobs.push({ remote: 'r', originSessionId: 'sess', taskId: 'task-1', contextId: 'c', cwd: '/w',
+        ledgerJobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId,
+        task: { id: 'task-1', contextId: 'c', status: { state: 'TASK_STATE_WORKING' } }, checkedAt: iso(Date.now()) });
+      gateway.flush();
+
+      // Replace the remote-contacting reconcile step with an inspector: it captures what was already on disk
+      // at the exact moment cancelExecution would begin contacting the backend.
+      let diskAtBackendContact: any; let reachedBackend = false;
+      internals.reconcileCancellation = async () => { reachedBackend = true; diskAtBackendContact = JSON.parse(readFileSync(stateFile, 'utf8')); };
+
+      await gateway.invoke('execution_cancel', { originSessionId: 'sess', jobId: prepared.job.jobId });
+      assert.equal(reachedBackend, true, 'cancelExecution reached the reconcile/backend step');
+      assert.ok(diskAtBackendContact.executionCancellations[prepared.attempt.attemptId], 'the cancellation record is durable before backend contact');
+      assert.ok(diskAtBackendContact.ledger.attempts[prepared.attempt.attemptId]?.cancellationRequestedAt, 'the ledger cancellation intent is durable before backend contact');
+    } finally { await gateway.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ⑨ (M3) ------------------------------------------------------------------------------------------------
+test('M3: attachSubscriptions rolls memory back and rethrows when the write fails', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'a2a-sub-rollback-'));
+  try {
+    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
+    const internals = gateway as any;
+    clearInterval(internals.timer);
+    try {
+      const prepared = gateway.ledger.prepare({ originSessionId: 'sess', targetSnapshot: { targetId: 't', provider: 'a2a' }, input: { prompt: 'work' } });
+      const before = JSON.parse(JSON.stringify(internals.state.subscriptions ?? []));
+      const realFlush = gateway.flush.bind(gateway);
+      // Simulate a storage failure: the synchronous flush throws, so the delayed-save dead code becomes live.
+      internals.flush = () => { throw new Error('disk full'); };
+      await assert.rejects(
+        gateway.invoke('notification_subscribe', { originSessionId: 'sess', scope: 'job', jobId: prepared.job.jobId,
+          target: { originSessionId: 'subscriber-origin' }, role: 'observer' }),
+        /disk full/,
+      );
+      internals.flush = realFlush;
+      assert.deepEqual(internals.state.subscriptions ?? [], before, 'subscriptions roll back to the previous value after a failed write');
+    } finally { await gateway.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ⑩ (S5) ------------------------------------------------------------------------------------------------
+test('S5: a coalesced save auto-flushes to disk within the save window with no manual flush', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'a2a-autosave-'));
+  const stateFile = path.join(dir, 'gateway.json');
+  try {
+    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
+    const internals = gateway as any;
+    clearInterval(internals.timer);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 20)); // let the constructor's initial reconcile settle
+      gateway.flush();
+      const before = statSync(stateFile).ino;
+      const prepared = gateway.ledger.prepare({ originSessionId: 'sess', targetSnapshot: { targetId: 't', provider: 'a2a' }, input: { prompt: 'work' } });
+      // No manual flush: the coalescing timer (SAVE_COALESCE_MS = 200) must persist the dirty state on its own.
+      await new Promise(resolve => setTimeout(resolve, 320));
+      assert.notEqual(statSync(stateFile).ino, before, 'the coalescing timer rewrote gateway.json (new inode)');
+      const persisted = JSON.parse(readFileSync(stateFile, 'utf8'));
+      assert.ok(persisted.ledger.jobs[prepared.job.jobId], 'the prepared job is durably persisted without a manual flush');
+    } finally { await gateway.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ⑪ (S4) ------------------------------------------------------------------------------------------------
+test('S4: an active cancellation protects the wrapper job through its ledgerJobId, even before targets are populated', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'a2a-cancel-protect-'));
+  try {
+    const now = Date.now(), old = iso(now - 10 * DAY), stateFile = path.join(dir, 'gateway.json');
+    writeFileSync(stateFile, JSON.stringify({
+      version: 2, notices: [],
+      jobs: [{ remote: 'test-remote', originSessionId: 'sess-old', taskId: 'task-old', contextId: 'ctx-old', cwd: '/w',
+        ledgerJobId: 'job-old',
+        task: { id: 'task-old', status: { state: 'TASK_STATE_COMPLETED' } }, checkedAt: old, closedAt: old }],
+      // A pending cancellation that has not yet populated `targets` (the window cancelExecution's flush closes).
+      executionCancellations: { 'att-old': { jobId: 'job-old', attemptId: 'att-old', originSessionId: 'sess-old', cascade: false,
+        requestedAt: iso(now - 1000), status: 'pending', targets: [], diagnostics: [] } },
+      ledger: { version: 1, sourceId: 'src-s4', jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1,
+        acceptances: {}, tickets: {}, handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [] },
+    }), 'utf8');
+    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
+    try {
+      const hot = JSON.parse(readFileSync(stateFile, 'utf8'));
+      assert.ok(hot.jobs.some((j: any) => j.taskId === 'task-old'), 'the wrapper job of an active cancellation stays hot');
+      const archiveFile = path.join(dir, 'gateway-archive.json');
+      assert.ok(!existsSync(archiveFile) || !JSON.parse(readFileSync(archiveFile, 'utf8')).jobs.some((j: any) => j.taskId === 'task-old'),
+        'the wrapper job is not archived while its cancellation is active');
     } finally { await gateway.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

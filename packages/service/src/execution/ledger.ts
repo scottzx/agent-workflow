@@ -160,8 +160,8 @@ const clone = <T>(value: T): T => structuredClone(value);
 /** Own-property test: prototype names such as `constructor` must never masquerade as stored records. */
 const owns = (record: Record<string, unknown> | undefined, key: string): boolean => record !== undefined && Object.hasOwn(record, key);
 const now = () => new Date().toISOString();
-/** The newest of a record's activity timestamps, in epoch ms (0 when none is set). */
-const latestMs = (...values: Array<string | null | undefined>): number =>
+/** The newest of a record's activity timestamps, in epoch ms (0 when none is set). Shared by the gateway and ledger. */
+export const latestTimestampMs = (...values: Array<string | null | undefined>): number =>
   values.reduce((max, value) => { const t = value ? Date.parse(value) : NaN; return Number.isFinite(t) && t > max ? t : max; }, 0);
 const resultContent = (result: LedgerResult) => canonical({ resultSummary: result.resultSummary,
   structuredResultRef: result.structuredResultRef, artifactLinks: result.artifactLinks, resultArtifacts: result.resultArtifacts ?? [] });
@@ -197,6 +197,8 @@ export class JobLedger {
   private state: LedgerState;
   /** Cold terminal records (jobs/attempts/events) archived elsewhere; queried read-only for historical lookups. */
   private archiveSource?: () => ArchivedLedgerRecords | undefined;
+  /** O(1) in-memory index of archived idempotency keys, supplied by the gateway so a hot miss never re-parses the archive. */
+  private archivedRequestLookup?: (requestKey: string) => RequestRecord | undefined;
   constructor(initial: LedgerState | undefined, private readonly persist: (next: LedgerState) => void) {
     if (initial) {
       if (initial.version !== 1 || !initial.sourceId || !initial.jobs || !initial.attempts || !initial.requests || !Array.isArray(initial.events)
@@ -217,6 +219,12 @@ export class JobLedger {
   readonlyState(): LedgerState { return this.state; }
   /** The gateway supplies the archived terminal records so historical reads can pass through to cold storage. */
   setArchivedLedgerSource(read: () => ArchivedLedgerRecords | undefined): void { this.archiveSource = read; }
+  /**
+   * The gateway supplies an O(1) in-memory index of archived idempotency keys. When present, a `replay()` hot
+   * miss consults only this index instead of the (potentially tens-of-MB) archive file, so a brand-new
+   * `clientRequestId` submit never pays for a full archive re-parse. Only a real hit dereferences the archive.
+   */
+  setArchivedRequestLookup(lookup: (requestKey: string) => RequestRecord | undefined): void { this.archivedRequestLookup = lookup; }
   private archivedRecords(): ArchivedLedgerRecords | undefined { try { return this.archiveSource?.(); } catch { return undefined; } }
   private hotJob(jobId: string): LedgerJob | undefined { return Object.hasOwn(this.state.jobs, jobId) ? this.state.jobs[jobId] : undefined; }
   private hotAttempt(attemptId: string): LedgerAttempt | undefined { return Object.hasOwn(this.state.attempts, attemptId) ? this.state.attempts[attemptId] : undefined; }
@@ -339,9 +347,12 @@ export class JobLedger {
   /** Read-only idempotency check before resolving current target configuration or contacting a Provider. */
   replay(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: true } | undefined {
     const { digest, requestKey } = this.requestIdentity(input);
-    // A request key may itself have moved cold with its job; fall back to the archive so an old
-    // clientRequestId still replays idempotently instead of creating a duplicate task.
-    const existing = requestKey ? (this.state.requests[requestKey] ?? this.archivedRequest(requestKey)) : undefined;
+    // A request key may itself have moved cold with its job. When the gateway supplies an O(1) in-memory
+    // index, consult only that on a hot miss (no archive re-parse for every new submit); otherwise fall
+    // back to the archive source for direct ledger users. A real hit is the only path that reads the archive.
+    const existing = requestKey
+      ? (this.state.requests[requestKey] ?? (this.archivedRequestLookup ? this.archivedRequestLookup(requestKey) : this.archivedRequest(requestKey)))
+      : undefined;
     if (existing) {
       if (existing.digest !== digest) throw new Error('clientRequestId conflicts with an existing request');
       const job = this.state.jobs[existing.jobId] ?? this.archivedJob(existing.jobId);
@@ -613,7 +624,14 @@ export class JobLedger {
   }
   /** A process request changed. The request itself is stored by the gateway; this puts it on the job's timeline. */
   processEvent(jobId: string, attemptId: string, type: string, data: unknown): void {
-    this.mutate(state => { this.event(state, state.jobs[jobId]!, attemptId, type, data); });
+    this.mutate(state => {
+      // The job may already have moved cold: pull it (with its attempts/events) back hot instead of
+      // dereferencing a missing record and throwing a bare TypeError on `job.jobVersion++`.
+      this.rehydrateInto(state, jobId);
+      const job = Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
+      if (!job) throw new Error('Job not found');
+      this.event(state, job, attemptId, type, data);
+    });
   }
   /** The originator waits on the job again, so it is no longer listed as abandoned. */
   rewatch(originSessionId: string, jobId: string): LedgerAttempt {
@@ -860,7 +878,7 @@ export class JobLedger {
     const protectedIds = new Set<string>(options.protectedJobIds ?? []);
     const lastActivityMs = (job: LedgerJob): number => {
       const attempt = this.state.attempts[job.currentAttemptId];
-      return latestMs(job.updatedAt, attempt?.checkedAt, attempt?.updatedAt);
+      return latestTimestampMs(job.updatedAt, attempt?.checkedAt, attempt?.updatedAt);
     };
     const eligible = (job: LedgerJob): boolean => {
       if (!terminal.has(job.executionStatus)) return false;
