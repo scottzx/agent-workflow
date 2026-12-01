@@ -17,7 +17,21 @@ import type { McpServer, NewSessionRequest, SessionUpdate, RequestPermissionRequ
 import { RequestError } from '@agentclientprotocol/sdk';
 import { connect, object, type JsonObject } from './transport.js';
 import { State, hasActiveWriter, type Binding } from './state.js';
-import { compactRemoteTool, mergeTool, shouldEmitToolUpdate, type RemoteTool } from './tool-events.js';
+import {
+  compactRemoteTool,
+  extractQuestionItems,
+  extractTodosFromPlan,
+  extractTodosFromTool,
+  formatQuestionAnswersForPrompt,
+  isAskQuestionTool,
+  mergeTool,
+  shouldEmitToolUpdate,
+  type NormalizedQuestion,
+  type QuestionAnswerItem,
+  type RemoteTool,
+  type TodoItem,
+} from './tool-events.js';
+import { AcpSubagentMirror } from './subagent-mirror.js';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRestore, requestWhenAdmitted } from './process-admission.js';
@@ -653,16 +667,113 @@ export class AcpAdapter implements LlmAdapter {
   private questionsOf(p: JsonObject): ProcessQuestionInput[] {
     return (Array.isArray(p.questions) ? p.questions : []).map((value, i) => {
       const q = object(value);
-      return { id: String(i), question: String(q.question ?? ''), header: typeof q.header === 'string' ? q.header : undefined,
-        options: Array.isArray(q.options) ? q.options.map(item => { const o = object(item); return { label: String(o.label), description: typeof o.description === 'string' ? o.description : undefined }; }) : undefined,
-        multiSelect: q.multiSelect === true };
+      const id = typeof q.id === 'string' && q.id.trim() !== '' ? q.id.trim() : String(i);
+      const options = Array.isArray(q.options)
+        ? q.options
+          .map(item => {
+            if (typeof item === 'string') {
+              const label = item.trim();
+              return label ? { label } : undefined;
+            }
+            const o = object(item);
+            const label = typeof o.label === 'string' ? o.label.trim() : '';
+            if (!label) return undefined;
+            return { label, ...(typeof o.description === 'string' && o.description.trim() ? { description: o.description } : {}) };
+          })
+          .filter((opt): opt is { label: string; description?: string } => opt !== undefined)
+        : undefined;
+      return {
+        id,
+        question: String(q.question ?? ''),
+        ...(typeof q.header === 'string' && q.header.trim() ? { header: q.header } : {}),
+        ...(options && options.length > 0 ? { options } : {}),
+        multiSelect: q.multiSelect === true || q.is_multi_select === true,
+      };
     });
   }
   private async askQuestions(agent: Agent, questions: ProcessQuestionInput[], signal: AbortSignal): Promise<JsonObject> {
     try {
       const result = await this.ctx.userQuestions.ask({ agent, questions, signal });
-      return { outcome: 'accepted', answers: Object.fromEntries(result.answers.map(a => [questions[Number(a.id)].question, a.custom || (a.selected.length === 1 ? a.selected[0] : a.selected)])) };
-    } catch (error) { if (signal.aborted) return { outcome: 'cancelled' }; throw error; }
+      const answers = Object.fromEntries(result.answers.map(a => {
+        const matched = questions.find(q => q.id === a.id) ?? questions[Number(a.id)];
+        const key = matched?.question ?? a.id;
+        return [key, a.custom || (a.selected.length === 1 ? a.selected[0] : a.selected)];
+      }));
+      const answerItems: QuestionAnswerItem[] = result.answers.map(a => ({
+        id: a.id,
+        selected: Array.isArray(a.selected) ? a.selected.map(String) : [],
+        ...(typeof a.custom === 'string' && a.custom !== '' ? { custom: a.custom } : {}),
+      }));
+      return { outcome: 'accepted', answers, answerItems };
+    } catch (error) {
+      const code = typeof (error as { code?: unknown } | null)?.code === 'string'
+        ? (error as { code: string }).code
+        : undefined;
+      if (signal.aborted || code === 'ASK_ABORTED') return { outcome: 'cancelled', errorCode: 'ASK_ABORTED' };
+      if (code === 'ASK_CANCELLED') return { outcome: 'cancelled', errorCode: 'ASK_CANCELLED' };
+      throw error;
+    }
+  }
+  private async collectInteractiveQuestionAnswers(
+    agent: Agent,
+    questions: NormalizedQuestion[],
+    signal: AbortSignal,
+  ): Promise<
+    | { outcome: 'accepted'; answerItems: QuestionAnswerItem[] }
+    | { outcome: 'cancelled'; errorCode: 'ASK_CANCELLED' | 'ASK_ABORTED' }
+    | { outcome: 'unavailable' }
+  > {
+    const hasLocalUi = typeof this.ctx.userQuestions?.ask === 'function';
+    const hasWorkbench = Boolean(this.processRequests && currentA2AExecution(agent.id));
+    if (!hasLocalUi && !hasWorkbench) return { outcome: 'unavailable' };
+    try {
+      const { value } = await this.withProcessRequest(agent, signal, {
+        kind: 'question',
+        body: questions,
+        questions,
+        local: askSignal => (hasLocalUi
+          ? this.askQuestions(agent, questions, askSignal)
+          : Promise.resolve({ outcome: 'unavailable' })),
+      });
+      if (value.outcome === 'unavailable') return { outcome: 'unavailable' };
+      if (value.outcome !== 'accepted') {
+        const errorCode = value.errorCode === 'ASK_ABORTED' || signal.aborted ? 'ASK_ABORTED' : 'ASK_CANCELLED';
+        return { outcome: 'cancelled', errorCode };
+      }
+      if (Array.isArray(value.answerItems)) {
+        const items: QuestionAnswerItem[] = value.answerItems
+          .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
+          .map(item => ({
+            id: String(item.id ?? ''),
+            selected: Array.isArray(item.selected) ? item.selected.map(String) : [],
+            ...(typeof item.custom === 'string' && item.custom !== '' ? { custom: item.custom } : {}),
+          }));
+        if (items.length > 0) return { outcome: 'accepted', answerItems: items };
+      }
+      const rawAnswers = typeof value.answers === 'object' && value.answers !== null
+        ? (value.answers as Record<string, unknown>)
+        : {};
+      const derived: QuestionAnswerItem[] = questions.map(q => {
+        const v = rawAnswers[q.question];
+        const selected = Array.isArray(v)
+          ? v.map(String).filter(s => s !== '')
+          : typeof v === 'string' && v !== ''
+            ? [v]
+            : [];
+        return { id: q.id, selected };
+      });
+      return { outcome: 'accepted', answerItems: derived };
+    } catch (error) {
+      const code = typeof (error as { code?: unknown } | null)?.code === 'string'
+        ? (error as { code: string }).code
+        : undefined;
+      if (signal.aborted || code === 'ASK_ABORTED') return { outcome: 'cancelled', errorCode: 'ASK_ABORTED' };
+      if (code === 'ASK_CANCELLED') return { outcome: 'cancelled', errorCode: 'ASK_CANCELLED' };
+      if (code === 'NO_PROVIDER' || code === 'CALLER_NOT_LIVE' || code === 'DELEGATED_CALLER') {
+        return { outcome: 'unavailable' };
+      }
+      return { outcome: 'unavailable' };
+    }
   }
   private async askPlan(agent: Agent, content: string, signal: AbortSignal): Promise<JsonObject> {
     try {
@@ -757,6 +868,21 @@ export class AcpAdapter implements LlmAdapter {
     const seen = new Set<number>();
     const tools = new Map<string, RemoteTool>();
     const emittedTools = new Map<string, RemoteTool>();
+    const answeredAskIds = new Set<string>();
+    const subagentMirror = new AcpSubagentMirror(this.ctx, agent, requestId);
+    let lastTodosJson = '';
+    const syncTodos = (todos: TodoItem[] | undefined) => {
+      if (!todos || todos.length === 0) return;
+      const serialized = JSON.stringify(todos);
+      if (serialized === lastTodosJson) return;
+      lastTodosJson = serialized;
+      try {
+        const session = agent.session as unknown as { append?: (type: string, data: unknown) => unknown } | undefined;
+        if (typeof session?.append === 'function') session.append('todo/write', { todos });
+      } catch {
+        // Ignore when the host session does not register the todo/write event.
+      }
+    };
     const boundary = this.ctx.sessionProjections.stateOf(agent.session, 'turnBoundary');
     const stepStart = boundary?.lastStepStartSeq == null ? undefined : agent.session.eventAt(boundary.lastStepStartSeq);
     const turn = boundary?.lastTurn ?? 0;
@@ -764,8 +890,23 @@ export class AcpAdapter implements LlmAdapter {
     let index = 0, current: 'text' | 'reasoning' | undefined, content = '', answer = '';
     let hasPhasedText = false, streamedFinalAnswer = false;
     let currentStream: AcpStream | undefined;
+    let activeRequestId = requestId;
+    let promptText = text;
+    let seqOffset = 0;
+    let maxEmittedSeq = 0;
+    let askRound = 0;
+    const MAX_ASK_ROUNDS = 10;
+    let mirrorOutcome: 'completed' | 'aborted' | 'error' = 'error';
     const acpStream = { turn, step, requestId };
     const endBlock = () => { if (current) { queue.push({ type: 'block-end', index, block: { type: current, text: content, acpStream: currentStream } as ContentBlock }); index++; current = undefined; currentStream = undefined; content = ''; } };
+    const emitToolSnapshot = (tool: RemoteTool, sequence: number) => {
+      endBlock();
+      if (sequence > maxEmittedSeq) maxEmittedSeq = sequence;
+      const block = { type: 'text' as const, text: '', acpTool: { turn, step, requestId, sequence, tool } };
+      queue.push({ type: 'block-start', index, blockType: 'text' });
+      queue.push({ type: 'block-end', index, block });
+      index++;
+    };
     const emit = (kind: 'text' | 'reasoning', text: string, identity: Pick<AcpStream, 'messagePhase' | 'messageId'> = {}) => {
       if (!text) return;
       const stream = { ...acpStream, ...identity };
@@ -784,12 +925,17 @@ export class AcpAdapter implements LlmAdapter {
     };
     const update = (u: SessionUpdate) => {
       const meta = u._meta?.['1agents'] as JsonObject | undefined;
-      if (meta?.turnId !== requestId) return;
+      if (meta?.turnId !== activeRequestId) return;
       if (typeof meta.sequence !== 'number' || !Number.isFinite(meta.sequence)) return;
       // Normalize negative zero so the recorded stream sequence is lossless JSON.
-      const sequence = Object.is(meta.sequence, -0) ? 0 : meta.sequence;
-      if (seen.has(sequence)) return;
-      seen.add(sequence);
+      const rawSequence = Object.is(meta.sequence, -0) ? 0 : meta.sequence;
+      if (seen.has(rawSequence)) return;
+      seen.add(rawSequence);
+      const sequence = seqOffset + rawSequence;
+      if (u.sessionUpdate === 'plan') {
+        syncTodos(extractTodosFromPlan(u));
+        return;
+      }
       if ((u.sessionUpdate === 'agent_message_chunk' || u.sessionUpdate === 'agent_thought_chunk')
         && u.content.type === 'text' && typeof u.content.text === 'string') {
         emit(u.sessionUpdate === 'agent_message_chunk' ? 'text' : 'reasoning', u.content.text, {
@@ -798,18 +944,18 @@ export class AcpAdapter implements LlmAdapter {
         });
       }
       else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+        if (answeredAskIds.has(u.toolCallId)) return;
+        if (subagentMirror.handleToolEvent(u, sequence)) return;
         const tool = mergeTool(tools.get(u.toolCallId), u);
         tools.set(u.toolCallId, tool);
+        syncTodos(extractTodosFromTool(tool));
+        subagentMirror.noteParentInvoke(tool);
         const compacted = compactRemoteTool(tool);
         if (!shouldEmitToolUpdate(emittedTools.get(u.toolCallId), compacted)) return;
         emittedTools.set(u.toolCallId, compacted);
         // Known stream records preserve plugin metadata across save/reload.
         // Empty text is inert; only the plugin projects it into remote Tool cards.
-        endBlock();
-        const block = { type: 'text' as const, text: '', acpTool: { turn, step, requestId, sequence, tool: compacted } };
-        queue.push({ type: 'block-start', index, blockType: 'text' });
-        queue.push({ type: 'block-end', index, block });
-        index++;
+        emitToolSnapshot(compacted, sequence);
       }
     };
     let active: Awaited<ReturnType<typeof connect>> | undefined;
@@ -861,16 +1007,69 @@ export class AcpAdapter implements LlmAdapter {
           }
           binding = this.state.get(agent.id)!;
           signal.throwIfAborted();
-          if (diagnosticId) await save(() => this.diagnostics!.submitted(diagnosticId!));
+          if (diagnosticId && askRound === 0) await save(() => this.diagnostics!.submitted(diagnosticId!));
           signal.throwIfAborted();
           requestSent = true;
-          const result = await active.rpc.request('session/prompt', { sessionId: binding.sessionId!, prompt: [{ type: 'text', text }],
-            _meta: { '1agents': { turnManaged: true, turnId: requestId, requestId } } }, { cancellationSignal: signal });
+          const result = await active.rpc.request('session/prompt', { sessionId: binding.sessionId!, prompt: [{ type: 'text', text: promptText }],
+            _meta: { '1agents': { turnManaged: true, turnId: activeRequestId, requestId: activeRequestId } } }, { cancellationSignal: signal });
           nativeConfirmed = true;
-          if (diagnosticId) await save(() => this.diagnostics!.confirmed(diagnosticId!));
+          if (diagnosticId && askRound === 0) await save(() => this.diagnostics!.confirmed(diagnosticId!));
           // A received terminal reply establishes the outcome even if the consumer
           // just aborted. Preserve cancellation without emitting any more chunks.
-          if (signal.aborted) throw cancelled(false, result.stopReason === 'cancelled' ? 'acp' : 'dsh');
+          if (signal.aborted) {
+            mirrorOutcome = 'aborted';
+            throw cancelled(false, result.stopReason === 'cancelled' ? 'acp' : 'dsh');
+          }
+          if (result.stopReason !== 'cancelled' && askRound < MAX_ASK_ROUNDS) {
+            const pendingAsk = [...tools.values()].reverse().find(
+              t => typeof t.toolCallId === 'string' && t.toolCallId !== ''
+                && isAskQuestionTool(t) && t.status !== 'completed' && t.status !== 'failed'
+                && !answeredAskIds.has(t.toolCallId),
+            );
+            const pendingAskId = pendingAsk?.toolCallId;
+            const pendingQuestions = pendingAsk ? extractQuestionItems(pendingAsk) : [];
+            if (pendingAsk && pendingAskId && pendingQuestions.length > 0) {
+              endBlock();
+              const collected = await this.collectInteractiveQuestionAnswers(agent, pendingQuestions, signal);
+              if (collected.outcome === 'accepted') {
+                const settledAsk = compactRemoteTool({
+                  ...pendingAsk,
+                  status: 'completed',
+                  content: [{ type: 'content', content: { type: 'text', text: JSON.stringify({ answers: collected.answerItems }) } }],
+                });
+                emittedTools.set(pendingAskId, settledAsk);
+                answeredAskIds.add(pendingAskId);
+                emitToolSnapshot(settledAsk, maxEmittedSeq + 1);
+                askRound += 1;
+                activeRequestId = `${requestId}:q${askRound}`;
+                promptText = formatQuestionAnswersForPrompt(pendingQuestions, collected.answerItems);
+                seqOffset = maxEmittedSeq + 10;
+                seen.clear();
+                tools.clear();
+                answer = '';
+                hasPhasedText = false;
+                streamedFinalAnswer = false;
+                requestSent = false;
+                nativeConfirmed = false;
+                attempt = -1;
+                continue;
+              }
+              if (collected.outcome === 'cancelled') {
+                const { content: _dropContent, ...pendingBase } = pendingAsk;
+                const cancelledAsk = compactRemoteTool({
+                  ...pendingBase,
+                  status: 'failed',
+                  rawOutput: { code: collected.errorCode },
+                });
+                emittedTools.set(pendingAskId, cancelledAsk);
+                emitToolSnapshot(cancelledAsk, maxEmittedSeq + 1);
+                if (signal.aborted) {
+                  mirrorOutcome = 'aborted';
+                  throw cancelled(false, 'dsh');
+                }
+              }
+            }
+          }
           const meta = result._meta?.['1agents'] as JsonObject | undefined;
           if (typeof meta?.finalAnswer === 'string' && (!answer || (hasPhasedText && !streamedFinalAnswer))) {
             emit('text', meta.finalAnswer, { messagePhase: 'final_answer' });
@@ -884,12 +1083,16 @@ export class AcpAdapter implements LlmAdapter {
             queue.push({ type: 'block-end', index, block });
             index++;
           }
-          if (result.stopReason === 'cancelled') throw cancelled(false, 'acp');
+          if (result.stopReason === 'cancelled') {
+            mirrorOutcome = 'aborted';
+            throw cancelled(false, 'acp');
+          }
+          mirrorOutcome = 'completed';
           queue.push({ type: 'finish', reason: result.stopReason === 'max_tokens' ? { kind: 'max-tokens' } : { kind: 'stop' } });
           return;
         } catch (error) {
           if (isLlmError(error)) throw error;
-          if (isCancellationRejection(error, signal)) { endBlock(); throw cancelled(requestSent); }
+          if (isCancellationRejection(error, signal)) { mirrorOutcome = 'aborted'; endBlock(); throw cancelled(requestSent); }
           // An idle-reaped session can detach right before session/prompt arrives.
           // requireSession rejects with -32001 before touching the agent, so re-attach once via session/load.
           const detachedSession = error instanceof RequestError && error.code === -32001
@@ -937,6 +1140,10 @@ export class AcpAdapter implements LlmAdapter {
       }
       throw failure instanceof Error && ownedFailures.has(failure) ? failure : publicFailure(toSafeError(failure, {
         origin: 'dsh', operationId: requestId, outcomeUnknown: requestSent && !nativeConfirmed }), requestId);
-    } finally { signal.removeEventListener('abort', cancel); this.output.delete(agent.id); }
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      this.output.delete(agent.id);
+      await subagentMirror.finishAll(mirrorOutcome);
+    }
   }
 }
