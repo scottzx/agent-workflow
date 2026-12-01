@@ -430,6 +430,71 @@ let idleReapTimer = null;
 let idleReapInFlight = null;
 let pressureEvictChain = Promise.resolve();
 
+// ------------------------------------------------------------------
+// De-identified lifecycle observability (idle-reap vs. capacity evict vs. resume-after-reap).
+// These counters and the bounded reason map let /health and logs distinguish a normal, controlled
+// reclaim from a service crash/restart without ever exposing a session id in aggregate output.
+// ------------------------------------------------------------------
+const lifecycleMetrics = {
+  idleReapCount: 0,
+  capacityEvictCount: 0,
+  resumeAfterReapCount: 0,
+  lastIdleReapAt: null,
+  lastResumeAfterReapAt: null,
+};
+const MAX_REAPED_SESSION_REASONS = 512;
+// sessionId -> reason ('idle_timeout' | 'capacity_evicted'). Bounded FIFO so a long-lived daemon
+// cannot grow it without limit; the oldest key is evicted once the cap is exceeded.
+const reapedSessionReasons = new Map();
+
+function recordReapedSessionReason(sessionId, reason) {
+  reapedSessionReasons.set(sessionId, reason);
+  while (reapedSessionReasons.size > MAX_REAPED_SESSION_REASONS) {
+    const oldest = reapedSessionReasons.keys().next().value;
+    reapedSessionReasons.delete(oldest);
+  }
+  if (reason === "capacity_evicted") lifecycleMetrics.capacityEvictCount += 1;
+  else lifecycleMetrics.idleReapCount += 1;
+  lifecycleMetrics.lastIdleReapAt = new Date().toISOString();
+}
+
+/**
+ * Consume the controlled-reclaim marker for a session that is being resumed. Returns the prior
+ * reason when this session was reclaimed (and clears it), otherwise null. Shared by the ensure_session
+ * resume path and unit tests so the resume-after-reap counter is exercised through real code.
+ */
+export function recordResumeAfterReap(sessionId) {
+  const priorReason = reapedSessionReasons.get(sessionId);
+  if (priorReason === undefined) return null;
+  reapedSessionReasons.delete(sessionId);
+  lifecycleMetrics.resumeAfterReapCount += 1;
+  lifecycleMetrics.lastResumeAfterReapAt = new Date().toISOString();
+  console.log(
+    `[acpx-server] Resuming session after controlled reclaim: ${sessionId} (source=agent_resume_after_reap, priorReason=${priorReason}, daemonRestart=false)`,
+  );
+  return priorReason;
+}
+
+/**
+ * Aggregate, de-identified lifecycle snapshot for /health. Contains only numbers and ISO timestamps
+ * plus the configured idle TTL — never a session id, prompt text or credential.
+ */
+export function getLifecycleMetrics() {
+  const configured = idleSessionTtlMs();
+  const idleTtlMs = Number.isFinite(configured) ? configured : DEFAULT_IDLE_SESSION_TTL_MS;
+  return { ...lifecycleMetrics, idleTtlMs };
+}
+
+/** Test-only: clear the lifecycle counters and the bounded reclaim-reason map. */
+export function resetLifecycleMetricsForTest() {
+  lifecycleMetrics.idleReapCount = 0;
+  lifecycleMetrics.capacityEvictCount = 0;
+  lifecycleMetrics.resumeAfterReapCount = 0;
+  lifecycleMetrics.lastIdleReapAt = null;
+  lifecycleMetrics.lastResumeAfterReapAt = null;
+  reapedSessionReasons.clear();
+}
+
 function touchSessionActivity(session) {
   if (session) session.lastActivityAt = Date.now();
 }
@@ -647,9 +712,22 @@ async function reclaimIdleSession(sessionId, { minIdleMs, reason, closeLabel }) 
     }
     sessionMcpServers.delete(session.handle?.sessionKey);
     reaped = true;
+    // Record the controlled-reclaim marker *before* notifying the client so a fast reconnect that
+    // arrives right after the event can still be recognized as resume-after-reap.
+    recordReapedSessionReason(sessionId, reason);
     if (owner && owner.readyState === 1) {
       try {
-        owner.send(JSON.stringify({ event: "session_closed", sessionId, reason }));
+        owner.send(
+          JSON.stringify({
+            event: "session_closed",
+            sessionId,
+            reason,
+            // Non-breaking additive fields so a client can tell a controlled reclaim (idle timeout /
+            // capacity eviction) apart from a service crash that also closes the session.
+            controlled: true,
+            source: reason === "capacity_evicted" ? "capacity_evict" : "idle_reap",
+          }),
+        );
       } catch {
         // ignore send errors on closed peer
       }
@@ -1867,6 +1945,11 @@ export async function dispatchCommand(ws, payload) {
             );
             return;
           }
+
+          // Distinguish a resume-after-controlled-reclaim from a daemon restart: when this session id
+          // was previously reclaimed by idle timeout or capacity eviction, consume the marker, bump the
+          // resume counter and log the prior reason (controlled reclaim, not a crash).
+          recordResumeAfterReap(sessionId);
 
           // Path normalization: resolve symlinks and absolute path
           let normalizedPath = workspacePath;

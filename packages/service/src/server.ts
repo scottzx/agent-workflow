@@ -14,7 +14,7 @@ import type { AddressInfo } from 'node:net';
 import { nodeIdentity } from '@1agents/dreammate-node';
 import { reportAndHoldRegistration } from '@1agents/dreammate-node/client';
 import { buildManifest, ACP_CAPABILITIES, DEFAULT_ACP_PORT, type Reachability } from './manifest.js';
-import { attachBridgeServer, activeSessions, sessionBackgroundTasks, collectBusyReasons, killAllManagedAgents } from './bridge.js';
+import { attachBridgeServer, activeSessions, sessionBackgroundTasks, collectBusyReasons, killAllManagedAgents, getLifecycleMetrics } from './bridge.js';
 
 export interface ServerOptions {
   port?: number;
@@ -66,6 +66,9 @@ export function createAcpServer(): {
               initializing: busy.initializing,
             },
             uptime: process.uptime(),
+            // De-identified lifecycle aggregation (idle-reap / capacity-evict / resume-after-reap
+            // counts and ISO timestamps only); never contains a session id or payload.
+            lifecycle: getLifecycleMetrics(),
           });
         }
 

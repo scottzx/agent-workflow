@@ -6,6 +6,12 @@ export interface DailyLogRotationOptions {
   retainDays?: number;
   prefix?: string;
   now?: () => Date;
+  /**
+   * Optional per-file byte cap. When a positive finite integer, a log that would exceed this size is
+   * rotated into a same-day numbered fragment (`<prefix>-<date>.1.log`, `.2.log`, ...) before writing,
+   * and the active `<prefix>-<date>.log` is reopened empty. `<= 0` / `undefined` keeps pure daily rotation.
+   */
+  maxBytes?: number;
 }
 
 export interface DailyLogRotationHandle {
@@ -17,6 +23,58 @@ export interface DailyLogRotationHandle {
 
 const DEFAULT_RETAIN_DAYS = 30;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/** Default per-file byte cap (50 MiB) used by the CLI when no explicit value is provided. */
+export const DEFAULT_LOG_MAX_BYTES = 50 * 1024 * 1024;
+/** Smallest per-file byte cap the CLI accepts for a positive value (0 still disables splitting). */
+export const MIN_LOG_MAX_BYTES = 1024;
+
+/**
+ * Strictly parse a byte-count value. Accepts only a non-negative decimal integer after trimming
+ * (so `"52428800"`, `"0"`, `" 1024 "` work) and rejects everything else with `null`:
+ * unit suffixes (`"50MiB"`), signs (`"-1"`), exponents (`"1e9"`), fractions (`"1.5"`), `"Infinity"`,
+ * empty/blank strings and non-strings. This replaces the tolerant `Number.parseInt` which silently
+ * collapsed `"50MiB"` to `50` and `"1e9"` to `1`, causing a 1-byte (or 50-byte) cap that shredded logs.
+ */
+export function parseByteCountStrict(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 0) return null;
+  return value;
+}
+
+export interface LogMaxBytesResolution {
+  maxBytes: number;
+  warning?: string;
+}
+
+/**
+ * Resolve the effective per-file byte cap from an already-parsed CLI value (from `parseByteCountStrict`,
+ * or `undefined` when the flag is absent) and the raw `ACP_LOG_MAX_BYTES` env string. The CLI flag wins.
+ * A present-but-invalid env value never collapses to a tiny number: it warns and falls back to the
+ * 50 MiB default. Only `0` (disable) or `>= MIN_LOG_MAX_BYTES` is accepted so a 1-byte cap can never
+ * shred the disk. An accepted-but-too-small CLI value throws (the CLI is fail-closed on bad flags).
+ */
+export function resolveLogMaxBytes(cliValue: number | undefined, envRaw: string | undefined): LogMaxBytesResolution {
+  if (cliValue !== undefined) {
+    if (!(Number.isSafeInteger(cliValue) && (cliValue === 0 || cliValue >= MIN_LOG_MAX_BYTES))) {
+      throw new Error(`Invalid log max bytes ${cliValue}; expected 0 or an integer >= ${MIN_LOG_MAX_BYTES}`);
+    }
+    return { maxBytes: cliValue };
+  }
+  const trimmed = typeof envRaw === 'string' ? envRaw.trim() : '';
+  if (trimmed === '') return { maxBytes: DEFAULT_LOG_MAX_BYTES };
+  const parsed = parseByteCountStrict(trimmed);
+  if (parsed === null || !(parsed === 0 || parsed >= MIN_LOG_MAX_BYTES)) {
+    return {
+      maxBytes: DEFAULT_LOG_MAX_BYTES,
+      warning: `Ignoring invalid ACP_LOG_MAX_BYTES=${JSON.stringify(envRaw)}; expected 0 or an integer >= ${MIN_LOG_MAX_BYTES}. Falling back to ${DEFAULT_LOG_MAX_BYTES} bytes (50 MiB).`,
+    };
+  }
+  return { maxBytes: parsed };
+}
 
 function formatLocalDate(date: Date): string {
   const year = String(date.getFullYear());
@@ -173,6 +231,10 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
       ? Math.floor(options.retainDays)
       : DEFAULT_RETAIN_DAYS;
   const now = options.now ?? (() => new Date());
+  const maxBytes =
+    typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? Math.floor(options.maxBytes)
+      : 0;
 
   const originalStdoutWrite = process.stdout.write.bind(process.stdout);
   const originalStderrWrite = process.stderr.write.bind(process.stderr);
@@ -191,7 +253,17 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
   let activeDate = '';
   let outFd: number | null = null;
   let errFd: number | null = null;
+  let outBytes = 0;
+  let errBytes = 0;
   let closed = false;
+
+  const fdSize = (fd: number): number => {
+    try {
+      return fs.fstatSync(fd).size;
+    } catch {
+      return 0;
+    }
+  };
 
   const openAppendFd = (filePath: string, label: string): number | null => {
     try {
@@ -213,6 +285,8 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
       activeDate = dateStr;
       outFd = null;
       errFd = null;
+      outBytes = 0;
+      errBytes = 0;
       closeFdQuietly(prevOut);
       closeFdQuietly(prevErr);
       return;
@@ -222,6 +296,8 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
     const errFile = `${prefix}-${dateStr}.err.log`;
     outFd = openAppendFd(path.join(logDir, outFile), 'stdout log');
     errFd = openAppendFd(path.join(logDir, errFile), 'stderr log');
+    outBytes = outFd !== null ? fdSize(outFd) : 0;
+    errBytes = errFd !== null ? fdSize(errFd) : 0;
     activeDate = dateStr;
 
     if (outFd !== null) updateSymlink(logDir, `${prefix}.log`, outFile);
@@ -252,10 +328,40 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
 
   openForDate(formatLocalDate(initialDate));
 
+  // Rotate a single channel into a same-day numbered fragment when the next write would exceed
+  // maxBytes. The `current > 0` guard means a single line larger than maxBytes is written once into
+  // an empty active file (no rotation, no infinite loop); a later write then triggers rotation.
+  const rotateBySize = (channel: 'stdout' | 'stderr', incomingLength: number): void => {
+    if (closed || maxBytes <= 0) return;
+    const current = channel === 'stdout' ? outBytes : errBytes;
+    if (!(current > 0 && current + incomingLength > maxBytes)) return;
+    const ext = channel === 'stdout' ? '.log' : '.err.log';
+    const label = channel === 'stdout' ? 'stdout log' : 'stderr log';
+    const activeFile = `${prefix}-${activeDate}${ext}`;
+    const linkName = channel === 'stdout' ? `${prefix}.log` : `${prefix}.err.log`;
+    closeFdQuietly(channel === 'stdout' ? outFd : errFd);
+    if (channel === 'stdout') outFd = null;
+    else errFd = null;
+    const archivePath = uniqueArchivePath(logDir, `${prefix}-${activeDate}`, ext);
+    try {
+      fs.renameSync(path.join(logDir, activeFile), archivePath);
+    } catch (error) {
+      warnFallback(`cannot rotate ${activeFile}`, error);
+    }
+    const newFd = openAppendFd(path.join(logDir, activeFile), label);
+    if (channel === 'stdout') {
+      outFd = newFd;
+      outBytes = newFd !== null ? fdSize(newFd) : 0;
+    } else {
+      errFd = newFd;
+      errBytes = newFd !== null ? fdSize(newFd) : 0;
+    }
+    if (newFd !== null) updateSymlink(logDir, linkName, activeFile);
+  };
+
   const writeChannel = (
+    channel: 'stdout' | 'stderr',
     label: string,
-    getFd: () => number | null,
-    clearFd: () => void,
     fallback: typeof originalStdoutWrite,
     chunk: string | Uint8Array,
     encodingOrCallback?: BufferEncoding | ((err?: Error | null) => void),
@@ -263,17 +369,22 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
   ): boolean => {
     const encoding = typeof encodingOrCallback === 'string' ? encodingOrCallback : undefined;
     const cb = typeof encodingOrCallback === 'function' ? encodingOrCallback : callback;
-    const fd = getFd();
+    const buffer = toBuffer(chunk, encoding);
+    rotateBySize(channel, buffer.length);
+    const fd = channel === 'stdout' ? outFd : errFd;
     if (fd === null) {
       return fallback(chunk, encodingOrCallback as never, callback as never);
     }
     try {
-      writeAllSync(fd, toBuffer(chunk, encoding));
+      writeAllSync(fd, buffer);
+      if (channel === 'stdout') outBytes += buffer.length;
+      else errBytes += buffer.length;
       cb?.(null);
       return true;
     } catch (error) {
       closeFdQuietly(fd);
-      clearFd();
+      if (channel === 'stdout') outFd = null;
+      else errFd = null;
       warnFallback(`write failed on ${label}`, error);
       return fallback(chunk, encodingOrCallback as never, callback as never);
     }
@@ -288,15 +399,7 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
       return originalStdoutWrite(chunk, encodingOrCallback as never, callback as never);
     }
     rotateIfNeeded();
-    return writeChannel(
-      'stdout log',
-      () => outFd,
-      () => { outFd = null; },
-      originalStdoutWrite,
-      chunk,
-      encodingOrCallback,
-      callback,
-    );
+    return writeChannel('stdout', 'stdout log', originalStdoutWrite, chunk, encodingOrCallback, callback);
   }) as typeof process.stdout.write;
 
   process.stderr.write = ((
@@ -308,15 +411,7 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
       return originalStderrWrite(chunk, encodingOrCallback as never, callback as never);
     }
     rotateIfNeeded();
-    return writeChannel(
-      'stderr log',
-      () => errFd,
-      () => { errFd = null; },
-      originalStderrWrite,
-      chunk,
-      encodingOrCallback,
-      callback,
-    );
+    return writeChannel('stderr', 'stderr log', originalStderrWrite, chunk, encodingOrCallback, callback);
   }) as typeof process.stderr.write;
 
   const closeSync = (): void => {
@@ -328,6 +423,8 @@ export function installDailyLogRotation(options: DailyLogRotationOptions): Daily
     const prevErr = errFd;
     outFd = null;
     errFd = null;
+    outBytes = 0;
+    errBytes = 0;
     closeFdQuietly(prevOut);
     closeFdQuietly(prevErr);
   };

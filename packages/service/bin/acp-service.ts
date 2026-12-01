@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import fs from 'node:fs';
+import { MIN_LOG_MAX_BYTES, parseByteCountStrict, resolveLogMaxBytes } from '../src/log-rotation.js';
 
 const require = createRequire(import.meta.url);
 const rawArgs = process.argv.slice(2);
@@ -40,6 +41,7 @@ function printServeHelp(binName: string) {
   --no-report             不向本机 node agent (36908) 报备
   --log-dir <dir>         启用按天日志轮转的目录（也可用 ACP_LOG_DIR）
   --log-retain-days <n>   日志保留天数，到期自动清理（默认: 30，也可用 ACP_LOG_RETAIN_DAYS）
+  --log-max-bytes <bytes> 单个日志文件体积上限，超出即当日分片（默认: 50MiB=52428800，0 关闭；也可用 ACP_LOG_MAX_BYTES）
   -h, --help              显示帮助信息
 `);
 }
@@ -82,6 +84,9 @@ function printUnifiedHelp(binName: string) {
   --skill <action>                        List, show, export or install bundled agent skills
   --port, -p <n>                          Server listen port (for serve, default: 36812)
   --host <ip>                             Server bind IP (for serve, default: 0.0.0.0)
+  --log-dir <dir>                         Enable daily log rotation into <dir> (or ACP_LOG_DIR)
+  --log-retain-days <n>                   Log retention days (default: 30, or ACP_LOG_RETAIN_DAYS)
+  --log-max-bytes <bytes>                 Per-file byte cap, splits same-day fragments (default: 50MiB, 0 disables; or ACP_LOG_MAX_BYTES)
   --no-report                             Do not report to local dreammate-node (36908)`;
 
   help = help.replace(/^Options:/m, serverOptions);
@@ -119,6 +124,7 @@ function parseServerArgs(args: string[]): {
   report?: boolean;
   logDir?: string;
   logRetainDays?: number;
+  logMaxBytes?: number;
 } {
   const options: {
     port?: number;
@@ -126,6 +132,7 @@ function parseServerArgs(args: string[]): {
     report?: boolean;
     logDir?: string;
     logRetainDays?: number;
+    logMaxBytes?: number;
   } = {};
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -141,6 +148,18 @@ function parseServerArgs(args: string[]): {
     } else if (arg === '--log-retain-days') {
       const val = args[++i];
       if (val) options.logRetainDays = Number.parseInt(val, 10);
+    } else if (arg === '--log-max-bytes') {
+      const val = args[++i];
+      // Strict integer parsing: never let `Number.parseInt` silently collapse "50MiB" -> 50 or
+      // "1e9" -> 1 (a 1-byte cap would shred the logs). Any non `^\d+$` value is fail-closed.
+      const parsed = parseByteCountStrict(val);
+      if (parsed === null) {
+        throw new Error(`Invalid --log-max-bytes value ${JSON.stringify(val)}; expected a non-negative integer number of bytes`);
+      }
+      if (!(parsed === 0 || parsed >= MIN_LOG_MAX_BYTES)) {
+        throw new Error(`--log-max-bytes must be 0 or at least ${MIN_LOG_MAX_BYTES} bytes; got ${parsed}`);
+      }
+      options.logMaxBytes = parsed;
     }
   }
   return options;
@@ -152,6 +171,7 @@ async function runServer(options: {
   report?: boolean;
   logDir?: string;
   logRetainDays?: number;
+  logMaxBytes?: number;
 }) {
   const logDir = options.logDir?.trim() || process.env.ACP_LOG_DIR?.trim();
   const envRetainRaw = process.env.ACP_LOG_RETAIN_DAYS?.trim();
@@ -160,8 +180,15 @@ async function runServer(options: {
 
   let logRotation: { closeSync: () => void; close: () => Promise<void> } | undefined;
   if (logDir) {
+    // Default 50 MiB per file; only when logDir is enabled. An explicit 0 (flag or env) disables
+    // byte-splitting and keeps pure daily rotation. The CLI flag was already strictly validated in
+    // parseServerArgs; the env var is validated here and an invalid value warns + falls back to the
+    // 50 MiB default instead of collapsing to a tiny (1-byte / 50-byte) cap.
+    const resolution = resolveLogMaxBytes(options.logMaxBytes, process.env.ACP_LOG_MAX_BYTES);
+    if (resolution.warning) console.warn(`[${invokedBin}] ${resolution.warning}`);
+    const maxBytes = resolution.maxBytes;
     const { installDailyLogRotation } = await import('../src/log-rotation.js');
-    logRotation = installDailyLogRotation({ logDir, retainDays });
+    logRotation = installDailyLogRotation({ logDir, retainDays, maxBytes });
     process.once('exit', () => {
       logRotation?.closeSync();
     });
@@ -292,4 +319,9 @@ async function main() {
   forwardToCli(rawArgs);
 }
 
-await main();
+// Fail-closed on argument/config errors (e.g. an invalid --log-max-bytes): print one clear line and
+// exit non-zero instead of leaking an unhandled-rejection stack trace.
+main().catch((error) => {
+  console.error(`[${invokedBin}] ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+});
