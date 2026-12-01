@@ -337,3 +337,21 @@ test('detectWorktreeGitGrants returns [] for a normal repository', () => {
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('M1: a forged <cwd>/.git file (gitdir: <ordinary external dir>) yields no worktree grants', () => {
+  const base = makeBase();
+  try {
+    const ws = join(base, 'ws');
+    const external = join(base, 'external');
+    mkdirSync(ws);
+    mkdirSync(external);
+    // A forged `.git` file points at an ordinary directory that is NOT
+    // `<repo>/.git/worktrees/<name>`. The strict structural check must reject it
+    // instead of turning `external` into an rw-granted worktree git dir.
+    writeFileSync(join(ws, '.git'), `gitdir: ${external}\n`);
+    assert.deepEqual(detectWorktreeGitGrants(ws), []);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+

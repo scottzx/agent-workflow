@@ -468,3 +468,92 @@ test('a host without the fence keeps A2A working, and requirePathFence fails clo
     (error) => error.code === 'PATH_FENCE_UNAVAILABLE',
   );
 });
+
+test('M1: a forged <cwd>/.git file cannot smuggle an external directory into the fence', async (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-a2a-forged-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const workspace = join(base, 'workspace');
+  const external = join(base, 'external');
+  mkdirSync(workspace);
+  mkdirSync(external);
+  // Forged `.git`: a plain file pointing at an ordinary external directory. The
+  // executor must NOT grant that directory (nor guess it as a protected root).
+  writeFileSync(join(workspace, '.git'), `gitdir: ${external}\n`);
+
+  const host = await mountFencedHost(t);
+  const backend = new DshA2ABackend(host.ctx);
+  const target = await backend.prepare({ cwd: workspace });
+  const session = host.sessions.get(target.sessionId);
+  const fence = resolveEffectiveSessionFence(host.ctx, session);
+
+  assert.equal(fence.boundary, 'strict');
+  assert.equal(
+    fence.extraRoots.some((root) => root.path === realpathSync(external)),
+    false,
+    'a forged gitdir must never enter fence.extraRoots',
+  );
+  assert.equal(
+    fence.protectedProjectRoots.some((path) => path === realpathSync(external) || path === realpathSync(base)),
+    false,
+    'a forged gitdir must not add an unrelated protected project root',
+  );
+});
+
+test('S2: requirePathFence refuses before sessionController.create (no orphan session)', { skip: !gitAvailable }, async (t) => {
+  const repo = gitFixture(t);
+  const plain = createHost();
+  const sessions = installSessionController(plain);
+  plain.ctx.sessionController = sessions.controller;
+
+  await assert.rejects(
+    new DshA2ABackend(plain.ctx, undefined, undefined, { requirePathFence: true }).prepare({ cwd: repo.worktree }),
+    (error) => error.code === 'PATH_FENCE_UNAVAILABLE',
+  );
+  assert.equal(sessions.created.length, 0, 'no session may be created when the required fence is unavailable');
+});
+
+test('S3/S4/S5: reusing a session unions whitelists, adds no duplicate grants and preserves approval grants', { skip: !gitAvailable }, async (t) => {
+  const repo = gitFixture(t);
+  const host = await mountFencedHost(t);
+  const artifact = join(repo.base, 'artifact');
+  const approved = join(repo.base, 'approved');
+  for (const directory of [artifact, approved]) mkdirSync(directory);
+
+  const backend = new DshA2ABackend(host.ctx);
+  const target = await backend.prepare({ cwd: repo.worktree, preflight: { artifactSpace: artifact } });
+  const session = host.sessions.get(target.sessionId);
+  const grantEvents = () => session.events.filter((event) => event.type === 'oneagents/sandbox-roots');
+
+  const fence1 = resolveEffectiveSessionFence(host.ctx, session);
+  assert.ok(
+    fence1.allowedExtraRoots.map((path) => realpathSync(path)).includes(realpathSync(artifact)),
+    'the first prepare pre-approves the declared artifact space',
+  );
+  const firstCount = grantEvents().length;
+
+  // A human grants ro on `approved` (source: approval). The backend must never
+  // overwrite its source or upgrade its access from a later delegation grant.
+  host.ctx.pathFence.grantRoot(session, { path: approved, access: 'ro', source: 'approval' });
+  assert.equal(grantEvents().length, firstCount + 1, 'the approval adds exactly one grant event');
+  const afterApproval = grantEvents().length;
+
+  // Reuse #1: no preflight restated. The whitelist must be carried forward (never
+  // narrowed) and no duplicate sandbox-roots events may accumulate.
+  await backend.prepare({ sessionId: session.id });
+  assert.equal(grantEvents().length, afterApproval, 'reuse must not append duplicate oneagents/sandbox-roots events');
+  const fence2 = resolveEffectiveSessionFence(host.ctx, session);
+  assert.ok(
+    fence2.allowedExtraRoots.map((path) => realpathSync(path)).includes(realpathSync(artifact)),
+    'a continuation that omits preflight must not narrow the previous whitelist',
+  );
+  assert.ok(fence2.extraRoots.some((root) => root.path === realpathSync(artifact)), 'the existing task-dir grant persists');
+
+  // Reuse #2: re-declares `approved` as a task directory (rw delegation). The
+  // human approval must win: source stays 'approval' and access stays 'ro'.
+  await backend.prepare({ sessionId: session.id, preflight: { artifactSpace: approved } });
+  assert.equal(grantEvents().length, afterApproval, 'a grant already present as an approval is not re-appended');
+  const fence3 = resolveEffectiveSessionFence(host.ctx, session);
+  const approvedRoot = fence3.extraRoots.find((root) => root.path === realpathSync(approved));
+  assert.equal(approvedRoot?.source, 'approval', 'a human approval grant is preserved over a delegation grant');
+  assert.equal(approvedRoot?.access, 'ro', 'the backend must not upgrade an approval grant to rw');
+});

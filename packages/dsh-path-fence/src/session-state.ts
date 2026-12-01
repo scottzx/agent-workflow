@@ -10,7 +10,7 @@
  * @module @1agents/dsh-path-fence/session-state
  */
 import { sep } from 'node:path';
-import { canonicalizePath } from './roots.js';
+import { assertSafeExtraRoot, canonicalizePath } from './roots.js';
 import type { FenceRoot, PathBoundary, PathFenceState, SandboxRootsEvent, PathBoundaryEvent, RootSource, BoundarySource } from './types.js';
 
 /** The projection key the folded state is published under. */
@@ -138,14 +138,27 @@ export function foldPathFenceEvents(events: readonly SessionEventLike[]): PathFe
   return state;
 }
 
-/** Append one grant event. The path is canonicalized before it is logged. */
+/**
+ * Append one grant event. The path is canonicalized and validated against the
+ * high-risk host blacklist before it is logged.
+ *
+ * `appendGrant` is the single write path behind {@link PathFenceService.grantRoot},
+ * so every grant — delegation, worktree, approval or user — is forced through
+ * {@link assertSafeExtraRoot} here. A legitimate linked-worktree
+ * `.git/worktrees/<name>` (and the shared `.git/{objects,refs,info,HEAD,config,
+ * packed-refs}`) is not blacklisted and stays grantable; any grant of `$HOME`,
+ * `/Users`, `~/.ssh`, `~/.dsh`, a system directory, etc. throws `PATH_UNSAFE`.
+ *
+ * @throws {PathFenceError} `PATH_UNSAFE` when the target is a protected host path.
+ */
 export function appendGrant(
   session: SessionLike,
   root: { path: string; access: 'ro' | 'rw'; reason?: string; source?: RootSource; grantedBy?: string },
 ): void {
+  const canonical = assertSafeExtraRoot(root.path);
   const data: SandboxRootsEvent = {
     op: 'grant',
-    path: safeCanonical(root.path),
+    path: canonical,
     access: root.access,
     source: root.source ?? 'user',
   };
@@ -227,6 +240,17 @@ export class PathFenceService {
     if (session === undefined || session === null) return null;
     if (this.handle !== undefined) return this.handle.stateOf(session);
     return foldPathFenceEvents(session.events ?? []);
+  }
+
+  /**
+   * Alias of {@link resolveSessionFence} for the host-side structural caller.
+   *
+   * `DshA2ABackend.applyPathFence` reads the already-folded state of a reused
+   * session through `host.getSessionFence(session)` so a follow-up task that does
+   * not restate its preflight directories never silently narrows the fence.
+   */
+  getSessionFence(session: SessionLike | undefined | null): PathFenceState | null {
+    return this.resolveSessionFence(session);
   }
 
   /** Grant one extra root to a session's future operations. */

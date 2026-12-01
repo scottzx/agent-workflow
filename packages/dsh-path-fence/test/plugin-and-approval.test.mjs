@@ -543,3 +543,38 @@ test('S2: apply_patch mixing an invalid path and an out-of-boundary path reports
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('M1: PathFenceService.grantRoot itself enforces assertSafeExtraRoot (PATH_UNSAFE for ~/.ssh)', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-fence-grant-'));
+  try {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+    const { ctx, service } = await setup();
+    const session = ctx.add(makeSession('grant-blacklist', { cwd: ws }));
+    service.setPathBoundary(session, { boundary: 'strict' });
+
+    // grantRoot is the single write path behind appendGrant, so the full blacklist
+    // must fire here — not only inside the 3A request_directory_access tool.
+    assert.throws(
+      () => service.grantRoot(session, { path: '~/.ssh', access: 'ro' }),
+      (error) => error.code === 'PATH_UNSAFE',
+      'grantRoot("~/.ssh") must throw PATH_UNSAFE',
+    );
+    assert.throws(
+      () => service.grantRoot(session, { path: '/etc', access: 'ro' }),
+      (error) => error.code === 'PATH_UNSAFE',
+      'grantRoot("/etc") must throw PATH_UNSAFE',
+    );
+
+    // A legitimate extra root still grants and folds into the session state.
+    const safe = join(base, 'safe');
+    mkdirSync(safe);
+    service.grantRoot(session, { path: safe, access: 'ro' });
+    assert.ok(
+      service.resolveSessionFence(session).extraRoots.some((root) => root.path === realpathSync(safe)),
+      'a non-sensitive directory stays grantable through grantRoot',
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

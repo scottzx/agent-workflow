@@ -5,7 +5,7 @@
  * @module @1agents/dsh-path-fence/roots
  */
 import { accessSync, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { PathFenceError } from './types.js';
 import type { AccessMode, FenceRoot, PathFencePolicy } from './types.js';
@@ -514,7 +514,16 @@ export function checkToolPathAccess(input: ToolPathAccessInput): ToolPathAccessR
  * `objects`, `refs`, `info`, `packed-refs`, `HEAD` and `config` get read-only
  * access. The main repository's working tree root is NEVER granted.
  *
- * @returns the grants, or `[]` when `cwd` is not a linked worktree.
+ * The `gitdir:` target is only trusted when it proves a genuine linked-worktree
+ * layout; otherwise a forged `.git` file (`gitdir: /Users/<user>/Documents`) would
+ * smuggle an arbitrary host directory into `rw`-granted `extraRoots`. The proof is:
+ * 1. the resolved git dir exists and is a directory;
+ * 2. it carries a `commondir` file whose resolved target is a real directory named
+ *    `.git` and contains a `HEAD` file;
+ * 3. the git dir sits exactly at `<commonDir>/worktrees/<single-segment>` and has
+ *    its own `HEAD` file.
+ *
+ * @returns the grants, or `[]` when `cwd` is not a genuine linked worktree.
  */
 export function detectWorktreeGitGrants(cwd: string): FenceRoot[] {
   const canonicalCwd = canonicalizePath(cwd);
@@ -532,23 +541,50 @@ export function detectWorktreeGitGrants(cwd: string): FenceRoot[] {
   if (match === null || match[1] === undefined) return [];
   const rawGitDir = match[1];
   const gitDirAbs = isAbsolute(rawGitDir) ? rawGitDir : resolve(canonicalCwd, rawGitDir);
+  // (1) The git dir must resolve to an existing directory.
   let realGitDir: string;
   try {
     realGitDir = realpathSync.native(gitDirAbs);
+    if (!statSync(realGitDir).isDirectory()) return [];
   } catch {
     return [];
   }
-  const grants: FenceRoot[] = [{ path: realGitDir, access: 'rw', source: 'worktree' }];
-
-  // The shared common dir: `<gitdir>/commondir` (relative to the gitdir) or `../..`.
-  let commonDir: string;
+  // (2) A linked worktree's git dir carries a `commondir` file that resolves to a
+  //     real `<repo>/.git` directory (basename `.git`, with a HEAD file). A forged
+  //     `gitdir: <ordinary dir>` fails here and yields no grant at all.
+  let commonDirRaw: string;
   try {
-    const raw = readFileSync(join(realGitDir, 'commondir'), 'utf8').trim();
-    commonDir = raw.length > 0 ? (isAbsolute(raw) ? raw : resolve(realGitDir, raw)) : resolve(realGitDir, '..', '..');
+    commonDirRaw = readFileSync(join(realGitDir, 'commondir'), 'utf8').trim();
   } catch {
-    commonDir = resolve(realGitDir, '..', '..');
+    return [];
   }
-  const realCommonDir = canonicalizeMaybe(commonDir);
+  if (commonDirRaw.length === 0) return [];
+  let realCommonDir: string;
+  try {
+    const commonDirAbs = isAbsolute(commonDirRaw) ? commonDirRaw : resolve(realGitDir, commonDirRaw);
+    realCommonDir = realpathSync.native(commonDirAbs);
+    if (!statSync(realCommonDir).isDirectory()) return [];
+  } catch {
+    return [];
+  }
+  if (basename(realCommonDir) !== '.git') return [];
+  try {
+    if (!statSync(join(realCommonDir, 'HEAD')).isFile()) return [];
+  } catch {
+    return [];
+  }
+  // (3) The git dir must be exactly `<commonDir>/worktrees/<single-segment>` and
+  //     carry its own HEAD. Anything else is not a linked worktree.
+  if (dirname(realGitDir) !== join(realCommonDir, 'worktrees')) return [];
+  const worktreeName = basename(realGitDir);
+  if (worktreeName === '' || worktreeName === '.' || worktreeName === '..' || worktreeName.includes(sep)) return [];
+  try {
+    if (!statSync(join(realGitDir, 'HEAD')).isFile()) return [];
+  } catch {
+    return [];
+  }
+
+  const grants: FenceRoot[] = [{ path: realGitDir, access: 'rw', source: 'worktree' }];
   for (const directory of ['objects', 'refs', 'info']) {
     grants.push({ path: join(realCommonDir, directory), access: 'ro', source: 'worktree' });
   }

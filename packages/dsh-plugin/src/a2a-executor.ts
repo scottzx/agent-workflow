@@ -1,7 +1,7 @@
 /** DSH session execution behind the shared A2A service's transport-independent backend. */
 import { realpathSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -193,6 +193,13 @@ export interface DshA2APathFenceOptions {
   allowedExtraRoots?: string[];
 }
 
+/** Minimal folded-fence snapshot the host can return for an existing session. */
+interface SessionFenceSnapshot {
+  extraRoots?: Array<{ path: string; access: 'ro' | 'rw'; source?: 'delegation' | 'worktree' | 'approval' | 'user' }>;
+  allowedExtraRoots?: string[];
+  protectedProjectRoots?: string[];
+}
+
 /** Structural subset of `@1agents/dsh-path-fence`'s `PathFenceService` the A2A backend needs. */
 interface PathFenceHost {
   setPathBoundary?(session: unknown, config: {
@@ -207,6 +214,7 @@ interface PathFenceHost {
     source?: 'delegation' | 'worktree' | 'approval' | 'user';
     reason?: string;
   }): unknown;
+  getSessionFence?(session: unknown): SessionFenceSnapshot | null | undefined;
 }
 
 /** Whether `child` equals `root` or lives underneath it (separator-aware, canonical inputs). */
@@ -243,10 +251,15 @@ function uniquePathEntries<T extends { path: string }>(entries: Iterable<T>): T[
  *
  * Defense in depth for grants this backend issues itself; the complete blacklist
  * (`assertSafeExtraRoot`) lives in `@1agents/dsh-path-fence`, which the embedded
- * package cannot import. Task directories additionally come from the A2A
- * preflight, which already confines them to cwd / platform temp / admitted roots.
+ * package cannot import, and is now also enforced inside `grantRoot` itself. Task
+ * directories additionally come from the A2A preflight, which already confines
+ * them to cwd / platform temp / admitted roots.
  */
-const UNGRANTABLE_HOST_ROOTS = [
+/** Ancestor rules: granting the path itself OR any ancestor is refused (`/`, `/Users`, `/root`). */
+const UNGRANTABLE_ANCESTOR_ROOTS = ['/', '/Users', '/root'];
+
+/** Subtree rules: granting the path itself OR any descendant is refused (system dirs / sockets). */
+const UNGRANTABLE_SUBTREE_ROOTS = [
   '/etc',
   '/System',
   '/Library',
@@ -266,19 +279,97 @@ const UNGRANTABLE_HOME_SUFFIXES = [
   '.kube',
   '.git-credentials',
   '.dsh',
+  join('.dsh', '.credentials.yaml'),
   join('.config', '1agents'),
   join('.config', 'gh'),
+  join('.config', 'gcloud'),
   join('Library', 'Keychains'),
 ];
+
+/**
+ * Every home spelling that must stay protected: the passwd-database home, the
+ * `os.homedir()` result and a rewritten `$HOME`. A process can rewrite `$HOME` to
+ * dodge a blacklist keyed only on the real home, so all are checked (mirrors
+ * `homeDirs()` in `@1agents/dsh-path-fence/src/roots.ts`).
+ */
+function homeDirectories(): string[] {
+  const raw: string[] = [];
+  try {
+    const passwdHome = userInfo().homedir;
+    if (typeof passwdHome === 'string' && passwdHome.length > 0) raw.push(passwdHome);
+  } catch {
+    // `os.userInfo()` can throw when there is no passwd entry.
+  }
+  try {
+    raw.push(homedir());
+  } catch {
+    // `os.homedir()` can throw when neither $HOME nor the passwd entry exists.
+  }
+  const fromEnv = process.env.HOME;
+  if (typeof fromEnv === 'string' && fromEnv.length > 0) raw.push(fromEnv);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of raw) {
+    if (dir.length === 0) continue;
+    const canonical = canonicalMaybe(dir);
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    out.push(canonical);
+  }
+  return out;
+}
+
+/** Whether `ancestor` is an ancestor directory of `target` (or the same directory). */
+function isAncestorOf(ancestor: string, target: string): boolean {
+  if (ancestor === target) return true;
+  if (ancestor === '/') return true;
+  return underOrEqual(target, ancestor);
+}
 
 /** Whether a resolved task directory is safe to grant (never `$HOME`, its ancestors, or a credential store). */
 function isGrantableExtraRoot(path: string): boolean {
   if (!isAbsolute(path)) return false;
-  const home = canonicalMaybe(homedir());
-  // `$HOME` itself and every ancestor of it (`/`, `/Users`, ...) stay ungrantable.
-  if (underOrEqual(home, path)) return false;
-  if (UNGRANTABLE_HOST_ROOTS.some((root) => underOrEqual(path, root))) return false;
-  return !UNGRANTABLE_HOME_SUFFIXES.some((suffix) => underOrEqual(path, join(home, suffix)));
+  const canonical = canonicalMaybe(path);
+  const homes = homeDirectories();
+  // Ancestor rules: `$HOME` itself and every ancestor of it (`/`, `/Users`, ...) stay ungrantable.
+  for (const home of homes) if (isAncestorOf(canonical, home)) return false;
+  for (const root of UNGRANTABLE_ANCESTOR_ROOTS) if (isAncestorOf(canonical, root)) return false;
+  // Subtree rules: refuse anything at or under a sensitive system root.
+  for (const root of UNGRANTABLE_SUBTREE_ROOTS) if (underOrEqual(canonical, root)) return false;
+  // Home-relative credentials: refuse anything at or under a sensitive leaf.
+  for (const home of homes) {
+    for (const suffix of UNGRANTABLE_HOME_SUFFIXES) {
+      if (underOrEqual(canonical, join(home, suffix))) return false;
+    }
+  }
+  return true;
+}
+
+/** Access ordering for "is the existing grant already at least this strong?" checks. */
+function accessRank(access: 'ro' | 'rw'): number {
+  return access === 'rw' ? 2 : 1;
+}
+
+/** Canonical dedupe key for a granted root path (matches {@link uniquePathEntries}). */
+function grantKey(path: string): string {
+  const canonical = canonicalMaybe(path);
+  return canonical.length > 1 && canonical.endsWith(sep) ? canonical.slice(0, -1) : canonical;
+}
+
+/** Index an existing session's roots by canonical key, so reuse can skip duplicates. */
+function indexRoots(roots: SessionFenceSnapshot['extraRoots']): Map<string, { access: 'ro' | 'rw'; source?: string }> {
+  const map = new Map<string, { access: 'ro' | 'rw'; source?: string }>();
+  for (const root of roots ?? []) {
+    if (root === null || typeof root !== 'object' || typeof root.path !== 'string') continue;
+    if (root.access !== 'ro' && root.access !== 'rw') continue;
+    map.set(grantKey(root.path), { access: root.access, source: root.source });
+  }
+  return map;
+}
+
+/** Whether an error is the path-fence blacklist refusal (`PATH_UNSAFE`). */
+function isPathUnsafeError(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && (error as { code?: unknown }).code === 'PATH_UNSAFE';
 }
 
 /** Linked-worktree facts derived from `<cwd>/.git`. */
@@ -297,27 +388,51 @@ interface GitWorktreeFacts {
  * carry that workspace package. `<cwd>/.git` is a file for a linked worktree; the
  * shared common dir's `objects`/`refs`/`info`/`packed-refs`/`HEAD`/`config` are
  * read-only, and the main working tree root is NEVER granted.
+ *
+ * The `gitdir:` target is only trusted when it proves the genuine linked-worktree
+ * layout; otherwise a forged `.git` file (`gitdir: /Users/<user>/Documents`) would
+ * turn an arbitrary host directory into an `rw`-granted worktree root. The proof
+ * matches {@link detectWorktreeGitGrants}: the git dir is a directory, its
+ * `commondir` resolves to a directory named `.git` containing a `HEAD` file, and
+ * the git dir is exactly `<commonDir>/worktrees/<single-segment>` with its own
+ * `HEAD`. A forged file yields NO grants and NO protected-root guess.
  */
 async function detectGitWorktree(cwd: string): Promise<GitWorktreeFacts> {
+  const isDirectory = async (path: string): Promise<boolean> => {
+    try { return (await stat(path)).isDirectory(); } catch { return false; }
+  };
+  const isFile = async (path: string): Promise<boolean> => {
+    try { return (await stat(path)).isFile(); } catch { return false; }
+  };
   try {
-    if (!(await stat(join(cwd, '.git'))).isFile()) return { grants: [] };
+    if (!(await isFile(join(cwd, '.git')))) return { grants: [] };
     const contents = await readFile(join(cwd, '.git'), 'utf8');
     const firstLine = contents.split(/\r?\n/, 1)[0] ?? '';
     const match = /^gitdir:\s*(.+?)\s*$/.exec(firstLine);
     if (match === null || match[1] === undefined) return { grants: [] };
     const rawGitDir = match[1];
     const gitDir = await realpath(isAbsolute(rawGitDir) ? rawGitDir : resolve(cwd, rawGitDir));
-    // The shared common dir: `<gitdir>/commondir` (relative to the gitdir) or `../..`.
-    let commonDir = await realpath(resolve(gitDir, '..', '..')).catch(() => resolve(gitDir, '..', '..'));
+    // (1) The git dir must resolve to an existing directory.
+    if (!(await isDirectory(gitDir))) return { grants: [] };
+    // (2) A linked worktree's `commondir` must resolve to a real `<repo>/.git` with a HEAD file.
+    let commonDirRaw: string;
     try {
-      const raw = (await readFile(join(gitDir, 'commondir'), 'utf8')).trim();
-      if (raw.length > 0) {
-        const absolute = isAbsolute(raw) ? raw : resolve(gitDir, raw);
-        commonDir = await realpath(absolute).catch(() => absolute);
-      }
+      commonDirRaw = (await readFile(join(gitDir, 'commondir'), 'utf8')).trim();
     } catch {
-      // A linked worktree without `commondir` shares `<gitdir>/../..`.
+      return { grants: [] };
     }
+    if (commonDirRaw.length === 0) return { grants: [] };
+    const commonDirCandidate = isAbsolute(commonDirRaw) ? commonDirRaw : resolve(gitDir, commonDirRaw);
+    const commonDir = await realpath(commonDirCandidate).catch(() => commonDirCandidate);
+    if (!(await isDirectory(commonDir))) return { grants: [] };
+    if (basename(commonDir) !== '.git') return { grants: [] };
+    if (!(await isFile(join(commonDir, 'HEAD')))) return { grants: [] };
+    // (3) The git dir must be exactly `<commonDir>/worktrees/<single-segment>` with its own HEAD.
+    if (dirname(gitDir) !== join(commonDir, 'worktrees')) return { grants: [] };
+    const worktreeName = basename(gitDir);
+    if (worktreeName === '' || worktreeName === '.' || worktreeName === '..' || worktreeName.includes(sep)) return { grants: [] };
+    if (!(await isFile(join(gitDir, 'HEAD')))) return { grants: [] };
+
     const grants: GitWorktreeFacts['grants'] = [
       { path: gitDir, access: 'rw', source: 'worktree', reason: 'linked worktree git directory' },
     ];
@@ -533,6 +648,9 @@ export class DshA2ABackend implements A2ABackend {
       const selected = await this.selectModel(input, input.sessionId as SessionId, signal, allowUnresolved);
       return { sessionId: input.sessionId, cwd, ...(agentPreset === undefined ? {} : { agentPreset }), preflight, ...selected };
     }
+    // A required fence must be provably mountable before any session is created,
+    // so a missing service never leaves a half-initialised orphan Session behind.
+    this.assertPathFenceMountedForCreate();
     // Reject an unknown model before a blank session is created for it.
     const allowUnresolved = input.provider === undefined ? false : await this.requireModel(input, agentPreset, signal);
     const created = await this.ctx.sessionController.create({
@@ -613,6 +731,66 @@ export class DshA2ABackend implements A2ABackend {
   }
 
   /**
+   * Fail closed BEFORE a session is created when `requirePathFence` is set but the
+   * host has not mounted a usable `pathFence` service. Reading `setPathBoundary` is
+   * wrapped exactly like {@link enforceSandbox}: a throwing proxy read means the
+   * service cannot be proven, which is `PATH_FENCE_UNAVAILABLE`. This runs before
+   * `sessionController.create()`, so a missing service never leaves a
+   * half-initialised orphan Session behind.
+   */
+  private assertPathFenceMountedForCreate(): void {
+    if (this.pathFenceOptions.requirePathFence !== true) return;
+    const host = this.pathFenceHost();
+    let setBoundary: PathFenceHost['setPathBoundary'];
+    try {
+      setBoundary = host?.setPathBoundary;
+    } catch (error) {
+      throw Object.assign(
+        sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH path-fence service cannot be read; refusing to start a task that requires the strict path boundary'),
+        { cause: error },
+      );
+    }
+    if (typeof setBoundary !== 'function') {
+      throw sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH host mounts no path-fence service; refusing to start a task that requires the strict path boundary');
+    }
+  }
+
+  /**
+   * Read the already-folded fence of a reused session, best-effort.
+   *
+   * `host.getSessionFence` is optional. A missing method, a `null` state (a
+   * brand-new session) or a throwing read is treated as "no existing state"; the
+   * merge only ever widens the whitelists, so a failed read falls back to the
+   * previous behaviour instead of aborting the task.
+   */
+  private readSessionFence(host: PathFenceHost | undefined, session: unknown): SessionFenceSnapshot {
+    if (host === undefined) return {};
+    let get: PathFenceHost['getSessionFence'];
+    try {
+      get = host.getSessionFence;
+    } catch {
+      return {};
+    }
+    if (typeof get !== 'function') return {};
+    try {
+      const snapshot = get.call(host, session);
+      if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') return {};
+      return snapshot;
+    } catch {
+      return {};
+    }
+  }
+
+  /** Record a declared directory the blacklist refuses, so the skip is never silent (S6). */
+  private warnPathFenceSkip(path: string, reason: string): void {
+    try {
+      console.warn(`[oneagents-acp] path-fence: ${reason}: ${JSON.stringify(path)}`);
+    } catch {
+      // Diagnostics must never break the fence.
+    }
+  }
+
+  /**
    * Apply the strict 1A + 2A path fence to one A2A session (new or reused).
    *
    * Writes `boundary: 'strict'` for exactly this session, protects the main
@@ -636,7 +814,18 @@ export class DshA2ABackend implements A2ABackend {
    */
   private async applyPathFence(input: A2APrepareInput, agent: Agent, cwd: string, preflight: A2APreflightReport): Promise<void> {
     const host = this.pathFenceHost();
-    const setBoundary = host?.setPathBoundary;
+    // The property read itself can throw on a real Cordis proxy; treat that exactly
+    // like `enforceSandbox`, wrapping it as PATH_FENCE_UNAVAILABLE rather than
+    // letting a bare proxy error escape.
+    let setBoundary: PathFenceHost['setPathBoundary'];
+    try {
+      setBoundary = host?.setPathBoundary;
+    } catch (error) {
+      throw Object.assign(
+        sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH path-fence service cannot be read; refusing to start a task that requires the strict path boundary'),
+        { cause: error },
+      );
+    }
     if (typeof setBoundary !== 'function') {
       if (this.pathFenceOptions.requirePathFence === true) {
         throw sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH host mounts no path-fence service; refusing to start a task that requires the strict path boundary');
@@ -644,18 +833,26 @@ export class DshA2ABackend implements A2ABackend {
       return;
     }
     const facts = await detectGitWorktree(cwd);
+    // A reused session keeps whatever an earlier turn already fenced: read the
+    // folded state so this round's whitelists are UNIONED with it. A continuation
+    // that does not restate its preflight directories must never silently narrow
+    // what the previous turn was allowed to reach.
+    const existing = this.readSessionFence(host, agent.session);
     // The workspace itself (or a subtree of it) is never "protected": that would
     // deny the task its own files. A configured ancestor stays protected — 2A
     // re-allows the readable roots after the deny, so the workspace survives.
     const protectedRoots = uniquePathEntries([
       ...(facts.mainWorktreeRoot === undefined ? [] : [{ path: facts.mainWorktreeRoot }]),
       ...(this.pathFenceOptions.protectedProjectRoots ?? []).map((path) => ({ path: canonicalMaybe(path) })),
+      ...(existing.protectedProjectRoots ?? []).map((path) => ({ path: canonicalMaybe(path) })),
     ])
       .map((entry) => entry.path)
       .filter((path) => !underOrEqual(path, cwd));
     // Declared task directories are pre-approved for non-escalating read-only 3A
     // requests; an admission allowlist should not require a human for plain reads.
+    // The previous turn's pre-approvals are carried forward too.
     const allowedExtraRoots = [...new Set([
+      ...(existing.allowedExtraRoots ?? []).map((path) => canonicalMaybe(path)),
       ...[preflight.jobDirectory, preflight.artifactSpace, preflight.rolePublication]
         .filter((path): path is string => typeof path === 'string'),
       ...(input.preflight?.allowedDirectories ?? []).map((path) => canonicalMaybe(path)),
@@ -672,9 +869,17 @@ export class DshA2ABackend implements A2ABackend {
     } catch (error) {
       throw Object.assign(sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH path-fence service refused the A2A strict boundary'), { cause: error });
     }
-    const grantRoot = host?.grantRoot;
+    let grantRoot: PathFenceHost['grantRoot'];
+    try {
+      grantRoot = host?.grantRoot;
+    } catch (error) {
+      throw Object.assign(
+        sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH path-fence service cannot be read; refusing to start a task that requires the strict path boundary'),
+        { cause: error },
+      );
+    }
     if (typeof grantRoot !== 'function') return;
-    const grants = uniquePathEntries([
+    const candidates = uniquePathEntries([
       ...facts.grants,
       ...[preflight.jobDirectory, preflight.artifactSpace, preflight.rolePublication]
         .filter((path): path is string => typeof path === 'string')
@@ -682,11 +887,28 @@ export class DshA2ABackend implements A2ABackend {
     ])
       // Roots already inside the workspace are writable by the boundary itself.
       .filter((entry) => !underOrEqual(entry.path, cwd))
-      .filter((entry) => isGrantableExtraRoot(entry.path))
       // A worktree `.git` grant legitimately lives under the protected main root;
       // every other grant must stay clear of it.
       .filter((entry) => entry.source === 'worktree' || !protectedRoots.some((root) => underOrEqual(entry.path, root)));
+    // Every grant also has to clear the host-path blacklist. A declared directory the
+    // blacklist refuses is logged, never silently dropped (S6).
+    const grants = candidates.filter((entry) => {
+      if (isGrantableExtraRoot(entry.path)) return true;
+      this.warnPathFenceSkip(entry.path, 'refused by the host-path blacklist before grant');
+      return false;
+    });
+    const existingRoots = indexRoots(existing.extraRoots);
     for (const entry of grants) {
+      const key = grantKey(entry.path);
+      const prior = existingRoots.get(key);
+      if (prior !== undefined) {
+        // A human 3A approval is authoritative: never overwrite its source or
+        // upgrade/downgrade its access from a delegation/worktree grant.
+        if (prior.source === 'approval') continue;
+        // Skip a grant the session already holds at sufficient access so re-running
+        // prepare() never piles duplicate `oneagents/sandbox-roots` events.
+        if (accessRank(prior.access) >= accessRank(entry.access)) continue;
+      }
       try {
         grantRoot.call(host, agent.session, {
           path: entry.path,
@@ -694,7 +916,16 @@ export class DshA2ABackend implements A2ABackend {
           source: entry.source,
           ...('reason' in entry && entry.reason !== undefined ? { reason: entry.reason } : {}),
         });
+        // Track it so a later duplicate candidate in this same round is skipped.
+        existingRoots.set(key, { access: entry.access, source: entry.source });
       } catch (error) {
+        // The service enforces the full blacklist (`assertSafeExtraRoot`). A
+        // PATH_UNSAFE refusal of a declared directory is recorded and skipped so
+        // the rest of the fence still applies; any other refusal is fail-closed.
+        if (isPathUnsafeError(error)) {
+          this.warnPathFenceSkip(entry.path, 'refused by the path-fence blacklist (PATH_UNSAFE)');
+          continue;
+        }
         throw Object.assign(
           sessionError('PATH_FENCE_UNAVAILABLE', `The DSH path-fence service refused the A2A grant for ${JSON.stringify(entry.path)}`),
           { cause: error },
