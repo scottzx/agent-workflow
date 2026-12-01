@@ -15,8 +15,19 @@ tests even when DeepSeek Harness is not linked.
 - **2A — OS sandbox enhancement** (`src/sandbox-provider.ts`, entry `./sandbox`):
   `buildSeatbeltProfile` (macOS SBPL, including strict read isolation with
   protected project roots and worktree `.git` minimal grants), `buildBwrapArgs`
-  and `buildLandlockGrants` (Linux, every writable root), and
-  `PathFenceSandboxProvider` implementing `ctx.sandbox.confine(argv, policy, signal)`.
+  (Linux, every writable root) and `PathFenceSandboxProvider` implementing
+  `ctx.sandbox.confine(argv, policy, signal)`. `confine` fails closed with
+  `SANDBOX_UNAVAILABLE` for `danger-full-access`/invalid modes and probes the
+  backend runner (`sandbox-exec`/`bwrap`) before building argv, so a missing
+  runner never reaches spawn. It honors `additionalWritableRoots`, returns real
+  `runnerFailureRules` (`sandbox-exec:` / `bwrap:` fatal signatures) and the
+  backend-specific `denialSignatures`.
+
+  **Known limitation:** the Linux `bwrap` backend does not reproduce Seatbelt's
+  strict protected-root read isolation, so under `strict` read isolation it
+  reports `enforcement: 'partial'` (macOS Seatbelt reports `'full'`).
+  `buildLandlockGrants` is an **auxiliary export**, NOT the default Linux
+  execution backend — it is not wired into `confine`'s argv.
 - **3A — dynamic `add-dir`** (`src/directory-tool.ts`): the
   `request_directory_access` tool with the escalation matrix (`rw` always needs a
   human; `ro` is non-escalating only inside `allowedExtraRoots`).

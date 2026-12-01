@@ -53,6 +53,7 @@ export const FILE_READ_TOOLS: ReadonlySet<string> = new Set([
   'read',
   'read_file',
   'view_file',
+  'read_image',
   'list',
   'list_dir',
   'glob',
@@ -60,6 +61,10 @@ export const FILE_READ_TOOLS: ReadonlySet<string> = new Set([
   'grep_search',
   'find_by_name',
   'stat',
+  'office_render',
+  'office_convert',
+  'office_recalculate',
+  'present',
 ]);
 
 /** Tools whose path arguments require WRITE access. */
@@ -72,6 +77,12 @@ export const FILE_WRITE_TOOLS: ReadonlySet<string> = new Set([
   'apply_patch',
   'delete_file',
 ]);
+
+/** Office tools that carry their source path in the `input` string argument. */
+export const OFFICE_TOOLS: ReadonlySet<string> = new Set(['office_render', 'office_convert', 'office_recalculate']);
+
+/** Patch tools whose `input` is a patch body to scan for file-operation paths. */
+export const PATCH_TOOLS: ReadonlySet<string> = new Set(['apply_patch']);
 
 /** Shell tools whose `workdir` / `cwd` must stay inside the readable boundary. */
 export const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'shell', 'pwsh']);
@@ -100,6 +111,50 @@ export function extractPathArguments(args: unknown): Array<{ field: string; valu
   for (const field of PATH_FIELD_NAMES) {
     const value = record[field];
     if (typeof value === 'string' && value.length > 0) found.push({ field, value });
+  }
+  return found;
+}
+
+/**
+ * Parse every file-operation path out of an `apply_patch` patch body:
+ * `*** Update File: <path>`, `*** Add File: <path>`, `*** Delete File: <path>`,
+ * and `*** Move to: <path>` (the move target of an update hunk).
+ */
+export function extractApplyPatchPaths(input: string): string[] {
+  const paths: string[] = [];
+  for (const line of input.split(/\r?\n/)) {
+    const match = /^\*\*\* (?:Update File|Add File|Delete File|Move to):[ \t]*(.+?)[ \t]*$/.exec(line);
+    if (match !== null && match[1] !== undefined && match[1].length > 0) paths.push(match[1]);
+  }
+  return paths;
+}
+
+/**
+ * Extract path-valued arguments for a specific tool, honoring tool-specific
+ * argument shapes: `files` (array of strings or `{ path }` objects, as `present`
+ * uses), office `input` paths, and `apply_patch` patch bodies. Non-path tools'
+ * plain `input` is never treated as a path.
+ */
+export function extractToolPathArguments(name: string, args: unknown): Array<{ field: string; value: string }> {
+  const found: Array<{ field: string; value: string }> = extractPathArguments(args);
+  if (args === null || typeof args !== 'object') return found;
+  const record = args as Record<string, unknown>;
+  const files = record.files;
+  if (Array.isArray(files)) {
+    files.forEach((entry, index) => {
+      if (typeof entry === 'string' && entry.length > 0) {
+        found.push({ field: `files[${index}]`, value: entry });
+      } else if (entry !== null && typeof entry === 'object') {
+        const path = (entry as Record<string, unknown>).path;
+        if (typeof path === 'string' && path.length > 0) found.push({ field: `files[${index}].path`, value: path });
+      }
+    });
+  }
+  if (OFFICE_TOOLS.has(name) && typeof record.input === 'string' && record.input.length > 0) {
+    found.push({ field: 'input', value: record.input });
+  }
+  if (PATCH_TOOLS.has(name) && typeof record.input === 'string') {
+    for (const path of extractApplyPatchPaths(record.input)) found.push({ field: 'input', value: path });
   }
   return found;
 }
@@ -151,8 +206,29 @@ export function evaluateToolFence(
     allowedExtraRoots: effective.allowedExtraRoots,
     protectedProjectRoots: effective.protectedProjectRoots,
   };
+  let pathArgs: Array<{ field: string; value: string }>;
+  try {
+    pathArgs = extractToolPathArguments(exec.name, exec.arguments);
+  } catch (error) {
+    // Parsing failure is fail-closed: never treat an unparseable path tool as safe.
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      kind: 'deny',
+      decision: 'deny',
+      reason: `Path boundary denied this ${kind} on tool "${exec.name}": could not parse its path arguments (${message}). ${TOOL_FENCE_GUIDANCE}`,
+    };
+  }
+  // `apply_patch` is allowed to span many files, so EVERY operation path must be
+  // verified; a patch whose paths cannot be parsed is refused, never silently run.
+  if (PATCH_TOOLS.has(exec.name) && pathArgs.length === 0) {
+    return {
+      kind: 'deny',
+      decision: 'deny',
+      reason: `Path boundary denied this write on tool "${exec.name}": the patch input contained no parseable file-operation path, so it cannot be verified. ${TOOL_FENCE_GUIDANCE}`,
+    };
+  }
   const reasons: string[] = [];
-  for (const { field, value } of extractPathArguments(exec.arguments)) {
+  for (const { field, value } of pathArgs) {
     const result = checkToolPathAccess({ requestedPath: value, cwd, kind, policy });
     if (!result.allowed) {
       reasons.push(`argument "${field}" (${JSON.stringify(value)}): ${result.reason}`);
@@ -178,7 +254,15 @@ export function createPreExecuteFence(
   };
 }
 
-/** Whether a failed tool result contains `[sandbox:` escalation bait toward `danger-full-access`. */
+/**
+ * Whether a failed tool result carries sandbox escalation bait.
+ *
+ * Matches the REAL DSH sandbox wording (`@deepseek-ai/dsh-sandbox/src/escalation.ts`):
+ * the `[sandbox:` denial marker (`… file access denied under <mode> mode]`) and
+ * the escalation hint (`… escalation available — retry this exact <subject> once
+ * with sandbox_permissions …`), as well as any explicit `danger-full-access`
+ * literal. Ordinary tool failures never match.
+ */
 export function isDangerFullAccessInducement(result: ToolExecutionResultLike): boolean {
   if (result === null || typeof result !== 'object') return false;
   const parts: string[] = [];
@@ -189,7 +273,13 @@ export function isDangerFullAccessInducement(result: ToolExecutionResultLike): b
   }
   if (typeof result.error?.message === 'string') parts.push(result.error.message);
   const text = parts.join('\n');
-  return text.includes('[sandbox:') && text.includes('danger-full-access');
+  if (text.includes('danger-full-access')) return true;
+  if (!text.includes('[sandbox:')) return false;
+  return (
+    /escalation available/i.test(text)
+    || /sandbox_permissions/i.test(text)
+    || /file access denied/i.test(text)
+  );
 }
 
 /** The corrective guidance replacing escalation bait. */

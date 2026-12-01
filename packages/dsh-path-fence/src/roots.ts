@@ -4,11 +4,14 @@
  *
  * @module @1agents/dsh-path-fence/roots
  */
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { homedir, tmpdir } from 'node:os';
+import { accessSync, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { PathFenceError } from './types.js';
 import type { AccessMode, FenceRoot, PathFencePolicy } from './types.js';
+
+/** Maximum symbolic-link expansions while resolving one path (POSIX `SYMLOOP_MAX` class guard). */
+const MAX_SYMLINK_HOPS = 40;
 
 /** Reject any path carrying a NUL byte (all filesystem APIs truncate there). */
 function assertNoNul(path: string, label = 'path'): void {
@@ -20,11 +23,31 @@ function assertNoNul(path: string, label = 'path'): void {
   }
 }
 
-/** The effective home directory, honoring an explicit HOME override. */
-function homeDir(): string {
+/**
+ * Every home directory that must stay protected.
+ *
+ * `os.homedir()` is authoritative, but a process can rewrite `$HOME` to dodge a
+ * blacklist keyed only on the real home (or vice versa). We therefore protect
+ * BOTH so neither spelling can be smuggled past {@link assertSafeExtraRoot}.
+ */
+function homeDirs(): string[] {
+  const raw: string[] = [];
+  // The passwd-database home is independent of $HOME, so a rewritten $HOME cannot
+  // hide the real home from this blacklist.
+  try {
+    const passwdHome = userInfo().homedir;
+    if (typeof passwdHome === 'string' && passwdHome.length > 0) raw.push(passwdHome);
+  } catch {
+    // `os.userInfo()` can throw when there is no passwd entry.
+  }
+  try {
+    raw.push(homedir());
+  } catch {
+    // `os.homedir()` can throw when neither $HOME nor the passwd entry exists.
+  }
   const fromEnv = process.env.HOME;
-  const raw = fromEnv !== undefined && fromEnv.length > 0 ? fromEnv : homedir();
-  return canonicalizePath(raw);
+  if (fromEnv !== undefined && fromEnv.length > 0) raw.push(fromEnv);
+  return dedupePaths(raw.filter((path) => path.length > 0).map((path) => canonicalizeMaybe(path)));
 }
 
 /** Strip a trailing separator except for the filesystem root. */
@@ -34,36 +57,96 @@ function stripTrailingSep(path: string): string {
 }
 
 /**
+ * Resolve one path component-by-component with POSIX symlink semantics.
+ *
+ * `..` is applied to the ALREADY-EXPANDED real prefix rather than folded
+ * lexically: for `<ws>/link/../secret` where `link -> /tmp`, the kernel resolves
+ * `link` first (`/tmp`) and then `..` (`/`), so the access target is `/secret`,
+ * NOT the lexically nearby `<ws>/secret`. Folding `..` before following the
+ * link is exactly the traversal hole this function closes. Existing components
+ * are walked with `lstatSync`/`readlinkSync`; once a component is missing the
+ * remainder is a not-yet-created tail appended literally (still honoring `.`/`..`).
+ */
+function resolveSymlinks(absolute: string): string {
+  let acc: string[] = [];
+  const queue = absolute.split(sep);
+  let hops = 0;
+  for (let index = 0; index < queue.length; index += 1) {
+    const segment = queue[index] ?? '';
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      // Go to the parent of the resolved prefix (root stays root).
+      if (acc.length > 0) acc.pop();
+      continue;
+    }
+    const candidate = sep + [...acc, segment].join(sep);
+    let linkTarget: string | undefined;
+    try {
+      const stat = lstatSync(candidate);
+      if (stat.isSymbolicLink()) linkTarget = readlinkSync(candidate);
+      else {
+        acc.push(segment);
+        continue;
+      }
+    } catch (error) {
+      // A missing component (ENOENT/ENOTDIR) or an unreadable prefix is the
+      // boundary of the not-yet-created tail: append the rest literally.
+      if ((error as NodeJS.ErrnoException)?.code === 'ELOOP') {
+        throw new PathFenceError('PATH_INVALID', `too many symbolic links while resolving ${JSON.stringify(absolute)}`);
+      }
+      acc.push(segment);
+      for (const rest of queue.slice(index + 1)) {
+        if (rest === '' || rest === '.') continue;
+        if (rest === '..') {
+          if (acc.length > 0) acc.pop();
+        } else acc.push(rest);
+      }
+      return sep + acc.join(sep);
+    }
+    // Follow the symbolic link by re-queuing its target in front of the rest.
+    hops += 1;
+    if (hops > MAX_SYMLINK_HOPS) {
+      throw new PathFenceError('PATH_INVALID', `too many symbolic links while resolving ${JSON.stringify(absolute)}`);
+    }
+    if (linkTarget === undefined) {
+      acc.push(segment);
+      continue;
+    }
+    const targetSegments = linkTarget.split(sep);
+    if (isAbsolute(linkTarget)) acc = []; // absolute target restarts at the filesystem root
+    // Drop the leading '' produced by an absolute target so the root is not re-added.
+    const rest = queue.slice(index + 1);
+    queue.splice(index + 1, queue.length - (index + 1), ...[...targetSegments.slice(isAbsolute(linkTarget) ? 1 : 0), ...rest]);
+  }
+  return sep + acc.join(sep);
+}
+
+/**
  * Canonicalize `targetPath` to a fully resolved absolute path.
  *
- * Relative paths resolve against `baseDir` (default `process.cwd()`). The
- * existing part of the path is passed through `realpathSync.native`; a path that
- * does not exist yet is resolved by locating its deepest existing ancestor,
- * resolving that ancestor, then re-joining the not-yet-created tail. This closes
- * `../..` traversal and symlink escape for both existing and to-be-created paths.
+ * Relative paths are joined to `baseDir` (default `process.cwd()`) by STRING
+ * concatenation so `..` is never lexically folded before symlink resolution.
+ * The existing path is resolved with {@link resolveSymlinks}, then confirmed
+ * with `realpathSync.native`; a to-be-created tail keeps its resolved ancestor
+ * plus the literal remainder. This closes `../..` traversal and symlink escape
+ * for both existing and to-be-created paths.
  *
- * @throws {PathFenceError} `PATH_INVALID` for an empty path or one with NUL bytes.
+ * @throws {PathFenceError} `PATH_INVALID` for an empty path, one with NUL bytes, or symlink loops.
  */
 export function canonicalizePath(targetPath: string, baseDir?: string): string {
   assertNoNul(targetPath);
   const base = baseDir !== undefined ? resolve(baseDir) : process.cwd();
-  const absolute = isAbsolute(targetPath) ? resolve(targetPath) : resolve(base, targetPath);
-  let current = absolute;
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      const real = realpathSync.native(current);
-      return tail.length > 0 ? join(real, ...tail) : real;
-    } catch {
-      // Move one component up and remember the not-yet-existing tail component.
-    }
-    const parent = dirname(current);
-    if (parent === current) {
-      // Reached the root and still cannot resolve: fall back to the lexical path.
-      return absolute;
-    }
-    tail.unshift(basename(current));
-    current = parent;
+  // Do NOT call path.resolve(base, targetPath): it would lexically collapse `..`
+  // ahead of symlink expansion and reintroduce the traversal hole. Instead build
+  // the absolute string without normalizing `..`.
+  const absolute = isAbsolute(targetPath) ? targetPath : `${base}${sep}${targetPath}`;
+  const resolved = resolveSymlinks(absolute);
+  try {
+    // `realpathSync.native` finalizes mount aliases and any residual links the
+    // segment walk could not see (e.g. a component materialized concurrently).
+    return realpathSync.native(resolved);
+  } catch {
+    return resolved;
   }
 }
 
@@ -105,52 +188,59 @@ export function isPathUnder(canonicalTarget: string, canonicalRoot: string): boo
   }
 }
 
+/** Per-home leaf paths that must be protected (sensitive files/dirs under a home). */
+function homeSensitivePaths(home: string): string[] {
+  return [
+    join(home, '.ssh'),
+    join(home, '.aws'),
+    join(home, '.gnupg'),
+    join(home, '.docker'),
+    join(home, '.kube'),
+    join(home, '.git-credentials'),
+    join(home, '.dsh'),
+    join(home, '.dsh', '.credentials.yaml'),
+    join(home, '.config', '1agents'),
+    join(home, '.config', 'gh'),
+    join(home, 'Library', 'Keychains'),
+  ];
+}
+
 /** The canonical spellings that must never be granted, nor have any parent granted. */
 function sensitiveAncestorPaths(): string[] {
-  const home = homeDir();
-  return dedupePaths(
-    [
-      '/',
-      '/etc',
-      '/System',
-      '/Library',
-      '/usr',
-      '/bin',
-      '/sbin',
-      '/var/run/docker.sock',
-      '/run/docker.sock',
-      '/Users',
-      home,
-      join(home, '.ssh'),
-      join(home, '.aws'),
-      join(home, '.gnupg'),
-      join(home, '.dsh'),
-      join(home, '.dsh', '.credentials.yaml'),
-      join(home, '.config', '1agents'),
-    ].map((path) => canonicalizeMaybe(path)),
-  );
+  const systemPaths = [
+    '/',
+    '/etc',
+    '/System',
+    '/Library',
+    '/usr',
+    '/bin',
+    '/sbin',
+    '/var/run/docker.sock',
+    '/run/docker.sock',
+    '/Users',
+  ];
+  const homes = homeDirs();
+  // Granting the home directory itself (or any ancestor of it) is refused.
+  const homePaths = homes.flatMap((home) => [home, ...homeSensitivePaths(home)]);
+  return dedupePaths([...systemPaths, ...homePaths].map((path) => canonicalizeMaybe(path)));
 }
 
 /** Directories whose descendants are also forbidden (granting a child is still unsafe). */
 function sensitiveSubtreePaths(): string[] {
-  const home = homeDir();
-  return dedupePaths(
-    [
-      '/etc',
-      '/System',
-      '/Library',
-      '/usr',
-      '/bin',
-      '/sbin',
-      '/var/run/docker.sock',
-      '/run/docker.sock',
-      join(home, '.ssh'),
-      join(home, '.aws'),
-      join(home, '.gnupg'),
-      join(home, '.dsh'),
-      join(home, '.config', '1agents'),
-    ].map((path) => canonicalizeMaybe(path)),
-  );
+  const systemPaths = [
+    '/etc',
+    '/System',
+    '/Library',
+    '/usr',
+    '/bin',
+    '/sbin',
+    '/var/run/docker.sock',
+    '/run/docker.sock',
+  ];
+  // Leaf sensitive dirs refuse descendant grants; `$HOME` itself is NOT a subtree
+  // (normal project dirs under the home directory remain grantable).
+  const homePaths = homeDirs().flatMap((home) => homeSensitivePaths(home));
+  return dedupePaths([...systemPaths, ...homePaths].map((path) => canonicalizeMaybe(path)));
 }
 
 function dedupePaths(paths: string[]): string[] {
@@ -244,6 +334,8 @@ export function deriveWritableRoots(policy: PathFencePolicy): string[] {
   for (const root of policy.extraRoots ?? []) {
     if (root.access === 'rw') roots.push(canonicalizeMaybe(root.path));
   }
+  // DSH `SandboxPolicy.additionalWritableRoots` are extra physical writable roots.
+  for (const root of policy.additionalWritableRoots ?? []) roots.push(canonicalizeMaybe(root));
   roots.push(...tempRoots(policy));
   return dedupePaths(roots);
 }
@@ -259,6 +351,7 @@ export function deriveReadableRoots(policy: PathFencePolicy): string[] {
   for (const root of policy.extraRoots ?? []) {
     roots.push(canonicalizeMaybe(root.path));
   }
+  for (const root of policy.additionalWritableRoots ?? []) roots.push(canonicalizeMaybe(root));
   roots.push(...tempRoots(policy));
   return dedupePaths(roots);
 }

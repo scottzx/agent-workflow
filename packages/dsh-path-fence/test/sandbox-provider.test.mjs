@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, platform } from 'node:os';
+import { homedir, platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   buildSeatbeltProfile,
@@ -11,12 +11,15 @@ import {
   buildLandlockGrants,
   sbplString,
   PathFenceSandboxProvider,
+  resolvePathFencePolicy,
 } from '../dist/sandbox-provider.js';
 import { PathFenceService } from '../dist/session-state.js';
 import { detectWorktreeGitGrants } from '../dist/roots.js';
 
-function mkBase(prefix) {
-  return mkdtempSync(join(homedir(), prefix));
+// General temp dirs prefer the OS temp root; a test needing isolation from a
+// writable /tmp (the macOS read-isolation case) passes an explicit parent.
+function mkBase(prefix, parent = tmpdir()) {
+  return mkdtempSync(join(parent, prefix));
 }
 
 test('seatbelt profile grants writes and denies all other writes by default', () => {
@@ -99,8 +102,11 @@ test('landlock grants read-write on every writable root and read-only on /', () 
   assert.deepEqual(roGrants.readWrite, ['/dev/null']);
 });
 
-test('PathFenceSandboxProvider.confine builds platform argv and passthroughs danger-full-access', async () => {
-  const darwin = new PathFenceSandboxProvider({}, { platform: 'darwin' });
+const alwaysAvailable = () => true;
+const neverAvailable = () => false;
+
+test('confine builds platform argv with a usable runner (probe injected)', async () => {
+  const darwin = new PathFenceSandboxProvider({}, { platform: 'darwin', probe: alwaysAvailable });
   const confined = await darwin.confine(['/bin/echo', 'hi'], {
     mode: 'workspace-write',
     workspaceRoot: '/work/ws',
@@ -112,12 +118,11 @@ test('PathFenceSandboxProvider.confine builds platform argv and passthroughs dan
   assert.equal(confined.argv[3], '--');
   assert.deepEqual(confined.argv.slice(4), ['/bin/echo', 'hi']);
   assert.equal(confined.enforcement, 'full');
+  assert.deepEqual(confined.denialSignatures, ['operation not permitted']);
+  assert.ok(confined.runnerFailureRules.length > 0, 'seatbelt must return runner failure rules');
+  assert.ok(confined.runnerFailureRules[0].fatalSignatures.includes('sandbox-exec:'));
 
-  const full = await darwin.confine(['/bin/echo', 'hi'], { mode: 'danger-full-access', workspaceRoot: '/work/ws' });
-  assert.deepEqual(full.argv, ['/bin/echo', 'hi']);
-  assert.equal(full.enforcement, 'none');
-
-  const linux = new PathFenceSandboxProvider({}, { platform: 'linux' });
+  const linux = new PathFenceSandboxProvider({}, { platform: 'linux', probe: alwaysAvailable });
   const linuxConfined = await linux.confine(['/bin/echo'], {
     mode: 'workspace-write',
     workspaceRoot: '/work/ws',
@@ -125,11 +130,67 @@ test('PathFenceSandboxProvider.confine builds platform argv and passthroughs dan
   });
   assert.equal(linuxConfined.argv[0], 'bwrap');
   assert.ok(linuxConfined.argv.includes('--ro-bind'));
+  assert.equal(linuxConfined.enforcement, 'full');
+  assert.ok(linuxConfined.runnerFailureRules[0].fatalSignatures.includes('bwrap:'));
+  assert.ok(linuxConfined.denialSignatures.includes('read-only file system'));
 
+  // Under strict read isolation bwrap is only partially enforcing (no Seatbelt-grade protected read denies).
+  const strictLinux = await linux.confine(['/bin/echo'], {
+    mode: 'workspace-write',
+    workspaceRoot: '/work/ws',
+    pathBoundary: 'strict',
+    protectedProjectRoots: ['/work/main'],
+    tempRoots: ['/work/tmp'],
+  });
+  assert.equal(strictLinux.enforcement, 'partial');
+});
+
+test('confine fails closed on danger-full-access / invalid modes (SANDBOX_UNAVAILABLE, never passthrough)', async () => {
+  const darwin = new PathFenceSandboxProvider({}, { platform: 'darwin', probe: alwaysAvailable });
   await assert.rejects(
-    new PathFenceSandboxProvider({}, { platform: 'win32' }).confine(['x'], { mode: 'workspace-write', workspaceRoot: '/w' }),
+    darwin.confine(['/bin/echo', 'hi'], { mode: 'danger-full-access', workspaceRoot: '/work/ws' }),
+    (error) => error.code === 'SANDBOX_UNAVAILABLE',
+  );
+  await assert.rejects(
+    darwin.confine(['/bin/echo', 'hi'], { mode: 'not-a-mode', workspaceRoot: '/work/ws' }),
+    (error) => error.code === 'SANDBOX_UNAVAILABLE',
+  );
+});
+
+test('confine throws SANDBOX_UNAVAILABLE when the runner probe fails', async () => {
+  const darwin = new PathFenceSandboxProvider({}, { platform: 'darwin', probe: neverAvailable });
+  await assert.rejects(
+    darwin.confine(['/bin/echo'], { mode: 'workspace-write', workspaceRoot: '/work/ws' }),
+    (error) => error.code === 'SANDBOX_UNAVAILABLE',
+  );
+  const linux = new PathFenceSandboxProvider({}, { platform: 'linux', probe: neverAvailable });
+  await assert.rejects(
+    linux.confine(['/bin/echo'], { mode: 'workspace-write', workspaceRoot: '/work/ws' }),
+    (error) => error.code === 'SANDBOX_UNAVAILABLE',
+  );
+  const win32 = new PathFenceSandboxProvider({}, { platform: 'win32', probe: alwaysAvailable });
+  await assert.rejects(
+    win32.confine(['x'], { mode: 'workspace-write', workspaceRoot: '/w' }),
     /SANDBOX_UNAVAILABLE|no local sandbox backend/,
   );
+});
+
+test('resolvePathFencePolicy folds additionalWritableRoots into read-write extra roots and argv', async () => {
+  const ctx = { sessions: { get: () => undefined }, pathFence: undefined };
+  const policy = {
+    mode: 'workspace-write',
+    workspaceRoot: '/work/ws',
+    additionalWritableRoots: ['/work/extra'],
+    tempRoots: ['/work/tmp'],
+  };
+  const resolved = resolvePathFencePolicy(ctx, policy);
+  assert.ok(
+    resolved.extraRoots.some((root) => root.path === '/work/extra' && root.access === 'rw'),
+    'additionalWritableRoots must become rw extra roots',
+  );
+  const provider = new PathFenceSandboxProvider(ctx, { platform: 'darwin', probe: alwaysAvailable });
+  const confined = await provider.confine(['/bin/echo'], policy);
+  assert.ok(confined.argv.join(' ').includes('/work/extra'), 'additional writable root must reach the profile');
 });
 
 // ---------------------------------------------------------------------------
@@ -161,8 +222,15 @@ test('real sandbox-exec enforces strict read isolation, worktree .git grants and
     t.skip(`real sandbox-exec test skipped: ${usable.reason}`);
     return;
   }
-  const base = mkBase('.dsh-fence-kernel-');
-  const extrasBase = mkBase('.dsh-fence-extras-');
+  // S10: the read-isolation fixture must live OUTSIDE the writable /tmp and
+  // os.tmpdir() areas (Seatbelt re-allows temp roots after the protected deny),
+  // so use an independent temp root under $HOME and clean it in finally.
+  const base = mkBase('.dsh-fence-kernel-', homedir());
+  const extrasBase = mkBase('.dsh-fence-extras-', homedir());
+  t.after(() => {
+    rmSync(base, { recursive: true, force: true });
+    rmSync(extrasBase, { recursive: true, force: true });
+  });
   try {
     const main = join(base, 'main');
     mkdirSync(main);
@@ -188,7 +256,7 @@ test('real sandbox-exec enforces strict read isolation, worktree .git grants and
     sessions.set(session.id, session);
     service.setPathBoundary(session, { boundary: 'strict', protectedProjectRoots: [base] });
 
-    const provider = new PathFenceSandboxProvider(ctx, { platform: 'darwin' });
+    const provider = new PathFenceSandboxProvider(ctx, { platform: 'darwin', probe: alwaysAvailable });
     const run = async (argv) => {
       const confined = await provider.confine(argv, { mode: 'workspace-write', workspaceRoot: wt, sessionId: session.id });
       return spawnSync(confined.argv[0], confined.argv.slice(1), { encoding: 'utf8' });

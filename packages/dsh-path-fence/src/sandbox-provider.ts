@@ -9,6 +9,7 @@
  *
  * @module @1agents/dsh-path-fence/sandbox-provider
  */
+import { spawnSync } from 'node:child_process';
 import { dirname, sep } from 'node:path';
 import { PathFenceError } from './types.js';
 import type { FenceRoot, PathFencePolicy } from './types.js';
@@ -16,12 +17,49 @@ import { detectWorktreeGitGrants, sandboxReadableRoots, sandboxWritableRoots } f
 import { resolveEffectiveSessionFence } from './session-state.js';
 import type { LineageContext } from './session-state.js';
 
-/** The wrapped-argv contract returned by `ctx.sandbox.confine`. */
+/** Code forwarded through the structured error channel when no backend can confine the request. */
+export const SANDBOX_UNAVAILABLE = 'SANDBOX_UNAVAILABLE';
+
+/**
+ * Thrown when {@link PathFenceSandboxProvider.confine} cannot enforce the
+ * requested mode. Mirrors `@deepseek-ai/dsh-sandbox`'s `SandboxUnavailableError`:
+ * the provider fails closed instead of silently running unconfined.
+ */
+export class SandboxUnavailableError extends PathFenceError {
+  constructor(mode: string, detail?: string) {
+    super(
+      SANDBOX_UNAVAILABLE,
+      `sandbox mode ${JSON.stringify(mode)} is requested but no sandbox backend is usable on this host; `
+      + 'refusing to run the command unconfined.'
+      + (detail === undefined ? '' : ` ${detail}`),
+    );
+    this.name = 'SandboxUnavailableError';
+  }
+}
+
+/**
+ * Structured runner-failure evidence (mirrors `@deepseek-ai/dsh-sandbox`'s
+ * `RunnerFailureRule`): a fatal stderr line proves the runner never executed the
+ * wrapped command, distinguishing runner failure from an intended denial.
+ */
+export interface RunnerFailureRule {
+  /** Nonzero process exit codes on which this rule may match; omitted permits any nonzero exit. */
+  allowedExitCodes?: readonly number[];
+  /** Non-empty substrings identifying a fatal runner diagnostic on one stderr line. */
+  fatalSignatures: readonly string[];
+  /** Benign stderr lines excluded by exact full-line equality before fatal matching. */
+  informationalLines?: readonly string[];
+}
+
+/** The wrapped-argv contract returned by `ctx.sandbox.confine` (mirrors DSH `ConfinedArgv`). */
 export interface ConfinedArgv {
   argv: string[];
-  enforcement: 'full' | 'partial' | 'none';
-  denialSignatures: string[];
-  runnerFailureRules: Array<{ fatalSignatures: string[] }>;
+  /** Enforcement completeness the selected backend achieves. Mirrors `SandboxEnforcement`. */
+  enforcement: 'full' | 'partial';
+  /** Denial dialect: case-insensitive stderr substrings a denied file effect produces. */
+  denialSignatures: readonly string[];
+  /** Structured runner-failure evidence rules. */
+  runnerFailureRules: readonly RunnerFailureRule[];
 }
 
 /** Host services the provider consumes. */
@@ -29,10 +67,35 @@ export interface SandboxProviderContext extends LineageContext {
   [key: string]: unknown;
 }
 
+/** Probe whether a backend runner is usable on this host (injectable for tests). */
+export type SandboxRunnerProbe = (runner: string) => boolean;
+
 /** Provider configuration. */
 export interface PathFenceSandboxProviderConfig {
   /** Override the platform (tests use this). Defaults to `process.platform`. */
   platform?: NodeJS.Platform;
+  /** Override backend runner detection (tests use this). Defaults to a real spawn probe. */
+  probe?: SandboxRunnerProbe;
+}
+
+/**
+ * Default runner probe: actually try the backend so a missing/blocked runner is
+ * detected before we build argv (never let a nonexistent `bwrap` reach spawn).
+ */
+export function defaultSandboxRunnerProbe(runner: string): boolean {
+  try {
+    if (runner === 'sandbox-exec') {
+      const result = spawnSync('sandbox-exec', ['-p', '(version 1) (allow default)', '/usr/bin/true'], { encoding: 'utf8' });
+      return result.error === undefined && result.status === 0;
+    }
+    if (runner === 'bwrap') {
+      const result = spawnSync('bwrap', ['--version'], { encoding: 'utf8' });
+      return result.error === undefined && result.status === 0;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function keyOf(path: string): string {
@@ -155,7 +218,15 @@ export interface LandlockGrants {
   readWrite: string[];
 }
 
-/** Build Landlock grants (read-only `/`, read-write `/dev/null` + every writable root). */
+/**
+ * Build Landlock grants (read-only `/`, read-write `/dev/null` + every writable root).
+ *
+ * AUXILIARY EXPORT — NOT the default Linux execution backend. The provider
+ * confines Linux via `bwrap`; Landlock is exposed for callers that consume the
+ * grant list directly (e.g. a future Landlock syscall layer) and for tests. It
+ * does not, by itself, enforce read isolation, so it must not be treated as a
+ * drop-in replacement for {@link buildBwrapArgs}.
+ */
 export function buildLandlockGrants(policy: PathFencePolicy): LandlockGrants {
   const readWrite = ['/dev/null'];
   if (policy.mode === 'workspace-write') readWrite.push(...sandboxWritableRoots(policy));
@@ -183,11 +254,17 @@ export function resolvePathFencePolicy(
   policy: PathFencePolicy,
 ): PathFencePolicy {
   const resolved: PathFencePolicy = { ...policy };
+  // DSH carries extra writable roots on `additionalWritableRoots`; fold them into
+  // the internal `extraRoots` (read-write) so every downstream builder sees them.
+  if (policy.additionalWritableRoots !== undefined && policy.additionalWritableRoots.length > 0) {
+    const extra: FenceRoot[] = policy.additionalWritableRoots.map((path) => ({ path, access: 'rw', source: 'user' }));
+    resolved.extraRoots = mergeRoots(policy.extraRoots, extra);
+  }
   if (policy.sessionId !== undefined) {
     const effective = resolveEffectiveSessionFence(ctx, policy.sessionId);
     if (effective.configured) {
       resolved.pathBoundary = effective.boundary;
-      resolved.extraRoots = mergeRoots(policy.extraRoots, effective.extraRoots);
+      resolved.extraRoots = mergeRoots(resolved.extraRoots, effective.extraRoots);
       resolved.protectedProjectRoots = dedupe([
         ...(policy.protectedProjectRoots ?? []),
         ...effective.protectedProjectRoots,
@@ -218,37 +295,67 @@ export class PathFenceSandboxProvider {
     return this.config.platform ?? process.platform;
   }
 
+  /** Whether a backend runner is usable (injected probe wins over the real spawn probe). */
+  private runnerAvailable(runner: string): boolean {
+    const probe = this.config.probe ?? defaultSandboxRunnerProbe;
+    return probe(runner);
+  }
+
   /**
    * Wrap `argv` so it runs confined under `policy`.
    *
-   * @throws {PathFenceError} `SANDBOX_UNAVAILABLE` when no backend exists for the platform.
+   * Fail-closed: `danger-full-access` (or any non-confined/invalid mode) is
+   * rejected rather than passed through, and a missing runner throws instead of
+   * letting a nonexistent `bwrap`/`sandbox-exec` reach spawn.
+   *
+   * @throws {SandboxUnavailableError} `SANDBOX_UNAVAILABLE` when the mode is not
+   *   confinable or no backend runner is usable on this host.
    */
   async confine(argv: readonly string[], policy: PathFencePolicy, signal?: AbortSignal): Promise<ConfinedArgv> {
     signal?.throwIfAborted();
     const resolved = resolvePathFencePolicy(this.ctx, policy);
-    if (resolved.mode === 'danger-full-access') {
-      return { argv: [...argv], enforcement: 'none', denialSignatures: [], runnerFailureRules: [] };
+    const mode = resolved.mode;
+    if (mode !== 'read-only' && mode !== 'workspace-write') {
+      // DSH `SandboxPolicy.mode` is confined-only; silent unconfined passthrough is forbidden.
+      throw new SandboxUnavailableError(
+        String(mode),
+        'dsh-path-fence only confines "read-only" / "workspace-write"; refusing to pass argv through unconfined.',
+      );
     }
     const platform = this.platform();
     if (platform === 'darwin') {
+      if (!this.runnerAvailable('sandbox-exec')) {
+        throw new SandboxUnavailableError(mode, 'sandbox-exec probe failed on this macOS host.');
+      }
       return {
         argv: ['sandbox-exec', ...buildSeatbeltArgs(resolved), '--', ...argv],
         enforcement: 'full',
+        // Seatbelt denials surface as EPERM ("Operation not permitted").
         denialSignatures: ['operation not permitted'],
-        runnerFailureRules: [],
+        // A fatal `sandbox-exec:` diagnostic means the runner never ran the command.
+        runnerFailureRules: [{ fatalSignatures: ['sandbox-exec:'] }],
       };
     }
     if (platform === 'linux') {
+      if (!this.runnerAvailable('bwrap')) {
+        throw new SandboxUnavailableError(mode, 'bwrap is not installed/usable on this Linux host.');
+      }
+      // bwrap cannot reproduce Seatbelt's protected-root read isolation, so strict
+      // read isolation is only partially enforced there.
+      const enforcement: 'full' | 'partial' =
+        resolved.pathBoundary === 'strict' && (resolved.protectedProjectRoots ?? []).length > 0 ? 'partial' : 'full';
       return {
         argv: ['bwrap', ...buildBwrapArgs(resolved), '--', ...argv],
-        enforcement: 'full',
+        enforcement,
+        // bwrap read-only binds deny with EROFS; Landlock/other denials surface as EACCES.
         denialSignatures: ['read-only file system', 'permission denied'],
-        runnerFailureRules: [],
+        // A fatal `bwrap:` diagnostic means the runner never ran the command.
+        runnerFailureRules: [{ fatalSignatures: ['bwrap:'] }],
       };
     }
-    throw new PathFenceError(
-      'SANDBOX_UNAVAILABLE',
-      `dsh-path-fence: no local sandbox backend for platform ${platform}; refusing to run unconfined`,
+    throw new SandboxUnavailableError(
+      mode,
+      `dsh-path-fence: no local sandbox backend for platform ${platform}; refusing to run unconfined.`,
     );
   }
 }
@@ -257,6 +364,8 @@ export class PathFenceSandboxProvider {
 export interface SandboxPluginContext {
   sandbox?: PathFenceSandboxProvider;
   provide?(name: string, value: unknown): void;
+  /** Cordis service accessor; used to detect an existing `sandbox` service. */
+  get?(name: string): unknown;
   [key: string]: unknown;
 }
 
@@ -264,9 +373,20 @@ export interface SandboxPluginContext {
  * Standalone `./sandbox` plugin entry: registers `ctx.sandbox` as the
  * path-fence provider so a profile's `cordis.patch.yml` can replace the shipped
  * `id: sandbox` row with this package.
+ *
+ * If a `sandbox` service already exists it is overwritten intentionally and a
+ * clear warning is emitted, rather than silently conflicting.
  */
 export function applySandboxProvider(ctx: SandboxPluginContext, config: PathFenceSandboxProviderConfig = {}): PathFenceSandboxProvider {
   const provider = new PathFenceSandboxProvider(ctx, config);
+  const existing = typeof ctx.get === 'function' ? ctx.get('sandbox') : ctx.sandbox;
+  if (existing !== undefined && existing !== provider) {
+    // eslint-disable-next-line no-console -- a deliberate, one-line conflict notice
+    console.warn(
+      '[dsh-path-fence] replacing an existing ctx.sandbox service with PathFenceSandboxProvider; '
+      + 'set cordis.patch.yml to keep a single sandbox provider if this override is unintended.',
+    );
+  }
   if (typeof ctx.provide === 'function') ctx.provide('sandbox', provider);
   ctx.sandbox = provider;
   return provider;

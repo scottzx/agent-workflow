@@ -22,7 +22,20 @@ export const MAX_INHERIT_DEPTH = 16;
 /** Structural Session header (only the fields the fence reads). */
 export interface SessionHeaderLike {
   cwd?: string;
+  /**
+   * Direct creator of a subagent Session (DSH `SessionHeader.parentSession`).
+   * Ordinary forks omit it; historical ordinary forks may retain their source id.
+   */
+  parentSession?: string;
+  /**
+   * Legacy/transitional alias for {@link parentSession}. Kept for compatibility
+   * with older callers and folded into the same lineage walk.
+   */
   parentSessionId?: string;
+  /** `'subagent'` classifies this Session as a subagent child (DSH `SessionHeader.origin`). */
+  origin?: 'subagent';
+  /** Delegation depth: absent/0 at top level, parent depth + 1 for a subagent child. */
+  delegationDepth?: number;
   [key: string]: unknown;
 }
 
@@ -253,12 +266,27 @@ export interface EffectiveSessionFence {
   configured: boolean;
   /** The session-id chain walked (self first). */
   chain: string[];
+  /**
+   * True when the walk hit the depth/delegation cap or an unresolved parent and
+   * fail-closed to `strict`. Surfaced so callers/tests can assert the safety net.
+   */
+  overflowed?: boolean;
 }
 
 /** Minimal `ctx` shape needed to resolve lineage. */
 export interface LineageContext {
   pathFence?: { resolveSessionFence(session: SessionLike | null | undefined): PathFenceState | null };
   sessions?: { get(id: string): SessionLike | undefined };
+}
+
+/** The parent session id in DSH preference order (`parentSession`, then legacy `parentSessionId`). */
+function parentOf(header: SessionHeaderLike | undefined): string | undefined {
+  if (header === undefined) return undefined;
+  const primary = header.parentSession;
+  if (typeof primary === 'string' && primary.length > 0) return primary;
+  const legacy = header.parentSessionId;
+  if (typeof legacy === 'string' && legacy.length > 0) return legacy;
+  return undefined;
 }
 
 /**
@@ -269,6 +297,13 @@ export interface LineageContext {
  * inherited. A child that configures `strict` itself stays strict even when its
  * parent is `standard`; a child of a `strict` parent stays protected even when it
  * does not configure anything.
+ *
+ * Subagent lineage is read from the real DSH `SessionHeader`: the parent link is
+ * `header.parentSession` (legacy `parentSessionId` accepted as a transition
+ * fallback), and `origin === 'subagent'` / `delegationDepth` corroborate the
+ * classification. If the walk reaches {@link MAX_INHERIT_DEPTH}, `delegationDepth`
+ * exceeds it, or a parent link cannot be resolved, we FAIL CLOSED to `strict`
+ * instead of silently truncating and relaxing the child's boundary.
  */
 export function resolveEffectiveSessionFence(
   ctx: LineageContext,
@@ -292,13 +327,37 @@ export function resolveEffectiveSessionFence(
   const visited = new Set<string>();
   let current: SessionLike | undefined = session;
   let depth = 0;
-  while (current !== undefined && depth < MAX_INHERIT_DEPTH) {
+  // Fail-closed when we cannot prove the full ancestor chain was examined.
+  let overflowed = false;
+  for (;;) {
+    if (current === undefined) break;
     const id = current.id;
-    if (typeof id === 'string' && visited.has(id)) break;
-    if (typeof id === 'string') visited.add(id);
+    if (typeof id === 'string') {
+      if (visited.has(id)) break; // cycle guard
+      visited.add(id);
+    }
     chain.push(current);
-    const parentId: string | undefined = current.header?.parentSessionId;
-    current = typeof parentId === 'string' && parentId.length > 0 ? getSession(parentId) : undefined;
+    // A persisted delegation depth beyond our cap means the real chain is deeper
+    // than we will walk: stop and fail closed rather than relax.
+    const delegationDepth = current.header?.delegationDepth;
+    if (typeof delegationDepth === 'number' && delegationDepth > MAX_INHERIT_DEPTH) {
+      overflowed = true;
+      break;
+    }
+    const parentId = parentOf(current.header);
+    if (parentId === undefined) break; // top-level session
+    if (depth + 1 >= MAX_INHERIT_DEPTH) {
+      // A parent remains but the depth cap is reached: fail closed, do not truncate-and-relax.
+      overflowed = true;
+      break;
+    }
+    const parent = getSession(parentId);
+    if (parent === undefined) {
+      // A subagent whose parent we cannot read must not silently fall back to standard.
+      overflowed = true;
+      break;
+    }
+    current = parent;
     depth += 1;
   }
   result.chain = chain.map((entry) => entry.id);
@@ -324,6 +383,12 @@ export function resolveEffectiveSessionFence(
     for (const root of state.extraRoots) addRoot(root);
     for (const path of state.allowedExtraRoots) addUnique(result.allowedExtraRoots, path);
     for (const path of state.protectedProjectRoots) addUnique(result.protectedProjectRoots, path);
+  }
+  if (overflowed) {
+    // Fail closed: an unverifiable lineage is treated as strict (the safest boundary).
+    result.boundary = 'strict';
+    result.configured = true;
+    result.overflowed = true;
   }
   return result;
 }

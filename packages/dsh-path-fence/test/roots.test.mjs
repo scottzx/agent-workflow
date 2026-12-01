@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir, homedir } from 'node:os';
+import { tmpdir, homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import {
   canonicalizePath,
@@ -78,6 +78,38 @@ test('canonicalizePath closes symlink escape for a to-be-created file', () => {
       cwd: ws,
       kind: 'write',
       policy: { mode: 'workspace-write', workspaceRoot: ws, tempRoots: [join(base, 'tmpx')] },
+    });
+    assert.equal(result.allowed, false);
+    assert.equal(result.code, 'PATH_OUT_OF_BOUNDARY');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('M1: canonicalizePath applies ".." AFTER following a symlink (no lexical collapse)', () => {
+  const base = makeBase();
+  try {
+    const ws = join(base, 'ws');
+    const external = join(base, 'outside', 'sub');
+    mkdirSync(ws);
+    mkdirSync(external, { recursive: true });
+    writeFileSync(join(base, 'outside', 'secret.txt'), 'top-secret');
+    symlinkSync(external, join(ws, 'link'));
+    // Build the traversal by string concatenation: path.join/resolve would fold
+    // `link/..` lexically to `<ws>` and reintroduce the hole.
+    const requested = `${ws}/link/../secret.txt`;
+    const canonical = canonicalizePath(requested, ws);
+    assert.equal(
+      canonical,
+      join(realpathSync(join(base, 'outside')), 'secret.txt'),
+      'must resolve the link first (/outside/sub) then apply .. (/outside)',
+    );
+    assert.equal(isPathUnder(canonical, realpathSync(ws)), false);
+    const result = checkToolPathAccess({
+      requestedPath: requested,
+      cwd: ws,
+      kind: 'read',
+      policy: { mode: 'workspace-write', workspaceRoot: ws, tempRoots: [] },
     });
     assert.equal(result.allowed, false);
     assert.equal(result.code, 'PATH_OUT_OF_BOUNDARY');
@@ -186,6 +218,11 @@ test('assertSafeExtraRoot refuses sensitive host paths and their children', () =
     join(home, '.dsh'),
     join(home, '.dsh', 'nested'),
     join(home, '.config', '1agents'),
+    join(home, '.docker'),
+    join(home, '.kube'),
+    join(home, '.git-credentials'),
+    join(home, '.config', 'gh'),
+    join(home, 'Library', 'Keychains'),
     '/var/run/docker.sock',
     '/etc',
   ];
@@ -197,6 +234,24 @@ test('assertSafeExtraRoot refuses sensitive host paths and their children', () =
     assert.equal(assertSafeExtraRoot(base), realpathSync(base));
   } finally {
     rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('S1: high-risk blacklist protects both the passwd home and a rewritten $HOME', () => {
+  const realHome = userInfo().homedir;
+  const originalHome = process.env.HOME;
+  const fake = mkdtempSync(join(tmpdir(), 'dsh-fake-home-'));
+  try {
+    process.env.HOME = fake;
+    // A rewritten $HOME becomes a protected home directory itself.
+    assert.throws(() => assertSafeExtraRoot(fake), /protected host path/);
+    // The real passwd home stays protected even though $HOME points elsewhere.
+    assert.throws(() => assertSafeExtraRoot(realHome), /protected host path/);
+    assert.throws(() => assertSafeExtraRoot(join(realHome, '.ssh')), /protected host path/);
+  } finally {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    rmSync(fake, { recursive: true, force: true });
   }
 });
 

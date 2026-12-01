@@ -13,7 +13,7 @@
  * @module @1agents/dsh-path-fence/directory-tool
  */
 import { assertSafeExtraRoot, canonicalizePath, isExistingDirectory, isPathUnder } from './roots.js';
-import type { PathFenceError } from './types.js';
+import type { JsonSchemaNode, PathFenceError } from './types.js';
 import { resolveEffectiveSessionFence } from './session-state.js';
 import type { LineageContext, PathFenceService, SessionLike } from './session-state.js';
 import type { ToolExecutionLike } from './tool-fence.js';
@@ -21,20 +21,21 @@ import type { ToolExecutionLike } from './tool-fence.js';
 /** Approval outcome vocabulary (mirrors `@deepseek-ai/dsh-user-approval`). */
 export type ApprovalOutcomeLike = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
 
-/** Structural approval request. Extra fields carry the structured escalation data. */
+/**
+ * Structural approval request (mirrors DSH `@deepseek-ai/dsh-user-approval`'s
+ * `ApprovalRequestEvent`). ONLY these fields exist on the real contract:
+ * `{ agent, toolName, callId?, reason?, displayReason?, signal? }`. The host's
+ * `native-approvals.ts` reads `reason` / `displayReason` keywords — notably
+ * `sandbox escalation` / `沙箱提权` — to route a request to HUMAN-only approval,
+ * so the escalation semantics must live in those strings, not a custom field.
+ */
 export interface ApprovalRequestLike {
-  agent?: unknown;
+  agent: unknown;
   toolName: string;
+  callId?: string;
   reason?: string;
   displayReason?: { en: string; [locale: string]: string };
   signal?: AbortSignal;
-  /** Whether this request needs a human (escalation) or a Coach may approve. */
-  escalation?: boolean;
-  /** Canonical target directory. */
-  targetPath?: string;
-  /** Requested access mode. */
-  access?: 'ro' | 'rw';
-  [key: string]: unknown;
 }
 
 /** Structural `ctx.approval` service. */
@@ -150,6 +151,19 @@ export async function requestDirectoryAccess(
     allowedExtraRoots: effective.allowedExtraRoots,
   });
 
+  // `ctx.approval.request` requires a real Agent; passing `undefined` would
+  // crash the host. Fail closed instead.
+  if (options.agent === undefined || options.agent === null) {
+    return {
+      granted: false,
+      code: 'APPROVAL_UNAVAILABLE',
+      path: canonical,
+      access: options.access,
+      escalation: decision.escalation,
+      reason: 'no calling agent is available to authorize this directory (fail-closed)',
+    };
+  }
+
   const approval = ctx.approval;
   if (approval === undefined || typeof approval.request !== 'function') {
     return {
@@ -161,17 +175,30 @@ export async function requestDirectoryAccess(
       reason: 'no approval channel is available to authorize this directory',
     };
   }
+  const accessLabel = options.access === 'rw' ? 'read-write' : 'read-only';
+  const baseReason = options.reason ?? `request ${options.access} access to ${canonical}`;
+  // Escalating requests MUST carry the `sandbox escalation` / `沙箱提权` marker so
+  // the host's native-approvals gate classifies them as HUMAN-only and a
+  // non-human answerer cannot auto-approve. Non-escalating (whitelisted `ro`)
+  // requests keep ordinary directory wording and never trip that filter.
+  const reason = decision.escalation
+    ? `sandbox escalation: ${baseReason} (request ${options.access} access to ${canonical})`
+    : baseReason;
+  const displayReason = decision.escalation
+    ? {
+        en: `sandbox escalation — allow ${accessLabel} access to ${canonical}?`,
+        zh: `沙箱提权 — 允许${accessLabel === 'read-write' ? '读写' : '只读'}访问 ${canonical}？`,
+      }
+    : {
+        en: `Allow ${accessLabel} access to ${canonical}?`,
+        zh: `允许${accessLabel === 'read-write' ? '读写' : '只读'}访问 ${canonical}？`,
+      };
   const outcome = await approval.request({
     agent: options.agent,
     toolName: 'request_directory_access',
-    reason: options.reason ?? `request ${options.access} access to ${canonical}`,
-    displayReason: {
-      en: `Allow ${options.access === 'rw' ? 'read-write' : 'read-only'} access to ${canonical}?`,
-    },
-    signal: options.signal,
-    escalation: decision.escalation,
-    targetPath: canonical,
-    access: options.access,
+    reason,
+    displayReason,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   if (outcome !== 'allowed-once') {
     const code = outcome === 'cancelled' ? 'APPROVAL_CANCELLED' : outcome === 'unavailable' ? 'APPROVAL_UNAVAILABLE' : 'APPROVAL_REJECTED';
@@ -193,20 +220,39 @@ export async function requestDirectoryAccess(
   return { granted: true, path: canonical, access: options.access, escalation: decision.escalation };
 }
 
-/** The `request_directory_access` tool definition. */
+/** Canonical output value `request_directory_access` returns (matches `output.schema`). */
+export interface RequestDirectoryAccessOutput {
+  granted: boolean;
+  path: string;
+  access: 'ro' | 'rw';
+  message: string;
+}
+
+/** Object-rooted raw JSON Schema node (DSH `ObjectJsonSchema` shape). */
+type ObjectJsonSchema = JsonSchemaNode & {
+  type: 'object';
+  additionalProperties: boolean;
+  properties: Record<string, JsonSchemaNode>;
+};
+
+/**
+ * The `request_directory_access` tool definition, shaped like a real DSH
+ * `ToolDefinition`: the argument schema is `parameters` (NOT `inputSchema`), and
+ * the mandatory `output` declares the canonical `schema` plus a pure `render`
+ * projection to model content.
+ */
 export interface RequestDirectoryAccessTool {
   name: 'request_directory_access';
   description: string;
-  inputSchema: {
-    type: 'object';
-    properties: Record<string, unknown>;
-    required: string[];
-    additionalProperties: false;
+  parameters: ObjectJsonSchema;
+  output: {
+    schema: ObjectJsonSchema;
+    render(args: unknown, value: RequestDirectoryAccessOutput): Array<{ type: 'text'; text: string }>;
   };
   execute(
     args: { path: string; access?: 'ro' | 'rw'; reason?: string },
     exec: ToolExecutionLike,
-  ): Promise<RequestDirectoryAccessResult>;
+  ): Promise<RequestDirectoryAccessOutput>;
 }
 
 /** Build the `request_directory_access` tool bound to a context/service pair. */
@@ -218,23 +264,46 @@ export function createRequestDirectoryAccessTool(
     name: 'request_directory_access',
     description:
       'Request temporary access to a directory outside the workspace. `access: "rw"` always needs human approval; `access: "ro"` may be auto-approved for pre-authorized roots. Sensitive host paths are refused.',
-    inputSchema: {
+    // Compiled `ToolSchema.parameters`: standard JSON Schema object with a
+    // top-level `required` array and `additionalProperties: false`.
+    parameters: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         path: { type: 'string', description: 'Absolute or workspace-relative directory path.' },
         access: { type: 'string', enum: ['ro', 'rw'], description: 'Requested access mode.' },
         reason: { type: 'string', description: 'Why this directory is needed.' },
       },
-      required: ['path'],
-      additionalProperties: false,
+      required: ['path', 'access', 'reason'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          granted: { type: 'boolean', description: 'Whether the directory was granted.' },
+          path: { type: 'string', description: 'Canonical target directory.' },
+          access: { type: 'string', enum: ['ro', 'rw'], description: 'Granted access mode.' },
+          message: { type: 'string', description: 'Human-readable outcome.' },
+        },
+        required: ['granted', 'path', 'access', 'message'],
+      },
+      render: (_args, value) => [
+        { type: 'text', text: `${value.granted ? 'Granted' : 'Denied'}: ${value.message}` },
+      ],
     },
     async execute(args, exec) {
+      const access: 'ro' | 'rw' = args.access === 'rw' ? 'rw' : 'ro';
       const session = exec.agent?.session;
       if (session === undefined) {
-        return { granted: false, code: 'NO_SESSION', reason: 'request_directory_access requires a calling session' };
+        return {
+          granted: false,
+          path: args.path,
+          access,
+          message: 'request_directory_access requires a calling session',
+        };
       }
-      const access: 'ro' | 'rw' = args.access === 'rw' ? 'rw' : 'ro';
-      return requestDirectoryAccess(ctx, service, {
+      const result = await requestDirectoryAccess(ctx, service, {
         session,
         agent: exec.agent,
         requestedPath: args.path,
@@ -242,6 +311,14 @@ export function createRequestDirectoryAccessTool(
         ...(args.reason === undefined ? {} : { reason: args.reason }),
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
       });
+      const granted = result.granted === true;
+      const path = result.path ?? args.path;
+      const grantedAccess = result.access ?? access;
+      const message = granted
+        ? `granted ${grantedAccess} access to ${path}`
+        : (result.reason ?? `request for ${grantedAccess} access to ${path} was not granted`);
+      // Pure lossless JSON — never carry an `undefined`-valued property.
+      return { granted, path, access: grantedAccess, message };
     },
   };
 }

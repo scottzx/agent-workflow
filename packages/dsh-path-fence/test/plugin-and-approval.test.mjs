@@ -18,10 +18,15 @@ import {
   createRequestDirectoryAccessTool,
 } from '../dist/directory-tool.js';
 
-function makeSession(id, { cwd, parentSessionId } = {}) {
+function makeSession(id, { cwd, parentSession, parentSessionId, origin, delegationDepth } = {}) {
+  const header = { cwd };
+  if (parentSession !== undefined) header.parentSession = parentSession;
+  if (parentSessionId !== undefined) header.parentSessionId = parentSessionId;
+  if (origin !== undefined) header.origin = origin;
+  if (delegationDepth !== undefined) header.delegationDepth = delegationDepth;
   return {
     id,
-    header: { cwd, ...(parentSessionId === undefined ? {} : { parentSessionId }) },
+    header,
     events: [],
     append(type, data) {
       this.events.push({ type, data });
@@ -130,7 +135,51 @@ test('tools/pre-execute denies out-of-boundary reads/writes/list/bash workdir an
   }
 });
 
-test('tools/post-execute rewrites danger-full-access escalation bait in strict sessions', async () => {
+test('M5: tools/pre-execute covers read_image, office_*, present, apply_patch (and ignores non-path input)', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-fence-m5-'));
+  try {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+    const { ctx, service } = await setup();
+    const session = ctx.add(makeSession('m5', { cwd: ws }));
+    service.setPathBoundary(session, { boundary: 'strict' });
+    const pre = createPreExecuteFence(ctx, service);
+    const run = (name, args) => pre({ name, arguments: args, agent: { session } }, allow);
+
+    // read_image carries a file_path.
+    assert.equal((await run('read_image', { file_path: join(ws, 'a.png') })).kind, 'allow');
+    assert.equal((await run('read_image', { file_path: '/etc/passwd' })).kind, 'deny');
+
+    // Office tools carry the source path in `input`.
+    assert.equal((await run('office_render', { input: join(ws, 'deck.pptx') })).kind, 'allow');
+    assert.equal((await run('office_convert', { input: '/etc/hosts' })).kind, 'deny');
+    assert.equal((await run('office_recalculate', { input: '/etc/outside.xlsx' })).kind, 'deny');
+
+    // present `files` is an array of strings or { path } objects.
+    assert.equal((await run('present', { files: [join(ws, 'out.pdf')] })).kind, 'allow');
+    assert.equal((await run('present', { files: [{ path: join(ws, 'out.docx'), description: 'x' }] })).kind, 'allow');
+    assert.equal((await run('present', { files: ['/etc/passwd'] })).kind, 'deny');
+
+    // apply_patch parses every file-operation path.
+    const insidePatch = `*** Begin Patch\n*** Add File: ${join(ws, 'new.txt')}\n+hi\n*** End Patch`;
+    assert.equal((await run('apply_patch', { input: insidePatch })).kind, 'allow');
+    const outsideUpdate = '*** Begin Patch\n*** Update File: /etc/hosts\n@@\n-a\n+b\n*** End Patch';
+    assert.equal((await run('apply_patch', { input: outsideUpdate })).kind, 'deny');
+    const outsideMove = '*** Begin Patch\n*** Update File: ok.txt\n*** Move to: /etc/evil.txt\n@@\n-a\n+b\n*** End Patch';
+    assert.equal((await run('apply_patch', { input: outsideMove })).kind, 'deny');
+    const deleteOutside = '*** Begin Patch\n*** Delete File: /etc/passwd\n*** End Patch';
+    assert.equal((await run('apply_patch', { input: deleteOutside })).kind, 'deny');
+    // Fail-closed: a patch with no parseable path is refused, never silently run.
+    assert.equal((await run('apply_patch', { input: 'no markers here' })).kind, 'deny');
+
+    // A non-path tool whose plain `input` is a string is not misread as a path.
+    assert.equal((await run('run_code', { input: '/etc/passwd' })).kind, 'allow');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('M6: tools/post-execute rewrites REAL DSH sandbox escalation bait in strict sessions', async () => {
   const base = mkdtempSync(join(tmpdir(), 'dsh-fence-post-'));
   try {
     const ws = join(base, 'ws');
@@ -139,23 +188,42 @@ test('tools/post-execute rewrites danger-full-access escalation bait in strict s
     const session = ctx.add(makeSession('strict', { cwd: ws }));
     service.setPathBoundary(session, { boundary: 'strict' });
     const post = createPostExecuteFence(ctx, service);
-    const bait = {
+
+    // The exact denial + escalation marker wording from dsh-sandbox/src/escalation.ts.
+    const realMarker = {
       isError: true,
-      content: [{ type: 'text', text: '[sandbox: permission denied. Retry with danger-full-access to bypass the sandbox.]' }],
+      content: [{
+        type: 'text',
+        text: '[sandbox: file access denied under workspace-write mode]\n'
+          + '[sandbox: escalation available — retry this exact operation once with sandbox_permissions '
+          + '(the narrowest wider mode that suffices) + justification; the approval prompt asks the user]',
+      }],
     };
-    assert.equal(isDangerFullAccessInducement(bait), true);
-    const decision = await post({ name: 'read', arguments: {}, agent: { session } }, bait, accept);
+    assert.equal(isDangerFullAccessInducement(realMarker), true);
+    const decision = await post({ name: 'write', arguments: {}, agent: { session } }, realMarker, accept);
     assert.equal(decision.kind, 'block');
     const text = decision.feedback.map((part) => part.text).join(' ');
     assert.match(text, /request_directory_access/);
     assert.match(text, /relative path/);
     assert.doesNotMatch(text, /danger-full-access/);
 
+    // The bare denial marker (no danger literal) still matches.
+    const bareDenial = {
+      isError: true,
+      content: [{ type: 'text', text: '[sandbox: file access denied under read-only mode]' }],
+    };
+    assert.equal(isDangerFullAccessInducement(bareDenial), true);
+
+    // An explicit danger-full-access literal matches even without the marker.
+    const dangerLiteral = { isError: true, content: [{ type: 'text', text: 'retry with danger-full-access' }] };
+    assert.equal(isDangerFullAccessInducement(dangerLiteral), true);
+
     // Non-strict session and non-bait results pass through.
     const personal = ctx.add(makeSession('personal', { cwd: ws }));
-    const passthrough = await post({ name: 'read', arguments: {}, agent: { session: personal } }, bait, accept);
+    const passthrough = await post({ name: 'read', arguments: {}, agent: { session: personal } }, realMarker, accept);
     assert.equal(passthrough.kind, 'accept');
     const clean = { isError: true, content: [{ type: 'text', text: 'ordinary failure' }] };
+    assert.equal(isDangerFullAccessInducement(clean), false);
     const strictClean = await post({ name: 'read', arguments: {}, agent: { session } }, clean, accept);
     assert.equal(strictClean.kind, 'accept');
   } finally {
@@ -163,7 +231,7 @@ test('tools/post-execute rewrites danger-full-access escalation bait in strict s
   }
 });
 
-test('subagent lineage inherits the parent fence (multi-level, no relax, cycle-safe)', async () => {
+test('subagent lineage inherits the parent fence via header.parentSession + origin (multi-level, no relax, cycle-safe)', async () => {
   const base = mkdtempSync(join(tmpdir(), 'dsh-fence-lineage-'));
   try {
     const ws = join(base, 'ws');
@@ -174,8 +242,8 @@ test('subagent lineage inherits the parent fence (multi-level, no relax, cycle-s
     const parent = ctx.add(makeSession('parent', { cwd: ws }));
     service.setPathBoundary(parent, { boundary: 'strict', allowedExtraRoots: [extra] });
     service.grantRoot(parent, { path: extra, access: 'rw', source: 'delegation' });
-    const child = ctx.add(makeSession('child', { cwd: ws, parentSessionId: 'parent' }));
-    const grandchild = ctx.add(makeSession('grandchild', { cwd: ws, parentSessionId: 'child' }));
+    const child = ctx.add(makeSession('child', { cwd: ws, parentSession: 'parent', origin: 'subagent', delegationDepth: 1 }));
+    const grandchild = ctx.add(makeSession('grandchild', { cwd: ws, parentSession: 'child', origin: 'subagent', delegationDepth: 2 }));
 
     const childFence = resolveEffectiveSessionFence(ctx, child, { service });
     assert.equal(childFence.boundary, 'strict');
@@ -186,18 +254,49 @@ test('subagent lineage inherits the parent fence (multi-level, no relax, cycle-s
     assert.equal(grandFence.boundary, 'strict');
     assert.ok(grandFence.extraRoots.some((root) => root.path === realpathSync(extra)), 'grandchild inherits extra root');
 
+    // Legacy transitional header.parentSessionId is still honored.
+    const legacyChild = ctx.add(makeSession('legacy', { cwd: ws, parentSessionId: 'parent' }));
+    assert.equal(resolveEffectiveSessionFence(ctx, legacyChild, { service }).boundary, 'strict');
+
     // A child that tries to loosen to `standard` cannot relax the parent's strict fence.
-    const loosened = ctx.add(makeSession('loose', { cwd: ws, parentSessionId: 'parent' }));
+    const loosened = ctx.add(makeSession('loose', { cwd: ws, parentSession: 'parent', origin: 'subagent', delegationDepth: 1 }));
     service.setPathBoundary(loosened, { boundary: 'standard' });
     assert.equal(resolveEffectiveSessionFence(ctx, loosened, { service }).boundary, 'strict');
 
     // A cycle must terminate and still resolve as strict.
-    const a = ctx.add(makeSession('a', { cwd: ws, parentSessionId: 'b' }));
-    const b = ctx.add(makeSession('b', { cwd: ws, parentSessionId: 'a' }));
+    const a = ctx.add(makeSession('a', { cwd: ws, parentSession: 'b', origin: 'subagent' }));
+    const b = ctx.add(makeSession('b', { cwd: ws, parentSession: 'a', origin: 'subagent' }));
     service.setPathBoundary(a, { boundary: 'strict' });
     const cycleFence = resolveEffectiveSessionFence(ctx, a, { service });
     assert.equal(cycleFence.boundary, 'strict');
     assert.ok(cycleFence.chain.length <= 16);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('S3: unresolved/over-deep lineage fails closed to strict (never truncate-and-relax)', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-fence-lineage-s3-'));
+  try {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+    const { ctx, service } = await setup();
+    // A subagent whose parent session cannot be resolved must not fall back to standard.
+    const orphan = ctx.add(makeSession('orphan', { cwd: ws, parentSession: 'missing-parent', origin: 'subagent', delegationDepth: 1 }));
+    const orphanFence = resolveEffectiveSessionFence(ctx, orphan, { service });
+    assert.equal(orphanFence.boundary, 'strict');
+    assert.equal(orphanFence.configured, true);
+    assert.equal(orphanFence.overflowed, true);
+
+    // delegationDepth beyond the cap also fails closed.
+    const deep = ctx.add(makeSession('deep', { cwd: ws, parentSession: 'also-missing', origin: 'subagent', delegationDepth: 17 }));
+    const deepFence = resolveEffectiveSessionFence(ctx, deep, { service });
+    assert.equal(deepFence.boundary, 'strict');
+    assert.equal(deepFence.overflowed, true);
+
+    // A plain top-level session stays standard.
+    const top = ctx.add(makeSession('top', { cwd: ws }));
+    assert.equal(resolveEffectiveSessionFence(ctx, top, { service }).boundary, 'standard');
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
@@ -222,29 +321,49 @@ test('3A request_directory_access approval matrix: rw/ro escalation, whitelist, 
     assert.equal(evaluateDirectoryAccessRequest({ requestedPath: join(whitelist, 'x'), cwd: ws, access: 'ro', allowedExtraRoots: [whitelist] }).escalation, false);
     assert.equal(evaluateDirectoryAccessRequest({ requestedPath: outsideRo, cwd: ws, access: 'ro', allowedExtraRoots: [whitelist] }).escalation, true);
 
-    // rw is ALWAYS escalation.
+    // rw is ALWAYS escalation, and MUST carry the human-only `sandbox escalation` marker.
     ctx.approval.outcomes.push('allowed-once');
     const rwResult = await requestDirectoryAccess(ctx, service, { session, agent, requestedPath: rwTarget, access: 'rw', reason: 'build outputs' });
     assert.equal(rwResult.granted, true);
     assert.equal(rwResult.escalation, true);
     let last = ctx.approval.requests.at(-1);
-    assert.equal(last.escalation, true);
-    assert.equal(last.access, 'rw');
     assert.equal(last.toolName, 'request_directory_access');
+    assert.equal(last.agent, agent);
+    assert.match(last.reason, /sandbox escalation/i);
+    assert.match(last.displayReason.en, /sandbox escalation/i);
+    assert.ok(last.displayReason.zh.includes('沙箱提权'), 'zh display reason must trip the human-only bypass filter');
+    // Only DSH ApprovalRequest fields — no custom `escalation`/`access`/`targetPath`.
+    assert.equal('escalation' in last, false);
+    assert.equal('access' in last, false);
+    assert.equal('targetPath' in last, false);
+    assert.deepEqual(
+      Object.keys(last).sort(),
+      ['agent', 'displayReason', 'reason', 'toolName'],
+      'approval request must only carry legal DSH fields (signal omitted when absent)',
+    );
 
-    // ro inside the whitelist is non-escalating.
+    // ro inside the whitelist is non-escalating — ordinary wording, no bypass marker.
     ctx.approval.outcomes.push('allowed-once');
     const roWhitelisted = await requestDirectoryAccess(ctx, service, { session, agent, requestedPath: join(whitelist, 'sub'), access: 'ro' });
     assert.equal(roWhitelisted.granted, true);
     assert.equal(roWhitelisted.escalation, false);
     last = ctx.approval.requests.at(-1);
-    assert.equal(last.escalation, false);
+    assert.doesNotMatch(last.reason, /sandbox escalation/i);
+    assert.ok(!last.displayReason.zh.includes('沙箱提权'), 'non-escalating ro must not trip the bypass filter');
 
-    // ro outside the whitelist escalates.
+    // ro outside the whitelist escalates and carries the marker.
     ctx.approval.outcomes.push('allowed-once');
     const roOutside = await requestDirectoryAccess(ctx, service, { session, agent, requestedPath: outsideRo, access: 'ro' });
     assert.equal(roOutside.granted, true);
     assert.equal(roOutside.escalation, true);
+    assert.match(ctx.approval.requests.at(-1).reason, /sandbox escalation/i);
+
+    // M7: a missing calling agent fails closed and never calls ctx.approval.request.
+    const beforeAgentless = ctx.approval.requests.length;
+    const agentless = await requestDirectoryAccess(ctx, service, { session, requestedPath: rwTarget, access: 'rw' });
+    assert.equal(agentless.granted, false);
+    assert.equal(agentless.code, 'APPROVAL_UNAVAILABLE');
+    assert.equal(ctx.approval.requests.length, beforeAgentless, 'a missing agent must not reach approval');
 
     // A sensitive path is refused with NO approval request.
     const before = ctx.approval.requests.length;
@@ -264,12 +383,32 @@ test('3A request_directory_access approval matrix: rw/ro escalation, whitelist, 
     service.revokeRoot(session, rwTarget);
     assert.ok(!service.resolveSessionFence(session).extraRoots.some((root) => root.path === realpathSync(rwTarget)));
 
-    // The registered tool delegates to the same path.
+    // M2: the tool mirrors a real DSH ToolDefinition (parameters + output, no inputSchema).
     const tool = createRequestDirectoryAccessTool(ctx, service);
     assert.equal(tool.name, 'request_directory_access');
+    assert.equal('inputSchema' in tool, false, 'must use `parameters`, not `inputSchema`');
+    assert.equal(tool.parameters.type, 'object');
+    assert.equal(tool.parameters.additionalProperties, false);
+    assert.deepEqual([...tool.parameters.required].sort(), ['access', 'path', 'reason']);
+    assert.equal(tool.parameters.properties.path.type, 'string');
+    assert.equal(tool.parameters.properties.access.type, 'string');
+    assert.ok(Array.isArray(tool.parameters.properties.access.enum));
+    assert.equal(tool.output.schema.type, 'object');
+    assert.equal(tool.output.schema.additionalProperties, false);
+    assert.deepEqual([...tool.output.schema.required].sort(), ['access', 'granted', 'message', 'path']);
+    assert.equal(tool.output.schema.properties.granted.type, 'boolean');
+    assert.equal(typeof tool.output.render, 'function');
+    const rendered = tool.output.render({}, { granted: true, path: rwTarget, access: 'rw', message: 'ok' });
+    assert.equal(Array.isArray(rendered), true);
+    assert.equal(rendered[0].type, 'text');
+    assert.equal(typeof rendered[0].text, 'string');
+
+    // execute returns a pure lossless JSON object matching output.schema (no undefined props).
     ctx.approval.outcomes.push('allowed-once');
     const viaTool = await tool.execute({ path: outsideRo, access: 'ro', reason: 'tool' }, { name: 'request_directory_access', arguments: {}, agent });
+    assert.deepEqual(Object.keys(viaTool).sort(), ['access', 'granted', 'message', 'path']);
     assert.equal(viaTool.granted, true);
+    for (const value of Object.values(viaTool)) assert.notEqual(value, undefined);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

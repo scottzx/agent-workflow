@@ -75,6 +75,13 @@ export interface PathFencePolicy {
   workspaceRoot: string;
   /** Extra roots from the session fence (delegation/approval/user). */
   extraRoots?: FenceRoot[];
+  /**
+   * Extra physical writable roots, mirroring `@deepseek-ai/dsh-sandbox`'s
+   * `SandboxExecutionPolicy.additionalWritableRoots`. `resolvePathFencePolicy`
+   * folds these into `extraRoots` as read-write grants; the derive helpers in
+   * `roots.ts` also honor them directly.
+   */
+  additionalWritableRoots?: readonly string[];
   /** Minimal Git worktree grants derived by {@link detectWorktreeGitGrants}. */
   worktreeGrants?: FenceRoot[];
   /** Boundary profile active for this call. */
@@ -99,3 +106,23 @@ export class PathFenceError extends Error {
     this.code = code;
   }
 }
+
+/**
+ * The enforced JSON Schema subset shared by DSH tool `parameters` and
+ * `output.schema` (mirrors `@deepseek-ai/dsh-tools`'s `JsonSchemaNode`). The
+ * plugin declares it structurally so tool definitions satisfy the real
+ * `ToolSchema.parameters` / `ToolDefinition.output.schema` contract without a
+ * runtime dependency.
+ */
+export interface JsonSchemaNode {
+  type?: 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null';
+  properties?: Record<string, JsonSchemaNode>;
+  required?: string[];
+  additionalProperties?: boolean;
+  items?: JsonSchemaNode;
+  enum?: readonly (string | number | boolean | null)[];
+  const?: string | number | boolean | null;
+  description?: string;
+  title?: string;
+}
+
