@@ -35,7 +35,7 @@ import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '.
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
 import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, type JobLookupContext } from '../execution/exemplar.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
-import { JobLedger, type AttemptRoutingRecord, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt } from '../execution/ledger.js';
+import { JobLedger, type AttemptRoutingRecord, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
@@ -114,8 +114,8 @@ const configSchema = z.object({
   /** Same-machine ACP ledger. Omitted callers do not read the default home directory. */
   capacityDirectory: z.string().min(1).optional(),
   /** P3 idle close for persistent ACP sessions. idleTtlSeconds on a job overrides persistentIdleTtlSeconds. */
-  /** Retention days for active gateway state. Terminal tasks and completed records older than this are archived. Default 7 days. */
-  coldRetentionDays: z.number().int().min(1).max(365).default(7),
+  /** Retention days for active gateway state. Terminal tasks and completed records whose last activity is older than this are archived. Default 1 day. */
+  coldRetentionDays: z.number().int().min(1).max(365).default(1),
   sessionLifecycle: z.object({
     persistentIdleTtlSeconds: z.number().int().min(0).max(30 * 24 * 60 * 60).default(600),
     idleScanIntervalMs: z.number().int().min(50).max(10 * 60_000).default(60_000),
@@ -364,6 +364,11 @@ function requestedDeliveryMode(field: unknown, declared: DeliveryMode | undefine
 
 /** Beyond this size the cold archive is read on demand instead of pinning a full parsed copy in memory. */
 const ARCHIVE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+/** Short window within which repeated save() calls collapse into one atomic write (well under 500 ms). */
+const SAVE_COALESCE_MS = 200;
+/** The newest of a record's activity timestamps, in epoch ms (0 when none is set). */
+const latestTimeMs = (...values: Array<string | null | undefined>): number =>
+  values.reduce((max, value) => { const t = value ? Date.parse(value) : NaN; return Number.isFinite(t) && t > max ? t : max; }, 0);
 
 export class RemoteAgentGateway {
   readonly config: Config;
@@ -404,6 +409,9 @@ export class RemoteAgentGateway {
   private workbenchQueue: Promise<void> = Promise.resolve();
   private readonly timer: NodeJS.Timeout;
   private closed = false;
+  /** Coalesced-write bookkeeping: `dirty` means an atomic write is pending; the timer batches saves. */
+  private dirty = false;
+  private flushTimer?: NodeJS.Timeout;
 
   constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
     this.config = configSchema.parse(input);
@@ -434,14 +442,16 @@ export class RemoteAgentGateway {
       this.agents = new AgentRegistry(this.config.stateDirectory);
       this.exemplars = new ExemplarStore({ stateDirectory: this.config.stateDirectory, config: this.config.exemplar });
       this.ledger = new JobLedger(this.state.ledger, next => {
-        atomicJson(this.stateFile, { ...this.state, version: 2, ledger: next });
-        this.state.ledger = next; this.state.version = 2;
+        // Route ledger mutations through the same coalesced writer as the rest of gateway.json: keep the
+        // mirrored reference live, then let one atomic write persist it on the next flush.
+        this.state.ledger = next; this.state.version = 2; this.save();
       });
       // Historical lookups (execution_get / remote_agent_get) pass through to terminal records moved cold.
       this.ledger.setArchivedLedgerSource(() => {
         const archive = this.readArchive();
         if (!archive) return undefined;
-        return { jobs: archive.ledgerJobs ?? {}, attempts: archive.ledgerAttempts ?? {}, events: archive.ledgerEvents ?? [] };
+        return { jobs: archive.ledgerJobs ?? {}, attempts: archive.ledgerAttempts ?? {}, events: archive.ledgerEvents ?? {},
+          requests: archive.ledgerRequests ?? {} };
       });
       this.ledger.recoverAfterRestart();
       this.ledger.migrateLegacy(this.state.jobs.filter(job => !job.ledgerJobId).map(job => ({ ...job,
@@ -479,6 +489,7 @@ export class RemoteAgentGateway {
       }
       this.save();
       this.archiveColdState();
+      this.flush();
       if (this.config.automation) this.automation = new A2AAutomation(this, this.config.automation);
       if (this.config.projectDiscovery) {
         this.projectDiscovery = new ProjectRoleDiscovery({ stateDirectory: path.join(this.config.stateDirectory, 'project-discovery'), config: this.config.projectDiscovery });
@@ -507,7 +518,30 @@ export class RemoteAgentGateway {
     return { job, ...(cwd ? { cwd } : {}), ...(jobDirectory ? { jobDirectory } : {}) };
   }
 
-  private save(): void { atomicJson(this.stateFile, this.state); }
+  /**
+   * Mark the state dirty and schedule one atomic write soon. Repeated saves within the same window (a poll
+   * pass, a burst of callbacks) collapse into a single `JSON.stringify` + fsync, so a 14 MB ledger is not
+   * rewritten many times per tick. Callers that must be durable before returning (dispatch acceptance, ack,
+   * close/exit) call {@link flush} instead. Atomic rename + fsync semantics are unchanged; a crash can at most
+   * lose the not-yet-written heartbeat/timestamp fields, never a committed business fact that was flushed.
+   */
+  private save(): void {
+    this.dirty = true;
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined;
+      try { this.flush(); } catch { /* storage unavailable: keep dirty, a later save() re-arms the timer */ }
+    }, SAVE_COALESCE_MS);
+    this.flushTimer.unref?.();
+  }
+  /** Write any pending state now (atomically) and cancel the batching timer. No-op when nothing changed. */
+  flush(): void {
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined; }
+    if (!this.dirty) return;
+    atomicJson(this.stateFile, this.state);
+    // Clear only after a successful write so a failed write stays pending for the next attempt.
+    this.dirty = false;
+  }
   /** Read the cold archive through an mtime+size cache so misses never re-parse the whole multi-MB file. */
   private readArchive(): any | undefined {
     try {
@@ -1159,6 +1193,9 @@ export class RemoteAgentGateway {
       try { this.ledger.ticket(input.originSessionId, job.jobId); hasTicket = true; }
       catch (error) { if (!(error instanceof TicketError)) throw error; }
       this.ledger.markDispatching(attempt.attemptId); sent = true;
+      // The dispatch decision must be durable before we contact the provider, so a crash mid-send can never
+      // silently re-send a task whose acceptance is unknown (recoverAfterRestart marks it submission_unknown).
+      this.flush();
       const lifecycle = this.jobLifecycle(fields.lifecycle, options.previous?.lifecycle);
 
       const sendWithRoute = async (routeProvider: string | undefined, routeModel: string | undefined, messageId: string, hop: typeof dispatchHop, readOnly?: boolean) => {
@@ -1600,6 +1637,7 @@ export class RemoteAgentGateway {
     ledgerJobs?: Record<string, LedgerJob>;
     ledgerAttempts?: Record<string, LedgerAttempt>;
     ledgerEvents?: LedgerEvent[];
+    ledgerRequests?: Record<string, RequestRecord>;
     processRequests?: ProcessRequest[];
     executionNotices?: ExecutionNotice[];
   }): void {
@@ -1613,6 +1651,7 @@ export class RemoteAgentGateway {
       ledgerJobs?: Record<string, LedgerJob>;
       ledgerAttempts?: Record<string, LedgerAttempt>;
       ledgerEvents?: LedgerEvent[];
+      ledgerRequests?: Record<string, RequestRecord>;
       processRequests?: ProcessRequest[];
       executionNotices?: ExecutionNotice[];
       archivedAt: string;
@@ -1663,13 +1702,15 @@ export class RemoteAgentGateway {
     Object.assign(existing.reportRuns, data.reportRuns);
 
     // Terminal ledger facts moved cold, kept in the same single archive file alongside the legacy arrays.
-    if (data.ledgerJobs || data.ledgerAttempts || data.ledgerEvents) {
+    if (data.ledgerJobs || data.ledgerAttempts || data.ledgerEvents || data.ledgerRequests) {
       if (data.ledgerJobs) Object.assign((existing.ledgerJobs ??= {}), data.ledgerJobs);
       if (data.ledgerAttempts) Object.assign((existing.ledgerAttempts ??= {}), data.ledgerAttempts);
       if (data.ledgerEvents?.length) {
         const events = (existing.ledgerEvents ??= []), seen = new Set(events.map(event => event.eventId));
         for (const event of data.ledgerEvents) if (!seen.has(event.eventId)) { events.push(event); seen.add(event.eventId); }
       }
+      // Idempotency keys ride along with their cold jobs so a repeat submit still replays idempotently.
+      if (data.ledgerRequests) Object.assign((existing.ledgerRequests ??= {}), data.ledgerRequests);
     }
     if (data.processRequests?.length) {
       const list = (existing.processRequests ??= []), seen = new Set(list.map(item => item.requestId));
@@ -1696,6 +1737,7 @@ export class RemoteAgentGateway {
     archivedLedgerJobs: number;
     archivedLedgerAttempts: number;
     archivedLedgerEvents: number;
+    archivedLedgerRequests: number;
     archivedProcessRequests: number;
     archivedExecutionNotices: number;
   } {
@@ -1718,7 +1760,9 @@ export class RemoteAgentGateway {
     const coldJobs: Job[] = [];
     for (const job of this.state.jobs) {
       const isTerminal = terminal.has(taskState(job));
-      const jobTime = new Date(job.closedAt || job.checkedAt || 0).getTime();
+      // "Time since last activity": the newest of closedAt / checkedAt (same rule the ledger applies to its
+      // own terminal jobs) — never the first non-null timestamp, which could archive a recently-touched job.
+      const jobTime = latestTimeMs(job.closedAt, job.checkedAt);
       const isCold = isTerminal && jobTime < cutoff;
       const hasActiveRef = pendingNoticeTaskIds.has(job.taskId) || activeCancellationTaskIds.has(job.taskId) || activeCancellationTaskIds.has(job.ledgerJobId ?? "");
       if (isCold && !hasActiveRef) {
@@ -1820,6 +1864,7 @@ export class RemoteAgentGateway {
       archivedLedgerJobs: ledgerPlan.jobIds.length,
       archivedLedgerAttempts: Object.keys(ledgerPlan.attempts).length,
       archivedLedgerEvents: ledgerPlan.events.length,
+      archivedLedgerRequests: Object.keys(ledgerPlan.requests).length,
       archivedProcessRequests: coldProcessRequests.length,
       archivedExecutionNotices: coldExecutionNotices.length,
     };
@@ -1835,6 +1880,7 @@ export class RemoteAgentGateway {
           ...(Object.keys(ledgerPlan.jobs).length ? { ledgerJobs: ledgerPlan.jobs } : {}),
           ...(Object.keys(ledgerPlan.attempts).length ? { ledgerAttempts: ledgerPlan.attempts } : {}),
           ...(ledgerPlan.events.length ? { ledgerEvents: ledgerPlan.events } : {}),
+          ...(Object.keys(ledgerPlan.requests).length ? { ledgerRequests: ledgerPlan.requests } : {}),
           ...(coldProcessRequests.length ? { processRequests: coldProcessRequests } : {}),
           ...(coldExecutionNotices.length ? { executionNotices: coldExecutionNotices } : {}),
         });
@@ -1843,7 +1889,7 @@ export class RemoteAgentGateway {
         // skip this pass rather than deleting facts that were never saved.
         return {
           archivedJobs: 0, archivedNotices: 0, archivedCancellations: 0, archivedPptRuns: 0, archivedReportRuns: 0,
-          archivedLedgerJobs: 0, archivedLedgerAttempts: 0, archivedLedgerEvents: 0, archivedProcessRequests: 0, archivedExecutionNotices: 0,
+          archivedLedgerJobs: 0, archivedLedgerAttempts: 0, archivedLedgerEvents: 0, archivedLedgerRequests: 0, archivedProcessRequests: 0, archivedExecutionNotices: 0,
         };
       }
       // Phase 3: only now that the archive is durable, drop the hot copies. `commitColdArchive` persists the
@@ -1857,7 +1903,8 @@ export class RemoteAgentGateway {
       this.state.executionNotices = remainingExecutionNotices;
       if (ledgerPlan.jobIds.length) this.ledger.commitColdArchive(ledgerPlan.jobIds); else this.save();
     }
-
+    // Archiving is a durable checkpoint: make the trimmed hot state (and any pending write) hit disk now.
+    this.flush();
     return archivedCount;
   }
 
@@ -2361,7 +2408,8 @@ export class RemoteAgentGateway {
     if (this.closed) throw new Error('Gateway is closed');
     const operation = this.invokeMethod(method, params);
     this.operations.add(operation);
-    try { return await operation; } finally { this.operations.delete(operation); }
+    // Every externally-visible tool call is a durability boundary: flush before the caller sees the result.
+    try { return await operation; } finally { this.operations.delete(operation); this.flush(); }
   }
   private async invokeMethod(method: string, params: unknown): Promise<unknown> {
     if (Object.hasOwn(DISCOVERY_METHODS, method)) {
@@ -3385,6 +3433,9 @@ export class RemoteAgentGateway {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true; clearInterval(this.timer);
+    // Exit is a durability boundary: persist any pending coalesced write before releasing storage. Best-effort:
+    // a state directory already removed (teardown) must not turn close() into a throw.
+    try { this.flush(); } catch { /* storage already gone */ }
     for (const controller of this.controllers) controller.abort();
     await this.projectDiscovery?.close();
     await this.workbenchQueue;
@@ -3392,6 +3443,7 @@ export class RemoteAgentGateway {
     await Promise.allSettled([...this.refreshing.values(), ...this.operations, ...this.advancingDeliveries.values(), ...(this.reconciling ? [this.reconciling] : [])]);
     // Delivery promises release their controllers after abort; HTTP requests
     // may have already succeeded, so any retry keeps the stable notice ID.
+    try { this.flush(); } catch { /* storage already gone */ }
     this.lease.close();
   }
 }
@@ -3802,6 +3854,9 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         return json(res, 403, { error: 'forbidden', message: error.message });
       }
       return json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' });
+    } finally {
+      // Workbench/bearer routes mutate state directly; persist any pending coalesced write once the request is done.
+      try { gateway.flush(); } catch { /* best effort at the request boundary */ }
     }
   })(); });
   const callbackServers = new Set<http.Server>();

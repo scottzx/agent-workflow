@@ -602,7 +602,7 @@ test('persistent ACP sessions close after a confirmed idle TTL and stay open oth
   const backend = new IdleBackend();
   const f = await fixture(t, backend);
   let offsetMs = 0;
-  const gateway = new RemoteAgentGateway({ ...f.config, sessionLifecycle: { idleScanIntervalMs: 50 } }, { now: () => Date.now() + offsetMs });
+  const gateway = new RemoteAgentGateway({ ...f.config, coldRetentionDays: 365, sessionLifecycle: { idleScanIntervalMs: 50 } }, { now: () => Date.now() + offsetMs });
   f.gateways.add(gateway);
   const finish = async (originSessionId: string, extra: Record<string, unknown> = {}, outcome: A2ARunResult = { outcome: 'completed', text: 'done' }) => {
     const count = backend.runs.length;
