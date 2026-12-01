@@ -28,3 +28,8 @@
 - **凭据零残留**：若轨迹、信号产物或批注中出现疑似路径凭据、token、私有密钥或个人敏感数据，一律脱敏替换为占位符，不得写入角色包、业务卡或黄金基线。
 - **最小化文件集**：仅生成必要文件；`skills/<targetRoleId>/SKILL.md` 必须符合 frontmatter 规范（`name` 为与目录名一致的 kebab-case，`description` 非空，无 BOM，不使用禁用字段）。
 - **需要人工拍板时只问 2–3 个高杠杆问题**：对「哪些是本次特例、哪些应固化为默认红线」存在歧义时，汇总不超过 3 个清晰选择题，交由**人工关口**确认，不自行猜测越权固化。
+
+## 产物结构硬约束（实机踩坑后写死，必须遵守）
+
+1. **`profile.json` 必须严格符合 `roleSkillProfileSchema`（`.strict()`）**：只允许字段 `id`、`version`、`skills`，以及可选的 `instructionsPath`、`entrySkill`；**严禁写入 `roleId` 或 `lifecycle`**。`lifecycle` 属于网关目标登记（target registration）字段，不属于角色技能档案；多写 `roleId` 会让 `projectRoleToWorktree` 的 `.strict()` 校验直接报错。
+2. **`business-card-draft.md` 的历史样板索引必须抄写 `exemplar.json` 的顶层 `digest` 字段**：**严禁**错抄 `trajectoryBrief.sha256`，也**严禁**错抄 `source.sessionFileSha256`。校验样板版本请只认 `exemplar.json` 顶层 `digest`。

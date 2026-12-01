@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath, rename, unlink } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { deliveryModeSchema, isDefaultJobDirectory, isManagedJobDirectory } from './job-directory.js';
@@ -20,6 +20,8 @@ export const a2aResultContractSchema = z.object({
   originSessionId: identifier.optional(),
   artifactManifestPath: absolutePath.optional(),
   deliveryMode: deliveryModeSchema.optional(),
+  /** Relative directories inside cwd whose verified artifacts are admissible even outside a job directory. */
+  allowedOutputRoots: z.array(z.string().trim().min(1).max(1024).refine(value => !isAbsolute(value) && !value.includes('\0'), 'Expected a relative output root inside cwd')).max(32).optional(),
 }).strict();
 export type A2AResultContract = z.infer<typeof a2aResultContractSchema>;
 
@@ -62,6 +64,8 @@ export interface A2AResultMetadata {
   /** Model actually selected for a standard preset; absent means the host default. */
   provider?: string;
   model?: string;
+  /** Reasoning effort id selected for that model, when the model declares efforts. */
+  reasoning?: string;
   roleId?: string;
   /** Resolved by the execution host, independently from caller-declared lineage. */
   roleSkills?: A2ATarget['roleSkills'];
@@ -167,7 +171,37 @@ function isImplicitJobDirectory(cwd: string, directory: string): boolean {
   return isDefaultJobDirectory(cwd, directory) || isManagedJobDirectory(cwd, directory);
 }
 
-async function verifiedArtifacts(root: string, extraRoots: string[], manifestPath: string, cwdRoot?: string): Promise<A2AVerifiedArtifact[]> {
+/**
+ * Canonical directories a caller whitelisted as legitimate cwd outputs. Each entry must stay lexically
+ * inside cwd, must not name or traverse `.git`, `.1agents` or a `.env`-style secret, and must resolve to a
+ * real directory inside cwd. A path that escapes through a symlink or is otherwise illegal is fail-closed;
+ * a valid relative path whose directory does not exist yet is simply not admitted.
+ */
+async function resolveAllowedOutputRoots(cwdReal: string, roots: string[]): Promise<string[]> {
+  const output: string[] = [];
+  for (const relRoot of roots) {
+    const resolved = resolve(cwdReal, relRoot);
+    const rel = relative(cwdReal, resolved);
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new A2AResultValidationError('invalid-allowed-output-root');
+    }
+    if (isSensitiveWorkspaceFile(cwdReal, resolved)) throw new A2AResultValidationError('invalid-allowed-output-root');
+    const resolvedReal = await realpath(resolved).catch(() => undefined);
+    // A directory the task has not created yet cannot admit anything; scopedFile will reject its files.
+    if (resolvedReal === undefined) continue;
+    if (resolvedReal !== cwdReal && !within(cwdReal, resolvedReal)) throw new A2AResultValidationError('invalid-allowed-output-root');
+    let info;
+    try { info = await lstat(resolvedReal); }
+    catch { throw new A2AResultValidationError('invalid-allowed-output-root'); }
+    if (!info.isDirectory()) throw new A2AResultValidationError('invalid-allowed-output-root');
+    output.push(resolvedReal);
+  }
+  return output;
+}
+
+async function verifiedArtifacts(root: string, extraRoots: string[], manifestPath: string,
+  options: { cwdRoot?: string; outputRoots?: string[]; sensitiveRoot?: string } = {}): Promise<A2AVerifiedArtifact[]> {
+  const { cwdRoot, outputRoots = [], sensitiveRoot = cwdRoot } = options;
   const manifestFile = await scopedFile([root], manifestPath);
   const manifest = await open(manifestFile, constants.O_RDONLY | constants.O_NOFOLLOW);
   let source: unknown;
@@ -180,11 +214,13 @@ async function verifiedArtifacts(root: string, extraRoots: string[], manifestPat
   if (!parsed.success) throw new A2AResultValidationError('invalid-artifact-manifest');
   const output: A2AVerifiedArtifact[] = [];
   const seen = new Set<string>();
-  const fileRoots = cwdRoot ? [root, ...extraRoots, cwdRoot] : [root, ...extraRoots];
+  const fileRoots = [root, ...extraRoots, ...(cwdRoot ? [cwdRoot] : []), ...outputRoots];
   for (const item of parsed.data.artifacts) {
     const path = await scopedFile(fileRoots, item.path);
+    // Only a job directory or admitted shared space is "authorized". cwd-wide and allow-listed output
+    // roots are still subject to the sensitive-path check before their artifacts are admitted.
     const authorized = [root, ...extraRoots].some(candidate => within(candidate, path));
-    if (cwdRoot && !authorized && isSensitiveWorkspaceFile(cwdRoot, path)) throw new A2AResultValidationError('artifact-sensitive-path');
+    if (sensitiveRoot && !authorized && isSensitiveWorkspaceFile(sensitiveRoot, path)) throw new A2AResultValidationError('artifact-sensitive-path');
     if (seen.has(path)) throw new A2AResultValidationError('duplicate-artifact');
     seen.add(path);
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -216,6 +252,7 @@ export async function createA2AResultMetadata(input: {
     requestId: input.requestId, ...(target ? { sessionId: target.sessionId, cwd: target.cwd,
       ...(target.agentPreset ? { agentPreset: target.agentPreset } : {}),
       ...(target.provider ? { provider: target.provider, model: target.model } : {}),
+      ...(target.reasoning ? { reasoning: target.reasoning } : {}),
       ...(target.roleSkills ? { roleId: target.roleId, roleSkills: structuredClone(target.roleSkills) } : {}) } : {}),
     startedAt: input.startedAt, finishedAt: new Date().toISOString(), outcome: input.outcome,
     ...(contract ? { lineage: { ...contract, source: 'caller-declared' } } : {}),
@@ -253,7 +290,20 @@ export async function createA2AResultMetadata(input: {
     }
     let cwdRoot: string | undefined;
     if (contract.deliveryMode === 'workspace_files' && target?.cwd) cwdRoot = await realpath(target.cwd).catch(() => undefined);
-    try { metadata.artifacts = await verifiedArtifacts(root, extraRoots, contract.artifactManifestPath, cwdRoot); }
+    // A caller whitelist narrows admissible cwd output to named subdirectories. It never widens the
+    // sensitive-path check: allow-listed files still go through isSensitiveWorkspaceFile below.
+    let outputRoots: string[] | undefined;
+    let allowedSensitiveRoot: string | undefined;
+    if (contract.allowedOutputRoots?.length && target?.cwd) {
+      const cwdReal = await realpath(target.cwd);
+      outputRoots = await resolveAllowedOutputRoots(cwdReal, contract.allowedOutputRoots);
+      allowedSensitiveRoot = cwdReal;
+    }
+    try { metadata.artifacts = await verifiedArtifacts(root, extraRoots, contract.artifactManifestPath, {
+      ...(outputRoots === undefined && cwdRoot ? { cwdRoot } : {}),
+      ...(outputRoots !== undefined ? { outputRoots } : {}),
+      ...(allowedSensitiveRoot ?? cwdRoot ? { sensitiveRoot: allowedSensitiveRoot ?? cwdRoot } : {}),
+    }); }
     catch (error) {
       const code = error instanceof A2AResultValidationError ? error.code : 'artifact-manifest-or-file-unavailable';
       if (implicit) { metadata.validation = { status: 'failed', code }; return metadata; }
