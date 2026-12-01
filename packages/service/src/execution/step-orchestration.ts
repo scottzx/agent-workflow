@@ -383,6 +383,29 @@ export function transitionStep(
     };
   };
 
+  // Candidate result facts are the ones a human approves later; writing them is validated so a blank
+  // string can never masquerade as a real revision/digest.
+  const assignCandidate = (revision?: string, digest?: string) => {
+    if (revision !== undefined) {
+      if (typeof revision !== 'string' || !revision.trim()) throw new StepOrchestrationError(`step '${stepId}' resultRevision must be a non-empty string`);
+      step.resultRevision = revision;
+    }
+    if (digest !== undefined) {
+      if (typeof digest !== 'string' || !digest.trim()) throw new StepOrchestrationError(`step '${stepId}' resultDigest must be a non-empty string`);
+      step.resultDigest = digest;
+    }
+  };
+  // An awaiting_approval step without a bound candidate revision/digest is a dead state: `approve`
+  // could never match it. Fail closed rather than park the step there.
+  const requireCandidate = () => {
+    if (typeof step.resultRevision !== 'string' || !step.resultRevision.trim()
+      || typeof step.resultDigest !== 'string' || !step.resultDigest.trim()) {
+      throw new StepOrchestrationError(
+        `humanGate step '${stepId}' must provide non-empty resultRevision and resultDigest before entering awaiting_approval`,
+      );
+    }
+  };
+
   const advanceAfterGate = (stage: GateStage, data: Record<string, unknown>): StepTransitionResult => {
     const next = nextConfiguredStage(step.gates, stage);
     if (next) {
@@ -392,6 +415,7 @@ export function transitionStep(
       return { steps: copy, eventType: 'step.gate_passed', eventData: { ...data, stepId, status: 'checking', gateStage: next, passedStage: stage } };
     }
     if (step.gates.humanGate) {
+      requireCandidate();
       step.status = 'awaiting_approval';
       delete step.gateStage;
       touch();
@@ -416,8 +440,7 @@ export function transitionStep(
   switch (action.type) {
     case 'submit': {
       if (from !== 'running') throw new StepOrchestrationError(`submit is only legal from running (step '${stepId}' is ${from})`);
-      if (action.resultRevision !== undefined) step.resultRevision = action.resultRevision;
-      if (action.resultDigest !== undefined) step.resultDigest = action.resultDigest;
+      assignCandidate(action.resultRevision, action.resultDigest);
       if (action.frozenArtifacts !== undefined) step.frozenArtifacts = structuredClone(action.frozenArtifacts);
       const stages = configuredGateStages(step.gates);
       if (stages.length) {
@@ -427,6 +450,7 @@ export function transitionStep(
         return { steps: copy, eventType: 'step.checking', eventData: { stepId, status: 'checking', gateStage: stages[0] } };
       }
       if (step.gates.humanGate) {
+        requireCandidate();
         step.status = 'awaiting_approval';
         delete step.gateStage;
         touch();
@@ -438,8 +462,7 @@ export function transitionStep(
       if (from !== 'checking' || !step.gateStage) throw new StepOrchestrationError(`gate_pass is only legal from checking with a gate stage (step '${stepId}' is ${from})`);
       const stage = step.gateStage;
       if (action.stage && action.stage !== stage) throw new StepOrchestrationError(`gate_pass stage mismatch: expected '${stage}', got '${action.stage}'`);
-      if (action.resultRevision !== undefined) step.resultRevision = action.resultRevision;
-      if (action.resultDigest !== undefined) step.resultDigest = action.resultDigest;
+      assignCandidate(action.resultRevision, action.resultDigest);
       if (action.frozenArtifacts !== undefined) step.frozenArtifacts = structuredClone(action.frozenArtifacts);
       step.gateReceipts[stage] = { stage, outcome: 'pass', observedAt: nowIso, ...(action.note ? { note: action.note } : {}) };
       return advanceAfterGate(stage, {});
@@ -464,12 +487,16 @@ export function transitionStep(
       }
       step.status = 'running';
       delete step.gateStage;
+      step.attemptCount += 1;
       touch();
-      return { steps: copy, eventType: 'step.bounced', eventData: { stepId, status: 'running', stage, count, limit } };
+      return { steps: copy, eventType: 'step.bounced', eventData: { stepId, status: 'running', stage, count, limit, attemptCount: step.attemptCount } };
     }
     case 'session_lost': {
       if (from !== 'running' && from !== 'checking') throw new StepOrchestrationError(`session_lost is only legal from running or checking (step '${stepId}' is ${from})`);
-      if (from === 'checking' && step.gateStage === 'rubric' && rubricEnforcement(step) === 'observe') {
+      // Only an `evaluator` loss in rubric-observe mode is non-blocking. Every other role (executor /
+      // checker) must block regardless of gate stage — a lost executor or checker is never downgraded
+      // to a warning, and a step is never silently released on their loss.
+      if (from === 'checking' && step.gateStage === 'rubric' && rubricEnforcement(step) === 'observe' && action.role === 'evaluator') {
         step.gateReceipts.rubricWarning = {
           stage: 'rubric', reason: 'session_lost',
           message: action.detail ?? `'${action.role}' session lost during rubric observe: recorded as a warning, not blocked`,
@@ -481,8 +508,11 @@ export function transitionStep(
     }
     case 'gate_error': {
       if (from !== 'checking') throw new StepOrchestrationError(`gate_error is only legal from checking (step '${stepId}' is ${from})`);
-      const stage = action.stage ?? step.gateStage;
-      if (!stage) throw new StepOrchestrationError(`gate_error requires a gate stage (step '${stepId}')`);
+      if (!step.gateStage) throw new StepOrchestrationError(`gate_error requires a current gate stage (step '${stepId}')`);
+      if (action.stage !== undefined && action.stage !== step.gateStage) {
+        throw new StepOrchestrationError(`gate_error stage mismatch: expected '${step.gateStage}', got '${action.stage}'`);
+      }
+      const stage = step.gateStage;
       if (stage === 'rubric' && rubricEnforcement(step) === 'observe') {
         step.gateReceipts.rubricWarning = {
           stage: 'rubric', reason: 'gate_error',
@@ -521,8 +551,13 @@ export function transitionStep(
       clearBlocked(step);
       step.status = 'running';
       delete step.gateStage;
+      // A recovered step gets a fresh local retry budget: clear the bounce counters and count this re-run.
+      step.scriptBounceCount = 0;
+      step.qaRevisionCount = 0;
+      step.rubricBounceCount = 0;
+      step.attemptCount += 1;
       touch();
-      return { steps: copy, eventType: 'step.recovered', eventData: { stepId, status: 'running', mode: 'retry', ...(action.note ? { note: action.note } : {}) } };
+      return { steps: copy, eventType: 'step.recovered', eventData: { stepId, status: 'running', mode: 'retry', attemptCount: step.attemptCount, ...(action.note ? { note: action.note } : {}) } };
     }
     case 'recover_reset_session': {
       if (from !== 'blocked') throw new StepOrchestrationError(`recover_reset_session is only legal from blocked (step '${stepId}' is ${from})`);
@@ -530,11 +565,15 @@ export function transitionStep(
       clearBlocked(step);
       step.status = 'running';
       delete step.gateStage;
+      step.scriptBounceCount = 0;
+      step.qaRevisionCount = 0;
+      step.rubricBounceCount = 0;
+      step.attemptCount += 1;
       touch();
       return {
         steps: copy,
         eventType: 'step.session_reset',
-        eventData: { stepId, status: 'running', mode: 'reset_session', ...(role ? { resetSessionRole: role } : {}), ...(action.note ? { note: action.note } : {}) },
+        eventData: { stepId, status: 'running', mode: 'reset_session', attemptCount: step.attemptCount, ...(role ? { resetSessionRole: role } : {}), ...(action.note ? { note: action.note } : {}) },
         ...(role ? { resetSessionRole: role } : {}),
       };
     }
@@ -563,9 +602,13 @@ export function transitionStep(
     }
     case 'rollback_to_step': {
       if (!action.decidedBy || action.decidedBy.kind !== 'person') throw new StepOrchestrationError('rollback_to_step may only be requested by a person');
-      if (from !== 'passed') throw new StepOrchestrationError(`rollback_to_step targets a passed step (step '${stepId}' is ${from})`);
+      if (from !== 'passed' && from !== 'blocked') throw new StepOrchestrationError(`rollback_to_step targets a passed or blocked step (step '${stepId}' is ${from})`);
+      clearBlocked(step);
       step.status = 'running';
       step.attemptCount += 1;
+      step.scriptBounceCount = 0;
+      step.qaRevisionCount = 0;
+      step.rubricBounceCount = 0;
       delete step.gateStage;
       delete step.passedAt;
       delete step.resultRevision;
@@ -586,6 +629,9 @@ export function transitionStep(
         clearBlocked(later);
         later.gateReceipts = {};
         later.attemptCount = 0;
+        later.scriptBounceCount = 0;
+        later.qaRevisionCount = 0;
+        later.rubricBounceCount = 0;
         delete later.startedAt;
         later.updatedAt = nowIso;
       }

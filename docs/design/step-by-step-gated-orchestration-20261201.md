@@ -89,13 +89,14 @@ flowchart LR
      - **`observe`（默认）**：仅观测并写入账本与演化层，**绝不阻断主流程**；若 `evaluator` 会话偶发断连或输出异常，记录告警进账本与工作台，主流程继续放行（与既有 `qa_rubric_observe` observe-only 契约及双上限校准原则一致）。
      - **`block`（校准达标或显式启用）**：分数低于阈值时触发局部打回 `executor`；会话断连或解析失败时 fail-closed 转 `blocked`。
 4. **第 4 道 · 人工关口（`humanGate`，可选）**
-   - `humanGate: true`：自动门禁全过后转 `awaiting_approval`，将本步产物及三道自动检查结果汇总呈报给 A2A 工作台「待我确认」，由人或授权教练拍板（批准绑定 `revision + digest` / 退修 / 中止）。
-   - `humanGate: false`：自动门禁全过后直接转 `passed`，锁定本步产物并自动解锁下一步。
+   - **缺省 `humanGate: true`（fail-closed）**：未显式配置人工关口时按「需要人工确认」处理。
+   - `humanGate: true`：自动门禁全过后转 `awaiting_approval`，将本步产物及三道自动检查结果汇总呈报给 A2A 工作台「待我确认」，由人或授权教练拍板（批准绑定 `revision + digest` / 退修 / 中止）。进入 `awaiting_approval` 前该步必须已有非空 `resultRevision` 与 `resultDigest` 作为候选，缺失则 fail-closed 拒绝（杜绝无候选的 `awaiting_approval` 死状态）。
+   - `humanGate: false`：自动门禁全过后直接转 `passed`，锁定本步产物并自动解锁下一步；轻量步骤允许省略 `revision` / `digest`。
 
 ### 三条全局不变量
 
 1. **物理渐进披露**：状态为 `locked` 的步骤，其 prompt、局部 Skill 与验收细则**绝不提前注入 `executor`**。
-2. **单调锁死（局部打回）**：步骤一旦进入 `passed`，其产出文件列表与 `digest` 即冻结锁定；后续任意步骤失败只局部打回当前步，绝不重跑已 `passed` 的前序步骤（仅当人在工作台显式发起「回退重跑 Step K」时，才解冻 Step K 并将 Step K+1..N 重置为 `locked`）。
+2. **单调锁死（局部打回）**：步骤一旦进入 `passed`，其产出文件列表与 `digest` 即冻结锁定；后续任意步骤失败只局部打回当前步，绝不重跑已 `passed` 的前序步骤（仅当人在工作台显式发起「回退重跑 Step K」时，才解冻 Step K 并将 Step K+1..N 重置为 `locked`。`rollback_to_step` 仅允许 `decidedBy.kind === 'person'`，允许人从 `passed` **或 `blocked`** 回退，解冻目标步并清零目标步与所有被重置后续步的局部弹回计数 `scriptBounceCount` / `qaRevisionCount` / `rubricBounceCount`）。
 3. **单步交卷 ≠ 整单完成**：`executor` 完成单步 turn 只代表本步进入 `checking`；只有**全部步骤 `passed`**，整个 Job 才进入 `completed`。
 
 ---
@@ -106,7 +107,7 @@ flowchart LR
 
 - **单步主状态（`StepStatus` · 7 态）**：
   - `locked`：未解锁、未披露
-  - `running`：已披露本步指令，`executor` 执行中（含首次与局部返工，由 `attemptCount` / `bounceCount` 区分）
+  - `running`：已披露本步指令，`executor` 执行中（含首次与局部返工，由 `attemptCount` / `bounceCount` 区分）。`attemptCount` 统计本步首次执行以及每一次返工 / 恢复 / 回退重跑的执行轮次——每个 `gate_bounce` 退回 `running`、`request_changes`、`recover_retry` / `recover_reset_session`、`rollback_to_step` 都会递增它。
   - `checking`：自动门阀校验中
   - `awaiting_approval`：自动门禁全过，等待人工/教练拍板
   - `passed`：已通过且产物锁定（单步成功终态）

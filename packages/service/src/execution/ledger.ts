@@ -130,8 +130,11 @@ export interface LedgerPrepareInput {
   requestDigestInput?: unknown;
   jobId?: string; parentJobRef?: JobRef; parentAttemptId?: string; purpose?: string; title?: string; caseId?: string;
   operation?: string; resultRevision?: string; replacesJobRef?: JobRef; initiatedBy?: LedgerActor;
-  /** Optional step orchestration: attach steps/sessions at creation and tag the attempt with its step/session. */
-  steps?: StepRecord[]; sessions?: JobCompanionSessions; stepId?: string; stepAttemptIndex?: number; sessionRole?: CompanionSessionRole;
+  /**
+   * Optional step orchestration: a fresh linear step list is validated with `initializeSteps` before it is
+   * persisted (there is no raw `StepRecord[]` passthrough), and the attempt may be tagged with its step/session.
+   */
+  stepDefinitions?: readonly StepDefinition[]; sessions?: JobCompanionSessions; stepId?: string; stepAttemptIndex?: number; sessionRole?: CompanionSessionRole;
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
@@ -342,7 +345,11 @@ export class JobLedger {
       job.currentStepId = active?.stepId ?? result.steps[result.steps.length - 1]?.stepId;
       this.event(state, job, undefined, result.eventType, result.eventData);
       if (result.unlockedStepId) this.event(state, job, undefined, 'step.unlocked', { stepId: result.unlockedStepId });
-      job.executionStatus = foldStepsToExecutionStatus(result.steps, { hasPendingProcessRequest: options.hasPendingProcessRequest });
+      // Preserve a pending human request from the current attempt unless the caller explicitly overrides it.
+      const currentAttempt = Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined;
+      const pending = options.hasPendingProcessRequest
+        ?? (currentAttempt?.executionStatus === 'input_required' || currentAttempt?.executionStatus === 'auth_required');
+      job.executionStatus = foldStepsToExecutionStatus(result.steps, { hasPendingProcessRequest: pending });
       return result;
     });
   }
@@ -359,7 +366,7 @@ export class JobLedger {
       this.event(state, job, undefined, 'session.updated', {
         role, status: updated.status, resetCount: updated.resetCount, ...(updated.sessionId ? { sessionId: updated.sessionId } : {}),
       });
-      if (job.steps && job.steps.length) job.executionStatus = foldStepsToExecutionStatus(job.steps);
+      // `this.event` -> `refresh()` already folds the correct (pending-aware) status; no override needed.
       return updated;
     });
   }
@@ -394,9 +401,12 @@ export class JobLedger {
     const attempts = Object.values(state.attempts).filter(attempt => attempt.jobId === job.jobId);
     const current = Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined;
     // A multi-step job folds its execution status up from its steps (single-step pass != whole-job done);
-    // a legacy job keeps the historical "current attempt's status" rule.
-    if (job.steps && job.steps.length) job.executionStatus = foldStepsToExecutionStatus(job.steps);
-    else if (current) job.executionStatus = current.executionStatus;
+    // a legacy job keeps the historical "current attempt's status" rule. A pending human request on the
+    // current attempt must survive the fold, so it is not silently reverted to `working`.
+    if (job.steps && job.steps.length) {
+      const hasPendingProcessRequest = current?.executionStatus === 'input_required' || current?.executionStatus === 'auth_required';
+      job.executionStatus = foldStepsToExecutionStatus(job.steps, { hasPendingProcessRequest });
+    } else if (current) job.executionStatus = current.executionStatus;
     job.inFlightAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'accepted' && !terminal.has(attempt.executionStatus)).map(attempt => attempt.attemptId);
     job.unresolvedAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'submission_unknown' || attempt.executionStatus === 'unknown').map(attempt => attempt.attemptId);
   }
@@ -465,6 +475,8 @@ export class JobLedger {
           if (this.attempt(state, input.parentAttemptId!).jobId !== parent.jobId) throw new Error('parentAttemptId does not belong to parent job');
         }
         if (input.replacesJobRef) { this.rehydrateInto(state, input.replacesJobRef.jobId); this.checkRef(state, input.originSessionId, input.replacesJobRef, 'replacesJobRef'); }
+        // Validate any seeded step list up front; a raw StepRecord[] cannot be injected past validation.
+        const seededSteps = input.stepDefinitions ? initializeSteps(input.stepDefinitions, timestamp) : undefined;
         job = { sourceId: state.sourceId, jobId: randomUUID(), originSessionId: input.originSessionId, accessScopeRef: input.originSessionId,
           originKind: 'session', originRef: input.originSessionId, targetId: input.targetSnapshot.targetId, currentAttemptId: '',
           executionStatus: 'not_started', inFlightAttemptIds: [], unresolvedAttemptIds: [], jobVersion: 0, createdAt: timestamp,
@@ -475,7 +487,7 @@ export class JobLedger {
           ...(input.replacesJobRef ? { replacesJobRef: clone(input.replacesJobRef) } : {}),
           ...(input.caseId ? { caseId: input.caseId } : {}),
           ...(input.initiatedBy ? { initiatedBy: clone(input.initiatedBy) } : {}),
-          ...(input.steps ? { steps: clone(input.steps), currentStepId: input.steps.find(step => step.status === 'running')?.stepId } : {}),
+          ...(seededSteps ? { steps: seededSteps, currentStepId: seededSteps.find(step => step.status === 'running')?.stepId } : {}),
           ...(input.sessions ? { sessions: clone(input.sessions) } : {}) };
         state.jobs[job.jobId] = job;
       }

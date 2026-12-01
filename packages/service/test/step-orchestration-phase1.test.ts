@@ -21,9 +21,11 @@ import { anyWorkflowSchema, loadAnyWorkflow, loadWorkflow, stepWorkflowSchema } 
 import {
   applyChecks,
   applyReview,
+  invokeTicket,
   openTicket,
   pendingItems,
   pendingSelfChecks,
+  submitTicket,
   unsettledMust,
   viewTicketForStep,
   type Ticket,
@@ -168,7 +170,7 @@ test('cancel is legal from locked/running/checking/awaiting_approval/blocked', (
   assert.equal(canceledLocked[1]!.status, 'canceled');
 
   let awaiting = initOne({ humanGate: true });
-  awaiting = apply(awaiting, 's1', { type: 'submit' }).steps;
+  awaiting = apply(awaiting, 's1', { type: 'submit', resultRevision: 'r', resultDigest: 'd' }).steps;
   assert.equal(apply(awaiting, 's1', { type: 'cancel' }).steps[0]!.status, 'canceled');
 
   const blocked = apply(initOne({ script: {} }), 's1', { type: 'session_lost', role: 'executor' }).steps;
@@ -240,9 +242,9 @@ test('an unconfigured gate is skipped automatically, and humanGate: false auto-p
   steps = apply(steps, 's1', { type: 'gate_pass' }).steps;
   assert.equal(steps[0]!.status, 'passed', 'humanGate: false auto-passes after the last auto gate');
 
-  // No auto gates at all → submit goes straight to awaiting_approval when humanGate is true.
+  // No auto gates at all → submit goes straight to awaiting_approval when humanGate is true (needs a bound candidate).
   let human = initOne({ humanGate: true });
-  human = apply(human, 's1', { type: 'submit' }).steps;
+  human = apply(human, 's1', { type: 'submit', resultRevision: 'r', resultDigest: 'd' }).steps;
   assert.equal(human[0]!.status, 'awaiting_approval');
 });
 
@@ -617,4 +619,193 @@ test('applyReview tags raised items with stepId for per-step disclosure', () => 
   assert.equal(qaItem?.stepId, 's1');
   assert.deepEqual(viewTicketForStep(ticket, 's2').items, [], 'step 2 sees no QA item raised against step 1');
   assert.deepEqual(viewTicketForStep(ticket, 's1').items.map(item => item.id), ['Q1-1']);
+});
+
+// =============================================================================================
+// Round 2 CR fixes (must fail against bbb2e52b).
+// =============================================================================================
+
+// M1 — rubric observe only tolerates the evaluator; executor/checker always block.
+test('M1: rubric observe tolerates only evaluator session_lost; executor/checker always block', () => {
+  const rubricChecking = () => apply(initOne({ rubric: { enforcement: 'observe' }, humanGate: false }), 's1', { type: 'submit' }).steps;
+
+  const executor = apply(rubricChecking(), 's1', { type: 'session_lost', role: 'executor', detail: 'host restart' });
+  assert.equal(executor.steps[0]!.status, 'blocked', 'executor loss in rubric observe must block, never pass');
+  assert.equal(executor.steps[0]!.blockedReason, 'session_lost');
+  assert.equal(executor.steps[0]!.blockedSessionRole, 'executor');
+  assert.equal(executor.steps[0]!.gateReceipts.rubricWarning, undefined);
+
+  const checker = apply(rubricChecking(), 's1', { type: 'session_lost', role: 'checker' });
+  assert.equal(checker.steps[0]!.status, 'blocked', 'checker loss in rubric observe must block');
+  assert.equal(checker.steps[0]!.blockedSessionRole, 'checker');
+
+  const evaluator = apply(rubricChecking(), 's1', { type: 'session_lost', role: 'evaluator' });
+  assert.equal(evaluator.steps[0]!.status, 'passed', 'only the evaluator loss is downgraded to a non-blocking warning');
+  assert.equal(evaluator.steps[0]!.gateReceipts.rubricWarning?.reason, 'session_lost');
+
+  // executor lost while merely running still blocks (any stage).
+  const runningExecutor = apply(initOne({ script: {} }), 's1', { type: 'session_lost', role: 'executor' }).steps;
+  assert.equal(runningExecutor[0]!.status, 'blocked');
+});
+
+// M2 — gate_error must validate the current stage before the observe downgrade.
+test('M2: gate_error with a forged stage is rejected and cannot skip the script gate', () => {
+  let steps = initOne({ script: { checks: ['a'], maxBounces: 2 }, rubric: { enforcement: 'observe' }, humanGate: false });
+  steps = apply(steps, 's1', { type: 'submit' }).steps;
+  assert.equal(steps[0]!.gateStage, 'script');
+  assert.throws(() => apply(steps, 's1', { type: 'gate_error', stage: 'rubric' }),
+    /gate_error stage mismatch: expected 'script', got 'rubric'/);
+  assert.equal(steps[0]!.gateStage, 'script', 'the script gate was not skipped');
+
+  const blocked = apply(steps, 's1', { type: 'gate_error' });
+  assert.equal(blocked.steps[0]!.status, 'blocked');
+  assert.equal(blocked.steps[0]!.blockedReason, 'gate_error');
+});
+
+// M3 — awaiting_approval is unreachable without a bound non-empty candidate.
+test('M3: humanGate awaiting_approval requires a non-empty candidate; humanGate:false stays lightweight', () => {
+  assert.throws(() => apply(initOne({ humanGate: true }), 's1', { type: 'submit' }),
+    /must provide non-empty resultRevision and resultDigest/);
+  assert.throws(() => apply(initOne({ humanGate: true }), 's1', { type: 'submit', resultRevision: '  ', resultDigest: 'd' }),
+    /resultRevision must be a non-empty string/);
+  assert.throws(() => apply(initOne({ humanGate: true }), 's1', { type: 'submit', resultRevision: 'r', resultDigest: '   ' }),
+    /resultDigest must be a non-empty string/);
+
+  // Reaching awaiting via the gate funnel also requires the candidate.
+  let gateFlow = apply(initOne({ script: {}, humanGate: true }), 's1', { type: 'submit' }).steps;
+  assert.throws(() => apply(gateFlow, 's1', { type: 'gate_pass' }), /must provide non-empty resultRevision and resultDigest/);
+
+  let okFlow = apply(initOne({ script: {}, humanGate: true }), 's1', { type: 'submit' }).steps;
+  const ok = apply(okFlow, 's1', { type: 'gate_pass', resultRevision: 'r', resultDigest: 'd' });
+  assert.equal(ok.steps[0]!.status, 'awaiting_approval');
+
+  // A lightweight humanGate:false step may omit the candidate.
+  let light = apply(initOne({ script: {}, humanGate: false }), 's1', { type: 'submit' }).steps;
+  assert.equal(apply(light, 's1', { type: 'gate_pass' }).steps[0]!.status, 'passed');
+});
+
+// M4 — step-scoped ticket submission is not dead-locked by a later step's self-checks.
+test('M4: submitTicket / ticket_submit honor stepId, so step 1 is not dead-locked by step 2', () => {
+  const selfChecks = [
+    { id: 'A1', kind: 'self' as const, severity: 'must' as const, rule: 'step-1 rule', stepId: 's1' },
+    { id: 'B1', kind: 'self' as const, severity: 'must' as const, rule: 'step-2 rule', stepId: 's2' },
+  ];
+  const { ticket } = openTicket('role', 'case', undefined, { selfChecks });
+  ticket.selfChecks!.find(check => check.id === 'A1')!.state = 'pass';
+  assert.throws(() => submitTicket(ticket), /B1/, 'omitting stepId still validates the whole ticket (legacy behavior)');
+  const changes = submitTicket(ticket, ticket.round, 'executor', 's1');
+  assert.equal(ticket.status, 'ready_for_review');
+  assert.ok(changes.some(change => change.type === 'ticket.submitted' && (change.data as { stepId?: string }).stepId === 's1'));
+
+  // Through the RPC: step 1 submits with only its own check done; omitting stepId is refused.
+  const f = ledgerFixture();
+  invokeTicket(f.ledger, 'ticket_open', { originSessionId: 'root', jobId: f.jobId, roleId: 'role', caseId: 'demo', selfChecks });
+  invokeTicket(f.ledger, 'ticket_self_check', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', checkId: 'A1', status: 'pass', note: 'done s1' });
+  assert.throws(() => invokeTicket(f.ledger, 'ticket_submit', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session' }), /B1/);
+  const submitted = invokeTicket(f.ledger, 'ticket_submit', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', stepId: 's1' });
+  assert.equal(submitted.status, 'ready_for_review');
+});
+
+// M5 — recovery / rollback reset the local bounce budget.
+test('M5: recover_retry / recover_reset_session reset bounce counters and grant a fresh retry budget', () => {
+  // maxBounces 1: first bounce returns to running, second exceeds → blocked.
+  let steps = apply(initOne({ script: { maxBounces: 1 }, humanGate: false }), 's1', { type: 'submit' }).steps;
+  steps = apply(steps, 's1', { type: 'gate_bounce' }).steps;
+  assert.equal(steps[0]!.status, 'running');
+  assert.equal(steps[0]!.scriptBounceCount, 1);
+  steps = apply(steps, 's1', { type: 'submit' }).steps;
+  steps = apply(steps, 's1', { type: 'gate_bounce' }).steps;
+  assert.equal(steps[0]!.status, 'blocked');
+  assert.equal(steps[0]!.scriptBounceCount, 2);
+  const attemptsAfterBlock = steps[0]!.attemptCount;
+
+  const retried = apply(steps, 's1', { type: 'recover_retry' });
+  assert.equal(retried.steps[0]!.status, 'running');
+  assert.deepEqual([retried.steps[0]!.scriptBounceCount, retried.steps[0]!.qaRevisionCount, retried.steps[0]!.rubricBounceCount], [0, 0, 0]);
+  assert.equal(retried.steps[0]!.attemptCount, attemptsAfterBlock + 1);
+  // A fresh budget means it can now sustain up to the limit again without blocking.
+  let fresh = apply(retried.steps, 's1', { type: 'submit' }).steps;
+  fresh = apply(fresh, 's1', { type: 'gate_bounce' }).steps;
+  assert.equal(fresh[0]!.status, 'running', 'after reset the first bounce is allowed again');
+  assert.equal(fresh[0]!.scriptBounceCount, 1);
+
+  // recover_reset_session resets the counters too.
+  const reset = apply(steps, 's1', { type: 'recover_reset_session' });
+  assert.deepEqual([reset.steps[0]!.scriptBounceCount, reset.steps[0]!.attemptCount], [0, attemptsAfterBlock + 1]);
+});
+
+test('M5: rollback_to_step accepts passed or blocked and clears bounce counters on the target and later steps', () => {
+  // rollback a blocked step
+  let blocked = apply(initOne({ script: { maxBounces: 0 }, humanGate: false }), 's1', { type: 'submit' }).steps;
+  blocked = apply(blocked, 's1', { type: 'gate_bounce' }).steps;
+  assert.equal(blocked[0]!.status, 'blocked');
+  const rbBlocked = apply(blocked, 's1', { type: 'rollback_to_step', decidedBy: { kind: 'person' } });
+  assert.equal(rbBlocked.steps[0]!.status, 'running');
+  assert.equal(rbBlocked.steps[0]!.scriptBounceCount, 0);
+  assert.equal(rbBlocked.steps[0]!.blockedReason, undefined);
+
+  // rollback a passed step and reset a later blocked step's counters
+  let steps = initializeSteps(linearDefs([{ gates: {} }, { gates: { script: { maxBounces: 0 } } }]), TS);
+  steps = apply(steps, 's1', { type: 'submit', resultRevision: 'r1', resultDigest: 'd1' }).steps;
+  assert.deepEqual(statusesOf(steps), ['passed', 'running']);
+  steps = apply(steps, 's2', { type: 'submit' }).steps;
+  steps = apply(steps, 's2', { type: 'gate_bounce' }).steps;
+  assert.equal(steps[1]!.status, 'blocked');
+  assert.equal(steps[1]!.scriptBounceCount, 1);
+  const rolledBack = apply(steps, 's1', { type: 'rollback_to_step', decidedBy: { kind: 'person' } });
+  assert.deepEqual(statusesOf(rolledBack.steps), ['running', 'locked']);
+  assert.equal(rolledBack.steps[0]!.scriptBounceCount, 0);
+  assert.equal(rolledBack.steps[1]!.scriptBounceCount, 0);
+  assert.equal(rolledBack.steps[1]!.attemptCount, 0);
+});
+
+// S3 — gate_bounce counts an execution attempt.
+test('S3: gate_bounce returning to running increments attemptCount', () => {
+  let steps = apply(initOne({ script: { maxBounces: 2 }, humanGate: false }), 's1', { type: 'submit' }).steps;
+  const before = steps[0]!.attemptCount;
+  const bounced = apply(steps, 's1', { type: 'gate_bounce' });
+  assert.equal(bounced.steps[0]!.status, 'running');
+  assert.equal(bounced.steps[0]!.attemptCount, before + 1);
+});
+
+// S1 — step definitions are validated; a raw StepRecord[] cannot be persisted.
+test('S1: prepare validates stepDefinitions and ignores an unsupported raw steps[] backdoor', () => {
+  const ledger = new JobLedger(undefined, () => {});
+  assert.throws(() => ledger.prepare({
+    originSessionId: 'root', targetSnapshot: { targetId: 't' }, input: {},
+    stepDefinitions: [
+      { stepId: 'a', title: 'A', gates: { humanGate: false } },
+      { stepId: 'a', title: 'B', dependsOn: ['a'], gates: { humanGate: false } },
+    ],
+  }), StepOrchestrationError);
+
+  const valid = ledger.prepare({
+    originSessionId: 'root', targetSnapshot: { targetId: 't' }, input: {},
+    stepDefinitions: [
+      { stepId: 'a', title: 'A', gates: { humanGate: false } },
+      { stepId: 'b', title: 'B', dependsOn: ['a'], gates: { humanGate: false } },
+    ],
+  });
+  const view = ledger.get('root', valid.job.jobId);
+  assert.equal(view.steps?.length, 2);
+  assert.equal(view.currentStepId, 'a');
+
+  const sneaky = ledger.prepare({
+    originSessionId: 'root', targetSnapshot: { targetId: 't2' }, input: {},
+    steps: [{ stepId: 'x', title: 'X', dependsOn: [], submitMode: 'turn_end', gates: { humanGate: false }, status: 'passed', attemptCount: 1,
+      scriptBounceCount: 0, qaRevisionCount: 0, rubricBounceCount: 0, gateReceipts: {}, updatedAt: TS }],
+  } as unknown as Parameters<JobLedger['prepare']>[0]);
+  assert.equal(ledger.get('root', sneaky.job.jobId).steps, undefined, 'a raw steps[] must not be persisted past validation');
+});
+
+// S2 — a pending human request on the current attempt survives the multi-step fold.
+test('S2: refresh() keeps input_required when the current attempt has a pending request', () => {
+  const f = ledgerFixture();
+  f.ledger.initializeJobSteps('root', f.jobId, linearDefs([{ gates: { script: {} } }, { gates: {} }]));
+  assert.equal(f.ledger.get('root', f.jobId).executionStatus, 'working');
+  f.ledger.observe(f.attemptId, { executionStatus: 'input_required' });
+  assert.equal(f.ledger.get('root', f.jobId).executionStatus, 'input_required', 'a pending request must not fold back to working');
+  // A later step transition also preserves the pending request by default.
+  f.ledger.transitionJobStep('root', f.jobId, 's1', { type: 'submit' });
+  assert.equal(f.ledger.get('root', f.jobId).executionStatus, 'input_required');
 });

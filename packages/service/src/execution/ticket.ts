@@ -303,16 +303,18 @@ export function markSelfCheck(ticket: Ticket, checkId: string, status: string, n
   return [{ type: 'ticket.self_checked', data: { actor: 'executor', round: ticket.round, checkId, status: marked, note: text } }];
 }
 
-/** Executor: opinions and required self-checks are handled; the ticket is ready for the host's checks. */
-export function submitTicket(ticket: Ticket): TicketChange[] {
+/** Executor: opinions and required self-checks are handled; the ticket is ready for the host's checks.
+ * When `stepId` is given (multi-step mode), only that step's items and self-checks gate the submission, so
+ * a locked later step's pending self-checks never dead-lock the current step. Omitting it keeps old behavior. */
+export function submitTicket(ticket: Ticket, round: number = ticket.round, actor: TicketActor = 'executor', stepId?: string): TicketChange[] {
   expect(ticket, ['drafting', 'in_revision'], '现在不能提交');
-  const left = pendingItems(ticket), checks = pendingSelfChecks(ticket), parts: string[] = [];
+  const left = pendingItems(ticket, stepId), checks = pendingSelfChecks(ticket, stepId), parts: string[] = [];
   if (left.length) parts.push(`还有 ${left.length} 条没处理：${left.map(item => item.id).join('、')}`);
   if (checks.length) parts.push(`还有 ${checks.length} 条必填自检未打卡：${checks.map(check => check.id).join('、')}`);
   if (parts.length) fail(parts.join('；'));
   ticket.status = 'ready_for_review';
-  ticket.history.push({ round: ticket.round, by: 'executor', action: 'submitted' });
-  return [{ type: 'ticket.submitted', data: { actor: 'executor', round: ticket.round } }];
+  ticket.history.push({ round, by: actor, action: 'submitted' });
+  return [{ type: 'ticket.submitted', data: { actor, round, ...(stepId ? { stepId } : {}) } }];
 }
 
 /** Coach or host: raise a scoped two-key governance proposal (`eval_change` / `permission_escalation` / `promote_formal`) with mandatory evidence. */
@@ -429,6 +431,7 @@ const attestation = 'attemptId and sessionId are required, except from the CLI, 
 const executorSchema = executorBase.refine(attested, attestation);
 const markSchema = executorBase.extend({ itemId: id, state: z.enum(['done', 'disputed']), note: z.string().max(4000) }).strict().refine(attested, attestation);
 const selfCheckSchema = executorBase.extend({ checkId: id, status: z.enum(['pass', 'na']), note: z.string().max(4000) }).strict().refine(attested, attestation);
+const submitSchema = executorBase.extend({ stepId: id.optional() }).strict().refine(attested, attestation);
 
 export const TICKET_METHODS = attachMethodReturns({
   ticket_get: { description: '读取执行者任务上的任务单（意见、状态、轮次、提议、历史）。每次改动都在 execution_events 里留有 ticket.* 事件。', parameters: z.toJSONSchema(jobSchema) },
@@ -439,7 +442,7 @@ export const TICKET_METHODS = attachMethodReturns({
   ticket_show: { description: '执行者：用正在执行的 jobId、attemptId 和 sessionId 读取自己的任务单；命令行只给 jobId，via 为 cli，按该任务当前这一轮执行。', parameters: z.toJSONSchema(executorSchema) },
   ticket_mark: { description: '执行者：修改中把本轮 open 或 reopened 的意见标为 done 或 disputed，必须写说明；只能由正在执行当前轮次的会话调用。', parameters: z.toJSONSchema(markSchema) },
   ticket_self_check: { description: '执行者：在 drafting 或 in_revision 把一条预置自检标为 pass 或 na，必须写依据。只能由正在执行当前轮次的会话调用。', parameters: z.toJSONSchema(selfCheckSchema) },
-  ticket_submit: { description: '执行者：待处理意见和必填自检都完成后提交任务单，等待宿主检查。drafting 与 in_revision 都可提交。', parameters: z.toJSONSchema(executorSchema) },
+  ticket_submit: { description: '执行者：待处理意见和必填自检都完成后提交任务单，等待宿主检查。drafting 与 in_revision 都可提交。多步任务可传 stepId，仅校验该步的自检与退修项（不被锁定步骤死锁）；省略则整单校验。', parameters: z.toJSONSchema(submitSchema) },
   ticket_proposal_raise: { description: '教练或宿主：发起一条治理提议（eval_change / permission_escalation / promote_formal），必须填写可核验 evidence，交由人在工作台页面逐条双钥匙裁决。', parameters: z.toJSONSchema(proposalRaiseSchema) },
   ticket_proposal: { description: '教练：把普通提议标为 accepted、rejected 或 done，可写说明；运行结束后也可以。RPC 不可自称 person；治理提议须经工作台页面或认证 page relay 由人双钥匙裁决，禁止教练或未声明身份者自批。', parameters: z.toJSONSchema(proposalSchema) },
   ticket_close: { description: '宿主：运行结束时关单，通过为 closed，否则为 stopped 并写停止原因。', parameters: z.toJSONSchema(closeSchema) },
@@ -497,7 +500,8 @@ export function invokeTicket(ledger: JobLedger, method: string, raw: unknown, op
     case 'ticket_show': case 'ticket_mark': case 'ticket_submit': case 'ticket_self_check': {
       const mark = method === 'ticket_mark' ? markSchema.parse(raw) : undefined;
       const selfCheck = method === 'ticket_self_check' ? selfCheckSchema.parse(raw) : undefined;
-      const input = mark ?? selfCheck ?? executorSchema.parse(raw);
+      const submit = method === 'ticket_submit' ? submitSchema.parse(raw) : undefined;
+      const input = mark ?? selfCheck ?? submit ?? executorSchema.parse(raw);
       const current = input.via === 'cli' ? ledger.currentAttempt(input.jobId) : undefined;
       const attemptId = current?.attemptId ?? input.attemptId!, sessionId = current ? current.sessionId : input.sessionId;
       const origin = ledger.executorOrigin(input.jobId, attemptId, sessionId ?? '');
@@ -505,7 +509,8 @@ export function invokeTicket(ledger: JobLedger, method: string, raw: unknown, op
       const caller = current ? { attemptId, via: 'cli', callerUnverified: true }
         : { attemptId, ...(sessionId !== undefined ? { sessionId } : {}), ...(input.via ? { via: input.via } : {}) };
       return change(origin, input.jobId, ticket => mark ? markItem(ticket, mark.itemId, mark.state, mark.note)
-        : selfCheck ? markSelfCheck(ticket, selfCheck.checkId, selfCheck.status, selfCheck.note) : submitTicket(ticket), caller);
+        : selfCheck ? markSelfCheck(ticket, selfCheck.checkId, selfCheck.status, selfCheck.note)
+          : submitTicket(ticket, ticket.round, 'executor', submit?.stepId), caller);
     }
     default: throw new Error(`Unknown ticket method: ${method}`);
   }
