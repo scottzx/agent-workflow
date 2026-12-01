@@ -2491,19 +2491,11 @@ export class RemoteAgentGateway {
       // Fail closed: an RPC/agent caller must never settle a proposal as a person. `ticket_proposal` is the
       // one method a human decides (governance proposals are two-key, human-only), so only the workbench page
       // or its authenticated page relay may reach it as a person — they do it via decideWorkbenchProposal,
-      // which calls invokeTicket directly and records via: 'page' | 'relay'. A raw RPC that claims
-      // by.kind === 'person' is rejected, and one that omits `by` is too (setProposal would otherwise default
-      // an ordinary proposal to a person). `a2a_ticket_proposal_decide` MCP injects coachActor(), so it stays valid.
-      if (method === 'ticket_proposal') {
-        const actor = params && typeof params === 'object' ? (params as { by?: { kind?: unknown } }).by : undefined;
-        if (actor && typeof actor === 'object' && actor.kind === 'person') {
-          throw new TicketError('ticket_proposal cannot claim by.kind="person" over RPC; human proposal decisions must use the workbench page or page relay', 'forbidden');
-        }
-        if (actor === undefined) {
-          throw new TicketError('ticket_proposal over RPC requires explicit by={kind:"coach",...}; omitted actor cannot default to person', 'forbidden');
-        }
-      }
-      const ticket = invokeTicket(this.ledger, method, params);
+      // which calls invokeTicket directly and records via: 'page' | 'relay'. Passing rejectPersonRpc makes
+      // invokeTicket parse the params first (malformed input → ZodError → HTTP 400) and then reject a schema-valid
+      // by.kind === 'person' or an omitted `by` as forbidden (HTTP 403), so a real permission denial stays 403
+      // while a bad body is 400. `a2a_ticket_proposal_decide` MCP injects coachActor(), so it stays valid.
+      const ticket = invokeTicket(this.ledger, method, params, { rejectPersonRpc: true });
       const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
       // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
       if (method === 'ticket_proposal' && body.jobId && body.proposalId) await this.scheduleAcceptedProposal(ticket, body.jobId, body.proposalId);
@@ -3809,7 +3801,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if ((error instanceof ProcessRequestError || error instanceof HumanReviewError || error instanceof TicketError) && error.code === 'forbidden') {
         return json(res, 403, { error: 'forbidden', message: error.message });
       }
-      json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' });
+      return json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' });
     }
   })(); });
   const callbackServers = new Set<http.Server>();

@@ -22,6 +22,8 @@ import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { openTicket } from '../src/execution/ticket.js';
 import { formatProcessRequestNotice, formatProcessRequestSummary, type ProcessRequestNotice } from '../src/a2a/notices.js';
 import { ProcessRequestError } from '../src/execution/process-request.js';
+import { createA2AApprovalMcpHandler } from '../src/a2a/approval-mcp.js';
+import { runTicketCli } from '../bin/ticket.js';
 
 const token = 'local-test-bearer-token-0001';
 const relaySecret = 'local-test-page-relay-secret-abcd1234';
@@ -274,4 +276,91 @@ test('real Node 22 server: a normal POST persists, and a client that aborts duri
 
   assert.equal(gateway.state.processRequests.some((r: any) => r.requestId === 'prc-abort'), false, 'no orphan process request persisted');
   assert.equal(enqueued.some(item => item.messageId === 'process-request:prc-abort'), false, 'no coach notice enqueued');
+});
+
+test('over /invoke a malformed ticket_proposal is a 400 (schema parsed before authz), not a 403', async t => {
+  const f = await fixture(t);
+  const { jobId } = seedJob(f.gateway);
+  const originSessionId = 'allowed-root';
+  const invokeRaw = async (params: unknown) => {
+    const res = await f.request('/invoke', post({ method: 'ticket_proposal', params }));
+    return res.status;
+  };
+
+  // Every malformed shape must be a schema error (HTTP 400), never mistaken for a permission denial (403).
+  assert.equal(await invokeRaw(null), 400, 'params:null fails schema validation → 400');
+  assert.equal(await invokeRaw('abc'), 400, 'params:"abc" fails schema validation → 400');
+  assert.equal(await invokeRaw({ originSessionId, jobId, proposalId: 'R1-1', state: 'invalid' }), 400, 'omitted by + invalid state fails schema validation → 400');
+
+  // A schema-valid but unauthorized claim is still a forbidden decision (HTTP 403).
+  assert.equal(await invokeRaw({ originSessionId, jobId, proposalId: 'R1-1', state: 'accepted', by: { kind: 'person' } }), 403);
+});
+
+test('the CLI never infers a person to settle a proposal: no coach env fails fast with zero /invoke, coach env settles ordinary and keeps the governance 403 reason', async t => {
+  const f = await fixture(t);
+  const { jobId } = seedJob(f.gateway);
+  const originSessionId = 'allowed-root';
+  f.gateway.ledger.changeTicket(originSessionId, jobId, () => {
+    const opened = openTicket('demo-role', 'case-1');
+    opened.ticket.proposals.push(
+      { id: 'G1-1', kind: 'permission_escalation', text: 'allow extra write path', evidence: 'needed for release', raisedInRound: 1, state: 'open' },
+      { id: 'R1-1', kind: 'check', text: 'add a regression check', raisedInRound: 1, state: 'open' },
+    );
+    return opened;
+  });
+  const proposalState = (id: string) => f.gateway.ledger.ticket(originSessionId, jobId).proposals.find(p => p.id === id)?.state;
+
+  // A stand-in gateway that counts every request that reaches it: the fail-fast path must send none.
+  let hits = 0;
+  const counter = createServer((req, res) => { hits++; req.resume(); res.end('{}'); });
+  await new Promise<void>(resolve => counter.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>(resolve => counter.close(() => resolve())));
+  const counterUrl = `http://127.0.0.1:${(counter.address() as AddressInfo).port}`;
+
+  const coachEnvKeys = ['DSH_SESSION_ID', 'ONEAGENTS_SESSION_ID', 'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID'] as const;
+  const savedEnv = new Map(coachEnvKeys.map(key => [key, process.env[key]]));
+  const restoreEnv = () => { for (const key of coachEnvKeys) { const value = savedEnv.get(key); if (value === undefined) delete process.env[key]; else process.env[key] = value; } };
+  t.after(restoreEnv);
+  const clearCoachEnv = () => { for (const key of coachEnvKeys) delete process.env[key]; };
+
+  // No coach marker: the CLI fails locally with workbench guidance and never opens an HTTP request.
+  clearCoachEnv();
+  await assert.rejects(
+    runTicketCli(['proposal', '--job', jobId, '--id', 'R1-1', 'accept', '--origin', originSessionId, '--url', counterUrl]),
+    /CLI 不再以环境变量推断人（person）身份结算提议；请前往任务工作台页面（\/workbench\/ui）由人裁决提议/,
+  );
+  assert.equal(hits, 0, 'the fail-fast path sent no /invoke request');
+  assert.equal(proposalState('R1-1'), 'open', 'nothing was settled as a person');
+
+  // A coach session may settle an ordinary proposal over /invoke, recorded as that coach session.
+  process.env.DSH_SESSION_ID = 'coach-session-1';
+  await runTicketCli(['proposal', '--job', jobId, '--id', 'R1-1', 'accept', '--origin', originSessionId, '--url', `http://127.0.0.1:${f.port}`]);
+  const settled = f.gateway.ledger.ticket(originSessionId, jobId).proposals.find(p => p.id === 'R1-1');
+  assert.equal(settled?.state, 'accepted');
+  assert.deepEqual(settled?.by, { kind: 'coach', agent: 'dsh', sessionId: 'coach-session-1' });
+
+  // A coach still cannot two-key a governance proposal over the CLI; the 403 keeps its full Chinese reason (S2).
+  await assert.rejects(
+    runTicketCli(['proposal', '--job', jobId, '--id', 'G1-1', 'accept', '--origin', originSessionId, '--url', `http://127.0.0.1:${f.port}`]),
+    (error: unknown) => error instanceof Error
+      && /必须显式由人（person）双钥匙裁决/.test(error.message)
+      && !/^ticket_proposal failed: forbidden$/.test(error.message),
+  );
+  assert.equal(proposalState('G1-1'), 'open');
+});
+
+test('the approval MCP keeps the gateway\'s readable message on a 403 forbidden instead of the bare "forbidden"', async () => {
+  const message = '治理提议 G1-1（permission_escalation）必须显式由人（person）双钥匙裁决，教练或未声明身份者不可自批';
+  const fakeFetch = (async () => ({
+    ok: false,
+    status: 403,
+    async text() { return JSON.stringify({ error: 'forbidden', message }); },
+    async json() { return { error: 'forbidden', message }; },
+  })) as unknown as typeof globalThis.fetch;
+  const mcp = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:1', coachAgent: 'dsh-coach', defaultOriginSessionId: 'origin-x', fetch: fakeFetch });
+  const result = await mcp.invokeTool('a2a_ticket_proposal_decide', { jobId: 'job-1', proposalId: 'G1-1', state: 'accepted' });
+  assert.equal(result.isError, true);
+  const text = result.content.map(part => part.text).join('\n').trim();
+  assert.match(text, /必须显式由人（person）双钥匙裁决/, 'the readable message survives to the model');
+  assert.notEqual(text, 'forbidden', 'the bare error code is not shown when a readable message exists');
 });

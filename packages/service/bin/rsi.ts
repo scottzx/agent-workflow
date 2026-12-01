@@ -128,7 +128,10 @@ export function gatewayInvoke(url: string) {
     const response = await fetch(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60_000),
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ method, params: stampActor(method, params) }) });
     const data = await response.json() as Record<string, unknown>;
-    if (!response.ok) throw new Error(`${method} failed: ${String(data.error ?? response.status)}`);
+    if (!response.ok) {
+      const readable = typeof data.message === 'string' && data.message.trim() ? data.message : data.error ?? response.status;
+      throw new Error(`${method} failed: ${String(readable)}`);
+    }
     return data;
   };
 }

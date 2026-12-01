@@ -417,8 +417,8 @@ export const TICKET_METHODS = attachMethodReturns({
   ticket_mark: { description: '执行者：修改中把本轮 open 或 reopened 的意见标为 done 或 disputed，必须写说明；只能由正在执行当前轮次的会话调用。', parameters: z.toJSONSchema(markSchema) },
   ticket_self_check: { description: '执行者：在 drafting 或 in_revision 把一条预置自检标为 pass 或 na，必须写依据。只能由正在执行当前轮次的会话调用。', parameters: z.toJSONSchema(selfCheckSchema) },
   ticket_submit: { description: '执行者：待处理意见和必填自检都完成后提交任务单，等待宿主检查。drafting 与 in_revision 都可提交。', parameters: z.toJSONSchema(executorSchema) },
-  ticket_proposal_raise: { description: '教练或宿主：发起一条治理提议（eval_change / permission_escalation / promote_formal），必须填写可核验 evidence，交由人在工作台或 CLI 逐条双钥匙裁决。', parameters: z.toJSONSchema(proposalRaiseSchema) },
-  ticket_proposal: { description: '人或教练：把一条提议标为 accepted、rejected 或 done，可写说明；运行结束后也可以。RPC 不可自称 person；治理提议须经工作台页面或认证 page relay 由人双钥匙裁决，禁止教练或未声明身份者自批。', parameters: z.toJSONSchema(proposalSchema) },
+  ticket_proposal_raise: { description: '教练或宿主：发起一条治理提议（eval_change / permission_escalation / promote_formal），必须填写可核验 evidence，交由人在工作台页面逐条双钥匙裁决。', parameters: z.toJSONSchema(proposalRaiseSchema) },
+  ticket_proposal: { description: '教练：把普通提议标为 accepted、rejected 或 done，可写说明；运行结束后也可以。RPC 不可自称 person；治理提议须经工作台页面或认证 page relay 由人双钥匙裁决，禁止教练或未声明身份者自批。', parameters: z.toJSONSchema(proposalSchema) },
   ticket_close: { description: '宿主：运行结束时关单，通过为 closed，否则为 stopped 并写停止原因。', parameters: z.toJSONSchema(closeSchema) },
   ticket_reopen: { description: '宿主：停下的运行接着跑时，把 stopped 的任务单放回停止前的状态。', parameters: z.toJSONSchema(reopenSchema) },
 });
@@ -441,32 +441,40 @@ export function reopenForContinue(ledger: JobLedger, originSessionId: string, jo
  * server resolve the session themselves, the CLI is trusted to run in the executor's shell, and this MVP does not
  * defend against a local caller that bypasses them with the right IDs.
  */
-export function invokeTicket(ledger: JobLedger, method: string, params: unknown): Ticket {
+export function invokeTicket(ledger: JobLedger, method: string, raw: unknown, options?: { rejectPersonRpc?: boolean }): Ticket {
   const change = (origin: string, jobId: string, operation: (ticket: Ticket) => TicketChange[], caller: Record<string, unknown> = {}) => {
     const ticket = ledger.changeTicket(origin, jobId, current => ({ ticket: current ?? fail('这个任务还没有任务单'), changes: operation(current!) }), caller);
     writeExport(ticket);
     return ticket;
   };
   switch (method) {
-    case 'ticket_get': { const input = jobSchema.parse(params); return ledger.ticket(input.originSessionId, input.jobId); }
+    case 'ticket_get': { const input = jobSchema.parse(raw); return ledger.ticket(input.originSessionId, input.jobId); }
     case 'ticket_open': {
-      const input = openSchema.parse(params);
+      const input = openSchema.parse(raw);
       const ticket = ledger.changeTicket(input.originSessionId, input.jobId, current => current ? fail('这个任务已经有任务单')
         : openTicket(input.roleId, input.caseId, input.exportPath, { artifacts: input.artifacts, selfChecks: input.selfChecks }));
       writeExport(ticket);
       return ticket;
     }
-    case 'ticket_checks': { const input = checksSchema.parse(params); return change(input.originSessionId, input.jobId, ticket => applyChecks(ticket, input.results, input.observeItemIds ? { observeItemIds: input.observeItemIds } : undefined)); }
-    case 'ticket_review': { const input = reviewSchema.parse(params); return change(input.originSessionId, input.jobId, ticket => applyReview(ticket, input.review, input.qaJobId)); }
-    case 'ticket_revise': { const input = reviseSchema.parse(params); return change(input.originSessionId, input.jobId, ticket => startRevision(ticket, input.note)); }
-    case 'ticket_proposal_raise': { const input = proposalRaiseSchema.parse(params); return change(input.originSessionId, input.jobId, ticket => raiseGovernanceProposal(ticket, { kind: input.kind, text: input.text, evidence: input.evidence, ...(input.actor ? { actor: input.actor } : {}) })); }
-    case 'ticket_proposal': { const input = proposalSchema.parse(params); return change(input.originSessionId, input.jobId, ticket => setProposal(ticket, input.proposalId, input.state, input.note, input.by)); }
-    case 'ticket_close': { const input = closeSchema.parse(params); return change(input.originSessionId, input.jobId, ticket => closeTicket(ticket, input.status, input.stopReason)); }
-    case 'ticket_reopen': { const input = reopenSchema.parse(params); return change(input.originSessionId, input.jobId, ticket => reopenTicket(ticket, input.note)); }
+    case 'ticket_checks': { const input = checksSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => applyChecks(ticket, input.results, input.observeItemIds ? { observeItemIds: input.observeItemIds } : undefined)); }
+    case 'ticket_review': { const input = reviewSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => applyReview(ticket, input.review, input.qaJobId)); }
+    case 'ticket_revise': { const input = reviseSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => startRevision(ticket, input.note)); }
+    case 'ticket_proposal_raise': { const input = proposalRaiseSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => raiseGovernanceProposal(ticket, { kind: input.kind, text: input.text, evidence: input.evidence, ...(input.actor ? { actor: input.actor } : {}) })); }
+    case 'ticket_proposal': {
+      // Parse first, then authorize: a malformed body is a ZodError (HTTP 400), never a permission denial.
+      const input = proposalSchema.parse(raw);
+      if (options?.rejectPersonRpc) {
+        if (input.by?.kind === 'person') throw new TicketError('ticket_proposal cannot claim by.kind="person" over RPC; human proposal decisions must use the workbench page or page relay', 'forbidden');
+        if (input.by === undefined) throw new TicketError('ticket_proposal over RPC requires explicit by={kind:"coach",...}; omitted actor cannot default to person', 'forbidden');
+      }
+      return change(input.originSessionId, input.jobId, ticket => setProposal(ticket, input.proposalId, input.state, input.note, input.by));
+    }
+    case 'ticket_close': { const input = closeSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => closeTicket(ticket, input.status, input.stopReason)); }
+    case 'ticket_reopen': { const input = reopenSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => reopenTicket(ticket, input.note)); }
     case 'ticket_show': case 'ticket_mark': case 'ticket_submit': case 'ticket_self_check': {
-      const mark = method === 'ticket_mark' ? markSchema.parse(params) : undefined;
-      const selfCheck = method === 'ticket_self_check' ? selfCheckSchema.parse(params) : undefined;
-      const input = mark ?? selfCheck ?? executorSchema.parse(params);
+      const mark = method === 'ticket_mark' ? markSchema.parse(raw) : undefined;
+      const selfCheck = method === 'ticket_self_check' ? selfCheckSchema.parse(raw) : undefined;
+      const input = mark ?? selfCheck ?? executorSchema.parse(raw);
       const current = input.via === 'cli' ? ledger.currentAttempt(input.jobId) : undefined;
       const attemptId = current?.attemptId ?? input.attemptId!, sessionId = current ? current.sessionId : input.sessionId;
       const origin = ledger.executorOrigin(input.jobId, attemptId, sessionId ?? '');

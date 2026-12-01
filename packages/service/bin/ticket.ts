@@ -10,7 +10,7 @@ import { gatewayInvoke } from './rsi.js';
 const USAGE = `Usage: acp-service ticket show --job ID [--origin ID] [--url URL]
        acp-service ticket events --job ID [--origin ID] [--url URL]
        acp-service ticket propose --job ID --kind eval_change|permission_escalation|promote_formal --text TEXT --evidence TEXT [--origin ID] [--url URL]
-       acp-service ticket proposal --job ID --id R1-2 accept|reject|done [--note TEXT] [--origin ID] [--url URL]
+       acp-service ticket proposal --job ID --id R1-2 accept|reject|done [--note TEXT] [--origin ID] [--url URL]  (coach-only ordinary proposals; human & governance proposals use /workbench/ui)
 
 The executor, from its own shell while its round is running:
        acp-service ticket pending --job ID [--url URL]
@@ -91,7 +91,13 @@ export async function runTicketCli(argv: string[]): Promise<void> {
   }
   const state = states[positionals[0] as keyof typeof states];
   if (!values.id || !state || positionals.length !== 1) throw new Error('Use: ticket proposal --job ID --id R1-2 accept|reject|done [--note TEXT]');
-  print(await invoke('ticket_proposal', { ...scope, proposalId: values.id, state, ...(values.note ? { note: values.note } : {}), by: settler() }) as unknown as Ticket);
+  // The CLI never settles a proposal as a person: identity is not inferred from the environment any more. Only a
+  // coach session may settle an ordinary proposal here, and anything else fails fast before any /invoke request.
+  const actor = settler();
+  if (actor.kind !== 'coach') {
+    throw new Error('CLI 不再以环境变量推断人（person）身份结算提议；请前往任务工作台页面（/workbench/ui）由人裁决提议（教练会话内可结算普通提议）');
+  }
+  print(await invoke('ticket_proposal', { ...scope, proposalId: values.id, state, ...(values.note ? { note: values.note } : {}), by: actor }) as unknown as Ticket);
 }
 
 function print(ticket: Ticket): void {
