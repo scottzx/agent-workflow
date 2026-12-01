@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@agentclientprotocol/sdk';
 import type { A2AHostControls } from './a2a.js';
 import { HANDOFF_PATH, HANDOFF_TOOLS, type HandoffTool } from './handoff-spec.js';
+import { CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { TICKET_PATH, TICKET_TOOLS, type TicketTool } from './ticket-spec.js';
 
@@ -26,7 +27,76 @@ export const SUMMARY_DESCRIPTION = '交付总结：本次人工接管做了哪�
 export const REVIEW_SUBMIT_PATH = '/1agents-acp/review-submit';
 /** The stateless Streamable HTTP JSON-RPC endpoint a HTTP-capable ACP agent connects to instead of spawning a process. */
 export const REVIEW_MCP_HTTP_PATH = '/1agents-acp/mcp';
+export const CONVERSATION_SEND_PATH = '/1agents-acp/conversation/send';
+export const SESSION_BIND_PATH = '/1agents-acp/conversation/bind';
+/** The `oneagents-conversation` server name, re-exported so callers and tests share one source. */
+export { CONVERSATION_MCP_SERVER_NAME };
 const MCP_SCRIPT = fileURLToPath(new URL('./review-mcp.js', import.meta.url));
+
+export const CONVERSATION_SEND_TOOL = 'conversation_send';
+export const SESSION_BIND_TOOL = 'session_bind';
+
+/** Cross-session message sent by `conversation_send`; the sender is always the authenticated session. */
+export interface ConversationSendArgs {
+  toSessionId: string;
+  text: string;
+  toHost?: string;
+  summary?: string;
+  mode?: 'queue' | 'steer';
+  messageId?: string;
+}
+
+/** One-tap host binding via `session_bind`; origin and session ids are always the authenticated session. */
+export interface SessionBindArgs {
+  host?: string;
+}
+
+/**
+ * Strict validator for `conversation_send`. Rejects any attempt to self-assert the sender identity
+ * (`fromSessionId`) or carry unknown fields, matching the tool schema's `additionalProperties: false`.
+ */
+export function conversationSendArguments(args: unknown): { ok: true; value: ConversationSendArgs } | { ok: false; error: string } {
+  if (args === undefined || args === null) return { ok: false, error: 'toSessionId and text are required' };
+  if (typeof args !== 'object' || Array.isArray(args)) return { ok: false, error: 'arguments must be an object' };
+  const record = args as Record<string, unknown>;
+  if ('fromSessionId' in record) return { ok: false, error: 'fromSessionId is not accepted; the sender identity is bound to the authenticated session' };
+  const allowed = ['toSessionId', 'text', 'toHost', 'summary', 'mode', 'messageId'];
+  const extra = Object.keys(record).filter(key => !allowed.includes(key));
+  if (extra.length) return { ok: false, error: `unexpected argument: ${extra.join(', ')}` };
+  const toSessionId = typeof record.toSessionId === 'string' ? record.toSessionId.trim() : '';
+  if (!toSessionId) return { ok: false, error: 'toSessionId is required' };
+  const text = typeof record.text === 'string' ? record.text : '';
+  if (!text.trim()) return { ok: false, error: 'text is required' };
+  if (record.mode !== undefined && record.mode !== 'queue' && record.mode !== 'steer') return { ok: false, error: 'invalid mode' };
+  for (const key of ['toHost', 'summary', 'messageId'] as const) {
+    if (record[key] !== undefined && typeof record[key] !== 'string') return { ok: false, error: `${key} must be a string` };
+  }
+  return { ok: true, value: {
+    toSessionId,
+    text,
+    ...(typeof record.toHost === 'string' && record.toHost.trim() ? { toHost: record.toHost.trim() } : {}),
+    ...(typeof record.summary === 'string' && record.summary.trim() ? { summary: record.summary } : {}),
+    ...(record.mode === 'queue' || record.mode === 'steer' ? { mode: record.mode } : {}),
+    ...(typeof record.messageId === 'string' && record.messageId.trim() ? { messageId: record.messageId } : {}),
+  } };
+}
+
+/**
+ * Strict validator for `session_bind`. Rejects self-asserted `originSessionId`/`sessionId`; the host
+ * binding always uses the authenticated session on both sides.
+ */
+export function sessionBindArguments(args: unknown): { ok: true; value: SessionBindArgs } | { ok: false; error: string } {
+  if (args === undefined || args === null) return { ok: true, value: {} };
+  if (typeof args !== 'object' || Array.isArray(args)) return { ok: false, error: 'arguments must be an object' };
+  const record = args as Record<string, unknown>;
+  if ('originSessionId' in record || 'sessionId' in record) {
+    return { ok: false, error: 'originSessionId/sessionId are not accepted; they are bound to the authenticated session' };
+  }
+  const extra = Object.keys(record).filter(key => key !== 'host');
+  if (extra.length) return { ok: false, error: `unexpected argument: ${extra.join(', ')}` };
+  if (record.host !== undefined && typeof record.host !== 'string') return { ok: false, error: 'host must be a string' };
+  return { ok: true, value: typeof record.host === 'string' && record.host.trim() ? { host: record.host.trim() } : {} };
+}
 
 /** Agents proven (real-machine spike) to speak ACP `McpServerHttp`; everything else keeps the stdio fallback. */
 const HTTP_MCP_AGENTS = ['antigravity', 'agy', 'claude', 'codex'] as const;
@@ -37,7 +107,7 @@ const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
 /** Echo the client version only inside the supported set; otherwise fall back to the default (never echo arbitrary strings). */
-function negotiateProtocolVersion(value: unknown): string {
+export function negotiateProtocolVersion(value: unknown): string {
   return typeof value === 'string' && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(value)
     ? value
     : DEFAULT_PROTOCOL_VERSION;
@@ -99,7 +169,7 @@ const MAX_NODE_CANDIDATES = 20;
 /** Runs the safe provenance probe for one candidate binary; returns trimmed stdout, or undefined on failure/timeout. */
 function runNodeProbe(real: string): string | undefined {
   const probe = spawnSync(real, ['-p', NODE_PROBE_SCRIPT], {
-    encoding: 'utf8', timeout: NODE_PROBE_TIMEOUT_MS, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    encoding: 'utf8', timeout: NODE_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
   });
   if (probe.status !== 0 || typeof probe.stdout !== 'string') return undefined;
   const output = probe.stdout.trim();
@@ -163,19 +233,41 @@ export function resolveLightNode(): { command: string; electron: boolean } {
   return lightNodeCache;
 }
 
-/** The 8 tools, defined once, identical to review-mcp.ts: identity, submit, ticket_*, handoff_propose, role_rules_get. */
-const REVIEW_MCP_TOOLS = [
+/**
+ * The conversation identity-anchor tools. The `CORE` set is visible to every session; the `A2A` set
+ * only appears while the session is running an A2A execution task, so an ordinary main session does
+ * not pay their context cost. Both lists are defined once and reused by the stdio fallback.
+ */
+export const CORE_MCP_TOOLS = [
   { name: 'session_identity', description: '只读返回当前 ACP 会话身份：sessionId、默认宿主 defaultHost、以及 DSH origin。不返回任何凭据。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: SESSION_BIND_TOOL, description: '一键把当前会话绑定到宿主，以便自动接收 A2A 完成通知与跨会话留言。originSessionId 与 sessionId 都由本会话自动锁定，不接受调用方传。host 省略时用默认宿主。',
+    inputSchema: { type: 'object', properties: { host: { type: 'string', description: '可选：目标宿主名，省略用默认宿主。' } }, required: [], additionalProperties: false } },
+  { name: CONVERSATION_SEND_TOOL, description: '跨对话留言：把一句话送到另一个会话。发件方身份由本会话的 HMAC 鉴权自动锁定，不接受调用方传 fromSessionId。',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['toSessionId', 'text'], properties: {
+      toSessionId: { type: 'string', description: '接收消息的会话 ID。' },
+      text: { type: 'string', description: '留言正文。' },
+      toHost: { type: 'string', description: '可选：目标会话所在宿主。' },
+      summary: { type: 'string', description: '可选：给接收方看的摘要。' },
+      mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' },
+      messageId: { type: 'string', description: '可选：稳定幂等键。' },
+    } } },
+  { name: ROLE_RULES_TOOL.name, description: ROLE_RULES_TOOL.description,
+    inputSchema: { type: 'object', properties: ROLE_RULES_TOOL.parameters, required: [...ROLE_RULES_TOOL.required], additionalProperties: false } },
   { name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
     inputSchema: { type: 'object', properties: { summary: { type: 'string', description: SUMMARY_DESCRIPTION } }, required: ['summary'], additionalProperties: false } },
+] as const;
+
+/** Only visible while the session is running an A2A execution task. */
+export const A2A_MCP_TOOLS = [
   ...TICKET_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
   ...HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
-  { name: ROLE_RULES_TOOL.name, description: ROLE_RULES_TOOL.description,
-    inputSchema: { type: 'object', properties: ROLE_RULES_TOOL.parameters, required: [...ROLE_RULES_TOOL.required], additionalProperties: false } },
 ] as const;
+
+/** The full 10-tool catalogue, used for `tools/call` validation and when no A2A filter is supplied. */
+const REVIEW_MCP_TOOLS = [...CORE_MCP_TOOLS, ...A2A_MCP_TOOLS] as const;
 
 type McpContent = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
@@ -188,6 +280,12 @@ export interface ReviewMcpHttpHandlers {
   runTicket?: (sessionId: string, tool: TicketTool, args: Record<string, unknown>) => Promise<string>;
   runHandoff?: (sessionId: string, tool: HandoffTool, args: Record<string, unknown>) => Promise<string>;
   runRoleRules?: (sessionId: string, args: { roleId: string; phase?: RoleRulesPhaseName }) => Promise<string>;
+  /** Cross-session message; the sender is always the authenticated `sessionId`. */
+  runConversationSend?: (sessionId: string, args: ConversationSendArgs) => Promise<string>;
+  /** One-tap host binding for the authenticated `sessionId`. */
+  runSessionBind?: (sessionId: string, args: SessionBindArgs) => Promise<string>;
+  /** Whether the session is running an A2A execution task; `false` hides the ticket/handoff tools. */
+  hasA2AExecution?: (sessionId: string) => boolean;
 }
 
 async function hostSecret(file: string): Promise<Buffer> {
@@ -247,7 +345,7 @@ export class ReviewHandBack {
     const transport = options.transport ?? normalizeTransport(process.env.ONEAGENTS_REVIEW_MCP_TRANSPORT);
     const http = transport === 'http' || (transport === 'auto' && autoUsesHttp(options));
     if (http) {
-      return { type: 'http', name: 'oneagents-review', url: new URL(REVIEW_MCP_HTTP_PATH, origin).href,
+      return { type: 'http', name: CONVERSATION_MCP_SERVER_NAME, url: new URL(REVIEW_MCP_HTTP_PATH, origin).href,
         headers: [
           { name: 'Authorization', value: `Bearer ${this.token(sessionId)}` },
           { name: 'X-Oneagents-Session', value: sessionId },
@@ -255,13 +353,15 @@ export class ReviewHandBack {
     }
     const node = resolveLightNode();
     // The caps keep even a fallback process small; ELECTRON_RUN_AS_NODE only matters for the Electron shell.
-    return { name: 'oneagents-review', command: node.command,
+    return { name: CONVERSATION_MCP_SERVER_NAME, command: node.command,
       args: ['--max-semi-space-size=4', '--max-old-space-size=64', MCP_SCRIPT], env: [
         ...(node.electron ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
         { name: 'ONEAGENTS_REVIEW_URL', value: new URL(REVIEW_SUBMIT_PATH, origin).href },
         { name: 'ONEAGENTS_TICKET_URL', value: new URL(TICKET_PATH, origin).href },
         { name: 'ONEAGENTS_HANDOFF_URL', value: new URL(HANDOFF_PATH, origin).href },
         { name: 'ONEAGENTS_ROLE_RULES_URL', value: new URL(ROLE_RULES_PATH, origin).href },
+        { name: 'ONEAGENTS_CONVERSATION_SEND_URL', value: new URL(CONVERSATION_SEND_PATH, origin).href },
+        { name: 'ONEAGENTS_SESSION_BIND_URL', value: new URL(SESSION_BIND_PATH, origin).href },
         { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
         { name: 'ONEAGENTS_REVIEW_TOKEN', value: this.token(sessionId) },
         { name: 'ONEAGENTS_SESSION_HOST', value: process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local' },
@@ -337,6 +437,38 @@ export class ReviewHandBack {
   }
 
   /**
+   * The stdio fallback's `conversation_send`. The sender identity is the HMAC-authenticated session;
+   * the callback always receives that session id, never a caller-supplied one.
+   */
+  conversationSendHandler(run: (sessionId: string, args: ConversationSendArgs) => Promise<string>) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      if (call.body.tool !== CONVERSATION_SEND_TOOL) return reply(400, { error: 'Unknown conversation tool or invalid arguments' });
+      const parsed = conversationSendArguments(call.body.arguments ?? {});
+      if ('error' in parsed) return reply(400, { error: parsed.error });
+      try { reply(200, { text: await run(call.sessionId, parsed.value) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
+  /**
+   * The stdio fallback's `session_bind`. Both ids are the authenticated session; only the optional
+   * host comes from the caller.
+   */
+  sessionBindHandler(run: (sessionId: string, args: SessionBindArgs) => Promise<string>) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      if (call.body.tool !== SESSION_BIND_TOOL) return reply(400, { error: 'Unknown bind tool or invalid arguments' });
+      const parsed = sessionBindArguments(call.body.arguments ?? {});
+      if ('error' in parsed) return reply(400, { error: parsed.error });
+      try { reply(200, { text: await run(call.sessionId, parsed.value) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
+  /**
    * Stateless Streamable HTTP JSON-RPC endpoint for HTTP-capable ACP agents. Same security contract as the
    * loopback callbacks (`authorized`): POST only, loopback, no `Origin`, per-session HMAC bearer, 96 KiB cap.
    * Tool calls run in-process through the passed handlers — no second HTTP hop. Unknown methods (including an
@@ -358,13 +490,21 @@ export class ReviewHandBack {
         return send({
           protocolVersion: negotiateProtocolVersion(params.protocolVersion),
           capabilities: { tools: {} },
-          serverInfo: { name: 'oneagents-review', version: '1.0.0' },
+          serverInfo: { name: CONVERSATION_MCP_SERVER_NAME, version: '1.0.0' },
         });
       }
       if (method === 'ping') return send({});
-      if (method === 'tools/list') return send({ tools: REVIEW_MCP_TOOLS });
+      if (method === 'tools/list') {
+        // An ordinary main session sees only the identity-anchor core; the ticket/handoff tools
+        // appear only while the session is running an A2A execution task. When the host cannot
+        // tell (no callback), the full 10-tool catalogue is returned for compatibility.
+        const a2aToolsVisible = !handlers.hasA2AExecution || handlers.hasA2AExecution(sessionId) !== false;
+        return send({ tools: a2aToolsVisible ? REVIEW_MCP_TOOLS : CORE_MCP_TOOLS });
+      }
       if (method === 'tools/call') {
         const name = params.name;
+        // Validate against the full catalogue so an old cached client that calls a hidden
+        // ticket/handoff tool still gets the existing explicit error instead of a protocol fault.
         if (typeof name !== 'string' || !REVIEW_MCP_TOOLS.some(tool => tool.name === name)) return fail(-32602, `Unknown tool: ${String(name)}`);
         return send(await this.callHttpTool(sessionId, name, params.arguments, { handlers, defaultHost, origin }));
       }
@@ -384,6 +524,20 @@ export class ReviewHandBack {
     const failure = (message: string): McpContent => ({ content: [{ type: 'text', text: message }], isError: true });
     const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
     if (name === 'session_identity') return text(JSON.stringify({ sessionId, defaultHost, origin }));
+    if (name === CONVERSATION_SEND_TOOL) {
+      const parsed = conversationSendArguments(rawArgs);
+      if ('error' in parsed) return failure(parsed.error);
+      if (!handlers.runConversationSend) return failure('This MCP server was started without its DSH session binding');
+      try { return text(await handlers.runConversationSend(sessionId, parsed.value)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (name === SESSION_BIND_TOOL) {
+      const parsed = sessionBindArguments(rawArgs);
+      if ('error' in parsed) return failure(parsed.error);
+      if (!handlers.runSessionBind) return failure('This MCP server was started without its DSH session binding');
+      try { return text(await handlers.runSessionBind(sessionId, parsed.value)); }
+      catch (error) { return failure(message(error)); }
+    }
     if (name === SUBMIT_TOOL) {
       const summary = (rawArgs as { summary?: unknown } | undefined)?.summary;
       if (typeof summary !== 'string' || !summary.trim()) return failure('summary is required');
