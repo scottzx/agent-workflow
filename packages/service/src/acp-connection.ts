@@ -8,6 +8,7 @@ import { agent, RequestError, PROTOCOL_VERSION, type AgentContext, type Stream, 
 import type { WebSocket } from 'ws';
 import { toSafeError, type SafeError } from '@1agents/acp-service/runtime';
 import { AcpState } from './acp-state.js';
+import { resolveAgentProfileSafe, type AgentProfileOptions } from './agent-profiles.js';
 import { dispatchCommand, activeSessions, runtime, loadSessionHistory, readRuntimeRecord } from './bridge.js';
 
 // The existing JS runtime has heterogeneous command/event payloads. They are
@@ -16,6 +17,35 @@ type RecordValue = Record<string, any>;
 const calls = new AsyncLocalStorage<{ events: RecordValue[]; active: boolean }>();
 const NS = '1agents';
 const EXT = '_1agents/';
+
+/**
+ * Built-in Agents proven on real machines to accept an ACP `McpServerHttp` entry and speak
+ * Streamable HTTP MCP. They connect to the in-process endpoint with zero child processes.
+ */
+export const HTTP_MCP_CAPABLE_AGENTS: ReadonlySet<string> = new Set(['antigravity', 'claude', 'codex']);
+
+/**
+ * The `mcpCapabilities` this endpoint advertises in `initialize`, keyed on the *real* underlying
+ * Agent. A custom profile (`agy2`) is resolved to its built-in Agent (`antigravity`) so it keeps
+ * the HTTP MCP path; an id that merely resembles a capable Agent but wraps another one
+ * (`codex-temp` -> `grok-build`) advertises no HTTP capability and stays on the stdio fallback.
+ * A profile read failure is fail-closed and treated as no profile.
+ */
+export function mcpCapabilitiesForAgent(
+  agentName: string,
+  profileOptions?: AgentProfileOptions,
+): { http: boolean; sse: false } {
+  let underlying = agentName;
+  try {
+    const profile = resolveAgentProfileSafe(agentName, profileOptions);
+    underlying = profile?.agent ?? agentName;
+  } catch {
+    // `resolveAgentProfileSafe` already degrades on read errors; guard anyway so a future
+    // change can never turn a broken profiles.json into an accidental HTTP advertisement.
+    underlying = agentName;
+  }
+  return { http: HTTP_MCP_CAPABLE_AGENTS.has(underlying), sse: false };
+}
 
 function emitConnectionTiming(stage: string, fields: Record<string, string | number | boolean | undefined>): void {
   if (process.env.ACP_TIMING_LOG === '0') return;
@@ -544,7 +574,7 @@ export function attachAcpConnection(ws: WebSocket, req?: IncomingMessage, backen
       if (initialized) throw RequestError.invalidRequest('Already initialized');
       initialized = true;
       extensions = params.clientCapabilities?._meta?.[NS] !== undefined;
-      return { protocolVersion: PROTOCOL_VERSION, agentInfo: { name: '1agents-acp-service', version: '0.2.0' }, authMethods: [], agentCapabilities: { promptCapabilities: { image: true, audio: true }, loadSession: true, sessionCapabilities: { resume: {}, close: {}, list: {}, delete: {} }, _meta: { [NS]: { version: 1, agentType: agentName, interactions: true, turnSync: true } } } };
+      return { protocolVersion: PROTOCOL_VERSION, agentInfo: { name: '1agents-acp-service', version: '0.2.0' }, authMethods: [], agentCapabilities: { promptCapabilities: { image: true, audio: true }, loadSession: true, mcpCapabilities: mcpCapabilitiesForAgent(agentName), sessionCapabilities: { resume: {}, close: {}, list: {}, delete: {} }, _meta: { [NS]: { version: 1, agentType: agentName, interactions: true, turnSync: true } } } };
     })
     .onRequest('authenticate', () => { requireInitialized(); throw RequestError.invalidParams('No connection authentication methods are configured'); })
     .onRequest('session/new', async ({ params, signal }) => await ensure(params, true, false, signal) as { sessionId: string })

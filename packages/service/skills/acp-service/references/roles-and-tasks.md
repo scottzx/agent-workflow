@@ -2,6 +2,15 @@
 
 这是统一 API 技能的任务路由。`resident-agent` 若已安装，用于创建和维护专职角色；本技能负责实际接口调用。领域方法仍由角色引用的技能负责。创建角色是管理阶段，日常调用不重复创建或部署角色。
 
+## 两层 MCP 分工（先读这个）
+
+多会话 DSH 里工具面分两层，主会话优先按此组合：
+
+- **层 1 · `oneagents-conversation`（会话身份锚点，DSH 内嵌 HTTP MCP，0 子进程）**：`session_identity`、`session_bind`、`conversation_send`、`role_rules_get` 常驻；A2A 子任务执行期自动出现 `ticket_show` / `ticket_mark` / `ticket_self_check` / `ticket_submit` / `handoff_propose`，人工接管后出现 `submit_to_review`；普通主会话动态裁剪任务单/交接工具。`session_bind` 与 `conversation_send` 的 origin/发件方身份都由已鉴权会话锁定，不接受调用方伪造。
+- **层 2 · `a2a-gateway`（经 `dreammate-node` 渐进式披露）**：`dreammate_search_tools` → `dreammate_inspect` → `dreammate_invoke`，统一任务派发/查询/审批/验收/订阅/远端进程管理。
+
+日常主会话用「`oneagents-conversation`（身份与留言）+ `a2a-gateway`（任务面）」，不再依赖静态全局会话环境变量驱动的 `mcp-a2a-approval`。
+
 ## 三种工作
 
 | 请求 | 操作 | 所需信息 |
@@ -121,7 +130,7 @@ preset 必须在执行宿主真实可用，且与目标宿主类型匹配：`one
 
 ## 交接
 
-交接是账本上的一条边，不是继续同一张任务，也不是执行者会话里的工具。主会话通过 DreamMate 的 `a2a-gateway`，或 `acp-service a2a invoke <method>`，调用下面的方法。没有 `acp-service handoff` 子命令。执行中的 ACP 会话只有 `oneagents-review` 的交回和任务单工具，不能在那里调用 `handoff_*`。
+交接是账本上的一条边，不是继续同一张任务，也不是执行者会话里的工具。主会话通过 DreamMate 的 `a2a-gateway`（`dreammate_search_tools` → `dreammate_inspect` → `dreammate_invoke` 渐进式披露），或 `acp-service a2a invoke <method>`，调用下面的方法。没有 `acp-service handoff` 子命令。执行中的 ACP 会话只有 `oneagents-conversation` 会话身份锚点提供的交回和任务单工具（`ticket_*` / `handoff_propose` / `submit_to_review`），不能在那里调用 `handoff_*`。
 
 先取当前轮次已经记下来的版本，不要自己编 digest：
 

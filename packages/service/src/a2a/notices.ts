@@ -1,6 +1,7 @@
 /** Human-readable task results, with machine-readable acknowledgement locators at the end. */
 import type { Task } from '@a2a-js/sdk';
 import { noticeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
+import { isBypassOrEscalationRequest } from '../execution/process-request.js';
 
 export type { SafeErrorSummary } from '../safe-error-summary.js';
 
@@ -122,6 +123,8 @@ export interface ProcessRequestNotice {
   kind: 'permission' | 'plan' | 'question';
   toolTitle?: string;
   toolDetail?: string;
+  /** Marks this permission request as a sandbox bypass / privilege escalation, so only a person may approve it. */
+  escalation?: boolean;
   planContent?: string;
   questions?: { id: string; question: string; header?: string; options?: { label: string; description?: string }[]; multiSelect?: boolean }[];
   deadlineAt: string;
@@ -159,35 +162,47 @@ function formatProcessBody(notice: ProcessRequestNotice): string {
 
 /** One-line collapsed notice summary for DSH's ContextFormed `form: 'notice'` row (<= 120 chars). */
 export function formatProcessRequestSummary(notice: ProcessRequestNotice): string {
+  const bypass = isBypassOrEscalationRequest({ kind: notice.kind, toolTitle: notice.toolTitle, toolDetail: notice.toolDetail, escalation: notice.escalation });
   const what = notice.kind === 'permission'
     ? `工具「${notice.toolTitle ?? '未知工具'}」等待批准`
     : notice.kind === 'plan'
       ? '计划等待批准'
       : '问题等待答复';
   const suffix = notice.title ? `（${notice.title}）` : '';
-  const line = `A2A过程审批 · ${what}${suffix}`.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const marker = bypass ? '[高危提级 · 仅限人工批准] ' : '';
+  const line = `${marker}A2A过程审批 · ${what}${suffix}`.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
   return line.length <= 120 ? line : `${line.slice(0, 119)}…`;
 }
 
 /** System-reminder styled wakeup for a bound origin session when a child task waits on a process request. */
 export function formatProcessRequestNotice(notice: ProcessRequestNotice): string {
+  const bypass = isBypassOrEscalationRequest({ kind: notice.kind, toolTitle: notice.toolTitle, toolDetail: notice.toolDetail, escalation: notice.escalation });
   const mcpParams = notice.kind === 'question'
     ? `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"accepted","answers":{"<问题原文>":"<答案>"},"note":"<说明>"}`
-    : `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"approved|rejected","note":"<理由与替代约束>"}`;
+    // A bypass request must never show an `approved` outcome: the coach is forbidden from approving it.
+    : bypass
+      ? `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"rejected","note":"<理由与替代约束>"}`
+      : `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"approved|rejected","note":"<理由与替代约束>"}`;
   const directInvoke = `快速直调（已知精确契约，可跳过 dreammate_search_tools / dreammate_inspect，直接 dreammate_invoke）：
 - 首选 MCP：service_id="mcp-a2a-approval", method="mcp-a2a-approval.a2a_process_answer", params=${mcpParams}（自动补 clientRequestId 并记为 coach；拒绝并让子会话继续时只传 note，拒绝并终止整个子任务时才加 stopTask=true）
 - 备用网关：service_id="a2a-gateway", method="execution_process_answer"（需自传 clientRequestId 与 decidedBy={"kind":"coach","agent":"...","sessionId":"..."}）`;
+  const dangerLine = bypass
+    ? '⚠️ 高危提级：本请求涉及沙箱提权/bypass，教练严禁批准——调用 outcome="approved" 将被网关 403 forbidden 拒绝。'
+    : undefined;
   const guidance = notice.kind === 'question'
     ? '请在原任务授权范围内评估：若你已掌握明确答案，请立即用 outcome="accepted" 并附 answers 答复；若需要人类拍板，请提示用户在任务工作台回答。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。'
-    : '请在原任务授权范围内评估本次请求：若风险可控且符合任务授权，请立即用 outcome="approved" 批准。拒绝有两种模式：① outcome="rejected" + note="<理由与替代约束>"（不传 stopTask）——只拒绝本次工具调用，并把 note 注入子会话，让子会话据此调整方案继续执行；② outcome="rejected" + stopTask=true——拒绝并立即终止整个子任务（仅在高危或明确要求终止时使用）。若超出授权范围或涉及高危操作，请勿擅自批准，交由用户在任务工作台处理。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。';
+    : bypass
+      ? '本请求涉及沙箱提权/bypass，教练严禁批准。你只能：① 用 outcome="rejected" + note="<理由与替代约束>" 拒绝本次调用，并指导子会话改用非提权方案继续；或 ② 保持待决并提示用户到任务工作台由人工批准。切勿提交 outcome="approved"，否则网关会返回 403 forbidden。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。'
+      : '请在原任务授权范围内评估本次请求：若风险可控且符合任务授权，请立即用 outcome="approved" 批准。拒绝有两种模式：① outcome="rejected" + note="<理由与替代约束>"（不传 stopTask）——只拒绝本次工具调用，并把 note 注入子会话，让子会话据此调整方案继续执行；② outcome="rejected" + stopTask=true——拒绝并立即终止整个子任务（仅在高危或明确要求终止时使用）。若超出授权范围或涉及高危操作，请勿擅自批准，交由用户在任务工作台处理。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。';
   return [
     '<system-reminder>',
-    `[A2A过程审批] ${processLabels[notice.kind]}`,
+    `[A2A过程审批]${bypass ? ' [高危提级 · 仅限人工批准]' : ''} ${processLabels[notice.kind]}`,
     ...(notice.title ? [`任务：${notice.title}`] : []),
     `截止时间：${notice.deadlineAt}`,
     '',
     formatProcessBody(notice),
     '',
+    ...(dangerLine ? [dangerLine, ''] : []),
     guidance,
     '',
     directInvoke,
@@ -200,6 +215,7 @@ export function formatProcessRequestNotice(notice: ProcessRequestNotice): string
       jobId: notice.jobId,
       attemptId: notice.attemptId,
       requestId: notice.requestId,
+      ...(bypass ? { escalation: true } : {}),
       deadlineAt: notice.deadlineAt,
     }),
     '</system-reminder>',

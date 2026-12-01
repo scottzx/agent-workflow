@@ -11,8 +11,17 @@ import type { McpServer } from '@agentclientprotocol/sdk';
 /** Cordis service name provided unconditionally by `oneagents-acp`. */
 export const ACP_MCP_SERVICE_NAME = 'oneagentsAcpMcp';
 
+/** The conversation identity-anchor MCP server name; the built-in provider runs under this name. */
+export const CONVERSATION_MCP_SERVER_NAME = 'oneagents-conversation';
+
+/** Historical name, kept reserved so neither an old client nor a malicious plugin can shadow it. */
+export const LEGACY_CONVERSATION_MCP_SERVER_NAME = 'oneagents-review';
+
 /** Built-in MCP server names that external providers may not shadow. */
-export const RESERVED_ACP_MCP_SERVER_NAMES: ReadonlySet<string> = new Set(['oneagents-review']);
+export const RESERVED_ACP_MCP_SERVER_NAMES: ReadonlySet<string> = new Set([
+  CONVERSATION_MCP_SERVER_NAME,
+  LEGACY_CONVERSATION_MCP_SERVER_NAME,
+]);
 
 /** Default ordering for external providers; built-in providers run at order 0. */
 export const DEFAULT_ACP_MCP_PROVIDER_ORDER = 100;
@@ -42,7 +51,7 @@ export type AcpMcpProviderResult =
 export interface AcpMcpProvider {
   /** Stable identifier used for diagnostics and conflict reporting. */
   readonly id: string;
-  /** Lower values run first. Defaults to 100; built-in `oneagents-review` uses 0. */
+  /** Lower values run first. Defaults to 100; built-in `oneagents-conversation` uses 0. */
   readonly order?: number;
   /** Resolves zero or more ACP v1 `McpServer` entries for one session handshake. */
   resolve(context: AcpMcpSessionContext): AcpMcpProviderResult | Promise<AcpMcpProviderResult>;

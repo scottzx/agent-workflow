@@ -1,7 +1,30 @@
 /** Draw remote ACP Tool calls inside the host's own Assistant row. */
-import { Fragment, createElement as h } from 'react';
+import { Component, Fragment, createElement as h } from 'react';
 import { toolBlock } from './acp-tools.js';
 import { ACP_TOOL_KEY } from './acp-tool-definition.js';
+
+const BaseComponent = typeof Component === 'function'
+  ? Component
+  : class { constructor(props) { this.props = props; } };
+
+/**
+ * Isolate host Tool row render failures to the single card that threw,
+ * falling back to GenericToolRow so DSH never abdicates assistant-step.
+ */
+class ToolCardBoundary extends BaseComponent {
+  constructor(props) {
+    super(props);
+    this.state = { failed: false };
+  }
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch() {}
+  render() {
+    if (this.state.failed) return h(GenericToolRow, { block: this.props.block });
+    return this.props.children;
+  }
+}
 
 /**
  * The host's child slots reach their own content through these factories. The
@@ -27,8 +50,16 @@ function renderNative(native, props) {
 }
 
 /**
- * One remote call drawn with a host Tool row, or with the plugin's own row
- * when the host has no view for that kind of work.
+ * Atomic host DetailsRow keys in `tool.call.toolview` that render any tool name
+ * through DSH's native collapsible ToolRow (icon, title, summary, expandable
+ * input/output, and status indicator) without extra injected hooks.
+ */
+const GENERIC_HOST_TOOLVIEW_KEYS = ['workflow', 'job_list', 'ralph'];
+
+/**
+ * One remote call drawn with a host Tool row, falling back to DSH's generic
+ * DetailsRow for unmapped / MCP tools, and to the plugin's own row only when
+ * no host view is available or a host view throws.
  * @param {any} ctx - the client context.
  * @param {any} block - the host Tool block of one remote call.
  * @param {any} props - the props of the owning Assistant row.
@@ -36,12 +67,13 @@ function renderNative(native, props) {
  */
 function renderTool(ctx, block, props) {
   const name = block.call?.name ?? block.name ?? '';
-  const entries = ctx.slots.entries('tool.call.toolview');
+  const entries = [...ctx.slots.entries('tool.call.toolview')].reverse();
   // An entry that owns child slots needs the host's own seat; an atomic row
   // is complete on its own and can be drawn here.
-  const entry = [...entries].reverse().find(candidate => candidate.options.key === name && !candidate.children);
+  const entry = entries.find(candidate => candidate.options.key === name && !candidate.children)
+    ?? entries.find(candidate => GENERIC_HOST_TOOLVIEW_KEYS.includes(candidate.options.key) && !candidate.children && !candidate.inject);
   if (entry === undefined) return h(GenericToolRow, { block });
-  return h(entry.component, {
+  return h(ToolCardBoundary, { block }, h(entry.component, {
     ...props,
     key: block.callId,
     callId: block.callId,
@@ -51,7 +83,7 @@ function renderTool(ctx, block, props) {
     home: ctx.remote.$host?.home,
     inspect: undefined,
     t: ctx.locale.bind('conversation'),
-  });
+  }));
 }
 
 /**
@@ -61,7 +93,9 @@ function renderTool(ctx, block, props) {
  */
 function GenericToolRow({ block }) {
   const name = block.call?.name ?? block.name ?? 'Tool';
-  const summary = typeof block.call?.argsRaw === 'string' && block.call.argsRaw !== '{}' ? block.call.argsRaw : '';
+  const description = typeof block.args?.text === 'function' ? block.args.text('description') : undefined;
+  const raw = typeof block.call?.argsRaw === 'string' && block.call.argsRaw !== '{}' ? block.call.argsRaw : '';
+  const summary = description && description.trim() !== '' ? description.trim() : raw;
   return h('div', {
     'data-oneagents-acp-tool': '',
     style: { display: 'flex', gap: '8px', alignItems: 'baseline', margin: '4px 0', fontSize: '13px', opacity: block.isError ? 1 : 0.85 },
@@ -134,6 +168,27 @@ function assignRows(parts) {
 }
 
 /**
+ * Drop empty text blocks (such as terminal acpResult placeholders or orphaned
+ * acpTool placeholders) so DSH's AssistantMarkdown does not render empty
+ * markdown divs separated by 16px flex gaps.
+ * @param {readonly any[] | undefined} blocks - the host's Assistant blocks.
+ * @returns {readonly any[] | undefined} filtered blocks, or the original array when unchanged.
+ */
+function stripBlankTextBlocks(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return blocks;
+  let changed = false;
+  const filtered = [];
+  for (const block of blocks) {
+    if (block?.kind === 'text' && typeof block.text === 'string' && block.text.trim() === '') {
+      changed = true;
+      continue;
+    }
+    filtered.push(block);
+  }
+  return changed ? filtered : blocks;
+}
+
+/**
  * The Assistant row with the remote Tool calls of its Step drawn in place.
  * @param {any} props - the props of the Assistant row.
  * @returns {any} the rendered row.
@@ -142,7 +197,16 @@ function AcpAssistant({ ctx, native, ...props }) {
   const turnData = props.useTurnData?.(ACP_TOOL_KEY);
   const step = String(props.node?.data?.step ?? '');
   const observations = turnData?.steps?.find(entry => entry.step === step)?.tools ?? [];
-  if (observations.length === 0) return renderNative(native, props);
+  if (observations.length === 0) {
+    const blocks = props.node?.data?.blocks;
+    const filtered = stripBlankTextBlocks(blocks);
+    if (filtered === blocks) return renderNative(native, props);
+    if (filtered.length === 0 && props.node?.data?.status === 'running') return renderNative(native, props);
+    return renderNative(native, {
+      ...props,
+      node: { ...props.node, data: { ...props.node.data, blocks: filtered } },
+    });
+  }
   const parts = interleave(props.node?.data?.blocks ?? [], observations);
   const rows = assignRows(parts);
   const groupPart = props.groupPart;
@@ -203,6 +267,8 @@ export function installAcpToolCards(ctx) {
     const disposeCards = ctx.slots.register({
       name: 'conversation.chat.node',
       key: 'acp-tool-calls',
+      locale: native.locale,
+      inject: native.inject,
     }, props => h(AcpToolCards, { ctx, ...props }));
     return () => {
       disposeAssistant();

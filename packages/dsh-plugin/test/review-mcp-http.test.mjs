@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   __resetLightNodeCache,
   __setLightNodeProbe,
@@ -16,7 +19,9 @@ import {
 
 const ORIGIN = 'http://127.0.0.1:57020';
 const SESSION = 'sess-http-9';
-const TOOL_NAMES = ['session_identity', 'submit_to_review', 'ticket_show', 'ticket_mark', 'ticket_self_check', 'ticket_submit', 'handoff_propose', 'role_rules_get'];
+const CORE_TOOL_NAMES = ['session_identity', 'session_bind', 'conversation_send', 'role_rules_get', 'submit_to_review'];
+const A2A_TOOL_NAMES = ['ticket_show', 'ticket_mark', 'ticket_self_check', 'ticket_submit', 'handoff_propose'];
+const TOOL_NAMES = [...CORE_TOOL_NAMES, ...A2A_TOOL_NAMES];
 
 async function openReview(t) {
   const root = await mkdtemp(join(tmpdir(), 'review-http-'));
@@ -52,8 +57,8 @@ function invoke(handler, { method = 'POST', headers = {}, body, remoteAddress = 
   }));
 }
 
-function makeHandler(review, calls = {}) {
-  const log = { ticket: [], handoff: [], role: [], ...calls };
+function makeHandler(review, options = {}) {
+  const log = { ticket: [], handoff: [], role: [], conversation: [], bind: [], ...options.calls };
   const handler = review.mcpHttpHandler({
     origin: ORIGIN,
     defaultHost: 'dsh-local',
@@ -64,6 +69,9 @@ function makeHandler(review, calls = {}) {
     },
     runHandoff: async (sessionId, tool, args) => { log.handoff.push({ sessionId, tool, args }); return `handoff:${args.toTargetId}`; },
     runRoleRules: async (sessionId, args) => { log.role.push({ sessionId, args }); return JSON.stringify({ sessionId, roleId: args.roleId, phase: args.phase ?? 'all' }); },
+    runConversationSend: async (sessionId, args) => { log.conversation.push({ sessionId, args }); return `conversation:${args.toSessionId}`; },
+    runSessionBind: async (sessionId, args) => { log.bind.push({ sessionId, args }); return `bind:${sessionId}:${args.host ?? 'default'}`; },
+    ...(options.hasA2AExecution ? { hasA2AExecution: options.hasA2AExecution } : {}),
   });
   return { handler, log };
 }
@@ -93,7 +101,7 @@ test('review MCP HTTP endpoint speaks JSON-RPC: initialize, notifications, ping,
   assert.equal(init.status, 200);
   assert.equal(init.json.result.protocolVersion, '2025-06-18');
   assert.deepEqual(init.json.result.capabilities, { tools: {} });
-  assert.deepEqual(init.json.result.serverInfo, { name: 'oneagents-review', version: '1.0.0' });
+  assert.deepEqual(init.json.result.serverInfo, { name: 'oneagents-conversation', version: '1.0.0' });
 
   const initDefault = await send({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} });
   assert.equal(initDefault.json.result.protocolVersion, '2025-06-18');
@@ -105,17 +113,24 @@ test('review MCP HTTP endpoint speaks JSON-RPC: initialize, notifications, ping,
   const ping = await send({ jsonrpc: '2.0', id: 3, method: 'ping' });
   assert.deepEqual(ping.json, { jsonrpc: '2.0', id: 3, result: {} });
 
-  const discover = await send({ jsonrpc: '2.0', id: 4, method: 'server/discover', params: { query: 'oneagents-review' } });
+  const discover = await send({ jsonrpc: '2.0', id: 4, method: 'server/discover', params: { query: 'oneagents-conversation' } });
   assert.equal(discover.status, 200, 'server/discover must not 500');
   assert.deepEqual(discover.json, { jsonrpc: '2.0', id: 4, error: { code: -32601, message: 'Method not found: server/discover' } });
 
   const listed = await send({ jsonrpc: '2.0', id: 5, method: 'tools/list' });
-  assert.equal(listed.json.result.tools.length, 8);
+  assert.equal(listed.json.result.tools.length, 10);
   assert.deepEqual(listed.json.result.tools.map(tool => tool.name), TOOL_NAMES);
   const submitSpec = listed.json.result.tools.find(tool => tool.name === 'submit_to_review');
   assert.deepEqual(submitSpec.inputSchema.required, ['summary']);
   const roleSpec = listed.json.result.tools.find(tool => tool.name === 'role_rules_get');
   assert.deepEqual(roleSpec.inputSchema.required, ['roleId']);
+  const convSpec = listed.json.result.tools.find(tool => tool.name === 'conversation_send');
+  assert.deepEqual(convSpec.inputSchema.required, ['toSessionId', 'text']);
+  assert.equal('fromSessionId' in convSpec.inputSchema.properties, false);
+  const bindSpec = listed.json.result.tools.find(tool => tool.name === 'session_bind');
+  assert.deepEqual(bindSpec.inputSchema.required, []);
+  assert.equal('originSessionId' in bindSpec.inputSchema.properties, false);
+  assert.equal('sessionId' in bindSpec.inputSchema.properties, false);
 });
 
 test('review MCP HTTP endpoint runs every tool in-process through the passed handlers', async t => {
@@ -159,6 +174,37 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   assert.equal(badRole.json.result.isError, true);
   assert.match(badRole.json.result.content[0].text, /invalid phase/);
 
+  // conversation_send: the sender is always the authenticated session, never a caller-supplied id.
+  const sent = await call('conversation_send', { toSessionId: 'target-sess', text: '你好', mode: 'steer', summary: '打个招呼' });
+  assert.equal(sent.json.result.isError, undefined);
+  assert.equal(sent.json.result.content[0].text, 'conversation:target-sess');
+  assert.deepEqual(log.conversation.at(-1), { sessionId: SESSION, args: { toSessionId: 'target-sess', text: '你好', summary: '打个招呼', mode: 'steer' } });
+  const forgedSender = await call('conversation_send', { toSessionId: 'target-sess', text: 'hi', fromSessionId: 'victim' });
+  assert.equal(forgedSender.json.result.isError, true);
+  assert.match(forgedSender.json.result.content[0].text, /fromSessionId is not accepted/);
+  assert.equal(log.conversation.length, 1, 'a forged sender must not reach the handler');
+  const emptyTarget = await call('conversation_send', { toSessionId: '  ', text: 'hi' });
+  assert.equal(emptyTarget.json.result.isError, true);
+  assert.match(emptyTarget.json.result.content[0].text, /toSessionId is required/);
+  const badMode = await call('conversation_send', { toSessionId: 't', text: 'hi', mode: 'shout' });
+  assert.equal(badMode.json.result.isError, true);
+  assert.match(badMode.json.result.content[0].text, /invalid mode/);
+
+  // session_bind: both ids are the authenticated session; only host is caller-supplied.
+  const bound = await call('session_bind', { host: 'dsh-local' });
+  assert.equal(bound.json.result.isError, undefined);
+  assert.equal(bound.json.result.content[0].text, `bind:${SESSION}:dsh-local`);
+  assert.deepEqual(log.bind.at(-1), { sessionId: SESSION, args: { host: 'dsh-local' } });
+  const boundDefault = await call('session_bind', {});
+  assert.equal(boundDefault.json.result.content[0].text, `bind:${SESSION}:default`);
+  assert.deepEqual(log.bind.at(-1), { sessionId: SESSION, args: {} });
+  for (const forged of [{ originSessionId: 'victim' }, { sessionId: 'victim' }]) {
+    const rejected = await call('session_bind', forged);
+    assert.equal(rejected.json.result.isError, true);
+    assert.match(rejected.json.result.content[0].text, /not accepted/);
+  }
+  assert.equal(log.bind.length, 2, 'a forged bind must not reach the handler');
+
   const unknown = await call('nope', {});
   assert.deepEqual(unknown.json.error, { code: -32602, message: 'Unknown tool: nope' });
 
@@ -169,12 +215,40 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   assert.match(hostRejected.json.result.content[0].text, /gateway rejected/);
 });
 
+test('tools/list hides ticket_* and handoff_propose for a non-A2A session and shows all for an A2A session', async t => {
+  const { review, token } = await openReview(t);
+  const send = (handler, body) => invoke(handler, { headers: authHeaders(token), body });
+
+  // A non-A2A main session sees only the identity-anchor core.
+  const nonA2A = makeHandler(review, { hasA2AExecution: () => false }).handler;
+  const listedNon = await send(nonA2A, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const namesNon = listedNon.json.result.tools.map(tool => tool.name);
+  assert.deepEqual(namesNon, CORE_TOOL_NAMES);
+  assert.ok(!namesNon.some(name => name.startsWith('ticket_')));
+  assert.ok(!namesNon.includes('handoff_propose'));
+
+  // An old cached client that still calls a hidden ticket tool is recognized (no protocol fault) and runs the same logic.
+  const hiddenCall = await send(nonA2A, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'ticket_show', arguments: {} } });
+  assert.equal(hiddenCall.json.error, undefined, 'a hidden tool must remain a recognized tool name');
+  assert.equal(hiddenCall.json.result.content[0].text, 'ticket:ticket_show');
+
+  // During an A2A execution task the full 10-tool catalogue is exposed.
+  const a2a = makeHandler(review, { hasA2AExecution: () => true }).handler;
+  const listedA2A = await send(a2a, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
+  assert.deepEqual(listedA2A.json.result.tools.map(tool => tool.name), TOOL_NAMES);
+
+  // No callback at all (older host): full catalogue for compatibility.
+  const legacy = makeHandler(review).handler;
+  const listedLegacy = await send(legacy, { jsonrpc: '2.0', id: 4, method: 'tools/list' });
+  assert.deepEqual(listedLegacy.json.result.tools.map(tool => tool.name), TOOL_NAMES);
+});
+
 test('mcpServer routes only exact built-in agents to the in-process HTTP endpoint', async t => {
   const { review, token } = await openReview(t);
   for (const agent of ['antigravity', 'agy', 'claude', 'codex']) {
     const server = review.mcpServer(SESSION, ORIGIN, { agent });
     assert.equal(server.type, 'http', `${agent} should use HTTP`);
-    assert.equal(server.name, 'oneagents-review');
+    assert.equal(server.name, 'oneagents-conversation');
     assert.equal(server.url, `${ORIGIN}${REVIEW_MCP_HTTP_PATH}`);
     assert.deepEqual(server.headers, [
       { name: 'Authorization', value: `Bearer ${token}` },
@@ -382,4 +456,81 @@ test('review MCP HTTP endpoint handles protocol boundaries', async t => {
   // A supported client version is echoed back unchanged.
   const supported = await send({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2025-11-25' } });
   assert.equal(supported.json.result.protocolVersion, '2025-11-25');
+});
+
+test('stdio review-mcp.js: conversation_send, session_bind, serverInfo name and protocol negotiation', async t => {
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    const parsed = JSON.parse(body);
+    seen.push({ url: req.url, session: req.headers['x-oneagents-session'], body: parsed });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ text: `ok:${parsed.tool}` }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../dist/review-mcp.js', import.meta.url))], {
+    env: {
+      ...process.env,
+      ONEAGENTS_REVIEW_URL: `http://127.0.0.1:${port}/review`,
+      ONEAGENTS_CONVERSATION_SEND_URL: `http://127.0.0.1:${port}/conversation/send`,
+      ONEAGENTS_SESSION_BIND_URL: `http://127.0.0.1:${port}/conversation/bind`,
+      ONEAGENTS_REVIEW_SESSION: 'exec-session',
+      ONEAGENTS_REVIEW_TOKEN: 'tok',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const lines = [];
+  let buffer = '';
+  child.stdout.on('data', chunk => {
+    buffer += chunk;
+    let index; while ((index = buffer.indexOf('\n')) >= 0) { lines.push(buffer.slice(0, index)); buffer = buffer.slice(index + 1); }
+  });
+  t.after(() => { child.kill(); return new Promise(resolve => server.close(resolve)); });
+  const ask = async message => {
+    const before = lines.length;
+    child.stdin.write(`${JSON.stringify(message)}\n`);
+    const deadline = Date.now() + 5000;
+    while (lines.length === before) {
+      if (child.exitCode !== null) throw new Error(`review-mcp exited ${child.exitCode}: ${stderr}`);
+      if (Date.now() > deadline) throw new Error(`review-mcp timed out: ${stderr}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return JSON.parse(lines[before]);
+  };
+
+  const init = await ask({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } });
+  assert.deepEqual(init.result.serverInfo, { name: 'oneagents-conversation', version: '1.0.0' });
+  assert.equal(init.result.protocolVersion, '2025-11-25');
+  const initDefault = await ask({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '1999-01-01' } });
+  assert.equal(initDefault.result.protocolVersion, '2025-06-18');
+
+  const listed = await ask({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+  const names = listed.result.tools.map(tool => tool.name);
+  assert.ok(names.includes('conversation_send'));
+  assert.ok(names.includes('session_bind'));
+  const convSpec = listed.result.tools.find(tool => tool.name === 'conversation_send');
+  assert.equal('fromSessionId' in convSpec.inputSchema.properties, false);
+
+  const conv = await ask({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'conversation_send', arguments: { toSessionId: 'target', text: 'hi', mode: 'queue' } } });
+  assert.equal(conv.result.isError, undefined);
+  assert.equal(seen.at(-1).url, '/conversation/send');
+  assert.deepEqual(seen.at(-1).body, { tool: 'conversation_send', arguments: { toSessionId: 'target', text: 'hi', mode: 'queue' } });
+  assert.equal(seen.at(-1).session, 'exec-session');
+
+  // A forged sender is rejected locally and never reaches the host.
+  const before = seen.length;
+  const forged = await ask({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'conversation_send', arguments: { toSessionId: 'target', text: 'hi', fromSessionId: 'victim' } } });
+  assert.equal(forged.result.isError, true);
+  assert.match(forged.result.content[0].text, /fromSessionId is not accepted/);
+  assert.equal(seen.length, before);
+
+  const bind = await ask({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'session_bind', arguments: { host: 'dsh-local' } } });
+  assert.equal(bind.result.isError, undefined);
+  assert.equal(seen.at(-1).url, '/conversation/bind');
+  assert.deepEqual(seen.at(-1).body, { tool: 'session_bind', arguments: { host: 'dsh-local' } });
+  const forgedBind = await ask({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'session_bind', arguments: { originSessionId: 'victim' } } });
+  assert.equal(forgedBind.result.isError, true);
 });

@@ -33,6 +33,22 @@ description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通�
 
 ACP 管理 Agent 会话、交互与工具权限；A2A 管理跨 Agent 的任务、状态、结果及订阅通知。A2A 指向 DSH 后，DSH 的预设决定由标准 Agent 还是外部 ACP Agent 执行。
 
+## 两层 MCP 分工（多会话 DSH 优先）
+
+DSH 多会话场景把工具面拆成两层，避免每个主会话都依赖静态全局会话环境变量：
+
+1. **层 1：`oneagents-conversation`（会话身份锚点，DSH 内嵌 HTTP MCP，0 子进程）**
+   - `session_identity`：只读当前会话身份（`sessionId` / `defaultHost` / `origin`）。
+   - `session_bind`：一键把当前会话绑定到宿主；`originSessionId` 与 `sessionId` 都由已鉴权会话锁定，不接受调用方传，之后自动接收 A2A 完成通知与跨会话留言。
+   - `conversation_send`：跨对话留言，发件方身份由 HMAC 鉴权的当前会话自动锁死，不接受调用方传 `fromSessionId`；目标绑定时并入其队列与 A2A 通知合并投递。
+   - `role_rules_get`：只读热加载当前项目 `.1agents/roles/<roleId>/` 角色规则，不接受 `projectRoot`。
+   - 仅在 A2A 子任务执行期自动出现：`ticket_show` / `ticket_mark` / `ticket_self_check` / `ticket_submit` / `handoff_propose`，以及人工接管后的 `submit_to_review`；普通主会话的动态 `tools/list` 会裁剪掉这些任务单/交接工具，减少上下文占用。
+   - HTTP 能力按底层真实 Agent 决定：`antigravity` / `claude` / `codex` 及其包装 profile（如 `agy2`）广播 `mcpCapabilities.http: true`，走内嵌 HTTP、0 子进程；其它（如 `grok-build`、包装 `grok-build` 的 `codex-temp`）广播 `http: false`，保留 stdio 兜底。
+
+2. **层 2：`a2a-gateway`（经 `dreammate-node` 渐进式披露）**
+   - 通过 `dreammate_search_tools` → `dreammate_inspect` → `dreammate_invoke` 逐层发现并调用：统一任务派发 / 查询 / 审批 / 验收 / 订阅 / 远端进程管理。
+   - 多会话 DSH 优先使用 `oneagents-conversation`（会话身份与留言）+ `a2a-gateway`（任务面）组合，不再依赖静态全局会话环境变量驱动的 `mcp-a2a-approval`。
+
 ## 安装与技能发现
 
 需要 Node.js `>=22.13.0`。安装指定版本或用户提供的构建包；A2A 命令以实际安装版本的帮助输出为准，源码功能不代表 npm 上的旧版本已包含它。
@@ -69,6 +85,8 @@ acp-service --skill install acp-service --agent codex --scope repo
 如果宿主已有 DreamMate 工具，检索服务 `a2a-gateway`，按需查看方法契约，再通过 `dreammate_invoke` 调用。没有 DreamMate 时，使用同名 CLI `a2a invoke`；两者调用同一个 gateway。
 
 ### A2A 派单、审批与任务单 MCP 直调（跳过 `search → inspect`，无需直连 HTTP 端口）
+
+> 过渡能力：单会话或既有部署可用。多会话 DSH 优先改用上面的两层组合（`oneagents-conversation` + `a2a-gateway`），不再依赖静态全局会话环境变量驱动的 `mcp-a2a-approval`。
 
 本机已注册 DreamMate MCP `mcp-a2a-approval`（由 `acp-service mcp` 提供）时，以下方法契约固定，**可直接调用 `dreammate_invoke`（`node: "localhost"`, `service_id: "mcp-a2a-approval"`），无需先执行 `dreammate_search_tools` 或 `dreammate_inspect`，也无需直接请求网关 HTTP 端口**：
 

@@ -25,7 +25,7 @@ function steerableAgent(overrides = {}) {
 }
 
 /** The registered listener, plus a process-request client whose answer each test sets. */
-function harness(answer = async () => ({ status: 'answered', answer: { outcome: 'approved' } })) {
+function harness(answer = async () => ({ status: 'answered', answer: { outcome: 'approved' } }), options = {}) {
   const calls = { open: [], wait: [], report: [] };
   let registered;
   const ctx = { on(name, listener, options) { registered = { name, listener, options }; return () => {}; } };
@@ -34,7 +34,7 @@ function harness(answer = async () => ({ status: 'answered', answer: { outcome: 
     async wait(input) { calls.wait.push(input); return answer(input); },
     async report(input) { calls.report.push(input); },
   };
-  registerNativeApprovals(ctx, client);
+  registerNativeApprovals(ctx, client, options);
   const ask = (req, next = async () => 'unavailable') => registered.listener({ toolName: 'bash', reason: 'pip install jsonschema', signal: new AbortController().signal,
     ...req, agent: { id: 'dsh-native', session: { header: { agentPreset: 'standard' } }, ...req.agent } }, next);
   return { registered, calls, ask };
@@ -205,4 +205,70 @@ test('a missing or throwing steer still returns rejected and never blocks the re
   assert.equal(await run.ask({ callId: 'missing-steer', agent: noSteer }), 'rejected');
   const thrower = { id: 'dsh-native', session: { header: { agentPreset: 'standard' }, snapshotEvents: () => [] }, inbox: {}, steer() { throw new Error('boom'); } };
   assert.equal(await run.ask({ callId: 'throwing-steer', agent: thrower }), 'rejected');
+});
+
+test('mode A (default workbench): a bypass request still opens the gateway gate carrying escalation:true', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const { calls, ask } = harness();
+  const outcome = await ask({ callId: 'bypass-default', toolName: 'danger-full-access', reason: 'sandbox bypass' });
+  assert.equal(outcome, 'allowed-once');
+  assert.equal(calls.open.length, 1);
+  assert.equal(calls.open[0].escalation, true, 'the default workbench gate marks the request as an escalation');
+  assert.equal(calls.open[0].kind, 'permission');
+});
+
+test('mode B (native): a bypass request goes straight to the host prompt; an ordinary tool still uses the gateway', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const { calls, ask } = harness(async () => ({ status: 'answered', answer: { outcome: 'approved' } }), { bypassApprovalMode: 'native' });
+  let delegated = 0;
+  const bypass = await ask({ callId: 'native-bypass', toolName: 'danger-full-access', reason: 'bypass sandbox' }, async () => { delegated++; return 'allowed-once'; });
+  assert.equal(bypass, 'allowed-once');
+  assert.equal(delegated, 1, 'the host prompt owns the bypass request');
+  assert.equal(calls.open.length, 0, 'no gateway gate is opened for a native bypass');
+  // A normal tool is unaffected: it still opens a gateway gate with no escalation flag.
+  const normal = await ask({ callId: 'native-normal', toolName: 'bash', reason: 'ls -la' });
+  assert.equal(normal, 'allowed-once');
+  assert.equal(calls.open.length, 1);
+  assert.equal(calls.open[0].escalation, undefined);
+});
+
+test('a failed open falls back to the host prompt and best-effort cancels the possibly persisted gate', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => { unbindA2AExecution('dsh-native'); harness.failOpen = false; });
+  harness.failOpen = true;
+  const { calls, ask } = harness();
+  let delegated = 0;
+  const outcome = await ask({ callId: 'open-fail' }, async () => { delegated++; return 'rejected'; });
+  assert.equal(outcome, 'rejected');
+  assert.equal(delegated, 1, 'the host prompt answers when the gateway is unreachable');
+  assert.equal(calls.open.length, 1);
+  assert.equal(calls.report.length, 1, 'a best-effort cancel is sent for the possibly persisted gate');
+  assert.equal(calls.report[0].outcome, 'cancelled');
+  assert.match(calls.report[0].clientRequestId, /^dsh-open-fallback:prc-/);
+});
+
+test('the workbench client open timeout defaults to 15_000 ms and can be overridden', async () => {
+  const { createWorkbenchProcessClient } = await import('../dist/process-requests.js');
+  const http = await import('node:http');
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ requestId: 'prc-x', deadlineAt: '2099-01-01T00:00:00.000Z', status: 'pending' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const captured = [];
+  const original = AbortSignal.timeout;
+  Object.defineProperty(AbortSignal, 'timeout', { value: (ms) => { captured.push(ms); return original(ms); }, configurable: true, writable: true });
+  try {
+    const base = { requestId: 'prc-x', jobId: 'j', attemptId: 'a', sessionId: 's', kind: 'permission', toolTitle: 'bash' };
+    await createWorkbenchProcessClient({ url: `http://127.0.0.1:${port}` }).open(base);
+    await createWorkbenchProcessClient({ url: `http://127.0.0.1:${port}`, openTimeoutMs: 250 }).open(base);
+  } finally {
+    Object.defineProperty(AbortSignal, 'timeout', { value: original, configurable: true, writable: true });
+    await new Promise(resolve => server.close(() => resolve()));
+  }
+  assert.equal(captured[0], 15_000, 'the default open timeout is 15s, not the old hard-coded 5s');
+  assert.equal(captured[1], 250, 'the timeout option overrides the default');
 });

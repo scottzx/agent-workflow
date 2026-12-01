@@ -4,22 +4,37 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 /** Mount the built client bundle with the host services the ACP rows use. */
-function mount() {
+function mount({ extraToolViews = [] } = {}) {
   let client;
   const slots = new Map();
   const registered = [];
   const nativeBash = { options: { key: 'bash' }, component: () => null };
+  const nativeEdit = {
+    options: { key: 'edit' },
+    // Mirrors DSH FileMutationRow -> contentKilobytes(block) calling args.has/complete/stringLength.
+    component: ({ block }) => {
+      const fields = ['content', 'old_string', 'new_string'];
+      const open = fields.find(key => block.args.has(key) && !block.args.complete(key));
+      const completed = fields.reduce((total, key) => (key !== open && block.args.complete(key)
+        ? total + (block.args.stringLength(key, { step: 1024 }) ?? 0)
+        : total), 0);
+      return { kind: 'file-mutation', hasAny: fields.some(key => block.args.has(key)), completed };
+    },
+  };
   const nativeAssistant = {
     options: { key: 'assistant-step', priority: 0 },
     locale: 'conversation',
     component: () => null,
-    inject: () => ({ hooks: { presentation: {} } }),
+    inject: () => ({ hooks: { presentation: {} }, resolveFilePath: path => path }),
   };
   const entries = key => {
     if (key === 'conversation.chat.node') return [nativeAssistant];
-    if (key === 'tool.call.toolview') return [nativeBash];
+    if (key === 'tool.call.toolview') return [nativeBash, nativeEdit, ...extraToolViews];
     return [];
   };
+  class MockComponent {
+    constructor(props) { this.props = props; }
+  }
   runInNewContext(readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8'), {
     AbortController,
     setInterval: () => 0,
@@ -28,6 +43,7 @@ function mount() {
       __ModuleLoader__: {
         load: module => {
           client = module.factory(() => ({
+            Component: MockComponent,
             createElement: (type, props, ...children) => ({ type, props, children }),
             Fragment: 'fragment',
             useEffect: () => {},
@@ -107,7 +123,10 @@ test('the client registers the remote Tool projection and replaces the Assistant
   assert.ok(row !== undefined);
   // A smaller priority wins the cell, so the plugin's row replaces the host's.
   assert.equal(row.options.priority, -1);
-  assert.ok(slots.get('acp-tool-calls') !== undefined);
+  const cards = slots.get('acp-tool-calls');
+  assert.ok(cards !== undefined);
+  assert.equal(cards.options.locale, row.options.locale);
+  assert.equal(cards.options.inject, row.options.inject);
 });
 
 test('a remote call is drawn after the thinking it followed, inside the same row', () => {
@@ -117,11 +136,12 @@ test('a remote call is drawn after the thinking it followed, inside the same row
   const rendered = element.type(element.props);
   const segments = rendered.children[0];
   assert.equal(segments.length, 2);
-  const [thinking, card] = segments.map(segment => segment.children[0]);
+  const [thinking, boundary] = segments.map(segment => segment.children[0]);
   // The host's own row drew the thinking.
   assert.equal(thinking.props.node.data.blocks.length, 1);
   assert.equal(thinking.props.node.data.blocks[0].kind, 'reasoning');
-  // The host's Bash row drew the remote call, after the thinking.
+  // The host's Bash row is wrapped by ToolCardBoundary so failures never abdicate assistant-step.
+  const card = boundary.children[0];
   assert.equal(card.props.toolName, 'bash');
   assert.equal(card.props.callId, 'dsh-request:exec-1');
   assert.equal(card.props.phase, 'result');
@@ -129,6 +149,61 @@ test('a remote call is drawn after the thinking it followed, inside the same row
   assert.equal(card.props.home, '/home/scott');
   assert.equal(typeof card.props.t, 'function');
   assert.equal(card.props.t('row'), 'conversation:row');
+});
+
+test('an edit remote call satisfies DSH FileMutationRow args.has without crashing', () => {
+  const { slots } = mount();
+  const row = slots.get('assistant-step').component;
+  const editTool = {
+    toolCallId: 'edit-1',
+    name: 'Edit',
+    title: 'File src/app.ts',
+    status: 'completed',
+    kind: 'edit',
+    rawInput: { Path: '/repo/src/app.ts', Target: 'old', Replacement: 'newer' },
+  };
+  const element = row(assistantProps({
+    groupPart: 'reasoning',
+    useTurnData: () => ({ steps: [{ step: '1', visible: true, tools: [observation(1, editTool)] }] }),
+  }));
+  const rendered = element.type(element.props);
+  const boundary = rendered.children[0][1].children[0];
+  const card = boundary.children[0];
+  assert.equal(card.props.toolName, 'edit');
+  const result = card.type(card.props);
+  assert.deepEqual(result, { kind: 'file-mutation', hasAny: true, completed: 8 });
+});
+
+test('a throwing host Tool view degrades to GenericToolRow inside ToolCardBoundary', () => {
+  const broken = {
+    options: { key: 'read' },
+    component: () => { throw new Error('host view mismatch'); },
+  };
+  const { slots } = mount({ extraToolViews: [broken] });
+  const row = slots.get('assistant-step').component;
+  const readTool = {
+    toolCallId: 'read-1',
+    name: 'Read',
+    title: 'File README.md',
+    status: 'completed',
+    kind: 'read',
+    rawInput: { Path: '/repo/README.md' },
+  };
+  const element = row(assistantProps({
+    groupPart: 'reasoning',
+    useTurnData: () => ({ steps: [{ step: '1', visible: true, tools: [observation(1, readTool)] }] }),
+  }));
+  const rendered = element.type(element.props);
+  const boundaryEl = rendered.children[0][1].children[0];
+  const Boundary = boundaryEl.type;
+  assert.equal(Boundary.getDerivedStateFromError(new Error('boom')).failed, true);
+  const instance = new Boundary({ ...boundaryEl.props, children: boundaryEl.children[0] });
+  assert.equal(instance.render(), boundaryEl.children[0]);
+  instance.state = Boundary.getDerivedStateFromError(new Error('boom'));
+  const fallbackEl = instance.render();
+  const fallback = fallbackEl.type(fallbackEl.props);
+  assert.equal(fallback.props['data-oneagents-acp-tool'], '');
+  assert.equal(fallback.children[0].children[0], 'read');
 });
 
 test('the reply row keeps the answer and leaves the call with the thinking it followed', () => {
@@ -144,15 +219,34 @@ test('the reply row keeps the answer and leaves the call with the thinking it fo
   assert.equal(answer.props.node.data.blocks[0].text, 'Done.');
 });
 
-test('a step with no remote calls keeps the host row untouched', () => {
+test('a step with no remote calls strips blank text placeholders while leaving clean host rows untouched', () => {
   const { slots } = mount();
   const row = slots.get('assistant-step').component;
-  const props = assistantProps({ groupPart: 'response', useTurnData: () => undefined });
-  const element = row(props);
-  const rendered = element.type(element.props);
-  // With no remote calls the host's own Assistant renderer is used as-is.
-  assert.equal(typeof rendered.type, 'function');
-  assert.equal(rendered.props.node.data.blocks.length, 3);
+  // Trailing empty text block (such as acpResult) is stripped so DSH does not render a 16px blank gap.
+  const withBlank = assistantProps({ groupPart: 'response', useTurnData: () => undefined });
+  const strippedEl = row(withBlank);
+  const stripped = strippedEl.type(strippedEl.props);
+  assert.equal(typeof stripped.type, 'function');
+  assert.equal(stripped.props.node.data.blocks.length, 2);
+  assert.equal(stripped.props.node.data.blocks.every(block => block.kind !== 'text' || block.text.trim() !== ''), true);
+
+  // An ordinary host step without blank text blocks passes the original node object through untouched.
+  const cleanNode = {
+    kind: 'assistant-step',
+    data: { turn: 1, step: 1, status: 'settled', blocks: [{ kind: 'text', text: 'Normal reply.' }], finalNode: { messageId: 'm1' } },
+  };
+  const cleanEl = row(assistantProps({ node: cleanNode, groupPart: 'response', useTurnData: () => undefined }));
+  const clean = cleanEl.type(cleanEl.props);
+  assert.equal(clean.props.node, cleanNode);
+
+  // While streaming before the first token arrives, a lone empty text block is preserved.
+  const runningNode = {
+    kind: 'assistant-step',
+    data: { turn: 1, step: 1, status: 'running', blocks: [{ kind: 'text', text: '' }] },
+  };
+  const runningEl = row(assistantProps({ node: runningNode, groupPart: 'response', useTurnData: () => undefined }));
+  const running = runningEl.type(runningEl.props);
+  assert.equal(running.props.node, runningNode);
 });
 
 test('a remote call no host view claims falls back to the plugin row', () => {
@@ -168,4 +262,53 @@ test('a remote call no host view claims falls back to the plugin row', () => {
   const fallback = card.type(card.props);
   assert.equal(fallback.props['data-oneagents-acp-tool'], '');
   assert.equal(fallback.children[0].children[0], 'Delete a.md');
+});
+
+test('unmapped MCP and update_steps tools route to DSH DetailsRow with readable summaries', () => {
+  const hostDetails = {
+    options: { key: 'workflow' },
+    component: ({ toolName, block }) => ({ kind: 'host-details', toolName, description: block.args.text('description') }),
+  };
+  const { slots } = mount({ extraToolViews: [hostDetails] });
+  const row = slots.get('assistant-step').component;
+  const updateSteps = {
+    toolCallId: 'steps-1',
+    name: 'Tool',
+    title: 'Run update_steps',
+    status: 'completed',
+    kind: 'other',
+    rawInput: {
+      steps: [
+        { status: 'in_progress', title: 'Survey code and pr-delivery rules' },
+        { status: 'pending', title: 'Merge green PRs and report' },
+      ],
+    },
+  };
+  const mcpTool = {
+    toolCallId: 'mcp-1',
+    name: 'Tool',
+    title: 'Run mcp_oneagents-review_role_rules_get',
+    status: 'completed',
+    kind: 'other',
+    rawInput: { phase: 'implement', roleId: 'pr-delivery', toolSummary: 'Load current pr-delivery role rules' },
+  };
+  const element = row(assistantProps({
+    groupPart: 'reasoning',
+    useTurnData: () => ({
+      steps: [{ step: '1', visible: true, tools: [observation(1, updateSteps), observation(2, mcpTool)] }],
+    }),
+  }));
+  const rendered = element.type(element.props);
+  const firstCard = rendered.children[0][1].children[0].children[0];
+  const secondCard = rendered.children[0][2].children[0].children[0];
+  assert.deepEqual(firstCard.type(firstCard.props), {
+    kind: 'host-details',
+    toolName: 'update_steps',
+    description: 'Survey code and pr-delivery rules (0/2)',
+  });
+  assert.deepEqual(secondCard.type(secondCard.props), {
+    kind: 'host-details',
+    toolName: 'mcp_oneagents-review_role_rules_get',
+    description: 'Load current pr-delivery role rules',
+  });
 });

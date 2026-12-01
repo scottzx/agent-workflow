@@ -15,12 +15,55 @@ const TOOL_VIEWS = {
 };
 
 /**
+ * Fallback host Tool view names inferred from raw tool identifiers when an
+ * Agent omits `kind` or reports `kind: 'other'` (e.g. Grok or Antigravity).
+ */
+const TOOL_NAME_ALIASES = {
+  bash: 'bash',
+  run_command: 'bash',
+  run_terminal_command: 'bash',
+  read_file: 'read',
+  edit_file: 'edit',
+  search_replace: 'edit',
+  write_file: 'write',
+  create_file: 'write',
+  grep: 'grep',
+  grep_search: 'grep',
+  glob: 'glob',
+  find_by_name: 'glob',
+  web_fetch: 'web_fetch',
+  read_url_content: 'web_fetch',
+  web_search: 'web_search',
+  search_web: 'web_search',
+  subagent: 'subagent',
+  invoke_subagent: 'subagent',
+  send_message: 'send_message',
+};
+
+/**
+ * Normalize an Agent's `Run <tool_id>` title prefix to its bare tool identifier.
+ * @param {string} title - raw title from ACP tool update.
+ * @returns {string} cleaned title.
+ */
+function cleanToolTitle(title) {
+  const trimmed = title.trim();
+  const match = /^Run\s+([a-zA-Z0-9_.:/-]+)$/.exec(trimmed);
+  return match ? match[1] : trimmed;
+}
+
+/**
  * The host Tool name that draws this remote call.
  * @param {any} tool - the remote tool snapshot.
  * @returns {string} the host Tool name, or an empty string when no host view claims it.
  */
 export function toolName(tool) {
-  return TOOL_VIEWS[tool?.kind ?? ''] ?? '';
+  const byKind = TOOL_VIEWS[tool?.kind ?? ''];
+  if (byKind) return byKind;
+  const rawName = typeof tool?.name === 'string' ? tool.name.trim() : '';
+  if (rawName && TOOL_NAME_ALIASES[rawName]) return TOOL_NAME_ALIASES[rawName];
+  const rawTitle = typeof tool?.title === 'string' ? cleanToolTitle(tool.title) : '';
+  if (rawTitle && TOOL_NAME_ALIASES[rawTitle]) return TOOL_NAME_ALIASES[rawTitle];
+  return '';
 }
 
 /**
@@ -29,10 +72,26 @@ export function toolName(tool) {
  * @returns {string} the Agent's own title, else its kind, else a generic name.
  */
 export function toolLabel(tool) {
-  const title = typeof tool?.title === 'string' ? tool.title.trim() : '';
+  const title = typeof tool?.title === 'string' ? cleanToolTitle(tool.title) : '';
   if (title !== '') return title;
   if (typeof tool?.name === 'string' && tool.name !== '' && tool.name !== 'Tool') return tool.name;
   return typeof tool?.kind === 'string' && tool.kind !== '' ? tool.kind : 'Tool';
+}
+
+/**
+ * Summarize an `update_steps` checklist payload for one-line ToolRow headers.
+ * @param {readonly any[]} steps - checklist steps.
+ * @returns {string | undefined} compact progress label, or undefined when empty.
+ */
+function summarizeSteps(steps) {
+  const items = steps.filter(item => typeof item === 'object' && item !== null && typeof item.title === 'string' && item.title.trim() !== '');
+  if (items.length === 0) return undefined;
+  const done = items.filter(item => item.status === 'done').length;
+  const active = items.find(item => item.status === 'in_progress')
+    ?? items.find(item => item.status === 'failed')
+    ?? items.find(item => item.status === 'pending')
+    ?? items.at(-1);
+  return `${active.title.trim()} (${done}/${items.length})`;
 }
 
 /**
@@ -46,10 +105,12 @@ export function toolArguments(tool) {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
     return typeof input === 'string' ? { description: input } : {};
   }
+  const summary = typeof input.toolSummary === 'string' && input.toolSummary.trim() !== '' ? input.toolSummary.trim() : undefined;
   if (typeof input.CommandLine === 'string') {
     return {
       command: input.CommandLine,
       ...(typeof input.Cwd === 'string' ? { cwd: input.Cwd } : {}),
+      ...(summary ? { description: summary } : {}),
     };
   }
   if (typeof input.Path === 'string') {
@@ -57,37 +118,74 @@ export function toolArguments(tool) {
       file_path: input.Path,
       ...(typeof input.Pattern === 'string' ? { pattern: input.Pattern } : {}),
       ...(typeof input.Content === 'string' ? { content: input.Content } : {}),
+      ...(typeof input.Target === 'string' ? { old_string: input.Target } : {}),
+      ...(typeof input.Replacement === 'string' ? { new_string: input.Replacement } : {}),
+    };
+  }
+  if (typeof input.target_file === 'string') {
+    return {
+      ...input,
+      file_path: input.target_file,
     };
   }
   if (typeof input.Url === 'string') return { url: input.Url };
   if (typeof input.Query === 'string') return { query: input.Query };
+  if (Array.isArray(input.steps)) {
+    const description = typeof input.description === 'string' && input.description.trim() !== ''
+      ? input.description
+      : summarizeSteps(input.steps);
+    return {
+      ...input,
+      ...(description ? { description } : {}),
+    };
+  }
+  if (typeof input.Role === 'string') {
+    return {
+      ...input,
+      description: input.Role,
+      ...(typeof input.Prompt === 'string' ? { prompt: input.Prompt } : {}),
+    };
+  }
+  if (summary && typeof input.description !== 'string') {
+    return { ...input, description: summary };
+  }
   return { ...input };
 }
 
 /**
  * A sealed argument view over one complete remote argument object. The host's
- * rows read arguments through this small surface; a remote call always has
- * its complete arguments, so the view never grows.
+ * rows read arguments through DSH's PartialArguments surface; a remote call
+ * always has its complete arguments, so the view never grows.
  * @param {Record<string, unknown>} values - the remote arguments.
  * @returns {object} the sealed argument view.
  */
 export function sealedArguments(values) {
+  const has = key => Object.hasOwn(values, key) && values[key] !== undefined;
   const text = key => {
+    if (!has(key)) return undefined;
     const value = values[key];
     return typeof value === 'string' ? value : undefined;
   };
   return {
     isSealed: true,
-    complete: key => Object.hasOwn(values, key) && values[key] !== undefined,
+    invalid: false,
+    closed: () => true,
+    keys: () => Object.keys(values).filter(has),
+    has,
+    complete: has,
     text,
     textPrefix: (key, limit) => {
       const value = text(key);
-      return value === undefined ? undefined : value.slice(0, Math.max(1, limit));
+      return value === undefined ? undefined : value.slice(0, Math.max(1, Math.floor(limit)));
     },
-    value: key => values[key],
+    value: key => (has(key) ? values[key] : undefined),
     stringLength: key => {
       const value = text(key);
       return value === undefined ? undefined : value.length;
+    },
+    stringExceeds: (key, maxLength) => {
+      const value = text(key);
+      return value !== undefined && value.length > Math.max(0, Math.floor(maxLength));
     },
   };
 }

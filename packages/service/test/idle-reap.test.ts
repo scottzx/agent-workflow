@@ -245,8 +245,8 @@ test('acp-service idle reclamation, pressure eviction, and background-task prote
       assert.deepEqual(evictedOrder, ['orphan-ws', 'job-newer', 'user-warm']);
       assert.equal(bridge.activeSessions.has('job-bg-running'), true);
       assert.deepEqual(events, [
-        { event: 'session_closed', sessionId: 'job-newer', reason: 'capacity_evicted' },
-        { event: 'session_closed', sessionId: 'user-warm', reason: 'capacity_evicted' },
+        { event: 'session_closed', sessionId: 'job-newer', reason: 'capacity_evicted', controlled: true, source: 'capacity_evict' },
+        { event: 'session_closed', sessionId: 'user-warm', reason: 'capacity_evicted', controlled: true, source: 'capacity_evict' },
       ]);
 
       // 3. Once the background task completes, the session immediately becomes reclaimable.
@@ -292,7 +292,7 @@ test('acp-service idle reclamation, pressure eviction, and background-task prote
       assert.equal(bridge.activeSessions.has('pending-perm'), true);
       assert.equal(bridge.activeSessions.has('truly-idle'), false);
       assert.equal(closed.length, 1);
-      assert.deepEqual(events, [{ event: 'session_closed', sessionId: 'truly-idle', reason: 'idle_timeout' }]);
+      assert.deepEqual(events, [{ event: 'session_closed', sessionId: 'truly-idle', reason: 'idle_timeout', controlled: true, source: 'idle_reap' }]);
     } finally {
       Reflect.set(bridge.runtime, 'close', originalClose);
       bridge.activeSessions.delete('busy-turn');
