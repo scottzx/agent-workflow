@@ -188,59 +188,72 @@ export function isPathUnder(canonicalTarget: string, canonicalRoot: string): boo
   }
 }
 
-/** Per-home leaf paths that must be protected (sensitive files/dirs under a home). */
-function homeSensitivePaths(home: string): string[] {
+/** Human labels for the fixed system blacklist entries. */
+function systemSensitiveRules(): Array<{ path: string; label: string }> {
   return [
-    join(home, '.ssh'),
-    join(home, '.aws'),
-    join(home, '.gnupg'),
-    join(home, '.docker'),
-    join(home, '.kube'),
-    join(home, '.git-credentials'),
-    join(home, '.dsh'),
-    join(home, '.dsh', '.credentials.yaml'),
-    join(home, '.config', '1agents'),
-    join(home, '.config', 'gh'),
-    join(home, 'Library', 'Keychains'),
+    { path: '/', label: 'filesystem root' },
+    { path: '/etc', label: 'system configuration (/etc)' },
+    { path: '/System', label: 'macOS system (/System)' },
+    { path: '/Library', label: 'system library (/Library)' },
+    { path: '/usr', label: 'system directory (/usr)' },
+    { path: '/bin', label: 'system directory (/bin)' },
+    { path: '/sbin', label: 'system directory (/sbin)' },
+    { path: '/var/run/docker.sock', label: 'Docker daemon socket' },
+    { path: '/run/docker.sock', label: 'Docker daemon socket' },
+    { path: '/Users', label: 'system user root (/Users)' },
   ];
 }
 
-/** The canonical spellings that must never be granted, nor have any parent granted. */
-function sensitiveAncestorPaths(): string[] {
-  const systemPaths = [
-    '/',
-    '/etc',
-    '/System',
-    '/Library',
-    '/usr',
-    '/bin',
-    '/sbin',
-    '/var/run/docker.sock',
-    '/run/docker.sock',
-    '/Users',
+/** Per-home sensitive leaf paths with human labels (the `.ssh`, `.dsh`, ... set). */
+function homeSensitiveRules(): Array<{ suffix: string; label: string }> {
+  return [
+    { suffix: '.ssh', label: 'SSH keys' },
+    { suffix: '.aws', label: 'AWS credentials' },
+    { suffix: '.gnupg', label: 'GnuPG keys' },
+    { suffix: '.docker', label: 'Docker client config' },
+    { suffix: '.kube', label: 'Kubernetes config' },
+    { suffix: '.git-credentials', label: 'Git credentials' },
+    { suffix: '.dsh', label: 'DeepSeek Harness config' },
+    { suffix: join('.dsh', '.credentials.yaml'), label: 'DeepSeek Harness credentials' },
+    { suffix: join('.config', '1agents'), label: '1agents config' },
+    { suffix: join('.config', 'gh'), label: 'GitHub CLI config' },
+    { suffix: join('Library', 'Keychains'), label: 'macOS keychains' },
   ];
-  const homes = homeDirs();
-  // Granting the home directory itself (or any ancestor of it) is refused.
-  const homePaths = homes.flatMap((home) => [home, ...homeSensitivePaths(home)]);
-  return dedupePaths([...systemPaths, ...homePaths].map((path) => canonicalizeMaybe(path)));
 }
 
-/** Directories whose descendants are also forbidden (granting a child is still unsafe). */
-function sensitiveSubtreePaths(): string[] {
-  const systemPaths = [
-    '/etc',
-    '/System',
-    '/Library',
-    '/usr',
-    '/bin',
-    '/sbin',
-    '/var/run/docker.sock',
-    '/run/docker.sock',
-  ];
-  // Leaf sensitive dirs refuse descendant grants; `$HOME` itself is NOT a subtree
-  // (normal project dirs under the home directory remain grantable).
-  const homePaths = homeDirs().flatMap((home) => homeSensitivePaths(home));
-  return dedupePaths([...systemPaths, ...homePaths].map((path) => canonicalizeMaybe(path)));
+/** One blacklist rule: the original spelling (for the message), its canonical form (matching), and a label. */
+interface SensitiveEntry {
+  /** The rule's original spelling, shown in the refusal so operators see the real rule name. */
+  rule: string;
+  /** Canonical spelling used for matching (symlinks resolved). */
+  resolved: string;
+  /** Human-readable category. */
+  label: string;
+}
+
+function toSensitiveEntries(rules: ReadonlyArray<{ path: string; label: string }>): SensitiveEntry[] {
+  return rules.map(({ path, label }) => ({ rule: path, resolved: canonicalizeMaybe(path), label }));
+}
+
+/** Rules where granting the target itself OR any ancestor is refused. */
+function sensitiveAncestorEntries(): SensitiveEntry[] {
+  const rules = systemSensitiveRules();
+  for (const home of homeDirs()) {
+    rules.push({ path: home, label: 'home directory' });
+    for (const { suffix, label } of homeSensitiveRules()) rules.push({ path: join(home, suffix), label });
+  }
+  return toSensitiveEntries(rules);
+}
+
+/** Leaf rules where granting the target itself OR any descendant is refused. */
+function sensitiveSubtreeEntries(): SensitiveEntry[] {
+  // `$HOME` itself is ancestor-only: normal project dirs under the home directory
+  // remain grantable, so it is not a subtree rule. `/` and `/Users` likewise.
+  const rules = systemSensitiveRules().filter((entry) => entry.path !== '/' && entry.path !== '/Users');
+  for (const home of homeDirs()) {
+    for (const { suffix, label } of homeSensitiveRules()) rules.push({ path: join(home, suffix), label });
+  }
+  return toSensitiveEntries(rules);
 }
 
 function dedupePaths(paths: string[]): string[] {
@@ -264,6 +277,14 @@ function canonicalizeMaybe(path: string): string {
   }
 }
 
+/** How a target sits relative to a matched rule; drives the refusal wording. */
+type SensitiveMatchDirection = 'equal' | 'contains' | 'inside';
+
+interface SensitiveMatch {
+  entry: SensitiveEntry;
+  direction: SensitiveMatchDirection;
+}
+
 /**
  * Fail closed when a directory is too sensitive to expose through `add-dir` /
  * `grantRoot`.
@@ -274,30 +295,52 @@ function canonicalizeMaybe(path: string): string {
  * - granting a descendant of a leaf sensitive directory (`~/.ssh/**`,
  *   `~/.dsh/**`, `/etc/**`, a docker socket, ...).
  *
+ * The refusal names BOTH the target and the exact rule that matched, with a
+ * category label, and prefers an exact match so granting `$HOME` reports the home
+ * directory itself rather than a confusingly-resolved descendant (a docker
+ * socket symlink, for example).
+ *
  * @throws {PathFenceError} `PATH_UNSAFE` describing why the grant is refused.
  */
 export function assertSafeExtraRoot(targetPath: string, baseDir?: string): string {
   const canonical = canonicalizePath(targetPath, baseDir);
-  const candidates = [canonical, canonicalizeMaybe(canonical)];
+  const candidates = dedupePaths([canonical, canonicalizeMaybe(canonical)]);
+  const ancestorEntries = sensitiveAncestorEntries();
+  const subtreeEntries = sensitiveSubtreeEntries();
+
+  const matches: SensitiveMatch[] = [];
   for (const target of candidates) {
-    for (const sensitive of sensitiveAncestorPaths()) {
-      // Granting `sensitive` or one of its ancestors is refused.
-      if (withinOrEqual(sensitive, target)) {
-        throw new PathFenceError(
-          'PATH_UNSAFE',
-          `refusing to grant ${JSON.stringify(canonical)}: it is (or contains) the protected host path ${JSON.stringify(sensitive)}`,
-        );
+    for (const entry of ancestorEntries) {
+      // Granting `entry` or one of its ancestors is refused.
+      if (withinOrEqual(entry.resolved, target)) {
+        const direction: SensitiveMatchDirection =
+          stripTrailingSep(entry.resolved) === stripTrailingSep(target) ? 'equal' : 'contains';
+        matches.push({ entry, direction });
       }
     }
-    for (const sensitive of sensitiveSubtreePaths()) {
+    for (const entry of subtreeEntries) {
       // A path inside a leaf sensitive directory is refused as well.
-      if (withinOrEqual(target, sensitive)) {
-        throw new PathFenceError(
-          'PATH_UNSAFE',
-          `refusing to grant ${JSON.stringify(canonical)}: it lives inside the protected host path ${JSON.stringify(sensitive)}`,
-        );
+      if (withinOrEqual(target, entry.resolved)) {
+        const direction: SensitiveMatchDirection =
+          stripTrailingSep(entry.resolved) === stripTrailingSep(target) ? 'equal' : 'inside';
+        matches.push({ entry, direction });
       }
     }
+  }
+
+  if (matches.length > 0) {
+    // Prefer an exact match so the message names the granted path itself.
+    const chosen = matches.find((match) => match.direction === 'equal') ?? (matches[0] as SensitiveMatch);
+    const { entry, direction } = chosen;
+    const verb = direction === 'equal' ? 'is itself' : direction === 'contains' ? 'contains' : 'lives inside';
+    const resolvedNote =
+      stripTrailingSep(entry.resolved) === stripTrailingSep(entry.rule)
+        ? ''
+        : ` (resolves to ${JSON.stringify(entry.resolved)})`;
+    throw new PathFenceError(
+      'PATH_UNSAFE',
+      `refusing to grant ${JSON.stringify(canonical)}: it ${verb} the protected host path ${JSON.stringify(entry.rule)}${resolvedNote} [${entry.label}]`,
+    );
   }
   return canonical;
 }

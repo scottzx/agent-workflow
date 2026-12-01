@@ -347,8 +347,11 @@ export class PathFenceSandboxProvider {
       return {
         argv: ['bwrap', ...buildBwrapArgs(resolved), '--', ...argv],
         enforcement,
-        // bwrap read-only binds deny with EROFS; Landlock/other denials surface as EACCES.
-        denialSignatures: ['read-only file system', 'permission denied'],
+        // bwrap's read-only binds deny with EROFS only. `permission denied`
+        // (EACCES) is the Landlock dialect; mixing it into the bwrap union would
+        // misclassify an ordinary EACCES as a sandbox denial and bait escalation.
+        // Matches the host's `dsh-sandbox-local` bwrap dialect exactly.
+        denialSignatures: ['read-only file system'],
         // A fatal `bwrap:` diagnostic means the runner never ran the command.
         runnerFailureRules: [{ fatalSignatures: ['bwrap:'] }],
       };
@@ -374,19 +377,27 @@ export interface SandboxPluginContext {
  * path-fence provider so a profile's `cordis.patch.yml` can replace the shipped
  * `id: sandbox` row with this package.
  *
- * If a `sandbox` service already exists it is overwritten intentionally and a
- * clear warning is emitted, rather than silently conflicting.
+ * Registration is fail-closed: if a `sandbox` service is already registered, the
+ * profile clearly still contains the official `id: sandbox` row. Silently
+ * overwriting it would hide a misconfiguration (and, once replaced, the official
+ * Windows ACL runner and Linux Landlock fallback are no longer present), so we
+ * throw a readable error telling the operator to remove that row first.
+ *
+ * @throws {PathFenceError} `SANDBOX_PROVIDER_CONFLICT` when a `sandbox` service
+ *   already exists.
  */
 export function applySandboxProvider(ctx: SandboxPluginContext, config: PathFenceSandboxProviderConfig = {}): PathFenceSandboxProvider {
-  const provider = new PathFenceSandboxProvider(ctx, config);
   const existing = typeof ctx.get === 'function' ? ctx.get('sandbox') : ctx.sandbox;
-  if (existing !== undefined && existing !== provider) {
-    // eslint-disable-next-line no-console -- a deliberate, one-line conflict notice
-    console.warn(
-      '[dsh-path-fence] replacing an existing ctx.sandbox service with PathFenceSandboxProvider; '
-      + 'set cordis.patch.yml to keep a single sandbox provider if this override is unintended.',
+  if (existing !== undefined) {
+    throw new PathFenceError(
+      'SANDBOX_PROVIDER_CONFLICT',
+      'dsh-path-fence: a `sandbox` service is already registered. The profile still contains the official '
+      + '`id: sandbox` row; remove that row from cordis.patch.yml before adding this provider, otherwise the '
+      + 'profile fails to load. Note: once replaced, the official Windows ACL runner and Linux Landlock fallback '
+      + 'are no longer present.',
     );
   }
+  const provider = new PathFenceSandboxProvider(ctx, config);
   if (typeof ctx.provide === 'function') ctx.provide('sandbox', provider);
   ctx.sandbox = provider;
   return provider;

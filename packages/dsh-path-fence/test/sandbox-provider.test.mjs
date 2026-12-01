@@ -11,6 +11,7 @@ import {
   buildLandlockGrants,
   sbplString,
   PathFenceSandboxProvider,
+  applySandboxProvider,
   resolvePathFencePolicy,
 } from '../dist/sandbox-provider.js';
 import { PathFenceService } from '../dist/session-state.js';
@@ -132,7 +133,11 @@ test('confine builds platform argv with a usable runner (probe injected)', async
   assert.ok(linuxConfined.argv.includes('--ro-bind'));
   assert.equal(linuxConfined.enforcement, 'full');
   assert.ok(linuxConfined.runnerFailureRules[0].fatalSignatures.includes('bwrap:'));
-  assert.ok(linuxConfined.denialSignatures.includes('read-only file system'));
+  assert.deepEqual(
+    linuxConfined.denialSignatures,
+    ['read-only file system'],
+    'bwrap speaks only its own EROFS dialect; the Landlock EACCES signature must not leak in',
+  );
 
   // Under strict read isolation bwrap is only partially enforcing (no Seatbelt-grade protected read denies).
   const strictLinux = await linux.confine(['/bin/echo'], {
@@ -191,6 +196,26 @@ test('resolvePathFencePolicy folds additionalWritableRoots into read-write extra
   const provider = new PathFenceSandboxProvider(ctx, { platform: 'darwin', probe: alwaysAvailable });
   const confined = await provider.confine(['/bin/echo'], policy);
   assert.ok(confined.argv.join(' ').includes('/work/extra'), 'additional writable root must reach the profile');
+});
+
+test('S2: applySandboxProvider fails closed when a sandbox service already exists (no silent overwrite)', () => {
+  for (const [label, ctx] of [
+    ['via get', { get: (name) => (name === 'sandbox' ? { confine() {} } : undefined), provide(_n, v) { this._provided = v; } }],
+    ['via ctx.sandbox', { sandbox: { confine() {} }, provide(_n, v) { this._provided = v; } }],
+  ]) {
+    assert.throws(
+      () => applySandboxProvider(ctx, { platform: 'darwin', probe: alwaysAvailable }),
+      /id: sandbox|already registered|remove the official/i,
+      `expected a clear conflict error (${label})`,
+    );
+    assert.equal(ctx._provided, undefined, `must not register over an existing sandbox (${label})`);
+  }
+
+  // No existing service: it registers the provider cleanly.
+  const fresh = { get: () => undefined, provide(name, value) { if (name === 'sandbox') this._provided = value; } };
+  const provider = applySandboxProvider(fresh, { platform: 'darwin', probe: alwaysAvailable });
+  assert.equal(fresh._provided, provider);
+  assert.equal(fresh.sandbox, provider);
 });
 
 // ---------------------------------------------------------------------------

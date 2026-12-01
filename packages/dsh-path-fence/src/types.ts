@@ -108,6 +108,37 @@ export class PathFenceError extends Error {
 }
 
 /**
+ * Structured error identity attached to a `tools/pre-execute` denial.
+ *
+ * Mirrors `@deepseek-ai/dsh-tools`'s `ToolErrorInfo` (`{ name, code, reason? }`);
+ * a `PreToolDecision` deny carries it on `info` so downstream policy can route on
+ * a stable code instead of parsing the model-facing reason.
+ */
+export interface ToolErrorInfoLike {
+  name: string;
+  code: string;
+  reason?: string;
+}
+
+/**
+ * Structural `ctx.workingDirectory` service (only the reads the fence needs).
+ *
+ * `get(session)` returns the committed, live working directory without I/O;
+ * `ensure(agent, signal)` re-validates it (and may restore a vanished project).
+ * The fence only reads it to align relative-path resolution with the host, never
+ * to mutate the directory.
+ */
+export interface WorkingDirectoryLike {
+  get?(session: SessionLikeForWorkingDirectory): string;
+  ensure?(agent: unknown, signal?: AbortSignal): Promise<string>;
+}
+
+/** Minimal session shape `ctx.workingDirectory.get` accepts. */
+export interface SessionLikeForWorkingDirectory {
+  [key: string]: unknown;
+}
+
+/**
  * The enforced JSON Schema subset shared by DSH tool `parameters` and
  * `output.schema` (mirrors `@deepseek-ai/dsh-tools`'s `JsonSchemaNode`). The
  * plugin declares it structurally so tool definitions satisfy the real

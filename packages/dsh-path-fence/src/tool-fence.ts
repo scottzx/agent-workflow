@@ -8,16 +8,24 @@
  * @module @1agents/dsh-path-fence/tool-fence
  */
 import { checkToolPathAccess } from './roots.js';
-import type { PathFencePolicy } from './types.js';
+import { PathFenceError } from './types.js';
+import type { PathFencePolicy, ToolErrorInfoLike, WorkingDirectoryLike } from './types.js';
 import { resolveEffectiveSessionFence } from './session-state.js';
 import type { LineageContext, PathFenceService, SessionLike } from './session-state.js';
 
-/** Pre-execute decision accepted by DSH's `tools/pre-execute` waterfall. */
+/**
+ * Pre-execute decision accepted by DSH's `tools/pre-execute` waterfall.
+ *
+ * 100% aligned with `@deepseek-ai/dsh-tools`'s `PreToolDecision`
+ * (`src/contracts.ts:375-379`): the deny branch is `{ kind: 'deny'; reason;
+ * info? }`. There is deliberately no non-contract `decision` field; external
+ * callers detect a denial through `kind === 'deny'` and route on `info.code`.
+ */
 export type PreToolDecisionLike =
   | { kind: 'allow' }
   | { kind: 'cancel' }
-  | { kind: 'ask'; reason?: string }
-  | { kind: 'deny'; reason: string; info?: unknown; decision?: 'deny' };
+  | { kind: 'ask'; reason?: string; displayReason?: { readonly en: string; readonly [locale: string]: string } }
+  | { kind: 'deny'; reason: string; info?: ToolErrorInfoLike };
 
 /** Post-execute decision accepted by DSH's `tools/post-execute` waterfall. */
 export type PostToolDecisionLike =
@@ -30,6 +38,8 @@ export interface ToolExecutionLike {
   arguments: unknown;
   signal?: AbortSignal;
   agent?: { session?: SessionLike; [key: string]: unknown };
+  /** Some executors carry a per-call cwd; used only as a last-resort base. */
+  cwd?: string;
   [key: string]: unknown;
 }
 
@@ -45,6 +55,8 @@ export interface ToolExecutionResultLike {
 export interface ToolFenceContext extends LineageContext {
   on?(event: string, handler: (...args: never[]) => unknown): unknown;
   pathFence?: PathFenceService;
+  /** Live working-directory service, used to resolve relative paths like the host does. */
+  workingDirectory?: WorkingDirectoryLike;
   [key: string]: unknown;
 }
 
@@ -87,6 +99,15 @@ export const PATCH_TOOLS: ReadonlySet<string> = new Set(['apply_patch']);
 /** Shell tools whose `workdir` / `cwd` must stay inside the readable boundary. */
 export const SHELL_TOOLS: ReadonlySet<string> = new Set(['bash', 'shell', 'pwsh']);
 
+/**
+ * Directory-navigation tools whose target directory must stay inside the
+ * readable boundary under `strict`. `working_directory` changes the Session cwd
+ * (`cd`) and `terminal_open` starts a persistent shell in `cwd`; both resolve
+ * relative paths against the LIVE working directory, so leaving them ungated
+ * lets `working_directory({ cd: '/etc' })` move the base and defeat 1A.
+ */
+export const DIRECTORY_NAV_TOOLS: ReadonlySet<string> = new Set(['working_directory', 'terminal_open']);
+
 /** Argument names that may carry a filesystem path. */
 export const PATH_FIELD_NAMES: readonly string[] = [
   'filePath',
@@ -98,6 +119,15 @@ export const PATH_FIELD_NAMES: readonly string[] = [
   'cwd',
   'workdir',
 ];
+
+/**
+ * Tool-specific extra path arguments not covered by {@link PATH_FIELD_NAMES}.
+ * `working_directory` takes its target directory on `cd`; scanning it keeps a
+ * `cd` out of the boundary from being mistaken for a non-path tool.
+ */
+export const TOOL_PATH_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  working_directory: ['cd'],
+};
 
 /** Guidance used when a tool path lands outside the boundary. */
 const TOOL_FENCE_GUIDANCE =
@@ -139,6 +169,10 @@ export function extractToolPathArguments(name: string, args: unknown): Array<{ f
   const found: Array<{ field: string; value: string }> = extractPathArguments(args);
   if (args === null || typeof args !== 'object') return found;
   const record = args as Record<string, unknown>;
+  for (const field of TOOL_PATH_FIELDS[name] ?? []) {
+    const value = record[field];
+    if (typeof value === 'string' && value.length > 0) found.push({ field, value });
+  }
   const files = record.files;
   if (Array.isArray(files)) {
     files.forEach((entry, index) => {
@@ -164,6 +198,7 @@ export function toolPathKind(name: string): 'read' | 'write' | undefined {
   if (FILE_WRITE_TOOLS.has(name)) return 'write';
   if (FILE_READ_TOOLS.has(name)) return 'read';
   if (SHELL_TOOLS.has(name)) return 'read';
+  if (DIRECTORY_NAV_TOOLS.has(name)) return 'read';
   return undefined;
 }
 
@@ -171,12 +206,80 @@ function sessionOf(exec: ToolExecutionLike): SessionLike | undefined {
   return exec.agent?.session;
 }
 
-function cwdOf(session: SessionLike | undefined, service: PathFenceService | undefined): string {
+/** Build a `tools/pre-execute` denial with the host-contract structured identity. */
+function denyDecision(reason: string, code: string): PreToolDecisionLike {
+  return { kind: 'deny', reason, info: { name: 'PathFenceError', code } };
+}
+
+/** Read the committed live working directory from the projection (no I/O, no waterfall). */
+function committedCwd(ctx: ToolFenceContext, session: SessionLike | undefined): string | undefined {
+  const wd = ctx.workingDirectory;
+  if (wd === undefined || session === undefined || typeof wd.get !== 'function') return undefined;
+  try {
+    const committed = wd.get(session as never);
+    if (typeof committed === 'string' && committed.length > 0) return committed;
+  } catch {
+    // A failing get() must not loosen the fence.
+  }
+  return undefined;
+}
+
+/**
+ * The live working directory, matching how DSH resolves a tool's relative paths.
+ *
+ * DSH's `read`/`glob`/`grep`/`bash`/`terminal_open` resolve relative paths
+ * against `ctx.workingDirectory.ensure(agent)`, which reflects a committed
+ * `working-directory/change` event — NOT the immutable `session.header.cwd`.
+ * Reading the committed directory (`get`) first keeps the fence aligned with the
+ * host without triggering the access waterfall; `ensure` is a fallback when only
+ * it exists; `exec.cwd`/`header.cwd` are the last resorts.
+ */
+async function cwdOf(
+  ctx: ToolFenceContext,
+  session: SessionLike | undefined,
+  service: PathFenceService | undefined,
+  exec: ToolExecutionLike,
+): Promise<string> {
+  const committed = committedCwd(ctx, session);
+  if (committed !== undefined) return committed;
+  const wd = ctx.workingDirectory;
+  if (wd !== undefined && exec.agent !== undefined && typeof wd.ensure === 'function') {
+    try {
+      const ensured = await wd.ensure(exec.agent);
+      if (typeof ensured === 'string' && ensured.length > 0) return ensured;
+    } catch {
+      // Fall through to the immutable bases.
+    }
+  }
+  const fromExec = exec.cwd;
+  if (typeof fromExec === 'string' && fromExec.length > 0) return fromExec;
+  return boundaryRootOf(session, service);
+}
+
+/**
+ * The stable boundary root for a session: its original project (`header.cwd`)
+ * or the configured fallback. Relative paths RESOLVE against the live cwd, but
+ * the readable/writable boundary stays anchored here so a legal `cd sub` does not
+ * shrink the fence to the subdirectory.
+ */
+function boundaryRootOf(session: SessionLike | undefined, service: PathFenceService | undefined): string {
   const fromHeader = session?.header?.cwd;
   if (typeof fromHeader === 'string' && fromHeader.length > 0) return fromHeader;
   const fromConfig = service?.config.workspaceRoot;
   if (typeof fromConfig === 'string' && fromConfig.length > 0) return fromConfig;
   return process.cwd();
+}
+
+/** Compose the strict policy anchored on the stable workspace root. */
+function policyFor(effective: { extraRoots: PathFencePolicy['extraRoots']; allowedExtraRoots: string[]; protectedProjectRoots: string[] }, workspaceRoot: string): PathFencePolicy {
+  return {
+    mode: 'workspace-write',
+    workspaceRoot,
+    extraRoots: effective.extraRoots,
+    pathBoundary: 'strict',
+    allowedExtraRoots: effective.allowedExtraRoots,
+    protectedProjectRoots: effective.protectedProjectRoots,
+  };
 }
 
 /**
@@ -185,11 +288,11 @@ function cwdOf(session: SessionLike | undefined, service: PathFenceService | und
  * Returns `{ kind: 'deny' }` for an out-of-boundary path in a `strict` session,
  * otherwise `{ kind: 'allow' }`. Non-strict sessions always allow.
  */
-export function evaluateToolFence(
+export async function evaluateToolFence(
   ctx: ToolFenceContext,
   service: PathFenceService | undefined,
   exec: ToolExecutionLike,
-): PreToolDecisionLike {
+): Promise<PreToolDecisionLike> {
   const session = sessionOf(exec);
   const effective = resolveEffectiveSessionFence(ctx, session, service === undefined ? {} : { service });
   if (effective.boundary !== 'strict') return { kind: 'allow' };
@@ -197,49 +300,44 @@ export function evaluateToolFence(
   const kind = toolPathKind(exec.name);
   if (kind === undefined) return { kind: 'allow' };
 
-  const cwd = cwdOf(session, service);
-  const policy: PathFencePolicy = {
-    mode: 'workspace-write',
-    workspaceRoot: cwd,
-    extraRoots: effective.extraRoots,
-    pathBoundary: 'strict',
-    allowedExtraRoots: effective.allowedExtraRoots,
-    protectedProjectRoots: effective.protectedProjectRoots,
-  };
+  // Resolution base is the LIVE working directory (matches the host); the
+  // boundary root stays the original workspace so a legal `cd sub` cannot
+  // shrink the fence, and a bypass `cd /etc` cannot widen it.
+  const cwd = await cwdOf(ctx, session, service, exec);
+  const policy = policyFor(effective, boundaryRootOf(session, service));
   let pathArgs: Array<{ field: string; value: string }>;
   try {
     pathArgs = extractToolPathArguments(exec.name, exec.arguments);
   } catch (error) {
     // Parsing failure is fail-closed: never treat an unparseable path tool as safe.
     const message = error instanceof Error ? error.message : String(error);
-    return {
-      kind: 'deny',
-      decision: 'deny',
-      reason: `Path boundary denied this ${kind} on tool "${exec.name}": could not parse its path arguments (${message}). ${TOOL_FENCE_GUIDANCE}`,
-    };
+    return denyDecision(
+      `Path boundary denied this ${kind} on tool "${exec.name}": could not parse its path arguments (${message}). ${TOOL_FENCE_GUIDANCE}`,
+      'PATH_INVALID',
+    );
   }
   // `apply_patch` is allowed to span many files, so EVERY operation path must be
   // verified; a patch whose paths cannot be parsed is refused, never silently run.
   if (PATCH_TOOLS.has(exec.name) && pathArgs.length === 0) {
-    return {
-      kind: 'deny',
-      decision: 'deny',
-      reason: `Path boundary denied this write on tool "${exec.name}": the patch input contained no parseable file-operation path, so it cannot be verified. ${TOOL_FENCE_GUIDANCE}`,
-    };
+    return denyDecision(
+      `Path boundary denied this write on tool "${exec.name}": the patch input contained no parseable file-operation path, so it cannot be verified. ${TOOL_FENCE_GUIDANCE}`,
+      'PATH_INVALID',
+    );
   }
   const reasons: string[] = [];
+  let code = 'PATH_OUT_OF_BOUNDARY';
   for (const { field, value } of pathArgs) {
     const result = checkToolPathAccess({ requestedPath: value, cwd, kind, policy });
     if (!result.allowed) {
       reasons.push(`argument "${field}" (${JSON.stringify(value)}): ${result.reason}`);
+      code = result.code;
     }
   }
   if (reasons.length === 0) return { kind: 'allow' };
-  return {
-    kind: 'deny',
-    decision: 'deny',
-    reason: `Path boundary denied this ${kind} on tool "${exec.name}": ${reasons.join('; ')} ${TOOL_FENCE_GUIDANCE}`,
-  };
+  return denyDecision(
+    `Path boundary denied this ${kind} on tool "${exec.name}": ${reasons.join('; ')} ${TOOL_FENCE_GUIDANCE}`,
+    code,
+  );
 }
 
 /** Build the `tools/pre-execute` handler for a context/service pair. */
@@ -248,7 +346,7 @@ export function createPreExecuteFence(
   service: PathFenceService | undefined,
 ): (exec: ToolExecutionLike, next: () => Promise<PreToolDecisionLike>) => Promise<PreToolDecisionLike> {
   return async (exec, next) => {
-    const decision = evaluateToolFence(ctx, service, exec);
+    const decision = await evaluateToolFence(ctx, service, exec);
     if (decision.kind === 'deny') return decision;
     return next();
   };
@@ -309,8 +407,55 @@ export function createPostExecuteFence(
   };
 }
 
+/** Request payload of DSH's `working-directory/access` waterfall. */
+export interface WorkingDirectoryAccessRequestLike {
+  agent?: { session?: SessionLike; [key: string]: unknown };
+  /** Target directory to validate; `null` validates the current directory (`ensure`). */
+  path: string | null;
+  signal?: AbortSignal;
+  [key: string]: unknown;
+}
+
 /**
- * Install both waterfall listeners. Returns a disposer.
+ * Build the `working-directory/access` waterfall handler.
+ *
+ * Closes the cwd bypass at its root: DSH `working-directory/src/index.ts:32,188`
+ * emits this waterfall on every `set` (`cd`, `path` = requested dir) and `ensure`
+ * (`path` = null). In a `strict` session the target directory must stay inside
+ * the readable boundary; a rejection fails the access and leaves the recorded
+ * directory unchanged, so `working_directory({ cd: '/etc' })` can never move the
+ * base that `read`/`glob`/`grep`/`bash`/`terminal_open` resolve against.
+ *
+ * The target resolves relative to the LIVE committed directory (matching the
+ * host), while the boundary stays anchored on the session's original workspace.
+ */
+export function createWorkingDirectoryAccessFence(
+  ctx: ToolFenceContext,
+  service: PathFenceService | undefined,
+): (request: WorkingDirectoryAccessRequestLike, next: () => Promise<string>) => Promise<string> {
+  return async (request, next) => {
+    const session = request?.agent?.session;
+    const effective = resolveEffectiveSessionFence(ctx, session, service === undefined ? {} : { service });
+    if (effective.boundary !== 'strict') return next();
+
+    const liveCwd = committedCwd(ctx, session) ?? boundaryRootOf(session, service);
+    const boundaryRoot = boundaryRootOf(session, service);
+    const target = request.path === null || request.path === undefined ? liveCwd : request.path;
+    const policy = policyFor(effective, boundaryRoot);
+    const result = checkToolPathAccess({ requestedPath: target, cwd: liveCwd, kind: 'read', policy });
+    if (!result.allowed) {
+      const resolved = result.canonicalPath ?? target;
+      throw new PathFenceError(
+        'PATH_OUT_OF_BOUNDARY',
+        `Path boundary denied working-directory access to ${JSON.stringify(resolved)}: ${result.reason} ${TOOL_FENCE_GUIDANCE}`,
+      );
+    }
+    return next();
+  };
+}
+
+/**
+ * Install every waterfall listener. Returns a disposer.
  */
 export function installToolFence(ctx: ToolFenceContext, service: PathFenceService | undefined): () => void {
   const disposers: Array<() => void> = [];
@@ -318,7 +463,11 @@ export function installToolFence(ctx: ToolFenceContext, service: PathFenceServic
     const on = ctx.on.bind(ctx) as (event: string, handler: (...args: unknown[]) => unknown) => unknown;
     const pre = on('tools/pre-execute', createPreExecuteFence(ctx, service) as unknown as (...args: unknown[]) => unknown);
     const post = on('tools/post-execute', createPostExecuteFence(ctx, service) as unknown as (...args: unknown[]) => unknown);
-    for (const disposer of [pre, post]) if (typeof disposer === 'function') disposers.push(disposer as () => void);
+    const wd = on(
+      'working-directory/access',
+      createWorkingDirectoryAccessFence(ctx, service) as unknown as (...args: unknown[]) => unknown,
+    );
+    for (const disposer of [pre, post, wd]) if (typeof disposer === 'function') disposers.push(disposer as () => void);
   }
   return () => {
     for (const disposer of disposers) disposer();

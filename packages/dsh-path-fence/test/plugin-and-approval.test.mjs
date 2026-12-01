@@ -10,6 +10,7 @@ import {
 import {
   createPreExecuteFence,
   createPostExecuteFence,
+  createWorkingDirectoryAccessFence,
   isDangerFullAccessInducement,
 } from '../dist/tool-fence.js';
 import {
@@ -116,7 +117,9 @@ test('tools/pre-execute denies out-of-boundary reads/writes/list/bash workdir an
 
     const deniedRead = await run('read', { path: '/etc/passwd' });
     assert.equal(deniedRead.kind, 'deny');
-    assert.equal(deniedRead.decision, 'deny');
+    assert.equal('decision' in deniedRead, false, 'PreToolDecision deny must not carry a non-contract decision field');
+    assert.equal(deniedRead.info.name, 'PathFenceError');
+    assert.equal(deniedRead.info.code, 'PATH_OUT_OF_BOUNDARY');
     assert.match(deniedRead.reason, /request_directory_access/);
     assert.doesNotMatch(deniedRead.reason, /danger-full-access/);
 
@@ -409,6 +412,63 @@ test('3A request_directory_access approval matrix: rw/ro escalation, whitelist, 
     assert.deepEqual(Object.keys(viaTool).sort(), ['access', 'granted', 'message', 'path']);
     assert.equal(viaTool.granted, true);
     for (const value of Object.values(viaTool)) assert.notEqual(value, undefined);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('M1: working-directory cwd bypass is closed (1A tool surface + access waterfall + live-cwd alignment)', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-fence-m1-'));
+  try {
+    const ws = join(base, 'ws');
+    const sub = join(ws, 'sub');
+    mkdirSync(sub, { recursive: true });
+    const { ctx, service } = await setup();
+    const session = ctx.add(makeSession('m1', { cwd: ws }));
+    service.setPathBoundary(session, { boundary: 'strict' });
+    const pre = createPreExecuteFence(ctx, service);
+    const run = (name, args) => pre({ name, arguments: args, agent: { session } }, allow);
+
+    // S4: working_directory(cd) and terminal_open(cwd) are part of the 1A tool surface.
+    const cdOut = await run('working_directory', { cd: '/etc' });
+    assert.equal(cdOut.kind, 'deny', 'working_directory({ cd: "/etc" }) must be denied under strict');
+    assert.equal(cdOut.info.name, 'PathFenceError');
+    assert.equal(cdOut.info.code, 'PATH_OUT_OF_BOUNDARY');
+    assert.equal((await run('working_directory', { cd: join(ws, 'sub') })).kind, 'allow');
+    assert.equal((await run('working_directory', {})).kind, 'allow', 'reading the cwd (no cd) must be allowed');
+    const termOut = await run('terminal_open', { type: 'shell', cwd: '/etc' });
+    assert.equal(termOut.kind, 'deny', 'terminal_open({ cwd: "/etc" }) must be denied under strict');
+    assert.equal(termOut.info.code, 'PATH_OUT_OF_BOUNDARY');
+    assert.equal((await run('terminal_open', { type: 'shell', cwd: join(ws, 'sub') })).kind, 'allow');
+
+    // working-directory/access waterfall: deny /etc, allow an in-workspace subdir,
+    // pass through entirely for non-strict sessions.
+    const wdFence = createWorkingDirectoryAccessFence(ctx, service);
+    const okNext = async () => 'committed';
+    await assert.rejects(
+      () => wdFence({ agent: { session }, path: '/etc' }, okNext),
+      (error) => error.code === 'PATH_OUT_OF_BOUNDARY',
+      'waterfall must reject /etc in a strict session',
+    );
+    assert.equal(await wdFence({ agent: { session }, path: join(ws, 'sub') }, okNext), 'committed');
+    assert.equal(await wdFence({ agent: { session }, path: 'sub' }, okNext), 'committed', 'relative target resolves against the live cwd');
+    const personal = ctx.add(makeSession('personal-wd', { cwd: ws }));
+    assert.equal(await wdFence({ agent: { session: personal }, path: '/etc' }, okNext), 'committed', 'non-strict passes through');
+
+    // Live-cwd alignment: reproduce the exact exploit — after a (hypothetical)
+    // `cd /etc`, the committed workingDirectory is /etc while header.cwd still
+    // points at the workspace. A relative read('passwd') must resolve to
+    // /etc/passwd and be denied; the stale header.cwd no longer misleads the fence.
+    const liveCtx = { ...ctx, workingDirectory: { get: () => '/etc' } };
+    const livePre = createPreExecuteFence(liveCtx, service);
+    const liveDenied = await livePre({ name: 'read', arguments: { file_path: 'passwd' }, agent: { session } }, allow);
+    assert.equal(liveDenied.kind, 'deny', 'relative path must resolve against the live external cwd');
+    assert.equal(liveDenied.info.code, 'PATH_OUT_OF_BOUNDARY');
+    assert.equal(
+      (await livePre({ name: 'read', arguments: { file_path: '/etc/passwd' }, agent: { session } }, allow)).kind,
+      'deny',
+      'absolute reads outside the boundary stay denied',
+    );
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
