@@ -26,6 +26,11 @@ export interface AcpMcpSessionContext {
   readonly cwd: string;
   /** Whether the session is being created (`session/new`) or restored (`session/load` / `session/resume`). */
   readonly lifecycle: 'new' | 'restore';
+  /**
+   * MCP transports the Agent advertised in `initialize` (`agentCapabilities.mcpCapabilities`). `undefined`
+   * means the Agent advertised nothing and providers must fall back to their own conservative defaults.
+   */
+  readonly mcpCapabilities?: { readonly http?: boolean; readonly sse?: boolean };
 }
 
 export type AcpMcpProviderResult =
@@ -205,6 +210,8 @@ export class AcpMcpServerRegistry {
       agent: context.agent,
       cwd: context.cwd,
       lifecycle: context.lifecycle,
+      // Freeze a defensive copy only when negotiated, so the context shape is unchanged for older callers.
+      ...(context.mcpCapabilities ? { mcpCapabilities: Object.freeze({ ...context.mcpCapabilities }) } : {}),
     });
     const servers: McpServer[] = [];
     const seenNames = new Map<string, string>();
