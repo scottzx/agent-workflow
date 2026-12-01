@@ -15,10 +15,56 @@ import type {
     AcpTaskDetail,
     AcpTaskFilter,
     AcpTaskList,
-} from './types';
+} from './types.js';
 
 /** The page talks only to its own gateway. The login cookie never leaves this origin. */
 const BASE = '/workbench/ui/api';
+
+/**
+ * The Synchronizer CSRF token minted by the host workbench. It is captured from the `/session`
+ * response and echoed on every write as `X-Workbench-Csrf`, so admission no longer trusts that the
+ * Electron `dsh-app://` proxy forwards `Origin` / `Sec-Fetch-Site`.
+ */
+let csrfToken: string | undefined;
+/** Deduplicates concurrent bootstraps so a burst of writes fetches the token at most once. */
+let csrfBootstrap: Promise<string | undefined> | undefined;
+
+/** Test-only: clear the in-memory token state so cases do not leak into each other. */
+export function resetCsrfToken(): void {
+    csrfToken = undefined;
+    csrfBootstrap = undefined;
+}
+
+/** Read the Synchronizer token from a response; store and return it when non-empty. */
+export function captureCsrf(response: Response): string | undefined {
+    const token = response.headers.get('x-workbench-csrf')?.trim();
+    if (token) {
+        csrfToken = token;
+        return token;
+    }
+    return undefined;
+}
+
+/**
+ * Fetch `/session` to capture a token. A host that does not issue one (e.g. the standalone gateway
+ * on :36814) simply returns `undefined` — writes then go out without a header and never throw.
+ */
+async function refreshCsrfToken(): Promise<string | undefined> {
+    try {
+        const response = await fetch(`${BASE}/session`, { credentials: 'same-origin' });
+        return captureCsrf(response);
+    } catch {
+        return undefined;
+    }
+}
+
+/** Single-flight bootstrap used before the first write when no token has been captured yet. */
+function ensureCsrfToken(): Promise<string | undefined> {
+    if (!csrfBootstrap) {
+        csrfBootstrap = refreshCsrfToken().finally(() => { csrfBootstrap = undefined; });
+    }
+    return csrfBootstrap;
+}
 
 export class AcpTaskApiError extends Error {
     constructor(
@@ -33,12 +79,25 @@ export class AcpTaskApiError extends Error {
 /** Every page fires this on 401 so the shell can return to the login form. */
 export const loginRequired = new EventTarget();
 
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function call<T>(path: string, init: RequestInit = {}, retried = false): Promise<T> {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const isWrite = method !== 'GET' && method !== 'HEAD';
+    // Before a write, make sure a token is available. The bootstrap GET and the login POST cannot
+    // carry one yet; a logout DELETE does want one.
+    if (isWrite && !csrfToken && !(path === '/session' && method !== 'DELETE')) {
+        await ensureCsrfToken();
+    }
+    const headers = new Headers(init.headers);
+    if (init.body) headers.set('Content-Type', 'application/json');
+    const sentToken = isWrite ? csrfToken : undefined;
+    if (isWrite && csrfToken) headers.set('X-Workbench-Csrf', csrfToken);
+
     const response = await fetch(`${BASE}${path}`, {
         ...init,
         credentials: 'same-origin',
-        headers: init.body ? { 'Content-Type': 'application/json' } : undefined,
+        headers,
     });
+    captureCsrf(response);
     if (response.ok) return (await response.json()) as T;
     let message = response.statusText;
     let code: string | undefined;
@@ -50,6 +109,16 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
     } catch {
         message = raw || message;
     }
+    // Host restart self-heal: a 403 `browser_action_required` after the token rotated means the
+    // token we sent is stale. Refresh once and retry a single time with the new token, and only
+    // when the token actually changed (a rejected request never loops). The 403 was produced before
+    // the gateway, so the retry carries no double-write risk.
+    if (isWrite && !retried && response.status === 403 && code === 'browser_action_required') {
+        const freshToken = await refreshCsrfToken();
+        if (freshToken && freshToken !== sentToken) {
+            return call<T>(path, init, true);
+        }
+    }
     if (response.status === 401 && code === 'login_required') loginRequired.dispatchEvent(new Event('required'));
     throw new AcpTaskApiError(message, response.status, code);
 }
@@ -59,7 +128,13 @@ const post = <T>(path: string, input: unknown) => call<T>(path, { method: 'POST'
 export const session = {
     status: () => call<{ authenticated: boolean; loginRequired?: boolean }>('/session'),
     login: (token: string) => post<{ authenticated: boolean }>('/session', { token }),
-    logout: () => call<{ authenticated: boolean }>('/session', { method: 'DELETE' }),
+    logout: async () => {
+        try {
+            return await call<{ authenticated: boolean }>('/session', { method: 'DELETE' });
+        } finally {
+            csrfToken = undefined;
+        }
+    },
 };
 
 export const acpCaseService = {

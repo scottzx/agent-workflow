@@ -285,3 +285,19 @@ test('a failure fact survives conflicting observations on a failed round and cle
   assert.equal(ledger.getAttempt(recovering.attempt.attemptId).error, undefined);
   assert.equal(ledger.get('root', recovering.job.jobId).error, undefined);
 });
+
+test('processEvent rehydrates an archived job instead of throwing a bare TypeError, and rejects an unknown job with a domain error', () => {
+  const ledger = new JobLedger(undefined, () => {});
+  const prepared = ledger.prepare(input); ledger.markDispatching(prepared.attempt.attemptId);
+  ledger.accept(prepared.attempt.attemptId, { taskId: 'run-1' }, { executionStatus: 'completed' });
+  const plan = ledger.planColdArchive(new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString(), {});
+  ledger.commitColdArchive(plan.jobIds);
+  const cold = new JobLedger(ledger.snapshot(), () => {});
+  cold.setArchivedLedgerSource(() => ({ jobs: plan.jobs, attempts: plan.attempts, events: plan.events, requests: plan.requests }));
+  // An archived job is pulled back hot, and the process event lands on its (rehydrated) timeline.
+  cold.processEvent(prepared.job.jobId, prepared.attempt.attemptId, 'process.opened', { requestId: 'r1' });
+  assert.equal(cold.get('root', prepared.job.jobId).jobId, prepared.job.jobId);
+  assert.ok(cold.events('root', prepared.job.jobId).some(event => event.type === 'process.opened'));
+  // An unknown job is a clear domain error, never a TypeError on `job.jobVersion++`.
+  assert.throws(() => cold.processEvent('does-not-exist', 'att', 'process.opened', {}), /Job not found/);
+});

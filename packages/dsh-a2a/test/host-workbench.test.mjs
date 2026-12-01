@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
-import { createHostWorkbench, isSameOriginHostWrite, WORKBENCH_UI_PATH } from '../src/host-workbench.js';
+import { createHostWorkbench, isSameOriginHostWrite, hasValidHostCsrfWrite, csrfTokenMatches, WORKBENCH_UI_PATH } from '../src/host-workbench.js';
 
 async function listen(t, handler) {
   const server = createServer((req, res) => {
@@ -377,9 +377,13 @@ test('host workbench rejection log stays sanitized and never leaks cookie or aut
   assert.ok(!joined.includes(cookieVal), 'the cookie value must not be logged');
   assert.ok(!joined.includes('do-not-log-this-body'), 'the request body must not be logged');
   // Structurally the log only carries booleans and the route/method — no raw header values.
+  // The Synchronizer CSRF diagnostics add two booleans and a whitelist origin-kind label.
   const payload = JSON.parse(joined.slice(joined.indexOf('{')));
   assert.deepEqual(Object.keys(payload).sort(),
-    ['dshAppOrigin', 'fetchSite', 'hasOrigin', 'loopbackHost', 'method', 'nonSimpleWrite', 'originMatchesHost', 'route'].sort());
+    ['csrfValid', 'dshAppOrigin', 'fetchSite', 'hasCsrfHeader', 'hasOrigin', 'loopbackHost', 'method', 'nonSimpleWrite', 'originMatchesHost', 'originKind', 'route'].sort());
+  assert.equal(payload.hasCsrfHeader, false, 'the request sent no X-Workbench-Csrf');
+  assert.equal(payload.csrfValid, false);
+  assert.equal(payload.originKind, 'https', 'a forged https Origin maps to the https label');
 });
 
 test('isSameOriginHostWrite rejects malformed Host authorities that URL parsing would otherwise launder', () => {
@@ -498,3 +502,212 @@ test('host workbench rejection log maps Sec-Fetch-Site to a whitelist label and 
   assert.ok(payload.route.length <= 65, `route must be truncated to <= 65 chars, got ${payload.route.length}`);
   assert.match(payload.route, /…$/, 'an over-long route must end with the ellipsis marker');
 });
+
+// --- Synchronizer CSRF token (X-Workbench-Csrf) -----------------------------------------
+
+/** Read the per-instance Synchronizer token from an owner-admitted /session response. */
+async function csrfTokenFrom(api) {
+  const res = await fetch(`${api}/session`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(res.status, 200, 'the owner /session must be admitted');
+  const token = res.headers.get('x-workbench-csrf');
+  assert.ok(token && token.length >= 32, `session must issue a >= 32 char CSRF token, got ${token}`);
+  return token;
+}
+
+test('host workbench session issues a Synchronizer CSRF token with no CORS headers', async t => {
+  const handler = createHostWorkbench({ workbench: { url: 'http://127.0.0.1:1' } });
+  const origin = await listen(t, handler);
+
+  const res = await fetch(`${origin}${WORKBENCH_UI_PATH}/api/session`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(res.status, 200);
+  const token = res.headers.get('x-workbench-csrf');
+  assert.equal(typeof token, 'string', 'the session response must carry X-Workbench-Csrf');
+  assert.ok(token.length >= 32, `the token must be at least 32 characters, got ${token.length}`);
+  // The JSON body is byte-for-byte unchanged for backward compatibility.
+  assert.deepEqual(await res.json(), { authenticated: true, loginRequired: false });
+  // No CORS response header may ever be added: the token must not be readable cross-origin.
+  for (const [name] of res.headers) {
+    assert.ok(!name.toLowerCase().startsWith('access-control-'), `no Access-Control-* header allowed, saw ${name}`);
+  }
+  // HEAD carries the token too.
+  const head = await rawRequest(new URL(origin).port, `${WORKBENCH_UI_PATH}/api/session`, { method: 'HEAD', headers: { 'Sec-Fetch-Site': 'same-origin' } });
+  assert.equal(head.status, 200);
+  assert.ok((head.headers['x-workbench-csrf'] ?? '').length >= 32, 'HEAD must also carry the token');
+});
+
+test('host workbench admits an Electron dsh-app:// write with a valid token and no Origin/Sec-Fetch-Site', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const token = await csrfTokenFrom(`${origin}${WORKBENCH_UI_PATH}/api`);
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/process-requests/req-1/answers`;
+
+  // The real Electron failure: the dsh-app:// proxy strips Origin and Sec-Fetch-Site entirely.
+  const res = await rawRequest(port, answers, {
+    method: 'POST', headers: { 'X-Workbench-Csrf': token, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(res.status, 200);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, '/workbench/tasks/job-1/process-requests/req-1/answers');
+  assert.equal(seen[0].relay, 'relay-private', 'the page relay secret must reach the gateway');
+});
+
+test('host workbench admits an Origin: null CSRF write with and without cross-site metadata', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const token = await csrfTokenFrom(`${origin}${WORKBENCH_UI_PATH}/api`);
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/process-requests/req-1/answers`;
+
+  for (const extra of [{}, { 'Sec-Fetch-Site': 'cross-site' }]) {
+    const res = await rawRequest(port, answers, {
+      method: 'POST', headers: { Origin: 'null', 'X-Workbench-Csrf': token, 'Content-Type': 'application/json', ...extra }, body: '{}',
+    });
+    assert.equal(res.status, 200, `Origin null ${JSON.stringify(extra)} must be admitted on loopback`);
+  }
+  assert.equal(seen.length, 2);
+  for (const call of seen) assert.equal(call.relay, 'relay-private');
+});
+
+test('host workbench admits a dsh-app Origin + cross-site CSRF write to loopback', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const token = await csrfTokenFrom(`${origin}${WORKBENCH_UI_PATH}/api`);
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/process-requests/req-1/answers`;
+
+  const res = await rawRequest(port, answers, {
+    method: 'POST', headers: { Origin: 'dsh-app://desktop', 'Sec-Fetch-Site': 'cross-site', 'X-Workbench-Csrf': token, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(res.status, 200);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].relay, 'relay-private');
+});
+
+test('host workbench admits a DELETE /session CSRF write with no Origin/Sec-Fetch-Site/Content-Type', async t => {
+  const handler = createHostWorkbench({});
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const token = await csrfTokenFrom(`${origin}${WORKBENCH_UI_PATH}/api`);
+
+  const res = await rawRequest(port, `${WORKBENCH_UI_PATH}/api/session`, {
+    method: 'DELETE', headers: { 'X-Workbench-Csrf': token },
+  });
+  assert.equal(res.status, 200);
+});
+
+test('host workbench fails closed on a wrong CSRF token even with a matching same-origin request', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/answer`;
+
+  const res = await rawRequest(port, answers, {
+    method: 'POST',
+    headers: { 'X-Workbench-Csrf': 'definitely-not-the-token', Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' },
+    body: '{}',
+  });
+  assert.equal(res.status, 403, 'a present-but-wrong token must never fall back to the Origin heuristic');
+  assert.equal(res.json().error, 'browser_action_required');
+  assert.equal(seen.length, 0, 'a rejected CSRF write must never reach the gateway');
+});
+
+test('host workbench rejects a legal CSRF token paired with a forged Origin / Host / Referer / agent channel', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const token = await csrfTokenFrom(`${origin}${WORKBENCH_UI_PATH}/api`);
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/answer`;
+  const valid = { 'X-Workbench-Csrf': token, 'Content-Type': 'application/json' };
+
+  const attacks = [
+    { name: 'evil https origin', headers: { ...valid, Origin: 'https://evil.com' } },
+    { name: 'file origin', headers: { ...valid, Origin: 'file://' } },
+    { name: 'evil-app origin', headers: { ...valid, Origin: 'evil-app://desktop' } },
+    { name: 'malformed host with query', headers: { ...valid, Host: '127.0.0.1:57020?evil', Origin: 'http://127.0.0.1:57020' } },
+    { name: 'illegal host port', headers: { ...valid, Host: '127.0.0.1:99999', Origin: 'dsh-app://desktop' } },
+    { name: 'evil referer', headers: { ...valid, Referer: 'https://evil.com/page' } },
+    { name: 'merged comma referer', headers: { ...valid, Referer: `http://127.0.0.1:${port}/a,https://evil.com` } },
+    { name: 'proxy header', headers: { ...valid, 'x-oneagents-origin': 'mcp' } },
+    { name: 'bearer token', headers: { ...valid, Authorization: 'Bearer leaked-token' } },
+  ];
+  for (const attack of attacks) {
+    const res = await rawRequest(port, answers, { method: 'POST', headers: attack.headers, body: '{}' });
+    assert.equal(res.status, 403, attack.name);
+    assert.equal(res.json().error, 'browser_action_required', attack.name);
+  }
+
+  // The process-requests gate still refuses even with a valid token.
+  const process = await rawRequest(port, `${WORKBENCH_UI_PATH}/api/tasks/job-1/process-requests`, {
+    method: 'POST', headers: { ...valid }, body: '{}',
+  });
+  assert.equal(process.status, 403, 'process-requests must stay refused even with a valid CSRF token');
+
+  assert.equal(seen.length, 0, 'no forged CSRF write may reach the gateway');
+});
+
+test('hasValidHostCsrfWrite rejects duplicate (array) guarded headers and wrong tokens', () => {
+  const token = 'the-real-expected-token';
+  const base = { host: '127.0.0.1:57020', origin: 'http://127.0.0.1:57020', 'x-workbench-csrf': token };
+  const req = headers => ({ method: 'POST', headers });
+  assert.equal(hasValidHostCsrfWrite(req({ ...base }), token), true, 'a clean matching write is admitted');
+  for (const name of ['x-workbench-csrf', 'origin', 'host', 'sec-fetch-site', 'referer']) {
+    const headers = { ...base, [name]: [base[name] ?? 'same-origin'] };
+    assert.equal(hasValidHostCsrfWrite(req(headers), token), false, `array ${name} must be rejected`);
+  }
+  assert.equal(hasValidHostCsrfWrite(req({ ...base, 'x-workbench-csrf': 'wrong' }), token), false);
+  assert.equal(csrfTokenMatches('', token), false, 'empty header never matches');
+  assert.equal(csrfTokenMatches(token, ''), false, 'empty expected token never matches');
+});
+
+test('host workbench never issues a CSRF token to a rejected or agent GET /session', async t => {
+  const denied = createHostWorkbench({ workbench: { url: 'http://127.0.0.1:1' }, admit: () => ({ rejection: 401 }) });
+  const deniedOrigin = await listen(t, denied);
+  const r401 = await fetch(`${deniedOrigin}${WORKBENCH_UI_PATH}/api/session`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(r401.status, 401);
+  assert.equal(r401.headers.get('x-workbench-csrf'), null, 'a 401 must not leak the token');
+
+  const nonOwner = createHostWorkbench({ workbench: { url: 'http://127.0.0.1:1' }, admit: () => ({ peer: { principal: { kind: 'agent' } } }) });
+  const nonOwnerOrigin = await listen(t, nonOwner);
+  const r403 = await fetch(`${nonOwnerOrigin}${WORKBENCH_UI_PATH}/api/session`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(r403.status, 403);
+  assert.equal(r403.headers.get('x-workbench-csrf'), null, 'a non-owner must not receive the token');
+
+  const open = createHostWorkbench({ workbench: { url: 'http://127.0.0.1:1' } });
+  const openOrigin = await listen(t, open);
+  const rAgent = await fetch(`${openOrigin}${WORKBENCH_UI_PATH}/api/session`, { headers: { 'sec-fetch-site': 'same-origin', 'x-oneagents-origin': 'mcp' } });
+  assert.equal(rAgent.status, 403);
+  assert.equal(rAgent.headers.get('x-workbench-csrf'), null, 'an agent request must not receive the token');
+});
+
+test('host workbench 403 log reports csrf booleans/originKind and never leaks the token value', async t => {
+  const handler = createHostWorkbench({ workbench: { url: 'http://127.0.0.1:1', token: 'private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const realToken = await csrfTokenFrom(`${origin}${WORKBENCH_UI_PATH}/api`);
+  const forged = 'forged-csrf-value-that-must-not-be-logged';
+
+  const lines = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => lines.push(args.map(String).join(' '));
+  try {
+    const res = await rawRequest(port, `${WORKBENCH_UI_PATH}/api/tasks/job-1/answer`, {
+      method: 'POST', headers: { 'X-Workbench-Csrf': forged, Origin: 'https://evil.com', 'Content-Type': 'application/json' }, body: '{}',
+    });
+    assert.equal(res.status, 403);
+  } finally { console.warn = originalWarn; }
+
+  const joined = lines.join('\n');
+  const payload = JSON.parse(joined.slice(joined.indexOf('{')));
+  assert.equal(payload.hasCsrfHeader, true);
+  assert.equal(payload.csrfValid, false, 'a forged token must be logged as invalid');
+  assert.equal(payload.originKind, 'https');
+  assert.ok(!joined.includes(forged), 'the forged CSRF value must never be logged');
+  assert.ok(!joined.includes(realToken), 'the real CSRF token must never be logged');
+});
+
