@@ -542,6 +542,10 @@ export function transitionStep(
       step.status = 'running';
       delete step.gateStage;
       step.attemptCount += 1;
+      // A rework invalidates the old candidate: re-submitting without a fresh revision/digest must not approve stale artifacts.
+      delete step.resultRevision;
+      delete step.resultDigest;
+      delete step.frozenArtifacts;
       if (action.decidedBy) step.gateReceipts.human = { decidedBy: { ...action.decidedBy }, outcome: 'changes_requested', observedAt: nowIso, note };
       touch();
       return { steps: copy, eventType: 'step.bounced', eventData: { stepId, status: 'running', stage: 'human', note, attemptCount: step.attemptCount } };
@@ -551,10 +555,15 @@ export function transitionStep(
       clearBlocked(step);
       step.status = 'running';
       delete step.gateStage;
-      // A recovered step gets a fresh local retry budget: clear the bounce counters and count this re-run.
+      // A recovered step gets a fresh local retry budget: clear the bounce counters, stale gate receipts and the
+      // expired candidate, and count this re-run.
       step.scriptBounceCount = 0;
       step.qaRevisionCount = 0;
       step.rubricBounceCount = 0;
+      step.gateReceipts = {};
+      delete step.resultRevision;
+      delete step.resultDigest;
+      delete step.frozenArtifacts;
       step.attemptCount += 1;
       touch();
       return { steps: copy, eventType: 'step.recovered', eventData: { stepId, status: 'running', mode: 'retry', attemptCount: step.attemptCount, ...(action.note ? { note: action.note } : {}) } };
@@ -568,6 +577,10 @@ export function transitionStep(
       step.scriptBounceCount = 0;
       step.qaRevisionCount = 0;
       step.rubricBounceCount = 0;
+      step.gateReceipts = {};
+      delete step.resultRevision;
+      delete step.resultDigest;
+      delete step.frozenArtifacts;
       step.attemptCount += 1;
       touch();
       return {

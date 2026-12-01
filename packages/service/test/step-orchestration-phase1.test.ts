@@ -26,6 +26,7 @@ import {
   pendingItems,
   pendingSelfChecks,
   submitTicket,
+  TicketError,
   unsettledMust,
   viewTicketForStep,
   type Ticket,
@@ -697,13 +698,13 @@ test('M4: submitTicket / ticket_submit honor stepId, so step 1 is not dead-locke
   assert.equal(ticket.status, 'ready_for_review');
   assert.ok(changes.some(change => change.type === 'ticket.submitted' && (change.data as { stepId?: string }).stepId === 's1'));
 
-  // Through the RPC: step 1 submits with only its own check done; omitting stepId is refused.
+  // Through the RPC on a legacy single-step job: omitting stepId keeps whole-ticket validation, and a fabricated
+  // stepId is forbidden (single-step jobs have no current step). Multi-step auto-binding is covered by M6 below.
   const f = ledgerFixture();
   invokeTicket(f.ledger, 'ticket_open', { originSessionId: 'root', jobId: f.jobId, roleId: 'role', caseId: 'demo', selfChecks });
   invokeTicket(f.ledger, 'ticket_self_check', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', checkId: 'A1', status: 'pass', note: 'done s1' });
   assert.throws(() => invokeTicket(f.ledger, 'ticket_submit', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session' }), /B1/);
-  const submitted = invokeTicket(f.ledger, 'ticket_submit', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', stepId: 's1' });
-  assert.equal(submitted.status, 'ready_for_review');
+  assert.throws(() => invokeTicket(f.ledger, 'ticket_submit', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', stepId: 's1' }), /单步任务不能指定 stepId/);
 });
 
 // M5 — recovery / rollback reset the local bounce budget.
@@ -808,4 +809,116 @@ test('S2: refresh() keeps input_required when the current attempt has a pending 
   // A later step transition also preserves the pending request by default.
   f.ledger.transitionJobStep('root', f.jobId, 's1', { type: 'submit' });
   assert.equal(f.ledger.get('root', f.jobId).executionStatus, 'input_required');
+});
+
+// =============================================================================================
+// Round 3 CR fixes (must fail against 84cf613d).
+// =============================================================================================
+
+// M4 — all three step-scoped submission bypasses are closed.
+test('M4 (Round 3): fabricated / legacy / non-current stepId bypasses all fail closed', () => {
+  const isTicketError = (pattern: RegExp) => (error: unknown) => error instanceof TicketError && pattern.test((error as Error).message);
+
+  // (1) pure function: a fabricated step id on a ticket that declares real steps is rejected.
+  const scoped = openTicket('role', 'case', undefined, { selfChecks: [{ id: 'A1', kind: 'self', severity: 'must', rule: 'r', stepId: 's1' }] }).ticket;
+  assert.throws(() => submitTicket(scoped, scoped.round, 'executor', 'totally-bogus-step'), isTicketError(/不是本任务的合法步骤/));
+
+  // (2) legacy ticket with NO stepId anywhere: a global required self-check still blocks a step-scoped submit.
+  const legacy = openTicket('role', 'case', undefined, { selfChecks: [{ id: 'G1', kind: 'self', severity: 'must', rule: 'global' }] }).ticket;
+  assert.throws(() => submitTicket(legacy, legacy.round, 'executor', 's1'), /G1/, 'a global (step-less) required check still blocks');
+
+  // (3) RPC: a forged stepId is rejected, and a non-current stepId is rejected after advancing.
+  const selfChecks = [
+    { id: 'A1', kind: 'self' as const, severity: 'must' as const, rule: 's1 rule', stepId: 's1' },
+    { id: 'B1', kind: 'self' as const, severity: 'must' as const, rule: 's2 rule', stepId: 's2' },
+  ];
+  const f = ledgerFixture();
+  f.ledger.initializeJobSteps('root', f.jobId, linearDefs([{ gates: { script: {} } }, { gates: {} }]));
+  invokeTicket(f.ledger, 'ticket_open', { originSessionId: 'root', jobId: f.jobId, roleId: 'role', caseId: 'demo', selfChecks });
+  assert.throws(() => invokeTicket(f.ledger, 'ticket_submit', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', stepId: 'not-a-real-step' }), isTicketError(/必须是当前步/));
+  f.ledger.transitionJobStep('root', f.jobId, 's1', { type: 'submit' });
+  f.ledger.transitionJobStep('root', f.jobId, 's1', { type: 'gate_pass' });
+  assert.equal(f.ledger.get('root', f.jobId).currentStepId, 's2');
+  assert.throws(() => invokeTicket(f.ledger, 'ticket_submit', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', stepId: 's1' }), isTicketError(/必须是当前步/));
+});
+
+// M6 — the executor surface auto-binds job.currentStepId without any tool signature change.
+test('M6: ticket tools auto-bind job.currentStepId; show is step-scoped; cross-step edits are refused', () => {
+  const selfChecks = [
+    { id: 'A1', kind: 'self' as const, severity: 'must' as const, rule: 's1 rule', stepId: 's1' },
+    { id: 'B1', kind: 'self' as const, severity: 'must' as const, rule: 's2 rule', stepId: 's2' },
+  ];
+  const f = ledgerFixture();
+  f.ledger.initializeJobSteps('root', f.jobId, linearDefs([{ gates: { script: {} } }, { gates: {} }]));
+  assert.equal(f.ledger.get('root', f.jobId).currentStepId, 's1');
+  invokeTicket(f.ledger, 'ticket_open', { originSessionId: 'root', jobId: f.jobId, roleId: 'role', caseId: 'demo', selfChecks });
+  invokeTicket(f.ledger, 'ticket_self_check', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', checkId: 'A1', status: 'pass', note: 'ok' });
+
+  // cross-step self-check refused (current step is s1, B1 belongs to s2)
+  assert.throws(() => invokeTicket(f.ledger, 'ticket_self_check', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', checkId: 'B1', status: 'pass', note: 'x' }),
+    (error: unknown) => error instanceof TicketError && /属于其他步骤/.test((error as Error).message));
+
+  // show is step-scoped: only s1's self-check is visible
+  const shown = invokeTicket(f.ledger, 'ticket_show', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session' }) as Ticket;
+  assert.deepEqual(shown.selfChecks?.map(check => check.id), ['A1']);
+
+  // submit with NO stepId auto-binds s1 and is not dead-locked by s2's pending self-check
+  const submitted = invokeTicket(f.ledger, 'ticket_submit', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session' });
+  assert.equal(submitted.status, 'ready_for_review');
+  assert.ok(f.ledger.events('root', f.jobId).some(event => event.type === 'ticket.submitted' && (event.data as { stepId?: string }).stepId === 's1'));
+});
+
+test('M6 (SHOULD-3): ticket_mark refuses an item owned by another step', () => {
+  const f = ledgerFixture();
+  f.ledger.initializeJobSteps('root', f.jobId, linearDefs([{ gates: { script: {} } }, { gates: {} }])); // current step s1
+  invokeTicket(f.ledger, 'ticket_open', { originSessionId: 'root', jobId: f.jobId, roleId: 'role', caseId: 'demo' });
+  invokeTicket(f.ledger, 'ticket_checks', { originSessionId: 'root', jobId: f.jobId, results: [{ itemId: 'P2', pass: false, evidence: [] }], stepId: 's2' });
+  invokeTicket(f.ledger, 'ticket_revise', { originSessionId: 'root', jobId: f.jobId, note: '打回' });
+  assert.throws(() => invokeTicket(f.ledger, 'ticket_mark', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', itemId: 'P1-P2', state: 'done', note: 'x' }),
+    (error: unknown) => error instanceof TicketError && /属于其他步骤/.test((error as Error).message));
+});
+
+// SHOULD-1 — request_changes clears the stale candidate.
+test('SHOULD-1: request_changes clears resultRevision/resultDigest so rework needs a fresh candidate', () => {
+  let steps = apply(initOne({ humanGate: true }), 's1', {
+    type: 'submit', resultRevision: 'r1', resultDigest: 'd1', frozenArtifacts: [{ path: 'f', digest: 'x', size: 1 }],
+  }).steps;
+  assert.equal(steps[0]!.status, 'awaiting_approval');
+  const reworked = apply(steps, 's1', { type: 'request_changes', decidedBy: { kind: 'person' }, note: '改' }).steps;
+  assert.equal(reworked[0]!.status, 'running');
+  assert.equal(reworked[0]!.resultRevision, undefined);
+  assert.equal(reworked[0]!.resultDigest, undefined);
+  assert.equal(reworked[0]!.frozenArtifacts, undefined);
+  assert.throws(() => apply(reworked, 's1', { type: 'submit' }), /must provide non-empty resultRevision and resultDigest/);
+});
+
+// SHOULD-2 — prepare seeding records step.unlocked.
+test('SHOULD-2: prepare({ stepDefinitions }) records a step.unlocked audit event', () => {
+  const ledger = new JobLedger(undefined, () => {});
+  const prepared = ledger.prepare({
+    originSessionId: 'root', targetSnapshot: { targetId: 't' }, input: {},
+    stepDefinitions: [
+      { stepId: 'a', title: 'A', gates: { humanGate: false } },
+      { stepId: 'b', title: 'B', dependsOn: ['a'], gates: { humanGate: false } },
+    ],
+  });
+  const types = ledger.events('root', prepared.job.jobId).map(event => event.type);
+  assert.ok(types.includes('job.created'));
+  assert.ok(types.includes('step.unlocked'));
+  assert.equal(ledger.get('root', prepared.job.jobId).currentStepId, 'a');
+});
+
+// SHOULD-4 — recovery clears stale gate receipts and the expired candidate.
+test('SHOULD-4: recover_retry / recover_reset_session clear gateReceipts and stale candidate', () => {
+  let steps = apply(initOne({ script: { maxBounces: 0 }, humanGate: false }), 's1', { type: 'submit', resultRevision: 'r', resultDigest: 'd' }).steps;
+  steps = apply(steps, 's1', { type: 'gate_bounce' }).steps;
+  assert.equal(steps[0]!.status, 'blocked');
+  assert.ok(steps[0]!.gateReceipts.script, 'the bounce left a script receipt');
+  const retried = apply(steps, 's1', { type: 'recover_retry' }).steps;
+  assert.deepEqual(retried[0]!.gateReceipts, {});
+  assert.equal(retried[0]!.resultRevision, undefined);
+  assert.equal(retried[0]!.frozenArtifacts, undefined);
+  const reset = apply(steps, 's1', { type: 'recover_reset_session' }).steps;
+  assert.deepEqual(reset[0]!.gateReceipts, {});
+  assert.equal(reset[0]!.resultDigest, undefined);
 });

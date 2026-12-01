@@ -162,6 +162,8 @@ stateDiagram-v2
 | **全部步骤均为 `passed`** | `completed` | `completed` | 已完成 |
 | 任一步导致整单中止 | `canceled` / `failed` | `canceled` / `failed` | 已中止 / 失败 |
 
+> 说明：`prepare({ stepDefinitions })` 播种步骤后，首步即处于 `running`（Job 折叠为 `working`）；`submitted` 仅适用于所有步骤仍 `locked` 的排队态。执行者调用既有 `ticket_show` / `ticket_mark` / `ticket_self_check` / `ticket_submit` 工具**无需额外传 `stepId`**——网关/账本自动以 `job.currentStepId` 锁定当前步（`ticket_show` 按当前步渐进披露，跨步打卡/标记被拒绝），只有显式传入且必须等于 `currentStepId` 时才被接受。
+
 ---
 
 ## 五、数据契约与账本扩展（L3 冻结兼容）

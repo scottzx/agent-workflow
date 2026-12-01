@@ -113,27 +113,37 @@ export class TicketError extends Error {
 
 const fail = (message: string): never => { throw new TicketError(message); };
 const PENDING: ItemState[] = ['open', 'reopened'];
-/** `stepId` (optional) limits the result to one step's items; omitting it keeps the whole-ticket view. */
-export const pendingItems = (ticket: Ticket, stepId?: string) => ticket.items.filter(item => (stepId === undefined || item.stepId === stepId) && PENDING.includes(item.state));
-/** Required self-checks the executor has not marked pass or na. */
+/**
+ * `stepId` (optional) limits the result to one step's items. Items/self-checks with **no** `stepId` are
+ * whole-ticket (global) items and always count; only entries owned by a *different* step are excluded. This
+ * closes the fail-open hole where a legacy, step-less ticket could bypass every required check when a
+ * `stepId` was supplied on submit.
+ */
+const inStepScope = (entryStepId: string | undefined, stepId: string | undefined): boolean =>
+  stepId === undefined || entryStepId === undefined || entryStepId === stepId;
+/** Required opinions still open for the given (optional) step, including global step-less items. */
+export const pendingItems = (ticket: Ticket, stepId?: string) =>
+  ticket.items.filter(item => inStepScope(item.stepId, stepId) && PENDING.includes(item.state));
+/** Required self-checks the executor has not marked pass or na (global step-less checks always count). */
 export const pendingSelfChecks = (ticket: Ticket, stepId?: string) =>
-  (ticket.selfChecks ?? []).filter(check => (stepId === undefined || check.stepId === stepId) && check.severity === 'must' && check.state === 'pending');
-/** Must-fix items nobody has confirmed as settled. */
+  (ticket.selfChecks ?? []).filter(check => inStepScope(check.stepId, stepId) && check.severity === 'must' && check.state === 'pending');
+/** Must-fix items nobody has confirmed as settled (global step-less items always count). */
 export const unsettledMust = (ticket: Ticket, stepId?: string) =>
-  ticket.items.filter(item => (stepId === undefined || item.stepId === stepId) && item.severity === 'must' && item.state !== 'verified' && item.state !== 'withdrawn');
+  ticket.items.filter(item => inStepScope(item.stepId, stepId) && item.severity === 'must' && item.state !== 'verified' && item.state !== 'withdrawn');
 const isFinal = (ticket: Ticket) => ticket.status === 'closed' || ticket.status === 'stopped';
 const expect = (ticket: Ticket, allowed: TicketStatus[], what: string) => {
   if (!allowed.includes(ticket.status)) fail(`任务单状态是 ${ticket.status}，${what}`);
 };
 /**
- * The ticket as one step sees it (progressive disclosure): with a `stepId`, only that step's
- * self-checks and items are returned; without one, the whole ticket is returned unchanged.
+ * The ticket as one step sees it (progressive disclosure): with a `stepId`, only that step's entries plus
+ * global step-less entries are returned (entries owned by another step are hidden); without one, the whole
+ * ticket is returned unchanged.
  */
 export function viewTicketForStep(ticket: Ticket, stepId?: string): Ticket {
   const copy = structuredClone(ticket);
   if (stepId === undefined) return copy;
-  if (copy.selfChecks) copy.selfChecks = copy.selfChecks.filter(check => check.stepId === stepId);
-  copy.items = copy.items.filter(item => item.stepId === stepId);
+  if (copy.selfChecks) copy.selfChecks = copy.selfChecks.filter(check => inStepScope(check.stepId, stepId));
+  copy.items = copy.items.filter(item => inStepScope(item.stepId, stepId));
   return copy;
 }
 
@@ -278,10 +288,14 @@ export function startRevision(ticket: Ticket, note?: string): TicketChange[] {
   return [{ type: 'ticket.revision_started', data: { actor: 'host', round: ticket.round, ...(note ? { note } : {}) } }];
 }
 
-/** Executor: a pending item is done or disputed, with a note, in the current round. */
-export function markItem(ticket: Ticket, itemId: string, state: string, note: string): TicketChange[] {
+/** Executor: a pending item is done or disputed, with a note, in the current round. When `stepId` (the
+ * current step) is given, an item owned by a different step is refused — no cross-step marking. */
+export function markItem(ticket: Ticket, itemId: string, state: string, note: string, stepId?: string): TicketChange[] {
   expect(ticket, ['in_revision'], '现在不能修改');
   const item = ticket.items.find(entry => entry.id === itemId) ?? fail(`任务单上没有 ${itemId}`);
+  if (stepId !== undefined && item.stepId !== undefined && item.stepId !== stepId) {
+    fail(`${itemId} 属于其他步骤（${item.stepId}），不能在当前步 ${stepId} 处理`);
+  }
   if (!PENDING.includes(item.state)) fail(`${itemId} 已经是 ${item.state}，只能处理 open 或 reopened 的意见`);
   if (state !== 'done' && state !== 'disputed') fail('只能标为 done（已改）或 disputed（不同意）');
   const text = note.trim();
@@ -291,10 +305,14 @@ export function markItem(ticket: Ticket, itemId: string, state: string, note: st
   return [{ type: 'ticket.item_marked', data: { actor: 'executor', round: ticket.round, itemId, state, note: text } }];
 }
 
-/** Executor: mark one preset self-check pass or na, with the evidence, while the draft or the revision is still theirs. */
-export function markSelfCheck(ticket: Ticket, checkId: string, status: string, note: string): TicketChange[] {
+/** Executor: mark one preset self-check pass or na, with the evidence, while the draft or the revision is still theirs.
+ * When `stepId` (the current step) is given, a self-check owned by a different step is refused — no cross-step check. */
+export function markSelfCheck(ticket: Ticket, checkId: string, status: string, note: string, stepId?: string): TicketChange[] {
   expect(ticket, ['drafting', 'in_revision'], '现在不能自检打卡');
   const check = ticket.selfChecks?.find(entry => entry.id === checkId) ?? fail(`任务单上没有自检项 ${checkId}`);
+  if (stepId !== undefined && check.stepId !== undefined && check.stepId !== stepId) {
+    fail(`自检项 ${checkId} 属于其他步骤（${check.stepId}），不能在当前步 ${stepId} 打卡`);
+  }
   const marked = status === 'pass' || status === 'na' ? status : fail('只能标为 pass（已核验通过）或 na（本任务不适用）');
   const text = note.trim();
   if (!text) fail('说明不能为空：写清核验依据，或者不适用的原因');
@@ -305,9 +323,24 @@ export function markSelfCheck(ticket: Ticket, checkId: string, status: string, n
 
 /** Executor: opinions and required self-checks are handled; the ticket is ready for the host's checks.
  * When `stepId` is given (multi-step mode), only that step's items and self-checks gate the submission, so
- * a locked later step's pending self-checks never dead-lock the current step. Omitting it keeps old behavior. */
-export function submitTicket(ticket: Ticket, round: number = ticket.round, actor: TicketActor = 'executor', stepId?: string): TicketChange[] {
+ * a locked later step's pending self-checks never dead-lock the current step. Omitting it keeps old behavior.
+ * A supplied `stepId` is validated: it must be non-blank, within `options.validStepIds` when given, and — for a
+ * bare pure-function call — must be one of the step ids the ticket actually declares, so a fabricated step can
+ * never bypass a step-scoped check. */
+export function submitTicket(ticket: Ticket, round: number = ticket.round, actor: TicketActor = 'executor', stepId?: string,
+  options?: { validStepIds?: readonly string[] }): TicketChange[] {
   expect(ticket, ['drafting', 'in_revision'], '现在不能提交');
+  if (stepId !== undefined) {
+    if (!stepId.trim()) fail('stepId 不能为空');
+    if (options?.validStepIds) {
+      if (!options.validStepIds.includes(stepId)) fail(`stepId ${stepId} 不是本任务的合法步骤`);
+    } else {
+      const knownStepIds = new Set<string>();
+      for (const check of ticket.selfChecks ?? []) if (check.stepId) knownStepIds.add(check.stepId);
+      for (const item of ticket.items) if (item.stepId) knownStepIds.add(item.stepId);
+      if (knownStepIds.size > 0 && !knownStepIds.has(stepId)) fail(`stepId ${stepId} 不是本任务的合法步骤`);
+    }
+  }
   const left = pendingItems(ticket, stepId), checks = pendingSelfChecks(ticket, stepId), parts: string[] = [];
   if (left.length) parts.push(`还有 ${left.length} 条没处理：${left.map(item => item.id).join('、')}`);
   if (checks.length) parts.push(`还有 ${checks.length} 条必填自检未打卡：${checks.map(check => check.id).join('、')}`);
@@ -505,12 +538,27 @@ export function invokeTicket(ledger: JobLedger, method: string, raw: unknown, op
       const current = input.via === 'cli' ? ledger.currentAttempt(input.jobId) : undefined;
       const attemptId = current?.attemptId ?? input.attemptId!, sessionId = current ? current.sessionId : input.sessionId;
       const origin = ledger.executorOrigin(input.jobId, attemptId, sessionId ?? '');
-      if (method === 'ticket_show') return ledger.ticket(origin, input.jobId);
+      // The ledger is the source of truth for "which step is current"; executor-facing tools never need to pass it.
+      const job = ledger.get(origin, input.jobId);
+      const currentStepId = job.currentStepId;
+      const validStepIds = job.steps?.map(step => step.stepId);
+      if (method === 'ticket_show') {
+        const ticket = ledger.ticket(origin, input.jobId);
+        return currentStepId ? viewTicketForStep(ticket, currentStepId) : ticket;
+      }
+      // A fabricated / non-current stepId on submit is a forbidden cross-step attempt, never silently ignored.
+      if (method === 'ticket_submit' && submit?.stepId !== undefined && submit.stepId !== currentStepId) {
+        throw new TicketError(currentStepId
+          ? `ticket_submit 的 stepId 必须是当前步 '${currentStepId}'，收到 '${submit.stepId}'`
+          : `单步任务不能指定 stepId（收到 '${submit.stepId}'）`, 'forbidden');
+      }
+      // No explicit stepId (DSH native tool / MCP / CLI default `{}`): auto-bind to the current step.
+      const effectiveStepId = submit?.stepId ?? currentStepId;
       const caller = current ? { attemptId, via: 'cli', callerUnverified: true }
         : { attemptId, ...(sessionId !== undefined ? { sessionId } : {}), ...(input.via ? { via: input.via } : {}) };
-      return change(origin, input.jobId, ticket => mark ? markItem(ticket, mark.itemId, mark.state, mark.note)
-        : selfCheck ? markSelfCheck(ticket, selfCheck.checkId, selfCheck.status, selfCheck.note)
-          : submitTicket(ticket, ticket.round, 'executor', submit?.stepId), caller);
+      return change(origin, input.jobId, ticket => mark ? markItem(ticket, mark.itemId, mark.state, mark.note, currentStepId)
+        : selfCheck ? markSelfCheck(ticket, selfCheck.checkId, selfCheck.status, selfCheck.note, currentStepId)
+          : submitTicket(ticket, ticket.round, 'executor', effectiveStepId, validStepIds ? { validStepIds } : undefined), caller);
     }
     default: throw new Error(`Unknown ticket method: ${method}`);
   }

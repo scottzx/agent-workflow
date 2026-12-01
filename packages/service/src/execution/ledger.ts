@@ -454,6 +454,7 @@ export class JobLedger {
     return this.mutate(state => {
       const timestamp = now();
       let job: LedgerJob;
+      let seededSteps: StepRecord[] | undefined;
       if (input.jobId) {
         // A continue may target a job whose terminal record already moved cold: bring it back hot first.
         this.rehydrateInto(state, input.jobId);
@@ -476,7 +477,7 @@ export class JobLedger {
         }
         if (input.replacesJobRef) { this.rehydrateInto(state, input.replacesJobRef.jobId); this.checkRef(state, input.originSessionId, input.replacesJobRef, 'replacesJobRef'); }
         // Validate any seeded step list up front; a raw StepRecord[] cannot be injected past validation.
-        const seededSteps = input.stepDefinitions ? initializeSteps(input.stepDefinitions, timestamp) : undefined;
+        seededSteps = input.stepDefinitions ? initializeSteps(input.stepDefinitions, timestamp) : undefined;
         job = { sourceId: state.sourceId, jobId: randomUUID(), originSessionId: input.originSessionId, accessScopeRef: input.originSessionId,
           originKind: 'session', originRef: input.originSessionId, targetId: input.targetSnapshot.targetId, currentAttemptId: '',
           executionStatus: 'not_started', inFlightAttemptIds: [], unresolvedAttemptIds: [], jobVersion: 0, createdAt: timestamp,
@@ -505,6 +506,8 @@ export class JobLedger {
       state.attempts[attempt.attemptId] = attempt; job.currentAttemptId = attempt.attemptId;
       if (requestKey) state.requests[requestKey] = { digest, jobId: job.jobId, attemptId: attempt.attemptId };
       this.event(state, job, attempt.attemptId, input.jobId ? 'attempt.prepared' : 'job.created', { operation, ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) });
+      // Keep the audit chain consistent with initializeJobSteps: a seeded first step starts running/unlocked.
+      if (seededSteps) this.event(state, job, attempt.attemptId, 'step.unlocked', { stepId: job.currentStepId, index: 0 });
       return { job, attempt, idempotent: false };
     });
   }
