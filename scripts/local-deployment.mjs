@@ -311,9 +311,14 @@ export function deployEnvironment({ env, root, base = join(homedir(), '.local/sh
 export const DEFAULT_DESKTOP_PROFILE_DIR = join(homedir(), '.dsh/profiles/desktop');
 export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:36814';
 export const DEFAULT_DESKTOP_URL = 'http://127.0.0.1:3466';
+export const DEFAULT_ACP_SERVICE_URL = 'http://127.0.0.1:36812';
+// The shared `acp-service` daemon that serves :36812 is a long-lived, user-facing process with
+// its own uptime invariant. Gateway deployment restarts must never target it, so any label that
+// resolves to this daemon is rejected fail-closed (see assertRestartTargetAllowed).
+export const PROTECTED_DAEMON_LABELS = new Set(['com.1agents.acp-service']);
 export const DEFAULT_LIVE_CSS_PATH = '/workbench/ui/app.css';
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const BOOLEAN_FLAGS = new Set(['desktopProfile', 'skipLiveCheck']);
+const BOOLEAN_FLAGS = new Set(['desktopProfile', 'skipLiveCheck', 'strict']);
 const COMMAND_FLAGS = {
   capture: new Set(['root', 'output', 'dependencyRoot']),
   stage: new Set(['release', 'target']),
@@ -323,6 +328,8 @@ const COMMAND_FLAGS = {
   deploy: new Set(['env', 'root', 'base', 'dependencyRoot', 'desktopProfile', 'desktopProfileDir', 'gatewayUrl', 'desktopUrl', 'skipLiveCheck']),
   'sync-desktop': new Set(['root', 'desktopProfileDir', 'gatewayUrl', 'desktopUrl', 'skipLiveCheck']),
   'verify-live-css': new Set(['gatewayUrl', 'desktopUrl']),
+  'check-drain': new Set(['gatewayUrl', 'strict']),
+  'check-acp-uptime': new Set(['serviceUrl', 'beforeUptime']),
   rollback: new Set(['receiptPath']),
 };
 
@@ -534,10 +541,102 @@ export async function verifyLiveCssSync({
   };
 }
 
+/**
+ * Fail-closed guard: the shared :36812 `acp-service` daemon must never be restarted by a gateway
+ * deployment step. Accepts a launchd/service label (optionally prefixed, e.g.
+ * `gui/502/com.1agents.acp-service`) and throws if it is empty or names a protected daemon.
+ * Returns the trimmed label unchanged when it is safe to restart.
+ */
+export function assertRestartTargetAllowed(label) {
+  const normalized = typeof label === 'string' ? label.trim() : '';
+  if (!normalized) {
+    throw new Error('Restart target label is empty; :36812 shared `acp-service` daemon is excluded from gateway deployment restarts');
+  }
+  const segments = normalized.split('/');
+  const last = segments[segments.length - 1];
+  if (PROTECTED_DAEMON_LABELS.has(normalized) || PROTECTED_DAEMON_LABELS.has(last)) {
+    throw new Error(`Refusing to restart "${normalized}"; :36812 shared \`acp-service\` daemon is excluded from gateway deployment restarts`);
+  }
+  return normalized;
+}
+
+const healthUrl = baseUrl => new URL('/health', baseUrl).href;
+const describeError = error => (error instanceof Error ? error.message : String(error));
+
+async function fetchHealthJSON(label, baseUrl, fetchImpl) {
+  assert.equal(typeof fetchImpl, 'function', 'fetch implementation is required');
+  const url = healthUrl(baseUrl);
+  let response;
+  try {
+    response = await fetchImpl(url, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+  } catch (error) {
+    throw new Error(`Failed to fetch ${label} health at ${url}: ${describeError(error)}`);
+  }
+  if (response.status !== 200) {
+    throw new Error(`Unexpected HTTP status from ${label} health at ${url}: ${response.status}`);
+  }
+  try {
+    return await response.json();
+  } catch (error) {
+    throw new Error(`${label} health at ${url} is not valid JSON: ${describeError(error)}`);
+  }
+}
+
+/**
+ * Purely observational drain check for the a2a gateway. Never throws on a "not drained" result
+ * unless `strict: true`, in which case it throws listing the reasons. A gateway is drained only when
+ * it reports `status === 'ok'`, `sessionDelivery === 'ok'`, zero pending deliveries, and (when
+ * present as numbers) zero blocked targets and blocked origins.
+ */
+export async function checkGatewayDrain({ gatewayUrl = DEFAULT_GATEWAY_URL, fetchImpl = globalThis.fetch, strict = false } = {}) {
+  const health = await fetchHealthJSON('gateway', gatewayUrl, fetchImpl);
+  const reasons = [];
+  if (health?.status !== 'ok') reasons.push(`status=${JSON.stringify(health?.status)}`);
+  if (health?.sessionDelivery !== 'ok') reasons.push(`sessionDelivery=${JSON.stringify(health?.sessionDelivery)}`);
+  const pending = health?.sessionDeliveryStats?.deliveries?.pending;
+  if (pending !== 0) reasons.push(`pending=${JSON.stringify(pending)}`);
+  const blockedTargets = health?.blockedTargets;
+  const blockedOrigins = health?.blockedOrigins;
+  if (typeof blockedTargets === 'number' && blockedTargets !== 0) reasons.push(`blockedTargets=${blockedTargets}`);
+  if (typeof blockedOrigins === 'number' && blockedOrigins !== 0) reasons.push(`blockedOrigins=${blockedOrigins}`);
+  const drained = reasons.length === 0;
+  const result = { drained, reasons, pending, blockedTargets, blockedOrigins, health };
+  if (strict && !drained) throw new Error(`Gateway is not drained: ${reasons.join('; ')}`);
+  return result;
+}
+
+/**
+ * Fail-closed uptime-invariant check for the shared :36812 `acp-service` daemon. Reads `/health`,
+ * requires `status === 'ok'` and a finite non-negative `uptime`, and — when a finite, non-negative
+ * `beforeUptime` is supplied — rejects any regression (a smaller `uptime` means the daemon silently
+ * restarted and lost its process lifetime).
+ */
+export async function assertServiceUptimePreserved({ serviceUrl = DEFAULT_ACP_SERVICE_URL, beforeUptime, fetchImpl = globalThis.fetch } = {}) {
+  const health = await fetchHealthJSON('acp-service', serviceUrl, fetchImpl);
+  if (health?.status !== 'ok') {
+    throw new Error(`acp-service health status is not ok: ${JSON.stringify(health?.status)}`);
+  }
+  const afterUptime = health?.uptime;
+  if (!(typeof afterUptime === 'number' && Number.isFinite(afterUptime) && afterUptime >= 0)) {
+    throw new Error(`acp-service reported an invalid uptime: ${JSON.stringify(afterUptime)}`);
+  }
+  const hasBefore = typeof beforeUptime === 'number' && Number.isFinite(beforeUptime) && beforeUptime >= 0;
+  if (hasBefore && afterUptime < beforeUptime) {
+    throw new Error(`:36812 \`acp-service\` restarted unexpectedly: uptime regressed from ${beforeUptime}s to ${afterUptime}s`);
+  }
+  return {
+    ok: true,
+    serviceUrl,
+    beforeUptime,
+    afterUptime,
+    deltaSeconds: hasBefore ? afterUptime - beforeUptime : null,
+  };
+}
+
 export function parseCliArgs(argv) {
   const [command, ...args] = argv, options = {};
   const allowed = COMMAND_FLAGS[command];
-  assert.ok(allowed, 'Use capture, stage, verify, verify-release, activate, deploy, sync-desktop, verify-live-css or rollback');
+  assert.ok(allowed, 'Use capture, stage, verify, verify-release, activate, deploy, sync-desktop, verify-live-css, check-drain, check-acp-uptime or rollback');
   for (let i = 0; i < args.length; ) {
     const token = args[i];
     assert.ok(token.startsWith('--') && token.length > 2, `Expected --flag, got ${token}`);
@@ -584,6 +683,20 @@ async function main() {
   }
   else if (command === 'verify-live-css') {
     result = await verifyLiveCssSync({ ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}), ...(options.desktopUrl ? { desktopUrl: options.desktopUrl } : {}) });
+  }
+  else if (command === 'check-drain') {
+    result = await checkGatewayDrain({ ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}) });
+    console.log(JSON.stringify(result, null, 2));
+    // --strict turns a not-drained observation into a non-zero exit (JSON still printed first).
+    if (options.strict && !result.drained) process.exitCode = 1;
+    return;
+  }
+  else if (command === 'check-acp-uptime') {
+    const parsedBefore = options.beforeUptime === undefined ? undefined : Number(options.beforeUptime);
+    const beforeUptime = Number.isFinite(parsedBefore) ? parsedBefore : undefined;
+    result = await assertServiceUptimePreserved({ ...(options.serviceUrl ? { serviceUrl: options.serviceUrl } : {}), ...(beforeUptime !== undefined ? { beforeUptime } : {}) });
+    console.log(JSON.stringify(result, null, 2));
+    return;
   }
   else if (command === 'rollback') { required(['receiptPath']); result = rollbackActivation(options.receiptPath); }
   // Inventories can be large; the saved manifest is authoritative.

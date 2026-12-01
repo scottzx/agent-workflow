@@ -40,6 +40,7 @@ function printServeHelp(binName: string) {
   --no-report             不向本机 node agent (36908) 报备
   --log-dir <dir>         启用按天日志轮转的目录（也可用 ACP_LOG_DIR）
   --log-retain-days <n>   日志保留天数，到期自动清理（默认: 30，也可用 ACP_LOG_RETAIN_DAYS）
+  --log-max-bytes <bytes> 单个日志文件体积上限，超出即当日分片（默认: 50MiB=52428800，0 关闭；也可用 ACP_LOG_MAX_BYTES）
   -h, --help              显示帮助信息
 `);
 }
@@ -82,6 +83,9 @@ function printUnifiedHelp(binName: string) {
   --skill <action>                        List, show, export or install bundled agent skills
   --port, -p <n>                          Server listen port (for serve, default: 36812)
   --host <ip>                             Server bind IP (for serve, default: 0.0.0.0)
+  --log-dir <dir>                         Enable daily log rotation into <dir> (or ACP_LOG_DIR)
+  --log-retain-days <n>                   Log retention days (default: 30, or ACP_LOG_RETAIN_DAYS)
+  --log-max-bytes <bytes>                 Per-file byte cap, splits same-day fragments (default: 50MiB, 0 disables; or ACP_LOG_MAX_BYTES)
   --no-report                             Do not report to local dreammate-node (36908)`;
 
   help = help.replace(/^Options:/m, serverOptions);
@@ -119,6 +123,7 @@ function parseServerArgs(args: string[]): {
   report?: boolean;
   logDir?: string;
   logRetainDays?: number;
+  logMaxBytes?: number;
 } {
   const options: {
     port?: number;
@@ -126,6 +131,7 @@ function parseServerArgs(args: string[]): {
     report?: boolean;
     logDir?: string;
     logRetainDays?: number;
+    logMaxBytes?: number;
   } = {};
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -141,6 +147,9 @@ function parseServerArgs(args: string[]): {
     } else if (arg === '--log-retain-days') {
       const val = args[++i];
       if (val) options.logRetainDays = Number.parseInt(val, 10);
+    } else if (arg === '--log-max-bytes') {
+      const val = args[++i];
+      if (val !== undefined && val !== '') options.logMaxBytes = Number.parseInt(val, 10);
     }
   }
   return options;
@@ -152,7 +161,9 @@ async function runServer(options: {
   report?: boolean;
   logDir?: string;
   logRetainDays?: number;
+  logMaxBytes?: number;
 }) {
+  const DEFAULT_LOG_MAX_BYTES = 50 * 1024 * 1024;
   const logDir = options.logDir?.trim() || process.env.ACP_LOG_DIR?.trim();
   const envRetainRaw = process.env.ACP_LOG_RETAIN_DAYS?.trim();
   const envRetain = envRetainRaw ? Number.parseInt(envRetainRaw, 10) : undefined;
@@ -160,8 +171,17 @@ async function runServer(options: {
 
   let logRotation: { closeSync: () => void; close: () => Promise<void> } | undefined;
   if (logDir) {
+    const envMaxRaw = process.env.ACP_LOG_MAX_BYTES?.trim();
+    const envMax = envMaxRaw !== undefined && envMaxRaw !== '' ? Number.parseInt(envMaxRaw, 10) : undefined;
+    // Default 50 MiB per file; only when logDir is enabled. An explicit 0 (flag or env) disables
+    // byte-splitting and keeps pure daily rotation.
+    const maxBytes = Number.isFinite(options.logMaxBytes)
+      ? options.logMaxBytes
+      : Number.isFinite(envMax)
+        ? envMax
+        : DEFAULT_LOG_MAX_BYTES;
     const { installDailyLogRotation } = await import('../src/log-rotation.js');
-    logRotation = installDailyLogRotation({ logDir, retainDays });
+    logRotation = installDailyLogRotation({ logDir, retainDays, maxBytes });
     process.once('exit', () => {
       logRotation?.closeSync();
     });

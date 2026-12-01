@@ -8,7 +8,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateStage, fileInventory, inventoryHash, parseCliArgs, resolveReleaseTarball, rollbackActivation, sha256, sourceFiles, stageRelease, syncDesktopProfile, verifyDependencies, verifyInstalledPackage, verifyLiveCssSync, verifyRelease, verifyStage, versionSatisfies } from './local-deployment.mjs';
+import { activateStage, assertRestartTargetAllowed, assertServiceUptimePreserved, checkGatewayDrain, DEFAULT_ACP_SERVICE_URL, DEFAULT_GATEWAY_URL, fileInventory, inventoryHash, parseCliArgs, PROTECTED_DAEMON_LABELS, resolveReleaseTarball, rollbackActivation, sha256, sourceFiles, stageRelease, syncDesktopProfile, verifyDependencies, verifyInstalledPackage, verifyLiveCssSync, verifyRelease, verifyStage, versionSatisfies } from './local-deployment.mjs';
 const sourceManifest = JSON.parse(readFileSync(new URL('../packages/service/package.json', import.meta.url), 'utf8'));
 const save = (path, value) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, value); };
 const saveJSON = (path, value) => save(path, JSON.stringify(value));
@@ -408,4 +408,136 @@ test('verifyLiveCssSync wraps body-phase timeout with endpoint identity and pars
 
   assert.throws(() => parseCliArgs(['deploy', '--env', 'test', '--root', '.', '--gateway-urll', 'http://x']), /Unknown option --gateway-urll/);
   assert.throws(() => parseCliArgs(['deploy', '--env', 'test', '--root', '']), /Expected --root value/);
+});
+
+// --- RCA deploy-drain / uptime-preservation guards (#62) ---
+
+const fetchReturning = (body, status = 200) => async () => ({ status, async json() { return body; } });
+
+test('assertRestartTargetAllowed rejects the shared :36812 acp-service daemon and empty labels, allows gateway labels', () => {
+  assert.deepEqual([...PROTECTED_DAEMON_LABELS], ['com.1agents.acp-service']);
+  for (const label of ['com.1agents.acp-service', 'gui/502/com.1agents.acp-service', '  com.1agents.acp-service  ', '']) {
+    assert.throws(
+      () => assertRestartTargetAllowed(label),
+      /excluded from gateway deployment restarts/,
+      `label=${JSON.stringify(label)} must be rejected`,
+    );
+  }
+  assert.equal(assertRestartTargetAllowed('com.1agents.a2a-gateway'), 'com.1agents.a2a-gateway');
+  assert.equal(assertRestartTargetAllowed('  gui/502/com.1agents.a2a-gateway '), 'gui/502/com.1agents.a2a-gateway');
+});
+
+test('checkGatewayDrain reports drained only when delivery is clean and pending/block counts are zero', async () => {
+  assert.equal(DEFAULT_GATEWAY_URL, 'http://127.0.0.1:36814');
+  const drained = await checkGatewayDrain({
+    gatewayUrl: 'http://gw.test',
+    fetchImpl: fetchReturning({ status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 0 }),
+  });
+  assert.equal(drained.drained, true);
+  assert.deepEqual(drained.reasons, []);
+  assert.equal(drained.pending, 0);
+  assert.equal(drained.blockedTargets, 0);
+  assert.equal(drained.blockedOrigins, 0);
+
+  // `blockedTargets`/`blockedOrigins` absent entirely must not block a drained verdict.
+  const withoutBlocks = await checkGatewayDrain({
+    gatewayUrl: 'http://gw.test',
+    fetchImpl: fetchReturning({ status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } } }),
+  });
+  assert.equal(withoutBlocks.drained, true);
+
+  const cases = [
+    { body: { status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 2 } }, blockedTargets: 0, blockedOrigins: 0 }, match: /pending=2/ },
+    { body: { status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 1, blockedOrigins: 0 }, match: /blockedTargets=1/ },
+    { body: { status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 3 }, match: /blockedOrigins=3/ },
+    { body: { status: 'ok', sessionDelivery: 'degraded', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 0 }, match: /sessionDelivery="degraded"/ },
+    { body: { status: 'down', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 0 }, match: /status="down"/ },
+  ];
+  for (const { body, match } of cases) {
+    const result = await checkGatewayDrain({ gatewayUrl: 'http://gw.test', fetchImpl: fetchReturning(body) });
+    assert.equal(result.drained, false, `expected not drained for ${JSON.stringify(body)}`);
+    assert.ok(result.reasons.some(reason => match.test(reason)), `expected ${match} in ${JSON.stringify(result.reasons)}`);
+    await assert.rejects(
+      () => checkGatewayDrain({ gatewayUrl: 'http://gw.test', fetchImpl: fetchReturning(body), strict: true }),
+      match,
+      'strict mode must throw listing the reasons',
+    );
+  }
+
+  await assert.rejects(
+    () => checkGatewayDrain({ gatewayUrl: 'http://gw.test', fetchImpl: fetchReturning({}, 503) }),
+    /Unexpected HTTP status.*503/,
+  );
+  await assert.rejects(
+    () => checkGatewayDrain({ gatewayUrl: 'http://gw.test', fetchImpl: async () => ({ status: 200, async json() { throw new Error('bad json'); } }) }),
+    /not valid JSON/,
+  );
+});
+
+test('assertServiceUptimePreserved passes on growing uptime and fails closed on regression or invalid health', async () => {
+  const ok = await assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', beforeUptime: 100, fetchImpl: fetchReturning({ status: 'ok', uptime: 160 }) });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.afterUptime, 160);
+  assert.equal(ok.deltaSeconds, 60);
+
+  // Equal uptime is not a regression.
+  const equal = await assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', beforeUptime: 160, fetchImpl: fetchReturning({ status: 'ok', uptime: 160 }) });
+  assert.equal(equal.deltaSeconds, 0);
+
+  await assert.rejects(
+    () => assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', beforeUptime: 500, fetchImpl: fetchReturning({ status: 'ok', uptime: 3 }) }),
+    /restarted unexpectedly: uptime regressed/,
+  );
+  await assert.rejects(
+    () => assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', fetchImpl: fetchReturning({ status: 'ok', uptime: -1 }) }),
+    /invalid uptime/,
+  );
+  await assert.rejects(
+    () => assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', fetchImpl: fetchReturning({ status: 'ok', uptime: 'nope' }) }),
+    /invalid uptime/,
+  );
+  await assert.rejects(
+    () => assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', fetchImpl: fetchReturning({ status: 'down', uptime: 1 }) }),
+    /status is not ok/,
+  );
+  assert.equal(DEFAULT_ACP_SERVICE_URL, 'http://127.0.0.1:36812');
+});
+
+test('CLI check-drain and check-acp-uptime print JSON and set the correct exit codes', async t => {
+  const scriptPath = fileURLToPath(new URL('./local-deployment.mjs', import.meta.url));
+  let gatewayState = { status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 0 };
+  let acpState = { status: 'ok', uptime: 100 };
+  const listen = handler => new Promise(resolve => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${server.address().port}` }));
+  });
+  const serveHealth = state => (req, res) => {
+    if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(state())); }
+    else { res.writeHead(404); res.end('not found'); }
+  };
+  const gw = await listen(serveHealth(() => gatewayState));
+  const acp = await listen(serveHealth(() => acpState));
+  t.after(() => { gw.server.close(); acp.server.close(); });
+
+  const drainOk = await execFileAsync(process.execPath, [scriptPath, 'check-drain', '--gateway-url', gw.url], { encoding: 'utf8' });
+  assert.equal(JSON.parse(drainOk.stdout).drained, true);
+
+  gatewayState = { ...gatewayState, sessionDeliveryStats: { deliveries: { pending: 5 } } };
+  const drainBad = await execFileAsync(process.execPath, [scriptPath, 'check-drain', '--gateway-url', gw.url], { encoding: 'utf8' });
+  assert.equal(JSON.parse(drainBad.stdout).drained, false);
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [scriptPath, 'check-drain', '--gateway-url', gw.url, '--strict'], { encoding: 'utf8' }),
+    err => { assert.equal(err.code, 1); assert.equal(JSON.parse(err.stdout).drained, false); return true; },
+  );
+
+  const uptimeOk = await execFileAsync(process.execPath, [scriptPath, 'check-acp-uptime', '--service-url', acp.url, '--before-uptime', '50'], { encoding: 'utf8' });
+  const uptimeJson = JSON.parse(uptimeOk.stdout);
+  assert.equal(uptimeJson.ok, true);
+  assert.equal(uptimeJson.deltaSeconds, 50);
+
+  acpState = { status: 'ok', uptime: 2 };
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [scriptPath, 'check-acp-uptime', '--service-url', acp.url, '--before-uptime', '500'], { encoding: 'utf8' }),
+    err => { assert.equal(err.code, 1); assert.match(err.stderr, /restarted unexpectedly|regressed/); return true; },
+  );
 });
