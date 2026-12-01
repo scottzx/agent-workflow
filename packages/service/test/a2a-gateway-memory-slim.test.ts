@@ -144,8 +144,8 @@ test('findArchivedJob(): archive parse is cached by mtime+size and refreshed on 
 });
 
 // ④ ---------------------------------------------------------------------------------------------------
-test('ledger archiveCold(): keeps request keys replayable and serves archived job/attempt records read-through', async () => {
-  // Pure ledger: requests must stay replayable, request-referenced jobs stay hot, others move cold.
+test('ledger archiveCold(): a request key no longer pins its terminal job hot, and rides into the archive', async () => {
+  // Pure ledger: a request-referenced terminal job is now eligible to go cold WITH its request key.
   const ledger = new JobLedger(undefined, () => {});
   const withRequest = ledger.prepare({ ...input, clientRequestId: 'keep-ref' });
   ledger.markDispatching(withRequest.attempt.attemptId);
@@ -158,13 +158,20 @@ test('ledger archiveCold(): keeps request keys replayable and serves archived jo
   // archive first and only then drop the hot copies.
   const plan = ledger.planColdArchive(future, {});
   assert.ok(plan.jobIds.includes(withoutRequest.job.jobId), 'an unreferenced terminal job is planned cold');
-  assert.ok(!plan.jobIds.includes(withRequest.job.jobId), 'a request-referenced job stays hot so replay works');
+  assert.ok(plan.jobIds.includes(withRequest.job.jobId), 'a request-referenced terminal job is no longer pinned hot');
+  assert.ok(Object.keys(plan.requests).length >= 1, 'the cold job carries its request record into the archive payload');
   ledger.commitColdArchive(plan.jobIds);
-  assert.ok(Object.keys(ledger.snapshot().requests).length >= 1, 'requests are never deleted');
-  const replay = ledger.replay({ ...input, clientRequestId: 'keep-ref' });
+  assert.deepEqual(ledger.snapshot().requests, {}, 'request keys move cold with their job');
+  assert.throws(() => ledger.get('root', withRequest.job.jobId), /not found/, 'archived job is gone from hot state');
+  // Replay is still idempotent from cold storage (request + job + attempt served by the archive).
+  const cold = new JobLedger(ledger.snapshot(), () => {});
+  cold.setArchivedLedgerSource(() => ({ jobs: plan.jobs, attempts: plan.attempts, events: plan.events, requests: plan.requests }));
+  const replay = cold.replay({ ...input, clientRequestId: 'keep-ref' });
   assert.equal(replay?.idempotent, true);
+  assert.equal(replay?.job.jobId, withRequest.job.jobId);
   assert.equal(replay?.attempt.attemptId, withRequest.attempt.attemptId);
-  assert.throws(() => ledger.get('root', withoutRequest.job.jobId), /not found/, 'archived job is gone from hot state');
+  // Querying an archived job by id still works (served read-only from the archive).
+  assert.equal(cold.get('root', withoutRequest.job.jobId).jobId, withoutRequest.job.jobId);
 
   // Gateway: a cold terminal ledger job is served back by execution_get through the archive.
   const dir = mkdtempSync(path.join(tmpdir(), 'a2a-ledger-archive-'));
@@ -448,6 +455,8 @@ test('S1/S5: a dirty task snapshot is persisted even when observe() is a no-op, 
       internals.update(job, Task.fromJSON({ id: 'task-1', contextId: 'ctx-1', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-01-01T00:00:00.000Z' } }));
       // Second poll: same core facts (observe() is a no-op), but the task bytes changed (new status timestamp).
       internals.update(job, Task.fromJSON({ id: 'task-1', contextId: 'ctx-1', status: { state: 'TASK_STATE_WORKING', timestamp: '2026-01-01T00:05:00.000Z' } }));
+      // A poll-path save is coalesced; force the pending write to disk before asserting what was persisted.
+      gateway.flush();
       const persisted = JSON.parse(readFileSync(stateFile, 'utf8')).jobs.find((value: any) => value.taskId === 'task-1');
       assert.equal(persisted?.task?.status?.timestamp, '2026-01-01T00:05:00.000Z', 'a dirty task snapshot is written even when observe() skipped its ledger write');
       // Entering the terminal state drops the in-memory backoff entry immediately.
