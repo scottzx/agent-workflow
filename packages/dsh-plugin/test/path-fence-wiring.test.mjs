@@ -591,4 +591,51 @@ test('M1/S-A/S-D: ~/.1agents credential leaves refused, shared artifacts space s
     false,
     'isGrantableExtraRoot("/etc/passwd") must be false (canonical /etc subtree)',
   );
+
+  // S-A2: `~/.1agents` itself is an ancestor of the credential leaves, so BOTH layers
+  // must refuse it (previously isGrantableExtraRoot wrongly allowed the whole dir).
+  const agentsRoot = join(homedir(), '.1agents');
+  assert.throws(
+    () => assertSafeExtraRoot(agentsRoot),
+    (error) => error.code === 'PATH_UNSAFE',
+    'assertSafeExtraRoot(~/.1agents) must throw PATH_UNSAFE',
+  );
+  assert.equal(isGrantableExtraRoot(agentsRoot), false, 'isGrantableExtraRoot(~/.1agents) must be false');
+
+  // S-D-2: the shared runtime space `~/.1agents/runtime/<role>` stays grantable through
+  // BOTH layers (only the `.1agents` root and the two credential leaves are refused).
+  const runtimeRole = join(homedir(), '.1agents', 'runtime', 'role-x');
+  assert.doesNotThrow(
+    () => assertSafeExtraRoot(runtimeRole),
+    'assertSafeExtraRoot(~/.1agents/runtime/<role>) must not throw',
+  );
+  assert.equal(isGrantableExtraRoot(runtimeRole), true, 'isGrantableExtraRoot(~/.1agents/runtime/<role>) must be true');
+});
+
+test('S-C-2: a host pathFence service missing getSessionFence warns exactly once about version skew', async (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-a2a-skew-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const workspace = join(base, 'workspace');
+  mkdirSync(workspace);
+
+  const host = createHost();
+  host.ctx.sessionController = installSessionController(host).controller;
+  // A host whose mounted `pathFence` predates `getSessionFence`: it exposes only the
+  // boundary/grant surface, so reused-session fence state cannot be read.
+  host.ctx.pathFence = { setPathBoundary() {}, grantRoot() {} };
+  const session = addSession(host, 'reuse-skew', { cwd: workspace });
+  addAgent(host, session);
+
+  const backend = new DshA2ABackend(host.ctx);
+  const warnings = [];
+  const original = console.warn;
+  console.warn = (...args) => { warnings.push(args.map((value) => String(value)).join(' ')); };
+  try {
+    await backend.prepare({ sessionId: session.id });
+  } finally {
+    console.warn = original;
+  }
+
+  const skewWarnings = warnings.filter((line) => line.includes('version skew'));
+  assert.equal(skewWarnings.length, 1, 'exactly one version-skew warning must be emitted');
 });
