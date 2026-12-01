@@ -394,12 +394,12 @@ CLI callers use the same methods: pipe a JSON parameters object to `acp-service 
 
 ### Storage backend
 
-Since PR-C4 the gateway stores everything in a single **`gateway.sqlite`** by default: the wrapper state (jobs, notices, process requests, deliveries), the execution ledger hot state and the durable `SessionDelivery` queues share one database under `stateDirectory`. On first start the gateway performs a **one-time automatic import** from an existing JSON state directory (`gateway.json`, `gateway-archive.json`, `gateway-archived-requests.json`, `session-delivery.json`, `automation.json`); the source JSON files are left **byte-for-byte read-only** and are never rewritten. Inspect or roll back with the CLI:
+Since PR-C4 the gateway stores everything in a single **`gateway.sqlite`** by default: the wrapper state (jobs, notices, process requests, deliveries), the execution ledger hot state and the durable `SessionDelivery` queues share one database under `stateDirectory`. On first start the gateway performs a **one-time automatic import** from an existing JSON state directory (`gateway.json`, `gateway-archive.json`, `gateway-archived-requests.json`, `session-delivery.json`); the source JSON files are left **byte-for-byte read-only** and are never rewritten. (`automation.json` is not part of that one-time import: it is still read and written independently by `A2AAutomation`.) Inspect or roll back with the CLI:
 
 ```
-acp-service a2a storage verify  --config /absolute/gateway.json
-acp-service a2a storage migrate --config /absolute/gateway.json
-acp-service a2a storage export-json --config /absolute/gateway.json --out /absolute/rollback-dir
+acp-service a2a storage migrate --state-dir /absolute/state-dir [--db /absolute/gateway.sqlite] [--dry-run]
+acp-service a2a storage verify --db /absolute/gateway.sqlite [--state-dir /absolute/state-dir]
+acp-service a2a storage export-json --db /absolute/gateway.sqlite --out-dir /absolute/rollback-dir [--overwrite]
 ```
 
 `export-json` reconstructs the historical JSON files from a database, so an operator can fall back to the JSON backend cleanly.

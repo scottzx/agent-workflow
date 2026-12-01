@@ -48,7 +48,7 @@ test('observe(): an unchanged observation performs zero durable writes', () => {
 test('a failing non-terminal job backs off exponentially in memory and resets on progress', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'a2a-backoff-'));
   let clock = Date.now();
-  const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, pollIntervalMs: 1000, refreshMaxBackoffMs: 8000 }, { now: () => clock });
+  const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 1000, refreshMaxBackoffMs: 8000 }, { now: () => clock });
   try {
     const internals = gateway as any;
     clearInterval(internals.timer);

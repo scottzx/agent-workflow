@@ -1176,6 +1176,9 @@ export class RemoteAgentGateway {
         this.state.reportReviews![attempt.attemptId] = run;
         this.ledger.markDispatching(attempt.attemptId);
         this.ledger.accept(attempt.attemptId, { provider: 'report_review', runId: attempt.attemptId }, { executionStatus: 'working', phase: run.phase });
+        // Persist the freshly created report run now: the ledger write above never routes through save() in
+        // SQLite mode, so without this the run lives only in memory until the first advance() tick.
+        this.save();
         return this.ledgerView(input.originSessionId, job.jobId);
       }
       if (resolved.target.binding.driver === 'ppt_delivery') {
@@ -1189,6 +1192,9 @@ export class RemoteAgentGateway {
         this.state.pptDeliveries.runs[attempt.attemptId] = run;
         this.ledger.markDispatching(attempt.attemptId);
         this.ledger.accept(attempt.attemptId, { provider: 'resident_role', runId: attempt.attemptId }, { executionStatus: 'working', phase: 'preparing' });
+        // Same SQLite gap as report reviews: persist the new delivery run immediately so a crash before the
+        // first advance() tick cannot lose it from `ppt_delivery_runs`.
+        this.save();
         return this.ledgerView(input.originSessionId, job.jobId);
       }
       const fields = resolved.input;
@@ -2339,14 +2345,16 @@ export class RemoteAgentGateway {
     }
     if (job.attemptId) {
       const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}) };
-      let persisted = false;
-      if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') { this.ledger.accept(job.attemptId,
-        { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed); persisted = true; }
-      else persisted = this.ledger.observe(job.attemptId, observed).persisted;
-      // The task snapshot may change without any core attempt fact changing (so `observe` skipped its write).
-      // Persist gateway.json here so a restart cannot roll the job back to the pre-poll snapshot.
-      if (dirty && !persisted) this.save();
-    } else if (dirty) this.save();
+      if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
+        { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed);
+      else this.ledger.observe(job.attemptId, observed);
+    }
+    // Persist the wrapper job row whenever it changed. Two independent gaps make an unconditional save necessary:
+    // the task snapshot can change without any core attempt fact changing (so `observe` skipped its write), and in
+    // SQLite mode the ledger delta is written by the backend and never routes through save(), so `a2a_jobs.task`
+    // would otherwise be skipped and a restart could roll the job back to the pre-poll snapshot. A redundant JSON
+    // save() is a coalesced no-op.
+    if (dirty) this.save();
     if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
     try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
   }
@@ -2366,7 +2374,10 @@ export class RemoteAgentGateway {
         return before === signature(job) ? 'unchanged' : 'progress';
       } catch {
         job.stale = true;
-        if (job.attemptId) this.ledger.observe(job.attemptId, { stale: true }); else this.save();
+        if (job.attemptId) this.ledger.observe(job.attemptId, { stale: true });
+        // Always persist: in SQLite mode the ledger write above only touches the ledger tables, so `a2a_jobs` must
+        // still be told that `job.stale === true`, which a restart has to preserve.
+        this.save();
         return 'failed';
       }
     })();

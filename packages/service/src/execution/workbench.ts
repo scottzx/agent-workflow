@@ -341,6 +341,8 @@ function bubbleProcessWait(summaries: Map<string, AcpTaskSummary>, childrenByPar
 export interface WorkbenchIndex {
   jobs: LedgerJob[];
   jobsById: Map<string, LedgerJob>;
+  /** Integer position of each job in `jobs`, so callers can restore global order in O(1) per lookup. */
+  orderById: Map<string, number>;
   visible: Set<string>;
   runsByJobAttempt: Map<string, PptDeliveryRun>;
   runAttempts: Set<string>;
@@ -352,7 +354,6 @@ export interface WorkbenchIndex {
   reviewsByAuthorJob: Map<string, HumanReviewRequest[]>;
   reviewOrder: Map<HumanReviewRequest, number>;
   processRequestsByJob: Map<string, ProcessRequest[]>;
-  reportRunsByJobAttempt: Map<string, ReportReviewRun>;
 }
 function attemptKey(jobId: string, attemptId: string): string { return `${jobId}\u0000${attemptId}`; }
 function pushInto<K, V>(map: Map<K, V[]>, key: K, value: V): void {
@@ -365,6 +366,7 @@ export function indexWorkbenchSource(source: WorkbenchSource): WorkbenchIndex {
   const allowed = source.allowedOrigins ? new Set(source.allowedOrigins) : undefined;
   const jobs = Object.values(ledger.jobs).filter(job => !allowed || allowed.has(job.originSessionId));
   const jobsById = new Map(jobs.map(job => [job.jobId, job]));
+  const orderById = new Map(jobs.map((job, order) => [job.jobId, order]));
   const visible = new Set(jobs.map(job => job.jobId));
   const runsByJobAttempt = new Map<string, PptDeliveryRun>();
   const runAttempts = new Set<string>();
@@ -391,13 +393,8 @@ export function indexWorkbenchSource(source: WorkbenchSource): WorkbenchIndex {
   });
   const processRequestsByJob = new Map<string, ProcessRequest[]>();
   for (const request of source.processRequests ?? []) pushInto(processRequestsByJob, request.jobId, request);
-  const reportRunsByJobAttempt = new Map<string, ReportReviewRun>();
-  for (const report of source.reportRuns ?? []) {
-    const key = attemptKey(report.jobId, report.attemptId);
-    if (!reportRunsByJobAttempt.has(key)) reportRunsByJobAttempt.set(key, report);
-  }
-  return { jobs, jobsById, visible, runsByJobAttempt, runAttempts, attemptsByJob, eventsByJob, childrenByParent,
-    handoffsByFromJob, reviewsByJob, reviewsByAuthorJob, reviewOrder, processRequestsByJob, reportRunsByJobAttempt };
+  return { jobs, jobsById, orderById, visible, runsByJobAttempt, runAttempts, attemptsByJob, eventsByJob, childrenByParent,
+    handoffsByFromJob, reviewsByJob, reviewsByAuthorJob, reviewOrder, processRequestsByJob };
 }
 /** Reviews this job owns directly or authored for a visible child, in the original source order. */
 function ownReviewsFor(index: WorkbenchIndex, jobId: string, visible: ReadonlySet<string>): HumanReviewRequest[] {
@@ -466,7 +463,11 @@ function buildTaskDetail(job: LedgerJob, ctx: DetailContext): AcpTaskDetail {
   const children = rawChildren.filter(child => child.parentJobRef?.sourceId === ledger.sourceId).map(child => summaries.get(child.jobId)!);
   const dependencies: WorkbenchDependency[] = children.map(child => ({ from: job.jobId, to: child.jobId, kind: 'parent', label: '子任务', parentAttemptId: child.parentAttemptId }));
   if (job.parentJobRef?.sourceId === ledger.sourceId && visible.has(job.parentJobRef.jobId)) dependencies.unshift({ from: job.parentJobRef.jobId, to: job.jobId, kind: 'parent', label: '子任务', parentAttemptId: job.parentAttemptId });
-  for (const related of [job, ...rawChildren]) {
+  // `replaces` edges must appear in the same global job order as the base snapshot, even if a child happens to
+  // sit before its parent in the ledger's insertion order. Sorting by the recorded integer position restores the
+  // exact subsequence of index.jobs while keeping the scan at O(deg).
+  const relatedOrder = (value: LedgerJob) => index.orderById.get(value.jobId) ?? Number.MAX_SAFE_INTEGER;
+  for (const related of [job, ...rawChildren].sort((a, b) => relatedOrder(a) - relatedOrder(b))) {
     if (related.replacesJobRef?.sourceId === ledger.sourceId && visible.has(related.replacesJobRef.jobId)) dependencies.push({ from: related.replacesJobRef.jobId, to: related.jobId, kind: 'replaces', label: '接替执行' });
   }
   // Parent refs are not handoff order. A handoff edge exists only after one was proposed, accepted or taken.
@@ -578,7 +579,9 @@ export function listWorkbenchAgents(snapshot: WorkbenchSnapshot, catalog: { draf
 }
 /** Same output as `listWorkbenchAgents(workbenchSnapshot(source), ...)` without building a snapshot. */
 export function listWorkbenchAgentsFromSource(source: WorkbenchSource, catalog: { drafts: readonly AgentDraft[]; releases: readonly AgentRelease[] }, residents: readonly ResidentAgentRef[] = []): { developing: WorkbenchAgentRow[]; published: WorkbenchAgentRow[] } {
-  return listWorkbenchAgents({ sourceId: source.ledger.sourceId, tasks: projectWorkbenchSummaries(source), details: {} }, catalog, residents);
+  // Build the full index exactly once and reuse it for the summaries; do not index the source twice.
+  const index = indexWorkbenchSource(source);
+  return listWorkbenchAgents({ sourceId: source.ledger.sourceId, tasks: projectSummariesFromIndex(source, index), details: {} }, catalog, residents);
 }
 
 /** The connected tree a job lives in (ancestors + full descendant subtree), so bubbling matches the full snapshot. */
