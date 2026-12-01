@@ -264,7 +264,7 @@ export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'a2a_process_answer',
-    description: '审批或答复 A2A 子任务的过程请求（permission 用 approved/rejected/cancelled；plan 用 approved/rejected/abandoned；question 用 accepted+answers 或 cancelled）。高危操作拒绝并立即终止子任务传 stopTask=true。自动生成幂等 clientRequestId，强制以教练身份（coach）落盘，不冒充页面人类审批。',
+    description: '审批或答复 A2A 子任务的过程请求（permission 用 approved/rejected/cancelled；plan 用 approved/rejected/abandoned；question 用 accepted+answers 或 cancelled）。拒绝有两种模式：① 传 outcome="rejected" 并提供 note="<理由与替代约束>"（不传 stopTask）：只拒绝本次工具调用，并把 note 注入子会话，让子会话据此调整方案继续执行当前任务；② 传 outcome="rejected" 且 stopTask=true：拒绝并立即终止整个子任务（仅在高危或明确要求终止时使用）。自动生成幂等 clientRequestId，强制以教练身份（coach）落盘，不冒充页面人类审批。',
     inputSchema: z.toJSONSchema(processAnswerArgsSchema) as Record<string, unknown>,
   },
   {

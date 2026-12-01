@@ -7,7 +7,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { roleSkillProfileSchema } from '../src/roles/skills.js';
 import { deliveryInstructions } from '../src/a2a/job-directory.js';
-import { AGENTS_LOCAL_GENERATED_HEADER, projectRoleToWorktree, readRoleRules, validateSkillFrontmatter } from '../src/roles/index.js';
+import { AGENTS_LOCAL_GENERATED_HEADER, agentsLocalGeneratedHeader, projectRoleToWorktree, readRoleRules, validateSkillFrontmatter } from '../src/roles/index.js';
 import { loadChecklist } from '../src/rsi/checklist.js';
 import { loadWorkflow, runRoundDag } from '../src/rsi/engine.js';
 import { createLearningsLookupHandler, type LearningsLookupReport } from '../src/rsi/learnings-lookup.js';
@@ -86,9 +86,15 @@ test('the tracked pr-delivery role matches the schema, workflow, checklist and s
   const workflow = await loadWorkflow(roleDir);
   assert.equal(workflow.schemaVersion, 1);
   assert.equal(workflow.entry, 'implement');
-  assert.deepEqual(workflow.nodes.map(node => node.id), ['learnings_lookup', 'implement', 'l1_gate', 'draft_pr', 'cross_model_cr', 'ready_for_human']);
+  assert.deepEqual(workflow.nodes.map(node => node.id), ['learnings_lookup', 'implement', 'l1_gate', 'draft_pr', 'cross_model_cr', 'rubric_observe', 'ready_for_human']);
   assert.deepEqual(workflow.nodes.find(node => node.id === 'implement')?.dependsOn, ['learnings_lookup']);
   assert.equal(workflow.nodes.find(node => node.id === 'learnings_lookup')?.type, 'learnings_lookup');
+  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.type, 'qa_rubric_observe');
+  assert.deepEqual(workflow.nodes.find(node => node.id === 'rubric_observe')?.dependsOn, ['cross_model_cr']);
+  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.when, 'cr_passed');
+  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.continueSessionFrom, 'cross_model_cr');
+  assert.deepEqual(workflow.nodes.find(node => node.id === 'ready_for_human')?.dependsOn, ['cross_model_cr'],
+    'observe-only rubric_observe must never gate the human acceptance node');
   assert.equal(workflow.cycles.programBounce.when, 'block_failed');
   assert.equal(workflow.cycles.programBounce.from, 'l1_gate');
   assert.equal(workflow.cycles.qaRevise.when, 'verdict_revise');
@@ -606,7 +612,8 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
       implement: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
       l1_gate: async ctx => { calls.push(ctx.node.id); return { results: [{ itemId: 'l1_deterministic', pass: true, evidence: [] }] }; },
       draft_pr: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
-      cross_model_cr: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
+      cross_model_cr: async ctx => { calls.push(ctx.node.id); return { status: 'completed', crStage1Passed: true }; },
+      rubric_observe: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
       ready_for_human: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
     },
   });
@@ -633,7 +640,8 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
       implement: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
       l1_gate: async ctx => { trialCalls.push(ctx.node.id); return { results: [{ itemId: 'l1_deterministic', pass: true, evidence: [] }] }; },
       draft_pr: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
-      cross_model_cr: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
+      cross_model_cr: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed', crStage1Passed: true }; },
+      rubric_observe: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
       ready_for_human: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
     },
   });
@@ -652,11 +660,56 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
       implement: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
       l1_gate: async ctx => { formalCalls.push(ctx.node.id); return { results: [{ itemId: 'l1_deterministic', pass: true, evidence: [] }] }; },
       draft_pr: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
-      cross_model_cr: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
+      cross_model_cr: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed', crStage1Passed: true }; },
+      rubric_observe: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
       ready_for_human: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
     },
   });
   assert.equal(formalFail.blocked, true, 'formal enforceObserveAsBlock must block on learnings_lookup failure');
   assert.equal(formalCalls.includes('implement'), false, 'implement must be skipped when formal learnings_lookup fails');
   assert.equal(formalFail.records.find(r => r.nodeId === 'implement')?.status, 'skipped');
+});
+
+test('projectRoleToWorktree parameterizes AGENTS.local header by roleId for non-pr-delivery roles', async t => {
+  const { parent, worktree } = await initRepo();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+
+  const customRoleDir = join(parent, 'custom-role');
+  const skillDir = join(customRoleDir, 'skills', 'mac-storage-slim');
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(join(customRoleDir, 'profile.json'), JSON.stringify({
+    id: 'mac-storage-slim',
+    version: '0.1.0-trial',
+    instructionsPath: 'ROLE.md',
+    skills: [{ key: 'mac-storage-slim', name: 'mac-storage-slim' }],
+    entrySkill: 'mac-storage-slim',
+  }));
+  await writeFile(join(customRoleDir, 'ROLE.md'), '# Mac Storage Slim\n');
+  await writeFile(join(skillDir, 'SKILL.md'), '---\nname: mac-storage-slim\ndescription: Read-only Mac storage audit.\n---\n# Guide\n');
+
+  // A template carrying pr-delivery's header must be rejected for another roleId.
+  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${AGENTS_LOCAL_GENERATED_HEADER}\n\nwrong header\n`);
+  await assert.rejects(
+    projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree }),
+    /auto-generated header/,
+  );
+
+  // Using agentsLocalGeneratedHeader(roleId) succeeds and allows idempotent re-projection.
+  const expectedHeader = agentsLocalGeneratedHeader('mac-storage-slim');
+  assert.equal(expectedHeader, '<!-- AUTO-GENERATED FROM .1agents/roles/mac-storage-slim — DO NOT EDIT -->');
+  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${expectedHeader}\n\n# Mac Storage Slim Local Rules\n`);
+  const projected = await projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree });
+  assert.equal(projected.roleId, 'mac-storage-slim');
+  assert.equal((await readFile(join(worktree, 'AGENTS.local.md'), 'utf8')).split(/\r?\n/, 1)[0], expectedHeader);
+
+  // Re-projection succeeds while handwritten AGENTS.local.md is still refused.
+  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${expectedHeader}\n\n# Updated\n`);
+  await projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree });
+  assert.match(await readFile(join(worktree, 'AGENTS.local.md'), 'utf8'), /# Updated/);
+
+  await writeFile(join(worktree, 'AGENTS.local.md'), '# Handwritten\n');
+  await assert.rejects(
+    projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree }),
+    /handwritten AGENTS\.local\.md/,
+  );
 });

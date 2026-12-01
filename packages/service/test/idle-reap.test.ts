@@ -127,12 +127,12 @@ test('acp-service idle reclamation, pressure eviction, and background-task prote
     await waitUntil(async () => (await governor.snapshot('process')).used === 0, 5000);
   });
 
-  await t.test('evicts eligible idle session on demand when capacity is full so new user and A2A sessions do not block, and evicted session resumes via session/load', async () => {
+  await t.test('reserves interactive headroom, evicts the oldest idle session at the hard limit, and resumes it via session/load', async () => {
     process.env.ACP_IDLE_SESSION_TTL_MS = '60000';
     process.env.ACP_IDLE_JOB_TTL_MS = '60000';
     process.env.ACP_PRESSURE_EVICT_GRACE_MS = '40';
 
-    // 1. User session A occupies the only slot (softLimit=1) and completes a turn.
+    // 1. User session A opens (interactive) and occupies the soft slot.
     const clientA = await openAcpClient(address.port, webSocketStream);
     const sessionA = (await clientA.rpc.request('session/new', {
       cwd: directory,
@@ -146,7 +146,7 @@ test('acp-service idle reclamation, pressure eviction, and background-task prote
     assert.equal(turnA.stopReason, 'end_turn');
     await delay(70);
 
-    // 2. User session B arrives while TTL (60s) has not expired; pressure eviction immediately reclaims A.
+    // 2. User session B uses the reserved hard - soft headroom; A is NOT evicted while a slot remains.
     const clientB = await openAcpClient(address.port, webSocketStream);
     const sessionB = (await clientB.rpc.request('session/new', {
       cwd: directory,
@@ -154,24 +154,25 @@ test('acp-service idle reclamation, pressure eviction, and background-task prote
       _meta: { '1agents': { capacityId: 'user-session-b' } },
     }) as { sessionId: string }).sessionId;
     assert.equal(bridge.activeSessions.has(sessionB), true);
-    assert.equal(bridge.activeSessions.has(sessionA), false);
-    await waitUntil(() => clientA.closedEvents.some(e => e.sessionId === sessionA && e.reason === 'capacity_evicted'), 3000);
-    await waitUntil(() => clientA.ws.readyState === WebSocket.CLOSED, 3000);
+    assert.equal(bridge.activeSessions.has(sessionA), true, 'the reserved headroom lets both user sessions stay live');
+    assert.equal((await governor.snapshot('process')).used, 2);
 
-    // 3. After grace window, an A2A job session C arrives; pressure eviction reclaims B instead of returning CAPACITY_PENDING.
+    // 3. A third session at the hard limit evicts the oldest idle session (A) on demand, then starts.
     await delay(70);
     const clientC = await openAcpClient(address.port, webSocketStream);
     const sessionC = (await clientC.rpc.request('session/new', {
       cwd: directory,
       mcpServers: [],
-      _meta: { '1agents': { capacityId: 'a2a-job-c' } },
+      _meta: { '1agents': { capacityId: 'user-session-c' } },
     }) as { sessionId: string }).sessionId;
     assert.equal(bridge.activeSessions.has(sessionC), true);
-    assert.equal(bridge.activeSessions.has(sessionB), false);
-    assert.equal(bridge.activeSessions.get(sessionC)?.origin, 'job');
-    await waitUntil(() => clientB.closedEvents.some(e => e.sessionId === sessionB && e.reason === 'capacity_evicted'), 3000);
+    assert.equal(bridge.activeSessions.has(sessionA), false, 'the oldest idle session is evicted for the newcomer');
+    assert.equal(bridge.activeSessions.has(sessionB), true);
+    assert.equal(bridge.activeSessions.get(sessionC)?.origin, 'user-opened');
+    await waitUntil(() => clientA.closedEvents.some(e => e.sessionId === sessionA && e.reason === 'capacity_evicted'), 3000);
+    await waitUntil(() => clientA.ws.readyState === WebSocket.CLOSED, 3000);
 
-    // 4. Evicted session A seamlessly resumes via session/load (evicting now-idle C).
+    // 4. Evicted session A seamlessly resumes via session/load (evicting the next-oldest idle session).
     await delay(70);
     const clientA2 = await openAcpClient(address.port, webSocketStream);
     await clientA2.rpc.request('session/load', {

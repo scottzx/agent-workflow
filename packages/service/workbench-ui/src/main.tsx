@@ -383,7 +383,7 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                                                 )}
                                                 {task.pendingProcessRequestId && (
                                                     <button type="button" class="acp-link" onClick={() => open(task)}>
-                                                        {text('回答过程请求', 'Answer request')}
+                                                        {text('处理执行求助', 'Handle request')}
                                                     </button>
                                                 )}
                                                 {!task.pendingReviewId && !task.pendingProcessRequestId && (
@@ -426,7 +426,7 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                                             {task.pendingReviewId
                                                 ? text('查看并确认', 'Review content')
                                                 : task.pendingProcessRequestId
-                                                  ? text('回答过程请求', 'Answer request')
+                                                  ? text('处理执行求助', 'Handle request')
                                                   : progressExcerpt(task.progressSummary)}
                                         </span>
                                         <time class="acp-task-updated acp-nums">{date(task.updatedAt)}</time>

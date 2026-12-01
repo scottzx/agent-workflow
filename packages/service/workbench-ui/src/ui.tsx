@@ -1,13 +1,15 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { AcpExecution, AcpTaskSummary } from './types';
+import { stageLabel as formatStageLabel } from './glossary';
 import { acpTaskHash, executionLabels, executionServiceLabels, parseAcpTaskHash, type AcpTaskRoute } from './model';
 
 export const language = navigator.language?.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 export const text = (zh: string, en: string) => (language === 'zh-CN' ? zh : en);
 export const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 export const title = (task: AcpTaskSummary) => task.title || task.jobId;
-export const channelLabel = (channel?: string) =>
-    channel === 'trial' ? text('试跑', 'Trial') : channel === 'formal' ? text('正式', 'Formal') : text('临时', 'Temporary');
+export const stageLabel = (stage?: string) => formatStageLabel(stage, language);
+/** Backwards-compatible alias for `stageLabel`. */
+export const channelLabel = stageLabel;
 
 /** The hash keeps task and review ids out of the request path the gateway logs. */
 export function useRoute(): AcpTaskRoute {
@@ -70,13 +72,13 @@ export function eventLabel(type: string): string {
         'attempt.result_updated': ['执行结果更新', 'Result updated'],
         'attempt.observation_conflict': ['状态观测冲突', 'Conflicting status observation'],
         'attempt.cancellation_requested': ['已请求取消', 'Cancellation requested'],
-        'human_review.comment': ['人工审核：已留言', 'Review: comment added'],
-        'human_review.approve': ['人工审核：已通过', 'Review: approved'],
-        'human_review.changes_requested': ['人工审核：要求修改', 'Review: changes requested'],
-        'human_review.cancel': ['人工审核：已取消任务', 'Review: task canceled'],
-        'process.opened': ['过程请求：等待处理', 'Process request opened'],
-        'process.answered': ['过程请求：已处理', 'Process request answered'],
-        'process.expired': ['过程请求：已过期', 'Process request expired'],
+        'human_review.comment': ['人工关口：已留言', 'Human gate: comment added'],
+        'human_review.approve': ['人工关口：已通过', 'Human gate: approved'],
+        'human_review.changes_requested': ['人工关口：要求修改', 'Human gate: changes requested'],
+        'human_review.cancel': ['人工关口：已取消任务', 'Human gate: task canceled'],
+        'process.opened': ['执行求助：等待处理', 'Runtime request opened'],
+        'process.answered': ['执行求助：已处理', 'Runtime request answered'],
+        'process.expired': ['执行求助：已过期', 'Runtime request expired'],
     };
     const label = labels[type];
     return label ? text(...label) : type;
@@ -88,12 +90,12 @@ export function phaseLabel(value: string): string {
         file_check: ['报告文件检查', 'Report file check'],
         summary: ['文稿生成', 'Writing'],
         project_script: ['文稿生成', 'Writing'],
-        human_review: ['人工审核', 'Human review'],
+        human_review: ['人工关口', 'Human gate'],
         human_resume: ['续跑处理', 'Resuming workflow'],
-        awaiting_human: ['人工审核', 'Human review'],
+        awaiting_human: ['人工关口', 'Human gate'],
         make: ['设计制作', 'Production'],
         ppt_production: ['设计制作', 'Production'],
-        validate: ['机器校验', 'Validation'],
+        validate: ['脚本关口', 'Script gate'],
         review: ['独立验收', 'Independent review'],
         independent_review: ['独立验收', 'Independent review'],
         finished: ['交付完成', 'Delivered'],

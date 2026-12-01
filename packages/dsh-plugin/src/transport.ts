@@ -61,7 +61,16 @@ export async function connect(endpoint: string, handlers: Handlers, signal: Abor
     }, { cancellationSignal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) });
     if (initialized.protocolVersion !== 1 || !initialized.agentCapabilities?._meta?.['1agents']) throw new Error('Requires acp-service 0.2 with 1agents turn recovery');
     const supportsResume = Boolean(initialized.agentCapabilities?.sessionCapabilities?.resume);
-    return { rpc: connection.agent, ws, supportsResume, close: () => ws.close(), closed: connection.closed };
+    // The raw initialize response is not schema-defaulted here, so `mcpCapabilities` is present only if the agent
+    // advertised it. Keep just the booleans we route on; anything unadvertised stays `undefined`.
+    const mcp = initialized.agentCapabilities?.mcpCapabilities;
+    const mcpCapabilities = mcp
+      ? {
+        ...(typeof mcp.http === 'boolean' ? { http: mcp.http } : {}),
+        ...(typeof mcp.sse === 'boolean' ? { sse: mcp.sse } : {}),
+      }
+      : undefined;
+    return { rpc: connection.agent, ws, supportsResume, mcpCapabilities, close: () => ws.close(), closed: connection.closed };
   } catch (error) { ws.terminate(); throw error; }
   finally { signal.removeEventListener('abort', abort); }
 }

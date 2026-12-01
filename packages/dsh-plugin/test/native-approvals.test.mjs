@@ -1,9 +1,28 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { bindA2AExecution, unbindA2AExecution } from '@1agents/acp-service/a2a';
 import { registerNativeApprovals } from '../dist/native-approvals.js';
 
 const execution = { jobId: 'job-native', attemptId: 'attempt-native' };
+
+/** The request id `registerNativeApprovals` derives from a call id, matching its hashing exactly. */
+function requestIdFor(callId, toolName = 'bash', reason = 'pip install jsonschema') {
+  return `prc-${createHash('sha256').update(JSON.stringify([execution.jobId, execution.attemptId, 'permission', [callId, toolName, reason]])).digest('hex').slice(0, 32)}`;
+}
+
+/** A child agent with a steer spy, an empty inbox and an empty session event log. */
+function steerableAgent(overrides = {}) {
+  const steered = [];
+  const agent = {
+    id: 'dsh-native',
+    session: { header: { agentPreset: 'standard' }, snapshotEvents: () => [] },
+    inbox: {},
+    steer(message) { steered.push(message); },
+    ...overrides,
+  };
+  return { agent, steered };
+}
 
 /** The registered listener, plus a process-request client whose answer each test sets. */
 function harness(answer = async () => ({ status: 'answered', answer: { outcome: 'approved' } })) {
@@ -110,4 +129,80 @@ test('each call is its own request; identical commands without a call id never s
   assert.equal(ids[0], ids[1], 'the same tool call keeps one record');
   assert.notEqual(ids[2], ids[3]);
   assert.equal(new Set(ids).size, 3);
+});
+
+test('a rejection with a reason steers a 1agents-acp notice into the child, then returns rejected', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const { agent, steered } = steerableAgent();
+  const { ask } = harness(async () => ({ status: 'answered', answer: { outcome: 'rejected', note: '不要删除构建目录，改用打包脚本' } }));
+  assert.equal(await ask({ callId: 'reject-note', agent }), 'rejected');
+  assert.equal(steered.length, 1, 'the rejection reason is delivered exactly once');
+  const message = steered[0];
+  assert.equal(message.role, 'user');
+  assert.equal(message.id, `approval-reject:${requestIdFor('reject-note')}`);
+  assert.equal(message.source.kind, '1agents-acp');
+  assert.equal(message.source.form, 'notice');
+  assert.equal(message.source.rpcId, message.id);
+  const text = message.content.map(block => block.text).join('\n');
+  assert.match(text, /bash/, 'names the rejected tool');
+  assert.match(text, /不要删除构建目录，改用打包脚本/, 'includes the approval reason');
+  assert.match(text, /不要.*重复|调整方案/, 'instructs the agent to adjust');
+  assert.match(message.source.summary, /bash/, 'carries a bounded context summary');
+});
+
+test('steering is idempotent: an already queued or recorded notice is never steered twice', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const { ask } = harness(async () => ({ status: 'answered', answer: { outcome: 'rejected', note: '调整方案后继续' } }));
+  const id = `approval-reject:${requestIdFor('dedupe')}`;
+  const queued = { id, role: 'user', content: [{ type: 'text', text: 'x' }], source: { kind: '1agents-acp', form: 'notice', rpcId: id } };
+
+  {
+    const { agent, steered } = steerableAgent({ inbox: { nextStep: [queued] } });
+    assert.equal(await ask({ callId: 'dedupe', agent }), 'rejected');
+    assert.equal(steered.length, 0, 'deduped via inbox.nextStep');
+  }
+  {
+    const { agent, steered } = steerableAgent({ inbox: { nextTurn: [queued] } });
+    assert.equal(await ask({ callId: 'dedupe', agent }), 'rejected');
+    assert.equal(steered.length, 0, 'deduped via inbox.nextTurn');
+  }
+  {
+    const recorded = { id: 'merged-tail', role: 'user', content: [], source: { kind: '1agents-acp', form: 'notice', rpcIds: [id] } };
+    const { agent, steered } = steerableAgent({ session: { header: { agentPreset: 'standard' }, snapshotEvents: () => [{ type: 'user/message', data: recorded }] } });
+    assert.equal(await ask({ callId: 'dedupe', agent }), 'rejected');
+    assert.equal(steered.length, 0, 'deduped via session snapshotEvents rpcIds');
+  }
+});
+
+test('stopTask, an empty note, and non-rejected outcomes never steer', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const views = [
+    { status: 'answered', answer: { outcome: 'rejected', note: '高危操作', stopTask: true } },
+    { status: 'answered', answer: { outcome: 'rejected' } },
+    { status: 'answered', answer: { outcome: 'rejected', note: '   ' } },
+    { status: 'answered', answer: { outcome: 'approved' } },
+    { status: 'answered', answer: { outcome: 'approved', note: 'ok' } },
+    { status: 'answered', answer: { outcome: 'cancelled' } },
+    { status: 'expired' },
+    { status: 'cancelled' },
+  ];
+  for (const view of views) {
+    const { agent, steered } = steerableAgent();
+    const { ask } = harness(async () => view);
+    await ask({ callId: 'no-steer', agent });
+    assert.equal(steered.length, 0, `no steer for ${JSON.stringify(view)}`);
+  }
+});
+
+test('a missing or throwing steer still returns rejected and never blocks the rejection', async t => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const run = harness(async () => ({ status: 'answered', answer: { outcome: 'rejected', note: '理由' } }));
+  const noSteer = { id: 'dsh-native', session: { header: { agentPreset: 'standard' }, snapshotEvents: () => [] }, inbox: {} };
+  assert.equal(await run.ask({ callId: 'missing-steer', agent: noSteer }), 'rejected');
+  const thrower = { id: 'dsh-native', session: { header: { agentPreset: 'standard' }, snapshotEvents: () => [] }, inbox: {}, steer() { throw new Error('boom'); } };
+  assert.equal(await run.ask({ callId: 'throwing-steer', agent: thrower }), 'rejected');
 });

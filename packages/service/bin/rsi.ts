@@ -5,6 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { addBacklogEntry, formatBacklogText, listBacklogEntries, updateBacklogStatus, type BacklogKind, type BacklogPriority } from '../src/rsi/backlog.js';
 import { calibrateRole, calibrationPath } from '../src/rsi/calibrate.js';
+import {
+  evaluateEvolutionGuard,
+  formatEvolutionGuardText,
+  loadEvolutionGuardState,
+  recordEvolutionAttempt,
+  wakeEvolutionGuard,
+  type EvolutionGuardPolicyInput,
+} from '../src/rsi/evolution-guard.js';
 import { checkGate, writeCrEvalReport } from '../src/rsi/gate.js';
 import { formatLearningsLookupText, lookupLearnings } from '../src/rsi/learnings-lookup.js';
 import { runOutlineCase } from '../src/rsi/outline-run.js';
@@ -36,6 +44,7 @@ const USAGE = `Usage: acp-service rsi run --role DIR --case ID --project REPO [o
        acp-service rsi backlog add --title TEXT --source TEXT --acceptance TEXT [options]
        acp-service rsi backlog list [--status S] [--role-id ID] [--priority P] [--kind K] [--repo DIR] [--json]
        acp-service rsi backlog done --id BL-NNN [--pr N] [--commit SHA] [--note TEXT] [--repo DIR] [--json]
+       acp-service rsi guard <status|record|wake> --role-id ID [--state-dir DIR] [options] [--json]
 
 Runs one case of a product-intro outline role: exports the pinned commit, dispatches the
 executor, runs the role's program checks and sends failures back to the same session.
@@ -133,6 +142,7 @@ export async function runRsiCli(argv: string[]): Promise<void> {
   if (argv[0] === 'eval-cr') return runEvalCr(argv.slice(1));
   if (argv[0] === 'pairwise') return runPairwise(argv.slice(1));
   if (argv[0] === 'backlog') return runBacklog(argv.slice(1));
+  if (argv[0] === 'guard') return runGuard(argv.slice(1));
   if (argv[0] !== 'run') throw new Error('Unknown rsi command; use rsi --help');
   const { values } = parseArgs({ args: argv.slice(1), strict: true, options: {
     role: { type: 'string' }, case: { type: 'string' }, project: { type: 'string' },
@@ -484,4 +494,109 @@ async function runBacklog(argv: string[]): Promise<void> {
     return;
   }
   throw new Error(`Unknown rsi backlog command: ${sub ?? '(missing)'}\n\n${BACKLOG_USAGE}`);
+}
+
+const GUARD_USAGE = `Usage: acp-service rsi guard status --role-id ID [--state-dir DIR] [policy options] [--json]
+       acp-service rsi guard record --role-id ID --gained <true|false> [--tokens-used N] [--run-count N] [--note TEXT] [--state-dir DIR] [policy options] [--json]
+       acp-service rsi guard wake --role-id ID [--reason TEXT] [--state-dir DIR] [policy options] [--json]
+
+Policy options (every guard command):
+  --max-no-gain-streak N   连续无收益次数阈值（默认 3）
+  --backoff-days LIST      指数退避天数阶梯，逗号分隔（默认 1,3,7,14）
+  --daily-token-limit N    单 UTC 自然日自动进化 token 上限
+  --monthly-token-limit N  单 UTC 自然月自动进化 token 上限
+  --daily-run-limit N      单 UTC 自然日自动进化运行次数上限
+  --monthly-run-limit N    单 UTC 自然月自动进化运行次数上限`;
+
+const GUARD_DEFAULT_STATE_DIR = '.1agents/runtime/rsi/evolution-guard';
+
+/** Build a partial guard policy from the CLI flags; the schema fills defaults for whatever is omitted. */
+function guardPolicyFromValues(values: Record<string, unknown>): EvolutionGuardPolicyInput {
+  const policy: EvolutionGuardPolicyInput = {};
+  const toNumber = (value: unknown): number | undefined => (value === undefined ? undefined : Number(value));
+
+  const maxNoGainStreak = toNumber(values['max-no-gain-streak']);
+  if (maxNoGainStreak !== undefined) policy.maxNoGainStreak = maxNoGainStreak;
+  if (values['backoff-days'] !== undefined) {
+    const rungs = String(values['backoff-days']).split(',').map(part => Number(part.trim())).filter(value => !Number.isNaN(value));
+    policy.backoffDays = rungs;
+  }
+  const dailyTokenLimit = toNumber(values['daily-token-limit']);
+  if (dailyTokenLimit !== undefined) policy.dailyTokenLimit = dailyTokenLimit;
+  const monthlyTokenLimit = toNumber(values['monthly-token-limit']);
+  if (monthlyTokenLimit !== undefined) policy.monthlyTokenLimit = monthlyTokenLimit;
+  const dailyRunLimit = toNumber(values['daily-run-limit']);
+  if (dailyRunLimit !== undefined) policy.dailyRunLimit = dailyRunLimit;
+  const monthlyRunLimit = toNumber(values['monthly-run-limit']);
+  if (monthlyRunLimit !== undefined) policy.monthlyRunLimit = monthlyRunLimit;
+  return policy;
+}
+
+async function runGuard(argv: string[]): Promise<void> {
+  const sub = argv[0];
+  const rest = argv.slice(1);
+
+  const commonOptions = {
+    'role-id': { type: 'string' as const },
+    'state-dir': { type: 'string' as const, default: GUARD_DEFAULT_STATE_DIR },
+    'max-no-gain-streak': { type: 'string' as const },
+    'backoff-days': { type: 'string' as const },
+    'daily-token-limit': { type: 'string' as const },
+    'monthly-token-limit': { type: 'string' as const },
+    'daily-run-limit': { type: 'string' as const },
+    'monthly-run-limit': { type: 'string' as const },
+    json: { type: 'boolean' as const, default: false },
+  };
+
+  if (sub === 'status') {
+    const { values } = parseArgs({ args: rest, strict: true, options: commonOptions });
+    if (!values['role-id']?.trim()) throw new Error(`--role-id is required\n\n${GUARD_USAGE}`);
+    const stateDir = resolve(values['state-dir']!);
+    const state = await loadEvolutionGuardState(stateDir, values['role-id']!);
+    const evaluation = evaluateEvolutionGuard(state, guardPolicyFromValues(values as Record<string, unknown>));
+    if (values.json) console.log(JSON.stringify({ state, evaluation }, null, 2));
+    else console.log(`角色 ${state.roleId}：${formatEvolutionGuardText(evaluation)}`);
+    return;
+  }
+
+  if (sub === 'record') {
+    const { values } = parseArgs({ args: rest, strict: true, options: {
+      ...commonOptions,
+      gained: { type: 'string' as const },
+      'tokens-used': { type: 'string' as const, default: '0' },
+      'run-count': { type: 'string' as const, default: '1' },
+      note: { type: 'string' as const },
+    } });
+    if (!values['role-id']?.trim()) throw new Error(`--role-id is required\n\n${GUARD_USAGE}`);
+    const gainedRaw = values.gained?.trim().toLowerCase();
+    if (gainedRaw !== 'true' && gainedRaw !== 'false') throw new Error(`--gained <true|false> is required\n\n${GUARD_USAGE}`);
+    const stateDir = resolve(values['state-dir']!);
+    const policy = guardPolicyFromValues(values as Record<string, unknown>);
+    const state = await recordEvolutionAttempt({
+      stateDir,
+      roleId: values['role-id']!,
+      gained: gainedRaw === 'true',
+      tokensUsed: Number(values['tokens-used']),
+      runCount: Number(values['run-count']),
+      ...(values.note ? { note: values.note } : {}),
+      policy,
+    });
+    const evaluation = evaluateEvolutionGuard(state, policy);
+    if (values.json) console.log(JSON.stringify({ state, evaluation }, null, 2));
+    else console.log(`角色 ${state.roleId}：已记录一次${gainedRaw === 'true' ? '有收益' : '无收益'}尝试。${formatEvolutionGuardText(evaluation)}`);
+    return;
+  }
+
+  if (sub === 'wake') {
+    const { values } = parseArgs({ args: rest, strict: true, options: { ...commonOptions, reason: { type: 'string' as const } } });
+    if (!values['role-id']?.trim()) throw new Error(`--role-id is required\n\n${GUARD_USAGE}`);
+    const stateDir = resolve(values['state-dir']!);
+    const state = await wakeEvolutionGuard({ stateDir, roleId: values['role-id']!, ...(values.reason ? { reason: values.reason } : {}) });
+    const evaluation = evaluateEvolutionGuard(state, guardPolicyFromValues(values as Record<string, unknown>));
+    if (values.json) console.log(JSON.stringify({ state, evaluation }, null, 2));
+    else console.log(`角色 ${state.roleId}：已人工唤醒。${formatEvolutionGuardText(evaluation)}`);
+    return;
+  }
+
+  throw new Error(`Unknown rsi guard command: ${sub ?? '(missing)'}\n\n${GUARD_USAGE}`);
 }

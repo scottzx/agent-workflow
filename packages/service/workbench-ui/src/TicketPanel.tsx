@@ -1,7 +1,8 @@
 import { useState } from 'preact/hooks';
 import { acpTaskService, AcpTaskApiError } from './api';
 import type { AcpTaskDetail, AcpTicket, AcpTicketItem, AcpTicketProposal, AcpWorkflowNode } from './types';
-import { errorText, text } from './ui';
+import { isGovernanceProposalKind, proposalGroupLabel, proposalKindLabel, type ProposalKind } from './glossary';
+import { errorText, language, text } from './ui';
 
 export { TicketLights } from './TicketLights';
 
@@ -23,7 +24,7 @@ export function TicketPanel({ detail, onChanged }: { detail: AcpTaskDetail; onCh
     const [notes, setNotes] = useState<Record<string, string>>({});
     const [busy, setBusy] = useState('');
     const [error, setError] = useState('');
-    if (!ticket) return <p class="acp-muted">{text('这个任务没有任务单。', 'This task has no ticket.')}</p>;
+    if (!ticket) return <p class="acp-muted">{text('这个任务没有质检单。', 'This task has no QA sheet.')}</p>;
     const rounds = [...new Set([ticket.round, ...ticket.items.map(item => item.raisedInRound), ...ticket.history.map(entry => entry.round)])].sort((a, b) => a - b);
     const inRound = (value: number) => round === 'all' || value === round;
     const checks = (ticket.selfChecks ?? []).filter(check => round === 'all' || check.checkedInRound === round || check.state === 'pending');
@@ -37,7 +38,13 @@ export function TicketPanel({ detail, onChanged }: { detail: AcpTaskDetail; onCh
         setBusy(proposal.id);
         setError('');
         try {
-            await acpTaskService.decideProposal(detail.jobId, proposal.id, { state, note });
+            await acpTaskService.decideProposal(detail.jobId, proposal.id, {
+                state,
+                note,
+                /** The card remembers the attempt and round it was opened in; a stale tap is refused. */
+                expectedAttemptId: detail.currentAttemptId,
+                expectedRound: ticket.round,
+            });
             onChanged();
         } catch (err) {
             setError(err instanceof AcpTaskApiError && err.status === 409
@@ -81,14 +88,14 @@ export function TicketPanel({ detail, onChanged }: { detail: AcpTaskDetail; onCh
                 }) : <p class="acp-muted">{text('这一轮没有自检项。', 'No self-checks in this round.')}</p>}
             </section>
             <section class="acp-detail-section">
-                <h3>{text('程序检查', 'Program checks')}</h3>
+                <h3>{text('脚本关口（自动机检）', 'Script gate')}</h3>
                 {program.length ? program.map(item => (
                     <article key={item.id} class={`acp-ticket-card${passedState(item.state) ? ' is-pass' : ''}`}>
                         <header><strong>{item.id}</strong><span class="acp-mode-label">{item.state}</span>{item.severity === 'must' && <span class="acp-mode-label is-locked">{text('必改', 'Must')}</span>}</header>
                         <p>{item.where} · {item.problem}</p>
                         {item.suggestion && <p class="acp-muted">{item.suggestion}</p>}
                     </article>
-                )) : <p class="acp-muted">{text('这一轮没有程序检查意见。', 'No program findings in this round.')}</p>}
+                )) : <p class="acp-muted">{text('这一轮没有脚本关口意见。', 'No script gate findings in this round.')}</p>}
                 <SkippedNodes nodes={detail.workflowRun?.nodes} />
             </section>
             <section class="acp-detail-section">
@@ -112,12 +119,16 @@ export function TicketPanel({ detail, onChanged }: { detail: AcpTaskDetail; onCh
                 {!reviews.length && !qa.length && <p class="acp-muted">{text('还没有质检意见。', 'No QA review yet.')}</p>}
             </section>
             <section class="acp-detail-section">
-                <h3>{text('规范提议', 'Proposals')}</h3>
-                {proposals.length ? proposals.map(proposal => (
+                <h3>{text('规则建议与治理审批', 'Rule suggestions & governance')}</h3>
+                {proposals.length ? proposals.map(proposal => {
+                    const kind = proposal.kind as ProposalKind;
+                    const highRisk = isGovernanceProposalKind(kind) || proposal.kind === 'locked';
+                    return (
                     <article key={proposal.id} class="acp-ticket-card">
                         <header>
                             <strong>{proposal.id}</strong>
-                            <span class={`acp-mode-label${proposal.kind === 'locked' ? ' is-locked' : ''}`}>{proposal.kind}</span>
+                            <span class={`acp-mode-label${highRisk ? ' is-locked' : ''}`}>{proposalGroupLabel(kind, language)}</span>
+                            <span class="acp-mode-label">{proposalKindLabel(kind, language) || proposal.kind}</span>
                             <span class="acp-mode-label">{proposal.state}</span>
                         </header>
                         <p>{proposal.text}</p>
@@ -133,7 +144,8 @@ export function TicketPanel({ detail, onChanged }: { detail: AcpTaskDetail; onCh
                             </div>
                         )}
                     </article>
-                )) : <p class="acp-muted">{text('没有提议。', 'No proposals.')}</p>}
+                    );
+                }) : <p class="acp-muted">{text('没有建议或审批项。', 'No suggestions or approvals.')}</p>}
             </section>
         </div>
     );

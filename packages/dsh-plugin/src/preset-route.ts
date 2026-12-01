@@ -14,7 +14,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session';
 export const ACP_PROVIDER = '1agents-acp';
 
 /** One recorded model choice. */
-export interface ModelSelection { provider: string; model: string }
+export interface ModelSelection { provider: string; model: string; reasoningEffort?: string }
 
 /** The part of an agent that records a model selection. */
 export interface ModelSelectionApi { select(selection: ModelSelection): void }

@@ -160,6 +160,15 @@ const ledgerView = object({
   ...ledgerJobView.properties as Record<string, JsonSchema>,
   attemptId: str, submissionStatus, backendRunRef, phase: str, stale: bool, routing: routingRecord,
   resultSummary: str, artifactLinks: array(opaque), resultDigest: str, resultRevision: str,
+  pendingProcessRequestCount: { type: 'integer', minimum: 0 },
+  pendingApprovalId: nullableStr,
+  pendingProcessRequest: object({
+    requestId: str, jobId: str, attemptId: str, sessionId: str,
+    kind: { type: 'string', enum: ['question', 'plan', 'permission'] },
+    toolTitle: str, toolDetail: str,
+    status: { type: 'string', enum: ['pending', 'answered', 'cancelled', 'expired'] },
+    createdAt: str, deadlineAt: str, updatedAt: str, canAnswer: bool,
+  }, ['requestId', 'jobId', 'attemptId', 'sessionId', 'kind', 'status', 'createdAt', 'deadlineAt', 'updatedAt', 'canAnswer']),
   delegationMirror, remote: str, taskId: str, contextId: str, sessionId: nullableStr, resultMetadata: opaque,
   deliveryProgress: object({}), artifactSpaceRefusal: object({ at: str, path: str, reason: str }, ['path', 'reason']),
   reportProgress: object({}), cancellation: object({ status: str, targets: array(opaque) }, ['status']),
@@ -259,10 +268,117 @@ const deliveryCounts = object({
   total: num, pending: num, dispatching: num, retrying: num, accepted: num, unknown: num, rejected: num,
 }, ['total', 'pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
 
+const targetHealth = object({
+  targetId: str, configVersion: num, connectionId: str, connectionVersion: num,
+  connectionStatus: { type: 'string', enum: ['unknown', 'reachable', 'unreachable', 'auth_required'] },
+  targetStatus: { type: 'string', enum: ['unknown', 'ready', 'misconfigured', 'unavailable'] },
+  checkedAt: str, validUntil: str, checkedScope: array(str),
+  lastSuccessAt: str, reasonCode: str, failureCount: num, nextCheckAt: str,
+  capacity: { type: 'string', enum: ['busy', 'available', 'unknown'] },
+}, ['targetId', 'configVersion', 'connectionId', 'connectionVersion', 'connectionStatus', 'targetStatus', 'checkedScope']);
+
+const executionTargetView = object({
+  targetId: str,
+  kind: { type: 'string', enum: ['agent_host', 'resident_agent', 'workflow'] },
+  name: str, description: str, connectionId: str, enabled: bool,
+  lifecycle: { type: 'string', enum: [...LIFECYCLE_MODES] },
+  domain: str, tags: array(str), metadata: object({}),
+  capabilities: object({ query: bool, cancel: bool, continue: bool, reconcile: bool }),
+  binding: object({
+    remote: str, cwd: str, agentPreset: str, roleId: str, skillRefs: array(str),
+    loadRole: bool, allowedDirectories: array(str), allowedPresets: array(str),
+    flowId: str, flowVersion: str, driver: str, agentFile: str, provider: str, model: str,
+  }),
+  configVersion: num, createdAt: str, updatedAt: str,
+  connectionVersion: num, providerSupported: bool, health: targetHealth, connectionEnabled: bool,
+}, ['targetId', 'kind', 'name', 'connectionId', 'enabled', 'binding', 'configVersion', 'createdAt', 'updatedAt',
+  'connectionVersion', 'providerSupported', 'health', 'connectionEnabled']);
+
+const discoveryCandidate = object({
+  key: str, projectRoot: str, roleDirectory: str, profilePath: str,
+  roleId: str, roleVersion: str,
+  skillRefs: array(object({ key: str, name: str }, ['key', 'name'])),
+  status: { type: 'string', enum: ['candidate', 'invalid', 'missing', 'stale'] },
+  reasonCode: str, lastSeenAt: str,
+}, ['key', 'projectRoot', 'roleDirectory', 'profilePath', 'status']);
+
+const discoveryView = object({
+  config: object({ mode: { type: 'string', enum: ['manual', 'interval'] }, intervalMs: num }, ['mode']),
+  snapshot: object({
+    status: { type: 'string', enum: ['idle', 'complete', 'partial', 'error'] },
+    scannedAt: str,
+    candidates: array(discoveryCandidate),
+    diagnostics: array(object({ code: str, path: str }, ['code'])),
+  }, ['status', 'candidates', 'diagnostics']),
+}, ['config', 'snapshot']);
+
+const exemplarSignalArtifact = object({
+  name: str, sourcePath: str, bytes: num, sha256: str, copiedSnapshot: nullableStr,
+  origin: { type: 'string', enum: ['job_registered', 'caller'] },
+}, ['name', 'sourcePath', 'bytes', 'sha256', 'copiedSnapshot', 'origin']);
+
 /**
- * The `returns` contract of every core cross-repository RPC: 14 execution, 6 session and 13 ticket
- * methods. The gateway attaches these to `REMOTE_AGENT_METHODS` (and `TICKET_METHODS`) so both
- * `GET /manifest` and the DreamMate node registration describe what a call actually returns.
+ * Compact pointer to the redacted `1session trajectory --view brief` frozen next to an exemplar.
+ * Optional on the record: packs captured before Batch 3B simply omit it, and the markdown body is
+ * never part of the RPC value — `role-distiller` reads `artifacts/trajectory-brief.md` from disk.
+ */
+const exemplarTrajectoryBrief = object({
+  status: { type: 'string', enum: ['captured', 'unavailable'] },
+  schemaVersion: str,
+  view: { type: 'string', enum: ['brief'] },
+  redacted: bool,
+  redactionCount: num,
+  totalTurns: num,
+  includedTurns: num,
+  droppedNoiseEvents: num,
+  truncated: bool,
+  markdownFile: str,
+  jsonFile: str,
+  sha256: str,
+  reason: str,
+}, ['status']);
+
+const exemplarRecord = object({
+  schemaVersion: str, exemplarId: str, capturedAt: str,
+  lifecycle: { type: 'string', enum: ['frozen_readonly'] },
+  businessLine: str, targetRoleId: str,
+  source: object({
+    kind: { type: 'string', enum: ['job', 'dsh_session'] },
+    jobId: str, originSessionId: str, targetId: str, roleId: str, resultRevision: str, resultDigest: str,
+    sessionId: str, host: str, cwd: str, provider: str, model: str, agentPreset: str, title: str,
+    sessionFileBytes: num, sessionFileSha256: str,
+  }, ['kind']),
+  observedCost: object({
+    turns: num, steps: num, attempts: num, totalTokens: num, cacheReadTokens: num, decodeTokens: num,
+    uncachedInputTokens: num, outputTokens: num, llmMs: num, toolMs: num, durationMs: num,
+  }),
+  annotation: object({ whyWorthDistilling: str, humanRedlines: array(str) }, ['whyWorthDistilling', 'humanRedlines']),
+  signalArtifactCount: { type: 'integer', minimum: 0 },
+  discardedNoiseCount: { type: 'integer', minimum: 0 },
+  signalArtifacts: array(exemplarSignalArtifact),
+  discardedNoise: object({ filesCount: { type: 'integer', minimum: 0 }, files: array(str) }, ['filesCount', 'files']),
+  trajectoryBrief: exemplarTrajectoryBrief,
+  exemplarDir: str, manifestPath: str, digest: str, idempotentReplay: bool,
+}, ['schemaVersion', 'exemplarId', 'capturedAt', 'lifecycle', 'source', 'observedCost', 'annotation',
+  'signalArtifactCount', 'discardedNoiseCount', 'signalArtifacts', 'discardedNoise',
+  'exemplarDir', 'manifestPath', 'digest', 'idempotentReplay']);
+
+const exemplarSummary = object({
+  exemplarId: str, schemaVersion: str, capturedAt: str,
+  lifecycle: { type: 'string', enum: ['frozen_readonly'] },
+  businessLine: str, targetRoleId: str,
+  sourceKind: { type: 'string', enum: ['job', 'dsh_session'] },
+  signalArtifactCount: { type: 'integer', minimum: 0 },
+  discardedNoiseCount: { type: 'integer', minimum: 0 },
+  digest: str, whyWorthDistilling: str,
+}, ['exemplarId', 'schemaVersion', 'capturedAt', 'lifecycle', 'sourceKind',
+  'signalArtifactCount', 'discardedNoiseCount', 'digest', 'whyWorthDistilling']);
+
+/**
+ * The `returns` contract of every core cross-repository RPC: 22 execution (14 job/approval + 3
+ * target directory + 2 project discovery + 3 exemplar capture/read), 6 session and 13 ticket methods.
+ * The gateway attaches these to `REMOTE_AGENT_METHODS` (and `TICKET_METHODS`) so both `GET /manifest`
+ * and the DreamMate node registration describe what a call actually returns.
  */
 export const METHOD_RETURNS: Record<string, JsonSchema> = {
   // Execution — every ledger read returns the flat ledger view, never an RPC envelope.
@@ -292,6 +408,17 @@ export const METHOD_RETURNS: Record<string, JsonSchema> = {
   }, ['counts', 'processRequests', 'ticketProposals', 'openTickets']),
   execution_inbox: object({ notices: array(executionNotice) }, ['notices']),
   execution_ack: object({ acknowledged: bool, noticeId: str, processedAt: str }, ['acknowledged', 'noticeId', 'processedAt']),
+  execution_target_list: object({ targets: array(executionTargetView) }, ['targets']),
+  execution_target_get: executionTargetView,
+  execution_target_probe: object({
+    ...executionTargetView.properties as Record<string, JsonSchema>,
+    performed: bool, probeRequired: bool, checks: array(str), remote: str, unverified: array(str),
+  }, [...executionTargetView.required as string[], 'performed', 'probeRequired', 'checks', 'remote']),
+  execution_project_scan: discoveryView,
+  execution_project_list: discoveryView,
+  exemplar_capture: exemplarRecord,
+  exemplar_get: exemplarRecord,
+  exemplar_list: object({ exemplars: array(exemplarSummary), total: { type: 'integer', minimum: 0 } }, ['exemplars', 'total']),
 
   // Session delivery — the durable binding and its receipt, no host credential.
   session_bind: sessionBinding,
@@ -328,7 +455,7 @@ export const METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_reopen: ticket,
 };
 
-/** The 33 core cross-repository methods, in the order the three families are documented. */
+/** The 41 core cross-repository methods, in the order the three families are documented. */
 export const CORE_RETURNS_METHODS = Object.keys(METHOD_RETURNS);
 
 /** The ticket-family subset, so `TICKET_METHODS` can attach its own returns without importing names. */

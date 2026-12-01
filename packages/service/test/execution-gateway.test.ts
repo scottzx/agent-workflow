@@ -728,3 +728,148 @@ test('execution_continue can switch workspace_git back to artifacts', async t =>
   assert.doesNotMatch(f.backend.runs[1]!.prompt, /\[代码交付约定\]/);
   f.backend.runs[1]!.finish({ outcome: 'completed', text: 'ok' });
 });
+
+test('resident target metadata and trial lifecycle admission stay consistent across target view, snapshot, and workbench', async t => {
+  const f = await fixture(t);
+  f.config.workbench = { reviewerId: 'owner' };
+  const gateway = f.gateway();
+  const created = await gateway.invoke('execution_target_create', {
+    targetId: 'role:mac-storage-slim',
+    kind: 'resident_agent',
+    name: 'Mac Storage Slim (trial)',
+    connectionId: 'remote:local',
+    lifecycle: 'trial',
+    domain: 'ops-mac-storage',
+    tags: ['macos', 'storage', 'dry-run'],
+    metadata: { exemplarId: 'ex-1a8bba4d' },
+    binding: { cwd: '/fixed-role', agentPreset: 'standard', roleId: 'mac-storage-slim' },
+  }) as any;
+  assert.equal(created.lifecycle, 'trial');
+  assert.equal(created.domain, 'ops-mac-storage');
+  assert.deepEqual(created.tags, ['macos', 'storage', 'dry-run']);
+  assert.deepEqual(created.metadata, { exemplarId: 'ex-1a8bba4d' });
+
+  const described = await gateway.invoke('execution_target_get', { targetId: 'role:mac-storage-slim' }) as any;
+  assert.equal(described.lifecycle, 'trial');
+  assert.equal(described.domain, 'ops-mac-storage');
+
+  // Workbench agent projection places trial residents in `developing`, not `published`.
+  const agents = gateway.workbenchAgents();
+  assert.ok(agents.developing.some(row => row.targetId === 'role:mac-storage-slim' && row.phase === 'developing'));
+  assert.equal(agents.published.some(row => row.targetId === 'role:mac-storage-slim'), false);
+
+  // Formal lifecycleMode is refused fail-closed against a trial resident target.
+  await assert.rejects(
+    gateway.invoke('execution_submit', {
+      originSessionId: 'root', targetId: 'role:mac-storage-slim',
+      input: { prompt: 'audit', lifecycleMode: 'formal' },
+    }),
+    /Formal lifecycleMode refused: target is in trial channel/,
+  );
+
+  // Resident bindings stay authoritative: caller must omit fixed cwd/roleId/agentPreset/driver.
+  for (const override of [{ cwd: '/fixed-role' }, { roleId: 'mac-storage-slim' }, { agentPreset: 'standard' }, { driver: 'ppt_delivery' }]) {
+    await assert.rejects(
+      gateway.invoke('execution_submit', {
+        originSessionId: 'root', targetId: 'role:mac-storage-slim',
+        input: { prompt: 'audit', ...override },
+      }),
+      /cannot override/,
+    );
+  }
+
+  const submitted = await gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'role:mac-storage-slim',
+    input: { prompt: 'audit dry-run' },
+  }) as any;
+  await until(async () => f.backend.runs.length, count => count === 1);
+  assert.equal(submitted.attempts[0].targetSnapshot.lifecycle, 'trial');
+  assert.equal(submitted.attempts[0].targetSnapshot.domain, 'ops-mac-storage');
+  assert.deepEqual(submitted.attempts[0].targetSnapshot.tags, ['macos', 'storage', 'dry-run']);
+  assert.equal(submitted.attempts[0].targetSnapshot.development.channel, 'trial');
+  assert.equal(submitted.attempts[0].targetSnapshot.development.phase, 'developing');
+
+  const mirrored = await gateway.invoke('execution_get', {
+    originSessionId: 'root', jobId: submitted.jobId, includeDelegationMirror: true,
+  }) as any;
+  assert.equal(mirrored.delegationMirror.lifecycle_mode, 'trial');
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'dry-run ok' });
+});
+
+test('execution_get exposes active pending process request at top level and clears after answer or completion', async t => {
+  const f = await fixture(t);
+  f.config.workbench = { reviewerId: 'owner' };
+  const gateway = f.gateway();
+  const submitted = await gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'legacy:local',
+    input: { cwd: '/project', prompt: 'run check', agentPreset: 'standard' },
+  }) as any;
+  await until(async () => f.backend.runs.length, count => count === 1);
+
+  const before = await gateway.invoke('execution_get', {
+    originSessionId: 'root', jobId: submitted.jobId, includeDelegationMirror: true,
+  }) as any;
+  assert.equal(before.pendingProcessRequestCount, 0);
+  assert.equal(before.pendingApprovalId, undefined);
+  assert.equal(before.pendingProcessRequest, undefined);
+  assert.equal(before.delegationMirror.pending_approval_id, null);
+
+  // Open a live pending permission request on the running attempt.
+  const created = await gateway.openProcessRequest(submitted.jobId, {
+    jobId: submitted.jobId,
+    attemptId: submitted.attemptId,
+    sessionId: submitted.sessionId,
+    kind: 'permission',
+    toolTitle: 'bash',
+    toolDetail: 'mo clean --dry-run',
+  });
+
+  const during = await gateway.invoke('execution_get', {
+    originSessionId: 'root', jobId: submitted.jobId, includeDelegationMirror: true,
+  }) as any;
+  assert.equal(during.executionStatus, 'working');
+  assert.equal(during.pendingProcessRequestCount, 1);
+  assert.equal(during.pendingApprovalId, created.requestId);
+  assert.equal(during.pendingProcessRequest.requestId, created.requestId);
+  assert.equal(during.pendingProcessRequest.kind, 'permission');
+  assert.equal(during.pendingProcessRequest.toolTitle, 'bash');
+  assert.equal(during.pendingProcessRequest.canAnswer, true);
+  assert.equal(during.delegationMirror.pending_approval_id, created.requestId);
+
+  // Answering the request immediately clears top-level and mirror pending approval fields.
+  await gateway.invoke('execution_process_answer', {
+    originSessionId: 'root',
+    jobId: submitted.jobId,
+    requestId: created.requestId,
+    clientRequestId: 'ans-1',
+    outcome: 'rejected',
+    note: 'stay in read-only sandbox',
+    decidedBy: { kind: 'coach', agent: 'ops-mac-storage', sessionId: 'superagent-ops-mac-storage' },
+  });
+
+  const afterAnswer = await gateway.invoke('execution_get', {
+    originSessionId: 'root', jobId: submitted.jobId, includeDelegationMirror: true,
+  }) as any;
+  assert.equal(afterAnswer.pendingProcessRequestCount, 0);
+  assert.equal(afterAnswer.pendingApprovalId, undefined);
+  assert.equal(afterAnswer.pendingProcessRequest, undefined);
+  assert.equal(afterAnswer.delegationMirror.pending_approval_id, null);
+
+  // Completing the attempt also suppresses any un-answered request on that round.
+  const second = await gateway.openProcessRequest(submitted.jobId, {
+    jobId: submitted.jobId,
+    attemptId: submitted.attemptId,
+    sessionId: submitted.sessionId,
+    kind: 'question',
+    questions: [{ id: 'q1', question: 'continue?' }],
+  });
+  assert.equal((await gateway.invoke('execution_get', { originSessionId: 'root', jobId: submitted.jobId }) as any).pendingApprovalId, second.requestId);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'done' });
+  const finished = await until(
+    () => gateway.invoke('execution_get', { originSessionId: 'root', jobId: submitted.jobId, includeDelegationMirror: true }) as Promise<any>,
+    item => item.executionStatus === 'completed',
+  );
+  assert.equal(finished.pendingProcessRequestCount, 0);
+  assert.equal(finished.pendingApprovalId, undefined);
+  assert.equal(finished.delegationMirror.pending_approval_id, null);
+});

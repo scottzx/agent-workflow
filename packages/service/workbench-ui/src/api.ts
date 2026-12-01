@@ -120,6 +120,6 @@ export const acpTaskService = {
         post('/agents/register-path', input),
     approvals: (summary = false): Promise<AcpApprovals> => call(summary ? '/approvals?summary=1' : '/approvals'),
     roleRsi: (roleId: string): Promise<AcpRoleRsi> => call(`/roles/${encodeURIComponent(roleId)}/rsi`),
-    decideProposal: (jobId: string, proposalId: string, input: { state: 'accepted' | 'rejected' | 'done'; note?: string }): Promise<unknown> =>
+    decideProposal: (jobId: string, proposalId: string, input: { state: 'accepted' | 'rejected' | 'done'; note?: string; expectedAttemptId?: string; expectedRound?: number }): Promise<unknown> =>
         post(`/tasks/${encodeURIComponent(jobId)}/ticket/proposals/${encodeURIComponent(proposalId)}`, input),
 };

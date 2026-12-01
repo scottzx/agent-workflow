@@ -15,8 +15,9 @@ const statusLabel = (status: string) =>
 
 function answerError(error: unknown): string {
     if (error instanceof AcpTaskApiError) {
-        if (error.code === 'expired') return text('这则过程请求已经过期', 'This process request has expired');
-        if (error.code === 'already_decided') return text('这则过程请求已经处理过', 'This process request was already handled');
+        if (error.code === 'expired') return text('这则执行求助已经过期', 'This runtime request has expired');
+        if (error.code === 'already_decided') return text('这则执行求助已经处理过', 'This runtime request was already handled');
+        if (error.code === 'stale') return text('这个执行求助属于上一执行轮次，已经失效；请刷新后再处理。', 'This runtime request belongs to an earlier round and is out of date. Refresh and try again.');
         if (error.code === 'idempotency_conflict') return text('这次提交和上次记录不一致', 'This submit does not match the recorded answer');
     }
     return error instanceof Error ? error.message : String(error);
@@ -81,10 +82,13 @@ function QuestionFields({
 export function ProcessRequestPanel({
     jobId,
     requests,
+    ticketRound,
     onReload,
 }: {
     jobId: string;
     requests?: AcpProcessRequest[];
+    /** When the task has a QA sheet, its current round lets an old-round card fail closed. */
+    ticketRound?: number;
     onReload: () => void;
 }) {
     const items = requests ?? [];
@@ -111,6 +115,9 @@ export function ProcessRequestPanel({
             await acpTaskService.answerProcessRequest(jobId, request.requestId, {
                 clientRequestId: clientRequestId(request.requestId),
                 outcome,
+                /** The card remembers the attempt it belongs to; a stale tap is refused rather than answered. */
+                expectedAttemptId: request.attemptId,
+                ...(ticketRound !== undefined ? { expectedRound: ticketRound } : {}),
                 ...(withAnswers ? { answers: answers[request.requestId] ?? {} } : {}),
                 ...(note ? { note } : {}),
                 ...(stopTask ? { stopTask: true as const } : {}),
@@ -124,7 +131,7 @@ export function ProcessRequestPanel({
     };
     return (
         <section class="acp-detail-section">
-            <h3>{text('过程请求', 'Process requests')}</h3>
+            <h3>{text('执行求助', 'Runtime requests')}</h3>
             {error && <p class="acp-muted">{error}</p>}
             {items.map(request => {
                 const ready =

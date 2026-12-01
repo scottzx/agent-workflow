@@ -19,6 +19,32 @@ import {
   type FlowHostReport,
 } from "./fixtures/flow-shell-host.js";
 
+// Every descendant PID this module captures is remembered so a crashed or interrupted run can
+// never leak a long-lived orphan (the historical 12-day stray process). The registry is drained on
+// each test's t.after and again unconditionally on process exit.
+const capturedDescendantPids = new Set<number>();
+
+function registerCapturedDescendant(pid: number | undefined): void {
+  if (typeof pid === "number" && Number.isInteger(pid) && pid > 1) {
+    capturedDescendantPids.add(pid);
+  }
+}
+
+function killCapturedDescendants(): void {
+  for (const pid of capturedDescendantPids) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // ESRCH: already gone. Any other failure is not actionable from a last-resort sweep.
+    } finally {
+      // Drop the PID the instant we signal it so a reaped PID is never signalled twice (S6).
+      capturedDescendantPids.delete(pid);
+    }
+  }
+}
+
+process.on("exit", killCapturedDescendants);
+
 type HostResult = {
   pid: number | undefined;
   exitCode: number | null;
@@ -324,7 +350,12 @@ for (const detached of [false, true]) {
     );
     const pidFile = path.join(dir, "descendant.pid");
     const controller = new AbortController();
-    const descendant = `process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`;
+    // The descendant ignores SIGTERM and never self-terminates when its parent disappears, so the
+    // abort assertion genuinely proves the runtime killed the (possibly reparented) detached tree.
+    // A 5-minute absolute self-destruct is the last-resort fuse: far longer than this test's few
+    // seconds (so it never weakens the assertion), yet it guarantees that even a SIGKILL'd test
+    // runner cannot leave the historical 12-day orphan behind.
+    const descendant = `process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setTimeout(()=>process.exit(0),300000);setInterval(()=>{},1000)`;
     const wrapper = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore',detached:${detached}});setInterval(()=>{},1000)`;
     const wrapperFile = path.join(dir, "wrapper.cjs");
     await fs.writeFile(wrapperFile, wrapper);
@@ -345,15 +376,9 @@ for (const detached of [false, true]) {
     t.after(async () => {
       controller.abort();
       await rejected;
-      if (pid) {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-            throw error;
-          }
-        }
-      }
+      // Every captured descendant PID is recorded, so killCapturedDescendants reaps it and drops it
+      // from the registry in one place. Never signal a reaped PID a second time here (S6).
+      killCapturedDescendants();
       await fs.rm(dir, { recursive: true, force: true });
     });
     {
@@ -363,6 +388,7 @@ for (const detached of [false, true]) {
           const candidate = Number(await fs.readFile(pidFile, "utf8"));
           if (Number.isInteger(candidate) && candidate > 1) {
             pid = candidate;
+            registerCapturedDescendant(pid);
             break;
           }
         } catch (error) {

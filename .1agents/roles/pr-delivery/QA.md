@@ -57,6 +57,15 @@
 - `## SHOULD`：非阻塞建议。可以写 `无`。
 - `## VERIFIED_CHECKS`：已独立核验的事实。未关闭的阻塞项仍要写在 `## MUST`，不要挪到这一节。
 
+## 同会话两段式门禁（第一段红线，过脚本关口后第二段 Rubric）
+
+异模型交叉复审（AI 复审）在**同一个审查会话**里分两段完成，两段之间只隔一道确定性的脚本关口，而不是重开一次全新审查：
+
+- **第一段（红线 + 结论）**：按上面的 L3 输出格式契约，只专注红线与三绿事实，必须给出唯一的 `## VERDICT`（`PASS` / `CHANGES_REQUESTED`）、`## MUST`（无阻塞只写 `无`/`none`）、非空的 `## VERIFIED_CHECKS`。第一段先过这道确定性脚本关口：缺标题、双结论、非空 MUST、缺 `## VERIFIED_CHECKS` 一律 fail-closed，`当且仅当` 唯一 `PASS` 且 MUST 清空、VERIFIED_CHECKS 非空时才放行第二段。
+- **第二段（观察期 Rubric）**：第一段确定性门禁通过后，**在同一审查会话中续发**第二条消息，复用前文已核验的提交与 diff 上下文，**不重复重跑全量 diff**，只输出一个 `## RUBRIC_OBSERVE` 块，对照 `rubric.json` 给 C1–C6 打分并给出 `path:line` 引证。
+
+第二段是 observe-only：无论它是被跳过还是打分未达标，都**绝不阻断** `ready_for_human` 这道人工关口（human gate），也不改变第一段 `## VERDICT` 与 `checks/l1-gate.mjs` 脚本关口的确定性结论。
+
 ## 观察期多维 Rubric 评分（observe-only）
 
 这一节只是 trial 观察期的可选补充，不改变上面的红线、三绿门槛和 L3 评分器的格式契约。

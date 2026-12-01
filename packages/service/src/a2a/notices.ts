@@ -173,13 +173,13 @@ export function formatProcessRequestSummary(notice: ProcessRequestNotice): strin
 export function formatProcessRequestNotice(notice: ProcessRequestNotice): string {
   const mcpParams = notice.kind === 'question'
     ? `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"accepted","answers":{"<问题原文>":"<答案>"},"note":"<说明>"}`
-    : `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"approved|rejected","note":"<理由>"${notice.kind === 'permission' ? ',"stopTask":true' : ''}}`;
+    : `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"approved|rejected","note":"<理由与替代约束>"}`;
   const directInvoke = `快速直调（已知精确契约，可跳过 dreammate_search_tools / dreammate_inspect，直接 dreammate_invoke）：
-- 首选 MCP：service_id="mcp-a2a-approval", method="mcp-a2a-approval.a2a_process_answer", params=${mcpParams}（自动补 clientRequestId 并记为 coach；仅拒绝并终止任务时传 stopTask=true）
+- 首选 MCP：service_id="mcp-a2a-approval", method="mcp-a2a-approval.a2a_process_answer", params=${mcpParams}（自动补 clientRequestId 并记为 coach；拒绝并让子会话继续时只传 note，拒绝并终止整个子任务时才加 stopTask=true）
 - 备用网关：service_id="a2a-gateway", method="execution_process_answer"（需自传 clientRequestId 与 decidedBy={"kind":"coach","agent":"...","sessionId":"..."}）`;
   const guidance = notice.kind === 'question'
     ? '请在原任务授权范围内评估：若你已掌握明确答案，请立即用 outcome="accepted" 并附 answers 答复；若需要人类拍板，请提示用户在任务工作台回答。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。'
-    : '请在原任务授权范围内评估本次请求：若风险可控且符合任务授权，请立即用 outcome="approved" 或 "rejected"（拒绝并终止任务传 stopTask=true）提交；若超出授权范围或涉及高危操作，请勿擅自批准，交由用户在任务工作台处理。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。';
+    : '请在原任务授权范围内评估本次请求：若风险可控且符合任务授权，请立即用 outcome="approved" 批准。拒绝有两种模式：① outcome="rejected" + note="<理由与替代约束>"（不传 stopTask）——只拒绝本次工具调用，并把 note 注入子会话，让子会话据此调整方案继续执行；② outcome="rejected" + stopTask=true——拒绝并立即终止整个子任务（仅在高危或明确要求终止时使用）。若超出授权范围或涉及高危操作，请勿擅自批准，交由用户在任务工作台处理。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。';
   return [
     '<system-reminder>',
     `[A2A过程审批] ${processLabels[notice.kind]}`,

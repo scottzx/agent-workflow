@@ -13,10 +13,11 @@ import { worktreeConfigSchema } from './worktree.js';
 
 const nodeSchema = z.object({
   id: z.string().min(1),
-  type: z.enum(['executor_turn', 'program_check', 'artifact_digest_check', 'ticket_apply_checks', 'qa_session_review', 'ticket_apply_review', 'learnings_lookup']),
+  type: z.enum(['executor_turn', 'program_check', 'artifact_digest_check', 'ticket_apply_checks', 'qa_session_review', 'qa_rubric_observe', 'ticket_apply_review', 'learnings_lookup']),
   dependsOn: z.array(z.string().min(1)).optional(),
   checks: z.array(z.string().min(1)).optional(),
-  when: z.enum(['checks_passed', 'always']).optional(),
+  when: z.enum(['checks_passed', 'always', 'cr_passed']).optional(),
+  continueSessionFrom: z.string().min(1).optional(),
   requireTicketSubmit: z.boolean().optional(),
 }).strict();
 
@@ -70,6 +71,10 @@ export interface NodeHandlerResult {
   output?: unknown;
   error?: string;
   results?: CheckResult[];
+  /** Stage-1 CR outcome surfaced on the node output so `when: 'cr_passed'` can gate turn 2. */
+  crStage1Passed?: boolean;
+  /** Structured rework feedback from a failed program_check (surfaced via RoundDagResult). */
+  bounceFeedback?: string;
 }
 
 export interface NodeRunContext {
@@ -91,6 +96,8 @@ export interface RoundDagResult {
   blocked: boolean;
   checksPassed: boolean;
   state: RunStateFile;
+  /** Concatenated bounce feedback from failed `program_check` nodes, for the caller to re-dispatch rework. */
+  bounceFeedback?: string;
 }
 
 export interface RunRoundDagOptions {
@@ -226,6 +233,22 @@ function classify(node: WorkflowNode, done: ReadonlyMap<string, NodeRecord>, nod
     });
     if (blocked) return { skip: 'checks_passed not satisfied' };
   }
+  if ((node.when ?? 'always') === 'cr_passed') {
+    // Turn 2 of the same-session CR only runs after the upstream reviewer node (cross_model_cr)
+    // completed AND attested that its stage-1 gate passed. Any other shape stays observe-only skip.
+    const deps = node.dependsOn ?? [];
+    const crId = deps.find(id => id === 'cross_model_cr')
+      ?? deps.find(id => {
+        const output = done.get(id)?.output;
+        return isRecord(output) && 'crStage1Passed' in output;
+      })
+      ?? deps[0];
+    const crRecord = crId ? done.get(crId) : undefined;
+    const crPassed = crRecord?.status === 'completed'
+      && isRecord(crRecord.output)
+      && crRecord.output.crStage1Passed === true;
+    if (!crPassed) return { skip: 'cr_stage1_not_passed' };
+  }
   return 'run';
 }
 
@@ -256,6 +279,7 @@ export async function runRoundDag(options: RunRoundDagOptions): Promise<RoundDag
     return writing;
   };
   const done = new Map<string, NodeRecord>();
+  const bounceByNode = new Map<string, string>();
   for (const record of options.precompleted ?? []) {
     done.set(record.nodeId, record);
     upsert(state, record);
@@ -305,6 +329,11 @@ export async function runRoundDag(options: RunRoundDagOptions): Promise<RoundDag
       };
       try {
         if (!handler) {
+          if (node.type === 'qa_rubric_observe') {
+            // An unregistered observe handler is a non-blocking skip, never a hard failure.
+            settle({ round: options.round, nodeId: node.id, inputDigest, status: 'skipped', startedAt, finishedAt: now().toISOString(), skipReason: 'no_observe_handler' });
+            return;
+          }
           settle({ round: options.round, nodeId: node.id, inputDigest, status: 'failed', startedAt, finishedAt: now().toISOString(), error: `no handler for ${node.id}`, blockingFailure: true });
           return;
         }
@@ -320,15 +349,27 @@ export async function runRoundDag(options: RunRoundDagOptions): Promise<RoundDag
         const output = result.results
           ? { ...(isRecord(result.output) ? result.output : {}), results: result.results }
           : result.output;
+        const finalOutput = result.crStage1Passed !== undefined
+          ? { ...(isRecord(output) ? output : {}), crStage1Passed: result.crStage1Passed }
+          : output;
         const record: NodeRecord = {
           round: options.round, nodeId: node.id, inputDigest, status, startedAt, finishedAt: now().toISOString(),
-          ...(output !== undefined ? { output } : {}),
+          ...(finalOutput !== undefined ? { output: finalOutput } : {}),
           ...(result.error ? { error: result.error } : {}),
-          ...(status === 'failed' ? { blockingFailure: true } : {}),
+          // Observe-only nodes never carry a blocking failure, even when their handler reports failed.
+          ...(status === 'failed' && node.type !== 'qa_rubric_observe' ? { blockingFailure: true } : {}),
         };
+        if (status === 'failed' && node.type === 'program_check' && typeof result.bounceFeedback === 'string' && result.bounceFeedback.trim()) {
+          bounceByNode.set(node.id, result.bounceFeedback);
+        }
         settle(record);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (node.type === 'qa_rubric_observe') {
+          // A throwing observe handler must never abort the round or block the human gate.
+          settle({ round: options.round, nodeId: node.id, inputDigest, status: 'failed', startedAt, finishedAt: now().toISOString(), error: message });
+          return;
+        }
         settle({ round: options.round, nodeId: node.id, inputDigest, status: 'failed', startedAt, finishedAt: now().toISOString(), error: message, blockingFailure: true });
         await save();
         throw error;
@@ -338,9 +379,16 @@ export async function runRoundDag(options: RunRoundDagOptions): Promise<RoundDag
   }
 
   const records = nodes.map(node => done.get(node.id)!);
-  const blocked = records.some(record => record.blockingFailure === true || record.status === 'failed');
-  const checksPassed = records.every(record => record.status === 'completed' && !record.blockingFailure);
-  return { records, blocked, checksPassed, state };
+  // `qa_rubric_observe` is strictly observe-only: its own failed/skipped status never counts
+  // toward `blocked` or `checksPassed`, so it can never block the human gate.
+  const blockingRecords = records.filter((record, index) => nodes[index]!.type !== 'qa_rubric_observe');
+  const blocked = blockingRecords.some(record => record.blockingFailure === true || record.status === 'failed');
+  const checksPassed = blockingRecords.every(record => record.status === 'completed' && !record.blockingFailure);
+  const bounceFeedbackList = nodes
+    .map(node => bounceByNode.get(node.id))
+    .filter((feedback): feedback is string => Boolean(feedback));
+  const bounceFeedback = bounceFeedbackList.length ? bounceFeedbackList.join('\n\n') : undefined;
+  return { records, blocked, checksPassed, state, ...(bounceFeedback ? { bounceFeedback } : {}) };
 }
 
 export class RsiEngine {

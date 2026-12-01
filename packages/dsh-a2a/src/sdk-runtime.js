@@ -31,7 +31,15 @@ export async function runSdk(runtime, record, prompt, options, save) {
       const task = (frame.params?.sessionId === record.runtimeSessionId
         ? requestApproval(runtime.workbench, options.execution, record.sessionId, frame.params, signal)
         : Promise.resolve({ outcome: 'cancelled' }))
-        .then(result => { if (!signal.aborted) write({ jsonrpc: '2.0', id: frame.id, result }); });
+        .then(result => {
+          if (signal.aborted) return;
+          // Keep the historical `{ outcome }` reply shape; only a rejected-with-reason-and-no-stop reply carries the
+          // reason back to the child so it can adjust. stopTask or any other outcome stays exactly `{ outcome }`.
+          const reply = result?.outcome === 'rejected' && !result.stopTask && result.note
+            ? { outcome: result.outcome, note: result.note }
+            : { outcome: result.outcome };
+          write({ jsonrpc: '2.0', id: frame.id, result: reply });
+        });
       approvalTasks.add(task); void task.finally(() => approvalTasks.delete(task));
     } else if (frame.method === 'session.event' && frame.params?.sessionId === record.runtimeSessionId) {
       const event = frame.params.event;

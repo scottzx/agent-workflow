@@ -7,14 +7,93 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-user-approval';
+import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
 import type { ProcessRequestClient, ProcessRequestView } from './process-requests.js';
+import { NOTICE_SOURCE_KIND, boundNoticeSummary } from './session-notice.js';
 
 type Outcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
+
+const REJECTION_ID_PREFIX = 'approval-reject:';
+const REJECTION_REASON_MAX_CHARS = 1000;
+const controlChars = /[\u0000-\u001f\u007f]+/g;
 
 function outcomeOf(view: ProcessRequestView): Outcome {
   if (view.status !== 'answered') return 'cancelled';
   return view.answer?.outcome === 'approved' ? 'allowed-once' : view.answer?.outcome === 'rejected' ? 'rejected' : 'cancelled';
+}
+
+/** Trim a human rejection reason to one bounded, control-character-free line. */
+function cleanRejectionNote(note: string): string {
+  const flattened = note.replace(controlChars, ' ').replace(/\s+/g, ' ').trim();
+  return flattened.length <= REJECTION_REASON_MAX_CHARS ? flattened : `${flattened.slice(0, REJECTION_REASON_MAX_CHARS - 1)}…`;
+}
+
+export interface ApprovalRejectionInput {
+  requestId: string;
+  toolName: string;
+  note: string;
+}
+
+/**
+ * Structured, immutable `1agents-acp` notice carrying the approval's rejection reason back into the child
+ * session. It tells the agent which tool was rejected, why, and that it must not repeat the call or the same
+ * escalation request before continuing the current task with an adjusted plan.
+ */
+export function buildApprovalRejectionNotice(input: ApprovalRejectionInput): UserMessage {
+  const reason = cleanRejectionNote(input.note);
+  const tool = input.toolName.trim() || '未知工具';
+  const rpcId = `${REJECTION_ID_PREFIX}${input.requestId}`;
+  const text = [
+    `审批方拒绝了对工具「${tool}」的本次调用。`,
+    `拒绝理由：${reason}`,
+    '',
+    '请不要再重复调用该工具，也不要提交同一提权申请；请根据上述约束调整方案，并继续完成当前任务。',
+  ].join('\n');
+  return {
+    id: rpcId as MessageId,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: NOTICE_SOURCE_KIND, form: 'notice', rpcId, summary: boundNoticeSummary(`工具「${tool}」调用被拒绝：${reason}`) } as unknown as UserMessage['source'],
+  };
+}
+
+/** Structural subset of the DSH `Agent` this helper touches; kept loose so both host shims and real hosts fit. */
+interface ApprovalSteerAgent {
+  steer?(message: UserMessage): unknown;
+  inbox?: { nextStep?: readonly UserMessage[]; nextTurn?: readonly UserMessage[] };
+  session?: { snapshotEvents?(): readonly { type?: unknown; data?: UserMessage }[] };
+}
+
+/** Same durable identity the notice was delivered with: id, `source.rpcId`, or a merged `source.rpcIds` member. */
+function sameRejectionDelivery(message: UserMessage | undefined, id: string): boolean {
+  if (!message) return false;
+  if (message.id === id) return true;
+  const source = message.source as { kind?: unknown; rpcId?: unknown; rpcIds?: unknown } | undefined;
+  if (source?.kind !== NOTICE_SOURCE_KIND) return false;
+  if (source.rpcId === id) return true;
+  return Array.isArray(source.rpcIds) && source.rpcIds.includes(id);
+}
+
+/**
+ * Idempotently steers the rejection notice into the child session. Returns false when the agent cannot be steered
+ * or the notice is already queued/recorded; never throws, so a rejection is never blocked by delivery failure.
+ */
+export function steerApprovalRejectionNote(agent: unknown, input: ApprovalRejectionInput): boolean {
+  try {
+    const target = agent as ApprovalSteerAgent | undefined;
+    if (!target || typeof target.steer !== 'function') return false;
+    const message = buildApprovalRejectionNotice(input);
+    const id = message.id;
+    const pending = [...(target.inbox?.nextStep ?? []), ...(target.inbox?.nextTurn ?? [])];
+    if (pending.some(item => sameRejectionDelivery(item, id))) return false;
+    const events = typeof target.session?.snapshotEvents === 'function' ? target.session.snapshotEvents() : [];
+    if (events.some(event => event.type === 'user/message' && sameRejectionDelivery(event.data, id))) return false;
+    target.steer(message);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Runs ahead of the host UI answerer for every agent; agents outside an A2A task pass straight through. */
@@ -33,7 +112,16 @@ export function registerNativeApprovals(ctx: Context, client: ProcessRequestClie
       opened = await client.open({ requestId, jobId: binding.jobId, attemptId: binding.attemptId, sessionId: req.agent.id,
         kind: 'permission', toolTitle: req.toolName.slice(0, 500), toolDetail: reason.slice(0, 16 * 1024) });
     } catch { return next(); }
-    try { return outcomeOf(await client.wait({ jobId: binding.jobId, requestId: opened.requestId, signal })); }
+    try {
+      const view = await client.wait({ jobId: binding.jobId, requestId: opened.requestId, signal });
+      // A rejection without stopTask carries the approval's reason: steer it into the child session so it can
+      // adjust instead of retrying the same tool. stopTask, an empty note, and every non-rejected outcome skip this.
+      if (view.status === 'answered' && view.answer?.outcome === 'rejected' && !view.answer.stopTask
+        && typeof view.answer.note === 'string' && view.answer.note.trim()) {
+        steerApprovalRejectionNote(req.agent, { requestId: opened.requestId, toolName: req.toolName, note: view.answer.note });
+      }
+      return outcomeOf(view);
+    }
     catch (error) {
       void client.report({ jobId: binding.jobId, requestId: opened.requestId, clientRequestId: `dsh-cancel:${opened.requestId}`, outcome: 'cancelled' }).catch(() => {});
       if (signal.aborted) return 'cancelled';

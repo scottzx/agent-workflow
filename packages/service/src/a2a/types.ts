@@ -57,6 +57,8 @@ export interface A2ATarget {
   /** Model the host selected for a standard preset. Absent when the session uses the host default. */
   provider?: string;
   model?: string;
+  /** Reasoning effort id the host selected for that model, when the model declares efforts. */
+  reasoning?: string;
 }
 
 export interface A2ACloseResult {
@@ -85,6 +87,8 @@ export interface A2APrepareInput {
   /** Standard presets only, passed together. Omitted keeps the session's current or host-default model. */
   provider?: string;
   model?: string;
+  /** A reasoning effort id declared by the selected model's catalog `reasoning.efforts`. Only valid with provider and model. */
+  reasoning?: string;
   /**
    * Host-enforced read-only sandbox. Only a `readOnly: true` routing candidate sets it, and the host
    * must refuse the task when it cannot enforce it. There is deliberately no other value: a remote

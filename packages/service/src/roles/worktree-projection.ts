@@ -13,8 +13,13 @@ import { lstat, mkdir, readFile, readlink, realpath, rename, rm, stat, writeFile
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { roleSkillProfileSchema, syncRoleSkills, type RoleSkillProfile } from './skills.js';
 
-/** First line of a projected `AGENTS.local.md`. DSH loads this overlay; it must never be hand-edited. */
-export const AGENTS_LOCAL_GENERATED_HEADER = '<!-- AUTO-GENERATED FROM .1agents/roles/pr-delivery — DO NOT EDIT -->';
+/** First line of a projected `AGENTS.local.md` for a given roleId. DSH loads this overlay; it must never be hand-edited. */
+export function agentsLocalGeneratedHeader(roleId: string): string {
+  return `<!-- AUTO-GENERATED FROM .1agents/roles/${roleId} — DO NOT EDIT -->`;
+}
+
+/** First line of a projected `AGENTS.local.md` for `pr-delivery` (kept for backwards compatibility). */
+export const AGENTS_LOCAL_GENERATED_HEADER = agentsLocalGeneratedHeader('pr-delivery');
 
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const LEGACY_INVOCATION_KEYS: Record<string, string> = {
@@ -96,13 +101,14 @@ export async function projectRoleToWorktree(options: {
     });
     validateSkillFrontmatter(text, wanted.name);
   }
+  const expectedHeader = agentsLocalGeneratedHeader(profile.id);
   const templatePath = join(roleDir, 'AGENTS.local.template.md');
   const template = await readFile(templatePath, 'utf8').catch(error => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
   });
   const instructions = template === undefined ? undefined : renderTemplate(template, options.renderVars);
-  if (instructions !== undefined) assertGeneratedHeader(instructions);
+  if (instructions !== undefined) assertGeneratedHeader(instructions, expectedHeader);
   await assertContained(worktreeReal, join(worktreeReal, '.agents'));
   await assertContained(worktreeReal, join(worktreeReal, '.agents', 'skills'));
   await assertContained(worktreeReal, join(worktreeReal, '.claude'));
@@ -110,7 +116,7 @@ export async function projectRoleToWorktree(options: {
     await assertContained(worktreeReal, join(worktreeReal, '.agents', 'skills', wanted.name));
   }
   await assertClaudeSkillsLink(worktreeReal);
-  if (instructions !== undefined) await assertAgentsLocalWritable(worktreeReal);
+  if (instructions !== undefined) await assertAgentsLocalWritable(worktreeReal, expectedHeader);
 
   const loaded = await syncRoleSkills({ profilePath, source, cwd: worktreeReal });
   const projectedTexts: { name: string; text: string }[] = [];
@@ -124,7 +130,7 @@ export async function projectRoleToWorktree(options: {
     instructionsFile = join(worktreeReal, 'AGENTS.local.md');
     await writeAtomic(instructionsFile, instructions, worktreeReal);
     const landed = await readFile(instructionsFile, 'utf8');
-    assertGeneratedHeader(landed);
+    assertGeneratedHeader(landed, expectedHeader);
     if (landed !== instructions) throw new Error(`Projected AGENTS.local.md at ${instructionsFile} does not match the rendered template`);
   }
   return {
@@ -203,7 +209,7 @@ async function assertClaudeSkillsLink(worktreeReal: string): Promise<void> {
   throw new Error('Refusing to project: .claude/skills exists and is not a symlink to .agents/skills');
 }
 
-async function assertAgentsLocalWritable(worktreeReal: string): Promise<void> {
+async function assertAgentsLocalWritable(worktreeReal: string, expectedHeader: string): Promise<void> {
   const file = join(worktreeReal, 'AGENTS.local.md');
   let info;
   try {
@@ -215,14 +221,14 @@ async function assertAgentsLocalWritable(worktreeReal: string): Promise<void> {
   if (info.isSymbolicLink()) throw new Error('Refusing to overwrite symlinked AGENTS.local.md');
   if (!info.isFile()) throw new Error('Refusing to overwrite non-file AGENTS.local.md');
   const text = await readFile(file, 'utf8');
-  if (text.split(/\r?\n/, 1)[0] !== AGENTS_LOCAL_GENERATED_HEADER) {
+  if (text.split(/\r?\n/, 1)[0] !== expectedHeader) {
     throw new Error('Refusing to overwrite handwritten AGENTS.local.md');
   }
 }
 
-function assertGeneratedHeader(text: string): void {
+function assertGeneratedHeader(text: string, expectedHeader: string): void {
   const first = text.split(/\r?\n/, 1)[0];
-  if (first !== AGENTS_LOCAL_GENERATED_HEADER) {
+  if (first !== expectedHeader) {
     throw new Error('AGENTS.local template must start with the auto-generated header');
   }
 }

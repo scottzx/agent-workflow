@@ -54,7 +54,7 @@
     "preact": "10.29.2",
     "preact-render-to-string": "^6.8.1",
     "tsx": "^4.23.15",
-    "typescript": "^5.7.2"
+    "typescript": "^6.0.2"
   },
   "engines": {
     "node": ">=18"

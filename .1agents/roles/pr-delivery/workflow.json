@@ -7,6 +7,7 @@
     { "id": "l1_gate", "type": "program_check", "checks": ["l1_deterministic"], "dependsOn": ["implement"] },
     { "id": "draft_pr", "type": "executor_turn", "dependsOn": ["l1_gate"], "when": "checks_passed" },
     { "id": "cross_model_cr", "type": "qa_session_review", "dependsOn": ["draft_pr"], "when": "checks_passed" },
+    { "id": "rubric_observe", "type": "qa_rubric_observe", "dependsOn": ["cross_model_cr"], "when": "cr_passed", "continueSessionFrom": "cross_model_cr" },
     { "id": "ready_for_human", "type": "ticket_apply_review", "dependsOn": ["cross_model_cr"] }
   ],
   "cycles": {

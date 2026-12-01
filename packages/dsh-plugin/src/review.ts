@@ -1,17 +1,20 @@
 /**
  * Manual takeover hand-back. A person finishes an A2A task in its DSH session; when they are satisfied the
  * agent calls submit_to_review, the host re-verifies the job's artifacts and the gateway records a new result
- * revision awaiting business acceptance. Native DSH agents get a tool; ACP agents get a stdio MCP server whose
- * calls come back here over loopback, each bound to its own session by an HMAC token. The same server carries the
- * executor's ticket tools for an A2A task session, so an ACP executor handles its ticket like a native one.
+ * revision awaiting business acceptance. Native DSH agents get a tool; ACP agents get an MCP server whose calls
+ * come back here, each bound to its own session by an HMAC token. HTTP-capable agents connect to the in-process
+ * Streamable HTTP endpoint; everything else spawns a light stdio process that calls the loopback callbacks. The
+ * same server carries the executor's ticket tools for an A2A task session, so an ACP executor handles its ticket
+ * like a native one.
  */
+import { spawnSync } from 'node:child_process';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { constants } from 'node:fs';
+import { accessSync, constants, realpathSync } from 'node:fs';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { dirname } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { McpServerStdio } from '@agentclientprotocol/sdk';
+import type { McpServer } from '@agentclientprotocol/sdk';
 import type { A2AHostControls } from './a2a.js';
 import { HANDOFF_PATH, HANDOFF_TOOLS, type HandoffTool } from './handoff-spec.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
@@ -21,7 +24,171 @@ export const SUBMIT_TOOL = 'submit_to_review';
 export const SUBMIT_DESCRIPTION = '仅用于从 A2A 工作台接管的会话：用户明确确认成果没问题后调用，把本会话 A2A 任务的交付总结与作业目录 artifacts.json 清单中的产物重新提交回工作流，生成新的结果版本并进入业务验收。调用前先把产物写入作业目录并更新清单；用户未确认时不要调用。';
 export const SUMMARY_DESCRIPTION = '交付总结：本次人工接管做了哪些修改、最终产物是什么。';
 export const REVIEW_SUBMIT_PATH = '/1agents-acp/review-submit';
+/** The stateless Streamable HTTP JSON-RPC endpoint a HTTP-capable ACP agent connects to instead of spawning a process. */
+export const REVIEW_MCP_HTTP_PATH = '/1agents-acp/mcp';
 const MCP_SCRIPT = fileURLToPath(new URL('./review-mcp.js', import.meta.url));
+
+/** Agents proven (real-machine spike) to speak ACP `McpServerHttp`; everything else keeps the stdio fallback. */
+const HTTP_MCP_AGENTS = ['antigravity', 'agy', 'claude', 'codex'] as const;
+export type ReviewMcpTransport = 'auto' | 'http' | 'stdio';
+
+/** ACP protocol versions this endpoint echoes back; anything else negotiates down to the default. */
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'] as const;
+const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
+
+/** Echo the client version only inside the supported set; otherwise fall back to the default (never echo arbitrary strings). */
+function negotiateProtocolVersion(value: unknown): string {
+  return typeof value === 'string' && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(value)
+    ? value
+    : DEFAULT_PROTOCOL_VERSION;
+}
+
+/** `ONEAGENTS_REVIEW_MCP_TRANSPORT` (or `options.transport`) wins; anything unrecognized stays `auto`. */
+function normalizeTransport(value: string | undefined): ReviewMcpTransport {
+  const normalized = (value ?? '').trim().toLowerCase();
+  return normalized === 'http' || normalized === 'stdio' ? normalized : 'auto';
+}
+
+/** Exact ids an operator explicitly opts into HTTP via `ONEAGENTS_REVIEW_MCP_HTTP_AGENTS=agy2,claude-work`. */
+function httpMcpAgentAllowlist(): Set<string> {
+  const raw = process.env.ONEAGENTS_REVIEW_MCP_HTTP_AGENTS ?? '';
+  return new Set(raw.split(',').map(value => value.trim().toLowerCase()).filter(Boolean));
+}
+
+/**
+ * True only when `agent` exactly matches a built-in agent proven to accept Streamable HTTP, or an id listed in
+ * the explicit `ONEAGENTS_REVIEW_MCP_HTTP_AGENTS` allowlist. Arbitrary aliases (`codex-temp`, `claude-work`) are
+ * never guessed into HTTP: a wrong guess makes the ACP handshake fail outright.
+ */
+export function isHttpMcpAgent(agent?: string): boolean {
+  const name = (agent ?? '').trim().toLowerCase();
+  if (!name) return false;
+  return (HTTP_MCP_AGENTS as readonly string[]).includes(name) || httpMcpAgentAllowlist().has(name);
+}
+
+/** `auto` transport: a negotiated `http` capability is authoritative; only when unknown does the agent id decide. */
+function autoUsesHttp(options: { agent?: string; mcpCapabilities?: { readonly http?: boolean } }): boolean {
+  const capability = options.mcpCapabilities?.http;
+  if (capability !== undefined) return capability === true;
+  return isHttpMcpAgent(options.agent);
+}
+
+function parseVersion(value: string): [number, number, number] | undefined {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(value.trim());
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : undefined;
+}
+
+function versionAtLeast(value: string, min: readonly [number, number, number]): boolean {
+  const parsed = parseVersion(value);
+  if (!parsed) return false;
+  for (let index = 0; index < 3; index += 1) {
+    if (parsed[index] !== min[index]) return parsed[index] > min[index];
+  }
+  return true;
+}
+
+/**
+ * Provenance expression run under `ELECTRON_RUN_AS_NODE=1`: an Electron shell prints `"electron"` (and does not
+ * open a GUI), a plain Node prints its own version. This is platform-neutral — no `.app/Contents/MacOS/` guessing.
+ */
+const NODE_PROBE_SCRIPT = 'process.versions.electron ? "electron" : process.versions.node';
+/** A single candidate probe is bounded to 2s; only the first 20 PATH candidates are probed. */
+const NODE_PROBE_TIMEOUT_MS = 2000;
+const MAX_NODE_CANDIDATES = 20;
+
+/** Runs the safe provenance probe for one candidate binary; returns trimmed stdout, or undefined on failure/timeout. */
+function runNodeProbe(real: string): string | undefined {
+  const probe = spawnSync(real, ['-p', NODE_PROBE_SCRIPT], {
+    encoding: 'utf8', timeout: NODE_PROBE_TIMEOUT_MS, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  });
+  if (probe.status !== 0 || typeof probe.stdout !== 'string') return undefined;
+  const output = probe.stdout.trim();
+  return output || undefined;
+}
+
+/** Injectable probe for tests; call with `undefined` to restore the real spawnSync probe. */
+let nodeProbe: (real: string) => string | undefined = runNodeProbe;
+export function __setLightNodeProbe(probe: ((real: string) => string | undefined) | undefined): void {
+  nodeProbe = probe ?? runNodeProbe;
+}
+
+/** A real `node` on PATH of at least 22.13.0 that is not an Electron shell masquerading as one. */
+function findSystemNode(): string | undefined {
+  const path = process.env.PATH ?? '';
+  let probed = 0;
+  for (const directory of path.split(delimiter)) {
+    if (probed >= MAX_NODE_CANDIDATES) break;
+    if (!directory) continue;
+    const candidate = join(directory, process.platform === 'win32' ? 'node.exe' : 'node');
+    let real: string;
+    try { accessSync(candidate, constants.X_OK); real = realpathSync(candidate); }
+    catch { continue; }
+    probed += 1;
+    const output = nodeProbe(real);
+    // Electron (the safe probe prints "electron") and anything below 22.13.0 is skipped; only a plain modern node counts.
+    if (!output || output === 'electron') continue;
+    if (versionAtLeast(output, [22, 13, 0])) return candidate;
+  }
+  return undefined;
+}
+
+let lightNodeCache: { command: string; electron: boolean } | undefined;
+
+/** Tests reset the memo so a changed PATH/probe is observed; production never calls this. */
+export function __resetLightNodeCache(): void {
+  lightNodeCache = undefined;
+}
+
+/**
+ * The launcher for the stdio fallback, in priority order: an explicit `DSH_ACP_NODE` override, a real
+ * system `node` (>= 22.13.0, not an Electron shell), then this runtime with `electron: true` so that
+ * `ELECTRON_RUN_AS_NODE=1` is always injected — GUI-free on every platform and identical to the origin/main
+ * baseline. The PATH scan result (including a negative one) is cached so each handshake never re-walks PATH;
+ * only the override is read fresh so tests/rollbacks can pin it.
+ */
+export function resolveLightNode(): { command: string; electron: boolean } {
+  const explicit = process.env.DSH_ACP_NODE?.trim();
+  if (explicit) {
+    // Same safe probe: only a confirmed plain node (valid semver) is `electron: false`; an Electron shell,
+    // a failed probe, or any unrecognized output stays conservative so ELECTRON_RUN_AS_NODE is injected.
+    const output = nodeProbe(explicit);
+    const confirmedNode = output !== undefined && output !== 'electron' && parseVersion(output) !== undefined;
+    return { command: explicit, electron: !confirmedNode };
+  }
+  if (lightNodeCache) return lightNodeCache;
+  const system = findSystemNode();
+  lightNodeCache = system
+    ? { command: system, electron: false }
+    : { command: process.execPath, electron: true };
+  return lightNodeCache;
+}
+
+/** The 8 tools, defined once, identical to review-mcp.ts: identity, submit, ticket_*, handoff_propose, role_rules_get. */
+const REVIEW_MCP_TOOLS = [
+  { name: 'session_identity', description: '只读返回当前 ACP 会话身份：sessionId、默认宿主 defaultHost、以及 DSH origin。不返回任何凭据。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
+    inputSchema: { type: 'object', properties: { summary: { type: 'string', description: SUMMARY_DESCRIPTION } }, required: ['summary'], additionalProperties: false } },
+  ...TICKET_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
+    inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
+  ...HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
+    inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
+  { name: ROLE_RULES_TOOL.name, description: ROLE_RULES_TOOL.description,
+    inputSchema: { type: 'object', properties: ROLE_RULES_TOOL.parameters, required: [...ROLE_RULES_TOOL.required], additionalProperties: false } },
+] as const;
+
+type McpContent = { content: { type: 'text'; text: string }[]; isError?: boolean };
+
+/** Callbacks the HTTP endpoint uses to run the executor's tools in-process, without a second HTTP hop. */
+export interface ReviewMcpHttpHandlers {
+  /** Value returned as `defaultHost` by `session_identity`. */
+  defaultHost?: string;
+  /** DSH origin returned by `session_identity`. */
+  origin?: string;
+  runTicket?: (sessionId: string, tool: TicketTool, args: Record<string, unknown>) => Promise<string>;
+  runHandoff?: (sessionId: string, tool: HandoffTool, args: Record<string, unknown>) => Promise<string>;
+  runRoleRules?: (sessionId: string, args: { roleId: string; phase?: RoleRulesPhaseName }) => Promise<string>;
+}
 
 async function hostSecret(file: string): Promise<Buffer> {
   try { const value = Buffer.from((await readFile(file, 'utf8')).trim(), 'base64url'); if (value.length === 32) return value; }
@@ -64,20 +231,42 @@ export class ReviewHandBack {
 
   private token(sessionId: string): string { return createHmac('sha256', this.secret).update(sessionId).digest('base64url'); }
 
-  /** The stdio MCP server an ACP agent starts for one session; the token only acts for that session. */
-  mcpServer(sessionId: string, origin: string): McpServerStdio {
-    // Inside DSH process.execPath is the Electron app; without this it would start the app instead of the script.
-    return { name: 'oneagents-review', command: process.execPath, args: [MCP_SCRIPT], env: [
-      { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
-      { name: 'ONEAGENTS_REVIEW_URL', value: new URL(REVIEW_SUBMIT_PATH, origin).href },
-      { name: 'ONEAGENTS_TICKET_URL', value: new URL(TICKET_PATH, origin).href },
-      { name: 'ONEAGENTS_HANDOFF_URL', value: new URL(HANDOFF_PATH, origin).href },
-      { name: 'ONEAGENTS_ROLE_RULES_URL', value: new URL(ROLE_RULES_PATH, origin).href },
-      { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
-      { name: 'ONEAGENTS_REVIEW_TOKEN', value: this.token(sessionId) },
-      { name: 'ONEAGENTS_SESSION_HOST', value: process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local' },
-      { name: 'ONEAGENTS_DSH_ORIGIN', value: origin },
-    ] };
+  /**
+   * The MCP server entry for one session; the token only acts for that session. HTTP-capable agents get a
+   * stateless Streamable HTTP endpoint (no child process); everything else gets the light stdio fallback.
+   *
+   * Transport priority: an explicit `transport`/`ONEAGENTS_REVIEW_MCP_TRANSPORT` (`http`|`stdio`) always wins.
+   * Otherwise (`auto`), a negotiated `mcpCapabilities.http` is authoritative — `true` selects HTTP and `false`
+   * forces stdio. Only when the capability is unknown does `agent` (exact built-in / explicit allowlist) decide.
+   */
+  mcpServer(sessionId: string, origin: string, options: {
+    agent?: string;
+    transport?: ReviewMcpTransport;
+    mcpCapabilities?: { readonly http?: boolean; readonly sse?: boolean };
+  } = {}): McpServer {
+    const transport = options.transport ?? normalizeTransport(process.env.ONEAGENTS_REVIEW_MCP_TRANSPORT);
+    const http = transport === 'http' || (transport === 'auto' && autoUsesHttp(options));
+    if (http) {
+      return { type: 'http', name: 'oneagents-review', url: new URL(REVIEW_MCP_HTTP_PATH, origin).href,
+        headers: [
+          { name: 'Authorization', value: `Bearer ${this.token(sessionId)}` },
+          { name: 'X-Oneagents-Session', value: sessionId },
+        ] };
+    }
+    const node = resolveLightNode();
+    // The caps keep even a fallback process small; ELECTRON_RUN_AS_NODE only matters for the Electron shell.
+    return { name: 'oneagents-review', command: node.command,
+      args: ['--max-semi-space-size=4', '--max-old-space-size=64', MCP_SCRIPT], env: [
+        ...(node.electron ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
+        { name: 'ONEAGENTS_REVIEW_URL', value: new URL(REVIEW_SUBMIT_PATH, origin).href },
+        { name: 'ONEAGENTS_TICKET_URL', value: new URL(TICKET_PATH, origin).href },
+        { name: 'ONEAGENTS_HANDOFF_URL', value: new URL(HANDOFF_PATH, origin).href },
+        { name: 'ONEAGENTS_ROLE_RULES_URL', value: new URL(ROLE_RULES_PATH, origin).href },
+        { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
+        { name: 'ONEAGENTS_REVIEW_TOKEN', value: this.token(sessionId) },
+        { name: 'ONEAGENTS_SESSION_HOST', value: process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local' },
+        { name: 'ONEAGENTS_DSH_ORIGIN', value: origin },
+      ] };
   }
 
   /** A loopback call from the MCP server, checked against its session's token; replies itself and returns nothing when refused. */
@@ -145,6 +334,82 @@ export class ReviewHandBack {
       try { reply(200, { text: await run(call.sessionId, tool, args as Record<string, unknown>) }); }
       catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
     };
+  }
+
+  /**
+   * Stateless Streamable HTTP JSON-RPC endpoint for HTTP-capable ACP agents. Same security contract as the
+   * loopback callbacks (`authorized`): POST only, loopback, no `Origin`, per-session HMAC bearer, 96 KiB cap.
+   * Tool calls run in-process through the passed handlers — no second HTTP hop. Unknown methods (including an
+   * agent's `server/discover` probe) return a standard JSON-RPC -32601, never a 500.
+   */
+  mcpHttpHandler(handlers: ReviewMcpHttpHandlers = {}) {
+    const defaultHost = handlers.defaultHost?.trim() || process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
+    const origin = handlers.origin ?? '';
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      const { sessionId, body } = call, id = body.id, method = body.method;
+      // Any notification (no `id`) — `notifications/initialized` and friends — is acknowledged empty.
+      if (id === undefined) { res.writeHead(202, { 'Cache-Control': 'no-store' }); res.end(); return; }
+      const params = body.params && typeof body.params === 'object' && !Array.isArray(body.params) ? body.params as Record<string, unknown> : {};
+      const send = (result: unknown) => reply(200, { jsonrpc: '2.0', id, result });
+      const fail = (code: number, message: string) => reply(200, { jsonrpc: '2.0', id, error: { code, message } });
+      if (method === 'initialize') {
+        return send({
+          protocolVersion: negotiateProtocolVersion(params.protocolVersion),
+          capabilities: { tools: {} },
+          serverInfo: { name: 'oneagents-review', version: '1.0.0' },
+        });
+      }
+      if (method === 'ping') return send({});
+      if (method === 'tools/list') return send({ tools: REVIEW_MCP_TOOLS });
+      if (method === 'tools/call') {
+        const name = params.name;
+        if (typeof name !== 'string' || !REVIEW_MCP_TOOLS.some(tool => tool.name === name)) return fail(-32602, `Unknown tool: ${String(name)}`);
+        return send(await this.callHttpTool(sessionId, name, params.arguments, { handlers, defaultHost, origin }));
+      }
+      return fail(-32601, `Method not found: ${method}`);
+    };
+  }
+
+  /** Runs one tool call for the HTTP endpoint, returning MCP `{ content }` / `{ isError }` exactly like review-mcp.ts. */
+  private async callHttpTool(
+    sessionId: string,
+    name: string,
+    rawArgs: unknown,
+    context: { handlers: ReviewMcpHttpHandlers; defaultHost: string; origin: string },
+  ): Promise<McpContent> {
+    const { handlers, defaultHost, origin } = context;
+    const text = (value: string): McpContent => ({ content: [{ type: 'text', text: value }] });
+    const failure = (message: string): McpContent => ({ content: [{ type: 'text', text: message }], isError: true });
+    const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+    if (name === 'session_identity') return text(JSON.stringify({ sessionId, defaultHost, origin }));
+    if (name === SUBMIT_TOOL) {
+      const summary = (rawArgs as { summary?: unknown } | undefined)?.summary;
+      if (typeof summary !== 'string' || !summary.trim()) return failure('summary is required');
+      try { return text(await this.submit(sessionId, summary)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (name === ROLE_RULES_TOOL.name) {
+      const parsed = roleRulesArguments(rawArgs);
+      if ('error' in parsed) return failure(parsed.error);
+      if (!handlers.runRoleRules) return failure('This MCP server was started without its DSH session binding');
+      try { return text(await handlers.runRoleRules(sessionId, parsed.value)); }
+      catch (error) { return failure(message(error)); }
+    }
+    const args = rawArgs ?? {};
+    if (typeof args !== 'object' || Array.isArray(args)) return failure('arguments must be an object');
+    if (TICKET_TOOLS.some(spec => spec.name === name)) {
+      if (!handlers.runTicket) return failure('This MCP server was started without its DSH session binding');
+      try { return text(await handlers.runTicket(sessionId, name as TicketTool, args as Record<string, unknown>)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (HANDOFF_TOOLS.some(spec => spec.name === name)) {
+      if (!handlers.runHandoff) return failure('This MCP server was started without its DSH session binding');
+      try { return text(await handlers.runHandoff(sessionId, name as HandoffTool, args as Record<string, unknown>)); }
+      catch (error) { return failure(message(error)); }
+    }
+    return failure(`Unknown tool: ${name}`);
   }
 }
 

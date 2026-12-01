@@ -17,10 +17,18 @@ export interface CapacityMemoryReading {
   availableBytes: number;
   source?: 'system-available' | 'macos-reclaimable-estimate' | 'host-provider';
 }
+export type CapacityLimitMode = 'package' | 'hardware';
 export interface CapacityOptions {
   directory?: string;
   softLimit?: number;
   hardLimit?: number;
+  /**
+   * Admission-limit source used only when neither `softLimit` nor `hardLimit` is set.
+   * `package` (default) keeps the shipped `{ soft: 8, hard: 12 }` values so an existing
+   * `policy.json` written by an older binary keeps matching and the upgrade stays zero-break.
+   * `hardware` derives limits from device CPU/memory (16 GB / 8 cores -> `{ 4, 8 }`).
+   */
+  limitMode?: CapacityLimitMode;
   memoryReserveBytes?: number;
   estimatedInstanceBytes?: number;
   /** Host-owned memory reader, useful for deterministic admission tests. Never populate from a task payload. */
@@ -79,7 +87,11 @@ const pidIsValid = (value: unknown): value is number => Number.isSafeInteger(val
 const validKind = (value: unknown): value is CapacityKind => value === 'process' || value === 'task';
 const validSource = (value: unknown): value is CapacitySource => value === 'automatic' || value === 'interactive';
 
-/** Shipped admission limits. Every host sharing one capacity directory uses these unless it sets the same override. */
+/**
+ * Shipped admission limits. They remain the default whenever neither an explicit limit nor
+ * `limitMode: 'hardware'` is set, so an existing `policy.json` with `{ soft: 8, hard: 12 }`
+ * keeps matching across an upgrade and active leases are never stranded.
+ */
 export const packageCapacityLimits = { soft: 8, hard: 12 } as const;
 
 /** Allow roughly one automatic agent per two CPUs and 3 GiB, then keep at least one manual slot. */
@@ -178,10 +190,20 @@ export class CapacityGovernor {
     this.directory = resolveCapacityDirectory(options);
     const soft = limit(options.softLimit ?? process.env.ACP_CAPACITY_SOFT_LIMIT, 'ACP capacity soft limit');
     const hard = limit(options.hardLimit ?? process.env.ACP_CAPACITY_HARD_LIMIT, 'ACP capacity hard limit');
+    // `limitMode` (or ACP_CAPACITY_LIMIT_MODE=hardware) only swaps the shipped package defaults for
+    // the device estimate when BOTH limits are unset. Any explicit limit, or the default `package`
+    // mode, keeps the upgrade-safe `{ 8, 12 }` values so a pre-existing policy.json never fails
+    // closed after a binary upgrade. An explicit option wins over the environment variable.
+    const requestedMode = options.limitMode ?? process.env.ACP_CAPACITY_LIMIT_MODE;
+    const mode: CapacityLimitMode = requestedMode === 'hardware' ? 'hardware' : 'package';
+    const useHardwareEstimate = mode === 'hardware' && soft === undefined && hard === undefined;
+    const defaults = useHardwareEstimate ? estimateCapacityLimits() : packageCapacityLimits;
     this.limits = {
-      soft: soft ?? packageCapacityLimits.soft,
-      hard: hard ?? packageCapacityLimits.hard,
-      basis: soft === undefined && hard === undefined ? 'package' : 'configured',
+      soft: soft ?? defaults.soft,
+      hard: hard ?? defaults.hard,
+      basis: soft === undefined && hard === undefined
+        ? (useHardwareEstimate ? 'hardware-estimate' : 'package')
+        : 'configured',
     };
     if (this.limits.soft < 1 || this.limits.hard <= this.limits.soft || !Number.isSafeInteger(this.limits.hard)) {
       throw new Error('ACP capacity hard limit must exceed the soft limit and reserve at least one interactive slot');

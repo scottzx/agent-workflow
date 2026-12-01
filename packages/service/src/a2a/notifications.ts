@@ -47,6 +47,8 @@ export const notifySubscriptionInputSchema = z.object({
   events: z.array(subscriptionEventSchema).min(1).max(4).optional(),
   mode: subscriptionModeSchema.optional(),
   filter: subscriptionFilterSchema.optional(),
+  /** Also deliver to the owner session bound to `originSessionId` (default skips it). */
+  includeOwner: z.boolean().optional(),
 }).strict().superRefine((input, ctx) => {
   if (input.events && new Set(input.events).size !== input.events.length) {
     ctx.addIssue({ code: 'custom', path: ['events'], message: 'events must not contain duplicates' });
@@ -65,6 +67,7 @@ export const notificationSubscriptionSchema = z.object({
   events: z.array(subscriptionEventSchema).min(1).max(4),
   mode: subscriptionModeSchema,
   filter: subscriptionFilterSchema.optional(),
+  includeOwner: z.boolean().optional(),
   createdAt: id,
 }).strict();
 export type NotificationSubscription = z.infer<typeof notificationSubscriptionSchema>;
@@ -79,6 +82,8 @@ export const notificationSubscribeSchema = z.object({
   events: z.array(subscriptionEventSchema).min(1).max(4).optional(),
   mode: subscriptionModeSchema.optional(),
   filter: subscriptionFilterSchema.optional(),
+  /** Also deliver to the owner session bound to `originSessionId` (default skips it). */
+  includeOwner: z.boolean().optional(),
 }).strict().superRefine((input, ctx) => {
   if (input.events && new Set(input.events).size !== input.events.length) {
     ctx.addIssue({ code: 'custom', path: ['events'], message: 'events must not contain duplicates' });
@@ -142,6 +147,7 @@ export function materializeSubscription(
     events,
     mode,
     ...(filter ? { filter } : {}),
+    ...(input.includeOwner === true ? { includeOwner: true } : {}),
     createdAt,
   };
   const subscriptionId = createHash('sha256').update(JSON.stringify({
@@ -154,6 +160,8 @@ export function materializeSubscription(
     events: [...events].sort(),
     mode,
     filter: filter ?? null,
+    // Appended only for `includeOwner: true` so existing subscriptions keep their original id.
+    ...(input.includeOwner === true ? { includeOwner: true } : {}),
   })).digest('hex');
   return notificationSubscriptionSchema.parse({ ...draft, subscriptionId });
 }

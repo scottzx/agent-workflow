@@ -49,6 +49,29 @@ function modelGroups(catalog: unknown): { id: string; models: { id: string; name
   });
 }
 
+/** The reasoning effort ids a concrete catalog model declares, or undefined for a routing group or an undeclared model. */
+function modelEfforts(catalog: unknown, provider: string, model: string): string[] | undefined {
+  const record = catalog && typeof catalog === 'object' ? catalog as { groups?: unknown; value?: { groups?: unknown } } : undefined;
+  const groups = Array.isArray(record?.groups) ? record.groups : Array.isArray(record?.value?.groups) ? record.value.groups : [];
+  for (const group of groups) {
+    if (!group || typeof group !== 'object') continue;
+    const row = group as { id?: unknown; models?: unknown };
+    if (row.id !== provider || !Array.isArray(row.models)) continue;
+    for (const item of row.models) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as { id?: unknown; reasoning?: { efforts?: unknown } };
+      if (entry.id !== model) continue;
+      const efforts = Array.isArray(entry.reasoning?.efforts) ? entry.reasoning.efforts.flatMap(option => {
+        if (!option || typeof option !== 'object') return [];
+        const id = (option as { id?: unknown }).id;
+        return typeof id === 'string' && id ? [id] : [];
+      }) : [];
+      return efforts.length ? efforts : undefined;
+    }
+  }
+  return undefined;
+}
+
 /** The route a brand-new session would run when the caller omits provider and model. */
 function hostDefault(ctx: Context, catalog: unknown): ModelRoute | undefined {
   const record = catalog && typeof catalog === 'object' ? catalog as { default?: ModelRoute; value?: { default?: ModelRoute } } : undefined;
@@ -419,15 +442,26 @@ export class DshA2ABackend implements A2ABackend {
       throw unknownRoute(requested.provider, requested.model, groups.flatMap(group => group.models.map(model => `${group.id}/${model.id}`)));
     }
     const namedGroup = typeof match?.name === 'string' && /routing group/i.test(match.name);
+    // A concrete catalog model that declares efforts must accept the caller's effort. A routing group or a
+    // model without declared efforts must never block a request just because it names one.
+    if (input.reasoning !== undefined && match && !namedGroup) {
+      const efforts = modelEfforts(catalog, requested.provider, requested.model);
+      if (efforts && !efforts.includes(input.reasoning)) {
+        throw sessionError('MODEL_UNAVAILABLE', `Unknown reasoning effort "${input.reasoning}" for ${requested.provider}/${requested.model}. Available: ${efforts.join(', ')}`);
+      }
+    }
     // Slash ids are opaque routes. Exact adapter lookup treats some of them as missing models
     // even though the session default runs them unchanged.
     return namedGroup || requested.model.startsWith('group/') || requested.model.includes('/') || (!match && sameRoute(fallback, requested));
   }
 
   /** Install the requested model before the first prompt and return what DSH resolved. Omitted fields leave the session unchanged. */
-  private async selectModel(input: A2APrepareInput, sessionId: SessionId, signal?: AbortSignal, allowUnresolved = false): Promise<{ provider?: string; model?: string }> {
+  private async selectModel(input: A2APrepareInput, sessionId: SessionId, signal?: AbortSignal, allowUnresolved = false): Promise<{ provider?: string; model?: string; reasoning?: string }> {
     if (input.provider === undefined || input.model === undefined) return {};
-    let selected: { provider: string; model: string } = { provider: input.provider, model: input.model };
+    let selected: { provider: string; model: string; reasoningEffort?: string } = {
+      provider: input.provider, model: input.model,
+      ...(input.reasoning ? { reasoningEffort: input.reasoning } : {}),
+    };
     try {
       const agent = await this.agent(sessionId);
       // sessionController.selectModel also saves the choice as the host's default model.
@@ -435,7 +469,7 @@ export class DshA2ABackend implements A2ABackend {
       const model = modelSelectionOf(agent);
       if (model) {
         if (this.ctx.llm.resolveCallConfig) {
-          try { await this.ctx.llm.resolveCallConfig(selected); }
+          try { await this.ctx.llm.resolveCallConfig({ provider: selected.provider, model: selected.model }); }
           catch (error) { if (!allowUnresolved) throw error; }
         }
         model.select(selected);
@@ -443,7 +477,8 @@ export class DshA2ABackend implements A2ABackend {
     }
     catch (error) { throw Object.assign(sessionError('MODEL_UNAVAILABLE', `DSH did not select ${input.provider}/${input.model}`), { cause: error }); }
     signal?.throwIfAborted();
-    return { provider: selected.provider, model: selected.model };
+    return { provider: selected.provider, model: selected.model,
+      ...(input.reasoning ? { reasoning: selected.reasoningEffort ?? input.reasoning } : {}) };
   }
 
   /** Admit one identified queued prompt and wait only for its own turn, independent of the HTTP connection.

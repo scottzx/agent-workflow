@@ -61,7 +61,7 @@ export interface DevelopmentAdmission {
   phase: 'developing' | 'published';
   channel: 'trial' | 'formal';
 }
-export interface ResidentAgentRef { targetId: string; name: string; roleId?: string; agentPreset?: string }
+export interface ResidentAgentRef { targetId: string; name: string; roleId?: string; agentPreset?: string; lifecycle?: 'trial' | 'formal' }
 export interface AgentTaskRef { agentId?: string; pendingReviewId?: string; pendingProcessRequestId?: string }
 export interface WorkbenchAgentRow {
   agentId: string;
@@ -161,13 +161,16 @@ export function projectWorkbenchAgents(catalog: { drafts: readonly AgentDraft[];
     ...(release.sourceAgentId ? { sourceAgentId: release.sourceAgentId, counterpartId: release.sourceAgentId } : {}), ...count(`release:${release.releaseName}`),
   }));
   const releasedTargets = new Set(catalog.releases.map(release => release.targetId).filter((id): id is string => Boolean(id)));
-  const publishedResidents = catalog.residents.filter(resident => !releasedTargets.has(resident.targetId)).map(resident => ({
-    agentId: `resident:${resident.targetId}`, name: resident.name, phase: 'published' as const, origin: 'resident' as const,
+  const unmanagedResidents = catalog.residents.filter(resident => !releasedTargets.has(resident.targetId));
+  const residentRow = (resident: ResidentAgentRef, phase: 'developing' | 'published') => ({
+    agentId: `resident:${resident.targetId}`, name: resident.name, phase, origin: 'resident' as const,
     ...(resident.roleId ? { roleId: resident.roleId } : {}), targetId: resident.targetId,
     ...(resident.agentPreset ? { agentPreset: resident.agentPreset, acpAgent: resident.agentPreset.replace(/^oneagents-acp-/, '') } : {}),
     options: [], ...count(`resident:${resident.targetId}`),
-  }));
-  return { developing, published: [...publishedReleases, ...publishedResidents] };
+  });
+  const developingResidents = unmanagedResidents.filter(resident => resident.lifecycle === 'trial').map(resident => residentRow(resident, 'developing'));
+  const publishedResidents = unmanagedResidents.filter(resident => resident.lifecycle !== 'trial').map(resident => residentRow(resident, 'published'));
+  return { developing: [...developing, ...developingResidents], published: [...publishedReleases, ...publishedResidents] };
 }
 
 export class AgentRegistry {
@@ -188,12 +191,15 @@ export class AgentRegistry {
     return { drafts: this.state.drafts.map(item => structuredClone(item)), releases: this.state.releases.map(item => structuredClone(item)) };
   }
   /** New calls use a release when one owns the target, then a draft, then an already resident role. */
-  admit(target: { targetId: string; kind: string; name: string }): DevelopmentAdmission | undefined {
+  admit(target: { targetId: string; kind: string; name: string; lifecycle?: 'trial' | 'formal' }): DevelopmentAdmission | undefined {
     const release = this.state.releases.find(item => item.targetId === target.targetId);
     if (release) return { agentId: `release:${release.releaseName}`, name: release.releaseName, phase: 'published', channel: 'formal' };
     const draft = this.state.drafts.find(item => item.targetId === target.targetId);
     if (draft) return { agentId: draft.agentId, name: draft.name, phase: 'developing', channel: 'trial' };
-    if (target.kind === 'resident_agent') return { agentId: `resident:${target.targetId}`, name: target.name, phase: 'published', channel: 'formal' };
+    if (target.kind === 'resident_agent') {
+      const trial = target.lifecycle === 'trial';
+      return { agentId: `resident:${target.targetId}`, name: target.name, phase: trial ? 'developing' : 'published', channel: trial ? 'trial' : 'formal' };
+    }
   }
   create(input: unknown): AgentDraft {
     const parsed = this.parse(draftInputSchema, input);

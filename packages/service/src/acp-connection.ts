@@ -165,6 +165,37 @@ export class RuntimePeer {
   }
 }
 
+/**
+ * Upper bound on per-connection seen tool-call keys. A long-lived `acp-service serve`
+ * connection would otherwise retain one entry per tool call forever; 4096 is generous
+ * for a single session's live panel and cheap to keep.
+ */
+export const TOOLS_SEEN_LIMIT = 4096;
+
+/**
+ * A FIFO-capped set. Insertion order is the Set's own order, so eviction drops the
+ * earliest inserted key once the cap is exceeded. Re-adding an existing key does not
+ * refresh its position, matching plain Set semantics without any external dependency.
+ */
+export class BoundedFifoSet<T> {
+  private readonly values = new Set<T>();
+  constructor(private readonly limit: number = TOOLS_SEEN_LIMIT) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('BoundedFifoSet limit must be a positive safe integer');
+  }
+  add(value: T): this {
+    if (!this.values.has(value)) {
+      this.values.add(value);
+      while (this.values.size > this.limit) {
+        const oldest = this.values.values().next().value as T;
+        this.values.delete(oldest);
+      }
+    }
+    return this;
+  }
+  has(value: T): boolean { return this.values.has(value); }
+  get size(): number { return this.values.size; }
+}
+
 function metadata(value: RecordValue): RecordValue { return value._meta?.[NS] || {}; }
 function envelope(value: RecordValue): RecordValue {
   const { event: _event, ...fields } = value;
@@ -210,7 +241,7 @@ export function attachAcpConnection(ws: WebSocket, req?: IncomingMessage, backen
   const prompts = new Map<string, { sessionId: string; requestId: string; turnId?: string; resolve: (v: PromptResponse) => void; reject: (e: Error) => void }>();
   const interactive = new Map<string, { abort: AbortController; sessionId: string }>();
   const answers = new Map<string, string>();
-  const toolsSeen = new Set<string>();
+  const toolsSeen = new BoundedFifoSet<string>();
   // The production bridge already projects runtime errors before serialization.
   // Injected backends do not inherit that provenance for self-asserted fields.
   const peer = new RuntimePeer(receive, backend === production);

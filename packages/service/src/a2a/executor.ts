@@ -113,9 +113,14 @@ export function parseA2AInput(request: SendMessageRequest, options: A2AExecution
   const metadata: unknown = request.metadata?.['1agents'];
   if (metadata !== undefined && (!metadata || typeof metadata !== 'object' || Array.isArray(metadata))) throw new RequestMalformedError('metadata.1agents must be an object');
   const value = (metadata ?? {}) as Record<string, unknown>;
-  for (const key of Object.keys(value)) if (!['cwd', 'agentPreset', 'workspace', 'preflight', 'resultContract', 'roleId', 'agentFile', 'provider', 'model', 'execution', 'sandboxMode'].includes(key)) throw new RequestMalformedError(`Unknown metadata.1agents field: ${key}`);
+  for (const key of Object.keys(value)) if (!['cwd', 'agentPreset', 'workspace', 'preflight', 'resultContract', 'roleId', 'agentFile', 'provider', 'model', 'reasoning', 'execution', 'sandboxMode'].includes(key)) throw new RequestMalformedError(`Unknown metadata.1agents field: ${key}`);
   for (const key of ['cwd', 'agentPreset', 'workspace', 'roleId', 'agentFile', 'provider', 'model']) {
     if (value[key] !== undefined && (typeof value[key] !== 'string' || !(value[key] as string).trim())) throw new RequestMalformedError(`${key} must be a nonempty string`);
+  }
+  // A reasoning effort is an opaque catalog id: keep it bounded and reject control characters.
+  if (value.reasoning !== undefined && (typeof value.reasoning !== 'string' || !(value.reasoning as string).trim()
+      || (value.reasoning as string).length > 64 || /\p{Cc}/u.test(value.reasoning as string))) {
+    throw new RequestMalformedError('reasoning must be a nonempty string of at most 64 characters without control characters');
   }
   // A remote caller may only ever narrow its own writes. Any other value — including a widening
   // sandbox name — is rejected before a session is prepared, so it cannot escalate permissions.
@@ -123,6 +128,8 @@ export function parseA2AInput(request: SendMessageRequest, options: A2AExecution
     throw new RequestMalformedError('metadata.1agents.sandboxMode may only be "read-only"');
   }
   if ((value.provider === undefined) !== (value.model === undefined)) throw new RequestMalformedError('provider and model must be passed together');
+  // Fail closed before any session preparation: an orphan reasoning value cannot select a model.
+  if (value.reasoning !== undefined && (value.provider === undefined || value.model === undefined)) throw new RequestMalformedError('reasoning requires provider and model');
   if (value.roleId !== undefined && (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value.roleId as string)
       || !options.roleSkills || !Object.hasOwn(options.roleSkills.profiles, value.roleId as string))) throw new RequestMalformedError('Unknown host role');
   if (value.agentFile !== undefined && (!isAbsolute(value.agentFile as string) || (value.agentFile as string).includes('\0')
@@ -143,6 +150,7 @@ export function parseA2AInput(request: SendMessageRequest, options: A2AExecution
     ...(value.roleId ? { roleId: value.roleId as string } : {}),
     ...(value.agentFile ? { agentFile: value.agentFile as string } : {}),
     ...(value.provider ? { provider: value.provider as string, model: value.model as string } : {}),
+    ...(value.reasoning ? { reasoning: value.reasoning as string } : {}),
     ...(value.sandboxMode === 'read-only' ? { sandboxMode: 'read-only' as const } : {}) },
     ...(resultContract?.success ? { resultContract: resultContract.data } : {}),
     ...(execution ? { execution } : {}) };
@@ -314,11 +322,13 @@ export class A2ASessionExecutor implements AgentExecutor {
           agentPreset,
           ...(input.preflight ? { preflight: input.preflight } : {}),
           ...(input.provider ? { provider: input.provider, model: input.model } : {}),
+          ...(input.reasoning ? { reasoning: input.reasoning } : {}),
           // A read-only routing hop must reach the host, which is where the sandbox is enforced.
           ...(input.sandboxMode ? { sandboxMode: input.sandboxMode } : {}) }, { signal: controller.signal });
         if (input.provider && !target.provider) throw Object.assign(new Error('The host did not apply the requested model'), { code: 'MODEL_UNAVAILABLE' });
         // The DSH session keeps its earlier selection; report it until a new value is passed.
-        if (!target.provider && saved?.provider) { target.provider = saved.provider; target.model = saved.model; }
+        if (!target.provider && saved?.provider) { target.provider = saved.provider; target.model = saved.model;
+          if (saved.reasoning) target.reasoning = saved.reasoning; }
         if (role) { target.roleId = role.roleId; target.roleSkills = role.summary; promptPrefix = role.promptPrefix; }
         // A path agent's role is read on this host, inside the session's real cwd. A continuation already carries it in its history.
         if (input.agentFile && !saved?.sessionId) {
