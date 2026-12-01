@@ -28,3 +28,8 @@ description: Distill a frozen read-only 1ACP Exemplar snapshot into an environme
 ## 3. 逐项自检
 
 核对 `checklist.json` 全部必检项（含 `trajectory_brief_consumed` 与 `improvement_backlog_ready`）：确认先读轨迹未回流正文、无硬编码本机路径、无凭据泄露、frontmatter 合规，且未触碰正式版资产快照或评测考卷。
+
+## 4. 产物结构硬约束（实机踩坑后写死）
+
+- **`profile.json` 严格符合 `roleSkillProfileSchema`（`.strict()`）**：只允许 `id`、`version`、`skills`，以及可选的 `instructionsPath`、`entrySkill`；**严禁写入 `roleId` 或 `lifecycle`**。`lifecycle` 属于网关目标登记字段；多写 `roleId`/`lifecycle` 会让 `projectRoleToWorktree` 的 `.strict()` 校验直接报错。
+- **`business-card-draft.md` 的历史样板索引必须抄写 `exemplar.json` 的顶层 `digest` 字段**：**严禁**错抄 `trajectoryBrief.sha256` 或 `source.sessionFileSha256`。

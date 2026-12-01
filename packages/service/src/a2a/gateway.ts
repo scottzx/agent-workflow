@@ -75,6 +75,8 @@ import {
 export type { RemoteAgentNotice } from './notices.js';
 
 const string = z.string().trim().min(1).max(512);
+/** A reasoning effort id from the host model catalog; opaque but bounded. */
+const reasoningSchema = z.string().trim().min(1).max(64);
 const endpoint = z.string().url().refine(value => {
   const url = new URL(value);
   return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
@@ -149,13 +151,13 @@ const spawnSchema = z.object({ ...originFields, remote: string, prompt,
   preflight: a2aPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(),
   deliveryMode: deliveryModeSchema.optional(),
   clientRequestId: string.optional(), lifecycle: sessionLifecycleSchema.optional(),
-  provider: string.optional(), model: string.optional(), initiatedBy: actorSchema.optional(),
+  provider: string.optional(), model: string.optional(), reasoning: reasoningSchema.optional(), initiatedBy: actorSchema.optional(),
   notifySessions: notifySessionsSchema,
 }).strict();
 const preflightSchema = a2aPreflightInputSchema.extend({ ...originFields, remote: string }).strict();
 const modelCatalogQuerySchema = z.object({ ...originFields, remote: string }).strict();
 const taskSchema = z.object(taskFields).strict();
-const messageSchema = z.object({ ...taskFields, prompt, initiatedBy: actorSchema.optional(), clientRequestId: string.optional(), roleId: string.optional(), preflight: a2aPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(), lifecycle: sessionLifecycleSchema.optional(), autoResume: z.boolean().optional(), provider: string.optional(), model: string.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
+const messageSchema = z.object({ ...taskFields, prompt, initiatedBy: actorSchema.optional(), clientRequestId: string.optional(), roleId: string.optional(), preflight: a2aPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(), lifecycle: sessionLifecycleSchema.optional(), autoResume: z.boolean().optional(), provider: string.optional(), model: string.optional(), reasoning: reasoningSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
 const closeSchema = z.object({ ...originFields, remote: string, taskId: string.optional(), contextId: string.optional(), sessionId: string.optional(), mode: z.enum(['close', 'delete']).optional(), force: z.boolean().optional(), clientRequestId: string.optional() }).strict();
 const sessionsSchema = z.object({}).strict();
 const inboxSchema = z.object(originFields).strict();
@@ -880,6 +882,14 @@ export class RemoteAgentGateway {
     const preBoundModel = resolved.target.binding.model;
     const hasPinnedRoute = preFields.provider !== undefined || preFields.model !== undefined
       || preBoundProvider !== undefined || preBoundModel !== undefined;
+    // A reasoning effort only refines a concrete provider/model route. Refuse an orphan effort before
+    // ledger.prepare so a task that cannot select its model never persists an attempt.
+    const reasoning = preFields.reasoning === undefined ? undefined : reasoningSchema.parse(preFields.reasoning);
+    if (reasoning !== undefined) {
+      const effectiveProvider = preFields.provider ?? preBoundProvider;
+      const effectiveModel = preFields.model ?? preBoundModel;
+      if (effectiveProvider === undefined || effectiveModel === undefined) throw new Error('reasoning requires provider and model');
+    }
     if (preFields.routingFallback !== undefined && hasPinnedRoute) {
       throw new Error('routingFallback conflicts with an explicit or target-bound provider/model route');
     }
@@ -1164,6 +1174,7 @@ export class RemoteAgentGateway {
             ...(explicitRole ? { roleId: explicitRole } : !options.previous && boundRole ? { roleId: boundRole } : {}),
             ...(hop.requirements ? { preflight: hop.requirements } : {}), ...(hop.resultContract ? { resultContract: hop.resultContract } : {}),
             ...(routeProvider && routeModel ? { provider: routeProvider, model: routeModel } : {}),
+            ...(reasoning !== undefined && routeProvider && routeModel ? { reasoning } : {}),
             // A read-only routing candidate (e.g. routing.json's `readOnly: true` reviewer slot) must not
             // rely on the prompt asking nicely: the host is told to enforce an OS-level read-only sandbox.
             ...(readOnly === true ? { sandboxMode: 'read-only' } : {}),
@@ -2614,6 +2625,7 @@ export class RemoteAgentGateway {
           ...(input.roleId ? { roleId: input.roleId } : {}),
           ...(input.lifecycle ? { lifecycle: input.lifecycle } : previous.lifecycle ? { lifecycle: previous.lifecycle } : {}),
           ...(input.provider !== undefined ? { provider: input.provider } : {}), ...(input.model !== undefined ? { model: input.model } : {}),
+          ...(input.reasoning !== undefined ? { reasoning: input.reasoning } : {}),
           ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
           ...(previous.notificationTarget ? { notificationTarget: previous.notificationTarget } : {}) } }, { jobId: previous.ledgerJobId, previous });
       if ('error' in submitted) throw new Error(`${submitted.error}; jobId=${submitted.jobId}; attemptId=${submitted.attemptId}`);

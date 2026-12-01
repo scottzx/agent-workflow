@@ -60,6 +60,24 @@
       "selfCheck": true,
       "source": "Batch 3B: role-distiller Skill-First 冷启动抢救改进待办",
       "rule": "improvement-backlog.md 按模块与优先级（P0/P1/P2）给出可供业务主理分派多个执行工位协同执行的待办清单，每条含目标、输入与验收口径；若历史会话确无未来改进计划，则明确写明「无」"
+    },
+    {
+      "id": "profile_schema_strict",
+      "kind": "self_and_qa",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "source": "口播 session-27eaacb3 实机提炼：profile.json 多写 roleId/lifecycle 触发 projectRoleToWorktree 的 .strict() 校验报错",
+      "rule": "profile.json 严格符合 roleSkillProfileSchema（.strict()）：仅允许 id、version、skills（及可选 instructionsPath、entrySkill），严禁写入 roleId 或 lifecycle；lifecycle 属于网关目标登记字段"
+    },
+    {
+      "id": "business_card_exemplar_digest",
+      "kind": "self_and_qa",
+      "severity": "must",
+      "locked": true,
+      "selfCheck": true,
+      "source": "口播 session-27eaacb3 实机提炼：business-card-draft.md 把 trajectoryBrief.sha256 误抄成 exemplar.json 顶层 digest",
+      "rule": "business-card-draft.md 的历史样板索引必须抄写 exemplar.json 的顶层 digest 字段，严禁错抄 trajectoryBrief.sha256 或 source.sessionFileSha256"
     }
   ]
 }
