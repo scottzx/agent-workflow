@@ -83,6 +83,11 @@ const endpoint = z.string().url().refine(value => {
 }, 'Expected an HTTP(S) URL without embedded credentials');
 const configSchema = z.object({
   stateDirectory: string,
+  /**
+   * Storage engine for the gateway state. Defaults to the existing JSON files so behavior is unchanged.
+   * 'sqlite' is a foundation-layer option for upcoming PRs and is not yet wired into the read/write paths.
+   */
+  storageBackend: z.enum(['json', 'sqlite']).default('json'),
   port: z.number().int().min(0).max(65535).default(36814),
   remotes: z.record(string, z.object({ url: endpoint, token: string }).strict()),
   callback: z.object({ host: string, port: z.number().int().min(0).max(65535), url: endpoint, token: string }).strict().optional(),
