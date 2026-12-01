@@ -699,18 +699,9 @@ export class AcpAdapter implements LlmAdapter {
         const key = matched?.question ?? a.id;
         return [key, a.custom || (a.selected.length === 1 ? a.selected[0] : a.selected)];
       }));
-      const answerItems: QuestionAnswerItem[] = result.answers.map(a => ({
-        id: a.id,
-        selected: Array.isArray(a.selected) ? a.selected.map(String) : [],
-        ...(typeof a.custom === 'string' && a.custom !== '' ? { custom: a.custom } : {}),
-      }));
-      return { outcome: 'accepted', answers, answerItems };
+      return { outcome: 'accepted', answers };
     } catch (error) {
-      const code = typeof (error as { code?: unknown } | null)?.code === 'string'
-        ? (error as { code: string }).code
-        : undefined;
-      if (signal.aborted || code === 'ASK_ABORTED') return { outcome: 'cancelled', errorCode: 'ASK_ABORTED' };
-      if (code === 'ASK_CANCELLED') return { outcome: 'cancelled', errorCode: 'ASK_CANCELLED' };
+      if (signal.aborted) return { outcome: 'cancelled' };
       throw error;
     }
   }
@@ -726,29 +717,51 @@ export class AcpAdapter implements LlmAdapter {
     const hasLocalUi = typeof this.ctx.userQuestions?.ask === 'function';
     const hasWorkbench = Boolean(this.processRequests && currentA2AExecution(agent.id));
     if (!hasLocalUi && !hasWorkbench) return { outcome: 'unavailable' };
+    let capturedAnswerItems: QuestionAnswerItem[] | undefined;
+    let capturedCancelCode: 'ASK_CANCELLED' | 'ASK_ABORTED' | undefined;
     try {
       const { value } = await this.withProcessRequest(agent, signal, {
         kind: 'question',
         body: questions,
         questions,
-        local: askSignal => (hasLocalUi
-          ? this.askQuestions(agent, questions, askSignal)
-          : Promise.resolve({ outcome: 'unavailable' })),
+        local: async askSignal => {
+          if (!hasLocalUi) return { outcome: 'unavailable' };
+          try {
+            const result = await this.ctx.userQuestions.ask({ agent, questions, signal: askSignal });
+            const answers = Object.fromEntries(result.answers.map(a => {
+              const matched = questions.find(q => q.id === a.id) ?? questions[Number(a.id)];
+              const key = matched?.question ?? a.id;
+              return [key, a.custom || (a.selected.length === 1 ? a.selected[0] : a.selected)];
+            }));
+            capturedAnswerItems = result.answers.map(a => ({
+              id: a.id,
+              selected: Array.isArray(a.selected) ? a.selected.map(String) : [],
+              ...(typeof a.custom === 'string' && a.custom !== '' ? { custom: a.custom } : {}),
+            }));
+            return { outcome: 'accepted', answers };
+          } catch (error) {
+            const code = typeof (error as { code?: unknown } | null)?.code === 'string'
+              ? (error as { code: string }).code
+              : undefined;
+            if (askSignal.aborted || code === 'ASK_ABORTED') {
+              capturedCancelCode = 'ASK_ABORTED';
+              return { outcome: 'cancelled' };
+            }
+            if (code === 'ASK_CANCELLED') {
+              capturedCancelCode = 'ASK_CANCELLED';
+              return { outcome: 'cancelled' };
+            }
+            throw error;
+          }
+        },
       });
       if (value.outcome === 'unavailable') return { outcome: 'unavailable' };
       if (value.outcome !== 'accepted') {
-        const errorCode = value.errorCode === 'ASK_ABORTED' || signal.aborted ? 'ASK_ABORTED' : 'ASK_CANCELLED';
+        const errorCode = capturedCancelCode ?? (signal.aborted ? 'ASK_ABORTED' : 'ASK_CANCELLED');
         return { outcome: 'cancelled', errorCode };
       }
-      if (Array.isArray(value.answerItems)) {
-        const items: QuestionAnswerItem[] = value.answerItems
-          .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null)
-          .map(item => ({
-            id: String(item.id ?? ''),
-            selected: Array.isArray(item.selected) ? item.selected.map(String) : [],
-            ...(typeof item.custom === 'string' && item.custom !== '' ? { custom: item.custom } : {}),
-          }));
-        if (items.length > 0) return { outcome: 'accepted', answerItems: items };
+      if (capturedAnswerItems && capturedAnswerItems.length > 0) {
+        return { outcome: 'accepted', answerItems: capturedAnswerItems };
       }
       const rawAnswers = typeof value.answers === 'object' && value.answers !== null
         ? (value.answers as Record<string, unknown>)
