@@ -796,15 +796,17 @@ test('remote tool updates are durable observations, retain omitted fields, and n
   assert.equal(chunks.filter(c => c.type === 'reasoning-delta').map(c => c.text).join(''), 'Inspect the directory.');
   assert.ok(!chunks.some(c => c.type === 'tool-call-delta' || c.block?.type === 'tool-call'));
   const observations = chunks.filter(c => c.type === 'block-end' && c.block.acpTool).map(c => c.block.acpTool);
-  assert.equal(observations.length, 6); // Replay did not duplicate any observation.
+  assert.equal(observations.length, 5); // Duplicate completed update is deduplicated; replay did not duplicate any observation.
   assert.ok(observations.every(e => e.turn === 3 && e.step === 2));
-  const completed = observations[3].tool;
+  const completed = observations.find(e => e.tool.toolCallId === 'exec-1' && e.tool.status === 'completed').tool;
   assert.equal(completed.title, 'ls -la');
   assert.equal(completed.name, 'Bash');
   assert.equal(completed.status, 'completed');
   assert.deepEqual(completed.rawInput, { command: 'ls -la' });
   assert.equal(completed.content[0].content.text, 'README.md');
+  assert.equal(completed.rawOutput, undefined); // Redundant rawOutput omitted when content already carries text.
   assert.equal(observations.at(-1).tool.status, 'failed');
+  assert.equal(observations.at(-1).tool.rawOutput, 'File missing');
   assert.deepEqual(f.counts(), { creations: 1, executions: 1, permissions: 1 });
   const next = await collect(f.adapter, f.options('tools-2'));
   assert.notEqual(observations[0].requestId, next.find(c => c.block?.acpTool).block.acpTool.requestId);

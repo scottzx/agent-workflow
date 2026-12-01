@@ -19,6 +19,7 @@ import {
   resolveRuntimeTurnId,
   stampHistoryTurnIds,
 } from "./history-turn-ids.js";
+import { createThinSessionStore } from "./thin-session-store.js";
 
 // ----------------------------------------------------
 // Configurations
@@ -351,7 +352,7 @@ const runtime = createAcpRuntime({
     },
   },
   cwd: process.cwd(),
-  sessionStore: createRuntimeStore({ stateDir: DEFAULT_STATE_DIR }),
+  sessionStore: createThinSessionStore(createRuntimeStore({ stateDir: DEFAULT_STATE_DIR })),
   agentRegistry: createServiceAgentRegistry(),
   mcpServers: ({ sessionKey }) => sessionMcpServers.get(sessionKey) ?? [],
   permissionMode: "approve-reads", // default, will be overridden by session or client options
