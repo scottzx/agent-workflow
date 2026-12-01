@@ -20,6 +20,7 @@ import type {
 } from '@1agents/dreammate-network';
 import type { BusinessAcceptance, ExecutionStatus, LedgerAttempt, LedgerJob } from './ledger.js';
 import { isGovernanceProposalKind, type Ticket } from './ticket.js';
+import { foldStepsToExecutionStatus, type StepRecord } from './step-orchestration.js';
 
 export type { DelegationMirror, L0ExecutionStatus, L0LifecycleMode, L0ReviewStatus };
 
@@ -62,7 +63,7 @@ export function countPendingGovernanceProposals(ticket: Ticket | undefined): num
 }
 
 export interface ProjectDelegationMirrorParams {
-  job: Pick<LedgerJob, 'jobId' | 'targetId' | 'roleId' | 'resultRevision' | 'updatedAt'>;
+  job: Pick<LedgerJob, 'jobId' | 'targetId' | 'roleId' | 'resultRevision' | 'updatedAt'> & { steps?: StepRecord[] };
   /** The round the mirror describes; omitted only for a job whose attempt has not been read. */
   attempt?: Pick<LedgerAttempt, 'attemptId' | 'executionStatus' | 'backendRunRef' | 'updatedAt'> & {
     result?: { resultRevision?: string; resultDigest?: string };
@@ -105,6 +106,11 @@ export function projectDelegationMirror(params: ProjectDelegationMirrorParams): 
   const resultDigest = nonEmpty(result?.resultDigest);
   const pendingApprovalId = nonEmpty(params.pendingApprovalId);
   const updatedAt = nonEmpty(params.updatedAt) ?? nonEmpty(job.updatedAt) ?? nonEmpty(attempt?.updatedAt) ?? new Date().toISOString();
+  // A multi-step job folds its steps up (so a single completed attempt for step 1 must never surface as
+  // an L0 `completed` while later steps remain); a legacy 1-step job keeps the historical attempt status.
+  const status: L0ExecutionStatus | null = job.steps && job.steps.length
+    ? toL0ExecutionStatus(foldStepsToExecutionStatus(job.steps, { hasPendingProcessRequest: Boolean(pendingApprovalId) }))
+    : attempt ? toL0ExecutionStatus(attempt.executionStatus) : null;
   return {
     job_id: job.jobId,
     attempt_id: nonEmpty(attempt?.attemptId) ?? null,
@@ -113,7 +119,7 @@ export function projectDelegationMirror(params: ProjectDelegationMirrorParams): 
     target_id: nonEmpty(job.targetId) ?? null,
     role_id: roleId ?? null,
     lifecycle_mode: params.lifecycleMode ?? null,
-    status: attempt ? toL0ExecutionStatus(attempt.executionStatus) : null,
+    status,
     result_revision: resultRevision ?? null,
     result_digest: resultDigest ?? null,
     review_status: acceptance ? (acceptance.reviewStatus as L0ReviewStatus) : null,

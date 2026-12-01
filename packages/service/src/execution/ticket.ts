@@ -74,6 +74,8 @@ export interface TicketLog { round: number; by: TicketActor; action: string; not
 export interface TicketSelfCheck {
   id: string; kind: 'self' | 'self_and_qa' | 'program'; severity: 'must' | 'should'; rule: string; evidenceHint?: string;
   recheckOnRevision: boolean; state: SelfCheckState; checkedInRound?: number; note?: string; log: TicketLog[];
+  /** Which step this check belongs to in a multi-step job; absent on legacy single-step tickets. */
+  stepId?: string;
 }
 export interface CrossCheckFinding {
   kind: 'self_vs_program' | 'self_vs_qa'; checkId: string; claimedState: SelfCheckState; claimedNote?: string;
@@ -82,6 +84,8 @@ export interface CrossCheckFinding {
 export interface TicketItem {
   id: string; source: 'qa' | 'program'; raisedInRound: number; severity: 'must' | 'should'; where: string; problem: string;
   suggestion?: string; checkId?: string; evidence?: unknown[]; state: ItemState; log: TicketLog[]; crossCheck?: CrossCheckFinding;
+  /** Which step raised this item in a multi-step job; absent on legacy single-step tickets. */
+  stepId?: string;
 }
 export interface TicketProposal {
   id: string; kind: ProposalKind; text: string; evidence?: string; raisedInRound: number;
@@ -109,24 +113,39 @@ export class TicketError extends Error {
 
 const fail = (message: string): never => { throw new TicketError(message); };
 const PENDING: ItemState[] = ['open', 'reopened'];
-export const pendingItems = (ticket: Ticket) => ticket.items.filter(item => PENDING.includes(item.state));
+/** `stepId` (optional) limits the result to one step's items; omitting it keeps the whole-ticket view. */
+export const pendingItems = (ticket: Ticket, stepId?: string) => ticket.items.filter(item => (stepId === undefined || item.stepId === stepId) && PENDING.includes(item.state));
 /** Required self-checks the executor has not marked pass or na. */
-export const pendingSelfChecks = (ticket: Ticket) => (ticket.selfChecks ?? []).filter(check => check.severity === 'must' && check.state === 'pending');
+export const pendingSelfChecks = (ticket: Ticket, stepId?: string) =>
+  (ticket.selfChecks ?? []).filter(check => (stepId === undefined || check.stepId === stepId) && check.severity === 'must' && check.state === 'pending');
 /** Must-fix items nobody has confirmed as settled. */
-export const unsettledMust = (ticket: Ticket) => ticket.items.filter(item => item.severity === 'must' && item.state !== 'verified' && item.state !== 'withdrawn');
+export const unsettledMust = (ticket: Ticket, stepId?: string) =>
+  ticket.items.filter(item => (stepId === undefined || item.stepId === stepId) && item.severity === 'must' && item.state !== 'verified' && item.state !== 'withdrawn');
 const isFinal = (ticket: Ticket) => ticket.status === 'closed' || ticket.status === 'stopped';
 const expect = (ticket: Ticket, allowed: TicketStatus[], what: string) => {
   if (!allowed.includes(ticket.status)) fail(`任务单状态是 ${ticket.status}，${what}`);
 };
+/**
+ * The ticket as one step sees it (progressive disclosure): with a `stepId`, only that step's
+ * self-checks and items are returned; without one, the whole ticket is returned unchanged.
+ */
+export function viewTicketForStep(ticket: Ticket, stepId?: string): Ticket {
+  const copy = structuredClone(ticket);
+  if (stepId === undefined) return copy;
+  if (copy.selfChecks) copy.selfChecks = copy.selfChecks.filter(check => check.stepId === stepId);
+  copy.items = copy.items.filter(item => item.stepId === stepId);
+  return copy;
+}
 
 export interface TicketSelfCheckInput {
-  id: string; kind: TicketSelfCheck['kind']; severity: 'must' | 'should'; rule: string; evidenceHint?: string; recheckOnRevision?: boolean;
+  id: string; kind: TicketSelfCheck['kind']; severity: 'must' | 'should'; rule: string; evidenceHint?: string; recheckOnRevision?: boolean; stepId?: string;
 }
 
 export function openTicket(roleId: string, caseId: string, exportPath?: string,
-  options?: { artifacts?: string[]; selfChecks?: TicketSelfCheckInput[] }): { ticket: Ticket; changes: TicketChange[] } {
+  options?: { artifacts?: string[]; selfChecks?: TicketSelfCheckInput[]; stepId?: string }): { ticket: Ticket; changes: TicketChange[] } {
   const selfChecks = options?.selfChecks?.map(check => ({ id: check.id, kind: check.kind, severity: check.severity, rule: check.rule,
-    ...(check.evidenceHint ? { evidenceHint: check.evidenceHint } : {}), recheckOnRevision: check.recheckOnRevision ?? true, state: 'pending' as const, log: [] }));
+    ...(check.evidenceHint ? { evidenceHint: check.evidenceHint } : {}), recheckOnRevision: check.recheckOnRevision ?? true, state: 'pending' as const, log: [],
+    ...((check.stepId ?? options?.stepId) ? { stepId: check.stepId ?? options!.stepId } : {}) }));
   return { ticket: { schemaVersion: 1, roleId, caseId, outline: 'outline.json', status: 'drafting', round: 1, ...(exportPath ? { exportPath } : {}),
     ...(options?.artifacts ? { artifacts: options.artifacts } : {}), ...(selfChecks ? { selfChecks } : {}), items: [], proposals: [], history: [] },
     changes: [{ type: 'ticket.opened', data: { actor: 'host', round: 1, roleId, caseId } }] };
@@ -141,9 +160,10 @@ function selfProgramConflict(ticket: Ticket, result: CheckResult): CrossCheckFin
 }
 
 /** Host: failed blocking checks become or reopen program items, items whose check now passes are verified; all blocking checks passing moves the ticket to review. Observe-only failures are recorded on the check event without raising must items or blocking review. */
-export function applyChecks(ticket: Ticket, results: CheckResult[], options?: { observeItemIds?: ReadonlySet<string> | readonly string[] }): TicketChange[] {
+export function applyChecks(ticket: Ticket, results: CheckResult[], options?: { observeItemIds?: ReadonlySet<string> | readonly string[]; stepId?: string }): TicketChange[] {
   expect(ticket, ['drafting', 'ready_for_review'], '只有执行者交稿后才能合并程序检查');
   const round = ticket.round, changes: TicketChange[] = [];
+  const stepId = options?.stepId;
   const observeSet = options?.observeItemIds ? new Set(options.observeItemIds) : undefined;
   const isObserve = (itemId: string) => Boolean(observeSet?.has(itemId));
   const settle = (item: TicketItem, state: ItemState, note: string) => {
@@ -171,9 +191,10 @@ export function applyChecks(ticket: Ticket, results: CheckResult[], options?: { 
       const where = (result.evidence[0] as { path?: unknown } | undefined)?.path;
       const raised: TicketItem = { id: `P${round}-${result.itemId}`, source: 'program', raisedInRound: round, severity: 'must',
         where: typeof where === 'string' ? where : result.itemId, problem: `程序检查 ${result.itemId} 未通过`, checkId: result.itemId,
-        evidence: result.evidence, state: 'open', log: [{ round, by: 'host', action: 'raised' }], ...(finding ? { crossCheck: finding } : {}) };
+        evidence: result.evidence, state: 'open', log: [{ round, by: 'host', action: 'raised' }], ...(finding ? { crossCheck: finding } : {}),
+        ...(stepId ? { stepId } : {}) };
       ticket.items.push(raised);
-      changes.push({ type: 'ticket.item_raised', data: { actor: 'host', round, itemId: raised.id, source: 'program', severity: 'must', where: raised.where, problem: raised.problem } });
+      changes.push({ type: 'ticket.item_raised', data: { actor: 'host', round, itemId: raised.id, source: 'program', severity: 'must', where: raised.where, problem: raised.problem, ...(stepId ? { stepId } : {}) } });
       if (finding) mismatch(raised.id, finding);
     }
   }
@@ -187,9 +208,10 @@ export function applyChecks(ticket: Ticket, results: CheckResult[], options?: { 
 const verdicts = { fixed: 'verified', partly: 'reopened', not_fixed: 'reopened', withdrawn: 'withdrawn' } as const;
 
 /** Host, on QA's behalf: QA's verdicts on handled items, its new issues and its proposals, merged into the ticket. */
-export function applyReview(ticket: Ticket, review: QualityReview, qaJobId?: string): TicketChange[] {
+export function applyReview(ticket: Ticket, review: QualityReview, qaJobId?: string, options?: { stepId?: string }): TicketChange[] {
   expect(ticket, ['in_review'], '只有程序检查通过后才能合并质检意见');
   const round = ticket.round, changes: TicketChange[] = [], qa = qaJobId ? { qaJobId } : {};
+  const stepId = options?.stepId;
   for (const entry of review.previous ?? []) {
     const item = ticket.items.find(candidate => candidate.id === entry.id && candidate.source === 'qa');
     if (!item || item.state === 'verified' || item.state === 'withdrawn') continue;
@@ -200,8 +222,8 @@ export function applyReview(ticket: Ticket, review: QualityReview, qaJobId?: str
   review.issues.forEach((issue, index) => {
     const id = `Q${round}-${index + 1}`;
     ticket.items.push({ id, source: 'qa', raisedInRound: round, severity: issue.severity, where: issue.where, problem: issue.problem,
-      suggestion: issue.suggestion, state: 'open', log: [{ round, by: 'qa', action: 'raised' }] });
-    changes.push({ type: 'ticket.item_raised', data: { actor: 'qa', round, itemId: id, source: 'qa', severity: issue.severity, where: issue.where, problem: issue.problem, ...qa } });
+      suggestion: issue.suggestion, state: 'open', log: [{ round, by: 'qa', action: 'raised' }], ...(stepId ? { stepId } : {}) });
+    changes.push({ type: 'ticket.item_raised', data: { actor: 'qa', round, itemId: id, source: 'qa', severity: issue.severity, where: issue.where, problem: issue.problem, ...(stepId ? { stepId } : {}), ...qa } });
   });
   for (const audit of review.selfCheckAudit ?? []) {
     const sc = ticket.selfChecks?.find(check => check.id === audit.id);
@@ -218,8 +240,8 @@ export function applyReview(ticket: Ticket, review: QualityReview, qaJobId?: str
     const crossCheck: CrossCheckFinding = { kind: 'self_vs_qa', checkId: audit.id, claimedState: sc.state,
       ...(sc.note ? { claimedNote: sc.note } : {}), actualVerdict: 'disagree', ...(note ? { actualNote: note } : {}) };
     ticket.items.push({ id, source: 'qa', raisedInRound: round, severity: 'must', where: audit.id, problem,
-      ...(note ? { suggestion: note } : {}), state: 'open', log: [{ round, by: 'qa', action: 'raised', ...(note ? { note } : {}) }], crossCheck });
-    changes.push({ type: 'ticket.item_raised', data: { actor: 'qa', round, itemId: id, source: 'qa', severity: 'must', where: audit.id, problem, ...qa } });
+      ...(note ? { suggestion: note } : {}), state: 'open', log: [{ round, by: 'qa', action: 'raised', ...(note ? { note } : {}) }], crossCheck, ...(stepId ? { stepId } : {}) });
+    changes.push({ type: 'ticket.item_raised', data: { actor: 'qa', round, itemId: id, source: 'qa', severity: 'must', where: audit.id, problem, ...(stepId ? { stepId } : {}), ...qa } });
     changes.push({ type: 'ticket.crosscheck_mismatch', data: { actor: 'qa', round, itemId: id, ...crossCheck, ...qa } });
   }
   // A proposal QA repeats word for word is already on the ticket.
@@ -374,15 +396,16 @@ export function reopenTicket(ticket: Ticket, note?: string, forExecutor = false)
 const id = z.string().trim().min(1).max(512);
 const jobSchema = z.object({ originSessionId: id, jobId: id }).strict();
 const selfCheckSpecSchema = z.object({ id: z.string().trim().min(1).max(80), kind: z.enum(['self', 'self_and_qa', 'program']), severity: z.enum(['must', 'should']),
-  rule: z.string().trim().min(1).max(4000), evidenceHint: z.string().trim().min(1).max(2000).optional(), recheckOnRevision: z.boolean().optional() }).strict();
+  rule: z.string().trim().min(1).max(4000), evidenceHint: z.string().trim().min(1).max(2000).optional(), recheckOnRevision: z.boolean().optional(), stepId: id.optional() }).strict();
 const openSchema = jobSchema.extend({ roleId: id, caseId: id,
   exportPath: z.string().min(1).max(4096).refine(value => path.isAbsolute(value) && value.endsWith('.json'), 'exportPath must be an absolute .json path').optional(),
-  artifacts: z.array(z.string().trim().min(1).max(1024)).max(50).optional(), selfChecks: z.array(selfCheckSpecSchema).max(100).optional() }).strict();
+  artifacts: z.array(z.string().trim().min(1).max(1024)).max(50).optional(), selfChecks: z.array(selfCheckSpecSchema).max(100).optional(),
+  stepId: id.optional() }).strict();
 const settlerSchema = z.object({
   kind: z.enum(['person', 'coach']), agent: id.optional(), sessionId: id.optional(), via: z.enum(['page', 'relay']).optional(),
 }).strict().refine(by => by.kind === 'coach' || (!by.agent && !by.sessionId), 'Only a coach names an agent session');
-const checksSchema = jobSchema.extend({ results: z.array(checkResultSchema).max(200), observeItemIds: z.array(id).max(200).optional() }).strict();
-const reviewSchema = jobSchema.extend({ review: qualityReviewSchema, qaJobId: id.optional() }).strict();
+const checksSchema = jobSchema.extend({ results: z.array(checkResultSchema).max(200), observeItemIds: z.array(id).max(200).optional(), stepId: id.optional() }).strict();
+const reviewSchema = jobSchema.extend({ review: qualityReviewSchema, qaJobId: id.optional(), stepId: id.optional() }).strict();
 const reviseSchema = jobSchema.extend({ note: z.string().trim().max(2000).optional() }).strict();
 const reopenSchema = reviseSchema;
 const proposalRaiseSchema = jobSchema.extend({
@@ -452,12 +475,12 @@ export function invokeTicket(ledger: JobLedger, method: string, raw: unknown, op
     case 'ticket_open': {
       const input = openSchema.parse(raw);
       const ticket = ledger.changeTicket(input.originSessionId, input.jobId, current => current ? fail('这个任务已经有任务单')
-        : openTicket(input.roleId, input.caseId, input.exportPath, { artifacts: input.artifacts, selfChecks: input.selfChecks }));
+        : openTicket(input.roleId, input.caseId, input.exportPath, { artifacts: input.artifacts, selfChecks: input.selfChecks, ...(input.stepId ? { stepId: input.stepId } : {}) }));
       writeExport(ticket);
       return ticket;
     }
-    case 'ticket_checks': { const input = checksSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => applyChecks(ticket, input.results, input.observeItemIds ? { observeItemIds: input.observeItemIds } : undefined)); }
-    case 'ticket_review': { const input = reviewSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => applyReview(ticket, input.review, input.qaJobId)); }
+    case 'ticket_checks': { const input = checksSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => applyChecks(ticket, input.results, (input.observeItemIds || input.stepId) ? { ...(input.observeItemIds ? { observeItemIds: input.observeItemIds } : {}), ...(input.stepId ? { stepId: input.stepId } : {}) } : undefined)); }
+    case 'ticket_review': { const input = reviewSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => applyReview(ticket, input.review, input.qaJobId, input.stepId ? { stepId: input.stepId } : undefined)); }
     case 'ticket_revise': { const input = reviseSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => startRevision(ticket, input.note)); }
     case 'ticket_proposal_raise': { const input = proposalRaiseSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => raiseGovernanceProposal(ticket, { kind: input.kind, text: input.text, evidence: input.evidence, ...(input.actor ? { actor: input.actor } : {}) })); }
     case 'ticket_proposal': {
