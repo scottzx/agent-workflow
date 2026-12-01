@@ -20,9 +20,8 @@ import {
   renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { z } from 'zod';
 import { GATEWAY_SQLITE_FILENAME, openGatewaySqlite, type GatewaySqliteDatabase } from './sqlite-db.js';
-import { messageCorrelationSchema, SESSION_DELIVERY_MODES, sessionNoticeSchema } from './session-hosts.js';
+import { parseSessionDeliveryState } from './session-delivery.js';
 import {
   GATEWAY_TABLES, SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, buildRowValues, gatewayTable, getMeta, insertSql, rowMapKey,
   rowToRecord, setMeta, type SqlValue, type TableSpec,
@@ -186,83 +185,23 @@ const GATEWAY_KNOWN_KEYS = new Set([
 ]);
 
 /**
- * A strict mirror of `session-delivery.ts`'s private `stateSchema`.
- *
- * We cannot import that symbol (it is module-private), so we rebuild the exact same object contract
- * from the primitives that *are* exported by `session-hosts.ts`. Every object is `.strict()`, so an
- * unexpected field is a hard failure instead of being silently carried through the migration, and
- * the caller additionally rejects duplicate bindings/keys exactly like `SessionDelivery`'s loader.
+ * Validate a `session-delivery.json` payload against the ONE authoritative contract owned by
+ * `session-delivery.ts`. We import {@link parseSessionDeliveryState} directly instead of maintaining
+ * a private schema mirror, so the migration can never accept a file the live loader rejects — closing
+ * PR #74 CR R2 C4/S-4 (a duplicated `.strict()` contract that had already drifted: the mirror did not
+ * enforce the `Session delivery binding mismatch` invariant). The `targetDeliveries` key is preserved
+ * in the returned object only when the source file carried it, so a legitimate legacy file still
+ * exports without an unexpected empty array.
  */
-const SESSION_ID = z.string().trim().min(1).max(512);
-const SESSION_DELIVERY_MODE = z.enum(SESSION_DELIVERY_MODES);
-const SESSION_DELIVERY_STATUS = z.enum(['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
-const SESSION_STORED_TEXT = z.string().max(256 * 1024);
-const SESSION_TEXT_IDENTITY = z.object({ textSha256: z.string().regex(/^[a-f0-9]{64}$/).optional() });
-
-function requireSessionBodyOrDigest(value: { text: string; textSha256?: string }, ctx: z.RefinementCtx): void {
-  if (!(value.text && value.text.trim()) && !value.textSha256) {
-    ctx.addIssue({ code: 'custom', path: ['text'], message: 'A stored delivery needs its text or a textSha256 digest' });
-  }
-}
-
-const sessionBindingStoredSchema = z.object({
-  originSessionId: SESSION_ID, host: SESSION_ID, sessionId: SESSION_ID, createdAt: SESSION_ID, hostFingerprint: SESSION_ID,
-}).strict();
-
-const sessionDeliveryStoredSchema = z.object({
-  originSessionId: SESSION_ID, host: SESSION_ID, sessionId: SESSION_ID, createdAt: SESSION_ID, hostFingerprint: SESSION_ID,
-  messageId: SESSION_ID, fromSessionId: SESSION_ID.optional(), text: SESSION_STORED_TEXT, mode: SESSION_DELIVERY_MODE.optional(),
-  notice: sessionNoticeSchema.optional(), correlation: messageCorrelationSchema.optional(),
-  status: SESSION_DELIVERY_STATUS, attempts: z.number().int().nonnegative(), updatedAt: SESSION_ID,
-  nextAttemptAt: SESSION_ID.optional(), hostReceiptId: SESSION_ID.optional(), error: SESSION_ID.optional(),
-  processedAt: SESSION_ID.optional(), resolutionNote: SESSION_ID.optional(),
-  ...SESSION_TEXT_IDENTITY.shape,
-}).strict().superRefine(requireSessionBodyOrDigest);
-
-const sessionTargetDeliveryStoredSchema = z.object({
-  targetKey: z.string().trim().min(1).max(1200), host: SESSION_ID, sessionId: SESSION_ID, hostFingerprint: SESSION_ID,
-  messageId: SESSION_ID, fromSessionId: SESSION_ID.optional(), text: SESSION_STORED_TEXT, mode: SESSION_DELIVERY_MODE.optional(),
-  notice: sessionNoticeSchema.optional(), correlation: messageCorrelationSchema.optional(),
-  status: SESSION_DELIVERY_STATUS, attempts: z.number().int().nonnegative(), createdAt: SESSION_ID, updatedAt: SESSION_ID,
-  nextAttemptAt: SESSION_ID.optional(), hostReceiptId: SESSION_ID.optional(), error: SESSION_ID.optional(),
-  processedAt: SESSION_ID.optional(), resolutionNote: SESSION_ID.optional(),
-  ...SESSION_TEXT_IDENTITY.shape,
-}).strict().superRefine(requireSessionBodyOrDigest);
-
-const sessionStateSchema = z.object({
-  version: z.literal(1),
-  bindings: z.array(sessionBindingStoredSchema),
-  deliveries: z.array(sessionDeliveryStoredSchema),
-  targetDeliveries: z.array(sessionTargetDeliveryStoredSchema).optional(),
-}).strict();
-
-/** Validate a `session-delivery.json` payload against the shape owned by session-delivery.ts. */
 function validateSessionDelivery(raw: unknown, filePath: string): Record<string, any> {
-  const fail = (message: string): never => { throw new Error(`Invalid session-delivery.json (${filePath}): ${message}`); };
-  const result = sessionStateSchema.safeParse(raw);
-  if (!result.success) {
-    throw new Error(`Invalid session-delivery.json (${filePath}): does not match the SessionDelivery state schema: ${result.error.message}`);
+  try {
+    const parsed = parseSessionDeliveryState(raw);
+    const result: Record<string, any> = { version: 1, bindings: parsed.bindings, deliveries: parsed.deliveries };
+    if (isObject(raw) && 'targetDeliveries' in raw) result.targetDeliveries = parsed.targetDeliveries;
+    return result;
+  } catch (error) {
+    throw new Error(`Invalid session-delivery.json (${filePath}): ${error instanceof Error ? error.message : String(error)}`);
   }
-  const parsed = result.data;
-  // The loader in session-delivery.ts additionally rejects duplicate origins / duplicate message keys.
-  const origins = new Set<string>();
-  for (const binding of parsed.bindings) {
-    if (origins.has(binding.originSessionId)) fail(`duplicate binding for originSessionId ${JSON.stringify(binding.originSessionId)}`);
-    origins.add(binding.originSessionId);
-  }
-  const messages = new Set<string>();
-  for (const delivery of parsed.deliveries) {
-    const key = JSON.stringify([delivery.originSessionId, delivery.messageId]);
-    if (messages.has(key)) fail(`duplicate delivery for (originSessionId, messageId) ${key}`);
-    messages.add(key);
-  }
-  const targets = new Set<string>();
-  for (const delivery of parsed.targetDeliveries ?? []) {
-    const key = JSON.stringify([delivery.targetKey, delivery.messageId]);
-    if (targets.has(key)) fail(`duplicate targetDelivery for (targetKey, messageId) ${key}`);
-    targets.add(key);
-  }
-  return parsed as unknown as Record<string, any>;
 }
 
 function readSource(stateDirectory: string): SourceData {

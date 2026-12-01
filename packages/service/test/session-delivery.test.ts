@@ -374,3 +374,38 @@ test('subscriber target queues stay isolated when one target is rejected or unkn
   assert.equal(leaked.includes('hostFingerprint'), false);
   assert.equal(leaked.includes('target-queue-secret'), false);
 });
+
+test('dual-backend equivalence: json and sqlite produce the same observable admission results', async t => {
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const request = JSON.parse(raw);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: { accepted: true } } }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const hosts = { dsh: sessionHostSchema.parse({ kind: 'dsh', url: `http://127.0.0.1:${address.port}` }) };
+
+  const normalize = (receipt: any) => ({ messageId: receipt.messageId, status: receipt.status, attempts: receipt.attempts, mode: receipt.mode, fromSessionId: receipt.fromSessionId });
+  const run = async (storageBackend: 'json' | 'sqlite'): Promise<any> => {
+    const root = await mkdtemp(join(tmpdir(), `session-equivalence-${storageBackend}-`));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const sessions = new SessionDelivery(root, hosts, { storageBackend });
+    try {
+      sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+      sessions.enqueue({ originSessionId: 'parent', messageId: 'm1', text: 'one' });
+      sessions.enqueue({ originSessionId: 'parent', messageId: 'm2', mode: 'steer', text: 'two' });
+      sessions.enqueueTarget({ targetKey: 'sub:dsh:sess', host: 'dsh', sessionId: 'other', messageId: 't1', text: 'target' });
+      await sessions.reconcile();
+      const summary = sessions.summary();
+      const receipts = ['m1', 'm2'].map(messageId => normalize(sessions.get({ originSessionId: 'parent', messageId })));
+      const target = normalize(sessions.getTarget({ targetKey: 'sub:dsh:sess', messageId: 't1' }));
+      return { summary, receipts, target };
+    } finally {
+      await sessions.close();
+    }
+  };
+
+  assert.deepEqual(await run('sqlite'), await run('json'));
+});

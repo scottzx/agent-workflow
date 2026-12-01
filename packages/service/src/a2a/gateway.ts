@@ -443,7 +443,9 @@ export class RemoteAgentGateway {
       this.state = { version: 1, jobs: [], notices: [] };
     }
     try {
-      this.sessions = new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts);
+      // Default backend stays 'json'; the SQLite store is only loaded when explicitly configured, so
+      // ordinary gateways never touch node:sqlite.
+      this.sessions = new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: this.config.storageBackend });
       this.targets = new TargetDirectory(this.config.stateDirectory, this.config.remotes);
       this.targets.ensureLegacyRemotes();
       this.agents = new AgentRegistry(this.config.stateDirectory);
@@ -3523,6 +3525,8 @@ export class RemoteAgentGateway {
     for (const controller of this.controllers) controller.abort();
     await this.projectDiscovery?.close();
     await this.workbenchQueue;
+    // Close the session-delivery store (and its private SQLite connection, when enabled) BEFORE the
+    // storage lease is released, so the durability boundary is still owned while the DB is checkpointed.
     await this.sessions.close();
     await Promise.allSettled([...this.refreshing.values(), ...this.operations, ...this.advancingDeliveries.values(), ...(this.reconciling ? [this.reconciling] : [])]);
     // Delivery promises release their controllers after abort; HTTP requests
