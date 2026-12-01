@@ -63,6 +63,15 @@ importers:
         specifier: ^0.28.0
         version: 0.28.2
 
+  packages/dsh-path-fence:
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.2
+        version: 22.20.7
+      typescript:
+        specifier: ^6.0.2
+        version: 6.0.3
+
   packages/dsh-plugin:
     dependencies:
       '@1agents/acp-service':

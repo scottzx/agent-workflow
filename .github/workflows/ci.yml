@@ -65,7 +65,7 @@ jobs:
                   .1agents/*|examples/*)
                     run_service=true
                     ;;
-                  packages/dsh-plugin/*|packages/dsh-a2a/*)
+                  packages/dsh-plugin/*|packages/dsh-a2a/*|packages/dsh-path-fence/*)
                     run_dsh=true
                     ;;
                 esac
@@ -297,6 +297,9 @@ jobs:
       - run: pnpm --filter @1agents/dsh-a2a build
       - run: pnpm --filter @1agents/dsh-a2a typecheck
       - run: pnpm --filter @1agents/dsh-a2a test
+      - run: pnpm --filter @1agents/dsh-path-fence build
+      - run: pnpm --filter @1agents/dsh-path-fence typecheck
+      - run: pnpm --filter @1agents/dsh-path-fence test
       - uses: actions/download-artifact@v4
         with:
           name: runtime-dist
