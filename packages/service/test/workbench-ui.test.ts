@@ -1,14 +1,30 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { serveA2AGateway } from '../src/a2a/gateway.js';
+import { sameOriginBrowser } from '../src/a2a/workbench-ui.js';
 
 const uiDir = fileURLToPath(new URL('../dist/workbench-ui/', import.meta.url));
 
 const token = 'workbench-page-test-credential';
+
+/** Send a request with a caller-controlled `Host` header (fetch forbids it), over a real socket. */
+function sendRaw(port: number, path: string, opts: { method?: string; headers?: Record<string, string>; body?: string } = {}) {
+  return new Promise<{ status: number; headers: IncomingHttpHeaders; text: string }>((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, path, method: opts.method ?? 'GET', headers: opts.headers ?? {} }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    if (opts.body !== undefined) req.write(opts.body);
+    req.end();
+  });
+}
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'workbench-ui-'));
@@ -151,4 +167,80 @@ test('without a workbench token the page and API need no login, and page writes 
   assert.equal((await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST', body: JSON.stringify(draft) })).status, 403);
   const created = await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST', headers: { 'Sec-Fetch-Site': 'same-origin', Origin: base }, body: JSON.stringify(draft) });
   assert.equal(created.status, 200);
+});
+
+test('sameOriginBrowser trusts a matching Origin when Sec-Fetch-Site is omitted or none, and rejects everything else', () => {
+  const lanHost = '192.168.1.10:57020';
+  const lanOrigin = 'http://192.168.1.10:57020';
+  const req = (headers: Record<string, string | string[] | undefined>) => ({ headers } as unknown as IncomingMessage);
+
+  // Non-loopback HTTP sends no Sec-Fetch-Site; a strict Origin match must pass.
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: lanOrigin })), true);
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: lanOrigin, 'sec-fetch-site': 'same-origin' })), true);
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: lanOrigin, 'sec-fetch-site': 'none' })), true);
+
+  // Missing Origin, mismatched Origin, or malformed Host stays rejected.
+  assert.equal(sameOriginBrowser(req({ host: lanHost })), false);
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: 'https://evil.com' })), false);
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: 'https://evil.com', 'sec-fetch-site': 'same-origin' })), false);
+  assert.equal(sameOriginBrowser(req({ host: `${lanHost}/evil`, origin: lanOrigin })), false);
+
+  // Cross-site / same-site and unknown or duplicate metadata stays rejected even with a matching Origin.
+  for (const fetchSite of ['cross-site', 'same-site', 'weird']) {
+    assert.equal(sameOriginBrowser(req({ host: lanHost, origin: lanOrigin, 'sec-fetch-site': fetchSite })), false, fetchSite);
+  }
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: [lanOrigin, lanOrigin], 'sec-fetch-site': 'same-origin' })), false);
+});
+
+test('sameOriginBrowser rejects a Host with query/hash or an illegal port, and any duplicate header', () => {
+  const lanHost = '192.168.1.10:57020';
+  const lanOrigin = 'http://192.168.1.10:57020';
+  const req = (headers: Record<string, string | string[] | undefined>) => ({ headers } as unknown as IncomingMessage);
+
+  // `?`/`#` would be truncated into query/hash by `new URL()`; must be rejected, not laundered (M2).
+  assert.equal(sameOriginBrowser(req({ host: `${lanHost}?evil`, origin: lanOrigin })), false, 'query in Host');
+  assert.equal(sameOriginBrowser(req({ host: `${lanHost}#evil`, origin: lanOrigin })), false, 'hash in Host');
+  // An illegal port makes `new URL()` throw.
+  assert.equal(sameOriginBrowser(req({ host: '192.168.1.10:99999', origin: lanOrigin })), false, 'illegal port');
+
+  // Duplicate (array) host / sec-fetch-site headers stay rejected.
+  assert.equal(sameOriginBrowser(req({ host: [lanHost], origin: lanOrigin, 'sec-fetch-site': 'same-origin' })), false, 'array host');
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: lanOrigin, 'sec-fetch-site': ['same-origin'] })), false, 'array sec-fetch-site');
+
+  // Node folds repeated headers into a comma-joined string; neither a merged Origin nor a merged
+  // Sec-Fetch-Site may pass.
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: `${lanOrigin}, https://evil.com`, 'sec-fetch-site': 'same-origin' })), false, 'merged origin');
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: lanOrigin, 'sec-fetch-site': 'same-origin, cross-site' })), false, 'merged sec-fetch-site');
+});
+
+test('non-loopback HTTP page session POST passes over the wire while missing/mismatched/cross-site origins stay rejected', async t => {
+  const { base } = await fixture(t);
+  const port = Number(new URL(base).port);
+  const lanHost = '192.168.1.10:57020';
+  const lanOrigin = 'http://192.168.1.10:57020';
+
+  // A LAN/Tailscale browser sends no Sec-Fetch-Site; a strict Origin match must be enough.
+  const ok = await sendRaw(port, '/workbench/ui/api/session', {
+    method: 'POST',
+    headers: { Host: lanHost, Origin: lanOrigin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
+  assert.equal(ok.status, 200, 'a matching non-loopback Origin must be admitted');
+
+  const noOrigin = await sendRaw(port, '/workbench/ui/api/session', {
+    method: 'POST', headers: { Host: lanHost, 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
+  });
+  assert.equal(noOrigin.status, 403, 'a write without an Origin must stay rejected');
+
+  const evil = await sendRaw(port, '/workbench/ui/api/session', {
+    method: 'POST', headers: { Host: lanHost, Origin: 'https://evil.com', 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
+  });
+  assert.equal(evil.status, 403, 'a mismatched Origin must stay rejected');
+
+  for (const fetchSite of ['cross-site', 'same-site']) {
+    const res = await sendRaw(port, '/workbench/ui/api/session', {
+      method: 'POST', headers: { Host: lanHost, Origin: lanOrigin, 'Sec-Fetch-Site': fetchSite, 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
+    });
+    assert.equal(res.status, 403, `Sec-Fetch-Site: ${fetchSite} must stay rejected`);
+  }
 });
