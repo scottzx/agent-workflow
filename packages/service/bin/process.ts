@@ -1,6 +1,7 @@
 /**
  * The coach's view of an executor's process requests (tool approvals, questions, plans) and its answer to them, the
- * same record the workbench page answers. Who decided is read from the environment, as for ticket proposals.
+ * same record the workbench page answers. Who decided is read from the environment; ticket proposals no longer infer
+ * a person identity from the environment (governance proposals are settled by a person through the workbench page).
  */
 import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';

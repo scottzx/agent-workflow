@@ -47,11 +47,13 @@ acp-service rsi run --role .1agents/roles/<role-id> --case <case-id> \
 - 程序项由宿主重跑检查核实；质检意见由质检在复审的 `previous` 里按编号核实（`fixed`、`partly`、`not_fixed`、`withdrawn`），宿主合并进任务单，没改到位的会被重新打开。质检没有写任务单的方法，`issues` 只写新问题。
 - 质检通过就关单，否则记下停止原因。
 
-你和人用命令行看任务单、处理提议（`--job` 是 run.json 里执行者的 jobId）：
+你和人用命令行看任务单，处理提议则分两种场合（`--job` 是 run.json 里执行者的 jobId）：命令行可看任务单（`show` / `events`）；**教练会话内**可用 `acp-service ticket proposal` 结算普通提议；**人（含全部治理提议）须在任务工作台页面（`/workbench/ui`）双钥匙裁决**：
 
 ```sh
+# 命令行看任务单（你和人）
 acp-service ticket show --job <jobId>
 acp-service ticket events --job <jobId>
+# 教练会话内结算普通提议；治理提议与人裁决请到任务工作台页面（/workbench/ui）
 acp-service ticket proposal --job <jobId> --id <提议编号> accept|reject|done --note "理由"
 ```
 

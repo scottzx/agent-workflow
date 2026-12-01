@@ -20,8 +20,13 @@ export function createTicketGateway(options: { url: string; token?: string }): T
   return {
     async invoke(method, params) {
       const response = await fetch(endpoint, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(10_000), body: JSON.stringify({ method, params }) });
-      const body = await response.json().catch(() => ({})) as { error?: unknown };
-      if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : `网关返回 ${response.status}`);
+      const body = await response.json().catch(() => ({})) as { error?: unknown; message?: unknown };
+      if (!response.ok) {
+        const readable = typeof body.message === 'string' && body.message.trim()
+          ? body.message
+          : typeof body.error === 'string' ? body.error : `网关返回 ${response.status}`;
+        throw new Error(readable);
+      }
       return body;
     },
   };

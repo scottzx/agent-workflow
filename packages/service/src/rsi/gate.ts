@@ -240,7 +240,7 @@ export async function checkGate(options: {
       const open = (ticket ? ticket.proposals.filter(p => p.state === 'open') : run.proposals.map((p, i) => ({ ...p, id: `#${i + 1}` })))
         .filter(p => p.kind === 'check' || p.kind === 'locked');
       if (open.length) reasons.push(`${at}：质检有 ${open.length} 条提议还没人处理（${open.map(p => `${p.id} ${p.kind}`).join('、')}）`
-        + (jobId ? `，用 acp-service ticket proposal --job ${jobId} --id <编号> accept|reject|done 处理` : ''));
+        + (jobId ? `，请到任务工作台页面处理（job ${jobId}；教练会话内可用 acp-service ticket proposal --job ${jobId} --id <编号> accept|reject|done 处理普通提议）` : ''));
       // Only a ticket this call actually read can disagree with the program. Runs without one add nothing.
       if (options.invoke && ticket) {
         const mismatches = (ticket.items ?? []).filter(item => item.crossCheck?.kind === 'self_vs_program');

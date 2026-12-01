@@ -303,7 +303,7 @@ test('an accepted proposal on ticket_proposal becomes one open backlog row, and 
   ]);
 
   await f.gateway.invoke('ticket_proposal', { originSessionId: job.originSessionId, jobId: job.jobId,
-    proposalId: 'R1-1', state: 'accepted', by: { kind: 'person' } });
+    proposalId: 'R1-1', state: 'accepted', by: { kind: 'coach', agent: 'coordinator', sessionId: 'coach-1' } });
   const afterAccept = await loadBacklog(f.project);
   assert.equal(afterAccept.length, 1, 'an accepted proposal is scheduled work');
   const [check] = afterAccept;
@@ -318,12 +318,12 @@ test('an accepted proposal on ticket_proposal becomes one open backlog row, and 
   assert.match(check?.acceptance ?? '', /提案正文：加一条检查/);
 
   await f.gateway.invoke('ticket_proposal', { originSessionId: job.originSessionId, jobId: job.jobId,
-    proposalId: 'R1-1', state: 'accepted', by: { kind: 'person' } });
+    proposalId: 'R1-1', state: 'accepted', by: { kind: 'coach', agent: 'coordinator', sessionId: 'coach-1' } });
   assert.equal((await loadBacklog(f.project)).length, 1, 'settling the same proposal twice writes no second row');
 
   for (const [proposalId, state] of [['R1-3', 'rejected'], ['R1-4', 'done']] as const) {
     await f.gateway.invoke('ticket_proposal', { originSessionId: job.originSessionId, jobId: job.jobId, proposalId, state,
-      by: { kind: 'person' } });
+      by: { kind: 'coach', agent: 'coordinator', sessionId: 'coach-1' } });
   }
   assert.equal((await loadBacklog(f.project)).length, 1, 'only an accepted proposal is scheduled');
 
@@ -358,7 +358,7 @@ test('without a configured project root the decision still works and no backlog 
   }));
 
   const ticket = await f.gateway.invoke('ticket_proposal', { originSessionId: job.originSessionId, jobId: job.jobId,
-    proposalId: 'R1-1', state: 'accepted', by: { kind: 'person' } }) as { proposals: { id: string; state: string }[] };
+    proposalId: 'R1-1', state: 'accepted', by: { kind: 'coach', agent: 'coordinator', sessionId: 'coach-1' } }) as { proposals: { id: string; state: string }[] };
   assert.equal(ticket.proposals[0]?.state, 'accepted', 'the settlement keeps its existing result shape');
 
   for (const file of candidates) {
@@ -407,7 +407,7 @@ test('non-directory ticket roleId and a hand-corrupted backlog file never break 
   // 1. Non-directory roleId settles cleanly and omits roleId on the backlog row instead of throwing.
   const settled = await f.gateway.invoke('ticket_proposal', {
     originSessionId: prepared.job.originSessionId, jobId: prepared.job.jobId,
-    proposalId: 'R1-1', state: 'accepted', by: { kind: 'person' },
+    proposalId: 'R1-1', state: 'accepted', by: { kind: 'coach', agent: 'coordinator', sessionId: 'coach-1' },
   }) as { proposals: TicketProposal[] };
   assert.equal(settled.proposals.find(p => p.id === 'R1-1')?.state, 'accepted');
   const rows = await loadBacklog(f.project);

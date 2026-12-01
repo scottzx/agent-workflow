@@ -430,9 +430,10 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     try { parsed = text ? JSON.parse(text) : {}; }
     catch { parsed = { error: text || `HTTP ${response.status}` }; }
     if (!response.ok) {
-      const message = parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
-        ? (parsed as { error: string }).error
-        : `a2a-gateway HTTP ${response.status}`;
+      const record = parsed && typeof parsed === 'object' ? parsed as { message?: unknown; error?: unknown } : {};
+      const message = typeof record.message === 'string' && record.message.trim()
+        ? record.message
+        : typeof record.error === 'string' ? record.error : `a2a-gateway HTTP ${response.status}`;
       throw new Error(message);
     }
     return parsed;

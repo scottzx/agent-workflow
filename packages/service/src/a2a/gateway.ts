@@ -2488,7 +2488,14 @@ export class RemoteAgentGateway {
       return result;
     }
     if (Object.hasOwn(TICKET_METHODS, method)) {
-      const ticket = invokeTicket(this.ledger, method, params);
+      // Fail closed: an RPC/agent caller must never settle a proposal as a person. `ticket_proposal` is the
+      // one method a human decides (governance proposals are two-key, human-only), so only the workbench page
+      // or its authenticated page relay may reach it as a person — they do it via decideWorkbenchProposal,
+      // which calls invokeTicket directly and records via: 'page' | 'relay'. Passing rejectPersonRpc makes
+      // invokeTicket parse the params first (malformed input → ZodError → HTTP 400) and then reject a schema-valid
+      // by.kind === 'person' or an omitted `by` as forbidden (HTTP 403), so a real permission denial stays 403
+      // while a bad body is 400. `a2a_ticket_proposal_decide` MCP injects coachActor(), so it stays valid.
+      const ticket = invokeTicket(this.ledger, method, params, { rejectPersonRpc: true });
       const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
       // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
       if (method === 'ticket_proposal' && body.jobId && body.proposalId) await this.scheduleAcceptedProposal(ticket, body.jobId, body.proposalId);
@@ -3779,7 +3786,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             const status = error.code === 'forbidden' ? 403 : error.code === 'not_found' ? 404 : error.code === 'invalid' ? 400 : 409;
             return json(res, status, { error: error.code, message: error.message });
           }
-          if (error instanceof TicketError) return json(res, 409, { error: 'conflict', message: error.message });
+          if (error instanceof TicketError) return json(res, error.code === 'forbidden' ? 403 : 409, { error: error.code === 'forbidden' ? 'forbidden' : 'conflict', message: error.message });
           if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
           return json(res, 404, { error: error instanceof Error ? error.message : 'Task not found' });
         }
@@ -3789,7 +3796,13 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (req.headers.origin) return json(res, 403, { error: 'Browser-origin invocation is not allowed' });
       const request = z.object({ method: string.optional(), capability: string.optional(), params: z.unknown() }).parse(await body(req));
       return json(res, 200, await gateway.invoke(request.method ?? request.capability ?? '', request.params));
-    } catch (error) { json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' }); }
+    } catch (error) {
+      // Align /invoke with the workbench: a fail-closed permission decision is 403, not a generic 400.
+      if ((error instanceof ProcessRequestError || error instanceof HumanReviewError || error instanceof TicketError) && error.code === 'forbidden') {
+        return json(res, 403, { error: 'forbidden', message: error.message });
+      }
+      return json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' });
+    }
   })(); });
   const callbackServers = new Set<http.Server>();
   const callbackAbort = new AbortController();

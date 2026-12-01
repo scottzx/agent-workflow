@@ -280,7 +280,16 @@ test('two-key ticket proposals scope to eval_change / permission_escalation / pr
   assert.ok(inboxGov, 'promote_formal proposal must appear in case inbox');
   assert.equal(inboxGov.evidence, 'calibration passed=true, eval-cr kappa=0.92, pairwise winRate=0.80');
 
-  // Explicit person settler succeeds via gateway RPC!
+  // A person who names no legitimate `via` is still refused by setProposal (bottom-level ledger API, not RPC).
+  assert.throws(
+    () => invokeTicket(ledger, 'ticket_proposal', {
+      originSessionId: 'root', jobId: prepared.job.jobId, proposalId: raisedId, state: 'accepted', by: { kind: 'person' },
+    }),
+    /缺少合法 via/,
+  );
+
+  // Explicit person settler with `via: 'page'` succeeds at the bottom-level ledger API (invokeTicket — the
+  // workbench page route that the real RPC/human flow uses; this is a ledger unit test, not the external gateway.invoke path).
   const settledTicket = invokeTicket(ledger, 'ticket_proposal', {
     originSessionId: 'root',
     jobId: prepared.job.jobId,
