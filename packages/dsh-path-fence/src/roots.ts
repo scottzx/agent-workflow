@@ -122,24 +122,46 @@ function resolveSymlinks(absolute: string): string {
 }
 
 /**
+ * Replace a leading `~` home prefix in a caller-supplied path, matching the host
+ * implementation (`dsh-fs-local/src/fsio.ts:150-154`, called before any path is
+ * parsed at `dsh-fs-local/src/index.ts:147-149`).
+ *
+ * `~` alone and `~/` are recognized on every platform; `~\` only on Windows.
+ * `~user` and later `~` segments stay literal, exactly like the host. The rest
+ * of the spelling is preserved so parent traversal still resolves physically.
+ * Applying this at the {@link canonicalizePath} entrance closes the home-prefix
+ * bypass for the 1A read/write/list/grep tools, the working-directory surface,
+ * and the 3A `assertSafeExtraRoot` blacklist at one point.
+ */
+export function expandHomePrefix(path: string): string {
+  if (path === '~' || path.startsWith('~/') || (process.platform === 'win32' && path.startsWith('~\\'))) {
+    return `${homedir()}${path.slice(1)}`;
+  }
+  return path;
+}
+
+/**
  * Canonicalize `targetPath` to a fully resolved absolute path.
  *
  * Relative paths are joined to `baseDir` (default `process.cwd()`) by STRING
  * concatenation so `..` is never lexically folded before symlink resolution.
- * The existing path is resolved with {@link resolveSymlinks}, then confirmed
- * with `realpathSync.native`; a to-be-created tail keeps its resolved ancestor
- * plus the literal remainder. This closes `../..` traversal and symlink escape
- * for both existing and to-be-created paths.
+ * A leading `~` home prefix is expanded first (matching the host) so `~/.ssh`
+ * cannot be treated as a harmless relative path inside the workspace. The
+ * existing path is resolved with {@link resolveSymlinks}, then confirmed with
+ * `realpathSync.native`; a to-be-created tail keeps its resolved ancestor plus
+ * the literal remainder. This closes `../..` traversal and symlink escape for
+ * both existing and to-be-created paths.
  *
  * @throws {PathFenceError} `PATH_INVALID` for an empty path, one with NUL bytes, or symlink loops.
  */
 export function canonicalizePath(targetPath: string, baseDir?: string): string {
   assertNoNul(targetPath);
+  const expandedPath = expandHomePrefix(targetPath);
   const base = baseDir !== undefined ? resolve(baseDir) : process.cwd();
   // Do NOT call path.resolve(base, targetPath): it would lexically collapse `..`
   // ahead of symlink expansion and reintroduce the traversal hole. Instead build
   // the absolute string without normalizing `..`.
-  const absolute = isAbsolute(targetPath) ? targetPath : `${base}${sep}${targetPath}`;
+  const absolute = isAbsolute(expandedPath) ? expandedPath : `${base}${sep}${expandedPath}`;
   const resolved = resolveSymlinks(absolute);
   try {
     // `realpathSync.native` finalizes mount aliases and any residual links the

@@ -133,6 +133,23 @@ export const TOOL_PATH_FIELDS: Readonly<Record<string, readonly string[]>> = {
 const TOOL_FENCE_GUIDANCE =
   'Prefer a relative path inside the current workspace. An authorized add-dir directory or /tmp is also allowed. To work across directories, call request_directory_access to request access.';
 
+/**
+ * Severity ranking for multi-path denial codes (lower = more severe). When a
+ * single tool call has several bad paths, the denial reports the most severe
+ * code deterministically instead of the last one encountered:
+ * `PATH_INVALID` > `PATH_UNSAFE` > `PATH_OUT_OF_BOUNDARY`.
+ */
+const CODE_SEVERITY: Readonly<Record<string, number>> = {
+  PATH_INVALID: 0,
+  PATH_UNSAFE: 1,
+  PATH_OUT_OF_BOUNDARY: 2,
+};
+
+/** Rank a denial code (lower is more severe); unknown codes sort last. */
+function codeSeverity(code: string): number {
+  return CODE_SEVERITY[code] ?? Number.MAX_SAFE_INTEGER;
+}
+
 /** Extract the recognized path-valued arguments from a tool invocation. */
 export function extractPathArguments(args: unknown): Array<{ field: string; value: string }> {
   if (args === null || typeof args !== 'object') return [];
@@ -325,18 +342,24 @@ export async function evaluateToolFence(
     );
   }
   const reasons: string[] = [];
-  let code = 'PATH_OUT_OF_BOUNDARY';
+  let code: string | undefined;
   for (const { field, value } of pathArgs) {
     const result = checkToolPathAccess({ requestedPath: value, cwd, kind, policy });
     if (!result.allowed) {
       reasons.push(`argument "${field}" (${JSON.stringify(value)}): ${result.reason}`);
-      code = result.code;
+      // Keep the most severe failure code rather than letting the last failing
+      // path overwrite it: a patch that mixes an invalid path with an
+      // out-of-boundary path must report the stable `PATH_INVALID`, not depend
+      // on iteration order.
+      if (code === undefined || codeSeverity(result.code) < codeSeverity(code)) {
+        code = result.code;
+      }
     }
   }
   if (reasons.length === 0) return { kind: 'allow' };
   return denyDecision(
     `Path boundary denied this ${kind} on tool "${exec.name}": ${reasons.join('; ')} ${TOOL_FENCE_GUIDANCE}`,
-    code,
+    code ?? 'PATH_OUT_OF_BOUNDARY',
   );
 }
 

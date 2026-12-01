@@ -255,6 +255,43 @@ test('S1: high-risk blacklist protects both the passwd home and a rewritten $HOM
   }
 });
 
+test('M1: canonicalizePath expands a leading ~ home prefix like the host and leaves ~user literal', () => {
+  const base = makeBase();
+  try {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+    const home = realpathSync(homedir());
+    // `~` expands to the real home directory, NOT a relative path under the workspace.
+    assert.equal(canonicalizePath('~', ws), home);
+    const sshKey = canonicalizePath('~/.ssh/id_rsa', ws);
+    assert.equal(sshKey, join(home, '.ssh', 'id_rsa'));
+    assert.equal(isPathUnder(sshKey, realpathSync(ws)), false);
+    // A named-user home (`~otheruser`) stays literal and lands inside the workspace.
+    assert.equal(canonicalizePath('~otheruser/foo', ws), join(realpathSync(ws), '~otheruser', 'foo'));
+    // The expanded home paths are refused as extra roots.
+    assert.throws(() => assertSafeExtraRoot('~'), (error) => error.code === 'PATH_UNSAFE');
+    assert.throws(() => assertSafeExtraRoot('~/.ssh'), (error) => error.code === 'PATH_UNSAFE');
+    assert.throws(() => assertSafeExtraRoot('~/.aws'), (error) => error.code === 'PATH_UNSAFE');
+    assert.throws(() => assertSafeExtraRoot('~/.dsh'), (error) => error.code === 'PATH_UNSAFE');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('S1: granting the home directory itself is refused with a precise home-directory message', () => {
+  const home = realpathSync(homedir());
+  assert.throws(
+    () => assertSafeExtraRoot(home),
+    (error) => {
+      assert.equal(error.code, 'PATH_UNSAFE');
+      assert.match(error.message, /is itself the protected host path/);
+      assert.match(error.message, /\[home directory\]/);
+      assert.doesNotMatch(error.message, /\.docker\/run\/docker\.sock/);
+      return true;
+    },
+  );
+});
+
 test('detectWorktreeGitGrants yields minimal grants and a real git worktree can run status/diff', () => {
   const base = makeBase();
   try {

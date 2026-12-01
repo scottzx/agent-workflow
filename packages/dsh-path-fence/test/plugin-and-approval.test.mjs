@@ -473,3 +473,73 @@ test('M1: working-directory cwd bypass is closed (1A tool surface + access water
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('M1: strict sessions deny a leading ~ home prefix across read/write/list/grep/working-directory', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-fence-tilde-'));
+  try {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+    const { ctx, service } = await setup();
+    const session = ctx.add(makeSession('tilde', { cwd: ws }));
+    service.setPathBoundary(session, { boundary: 'strict' });
+    const pre = createPreExecuteFence(ctx, service);
+    const run = (name, args) => pre({ name, arguments: args, agent: { session } }, allow);
+
+    // 1A read/write/list/grep: `~` must expand to the real home and be denied.
+    const deniedRead = await run('read', { file_path: '~/.ssh/id_rsa' });
+    assert.equal(deniedRead.kind, 'deny', 'read("~/.ssh/id_rsa") must be denied');
+    assert.equal(deniedRead.info.code, 'PATH_OUT_OF_BOUNDARY');
+    assert.equal((await run('write', { file_path: '~/.zshrc' })).kind, 'deny');
+    assert.equal((await run('list', { path: '~/.ssh' })).kind, 'deny');
+    assert.equal((await run('grep', { path: '~/.aws' })).kind, 'deny');
+
+    // Directory navigation: working_directory({ cd: '~/.ssh' }) is denied.
+    const cdHome = await run('working_directory', { cd: '~/.ssh' });
+    assert.equal(cdHome.kind, 'deny', 'working_directory({ cd: "~/.ssh" }) must be denied under strict');
+    assert.equal(cdHome.info.code, 'PATH_OUT_OF_BOUNDARY');
+
+    // working-directory/access waterfall: path '~/.ssh' is rejected in strict.
+    const wdFence = createWorkingDirectoryAccessFence(ctx, service);
+    await assert.rejects(
+      () => wdFence({ agent: { session }, path: '~/.ssh' }, async () => 'committed'),
+      (error) => error.code === 'PATH_OUT_OF_BOUNDARY',
+      'working-directory/access path "~/.ssh" must be rejected in a strict session',
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('S2: apply_patch mixing an invalid path and an out-of-boundary path reports a stable PATH_INVALID', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-fence-s2-'));
+  try {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+    const { ctx, service } = await setup();
+    const session = ctx.add(makeSession('s2', { cwd: ws }));
+    service.setPathBoundary(session, { boundary: 'strict' });
+    const pre = createPreExecuteFence(ctx, service);
+    const run = (name, args) => pre({ name, arguments: args, agent: { session } }, allow);
+
+    // Invalid (NUL) path FIRST, out-of-boundary path SECOND: last-wins would
+    // report PATH_OUT_OF_BOUNDARY, so the fence must keep the more severe PATH_INVALID.
+    const mixed = '*** Begin Patch\n*** Add File: bad\0name.txt\n+hi\n*** Update File: /etc/hosts\n@@\n-a\n+b\n*** End Patch';
+    const denied = await run('apply_patch', { input: mixed });
+    assert.equal(denied.kind, 'deny');
+    assert.equal(denied.info.code, 'PATH_INVALID');
+
+    // Order-independent: out-of-boundary FIRST, invalid SECOND also yields PATH_INVALID.
+    const mixedReversed = '*** Begin Patch\n*** Update File: /etc/hosts\n@@\n-a\n+b\n*** Add File: bad\0name.txt\n+hi\n*** End Patch';
+    const deniedReversed = await run('apply_patch', { input: mixedReversed });
+    assert.equal(deniedReversed.kind, 'deny');
+    assert.equal(deniedReversed.info.code, 'PATH_INVALID');
+
+    // A pure out-of-boundary patch still reports PATH_OUT_OF_BOUNDARY.
+    const oob = '*** Begin Patch\n*** Update File: /etc/hosts\n@@\n-a\n+b\n*** End Patch';
+    const deniedOob = await run('apply_patch', { input: oob });
+    assert.equal(deniedOob.kind, 'deny');
+    assert.equal(deniedOob.info.code, 'PATH_OUT_OF_BOUNDARY');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
