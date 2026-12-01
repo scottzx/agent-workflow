@@ -86,9 +86,15 @@ test('the tracked pr-delivery role matches the schema, workflow, checklist and s
   const workflow = await loadWorkflow(roleDir);
   assert.equal(workflow.schemaVersion, 1);
   assert.equal(workflow.entry, 'implement');
-  assert.deepEqual(workflow.nodes.map(node => node.id), ['learnings_lookup', 'implement', 'l1_gate', 'draft_pr', 'cross_model_cr', 'ready_for_human']);
+  assert.deepEqual(workflow.nodes.map(node => node.id), ['learnings_lookup', 'implement', 'l1_gate', 'draft_pr', 'cross_model_cr', 'rubric_observe', 'ready_for_human']);
   assert.deepEqual(workflow.nodes.find(node => node.id === 'implement')?.dependsOn, ['learnings_lookup']);
   assert.equal(workflow.nodes.find(node => node.id === 'learnings_lookup')?.type, 'learnings_lookup');
+  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.type, 'qa_rubric_observe');
+  assert.deepEqual(workflow.nodes.find(node => node.id === 'rubric_observe')?.dependsOn, ['cross_model_cr']);
+  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.when, 'cr_passed');
+  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.continueSessionFrom, 'cross_model_cr');
+  assert.deepEqual(workflow.nodes.find(node => node.id === 'ready_for_human')?.dependsOn, ['cross_model_cr'],
+    'observe-only rubric_observe must never gate the human acceptance node');
   assert.equal(workflow.cycles.programBounce.when, 'block_failed');
   assert.equal(workflow.cycles.programBounce.from, 'l1_gate');
   assert.equal(workflow.cycles.qaRevise.when, 'verdict_revise');
@@ -606,7 +612,8 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
       implement: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
       l1_gate: async ctx => { calls.push(ctx.node.id); return { results: [{ itemId: 'l1_deterministic', pass: true, evidence: [] }] }; },
       draft_pr: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
-      cross_model_cr: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
+      cross_model_cr: async ctx => { calls.push(ctx.node.id); return { status: 'completed', crStage1Passed: true }; },
+      rubric_observe: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
       ready_for_human: async ctx => { calls.push(ctx.node.id); return { status: 'completed' }; },
     },
   });
@@ -633,7 +640,8 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
       implement: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
       l1_gate: async ctx => { trialCalls.push(ctx.node.id); return { results: [{ itemId: 'l1_deterministic', pass: true, evidence: [] }] }; },
       draft_pr: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
-      cross_model_cr: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
+      cross_model_cr: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed', crStage1Passed: true }; },
+      rubric_observe: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
       ready_for_human: async ctx => { trialCalls.push(ctx.node.id); return { status: 'completed' }; },
     },
   });
@@ -652,7 +660,8 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
       implement: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
       l1_gate: async ctx => { formalCalls.push(ctx.node.id); return { results: [{ itemId: 'l1_deterministic', pass: true, evidence: [] }] }; },
       draft_pr: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
-      cross_model_cr: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
+      cross_model_cr: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed', crStage1Passed: true }; },
+      rubric_observe: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
       ready_for_human: async ctx => { formalCalls.push(ctx.node.id); return { status: 'completed' }; },
     },
   });

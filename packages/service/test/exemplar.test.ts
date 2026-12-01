@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import {
+  EXEMPLAR_METHODS,
   ExemplarError,
   ExemplarStore,
   type JobLookupContext,
@@ -493,6 +494,12 @@ test('exemplar_get and exemplar_list remain backwards compatible with Phase 0 0.
   const list = await store.list({ targetRoleId: 'mac-storage-slim' });
   assert.equal(list.total, 1);
   assert.equal(list.exemplars[0]?.exemplarId, 'mac-storage-slim-20261130-1a8bba4d');
+
+  // exemplar_list parameters schema must keep `limit` optional so strict manifest validators accept `{}`.
+  const listParams = EXEMPLAR_METHODS.exemplar_list.parameters as { required?: string[] };
+  assert.equal((listParams.required ?? []).includes('limit'), false, 'exemplar_list.limit must be optional in JSON Schema');
+  const emptyList = await store.list({});
+  assert.equal(emptyList.total, 1);
 });
 
 test('role-distiller role package projects cleanly into an isolated git worktree', async t => {
