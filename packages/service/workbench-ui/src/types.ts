@@ -261,6 +261,10 @@ export interface AcpProcessAnswerInput {
     answers?: Record<string, string | string[]>;
     note?: string;
     stopTask?: true;
+    /** Fail-closed guard: the attempt the card belongs to, so an old-round tap is refused. */
+    expectedAttemptId?: string;
+    /** Fail-closed guard: the ticket round the person saw when opening the card. */
+    expectedRound?: number;
 }
 export interface AcpTaskDetail extends AcpTaskSummary {
     /** What the task was asked to do (the first attempt's prompt), Markdown. */

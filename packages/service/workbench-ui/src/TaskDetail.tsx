@@ -349,7 +349,7 @@ export function AcpTaskDetailPanel({
         + (detail?.ticket?.proposals.filter(item => item.state === 'open' && (item.kind === 'locked' || item.kind === 'check')).length ?? 0);
     const tabs: [DetailTab, string, number?][] = [
         ['overview', text('概览', 'Overview')],
-        ['ticket', text('任务单与对校', 'Ticket'), openTicket],
+        ['ticket', text('质检单与对校', 'QA sheet'), openTicket],
         ['progress', text('进展', 'Progress')],
         ['review', text('产物与审核', 'Artifacts & review')],
         ['chat', text('对话', 'Conversation')],
@@ -436,7 +436,7 @@ export function AcpTaskDetailPanel({
                 )}
                 {detail?.pendingProcessRequestId && tab !== 'overview' && (
                     <button type="button" class="acp-link" onClick={() => setTab('overview')}>
-                        {text('有过程请求待回答', 'A process request is waiting')}
+                        {text('有执行求助待处理', 'A runtime request is waiting')}
                     </button>
                 )}
             </header>
@@ -740,6 +740,7 @@ function TaskOverview({
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status === 'pending')}
+                ticketRound={detail.ticket?.round}
                 onReload={onReload}
             />
             {detail.executionStatus === 'completed' && <AcceptanceSection detail={detail} />}
@@ -814,6 +815,7 @@ function TaskProgress({
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status !== 'pending')}
+                ticketRound={detail.ticket?.round}
                 onReload={onReload}
             />
             {!!detail.workflowRun?.nodes?.length && <MicroDag nodes={detail.workflowRun.nodes} />}

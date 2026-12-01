@@ -16,15 +16,15 @@ import { selectAcpRoute } from './preset-route.js';
 import { registerNativeApprovals } from './native-approvals.js';
 import type {} from '@deepseek-ai/dsh-tools';
 import type { ExecutorTicketArgs } from '@1agents/acp-service/a2a';
-import { REVIEW_SUBMIT_PATH, ReviewHandBack, SUBMIT_DESCRIPTION, SUBMIT_TOOL, SUMMARY_DESCRIPTION } from './review.js';
-import { ROLE_RULES_PATH } from './role-rules-spec.js';
+import { REVIEW_MCP_HTTP_PATH, REVIEW_SUBMIT_PATH, ReviewHandBack, SUBMIT_DESCRIPTION, SUBMIT_TOOL, SUMMARY_DESCRIPTION } from './review.js';
+import { ROLE_RULES_PATH, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
-import { HANDOFF_PATH } from './handoff-spec.js';
+import { HANDOFF_PATH, type HandoffTool } from './handoff-spec.js';
 import { syncGlobalAcpService } from './sync-global.js';
 import { handoffTools } from './handoff-tools.js';
 import { runHandoffTool } from './handoff-executor.js';
-import { TICKET_PATH } from './ticket-spec.js';
+import { TICKET_PATH, type TicketTool } from './ticket-spec.js';
 import { createSessionDeliverHandler, SESSION_DELIVER_PATH } from './session-notice.js';
 import { registerRowConfigRpc } from './row-config.js';
 import { registerPrCoachPreset } from './preset.js';
@@ -196,15 +196,17 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
     if (input.a2a) {
       a2aHost = {};
       ctx.provide('oneagentsA2aHost', a2aHost);
-      review = await ReviewHandBack.open(join(home, 'plugins', '1agents-acp', 'review.secret'), workbench);
-      track(ctx.webServer.register({ kind: 'exact', path: REVIEW_SUBMIT_PATH, handler: review.handler }));
-      track(ctx.webServer.register({ kind: 'exact', path: ROLE_RULES_PATH,
-        handler: review.roleRulesHandler((sessionId, args) => readSessionRoleRules({
-          sessionId,
-          roleId: args.roleId,
-          ...(args.phase ? { phase: args.phase } : {}),
-          resolveAgent: id => ctx.sessionController.resolveAgent(id as SessionId),
-        })) }));
+      const reviewServer = await ReviewHandBack.open(join(home, 'plugins', '1agents-acp', 'review.secret'), workbench);
+      review = reviewServer;
+      const origin = `${(ctx.webServer as { protocol?: string }).protocol ?? 'http:'}//127.0.0.1:${ctx.webServer.port}`;
+      const runRoleRules = (sessionId: string, args: { roleId: string; phase?: RoleRulesPhaseName }) => readSessionRoleRules({
+        sessionId,
+        roleId: args.roleId,
+        ...(args.phase ? { phase: args.phase } : {}),
+        resolveAgent: id => ctx.sessionController.resolveAgent(id as SessionId),
+      });
+      track(ctx.webServer.register({ kind: 'exact', path: REVIEW_SUBMIT_PATH, handler: reviewServer.handler }));
+      track(ctx.webServer.register({ kind: 'exact', path: ROLE_RULES_PATH, handler: reviewServer.roleRulesHandler(runRoleRules) }));
       track(ctx.tools.register(defineTool({
         name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
         parameters: { summary: { type: 'string', required: true, description: SUMMARY_DESCRIPTION } },
@@ -214,28 +216,34 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
           render: (_args: unknown, value: { message: string }) => [{ type: 'text', text: value.message }] },
         async execute(args: { summary: string }, exec: { agent?: { id: string } }) {
           if (!exec.agent) throw new Error(`${SUBMIT_TOOL} requires an owning agent session`);
-          return { message: await review!.submit(exec.agent.id, args.summary) };
+          return { message: await reviewServer.submit(exec.agent.id, args.summary) };
         },
       })));
+      // The stdio callbacks and the in-process HTTP endpoint run the same ticket/handoff logic; only the workbench
+      // exposes them, so they stay undefined otherwise (the tools are still listed, calls report unavailable).
+      let runTicket: ((sessionId: string, tool: TicketTool, args: Record<string, unknown>) => Promise<string>) | undefined;
+      let runHandoff: ((sessionId: string, tool: HandoffTool, args: Record<string, unknown>) => Promise<string>) | undefined;
       if (workbench) {
         const gateway = createTicketGateway(workbench);
         for (const tool of ticketTools(gateway, defineTool)) track(ctx.tools.register(tool));
         for (const tool of handoffTools(gateway, defineTool)) track(ctx.tools.register(tool));
-        track(ctx.webServer.register({ kind: 'exact', path: TICKET_PATH,
-          handler: review.ticketHandler((sessionId, tool, args) => runTicketTool(gateway, sessionId, tool, args as ExecutorTicketArgs, 'mcp')) }));
-        track(ctx.webServer.register({ kind: 'exact', path: HANDOFF_PATH,
-          handler: review.handoffHandler((sessionId, tool, args) => runHandoffTool(gateway, sessionId, tool, args, 'mcp')) }));
+        runTicket = (sessionId, tool, args) => runTicketTool(gateway, sessionId, tool, args as ExecutorTicketArgs, 'mcp');
+        runHandoff = (sessionId, tool, args) => runHandoffTool(gateway, sessionId, tool, args, 'mcp');
+        track(ctx.webServer.register({ kind: 'exact', path: TICKET_PATH, handler: reviewServer.ticketHandler(runTicket) }));
+        track(ctx.webServer.register({ kind: 'exact', path: HANDOFF_PATH, handler: reviewServer.handoffHandler(runHandoff) }));
       }
-      const origin = `${(ctx.webServer as { protocol?: string }).protocol ?? 'http:'}//127.0.0.1:${ctx.webServer.port}`;
-      // bindEffect false: this fiber's single disposer below owns A2A close. A second
-      // ctx.effect would race it, because Cordis unloads sibling effects concurrently.
-      const mountedReview = review;
+      // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
+      track(ctx.webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH,
+        handler: reviewServer.mcpHttpHandler({ origin, runTicket, runHandoff, runRoleRules }) }));
+      const mountedReview = reviewServer;
       const mountedHost = a2aHost;
       track(mcpRegistry.registerInternal({
         id: 'oneagents-review',
         order: 0,
-        resolve: ({ sessionId }) => (mountedReview.host ? [mountedReview.mcpServer(sessionId, origin)] : []),
+        resolve: ({ sessionId, agent, mcpCapabilities }) => (mountedReview.host ? [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities })] : []),
       }));
+      // bindEffect false: this fiber's single disposer below owns A2A close. A second
+      // ctx.effect would race it, because Cordis unloads sibling effects concurrently.
       closeA2A = await mountDshA2A(ctx, input.a2a, join(home, 'plugins', '1agents-acp', 'a2a'), diagnostics, {
         release: sessionId => adapter.releaseSession(sessionId),
         delete: sessionId => adapter.deleteSession(sessionId),

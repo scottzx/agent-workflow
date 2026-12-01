@@ -25,7 +25,29 @@ export interface ProcessRequestView {
   kind: 'question' | 'plan' | 'permission';
   status: 'pending' | 'answered' | 'cancelled' | 'expired';
   deadlineAt: string;
-  answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]> };
+  answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>; note?: string; stopTask?: true };
+}
+
+/**
+ * Maps a workbench process-request view to the ACP-shaped answer the adapter consumes.
+ *
+ * The permission branch forwards a non-empty, trimmed `note` and an explicit `stopTask: true` so the adapter can
+ * steer the rejection reason back into the child session without silently dropping it. The question/plan branches
+ * keep their previous shape. Pure and host-free so it can be unit tested without a linked DeepSeek Harness install.
+ */
+export function acpFromProcessView(kind: 'question' | 'plan' | 'permission', view: ProcessRequestView): Record<string, unknown> {
+  const outcome = view.answer?.outcome;
+  const closed = view.status === 'expired' || view.status === 'cancelled' || outcome === 'cancelled' || outcome === 'abandoned';
+  if (kind === 'permission') {
+    if (!closed && (outcome === 'approved' || outcome === 'rejected')) {
+      const note = typeof view.answer?.note === 'string' && view.answer.note.trim() ? view.answer.note.trim() : undefined;
+      return { outcome, ...(note ? { note } : {}), ...(view.answer?.stopTask === true ? { stopTask: true } : {}) };
+    }
+    return { outcome: 'cancelled' };
+  }
+  if (kind === 'plan') return { outcome: !closed && (outcome === 'approved' || outcome === 'rejected') ? outcome : 'abandoned' };
+  if (!closed && outcome === 'accepted' && view.answer?.answers) return { outcome: 'accepted', answers: view.answer.answers };
+  return { outcome: 'cancelled' };
 }
 export interface ProcessRequestClient {
   open(input: ProcessRequestOpenInput): Promise<{ requestId: string; deadlineAt: string; status: string }>;

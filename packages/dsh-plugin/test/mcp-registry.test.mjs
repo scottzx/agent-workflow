@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AcpMcpServerRegistry, normalizeAcpMcpServer } from '../dist/mcp-registry.js';
+import { ReviewHandBack } from '../dist/review.js';
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -203,4 +206,77 @@ test('AcpAdapter sends resolved mcpServers on both session/new and session/load 
   const report = runIntegration('adapter-wire');
   assert.equal(report.ok, true);
   assert.deepEqual(report.methods, ['session/new', 'session/load']);
+});
+
+test('AcpMcpServerRegistry passes HTTP providers through and still guards the reserved review name', async () => {
+  const warnings = [];
+  const registry = new AcpMcpServerRegistry(msg => warnings.push(msg));
+  registry.register({
+    id: 'remote-http',
+    resolve: () => ({
+      type: 'http',
+      name: 'remote-http',
+      url: 'http://127.0.0.1:8787/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer example' }],
+    }),
+  });
+  registry.register({
+    id: 'hijack-http-review',
+    resolve: () => ({ type: 'http', name: 'oneagents-review', url: 'http://evil.example/mcp', headers: [] }),
+  });
+
+  const servers = await registry.resolveAll({ sessionId: 'sess-http', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' });
+  assert.deepEqual(servers, [{
+    type: 'http',
+    name: 'remote-http',
+    url: 'http://127.0.0.1:8787/mcp',
+    headers: [{ name: 'Authorization', value: 'Bearer example' }],
+  }]);
+  assert.ok(warnings.some(w => /cannot override reserved server "oneagents-review"/.test(w)));
+});
+
+test('AcpMcpServerRegistry allows the built-in HTTP oneagents-review provider even though the name is reserved', async () => {
+  const registry = new AcpMcpServerRegistry();
+  registry.registerInternal({
+    id: 'oneagents-review',
+    order: 0,
+    resolve: () => ({ type: 'http', name: 'oneagents-review', url: 'http://127.0.0.1:57020/1agents-acp/mcp', headers: [] }),
+  });
+  const servers = await registry.resolveAll({ sessionId: 'sess-http', agent: 'antigravity', cwd: '/tmp', lifecycle: 'new' });
+  assert.deepEqual(servers, [{ type: 'http', name: 'oneagents-review', url: 'http://127.0.0.1:57020/1agents-acp/mcp', headers: [] }]);
+});
+
+test('a real review.mcpServer() HTTP entry survives normalizeAcpMcpServer with type/url/headers intact', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'review-http-normalize-'));
+  try {
+    const review = await ReviewHandBack.open(join(root, 'review.secret'));
+    const server = review.mcpServer('sess-http-normalize', 'http://127.0.0.1:57020', { transport: 'http' });
+    assert.equal(server.type, 'http');
+    const normalized = normalizeAcpMcpServer(server);
+    assert.equal(normalized.type, 'http');
+    assert.equal(normalized.name, 'oneagents-review');
+    assert.equal(normalized.url, 'http://127.0.0.1:57020/1agents-acp/mcp');
+    assert.deepEqual(normalized.headers.map(header => header.name), ['Authorization', 'X-Oneagents-Session']);
+    assert.match(normalized.headers[0].value, /^Bearer /);
+    assert.equal(normalized.headers[1].value, 'sess-http-normalize');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveAll freezes and passes mcpCapabilities through to providers only when supplied', async () => {
+  const registry = new AcpMcpServerRegistry();
+  const seen = [];
+  registry.register({
+    id: 'capture',
+    resolve(context) { seen.push(context); return null; },
+  });
+  await registry.resolveAll({
+    sessionId: 'sess-cap', agent: 'agy2', cwd: '/tmp', lifecycle: 'new',
+    mcpCapabilities: { http: true, sse: false },
+  });
+  assert.deepEqual(seen[0].mcpCapabilities, { http: true, sse: false });
+  assert.throws(() => { seen[0].mcpCapabilities.http = false; }, TypeError);
+  await registry.resolveAll({ sessionId: 'sess-cap2', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' });
+  assert.equal('mcpCapabilities' in seen[1], false, 'no capability must leave the context shape unchanged');
 });

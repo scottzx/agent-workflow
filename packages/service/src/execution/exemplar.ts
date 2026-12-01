@@ -6,6 +6,7 @@
  * returning a compact summary so orchestrators (Superagent / Companion) can write
  * brief business memory cards without loading raw 400k-token transcripts.
  */
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, mkdirSync, realpathSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -29,6 +30,19 @@ export const exemplarConfigSchema = z.object({
   allowedArtifactRoots: z.array(absolutePath).max(64).default([]),
   /** Max byte size of text signal artifacts copied into the frozen pack (default 256 KiB). */
   maxSnapshotBytes: z.number().int().min(1024).max(4 * 1024 * 1024).default(256 * 1024),
+  /**
+   * Trusted `1session` reader executable used to extract a deterministic, redacted `brief` trajectory
+   * (`<reader> trajectory <sessionId> --view brief ... --json`). Omitted => capture never spawns an
+   * external command and simply records `trajectoryBrief.status = "unavailable"`.
+   */
+  readerExecutable: z.string().min(1).max(4096).refine(
+    value => !value.includes('\0'),
+    'readerExecutable must not contain NUL',
+  ).optional(),
+  /** Character budget handed to `trajectory --max-chars` (default 24_000). */
+  trajectoryMaxChars: z.number().int().min(2000).max(200_000).default(24_000),
+  /** Hard wall-clock timeout for one reader invocation (default 15_000 ms). */
+  trajectoryTimeoutMs: z.number().int().min(500).max(60_000).default(15_000),
 }).strict();
 export type ExemplarConfigInput = z.input<typeof exemplarConfigSchema>;
 export type ExemplarConfig = z.output<typeof exemplarConfigSchema>;
@@ -52,6 +66,11 @@ export const exemplarCaptureSchema = z.object({
   businessLine: safeId.optional(),
   targetRoleId: safeId.optional(),
   exemplarId: safeId.optional(),
+  /**
+   * Fail closed (`trajectory_unavailable`) instead of degrading gracefully when no redacted `brief`
+   * trajectory can be frozen. Defaults to `false` so existing offline callers keep working.
+   */
+  requireTrajectory: z.boolean().optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.source.kind === 'job') {
     if (!value.source.jobId) ctx.addIssue({ code: 'custom', path: ['source', 'jobId'], message: 'jobId is required when source.kind is "job"' });
@@ -74,20 +93,20 @@ export const exemplarListSchema = z.object({
   businessLine: safeId.optional(),
   targetRoleId: safeId.optional(),
   sourceKind: z.enum(['job', 'dsh_session']).optional(),
-  limit: z.number().int().min(1).max(200).default(50),
+  limit: z.number().int().min(1).max(200).optional(),
 }).strict();
 
 export const EXEMPLAR_METHODS = {
   exemplar_capture: {
-    description: '确定性冻结只读标杆包（无模型）：支持从网关 job（自动带出已登记产物并可合并 artifactPaths）或本地 DSH session（需配置 exemplar.dshHome）剥离噪音并冻结只读快照，仅返回紧凑摘要与 digest，不回传原始会话正文。',
+    description: '收藏样板（确定性冻结只读标杆包，无模型）：支持从网关 job（自动带出已登记产物并可合并 artifactPaths）或本地 DSH session（需配置 exemplar.dshHome）剥离噪音并冻结只读快照，仅返回紧凑摘要与 digest，不回传原始会话正文。',
     parameters: z.toJSONSchema(exemplarCaptureSchema),
   },
   exemplar_get: {
-    description: '按 exemplarId 读取已冻结标杆包的紧凑摘要、观测成本与信号产物哈希清单，不回传原始会话正文。',
+    description: '按 exemplarId 读取已收藏样板（只读标杆包）的紧凑摘要、观测成本与信号产物哈希清单，不回传原始会话正文。',
     parameters: z.toJSONSchema(exemplarGetSchema),
   },
   exemplar_list: {
-    description: '列出已冻结只读标杆包索引，支持按 businessLine、targetRoleId 与 sourceKind 筛选。',
+    description: '列出已收藏样板（只读标杆包）索引，支持按 businessLine、targetRoleId 与 sourceKind 筛选；limit 可选，默认 50。',
     parameters: z.toJSONSchema(exemplarListSchema),
   },
 };
@@ -136,6 +155,31 @@ export interface ExemplarSignalArtifact {
   origin: 'job_registered' | 'caller';
 }
 
+/**
+ * Compact pointer to the redacted `brief` trajectory frozen next to the exemplar.
+ * Never carries the markdown body itself: `role-distiller` reads `artifacts/trajectory-brief.md`
+ * from the read-only pack, and `exemplar_capture` / `exemplar_get` only return this summary.
+ */
+export interface ExemplarTrajectoryBrief {
+  status: 'captured' | 'unavailable';
+  schemaVersion?: string;
+  view?: 'brief';
+  redacted?: boolean;
+  redactionCount?: number;
+  totalTurns?: number;
+  includedTurns?: number;
+  droppedNoiseEvents?: number;
+  truncated?: boolean;
+  /** `artifacts/trajectory-brief.md` — human-readable redacted brief. */
+  markdownFile?: string;
+  /** `trajectory-brief.json` — validated brief JSON at the pack root. */
+  jsonFile?: string;
+  /** sha256 of the frozen `trajectory-brief.json` bytes. */
+  sha256?: string;
+  /** Redacted short reason, only when `status === 'unavailable'`. */
+  reason?: string;
+}
+
 export interface ExemplarRecord {
   schemaVersion: string;
   exemplarId: string;
@@ -156,6 +200,7 @@ export interface ExemplarRecord {
     filesCount: number;
     files: string[];
   };
+  trajectoryBrief?: ExemplarTrajectoryBrief;
   exemplarDir: string;
   manifestPath: string;
   digest: string;
@@ -185,6 +230,7 @@ export type ExemplarErrorCode =
   | 'artifact_symlink'
   | 'sensitive_artifact'
   | 'artifact_changed'
+  | 'trajectory_unavailable'
   | 'corrupt_exemplar';
 
 export class ExemplarError extends Error {
@@ -222,6 +268,96 @@ const NOISE_PATTERNS = [
 const TEXT_SNAPSHOT_EXTS = new Set([
   '.md', '.txt', '.json', '.yaml', '.yml', '.sh', '.ts', '.js', '.mjs', '.cjs', '.py', '.toml', '.csv', '.tsv',
 ]);
+
+/** Frozen pack layout for the redacted `1session trajectory --view brief` output. */
+const TRAJECTORY_JSON_FILE = 'trajectory-brief.json';
+const TRAJECTORY_MARKDOWN_FILE = 'artifacts/trajectory-brief.md';
+/** Bounded reader output: a brief is character-budgeted upstream, so 4 MiB is already generous. */
+const TRAJECTORY_READER_MAX_BUFFER = 4 * 1024 * 1024;
+
+/**
+ * Strict shape of `1session trajectory <sessionId> --view brief --no-index --json`.
+ * `redacted` is deliberately validated as a boolean here and then re-checked as `=== true` so an
+ * explicitly unredacted document is refused with a precise reason instead of a generic schema error.
+ */
+const trajectoryBriefPayloadSchema = z.object({
+  schemaVersion: z.string().trim().min(1).max(32),
+  view: z.literal('brief'),
+  redacted: z.boolean(),
+  redactionCount: z.number().int().min(0),
+  session: z.record(z.string(), z.unknown()),
+  stats: z.object({
+    totalTurns: z.number().int().min(0),
+    includedTurns: z.number().int().min(0),
+    totalEvents: z.number().int().min(0),
+    droppedNoiseEvents: z.number().int().min(0),
+    filesChanged: z.number().int().min(0),
+    commands: z.number().int().min(0),
+    errors: z.number().int().min(0),
+    models: z.array(z.unknown()),
+  }),
+  goal: z.union([z.string(), z.null()]).optional(),
+  turns: z.array(z.unknown()),
+  deliverables: z.array(z.unknown()),
+  pitfalls: z.array(z.unknown()),
+  truncated: z.boolean(),
+  charBudget: z.number().int().min(0),
+  charCount: z.number().int().min(0),
+  markdown: z.string().min(1).max(TRAJECTORY_READER_MAX_BUFFER),
+});
+
+interface CapturedTrajectoryBrief {
+  status: 'captured';
+  summary: ExemplarTrajectoryBrief;
+  /** Exact frozen bytes; the summary sha256 is the hash of `jsonBytes`. */
+  jsonBytes: Buffer;
+  markdownBytes: Buffer;
+  totalTurns: number;
+}
+interface UnavailableTrajectoryBrief {
+  status: 'unavailable';
+  summary: ExemplarTrajectoryBrief;
+}
+type TrajectoryBriefExtraction = CapturedTrajectoryBrief | UnavailableTrajectoryBrief;
+
+/** Reasons are machine codes only — never stderr text, paths or credentials. */
+function sanitizeTrajectoryReason(raw: string): string {
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+  return cleaned || 'reader_failed';
+}
+
+function unavailableTrajectoryBrief(reason: string): UnavailableTrajectoryBrief {
+  return { status: 'unavailable', summary: { status: 'unavailable', reason: sanitizeTrajectoryReason(reason) } };
+}
+
+function classifyReaderFailure(error: unknown): string {
+  const err = error as (NodeJS.ErrnoException & { killed?: boolean }) | undefined;
+  if (!err) return 'reader_failed';
+  if (err.code === 'ETIMEDOUT' || err.killed === true) return 'reader_timeout';
+  if (err.code === 'ENOENT') return 'reader_not_found';
+  if (err.code === 'EACCES' || err.code === 'EPERM') return 'reader_not_executable';
+  if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'reader_output_too_large';
+  if (typeof err.code === 'number') return `reader_exit_${err.code}`;
+  return 'reader_failed';
+}
+
+/** Async `execFile` wrapper — never uses a shell, so session ids and paths cannot be interpolated. */
+function execFileText(executable: string, args: string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      executable,
+      args,
+      { timeout: timeoutMs, maxBuffer: TRAJECTORY_READER_MAX_BUFFER, windowsHide: true, encoding: 'utf8' },
+      (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+  });
+}
 
 function within(root: string, target: string): boolean {
   const rel = path.relative(root, target);
@@ -395,6 +531,32 @@ function sanitizeSnapshotName(rawName: string, usedNames: Set<string>): string {
 
 function parseNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Tolerant reader for `exemplar.json#trajectoryBrief`.
+ * Exemplar packs written before Batch 3B have no such key at all and must keep loading unchanged,
+ * so anything unexpected is simply dropped instead of failing the pack.
+ */
+function parseTrajectoryBrief(raw: unknown): ExemplarTrajectoryBrief | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (rec.status !== 'captured' && rec.status !== 'unavailable') return undefined;
+
+  const brief: ExemplarTrajectoryBrief = { status: rec.status };
+  if (typeof rec.schemaVersion === 'string' && rec.schemaVersion) brief.schemaVersion = rec.schemaVersion.slice(0, 32);
+  if (rec.view === 'brief') brief.view = 'brief';
+  if (typeof rec.redacted === 'boolean') brief.redacted = rec.redacted;
+  if (typeof rec.truncated === 'boolean') brief.truncated = rec.truncated;
+  for (const key of ['redactionCount', 'totalTurns', 'includedTurns', 'droppedNoiseEvents'] as const) {
+    const value = parseNumber(rec[key]);
+    if (value !== undefined) brief[key] = value;
+  }
+  for (const key of ['markdownFile', 'jsonFile', 'sha256', 'reason'] as const) {
+    const value = rec[key];
+    if (typeof value === 'string' && value) brief[key] = value.slice(0, 4096);
+  }
+  return brief;
 }
 
 function parseProjcache(raw: unknown): {
@@ -602,6 +764,74 @@ export class ExemplarStore {
     };
   }
 
+  /**
+   * Deterministically extract a redacted `brief` trajectory through the trusted `1session` reader.
+   * Pure read: nothing is written here. Any failure degrades to an `unavailable` summary whose
+   * reason is a machine code, never stderr text, so credentials cannot leak into the manifest.
+   */
+  private async extractTrajectoryBrief(sessionId: string | undefined): Promise<TrajectoryBriefExtraction> {
+    if (!sessionId) return unavailableTrajectoryBrief('no_session_id');
+    if (!safeId.safeParse(sessionId).success) return unavailableTrajectoryBrief('unsafe_session_id');
+    const executable = this.config.readerExecutable;
+    if (!executable) return unavailableTrajectoryBrief('reader_not_configured');
+
+    const readerArgs = [
+      'trajectory', sessionId,
+      '--view', 'brief',
+      '--max-chars', String(this.config.trajectoryMaxChars),
+      '--no-index',
+      '--json',
+    ];
+    const lower = executable.toLowerCase();
+    const isScript = lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs');
+
+    let stdout: string;
+    try {
+      // Never `shell: true`: the executable and the session id are separate argv entries.
+      stdout = await execFileText(
+        isScript ? process.execPath : executable,
+        isScript ? [executable, ...readerArgs] : readerArgs,
+        this.config.trajectoryTimeoutMs,
+      );
+    } catch (error) {
+      return unavailableTrajectoryBrief(classifyReaderFailure(error));
+    }
+
+    let raw: unknown;
+    try {
+      raw = JSON.parse(stdout);
+    } catch {
+      return unavailableTrajectoryBrief('invalid_json');
+    }
+    const parsed = trajectoryBriefPayloadSchema.safeParse(raw);
+    if (!parsed.success) return unavailableTrajectoryBrief('schema_invalid');
+    // Fail closed: a trajectory the reader itself marks as unredacted must never reach the pack.
+    if (parsed.data.redacted !== true) return unavailableTrajectoryBrief('not_redacted');
+
+    const jsonBytes = Buffer.from(`${JSON.stringify(parsed.data, null, 2)}\n`, 'utf8');
+    const markdownBytes = Buffer.from(parsed.data.markdown, 'utf8');
+    return {
+      status: 'captured',
+      jsonBytes,
+      markdownBytes,
+      totalTurns: parsed.data.stats.totalTurns,
+      summary: {
+        status: 'captured',
+        schemaVersion: parsed.data.schemaVersion,
+        view: 'brief',
+        redacted: true,
+        redactionCount: parsed.data.redactionCount,
+        totalTurns: parsed.data.stats.totalTurns,
+        includedTurns: parsed.data.stats.includedTurns,
+        droppedNoiseEvents: parsed.data.stats.droppedNoiseEvents,
+        truncated: parsed.data.truncated,
+        markdownFile: TRAJECTORY_MARKDOWN_FILE,
+        jsonFile: TRAJECTORY_JSON_FILE,
+        sha256: sha256Hex(jsonBytes),
+      },
+    };
+  }
+
   /** Read and normalize an existing frozen exemplar from disk (supports both `0.1.0-phase0` and `1.0.0`). */
   private async readExisting(exemplarId: string): Promise<ExemplarRecord> {
     safeId.parse(exemplarId);
@@ -660,6 +890,7 @@ export class ExemplarStore {
       const n = parseNumber(rawCost[key]);
       if (n !== undefined) observedCost[key] = n;
     }
+    const trajectoryBrief = parseTrajectoryBrief(parsed.trajectoryBrief);
 
     return {
       schemaVersion: typeof parsed.schemaVersion === 'string' ? parsed.schemaVersion : '1.0.0',
@@ -678,6 +909,7 @@ export class ExemplarStore {
       discardedNoiseCount: filesCount,
       signalArtifacts,
       discardedNoise: { filesCount, files: noiseFiles },
+      ...(trajectoryBrief ? { trajectoryBrief } : {}),
       exemplarDir: realDir,
       manifestPath,
       digest,
@@ -692,6 +924,7 @@ export class ExemplarStore {
 
   async list(raw: unknown): Promise<{ exemplars: ExemplarSummary[]; total: number }> {
     const input = exemplarListSchema.parse(raw ?? {});
+    const limit = input.limit ?? 50;
     const entries = await readdir(this.directory, { withFileTypes: true }).catch(() => []);
     const all: ExemplarSummary[] = [];
     for (const entry of entries) {
@@ -721,7 +954,7 @@ export class ExemplarStore {
       });
     }
     all.sort((a, b) => b.capturedAt.localeCompare(a.capturedAt) || a.exemplarId.localeCompare(b.exemplarId));
-    return { exemplars: all.slice(0, input.limit), total: all.length };
+    return { exemplars: all.slice(0, limit), total: all.length };
   }
 
   async capture(
@@ -809,6 +1042,23 @@ export class ExemplarStore {
       observedCost = pc?.observedCost ?? {};
     }
 
+    // Deterministic, model-free redacted brief trajectory. A `job` source can still expose the
+    // worker session id recorded in `backendRunRef`, so `role-distiller` gets the process outline too.
+    const trajectorySessionId = input.source.kind === 'dsh_session'
+      ? input.source.sessionId
+      : sourceRecord.sessionId;
+    const trajectory = await this.extractTrajectoryBrief(trajectorySessionId);
+    if (trajectory.status === 'unavailable' && input.requireTrajectory === true) {
+      throw new ExemplarError(
+        'trajectory_unavailable',
+        `A redacted brief trajectory is required but unavailable (${trajectory.summary.reason ?? 'unknown'})`,
+      );
+    }
+    // projcache is often absent for long sessions; the brief's own turn count is a deterministic fallback.
+    if (trajectory.status === 'captured' && observedCost.turns === undefined) {
+      observedCost = { ...observedCost, turns: trajectory.totalTurns };
+    }
+
     for (const callerPath of input.artifactPaths ?? []) {
       candidateArtifacts.push({ filePath: callerPath, origin: 'caller' });
     }
@@ -821,6 +1071,9 @@ export class ExemplarStore {
     const stagedSnapshots: Array<{ snapshotName: string; content: Buffer }> = [];
     const usedSnapshotNames = new Set<string>();
     const noiseFilesSet = new Set<string>();
+    // Reserve the trajectory brief name so a caller artifact of the same name is suffixed instead of
+    // silently overwriting the redacted brief inside `artifacts/`.
+    if (trajectory.status === 'captured') usedSnapshotNames.add(path.basename(TRAJECTORY_MARKDOWN_FILE));
 
     for (const candidate of candidateArtifacts) {
       // A job-registered artifact already verified by the host may live in a dedicated external artifactSpace;
@@ -897,6 +1150,13 @@ export class ExemplarStore {
       const existing = await this.readExisting(exemplarId);
       const existingFingerprint = idempotencyFingerprint(existing);
       if (existingFingerprint === expectedFingerprint) {
+        // Frozen packs are immutable, so a satisfied replay can never add a missing trajectory.
+        if (input.requireTrajectory === true && existing.trajectoryBrief?.status !== 'captured') {
+          throw new ExemplarError(
+            'conflict',
+            `Exemplar "${exemplarId}" already exists without a frozen trajectory; choose a new exemplarId`,
+          );
+        }
         return { ...existing, idempotentReplay: true };
       }
       throw new ExemplarError(
@@ -918,6 +1178,17 @@ export class ExemplarStore {
           await chmod(dest, 0o444);
         }
       }
+      if (trajectory.status === 'captured') {
+        // Only a validated, `redacted === true` brief reaches this branch; every failure path above
+        // left nothing to write, so unredacted content can never be frozen.
+        await mkdir(path.join(stagingDir, 'artifacts'), { recursive: true, mode: 0o700 });
+        const trajectoryJsonPath = path.join(stagingDir, TRAJECTORY_JSON_FILE);
+        await writeFile(trajectoryJsonPath, trajectory.jsonBytes, { mode: 0o600 });
+        await chmod(trajectoryJsonPath, 0o444);
+        const trajectoryMarkdownPath = path.join(stagingDir, TRAJECTORY_MARKDOWN_FILE);
+        await writeFile(trajectoryMarkdownPath, trajectory.markdownBytes, { mode: 0o600 });
+        await chmod(trajectoryMarkdownPath, 0o444);
+      }
 
       const manifestPayload = {
         schemaVersion: '1.0.0' as const,
@@ -936,6 +1207,7 @@ export class ExemplarStore {
           filesCount: discardedNoiseFiles.length,
           files: discardedNoiseFiles,
         },
+        trajectoryBrief: trajectory.summary,
       };
       const manifestJson = `${JSON.stringify(manifestPayload, null, 2)}\n`;
       const manifestBytes = Buffer.from(manifestJson, 'utf8');
@@ -952,6 +1224,12 @@ export class ExemplarStore {
           const existing = await this.readExisting(exemplarId);
           if (idempotencyFingerprint(existing) === expectedFingerprint) {
             await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+            if (input.requireTrajectory === true && existing.trajectoryBrief?.status !== 'captured') {
+              throw new ExemplarError(
+                'conflict',
+                `Exemplar "${exemplarId}" already exists without a frozen trajectory; choose a new exemplarId`,
+              );
+            }
             return { ...existing, idempotentReplay: true };
           }
           throw new ExemplarError(

@@ -112,7 +112,16 @@ function EdgeRow({
 }
 
 function InboxRow({ item, onOpen }: { item: AcpInboxItem; onOpen: (item: AcpInboxItem) => void }) {
-    const kind = item.kind === 'review' ? text('审核', 'Review') : item.kind === 'process_request' ? text('过程请求', 'Request') : item.kind === 'proposal' ? text('规范提议', 'Proposal') : text('交接提议', 'Handoff');
+    const kind =
+        item.kind === 'review'
+            ? text('产物审核', 'Review')
+            : item.kind === 'process_request'
+              ? text('执行求助', 'Runtime Request')
+              : item.kind === 'proposal'
+                ? item.proposalKind === 'eval_change' || item.proposalKind === 'permission_escalation' || item.proposalKind === 'promote_formal'
+                  ? text('高危治理审批', 'Governance Approval')
+                  : text('规则改进建议', 'Rule Suggestion')
+                : text('交接申请', 'Handoff Request');
     return (
         <li class="acp-inbox-row">
             <span class={`acp-mode-label${item.proposalKind === 'locked' ? ' is-locked' : ''}`}>{kind}</span>
@@ -215,7 +224,7 @@ function CaseDag({
                         const status = (task.executionStatus || 'unknown').replace(/[^a-z_]/gi, '');
                         const ticketLine = task.ticketSummary
                             ? `R${task.ticketSummary.round} ${task.ticketSummary.selfCheckDone}/${task.ticketSummary.selfCheckTotal}${task.ticketSummary.mismatches > 0 ? ` · ${text('分歧', 'mismatch')} ${task.ticketSummary.mismatches}` : ''}`
-                            : text('无任务单', 'No ticket');
+                            : text('无质检单', 'No QA sheet');
                         return (
                             <g key={task.jobId} class="acp-dag-click" onClick={() => onOpenTask(task.jobId)}>
                                 <title>{name}</title>
@@ -298,7 +307,7 @@ function CaseDetail({ detail, onChanged }: { detail: AcpCaseDetail; onChanged: (
                 </small>
                 {detail.artifactSpace && (
                     <small class="acp-muted">
-                        {text('共享产物空间', 'Shared artifact space')} <code>{detail.artifactSpace}</code>
+                        {text('共享交付区', 'Shared output folder')} <code>{detail.artifactSpace}</code>
                     </small>
                 )}
             </header>
@@ -340,7 +349,7 @@ function CaseDetail({ detail, onChanged }: { detail: AcpCaseDetail; onChanged: (
                 </section>
 
                 <section class="acp-detail-section">
-                    <h3>{text('约定', 'Conventions')}</h3>
+                    <h3>{text('流转规则', 'Handoff rules')}</h3>
                     {detail.conventions.length ? (
                         <ul class="acp-stage-list">
                             {detail.conventions.map(rule => (
@@ -354,13 +363,13 @@ function CaseDetail({ detail, onChanged }: { detail: AcpCaseDetail; onChanged: (
                                             {rule.when === 'acceptance_accepted'
                                                 ? text('验收通过后可交', 'May follow an accepted result')
                                                 : rule.when === 'ticket_closed'
-                                                  ? text('任务单关闭后可交', 'May follow a closed ticket')
-                                                  : text('事实达到阈值后可交', 'May follow a measured fact')}
+                                                  ? text('质检单关闭后可交', 'May follow a closed QA sheet')
+                                                  : text('效果数据达标后可交', 'May follow a measured metric')}
                                             {rule.condition ? `：${rule.condition.metric} ${rule.condition.operator} ${rule.condition.value}` : ''}
                                         </small>
                                         <small class="acp-muted">
                                             {rule.requireHuman
-                                                ? text('需要人确认', 'A person confirms')
+                                                ? text('需要人工关口确认', 'Requires human gate confirmation')
                                                 : text('验收通过即自动成立交接', 'Acceptance alone makes the handoff happen')}
                                         </small>
                                     </div>
@@ -368,7 +377,7 @@ function CaseDetail({ detail, onChanged }: { detail: AcpCaseDetail; onChanged: (
                             ))}
                         </ul>
                     ) : (
-                        <p class="acp-muted">{text('还没有约定。', 'No convention yet.')}</p>
+                        <p class="acp-muted">{text('还没有流转规则。', 'No handoff rule yet.')}</p>
                     )}
                 </section>
 
