@@ -35,7 +35,7 @@ import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '.
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
 import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, type JobLookupContext } from '../execution/exemplar.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
-import { JobLedger, type AttemptRoutingRecord, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt } from '../execution/ledger.js';
+import { JobLedger, latestTimestampMs, type AttemptRoutingRecord, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
@@ -114,8 +114,8 @@ const configSchema = z.object({
   /** Same-machine ACP ledger. Omitted callers do not read the default home directory. */
   capacityDirectory: z.string().min(1).optional(),
   /** P3 idle close for persistent ACP sessions. idleTtlSeconds on a job overrides persistentIdleTtlSeconds. */
-  /** Retention days for active gateway state. Terminal tasks and completed records older than this are archived. Default 7 days. */
-  coldRetentionDays: z.number().int().min(1).max(365).default(7),
+  /** Retention days for active gateway state. Terminal tasks and completed records whose last activity is older than this are archived. Default 1 day. */
+  coldRetentionDays: z.number().int().min(1).max(365).default(1),
   sessionLifecycle: z.object({
     persistentIdleTtlSeconds: z.number().int().min(0).max(30 * 24 * 60 * 60).default(600),
     idleScanIntervalMs: z.number().int().min(50).max(10 * 60_000).default(60_000),
@@ -364,6 +364,8 @@ function requestedDeliveryMode(field: unknown, declared: DeliveryMode | undefine
 
 /** Beyond this size the cold archive is read on demand instead of pinning a full parsed copy in memory. */
 const ARCHIVE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+/** Short window within which repeated save() calls collapse into one atomic write (well under 500 ms). */
+const SAVE_COALESCE_MS = 200;
 
 export class RemoteAgentGateway {
   readonly config: Config;
@@ -377,8 +379,12 @@ export class RemoteAgentGateway {
   private readonly lease: FileA2AStore;
   private readonly stateFile: string;
   private readonly archiveFile: string;
+  /** The small companion to the (potentially tens-of-MB) cold archive: just archived idempotency keys. */
+  private readonly archivedRequestsFile: string;
   /** Parsed cold archive cached by file identity (mtime+size) so repeated misses never re-parse a multi-MB file. */
   private archiveCache?: { mtimeMs: number; size: number; data: any };
+  /** O(1) index of archived idempotency keys, so a brand-new submit's replay never re-parses the big archive. */
+  private archivedRequestsIndex: Record<string, RequestRecord> = {};
   private lastArchivedAt = Number.NEGATIVE_INFINITY;
   private readonly snapshots: SnapshotStore;
   private readonly state: State;
@@ -404,6 +410,9 @@ export class RemoteAgentGateway {
   private workbenchQueue: Promise<void> = Promise.resolve();
   private readonly timer: NodeJS.Timeout;
   private closed = false;
+  /** Coalesced-write bookkeeping: `dirty` means an atomic write is pending; the timer batches saves. */
+  private dirty = false;
+  private flushTimer?: NodeJS.Timeout;
 
   constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
     this.config = configSchema.parse(input);
@@ -415,6 +424,7 @@ export class RemoteAgentGateway {
     this.lease = new FileA2AStore(path.join(this.config.stateDirectory, 'lease'));
     this.stateFile = path.join(this.config.stateDirectory, 'gateway.json');
     this.archiveFile = path.join(this.config.stateDirectory, 'gateway-archive.json');
+    this.archivedRequestsFile = path.join(this.config.stateDirectory, 'gateway-archived-requests.json');
     this.snapshots = new SnapshotStore(path.join(this.config.stateDirectory, 'handoff-snapshots'));
     try {
       this.state = JSON.parse(readFileSync(this.stateFile, 'utf8')) as State;
@@ -434,15 +444,22 @@ export class RemoteAgentGateway {
       this.agents = new AgentRegistry(this.config.stateDirectory);
       this.exemplars = new ExemplarStore({ stateDirectory: this.config.stateDirectory, config: this.config.exemplar });
       this.ledger = new JobLedger(this.state.ledger, next => {
-        atomicJson(this.stateFile, { ...this.state, version: 2, ledger: next });
-        this.state.ledger = next; this.state.version = 2;
+        // Route ledger mutations through the same coalesced writer as the rest of gateway.json: keep the
+        // mirrored reference live, then let one atomic write persist it on the next flush.
+        this.state.ledger = next; this.state.version = 2; this.save();
       });
       // Historical lookups (execution_get / remote_agent_get) pass through to terminal records moved cold.
       this.ledger.setArchivedLedgerSource(() => {
         const archive = this.readArchive();
         if (!archive) return undefined;
-        return { jobs: archive.ledgerJobs ?? {}, attempts: archive.ledgerAttempts ?? {}, events: archive.ledgerEvents ?? [] };
+        return { jobs: archive.ledgerJobs ?? {}, attempts: archive.ledgerAttempts ?? {}, events: archive.ledgerEvents ?? {},
+          requests: archive.ledgerRequests ?? {} };
       });
+      // Load (or one-time rebuild) the O(1) archived-request index, then hand it to the ledger so a hot miss on
+      // the submit path never re-parses the big archive. Only a real archived-key hit dereferences the archive.
+      this.loadArchivedRequestsIndex();
+      this.ledger.setArchivedRequestLookup(requestKey =>
+        Object.hasOwn(this.archivedRequestsIndex, requestKey) ? this.archivedRequestsIndex[requestKey] : undefined);
       this.ledger.recoverAfterRestart();
       this.ledger.migrateLegacy(this.state.jobs.filter(job => !job.ledgerJobId).map(job => ({ ...job,
         executionStatus: this.standardState(taskState(job)), providerState: taskState(job), createdAt: null,
@@ -479,6 +496,7 @@ export class RemoteAgentGateway {
       }
       this.save();
       this.archiveColdState();
+      this.flush();
       if (this.config.automation) this.automation = new A2AAutomation(this, this.config.automation);
       if (this.config.projectDiscovery) {
         this.projectDiscovery = new ProjectRoleDiscovery({ stateDirectory: path.join(this.config.stateDirectory, 'project-discovery'), config: this.config.projectDiscovery });
@@ -507,7 +525,30 @@ export class RemoteAgentGateway {
     return { job, ...(cwd ? { cwd } : {}), ...(jobDirectory ? { jobDirectory } : {}) };
   }
 
-  private save(): void { atomicJson(this.stateFile, this.state); }
+  /**
+   * Mark the state dirty and schedule one atomic write soon. Repeated saves within the same window (a poll
+   * pass, a burst of callbacks) collapse into a single `JSON.stringify` + fsync, so a 14 MB ledger is not
+   * rewritten many times per tick. Callers that must be durable before returning (dispatch acceptance, ack,
+   * close/exit) call {@link flush} instead. Atomic rename + fsync semantics are unchanged; a crash can at most
+   * lose the not-yet-written heartbeat/timestamp fields, never a committed business fact that was flushed.
+   */
+  private save(): void {
+    this.dirty = true;
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = undefined;
+      try { this.flush(); } catch { /* storage unavailable: keep dirty, a later save() re-arms the timer */ }
+    }, SAVE_COALESCE_MS);
+    this.flushTimer.unref?.();
+  }
+  /** Write any pending state now (atomically) and cancel the batching timer. No-op when nothing changed. */
+  flush(): void {
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = undefined; }
+    if (!this.dirty) return;
+    atomicJson(this.stateFile, this.state);
+    // Clear only after a successful write so a failed write stays pending for the next attempt.
+    this.dirty = false;
+  }
   /** Read the cold archive through an mtime+size cache so misses never re-parse the whole multi-MB file. */
   private readArchive(): any | undefined {
     try {
@@ -519,6 +560,35 @@ export class RemoteAgentGateway {
       this.archiveCache = stat.size <= ARCHIVE_CACHE_MAX_BYTES ? { mtimeMs: stat.mtimeMs, size: stat.size, data } : undefined;
       return data;
     } catch { return undefined; }
+  }
+  /**
+   * Load the tiny archived-request index. Prefer the dedicated small file (a few hundred KB); on an upgrade
+   * where it does not exist yet, rebuild it exactly once from the big archive's `ledgerRequests` and persist it.
+   * After this point the submit hot path never reads `gateway-archive.json` on a miss.
+   */
+  private loadArchivedRequestsIndex(): void {
+    try {
+      if (existsSync(this.archivedRequestsFile)) {
+        const parsed = JSON.parse(readFileSync(this.archivedRequestsFile, 'utf8')) as { requests?: unknown };
+        const requests = parsed?.requests;
+        if (requests && typeof requests === 'object' && !Array.isArray(requests)) {
+          this.archivedRequestsIndex = requests as Record<string, RequestRecord>;
+          return;
+        }
+      }
+    } catch { /* a corrupt/stale index falls back to a one-time rebuild from the archive below */ }
+    try {
+      if (!existsSync(this.archiveFile)) return;
+      const requests = this.readArchive()?.ledgerRequests;
+      if (requests && typeof requests === 'object' && !Array.isArray(requests)) {
+        this.archivedRequestsIndex = requests as Record<string, RequestRecord>;
+        try { this.writeArchivedRequestsIndex(this.archivedRequestsIndex); } catch { /* keep the in-memory index; retry on the next archive pass */ }
+      }
+    } catch { /* no index: replay simply misses archived keys until the next archive pass */ }
+  }
+  /** Atomically persist the archived-request index (independent of, and far smaller than, the big archive). */
+  private writeArchivedRequestsIndex(index: Record<string, RequestRecord> = this.archivedRequestsIndex): void {
+    atomicJson(this.archivedRequestsFile, { version: 1, requests: index, archivedAt: new Date(this.now()).toISOString() });
   }
   private standardState(value: string): ExecutionStatus {
     return ({ TASK_STATE_SUBMITTED: 'submitted', TASK_STATE_WORKING: 'working', TASK_STATE_INPUT_REQUIRED: 'input_required',
@@ -731,7 +801,10 @@ export class RemoteAgentGateway {
     if (!created.length) return;
     const previous = this.state.subscriptions;
     this.state.subscriptions = [...existing, ...created];
-    try { this.save(); } catch (error) { this.state.subscriptions = previous; throw error; }
+    // Force the write now: a coalesced save() never throws, so the rollback below was dead code. A failed
+    // flush rolls memory back to `previous` and rethrows to the caller. We never touch `dirty` here — an
+    // already-pending write (of unrelated dirty state) must stay pending.
+    try { this.save(); this.flush(); } catch (error) { this.state.subscriptions = previous; throw error; }
   }
   private noteHandoffTaken(originSessionId: string, handoffId: string, childJobId: string): void {
     const taken = this.ledger.markHandoffTaken(originSessionId, handoffId, childJobId);
@@ -1159,6 +1232,9 @@ export class RemoteAgentGateway {
       try { this.ledger.ticket(input.originSessionId, job.jobId); hasTicket = true; }
       catch (error) { if (!(error instanceof TicketError)) throw error; }
       this.ledger.markDispatching(attempt.attemptId); sent = true;
+      // The dispatch decision must be durable before we contact the provider, so a crash mid-send can never
+      // silently re-send a task whose acceptance is unknown (recoverAfterRestart marks it submission_unknown).
+      this.flush();
       const lifecycle = this.jobLifecycle(fields.lifecycle, options.previous?.lifecycle);
 
       const sendWithRoute = async (routeProvider: string | undefined, routeModel: string | undefined, messageId: string, hop: typeof dispatchHop, readOnly?: boolean) => {
@@ -1504,7 +1580,12 @@ export class RemoteAgentGateway {
     }
     this.save();
     if (!['completed', 'failed', 'canceled', 'rejected'].includes(job.executionStatus)) this.ledger.requestCancellation(job.currentAttemptId);
+    // Durably persist the cancellation record (and the closed `assertDispatchOpen` admission gate) BEFORE we
+    // contact any backend. A write failure must abort here, not leave a crash window where the gate is unrecorded.
+    this.flush();
     await this.reconcileCancellation(record);
+    // The reconcile pass updates targets/status; make the final cancellation state durable before returning.
+    this.flush();
     return this.ledgerView(origin, jobId);
   }
   private async reconcileCancellation(record: ExecutionCancellation): Promise<void> {
@@ -1600,6 +1681,7 @@ export class RemoteAgentGateway {
     ledgerJobs?: Record<string, LedgerJob>;
     ledgerAttempts?: Record<string, LedgerAttempt>;
     ledgerEvents?: LedgerEvent[];
+    ledgerRequests?: Record<string, RequestRecord>;
     processRequests?: ProcessRequest[];
     executionNotices?: ExecutionNotice[];
   }): void {
@@ -1613,6 +1695,7 @@ export class RemoteAgentGateway {
       ledgerJobs?: Record<string, LedgerJob>;
       ledgerAttempts?: Record<string, LedgerAttempt>;
       ledgerEvents?: LedgerEvent[];
+      ledgerRequests?: Record<string, RequestRecord>;
       processRequests?: ProcessRequest[];
       executionNotices?: ExecutionNotice[];
       archivedAt: string;
@@ -1663,13 +1746,15 @@ export class RemoteAgentGateway {
     Object.assign(existing.reportRuns, data.reportRuns);
 
     // Terminal ledger facts moved cold, kept in the same single archive file alongside the legacy arrays.
-    if (data.ledgerJobs || data.ledgerAttempts || data.ledgerEvents) {
+    if (data.ledgerJobs || data.ledgerAttempts || data.ledgerEvents || data.ledgerRequests) {
       if (data.ledgerJobs) Object.assign((existing.ledgerJobs ??= {}), data.ledgerJobs);
       if (data.ledgerAttempts) Object.assign((existing.ledgerAttempts ??= {}), data.ledgerAttempts);
       if (data.ledgerEvents?.length) {
         const events = (existing.ledgerEvents ??= []), seen = new Set(events.map(event => event.eventId));
         for (const event of data.ledgerEvents) if (!seen.has(event.eventId)) { events.push(event); seen.add(event.eventId); }
       }
+      // Idempotency keys ride along with their cold jobs so a repeat submit still replays idempotently.
+      if (data.ledgerRequests) Object.assign((existing.ledgerRequests ??= {}), data.ledgerRequests);
     }
     if (data.processRequests?.length) {
       const list = (existing.processRequests ??= []), seen = new Set(list.map(item => item.requestId));
@@ -1696,6 +1781,7 @@ export class RemoteAgentGateway {
     archivedLedgerJobs: number;
     archivedLedgerAttempts: number;
     archivedLedgerEvents: number;
+    archivedLedgerRequests: number;
     archivedProcessRequests: number;
     archivedExecutionNotices: number;
   } {
@@ -1708,19 +1794,27 @@ export class RemoteAgentGateway {
         .filter(n => new Date(n.notice?.createdAt || 0).getTime() >= cutoff && !n.acknowledged && !n.delivered)
         .map(n => n.notice.taskId)
     );
-    const activeCancellationTaskIds = new Set(
+    const activeCancellationJobIds = new Set<string>(
       Object.values(this.state.executionCancellations ?? {})
         .filter(c => c.status !== "completed")
-        .flatMap(c => c.targets.map(t => t.jobId))
+        // `targets[].jobId` and `c.jobId` are ledger job ids, not remote task ids. Include the directly
+        // cancelled job as well, so a wrapper job whose `ledgerJobId` matches is protected even in the
+        // pending window before `performCancellation` has populated `targets`.
+        .flatMap(c => [c.jobId, ...c.targets.map(t => t.jobId)])
     );
 
     const remainingJobs: Job[] = [];
     const coldJobs: Job[] = [];
     for (const job of this.state.jobs) {
       const isTerminal = terminal.has(taskState(job));
-      const jobTime = new Date(job.closedAt || job.checkedAt || 0).getTime();
+      // "Time since last activity": the newest of closedAt / checkedAt (same rule the ledger applies to its
+      // own terminal jobs) — never the first non-null timestamp, which could archive a recently-touched job.
+      const jobTime = latestTimestampMs(job.closedAt, job.checkedAt);
       const isCold = isTerminal && jobTime < cutoff;
-      const hasActiveRef = pendingNoticeTaskIds.has(job.taskId) || activeCancellationTaskIds.has(job.taskId) || activeCancellationTaskIds.has(job.ledgerJobId ?? "");
+      // `pendingNoticeTaskIds` holds remote task ids; `activeCancellationJobIds` holds ledger job ids, so a
+      // wrapper job is protected through its `ledgerJobId` (never by comparing its taskId against that set).
+      const hasActiveRef = pendingNoticeTaskIds.has(job.taskId)
+        || (job.ledgerJobId !== undefined && activeCancellationJobIds.has(job.ledgerJobId));
       if (isCold && !hasActiveRef) {
         coldJobs.push(job);
       } else {
@@ -1780,7 +1874,10 @@ export class RemoteAgentGateway {
     const protectedLedgerJobIds = new Set<string>();
     for (const request of this.state.processRequests ?? []) if (request.status === 'pending') protectedLedgerJobIds.add(request.jobId);
     for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
-      if (cancellation.status !== 'completed') for (const target of cancellation.targets) protectedLedgerJobIds.add(target.jobId);
+      if (cancellation.status !== 'completed') {
+        protectedLedgerJobIds.add(cancellation.jobId);
+        for (const target of cancellation.targets) protectedLedgerJobIds.add(target.jobId);
+      }
     }
     for (const notice of this.state.executionNotices ?? []) if (!notice.processedAt) protectedLedgerJobIds.add(notice.jobId);
     for (const record of this.state.notices) {
@@ -1788,8 +1885,8 @@ export class RemoteAgentGateway {
       const owner = this.state.jobs.find(job => job.taskId === record.notice.taskId && job.originSessionId === record.notice.originSessionId);
       if (owner?.ledgerJobId) protectedLedgerJobIds.add(owner.ledgerJobId);
     }
-    if (activeCancellationTaskIds.size) {
-      for (const job of this.state.jobs) if (job.ledgerJobId && activeCancellationTaskIds.has(job.ledgerJobId)) protectedLedgerJobIds.add(job.ledgerJobId);
+    if (activeCancellationJobIds.size) {
+      for (const job of this.state.jobs) if (job.ledgerJobId && activeCancellationJobIds.has(job.ledgerJobId)) protectedLedgerJobIds.add(job.ledgerJobId);
     }
 
     // Phase 1: plan only. Nothing is mutated or persisted until the archive file is durable.
@@ -1820,6 +1917,7 @@ export class RemoteAgentGateway {
       archivedLedgerJobs: ledgerPlan.jobIds.length,
       archivedLedgerAttempts: Object.keys(ledgerPlan.attempts).length,
       archivedLedgerEvents: ledgerPlan.events.length,
+      archivedLedgerRequests: Object.keys(ledgerPlan.requests).length,
       archivedProcessRequests: coldProcessRequests.length,
       archivedExecutionNotices: coldExecutionNotices.length,
     };
@@ -1835,15 +1933,23 @@ export class RemoteAgentGateway {
           ...(Object.keys(ledgerPlan.jobs).length ? { ledgerJobs: ledgerPlan.jobs } : {}),
           ...(Object.keys(ledgerPlan.attempts).length ? { ledgerAttempts: ledgerPlan.attempts } : {}),
           ...(ledgerPlan.events.length ? { ledgerEvents: ledgerPlan.events } : {}),
+          ...(Object.keys(ledgerPlan.requests).length ? { ledgerRequests: ledgerPlan.requests } : {}),
           ...(coldProcessRequests.length ? { processRequests: coldProcessRequests } : {}),
           ...(coldExecutionNotices.length ? { executionNotices: coldExecutionNotices } : {}),
         });
+        // Keep the small archived-request index in sync with what just moved cold. Write the file first, then
+        // publish the new index in memory: a failed index write is a Phase 2 failure (hot state stays intact).
+        if (Object.keys(ledgerPlan.requests).length) {
+          const nextArchivedRequests = { ...this.archivedRequestsIndex, ...ledgerPlan.requests };
+          this.writeArchivedRequestsIndex(nextArchivedRequests);
+          this.archivedRequestsIndex = nextArchivedRequests;
+        }
       } catch {
         // The archive could not be durably extended (corrupt/read-only file): keep every hot record intact and
         // skip this pass rather than deleting facts that were never saved.
         return {
           archivedJobs: 0, archivedNotices: 0, archivedCancellations: 0, archivedPptRuns: 0, archivedReportRuns: 0,
-          archivedLedgerJobs: 0, archivedLedgerAttempts: 0, archivedLedgerEvents: 0, archivedProcessRequests: 0, archivedExecutionNotices: 0,
+          archivedLedgerJobs: 0, archivedLedgerAttempts: 0, archivedLedgerEvents: 0, archivedLedgerRequests: 0, archivedProcessRequests: 0, archivedExecutionNotices: 0,
         };
       }
       // Phase 3: only now that the archive is durable, drop the hot copies. `commitColdArchive` persists the
@@ -1857,7 +1963,8 @@ export class RemoteAgentGateway {
       this.state.executionNotices = remainingExecutionNotices;
       if (ledgerPlan.jobIds.length) this.ledger.commitColdArchive(ledgerPlan.jobIds); else this.save();
     }
-
+    // Archiving is a durable checkpoint: make the trimmed hot state (and any pending write) hit disk now.
+    this.flush();
     return archivedCount;
   }
 
@@ -1996,6 +2103,8 @@ export class RemoteAgentGateway {
     // This only records the edge; opening the next task stays a separate, explicit submit.
     continueByConvention(this.ledger, task.originSessionId, jobId);
     this.noticeDecision(task.title ?? jobId, `验收通过（${via === 'page' ? '网关页面' : '宿主转发'}）`, result.resultRevision, result.resultDigest);
+    // A human acceptance is a durable business decision: land it before the response is returned.
+    this.flush();
     return this.workbenchTask(jobId);
   }
   /**
@@ -2361,7 +2470,13 @@ export class RemoteAgentGateway {
     if (this.closed) throw new Error('Gateway is closed');
     const operation = this.invokeMethod(method, params);
     this.operations.add(operation);
-    try { return await operation; } finally { this.operations.delete(operation); }
+    // Strongly-persisted mutations (dispatch, cancel, subscribe, approvals, ack, ...) flush themselves before
+    // returning and surface a write failure. Here we only mop up whatever this call left dirty, and a read-only
+    // call must never fail because of an unrelated residual write, so the fallback flush is best-effort.
+    try { return await operation; } finally {
+      this.operations.delete(operation);
+      if (this.dirty) { try { this.flush(); } catch { /* keep pending; the coalescing timer retries */ } }
+    }
   }
   private async invokeMethod(method: string, params: unknown): Promise<unknown> {
     if (Object.hasOwn(DISCOVERY_METHODS, method)) {
@@ -2468,6 +2583,8 @@ export class RemoteAgentGateway {
       const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
       const recorded = this.ledger.acceptance(originSessionId, jobId, review);
       if (review.reviewStatus === 'accepted') continueByConvention(this.ledger, originSessionId, jobId);
+      // A business acceptance/return is a durable decision: land it before the caller sees the result.
+      this.flush();
       return recorded;
     }
     if (Object.hasOwn(HANDOFF_METHODS, method)) {
@@ -2540,6 +2657,8 @@ export class RemoteAgentGateway {
       if (!notice) throw new Error('Execution notice not found in origin scope');
       notice.processedAt ??= new Date().toISOString(); this.save();
       this.sessions.acknowledgeMessage(input.originSessionId, notice.messageId);
+      // An ack is a durable fact: land it before the caller sees success.
+      this.flush();
       return { acknowledged: true, noticeId: notice.noticeId, processedAt: notice.processedAt };
     }
     if (method === 'remote_agent_preflight') {
@@ -2584,6 +2703,8 @@ export class RemoteAgentGateway {
       list.splice(index, 1);
       this.state.subscriptions = list;
       this.save();
+      // Removing a subscription is a durable subscription change: land it before returning.
+      this.flush();
       return { removed: true, subscriptionId: input.subscriptionId };
     }
     if (method === 'notification_subscriptions') {
@@ -2658,6 +2779,8 @@ export class RemoteAgentGateway {
       this.sessions.acknowledgeNotice(input.originSessionId, input.noticeId);
       const acked = this.state.jobs.find(item => item.originSessionId === input.originSessionId && item.taskId === notice.notice.taskId);
       if (acked && oneShotShouldClose(acked.lifecycle, notice.notice.state, true)) this.releaseOneShot(acked);
+      // An ack is a durable fact: land it before the caller sees success.
+      this.flush();
       return { acknowledged: true, noticeId: input.noticeId };
     }
     if (method === 'remote_agent_close') {
@@ -2708,6 +2831,8 @@ export class RemoteAgentGateway {
       requestId, kind, ...(toolTitle ? { toolTitle } : {}), status,
       ...(answer ? { outcome: answer.outcome, ...(answer.note ? { note: answer.note } : {}), ...(answer.stopTask ? { stopTask: true } : {}), ...(answer.decidedBy ? { decidedBy: answer.decidedBy } : {}) } : {}) });
     this.save();
+    // A process request (open/answer/expire) is a strong-persistence approval fact: land it before returning.
+    this.flush();
   }
   workbenchList(query: WorkbenchListQuery = {}) { return listWorkbenchTasks(this.workbenchProjection(), query); }
   /** Cross-task summary of pending process requests, open ticket proposals and active tickets. */
@@ -3003,6 +3128,8 @@ export class RemoteAgentGateway {
       const ticket = invokeTicket(this.ledger, 'ticket_proposal', { originSessionId: scope.originSessionId, jobId, proposalId,
         state: parsed.state, ...(parsed.note ? { note: parsed.note } : {}), by: { kind: 'person' as const, via } });
       await this.scheduleAcceptedProposal(ticket, jobId, proposalId);
+      // A person's proposal decision is a durable approval: land it before the response is returned.
+      this.flush();
       return { ticket, task: this.workbenchTask(jobId) };
     });
   }
@@ -3385,6 +3512,9 @@ export class RemoteAgentGateway {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true; clearInterval(this.timer);
+    // Exit is a durability boundary: persist any pending coalesced write before releasing storage. Best-effort:
+    // a state directory already removed (teardown) must not turn close() into a throw.
+    try { this.flush(); } catch { /* storage already gone */ }
     for (const controller of this.controllers) controller.abort();
     await this.projectDiscovery?.close();
     await this.workbenchQueue;
@@ -3392,6 +3522,7 @@ export class RemoteAgentGateway {
     await Promise.allSettled([...this.refreshing.values(), ...this.operations, ...this.advancingDeliveries.values(), ...(this.reconciling ? [this.reconciling] : [])]);
     // Delivery promises release their controllers after abort; HTTP requests
     // may have already succeeded, so any retry keeps the stable notice ID.
+    try { this.flush(); } catch { /* storage already gone */ }
     this.lease.close();
   }
 }
@@ -3574,6 +3705,13 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       const page = url.pathname === WORKBENCH_UI_PATH || url.pathname.startsWith(`${WORKBENCH_UI_PATH}/`);
       if (page || url.pathname.startsWith('/workbench/')) {
         if (!gateway.config.workbench || !workbenchUi) return json(res, 503, { error: 'Workbench is not configured' });
+        // Workbench mutations (approvals, review/proposal decisions, receipts, facts, acceptances, ...) must be
+        // durable before the client sees success: flush the pending coalesced write (which throws on failure)
+        // before emitting any 2xx for a non-GET request. A failed flush propagates to the route's error handling.
+        const reply = (status: number, data: unknown) => {
+          if (req.method !== 'GET' && status >= 200 && status < 300) gateway.flush();
+          return json(res, status, data);
+        };
         // The page reaches the same routes as the bearer API once its own login and origin checks pass.
         let pathname = url.pathname;
         if (page) {
@@ -3590,21 +3728,21 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (req.method === 'GET' && pathname === '/workbench/tasks') {
           const query = z.object({ filter: z.enum(['all', 'pending', 'working', 'failed']).optional(),
             limit: z.coerce.number().int().min(1).max(200).optional(), offset: z.coerce.number().int().min(0).optional() }).strict().parse(Object.fromEntries(url.searchParams));
-          return json(res, 200, gateway.workbenchList(query));
+          return reply(200, gateway.workbenchList(query));
         }
         if (pathname === '/workbench/approvals') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
           const query = z.object({ summary: z.literal('1').optional() }).strict().parse(Object.fromEntries(url.searchParams));
           const view = gateway.workbenchApprovals();
-          if (query.summary !== '1') return json(res, 200, view);
+          if (query.summary !== '1') return reply(200, view);
           const { items: _items, ...summary } = view;
-          return json(res, 200, summary);
+          return reply(200, summary);
         }
         const roleRsi = /^\/workbench\/roles\/([^/]+)\/rsi$/.exec(pathname);
         if (roleRsi) {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
-          try { return json(res, 200, await gateway.workbenchRoleRsi(decodeURIComponent(roleRsi[1]!))); }
+          try { return reply(200, await gateway.workbenchRoleRsi(decodeURIComponent(roleRsi[1]!))); }
           catch (error) {
             if (error instanceof RoleRsiError) return json(res, error.status, { error: error.status === 400 ? 'invalid_role' : 'not_found', message: error.message });
             throw error;
@@ -3613,11 +3751,11 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (pathname === '/workbench/cases') {
           if (req.method === 'GET') {
             const query = z.object({ limit: z.coerce.number().int().min(1).max(200).optional(), offset: z.coerce.number().int().min(0).optional() }).strict().parse(Object.fromEntries(url.searchParams));
-            return json(res, 200, gateway.workbenchCaseList(query));
+            return reply(200, gateway.workbenchCaseList(query));
           }
           if (req.method === 'POST') {
             if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
-            try { return json(res, 200, await gateway.openWorkbenchCase(await body(req))); }
+            try { return reply(200, await gateway.openWorkbenchCase(await body(req))); }
             catch (error) {
               if (error instanceof CaseError) return json(res, error.code === 'conflict' ? 409 : error.code === 'not_found' ? 404 : 400, { error: error.code, message: error.message });
               if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
@@ -3632,17 +3770,17 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           const handoffDecision = /^\/handoffs\/([^/]+)\/decisions$/.exec(rest);
           const handoffArtifact = /^\/handoffs\/([^/]+)\/artifacts\/([a-f0-9]{64})$/.exec(rest);
           try {
-            if (rest === '' && req.method === 'GET') return json(res, 200, gateway.workbenchCase(caseId));
-            if (rest === '/conventions' && req.method === 'POST') return json(res, 200, await gateway.registerWorkbenchConvention(caseId, await body(req)));
+            if (rest === '' && req.method === 'GET') return reply(200, gateway.workbenchCase(caseId));
+            if (rest === '/conventions' && req.method === 'POST') return reply(200, await gateway.registerWorkbenchConvention(caseId, await body(req)));
             // A page writes as the person on it; a bearer call is the application holding the workbench credential.
             const writer = page ? { kind: 'person' as const, id: gateway.config.workbench!.reviewerId }
               : { kind: 'application' as const, agent: 'workbench-api' };
-            if (rest === '/receipts' && req.method === 'POST') return json(res, 200, await gateway.recordWorkbenchReceipt(caseId, await body(req), writer));
-            if (rest === '/facts' && req.method === 'POST') return json(res, 200, await gateway.recordWorkbenchFact(caseId, await body(req), writer));
+            if (rest === '/receipts' && req.method === 'POST') return reply(200, await gateway.recordWorkbenchReceipt(caseId, await body(req), writer));
+            if (rest === '/facts' && req.method === 'POST') return reply(200, await gateway.recordWorkbenchFact(caseId, await body(req), writer));
             if (handoffDecision && req.method === 'POST') {
               // Only a person on the page decides a handoff; the A2A channel may not write that a person agreed.
               if (!page && !relayedFromPage(req, gateway.config.workbench.pageRelaySecret)) return json(res, 403, { error: 'page_action_required', message: '交接的接受和拒绝只能由人在工作台页面发起。' });
-              return json(res, 200, await gateway.decideWorkbenchHandoff(caseId, decodeURIComponent(handoffDecision[1]!), await body(req), page ? 'page' : 'relay'));
+              return reply(200, await gateway.decideWorkbenchHandoff(caseId, decodeURIComponent(handoffDecision[1]!), await body(req), page ? 'page' : 'relay'));
             }
             if (handoffArtifact && req.method === 'GET') {
               if (url.search) return json(res, 404, { error: 'No workbench route' });
@@ -3665,7 +3803,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (pathname === '/workbench/agents/register-path') {
           if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
-          try { return json(res, 200, await gateway.registerWorkbenchAgentPath(await body(req))); }
+          try { return reply(200, await gateway.registerWorkbenchAgentPath(await body(req))); }
           catch (error) {
             if (error instanceof AgentRegistryError) return json(res, error.code === 'conflict' ? 409 : 400, { error: error.code, message: error.message });
             throw error;
@@ -3676,14 +3814,14 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (pathname === '/workbench/agents' || agentChange) {
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
         }
-        if (req.method === 'GET' && pathname === '/workbench/agents') return json(res, 200, gateway.workbenchAgents());
+        if (req.method === 'GET' && pathname === '/workbench/agents') return reply(200, gateway.workbenchAgents());
         if (agentCreate || agentChange) {
           if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
           try {
             const payload = await body(req);
-            if (agentCreate) return json(res, 200, await gateway.createWorkbenchAgent(payload));
+            if (agentCreate) return reply(200, await gateway.createWorkbenchAgent(payload));
             const agentId = decodeURIComponent(agentChange![1]!), action = agentChange![2];
-            return json(res, 200, await (action === 'publish' ? gateway.publishWorkbenchAgent(agentId, payload) : gateway.updateWorkbenchAgent(agentId, payload)));
+            return reply(200, await (action === 'publish' ? gateway.publishWorkbenchAgent(agentId, payload) : gateway.updateWorkbenchAgent(agentId, payload)));
           } catch (error) {
             if (error instanceof AgentRegistryError) {
               const status = error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400;
@@ -3697,7 +3835,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (chat) {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
           const query = z.object({ limit: z.coerce.number().int().min(1).max(200).optional(), before: z.coerce.number().int().min(0).optional() }).strict().parse(Object.fromEntries(url.searchParams));
-          try { return json(res, 200, gateway.workbenchChat(decodeURIComponent(chat[1]!), query)); }
+          try { return reply(200, gateway.workbenchChat(decodeURIComponent(chat[1]!), query)); }
           catch (error) { return json(res, 404, { error: error instanceof Error ? error.message : 'Task not found' }); }
         }
         const artifact = /^\/workbench\/tasks\/([^/]+)\/artifacts\/([a-f0-9]{64})$/.exec(pathname);
@@ -3728,24 +3866,24 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         const one = /^\/process-requests\/([^/]+)$/.exec(rest);
         const proposal = /^\/ticket\/proposals\/([^/]+)$/.exec(rest);
         try {
-          if (rest === '' && req.method === 'GET') return json(res, 200, gateway.workbenchTask(jobId));
-          if (rest === '/refresh' && req.method === 'POST') return json(res, 200, await gateway.refreshWorkbenchTask(jobId));
+          if (rest === '' && req.method === 'GET') return reply(200, gateway.workbenchTask(jobId));
+          if (rest === '/refresh' && req.method === 'POST') return reply(200, await gateway.refreshWorkbenchTask(jobId));
           if (rest === '/continue' && req.method === 'POST') {
             const { prompt } = workbenchContinueSchema.parse(await body(req));
             gateway.workbenchTask(jobId);
-            try { return json(res, 200, await gateway.continueWorkbenchTask(jobId, prompt)); }
+            try { return reply(200, await gateway.continueWorkbenchTask(jobId, prompt)); }
             catch (error) { return json(res, 409, { error: 'continue_refused', message: error instanceof Error ? error.message : String(error) }); }
           }
           if (rest === '/acceptance' && req.method === 'POST') {
             const { note } = workbenchAcceptSchema.parse(await body(req));
             gateway.workbenchTask(jobId);
-            try { return json(res, 200, gateway.acceptWorkbenchTask(jobId, note, page ? 'page' : 'relay')); }
+            try { return reply(200, gateway.acceptWorkbenchTask(jobId, note, page ? 'page' : 'relay')); }
             catch (error) { return json(res, 409, { error: 'accept_refused', message: error instanceof Error ? error.message : String(error) }); }
           }
-          if (review && req.method === 'POST') return json(res, 200, await gateway.decideWorkbenchReview(jobId, decodeURIComponent(review[1]!), await body(req)));
+          if (review && req.method === 'POST') return reply(200, await gateway.decideWorkbenchReview(jobId, decodeURIComponent(review[1]!), await body(req)));
           if (proposal && req.method === 'POST') {
             if (!page && !relayedFromPage(req, gateway.config.workbench.pageRelaySecret)) return json(res, 403, { error: 'page_action_required', message: '规范提议只能由人在工作台页面发起。' });
-            return json(res, 200, await gateway.decideWorkbenchProposal(jobId, decodeURIComponent(proposal[1]!), await body(req), page ? 'page' : 'relay'));
+            return reply(200, await gateway.decideWorkbenchProposal(jobId, decodeURIComponent(proposal[1]!), await body(req), page ? 'page' : 'relay'));
           }
           if (rest === '/process-requests' && req.method === 'POST') {
             // Node 22: `req.destroyed` is true after the body is read, so it cannot detect a client that
@@ -3760,7 +3898,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
               throw error;
             }
             if (clientClosed) return;
-            return json(res, 200, opened);
+            return reply(200, opened);
           }
           // The page, here or relayed by its host, always answers as a person; only the gateway's own callers name a coach.
           if (answer && req.method === 'POST') {
@@ -3773,11 +3911,11 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
               if (claimed && typeof claimed === 'object' && claimed.kind === 'person') {
                 throw new ProcessRequestError('forbidden', 'Only the workbench page or page relay can answer as a person');
               }
-              return json(res, 200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), input));
+              return reply(200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), input));
             }
-            return json(res, 200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), { ...(input as object), decidedBy: { kind: 'person' } }));
+            return reply(200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), { ...(input as object), decidedBy: { kind: 'person' } }));
           }
-          if (one && req.method === 'GET') return json(res, 200, gateway.processRequest(jobId, decodeURIComponent(one[1]!)));
+          if (one && req.method === 'GET') return reply(200, gateway.processRequest(jobId, decodeURIComponent(one[1]!)));
           if (rest === '' || rest === '/refresh' || rest === '/continue' || rest === '/acceptance' || review || answer || one || proposal || rest === '/process-requests') return json(res, 405, { error: 'Method not allowed' });
           return json(res, 404, { error: 'No workbench route' });
         } catch (error) {
@@ -3802,6 +3940,9 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         return json(res, 403, { error: 'forbidden', message: error.message });
       }
       return json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' });
+    } finally {
+      // Workbench/bearer routes mutate state directly; persist any pending coalesced write once the request is done.
+      try { gateway.flush(); } catch { /* best effort at the request boundary */ }
     }
   })(); });
   const callbackServers = new Set<http.Server>();

@@ -93,7 +93,7 @@ export interface LedgerEvent {
   eventId: string; sourceId: string; sequence: number; jobId: string; attemptId?: string;
   jobVersion: number; type: string; observedAt: string; data?: unknown;
 }
-interface RequestRecord { digest: string; jobId: string; attemptId: string }
+export interface RequestRecord { digest: string; jobId: string; attemptId: string }
 export interface LedgerState {
   version: 1; sourceId: string; jobs: Record<string, LedgerJob>; attempts: Record<string, LedgerAttempt>;
   requests: Record<string, RequestRecord>; events: LedgerEvent[]; nextSequence: number;
@@ -144,6 +144,8 @@ export interface ArchivedLedgerRecords {
   jobs: Record<string, LedgerJob>;
   attempts: Record<string, LedgerAttempt>;
   events: LedgerEvent[];
+  /** Idempotency keys of the cold jobs, archived alongside them so an old clientRequestId still replays. */
+  requests?: Record<string, RequestRecord>;
 }
 /** A lightweight identity-only projection for hot read paths that must not clone the whole ledger. */
 export interface LedgerJobSummary {
@@ -158,6 +160,9 @@ const clone = <T>(value: T): T => structuredClone(value);
 /** Own-property test: prototype names such as `constructor` must never masquerade as stored records. */
 const owns = (record: Record<string, unknown> | undefined, key: string): boolean => record !== undefined && Object.hasOwn(record, key);
 const now = () => new Date().toISOString();
+/** The newest of a record's activity timestamps, in epoch ms (0 when none is set). Shared by the gateway and ledger. */
+export const latestTimestampMs = (...values: Array<string | null | undefined>): number =>
+  values.reduce((max, value) => { const t = value ? Date.parse(value) : NaN; return Number.isFinite(t) && t > max ? t : max; }, 0);
 const resultContent = (result: LedgerResult) => canonical({ resultSummary: result.resultSummary,
   structuredResultRef: result.structuredResultRef, artifactLinks: result.artifactLinks, resultArtifacts: result.resultArtifacts ?? [] });
 function nonempty(value: unknown, name: string): asserts value is string {
@@ -192,6 +197,8 @@ export class JobLedger {
   private state: LedgerState;
   /** Cold terminal records (jobs/attempts/events) archived elsewhere; queried read-only for historical lookups. */
   private archiveSource?: () => ArchivedLedgerRecords | undefined;
+  /** O(1) in-memory index of archived idempotency keys, supplied by the gateway so a hot miss never re-parses the archive. */
+  private archivedRequestLookup?: (requestKey: string) => RequestRecord | undefined;
   constructor(initial: LedgerState | undefined, private readonly persist: (next: LedgerState) => void) {
     if (initial) {
       if (initial.version !== 1 || !initial.sourceId || !initial.jobs || !initial.attempts || !initial.requests || !Array.isArray(initial.events)
@@ -212,6 +219,12 @@ export class JobLedger {
   readonlyState(): LedgerState { return this.state; }
   /** The gateway supplies the archived terminal records so historical reads can pass through to cold storage. */
   setArchivedLedgerSource(read: () => ArchivedLedgerRecords | undefined): void { this.archiveSource = read; }
+  /**
+   * The gateway supplies an O(1) in-memory index of archived idempotency keys. When present, a `replay()` hot
+   * miss consults only this index instead of the (potentially tens-of-MB) archive file, so a brand-new
+   * `clientRequestId` submit never pays for a full archive re-parse. Only a real hit dereferences the archive.
+   */
+  setArchivedRequestLookup(lookup: (requestKey: string) => RequestRecord | undefined): void { this.archivedRequestLookup = lookup; }
   private archivedRecords(): ArchivedLedgerRecords | undefined { try { return this.archiveSource?.(); } catch { return undefined; } }
   private hotJob(jobId: string): LedgerJob | undefined { return Object.hasOwn(this.state.jobs, jobId) ? this.state.jobs[jobId] : undefined; }
   private hotAttempt(attemptId: string): LedgerAttempt | undefined { return Object.hasOwn(this.state.attempts, attemptId) ? this.state.attempts[attemptId] : undefined; }
@@ -222,6 +235,26 @@ export class JobLedger {
   private archivedAttempt(attemptId: string): LedgerAttempt | undefined {
     const attempts = this.archivedRecords()?.attempts;
     return owns(attempts, attemptId) ? attempts![attemptId] : undefined;
+  }
+  private archivedRequest(requestKey: string): RequestRecord | undefined {
+    const requests = this.archivedRecords()?.requests;
+    return owns(requests, requestKey) ? requests![requestKey] : undefined;
+  }
+  /**
+   * Pull an archived terminal job (with its attempts and events) back into the hot state, so it can be
+   * continued, replaced or referenced by a new task. A no-op when the job is already hot or absent from the
+   * archive. The archive keeps its own copy; the hot copy is authoritative again until the next archive pass.
+   */
+  private rehydrateInto(state: LedgerState, jobId: string): void {
+    if (Object.hasOwn(state.jobs, jobId)) return;
+    const archived = this.archivedRecords();
+    if (!archived || !owns(archived.jobs, jobId)) return;
+    state.jobs[jobId] = clone(archived.jobs[jobId]!);
+    for (const [attemptId, attempt] of Object.entries(archived.attempts ?? {}))
+      if (attempt.jobId === jobId && !Object.hasOwn(state.attempts, attemptId)) state.attempts[attemptId] = clone(attempt);
+    const seen = new Set(state.events.map(event => event.eventId));
+    for (const event of archived.events ?? [])
+      if (event.jobId === jobId && !seen.has(event.eventId)) { state.events.push(clone(event)); seen.add(event.eventId); }
   }
   private attemptsFor(jobId: string): LedgerAttempt[] {
     const hot = Object.values(this.state.attempts).filter(attempt => attempt.jobId === jobId);
@@ -262,8 +295,12 @@ export class JobLedger {
     });
   }
   private mutate<T>(operation: (next: LedgerState) => T): T {
-    const next = clone(this.state), value = operation(next);
-    this.persist(clone(next)); // The caller atomically persists ledger together with task/notice facts.
+    // Mutate a single working clone. The live state is replaced only after `operation` succeeds, so a throw
+    // leaves memory untouched; the caller persists this clone (no second full-state clone) and receives a
+    // deep copy of the value so callers never share references with the live state.
+    const next = clone(this.state);
+    const value = operation(next);
+    this.persist(next);
     this.state = next;
     return clone(value);
   }
@@ -310,11 +347,14 @@ export class JobLedger {
   /** Read-only idempotency check before resolving current target configuration or contacting a Provider. */
   replay(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: true } | undefined {
     const { digest, requestKey } = this.requestIdentity(input);
-    const existing = requestKey ? this.state.requests[requestKey] : undefined;
+    // A request key may itself have moved cold with its job. When the gateway supplies an O(1) in-memory
+    // index, consult only that on a hot miss (no archive re-parse for every new submit); otherwise fall
+    // back to the archive source for direct ledger users. A real hit is the only path that reads the archive.
+    const existing = requestKey
+      ? (this.state.requests[requestKey] ?? (this.archivedRequestLookup ? this.archivedRequestLookup(requestKey) : this.archivedRequest(requestKey)))
+      : undefined;
     if (existing) {
       if (existing.digest !== digest) throw new Error('clientRequestId conflicts with an existing request');
-      // A request key is a durable promise: its job/attempt stay hot, but fall back to cold storage if a legacy
-      // archive already holds them, so an old clientRequestId still replays idempotently.
       const job = this.state.jobs[existing.jobId] ?? this.archivedJob(existing.jobId);
       const attempt = this.state.attempts[existing.attemptId] ?? this.archivedAttempt(existing.attemptId);
       if (!job || job.originSessionId !== input.originSessionId) throw new Error('Job not found in origin scope');
@@ -332,6 +372,8 @@ export class JobLedger {
       const timestamp = now();
       let job: LedgerJob;
       if (input.jobId) {
+        // A continue may target a job whose terminal record already moved cold: bring it back hot first.
+        this.rehydrateInto(state, input.jobId);
         job = this.job(state, input.originSessionId, input.jobId);
         if (job.targetId !== input.targetSnapshot.targetId) throw new Error('Continue must preserve the original target');
         if (Object.values(state.attempts).some(attempt => attempt.jobId === job.jobId && attempt.submissionStatus === 'submission_unknown')) {
@@ -344,10 +386,12 @@ export class JobLedger {
       } else {
         if (Boolean(input.parentJobRef) !== Boolean(input.parentAttemptId)) throw new Error('parentJobRef and parentAttemptId are required together');
         if (input.parentJobRef) {
+          // A new task may point at an archived parent: rehydrate it so the reference resolves and stays hot.
+          this.rehydrateInto(state, input.parentJobRef.jobId);
           const parent = this.checkRef(state, input.originSessionId, input.parentJobRef, 'parentJobRef');
           if (this.attempt(state, input.parentAttemptId!).jobId !== parent.jobId) throw new Error('parentAttemptId does not belong to parent job');
         }
-        if (input.replacesJobRef) this.checkRef(state, input.originSessionId, input.replacesJobRef, 'replacesJobRef');
+        if (input.replacesJobRef) { this.rehydrateInto(state, input.replacesJobRef.jobId); this.checkRef(state, input.originSessionId, input.replacesJobRef, 'replacesJobRef'); }
         job = { sourceId: state.sourceId, jobId: randomUUID(), originSessionId: input.originSessionId, accessScopeRef: input.originSessionId,
           originKind: 'session', originRef: input.originSessionId, targetId: input.targetSnapshot.targetId, currentAttemptId: '',
           executionStatus: 'not_started', inFlightAttemptIds: [], unresolvedAttemptIds: [], jobVersion: 0, createdAt: timestamp,
@@ -580,7 +624,14 @@ export class JobLedger {
   }
   /** A process request changed. The request itself is stored by the gateway; this puts it on the job's timeline. */
   processEvent(jobId: string, attemptId: string, type: string, data: unknown): void {
-    this.mutate(state => { this.event(state, state.jobs[jobId]!, attemptId, type, data); });
+    this.mutate(state => {
+      // The job may already have moved cold: pull it (with its attempts/events) back hot instead of
+      // dereferencing a missing record and throwing a bare TypeError on `job.jobVersion++`.
+      this.rehydrateInto(state, jobId);
+      const job = Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
+      if (!job) throw new Error('Job not found');
+      this.event(state, job, attemptId, type, data);
+    });
   }
   /** The originator waits on the job again, so it is no longer listed as abandoned. */
   rewatch(originSessionId: string, jobId: string): LedgerAttempt {
@@ -809,22 +860,29 @@ export class JobLedger {
   }
   /**
    * Phase 1 of cold archiving: compute which terminal jobs are eligible to move cold and the exact
-   * `{ jobs, attempts, events }` payload for them. This is pure — it never mutates the hot state and never
-   * calls `persist`, so the caller can durably write the archive file first and only then commit.
+   * `{ jobs, attempts, events, requests }` payload for them. This is pure — it never mutates the hot state
+   * and never calls `persist`, so the caller can durably write the archive file first and only then commit.
    *
-   * Never touched by archiving: `requests` (old `clientRequestId`s must still replay), and `nextSequence`
-   * (stays monotonic). A job is kept hot when it is a request key target, has an unclosed ticket, is the
-   * source/child of a still-`proposed` handoff, is named by the caller's protected set, or is (transitively)
-   * the parent of a job that stays hot.
+   * A job goes cold when it is terminal AND its last activity — the newest of the job's `updatedAt` and its
+   * current attempt's `checkedAt`/`updatedAt` — is older than the cutoff (the same "time since last activity"
+   * rule the gateway applies to its wrapper jobs). `requests` are NOT a reason to stay hot: a cold job carries
+   * its idempotency keys into the archive, so an old `clientRequestId` still replays from cold storage.
+   * `nextSequence` stays monotonically hot. A job is kept hot when it is named by the caller's protected set,
+   * has an unclosed ticket, is the source/child of a still-`proposed` handoff, or is (transitively) the parent
+   * of a job that stays hot.
    */
   planColdArchive(cutoffIso: string, options: { protectedJobIds?: Iterable<string> } = {}): {
-    jobs: Record<string, LedgerJob>; attempts: Record<string, LedgerAttempt>; events: LedgerEvent[]; jobIds: string[];
+    jobs: Record<string, LedgerJob>; attempts: Record<string, LedgerAttempt>; events: LedgerEvent[]; requests: Record<string, RequestRecord>; jobIds: string[];
   } {
+    const cutoffMs = Date.parse(cutoffIso);
     const protectedIds = new Set<string>(options.protectedJobIds ?? []);
-    for (const record of Object.values(this.state.requests)) protectedIds.add(record.jobId);
+    const lastActivityMs = (job: LedgerJob): number => {
+      const attempt = this.state.attempts[job.currentAttemptId];
+      return latestTimestampMs(job.updatedAt, attempt?.checkedAt, attempt?.updatedAt);
+    };
     const eligible = (job: LedgerJob): boolean => {
       if (!terminal.has(job.executionStatus)) return false;
-      if (!(job.updatedAt < cutoffIso)) return false;
+      if (!(lastActivityMs(job) < cutoffMs)) return false;
       if (protectedIds.has(job.jobId)) return false;
       const ticket = this.state.tickets?.[job.jobId];
       if (ticket && ticket.status !== 'closed') return false;
@@ -844,18 +902,21 @@ export class JobLedger {
         }
       }
     }
-    const jobs: Record<string, LedgerJob> = {}, attempts: Record<string, LedgerAttempt> = {}, events: LedgerEvent[] = [];
+    const jobs: Record<string, LedgerJob> = {}, attempts: Record<string, LedgerAttempt> = {}, events: LedgerEvent[] = [], requests: Record<string, RequestRecord> = {};
     for (const jobId of coldIds) {
       jobs[jobId] = clone(this.state.jobs[jobId]!);
       for (const [attemptId, attempt] of Object.entries(this.state.attempts)) if (attempt.jobId === jobId) attempts[attemptId] = clone(attempt);
       for (const event of this.state.events) if (event.jobId === jobId) events.push(clone(event));
     }
-    return { jobs, attempts, events, jobIds: [...coldIds] };
+    // A cold job takes its idempotency keys with it, so it no longer pins anything hot (root cause: an
+    // old requestKey used to keep its task hot forever) and replay still works from the archive.
+    for (const [key, record] of Object.entries(this.state.requests)) if (coldIds.has(record.jobId)) requests[key] = clone(record);
+    return { jobs, attempts, events, requests, jobIds: [...coldIds] };
   }
   /**
    * Phase 3 of cold archiving: once the archive file has been durably extended with `planColdArchive`'s
-   * payload, drop those jobs/attempts/events from the hot state. This is the only step that mutates and
-   * persists the ledger, so a failed archive write can never lose a record.
+   * payload, drop those jobs/attempts/events/requests from the hot state. This is the only step that mutates
+   * and persists the ledger, so a failed archive write can never lose a record.
    */
   commitColdArchive(jobIds: Iterable<string>): void {
     const cold = new Set(jobIds);
@@ -864,6 +925,7 @@ export class JobLedger {
       for (const jobId of cold) delete state.jobs[jobId];
       for (const [attemptId, attempt] of Object.entries(state.attempts)) if (cold.has(attempt.jobId)) delete state.attempts[attemptId];
       if (state.events.length) state.events = state.events.filter(event => !cold.has(event.jobId));
+      for (const [key, record] of Object.entries(state.requests)) if (cold.has(record.jobId)) delete state.requests[key];
     });
   }
 }

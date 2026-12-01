@@ -9,6 +9,7 @@
  * session: DSH login stands in for the workbench login, and the page is framed by
  * the host (`frameAncestors: 'self'`). Gateway credentials stay on this side.
  */
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { serveWorkbenchPage, isAgentRequest, WORKBENCH_UI_PATH } from '@1agents/acp-service/a2a-standalone';
 
 const API = `${WORKBENCH_UI_PATH}/api`;
@@ -16,8 +17,20 @@ const BODY_LIMIT = 1024 * 1024;
 /** Response headers worth passing through from the gateway; the rest are ours. */
 const PASSED_HEADERS = ['content-type', 'content-disposition', 'content-security-policy', 'x-content-type-options', 'cache-control'];
 
-const json = (res, status, body) => {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+/**
+ * The same-origin Synchronizer CSRF header. The workbench page reads this token from the
+ * `/session` response and echoes it on every write, so admission no longer depends on the
+ * Electron `dsh-app://` proxy forwarding `Origin` / `Sec-Fetch-Site`.
+ */
+export const WORKBENCH_CSRF_HEADER = 'x-workbench-csrf';
+
+const json = (res, status, body, extraHeaders = {}) => {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...extraHeaders,
+  });
   res.end(JSON.stringify(body));
 };
 
@@ -113,6 +126,10 @@ function isNonSimpleWriteRequest(req) {
 function refererMatchesHostOrDshApp(refererHeader, hostHeader, allowDshApp) {
   if (refererHeader === undefined || refererHeader === null || refererHeader === '') return true;
   if (typeof refererHeader !== 'string') return false;
+  // Node folds repeated Referer headers into a single comma-joined string. A merged Referer is
+  // ambiguous, so it must fail closed exactly like a duplicate Origin / Sec-Fetch-Site rather than
+  // let an appended off-host Referer ride along behind a trusted first value (PR #67 CR R2 S1).
+  if (refererHeader.includes(',')) return false;
   let referer;
   try { referer = new URL(refererHeader); } catch { return false; }
   if (referer.protocol === 'http:' || referer.protocol === 'https:') {
@@ -194,6 +211,77 @@ export function isSameOriginHostWrite(req) {
 }
 
 /**
+ * Constant-time comparison of the presented CSRF header against the per-instance token.
+ *
+ * Both sides must be non-empty strings; a missing, array or otherwise non-string value fails
+ * immediately. The byte length is compared before `timingSafeEqual` (which throws on a length
+ * mismatch) so an attacker cannot probe the token length through a timing side channel.
+ *
+ * @param {unknown} rawHeader
+ * @param {unknown} expectedToken
+ * @returns {boolean}
+ */
+export function csrfTokenMatches(rawHeader, expectedToken) {
+  if (typeof rawHeader !== 'string' || rawHeader.length === 0) return false;
+  if (typeof expectedToken !== 'string' || expectedToken.length === 0) return false;
+  const presented = Buffer.from(rawHeader, 'utf8');
+  const expected = Buffer.from(expectedToken, 'utf8');
+  if (presented.byteLength !== expected.byteLength) return false;
+  return timingSafeEqual(presented, expected);
+}
+
+/** Headers whose duplicate (array) form is ambiguous and must never be trusted for a CSRF write. */
+const CSRF_GUARDED_HEADERS = ['x-workbench-csrf', 'origin', 'host', 'sec-fetch-site', 'referer'];
+
+/**
+ * Whether a write that explicitly carries the Synchronizer CSRF header may reach the gateway.
+ *
+ * This is the fail-closed path: once a request presents `X-Workbench-Csrf` we never fall back to
+ * `isSameOriginHostWrite`. Every condition below must hold:
+ *  - no guarded header arrives in duplicate (array) form;
+ *  - the presented token matches the instance token in constant time;
+ *  - the Host is a valid authority (or the bare IPv6 loopback);
+ *  - a present Origin is exactly `null` (opaque custom-protocol origin), a well-formed
+ *    `dsh-app://` origin, or an `http(s)` origin that strictly matches this Host;
+ *  - a present Referer stays on this Host or a dsh-app origin (merged/comma strings rejected).
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @param {string} expectedToken
+ * @returns {boolean}
+ */
+export function hasValidHostCsrfWrite(req, expectedToken) {
+  const headers = req?.headers ?? {};
+  for (const name of CSRF_GUARDED_HEADERS) {
+    if (Array.isArray(headers[name])) return false;
+  }
+  if (!csrfTokenMatches(headers[WORKBENCH_CSRF_HEADER], expectedToken)) return false;
+  const hostHeader = headers.host;
+  if (hostHeader !== '::1' && parseHostAuthority(hostHeader, 'http:') === undefined) return false;
+  if (headers.origin !== undefined) {
+    const origin = headers.origin;
+    const trusted = origin === 'null'
+      || isDshAppOrigin(origin)
+      || originMatchesHost(origin, hostHeader);
+    if (!trusted) return false;
+  }
+  if (headers.referer !== undefined && !refererMatchesHostOrDshApp(headers.referer, hostHeader, true)) return false;
+  return true;
+}
+
+/** Map a raw Origin header to a whitelist label for sanitized diagnostics (never the raw value). */
+function originKindOf(originHeader) {
+  if (originHeader === undefined) return 'missing';
+  if (Array.isArray(originHeader)) return 'duplicate';
+  if (originHeader === 'null') return 'null';
+  if (isDshAppOrigin(originHeader)) return 'dsh-app';
+  let parsed;
+  try { parsed = new URL(String(originHeader)); } catch { return 'other'; }
+  if (parsed.protocol === 'http:') return 'http';
+  if (parsed.protocol === 'https:') return 'https';
+  return 'other';
+}
+
+/**
  * @param options.workbench Gateway origin plus the bearer token and page relay secret.
  * @param options.admit     Host browser admission; returns `{ rejection }` when the request is not the owner's.
  * @param options.hostControls Returns in-process A2A host controls (`taskSession`, `sessionTask`) when `oneagents-acp` mounts A2A on this host.
@@ -201,6 +289,8 @@ export function isSameOriginHostWrite(req) {
 export function createHostWorkbench(options = {}) {
   const workbench = options.workbench;
   const gateway = workbench?.url ? new URL(workbench.url).origin : undefined;
+  // A per-instance 256-bit Synchronizer token, minted once and only handed to the owner's page.
+  const csrfToken = randomBytes(32).toString('base64url');
 
   return async function handleHostWorkbench(req, res) {
     const url = new URL(req.url ?? '/', 'http://localhost');
@@ -223,32 +313,52 @@ export function createHostWorkbench(options = {}) {
     if (isAgentRequest(req)) {
       return json(res, 403, { error: 'browser_action_required', message: '代理和工具请使用带令牌的工作台接口，不要通过页面会话提交。' });
     }
-    if (req.method !== 'GET' && req.method !== 'HEAD' && !isSameOriginHostWrite(req)) {
-      // Sanitized diagnostics only: a whitelist label for Sec-Fetch-Site, booleans, the method and a
-      // length-capped route. Never log cookie/token/authorization values, any raw header value, or the body.
-      const headers = req.headers ?? {};
-      const rawFetchSite = headers['sec-fetch-site'];
-      const normalizedFetchSite = String(rawFetchSite ?? '').trim().toLowerCase();
-      const fetchSite = Array.isArray(rawFetchSite)
-        ? 'duplicate'
-        : (['same-origin', 'same-site', 'cross-site', 'none'].includes(normalizedFetchSite)
-          ? normalizedFetchSite
-          : (normalizedFetchSite === '' ? 'missing' : 'other'));
-      const loggedRoute = route.length > 64 ? `${route.slice(0, 64)}…` : route;
-      console.warn('[dsh-a2a] host workbench rejected write request:', JSON.stringify({
-        method: req.method,
-        route: loggedRoute,
-        fetchSite,
-        hasOrigin: headers.origin !== undefined,
-        originMatchesHost: headers.origin !== undefined && originMatchesHost(headers.origin, headers.host),
-        dshAppOrigin: headers.origin !== undefined && isDshAppOrigin(headers.origin),
-        loopbackHost: isLoopbackHost(headers.host),
-        nonSimpleWrite: isNonSimpleWriteRequest(req),
-      }));
-      return json(res, 403, { error: 'browser_action_required', message: '请在本工作台页面提交。' });
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const rawCsrf = req.headers[WORKBENCH_CSRF_HEADER];
+      // A request that explicitly presents the Synchronizer header takes the strict CSRF path:
+      // there is deliberately no fallback to `isSameOriginHostWrite` (fail-closed). Only legacy
+      // callers that send no header at all keep the Origin / Sec-Fetch-Site heuristic.
+      const allowed = rawCsrf !== undefined
+        ? hasValidHostCsrfWrite(req, csrfToken)
+        : isSameOriginHostWrite(req);
+      if (!allowed) {
+        // Sanitized diagnostics only: a whitelist label for Sec-Fetch-Site, booleans, the method and a
+        // length-capped route. Never log cookie/token/authorization values, any raw header value, or the body.
+        const headers = req.headers ?? {};
+        const rawFetchSite = headers['sec-fetch-site'];
+        const normalizedFetchSite = String(rawFetchSite ?? '').trim().toLowerCase();
+        const fetchSite = Array.isArray(rawFetchSite)
+          ? 'duplicate'
+          : (['same-origin', 'same-site', 'cross-site', 'none'].includes(normalizedFetchSite)
+            ? normalizedFetchSite
+            : (normalizedFetchSite === '' ? 'missing' : 'other'));
+        const loggedRoute = route.length > 64 ? `${route.slice(0, 64)}…` : route;
+        console.warn('[dsh-a2a] host workbench rejected write request:', JSON.stringify({
+          method: req.method,
+          route: loggedRoute,
+          fetchSite,
+          hasOrigin: headers.origin !== undefined,
+          originMatchesHost: headers.origin !== undefined && originMatchesHost(headers.origin, headers.host),
+          dshAppOrigin: headers.origin !== undefined && isDshAppOrigin(headers.origin),
+          loopbackHost: isLoopbackHost(headers.host),
+          nonSimpleWrite: isNonSimpleWriteRequest(req),
+          hasCsrfHeader: headers[WORKBENCH_CSRF_HEADER] !== undefined,
+          csrfValid: csrfTokenMatches(headers[WORKBENCH_CSRF_HEADER], csrfToken),
+          originKind: originKindOf(headers.origin),
+        }));
+        return json(res, 403, { error: 'browser_action_required', message: '请在本工作台页面提交。' });
+      }
     }
 
-    if (route === '/session') return json(res, 200, { authenticated: true, loginRequired: false });
+    if (route === '/session') {
+      // Only the owner's own page (admit passed, not an agent request) reaches here, so handing it
+      // the token is safe: an external sandbox page can neither read the /session body cross-origin
+      // (no CORS headers) nor clear a JSON preflight for the custom header.
+      const extraHeaders = (req.method === 'GET' || req.method === 'HEAD')
+        ? { 'X-Workbench-Csrf': csrfToken }
+        : {};
+      return json(res, 200, { authenticated: true, loginRequired: false }, extraHeaders);
+    }
 
     // When the in-process A2A host is mounted on this DSH instance, resolve the live
     // session so the workbench can offer "Take over in DSH". Headless executions have
