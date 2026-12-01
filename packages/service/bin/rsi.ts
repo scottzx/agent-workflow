@@ -60,7 +60,8 @@ reopens where it stood, a task still running is waited on again, and a failed on
 rsi gate reads the ledger and says whether the committed role version may leave development:
 N development runs in a row passed (default 2), each first draft passed the program checks,
 QA left no must-fix issue, and every proposal to codify a check or change a locked item has
-been settled on the ticket (acp-service ticket proposal). Runs whose executor or QA task did
+been settled on the ticket (a person settles proposals at /workbench/ui; within a coach session
+acp-service ticket proposal settles ordinary proposals). Runs whose executor or QA task did
 not finish are not counted. A recent run whose ticket has a self-check that disagreed with
 the program (L1, self_vs_program) also blocks. When this version's checks differ from the
 previous passing version, or a calibration.json is already present, it must match this commit

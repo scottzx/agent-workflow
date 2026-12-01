@@ -314,7 +314,7 @@ export function raiseGovernanceProposal(
   return [{ type: 'ticket.proposal_raised', data: { actor, round: ticket.round, proposalId: id, kind: input.kind, text, evidence } }];
 }
 
-/** Person or coach: what became of a single proposal. Batch settlement is rejected; governance proposals require an explicit person settler and non-empty evidence. */
+/** What became of a single proposal. Ordinary proposals may be settled by a coach; governance proposals require an explicit person settler (`by.kind === 'person'` with `via` of `page` or `relay`, i.e. the workbench page or an authenticated page relay) and non-empty evidence. Batch settlement is rejected. */
 export function setProposal(ticket: Ticket, proposalId: string, state: 'accepted' | 'rejected' | 'done', note?: string,
   by?: ProposalSettler): TicketChange[] {
   if (typeof proposalId !== 'string') fail('禁止批量结算提议：proposalId 必须是单条字符串编号');
