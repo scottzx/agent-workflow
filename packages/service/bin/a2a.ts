@@ -13,6 +13,9 @@ export async function runA2ACli(args: string[]): Promise<void> {
     console.log(`Usage:
   acp-service a2a gateway --config <file> [--no-report]
   acp-service a2a invoke <method> [--url http://127.0.0.1:36814]
+  acp-service a2a storage migrate --state-dir <dir> [--db <path>] [--dry-run]
+  acp-service a2a storage verify --db <path> [--state-dir <dir>]
+  acp-service a2a storage export-json --db <path> --out-dir <dir>
 
 invoke reads a JSON parameters object from stdin. Credentials stay in the
 gateway config file (chmod 600), outside tool arguments. Remote cwd is absolute.
@@ -64,6 +67,49 @@ execution targets or starting tasks. Optional interval mode runs in the gateway.
     console.log(JSON.stringify(data, null, 2));
     if (!response.ok) process.exitCode = 1;
     return;
+  }
+  if (args[0] === 'storage') {
+    // Loaded lazily and only here: importing this module pulls in `node:sqlite`, and Node prints an
+    // ExperimentalWarning to stderr on first load. A plain `a2a invoke`/`a2a gateway` command must
+    // never pay that cost, so the import stays inside this branch.
+    const sub = args[1];
+    if (!sub || sub === '--help' || sub === '-h') {
+      console.log(`Usage:
+  acp-service a2a storage migrate --state-dir <dir> [--db <path>] [--dry-run]
+  acp-service a2a storage verify --db <path> [--state-dir <dir>]
+  acp-service a2a storage export-json --db <path> --out-dir <dir>
+
+migrate imports the JSON gateway state into a new gateway.sqlite (never overwrites an existing one,
+never deletes the source JSON). --dry-run verifies and discards the temporary database. verify
+re-checks integrity, counts and key invariants. export-json reconstructs valid JSON files for an
+offline rollback to storageBackend: 'json'.`);
+      return;
+    }
+    const { migrateJsonStateToSqlite, verifySqliteState, exportSqliteToJson } = await import('../src/a2a/sqlite-migration.js');
+    if (sub === 'migrate') {
+      const stateDir = flag('--state-dir');
+      if (!stateDir) throw new Error('storage migrate requires --state-dir <dir>');
+      const report = migrateJsonStateToSqlite(stateDir, { dbPath: flag('--db'), dryRun: args.includes('--dry-run') });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    if (sub === 'verify') {
+      const db = flag('--db');
+      if (!db) throw new Error('storage verify requires --db <path>');
+      const report = verifySqliteState(db, flag('--state-dir'));
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    if (sub === 'export-json') {
+      const db = flag('--db');
+      const outDir = flag('--out-dir');
+      if (!db) throw new Error('storage export-json requires --db <path>');
+      if (!outDir) throw new Error('storage export-json requires --out-dir <dir>');
+      const report = exportSqliteToJson(db, outDir);
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    throw new Error('Unknown storage command; run acp-service a2a storage --help');
   }
   throw new Error('Unknown A2A command; run acp-service a2a --help');
 }
