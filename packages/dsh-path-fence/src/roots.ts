@@ -241,10 +241,12 @@ function homeSensitiveRules(): Array<{ suffix: string; label: string }> {
     { suffix: '.dsh', label: 'DeepSeek Harness config' },
     { suffix: join('.dsh', '.credentials.yaml'), label: 'DeepSeek Harness credentials' },
     { suffix: join('.config', '1agents'), label: '1agents config' },
-    // `~/.1agents` itself stays grantable (it also holds the shared `artifacts` /
-    // `runtime` spaces); only these two credential LEAVES are protected. `acp-profiles`
-    // stores `.secrets/keychain.pass` plus `~/.ssh` links; `certs` stores the private
-    // key `key.pem`. Never widen this to the whole `~/.1agents` directory.
+    // `~/.1agents/acp-profiles` and `~/.1agents/certs` and every descendant are
+    // refused. `~/.1agents` AS A WHOLE is also refused, because it is an ancestor of
+    // these credential leaves (granting it would re-expose `.secrets/keychain.pass`,
+    // the private `key.pem` and `~/.ssh` links). The `~/.1agents/artifacts` and
+    // `~/.1agents/runtime` subtrees stay grantable — only the ancestor and the two
+    // credential leaves are blacklisted, never the whole `.1agents` subtree.
     { suffix: join('.1agents', 'acp-profiles'), label: '1agents ACP profiles' },
     { suffix: join('.1agents', 'certs'), label: '1agents certificates' },
     { suffix: join('.config', 'gh'), label: 'GitHub CLI config' },
