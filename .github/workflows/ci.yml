@@ -292,14 +292,14 @@ jobs:
           name: service-build
       - name: Restore service build with executable permissions
         run: tar -xzf service-build.tgz -C packages/service
+      - run: pnpm --filter @1agents/dsh-path-fence build
+      - run: pnpm --filter @1agents/dsh-path-fence typecheck
+      - run: pnpm --filter @1agents/dsh-path-fence test
       - run: pnpm --filter @1agents/dsh-acp build
       - run: pnpm --filter @1agents/dsh-acp test:only
       - run: pnpm --filter @1agents/dsh-a2a build
       - run: pnpm --filter @1agents/dsh-a2a typecheck
       - run: pnpm --filter @1agents/dsh-a2a test
-      - run: pnpm --filter @1agents/dsh-path-fence build
-      - run: pnpm --filter @1agents/dsh-path-fence typecheck
-      - run: pnpm --filter @1agents/dsh-path-fence test
       - uses: actions/download-artifact@v4
         with:
           name: runtime-dist
