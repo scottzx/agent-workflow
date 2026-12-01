@@ -3,7 +3,9 @@ import type { SessionUpdate } from '@agentclientprotocol/sdk';
 
 type ToolUpdate = Extract<SessionUpdate, { sessionUpdate: 'tool_call' | 'tool_call_update' }>;
 export interface RemoteTool {
-  toolCallId: string;
+  // ACP defines this as a string, but a malformed upstream may omit it. It is
+  // normalized (never written as `undefined`) when snapshots are produced.
+  toolCallId?: string;
   title?: string | null;
   name?: string;
   status?: ToolUpdate['status'];
@@ -306,9 +308,27 @@ function compactContent(content: ToolUpdate['content']): { content: ToolUpdate['
   return { content: compacted.length > 0 ? compacted : undefined, hasDisplayContent };
 }
 
+/**
+ * Normalize an ACP `toolCallId` for lossless-JSON output. Only a string is a
+ * valid identifier; a finite number is coerced to its string form. Anything
+ * else (`undefined`, object, bigint, ...) yields `undefined` so callers omit the
+ * key entirely instead of writing `toolCallId: undefined`, which DSH
+ * `snapshotJsonValue` rejects.
+ */
+function normalizeToolCallId(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
 /** ACP updates replace supplied fields and leave omitted fields intact. */
 export function mergeTool(previous: RemoteTool | undefined, update: ToolUpdate): RemoteTool {
-  const tool: RemoteTool = { ...previous, toolCallId: update.toolCallId };
+  const tool: RemoteTool = { ...previous };
+  // Preserve the previous valid id when the update omits (or supplies a
+  // non-string) toolCallId; never clobber it with `undefined`.
+  const toolCallId = normalizeToolCallId((update as { toolCallId?: unknown }).toolCallId);
+  if (toolCallId !== undefined) tool.toolCallId = toolCallId;
+  else if (previous?.toolCallId !== undefined) tool.toolCallId = previous.toolCallId;
   for (const key of ['title', 'status', 'kind', 'rawInput', 'rawOutput', 'content', 'locations'] as const) {
     if (update[key] !== undefined && (update[key] !== null || key === 'rawInput' || key === 'rawOutput')) Object.assign(tool, { [key]: update[key] });
   }
@@ -323,11 +343,15 @@ export function mergeTool(previous: RemoteTool | undefined, update: ToolUpdate):
  * Full payloads stay in the native Agent transcript; DSH keeps bounded display
  * fields and drops rawOutput when content already carries text or diff output.
  *
- * Every returned field is passed through the strict lossless-JSON normalizer so
- * the whole snapshot always satisfies DSH `snapshotJsonValue`.
+ * Every returned field is normalized — the `toolCallId` via {@link
+ * normalizeToolCallId} (a string, or a finite number coerced to string, else the
+ * key is omitted) and everything else via {@link compactJsonValue} — so the
+ * whole snapshot always satisfies DSH `snapshotJsonValue`.
  */
 export function compactRemoteTool(tool: RemoteTool): RemoteTool {
-  const out: RemoteTool = { toolCallId: tool.toolCallId };
+  const out: Partial<RemoteTool> = {};
+  const toolCallId = normalizeToolCallId(tool.toolCallId);
+  if (toolCallId !== undefined) out.toolCallId = toolCallId;
   if (tool.title !== undefined) {
     const title = compactJsonValue(tool.title, { maxStringChars: 512, maxDepth: 2, maxArrayItems: 8, maxObjectKeys: 8 });
     if (title !== undefined) out.title = title as RemoteTool['title'];
@@ -367,7 +391,7 @@ export function compactRemoteTool(tool: RemoteTool): RemoteTool {
     });
     if (rawOutput !== undefined) out.rawOutput = rawOutput;
   }
-  return out;
+  return out as RemoteTool;
 }
 
 function isSettledStatus(status: RemoteTool['status']): boolean {

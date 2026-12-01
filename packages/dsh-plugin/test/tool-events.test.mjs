@@ -310,3 +310,60 @@ test('compactRemoteTool normalizes malformed values into strict lossless JSON wi
   assert.equal(Object.hasOwn(compacted.content[1], 'oldText'), false);
   assert.equal(Object.hasOwn(compacted.content[1], 'newText'), false);
 });
+
+test('compactRemoteTool and mergeTool never emit a non-string toolCallId (M1 regression)', () => {
+  // toolCallId undefined -> the key must be absent, never written as undefined.
+  const undef = compactRemoteTool({
+    toolCallId: undefined,
+    status: 'completed',
+    rawOutput: 'out',
+  });
+  assertLosslessJson(undef);
+  assert.equal(Object.hasOwn(undef, 'toolCallId'), false);
+
+  // A non-string toolCallId (object) must not pass through.
+  const objectId = compactRemoteTool({
+    toolCallId: { nested: true },
+    status: 'completed',
+    rawOutput: 'out',
+  });
+  assertLosslessJson(objectId);
+  assert.equal(Object.hasOwn(objectId, 'toolCallId'), false);
+
+  // A finite number is coerced to its string form (still lossless JSON).
+  const numericId = compactRemoteTool({ toolCallId: 123, status: 'completed', rawOutput: 'out' });
+  assertLosslessJson(numericId);
+  assert.equal(numericId.toolCallId, '123');
+
+  // A valid string id round-trips unchanged.
+  const stringId = compactRemoteTool({ toolCallId: 'call-keep', status: 'completed' });
+  assertLosslessJson(stringId);
+  assert.equal(stringId.toolCallId, 'call-keep');
+
+  // mergeTool keeps the previous valid id when the update omits it.
+  const previous = mergeTool(undefined, {
+    sessionUpdate: 'tool_call',
+    toolCallId: 'exec-keep',
+    status: 'in_progress',
+    rawInput: { CommandLine: 'ls' },
+  });
+  assert.equal(previous.toolCallId, 'exec-keep');
+
+  const mergedUndefined = mergeTool(previous, {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: undefined,
+    status: 'completed',
+  });
+  assertLosslessJson(mergedUndefined);
+  assert.equal(mergedUndefined.toolCallId, 'exec-keep');
+  assert.equal(mergedUndefined.status, 'completed');
+
+  // A non-string update id must not clobber the previous valid id either.
+  const mergedObject = mergeTool(previous, {
+    sessionUpdate: 'tool_call_update',
+    toolCallId: { bad: true },
+    status: 'completed',
+  });
+  assertLosslessJson(mergedObject);
+  assert.equal(mergedObject.toolCallId, 'exec-keep');
+});
