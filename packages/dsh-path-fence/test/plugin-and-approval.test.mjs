@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   PathFenceService,
@@ -539,6 +539,68 @@ test('S2: apply_patch mixing an invalid path and an out-of-boundary path reports
     const deniedOob = await run('apply_patch', { input: oob });
     assert.equal(deniedOob.kind, 'deny');
     assert.equal(deniedOob.info.code, 'PATH_OUT_OF_BOUNDARY');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('M1: PathFenceService.grantRoot itself enforces assertSafeExtraRoot (PATH_UNSAFE for ~/.ssh)', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-fence-grant-'));
+  try {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+    const { ctx, service } = await setup();
+    const session = ctx.add(makeSession('grant-blacklist', { cwd: ws }));
+    service.setPathBoundary(session, { boundary: 'strict' });
+
+    // grantRoot is the single write path behind appendGrant, so the full blacklist
+    // must fire here — not only inside the 3A request_directory_access tool.
+    assert.throws(
+      () => service.grantRoot(session, { path: '~/.ssh', access: 'ro' }),
+      (error) => error.code === 'PATH_UNSAFE',
+      'grantRoot("~/.ssh") must throw PATH_UNSAFE',
+    );
+    assert.throws(
+      () => service.grantRoot(session, { path: '/etc', access: 'ro' }),
+      (error) => error.code === 'PATH_UNSAFE',
+      'grantRoot("/etc") must throw PATH_UNSAFE',
+    );
+
+    // M1 (Round 3): the two credential LEAVES under ~/.1agents are refused, but
+    // ~/.1agents itself is NOT blacklisted (shared artifacts/runtime stay grantable).
+    assert.throws(
+      () => service.grantRoot(session, { path: '~/.1agents/acp-profiles/agy2', access: 'ro' }),
+      (error) => error.code === 'PATH_UNSAFE',
+      'grantRoot("~/.1agents/acp-profiles/agy2") must throw PATH_UNSAFE',
+    );
+    assert.throws(
+      () => service.grantRoot(session, { path: '~/.1agents/certs', access: 'ro' }),
+      (error) => error.code === 'PATH_UNSAFE',
+      'grantRoot("~/.1agents/certs") must throw PATH_UNSAFE',
+    );
+
+    // S-D: the shared artifact space ~/.1agents/artifacts/<case> is NOT over-blacklisted
+    // and stays grantable rw. (If the whole ~/.1agents were blacklisted this would throw.)
+    const artifactCase = join(homedir(), '.1agents', 'artifacts', 'case-1');
+    assert.doesNotThrow(
+      () => service.grantRoot(session, { path: artifactCase, access: 'rw' }),
+      'grantRoot("~/.1agents/artifacts/<case>") must stay grantable rw',
+    );
+    assert.ok(
+      service.resolveSessionFence(session).extraRoots.some(
+        (root) => root.path === artifactCase || root.path.endsWith(join('.1agents', 'artifacts', 'case-1')),
+      ),
+      'the legitimate artifact space remains in the session fence after a rw grant',
+    );
+
+    // A legitimate extra root still grants and folds into the session state.
+    const safe = join(base, 'safe');
+    mkdirSync(safe);
+    service.grantRoot(session, { path: safe, access: 'ro' });
+    assert.ok(
+      service.resolveSessionFence(session).extraRoots.some((root) => root.path === realpathSync(safe)),
+      'a non-sensitive directory stays grantable through grantRoot',
+    );
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

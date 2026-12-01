@@ -8,8 +8,10 @@ tests even when DeepSeek Harness is not linked.
 ## What it provides
 
 - **1A — unified path fence** (`src/roots.ts`, `src/tool-fence.ts`): canonical
-  path normalization (symlink / `../..` escape safe), strict boundary prefix
-  matching with a dev+inode fallback, a high-risk host-path blacklist, and a
+  path normalization (symlink / `../..` escape safe). A leading `~` / `~/` home
+  prefix is expanded with the same rule as the DSH host (on Windows also `~\`),
+  while `~user` stays literal. It provides strict boundary prefix matching
+  (with a dev+inode fallback), a high-risk host-path blacklist, and a
   `tools/pre-execute` fence for common file read/write + shell tools. It also
   gates the directory-navigation tools `working_directory` (`cd`) and
   `terminal_open` (`cwd`), and registers a `working-directory/access` waterfall so
