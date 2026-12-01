@@ -301,3 +301,83 @@ test('processEvent rehydrates an archived job instead of throwing a bare TypeErr
   // An unknown job is a clear domain error, never a TypeError on `job.jobVersion++`.
   assert.throws(() => cold.processEvent('does-not-exist', 'att', 'process.opened', {}), /Job not found/);
 });
+
+// -------------------------------------------------------------------------------------------------
+// PR-C3: the optional LedgerBackend (SQLite mode) — delta persistence + transactional rollback.
+// -------------------------------------------------------------------------------------------------
+import type { LedgerBackend, LedgerDelta } from '../src/a2a/gateway-storage.js';
+import type { LedgerAttempt, LedgerEvent, LedgerJob, RequestRecord } from '../src/execution/ledger.js';
+import type { BusinessAcceptance } from '../src/execution/ledger.js';
+
+/**
+ * A tiny in-memory backend that records exactly the deltas the ledger hands it, so the delta-persistence
+ * contract and the transactional rollback can be asserted without a real database.
+ */
+class MemoryLedgerBackend implements LedgerBackend {
+  readonly kind = 'sqlite' as const;
+  failTransaction = false;
+  failPersist = false;
+  jobs = new Map<string, LedgerJob>();
+  attempts = new Map<string, LedgerAttempt>();
+  requests = new Map<string, RequestRecord>();
+  events = new Map<string, LedgerEvent>();
+  acceptances: Record<string, BusinessAcceptance[]> = {};
+  deltas = 0;
+  transaction<T>(fn: () => T): T {
+    if (this.failTransaction) throw new Error('transaction failed');
+    return fn();
+  }
+  persistDelta(delta: LedgerDelta): void {
+    if (this.failPersist) throw new Error('persist failed');
+    this.deltas += 1;
+    for (const job of delta.upsertJobs) this.jobs.set(job.jobId, job);
+    for (const jobId of delta.deleteJobIds) this.jobs.delete(jobId);
+    for (const attempt of delta.upsertAttempts) this.attempts.set(attempt.attemptId, attempt);
+    for (const attemptId of delta.deleteAttemptIds) this.attempts.delete(attemptId);
+    for (const [key, record] of Object.entries(delta.upsertRequests)) this.requests.set(key, record);
+    for (const key of delta.deleteRequestKeys) this.requests.delete(key);
+    if (delta.replaceEvents) { this.events.clear(); for (const event of delta.replaceEvents) this.events.set(event.eventId, event); }
+    else for (const event of delta.appendEvents) this.events.set(event.eventId, event);
+    if (delta.acceptancesChanged) this.acceptances = delta.acceptances;
+  }
+  findRequest(requestKey: string): RequestRecord | undefined { return this.requests.get(requestKey); }
+  findJob(jobId: string): LedgerJob | undefined { return this.jobs.get(jobId); }
+  findAttempt(attemptId: string): LedgerAttempt | undefined { return this.attempts.get(attemptId); }
+  findAttemptsByJob(jobId: string): LedgerAttempt[] { return [...this.attempts.values()].filter(attempt => attempt.jobId === jobId); }
+  findEventsByJob(jobId: string): LedgerEvent[] { return [...this.events.values()].filter(event => event.jobId === jobId); }
+  findAttemptByBackend(): { job: LedgerJob; attempt: LedgerAttempt } | undefined { return undefined; }
+  rehydrateJob(): { job: LedgerJob; attempts: LedgerAttempt[]; events: LedgerEvent[] } | undefined { return undefined; }
+}
+
+test('backend mode persists only the touched records and leaves hot memory consistent', () => {
+  const backend = new MemoryLedgerBackend();
+  const ledger = new JobLedger(undefined, () => { throw new Error('JSON persist must not run in backend mode'); }, backend);
+  const prepared = ledger.prepare({ ...input, clientRequestId: 'backend-1' });
+  assert.equal(backend.jobs.get(prepared.job.jobId)?.jobId, prepared.job.jobId);
+  assert.equal(backend.attempts.get(prepared.attempt.attemptId)?.jobId, prepared.job.jobId);
+  assert.equal(backend.events.size, 1);
+  assert.equal([...backend.requests.values()][0]?.attemptId, prepared.attempt.attemptId);
+  assert.equal(backend.deltas, 1);
+});
+
+test('a failing backend transaction rolls back without leaving a dirty job, orphan request key or drifted nextSequence', () => {
+  const backend = new MemoryLedgerBackend();
+  const ledger = new JobLedger(undefined, () => {}, backend);
+  const first = ledger.prepare({ ...input, clientRequestId: 'rollback-1' });
+  const before = ledger.snapshot();
+  const beforeRequests = Object.keys(before.requests).sort();
+
+  backend.failTransaction = true;
+  assert.throws(() => ledger.prepare({ ...input, clientRequestId: 'rollback-2' }), /transaction failed/);
+  assert.deepEqual(ledger.snapshot(), before, 'memory unchanged after a failed transaction');
+  assert.deepEqual(Object.keys(ledger.readonlyState().requests).sort(), beforeRequests, 'no orphan request key');
+  assert.equal(ledger.readonlyState().jobs[first.job.jobId]?.jobId, first.job.jobId);
+
+  backend.failTransaction = false; backend.failPersist = true;
+  assert.throws(() => ledger.markDispatching(first.attempt.attemptId), /persist failed/);
+  assert.deepEqual(ledger.snapshot(), before, 'memory unchanged after a failed delta write');
+
+  backend.failPersist = false;
+  const recovered = ledger.prepare({ ...input, clientRequestId: 'rollback-3' });
+  assert.notEqual(recovered.job.jobId, first.job.jobId);
+});

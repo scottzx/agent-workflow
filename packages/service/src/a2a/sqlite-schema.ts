@@ -13,8 +13,15 @@
  * `input_json`, ...) instead of one giant blob. Because records are plain JSON objects, dumping the
  * residual fields to `extra_json` and merging them back reproduces every persisted field exactly.
  *
- * None of this changes runtime behavior: the default storage backend stays `'json'`. These tables are
- * only written by the one-time `a2a storage migrate` import and read by `verify`/`export-json`.
+ * These tables are now written by two distinct paths that share this one physical layout:
+ *   1. the offline, one-time `a2a storage migrate` import + `verify`/`export-json` tools, and
+ *   2. the live gateway at runtime when it is configured with `storageBackend: 'sqlite'`, where
+ *      `SqliteGatewayStorage` / `SqliteLedgerBackend` read and write `gateway.sqlite` directly and
+ *      `SessionDelivery` shares the same database file.
+ *
+ * The default storage backend stays `'json'`, so a plain `a2a` command still never loads
+ * `node:sqlite`. Only an explicit `storageBackend: 'sqlite'` (or `A2A_GATEWAY_STORAGE=sqlite`) opens
+ * these tables at runtime.
  */
 import type { GatewaySqliteDatabase } from './sqlite-db.js';
 
@@ -432,6 +439,13 @@ export function applyGatewaySqliteSchema(db: GatewaySqliteDatabase): void {
         db.exec(`CREATE INDEX IF NOT EXISTS idx_${spec.name}_cold ON ${spec.name} (${keyColumn}) WHERE archived_at IS NOT NULL`);
       }
     }
+    // Secondary indexes for the runtime read paths (cold point lookups by job, replay by request
+    // key, origin-scoped listings). Idempotent and purely additive: no table shape or schema version
+    // change, so the offline migrate/verify/export tools and the live `storageBackend: 'sqlite'`
+    // writer agree on one physical layout.
+    db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_attempts_job ON ledger_attempts (job_id, partition)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_events_job ON ledger_events (job_id, partition, ord)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_jobs_origin ON ledger_jobs (origin_session_id, partition)');
     const current = getMeta(db, 'schema_version');
     if (current !== undefined && current !== String(SQLITE_SCHEMA_VERSION)) {
       throw new Error(`Unsupported gateway SQLite schema version: found ${current}, expected ${SQLITE_SCHEMA_VERSION}`);

@@ -1,0 +1,183 @@
+/**
+ * Storage abstraction for the A2A gateway state and the execution ledger.
+ *
+ * The default backend stays `'json'` (the historical `gateway.json` / `gateway-archive.json` /
+ * `session-delivery.json` files) so behavior is unchanged. An explicit `storageBackend: 'sqlite'`
+ * (or `A2A_GATEWAY_STORAGE=sqlite`) selects the single-database backend in
+ * `gateway-storage-sqlite.ts`, which unifies the gateway wrapper state, the {@link JobLedger} hot
+ * state and the `SessionDelivery` queues into one `gateway.sqlite`.
+ *
+ * Hard rule (stderr cleanliness): this file never statically imports `node:sqlite`, `sqlite-db.ts`,
+ * `sqlite-migration.ts` or `gateway-storage-sqlite.ts`. It only loads the SQLite backend through
+ * `createRequire(import.meta.url)` when the caller has explicitly selected it, so a plain
+ * `a2a invoke` / default-`json` gateway never prints an `ExperimentalWarning`.
+ */
+import { createRequire } from 'node:module';
+import type { GatewaySqliteDatabase } from './sqlite-db.js';
+import type {
+  BusinessAcceptance, LedgerAttempt, LedgerEvent, LedgerJob, LedgerState, RequestRecord,
+} from '../execution/ledger.js';
+import type { Handoff, HandoffConvention } from '../execution/handoff.js';
+import type { ArtifactSpace } from '../execution/spaces.js';
+import type { CaseRecord } from '../execution/cases.js';
+import type { CaseFact, CaseReceipt } from '../execution/externals.js';
+import type { Ticket } from '../execution/ticket.js';
+
+export type GatewayStorageKind = 'json' | 'sqlite';
+
+/**
+ * The incremental ledger delta computed by `JobLedger.mutate()` in SQLite mode: only the records
+ * that actually changed in one mutation, plus the append-only event stream. Persisting exactly this
+ * (instead of a whole-ledger rewrite) is what lets the gateway write one row per touched record.
+ */
+export interface LedgerDelta {
+  sourceId: string;
+  nextSequence: number;
+  upsertJobs: LedgerJob[];
+  deleteJobIds: string[];
+  upsertAttempts: LedgerAttempt[];
+  deleteAttemptIds: string[];
+  upsertRequests: Record<string, RequestRecord>;
+  deleteRequestKeys: string[];
+  /** Events appended by this mutation (their physical `ord` is assigned by the backend). */
+  appendEvents: LedgerEvent[];
+  /** Set instead of {@link appendEvents} when events were removed (rare, e.g. cold commit). */
+  replaceEvents?: LedgerEvent[];
+  acceptancesChanged: boolean;
+  /** Only the acceptance lists whose job key actually changed (a subset, not the whole map). */
+  acceptances: Record<string, BusinessAcceptance[]>;
+  ticketsChanged: boolean;
+  /** Only the ticket keys this mutation changed (a subset), so changing one ticket writes one row. */
+  tickets: Record<string, Ticket>;
+  handoffsChanged: boolean;
+  handoffs: Handoff[];
+  conventionsChanged: boolean;
+  conventions: HandoffConvention[];
+  artifactSpacesChanged: boolean;
+  artifactSpaces: ArtifactSpace[];
+  casesChanged: boolean;
+  /** Only the case keys this mutation changed (a subset), so opening one case writes one row. */
+  cases: Record<string, CaseRecord>;
+  receiptsChanged: boolean;
+  receipts: CaseReceipt[];
+  factsChanged: boolean;
+  facts: CaseFact[];
+}
+
+/**
+ * The persistence contract a {@link JobLedger} uses in SQLite mode. Kept deliberately small: the
+ * ledger still owns all execution semantics and only delegates row persistence + cold point lookups.
+ */
+export interface LedgerBackend {
+  readonly kind: 'sqlite';
+  transaction<T>(fn: () => T): T;
+  /** Persist one mutation's delta inside the caller's transaction (no commit of its own). */
+  persistDelta(delta: LedgerDelta): void;
+  /** O(log N) idempotency-key lookup across both hot and cold partitions. */
+  findRequest(requestKey: string): RequestRecord | undefined;
+  /** Point lookup of a job in either partition (hot or cold). */
+  findJob(jobId: string): LedgerJob | undefined;
+  findAttempt(attemptId: string): LedgerAttempt | undefined;
+  findAttemptsByJob(jobId: string): LedgerAttempt[];
+  findEventsByJob(jobId: string): LedgerEvent[];
+  findAttemptByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined;
+  /**
+   * Atomically move one cold job's jobs/attempts/events back to the hot partition (assigning fresh
+   * non-conflicting event `ord`s and removing the cold copies) inside the caller's transaction, and
+   * return the rehydrated records so the ledger can load them into hot memory.
+   */
+  rehydrateJob(jobId: string): { job: LedgerJob; attempts: LedgerAttempt[]; events: LedgerEvent[] } | undefined;
+}
+
+/** The structural slice of `gateway.ts`'s `State` that the wrapper tables serialize. */
+export interface GatewayWrapperState {
+  version: number;
+  jobs: unknown[];
+  notices: unknown[];
+  executionNotices?: unknown[];
+  executionCancellations?: Record<string, unknown>;
+  pptDeliveries?: { version?: number; runs?: Record<string, unknown>; [key: string]: unknown };
+  reportReviews?: Record<string, unknown>;
+  processRequests?: unknown[];
+  subscriptions?: unknown[];
+  artifactSpaceRefusals?: Record<string, unknown>;
+}
+
+/** The hot-to-cold batch produced by `archiveColdState()` in SQLite mode. */
+export interface ColdArchiveBatch {
+  nowIso: string;
+  jobs: unknown[];
+  notices: unknown[];
+  cancellations: Record<string, unknown>;
+  pptRuns: Record<string, unknown>;
+  reportRuns: Record<string, unknown>;
+  processRequests: unknown[];
+  executionNotices: unknown[];
+  ledgerJobIds: string[];
+}
+
+/**
+ * Gateway-level storage. In `'json'` mode this is a thin no-op wrapper: the gateway keeps writing its
+ * own JSON files exactly as before. In `'sqlite'` mode it persists the hot wrapper tables, answers
+ * cold lookups from the cold partition and moves a hot-to-cold batch atomically.
+ */
+export interface GatewayStorage {
+  readonly kind: GatewayStorageKind;
+  readonly healthy: boolean;
+  /** The shared database handle in SQLite mode; `undefined` for JSON. */
+  readonly db?: GatewaySqliteDatabase;
+  /** The ledger backend in SQLite mode; `undefined` for JSON. */
+  readonly ledgerBackend?: LedgerBackend;
+  transaction<T>(fn: () => T): T;
+  /** Persist the current hot gateway wrapper state (no-op for JSON: the gateway writes its own file). */
+  persistGatewayState(state: GatewayWrapperState): void;
+  /** Load the hot gateway wrapper state + hot ledger state at startup (SQLite only). */
+  loadHotState?(): { state: GatewayWrapperState; ledger: LedgerState | undefined };
+  /** Cold job lookup by natural key (SQLite only). */
+  findColdJob?(params: { originSessionId: string; remote: string; taskId: string }): unknown | undefined;
+  /** Move the batch's hot rows to the cold partition in one transaction (SQLite only). */
+  archiveColdBatch?(batch: ColdArchiveBatch): void;
+  close(): void;
+}
+
+/**
+ * The default backend. It intentionally does almost nothing: the gateway already owns the atomic
+ * `gateway.json` writes, so `persistGatewayState` is a no-op and `transaction` just runs the function.
+ */
+export class JsonGatewayStorage implements GatewayStorage {
+  readonly kind = 'json' as const;
+  readonly healthy = true;
+  constructor(readonly stateDirectory: string) {}
+  transaction<T>(fn: () => T): T { return fn(); }
+  persistGatewayState(): void { /* the gateway writes gateway.json itself */ }
+  close(): void { /* nothing to release */ }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Lazy SQLite backend loading (kept out of the static import graph on purpose).
+// -------------------------------------------------------------------------------------------------
+
+const requireFromHere = createRequire(import.meta.url);
+type SqliteGatewayStorageModule = typeof import('./gateway-storage-sqlite.js');
+let cachedSqliteModule: SqliteGatewayStorageModule | undefined;
+
+/** Load the SQLite backend synchronously only when explicitly selected. */
+export function loadSqliteGatewayStorageModule(): SqliteGatewayStorageModule {
+  if (!cachedSqliteModule) cachedSqliteModule = requireFromHere('./gateway-storage-sqlite.js') as SqliteGatewayStorageModule;
+  return cachedSqliteModule;
+}
+
+export interface CreateGatewayStorageOptions {
+  kind: GatewayStorageKind;
+  stateDirectory: string;
+}
+
+/**
+ * Build the storage for the configured backend. `'json'` never touches `node:sqlite`; `'sqlite'`
+ * lazily loads the SQLite module (and therefore `node:sqlite`) only here.
+ */
+export function createGatewayStorage(options: CreateGatewayStorageOptions): GatewayStorage {
+  if (options.kind === 'json') return new JsonGatewayStorage(options.stateDirectory);
+  const { SqliteGatewayStorage } = loadSqliteGatewayStorageModule();
+  return new SqliteGatewayStorage(options.stateDirectory);
+}
