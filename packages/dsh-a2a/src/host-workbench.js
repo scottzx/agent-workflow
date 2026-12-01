@@ -33,18 +33,35 @@ async function bounded(req) {
   return Buffer.concat(chunks);
 }
 
-/** A Host header carrying whitespace or URL authorities is malformed and never trusted. */
-const INVALID_HOST = /[\s/@\\]/;
+/**
+ * A Host header carrying whitespace, credentials, or an authority delimiter is malformed and never
+ * trusted. `?` and `#` matter in particular: `new URL()` silently truncates them into the query/hash,
+ * which would otherwise launder `Host: 127.0.0.1:57020?evil` into a valid `127.0.0.1:57020` host.
+ */
+const INVALID_HOST = /[\s/@\\?#]/;
 
-/** Normalize a Host header into a URL `host` under `protocol`, or `undefined` when malformed. */
-function normalizedHost(hostHeader, protocol) {
+/**
+ * Parse a raw Host header as a URL authority under `protocol`, or `undefined` when it is malformed.
+ * Rejects credentials, path, query and hash in the parsed result so a truncated or grafted Host can
+ * never be normalized into a trusted one.
+ */
+function parseHostAuthority(hostHeader, protocol) {
   if (typeof hostHeader !== 'string' || hostHeader === '') return undefined;
   if (INVALID_HOST.test(hostHeader)) return undefined;
+  let parsed;
   try {
-    return new URL(`${protocol}//${hostHeader}`).host.toLowerCase();
+    parsed = new URL(`${protocol}//${hostHeader}`);
   } catch {
     return undefined;
   }
+  if (parsed.username !== '' || parsed.password !== '') return undefined;
+  if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return undefined;
+  return parsed;
+}
+
+/** Normalize a Host header into a URL `host` under `protocol`, or `undefined` when malformed. */
+function normalizedHost(hostHeader, protocol) {
+  return parseHostAuthority(hostHeader, protocol)?.host.toLowerCase();
 }
 
 /** An `http(s)` Origin whose authority is exactly this Host, with no credentials, path, query or hash. */
@@ -71,17 +88,16 @@ function isDshAppOrigin(originHeader) {
   return true;
 }
 
-/** A loopback Host header (127.0.0.1 / localhost / [::1]). */
+/**
+ * A loopback Host header (127.0.0.1 / localhost / [::1], plus the rare bare unbracketed `::1`).
+ * Anything else — including an illegal port or non-numeric port that `new URL()` rejects — is not
+ * loopback; there is deliberately no regex fallback that could revive a malformed authority.
+ */
 function isLoopbackHost(hostHeader) {
-  if (typeof hostHeader !== 'string' || hostHeader === '') return false;
-  if (INVALID_HOST.test(hostHeader)) return false;
-  let hostname;
-  try {
-    hostname = new URL(`http://${hostHeader}`).hostname.toLowerCase();
-  } catch {
-    hostname = hostHeader.replace(/:\d+$/, '').toLowerCase();
-  }
-  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
+  // A bare, unbracketed IPv6 loopback is rejected by URL parsing, so honour it explicitly.
+  if (hostHeader === '::1') return true;
+  const hostname = parseHostAuthority(hostHeader, 'http:')?.hostname.toLowerCase();
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
 }
 
 /** A non-CORS "simple" write: DELETE/PUT/PATCH, or a JSON body that forces a preflight. */
@@ -112,14 +128,24 @@ function refererMatchesHostOrDshApp(refererHeader, hostHeader, allowDshApp) {
 /**
  * Whether a page write truly comes from the workbench document on the host origin.
  *
- * The page runs both inside a classic same-origin HTTP frame and inside the DSH Desktop
- * Electron shell, whose renderer uses the custom `dsh-app://` protocol. Chromium's Fetch
- * Metadata sends no `Sec-Fetch-Site: same-origin` for a non-http(s) scheme, for a
- * non-loopback HTTP origin, or for a cross-origin iframe ancestor (`cross-site`). We accept
- * a page write when the request Origin authority matches this Host — and, within the
- * loopback + non-simple-write window, when it is a `dsh-app://` Origin (which external web
- * pages cannot forge) — while still rejecting forged http(s) Origins, `Origin: null`, bare
- * script writes without any Origin, and every agent/proxy path.
+ * The page runs in three shapes, and each reaches a different rule:
+ *  - Classic same-origin HTTP frame (loopback or LAN/Tailscale): the browser sends a matching Origin
+ *    plus `Sec-Fetch-Site: same-origin` (Rule C), or no Fetch Metadata at all — a non-trustworthy
+ *    non-loopback HTTP origin, or a client that does not send Fetch Metadata — where the request is
+ *    admitted only when the Origin authority strictly matches this Host (Rule D, the same relaxation
+ *    the standalone `sameOriginBrowser` uses).
+ *  - DSH Desktop embedded iframe: its ancestor chain makes Chromium report the otherwise same-origin
+ *    loopback write as `Sec-Fetch-Site: cross-site`, so Rule E is the primary admission path there
+ *    (loopback + non-simple write + a Host/dsh-app Referer).
+ *  - Non-CORS / custom-protocol renderer (`dsh-app://`): Chromium sends no `Sec-Fetch-Site:
+ *    same-origin` and no matching http(s) Origin for that scheme, so Rule A is the fallback that
+ *    admits it (loopback + non-simple write + a Host/dsh-app Referer); external web pages can never
+ *    forge a `dsh-app://` Origin.
+ * A present but non-matching http(s) Origin is always treated as forged (Rule B), and bare script
+ * writes with no Origin, `Origin: null`, and every agent/proxy path stay rejected.
+ *
+ * Host matching normalizes default ports through the URL parser, so `Host: example.com:80` matches
+ * `Origin: http://example.com` (and `Host: example.com:443` matches `Origin: https://example.com`).
  *
  * @param {import('node:http').IncomingMessage} req
  * @returns {boolean}
@@ -198,12 +224,20 @@ export function createHostWorkbench(options = {}) {
       return json(res, 403, { error: 'browser_action_required', message: '代理和工具请使用带令牌的工作台接口，不要通过页面会话提交。' });
     }
     if (req.method !== 'GET' && req.method !== 'HEAD' && !isSameOriginHostWrite(req)) {
-      // Sanitized diagnostics only: never log cookies, tokens, raw headers or the body.
+      // Sanitized diagnostics only: a whitelist label for Sec-Fetch-Site, booleans, the method and a
+      // length-capped route. Never log cookie/token/authorization values, any raw header value, or the body.
       const headers = req.headers ?? {};
-      const fetchSite = String(headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+      const rawFetchSite = headers['sec-fetch-site'];
+      const normalizedFetchSite = String(rawFetchSite ?? '').trim().toLowerCase();
+      const fetchSite = Array.isArray(rawFetchSite)
+        ? 'duplicate'
+        : (['same-origin', 'same-site', 'cross-site', 'none'].includes(normalizedFetchSite)
+          ? normalizedFetchSite
+          : (normalizedFetchSite === '' ? 'missing' : 'other'));
+      const loggedRoute = route.length > 64 ? `${route.slice(0, 64)}…` : route;
       console.warn('[dsh-a2a] host workbench rejected write request:', JSON.stringify({
         method: req.method,
-        route,
+        route: loggedRoute,
         fetchSite,
         hasOrigin: headers.origin !== undefined,
         originMatchesHost: headers.origin !== undefined && originMatchesHost(headers.origin, headers.host),

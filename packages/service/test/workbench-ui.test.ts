@@ -192,6 +192,27 @@ test('sameOriginBrowser trusts a matching Origin when Sec-Fetch-Site is omitted 
   assert.equal(sameOriginBrowser(req({ host: lanHost, origin: [lanOrigin, lanOrigin], 'sec-fetch-site': 'same-origin' })), false);
 });
 
+test('sameOriginBrowser rejects a Host with query/hash or an illegal port, and any duplicate header', () => {
+  const lanHost = '192.168.1.10:57020';
+  const lanOrigin = 'http://192.168.1.10:57020';
+  const req = (headers: Record<string, string | string[] | undefined>) => ({ headers } as unknown as IncomingMessage);
+
+  // `?`/`#` would be truncated into query/hash by `new URL()`; must be rejected, not laundered (M2).
+  assert.equal(sameOriginBrowser(req({ host: `${lanHost}?evil`, origin: lanOrigin })), false, 'query in Host');
+  assert.equal(sameOriginBrowser(req({ host: `${lanHost}#evil`, origin: lanOrigin })), false, 'hash in Host');
+  // An illegal port makes `new URL()` throw.
+  assert.equal(sameOriginBrowser(req({ host: '192.168.1.10:99999', origin: lanOrigin })), false, 'illegal port');
+
+  // Duplicate (array) host / sec-fetch-site headers stay rejected.
+  assert.equal(sameOriginBrowser(req({ host: [lanHost], origin: lanOrigin, 'sec-fetch-site': 'same-origin' })), false, 'array host');
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: lanOrigin, 'sec-fetch-site': ['same-origin'] })), false, 'array sec-fetch-site');
+
+  // Node folds repeated headers into a comma-joined string; neither a merged Origin nor a merged
+  // Sec-Fetch-Site may pass.
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: `${lanOrigin}, https://evil.com`, 'sec-fetch-site': 'same-origin' })), false, 'merged origin');
+  assert.equal(sameOriginBrowser(req({ host: lanHost, origin: lanOrigin, 'sec-fetch-site': 'same-origin, cross-site' })), false, 'merged sec-fetch-site');
+});
+
 test('non-loopback HTTP page session POST passes over the wire while missing/mismatched/cross-site origins stay rejected', async t => {
   const { base } = await fixture(t);
   const port = Number(new URL(base).port);

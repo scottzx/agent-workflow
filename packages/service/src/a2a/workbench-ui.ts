@@ -94,9 +94,12 @@ export function sameOriginBrowser(req: IncomingMessage): boolean {
   if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password) return false;
   if ((origin.pathname !== '' && origin.pathname !== '/') || origin.search || origin.hash) return false;
   const hostHeader = req.headers.host;
-  if (typeof hostHeader !== 'string' || /[\s/@\\]/.test(hostHeader)) return false;
+  if (typeof hostHeader !== 'string' || /[\s/@\\?#]/.test(hostHeader)) return false;
   let host: URL;
   try { host = new URL(`${origin.protocol}//${hostHeader}`); } catch { return false; }
+  // `new URL()` truncates `?`/`#` into query/hash and keeps credentials; a complete Host authority
+  // has none of those, so any leftover piece means the Host was malformed and must not be trusted.
+  if (host.username || host.password || host.pathname !== '/' || host.search || host.hash) return false;
   return origin.host.toLowerCase() === host.host.toLowerCase();
 }
 

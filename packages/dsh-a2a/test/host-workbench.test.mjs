@@ -381,3 +381,120 @@ test('host workbench rejection log stays sanitized and never leaks cookie or aut
   assert.deepEqual(Object.keys(payload).sort(),
     ['dshAppOrigin', 'fetchSite', 'hasOrigin', 'loopbackHost', 'method', 'nonSimpleWrite', 'originMatchesHost', 'route'].sort());
 });
+
+test('isSameOriginHostWrite rejects malformed Host authorities that URL parsing would otherwise launder', () => {
+  const write = headers => ({ method: 'POST', headers: { 'content-type': 'application/json', ...headers } });
+
+  // Illegal / non-numeric ports make `new URL()` throw: must not fall back to a regex strip (M1).
+  for (const host of ['127.0.0.1:99999', '127.0.0.1:70000', '127.0.0.1:abc']) {
+    assert.equal(isSameOriginHostWrite(write({ host, origin: 'dsh-app://app' })), false, `Host ${host} with dsh-app origin`);
+  }
+
+  // `?`/`#` are truncated into query/hash by `new URL()`: must be rejected, not laundered into a valid Host (M2).
+  for (const host of ['127.0.0.1:57020?evil', '127.0.0.1:57020#evil']) {
+    assert.equal(isSameOriginHostWrite(write({ host, origin: 'http://127.0.0.1:57020' })), false, `${host} omitted fetch-site`);
+    assert.equal(isSameOriginHostWrite(write({ host, origin: 'http://127.0.0.1:57020', 'sec-fetch-site': 'cross-site' })), false, `${host} cross-site`);
+  }
+
+  // Legitimate loopback Host spellings are still recognised as loopback (Rule A path).
+  assert.equal(isSameOriginHostWrite(write({ host: '::1', origin: 'dsh-app://app' })), true, 'bare ::1 loopback');
+  assert.equal(isSameOriginHostWrite(write({ host: '[::1]:57020', origin: 'dsh-app://app' })), true, 'bracketed [::1]:port loopback');
+});
+
+test('host workbench rejects end-to-end writes with a malformed Host authority and never calls the gateway', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/answer`;
+
+  const cases = [
+    { name: 'illegal port with dsh-app origin', host: '127.0.0.1:99999', extra: { Origin: 'dsh-app://app' } },
+    { name: 'out-of-range port with dsh-app origin', host: '127.0.0.1:70000', extra: { Origin: 'dsh-app://app' } },
+    { name: 'non-numeric port with dsh-app origin', host: '127.0.0.1:abc', extra: { Origin: 'dsh-app://app' } },
+    { name: 'query in Host with matching origin', host: '127.0.0.1:57020?evil', extra: { Origin: 'http://127.0.0.1:57020' } },
+    { name: 'hash in Host with matching origin', host: '127.0.0.1:57020#evil', extra: { Origin: 'http://127.0.0.1:57020' } },
+  ];
+  for (const c of cases) {
+    const res = await rawRequest(port, answers, {
+      method: 'POST', headers: { Host: c.host, 'Content-Type': 'application/json', ...c.extra }, body: '{}',
+    });
+    assert.equal(res.status, 403, c.name);
+    assert.equal(res.json().error, 'browser_action_required', c.name);
+  }
+  assert.equal(seen.length, 0, 'malformed Host writes must never reach the gateway');
+});
+
+test('isSameOriginHostWrite rejects duplicate (array) security headers on every branch', () => {
+  const base = { host: '127.0.0.1:57020', origin: 'http://127.0.0.1:57020', 'sec-fetch-site': 'same-origin', referer: 'http://127.0.0.1:57020/workbench/ui/' };
+  for (const name of ['sec-fetch-site', 'origin', 'host', 'referer']) {
+    const headers = { ...base, 'content-type': 'application/json' };
+    headers[name] = [headers[name]];
+    assert.equal(isSameOriginHostWrite({ method: 'POST', headers }), false, `array ${name} must be rejected`);
+  }
+});
+
+test('isSameOriginHostWrite rejects Node-merged duplicate headers folded into one string', () => {
+  const write = headers => ({ method: 'POST', headers: { 'content-type': 'application/json', ...headers } });
+  // Node folds repeated headers into a comma-joined string; a merged Origin can no longer match.
+  assert.equal(isSameOriginHostWrite(write({ host: '127.0.0.1:1', origin: 'http://127.0.0.1:1, https://evil.com' })), false);
+  // A merged Sec-Fetch-Site is not a recognised value and stays rejected.
+  assert.equal(isSameOriginHostWrite(write({ host: '127.0.0.1:1', origin: 'http://127.0.0.1:1', 'sec-fetch-site': 'same-origin, cross-site' })), false);
+});
+
+test('host workbench Rule A (dsh-app) enforces the Referer branch end to end', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/answer`;
+
+  // A dsh-app Origin with an off-host Referer must be rejected before any gateway call.
+  const evil = await rawRequest(port, answers, {
+    method: 'POST', headers: { Origin: 'dsh-app://desktop', Referer: 'https://evil.com/page', 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(evil.status, 403, 'evil Referer must be rejected');
+  assert.equal(seen.length, 0, 'zero requests may reach the gateway for an evil Referer');
+
+  // A dsh-app Referer stays on the custom origin and is admitted.
+  const dshAppReferer = await rawRequest(port, answers, {
+    method: 'POST', headers: { Origin: 'dsh-app://desktop', Referer: 'dsh-app://desktop/workbench', 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(dshAppReferer.status, 200, 'a dsh-app Referer must be admitted');
+
+  // A loopback http Referer on this host is admitted.
+  const httpReferer = await rawRequest(port, answers, {
+    method: 'POST', headers: { Origin: 'dsh-app://desktop', Referer: `${origin}/workbench/ui/`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(httpReferer.status, 200, 'a same-host http Referer must be admitted');
+
+  assert.equal(seen.length, 2, 'only the two admitted writes reach the gateway');
+});
+
+test('host workbench rejection log maps Sec-Fetch-Site to a whitelist label and truncates the route', async t => {
+  const handler = createHostWorkbench({ workbench: { url: 'http://127.0.0.1:1', token: 'private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const longSegment = 'a'.repeat(300);
+  const longPath = `${WORKBENCH_UI_PATH}/api/tasks/${longSegment}/answer`;
+  const attackerFetchSite = 'x'.repeat(400);
+
+  const lines = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => lines.push(args.map(String).join(' '));
+  try {
+    const res = await rawRequest(port, longPath, {
+      method: 'POST',
+      headers: { Origin: 'https://evil.com', 'Sec-Fetch-Site': attackerFetchSite, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(res.status, 403);
+  } finally { console.warn = originalWarn; }
+
+  const joined = lines.join('\n');
+  const payload = JSON.parse(joined.slice(joined.indexOf('{')));
+  assert.equal(payload.fetchSite, 'other', 'an unknown Sec-Fetch-Site must log the synthetic label, not the raw value');
+  assert.ok(!joined.includes(attackerFetchSite), 'the raw attacker Sec-Fetch-Site must never be logged');
+  assert.ok(payload.route.length <= 65, `route must be truncated to <= 65 chars, got ${payload.route.length}`);
+  assert.match(payload.route, /…$/, 'an over-long route must end with the ellipsis marker');
+});
