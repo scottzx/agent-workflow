@@ -562,7 +562,7 @@ test('the gate opens only after consecutive clean passes on the committed role v
   await write([live('job-a'), live('job-b')]);
   const waiting = await checkGate({ roleDirectory: f.role, workspace, invoke });
   assert.equal(waiting.ready, false);
-  assert.match(waiting.reasons.join('\n'), /1 条提议还没人处理（R1-1 check），用 acp-service ticket proposal --job job-b --id <编号>/);
+  assert.match(waiting.reasons.join('\n'), /1 条提议还没人处理（R1-1 check），请到任务工作台页面处理（job job-b；教练会话内可用 acp-service ticket proposal --job job-b --id <编号> accept\|reject\|done 处理普通提议）/);
   state = 'rejected';
   assert.equal((await checkGate({ roleDirectory: f.role, workspace, invoke })).ready, true, 'a person settled the proposal on the ticket');
 

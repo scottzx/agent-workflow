@@ -492,6 +492,7 @@ test('every core cross-repository RPC returns a value its declared returns schem
     review: {
       verdict: 'revise', summary: 'fix one item', scores: { quality: 3 },
       issues: [{ where: 'gateway.ts', problem: 'missing check', suggestion: 'add check', severity: 'must' }],
+      proposals: [{ kind: 'check', text: 'add a manifest regression check' }],
     },
   });
   expectReturns('ticket_review', reviewedTicket);
@@ -510,13 +511,27 @@ test('every core cross-repository RPC returns a value its declared returns schem
   const raised = await invoke('ticket_proposal_raise', { originSessionId: origin, jobId, kind: 'eval_change',
     text: 'cover the manifest endpoint in the eval set', evidence: 'gateway-manifest.test.ts' });
   expectReturns('ticket_proposal_raise', raised);
-  assert.equal(raised.proposals.length, 1);
-  assert.equal(raised.proposals[0].state, 'open');
+  const governanceId = raised.proposals.find((p: { kind: string }) => p.kind === 'eval_change').id;
+  assert.equal(raised.proposals.find((p: { id: string }) => p.id === governanceId).state, 'open');
 
-  const settled = await invoke('ticket_proposal', { originSessionId: origin, jobId, proposalId: raised.proposals[0].id,
-    state: 'accepted', note: 'agreed', by: { kind: 'person' } });
+  // Over /invoke a governance proposal can never be settled by a claimed person: HTTP 403, still `open`.
+  const forgePerson = await fetch(`http://127.0.0.1:${served.port}/invoke`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method: 'ticket_proposal', params: { originSessionId: origin, jobId,
+      proposalId: governanceId, state: 'accepted', note: 'agreed', by: { kind: 'person' } } }),
+  });
+  assert.equal(forgePerson.status, 403, 'a claimed person over /invoke is refused');
+  assert.equal((await forgePerson.json() as { error: string }).error, 'forbidden');
+  const untouched = await invoke('ticket_get', { originSessionId: origin, jobId });
+  assert.equal(untouched.proposals.find((p: { id: string }) => p.id === governanceId).state, 'open', 'the governance proposal is untouched');
+
+  // A coach may settle an ordinary (non-governance) proposal over /invoke, and the return shape still validates.
+  const checkProposal = reviewedTicket.proposals.find((p: { kind: string }) => p.kind === 'check');
+  assert.ok(checkProposal, 'the review added an ordinary check proposal');
+  const settled = await invoke('ticket_proposal', { originSessionId: origin, jobId, proposalId: checkProposal.id,
+    state: 'accepted', note: 'agreed', by: { kind: 'coach', agent: 'coordinator', sessionId: origin } });
   expectReturns('ticket_proposal', settled);
-  assert.equal(settled.proposals[0].state, 'accepted');
+  assert.equal(settled.proposals.find((p: { id: string }) => p.id === checkProposal.id).state, 'accepted');
 
   // --- process request: opened by the executor bridge, answered by the coach over /invoke ------
   const openedRequest = await (served.gateway as unknown as {
