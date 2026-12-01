@@ -7,6 +7,7 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { serveA2AGateway } from '../src/a2a/gateway.js';
 import { sameOriginBrowser } from '../src/a2a/workbench-ui.js';
+import { AcpTaskApiError, acpTaskService, resetCsrfToken, session } from '../workbench-ui/src/api.js';
 
 const uiDir = fileURLToPath(new URL('../dist/workbench-ui/', import.meta.url));
 
@@ -244,3 +245,178 @@ test('non-loopback HTTP page session POST passes over the wire while missing/mis
     assert.equal(res.status, 403, `Sec-Fetch-Site: ${fetchSite} must stay rejected`);
   }
 });
+
+// --- Client-side Synchronizer CSRF token handling (workbench-ui/src/api.ts) -----------------
+
+/** A fake fetch response with a JSON body and optional headers, matching the browser Fetch API surface the client uses. */
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+}
+
+test('api captures the CSRF token from session.status and echoes it on writes and logout', async () => {
+  const realFetch = globalThis.fetch;
+  const calls: Array<{ url: string; method: string; csrf: string | null }> = [];
+  const token = 'csrf-token-from-session';
+  try {
+    globalThis.fetch = (async (input: unknown, init: RequestInit = {}) => {
+      const url = String(input);
+      const method = String(init.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init.headers);
+      calls.push({ url, method, csrf: headers.get('x-workbench-csrf') });
+      if (url.endsWith('/session') && method === 'GET') {
+        return jsonResponse({ authenticated: true, loginRequired: false }, 200, { 'x-workbench-csrf': token });
+      }
+      return jsonResponse({ ok: true });
+    }) as typeof fetch;
+    resetCsrfToken();
+
+    await session.status();
+    await acpTaskService.answerProcessRequest('job-1', 'req-1', { answer: 'yes' } as never);
+    await session.logout();
+
+    const answer = calls.find(c => c.method === 'POST' && c.url.includes('/process-requests/'));
+    const logout = calls.find(c => c.method === 'DELETE');
+    assert.equal(answer?.csrf, token, 'answerProcessRequest must echo the captured token');
+    assert.equal(logout?.csrf, token, 'logout must echo the captured token');
+
+    // After logout the local token is cleared, so the next write bootstraps a fresh one.
+    const before = calls.length;
+    await acpTaskService.answerProcessRequest('job-2', 'req-2', { answer: 'no' } as never);
+    assert.equal(calls[before]?.method, 'GET', 'a write after logout must first GET /session to re-bootstrap');
+    assert.ok(calls.slice(before).some(c => c.method === 'POST' && c.csrf === token), 'the re-bootstrapped token is sent');
+  } finally {
+    globalThis.fetch = realFetch;
+    resetCsrfToken();
+  }
+});
+
+test('api bootstraps a token via GET /session before the first write when none was captured', async () => {
+  const realFetch = globalThis.fetch;
+  const order: string[] = [];
+  const writeTokens: Array<string | null> = [];
+  const token = 'bootstrapped-token';
+  try {
+    globalThis.fetch = (async (input: unknown, init: RequestInit = {}) => {
+      const url = String(input);
+      const method = String(init.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init.headers);
+      order.push(`${method} ${url}`);
+      if (url.endsWith('/session') && method === 'GET') {
+        return jsonResponse({ authenticated: true }, 200, { 'x-workbench-csrf': token });
+      }
+      if (method !== 'GET' && method !== 'HEAD') writeTokens.push(headers.get('x-workbench-csrf'));
+      return jsonResponse({ ok: true });
+    }) as typeof fetch;
+    resetCsrfToken();
+
+    await acpTaskService.answerProcessRequest('job-1', 'req-1', { answer: 'yes' } as never);
+
+    assert.equal(order[0], 'GET /workbench/ui/api/session', 'the very first request must be the token bootstrap');
+    assert.deepEqual(writeTokens, [token], 'the write must carry the freshly bootstrapped token');
+  } finally {
+    globalThis.fetch = realFetch;
+    resetCsrfToken();
+  }
+});
+
+test('api refreshes the token and retries once when a write returns 403 browser_action_required', async () => {
+  const realFetch = globalThis.fetch;
+  let sessionGets = 0;
+  let writes = 0;
+  const sentTokens: Array<string | null> = [];
+  try {
+    globalThis.fetch = (async (input: unknown, init: RequestInit = {}) => {
+      const url = String(input);
+      const method = String(init.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init.headers);
+      if (url.endsWith('/session') && method === 'GET') {
+        sessionGets += 1;
+        return jsonResponse({ authenticated: true }, 200, { 'x-workbench-csrf': sessionGets === 1 ? 'old-token' : 'new-token' });
+      }
+      if (method !== 'GET' && method !== 'HEAD') {
+        writes += 1;
+        sentTokens.push(headers.get('x-workbench-csrf'));
+        return writes === 1
+          ? jsonResponse({ error: 'browser_action_required' }, 403)
+          : jsonResponse({ ok: true });
+      }
+      return jsonResponse({ ok: true });
+    }) as typeof fetch;
+    resetCsrfToken();
+
+    await session.status(); // seeds 'old-token'
+    const result = await acpTaskService.answerProcessRequest('job-1', 'req-1', { answer: 'yes' } as never);
+
+    assert.ok(result, 'the retried write must resolve');
+    assert.equal(writes, 2, 'exactly one retry');
+    assert.deepEqual(sentTokens, ['old-token', 'new-token'], 'the retry carries the refreshed token');
+    assert.equal(sessionGets, 2, 'one seed GET plus one refresh GET');
+  } finally {
+    globalThis.fetch = realFetch;
+    resetCsrfToken();
+  }
+});
+
+test('api does not retry (and throws) when the refreshed token is unchanged', async () => {
+  const realFetch = globalThis.fetch;
+  let sessionGets = 0;
+  let writes = 0;
+  try {
+    globalThis.fetch = (async (input: unknown, init: RequestInit = {}) => {
+      const url = String(input);
+      const method = String(init.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/session') && method === 'GET') {
+        sessionGets += 1;
+        return jsonResponse({ authenticated: true }, 200, { 'x-workbench-csrf': 'same-token' });
+      }
+      writes += 1;
+      return jsonResponse({ error: 'browser_action_required' }, 403);
+    }) as typeof fetch;
+    resetCsrfToken();
+    await session.status(); // seeds 'same-token'
+
+    await assert.rejects(
+      () => acpTaskService.answerProcessRequest('job-1', 'req-1', { answer: 'yes' } as never),
+      (error: unknown) => {
+        assert.ok(error instanceof AcpTaskApiError, 'a failed write must surface as AcpTaskApiError');
+        assert.equal(error.status, 403);
+        assert.equal(error.code, 'browser_action_required');
+        return true;
+      },
+    );
+    assert.equal(writes, 1, 'no retry when the token did not change');
+    assert.equal(sessionGets, 2, 'the seed GET plus one refresh attempt, but no retried write');
+  } finally {
+    globalThis.fetch = realFetch;
+    resetCsrfToken();
+  }
+});
+
+test('api sends a write without a CSRF header when the gateway issues no token (standalone :36814)', async () => {
+  const realFetch = globalThis.fetch;
+  let sessionGets = 0;
+  const writeTokens: Array<string | null> = [];
+  try {
+    globalThis.fetch = (async (input: unknown, init: RequestInit = {}) => {
+      const url = String(input);
+      const method = String(init.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init.headers);
+      if (url.endsWith('/session') && method === 'GET') {
+        sessionGets += 1;
+        return jsonResponse({ authenticated: true }, 200); // no x-workbench-csrf header
+      }
+      if (method !== 'GET' && method !== 'HEAD') writeTokens.push(headers.get('x-workbench-csrf'));
+      return jsonResponse({ ok: true });
+    }) as typeof fetch;
+    resetCsrfToken();
+
+    await acpTaskService.answerProcessRequest('job-1', 'req-1', { answer: 'yes' } as never);
+
+    assert.equal(sessionGets, 1, 'it must try exactly one bootstrap and silently get no token');
+    assert.deepEqual(writeTokens, [null], 'no empty X-Workbench-Csrf header may be attached');
+  } finally {
+    globalThis.fetch = realFetch;
+    resetCsrfToken();
+  }
+});
+
