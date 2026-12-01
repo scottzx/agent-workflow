@@ -281,9 +281,12 @@ const UNGRANTABLE_HOME_SUFFIXES = [
   '.dsh',
   join('.dsh', '.credentials.yaml'),
   join('.config', '1agents'),
-  // `~/.1agents` itself stays grantable (shared `artifacts`/`runtime` spaces); only
-  // these two credential LEAVES are refused. `acp-profiles` holds `.secrets/keychain.pass`
-  // and `~/.ssh` links; `certs` holds the private key `key.pem`. Keep the rule leaf-scoped.
+  // `~/.1agents/acp-profiles` and `~/.1agents/certs` and every descendant are
+  // refused. `~/.1agents` AS A WHOLE is also refused, because it is an ancestor of
+  // these credential leaves (granting it would re-expose `.secrets/keychain.pass`,
+  // the private `key.pem` and `~/.ssh` links). The `~/.1agents/artifacts` and
+  // `~/.1agents/runtime` subtrees stay grantable — they are the shared spaces the
+  // A2A backend legitimately needs.
   join('.1agents', 'acp-profiles'),
   join('.1agents', 'certs'),
   join('.config', 'gh'),
@@ -344,10 +347,16 @@ export function isGrantableExtraRoot(path: string): boolean {
   // `/private/etc/passwd` slip past the local depth check (the packaged
   // `assertSafeExtraRoot` already resolves both sides; this keeps the two layers aligned).
   for (const root of UNGRANTABLE_SUBTREE_ROOTS) if (underOrEqual(canonical, canonicalMaybe(root))) return false;
-  // Home-relative credentials: refuse anything at or under a sensitive leaf.
+  // Home-relative credentials: refuse anything at or under a sensitive leaf, AND
+  // refuse a directory that is an ancestor of a leaf. The second clause is what
+  // makes `~/.1agents` itself ungrantable here, matching `assertSafeExtraRoot`
+  // exactly (granting the ancestor would re-expose the credential leaf inside it),
+  // while `~/.1agents/artifacts` and `~/.1agents/runtime` remain grantable (S-A2).
   for (const home of homes) {
     for (const suffix of UNGRANTABLE_HOME_SUFFIXES) {
-      if (underOrEqual(canonical, join(home, suffix))) return false;
+      const leaf = join(home, suffix);
+      if (underOrEqual(canonical, leaf)) return false;
+      if (isAncestorOf(canonical, leaf)) return false;
     }
   }
   return true;
