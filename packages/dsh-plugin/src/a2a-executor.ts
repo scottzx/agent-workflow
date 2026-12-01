@@ -1,12 +1,14 @@
 /** DSH session execution behind the shared A2A service's transport-independent backend. */
-import { realpath, stat } from 'node:fs/promises';
-import { isAbsolute } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
-import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2APreflightInput, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
 import { modelSelectionOf } from './preset-route.js';
@@ -20,7 +22,7 @@ export interface SessionControl {
   status(sessionId: string): Promise<{ attached: boolean; activeTurn: boolean; lastUsedAt?: string }>;
 }
 
-function sessionError(code: 'SESSION_NOT_FOUND' | 'SESSION_DELETED' | 'SESSION_CONFLICT' | 'MODEL_UNAVAILABLE' | 'MODEL_SELECTION_UNSUPPORTED' | 'UNKNOWN_MODEL_OR_GROUP' | 'SANDBOX_UNAVAILABLE', message: string): Error {
+function sessionError(code: 'SESSION_NOT_FOUND' | 'SESSION_DELETED' | 'SESSION_CONFLICT' | 'MODEL_UNAVAILABLE' | 'MODEL_SELECTION_UNSUPPORTED' | 'UNKNOWN_MODEL_OR_GROUP' | 'SANDBOX_UNAVAILABLE' | 'PATH_FENCE_UNAVAILABLE', message: string): Error {
   const error = new Error(message) as Error & { code: string };
   error.code = code;
   return error;
@@ -171,6 +173,169 @@ export async function inspectSession(ctx: Context, sessionId: SessionId): Promis
 }
 
 /**
+ * Host-side path-fence policy for A2A tasks.
+ *
+ * The A2A backend is compiled into `@1agents/acp-service`, whose embedded
+ * `vendor/dsh` copy only carries `packages/dsh-plugin/dist`. `@1agents/dsh-path-fence`
+ * is therefore never imported at runtime; the backend reaches the host's service
+ * through `ctx.get('pathFence')` and calls it structurally.
+ */
+export interface DshA2APathFenceOptions {
+  /**
+   * Fail closed with `PATH_FENCE_UNAVAILABLE` when the host has not mounted a
+   * `pathFence` service. Off by default so a host without
+   * `@1agents/dsh-path-fence` keeps running A2A tasks unchanged.
+   */
+  requirePathFence?: boolean;
+  /** Extra project roots an A2A worker must not read, merged with detected main worktree roots. */
+  protectedProjectRoots?: string[];
+  /** Extra directories pre-approved for non-escalating read-only 3A requests. */
+  allowedExtraRoots?: string[];
+}
+
+/** Structural subset of `@1agents/dsh-path-fence`'s `PathFenceService` the A2A backend needs. */
+interface PathFenceHost {
+  setPathBoundary?(session: unknown, config: {
+    boundary: 'strict';
+    allowedExtraRoots?: string[];
+    protectedProjectRoots?: string[];
+    source?: 'delegation' | 'user';
+  }): unknown;
+  grantRoot?(session: unknown, root: {
+    path: string;
+    access: 'ro' | 'rw';
+    source?: 'delegation' | 'worktree' | 'approval' | 'user';
+    reason?: string;
+  }): unknown;
+}
+
+/** Whether `child` equals `root` or lives underneath it (separator-aware, canonical inputs). */
+function underOrEqual(child: string, root: string): boolean {
+  if (child === root) return true;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return child.startsWith(prefix);
+}
+
+/** Canonicalize an existing path, falling back to the absolute spelling when it vanished. */
+function canonicalMaybe(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/** De-duplicate entries by canonical path spelling, keeping the first (most privileged) grant. */
+function uniquePathEntries<T extends { path: string }>(entries: Iterable<T>): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const entry of entries) {
+    const key = entry.path.length > 1 && entry.path.endsWith(sep) ? entry.path.slice(0, -1) : entry.path;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * Absolute host locations a task directory must never become a grant for.
+ *
+ * Defense in depth for grants this backend issues itself; the complete blacklist
+ * (`assertSafeExtraRoot`) lives in `@1agents/dsh-path-fence`, which the embedded
+ * package cannot import. Task directories additionally come from the A2A
+ * preflight, which already confines them to cwd / platform temp / admitted roots.
+ */
+const UNGRANTABLE_HOST_ROOTS = [
+  '/etc',
+  '/System',
+  '/Library',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/var/run/docker.sock',
+  '/run/docker.sock',
+];
+
+/** Home-relative locations that hold host credentials. */
+const UNGRANTABLE_HOME_SUFFIXES = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.docker',
+  '.kube',
+  '.git-credentials',
+  '.dsh',
+  join('.config', '1agents'),
+  join('.config', 'gh'),
+  join('Library', 'Keychains'),
+];
+
+/** Whether a resolved task directory is safe to grant (never `$HOME`, its ancestors, or a credential store). */
+function isGrantableExtraRoot(path: string): boolean {
+  if (!isAbsolute(path)) return false;
+  const home = canonicalMaybe(homedir());
+  // `$HOME` itself and every ancestor of it (`/`, `/Users`, ...) stay ungrantable.
+  if (underOrEqual(home, path)) return false;
+  if (UNGRANTABLE_HOST_ROOTS.some((root) => underOrEqual(path, root))) return false;
+  return !UNGRANTABLE_HOME_SUFFIXES.some((suffix) => underOrEqual(path, join(home, suffix)));
+}
+
+/** Linked-worktree facts derived from `<cwd>/.git`. */
+interface GitWorktreeFacts {
+  /** The main repository working tree root that must stay out of an A2A worker's reach. */
+  mainWorktreeRoot?: string;
+  /** Minimal `.git` grants: this worktree's git directory (rw) plus the shared object store (ro). */
+  grants: Array<{ path: string; access: 'ro' | 'rw'; source: 'worktree'; reason: string }>;
+}
+
+/**
+ * Detect a linked Git worktree and derive its minimal `.git` grants.
+ *
+ * This mirrors `detectWorktreeGitGrants` in `@1agents/dsh-path-fence/src/roots.ts`
+ * with Node built-ins only, because the embedded `vendor/dsh` build does not
+ * carry that workspace package. `<cwd>/.git` is a file for a linked worktree; the
+ * shared common dir's `objects`/`refs`/`info`/`packed-refs`/`HEAD`/`config` are
+ * read-only, and the main working tree root is NEVER granted.
+ */
+async function detectGitWorktree(cwd: string): Promise<GitWorktreeFacts> {
+  try {
+    if (!(await stat(join(cwd, '.git'))).isFile()) return { grants: [] };
+    const contents = await readFile(join(cwd, '.git'), 'utf8');
+    const firstLine = contents.split(/\r?\n/, 1)[0] ?? '';
+    const match = /^gitdir:\s*(.+?)\s*$/.exec(firstLine);
+    if (match === null || match[1] === undefined) return { grants: [] };
+    const rawGitDir = match[1];
+    const gitDir = await realpath(isAbsolute(rawGitDir) ? rawGitDir : resolve(cwd, rawGitDir));
+    // The shared common dir: `<gitdir>/commondir` (relative to the gitdir) or `../..`.
+    let commonDir = await realpath(resolve(gitDir, '..', '..')).catch(() => resolve(gitDir, '..', '..'));
+    try {
+      const raw = (await readFile(join(gitDir, 'commondir'), 'utf8')).trim();
+      if (raw.length > 0) {
+        const absolute = isAbsolute(raw) ? raw : resolve(gitDir, raw);
+        commonDir = await realpath(absolute).catch(() => absolute);
+      }
+    } catch {
+      // A linked worktree without `commondir` shares `<gitdir>/../..`.
+    }
+    const grants: GitWorktreeFacts['grants'] = [
+      { path: gitDir, access: 'rw', source: 'worktree', reason: 'linked worktree git directory' },
+    ];
+    for (const directory of ['objects', 'refs', 'info']) {
+      grants.push({ path: join(commonDir, directory), access: 'ro', source: 'worktree', reason: 'shared git object store' });
+    }
+    for (const file of ['packed-refs', 'HEAD', 'config']) {
+      grants.push({ path: join(commonDir, file), access: 'ro', source: 'worktree', reason: 'shared git metadata' });
+    }
+    // `<main>/.git` names `<main>`; a bare/separate git dir names no working tree to protect.
+    const mainWorktreeRoot = basename(commonDir) === '.git' ? dirname(commonDir) : undefined;
+    return mainWorktreeRoot === undefined ? { grants } : { mainWorktreeRoot, grants };
+  } catch {
+    return { grants: [] };
+  }
+}
+
+/**
  * The outcome of one DSH turn. A native failure is projected through the
  * runtime's public error model; an ACP session keeps its durable diagnostic.
  * @param reason The turn's own ending.
@@ -235,7 +400,12 @@ async function waitForIdle(agent: Agent, signal: AbortSignal): Promise<void> {
 export class DshA2ABackend implements A2ABackend {
   private readonly executions = new Map<string, Promise<void>>();
   /** @param ctx DSH plugin context that owns session-controller and execution event registrations. */
-  constructor(private readonly ctx: Context, private readonly diagnostics?: DiagnosticLog, private readonly sessions?: SessionControl) {}
+  constructor(
+    private readonly ctx: Context,
+    private readonly diagnostics?: DiagnosticLog,
+    private readonly sessions?: SessionControl,
+    private readonly pathFenceOptions: DshA2APathFenceOptions = {},
+  ) {}
 
   async close(target: A2ATarget): Promise<{ processReleased: true | 'pending'; acp?: boolean }> {
     if (!target.agentPreset?.startsWith('oneagents-acp-')) return { processReleased: true, acp: false };
@@ -357,6 +527,8 @@ export class DshA2ABackend implements A2ABackend {
       if (agent.session.header.agentPreset !== previous.meta.agentPreset) throw sessionError('SESSION_CONFLICT', 'Existing session preset conflicts');
       await this.enforceSandbox(input, agent);
       signal?.throwIfAborted();
+      await this.applyPathFence(input, agent, cwd, preflight);
+      signal?.throwIfAborted();
       const allowUnresolved = input.provider === undefined ? false : await this.requireModel(input, agentPreset, signal);
       const selected = await this.selectModel(input, input.sessionId as SessionId, signal, allowUnresolved);
       return { sessionId: input.sessionId, cwd, ...(agentPreset === undefined ? {} : { agentPreset }), preflight, ...selected };
@@ -373,6 +545,8 @@ export class DshA2ABackend implements A2ABackend {
     const agent = await this.agent(created.sessionId);
     signal?.throwIfAborted();
     await this.enforceSandbox(input, agent);
+    signal?.throwIfAborted();
+    await this.applyPathFence(input, agent, cwd, preflight);
     signal?.throwIfAborted();
     const selected = await this.selectModel(input, created.sessionId, signal, allowUnresolved);
     return {
@@ -419,6 +593,113 @@ export class DshA2ABackend implements A2ABackend {
       await set.call(host, agent.session, 'read-only');
     } catch (error) {
       throw Object.assign(sessionError('SANDBOX_UNAVAILABLE', 'The DSH host refused the read-only permission preset; refusing to start a read-only task'), { cause: error });
+    }
+  }
+
+  /**
+   * The host `pathFence` service, reached structurally.
+   *
+   * `ctx.get()` comes first for the same reason as {@link enforceSandbox}: on a
+   * real Cordis proxy the plain property read of an unregistered service can
+   * throw. A throwing lookup or property trap means "not mounted".
+   */
+  private pathFenceHost(): PathFenceHost | undefined {
+    const record = this.ctx as unknown as { pathFence?: PathFenceHost; get?: (name: string) => unknown };
+    try {
+      return ((record.get?.('pathFence') ?? record.pathFence) as PathFenceHost | undefined) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Apply the strict 1A + 2A path fence to one A2A session (new or reused).
+   *
+   * Writes `boundary: 'strict'` for exactly this session, protects the main
+   * repository working tree when `cwd` is a linked Git worktree, pre-approves the
+   * task's declared directories for 3A, and grants the minimal `.git` / task
+   * directories the worker actually needs. The boundary's workspace root is the
+   * session's own `header.cwd`, which `prepare()` has already proven equals `cwd`.
+   *
+   * A host without the service keeps its previous behaviour (the fence is
+   * optional); `requirePathFence` turns that into a fail-closed refusal. A host
+   * that mounts it but cannot apply the boundary is refused — the backend never
+   * silently keeps a writable A2A session while the caller believes it is fenced.
+   *
+   * Personal interactive sessions never reach this backend, so they stay
+   * `standard` and untouched.
+   *
+   * @param input Remote host requirements for this task.
+   * @param agent The DSH agent whose session receives the boundary.
+   * @param cwd The canonical A2A workspace (`realpath` of the requested directory).
+   * @param preflight The admitted preflight report (canonical task directories).
+   */
+  private async applyPathFence(input: A2APrepareInput, agent: Agent, cwd: string, preflight: A2APreflightReport): Promise<void> {
+    const host = this.pathFenceHost();
+    const setBoundary = host?.setPathBoundary;
+    if (typeof setBoundary !== 'function') {
+      if (this.pathFenceOptions.requirePathFence === true) {
+        throw sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH host mounts no path-fence service; refusing to start a task that requires the strict path boundary');
+      }
+      return;
+    }
+    const facts = await detectGitWorktree(cwd);
+    // The workspace itself (or a subtree of it) is never "protected": that would
+    // deny the task its own files. A configured ancestor stays protected — 2A
+    // re-allows the readable roots after the deny, so the workspace survives.
+    const protectedRoots = uniquePathEntries([
+      ...(facts.mainWorktreeRoot === undefined ? [] : [{ path: facts.mainWorktreeRoot }]),
+      ...(this.pathFenceOptions.protectedProjectRoots ?? []).map((path) => ({ path: canonicalMaybe(path) })),
+    ])
+      .map((entry) => entry.path)
+      .filter((path) => !underOrEqual(path, cwd));
+    // Declared task directories are pre-approved for non-escalating read-only 3A
+    // requests; an admission allowlist should not require a human for plain reads.
+    const allowedExtraRoots = [...new Set([
+      ...[preflight.jobDirectory, preflight.artifactSpace, preflight.rolePublication]
+        .filter((path): path is string => typeof path === 'string'),
+      ...(input.preflight?.allowedDirectories ?? []).map((path) => canonicalMaybe(path)),
+      ...(this.pathFenceOptions.allowedExtraRoots ?? []).map((path) => canonicalMaybe(path)),
+    ])];
+    try {
+      setBoundary.call(host, agent.session, {
+        boundary: 'strict',
+        ...(allowedExtraRoots.length === 0 ? {} : { allowedExtraRoots }),
+        ...(protectedRoots.length === 0 ? {} : { protectedProjectRoots: protectedRoots }),
+        // Marks the boundary as inherited from the A2A dispatch, not a user choice.
+        source: 'delegation',
+      });
+    } catch (error) {
+      throw Object.assign(sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH path-fence service refused the A2A strict boundary'), { cause: error });
+    }
+    const grantRoot = host?.grantRoot;
+    if (typeof grantRoot !== 'function') return;
+    const grants = uniquePathEntries([
+      ...facts.grants,
+      ...[preflight.jobDirectory, preflight.artifactSpace, preflight.rolePublication]
+        .filter((path): path is string => typeof path === 'string')
+        .map((path) => ({ path, access: 'rw' as const, source: 'delegation' as const, reason: 'A2A task directory' })),
+    ])
+      // Roots already inside the workspace are writable by the boundary itself.
+      .filter((entry) => !underOrEqual(entry.path, cwd))
+      .filter((entry) => isGrantableExtraRoot(entry.path))
+      // A worktree `.git` grant legitimately lives under the protected main root;
+      // every other grant must stay clear of it.
+      .filter((entry) => entry.source === 'worktree' || !protectedRoots.some((root) => underOrEqual(entry.path, root)));
+    for (const entry of grants) {
+      try {
+        grantRoot.call(host, agent.session, {
+          path: entry.path,
+          access: entry.access,
+          source: entry.source,
+          ...('reason' in entry && entry.reason !== undefined ? { reason: entry.reason } : {}),
+        });
+      } catch (error) {
+        throw Object.assign(
+          sessionError('PATH_FENCE_UNAVAILABLE', `The DSH path-fence service refused the A2A grant for ${JSON.stringify(entry.path)}`),
+          { cause: error },
+        );
+      }
     }
   }
 

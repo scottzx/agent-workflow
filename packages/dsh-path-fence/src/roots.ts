@@ -135,6 +135,9 @@ function resolveSymlinks(absolute: string): string {
  */
 export function expandHomePrefix(path: string): string {
   if (path === '~' || path.startsWith('~/') || (process.platform === 'win32' && path.startsWith('~\\'))) {
+    // The `~\` branch is isomorphic to the host's `dsh-fs-local/src/fsio.ts`
+    // construction; POSIX CI cannot exercise it, so change it only together with
+    // the host rule.
     return `${homedir()}${path.slice(1)}`;
   }
   return path;
