@@ -1313,3 +1313,66 @@ test('adapter defaults to session/resume when server advertises resume capabilit
   await adapter.describe(existing);
   assert.equal(attaches.at(-1), 'session/resume:remote-resumable-1');
 });
+
+/** Strict validator equivalent to DSH `snapshotJsonValue` (`@deepseek-ai/dsh-util-values`). */
+function assertLosslessJson(value, path = '$', ancestors = new Set()) {
+  if (value === null) return;
+  const type = typeof value;
+  if (type === 'boolean' || type === 'string') return;
+  if (type === 'number') {
+    assert.ok(Number.isFinite(value), `${path}: non-finite number ${String(value)}`);
+    assert.equal(Object.is(value, -0), false, `${path}: negative zero is not lossless JSON`);
+    return;
+  }
+  assert.equal(type, 'object', `${path}: non-JSON type ${type}`);
+  assert.equal(ancestors.has(value), false, `${path}: cyclic reference is not lossless JSON`);
+  ancestors.add(value);
+  if (Array.isArray(value)) {
+    assert.equal(Object.getPrototypeOf(value), Array.prototype, `${path}: array has a non-plain prototype`);
+    assert.equal(Reflect.ownKeys(value).length, value.length + 1, `${path}: array has extra own keys or sparse slots`);
+    for (let i = 0; i < value.length; i += 1) {
+      assert.ok(Object.prototype.hasOwnProperty.call(value, i), `${path}[${i}]: sparse array hole`);
+      assertLosslessJson(value[i], `${path}[${i}]`, ancestors);
+    }
+  } else {
+    const prototype = Object.getPrototypeOf(value);
+    assert.ok(prototype === Object.prototype || prototype === null, `${path}: non-plain object prototype`);
+    for (const key of Reflect.ownKeys(value)) {
+      assert.equal(typeof key, 'string', `${path}: symbol key ${String(key)} is not lossless JSON`);
+      assert.ok(Object.prototype.propertyIsEnumerable.call(value, key), `${path}.${String(key)}: non-enumerable property`);
+      const child = value[key];
+      assert.notEqual(child, undefined, `${path}.${key}: undefined property value`);
+      assertLosslessJson(child, `${path}.${key}`, ancestors);
+    }
+  }
+  ancestors.delete(value);
+}
+
+test('adapter emits lossless stream chunks for a newly created file diff without oldText', { timeout: 5000 }, async t => {
+  // Reproduces session-f349c643: ACP sends a new-file tool_call_update whose diff
+  // content has `newText` but no `oldText`. The adapter must not write
+  // `oldText: undefined` into any StreamChunk handed to DSH.
+  const updates = [
+    { sessionUpdate: 'tool_call', toolCallId: 'write-1', title: 'Write app.js', kind: 'edit', status: 'in_progress', rawInput: { path: '/tmp/app.js' } },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'write-1', status: 'completed', content: [{ type: 'diff', path: '/tmp/app.js', newText: 'console.log(1)' }] },
+  ];
+  const f = await fixture(t, false, 'permission', async () => {}, updates);
+  const chunks = await collect(f.adapter, f.options('diff-1'));
+
+  const observations = chunks
+    .filter(c => c.type === 'block-end' && c.block.acpTool)
+    .map(c => c.block.acpTool);
+  const diffItem = observations
+    .map(o => o.tool)
+    .flatMap(tool => (Array.isArray(tool.content) ? tool.content : []))
+    .find(item => item.type === 'diff');
+  assert.ok(diffItem, 'expected a diff content item to be projected into a StreamChunk');
+  assert.equal(Object.hasOwn(diffItem, 'oldText'), false);
+  assert.equal(diffItem.newText, 'console.log(1)');
+
+  // Every emitted StreamChunk must satisfy the strict lossless-JSON contract.
+  for (const chunk of chunks) {
+    assert.doesNotThrow(() => assertLosslessJson(chunk),
+      `stream chunk is not lossless JSON: ${JSON.stringify(chunk)}`);
+  }
+});

@@ -785,10 +785,13 @@ export class AcpAdapter implements LlmAdapter {
     const update = (u: SessionUpdate) => {
       const meta = u._meta?.['1agents'] as JsonObject | undefined;
       if (meta?.turnId !== requestId) return;
-      if (typeof meta.sequence !== 'number') return;
-      if (seen.has(meta.sequence)) return;
-      seen.add(meta.sequence);
-      if ((u.sessionUpdate === 'agent_message_chunk' || u.sessionUpdate === 'agent_thought_chunk') && u.content.type === 'text') {
+      if (typeof meta.sequence !== 'number' || !Number.isFinite(meta.sequence)) return;
+      // Normalize negative zero so the recorded stream sequence is lossless JSON.
+      const sequence = Object.is(meta.sequence, -0) ? 0 : meta.sequence;
+      if (seen.has(sequence)) return;
+      seen.add(sequence);
+      if ((u.sessionUpdate === 'agent_message_chunk' || u.sessionUpdate === 'agent_thought_chunk')
+        && u.content.type === 'text' && typeof u.content.text === 'string') {
         emit(u.sessionUpdate === 'agent_message_chunk' ? 'text' : 'reasoning', u.content.text, {
           ...(meta.messagePhase === 'commentary' || meta.messagePhase === 'final_answer' ? { messagePhase: meta.messagePhase } : {}),
           ...(typeof meta.messageId === 'string' ? { messageId: meta.messageId } : {}),
@@ -803,7 +806,7 @@ export class AcpAdapter implements LlmAdapter {
         // Known stream records preserve plugin metadata across save/reload.
         // Empty text is inert; only the plugin projects it into remote Tool cards.
         endBlock();
-        const block = { type: 'text' as const, text: '', acpTool: { turn, step, requestId, sequence: meta.sequence, tool: compacted } };
+        const block = { type: 'text' as const, text: '', acpTool: { turn, step, requestId, sequence, tool: compacted } };
         queue.push({ type: 'block-start', index, blockType: 'text' });
         queue.push({ type: 'block-end', index, block });
         index++;

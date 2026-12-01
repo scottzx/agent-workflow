@@ -36,6 +36,13 @@ const PRESERVED_INPUT_KEYS = new Set([
 ]);
 const COMMAND_INPUT_KEYS = new Set(['CommandLine', 'command']);
 
+interface CompactLimits {
+  maxStringChars: number;
+  maxDepth: number;
+  maxArrayItems: number;
+  maxObjectKeys: number;
+}
+
 /** Truncate text on a valid UTF-16 boundary with an explicit omission marker. */
 function truncateText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -47,29 +54,106 @@ function truncateText(text: string, maxChars: number): string {
   return `${text.slice(0, end)}\n… [truncated, ${omitted} chars omitted]`;
 }
 
+/**
+ * True only for plain JSON records: a null prototype or the intrinsic
+ * Object.prototype. Exotic prototypes (Date, Error, Map, class instances) are
+ * rejected so they are never passed through as if they were plain objects.
+ */
+function isPlainObject(value: object): boolean {
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
+}
+
+/**
+ * Strict lossless-JSON normalizer aligned with DSH `snapshotJsonValue`
+ * (`@deepseek-ai/dsh-util-values`). Every value it returns is guaranteed to
+ * survive a lossless JSON round trip: no `undefined`/function/symbol/bigint,
+ * no `NaN`/`Infinity`/`-0`, no sparse array holes, no exotic prototypes and no
+ * cycles. `undefined`/function/symbol signals "omit this key": object callers
+ * skip the property, array callers substitute `null`.
+ */
 function compactJsonValue(
   value: unknown,
-  limits: { maxStringChars: number; maxDepth: number; maxArrayItems: number; maxObjectKeys: number },
+  limits: CompactLimits,
   depth = 0,
+  seen: Set<object> = new Set(),
 ): unknown {
-  if (typeof value === 'string') return truncateText(value, limits.maxStringChars);
-  if (value === null || typeof value !== 'object') return value;
-  if (depth >= limits.maxDepth) return Array.isArray(value) ? `[Array(${value.length})]` : '[Object]';
-  if (Array.isArray(value)) {
-    const items = value.slice(0, limits.maxArrayItems).map(item => compactJsonValue(item, limits, depth + 1));
-    if (value.length > limits.maxArrayItems) items.push(`… [${value.length - limits.maxArrayItems} items omitted]`);
+  if (value === null) return null;
+  const kind = typeof value;
+  if (kind === 'string') return truncateText(value as string, limits.maxStringChars);
+  if (kind === 'boolean') return value;
+  if (kind === 'number') {
+    const num = value as number;
+    return Number.isFinite(num) ? (Object.is(num, -0) ? 0 : num) : null;
+  }
+  if (kind === 'bigint') return truncateText(String(value as bigint), limits.maxStringChars);
+  if (kind === 'undefined' || kind === 'function' || kind === 'symbol') return undefined;
+
+  const object = value as object;
+  if (seen.has(object)) return '[circular]';
+  if (depth >= limits.maxDepth) {
+    return Array.isArray(object) ? `[Array(${(object as unknown[]).length})]` : '[Object]';
+  }
+
+  if (Array.isArray(object)) {
+    const source = object as unknown[];
+    const count = Math.min(source.length, limits.maxArrayItems);
+    seen.add(object);
+    const items: unknown[] = [];
+    // Explicit index loop avoids leaving holes from a sparse source array.
+    for (let i = 0; i < count; i++) {
+      const normalized = compactJsonValue(source[i], limits, depth + 1, seen);
+      items.push(normalized === undefined ? null : normalized);
+    }
+    seen.delete(object);
+    if (source.length > limits.maxArrayItems) {
+      items.push(`… [${source.length - limits.maxArrayItems} items omitted]`);
+    }
     return items;
   }
-  const entries = Object.entries(value as Record<string, unknown>);
-  const out: Record<string, unknown> = {};
+
+  // Non-plain objects are never passed through with their exotic prototype.
+  if (!isPlainObject(object)) {
+    if (object instanceof Date) {
+      const time = object.getTime();
+      return Number.isFinite(time) ? object.toISOString() : truncateText(String(object), limits.maxStringChars);
+    }
+    if (object instanceof Error) return truncateText(String(object), limits.maxStringChars);
+    // Map/Set/custom class instances fall through: enumerable own properties are
+    // copied into a fresh plain object (empty for Map/Set), which is lossless.
+  }
+
+  const entries = Object.entries(object as Record<string, unknown>);
   const count = Math.min(entries.length, limits.maxObjectKeys);
+  const out: Record<string, unknown> = {};
+  seen.add(object);
   for (let i = 0; i < count; i++) {
     const [key, entryValue] = entries[i]!;
-    if (entryValue === undefined) continue;
-    out[key] = compactJsonValue(entryValue, limits, depth + 1);
+    const normalized = compactJsonValue(entryValue, limits, depth + 1, seen);
+    // undefined/function/symbol keys must not be written at all.
+    if (normalized === undefined) continue;
+    out[key] = normalized;
   }
+  seen.delete(object);
   if (entries.length > limits.maxObjectKeys) {
     out._truncatedKeys = entries.length - limits.maxObjectKeys;
+  }
+  return out;
+}
+
+/** Copy enumerable own fields of `source` into a fresh plain object, excluding
+ * `exclude`, normalizing every value through {@link compactJsonValue}. */
+function losslessExtras(
+  source: Record<string, unknown>,
+  exclude: readonly string[],
+  limits: CompactLimits,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (exclude.includes(key)) continue;
+    const normalized = compactJsonValue(value, limits);
+    if (normalized === undefined) continue;
+    out[key] = normalized;
   }
   return out;
 }
@@ -95,12 +179,13 @@ function compactRawInput(rawInput: unknown): unknown {
       else if (COMMAND_INPUT_KEYS.has(key)) out[key] = truncateText(value, MAX_TOOL_COMMAND_CHARS);
       else out[key] = truncateText(value, MAX_TOOL_INPUT_FIELD_CHARS);
     } else {
-      out[key] = compactJsonValue(value, {
+      const normalized = compactJsonValue(value, {
         maxStringChars: 512,
         maxDepth: 3,
         maxArrayItems: 32,
         maxObjectKeys: 24,
       }, 1);
+      if (normalized !== undefined) out[key] = normalized;
     }
   }
   if (entries.length > 32) out._truncatedKeys = entries.length - 32;
@@ -117,7 +202,7 @@ function compactEmbeddedContent(
     if (typeof inner.mimeType === 'string') out.mimeType = truncateText(inner.mimeType, 128);
     if (typeof inner.uri === 'string') out.uri = truncateText(inner.uri, 512);
     if (typeof inner.data === 'string') out.data = `[omitted, ${inner.data.length} chars]`;
-    const serialized = JSON.stringify(out).length;
+    const serialized = JSON.stringify(out)?.length ?? 0;
     return { value: out, consumed: Math.max(128, Math.min(remaining, serialized)) };
   }
   if (type === 'resource' && inner.resource && typeof inner.resource === 'object' && !Array.isArray(inner.resource)) {
@@ -142,8 +227,15 @@ function compactEmbeddedContent(
     maxArrayItems: 16,
     maxObjectKeys: 16,
   }) as Record<string, unknown>;
-  return { value: bounded, consumed: Math.max(128, Math.min(remaining, JSON.stringify(bounded).length)) };
+  return { value: bounded, consumed: Math.max(128, Math.min(remaining, JSON.stringify(bounded)?.length ?? 0)) };
 }
+
+const CONTENT_ITEM_LIMITS: CompactLimits = {
+  maxStringChars: MAX_TOOL_TEXT_CHARS,
+  maxDepth: 3,
+  maxArrayItems: 16,
+  maxObjectKeys: 16,
+};
 
 function compactContent(content: ToolUpdate['content']): { content: ToolUpdate['content']; hasDisplayContent: boolean } {
   if (!Array.isArray(content) || content.length === 0) return { content: undefined, hasDisplayContent: false };
@@ -154,27 +246,51 @@ function compactContent(content: ToolUpdate['content']): { content: ToolUpdate['
     if (compacted.length >= MAX_TOOL_CONTENT_ITEMS || remaining <= 0) break;
     if (!item || typeof item !== 'object') continue;
     if (item.type === 'content' && item.content && typeof item.content === 'object') {
-      if (item.content.type === 'text' && typeof item.content.text === 'string') {
-        if (item.content.text.trim() === '') continue;
+      const inner = item.content as Record<string, unknown>;
+      // Sanitize every extra field on the wrapper AND the embedded block so a
+      // stray `annotations: { audience: undefined }` never survives.
+      const itemExtras = losslessExtras(item as unknown as Record<string, unknown>, ['type', 'content'], CONTENT_ITEM_LIMITS);
+      if (inner.type === 'text' && typeof inner.text === 'string') {
+        if (inner.text.trim() === '') continue;
         const limit = Math.min(MAX_TOOL_TEXT_CHARS, remaining);
-        const text = truncateText(item.content.text, limit);
-        remaining -= Math.min(item.content.text.length, limit);
-        compacted.push({ ...item, content: { ...item.content, text } });
+        const text = truncateText(inner.text, limit);
+        remaining -= Math.min(inner.text.length, limit);
+        const innerExtras = losslessExtras(inner, ['type', 'text'], CONTENT_ITEM_LIMITS);
+        compacted.push({
+          ...itemExtras,
+          type: 'content',
+          content: { ...innerExtras, type: 'text', text },
+        } as NonNullable<ToolUpdate['content']>[number]);
         hasDisplayContent = true;
       } else {
-        const { value, consumed } = compactEmbeddedContent(item.content as Record<string, unknown>, remaining);
+        const { value, consumed } = compactEmbeddedContent(inner, remaining);
         remaining -= consumed;
-        compacted.push({ ...item, content: value as typeof item.content });
+        compacted.push({ ...itemExtras, type: 'content', content: value } as NonNullable<ToolUpdate['content']>[number]);
       }
       continue;
     }
     if (item.type === 'diff' && typeof item.path === 'string') {
+      const diff = item as unknown as Record<string, unknown>;
       const half = Math.max(256, Math.min(MAX_TOOL_TEXT_CHARS, Math.floor(remaining / 2)));
-      const oldText = typeof item.oldText === 'string' ? truncateText(item.oldText, half) : item.oldText;
-      const newText = typeof item.newText === 'string' ? truncateText(item.newText, half) : item.newText;
-      remaining -= Math.min(typeof item.oldText === 'string' ? item.oldText.length : 0, half)
-        + Math.min(typeof item.newText === 'string' ? item.newText.length : 0, half);
-      compacted.push({ ...item, path: truncateText(item.path, 512), oldText, newText });
+      const extras = losslessExtras(diff, ['type', 'path', 'oldText', 'newText'], CONTENT_ITEM_LIMITS);
+      const next: Record<string, unknown> = { ...extras, type: 'diff', path: truncateText(item.path, 512) };
+      let consumed = 0;
+      // Only an explicit string is truncated and written; null stays null; an
+      // absent/undefined side must NOT appear as an `oldText`/`newText` key.
+      if (typeof diff.oldText === 'string') {
+        next.oldText = truncateText(diff.oldText, half);
+        consumed += Math.min(diff.oldText.length, half);
+      } else if (diff.oldText === null) {
+        next.oldText = null;
+      }
+      if (typeof diff.newText === 'string') {
+        next.newText = truncateText(diff.newText, half);
+        consumed += Math.min(diff.newText.length, half);
+      } else if (diff.newText === null) {
+        next.newText = null;
+      }
+      remaining -= consumed;
+      compacted.push(next as unknown as NonNullable<ToolUpdate['content']>[number]);
       hasDisplayContent = true;
       continue;
     }
@@ -184,8 +300,8 @@ function compactContent(content: ToolUpdate['content']): { content: ToolUpdate['
       maxArrayItems: 16,
       maxObjectKeys: 16,
     });
-    remaining -= Math.max(128, Math.min(remaining, JSON.stringify(bounded).length));
-    compacted.push(bounded as NonNullable<ToolUpdate['content']>[number]);
+    remaining -= Math.max(128, Math.min(remaining, JSON.stringify(bounded)?.length ?? 0));
+    if (bounded !== undefined) compacted.push(bounded as NonNullable<ToolUpdate['content']>[number]);
   }
   return { content: compacted.length > 0 ? compacted : undefined, hasDisplayContent };
 }
@@ -206,26 +322,50 @@ export function mergeTool(previous: RemoteTool | undefined, update: ToolUpdate):
  * Produce a bounded, display-ready RemoteTool snapshot for DSH session logs.
  * Full payloads stay in the native Agent transcript; DSH keeps bounded display
  * fields and drops rawOutput when content already carries text or diff output.
+ *
+ * Every returned field is passed through the strict lossless-JSON normalizer so
+ * the whole snapshot always satisfies DSH `snapshotJsonValue`.
  */
 export function compactRemoteTool(tool: RemoteTool): RemoteTool {
   const out: RemoteTool = { toolCallId: tool.toolCallId };
-  if (tool.title !== undefined) out.title = typeof tool.title === 'string' ? truncateText(tool.title, 512) : tool.title;
-  if (tool.name !== undefined) out.name = tool.name;
-  if (tool.status !== undefined) out.status = tool.status;
-  if (tool.kind !== undefined) out.kind = tool.kind;
-  if (tool.rawInput !== undefined) out.rawInput = compactRawInput(tool.rawInput);
+  if (tool.title !== undefined) {
+    const title = compactJsonValue(tool.title, { maxStringChars: 512, maxDepth: 2, maxArrayItems: 8, maxObjectKeys: 8 });
+    if (title !== undefined) out.title = title as RemoteTool['title'];
+  }
+  if (tool.name !== undefined) {
+    const name = compactJsonValue(tool.name, { maxStringChars: 512, maxDepth: 2, maxArrayItems: 8, maxObjectKeys: 8 });
+    if (name !== undefined) out.name = name as RemoteTool['name'];
+  }
+  if (tool.status !== undefined) {
+    const status = compactJsonValue(tool.status, { maxStringChars: 64, maxDepth: 2, maxArrayItems: 8, maxObjectKeys: 8 });
+    if (status !== undefined) out.status = status as RemoteTool['status'];
+  }
+  if (tool.kind !== undefined) {
+    const kind = compactJsonValue(tool.kind, { maxStringChars: 64, maxDepth: 2, maxArrayItems: 8, maxObjectKeys: 8 });
+    if (kind !== undefined) out.kind = kind as RemoteTool['kind'];
+  }
+  if (tool.rawInput !== undefined) {
+    const rawInput = compactRawInput(tool.rawInput);
+    if (rawInput !== undefined) out.rawInput = rawInput;
+  }
   if (Array.isArray(tool.locations) && tool.locations.length > 0) {
-    out.locations = tool.locations.slice(0, MAX_TOOL_LOCATIONS);
+    const locations: NonNullable<RemoteTool['locations']> = [];
+    for (const location of tool.locations.slice(0, MAX_TOOL_LOCATIONS)) {
+      const normalized = compactJsonValue(location, { maxStringChars: 512, maxDepth: 3, maxArrayItems: 16, maxObjectKeys: 16 });
+      if (normalized !== undefined) locations.push(normalized as NonNullable<RemoteTool['locations']>[number]);
+    }
+    if (locations.length > 0) out.locations = locations;
   }
   const { content, hasDisplayContent } = compactContent(tool.content);
   if (content !== undefined) out.content = content;
   if (!hasDisplayContent && tool.rawOutput !== undefined) {
-    out.rawOutput = compactJsonValue(tool.rawOutput, {
+    const rawOutput = compactJsonValue(tool.rawOutput, {
       maxStringChars: MAX_TOOL_TEXT_CHARS,
       maxDepth: 4,
       maxArrayItems: 32,
       maxObjectKeys: 32,
     });
+    if (rawOutput !== undefined) out.rawOutput = rawOutput;
   }
   return out;
 }
