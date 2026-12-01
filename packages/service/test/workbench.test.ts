@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { JobLedger, type LedgerTargetSnapshot } from '../src/execution/ledger.js';
+import { JobLedger, type LedgerState, type LedgerTargetSnapshot } from '../src/execution/ledger.js';
 import { createHumanReview, decideHumanReview } from '../src/execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, PROCESS_REQUEST_TTL_MS } from '../src/execution/process-request.js';
-import { workbenchSnapshot, listWorkbenchTasks, getWorkbenchTask } from '../src/execution/workbench.js';
+import {
+  workbenchSnapshot, listWorkbenchTasks, listWorkbenchAgents, getWorkbenchTask,
+  projectWorkbenchTask, projectWorkbenchSummaries, listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource,
+} from '../src/execution/workbench.js';
+import { workbenchCases, projectWorkbenchCase, projectWorkbenchCaseList } from '../src/execution/case-view.js';
+import { openCase, projectCase, listCases, caseKey } from '../src/execution/cases.js';
 import type { PptDeliveryRun } from '../src/execution/ppt-delivery.js';
+import type { ReportReviewRun } from '../src/execution/report-review.js';
 
 function fixture() {
   const ledger = new JobLedger(undefined, () => {});
@@ -452,4 +458,146 @@ test('a task its caller stopped waiting on is listed as abnormal with the reason
   assert.deepEqual([ended.task.displayStatus, ended.counts.failed], ['completed', 0]);
   ledger.unwatch('rsi-cli', task.job.jobId, '结束后');
   assert.equal(ledger.events('rsi-cli', task.job.jobId).filter(event => event.type === 'attempt.unwatched').length, 1, 'an ended round is not marked');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-C4: on-demand scoped projections must be byte-for-byte identical to the full snapshot, and must
+// be dramatically cheaper than cloning the whole multi-megabyte ledger.
+// -------------------------------------------------------------------------------------------------
+
+/** A deliberately rich source: multi-level tree, replaces, handoff, ticket, case, run, report + process wait. */
+function richSource() {
+  const ledger = new JobLedger(undefined, () => {}), at = new Date('2026-10-22T06:00:00.000Z');
+  const author = { sourceId: ledger.sourceId };
+  openCase(ledger, { originSessionId: 'session-a', caseId: 'case-rich', goal: 'Rich case' });
+  const prepare = (originSessionId: string, targetId: string, title: string, extra: Record<string, unknown> = {}) =>
+    ledger.prepare({ originSessionId, targetSnapshot: { targetId }, input: { prompt: `do ${title}` }, title, ...extra });
+  const finish = (p: ReturnType<typeof prepare>, observation: Record<string, unknown>) => {
+    ledger.markDispatching(p.attempt.attemptId);
+    ledger.accept(p.attempt.attemptId, { taskId: `t-${p.job.jobId}`, sessionId: `s-${p.job.jobId}` }, observation as never);
+    return p;
+  };
+  const root = finish(prepare('session-a', 'delivery', 'Root', { caseId: 'case-rich' }), { executionStatus: 'input_required', phase: 'awaiting_human' });
+  const child1 = finish(prepare('session-a', 'author', 'Child1', { caseId: 'case-rich', parentJobRef: { sourceId: ledger.sourceId, jobId: root.job.jobId }, parentAttemptId: root.attempt.attemptId }),
+    { executionStatus: 'completed', resultRevision: 'r1', resultDigest: 'a'.repeat(64), resultAvailable: true, artifactLinks: ['https://example.invalid/c1.md'] });
+  const child2 = finish(prepare('session-a', 'author', 'Child2', { parentJobRef: { sourceId: ledger.sourceId, jobId: child1.job.jobId }, parentAttemptId: child1.attempt.attemptId }), { executionStatus: 'working' });
+  const child3 = finish(prepare('session-a', 'author', 'Child3', { parentJobRef: { sourceId: ledger.sourceId, jobId: child2.job.jobId }, parentAttemptId: child2.attempt.attemptId }), { executionStatus: 'working' });
+  const replaced = finish(prepare('session-a', 'author', 'Replaced', { parentJobRef: { sourceId: ledger.sourceId, jobId: root.job.jobId }, parentAttemptId: root.attempt.attemptId,
+    replacesJobRef: { sourceId: ledger.sourceId, jobId: child1.job.jobId } }), { executionStatus: 'working' });
+  const reportJob = finish(prepare('session-b', 'report', 'Report'), { executionStatus: 'completed', resultRevision: 'rep-1', resultDigest: 'b'.repeat(64), resultAvailable: true });
+
+  // A separate, fully non-terminal 3-level chain: its leaf's process request must bubble up 3 levels.
+  const bubbleRoot = finish(prepare('session-a', 'author', 'BubbleRoot'), { executionStatus: 'working' });
+  const bubbleMid = finish(prepare('session-a', 'author', 'BubbleMid', { parentJobRef: { sourceId: ledger.sourceId, jobId: bubbleRoot.job.jobId }, parentAttemptId: bubbleRoot.attempt.attemptId }), { executionStatus: 'working' });
+  const bubbleLeaf = finish(prepare('session-a', 'author', 'BubbleLeaf', { parentJobRef: { sourceId: ledger.sourceId, jobId: bubbleMid.job.jobId }, parentAttemptId: bubbleMid.attempt.attemptId }), { executionStatus: 'working' });
+
+  const request = createProcessRequest({ requestId: 'prc-rich', jobId: child3.job.jobId, attemptId: child3.attempt.attemptId, sessionId: 's-child3',
+    kind: 'permission', toolTitle: 'tool-x', toolDetail: 'tool-x' }, at);
+  const bubbleRequest = createProcessRequest({ requestId: 'prc-bubble', jobId: bubbleLeaf.job.jobId, attemptId: bubbleLeaf.attempt.attemptId, sessionId: 's-leaf',
+    kind: 'question', questions: [{ id: '0', question: 'pick', options: [{ label: 'A' }] }] }, at);
+  const review = createHumanReview({ jobId: root.job.jobId, attemptId: root.attempt.attemptId, stage: 'summary', authorJobId: child1.job.jobId, authorAttemptId: child1.attempt.attemptId,
+    authorSessionId: 's-child1', title: 'Root', reviewerId: 'owner', revision: 'r1', digest: 'a'.repeat(64),
+    preview: { title: 'Root', slides: [{ title: 'Page 0', message: 'Fact', body: ['Body'], visual: 'Diagram', sources: ['README.md:1'], facts: ['Fact'], notes: '' }] } }, at.toISOString());
+  const run = { jobId: root.job.jobId, attemptId: root.attempt.attemptId, phase: 'awaiting_human', stage: 'summary', executionStatus: 'input_required', sourceId: ledger.sourceId,
+    revision: 1, policy: { requireHumanReview: true }, metrics: { elapsedMs: 5 }, updatedAt: at.toISOString(),
+    children: [{ purpose: 'project_script', revision: 1, targetId: 'author', child: { jobId: child1.job.jobId, attemptId: child1.attempt.attemptId, executionStatus: 'completed' } }],
+    artifactHistory: [{ revision: 1, validation: { artifactDigest: 'd'.repeat(64), artifacts: [{ url: 'https://example.invalid/run.md' }] } }] } as unknown as PptDeliveryRun;
+  const reportRun = { jobId: reportJob.job.jobId, attemptId: reportJob.attempt.attemptId, humanReviews: [], child: { jobId: child1.job.jobId, attemptId: child1.attempt.attemptId },
+    stage: 'research', phase: '', resultSummary: '临时智能体正在分析项目。', updatedAt: at.toISOString() } as unknown as ReportReviewRun;
+
+  const state = ledger.snapshot();
+  state.tickets = { [child1.job.jobId]: { status: 'open', round: 1, selfChecks: [{ state: 'pass' }], items: [{ severity: 'must', state: 'open', crossCheck: true }],
+    proposals: [{ id: 'p1', state: 'open' }], roleId: 'role-x', caseId: 'case-rich' } as never };
+  state.handoffs = [{ handoffId: 'h1', caseId: 'case-rich', fromJobId: root.job.jobId, fromAttemptId: root.attempt.attemptId, toTargetId: 'next',
+    purpose: 'independent_review', status: 'proposed', artifactRevision: 'r1', artifactDigest: 'a'.repeat(64), reason: 'next', createdAt: at.toISOString(), updatedAt: at.toISOString() }];
+  state.conventions = [{ conventionId: 'conv1', originSessionId: 'session-a', caseId: 'case-rich', toTargetId: 'next', toPurpose: 'independent_review',
+    when: 'acceptance_accepted', requireHuman: true, recordedAt: at.toISOString() }];
+  state.artifactSpaces = [{ originSessionId: 'session-a', caseId: 'case-rich', root: '/tmp/shared' } as never];
+  const source = { ledger: state, runs: [run], reviews: [review], reportRuns: [reportRun], processRequests: [request, bubbleRequest],
+    actorId: 'owner', allowedOrigins: ['session-a', 'session-b'], now: at.getTime() + 60_000 };
+  return { source, root, child1, child2, child3, replaced, reportJob, bubbleRoot };
+}
+
+test('PR-C4: projectWorkbenchTask / listWorkbench*FromSource / case projectors are 100% deep-equal to the full snapshot', () => {
+  const { source, bubbleRoot } = richSource();
+  const before = structuredClone(source);
+  const snapshot = workbenchSnapshot(source);
+  const jobIds = snapshot.tasks.map(task => task.jobId);
+  assert.equal(jobIds.length, 9, 'every visible job is projected');
+
+  for (const jobId of jobIds) {
+    assert.deepEqual(projectWorkbenchTask(source, jobId), getWorkbenchTask(snapshot, jobId), `task detail equivalence: ${jobId}`);
+  }
+  // 3+ level bubble: the process wait on the leaf must surface on the root exactly as the snapshot shows.
+  assert.equal(projectWorkbenchTask(source, bubbleRoot.job.jobId).pendingProcessRequestId, 'prc-bubble');
+  assert.throws(() => projectWorkbenchTask(source, 'does-not-exist'), /authorized scope/);
+  assert.throws(() => getWorkbenchTask(snapshot, 'does-not-exist'), /authorized scope/);
+
+  for (const filter of ['all', 'pending', 'working', 'failed'] as const) {
+    assert.deepEqual(listWorkbenchTasksFromSource(source, { filter }), listWorkbenchTasks(workbenchSnapshot(source), { filter }), `list equivalence: ${filter}`);
+  }
+  const catalog = { drafts: [], releases: [] }, residents = [{ targetId: 'r1', name: 'Resident', roleId: 'role-x' }];
+  assert.deepEqual(listWorkbenchAgentsFromSource(source, catalog, residents), listWorkbenchAgents(workbenchSnapshot(source), catalog, residents));
+
+  const cases = workbenchCases(source, workbenchSnapshot(source));
+  assert.deepEqual(projectWorkbenchCaseList(source), cases.list);
+  assert.deepEqual(projectWorkbenchCase(source, 'case-rich', 'session-a'), cases.details[caseKey('session-a', 'case-rich')]);
+  assert.throws(() => projectWorkbenchCase(source, 'missing-case'), /authorized scope/);
+
+  // Summaries alone are complete (bubbling + report overrides) and independent of a detail build.
+  assert.deepEqual(projectWorkbenchSummaries(source), workbenchSnapshot(source).tasks);
+  assert.deepEqual(source, before, 'no projection mutates the source');
+});
+
+test('PR-C4: case projections read the live hot state without whole-ledger clones and never expose internal references', () => {
+  const ledger = new JobLedger(undefined, () => {});
+  openCase(ledger, { originSessionId: 'root', caseId: 'case-opened', goal: 'Opened goal' });
+  ledger.prepare({ originSessionId: 'root', targetSnapshot: { targetId: 'x' }, input: {}, title: 'Legacy A', caseId: 'legacy-case' });
+  ledger.prepare({ originSessionId: 'root', targetSnapshot: { targetId: 'x' }, input: {}, title: 'Legacy B', caseId: 'legacy-case' });
+  ledger.prepare({ originSessionId: 'other', targetSnapshot: { targetId: 'x' }, input: {}, title: 'Other', caseId: 'legacy-case' });
+
+  const all = listCases(ledger);
+  assert.equal(all.filter(item => item.caseId === 'legacy-case' && item.originSessionId === 'root').length, 1, 'one projection per (origin, case)');
+  const legacy = projectCase(ledger, 'root', 'legacy-case');
+  assert.equal(legacy?.legacy, true);
+  assert.equal(legacy?.originSessionId, 'root');
+  assert.equal(projectCase(ledger, 'root', 'nothing'), undefined);
+  assert.equal(listCases(ledger, 'root').every(item => item.originSessionId === 'root'), true, 'a scoped list never leaks another origin');
+
+  const opened = all.find(item => item.caseId === 'case-opened')!;
+  opened.goal = 'tampered';
+  assert.equal(listCases(ledger).find(item => item.caseId === 'case-opened')?.goal, 'Opened goal', 'returned records are detached copies');
+  const liveJobs = ledger.readonlyState().jobs;
+  projectCase(ledger, 'root', 'legacy-case'); listCases(ledger);
+  assert.equal(ledger.readonlyState().jobs, liveJobs, 'reads never replace the live jobs map');
+});
+
+test('PR-C4: on-demand task/list projections are significantly faster than a full workbench snapshot (500 jobs / 5,000 events)', () => {
+  function bigState(): LedgerState {
+    const state: LedgerState = { version: 1, sourceId: 'bench', jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1, acceptances: {} };
+    const iso = new Date().toISOString();
+    for (let index = 0; index < 500; index += 1) {
+      const jobId = `job-${index}`, attemptId = `att-${index}`;
+      state.jobs[jobId] = { sourceId: 'bench', jobId, originSessionId: 'origin', accessScopeRef: 'origin', originKind: 'session', originRef: 'origin',
+        targetId: 'target-x', currentAttemptId: attemptId, executionStatus: 'working', inFlightAttemptIds: [attemptId], unresolvedAttemptIds: [],
+        jobVersion: 1, createdAt: iso, updatedAt: iso, provenance: 'native' };
+      state.attempts[attemptId] = { attemptId, jobId, operation: 'submit', requestDigest: '', targetId: 'target-x', provider: 'a2a',
+        targetSnapshot: { targetId: 'target-x' }, input: { index }, submissionStatus: 'accepted', executionStatus: 'working',
+        stale: false, createdAt: iso, updatedAt: iso };
+      for (let eventIndex = 0; eventIndex < 10; eventIndex += 1) {
+        state.events.push({ eventId: `${jobId}-e${eventIndex}`, sourceId: 'bench', sequence: state.nextSequence++, jobId, attemptId,
+          jobVersion: 1, type: 'seed', observedAt: iso });
+      }
+    }
+    return state;
+  }
+  const source = { ledger: bigState(), runs: [], reviews: [], actorId: 'owner', now: 1_000 } as const;
+  const bestMs = (fn: () => void, runs: number): number => { let min = Infinity; for (let i = 0; i < runs; i += 1) { const t = performance.now(); fn(); min = Math.min(min, performance.now() - t); } return min; };
+  const singleMs = bestMs(() => projectWorkbenchTask(source, 'job-0'), 5);
+  const listMs = bestMs(() => listWorkbenchTasksFromSource(source), 5);
+  const snapshotMs = bestMs(() => workbenchSnapshot(source), 3);
+  const summary = `500 jobs/5000 events — projectWorkbenchTask ${singleMs.toFixed(2)}ms, listWorkbenchTasksFromSource ${listMs.toFixed(2)}ms, workbenchSnapshot ${snapshotMs.toFixed(2)}ms`;
+  console.log(`[benchmark] ${summary}`);
+  assert.ok(snapshotMs > singleMs, `single task projection must be faster than the full snapshot (${summary})`);
+  assert.ok(snapshotMs > listMs, `list projection must be faster than the full snapshot (${summary})`);
 });

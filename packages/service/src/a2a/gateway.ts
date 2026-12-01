@@ -47,8 +47,8 @@ import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
-import { workbenchSnapshot, listWorkbenchTasks, listWorkbenchAgents, getWorkbenchTask, type WorkbenchListQuery } from '../execution/workbench.js';
-import { workbenchCases, getWorkbenchCase } from '../execution/case-view.js';
+import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, type WorkbenchListQuery } from '../execution/workbench.js';
+import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
 import { AgentRegistry, AgentRegistryError, readDevelopment, type DevelopmentAdmission } from '../execution/agent-registry.js';
@@ -85,14 +85,15 @@ const endpoint = z.string().url().refine(value => {
 const configSchema = z.object({
   stateDirectory: string,
   /**
-   * Storage engine for the gateway state. Defaults to the existing JSON files so behavior is unchanged.
-   * Since PR-C2 the 'sqlite' option wires the `SessionDelivery` durable queues to their own
-   * `session-delivery.sqlite` (pilot): it is *not* written back to `session-delivery.json`, so
-   * switching back to 'json' resumes from the pre-pilot `session-delivery.json` snapshot. `JobLedger`
-   * and the rest of the gateway main state still live in JSON until PR-C3 unifies them into
-   * `gateway.sqlite` and ships the `export-json` rollback path.
+   * Storage engine for the gateway state. Since PR-C4 the default is the unified `gateway.sqlite`
+   * (the `'sqlite'` backend): one database holds the gateway wrapper state, the {@link JobLedger} hot
+   * state and the `SessionDelivery` queues, and a one-time import migrates an existing JSON state
+   * directory (which is left byte-for-byte read-only). The historical JSON files remain a first-class
+   * option: `storageBackend: 'json'` (or the `A2A_GATEWAY_STORAGE=json` env override) is the escape
+   * hatch / rollback path and behaves exactly as before. `a2a storage export-json` reconstructs those
+   * files from a database. Selecting `'json'` never loads `node:sqlite` (no `ExperimentalWarning`).
    */
-  storageBackend: z.enum(['json', 'sqlite']).default('json'),
+  storageBackend: z.enum(['json', 'sqlite']).default('sqlite'),
   port: z.number().int().min(0).max(65535).default(36814),
   remotes: z.record(string, z.object({ url: endpoint, token: string }).strict()),
   callback: z.object({ host: string, port: z.number().int().min(0).max(65535), url: endpoint, token: string }).strict().optional(),
@@ -441,7 +442,7 @@ export class RemoteAgentGateway {
     this.archivedRequestsFile = path.join(this.config.stateDirectory, 'gateway-archived-requests.json');
     this.snapshots = new SnapshotStore(path.join(this.config.stateDirectory, 'handoff-snapshots'));
     // Resolve the effective backend: an explicit config value wins; otherwise an A2A_GATEWAY_STORAGE
-    // environment override may select 'json' | 'sqlite'. The default is and stays 'json'.
+    // environment override may select 'json' | 'sqlite'. The default (no explicit value, no env) is 'sqlite'.
     const explicitBackend = (input as { storageBackend?: unknown }).storageBackend;
     const envBackend = process.env.A2A_GATEWAY_STORAGE;
     const storageKind = explicitBackend === undefined && (envBackend === 'json' || envBackend === 'sqlite')
@@ -455,8 +456,8 @@ export class RemoteAgentGateway {
       this.initialLedgerState = loaded.ledger;
     } catch (error) { this.storage.close(); this.lease.close(); throw error; }
     try {
-      // Default backend stays 'json'; the SQLite store is only loaded when explicitly configured, so
-      // ordinary gateways never touch node:sqlite. In SQLite mode SessionDelivery shares gateway.sqlite.
+      // Default backend is 'sqlite'; the JSON store is only used when explicitly configured (or via the
+      // A2A_GATEWAY_STORAGE=json escape hatch). In SQLite mode SessionDelivery shares gateway.sqlite.
       this.sessions = this.storage.kind === 'sqlite'
         ? new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: 'sqlite', db: this.storage.db! })
         : new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: 'json' });
@@ -2305,6 +2306,10 @@ export class RemoteAgentGateway {
       agentPreset: typeof target?.agentPreset === 'string' ? target.agentPreset : fields.agentPreset };
     this.state.jobs.push(job);
     this.update(job, task);
+    // Persist the wrapper job row. In SQLite mode the ledger delta is written by the backend and does not
+    // route through save(), so without this a newly accepted job would never reach `a2a_jobs` and a restart
+    // could not find it. In JSON mode this is a harmless coalesced no-op folded into the ledger write.
+    this.save();
     return job;
   }
   private update(job: Job, task: Task): void {
@@ -2901,9 +2906,6 @@ export class RemoteAgentGateway {
     return { ledger: this.ledger.readonlyState(), runs, reportRuns, reviews: [...runs.flatMap(run => run.humanReviews ?? []), ...reportRuns.flatMap(run => run.humanReviews)],
       processRequests: this.state.processRequests ?? [], actorId: config.reviewerId, ...(config.allowedOrigins ? { allowedOrigins: config.allowedOrigins } : {}) };
   }
-  private workbenchProjection() {
-    return workbenchSnapshot(this.workbenchSource());
-  }
   private workbench<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.workbenchQueue.then(operation);
     this.workbenchQueue = run.then(() => {}, () => {});
@@ -2923,7 +2925,7 @@ export class RemoteAgentGateway {
     // A process request (open/answer/expire) is a strong-persistence approval fact: land it before returning.
     this.flush();
   }
-  workbenchList(query: WorkbenchListQuery = {}) { return listWorkbenchTasks(this.workbenchProjection(), query); }
+  workbenchList(query: WorkbenchListQuery = {}) { return listWorkbenchTasksFromSource(this.workbenchSource(), query); }
   /** Cross-task summary of pending process requests, open ticket proposals and active tickets. */
   pendingApprovals(input: { originSessionId?: string; jobId?: string; includeResolved?: boolean; limit?: number } = {}) {
     const now = Date.now();
@@ -3005,17 +3007,14 @@ export class RemoteAgentGateway {
   }
   /** One thing is the first screen of the workbench: the cases this scope can see. */
   workbenchCaseList(query: { limit?: number; offset?: number } = {}) {
-    const { list } = workbenchCases(this.workbenchSource(), this.workbenchProjection());
+    const list = projectWorkbenchCaseList(this.workbenchSource());
     const offset = Math.max(0, Math.trunc(query.offset ?? 0)), limit = Math.min(200, Math.max(1, Math.trunc(query.limit ?? 50)));
     return { ...list, items: list.items.slice(offset, offset + limit), offset, limit,
       origins: [...new Set(list.items.map(item => item.originSessionId))], reviewers: this.gateReviewers() };
   }
-  private workbenchCaseDetails() { return workbenchCases(this.workbenchSource(), this.workbenchProjection()).details; }
   /** One case, in the scope this page may see. */
   workbenchCase(caseId: string, originSessionId?: string) {
-    const details = this.workbenchCaseDetails();
-    const found = Object.values(details).find(item => item.caseId === caseId && (!originSessionId || item.originSessionId === originSessionId));
-    if (!found) throw new Error('Case not found in authorized scope');
+    const found = projectWorkbenchCase(this.workbenchSource(), caseId, originSessionId);
     return { ...structuredClone(found), reviewers: this.gateReviewers() };
   }
   /** Open a thing from the page. The page's reviewer is its creator. */
@@ -3115,7 +3114,7 @@ export class RemoteAgentGateway {
       ...(target.lifecycle ? { lifecycle: target.lifecycle } : {}) }));
     const connections = this.targets.listConnections().filter(connection => connection.enabled && connection.provider === 'a2a')
       .map(connection => ({ connectionId: connection.connectionId, remote: connection.remote }));
-    return { ...listWorkbenchAgents(this.workbenchProjection(), this.agents.snapshot(), residents), connections };
+    return { ...listWorkbenchAgentsFromSource(this.workbenchSource(), this.agents.snapshot(), residents), connections };
   }
   /**
    * Register every agents/*.md under a directory as a developing draft with its own path-agent target: cwd and preset
@@ -3222,7 +3221,7 @@ export class RemoteAgentGateway {
       return { ticket, task: this.workbenchTask(jobId) };
     });
   }
-  workbenchTask(jobId: string) { return getWorkbenchTask(this.workbenchProjection(), jobId); }
+  workbenchTask(jobId: string) { return projectWorkbenchTask(this.workbenchSource(), jobId); }
   /** Read-only transcript from the stored A2A history of the job's attempts; the same scope check as the task detail. */
   workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {
     this.workbenchTask(jobId);

@@ -309,7 +309,7 @@ test('an empty correlation object is normalised to absent instead of being persi
   const root = await mkdtemp(join(tmpdir(), 'stage1-empty-correlation-'));
   const host = await recordingSessionHost(t);
   const gateway = new RemoteAgentGateway({
-    stateDirectory: root, port: 0, remotes: {}, pollIntervalMs: 60_000,
+    stateDirectory: root, port: 0, storageBackend: 'json', remotes: {}, pollIntervalMs: 60_000,
     sessionHosts: { dsh: sessionHostSchema.parse({ kind: 'dsh', url: host.url, timeoutMs: 2_000 }) },
   });
   t.after(() => gateway.close());
@@ -378,7 +378,7 @@ test('session_message_send carries correlation to the DSH envelope, keeps it on 
   const root = await mkdtemp(join(tmpdir(), 'stage1-correlation-'));
   const host = await recordingSessionHost(t);
   const config: A2AGatewayConfig = {
-    stateDirectory: root, port: 0, remotes: {}, pollIntervalMs: 60_000,
+    stateDirectory: root, port: 0, storageBackend: 'json', remotes: {}, pollIntervalMs: 60_000,
     sessionHosts: { dsh: sessionHostSchema.parse({ kind: 'dsh', url: host.url, timeoutMs: 2_000 }) },
   };
   const gateway = new RemoteAgentGateway(config);

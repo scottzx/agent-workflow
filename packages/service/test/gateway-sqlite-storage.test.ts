@@ -401,20 +401,57 @@ test('7: a sqlite run (hot + archived jobs + session queue) exports to JSON and 
 });
 
 // =================================================================================================
-// 8. Default 'json' keeps stderr clean (no ExperimentalWarning / node:sqlite load)
+// 8. JSON escape hatch keeps stderr clean (no ExperimentalWarning / node:sqlite load)
 // =================================================================================================
-test('8: the default json backend constructs and closes with an empty stderr (never loads node:sqlite)', async t => {
+test('8: storageBackend json (and A2A_GATEWAY_STORAGE=json) construct and close with an empty stderr (never loads node:sqlite)', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'gw-json-clean-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const here = fileURLToPath(import.meta.url);
   const gatewaySource = pathToFileURL(join(here, '..', '..', 'src', 'a2a', 'gateway.ts')).href;
-  const script = join(dir, 'probe.mjs');
-  writeFileSync(script, `const { RemoteAgentGateway } = await import(${JSON.stringify(gatewaySource)});\n` +
-    `const gw = new RemoteAgentGateway({ stateDirectory: ${JSON.stringify(join(dir, 'state'))}, remotes: {} });\n` +
-    `await gw.close();\n`, 'utf8');
-  const { stderr } = await execFileAsync(process.execPath, ['--import', 'tsx', script], { cwd: join(here, '..', '..') });
-  assert.equal(stderr.trim(), '', `default json backend must not write to stderr, got: ${stderr}`);
-  assert.ok(!/ExperimentalWarning/.test(stderr));
+  const runProbe = async (stateDir: string, body: string, env: NodeJS.ProcessEnv): Promise<string> => {
+    const script = join(dir, `probe-${Math.random().toString(36).slice(2)}.mjs`);
+    writeFileSync(script, `const { RemoteAgentGateway } = await import(${JSON.stringify(gatewaySource)});\n` +
+      `const gw = new RemoteAgentGateway(${body});\nawait gw.close();\n`, 'utf8');
+    const { stderr } = await execFileAsync(process.execPath, ['--import', 'tsx', script], { cwd: join(here, '..', '..'), env });
+    void stateDir;
+    return stderr;
+  };
+  const explicit = await runProbe(join(dir, 'state-explicit'),
+    `{ stateDirectory: ${JSON.stringify(join(dir, 'state-explicit'))}, remotes: {}, storageBackend: 'json' }`, process.env);
+  assert.equal(explicit.trim(), '', `explicit json backend must not write to stderr, got: ${explicit}`);
+  assert.ok(!/ExperimentalWarning/.test(explicit));
+  const viaEnv = await runProbe(join(dir, 'state-env'),
+    `{ stateDirectory: ${JSON.stringify(join(dir, 'state-env'))}, remotes: {} }`, { ...process.env, A2A_GATEWAY_STORAGE: 'json' });
+  assert.equal(viaEnv.trim(), '', `A2A_GATEWAY_STORAGE=json must not write to stderr, got: ${viaEnv}`);
+  assert.ok(!/ExperimentalWarning/.test(viaEnv));
+});
+
+// =================================================================================================
+// 8b. Default backend is 'sqlite' (gateway.sqlite, no gateway.json); A2A_GATEWAY_STORAGE=json rolls back
+// =================================================================================================
+test('8b: without storageBackend the gateway defaults to sqlite, and A2A_GATEWAY_STORAGE=json overrides it back to JSON', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gw-default-sqlite-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const defDir = join(dir, 'default');
+  const gateway = new RemoteAgentGateway({ stateDirectory: defDir, remotes: {} });
+  try { assert.equal((gateway as any).storage.kind, 'sqlite', 'no storageBackend resolves to sqlite'); }
+  finally { await gateway.close(); }
+  assert.ok(existsSync(stateDbPath(defDir)), 'the default backend creates gateway.sqlite');
+  assert.ok(!existsSync(join(defDir, 'gateway.json')), 'the default backend does not write gateway.json');
+
+  const overrideDir = join(dir, 'override-to-json');
+  const previous = process.env.A2A_GATEWAY_STORAGE;
+  process.env.A2A_GATEWAY_STORAGE = 'json';
+  try {
+    const jsonGateway = new RemoteAgentGateway({ stateDirectory: overrideDir, remotes: {} });
+    try { assert.equal((jsonGateway as any).storage.kind, 'json', 'A2A_GATEWAY_STORAGE=json wins over the sqlite default'); }
+    finally { await jsonGateway.close(); }
+  } finally {
+    if (previous === undefined) delete process.env.A2A_GATEWAY_STORAGE; else process.env.A2A_GATEWAY_STORAGE = previous;
+  }
+  assert.ok(existsSync(join(overrideDir, 'gateway.json')), 'the JSON override writes gateway.json');
+  assert.ok(!existsSync(stateDbPath(overrideDir)), 'the JSON override creates no sqlite database');
 });
 
 // =================================================================================================

@@ -309,13 +309,16 @@ function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: reado
     ...(job.initiatedBy ? { initiatedBy: job.initiatedBy } : {}), ...(ticketSummary ? { ticketSummary } : {}),
     ...(backendTaskId ? { backendTaskId } : {}), ...(backendSessionId ? { backendSessionId } : {}) };
 }
-function bubbleProcessWait(summaries: Map<string, AcpTaskSummary>): void {
+function bubbleProcessWait(summaries: Map<string, AcpTaskSummary>, childrenByParent: Map<string, LedgerJob[]>): void {
   const tasks = [...summaries.values()];
   for (let depth = 0; depth < 5; depth++) {
     let changed = false;
     for (const task of tasks) {
       if (task.pendingReviewId || task.pendingProcessRequestId || terminal.has(task.executionStatus)) continue;
-      const child = tasks.filter(item => item.parentJobRef?.jobId === task.jobId && item.pendingProcessRequestId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      const child = (childrenByParent.get(task.jobId) ?? [])
+        .map(item => summaries.get(item.jobId))
+        .filter((item): item is AcpTaskSummary => Boolean(item?.pendingProcessRequestId))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
       if (!child?.pendingProcessRequestId) continue;
       task.pendingProcessRequestId = child.pendingProcessRequestId;
       if (!['awaiting_human', 'resuming', 'changes_requested'].includes(task.displayStatus)) {
@@ -328,80 +331,193 @@ function bubbleProcessWait(summaries: Map<string, AcpTaskSummary>): void {
   }
 }
 
-export function workbenchSnapshot(source: WorkbenchSource): WorkbenchSnapshot {
-  const { ledger, actorId } = source, allowed = source.allowedOrigins ? new Set(source.allowedOrigins) : undefined;
+// -------------------------------------------------------------------------------------------------
+// One-shot linear indexes over a WorkbenchSource.
+//
+// Every projection below snapshots the source ONCE into O(1)/O(1)-amortised lookups, so a page read
+// is O(J + A + E) instead of the old O(J×(A+E)) + O(J²) quadratic scans. Nothing here mutates the
+// ledger state or hands a caller a reference into it.
+// -------------------------------------------------------------------------------------------------
+export interface WorkbenchIndex {
+  jobs: LedgerJob[];
+  jobsById: Map<string, LedgerJob>;
+  visible: Set<string>;
+  runsByJobAttempt: Map<string, PptDeliveryRun>;
+  runAttempts: Set<string>;
+  attemptsByJob: Map<string, LedgerAttempt[]>;
+  eventsByJob: Map<string, LedgerEvent[]>;
+  childrenByParent: Map<string, LedgerJob[]>;
+  handoffsByFromJob: Map<string, Handoff[]>;
+  reviewsByJob: Map<string, HumanReviewRequest[]>;
+  reviewsByAuthorJob: Map<string, HumanReviewRequest[]>;
+  reviewOrder: Map<HumanReviewRequest, number>;
+  processRequestsByJob: Map<string, ProcessRequest[]>;
+  reportRunsByJobAttempt: Map<string, ReportReviewRun>;
+}
+function attemptKey(jobId: string, attemptId: string): string { return `${jobId}\u0000${attemptId}`; }
+function pushInto<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value); else map.set(key, [value]);
+}
+/** Snapshot the ledger, runs, reviews, requests and report runs into linear indexes exactly once. */
+export function indexWorkbenchSource(source: WorkbenchSource): WorkbenchIndex {
+  const { ledger } = source;
+  const allowed = source.allowedOrigins ? new Set(source.allowedOrigins) : undefined;
   const jobs = Object.values(ledger.jobs).filter(job => !allowed || allowed.has(job.originSessionId));
-  const visible = new Set(jobs.map(job => job.jobId)), runFor = (job: LedgerJob) => source.runs.find(run => run.jobId === job.jobId && run.attemptId === job.currentAttemptId);
-  const now = source.now ?? Date.now();
-  const summaries = new Map(jobs.map(job => [job.jobId, summary(job, runFor(job), source.reviews, ledger, actorId, source.processRequests ?? [], now)]));
-  bubbleProcessWait(summaries);
-  const details: Record<string, AcpTaskDetail> = {};
-  for (const job of jobs) {
-    const run = runFor(job), ownReviews = source.reviews.filter(r => r.jobId === job.jobId || r.authorJobId === job.jobId && visible.has(r.jobId));
-    const ancestors: AcpTaskSummary[] = [], visited = new Set([job.jobId]); let parent = job.parentJobRef;
-    while (parent?.sourceId === ledger.sourceId && visible.has(parent.jobId) && !visited.has(parent.jobId)) {
-      visited.add(parent.jobId); ancestors.unshift(summaries.get(parent.jobId)!); parent = ledger.jobs[parent.jobId]?.parentJobRef;
-    }
-    const children = jobs.filter(child => child.parentJobRef?.sourceId === ledger.sourceId && child.parentJobRef.jobId === job.jobId).map(child => summaries.get(child.jobId)!);
-    const dependencies: WorkbenchDependency[] = children.map(child => ({ from: job.jobId, to: child.jobId, kind: 'parent', label: '子任务', parentAttemptId: child.parentAttemptId }));
-    if (job.parentJobRef?.sourceId === ledger.sourceId && visible.has(job.parentJobRef.jobId)) dependencies.unshift({ from: job.parentJobRef.jobId, to: job.jobId, kind: 'parent', label: '子任务', parentAttemptId: job.parentAttemptId });
-    for (const related of jobs.filter(item => item.jobId === job.jobId || item.parentJobRef?.jobId === job.jobId)) {
-      if (related.replacesJobRef?.sourceId === ledger.sourceId && visible.has(related.replacesJobRef.jobId)) dependencies.push({ from: related.replacesJobRef.jobId, to: related.jobId, kind: 'replaces', label: '接替执行' });
-    }
-    // Parent refs are not handoff order. A handoff edge exists only after one was proposed, accepted or taken.
-    for (const handoff of (ledger.handoffs ?? []).filter(item => item.fromJobId === job.jobId && item.status !== 'rejected')) {
-      const taken = handoff.status === 'taken' && handoff.childJobId && visible.has(handoff.childJobId);
-      dependencies.push({ from: job.jobId, ...(taken ? { to: handoff.childJobId } : {}), kind: 'handoff',
-        label: handoff.status === 'taken' ? '已交接' : handoff.status === 'accepted' ? '待开下一单' : '提议交接',
-        handoffId: handoff.handoffId, status: handoff.status });
-    }
-    const next = legalNextForJob(ledger, job);
-    // Only this explicit domain workflow supplies its own stage ordering. Parent refs alone never imply dependencies.
-    if (run) {
-      const last = (purpose: string) => [...run.children].reverse().find(item => item.purpose === purpose)?.child.jobId;
-      const chain = [last('project_script'), last('ppt_production'), last('independent_review')].filter((id): id is string => Boolean(id && visible.has(id)));
-      for (let index = 1; index < chain.length; index++) dependencies.push({ from: chain[index - 1]!, to: chain[index]!, kind: 'depends_on', label: '阶段依赖' });
-    }
-    const artifacts: AcpTaskDetail['artifacts'] = [];
-    for (const item of [...(run?.artifactHistory ?? []), ...(run?.validation ? [{ revision: run.revision, validation: run.validation }] : [])]) {
-      if (!artifacts.some(a => a.revision === `revision-${item.revision}` && a.digest === item.validation.artifactDigest)) artifacts.push({ revision: `revision-${item.revision}`, digest: item.validation.artifactDigest, artifacts: item.validation.artifacts.map(safeArtifact).filter(a => a !== undefined) });
-    }
-    const attempts = Object.values(ledger.attempts).filter(attempt => attempt.jobId === job.jobId)
-      .map(attempt => attemptView(attempt, source.runs.some(item => item.jobId === job.jobId && item.attemptId === attempt.attemptId)));
-    if (!run) for (const attempt of attempts) {
-      const pathOnly = (attempt.result?.resultArtifacts ?? []).filter(item => !(item as { url?: string }).url);
-      const links = [...(attempt.result?.artifactLinks ?? []), ...pathOnly];
-      if (links.length) artifacts.push({ revision: attempt.result!.resultRevision ?? attempt.attemptId, digest: attempt.result!.resultDigest, artifacts: links });
-    }
-    const humanEvents: LedgerEvent[] = ownReviews.flatMap(review => review.history.map((decision, index) => ({ eventId: decision.decisionId, sourceId: ledger.sourceId, sequence: -(index + 1), jobId: review.jobId,
-      attemptId: review.attemptId, jobVersion: 0, type: `human_review.${decision.action}`, observedAt: decision.at,
-      data: { reviewId: review.reviewId, revision: review.revision, actor: decision.actor, ...(decision.note ? { note: decision.note } : {}) } })));
-    const asked = Object.values(ledger.attempts).filter(attempt => attempt.jobId === job.jobId)
-      .sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? ''))[0]?.input as { prompt?: unknown } | undefined;
-    const description = typeof asked?.prompt === 'string' && asked.prompt.trim() ? asked.prompt.slice(0, 20_000) : undefined;
-    const ticket = ledger.tickets?.[job.jobId];
-    const workflowRun = workflowRunOf(ticket);
-    details[job.jobId] = { ...summaries.get(job.jobId)!, ...(description ? { description } : {}), attempts, children, ancestors, ...(next.length ? { legalNext: next } : {}), progress: progress(job, run, source.reviews, ledger.attempts[job.currentAttemptId], source.now ?? Date.now()),
-      ...(ticket ? { ticket: structuredClone(ticket) } : {}), ...(workflowRun ? { workflowRun } : {}),
-      processRequests: (source.processRequests ?? []).filter(request => request.jobId === job.jobId || children.some(child => child.jobId === request.jobId)).map(request => {
-        const projected = projectProcessRequest(request, now);
-        const owner = ledger.jobs[request.jobId];
-        return { ...projected, canAnswer: projected.status === 'pending' && owner?.currentAttemptId === request.attemptId && !terminal.has(owner.executionStatus) };
-      }),
-      reviews: ownReviews.map(review => {
-        const ownerRun = source.runs.find(item => item.jobId === review.jobId && item.attemptId === review.attemptId);
-        const resumeError = review.resume?.status === 'pending' ? ownerRun?.diagnostics?.findLast(item => item.startsWith('Human continuation deferred:')) : undefined;
-        return { ...structuredClone(review), canReview: review.status === 'pending' && review.reviewerId === actorId && ledger.jobs[review.jobId]?.currentAttemptId === review.attemptId && !terminal.has(ledger.jobs[review.jobId]!.executionStatus)
-          && !ownerRun?.cancellationRequestedAt && (!ownerRun || !terminal.has(ownerRun.executionStatus))
-          && latestReview(source.reviews, ledger.jobs[review.jobId]!)?.reviewId === review.reviewId,
-          ...(review.resume ? { resumeStatus: review.resume.status } : {}), ...(resumeError ? { resumeError: resumeError.slice('Human continuation deferred:'.length).trim() } : {}) };
-      }),
-      events: [...ledger.events.filter(event => event.jobId === job.jobId).map(eventView), ...humanEvents].sort((a, b) => a.observedAt.localeCompare(b.observedAt)), dependencies, artifacts };
+  const jobsById = new Map(jobs.map(job => [job.jobId, job]));
+  const visible = new Set(jobs.map(job => job.jobId));
+  const runsByJobAttempt = new Map<string, PptDeliveryRun>();
+  const runAttempts = new Set<string>();
+  for (const run of source.runs) {
+    const key = attemptKey(run.jobId, run.attemptId);
+    if (!runsByJobAttempt.has(key)) runsByJobAttempt.set(key, run);
+    runAttempts.add(key);
   }
+  const attemptsByJob = new Map<string, LedgerAttempt[]>();
+  for (const attempt of Object.values(ledger.attempts)) pushInto(attemptsByJob, attempt.jobId, attempt);
+  const eventsByJob = new Map<string, LedgerEvent[]>();
+  for (const event of ledger.events) pushInto(eventsByJob, event.jobId, event);
+  const childrenByParent = new Map<string, LedgerJob[]>();
+  for (const job of jobs) if (job.parentJobRef?.jobId) pushInto(childrenByParent, job.parentJobRef.jobId, job);
+  const handoffsByFromJob = new Map<string, Handoff[]>();
+  for (const handoff of ledger.handoffs ?? []) pushInto(handoffsByFromJob, handoff.fromJobId, handoff);
+  const reviewsByJob = new Map<string, HumanReviewRequest[]>();
+  const reviewsByAuthorJob = new Map<string, HumanReviewRequest[]>();
+  const reviewOrder = new Map<HumanReviewRequest, number>();
+  source.reviews.forEach((review, order) => {
+    reviewOrder.set(review, order);
+    pushInto(reviewsByJob, review.jobId, review);
+    if (review.authorJobId) pushInto(reviewsByAuthorJob, review.authorJobId, review);
+  });
+  const processRequestsByJob = new Map<string, ProcessRequest[]>();
+  for (const request of source.processRequests ?? []) pushInto(processRequestsByJob, request.jobId, request);
+  const reportRunsByJobAttempt = new Map<string, ReportReviewRun>();
   for (const report of source.reportRuns ?? []) {
-    const detail = details[report.jobId], task = summaries.get(report.jobId);
-    if (!detail || !task || detail.currentAttemptId !== report.attemptId) continue;
-    delete task.canContinue; delete detail.canContinue; delete task.canAccept; delete detail.canAccept;
+    const key = attemptKey(report.jobId, report.attemptId);
+    if (!reportRunsByJobAttempt.has(key)) reportRunsByJobAttempt.set(key, report);
+  }
+  return { jobs, jobsById, visible, runsByJobAttempt, runAttempts, attemptsByJob, eventsByJob, childrenByParent,
+    handoffsByFromJob, reviewsByJob, reviewsByAuthorJob, reviewOrder, processRequestsByJob, reportRunsByJobAttempt };
+}
+/** Reviews this job owns directly or authored for a visible child, in the original source order. */
+function ownReviewsFor(index: WorkbenchIndex, jobId: string, visible: ReadonlySet<string>): HumanReviewRequest[] {
+  const direct = index.reviewsByJob.get(jobId), authored = index.reviewsByAuthorJob.get(jobId);
+  if (!direct && !authored) return [];
+  const seen = new Set<HumanReviewRequest>(), out: HumanReviewRequest[] = [];
+  for (const review of [...(direct ?? []), ...(authored ?? [])]) {
+    if (seen.has(review)) continue;
+    if (review.jobId === jobId || (review.authorJobId === jobId && visible.has(review.jobId))) { seen.add(review); out.push(review); }
+  }
+  return out.sort((a, b) => index.reviewOrder.get(a)! - index.reviewOrder.get(b)!);
+}
+/** Build one summary per visible job, then bubble process-wait state up through each parent chain. */
+function projectSummaryMap(source: WorkbenchSource, index: WorkbenchIndex, now: number): Map<string, AcpTaskSummary> {
+  const summaries = new Map<string, AcpTaskSummary>();
+  for (const job of index.jobs) {
+    summaries.set(job.jobId, summary(job, index.runsByJobAttempt.get(attemptKey(job.jobId, job.currentAttemptId)),
+      index.reviewsByJob.get(job.jobId) ?? [], source.ledger, source.actorId, index.processRequestsByJob.get(job.jobId) ?? [], now));
+  }
+  bubbleProcessWait(summaries, index.childrenByParent);
+  applyReportSummaryOverrides(source, summaries);
+  return summaries;
+}
+/** A report review owns its task's progress text and blocks the generic continue/accept affordances. */
+function applyReportSummaryOverrides(source: WorkbenchSource, summaries: Map<string, AcpTaskSummary>): void {
+  for (const report of source.reportRuns ?? []) {
+    const task = summaries.get(report.jobId);
+    if (!task || task.currentAttemptId !== report.attemptId) continue;
+    delete task.canContinue; delete task.canAccept;
+    if (!task.pendingProcessRequestId) task.progressSummary = report.resultSummary ?? '临时智能体正在分析项目，输出报告后进行文件检查与人工最终确认。';
+  }
+}
+
+/** The artifacts a job's current run (or its attempts, when it is not a delivery run) exposes. */
+function computeArtifacts(run: PptDeliveryRun | undefined, attempts: WorkbenchAttempt[]): AcpTaskDetail['artifacts'] {
+  const artifacts: AcpTaskDetail['artifacts'] = [];
+  for (const item of [...(run?.artifactHistory ?? []), ...(run?.validation ? [{ revision: run.revision, validation: run.validation }] : [])]) {
+    if (!artifacts.some(a => a.revision === `revision-${item.revision}` && a.digest === item.validation.artifactDigest)) artifacts.push({ revision: `revision-${item.revision}`, digest: item.validation.artifactDigest, artifacts: item.validation.artifacts.map(safeArtifact).filter(a => a !== undefined) });
+  }
+  if (!run) for (const attempt of attempts) {
+    const pathOnly = (attempt.result?.resultArtifacts ?? []).filter(item => !(item as { url?: string }).url);
+    const links = [...(attempt.result?.artifactLinks ?? []), ...pathOnly];
+    if (links.length) artifacts.push({ revision: attempt.result!.resultRevision ?? attempt.attemptId, digest: attempt.result!.resultDigest, artifacts: links });
+  }
+  return artifacts;
+}
+/** The artifacts for exactly one job, without building its full detail (used by the on-demand case view). */
+export function projectTaskArtifacts(source: WorkbenchSource, jobId: string, index?: WorkbenchIndex): AcpTaskDetail['artifacts'] {
+  const idx = index ?? indexWorkbenchSource(source);
+  const job = idx.jobsById.get(jobId);
+  if (!job) return [];
+  const run = idx.runsByJobAttempt.get(attemptKey(jobId, job.currentAttemptId));
+  const attempts = run ? [] : (idx.attemptsByJob.get(jobId) ?? []).map(attempt => attemptView(attempt, idx.runAttempts.has(attemptKey(jobId, attempt.attemptId))));
+  return computeArtifacts(run, attempts);
+}
+/** Project one summary + full detail for a single job from the indexes and pre-bubbled summaries. */
+function buildTaskDetail(job: LedgerJob, ctx: DetailContext): AcpTaskDetail {
+  const { source, ledger, actorId, now, index, summaries, visible } = ctx;
+  const run = index.runsByJobAttempt.get(attemptKey(job.jobId, job.currentAttemptId));
+  const ownReviews = ownReviewsFor(index, job.jobId, visible);
+  const ancestors: AcpTaskSummary[] = [], visited = new Set([job.jobId]); let parent = job.parentJobRef;
+  while (parent?.sourceId === ledger.sourceId && visible.has(parent.jobId) && !visited.has(parent.jobId)) {
+    visited.add(parent.jobId); ancestors.unshift(summaries.get(parent.jobId)!); parent = ledger.jobs[parent.jobId]?.parentJobRef;
+  }
+  const rawChildren = index.childrenByParent.get(job.jobId) ?? [];
+  const children = rawChildren.filter(child => child.parentJobRef?.sourceId === ledger.sourceId).map(child => summaries.get(child.jobId)!);
+  const dependencies: WorkbenchDependency[] = children.map(child => ({ from: job.jobId, to: child.jobId, kind: 'parent', label: '子任务', parentAttemptId: child.parentAttemptId }));
+  if (job.parentJobRef?.sourceId === ledger.sourceId && visible.has(job.parentJobRef.jobId)) dependencies.unshift({ from: job.parentJobRef.jobId, to: job.jobId, kind: 'parent', label: '子任务', parentAttemptId: job.parentAttemptId });
+  for (const related of [job, ...rawChildren]) {
+    if (related.replacesJobRef?.sourceId === ledger.sourceId && visible.has(related.replacesJobRef.jobId)) dependencies.push({ from: related.replacesJobRef.jobId, to: related.jobId, kind: 'replaces', label: '接替执行' });
+  }
+  // Parent refs are not handoff order. A handoff edge exists only after one was proposed, accepted or taken.
+  for (const handoff of index.handoffsByFromJob.get(job.jobId) ?? []) {
+    if (handoff.status === 'rejected') continue;
+    const taken = handoff.status === 'taken' && handoff.childJobId && visible.has(handoff.childJobId);
+    dependencies.push({ from: job.jobId, ...(taken ? { to: handoff.childJobId } : {}), kind: 'handoff',
+      label: handoff.status === 'taken' ? '已交接' : handoff.status === 'accepted' ? '待开下一单' : '提议交接',
+      handoffId: handoff.handoffId, status: handoff.status });
+  }
+  const next = legalNextForJob(ledger, job);
+  // Only this explicit domain workflow supplies its own stage ordering. Parent refs alone never imply dependencies.
+  if (run) {
+    const last = (purpose: string) => [...run.children].reverse().find(item => item.purpose === purpose)?.child.jobId;
+    const chain = [last('project_script'), last('ppt_production'), last('independent_review')].filter((id): id is string => Boolean(id && visible.has(id)));
+    for (let index2 = 1; index2 < chain.length; index2++) dependencies.push({ from: chain[index2 - 1]!, to: chain[index2]!, kind: 'depends_on', label: '阶段依赖' });
+  }
+  const attempts = (index.attemptsByJob.get(job.jobId) ?? []).map(attempt => attemptView(attempt, index.runAttempts.has(attemptKey(job.jobId, attempt.attemptId))));
+  const artifacts = computeArtifacts(run, attempts);
+  const humanEvents: LedgerEvent[] = ownReviews.flatMap(review => review.history.map((decision, index2) => ({ eventId: decision.decisionId, sourceId: ledger.sourceId, sequence: -(index2 + 1), jobId: review.jobId,
+    attemptId: review.attemptId, jobVersion: 0, type: `human_review.${decision.action}`, observedAt: decision.at,
+    data: { reviewId: review.reviewId, revision: review.revision, actor: decision.actor, ...(decision.note ? { note: decision.note } : {}) } })));
+  const asked = (index.attemptsByJob.get(job.jobId) ?? []).slice()
+    .sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? ''))[0]?.input as { prompt?: unknown } | undefined;
+  const description = typeof asked?.prompt === 'string' && asked.prompt.trim() ? asked.prompt.slice(0, 20_000) : undefined;
+  const ticket = ledger.tickets?.[job.jobId];
+  const workflowRun = workflowRunOf(ticket);
+  return { ...summaries.get(job.jobId)!, ...(description ? { description } : {}), attempts, children, ancestors, ...(next.length ? { legalNext: next } : {}),
+    progress: progress(job, run, index.reviewsByJob.get(job.jobId) ?? [], ledger.attempts[job.currentAttemptId], now),
+    ...(ticket ? { ticket: structuredClone(ticket) } : {}), ...(workflowRun ? { workflowRun } : {}),
+    processRequests: (source.processRequests ?? []).filter(request => request.jobId === job.jobId || children.some(child => child.jobId === request.jobId)).map(request => {
+      const projected = projectProcessRequest(request, now);
+      const owner = ledger.jobs[request.jobId];
+      return { ...projected, canAnswer: projected.status === 'pending' && owner?.currentAttemptId === request.attemptId && !terminal.has(owner.executionStatus) };
+    }),
+    reviews: ownReviews.map(review => {
+      const ownerRun = index.runsByJobAttempt.get(attemptKey(review.jobId, review.attemptId));
+      const resumeError = review.resume?.status === 'pending' ? ownerRun?.diagnostics?.findLast(item => item.startsWith('Human continuation deferred:')) : undefined;
+      return { ...structuredClone(review), canReview: review.status === 'pending' && review.reviewerId === actorId && ledger.jobs[review.jobId]?.currentAttemptId === review.attemptId && !terminal.has(ledger.jobs[review.jobId]!.executionStatus)
+        && !ownerRun?.cancellationRequestedAt && (!ownerRun || !terminal.has(ownerRun.executionStatus))
+        && latestReview(index.reviewsByJob.get(review.jobId) ?? [], ledger.jobs[review.jobId]!)?.reviewId === review.reviewId,
+        ...(review.resume ? { resumeStatus: review.resume.status } : {}), ...(resumeError ? { resumeError: resumeError.slice('Human continuation deferred:'.length).trim() } : {}) };
+    }),
+    events: [...(index.eventsByJob.get(job.jobId) ?? []).map(eventView), ...humanEvents].sort((a, b) => a.observedAt.localeCompare(b.observedAt)), dependencies, artifacts };
+}
+interface DetailContext { source: WorkbenchSource; ledger: LedgerState; actorId: string; now: number; index: WorkbenchIndex; summaries: Map<string, AcpTaskSummary>; visible: ReadonlySet<string> }
+/** Fill in a report-review task's own stage ladder on the already built detail(s). */
+function applyReportDetailProgress(source: WorkbenchSource, ledger: LedgerState, details: Record<string, AcpTaskDetail>): void {
+  for (const report of source.reportRuns ?? []) {
+    const detail = details[report.jobId];
+    if (!detail || detail.currentAttemptId !== report.attemptId) continue;
     const pending = report.humanReviews.at(-1), author = report.child;
     const stages: WorkbenchStage[] = [
       { stage: 'research', name: '临时智能体分析', status: author ? ledger.attempts[author.attemptId]?.executionStatus ?? 'unknown' : 'not_started', planned: !author,
@@ -409,32 +525,97 @@ export function workbenchSnapshot(source: WorkbenchSource): WorkbenchSnapshot {
       { stage: 'file_check', name: '报告文件检查', status: report.fileCheck ? report.fileCheck.passed ? 'completed' : 'failed' : 'not_started', planned: !report.fileCheck },
       { stage: 'human_review', name: '人工最终确认', status: pending?.status ?? 'not_started', planned: !pending, jobId: report.jobId, attemptId: report.attemptId },
     ];
-    if (!detail.pendingProcessRequestId) {
-      task.progressSummary = report.resultSummary ?? '临时智能体正在分析项目，输出报告后进行文件检查与人工最终确认。';
-      detail.progressSummary = task.progressSummary;
-    }
     detail.progress = { stage: report.stage, phase: report.phase, stages,
       completedStages: stages.filter(stage => ['completed', 'approved'].includes(stage.status)).map(stage => stage.name),
       remainingStages: stages.filter(stage => !['completed', 'approved'].includes(stage.status)).map(stage => stage.name), updatedAt: report.updatedAt };
   }
+}
+
+export function workbenchSnapshot(source: WorkbenchSource): WorkbenchSnapshot {
+  const { ledger, actorId } = source;
+  const now = source.now ?? Date.now();
+  const index = indexWorkbenchSource(source);
+  const summaries = projectSummaryMap(source, index, now);
+  const ctx: DetailContext = { source, ledger, actorId, now, index, summaries, visible: index.visible };
+  const details: Record<string, AcpTaskDetail> = {};
+  for (const job of index.jobs) details[job.jobId] = buildTaskDetail(job, ctx);
+  applyReportDetailProgress(source, ledger, details);
   return structuredClone({ sourceId: ledger.sourceId, tasks: byNewest([...summaries.values()]), details });
 }
 
-export function listWorkbenchTasks(snapshot: WorkbenchSnapshot, query: WorkbenchListQuery = {}) {
+/** Only the visible task summaries (bubbling + report overrides applied): no details, no events, no disk reads. */
+export function projectWorkbenchSummaries(source: WorkbenchSource): AcpTaskSummary[] {
+  return projectSummariesFromIndex(source, indexWorkbenchSource(source));
+}
+export function projectSummariesFromIndex(source: WorkbenchSource, index: WorkbenchIndex): AcpTaskSummary[] {
+  const now = source.now ?? Date.now();
+  return byNewest([...projectSummaryMap(source, index, now).values()]);
+}
+
+function listTasksCore(tasks: AcpTaskSummary[], visibleIds: ReadonlySet<string>, query: WorkbenchListQuery = {}) {
   const filter = query.filter ?? 'all', offset = Math.max(0, Math.trunc(query.offset ?? 0)), limit = Math.min(200, Math.max(1, Math.trunc(query.limit ?? 50)));
-  const rootIds = new Set(snapshot.tasks.filter(task => !task.parentJobRef || !Object.hasOwn(snapshot.details, task.parentJobRef.jobId)).map(task => task.jobId));
+  const rootIds = new Set(tasks.filter(task => !task.parentJobRef || !visibleIds.has(task.parentJobRef.jobId)).map(task => task.jobId));
   const needsPerson = (task: AcpTaskSummary) => Boolean(task.pendingReviewId || task.pendingProcessRequestId || task.pendingHandoffId);
   const isWorking = (task: AcpTaskSummary) => task.displayStatus === 'resuming' || !needsPerson(task) && task.displayStatus !== 'unwatched' && ['working', 'submitted', 'not_started'].includes(task.executionStatus);
   const isFailed = (task: AcpTaskSummary) => task.unresolvedAttemptIds.length > 0 || task.displayStatus === 'tool_blocked' || task.displayStatus === 'unwatched' || ['failed', 'rejected', 'unknown', 'auth_required', 'input_required'].includes(task.executionStatus) && !['awaiting_human', 'resuming'].includes(task.displayStatus);
-  const roots = snapshot.tasks.filter(task => rootIds.has(task.jobId));
+  const roots = tasks.filter(task => rootIds.has(task.jobId));
   const counts = { all: roots.length, pending: roots.filter(needsPerson).length, working: roots.filter(isWorking).length, failed: roots.filter(isFailed).length };
-  const matches = snapshot.tasks.filter(task => filter === 'all' ? true : filter === 'pending' ? needsPerson(task) : filter === 'working' ? isWorking(task) : isFailed(task));
+  const matches = tasks.filter(task => filter === 'all' ? true : filter === 'pending' ? needsPerson(task) : filter === 'working' ? isWorking(task) : isFailed(task));
   return { items: structuredClone(matches.slice(offset, offset + limit)), total: matches.length, counts, offset, limit };
+}
+export function listWorkbenchTasks(snapshot: WorkbenchSnapshot, query: WorkbenchListQuery = {}) {
+  return listTasksCore(snapshot.tasks, new Set(Object.keys(snapshot.details)), query);
+}
+/** Same output as `listWorkbenchTasks(workbenchSnapshot(source), query)` without building a snapshot. */
+export function listWorkbenchTasksFromSource(source: WorkbenchSource, query: WorkbenchListQuery = {}) {
+  const index = indexWorkbenchSource(source);
+  return listTasksCore(projectSummariesFromIndex(source, index), index.visible, query);
 }
 
 export function listWorkbenchAgents(snapshot: WorkbenchSnapshot, catalog: { drafts: readonly AgentDraft[]; releases: readonly AgentRelease[] }, residents: readonly ResidentAgentRef[] = []): { developing: WorkbenchAgentRow[]; published: WorkbenchAgentRow[] } {
   const tasks: AgentTaskRef[] = snapshot.tasks.map(task => ({ ...(task.agentId ? { agentId: task.agentId } : {}), ...(task.pendingReviewId ? { pendingReviewId: task.pendingReviewId } : {}), ...(task.pendingProcessRequestId ? { pendingProcessRequestId: task.pendingProcessRequestId } : {}) }));
   return projectWorkbenchAgents({ ...catalog, residents }, tasks);
+}
+/** Same output as `listWorkbenchAgents(workbenchSnapshot(source), ...)` without building a snapshot. */
+export function listWorkbenchAgentsFromSource(source: WorkbenchSource, catalog: { drafts: readonly AgentDraft[]; releases: readonly AgentRelease[] }, residents: readonly ResidentAgentRef[] = []): { developing: WorkbenchAgentRow[]; published: WorkbenchAgentRow[] } {
+  return listWorkbenchAgents({ sourceId: source.ledger.sourceId, tasks: projectWorkbenchSummaries(source), details: {} }, catalog, residents);
+}
+
+/** The connected tree a job lives in (ancestors + full descendant subtree), so bubbling matches the full snapshot. */
+function componentJobs(index: WorkbenchIndex, jobId: string): LedgerJob[] {
+  let root = index.jobsById.get(jobId)!;
+  const climbed = new Set<string>([root.jobId]);
+  for (;;) {
+    const parentId = root.parentJobRef?.jobId;
+    if (!parentId || !index.visible.has(parentId) || climbed.has(parentId)) break;
+    climbed.add(parentId);
+    const parent = index.jobsById.get(parentId);
+    if (!parent) break;
+    root = parent;
+  }
+  const result: LedgerJob[] = [], seen = new Set<string>([root.jobId]), queue: LedgerJob[] = [root];
+  while (queue.length) {
+    const job = queue.shift()!; result.push(job);
+    for (const child of index.childrenByParent.get(job.jobId) ?? []) { if (seen.has(child.jobId)) continue; seen.add(child.jobId); queue.push(child); }
+  }
+  return result;
+}
+/** One task, projected from only its own connected subgraph — never cloning unrelated jobs or reading their disks. */
+export function projectWorkbenchTask(source: WorkbenchSource, jobId: string): AcpTaskDetail {
+  const index = indexWorkbenchSource(source);
+  if (!index.visible.has(jobId)) throw new Error('Task not found in authorized scope');
+  const { ledger, actorId } = source, now = source.now ?? Date.now();
+  const summaries = new Map<string, AcpTaskSummary>();
+  for (const job of componentJobs(index, jobId)) {
+    summaries.set(job.jobId, summary(job, index.runsByJobAttempt.get(attemptKey(job.jobId, job.currentAttemptId)),
+      index.reviewsByJob.get(job.jobId) ?? [], ledger, actorId, index.processRequestsByJob.get(job.jobId) ?? [], now));
+  }
+  bubbleProcessWait(summaries, index.childrenByParent);
+  applyReportSummaryOverrides(source, summaries);
+  const ctx: DetailContext = { source, ledger, actorId, now, index, summaries, visible: index.visible };
+  const detail = buildTaskDetail(index.jobsById.get(jobId)!, ctx);
+  applyReportDetailProgress(source, ledger, { [jobId]: detail });
+  return structuredClone(detail);
 }
 
 export function getWorkbenchTask(snapshot: WorkbenchSnapshot, jobId: string): AcpTaskDetail {

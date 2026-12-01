@@ -392,6 +392,20 @@ The returned `taskId` is available before execution finishes. `cwd` is an existi
 
 CLI callers use the same methods: pipe a JSON parameters object to `acp-service a2a invoke remote_agent_spawn` (or any method above). The gateway runs independently of the caller. A durable inbox, stable notice IDs, restart reconciliation and GetTask polling recover completions when a push event is missed. Offline queries return the cached task with `stale: true`; loss of connectivity never becomes a fabricated task failure. An ambiguous failed SendMessage is not automatically resubmitted, since A2A message IDs alone do not guarantee exactly-once task admission.
 
+### Storage backend
+
+Since PR-C4 the gateway stores everything in a single **`gateway.sqlite`** by default: the wrapper state (jobs, notices, process requests, deliveries), the execution ledger hot state and the durable `SessionDelivery` queues share one database under `stateDirectory`. On first start the gateway performs a **one-time automatic import** from an existing JSON state directory (`gateway.json`, `gateway-archive.json`, `gateway-archived-requests.json`, `session-delivery.json`, `automation.json`); the source JSON files are left **byte-for-byte read-only** and are never rewritten. Inspect or roll back with the CLI:
+
+```
+acp-service a2a storage verify  --config /absolute/gateway.json
+acp-service a2a storage migrate --config /absolute/gateway.json
+acp-service a2a storage export-json --config /absolute/gateway.json --out /absolute/rollback-dir
+```
+
+`export-json` reconstructs the historical JSON files from a database, so an operator can fall back to the JSON backend cleanly.
+
+**Rollback / escape hatch.** Set `"storageBackend": "json"` in the config, or export `A2A_GATEWAY_STORAGE=json`, to keep using the historical `gateway.json` / `gateway-archive.json` / `session-delivery.json` files exactly as before. The JSON path never loads `node:sqlite`, so plain `a2a invoke` / `session send` / `--help` and a JSON-configured gateway emit **no** `ExperimentalWarning`. When the escape hatch is active the previously imported `gateway.sqlite` is simply ignored (it is not deleted); re-enabling the default resumes from it.
+
 The existing webhook path uses `notificationTargets`, a map of trusted target names to `{ "url": "...", "token": "..." }`, and a `notificationTarget` name on spawn. Completion or input-required notices carry `originSessionId`, `taskId`, `contextId`, state and result. Delivery uses bearer authentication and a stable `Idempotency-Key`. Failed delivery retries after reconciliation or restart; any successful HTTP response stops webhook retries, while the notice remains in the inbox until acknowledged. The receiver must durably accept and deduplicate the notice before responding, then own injection into the parent session. HTTP success does not prove that the main model ran.
 
 ### Existing-session delivery — new in this source change
