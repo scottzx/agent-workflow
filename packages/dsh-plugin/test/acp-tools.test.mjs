@@ -66,22 +66,79 @@ test('an older observation never replaces a newer one', () => {
 
 test('remote arguments reach the host rows in the shape those rows read', () => {
   assert.deepEqual(toolArguments({ rawInput: { CommandLine: 'ls -la', Cwd: '/tmp' } }), { command: 'ls -la', cwd: '/tmp' });
+  assert.deepEqual(
+    toolArguments({ rawInput: { CommandLine: 'git status', toolSummary: 'Git status check' } }),
+    { command: 'git status', description: 'Git status check' },
+  );
   assert.deepEqual(toolArguments({ rawInput: { Path: '/tmp/a.md' } }), { file_path: '/tmp/a.md' });
+  assert.deepEqual(
+    toolArguments({ rawInput: { Path: '/tmp/a.md', Target: 'old', Replacement: 'new' } }),
+    { file_path: '/tmp/a.md', old_string: 'old', new_string: 'new' },
+  );
+  assert.deepEqual(
+    toolArguments({ rawInput: { target_file: '/tmp/grok.ts', limit: 20 } }),
+    { target_file: '/tmp/grok.ts', limit: 20, file_path: '/tmp/grok.ts' },
+  );
   assert.equal(toolName({ kind: 'execute' }), 'bash');
   assert.equal(toolName({ kind: 'read' }), 'read');
   assert.equal(toolName({ kind: 'delete' }), '');
+  assert.equal(toolName({ name: 'read_file' }), 'read');
+  assert.equal(toolName({ name: 'run_terminal_command' }), 'bash');
+  assert.equal(toolName({ name: 'search_replace' }), 'edit');
+  assert.equal(toolName({ kind: 'other', title: 'Run invoke_subagent' }), 'subagent');
   assert.equal(toolLabel({ kind: 'delete', title: 'Delete a.md' }), 'Delete a.md');
+  assert.equal(toolLabel({ kind: 'other', title: 'Run update_steps' }), 'update_steps');
+  assert.equal(
+    toolLabel({ kind: 'other', title: 'Run mcp_oneagents-review_role_rules_get' }),
+    'mcp_oneagents-review_role_rules_get',
+  );
+  assert.equal(
+    toolArguments({
+      rawInput: {
+        steps: [
+          { status: 'done', title: 'Read files' },
+          { status: 'in_progress', title: 'Survey code and pr-delivery rules' },
+          { status: 'pending', title: 'Merge green PRs' },
+        ],
+      },
+    }).description,
+    'Survey code and pr-delivery rules (1/3)',
+  );
+  assert.equal(
+    toolArguments({
+      rawInput: { phase: 'implement', roleId: 'pr-delivery', toolSummary: 'Load current pr-delivery role rules' },
+    }).description,
+    'Load current pr-delivery role rules',
+  );
+  assert.equal(
+    toolArguments({ rawInput: { Role: 'Codebase Researcher', Prompt: 'Inspect tests' } }).description,
+    'Codebase Researcher',
+  );
 });
 
-test('a sealed argument view answers the host rows like a complete argument set', () => {
-  const args = sealedArguments({ command: 'ls -la', file_path: '/tmp/a.md' });
+test('a sealed argument view answers the host rows like DSH PartialArguments', () => {
+  const args = sealedArguments({ command: 'ls -la', file_path: '/tmp/a.md', content: 'hello world', skipped: undefined });
+  assert.equal(args.isSealed, true);
+  assert.equal(args.invalid, false);
+  assert.equal(args.closed(), true);
+  assert.deepEqual(args.keys(), ['command', 'file_path', 'content']);
+  assert.equal(args.has('command'), true);
+  assert.equal(args.has('content'), true);
+  assert.equal(args.has('missing'), false);
+  assert.equal(args.has('skipped'), false);
+  assert.equal(args.has('toString'), false);
   assert.equal(args.complete('command'), true);
   assert.equal(args.complete('missing'), false);
   assert.equal(args.text('command'), 'ls -la');
   assert.equal(args.text('missing'), undefined);
+  assert.equal(args.text('toString'), undefined);
+  assert.equal(args.value('toString'), undefined);
   assert.equal(args.textPrefix('command', 2), 'ls');
   assert.equal(args.stringLength('command'), 6);
-  assert.equal(args.isSealed, true);
+  assert.equal(args.stringLength('content', { step: 1024 }), 11);
+  assert.equal(args.stringExceeds('command', 5), true);
+  assert.equal(args.stringExceeds('command', 6), false);
+  assert.equal(args.stringExceeds('missing', 0), false);
 });
 
 test('a settled remote call carries its own result and a failed one is an error', () => {
