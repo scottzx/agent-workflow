@@ -2488,6 +2488,21 @@ export class RemoteAgentGateway {
       return result;
     }
     if (Object.hasOwn(TICKET_METHODS, method)) {
+      // Fail closed: an RPC/agent caller must never settle a proposal as a person. `ticket_proposal` is the
+      // one method a human decides (governance proposals are two-key, human-only), so only the workbench page
+      // or its authenticated page relay may reach it as a person — they do it via decideWorkbenchProposal,
+      // which calls invokeTicket directly and records via: 'page' | 'relay'. A raw RPC that claims
+      // by.kind === 'person' is rejected, and one that omits `by` is too (setProposal would otherwise default
+      // an ordinary proposal to a person). `a2a_ticket_proposal_decide` MCP injects coachActor(), so it stays valid.
+      if (method === 'ticket_proposal') {
+        const actor = params && typeof params === 'object' ? (params as { by?: { kind?: unknown } }).by : undefined;
+        if (actor && typeof actor === 'object' && actor.kind === 'person') {
+          throw new TicketError('ticket_proposal cannot claim by.kind="person" over RPC; human proposal decisions must use the workbench page or page relay', 'forbidden');
+        }
+        if (actor === undefined) {
+          throw new TicketError('ticket_proposal over RPC requires explicit by={kind:"coach",...}; omitted actor cannot default to person', 'forbidden');
+        }
+      }
       const ticket = invokeTicket(this.ledger, method, params);
       const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
       // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
@@ -3779,7 +3794,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             const status = error.code === 'forbidden' ? 403 : error.code === 'not_found' ? 404 : error.code === 'invalid' ? 400 : 409;
             return json(res, status, { error: error.code, message: error.message });
           }
-          if (error instanceof TicketError) return json(res, 409, { error: 'conflict', message: error.message });
+          if (error instanceof TicketError) return json(res, error.code === 'forbidden' ? 403 : 409, { error: error.code === 'forbidden' ? 'forbidden' : 'conflict', message: error.message });
           if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
           return json(res, 404, { error: error instanceof Error ? error.message : 'Task not found' });
         }
@@ -3789,7 +3804,13 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (req.headers.origin) return json(res, 403, { error: 'Browser-origin invocation is not allowed' });
       const request = z.object({ method: string.optional(), capability: string.optional(), params: z.unknown() }).parse(await body(req));
       return json(res, 200, await gateway.invoke(request.method ?? request.capability ?? '', request.params));
-    } catch (error) { json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' }); }
+    } catch (error) {
+      // Align /invoke with the workbench: a fail-closed permission decision is 403, not a generic 400.
+      if ((error instanceof ProcessRequestError || error instanceof HumanReviewError || error instanceof TicketError) && error.code === 'forbidden') {
+        return json(res, 403, { error: 'forbidden', message: error.message });
+      }
+      json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' });
+    }
   })(); });
   const callbackServers = new Set<http.Server>();
   const callbackAbort = new AbortController();

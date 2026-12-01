@@ -103,7 +103,9 @@ export interface Ticket {
 /** One change, appended to the ledger as an event of this type. */
 export interface TicketChange { type: `ticket.${string}`; data: { actor: TicketActor; round: number; itemId?: string; note?: string; [key: string]: unknown } }
 /** An operation the ticket's rules do not allow; the message is for the agent or person who asked. */
-export class TicketError extends Error {}
+export class TicketError extends Error {
+  constructor(message: string, readonly code: 'conflict' | 'forbidden' = 'conflict') { super(message); }
+}
 
 const fail = (message: string): never => { throw new TicketError(message); };
 const PENDING: ItemState[] = ['open', 'reopened'];
@@ -323,7 +325,10 @@ export function setProposal(ticket: Ticket, proposalId: string, state: 'accepted
   const proposal = ticket.proposals.find(entry => entry.id === trimmedId) ?? fail(`任务单上没有提议 ${trimmedId}`);
   if (isGovernanceProposalKind(proposal.kind)) {
     if (!by || by.kind !== 'person') {
-      fail(`治理提议 ${trimmedId}（${proposal.kind}）必须显式由人（person）双钥匙裁决，教练或未声明身份者不可自批`);
+      throw new TicketError(`治理提议 ${trimmedId}（${proposal.kind}）必须显式由人（person）双钥匙裁决，教练或未声明身份者不可自批`, 'forbidden');
+    }
+    if (by.via !== 'page' && by.via !== 'relay') {
+      throw new TicketError(`治理提议 ${trimmedId}（${proposal.kind}）只能经工作台页面或认证 page relay 由人裁决，缺少合法 via（page / relay）`, 'forbidden');
     }
     if ((state === 'accepted' || state === 'done') && !proposal.evidence?.trim()) {
       fail(`治理提议 ${trimmedId}（${proposal.kind}）缺少可核验 evidence，不能标为 ${state}`);
@@ -413,7 +418,7 @@ export const TICKET_METHODS = attachMethodReturns({
   ticket_self_check: { description: '执行者：在 drafting 或 in_revision 把一条预置自检标为 pass 或 na，必须写依据。只能由正在执行当前轮次的会话调用。', parameters: z.toJSONSchema(selfCheckSchema) },
   ticket_submit: { description: '执行者：待处理意见和必填自检都完成后提交任务单，等待宿主检查。drafting 与 in_revision 都可提交。', parameters: z.toJSONSchema(executorSchema) },
   ticket_proposal_raise: { description: '教练或宿主：发起一条治理提议（eval_change / permission_escalation / promote_formal），必须填写可核验 evidence，交由人在工作台或 CLI 逐条双钥匙裁决。', parameters: z.toJSONSchema(proposalRaiseSchema) },
-  ticket_proposal: { description: '人或教练：把一条提议标为 accepted、rejected 或 done，可写说明；运行结束后也可以。普通提议缺省为人；治理提议必须显式声明 by={kind:"person"}，禁止教练或未声明身份者自批。', parameters: z.toJSONSchema(proposalSchema) },
+  ticket_proposal: { description: '人或教练：把一条提议标为 accepted、rejected 或 done，可写说明；运行结束后也可以。RPC 不可自称 person；治理提议须经工作台页面或认证 page relay 由人双钥匙裁决，禁止教练或未声明身份者自批。', parameters: z.toJSONSchema(proposalSchema) },
   ticket_close: { description: '宿主：运行结束时关单，通过为 closed，否则为 stopped 并写停止原因。', parameters: z.toJSONSchema(closeSchema) },
   ticket_reopen: { description: '宿主：停下的运行接着跑时，把 stopped 的任务单放回停止前的状态。', parameters: z.toJSONSchema(reopenSchema) },
 });

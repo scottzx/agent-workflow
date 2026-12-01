@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { openTicket } from '../src/execution/ticket.js';
 import { formatProcessRequestNotice, formatProcessRequestSummary, type ProcessRequestNotice } from '../src/a2a/notices.js';
 import { ProcessRequestError } from '../src/execution/process-request.js';
 
@@ -147,6 +148,80 @@ test('the execution_process_answer RPC cannot claim decidedBy.kind === "person"'
   const rejected = await f.gateway.invoke('execution_process_answer', { originSessionId: 'allowed-root', jobId, requestId: 'prc-rpc',
     clientRequestId: 'rpc-coach', outcome: 'rejected', note: '改用非提权方案', decidedBy: { kind: 'coach', agent: 'claude-code', sessionId: 'coach-session' } }) as any;
   assert.equal(rejected.answer.outcome, 'rejected');
+});
+
+test('over /invoke ticket_proposal is non-forgeable: no person claim, no omitted by, no coach governance — only the workbench page/relay decides as a person', async t => {
+  const f = await fixture(t);
+  const { jobId, attemptId } = seedJob(f.gateway);
+  const originSessionId = 'allowed-root';
+
+  // One governance proposal (human-only, two-key) and one ordinary proposal on the same ticket.
+  f.gateway.ledger.changeTicket(originSessionId, jobId, () => {
+    const opened = openTicket('demo-role', 'case-1');
+    opened.ticket.proposals.push(
+      { id: 'G1-1', kind: 'permission_escalation', text: 'allow extra write path', evidence: 'needed for release manifest', raisedInRound: 1, state: 'open' },
+      { id: 'R1-1', kind: 'check', text: 'add a regression check', raisedInRound: 1, state: 'open' },
+    );
+    return opened;
+  });
+  const proposalState = (id: string) => f.gateway.ledger.ticket(originSessionId, jobId).proposals.find(p => p.id === id)?.state;
+  const invokeRaw = async (params: Record<string, unknown>) => {
+    const res = await f.request('/invoke', post({ method: 'ticket_proposal', params }));
+    const body = await res.json().catch(() => undefined) as { error?: string } | undefined;
+    return { status: res.status, body };
+  };
+
+  // by.kind === 'person' (no via) → 403 forbidden, governance proposal stays open.
+  let r = await invokeRaw({ originSessionId, jobId, proposalId: 'G1-1', state: 'accepted', by: { kind: 'person' } });
+  assert.equal(r.status, 403, 'a claimed person is refused over RPC');
+  assert.equal(r.body?.error, 'forbidden');
+  assert.equal(proposalState('G1-1'), 'open', 'the forged person settlement is not persisted');
+
+  // by.kind === 'person' with a claimed via: 'page' → still 403 (RPC cannot forge the page person channel).
+  r = await invokeRaw({ originSessionId, jobId, proposalId: 'G1-1', state: 'accepted', by: { kind: 'person', via: 'page' } });
+  assert.equal(r.status, 403);
+  assert.equal(r.body?.error, 'forbidden');
+  assert.equal(proposalState('G1-1'), 'open');
+
+  // Omitted `by` → 403 (never silently defaults an ordinary/governance decision to person over RPC).
+  r = await invokeRaw({ originSessionId, jobId, proposalId: 'G1-1', state: 'accepted' });
+  assert.equal(r.status, 403);
+  assert.equal(r.body?.error, 'forbidden');
+  assert.equal(proposalState('G1-1'), 'open');
+
+  // A coach cannot two-key a governance proposal → 403 forbidden, still open.
+  r = await invokeRaw({ originSessionId, jobId, proposalId: 'G1-1', state: 'accepted', by: { kind: 'coach', agent: 'coordinator', sessionId: 'coach-1' } });
+  assert.equal(r.status, 403);
+  assert.equal(r.body?.error, 'forbidden');
+  assert.equal(proposalState('G1-1'), 'open');
+
+  // A coach may still settle an ordinary (non-governance) proposal → 200.
+  r = await invokeRaw({ originSessionId, jobId, proposalId: 'R1-1', state: 'accepted', by: { kind: 'coach', agent: 'coordinator', sessionId: 'coach-1' } });
+  assert.equal(r.status, 200);
+  assert.equal(proposalState('R1-1'), 'accepted');
+
+  // /invoke execution_process_answer claiming a person is now 403 (PR #62 CR S-3 status alignment).
+  const openRequest = await f.request(`/workbench/tasks/${jobId}/process-requests`, post({ requestId: 'prc-s3', jobId, attemptId, sessionId: 'dsh-1', kind: 'permission', toolTitle: 'bash', toolDetail: '{"command":"ls"}' }));
+  assert.equal(openRequest.status, 200);
+  const forgedAnswer = await f.request('/invoke', post({ method: 'execution_process_answer', params: { originSessionId, jobId, requestId: 'prc-s3', clientRequestId: 's3-forge', outcome: 'approved', decidedBy: { kind: 'person' } } }));
+  assert.equal(forgedAnswer.status, 403);
+  assert.equal((await forgedAnswer.json() as { error: string }).error, 'forbidden');
+  assert.equal((f.gateway as any).state.processRequests.find((x: any) => x.requestId === 'prc-s3').answer, undefined, 'the forged RPC person answer was not recorded');
+
+  // A plain workbench bearer token cannot settle a governance proposal: page/relay only.
+  const bearer = await f.request(`/workbench/tasks/${jobId}/ticket/proposals/G1-1`, post({ state: 'accepted', note: 'bearer' }));
+  assert.equal(bearer.status, 403);
+  assert.equal((await bearer.json() as { error: string }).error, 'page_action_required');
+  assert.equal(proposalState('G1-1'), 'open');
+
+  // The real page relay decides the same governance proposal as a person, recorded with via: 'relay'.
+  const relayed = await f.request(`/workbench/tasks/${jobId}/ticket/proposals/G1-1`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Workbench-Page-Relay': relaySecret },
+    body: JSON.stringify({ state: 'accepted', note: 'relay approves' }) });
+  assert.equal(relayed.status, 200);
+  const saved = f.gateway.ledger.ticket(originSessionId, jobId).proposals.find(p => p.id === 'G1-1');
+  assert.equal(saved?.state, 'accepted');
+  assert.deepEqual(saved?.by, { kind: 'person', via: 'relay' });
 });
 
 
