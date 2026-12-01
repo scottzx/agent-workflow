@@ -14,6 +14,7 @@ import { mountDshA2A, resolveA2AWorkbench, type A2AHostRef, type DshA2AOptions }
 import { createWorkbenchProcessClient } from './process-requests.js';
 import { selectAcpRoute } from './preset-route.js';
 import { registerNativeApprovals } from './native-approvals.js';
+import { registerNativeUserQuestions } from './native-user-questions.js';
 import type {} from '@deepseek-ai/dsh-tools';
 import type { ExecutorTicketArgs } from '@1agents/acp-service/a2a';
 import { REVIEW_MCP_HTTP_PATH, REVIEW_SUBMIT_PATH, ReviewHandBack, SUBMIT_DESCRIPTION, SUBMIT_TOOL, SUMMARY_DESCRIPTION } from './review.js';
@@ -148,6 +149,7 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
       stops.push(() => clearInterval(timer));
     }
     if (processRequests) track(registerNativeApprovals(ctx, processRequests, { bypassApprovalMode: input.a2a?.bypassApprovalMode }));
+    if (processRequests) track(registerNativeUserQuestions(ctx, processRequests));
     const nativeSessions = new NativeSessions(ctx, adapter, config);
     disposeNativeSessions = async () => { await nativeSessions.dispose(); };
     ctx.provide('oneagentsAcpSessions', nativeSessions);
