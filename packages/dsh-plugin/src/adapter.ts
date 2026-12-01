@@ -17,7 +17,7 @@ import type { McpServer, NewSessionRequest, SessionUpdate, RequestPermissionRequ
 import { RequestError } from '@agentclientprotocol/sdk';
 import { connect, object, type JsonObject } from './transport.js';
 import { State, hasActiveWriter, type Binding } from './state.js';
-import { mergeTool, type RemoteTool } from './tool-events.js';
+import { compactRemoteTool, mergeTool, shouldEmitToolUpdate, type RemoteTool } from './tool-events.js';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRestore, requestWhenAdmitted } from './process-admission.js';
@@ -756,6 +756,7 @@ export class AcpAdapter implements LlmAdapter {
     if (binding && (binding.agent !== options.model || binding.cwd !== cwd || binding.endpoint !== endpoint.href)) throw new Error('This session is bound to another ACP Agent or endpoint; start a new session');
     const seen = new Set<number>();
     const tools = new Map<string, RemoteTool>();
+    const emittedTools = new Map<string, RemoteTool>();
     const boundary = this.ctx.sessionProjections.stateOf(agent.session, 'turnBoundary');
     const stepStart = boundary?.lastStepStartSeq == null ? undefined : agent.session.eventAt(boundary.lastStepStartSeq);
     const turn = boundary?.lastTurn ?? 0;
@@ -796,10 +797,13 @@ export class AcpAdapter implements LlmAdapter {
       else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
         const tool = mergeTool(tools.get(u.toolCallId), u);
         tools.set(u.toolCallId, tool);
+        const compacted = compactRemoteTool(tool);
+        if (!shouldEmitToolUpdate(emittedTools.get(u.toolCallId), compacted)) return;
+        emittedTools.set(u.toolCallId, compacted);
         // Known stream records preserve plugin metadata across save/reload.
         // Empty text is inert; only the plugin projects it into remote Tool cards.
         endBlock();
-        const block = { type: 'text' as const, text: '', acpTool: { turn, step, requestId, sequence: meta.sequence, tool } };
+        const block = { type: 'text' as const, text: '', acpTool: { turn, step, requestId, sequence: meta.sequence, tool: compacted } };
         queue.push({ type: 'block-start', index, blockType: 'text' });
         queue.push({ type: 'block-end', index, block });
         index++;

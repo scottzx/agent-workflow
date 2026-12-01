@@ -97,7 +97,7 @@ pnpm --filter @1agents/acp-service build
 pnpm start:service serve --host 127.0.0.1 --port 36812 --no-report
 ```
 
-The default port is 36812. Without `--no-report`, the service reports to the local DreamMate node. Agent executables and their authentication must be available to the service process. `ACP_STATE_DIR` overrides the default `~/.1agents/acpx-state` directory for runtime records, turn journals and ACP replay data.
+The default port is 36812. Without `--no-report`, the service reports to the local DreamMate node. Agent executables and their authentication must be available to the service process. `ACP_STATE_DIR` overrides the default `~/.1agents/acpx-state` directory for runtime records, turn journals and ACP replay data. `ACP_SESSION_STORE_MODE` controls runtime session record persistence (`thin` by default to keep `acpx-state` as a thin control-plane index for native-resumable agents; set `ACP_SESSION_STORE_MODE=full` to restore legacy full message persistence).
 
 Automatic launches now share a device capacity ledger and FIFO queue. Admission checks current available memory immediately before startup, keeps a configurable reserve, and also enforces estimated soft/hard concurrency limits. A2A work stays `SUBMITTED` (Pending) while resources are unavailable, then starts in queue order; queued work can be canceled. ACP launches, probes and pre-warming use the same memory protection. Native user sessions outside this service continue independently. See [device capacity and queue policy](https://github.com/scottzx/agent-workflow/blob/main/docs/design/device-capacity-queue-20261023.md) for defaults, environment variables, scope and restart behavior.
 
