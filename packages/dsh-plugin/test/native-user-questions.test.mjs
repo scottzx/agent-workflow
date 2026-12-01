@@ -14,7 +14,7 @@ import {
   mapProcessViewToNativeAnswers,
   registerNativeUserQuestions,
 } from '../dist/native-user-questions.js';
-import { processQuestionSchema } from '../../service/dist/src/execution/process-request.js';
+import { answerProcessRequest, createProcessRequest, processQuestionSchema } from '../../service/dist/src/execution/process-request.js';
 
 const execution = { jobId: 'job-question', attemptId: 'attempt-question' };
 const requestIdFor = (callId, kind, body) =>
@@ -108,6 +108,17 @@ test('a single-select label maps back to selected; free text and multi-select mi
   }
 });
 
+test('S1: a normalized (trimmed/control-stripped) option label maps back to the original option as selected', async (t) => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const options = [{ label: '  Red \u0007 ' }, { label: 'Blue' }];
+  // The gateway stores/echoes the normalized label (`Red`), but DSH's own option still carries the original label.
+  const { ask, calls } = harness(async () => ({ status: 'answered', answer: { outcome: 'accepted', answers: { Pick: 'Red' } } }));
+  const result = await ask({ questions: [{ id: 'norm', question: 'Pick', options }] });
+  assert.deepEqual(result, { answers: [{ id: 'norm', selected: ['  Red \u0007 '] }] }, 'the normalized echo resolves to the original option label, not custom');
+  assert.deepEqual(calls.open[0].questions[0].options, [{ label: 'Red' }, { label: 'Blue' }], 'the gateway only ever sees the normalized label');
+});
+
 test('a plan-review intent opens a plan request; approve selects the approve label, reject selects the reject option with the note', async (t) => {
   bindA2AExecution('dsh-native', execution);
   t.after(() => unbindA2AExecution('dsh-native'));
@@ -130,6 +141,52 @@ test('a plan-review intent opens a plan request; approve selects the approve lab
     const { ask } = harness(async () => ({ status: 'answered', answer: { outcome: 'rejected', note: '请先补充测试' } }));
     const result = await ask({ questions: [planQuestion] });
     assert.deepEqual(result, { answers: [{ id: 'plan', selected: ['Reject'], custom: '请先补充测试' }] });
+  }
+});
+
+test('M1: a plan-review cancellation reports outcome "abandoned" (never "cancelled"), which the real server accepts as cancelled', async (t) => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const planQuestion = {
+    id: 'plan', question: 'Approve this plan?', detail: '# Plan\nDo the thing',
+    options: [{ label: 'Approve' }, { label: 'Reject' }],
+    intent: { kind: 'plan-review', approve: 'Approve' },
+  };
+  const planContent = '# Plan\nDo the thing';
+  const planRequest = requestId => createProcessRequest({
+    requestId, jobId: execution.jobId, attemptId: execution.attemptId, sessionId: 'dsh-native', kind: 'plan', planContent,
+  });
+
+  // 1. client.open fails: the fallback cancel must be `abandoned`, and the real server records it as cancelled.
+  {
+    const { ask, calls, state } = harness();
+    state.failOpen = true;
+    let delegated = 0;
+    await ask({ questions: [planQuestion], wait: { callId: 'plan-open-fallback' } }, async () => { delegated++; return { answers: [{ id: 'plan', selected: [] }] }; });
+    assert.equal(delegated, 1, 'an open failure still delegates to the host UI');
+    assert.equal(calls.report.length, 1);
+    assert.equal(calls.report[0].outcome, 'abandoned', 'a plan open-fallback cancellation reports abandoned, not cancelled');
+    assert.match(calls.report[0].clientRequestId, /^dsh-open-fallback:prc-/);
+    const accepted = answerProcessRequest(planRequest(calls.open[0].requestId), { clientRequestId: calls.report[0].clientRequestId, outcome: calls.report[0].outcome });
+    assert.equal(accepted.request.status, 'cancelled', 'the real answerProcessRequest accepts abandoned as a cancelled plan');
+    // The exact bug this guards: `cancelled` is rejected (HTTP 400) for a plan, so the best-effort .catch would swallow
+    // it and leave the workbench card as an orphan pending request.
+    assert.throws(() => answerProcessRequest(planRequest(calls.open[0].requestId), { clientRequestId: 'bad', outcome: 'cancelled' }), /abandoned/, 'a plan rejects cancelled');
+  }
+
+  // 2. client.wait aborts: the cancel report must also be `abandoned`, accepted as cancelled by the real server.
+  {
+    const abort = new AbortController();
+    const { ask, calls } = harness(input => new Promise((_, reject) => input.signal.addEventListener('abort', () => reject(input.signal.reason), { once: true })));
+    const pending = ask({ questions: [planQuestion], signal: abort.signal, wait: { callId: 'plan-wait-abort' } });
+    await new Promise(resolve => setImmediate(resolve));
+    abort.abort();
+    await assert.rejects(pending);
+    assert.equal(calls.report.length, 1);
+    assert.equal(calls.report[0].outcome, 'abandoned', 'a plan wait-abort cancellation reports abandoned, not cancelled');
+    assert.match(calls.report[0].clientRequestId, /^dsh-cancel:prc-/);
+    const accepted = answerProcessRequest(planRequest(calls.open[0].requestId), { clientRequestId: calls.report[0].clientRequestId, outcome: calls.report[0].outcome });
+    assert.equal(accepted.request.status, 'cancelled', 'no orphan pending plan card is left behind');
   }
 });
 
@@ -168,6 +225,18 @@ test('an unreachable gateway falls back to the host UI and best-effort cancels t
   assert.equal(calls.report.length, 1);
   assert.equal(calls.report[0].outcome, 'cancelled');
   assert.match(calls.report[0].clientRequestId, /^dsh-open-fallback:prc-/);
+});
+
+test('S3: a signal aborted before open throws without opening or cancelling any gateway request', async (t) => {
+  bindA2AExecution('dsh-native', execution);
+  t.after(() => unbindA2AExecution('dsh-native'));
+  const controller = new AbortController();
+  controller.abort(new Error('pre-aborted'));
+  const { ask, calls } = harness();
+  await assert.rejects(() => ask({ questions: [{ id: 'q', question: 'Proceed?' }], signal: controller.signal }), /pre-aborted/);
+  assert.equal(calls.open.length, 0, 'a pre-aborted signal never opens a gateway request');
+  assert.equal(calls.wait.length, 0);
+  assert.equal(calls.report.length, 0, 'nothing was opened, so nothing is cancelled');
 });
 
 test('different or absent call ids never share an answer; the same call id keeps one record', async (t) => {

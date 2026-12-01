@@ -9,9 +9,12 @@
  * - any other structured question becomes a `kind: 'question'` request whose answers map back to DSH's
  *   `AskUserQuestionAnswer`.
  *
- * Safety: approval intents are never intercepted here (they must pass through `native-approvals.ts`, which is
- * the single permission/escalation gate); oversized or duplicate-text batches fall back to the host UI so a
- * gateway 400 or an answer-key collision can never happen.
+ * Safety: a batch carrying `intent.kind === 'approval'` is a native host approval-question channel that is
+ * independent of `approval/request`; it is handed straight back to the host UI rather than mapped into a gateway
+ * `kind: 'question'`, because that generic question kind has no human-only gate and could otherwise be answered by a
+ * coach to bypass the native approval flow. `native-approvals.ts` remains the single permission/escalation gate.
+ * Oversized or duplicate-text batches also fall back to the host UI so a gateway 400 or an answer-key collision can
+ * never happen.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
@@ -63,11 +66,16 @@ function truncate(value: string, max: number): string {
   return value.length <= max ? value : value.slice(0, max);
 }
 
+/** The exact label a DSH option is stored as on the gateway: control characters stripped, trimmed, bounded. */
+function normalizeOptionLabel(value: unknown): string {
+  return truncate(stripControl(typeof value === 'string' ? value : '').trim(), LABEL_MAX_CHARS).trim();
+}
+
 /** Map one DSH option to a schema-valid gateway option; drops the option when its label is empty. */
 function mapOption(value: unknown): NativeQuestionOption | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const raw = value as { label?: unknown; description?: unknown };
-  const label = truncate(stripControl(typeof raw.label === 'string' ? raw.label : '').trim(), LABEL_MAX_CHARS).trim();
+  const label = normalizeOptionLabel(raw.label);
   if (!label) return undefined;
   if (typeof raw.description === 'string') {
     const description = truncate(stripControl(raw.description).trim(), DESCRIPTION_MAX_CHARS).trim();
@@ -138,6 +146,10 @@ function mapPlanView(question: NativeQuestionItem, approve: string, view: Proces
 /**
  * Pure mapping of a gateway question view back to DSH's structured answer. Answers are keyed by the mapped
  * question text; a value that names an offered option is a selection, otherwise it is free-form custom text.
+ * The workbench stores and echoes back the *normalized* option labels (control characters stripped, trimmed and
+ * bounded by `mapOption`), while DSH's own options still carry the original labels, so a returned value is
+ * resolved by both its original and its normalized label to the original label. This keeps an option whose label
+ * had surrounding whitespace or control characters a real `selected` instead of degrading to `custom`.
  * A closed or undecided view is a cancellation.
  */
 export function mapProcessViewToNativeAnswers(
@@ -151,16 +163,25 @@ export function mapProcessViewToNativeAnswers(
   const dictionary = view.answer.answers;
   const answers: NativeQuestionAnswerItem[] = questions.map((question, index) => {
     const raw = dictionary[mapped[index].question];
-    const labels = new Set((question.options ?? []).map(option => option.label));
+    // `originalOptionLabel -> originalOptionLabel` covers the common identity case; each mapped (normalized) label
+    // resolves back to the original option label it came from so a normalized echo still hits a real selection.
+    const selectedLookup = new Map<string, string>();
+    for (const option of question.options ?? []) selectedLookup.set(option.label, option.label);
+    for (const mappedOption of mapped[index]?.options ?? []) {
+      const original = (question.options ?? []).find(option => normalizeOptionLabel(option.label) === mappedOption.label);
+      selectedLookup.set(mappedOption.label, original ? original.label : mappedOption.label);
+    }
     if (typeof raw === 'string') {
-      return labels.has(raw) ? { id: question.id, selected: [raw] } : { id: question.id, selected: [], custom: raw };
+      const label = selectedLookup.get(raw);
+      return label !== undefined ? { id: question.id, selected: [label] } : { id: question.id, selected: [], custom: raw };
     }
     if (Array.isArray(raw)) {
       const selected: string[] = [];
       const custom: string[] = [];
       for (const value of raw) {
         if (typeof value !== 'string' || value === '') continue;
-        if (labels.has(value)) selected.push(value);
+        const label = selectedLookup.get(value);
+        if (label !== undefined) selected.push(label);
         else custom.push(value);
       }
       const item: NativeQuestionAnswerItem = { id: question.id, selected };
@@ -198,6 +219,10 @@ export function registerNativeUserQuestions(ctx: Context, client: ProcessRequest
 
     const signal = req.signal ?? new AbortController().signal;
     const kind: 'question' | 'plan' = isPlan ? 'plan' : 'question';
+    // The server only accepts `approved | rejected | abandoned` for a plan; a plain `cancelled` there is an HTTP 400
+    // that the best-effort `.catch(() => {})` below would swallow, leaving an orphan pending plan card. So a plan
+    // cancellation must be reported as `abandoned` (a question still cancels as `cancelled`). Mirrors adapter.ts.
+    const cancelOutcome = kind === 'plan' ? 'abandoned' : 'cancelled';
     const body: unknown = isPlan ? planContent : mapped;
     // A stable call id keeps one call's record; without one a fresh uuid keeps identical questions from reusing
     // an earlier answer. Same de-dup hashing as native-approvals.ts.
@@ -206,13 +231,16 @@ export function registerNativeUserQuestions(ctx: Context, client: ProcessRequest
       requestId, jobId: binding.jobId, attemptId: binding.attemptId, sessionId: agent.id, kind,
       ...(isPlan ? { planContent } : { questions: mapped }),
     };
+    // A signal already aborted before we open would make the open + fallback cancel a pure round-trip; bail out
+    // first (aligned with adapter.ts) so a cancelled call never touches the gateway.
+    if (signal.aborted) signal.throwIfAborted();
     let opened: { requestId: string };
     try {
       opened = await client.open(openInput);
     } catch {
       // A slow server may still persist the gate after our open timed out: best-effort idempotent cancel it so no
       // orphan card is left pending while the host UI answers.
-      void client.report({ jobId: binding.jobId, requestId, clientRequestId: `dsh-open-fallback:${requestId}`, outcome: 'cancelled' }).catch(() => {});
+      void client.report({ jobId: binding.jobId, requestId, clientRequestId: `dsh-open-fallback:${requestId}`, outcome: cancelOutcome }).catch(() => {});
       return next();
     }
     let view: ProcessRequestView;
@@ -220,7 +248,7 @@ export function registerNativeUserQuestions(ctx: Context, client: ProcessRequest
       view = await client.wait({ jobId: binding.jobId, requestId: opened.requestId, signal });
     } catch (error) {
       // Close the possibly persisted gate before propagating the failure.
-      void client.report({ jobId: binding.jobId, requestId: opened.requestId, clientRequestId: `dsh-cancel:${opened.requestId}`, outcome: 'cancelled' }).catch(() => {});
+      void client.report({ jobId: binding.jobId, requestId: opened.requestId, clientRequestId: `dsh-cancel:${opened.requestId}`, outcome: cancelOutcome }).catch(() => {});
       throw error;
     }
     if (isPlan) {
