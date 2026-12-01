@@ -96,10 +96,10 @@ export class AcpSubagentMirror {
   ) {}
 
   private canMirror(): boolean {
-    const sessions = (this.ctx as { sessions?: { create?: unknown } }).sessions;
-    const parentHeader = (this.parentAgent.session as { header?: { id?: unknown } } | undefined)?.header;
+    const sessions = (this.ctx as unknown as { sessions?: { create?: unknown } }).sessions;
+    const parentHeader = (this.parentAgent.session as unknown as { header?: { id?: unknown } } | undefined)?.header;
     return typeof sessions?.create === 'function'
-      && typeof (this.parentAgent.session as { append?: unknown } | undefined)?.append === 'function'
+      && typeof (this.parentAgent.session as unknown as { append?: unknown } | undefined)?.append === 'function'
       && typeof parentHeader?.id === 'string'
       && parentHeader.id !== '';
   }
@@ -205,7 +205,7 @@ export class AcpSubagentMirror {
     const existing = this.children.get(subagentId);
     if (existing) return existing;
 
-    const host = this.ctx as {
+    const host = this.ctx as unknown as {
       sessions?: {
         get?: (id: string) => ChildSessionLike | undefined;
         create?: (id: string, options: { meta: Record<string, unknown> }) => ChildSessionLike;
@@ -215,7 +215,7 @@ export class AcpSubagentMirror {
       };
     };
     const sessions = host.sessions;
-    const parentHeader = (this.parentAgent.session as {
+    const parentHeader = (this.parentAgent.session as unknown as {
       header?: { id?: string; cwd?: string; delegationDepth?: number };
     } | undefined)?.header;
     if (!sessions?.create || typeof parentHeader?.id !== 'string' || parentHeader.id === '') return undefined;
@@ -230,7 +230,7 @@ export class AcpSubagentMirror {
     const isNew = !session;
     try {
       if (!session) {
-        const agentPreset = (this.parentAgent as {
+        const agentPreset = (this.parentAgent as unknown as {
           ctx?: { get?: (key: string) => { composedPreset?: (c: unknown) => unknown } | undefined };
         }).ctx?.get?.('agentPresets')?.composedPreset?.(this.parentAgent.ctx);
         const parentDepth = normalizeNonNegativeInt(parentHeader.delegationDepth, 0);
