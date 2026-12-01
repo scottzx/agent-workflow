@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   PathFenceService,
@@ -564,6 +564,33 @@ test('M1: PathFenceService.grantRoot itself enforces assertSafeExtraRoot (PATH_U
       () => service.grantRoot(session, { path: '/etc', access: 'ro' }),
       (error) => error.code === 'PATH_UNSAFE',
       'grantRoot("/etc") must throw PATH_UNSAFE',
+    );
+
+    // M1 (Round 3): the two credential LEAVES under ~/.1agents are refused, but
+    // ~/.1agents itself is NOT blacklisted (shared artifacts/runtime stay grantable).
+    assert.throws(
+      () => service.grantRoot(session, { path: '~/.1agents/acp-profiles/agy2', access: 'ro' }),
+      (error) => error.code === 'PATH_UNSAFE',
+      'grantRoot("~/.1agents/acp-profiles/agy2") must throw PATH_UNSAFE',
+    );
+    assert.throws(
+      () => service.grantRoot(session, { path: '~/.1agents/certs', access: 'ro' }),
+      (error) => error.code === 'PATH_UNSAFE',
+      'grantRoot("~/.1agents/certs") must throw PATH_UNSAFE',
+    );
+
+    // S-D: the shared artifact space ~/.1agents/artifacts/<case> is NOT over-blacklisted
+    // and stays grantable rw. (If the whole ~/.1agents were blacklisted this would throw.)
+    const artifactCase = join(homedir(), '.1agents', 'artifacts', 'case-1');
+    assert.doesNotThrow(
+      () => service.grantRoot(session, { path: artifactCase, access: 'rw' }),
+      'grantRoot("~/.1agents/artifacts/<case>") must stay grantable rw',
+    );
+    assert.ok(
+      service.resolveSessionFence(session).extraRoots.some(
+        (root) => root.path === artifactCase || root.path.endsWith(join('.1agents', 'artifacts', 'case-1')),
+      ),
+      'the legitimate artifact space remains in the session fence after a rw grant',
     );
 
     // A legitimate extra root still grants and folds into the session state.

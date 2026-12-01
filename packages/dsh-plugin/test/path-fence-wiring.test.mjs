@@ -16,13 +16,14 @@ import { dirname, join } from 'node:path';
 import { bindA2AExecution, unbindA2AExecution } from '@1agents/acp-service/a2a';
 import {
   apply as mountPathFence,
+  assertSafeExtraRoot,
   buildSeatbeltProfile,
   checkToolPathAccess,
   requestDirectoryAccess,
   resolveEffectiveSessionFence,
   resolvePathFencePolicy,
 } from '../../dsh-path-fence/dist/index.js';
-import { DshA2ABackend } from '../dist/a2a-executor.js';
+import { DshA2ABackend, isGrantableExtraRoot } from '../dist/a2a-executor.js';
 import { isNativeBypassRequest, registerNativeApprovals } from '../dist/native-approvals.js';
 
 const gitAvailable = (() => {
@@ -556,4 +557,38 @@ test('S3/S4/S5: reusing a session unions whitelists, adds no duplicate grants an
   const approvedRoot = fence3.extraRoots.find((root) => root.path === realpathSync(approved));
   assert.equal(approvedRoot?.source, 'approval', 'a human approval grant is preserved over a delegation grant');
   assert.equal(approvedRoot?.access, 'ro', 'the backend must not upgrade an approval grant to rw');
+});
+
+test('M1/S-A/S-D: ~/.1agents credential leaves refused, shared artifacts space stays grantable, /etc depth closed', () => {
+  // S-D: the shared artifact space `~/.1agents/artifacts/<case>` must not be
+  // collateral damage from the credential-leaf blacklist. Both layers agree it is safe.
+  const artifactsCase = join(homedir(), '.1agents', 'artifacts', 'case-1');
+  assert.doesNotThrow(
+    () => assertSafeExtraRoot(artifactsCase),
+    'assertSafeExtraRoot(~/.1agents/artifacts/<case>) must not throw',
+  );
+  assert.equal(isGrantableExtraRoot(artifactsCase), true, 'isGrantableExtraRoot(~/.1agents/artifacts/<case>) must be true');
+
+  // M1 (Round 3): the two credential LEAVES under ~/.1agents are refused on both
+  // the packaged blacklist and the executor's local depth check.
+  for (const leaf of [
+    join(homedir(), '.1agents', 'acp-profiles', 'agy2'),
+    join(homedir(), '.1agents', 'certs'),
+  ]) {
+    assert.throws(
+      () => assertSafeExtraRoot(leaf),
+      (error) => error.code === 'PATH_UNSAFE',
+      `assertSafeExtraRoot(${leaf}) must throw PATH_UNSAFE`,
+    );
+    assert.equal(isGrantableExtraRoot(leaf), false, `isGrantableExtraRoot(${leaf}) must be false`);
+  }
+
+  // S-A: the executor's local check resolves the `/etc` subtree root the same way
+  // the packaged fence does, so a macOS `/etc -> /private/etc` alias cannot leave a
+  // depth gap (`/private/etc/passwd` must be refused here, not only by the service).
+  assert.equal(
+    isGrantableExtraRoot('/etc/passwd'),
+    false,
+    'isGrantableExtraRoot("/etc/passwd") must be false (canonical /etc subtree)',
+  );
 });

@@ -281,6 +281,11 @@ const UNGRANTABLE_HOME_SUFFIXES = [
   '.dsh',
   join('.dsh', '.credentials.yaml'),
   join('.config', '1agents'),
+  // `~/.1agents` itself stays grantable (shared `artifacts`/`runtime` spaces); only
+  // these two credential LEAVES are refused. `acp-profiles` holds `.secrets/keychain.pass`
+  // and `~/.ssh` links; `certs` holds the private key `key.pem`. Keep the rule leaf-scoped.
+  join('.1agents', 'acp-profiles'),
+  join('.1agents', 'certs'),
   join('.config', 'gh'),
   join('.config', 'gcloud'),
   join('Library', 'Keychains'),
@@ -327,15 +332,18 @@ function isAncestorOf(ancestor: string, target: string): boolean {
 }
 
 /** Whether a resolved task directory is safe to grant (never `$HOME`, its ancestors, or a credential store). */
-function isGrantableExtraRoot(path: string): boolean {
+export function isGrantableExtraRoot(path: string): boolean {
   if (!isAbsolute(path)) return false;
   const canonical = canonicalMaybe(path);
   const homes = homeDirectories();
   // Ancestor rules: `$HOME` itself and every ancestor of it (`/`, `/Users`, ...) stay ungrantable.
   for (const home of homes) if (isAncestorOf(canonical, home)) return false;
   for (const root of UNGRANTABLE_ANCESTOR_ROOTS) if (isAncestorOf(canonical, root)) return false;
-  // Subtree rules: refuse anything at or under a sensitive system root.
-  for (const root of UNGRANTABLE_SUBTREE_ROOTS) if (underOrEqual(canonical, root)) return false;
+  // Subtree rules: refuse anything at or under a sensitive system root. Canonicalize
+  // each rule too, so a macOS `/etc` -> `/private/etc` symlink does not let
+  // `/private/etc/passwd` slip past the local depth check (the packaged
+  // `assertSafeExtraRoot` already resolves both sides; this keeps the two layers aligned).
+  for (const root of UNGRANTABLE_SUBTREE_ROOTS) if (underOrEqual(canonical, canonicalMaybe(root))) return false;
   // Home-relative credentials: refuse anything at or under a sensitive leaf.
   for (const home of homes) {
     for (const suffix of UNGRANTABLE_HOME_SUFFIXES) {
@@ -769,9 +777,18 @@ export class DshA2ABackend implements A2ABackend {
     try {
       get = host.getSessionFence;
     } catch {
+      // A throwing property read means the method is unreadable, which is the
+      // same practical situation as a missing method: version skew (S-C).
+      this.warnPathFenceVersionSkew();
       return {};
     }
-    if (typeof get !== 'function') return {};
+    if (typeof get !== 'function') {
+      // The host mounts `pathFence` but it predates `getSessionFence`: reused-session
+      // fence state cannot be read, so a continuation may silently lose carry-forward
+      // (S-C). Warn once so operators can spot the version skew.
+      this.warnPathFenceVersionSkew();
+      return {};
+    }
     try {
       const snapshot = get.call(host, session);
       if (snapshot === null || snapshot === undefined || typeof snapshot !== 'object') return {};
@@ -785,6 +802,15 @@ export class DshA2ABackend implements A2ABackend {
   private warnPathFenceSkip(path: string, reason: string): void {
     try {
       console.warn(`[oneagents-acp] path-fence: ${reason}: ${JSON.stringify(path)}`);
+    } catch {
+      // Diagnostics must never break the fence.
+    }
+  }
+
+  /** Warn when the mounted `pathFence` service lacks `getSessionFence` (version skew, S-C). */
+  private warnPathFenceVersionSkew(): void {
+    try {
+      console.warn('[oneagents-acp] path-fence: host pathFence service has no getSessionFence; reused-session fence state will not be read (possible version skew between @1agents/dsh-path-fence and this A2A backend)');
     } catch {
       // Diagnostics must never break the fence.
     }
