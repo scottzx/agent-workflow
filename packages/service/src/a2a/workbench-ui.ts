@@ -78,13 +78,26 @@ export function isAgentRequest(req: IncomingMessage): boolean {
 
 /** Same rule as the former 1agents proxy: a direct browser request whose Origin authority is this Host. */
 export function sameOriginBrowser(req: IncomingMessage): boolean {
-  if (req.headers['sec-fetch-site'] !== 'same-origin') return false;
-  try {
-    const origin = new URL(String(req.headers.origin ?? ''));
-    if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password) return false;
-    if ((origin.pathname !== '' && origin.pathname !== '/') || origin.search || origin.hash) return false;
-    return origin.host.toLowerCase() === String(req.headers.host ?? '').toLowerCase();
-  } catch { return false; }
+  // The standalone page sets `frame-ancestors 'none'`, so a cross-site/same-site frame or any
+  // ambiguous (duplicate) or unknown Sec-Fetch-Site value stays rejected. We only relax the
+  // metadata requirement for same-origin / omitted / none requests, and even then the Origin
+  // must strictly match this Host — which is what makes non-loopback HTTP (LAN/Tailscale, where
+  // Chromium sends no Sec-Fetch-Site) work without opening a cross-site hole.
+  const fetchSiteHeader = req.headers['sec-fetch-site'];
+  if (Array.isArray(fetchSiteHeader) || Array.isArray(req.headers.origin) || Array.isArray(req.headers.host)) return false;
+  const fetchSite = String(fetchSiteHeader ?? '').trim().toLowerCase();
+  if (fetchSite !== 'same-origin' && fetchSite !== 'none' && fetchSite !== '') return false;
+  const originHeader = req.headers.origin;
+  if (originHeader === undefined) return false;
+  let origin: URL;
+  try { origin = new URL(String(originHeader)); } catch { return false; }
+  if (!['http:', 'https:'].includes(origin.protocol) || origin.username || origin.password) return false;
+  if ((origin.pathname !== '' && origin.pathname !== '/') || origin.search || origin.hash) return false;
+  const hostHeader = req.headers.host;
+  if (typeof hostHeader !== 'string' || /[\s/@\\]/.test(hostHeader)) return false;
+  let host: URL;
+  try { host = new URL(`${origin.protocol}//${hostHeader}`); } catch { return false; }
+  return origin.host.toLowerCase() === host.host.toLowerCase();
 }
 
 function cookieValue(req: IncomingMessage): string | undefined {

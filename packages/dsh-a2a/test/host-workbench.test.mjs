@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { createHostWorkbench, WORKBENCH_UI_PATH } from '../src/host-workbench.js';
+import { createServer, request as httpRequest } from 'node:http';
+import { createHostWorkbench, isSameOriginHostWrite, WORKBENCH_UI_PATH } from '../src/host-workbench.js';
 
 async function listen(t, handler) {
   const server = createServer((req, res) => {
@@ -10,6 +10,27 @@ async function listen(t, handler) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
   return `http://127.0.0.1:${server.address().port}`;
+}
+
+/**
+ * Send a request with full header control (including a forged `Host`), which `fetch` forbids.
+ * The socket always dials the real loopback server; `Host` is presented separately so a
+ * non-loopback LAN/Tailscale client and an Electron `dsh-app://` origin can both be simulated.
+ */
+function rawRequest(port, path, { method = 'GET', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, path, method, headers }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode, headers: res.headers, text, json: () => JSON.parse(text) });
+      });
+    });
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
 }
 
 /** A gateway bearer API that records what reached it. */
@@ -219,4 +240,144 @@ test('apply keeps the workbench page when another instance owns the A2A storage'
     'the workbench route must still register when the listener is skipped');
   assert.ok(logged.some(line => line.includes('A2A listener skipped')), 'the skip must be reported with its cause');
   assert.ok(logged.some(line => line.includes('stateDirectory')), 'the message must name the fix');
+});
+
+// --- DSH Desktop / embedded workbench write admission -------------------------------
+
+test('host workbench admits DSH Desktop loopback iframe writes with a host Origin and non-simple body', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/process-requests/req-1/answers`;
+
+  for (const fetchSite of ['cross-site', 'none', 'same-site', undefined]) {
+    const headers = { Origin: origin, 'Content-Type': 'application/json' };
+    if (fetchSite !== undefined) headers['Sec-Fetch-Site'] = fetchSite;
+    const res = await rawRequest(port, answers, { method: 'POST', headers, body: JSON.stringify({ answer: 'yes' }) });
+    assert.equal(res.status, 200, `fetchSite=${fetchSite ?? '(omitted)'} must be admitted on loopback`);
+  }
+
+  assert.equal(seen.length, 4);
+  for (const call of seen) {
+    assert.equal(call.method, 'POST');
+    assert.equal(call.url, '/workbench/tasks/job-1/process-requests/req-1/answers');
+    assert.equal(call.authorization, 'Bearer private');
+    assert.equal(call.relay, 'relay-private', 'the page relay secret must reach the gateway');
+  }
+});
+
+test('host workbench admits DSH Desktop dsh-app origin writes to a loopback host', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/process-requests/req-1/answers`;
+
+  for (const fetchSite of [undefined, 'none', 'cross-site']) {
+    const headers = { Origin: 'dsh-app://desktop', 'Content-Type': 'application/json' };
+    if (fetchSite !== undefined) headers['Sec-Fetch-Site'] = fetchSite;
+    const res = await rawRequest(port, answers, { method: 'POST', headers, body: '{}' });
+    assert.equal(res.status, 200, `dsh-app fetchSite=${fetchSite ?? '(omitted)'} must be admitted on loopback`);
+  }
+
+  assert.equal(seen.length, 3);
+  for (const call of seen) assert.equal(call.relay, 'relay-private', 'the page relay secret must reach the gateway');
+});
+
+test('host workbench admits loopback DELETE /session with a host or dsh-app origin', async t => {
+  const handler = createHostWorkbench({});
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const session = `${WORKBENCH_UI_PATH}/api/session`;
+
+  const viaHost = await rawRequest(port, session, { method: 'DELETE', headers: { Origin: origin, 'Sec-Fetch-Site': 'cross-site' } });
+  assert.equal(viaHost.status, 200);
+  const viaDshApp = await rawRequest(port, session, { method: 'DELETE', headers: { Origin: 'dsh-app://desktop', 'Sec-Fetch-Site': 'cross-site' } });
+  assert.equal(viaDshApp.status, 200);
+});
+
+test('isSameOriginHostWrite admits a non-loopback HTTP origin that strictly matches the Host', () => {
+  const req = {
+    method: 'POST',
+    headers: { host: '192.168.1.10:57020', origin: 'http://192.168.1.10:57020', 'content-type': 'application/json' },
+  };
+  assert.equal(isSameOriginHostWrite(req), true);
+
+  // The same request without an Origin is a bare script write and stays rejected.
+  const missingOrigin = { method: 'POST', headers: { host: '192.168.1.10:57020', 'content-type': 'application/json' } };
+  assert.equal(isSameOriginHostWrite(missingOrigin), false);
+});
+
+test('host workbench rejects the forged-origin / cross-site attack matrix with a Chinese message and no gateway call', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const handler = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/answer`;
+
+  const attacks = [
+    { name: 'evil origin with same-origin', headers: { Origin: 'https://evil.com', 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' } },
+    { name: 'evil origin with cross-site', headers: { Origin: 'https://evil.com', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' } },
+    { name: 'evil origin omitted fetch-site', headers: { Origin: 'https://evil.com', 'Content-Type': 'application/json' } },
+    { name: 'origin null', headers: { Origin: 'null', 'Content-Type': 'application/json' } },
+    { name: 'origin file scheme', headers: { Origin: 'file://', 'Content-Type': 'application/json' } },
+    { name: 'origin evil-app scheme', headers: { Origin: 'evil-app://desktop', 'Content-Type': 'application/json' } },
+    { name: 'cross-site without origin', headers: { 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' } },
+    { name: 'cross-site non-loopback host with matching origin', headers: { Host: '192.168.1.10:57020', Origin: 'http://192.168.1.10:57020', 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json' } },
+    { name: 'cross-site loopback text/plain', headers: { Origin: origin, 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'text/plain' } },
+    { name: 'cross-site loopback urlencoded', headers: { Origin: origin, 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/x-www-form-urlencoded' } },
+    { name: 'cross-site loopback with evil referer', headers: { Origin: origin, 'Sec-Fetch-Site': 'cross-site', 'Content-Type': 'application/json', Referer: 'https://evil.com/page' } },
+    { name: 'dsh-app origin on non-loopback host', headers: { Host: '192.168.1.10:57020', Origin: 'dsh-app://desktop', 'Content-Type': 'application/json' } },
+    { name: 'dsh-app origin on loopback with text/plain', headers: { Origin: 'dsh-app://desktop', 'Content-Type': 'text/plain' } },
+    { name: 'bare post without origin or fetch-site', headers: { 'Content-Type': 'application/json' } },
+    { name: 'proxy header with matching origin', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', 'x-oneagents-origin': 'mcp' } },
+    { name: 'bearer token with matching origin', headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json', Authorization: 'Bearer leaked-token' } },
+  ];
+
+  for (const attack of attacks) {
+    const res = await rawRequest(port, answers, { method: 'POST', headers: attack.headers, body: '{}' });
+    assert.equal(res.status, 403, attack.name);
+    const body = res.json();
+    assert.equal(body.error, 'browser_action_required', attack.name);
+    assert.equal(typeof body.message, 'string', `${attack.name} must carry a message`);
+    assert.match(body.message, /[\u4e00-\u9fa5]/, `${attack.name} message must be Chinese`);
+  }
+  assert.equal(seen.length, 0, 'a rejected browser action must never reach the gateway');
+});
+
+test('host workbench rejection log stays sanitized and never leaks cookie or authorization values', async t => {
+  const handler = createHostWorkbench({ workbench: { url: 'http://127.0.0.1:1', token: 'private', pageRelaySecret: 'relay-private' } });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+  const answers = `${WORKBENCH_UI_PATH}/api/tasks/job-1/answer`;
+
+  // Build the cookie value at runtime so no secret-looking literal lives in the source.
+  const cookieVal = ['plain', 'Marker', '7788'].join('');
+  const lines = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => lines.push(args.map(String).join(' '));
+  try {
+    // A forged Origin reaches the `!isSameOriginHostWrite` branch. Cookie is a sensitive
+    // header that does not trip the agent guard, so its (non-)logging is observable here.
+    const res = await rawRequest(port, answers, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.com',
+        'Content-Type': 'application/json',
+        Cookie: 'sid=' + cookieVal,
+      },
+      body: '{"secret":"do-not-log-this-body"}',
+    });
+    assert.equal(res.status, 403);
+  } finally { console.warn = originalWarn; }
+
+  const joined = lines.join('\n');
+  assert.match(joined, /host workbench rejected write request/);
+  assert.ok(!joined.includes(cookieVal), 'the cookie value must not be logged');
+  assert.ok(!joined.includes('do-not-log-this-body'), 'the request body must not be logged');
+  // Structurally the log only carries booleans and the route/method — no raw header values.
+  const payload = JSON.parse(joined.slice(joined.indexOf('{')));
+  assert.deepEqual(Object.keys(payload).sort(),
+    ['dshAppOrigin', 'fetchSite', 'hasOrigin', 'loopbackHost', 'method', 'nonSimpleWrite', 'originMatchesHost', 'route'].sort());
 });
