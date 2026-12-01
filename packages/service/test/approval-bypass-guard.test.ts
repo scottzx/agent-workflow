@@ -3,6 +3,9 @@
  *
  * - A sandbox-bypass / privilege-escalation permission gate can only be approved by a person; a coach (or an
  *   anonymous caller) gets HTTP 403 `forbidden`, while a rejection or a person's approval still works.
+ * - `decidedBy.kind === 'person'` is never forgeable: only the workbench page or its authenticated page relay may
+ *   answer as a person. A plain workbench bearer token (HTTP) or the `execution_process_answer` MCP/RPC method that
+ *   claims `person` fails closed (HTTP 403 / `ProcessRequestError('forbidden')`), even for a non-bypass tool.
  * - A bypass notice never advertises an `approved` outcome to a coach and carries the human-only marker.
  * - The real Node 22 HTTP server must not mistake the (always-true after reading) `req.destroyed` for a client
  *   disconnect, while a client that actually aborts during a slow workbench queue leaves no orphan request and
@@ -17,6 +20,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { formatProcessRequestNotice, formatProcessRequestSummary, type ProcessRequestNotice } from '../src/a2a/notices.js';
+import { ProcessRequestError } from '../src/execution/process-request.js';
 
 const token = 'local-test-bearer-token-0001';
 const relaySecret = 'local-test-page-relay-secret-abcd1234';
@@ -77,7 +81,7 @@ test('a bypass notice is marked human-only and never advertises an approved outc
   assert.match(formatProcessRequestSummary(normal), /^A2A过程审批 · 工具「bash」等待批准/);
 });
 
-test('over HTTP a coach or anonymous caller cannot approve a bypass, but a rejection or a person can', async t => {
+test('over HTTP a coach or anonymous caller cannot approve a bypass, and no plain bearer may forge a person', async t => {
   const f = await fixture(t);
   const { jobId, attemptId } = seedJob(f.gateway);
   const path = `/workbench/tasks/${jobId}/process-requests`;
@@ -95,8 +99,16 @@ test('over HTTP a coach or anonymous caller cannot approve a bypass, but a rejec
   res = await f.request(`${path}/prc-b1/answers`, post({ clientRequestId: 'anon-1', outcome: 'approved' }));
   assert.equal(res.status, 403);
 
-  // A person may approve the same bypass gate.
-  res = await f.request(`${path}/prc-b1/answers`, post({ clientRequestId: 'person-1', outcome: 'approved', decidedBy: { kind: 'person' } }));
+  // A plain workbench bearer token may NOT forge decidedBy.kind === 'person' to self-approve a bypass gate.
+  res = await f.request(`${path}/prc-b1/answers`, post({ clientRequestId: 'forge-1', outcome: 'approved', decidedBy: { kind: 'person' } }));
+  assert.equal(res.status, 403);
+  assert.equal((await res.json() as any).error, 'forbidden');
+  assert.equal((f.gateway as any).state.processRequests.find((r: any) => r.requestId === 'prc-b1').answer, undefined, 'the forged person answer was not recorded');
+
+  // Only the authenticated page relay may answer the same bypass gate as a person.
+  res = await f.request(`${path}/prc-b1/answers`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Workbench-Page-Relay': relaySecret },
+    body: JSON.stringify({ clientRequestId: 'relay-1', outcome: 'approved' }) });
   assert.equal(res.status, 200);
   assert.equal((await res.json() as any).processRequests.find((r: any) => r.requestId === 'prc-b1').answer.decidedBy.kind, 'person');
 
@@ -105,11 +117,38 @@ test('over HTTP a coach or anonymous caller cannot approve a bypass, but a rejec
   res = await f.request(`${path}/prc-b2/answers`, post({ clientRequestId: 'coach-2', outcome: 'rejected', note: '改用非提权方案', decidedBy: coach }));
   assert.equal(res.status, 200);
 
-  // A coach still approves an ordinary tool call.
+  // Forgery of a person is rejected even for an ordinary (non-bypass) tool: no plain bearer may claim person.
   assert.equal(await open('prc-n1', { toolTitle: 'read_file', toolDetail: '{"path":"a.ts"}' }), 200);
+  res = await f.request(`${path}/prc-n1/answers`, post({ clientRequestId: 'forge-2', outcome: 'approved', decidedBy: { kind: 'person' } }));
+  assert.equal(res.status, 403);
+  assert.equal((await res.json() as any).error, 'forbidden');
+
+  // A coach still approves an ordinary tool call.
   res = await f.request(`${path}/prc-n1/answers`, post({ clientRequestId: 'coach-3', outcome: 'approved', note: '只读查看', decidedBy: coach }));
   assert.equal(res.status, 200);
 });
+
+test('the execution_process_answer RPC cannot claim decidedBy.kind === "person"', async t => {
+  const f = await fixture(t);
+  const { jobId, attemptId } = seedJob(f.gateway);
+  const path = `/workbench/tasks/${jobId}/process-requests`;
+  // Open a real bypass gate so an accepted person claim would otherwise pass the escalation guard.
+  assert.equal(await f.request(path, post({ requestId: 'prc-rpc', jobId, attemptId, sessionId: 'dsh-1', kind: 'permission',
+    toolTitle: 'bash', toolDetail: 'danger-full-access' })).then(response => response.status), 200);
+
+  await assert.rejects(
+    f.gateway.invoke('execution_process_answer', { originSessionId: 'allowed-root', jobId, requestId: 'prc-rpc',
+      clientRequestId: 'rpc-forge', outcome: 'approved', decidedBy: { kind: 'person' } }),
+    (error: unknown) => error instanceof ProcessRequestError && error.code === 'forbidden' && /cannot claim decidedBy\.kind="person"/.test(error.message),
+  );
+  assert.equal((f.gateway as any).state.processRequests.find((r: any) => r.requestId === 'prc-rpc').answer, undefined, 'the forged RPC person answer was not recorded');
+
+  // A coach using the same RPC may still reject the bypass with guidance.
+  const rejected = await f.gateway.invoke('execution_process_answer', { originSessionId: 'allowed-root', jobId, requestId: 'prc-rpc',
+    clientRequestId: 'rpc-coach', outcome: 'rejected', note: '改用非提权方案', decidedBy: { kind: 'coach', agent: 'claude-code', sessionId: 'coach-session' } }) as any;
+  assert.equal(rejected.answer.outcome, 'rejected');
+});
+
 
 test('real Node 22 server: a normal POST persists, and a client that aborts during a slow queue leaves no orphan or notice', async t => {
   const received: unknown[] = [];

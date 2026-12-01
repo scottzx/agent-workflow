@@ -19,7 +19,7 @@ export interface DshA2AOptions extends Omit<A2AServerOptions, 'backend' | 'token
   publicUrl?: string;
   /** Gateway workbench that records questions and plan approvals for this host's A2A turns.
    * `pageRelaySecret` matches the gateway's workbench.pageRelaySecret so this host's page can publish and decide reviews. */
-  workbench?: { url: string; token?: string; pageRelaySecret?: string };
+  workbench?: { url: string; token?: string; pageRelaySecret?: string; openTimeoutMs?: number };
   /** 0600 gateway config JSON from which `workbench.token` and `pageRelaySecret` can be loaded. */
   workbenchConfigFile?: string;
   /** How sandbox-bypass / privilege-escalation approvals are answered: `workbench` (default, only a person may approve) or `native` (DSH's own prompt). */

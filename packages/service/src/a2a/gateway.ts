@@ -2512,6 +2512,11 @@ export class RemoteAgentGateway {
     }
     if (method === 'execution_process_answer') {
       const { originSessionId, jobId, requestId, ...answer } = processAnswerSchema.parse(params);
+      // Fail closed: an MCP/RPC caller must never self-declare a human approval. Only the workbench page or its
+      // authenticated page relay may answer as a person; otherwise a coach could bypass the escalation gate.
+      if (answer.decidedBy?.kind === 'person') {
+        throw new ProcessRequestError('forbidden', 'execution_process_answer cannot claim decidedBy.kind="person"; human approvals must use the workbench page or page relay');
+      }
       this.ledger.get(originSessionId, jobId);
       return (await this.answerProcessRequest(jobId, requestId, answer)).processRequests.find(request => request.requestId === requestId);
     }
@@ -3753,7 +3758,17 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           // The page, here or relayed by its host, always answers as a person; only the gateway's own callers name a coach.
           if (answer && req.method === 'POST') {
             const input = await body(req), asPerson = page || relayedFromPage(req, gateway.config.workbench.pageRelaySecret);
-            return json(res, 200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), asPerson ? { ...(input as object), decidedBy: { kind: 'person' } } : input));
+            // The page and its authenticated relay are the only channels that may answer as a person. A plain
+            // workbench bearer token (any other gateway caller) must never forge `decidedBy.kind === 'person'`,
+            // or it could self-approve a sandbox-bypass gate. Omitted `decidedBy` or `kind === 'coach'` is fine.
+            if (!asPerson) {
+              const claimed = input && typeof input === 'object' ? (input as { decidedBy?: { kind?: unknown } }).decidedBy : undefined;
+              if (claimed && typeof claimed === 'object' && claimed.kind === 'person') {
+                throw new ProcessRequestError('forbidden', 'Only the workbench page or page relay can answer as a person');
+              }
+              return json(res, 200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), input));
+            }
+            return json(res, 200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), { ...(input as object), decidedBy: { kind: 'person' } }));
           }
           if (one && req.method === 'GET') return json(res, 200, gateway.processRequest(jobId, decodeURIComponent(one[1]!)));
           if (rest === '' || rest === '/refresh' || rest === '/continue' || rest === '/acceptance' || review || answer || one || proposal || rest === '/process-requests') return json(res, 405, { error: 'Method not allowed' });

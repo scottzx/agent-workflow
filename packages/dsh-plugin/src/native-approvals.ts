@@ -27,7 +27,7 @@ export interface NativeApprovalOptions {
 
 const NATIVE_BYPASS_PATTERNS = [
   'danger-full-access', 'bypasspermissions', 'bypass-permissions', 'bypass_permissions',
-  'escalate sandbox', 'sandbox escalation', '沙箱提权', '绕过沙箱', '跳过审批',
+  'escalate sandbox', 'sandbox escalation', '沙箱提权', '绕过沙箱', '跳过审批', '提权到完全访问',
 ];
 const NATIVE_BYPASS_SANDBOX_PERMISSIONS = /sandbox_permissions[\s\S]*danger/i;
 

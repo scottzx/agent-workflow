@@ -49,7 +49,7 @@ function assertBody(input: { kind: ProcessKind; questions?: ProcessQuestion[]; p
   if (input.kind !== 'plan' && input.planContent) ctx.addIssue({ code: 'custom', path: ['planContent'], message: 'Only a plan request has plan text' });
   if (input.kind !== 'question' && input.questions) ctx.addIssue({ code: 'custom', path: ['questions'], message: 'Only a question request has questions' });
   if (input.kind !== 'permission' && (input.toolTitle || input.toolDetail)) ctx.addIssue({ code: 'custom', path: ['toolTitle'], message: 'Only a permission request names a tool' });
-  if (input.kind !== 'permission' && input.escalation) ctx.addIssue({ code: 'custom', path: ['escalation'], message: 'Only a permission request has escalation' });
+  if (input.kind !== 'permission' && input.escalation !== undefined) ctx.addIssue({ code: 'custom', path: ['escalation'], message: 'Only a permission request has escalation' });
 }
 
 export const processRequestCreateSchema = z.object({

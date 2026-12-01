@@ -130,6 +130,9 @@ test('escalation is a permission-only optional field and part of the request ide
   assert.equal(sameProcessRequest(request, { ...permission, escalation: undefined }), false);
   // a non-permission request may not carry escalation
   assert.throws(() => createProcessRequest({ ...question, escalation: true }, at));
+  // escalation:false on a non-permission request is still rejected — presence, not truthiness, is checked
+  assert.throws(() => createProcessRequest({ ...question, escalation: false }, at),
+    (error: unknown) => error instanceof Error && /Only a permission request has escalation/.test(error.message));
   // an ordinary permission with no escalation stores none
   const normal = createProcessRequest({ ...permission, requestId: 'prc-norm', escalation: undefined }, at);
   assert.equal(normal.escalation, undefined);
