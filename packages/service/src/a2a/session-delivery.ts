@@ -11,6 +11,8 @@ const deliveryModeSchema = z.enum(SESSION_DELIVERY_MODES);
 /** One host admission can carry several queued messages; stay well below the 256 KiB host body limit. */
 export const MAX_BATCH_BYTES = 200 * 1024;
 const MERGE_SUMMARY_MAX_CHARS = 240;
+/** Identity of a message body, kept after the body itself is dropped from an admitted delivery. */
+const textDigest = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 /** Everything a merged segment shows about one queued message. */
 export interface MergeBatchEntry {
   messageId: string;
@@ -104,17 +106,24 @@ export interface SessionDeliveryReceipt extends SessionBinding {
   processedAt?: string;
   resolutionNote?: string;
 }
-interface Delivery extends SessionDeliveryReceipt { text: string; hostFingerprint: string }
+interface Delivery extends SessionDeliveryReceipt { text: string; textSha256?: string; hostFingerprint: string }
 const deliveryStatusSchema = z.enum(['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
 const bindingSchema = sessionBindSchema.extend({ createdAt: id, hostFingerprint: id }).strict();
+/** The stored body may be emptied once a delivery is admitted; its 64-byte digest then carries identity. */
+const storedTextSchema = z.string().max(256 * 1024);
+const textIdentity = z.object({ textSha256: z.string().regex(/^[a-f0-9]{64}$/).optional() });
+const requireBodyOrDigest = (value: { text: string; textSha256?: string }, ctx: z.RefinementCtx): void => {
+  if (!(value.text && value.text.trim()) && !value.textSha256) ctx.addIssue({ code: 'custom', path: ['text'], message: 'A stored delivery needs its text or a textSha256 digest' });
+};
 const deliverySchema = bindingSchema.extend({
-  messageId: id, fromSessionId: id.optional(), text: sessionSendSchema.shape.text, mode: deliveryModeSchema.optional(), notice: sessionNoticeSchema.optional(),
+  messageId: id, fromSessionId: id.optional(), text: storedTextSchema, mode: deliveryModeSchema.optional(), notice: sessionNoticeSchema.optional(),
   correlation: messageCorrelationSchema.optional(),
   status: deliveryStatusSchema,
   attempts: z.number().int().nonnegative(), updatedAt: id,
   nextAttemptAt: id.optional(), hostReceiptId: id.optional(), error: id.optional(),
   processedAt: id.optional(), resolutionNote: id.optional(),
-}).strict();
+  ...textIdentity.shape,
+}).strict().superRefine(requireBodyOrDigest);
 /** Subscriber deliveries are not owner bindings. Old files omit this array. */
 const targetDeliverySchema = z.object({
   targetKey: z.string().trim().min(1).max(1200),
@@ -123,7 +132,7 @@ const targetDeliverySchema = z.object({
   hostFingerprint: id,
   messageId: id,
   fromSessionId: id.optional(),
-  text: sessionSendSchema.shape.text,
+  text: storedTextSchema,
   mode: deliveryModeSchema.optional(),
   notice: sessionNoticeSchema.optional(),
   correlation: messageCorrelationSchema.optional(),
@@ -136,7 +145,8 @@ const targetDeliverySchema = z.object({
   error: id.optional(),
   processedAt: id.optional(),
   resolutionNote: id.optional(),
-}).strict();
+  ...textIdentity.shape,
+}).strict().superRefine(requireBodyOrDigest);
 const stateSchema = z.object({
   version: z.literal(1),
   bindings: z.array(bindingSchema),
@@ -182,11 +192,11 @@ function fingerprint(host: SessionHost): string {
   return createHash('sha256').update(JSON.stringify(Object.fromEntries(Object.entries(locator).sort(([a], [b]) => a.localeCompare(b))))).digest('hex');
 }
 function receipt(delivery: Delivery): SessionDeliveryReceipt {
-  const { text, hostFingerprint, ...view } = delivery;
+  const { text, textSha256, hostFingerprint, ...view } = delivery;
   return { ...view };
 }
 function targetReceipt(delivery: TargetDelivery): TargetDeliveryReceipt {
-  const { text, hostFingerprint, ...view } = delivery;
+  const { text, textSha256, hostFingerprint, ...view } = delivery;
   return { ...view };
 }
 
@@ -307,7 +317,9 @@ export class SessionDelivery {
       const sameNotice = JSON.stringify(previous.notice ?? null) === JSON.stringify(input.notice ?? null);
       // The context tags are part of the payload: reusing an id for another context is a different message.
       const sameCorrelation = JSON.stringify(previous.correlation ?? null) === JSON.stringify(correlation ?? null);
-      if (previous.text !== input.text || (previous.mode ?? 'queue') !== (input.mode ?? 'queue') || !sameNotice || !sameCorrelation
+      // Once admitted, the body is dropped and only its digest remains; compare against that when present.
+      const sameBody = previous.textSha256 ? previous.textSha256 === textDigest(input.text) : previous.text === input.text;
+      if (!sameBody || (previous.mode ?? 'queue') !== (input.mode ?? 'queue') || !sameNotice || !sameCorrelation
         || previous.fromSessionId !== input.fromSessionId) {
         throw new Error('Message ID was already used for different content');
       }
@@ -368,7 +380,8 @@ export class SessionDelivery {
     if (previous) {
       const sameNotice = JSON.stringify(previous.notice ?? null) === JSON.stringify(input.notice ?? null);
       const sameCorrelation = JSON.stringify(previous.correlation ?? null) === JSON.stringify(correlation ?? null);
-      if (previous.text !== text || (previous.mode ?? 'queue') !== (input.mode ?? 'queue') || !sameNotice || !sameCorrelation
+      const sameBody = previous.textSha256 ? previous.textSha256 === textDigest(text) : previous.text === text;
+      if (!sameBody || (previous.mode ?? 'queue') !== (input.mode ?? 'queue') || !sameNotice || !sameCorrelation
         || previous.host !== input.host || previous.sessionId !== input.sessionId
         || previous.fromSessionId !== input.fromSessionId) {
         throw new Error('Message ID was already used for different content');
@@ -549,6 +562,9 @@ export class SessionDelivery {
       for (const entry of batch) {
         entry.status = 'accepted'; entry.hostReceiptId = result.hostReceiptId; entry.updatedAt = updatedAt;
         delete entry.error;
+        // Admitted and confirmed in the host queue: the body is no longer needed for a resend. Keep only a
+        // 64-byte digest so a repeat of the same messageId can still be told apart from different content.
+        if (entry.text) { entry.textSha256 = textDigest(entry.text); entry.text = ''; }
       }
     } catch (error) {
       failure = error instanceof SessionDeliveryError && error.retryable && !error.outcomeUnknown
