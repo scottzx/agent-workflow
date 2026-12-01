@@ -3036,7 +3036,7 @@ export class RemoteAgentGateway {
     });
   }
   /** Records a question or plan approval against the running attempt. The workbench token never travels in A2A metadata. */
-  async openProcessRequest(jobId: string, input: unknown) {
+  async openProcessRequest(jobId: string, input: unknown, options?: { isAborted?: () => boolean }) {
     return this.workbench(async () => {
       if (this.closed) throw new Error('Gateway is closed');
       const scope = this.workbenchTask(jobId);
@@ -3056,6 +3056,9 @@ export class RemoteAgentGateway {
       }
       const config = this.config.workbench;
       const created = createProcessRequest(parsed, undefined, config ? config.requestTimeoutMinutes * 60_000 : undefined);
+      // After the slow workbench queue gives us the lock, the caller may already be gone.
+      // Do not persist an orphan pending card, notify the desktop or enqueue a coach notice for it.
+      if (options?.isAborted?.()) throw new ProcessRequestError('invalid', 'Client disconnected before the process request was recorded');
       this.writeProcessRequest(created);
       if (config?.desktopNotifications) {
         const what = created.kind === 'permission' ? `工具「${created.toolTitle}」等待批准` : created.kind === 'plan' ? '计划等待批准' : '问题等待回答';
@@ -3072,6 +3075,7 @@ export class RemoteAgentGateway {
             kind: created.kind,
             ...(created.toolTitle ? { toolTitle: created.toolTitle } : {}),
             ...(created.toolDetail ? { toolDetail: created.toolDetail } : {}),
+            ...(created.escalation ? { escalation: true } : {}),
             ...(created.planContent ? { planContent: created.planContent } : {}),
             ...(created.questions ? { questions: created.questions } : {}),
             deadlineAt: created.deadlineAt,
@@ -3731,7 +3735,21 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             if (!page && !relayedFromPage(req, gateway.config.workbench.pageRelaySecret)) return json(res, 403, { error: 'page_action_required', message: '规范提议只能由人在工作台页面发起。' });
             return json(res, 200, await gateway.decideWorkbenchProposal(jobId, decodeURIComponent(proposal[1]!), await body(req), page ? 'page' : 'relay'));
           }
-          if (rest === '/process-requests' && req.method === 'POST') return json(res, 200, await gateway.openProcessRequest(jobId, await body(req)));
+          if (rest === '/process-requests' && req.method === 'POST') {
+            // Node 22: `req.destroyed` is true after the body is read, so it cannot detect a client that
+            // left during a slow queue. A response `close` before it finished means the client is gone.
+            let clientClosed = false;
+            res.on('close', () => { if (!res.writableEnded) clientClosed = true; });
+            let opened;
+            try {
+              opened = await gateway.openProcessRequest(jobId, await body(req), { isAborted: () => clientClosed });
+            } catch (error) {
+              if (clientClosed) return; // the client is gone: write no response and leave no orphan request
+              throw error;
+            }
+            if (clientClosed) return;
+            return json(res, 200, opened);
+          }
           // The page, here or relayed by its host, always answers as a person; only the gateway's own callers name a coach.
           if (answer && req.method === 'POST') {
             const input = await body(req), asPerson = page || relayedFromPage(req, gateway.config.workbench.pageRelaySecret);

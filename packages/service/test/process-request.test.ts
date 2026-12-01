@@ -4,7 +4,7 @@ import test from 'node:test';
 import { SendMessageRequest } from '@a2a-js/sdk';
 import { bindA2AExecution, currentA2AExecution, unbindA2AExecution } from '../src/a2a/execution-binding.js';
 import { parseA2AInput } from '../src/a2a/executor.js';
-import { answerProcessRequest, createProcessRequest, expireProcessRequest, PROCESS_REQUEST_TTL_MS, ProcessRequestError, projectProcessRequest, sameProcessRequest } from '../src/execution/process-request.js';
+import { answerProcessRequest, createProcessRequest, expireProcessRequest, isBypassOrEscalationRequest, PROCESS_REQUEST_TTL_MS, ProcessRequestError, processRequestSchema, projectProcessRequest, sameProcessRequest } from '../src/execution/process-request.js';
 
 const at = new Date('2026-10-27T02:00:00.000Z');
 const question = { requestId: 'prc-1', jobId: 'job-1', attemptId: 'attempt-1', sessionId: 'dsh-1', kind: 'question' as const,
@@ -95,4 +95,68 @@ test('an execution binding is replaced only by its own attempt', () => {
   assert.deepEqual(currentA2AExecution(sessionId), { jobId: 'job-1', attemptId: 'attempt-1' });
   unbindA2AExecution(sessionId, { jobId: 'job-1', attemptId: 'attempt-1' });
   assert.equal(currentA2AExecution(sessionId), undefined);
+});
+
+test('isBypassOrEscalationRequest flags only permission escalation / bypass requests', () => {
+  // escalation flag and text patterns across title and detail are all positive
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', escalation: true }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolTitle: 'danger-full-access' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolTitle: 'Bash', toolDetail: 'bypassPermissions' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: '--bypass-permissions' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: 'bypass_permissions: true' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: 'please escalate sandbox now' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: 'requested sandbox escalation' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: 'sandbox_permissions: danger-full-access' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: '申请沙箱提权' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: '绕过沙箱去执行' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: '跳过审批直接跑' }), true);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolDetail: '提权到完全访问' }), true);
+  // ordinary tool calls are never bypass
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolTitle: 'bash', toolDetail: '{"command":"ls -la"}' }), false);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'permission', toolTitle: 'read_file', toolDetail: '{"path":"a.ts"}' }), false);
+  // a non-permission request can never be a bypass, even with the flag or matching text
+  assert.equal(isBypassOrEscalationRequest({ kind: 'plan', toolDetail: 'danger-full-access' }), false);
+  assert.equal(isBypassOrEscalationRequest({ kind: 'question', escalation: true }), false);
+});
+
+test('escalation is a permission-only optional field and part of the request identity', () => {
+  const permission = { requestId: 'prc-esc', jobId: 'job-1', attemptId: 'attempt-1', sessionId: 'dsh-1', kind: 'permission' as const,
+    toolTitle: 'run_task', escalation: true };
+  const request = createProcessRequest(permission, at);
+  assert.equal(request.escalation, true);
+  assert.equal(processRequestSchema.parse(request).escalation, true, 'the stored record keeps escalation');
+  assert.equal(sameProcessRequest(request, permission), true);
+  assert.equal(sameProcessRequest(request, { ...permission, escalation: false }), false);
+  assert.equal(sameProcessRequest(request, { ...permission, escalation: undefined }), false);
+  // a non-permission request may not carry escalation
+  assert.throws(() => createProcessRequest({ ...question, escalation: true }, at));
+  // an ordinary permission with no escalation stores none
+  const normal = createProcessRequest({ ...permission, requestId: 'prc-norm', escalation: undefined }, at);
+  assert.equal(normal.escalation, undefined);
+});
+
+test('a coach cannot approve a bypass/escalation request, but may reject it, and a person may approve', () => {
+  const bypass = { requestId: 'prc-bypass', jobId: 'job-1', attemptId: 'attempt-1', sessionId: 'dsh-1', kind: 'permission' as const,
+    toolTitle: 'bash', toolDetail: 'danger-full-access' };
+  const request = createProcessRequest(bypass, at);
+  const coach = { kind: 'coach' as const, agent: 'claude-code', sessionId: 'coach-session' };
+  // coach approval fails closed with a forbidden error
+  assert.throws(() => answerProcessRequest(request, { clientRequestId: 'c1', outcome: 'approved', decidedBy: coach }, at),
+    (error: unknown) => error instanceof ProcessRequestError && error.code === 'forbidden' && /coach_cannot_approve_bypass/.test(error.message));
+  // an anonymous approval (no decidedBy) also fails closed
+  assert.throws(() => answerProcessRequest(request, { clientRequestId: 'c2', outcome: 'approved' }, at),
+    (error: unknown) => error instanceof ProcessRequestError && error.code === 'forbidden');
+  // a coach may reject with guidance
+  const rejected = answerProcessRequest(request, { clientRequestId: 'c3', outcome: 'rejected', note: '改用非提权方案继续', decidedBy: coach }, at).request;
+  assert.deepEqual([rejected.answer?.outcome, rejected.answer?.note], ['rejected', '改用非提权方案继续']);
+  // a person may approve
+  const approved = answerProcessRequest(request, { clientRequestId: 'c4', outcome: 'approved', decidedBy: { kind: 'person' } }, at).request;
+  assert.equal(approved.answer?.outcome, 'approved');
+  // escalation:true is also a bypass and fails closed for a coach
+  const escalated = createProcessRequest({ ...bypass, requestId: 'prc-esc2', toolDetail: '{}', escalation: true }, at);
+  assert.throws(() => answerProcessRequest(escalated, { clientRequestId: 'c5', outcome: 'approved', decidedBy: coach }, at),
+    (error: unknown) => error instanceof ProcessRequestError && error.code === 'forbidden');
+  // a coach still approves an ordinary tool call
+  const normal = createProcessRequest({ ...bypass, requestId: 'prc-normal', toolDetail: '{"command":"ls"}', escalation: undefined }, at);
+  assert.equal(answerProcessRequest(normal, { clientRequestId: 'c6', outcome: 'approved', decidedBy: coach }, at).request.answer?.outcome, 'approved');
 });

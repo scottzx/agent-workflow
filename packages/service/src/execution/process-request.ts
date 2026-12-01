@@ -42,13 +42,14 @@ const processKind = z.enum(['question', 'plan', 'permission']);
 const toolTitle = plain(500).pipe(z.string().trim().min(1));
 const toolDetail = plain(16 * 1024);
 
-function assertBody(input: { kind: ProcessKind; questions?: ProcessQuestion[]; planContent?: string; toolTitle?: string; toolDetail?: string }, ctx: z.RefinementCtx): void {
+function assertBody(input: { kind: ProcessKind; questions?: ProcessQuestion[]; planContent?: string; toolTitle?: string; toolDetail?: string; escalation?: boolean }, ctx: z.RefinementCtx): void {
   if (input.kind === 'question' && !input.questions?.length) ctx.addIssue({ code: 'custom', path: ['questions'], message: 'A question request needs questions' });
   if (input.kind === 'plan' && !input.planContent) ctx.addIssue({ code: 'custom', path: ['planContent'], message: 'A plan request needs plan text' });
   if (input.kind === 'permission' && !input.toolTitle) ctx.addIssue({ code: 'custom', path: ['toolTitle'], message: 'A permission request needs the tool title' });
   if (input.kind !== 'plan' && input.planContent) ctx.addIssue({ code: 'custom', path: ['planContent'], message: 'Only a plan request has plan text' });
   if (input.kind !== 'question' && input.questions) ctx.addIssue({ code: 'custom', path: ['questions'], message: 'Only a question request has questions' });
   if (input.kind !== 'permission' && (input.toolTitle || input.toolDetail)) ctx.addIssue({ code: 'custom', path: ['toolTitle'], message: 'Only a permission request names a tool' });
+  if (input.kind !== 'permission' && input.escalation) ctx.addIssue({ code: 'custom', path: ['escalation'], message: 'Only a permission request has escalation' });
 }
 
 export const processRequestCreateSchema = z.object({
@@ -61,6 +62,8 @@ export const processRequestCreateSchema = z.object({
   planContent: plain(64 * 1024).pipe(z.string().trim().min(1)).optional(),
   toolTitle: toolTitle.optional(),
   toolDetail: toolDetail.optional(),
+  /** Marks this permission request as involving sandbox escalation / bypass, so only a human may approve it. */
+  escalation: z.boolean().optional(),
 }).strict().superRefine(assertBody);
 export type ProcessRequestCreateInput = z.infer<typeof processRequestCreateSchema>;
 
@@ -77,6 +80,8 @@ export interface ProcessRequest {
   planContent?: string;
   toolTitle?: string;
   toolDetail?: string;
+  /** Involves sandbox escalation / bypass: only a person may approve it. */
+  escalation?: boolean;
   status: ProcessRequestStatus;
   createdAt: string;
   deadlineAt: string;
@@ -93,6 +98,7 @@ export const processRequestSchema = z.object({
   planContent: plain(64 * 1024).pipe(z.string().trim().min(1)).optional(),
   toolTitle: toolTitle.optional(),
   toolDetail: toolDetail.optional(),
+  escalation: z.boolean().optional(),
   status: z.enum(['pending', 'answered', 'cancelled', 'expired']),
   createdAt: z.string().datetime(),
   deadlineAt: z.string().datetime(),
@@ -117,7 +123,8 @@ export function sameProcessRequest(record: ProcessRequest, input: ProcessRequest
   return record.jobId === input.jobId && record.attemptId === input.attemptId && record.sessionId === input.sessionId
     && record.kind === input.kind && stable(record.questions ?? null) === stable(input.questions ?? null)
     && (record.planContent ?? '') === (input.planContent ?? '')
-    && (record.toolTitle ?? '') === (input.toolTitle ?? '') && (record.toolDetail ?? '') === (input.toolDetail ?? '');
+    && (record.toolTitle ?? '') === (input.toolTitle ?? '') && (record.toolDetail ?? '') === (input.toolDetail ?? '')
+    && Boolean(record.escalation) === Boolean(input.escalation);
 }
 
 export function createProcessRequest(input: ProcessRequestCreateInput, at = new Date(), ttlMs = PROCESS_REQUEST_TTL_MS): ProcessRequest {
@@ -127,11 +134,37 @@ export function createProcessRequest(input: ProcessRequestCreateInput, at = new 
     requestId: parsed.requestId ?? randomUUID(), jobId: parsed.jobId, attemptId: parsed.attemptId, sessionId: parsed.sessionId, kind: parsed.kind,
     ...(parsed.questions ? { questions: parsed.questions } : {}), ...(parsed.planContent ? { planContent: parsed.planContent } : {}),
     ...(parsed.toolTitle ? { toolTitle: parsed.toolTitle } : {}), ...(parsed.toolDetail ? { toolDetail: parsed.toolDetail } : {}),
+    ...(parsed.escalation ? { escalation: true } : {}),
     status: 'pending', createdAt, updatedAt: createdAt, deadlineAt: new Date(at.getTime() + ttlMs).toISOString(),
   };
 }
 
+/**
+ * True when the request is a permission gate that asks to bypass the sandbox or escalate privileges.
+ * Only `kind === 'permission'` can qualify; a plain tool call (bash, read_file, ...) is never a bypass.
+ * The text patterns are matched case-insensitively across the tool title and detail.
+ */
+const BYPASS_PATTERNS = [
+  'danger-full-access', 'bypasspermissions', 'bypass-permissions', 'bypass_permissions',
+  'escalate sandbox', 'sandbox escalation', '沙箱提权', '绕过沙箱', '跳过审批', '提权到完全访问',
+];
+const BYPASS_SANDBOX_PERMISSIONS = /sandbox_permissions[\s\S]*danger/i;
+
+export function isBypassOrEscalationRequest(request: Pick<ProcessRequest, 'kind' | 'toolTitle' | 'toolDetail' | 'escalation'>): boolean {
+  if (request.kind !== 'permission') return false;
+  if (request.escalation === true) return true;
+  const haystack = `${request.toolTitle ?? ''}\n${request.toolDetail ?? ''}`;
+  if (BYPASS_SANDBOX_PERMISSIONS.test(haystack)) return true;
+  const lower = haystack.toLowerCase();
+  return BYPASS_PATTERNS.some(pattern => lower.includes(pattern));
+}
+
 function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput): void {
+  // Fail closed: a sandbox-bypass or privilege-escalation permission request can only be approved by a person.
+  // A coach (or an anonymous caller with no decidedBy) may still reject it with guidance, but never approve it.
+  if (isBypassOrEscalationRequest(request) && input.outcome === 'approved' && input.decidedBy?.kind !== 'person') {
+    throw new ProcessRequestError('forbidden', 'coach_cannot_approve_bypass: Sandbox bypass or privilege escalation requests require human (person) approval and cannot be approved by a coach.');
+  }
   if (input.stopTask && input.outcome !== 'rejected') throw new ProcessRequestError('invalid', 'Only a rejection stops the task');
   if (input.note && input.outcome !== 'rejected' && input.decidedBy?.kind !== 'coach') throw new ProcessRequestError('invalid', 'Only a rejection, or the coach, gives a reason');
   if (request.kind === 'question') {

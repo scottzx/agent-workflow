@@ -22,6 +22,8 @@ export interface DshA2AOptions extends Omit<A2AServerOptions, 'backend' | 'token
   workbench?: { url: string; token?: string; pageRelaySecret?: string };
   /** 0600 gateway config JSON from which `workbench.token` and `pageRelaySecret` can be loaded. */
   workbenchConfigFile?: string;
+  /** How sandbox-bypass / privilege-escalation approvals are answered: `workbench` (default, only a person may approve) or `native` (DSH's own prompt). */
+  bypassApprovalMode?: 'workbench' | 'native';
 }
 
 /** In-process takeover controls of the mounted host; absent while A2A is disabled or closed. */
@@ -77,7 +79,7 @@ export async function mountDshA2A(ctx: Context, options: DshA2AOptions, stateDir
   if (!token) throw new Error('Set DSH_A2A_TOKEN, a2a.token, or a2a.tokenFile before enabling DSH A2A');
   let close = async () => {};
   const start = async () => {
-    const { workbench: _workbench, workbenchConfigFile: _workbenchConfigFile, tokenFile: _tokenFile, ...serverOptions } = options;
+    const { workbench: _workbench, workbenchConfigFile: _workbenchConfigFile, tokenFile: _tokenFile, bypassApprovalMode: _bypassApprovalMode, ...serverOptions } = options;
     const server = await createA2AServer({ ...serverOptions, token, backend: new DshA2ABackend(ctx, diagnostics, sessions),
       stateDirectory: options.stateDirectory ?? stateDirectory,
       publicUrl: options.publicUrl ?? `http://127.0.0.1:${ctx.webServer.port}`,

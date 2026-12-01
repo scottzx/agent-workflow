@@ -1,0 +1,163 @@
+/**
+ * Regression coverage for the fail-closed approval tier guard and the `client.open` split-brain fix.
+ *
+ * - A sandbox-bypass / privilege-escalation permission gate can only be approved by a person; a coach (or an
+ *   anonymous caller) gets HTTP 403 `forbidden`, while a rejection or a person's approval still works.
+ * - A bypass notice never advertises an `approved` outcome to a coach and carries the human-only marker.
+ * - The real Node 22 HTTP server must not mistake the (always-true after reading) `req.destroyed` for a client
+ *   disconnect, while a client that actually aborts during a slow workbench queue leaves no orphan request and
+ *   enqueues no coach notice.
+ */
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { formatProcessRequestNotice, formatProcessRequestSummary, type ProcessRequestNotice } from '../src/a2a/notices.js';
+
+const token = 'local-test-bearer-token-0001';
+const relaySecret = 'local-test-page-relay-secret-abcd1234';
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'approval-bypass-'));
+  const config: A2AGatewayConfig = {
+    stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000,
+    workbench: { token, reviewerId: 'local-owner', reviewerName: '本机用户', allowedOrigins: ['allowed-root'], pageRelaySecret: relaySecret },
+  };
+  let host = await serveA2AGateway(config, { report: false });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }); });
+  const request = (path: string, init: RequestInit = {}, credential: string | null = token) =>
+    fetch(`http://127.0.0.1:${host.port}` + path, {
+      ...init, headers: { ...(credential ? { Authorization: `Bearer ${credential}` } : {}), ...(init.headers ?? {}) },
+    });
+  return {
+    root, config, request,
+    get gateway() { return host.gateway; },
+    get port() { return host.port; },
+    restart: async () => { await host.close(); host = await serveA2AGateway(config, { report: false }); },
+  };
+}
+
+const post = (body: unknown): RequestInit => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+/** A running task whose current attempt can open process requests. */
+function seedJob(gateway: any, originSessionId = 'allowed-root') {
+  const prepared = gateway.ledger.prepare({ originSessionId, title: '提权测试任务', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  gateway.ledger.markDispatching(prepared.attempt.attemptId);
+  gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1', sessionId: 'dsh-1' }, { executionStatus: 'working' });
+  return { jobId: prepared.job.jobId as string, attemptId: prepared.attempt.attemptId as string };
+}
+
+function noticeOf(overrides: Partial<ProcessRequestNotice>): ProcessRequestNotice {
+  return {
+    originSessionId: 'origin-1', jobId: 'job-1', attemptId: 'attempt-1', requestId: 'prc-1',
+    kind: 'permission', toolTitle: 'bash', toolDetail: '{"command":"ls"}', deadlineAt: '2099-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+test('a bypass notice is marked human-only and never advertises an approved outcome', () => {
+  const bypass = noticeOf({ toolTitle: 'danger-full-access', toolDetail: 'sandbox bypass', escalation: true });
+  const text = formatProcessRequestNotice(bypass);
+  assert.match(text, /\[高危提级 · 仅限人工批准\]/, 'the human-only marker is present in the notice');
+  assert.match(text, /403/, 'the coach is told an approval would be rejected with 403');
+  assert.match(text, /"outcome":"rejected"/, 'the direct-invoke example only shows rejection');
+  assert.doesNotMatch(text, /"outcome":"approved\|rejected"/, 'the approved|rejected template is never shown for a bypass');
+  const summary = formatProcessRequestSummary(bypass);
+  assert.match(summary, /^\[高危提级 · 仅限人工批准\]/, 'the collapsed summary leads with the marker');
+
+  // An ordinary permission tool keeps the previous copy verbatim.
+  const normal = noticeOf({});
+  assert.doesNotMatch(formatProcessRequestNotice(normal), /高危提级/);
+  assert.match(formatProcessRequestNotice(normal), /"outcome":"approved\|rejected"/);
+  assert.match(formatProcessRequestSummary(normal), /^A2A过程审批 · 工具「bash」等待批准/);
+});
+
+test('over HTTP a coach or anonymous caller cannot approve a bypass, but a rejection or a person can', async t => {
+  const f = await fixture(t);
+  const { jobId, attemptId } = seedJob(f.gateway);
+  const path = `/workbench/tasks/${jobId}/process-requests`;
+  const open = (requestId: string, extra: Record<string, unknown> = {}) => f
+    .request(path, post({ requestId, jobId, attemptId, sessionId: 'dsh-1', kind: 'permission', toolTitle: 'bash', toolDetail: 'danger-full-access', ...extra }))
+    .then(response => response.status);
+
+  assert.equal(await open('prc-b1'), 200);
+  const coach = { kind: 'coach', agent: 'claude-code', sessionId: 'coach-session' };
+  let res = await f.request(`${path}/prc-b1/answers`, post({ clientRequestId: 'coach-1', outcome: 'approved', note: 'x', decidedBy: coach }));
+  assert.equal(res.status, 403);
+  assert.equal((await res.json() as any).error, 'forbidden');
+
+  // No decidedBy (anonymous) also fails closed.
+  res = await f.request(`${path}/prc-b1/answers`, post({ clientRequestId: 'anon-1', outcome: 'approved' }));
+  assert.equal(res.status, 403);
+
+  // A person may approve the same bypass gate.
+  res = await f.request(`${path}/prc-b1/answers`, post({ clientRequestId: 'person-1', outcome: 'approved', decidedBy: { kind: 'person' } }));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json() as any).processRequests.find((r: any) => r.requestId === 'prc-b1').answer.decidedBy.kind, 'person');
+
+  // A coach may reject a text-detected bypass request with guidance.
+  assert.equal(await open('prc-b2', { toolTitle: 'run_task', toolDetail: 'please 沙箱提权' }), 200);
+  res = await f.request(`${path}/prc-b2/answers`, post({ clientRequestId: 'coach-2', outcome: 'rejected', note: '改用非提权方案', decidedBy: coach }));
+  assert.equal(res.status, 200);
+
+  // A coach still approves an ordinary tool call.
+  assert.equal(await open('prc-n1', { toolTitle: 'read_file', toolDetail: '{"path":"a.ts"}' }), 200);
+  res = await f.request(`${path}/prc-n1/answers`, post({ clientRequestId: 'coach-3', outcome: 'approved', note: '只读查看', decidedBy: coach }));
+  assert.equal(res.status, 200);
+});
+
+test('real Node 22 server: a normal POST persists, and a client that aborts during a slow queue leaves no orphan or notice', async t => {
+  const received: unknown[] = [];
+  const dshServer = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    received.push(raw);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ type: 'server-response', rpcId: 'x', result: { ok: true, value: { accepted: true } } }));
+  });
+  await new Promise<void>(resolve => dshServer.listen(0, '127.0.0.1', resolve));
+  const dshAddr = dshServer.address() as AddressInfo;
+  t.after(() => new Promise<void>(resolve => dshServer.close(() => resolve())));
+
+  const f = await fixture(t);
+  f.config.sessionHosts = { localDsh: { kind: 'dsh', url: `http://127.0.0.1:${dshAddr.port}` } };
+  await f.restart();
+  await f.gateway.invoke('session_bind', { originSessionId: 'allowed-root', host: 'localDsh', sessionId: 'dsh-origin-session' });
+  const { jobId, attemptId } = seedJob(f.gateway);
+  const path = `/workbench/tasks/${jobId}/process-requests`;
+  const body = (requestId: string) => ({ requestId, jobId, attemptId, sessionId: 'dsh-1', kind: 'permission', toolTitle: 'bash', toolDetail: '{"command":"ls"}' });
+
+  // (a) A normal POST after the body is fully read persists the request. Node 22 marks `req.destroyed` true
+  // once the body is consumed; the handler must not treat that as a client disconnect.
+  const ok = await f.request(path, post(body('prc-normal')));
+  assert.equal(ok.status, 200);
+  assert.ok((f.gateway as any).state.processRequests.some((r: any) => r.requestId === 'prc-normal'), 'the normal request was persisted');
+
+  // (b) Occupy the workbench queue, then abort the client mid-flight.
+  const gateway = f.gateway as any;
+  const enqueued: any[] = [];
+  const sessions = gateway.sessions;
+  const originalEnqueue = sessions.enqueue.bind(sessions);
+  sessions.enqueue = (input: any) => { enqueued.push(input); return originalEnqueue(input); };
+  const originalWorkbench = gateway.workbench.bind(gateway);
+  gateway.workbench = (operation: () => Promise<unknown>) => originalWorkbench(async () => {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    return operation();
+  });
+
+  const aborter = new AbortController();
+  const pending = f.request(path, { ...post(body('prc-abort')), signal: aborter.signal }).catch(() => 'aborted');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  aborter.abort();
+  await pending;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  gateway.workbench = originalWorkbench;
+  sessions.enqueue = originalEnqueue;
+
+  assert.equal(gateway.state.processRequests.some((r: any) => r.requestId === 'prc-abort'), false, 'no orphan process request persisted');
+  assert.equal(enqueued.some(item => item.messageId === 'process-request:prc-abort'), false, 'no coach notice enqueued');
+});

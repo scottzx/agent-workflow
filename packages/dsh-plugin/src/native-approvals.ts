@@ -18,6 +18,27 @@ const REJECTION_ID_PREFIX = 'approval-reject:';
 const REJECTION_REASON_MAX_CHARS = 1000;
 const controlChars = /[\u0000-\u001f\u007f]+/g;
 
+/** How a sandbox-bypass / privilege-escalation approval is answered: through the workbench (only a person may approve) or DSH's own prompt. */
+export type BypassApprovalMode = 'workbench' | 'native';
+export interface NativeApprovalOptions {
+  /** Defaults to `'workbench'`: bypass requests still open a workbench gate carrying `escalation: true`. */
+  bypassApprovalMode?: BypassApprovalMode;
+}
+
+const NATIVE_BYPASS_PATTERNS = [
+  'danger-full-access', 'bypasspermissions', 'bypass-permissions', 'bypass_permissions',
+  'escalate sandbox', 'sandbox escalation', '沙箱提权', '绕过沙箱', '跳过审批',
+];
+const NATIVE_BYPASS_SANDBOX_PERMISSIONS = /sandbox_permissions[\s\S]*danger/i;
+
+/** True when a DSH approval is asking to bypass the sandbox or escalate privileges, matched across its tool name and reasons. */
+export function isNativeBypassRequest(req: { toolName?: string; reason?: string; displayReason?: { en?: string; zh?: string } }): boolean {
+  const haystack = [req.toolName ?? '', req.reason ?? '', req.displayReason?.en ?? '', req.displayReason?.zh ?? ''].join('\n');
+  if (NATIVE_BYPASS_SANDBOX_PERMISSIONS.test(haystack)) return true;
+  const lower = haystack.toLowerCase();
+  return NATIVE_BYPASS_PATTERNS.some(pattern => lower.includes(pattern));
+}
+
 function outcomeOf(view: ProcessRequestView): Outcome {
   if (view.status !== 'answered') return 'cancelled';
   return view.answer?.outcome === 'approved' ? 'allowed-once' : view.answer?.outcome === 'rejected' ? 'rejected' : 'cancelled';
@@ -97,21 +118,31 @@ export function steerApprovalRejectionNote(agent: unknown, input: ApprovalReject
 }
 
 /** Runs ahead of the host UI answerer for every agent; agents outside an A2A task pass straight through. */
-export function registerNativeApprovals(ctx: Context, client: ProcessRequestClient): () => void {
+export function registerNativeApprovals(ctx: Context, client: ProcessRequestClient, options: NativeApprovalOptions = {}): () => void {
+  const mode: BypassApprovalMode = options.bypassApprovalMode === 'native' ? 'native' : 'workbench';
   return ctx.on('approval/request', async (req, next): Promise<Outcome> => {
     const binding = currentA2AExecution(req.agent.id);
     // ACP presets open their own request in the adapter, and that request's host-UI answer passes through here.
     if (!binding || String(req.agent.session.header.agentPreset ?? '').startsWith('oneagents-acp-')) return next();
     const signal = req.signal ?? new AbortController().signal;
     const reason = req.reason ?? req.displayReason?.en ?? '';
+    // Mode B: hand a bypass/escalation request to DSH's own prompt so a person confirms it directly; no gateway gate.
+    const bypass = isNativeBypassRequest({ toolName: req.toolName, reason, displayReason: req.displayReason });
+    if (mode === 'native' && bypass) return next();
     // The call id keeps each call its own request; without one, a later identical command must not reuse an earlier answer.
     const body = [req.callId ?? randomUUID(), req.toolName, reason];
     const requestId = `prc-${createHash('sha256').update(JSON.stringify([binding.jobId, binding.attemptId, 'permission', body])).digest('hex').slice(0, 32)}`;
     let opened: { requestId: string };
     try {
       opened = await client.open({ requestId, jobId: binding.jobId, attemptId: binding.attemptId, sessionId: req.agent.id,
-        kind: 'permission', toolTitle: req.toolName.slice(0, 500), toolDetail: reason.slice(0, 16 * 1024) });
-    } catch { return next(); }
+        kind: 'permission', toolTitle: req.toolName.slice(0, 500), toolDetail: reason.slice(0, 16 * 1024),
+        ...(mode === 'workbench' && bypass ? { escalation: true } : {}) });
+    } catch {
+      // Best-effort idempotent cancel: a slow server may still persist the gate after our open timed out;
+      // this closes that orphan card instead of leaving a permanently pending approval behind.
+      void client.report({ jobId: binding.jobId, requestId, clientRequestId: `dsh-open-fallback:${requestId}`, outcome: 'cancelled' }).catch(() => {});
+      return next();
+    }
     try {
       const view = await client.wait({ jobId: binding.jobId, requestId: opened.requestId, signal });
       // A rejection without stopTask carries the approval's reason: steer it into the child session so it can

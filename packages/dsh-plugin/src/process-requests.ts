@@ -18,6 +18,8 @@ export interface ProcessRequestOpenInput {
   planContent?: string;
   toolTitle?: string;
   toolDetail?: string;
+  /** Marks this permission request as a sandbox bypass / privilege escalation gate (only a human may approve it). */
+  escalation?: boolean;
 }
 export interface ProcessRequestView {
   requestId: string;
@@ -55,11 +57,12 @@ export interface ProcessRequestClient {
   report(input: { jobId: string; requestId: string; clientRequestId: string; outcome: string; answers?: Record<string, string | string[]> }): Promise<void>;
 }
 
-export function createWorkbenchProcessClient(options: { url: string; token?: string; pollMs?: number }): ProcessRequestClient {
+export function createWorkbenchProcessClient(options: { url: string; token?: string; pollMs?: number; openTimeoutMs?: number }): ProcessRequestClient {
   const url = new URL(options.url);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('a2a.workbench.url must be an HTTP(S) URL without credentials');
   const origin = url.origin;
   const pollMs = options.pollMs ?? 200;
+  const openTimeoutMs = options.openTimeoutMs ?? 15_000;
   const endpoint = (path: string) => new URL(path, origin);
   // A gateway without a workbench token (trusted network) accepts requests without a bearer.
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(options.token?.trim() ? { Authorization: `Bearer ${options.token}` } : {}) };
@@ -70,7 +73,7 @@ export function createWorkbenchProcessClient(options: { url: string; token?: str
   }
   return {
     async open(input) {
-      const response = await send(`/workbench/tasks/${encodeURIComponent(input.jobId)}/process-requests`, 'POST', AbortSignal.timeout(5_000), input);
+      const response = await send(`/workbench/tasks/${encodeURIComponent(input.jobId)}/process-requests`, 'POST', AbortSignal.timeout(openTimeoutMs), input);
       const body = await response.json() as { requestId?: unknown; deadlineAt?: unknown; status?: unknown };
       if (typeof body.requestId !== 'string' || typeof body.deadlineAt !== 'string') throw new Error('Process request record is incomplete');
       return { requestId: body.requestId, deadlineAt: body.deadlineAt, status: typeof body.status === 'string' ? body.status : 'pending' };
