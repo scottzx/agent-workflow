@@ -114,6 +114,10 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
   try {
     releaseService = await acquireService(service);
     const a2aEnabled = Boolean(input.a2a && input.a2a.enabled !== false);
+    const bypassApprovalMode = input.a2a?.bypassApprovalMode;
+    if (bypassApprovalMode !== undefined && bypassApprovalMode !== 'workbench' && bypassApprovalMode !== 'native') {
+      throw new Error('a2a.bypassApprovalMode must be "workbench" or "native"');
+    }
     const workbench = a2aEnabled ? await resolveA2AWorkbench(input.a2a?.workbench, input.a2a?.workbenchConfigFile) : undefined;
     const processRequests = workbench ? createWorkbenchProcessClient(workbench) : undefined;
     const adapter = new AcpAdapter(ctx, config, diagnostics, processRequests);
@@ -145,7 +149,7 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
       timer.unref?.();
       stops.push(() => clearInterval(timer));
     }
-    if (processRequests) track(registerNativeApprovals(ctx, processRequests));
+    if (processRequests) track(registerNativeApprovals(ctx, processRequests, { bypassApprovalMode: input.a2a?.bypassApprovalMode }));
     const nativeSessions = new NativeSessions(ctx, adapter, config);
     disposeNativeSessions = async () => { await nativeSessions.dispose(); };
     ctx.provide('oneagentsAcpSessions', nativeSessions);

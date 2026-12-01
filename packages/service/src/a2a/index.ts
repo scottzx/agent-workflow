@@ -1,6 +1,7 @@
 /** Shared A2A 1.0 server, persistent state and host-independent executor interfaces. */
 export { createA2AServer } from './server.js';
 export type { A2AServerOptions } from './server.js';
+export { isBypassOrEscalationRequest } from '../execution/process-request.js';
 export { A2AResubmitError } from './resubmit.js';
 export { WorkbenchUi, WORKBENCH_UI_PATH, isAgentRequest, sameOriginBrowser, serveWorkbenchPage } from './workbench-ui.js';
 export type { A2AResubmission, A2AResubmitCode, A2ASessionTask } from './resubmit.js';
