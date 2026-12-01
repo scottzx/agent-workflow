@@ -250,7 +250,7 @@ try {
       cwd: root,
       lifecycle: 'new',
     });
-    assert.deepEqual(resolvedWithA2A.map(server => server.name), ['oneagents-review', 'dreammate-node']);
+    assert.deepEqual(resolvedWithA2A.map(server => server.name), ['oneagents-conversation', 'dreammate-node']);
     await host2.disposePlugin();
 
     console.log(JSON.stringify({ ok: true, scenario, registrations, disposals, withA2A: resolvedWithA2A.map(s => s.name) }));
