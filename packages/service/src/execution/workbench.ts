@@ -42,6 +42,9 @@ export interface AcpTaskSummary {
   initiatedBy?: LedgerActor;
   /** Compact ticket lights for the task row. Absent when the job has no ticket. */
   ticketSummary?: TicketSummary;
+  /** Current attempt's execution-host task and session identifiers, when recorded by the backend. */
+  backendTaskId?: string;
+  backendSessionId?: string;
 }
 export interface TicketSummary {
   status: string; round: number; selfCheckDone: number; selfCheckTotal: number;
@@ -289,6 +292,8 @@ function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: reado
   const development = describeTaskDevelopment(attempt?.targetSnapshot?.development, { targetId: job.targetId, resident: execution.kind === 'resident', residentName: execution.targetName });
   const pendingHandoff = (ledger.handoffs ?? []).find(item => item.fromJobId === job.jobId && item.status === 'proposed');
   const ticketSummary = summarizeTicket(ledger.tickets?.[job.jobId]);
+  const backendTaskId = metadataText(attempt?.backendRunRef?.taskId);
+  const backendSessionId = metadataText(attempt?.backendRunRef?.sessionId);
   return { sourceId: job.sourceId, jobId: job.jobId, title: job.title ?? `${purposeNames[job.purpose ?? ''] ?? '执行任务'} ${job.jobId.slice(0, 8)}`,
     channel: development.channel, ...(development.agentId ? { agentId: development.agentId, agentName: development.name, agentPhase: development.phase } : {}),
     originSessionId: job.originSessionId, ...(job.caseId ? { caseId: job.caseId } : {}), ...(job.parentJobRef ? { parentJobRef: job.parentJobRef } : {}), ...(job.parentAttemptId ? { parentAttemptId: job.parentAttemptId } : {}),
@@ -301,7 +306,8 @@ function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: reado
     ...(acceptance ? { businessAcceptance: structuredClone(acceptance) } : {}), ...(blocked.length ? { blockedTools: blocked } : {}),
     ...(job.executionStatus === 'failed' && !run && !job.parentJobRef && !job.unresolvedAttemptIds.length ? { canContinue: true } : {}),
     ...(job.executionStatus === 'completed' && !run && !job.parentJobRef && !acceptance && attempt?.result?.resultAvailable && attempt.result.resultRevision && attempt.result.resultDigest ? { canAccept: true } : {}),
-    ...(job.initiatedBy ? { initiatedBy: job.initiatedBy } : {}), ...(ticketSummary ? { ticketSummary } : {}) };
+    ...(job.initiatedBy ? { initiatedBy: job.initiatedBy } : {}), ...(ticketSummary ? { ticketSummary } : {}),
+    ...(backendTaskId ? { backendTaskId } : {}), ...(backendSessionId ? { backendSessionId } : {}) };
 }
 function bubbleProcessWait(summaries: Map<string, AcpTaskSummary>): void {
   const tasks = [...summaries.values()];

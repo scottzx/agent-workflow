@@ -353,6 +353,35 @@ export class FileA2AStore {
     return typeof sessionId === 'string' ? sessionId : undefined;
   }
 
+  /** All distinct DSH session IDs that have run an A2A task on this host, plus each session's latest task ID, in a single pass. */
+  listSessionsWithLatestTask(context: ServerCallContext): { sessionIds: string[]; latestTaskBySession: Map<string, string> } {
+    this.assertOpen();
+    const scope = scopeOf(context);
+    const ids = new Set<string>();
+    for (const [storageKey, target] of this.targets.entries()) {
+      const [tenant, owner] = JSON.parse(storageKey) as [string, string, string];
+      if (tenant === scope.tenant && owner === scope.owner && target.sessionId) ids.add(target.sessionId);
+    }
+    const latest = new Map<string, { taskId: string; ts: number }>();
+    for (const cached of this.tasks.values()) {
+      if (cached.scope.tenant !== scope.tenant || cached.scope.owner !== scope.owner) continue;
+      const sessionId = (cached.task.metadata?.['1agents'] as { sessionId?: unknown } | undefined)?.sessionId;
+      if (typeof sessionId !== 'string' || !sessionId) continue;
+      ids.add(sessionId);
+      const ts = Date.parse(cached.task.status?.timestamp ?? '');
+      const prev = latest.get(sessionId);
+      if (!prev || ts > prev.ts) latest.set(sessionId, { taskId: cached.task.id, ts });
+    }
+    const latestTaskBySession = new Map<string, string>();
+    for (const [sessionId, entry] of latest.entries()) latestTaskBySession.set(sessionId, entry.taskId);
+    return { sessionIds: [...ids], latestTaskBySession };
+  }
+
+  /** All distinct DSH session IDs that have run an A2A task on this host, within the caller's scope. */
+  listSessionIds(context: ServerCallContext): string[] {
+    return this.listSessionsWithLatestTask(context).sessionIds;
+  }
+
   saveTarget(contextId: string, target: A2ATarget, context: ServerCallContext): void {
     this.assertWritable();
     text(contextId, 'context ID');

@@ -14,7 +14,7 @@ import { a2aModelCatalogSchema } from './model-catalog.js';
 import { a2aPreflightInputSchema } from './preflight.js';
 import { ArtifactContentError, readVerifiedArtifact } from './artifact-content.js';
 import type { A2AVerifiedArtifact } from './result-metadata.js';
-import { a2aSessionTask, a2aTaskSession, resubmitA2ASession, type A2AResubmission, type A2ASessionTask } from './resubmit.js';
+import { a2aListSessions, a2aSessionTask, a2aTaskSession, resubmitA2ASession, type A2AResubmission, type A2ASessionTask } from './resubmit.js';
 
 async function readBoundedJson(req: IncomingMessage, limit: number): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -189,6 +189,8 @@ export async function createA2AServer(options: A2AServerOptions): Promise<{
   sessionTask: (sessionId: string) => A2ASessionTask | undefined;
   /** The DSH session an A2A task ran in. */
   taskSession: (taskId: string) => string | undefined;
+  /** All local DSH sessions that have run A2A tasks on this host. */
+  listSessions: () => { sessionIds: string[]; runningSessionIds: string[] };
   /** Hand a taken-over session's result back to the workflow as a new completed snapshot. */
   resubmit: (input: { sessionId: string; summary: string }) => Promise<A2AResubmission>;
   /** `read-only` when another live instance owns the state directory. */
@@ -482,6 +484,7 @@ export async function createA2AServer(options: A2AServerOptions): Promise<{
   return { path, card, handler, cardHandler, mode: store.mode,
     sessionTask: sessionId => a2aSessionTask({ store, executor }, sessionId),
     taskSession: taskId => a2aTaskSession({ store }, taskId),
+    listSessions: () => a2aListSessions({ store, executor }),
     resubmit: input => {
       if (stopped) return Promise.reject(new Error('A2A host is stopping'));
       return resubmitA2ASession({ store, executor, push: (event, context, task) => sender.send(event, context, task) }, input);
