@@ -15,7 +15,7 @@ export async function runA2ACli(args: string[]): Promise<void> {
   acp-service a2a invoke <method> [--url http://127.0.0.1:36814]
   acp-service a2a storage migrate --state-dir <dir> [--db <path>] [--dry-run]
   acp-service a2a storage verify --db <path> [--state-dir <dir>]
-  acp-service a2a storage export-json --db <path> --out-dir <dir>
+  acp-service a2a storage export-json --db <path> --out-dir <dir> [--overwrite]
 
 invoke reads a JSON parameters object from stdin. Credentials stay in the
 gateway config file (chmod 600), outside tool arguments. Remote cwd is absolute.
@@ -77,12 +77,16 @@ execution targets or starting tasks. Optional interval mode runs in the gateway.
       console.log(`Usage:
   acp-service a2a storage migrate --state-dir <dir> [--db <path>] [--dry-run]
   acp-service a2a storage verify --db <path> [--state-dir <dir>]
-  acp-service a2a storage export-json --db <path> --out-dir <dir>
+  acp-service a2a storage export-json --db <path> --out-dir <dir> [--overwrite]
 
 migrate imports the JSON gateway state into a new gateway.sqlite (never overwrites an existing one,
 never deletes the source JSON). --dry-run verifies and discards the temporary database. verify
 re-checks integrity, counts and key invariants. export-json reconstructs valid JSON files for an
-offline rollback to storageBackend: 'json'.`);
+offline rollback to storageBackend: 'json'.
+
+export-json defaults to REFUSING to write into a directory that already holds gateway.json /
+gateway-archive.json / gateway-archived-requests.json / session-delivery.json (or into the database's
+own directory). Pass --overwrite to allow overwriting existing state files on purpose.`);
       return;
     }
     const { migrateJsonStateToSqlite, verifySqliteState, exportSqliteToJson } = await import('../src/a2a/sqlite-migration.js');
@@ -105,7 +109,7 @@ offline rollback to storageBackend: 'json'.`);
       const outDir = flag('--out-dir');
       if (!db) throw new Error('storage export-json requires --db <path>');
       if (!outDir) throw new Error('storage export-json requires --out-dir <dir>');
-      const report = exportSqliteToJson(db, outDir);
+      const report = exportSqliteToJson(db, outDir, { allowOverwrite: args.includes('--overwrite') });
       console.log(JSON.stringify(report, null, 2));
       return;
     }

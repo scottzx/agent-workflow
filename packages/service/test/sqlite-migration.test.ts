@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { migrateJsonStateToSqlite, verifySqliteState, exportSqliteToJson } from '../src/a2a/sqlite-migration.js';
+import { migrateJsonStateToSqlite, verifySqliteState, exportSqliteToJson, hasNonEmptyWal, assertTempWalTruncated } from '../src/a2a/sqlite-migration.js';
 import { openGatewaySqlite } from '../src/a2a/sqlite-db.js';
 import { applyGatewaySqliteSchema } from '../src/a2a/sqlite-schema.js';
 
@@ -266,7 +266,7 @@ function buildSessionFixture(): any {
       hostFingerprint: `fp-${i % 25}`, messageId: `msg-${i}`, fromSessionId: i % 3 === 0 ? `session-${(i + 1) % 25}` : undefined,
       text: acceptedNoText ? '' : `message body ${i}`, ...(acceptedNoText ? { textSha256: 'a'.repeat(64) } : {}),
       mode: i % 2 === 0 ? 'queue' : 'steer', notice: i % 4 === 0 ? { form: 'notice', summary: `n ${i}` } : undefined,
-      correlation: i % 5 === 0 ? { traceId: `t-${i}`, groupId: 'g' } : undefined,
+      correlation: i % 5 === 0 ? { ticket_id: `t-${i}`, team_id: 'g' } : undefined,
       status, attempts: i % 3, updatedAt: iso(Date.parse('2026-10-02T00:10:00.000Z')),
       ...(status === 'retrying' ? { nextAttemptAt: iso(Date.parse('2026-10-02T00:20:00.000Z')) } : {}),
       ...(status === 'accepted' ? { hostReceiptId: `hr-${i}` } : {}),
@@ -509,4 +509,277 @@ test('a plain a2a command never loads node:sqlite and never prints an Experiment
   assert.match(result.stdout, /Usage:/, 'help was printed');
   assert.doesNotMatch(result.stderr, /ExperimentalWarning/, 'no ExperimentalWarning on stderr');
   assert.doesNotMatch(result.stderr, /node:sqlite|SQLite is an experimental feature/, 'node:sqlite was not loaded');
+});
+
+// ---------------------------------------------------------------------------------------------
+// PR #74 Round 2 regressions (M1/M2/M3/S3/S7/S8/S9)
+// ---------------------------------------------------------------------------------------------
+
+test('M1: the same jobId/attemptId in hot and cold partitions both survive; verify counts both and export keeps each side', () => {
+  const dir = makeTempDir('a2a-sqlite-dupid-');
+  const outDir = makeTempDir('a2a-sqlite-dupid-out-');
+  try {
+    const hotJob = { sourceId: 'src', jobId: 'job-dup', originSessionId: 's1', executionStatus: 'working', updatedAt: iso(Date.parse('2026-11-01T00:00:00.000Z')), title: 'hot title' };
+    const coldJob = { sourceId: 'src', jobId: 'job-dup', originSessionId: 's0', executionStatus: 'completed', updatedAt: iso(Date.parse('2026-09-01T00:00:00.000Z')), title: 'cold title' };
+    const hotAttempt = { attemptId: 'att-dup', jobId: 'job-dup', submissionStatus: 'accepted', executionStatus: 'working', input: { prompt: 'hot' } };
+    const coldAttempt = { attemptId: 'att-dup', jobId: 'job-dup', submissionStatus: 'accepted', executionStatus: 'completed', input: { prompt: 'cold' } };
+    const gateway = {
+      version: 2, jobs: [], notices: [],
+      ledger: { version: 1, sourceId: 'src', jobs: { 'job-dup': hotJob }, attempts: { 'att-dup': hotAttempt }, requests: {}, events: [], nextSequence: 1 },
+    };
+    const archive = {
+      version: 1, archivedAt: iso(Date.parse('2026-09-30T00:00:00.000Z')), jobs: [], notices: [],
+      ledgerJobs: { 'job-dup': coldJob }, ledgerAttempts: { 'att-dup': coldAttempt }, ledgerEvents: [], ledgerRequests: {},
+    };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify(gateway));
+    writeFileSync(path.join(dir, 'gateway-archive.json'), JSON.stringify(archive));
+
+    const report = migrateJsonStateToSqlite(dir);
+    assert.equal(report.tableCounts.ledger_jobs, 2, 'hot + cold rows for the same jobId are both kept, not collapsed');
+    assert.equal(report.tableCounts.ledger_attempts, 2, 'hot + cold rows for the same attemptId are both kept');
+    assert.equal(report.receipt.checks.foreignKey, 'no-declared-fks', 'S2: no FK constraints are not reported as verified-ok');
+
+    const dbPath = path.join(dir, 'gateway.sqlite');
+    const verification = verifySqliteState(dbPath, dir);
+    assert.equal(verification.tableCounts.ledger_jobs, 2, 'verify checks the hot + cold partition counts, not a deduped set');
+    assert.equal(verification.tableCounts.ledger_attempts, 2);
+
+    exportSqliteToJson(dbPath, outDir);
+    const exportedGateway = readJson(path.join(outDir, 'gateway.json'));
+    const exportedArchive = readJson(path.join(outDir, 'gateway-archive.json'));
+    assert.equal(exportedGateway.ledger.jobs['job-dup'].executionStatus, 'working', 'gateway.json keeps the hot version');
+    assert.equal(exportedGateway.ledger.jobs['job-dup'].title, 'hot title');
+    assert.equal(exportedGateway.ledger.attempts['att-dup'].executionStatus, 'working');
+    assert.equal(exportedArchive.ledgerJobs['job-dup'].executionStatus, 'completed', 'gateway-archive.json keeps the cold version');
+    assert.equal(exportedArchive.ledgerJobs['job-dup'].title, 'cold title');
+    assert.equal(exportedArchive.ledgerAttempts['att-dup'].executionStatus, 'completed');
+    assert.deepEqual(exportedArchive.ledgerJobs, archive.ledgerJobs, 'the whole cold job map is preserved');
+    assert.deepEqual(exportedArchive.ledgerAttempts, archive.ledgerAttempts, 'the whole cold attempt map is preserved');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('M2: checkpointTruncate fails closed (busy) while a reader blocks WAL truncation', () => {
+  const dir = makeTempDir('a2a-sqlite-checkpoint-');
+  const dbPath = path.join(dir, 'probe.sqlite');
+  const writer = openGatewaySqlite(dbPath);
+  try {
+    writer.exec('CREATE TABLE IF NOT EXISTS probe (x TEXT)');
+    writer.run('INSERT INTO probe (x) VALUES (?)', 'a');
+    const reader = openGatewaySqlite(dbPath, { securePermissions: false });
+    try {
+      reader.exec('BEGIN');
+      reader.all('SELECT * FROM probe');
+      assert.throws(() => writer.checkpointTruncate(), /did not complete cleanly|busy=1/, 'a blocked truncate is an error, not swallowed');
+    } finally {
+      try { reader.exec('ROLLBACK'); } catch { /* ignore */ }
+      reader.close();
+    }
+  } finally {
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M2: a non-empty temp WAL is detected (never treated as clean) while an empty/absent WAL is clean', () => {
+  const dir = makeTempDir('a2a-sqlite-walguard-');
+  try {
+    const temp = path.join(dir, 'x.migrating-probe');
+    writeFileSync(temp, 'main');
+    assert.equal(hasNonEmptyWal(temp), false, 'absent -wal is clean');
+    writeFileSync(`${temp}-wal`, 'committed-pages');
+    assert.equal(hasNonEmptyWal(temp), true, 'a non-empty -wal is not clean');
+    writeFileSync(`${temp}-wal`, '');
+    assert.equal(hasNonEmptyWal(temp), false, 'a zero-byte -wal is clean');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M2: a non-empty temp WAL is refused before publish and the WAL is left intact, never unlinked', () => {
+  const dir = makeTempDir('a2a-sqlite-walrefuse-');
+  try {
+    const temp = path.join(dir, 'x.migrating-guard');
+    writeFileSync(temp, 'main');
+    writeFileSync(`${temp}-wal`, 'committed-pages');
+    assert.throws(() => assertTempWalTruncated(temp), /Refusing to publish/);
+    assert.equal(existsSync(`${temp}-wal`), true, 'the non-empty WAL is NOT unlinked');
+    assert.equal(readFileSync(`${temp}-wal`, 'utf8'), 'committed-pages', 'the WAL bytes are preserved for inspection');
+    // An empty WAL is fine to publish.
+    writeFileSync(`${temp}-wal`, '');
+    assert.doesNotThrow(() => assertTempWalTruncated(temp));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M2: a successful migrate leaves no WAL/SHM behind and the published database re-verifies read-only', () => {
+  const dir = makeTempDir('a2a-sqlite-cleanpublish-');
+  try {
+    const gateway = {
+      version: 2, jobs: [], notices: [],
+      ledger: { version: 1, sourceId: 'src', jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1 },
+    };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify(gateway));
+    const report = migrateJsonStateToSqlite(dir);
+    const dbPath = path.join(dir, 'gateway.sqlite');
+    assert.ok(existsSync(dbPath));
+    assert.equal(existsSync(`${dbPath}-wal`), false, 'no stray WAL after publish');
+    assert.equal(existsSync(`${dbPath}-shm`), false, 'no stray SHM after publish');
+    // verify opens the published DB read-only and re-checks integrity/counts.
+    assert.equal(verifySqliteState(dbPath, dir).ok, true);
+    assert.equal(report.tableCounts.ledger_requests, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('M3: export refuses the database directory / an existing gateway.json and leaves bytes untouched; allowOverwrite overrides', () => {
+  const dir = makeTempDir('a2a-sqlite-exportguard-');
+  const outDir = makeTempDir('a2a-sqlite-exportguard-out-');
+  try {
+    const gateway = { version: 1, jobs: [], notices: [] };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify(gateway));
+    migrateJsonStateToSqlite(dir);
+    const dbPath = path.join(dir, 'gateway.sqlite');
+
+    const dbDirBytes = readFileSync(path.join(dir, 'gateway.json'));
+    assert.throws(() => exportSqliteToJson(dbPath, dir), /Refusing to export/, 'export into dirname(dbPath) is refused by default');
+    assert.deepEqual(readFileSync(path.join(dir, 'gateway.json')), dbDirBytes, 'the live gateway.json is byte-for-byte untouched');
+
+    const sentinel = Buffer.from('{"sentinel":true}');
+    writeFileSync(path.join(outDir, 'gateway.json'), sentinel);
+    assert.throws(() => exportSqliteToJson(dbPath, outDir), /Refusing to export/, 'an existing gateway.json is refused by default');
+    assert.deepEqual(readFileSync(path.join(outDir, 'gateway.json')), sentinel, 'the existing file is byte-for-byte untouched');
+
+    const report = exportSqliteToJson(dbPath, outDir, { allowOverwrite: true });
+    assert.equal(report.ok, true, 'allowOverwrite permits the overwrite');
+    assert.deepEqual(readJson(path.join(outDir, 'gateway.json')), gateway, 'the file is now the reconstructed gateway.json');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S3: session-delivery.json is validated strictly — duplicate binding and unknown keys fail closed', () => {
+  const makeSession = () => ({
+    version: 1,
+    bindings: [
+      { originSessionId: 's1', host: 'dsh-local', sessionId: 's1', createdAt: iso(Date.parse('2026-10-01T00:00:00.000Z')), hostFingerprint: 'fp-1' },
+    ],
+    deliveries: [],
+  });
+  // Duplicate originSessionId binding.
+  const dupDir = makeTempDir('a2a-sqlite-sessiondup-');
+  try {
+    const session = makeSession();
+    session.bindings.push({ ...session.bindings[0] });
+    writeFileSync(path.join(dupDir, 'gateway.json'), JSON.stringify({ version: 1, jobs: [], notices: [] }));
+    writeFileSync(path.join(dupDir, 'session-delivery.json'), JSON.stringify(session));
+    assert.throws(() => migrateJsonStateToSqlite(dupDir), /duplicate binding/);
+    assert.equal(existsSync(path.join(dupDir, 'gateway.sqlite')), false);
+  } finally {
+    rmSync(dupDir, { recursive: true, force: true });
+  }
+  // Unknown key (schema is .strict()).
+  const unknownDir = makeTempDir('a2a-sqlite-sessionunknown-');
+  try {
+    const session: any = makeSession();
+    session.bindings[0].evil = true;
+    writeFileSync(path.join(unknownDir, 'gateway.json'), JSON.stringify({ version: 1, jobs: [], notices: [] }));
+    writeFileSync(path.join(unknownDir, 'session-delivery.json'), JSON.stringify(session));
+    assert.throws(() => migrateJsonStateToSqlite(unknownDir), /does not match the SessionDelivery state schema/);
+    assert.equal(existsSync(path.join(unknownDir, 'gateway.sqlite')), false);
+  } finally {
+    rmSync(unknownDir, { recursive: true, force: true });
+  }
+});
+
+test('S7: transaction() rejects an async callback and rolls the work back', () => {
+  const dir = makeTempDir('a2a-sqlite-asynctx-');
+  const dbPath = path.join(dir, 'probe.sqlite');
+  const db = openGatewaySqlite(dbPath);
+  try {
+    applyGatewaySqliteSchema(db);
+    db.exec('CREATE TABLE IF NOT EXISTS probe (id INTEGER PRIMARY KEY, v TEXT) STRICT');
+    assert.throws(() => db.transaction(async () => {
+      db.run('INSERT INTO probe (id, v) VALUES (?, ?)', 1, 'should-roll-back');
+    }), /thenable|async/);
+    const rows = db.all('SELECT id FROM probe');
+    assert.equal(rows.length, 0, 'the async transaction body was rolled back, not silently committed');
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S8: archive.ledgerRequests and gateway-archived-requests.json key sets are restored separately (no bucket merge)', () => {
+  const dir = makeTempDir('a2a-sqlite-buckets-');
+  const outDir = makeTempDir('a2a-sqlite-buckets-out-');
+  try {
+    const reqA = { digest: 'da', jobId: 'j-a', attemptId: 'a-a' };
+    const reqB = { digest: 'db', jobId: 'j-b', attemptId: 'a-b' };
+    const reqC = { digest: 'dc', jobId: 'j-c', attemptId: 'a-c' };
+    const keyA = requestKey('src', 'origin-a', 'submit', 'c-a');
+    const keyB = requestKey('src', 'origin-b', 'submit', 'c-b');
+    const keyC = requestKey('src', 'origin-c', 'submit', 'c-c');
+    const gateway = {
+      version: 2, jobs: [], notices: [],
+      ledger: { version: 1, sourceId: 'src', jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1 },
+    };
+    const archive = {
+      version: 1, archivedAt: iso(Date.parse('2026-09-30T00:00:00.000Z')), jobs: [], notices: [],
+      ledgerJobs: {}, ledgerAttempts: {}, ledgerEvents: [], ledgerRequests: { [keyA]: reqA, [keyB]: reqB },
+    };
+    const archivedRequests = { version: 1, requests: { [keyB]: reqB, [keyC]: reqC }, archivedAt: iso(Date.parse('2026-09-30T00:00:05.000Z')) };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify(gateway));
+    writeFileSync(path.join(dir, 'gateway-archive.json'), JSON.stringify(archive));
+    writeFileSync(path.join(dir, 'gateway-archived-requests.json'), JSON.stringify(archivedRequests));
+
+    const report = migrateJsonStateToSqlite(dir);
+    assert.equal(report.tableCounts.ledger_requests, 3, 'the union A/B/C is stored once each');
+    const dbPath = path.join(dir, 'gateway.sqlite');
+    verifySqliteState(dbPath, dir);
+    exportSqliteToJson(dbPath, outDir);
+
+    const exportedArchive = readJson(path.join(outDir, 'gateway-archive.json'));
+    const exportedRequests = readJson(path.join(outDir, 'gateway-archived-requests.json'));
+    assert.deepEqual(exportedArchive.ledgerRequests, archive.ledgerRequests, 'archive.ledgerRequests keeps exactly {A,B}');
+    assert.deepEqual(exportedRequests.requests, archivedRequests.requests, 'gateway-archived-requests.json keeps exactly {B,C}');
+    assert.deepEqual(Object.keys(exportedArchive.ledgerRequests).sort(), [keyA, keyB].sort());
+    assert.deepEqual(Object.keys(exportedRequests.requests).sort(), [keyB, keyC].sort());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('S9: unknown keys on the pptDeliveries sub-object survive migrate -> export', () => {
+  const dir = makeTempDir('a2a-sqlite-pptextra-');
+  const outDir = makeTempDir('a2a-sqlite-pptextra-out-');
+  try {
+    const gateway = {
+      version: 2, jobs: [], notices: [],
+      pptDeliveries: {
+        version: 1,
+        runs: { 'att-x': { jobId: 'j-x', attemptId: 'att-x', executionStatus: 'working', revision: 2 } },
+        forwardCompatFlag: true,
+        note: { added: 'by-a-later-pr' },
+      },
+    };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify(gateway));
+    migrateJsonStateToSqlite(dir);
+    const dbPath = path.join(dir, 'gateway.sqlite');
+    verifySqliteState(dbPath, dir);
+    exportSqliteToJson(dbPath, outDir);
+    const exported = readJson(path.join(outDir, 'gateway.json'));
+    assert.deepEqual(exported.pptDeliveries, gateway.pptDeliveries, 'pptDeliveries keeps its unknown sub-keys');
+    assert.equal(exported.pptDeliveries.forwardCompatFlag, true);
+    assert.deepEqual(exported.pptDeliveries.note, { added: 'by-a-later-pr' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
+  }
 });

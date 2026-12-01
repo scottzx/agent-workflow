@@ -20,7 +20,9 @@ import {
   renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { z } from 'zod';
 import { GATEWAY_SQLITE_FILENAME, openGatewaySqlite, type GatewaySqliteDatabase } from './sqlite-db.js';
+import { messageCorrelationSchema, SESSION_DELIVERY_MODES, sessionNoticeSchema } from './session-hosts.js';
 import {
   GATEWAY_TABLES, SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, buildRowValues, gatewayTable, getMeta, insertSql, rowMapKey,
   rowToRecord, setMeta, type SqlValue, type TableSpec,
@@ -44,6 +46,9 @@ export interface InvariantDigests {
   nextSequence: number | null;
   ledgerRequestsDigest: string;
   hotLedgerJobsDigest: string;
+  coldLedgerJobsDigest: string;
+  hotLedgerAttemptsDigest: string;
+  coldLedgerAttemptsDigest: string;
   sessionBindingsDigest: string;
   unfinishedDeliveriesDigest: string;
 }
@@ -54,7 +59,12 @@ export interface MigrationReceipt {
   dryRun: boolean;
   sourceFiles: Record<string, FileMeta>;
   tableCounts: Record<string, number>;
-  checks: { integrity: 'ok'; foreignKey: 'ok'; invariants: InvariantDigests };
+  /**
+   * `foreignKey` is `'no-declared-fks'` because the gateway schema declares no FOREIGN KEY
+   * constraints — `PRAGMA foreign_key_check` is therefore vacuous and must not be read as a positive
+   * "FKs verified" signal. `'ok'` would only be truthful if real FK constraints existed.
+   */
+  checks: { integrity: 'ok'; foreignKey: 'ok' | 'no-declared-fks'; invariants: InvariantDigests };
 }
 
 export interface MigrateReport {
@@ -88,6 +98,16 @@ export interface ExportReport {
   outDirectory: string;
   files: string[];
   durationMs: number;
+  warnings?: string[];
+}
+
+export interface ExportOptions {
+  /**
+   * Allow overwriting existing gateway JSON state files in `outDirectory`. Defaults to false so a
+   * mistyped `--out-dir` can never clobber a live gateway state directory or the database's own
+   * directory. Even when true, exporting into `dirname(dbPath)` still emits a strong warning.
+   */
+  allowOverwrite?: boolean;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -111,9 +131,32 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * `true` for the errors a platform raises when it cannot open/fsync a *directory* handle. On Windows
+ * `open(dir, 'r')` raises EPERM/EISDIR and directory `fsync` can raise EBADF/EINVAL; skipping is safe
+ * because the directory fsync is only a best-effort durability barrier after a `renameSync`, and
+ * aborting there would report a failure for a rename that already succeeded.
+ */
+function isUnsupportedDirectoryFsyncError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBADF' || code === 'EISDIR' || code === 'EINVAL' || code === 'ENOSYS';
+}
+
 function fsyncDirectory(directory: string): void {
-  const fd = openSync(directory, 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+  let fd: number;
+  try {
+    fd = openSync(directory, 'r');
+  } catch (error) {
+    if (isUnsupportedDirectoryFsyncError(error)) return;
+    throw error;
+  }
+  try {
+    fsyncSync(fd);
+  } catch (error) {
+    if (!isUnsupportedDirectoryFsyncError(error)) throw error;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function atomicWriteJson(filePath: string, value: unknown): void {
@@ -142,39 +185,84 @@ const GATEWAY_KNOWN_KEYS = new Set([
   'pptDeliveries', 'reportReviews', 'processRequests', 'subscriptions', 'artifactSpaceRefusals',
 ]);
 
+/**
+ * A strict mirror of `session-delivery.ts`'s private `stateSchema`.
+ *
+ * We cannot import that symbol (it is module-private), so we rebuild the exact same object contract
+ * from the primitives that *are* exported by `session-hosts.ts`. Every object is `.strict()`, so an
+ * unexpected field is a hard failure instead of being silently carried through the migration, and
+ * the caller additionally rejects duplicate bindings/keys exactly like `SessionDelivery`'s loader.
+ */
+const SESSION_ID = z.string().trim().min(1).max(512);
+const SESSION_DELIVERY_MODE = z.enum(SESSION_DELIVERY_MODES);
+const SESSION_DELIVERY_STATUS = z.enum(['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
+const SESSION_STORED_TEXT = z.string().max(256 * 1024);
+const SESSION_TEXT_IDENTITY = z.object({ textSha256: z.string().regex(/^[a-f0-9]{64}$/).optional() });
+
+function requireSessionBodyOrDigest(value: { text: string; textSha256?: string }, ctx: z.RefinementCtx): void {
+  if (!(value.text && value.text.trim()) && !value.textSha256) {
+    ctx.addIssue({ code: 'custom', path: ['text'], message: 'A stored delivery needs its text or a textSha256 digest' });
+  }
+}
+
+const sessionBindingStoredSchema = z.object({
+  originSessionId: SESSION_ID, host: SESSION_ID, sessionId: SESSION_ID, createdAt: SESSION_ID, hostFingerprint: SESSION_ID,
+}).strict();
+
+const sessionDeliveryStoredSchema = z.object({
+  originSessionId: SESSION_ID, host: SESSION_ID, sessionId: SESSION_ID, createdAt: SESSION_ID, hostFingerprint: SESSION_ID,
+  messageId: SESSION_ID, fromSessionId: SESSION_ID.optional(), text: SESSION_STORED_TEXT, mode: SESSION_DELIVERY_MODE.optional(),
+  notice: sessionNoticeSchema.optional(), correlation: messageCorrelationSchema.optional(),
+  status: SESSION_DELIVERY_STATUS, attempts: z.number().int().nonnegative(), updatedAt: SESSION_ID,
+  nextAttemptAt: SESSION_ID.optional(), hostReceiptId: SESSION_ID.optional(), error: SESSION_ID.optional(),
+  processedAt: SESSION_ID.optional(), resolutionNote: SESSION_ID.optional(),
+  ...SESSION_TEXT_IDENTITY.shape,
+}).strict().superRefine(requireSessionBodyOrDigest);
+
+const sessionTargetDeliveryStoredSchema = z.object({
+  targetKey: z.string().trim().min(1).max(1200), host: SESSION_ID, sessionId: SESSION_ID, hostFingerprint: SESSION_ID,
+  messageId: SESSION_ID, fromSessionId: SESSION_ID.optional(), text: SESSION_STORED_TEXT, mode: SESSION_DELIVERY_MODE.optional(),
+  notice: sessionNoticeSchema.optional(), correlation: messageCorrelationSchema.optional(),
+  status: SESSION_DELIVERY_STATUS, attempts: z.number().int().nonnegative(), createdAt: SESSION_ID, updatedAt: SESSION_ID,
+  nextAttemptAt: SESSION_ID.optional(), hostReceiptId: SESSION_ID.optional(), error: SESSION_ID.optional(),
+  processedAt: SESSION_ID.optional(), resolutionNote: SESSION_ID.optional(),
+  ...SESSION_TEXT_IDENTITY.shape,
+}).strict().superRefine(requireSessionBodyOrDigest);
+
+const sessionStateSchema = z.object({
+  version: z.literal(1),
+  bindings: z.array(sessionBindingStoredSchema),
+  deliveries: z.array(sessionDeliveryStoredSchema),
+  targetDeliveries: z.array(sessionTargetDeliveryStoredSchema).optional(),
+}).strict();
+
 /** Validate a `session-delivery.json` payload against the shape owned by session-delivery.ts. */
 function validateSessionDelivery(raw: unknown, filePath: string): Record<string, any> {
   const fail = (message: string): never => { throw new Error(`Invalid session-delivery.json (${filePath}): ${message}`); };
-  if (!isObject(raw)) fail('not a JSON object');
-  const value = raw as Record<string, any>;
-  if (value.version !== 1) fail('version must be 1');
-  if (!Array.isArray(value.bindings)) fail('bindings must be an array');
-  if (!Array.isArray(value.deliveries)) fail('deliveries must be an array');
-  if (value.targetDeliveries !== undefined && !Array.isArray(value.targetDeliveries)) fail('targetDeliveries must be an array');
-  const requireText = (entry: Record<string, any>, field: string, label: string): void => {
-    if (typeof entry[field] !== 'string' || !entry[field]) fail(`${label}.${field} must be a non-empty string`);
-  };
-  for (const binding of value.bindings) {
-    if (!isObject(binding)) fail('binding must be an object');
-    for (const field of ['originSessionId', 'host', 'sessionId', 'createdAt', 'hostFingerprint']) requireText(binding, field, 'binding');
+  const result = sessionStateSchema.safeParse(raw);
+  if (!result.success) {
+    throw new Error(`Invalid session-delivery.json (${filePath}): does not match the SessionDelivery state schema: ${result.error.message}`);
   }
-  const statuses = new Set(['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
-  const checkDelivery = (entry: Record<string, any>, label: string): void => {
-    if (!isObject(entry)) fail(`${label} must be an object`);
-    for (const field of ['originSessionId', 'host', 'sessionId', 'hostFingerprint', 'messageId', 'createdAt', 'updatedAt']) requireText(entry, field, label);
-    if (typeof entry.text !== 'string') fail(`${label}.text must be a string`);
-    if (entry.textSha256 !== undefined && !/^[a-f0-9]{64}$/.test(String(entry.textSha256))) fail(`${label}.textSha256 must be a 64-hex digest`);
-    if (!(entry.text && entry.text.trim()) && !entry.textSha256) fail(`${label} needs its text or a textSha256 digest`);
-    if (!statuses.has(String(entry.status))) fail(`${label}.status is not a known status`);
-    if (typeof entry.attempts !== 'number') fail(`${label}.attempts must be a number`);
-  };
-  for (const delivery of value.deliveries) checkDelivery(delivery, 'delivery');
-  for (const delivery of value.targetDeliveries ?? []) {
-    checkDelivery({ ...delivery, originSessionId: delivery.targetKey ?? delivery.originSessionId ?? 'x', host: delivery.host ?? 'x',
-      sessionId: delivery.sessionId ?? 'x', hostFingerprint: delivery.hostFingerprint ?? 'x' }, 'targetDelivery');
-    if (typeof delivery.targetKey !== 'string' || !delivery.targetKey) fail('targetDelivery.targetKey must be a non-empty string');
+  const parsed = result.data;
+  // The loader in session-delivery.ts additionally rejects duplicate origins / duplicate message keys.
+  const origins = new Set<string>();
+  for (const binding of parsed.bindings) {
+    if (origins.has(binding.originSessionId)) fail(`duplicate binding for originSessionId ${JSON.stringify(binding.originSessionId)}`);
+    origins.add(binding.originSessionId);
   }
-  return value;
+  const messages = new Set<string>();
+  for (const delivery of parsed.deliveries) {
+    const key = JSON.stringify([delivery.originSessionId, delivery.messageId]);
+    if (messages.has(key)) fail(`duplicate delivery for (originSessionId, messageId) ${key}`);
+    messages.add(key);
+  }
+  const targets = new Set<string>();
+  for (const delivery of parsed.targetDeliveries ?? []) {
+    const key = JSON.stringify([delivery.targetKey, delivery.messageId]);
+    if (targets.has(key)) fail(`duplicate targetDelivery for (targetKey, messageId) ${key}`);
+    targets.add(key);
+  }
+  return parsed as unknown as Record<string, any>;
 }
 
 function readSource(stateDirectory: string): SourceData {
@@ -321,7 +409,14 @@ function writeSourceMeta(db: GatewaySqliteDatabase, source: SourceData): void {
   const gatewayExtra: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(gateway)) if (!GATEWAY_KNOWN_KEYS.has(key)) gatewayExtra[key] = value;
   setMeta(db, 'gateway_extra', JSON.stringify(gatewayExtra));
-  if (gateway.pptDeliveries && typeof gateway.pptDeliveries.version === 'number') setMeta(db, 'ppt_deliveries_version', String(gateway.pptDeliveries.version));
+  if (isObject(gateway.pptDeliveries)) {
+    if (typeof gateway.pptDeliveries.version === 'number') setMeta(db, 'ppt_deliveries_version', String(gateway.pptDeliveries.version));
+    // Preserve unknown keys on the `pptDeliveries` sub-object (everything except `version`/`runs`)
+    // so export does not silently drop forward-compatible fields added by later PRs.
+    const pptExtra: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(gateway.pptDeliveries)) if (key !== 'version' && key !== 'runs') pptExtra[key] = value;
+    setMeta(db, 'ppt_deliveries_extra', JSON.stringify(pptExtra));
+  }
 
   if (gateway.ledger) {
     const ledger = gateway.ledger as Record<string, any>;
@@ -329,6 +424,11 @@ function writeSourceMeta(db: GatewaySqliteDatabase, source: SourceData): void {
     setMeta(db, 'ledger_version', String(ledger.version ?? 1));
     setMeta(db, 'ledger_next_sequence', String(ledger.nextSequence ?? 1));
     setMeta(db, 'ledger_present_keys', JSON.stringify(Object.keys(ledger)));
+    // Record the exact idempotency-key set of each source bucket so export can restore each JSON
+    // file's key set verbatim instead of merging them into one cold bucket (see S8).
+    setMeta(db, 'ledger_request_keys_hot', JSON.stringify(Object.keys(ledger.requests ?? {})));
+  } else {
+    setMeta(db, 'ledger_request_keys_hot', '[]');
   }
 
   if (archive) {
@@ -340,11 +440,17 @@ function writeSourceMeta(db: GatewaySqliteDatabase, source: SourceData): void {
       'ledgerJobs', 'ledgerAttempts', 'ledgerEvents', 'ledgerRequests', 'processRequests', 'executionNotices']);
     for (const [key, value] of Object.entries(archive)) if (!known.has(key)) archiveExtra[key] = value;
     setMeta(db, 'archive_extra', JSON.stringify(archiveExtra));
+    setMeta(db, 'ledger_request_keys_archive', JSON.stringify(Object.keys(archive.ledgerRequests ?? {})));
+  } else {
+    setMeta(db, 'ledger_request_keys_archive', '[]');
   }
 
   if (archivedRequests) {
     setMeta(db, 'archived_requests_present', '1');
     if (typeof archivedRequests.archivedAt === 'string') setMeta(db, 'archived_requests_archived_at', archivedRequests.archivedAt);
+    setMeta(db, 'ledger_request_keys_archived', JSON.stringify(Object.keys(archivedRequests.requests ?? {})));
+  } else {
+    setMeta(db, 'ledger_request_keys_archived', '[]');
   }
 
   if (session) {
@@ -359,85 +465,85 @@ function writeSourceMeta(db: GatewaySqliteDatabase, source: SourceData): void {
 // ---------------------------------------------------------------------------------------------
 
 function expectedTableCounts(source: SourceData): Record<string, number> {
-  const sets: Record<string, Set<string>> = {};
-  const add = (table: string, key: string): void => { (sets[table] ??= new Set()).add(key); };
   const ledger = source.gateway.ledger as Record<string, any> | undefined;
-  if (ledger) {
-    for (const key of Object.keys(ledger.jobs ?? {})) add('ledger_jobs', key);
-    for (const key of Object.keys(ledger.attempts ?? {})) add('ledger_attempts', key);
-    for (const event of ledger.events ?? []) add('ledger_events', String(event.sequence));
-    for (const [jobId, list] of Object.entries(ledger.acceptances ?? {})) (list as unknown[]).forEach((_, i) => add('ledger_acceptances', `${jobId}\u0000${i}`));
-    for (const key of Object.keys(ledger.tickets ?? {})) add('ledger_tickets', key);
-    for (const handoff of ledger.handoffs ?? []) add('ledger_handoffs', handoff.handoffId);
-    for (const convention of ledger.conventions ?? []) add('ledger_conventions', convention.conventionId);
-    for (const space of ledger.artifactSpaces ?? []) add('ledger_artifact_spaces', `${space.originSessionId}\u0000${space.caseId}`);
-    for (const key of Object.keys(ledger.cases ?? {})) add('ledger_cases', key);
-    for (const receipt of ledger.receipts ?? []) add('ledger_receipts', receipt.receiptId);
-    for (const fact of ledger.facts ?? []) add('ledger_facts', fact.factId);
-    for (const key of Object.keys(ledger.requests ?? {})) add('ledger_requests', key);
-  }
   const archive = source.archive;
-  if (archive) {
-    for (const key of Object.keys(archive.ledgerJobs ?? {})) add('ledger_jobs', key);
-    for (const key of Object.keys(archive.ledgerAttempts ?? {})) add('ledger_attempts', key);
-    for (const event of archive.ledgerEvents ?? []) add('ledger_events', String(event.sequence));
-    for (const key of Object.keys(archive.ledgerRequests ?? {})) add('ledger_requests', key);
-    for (const job of archive.jobs ?? []) add('a2a_jobs', `${job.originSessionId}\u0000${job.remote}\u0000${job.taskId}`);
-    for (const notice of archive.notices ?? []) add('a2a_notices', String(notice.notice?.noticeId ?? notice.notice?.id));
-    for (const key of Object.keys(archive.cancellations ?? {})) add('execution_cancellations', key);
-    for (const key of Object.keys(archive.pptRuns ?? {})) add('ppt_delivery_runs', key);
-    for (const key of Object.keys(archive.reportRuns ?? {})) add('report_review_runs', key);
-    for (const request of archive.processRequests ?? []) add('process_requests', request.requestId);
-    for (const notice of archive.executionNotices ?? []) add('execution_notices', notice.noticeId);
-  }
-  for (const key of Object.keys(source.archivedRequests?.requests ?? {})) add('ledger_requests', key);
-
-  for (const job of source.gateway.jobs ?? []) add('a2a_jobs', `${job.originSessionId}\u0000${job.remote}\u0000${job.taskId}`);
-  for (const notice of source.gateway.notices ?? []) add('a2a_notices', String(notice.notice?.noticeId ?? notice.notice?.id));
-  for (const notice of source.gateway.executionNotices ?? []) add('execution_notices', notice.noticeId);
-  for (const request of source.gateway.processRequests ?? []) add('process_requests', request.requestId);
-  for (const key of Object.keys(source.gateway.executionCancellations ?? {})) add('execution_cancellations', key);
-  for (const key of Object.keys(source.gateway.pptDeliveries?.runs ?? {})) add('ppt_delivery_runs', key);
-  for (const key of Object.keys(source.gateway.reportReviews ?? {})) add('report_review_runs', key);
-  for (const subscription of source.gateway.subscriptions ?? []) add('subscriptions', subscription.subscriptionId);
-  for (const key of Object.keys(source.gateway.artifactSpaceRefusals ?? {})) add('artifact_space_refusals', key);
-
-  if (source.session) {
-    for (const binding of source.session.bindings ?? []) add('session_bindings', binding.originSessionId);
-    (source.session.deliveries ?? []).forEach((_: unknown, i: number) => add('session_deliveries', String(i)));
-    (source.session.targetDeliveries ?? []).forEach((_: unknown, i: number) => add('session_target_deliveries', String(i)));
-  }
-
-  // Hot/cold `array` tables keep both partitions as physical rows (their natural PK is intentionally
-  // absent so a shared id can exist hot and cold — see sqlite-schema `isArrayHotCold`). Their expected
-  // row count is therefore the number of elements in the hot array plus the cold array, not a distinct
-  // key set. Every other table stores one row per distinct (map) or natural (array) key.
-  const arrayHotColdCounts: Record<string, number> = {
-    a2a_jobs: (source.gateway.jobs?.length ?? 0) + (archive?.jobs?.length ?? 0),
-    a2a_notices: (source.gateway.notices?.length ?? 0) + (archive?.notices?.length ?? 0),
-    execution_notices: (source.gateway.executionNotices?.length ?? 0) + (archive?.executionNotices?.length ?? 0),
-    process_requests: (source.gateway.processRequests?.length ?? 0) + (archive?.processRequests?.length ?? 0),
-    ledger_events: (ledger?.events?.length ?? 0) + (archive?.ledgerEvents?.length ?? 0),
+  const keys = (value: unknown): number => (value && typeof value === 'object' ? Object.keys(value as Record<string, unknown>).length : 0);
+  const len = (value: unknown): number => (Array.isArray(value) ? value.length : 0);
+  const distinctKeys = (...values: unknown[]): number => {
+    const set = new Set<string>();
+    for (const value of values) for (const key of Object.keys((value as Record<string, unknown>) ?? {})) set.add(key);
+    return set.size;
   };
+  const acceptanceCount = (acceptances: Record<string, unknown[]> | undefined): number => {
+    let total = 0;
+    for (const list of Object.values(acceptances ?? {})) total += Array.isArray(list) ? list.length : 0;
+    return total;
+  };
+
+  /**
+   * Hot/cold tables hold one physical row per partition entry: the same natural id can exist in both
+   * the hot `gateway.json` and the cold `gateway-archive.json`, and both rows are retained (the primary
+   * key includes `partition`). The expected count is therefore hot rows + cold rows — never a deduped
+   * key set, which would hide a hot row silently overwriting its cold twin.
+   */
+  const hotColdCounts: Record<string, number> = {
+    // map hot/cold
+    ledger_jobs: keys(ledger?.jobs) + keys(archive?.ledgerJobs),
+    ledger_attempts: keys(ledger?.attempts) + keys(archive?.ledgerAttempts),
+    execution_cancellations: keys(source.gateway.executionCancellations) + keys(archive?.cancellations),
+    ppt_delivery_runs: keys(source.gateway.pptDeliveries?.runs) + keys(archive?.pptRuns),
+    report_review_runs: keys(source.gateway.reportReviews) + keys(archive?.reportRuns),
+    // array hot/cold
+    a2a_jobs: len(source.gateway.jobs) + len(archive?.jobs),
+    a2a_notices: len(source.gateway.notices) + len(archive?.notices),
+    execution_notices: len(source.gateway.executionNotices) + len(archive?.executionNotices),
+    process_requests: len(source.gateway.processRequests) + len(archive?.processRequests),
+    ledger_events: len(ledger?.events) + len(archive?.ledgerEvents),
+  };
+
+  const singleCounts: Record<string, number> = {
+    ledger_requests: distinctKeys(ledger?.requests, archive?.ledgerRequests, source.archivedRequests?.requests),
+    ledger_acceptances: acceptanceCount(ledger?.acceptances),
+    ledger_tickets: keys(ledger?.tickets),
+    ledger_handoffs: len(ledger?.handoffs),
+    ledger_conventions: len(ledger?.conventions),
+    ledger_artifact_spaces: len(ledger?.artifactSpaces),
+    ledger_cases: keys(ledger?.cases),
+    ledger_receipts: len(ledger?.receipts),
+    ledger_facts: len(ledger?.facts),
+    subscriptions: len(source.gateway.subscriptions),
+    artifact_space_refusals: keys(source.gateway.artifactSpaceRefusals),
+    session_bindings: len(source.session?.bindings),
+    session_deliveries: len(source.session?.deliveries),
+    session_target_deliveries: len(source.session?.targetDeliveries),
+  };
+
   const counts: Record<string, number> = {};
   for (const spec of GATEWAY_TABLES) {
-    counts[spec.name] = spec.kind === 'array' && spec.hotCold
-      ? (arrayHotColdCounts[spec.name] ?? 0)
-      : (sets[spec.name]?.size ?? 0);
+    counts[spec.name] = spec.hotCold ? (hotColdCounts[spec.name] ?? 0) : (singleCounts[spec.name] ?? 0);
   }
   return counts;
 }
 
+const sortRowsByFirst = (rows: any[][]): any[][] =>
+  rows.sort((a, b) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
+
 function invariantsFromSource(source: SourceData): InvariantDigests {
   const ledger = source.gateway.ledger as Record<string, any> | undefined;
+  const archive = source.archive;
   const requestKeys = new Set<string>();
   for (const key of Object.keys(ledger?.requests ?? {})) requestKeys.add(key);
-  for (const key of Object.keys(source.archive?.ledgerRequests ?? {})) requestKeys.add(key);
+  for (const key of Object.keys(archive?.ledgerRequests ?? {})) requestKeys.add(key);
   for (const key of Object.keys(source.archivedRequests?.requests ?? {})) requestKeys.add(key);
-  const hotJobs = Object.values(ledger?.jobs ?? {}).map((job: any) => [job.jobId, job.executionStatus ?? null])
-    .sort((a: any[], b: any[]) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
-  const bindings = (source.session?.bindings ?? []).map((binding: any) => [binding.originSessionId, binding.host, binding.sessionId])
-    .sort((a: any[], b: any[]) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
+  const mapJobs = (jobs: Record<string, any> | undefined) =>
+    Object.values(jobs ?? {}).map((job: any) => [job.jobId, job.executionStatus ?? null]);
+  const mapAttempts = (attempts: Record<string, any> | undefined) =>
+    Object.values(attempts ?? {}).map((a: any) => [a.attemptId, a.jobId ?? null, a.submissionStatus ?? null, a.executionStatus ?? null]);
+  const hotJobs = sortRowsByFirst(mapJobs(ledger?.jobs));
+  const coldJobs = sortRowsByFirst(mapJobs(archive?.ledgerJobs));
+  const hotAttempts = sortRowsByFirst(mapAttempts(ledger?.attempts));
+  const coldAttempts = sortRowsByFirst(mapAttempts(archive?.ledgerAttempts));
+  const bindings = sortRowsByFirst((source.session?.bindings ?? []).map((binding: any) => [binding.originSessionId, binding.host, binding.sessionId]));
   const unfinished = (source.session?.deliveries ?? []).filter((delivery: any) => delivery.status !== 'accepted')
     .map((delivery: any) => [delivery.originSessionId, delivery.messageId, delivery.status]);
   return {
@@ -445,6 +551,9 @@ function invariantsFromSource(source: SourceData): InvariantDigests {
     nextSequence: ledger?.nextSequence ?? null,
     ledgerRequestsDigest: digestJson([...requestKeys].sort()),
     hotLedgerJobsDigest: digestJson(hotJobs),
+    coldLedgerJobsDigest: digestJson(coldJobs),
+    hotLedgerAttemptsDigest: digestJson(hotAttempts),
+    coldLedgerAttemptsDigest: digestJson(coldAttempts),
     sessionBindingsDigest: digestJson(bindings),
     unfinishedDeliveriesDigest: digestJson(unfinished),
   };
@@ -459,23 +568,32 @@ function tableCounts(db: GatewaySqliteDatabase): Record<string, number> {
   return counts;
 }
 
+const sqlString = (value: unknown): string | null => (value === null || value === undefined ? null : String(value));
+
 function invariantsFromDb(db: GatewaySqliteDatabase): InvariantDigests {
   const requestSpec = gatewayTable('ledger_requests');
   const requestKeys = db.all('SELECT * FROM ledger_requests').map(row => rowMapKey(requestSpec, row)).sort();
-  const hotJobs = db.all('SELECT job_id, execution_status FROM ledger_jobs WHERE archived_at IS NULL')
-    .map(row => [String(row.job_id), row.execution_status === null || row.execution_status === undefined ? null : String(row.execution_status)])
-    .sort((a, b) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
-  const bindings = db.all('SELECT origin_session_id, host, session_id FROM session_bindings')
-    .map(row => [String(row.origin_session_id), String(row.host), String(row.session_id)])
-    .sort((a, b) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0));
+  const jobs = (where: string): any[][] => sortRowsByFirst(
+    db.all(`SELECT job_id, execution_status FROM ledger_jobs WHERE ${where}`)
+      .map(row => [String(row.job_id), sqlString(row.execution_status)]),
+  );
+  const attempts = (where: string): any[][] => sortRowsByFirst(
+    db.all(`SELECT attempt_id, job_id, submission_status, execution_status FROM ledger_attempts WHERE ${where}`)
+      .map(row => [String(row.attempt_id), sqlString(row.job_id), sqlString(row.submission_status), sqlString(row.execution_status)]),
+  );
+  const bindings = sortRowsByFirst(db.all('SELECT origin_session_id, host, session_id FROM session_bindings')
+    .map(row => [String(row.origin_session_id), String(row.host), String(row.session_id)]));
   const unfinished = db.all("SELECT origin_session_id, message_id, status FROM session_deliveries WHERE status <> 'accepted' ORDER BY seq")
-    .map(row => [String(row.origin_session_id), row.message_id === null ? null : String(row.message_id), String(row.status)]);
+    .map(row => [String(row.origin_session_id), sqlString(row.message_id), String(row.status)]);
   const nextSequence = getMeta(db, 'ledger_next_sequence');
   return {
     ledgerSourceId: getMeta(db, 'ledger_source_id') ?? null,
     nextSequence: nextSequence === undefined ? null : Number(nextSequence),
     ledgerRequestsDigest: digestJson(requestKeys),
-    hotLedgerJobsDigest: digestJson(hotJobs),
+    hotLedgerJobsDigest: digestJson(jobs('archived_at IS NULL')),
+    coldLedgerJobsDigest: digestJson(jobs('archived_at IS NOT NULL')),
+    hotLedgerAttemptsDigest: digestJson(attempts('archived_at IS NULL')),
+    coldLedgerAttemptsDigest: digestJson(attempts('archived_at IS NOT NULL')),
     sessionBindingsDigest: digestJson(bindings),
     unfinishedDeliveriesDigest: digestJson(unfinished),
   };
@@ -565,6 +683,68 @@ function removeTempDatabase(tempPath: string): void {
   }
 }
 
+/**
+ * Clean up a failed publish *without* ever deleting a non-empty WAL (M2). A non-empty `-wal` after
+ * close means committed pages were never truncated into the main file; unlinking it would silently
+ * throw away data. We therefore drop only the temp main file, `-shm`, and an absent/empty `-wal`,
+ * and deliberately leave a non-empty `-wal` on disk for inspection.
+ */
+function cleanupTempPreservingNonEmptyWal(tempPath: string): void {
+  const walPath = `${tempPath}-wal`;
+  let walNonEmpty = false;
+  try { walNonEmpty = existsSync(walPath) && statSync(walPath).size > 0; } catch { walNonEmpty = false; }
+  try { unlinkSync(tempPath); } catch { /* gone */ }
+  try { unlinkSync(`${tempPath}-shm`); } catch { /* gone */ }
+  if (!walNonEmpty) { try { unlinkSync(walPath); } catch { /* absent or empty */ } }
+}
+
+/**
+ * Exported for tests: whether a temp database still has a non-empty WAL. A non-empty WAL after
+ * `close()` is exactly the fail-closed condition that must prevent publishing.
+ */
+export function hasNonEmptyWal(tempPath: string): boolean {
+  const walPath = `${tempPath}-wal`;
+  try { return existsSync(walPath) && statSync(walPath).size > 0; } catch { return false; }
+}
+
+/**
+ * Refuse to publish a temp database whose WAL still holds bytes after close. Exported for tests. The
+ * caller is responsible for not unlinking that non-empty WAL (the message makes the intent explicit).
+ */
+export function assertTempWalTruncated(tempPath: string): void {
+  if (!hasNonEmptyWal(tempPath)) return;
+  const size = statSync(`${tempPath}-wal`).size;
+  throw new Error(
+    `Refusing to publish: the temporary WAL still holds ${size} bytes after close. ` +
+    `Refusing to unlink a non-empty WAL; checkpoint did not truncate committed data into the main file.`,
+  );
+}
+
+/**
+ * Re-open the freshly published database read-only and prove the on-disk artifact is complete:
+ * `integrity_check`, the schema version, and every table's row count must match what the import
+ * counted (M2.3). A read-only connection never creates a WAL, so this checks exactly the file that
+ * will be served.
+ */
+function verifyPublishedDatabase(dbPath: string, expectedCounts: Record<string, number>): void {
+  const db = openGatewaySqlite(dbPath, { securePermissions: false, readOnly: true });
+  try {
+    runIntegrityChecks(db);
+    compareCounts(tableCounts(db), expectedCounts);
+  } finally {
+    db.close();
+    // Opening a WAL database read-only materialises empty `-wal`/`-shm` sidecars. This artifact was
+    // just published as a clean single file, so drop the sidecars our own verification created.
+    for (const suffix of ['-wal', '-shm']) {
+      const sidecar = `${dbPath}${suffix}`;
+      try {
+        if (!existsSync(sidecar)) continue;
+        if (suffix === '-shm' || statSync(sidecar).size === 0) unlinkSync(sidecar);
+      } catch { /* best effort */ }
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Migrate
 // ---------------------------------------------------------------------------------------------
@@ -589,18 +769,23 @@ export function migrateJsonStateToSqlite(stateDirectory: string, options: Migrat
 
   const source = readSource(stateDirectory);
   const db = openGatewaySqlite(tempPath);
+  let actualCounts: Record<string, number> = {};
+  let dbInvariants: InvariantDigests = {} as InvariantDigests;
+  let receipt: MigrationReceipt;
   try {
     const expectedCounts = expectedTableCounts(source);
     const sourceInvariants = invariantsFromSource(source);
-    let actualCounts: Record<string, number> = {};
-    let dbInvariants: InvariantDigests = {} as InvariantDigests;
-    const receipt: MigrationReceipt = {
+    receipt = {
       schemaVersion: SQLITE_SCHEMA_VERSION, createdAt: nowIso(), dryRun,
-      sourceFiles: source.files as Record<string, FileMeta>, tableCounts: {}, checks: { integrity: 'ok', foreignKey: 'ok', invariants: sourceInvariants },
+      sourceFiles: source.files as Record<string, FileMeta>, tableCounts: {},
+      // This schema declares no FOREIGN KEY constraints, so foreign_key_check is vacuous; label it
+      // truthfully rather than pretending FKs were verified (S2).
+      checks: { integrity: 'ok', foreignKey: 'no-declared-fks', invariants: sourceInvariants },
     };
     db.transaction(() => {
       applyGatewaySqliteSchema(db);
-      // Cold first so hot rows overwrite any overlapping primary key, then hot, then the session queue.
+      // Cold first, then hot: hot/cold `map` tables now key on `(natural, partition)` so a hot row can
+      // never overwrite its cold twin; hot/cold `array` tables key on `(partition, ord)`.
       if (source.archive) importArchive(db, source.archive);
       if (source.archivedRequests) insertMap(db, 'ledger_requests', source.archivedRequests.requests, null);
       importGateway(db, source.gateway);
@@ -617,29 +802,57 @@ export function migrateJsonStateToSqlite(stateDirectory: string, options: Migrat
       receipt.checks.invariants = dbInvariants;
       setMeta(db, 'migration_receipt', JSON.stringify(receipt));
     });
-
-    // Close (checkpoints the WAL) and, unless this is a dry run, atomically publish the finished file.
-    db.close();
-    if (dryRun) {
-      removeTempDatabase(tempPath);
-      return {
-        ok: true, skipped: false, dbPath, stateDirectory, dryRun: true, durationMs: Date.now() - startedAt,
-        files: source.files as Record<string, FileMeta>, tableCounts: actualCounts, invariants: dbInvariants, receipt,
-      };
-    }
-    // The temporary main file is the finished database; clean stray WAL/SHM siblings then rename.
-    for (const suffix of ['-wal', '-shm']) { try { unlinkSync(tempPath + suffix); } catch { /* absent */ } }
-    renameSync(tempPath, dbPath);
-    fsyncDirectory(path.dirname(dbPath));
-    return {
-      ok: true, skipped: false, dbPath, stateDirectory, dryRun: false, durationMs: Date.now() - startedAt,
-      files: source.files as Record<string, FileMeta>, tableCounts: actualCounts, invariants: dbInvariants, receipt,
-    };
   } catch (error) {
     try { db.close(); } catch { /* ignore */ }
     removeTempDatabase(tempPath);
     throw error;
   }
+
+  // Import succeeded. Explicitly checkpoint and confirm `busy === 0 && log === checkpointed` before
+  // publishing; a failed checkpoint must fail closed, never be swallowed (M2).
+  try {
+    db.checkpointTruncate();
+  } catch (error) {
+    try { db.close(); } catch { /* ignore */ }
+    cleanupTempPreservingNonEmptyWal(tempPath);
+    throw new Error(
+      `WAL checkpoint(TRUNCATE) failed before publishing ${dbPath}; refusing to publish a possibly ` +
+      `incomplete database: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  db.close();
+
+  if (dryRun) {
+    removeTempDatabase(tempPath);
+    return {
+      ok: true, skipped: false, dbPath, stateDirectory, dryRun: true, durationMs: Date.now() - startedAt,
+      files: source.files as Record<string, FileMeta>, tableCounts: actualCounts, invariants: dbInvariants, receipt,
+    };
+  }
+
+  // Post-close safety net: if the WAL is still non-empty, the checkpoint did not fully land. Fail
+  // closed WITHOUT ever unlinking that non-empty WAL (M2).
+  try {
+    assertTempWalTruncated(tempPath);
+  } catch (error) {
+    cleanupTempPreservingNonEmptyWal(tempPath);
+    throw error;
+  }
+  // Only an absent or empty `-wal` reaches here: drop the empty WAL/SHM siblings, then atomically publish.
+  for (const suffix of ['-wal', '-shm']) {
+    const sibling = `${tempPath}${suffix}`;
+    try {
+      if (existsSync(sibling) && (suffix === '-shm' || statSync(sibling).size === 0)) unlinkSync(sibling);
+    } catch { /* absent */ }
+  }
+  renameSync(tempPath, dbPath);
+  fsyncDirectory(path.dirname(dbPath));
+  // Prove the published artifact is complete before reporting success.
+  verifyPublishedDatabase(dbPath, actualCounts);
+  return {
+    ok: true, skipped: false, dbPath, stateDirectory, dryRun: false, durationMs: Date.now() - startedAt,
+    files: source.files as Record<string, FileMeta>, tableCounts: actualCounts, invariants: dbInvariants, receipt,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -649,7 +862,7 @@ export function migrateJsonStateToSqlite(stateDirectory: string, options: Migrat
 export function verifySqliteState(dbPath: string, jsonStateDirectory?: string): VerifyReport {
   const resolved = path.resolve(dbPath);
   if (!existsSync(resolved)) throw new Error(`No SQLite database at ${resolved}`);
-  const db = openGatewaySqlite(resolved, { securePermissions: false });
+  const db = openGatewaySqlite(resolved, { securePermissions: false, readOnly: true });
   try {
     runIntegrityChecks(db);
     const counts = tableCounts(db);
@@ -709,19 +922,46 @@ function readMapOfArrays(db: GatewaySqliteDatabase, table: string): Record<strin
   return output;
 }
 
-function splitRequests(db: GatewaySqliteDatabase): { hot: Record<string, unknown>; cold: Record<string, unknown> } {
+interface RequestBuckets {
+  hot: Record<string, unknown>;
+  archive: Record<string, unknown>;
+  archived: Record<string, unknown>;
+}
+
+/**
+ * Split `ledger_requests` into the exact key set of each source: hot `gateway.json` requests, cold
+ * `archive.ledgerRequests`, and `gateway-archived-requests.json` requests. The three key sets are
+ * captured in meta at migration time, so export restores each file's membership verbatim instead of
+ * classifying by hot-job membership and merging both cold sources into one bucket (S8).
+ */
+function requestBuckets(db: GatewaySqliteDatabase): RequestBuckets {
   const spec = gatewayTable('ledger_requests');
-  const hotJobIds = new Set(db.all('SELECT job_id FROM ledger_jobs WHERE archived_at IS NULL').map(row => String(row.job_id)));
-  const hot: Record<string, unknown> = {};
-  const cold: Record<string, unknown> = {};
-  for (const row of db.all('SELECT * FROM ledger_requests ORDER BY rowid')) {
-    const key = rowMapKey(spec, row);
-    const record = rowToRecord(spec, row) as Record<string, unknown>;
-    const jobId = typeof record.jobId === 'string' ? record.jobId : '';
-    const target = hotJobIds.has(jobId) ? hot : cold;
-    target[key] = record;
+  const all = new Map<string, Record<string, unknown>>();
+  for (const row of db.all('SELECT * FROM ledger_requests ORDER BY rowid')) all.set(rowMapKey(spec, row), rowToRecord(spec, row));
+  const hotRaw = getMeta(db, 'ledger_request_keys_hot');
+  const archiveRaw = getMeta(db, 'ledger_request_keys_archive');
+  const archivedRaw = getMeta(db, 'ledger_request_keys_archived');
+  if (hotRaw === undefined && archiveRaw === undefined && archivedRaw === undefined) {
+    // Legacy database that predates the recorded key sets: fall back to hot-job classification.
+    const hotJobIds = new Set(db.all('SELECT job_id FROM ledger_jobs WHERE archived_at IS NULL').map(row => String(row.job_id)));
+    const hot: Record<string, unknown> = {};
+    const cold: Record<string, unknown> = {};
+    for (const [key, record] of all) {
+      const jobId = typeof record.jobId === 'string' ? record.jobId : '';
+      (hotJobIds.has(jobId) ? hot : cold)[key] = record;
+    }
+    return { hot, archive: cold, archived: cold };
   }
-  return { hot, cold };
+  const pick = (raw: string | undefined): Record<string, unknown> => {
+    const output: Record<string, unknown> = {};
+    let keys: string[] = [];
+    if (raw !== undefined) {
+      try { const parsed = JSON.parse(raw); if (Array.isArray(parsed)) keys = parsed.map(String); } catch { keys = []; }
+    }
+    for (const key of keys) { const record = all.get(key); if (record) output[key] = record; }
+    return output;
+  };
+  return { hot: pick(hotRaw), archive: pick(archiveRaw), archived: pick(archivedRaw) };
 }
 
 function parseMetaJson<T>(db: GatewaySqliteDatabase, key: string, fallback: T): T {
@@ -730,7 +970,7 @@ function parseMetaJson<T>(db: GatewaySqliteDatabase, key: string, fallback: T): 
   try { return JSON.parse(raw) as T; } catch { return fallback; }
 }
 
-function buildLedgerHot(db: GatewaySqliteDatabase, requests: { hot: Record<string, unknown> }): Record<string, unknown> {
+function buildLedgerHot(db: GatewaySqliteDatabase, requests: RequestBuckets): Record<string, unknown> {
   const presentKeys = parseMetaJson<string[]>(db, 'ledger_present_keys', ['version', 'sourceId', 'jobs', 'attempts', 'requests', 'events', 'nextSequence', 'acceptances']);
   const builders: Record<string, () => unknown> = {
     version: () => Number(getMeta(db, 'ledger_version') ?? 1),
@@ -757,7 +997,7 @@ function buildLedgerHot(db: GatewaySqliteDatabase, requests: { hot: Record<strin
   return ledger;
 }
 
-function buildArchive(db: GatewaySqliteDatabase, requests: { cold: Record<string, unknown> }): Record<string, unknown> {
+function buildArchive(db: GatewaySqliteDatabase, requests: RequestBuckets): Record<string, unknown> {
   const presentKeys = parseMetaJson<string[]>(db, 'archive_present_keys', []);
   const builders: Record<string, () => unknown> = {
     version: () => 1,
@@ -769,7 +1009,7 @@ function buildArchive(db: GatewaySqliteDatabase, requests: { cold: Record<string
     ledgerJobs: () => readMapRecords(db, 'ledger_jobs', 'cold'),
     ledgerAttempts: () => readMapRecords(db, 'ledger_attempts', 'cold'),
     ledgerEvents: () => readArrayRecords(db, 'ledger_events', 'cold'),
-    ledgerRequests: () => requests.cold,
+    ledgerRequests: () => requests.archive,
     processRequests: () => readArrayRecords(db, 'process_requests', 'cold'),
     executionNotices: () => readArrayRecords(db, 'execution_notices', 'cold'),
     archivedAt: () => getMeta(db, 'archive_archived_at') ?? nowIso(),
@@ -783,7 +1023,7 @@ function buildArchive(db: GatewaySqliteDatabase, requests: { cold: Record<string
   return archive;
 }
 
-function buildGatewayJson(db: GatewaySqliteDatabase, requests: { hot: Record<string, unknown> }): Record<string, unknown> {
+function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets): Record<string, unknown> {
   const presentKeys = parseMetaJson<string[]>(db, 'gateway_present_keys', ['version', 'jobs', 'notices']);
   const builders: Record<string, () => unknown> = {
     version: () => Number(getMeta(db, 'gateway_version') ?? 2),
@@ -792,7 +1032,12 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: { hot: Record<str
     ledger: () => buildLedgerHot(db, requests),
     executionNotices: () => readArrayRecords(db, 'execution_notices', 'hot'),
     executionCancellations: () => readMapRecords(db, 'execution_cancellations', 'hot'),
-    pptDeliveries: () => ({ version: Number(getMeta(db, 'ppt_deliveries_version') ?? 1), runs: readMapRecords(db, 'ppt_delivery_runs', 'hot') }),
+    pptDeliveries: () => ({
+      version: Number(getMeta(db, 'ppt_deliveries_version') ?? 1),
+      runs: readMapRecords(db, 'ppt_delivery_runs', 'hot'),
+      // Restore forward-compatible keys that lived on the `pptDeliveries` sub-object (S9).
+      ...parseMetaJson<Record<string, unknown>>(db, 'ppt_deliveries_extra', {}),
+    }),
     reportReviews: () => readMapRecords(db, 'report_review_runs', 'hot'),
     processRequests: () => readArrayRecords(db, 'process_requests', 'hot'),
     subscriptions: () => readArrayRecords(db, 'subscriptions'),
@@ -823,16 +1068,43 @@ function buildSessionDelivery(db: GatewaySqliteDatabase): Record<string, unknown
   return session;
 }
 
-export function exportSqliteToJson(dbPath: string, outDirectory: string): ExportReport {
+const PROTECTED_STATE_FILES = ['gateway.json', 'gateway-archive.json', 'gateway-archived-requests.json', 'session-delivery.json'] as const;
+
+export function exportSqliteToJson(dbPath: string, outDirectory: string, options: ExportOptions = {}): ExportReport {
   const startedAt = Date.now();
   const resolved = path.resolve(dbPath);
   if (!existsSync(resolved)) throw new Error(`No SQLite database at ${resolved}`);
   const out = path.resolve(outDirectory);
+  const dbDir = path.dirname(resolved);
+
+  // Fail-closed overwrite guard (M3): never clobber a live gateway state directory or the database's
+  // own directory unless the caller explicitly opted in with `allowOverwrite: true`.
+  const sameAsDbDir = out === dbDir;
+  const existingProtected = PROTECTED_STATE_FILES.filter(name => existsSync(path.join(out, name)));
+  if (options.allowOverwrite !== true && (sameAsDbDir || existingProtected.length > 0)) {
+    const reasons: string[] = [];
+    if (sameAsDbDir) reasons.push(`the output directory is the database's own directory (${dbDir})`);
+    if (existingProtected.length) reasons.push(`it already contains existing gateway state file(s): ${existingProtected.join(', ')}`);
+    throw new Error(
+      `Refusing to export into ${out}: ${reasons.join('; ')}. Specify a clean, empty --out-dir, or pass ` +
+      `--overwrite (allowOverwrite: true) if you really intend to overwrite live gateway state.`,
+    );
+  }
+  const warnings: string[] = [];
+  if (sameAsDbDir) {
+    const message =
+      `Exporting into the database's own directory ${dbDir} overwrites the live gateway.json / ` +
+      `gateway-archive.json / session-delivery.json that a running gateway may be reading. This is ` +
+      `strongly discouraged; only do it for an explicit in-place regeneration.`;
+    warnings.push(message);
+    console.warn(`[a2a storage export-json] WARNING: ${message}`);
+  }
+
   mkdirSync(out, { recursive: true, mode: 0o700 });
-  const db = openGatewaySqlite(resolved, { securePermissions: false });
+  const db = openGatewaySqlite(resolved, { securePermissions: false, readOnly: true });
   try {
     runIntegrityChecks(db);
-    const requests = splitRequests(db);
+    const requests = requestBuckets(db);
     const written: string[] = [];
 
     const gatewayPath = path.join(out, 'gateway.json');
@@ -845,12 +1117,12 @@ export function exportSqliteToJson(dbPath: string, outDirectory: string): Export
       written.push(archivePath);
     }
 
-    const coldRequestKeys = Object.keys(requests.cold);
-    if (getMeta(db, 'archived_requests_present') === '1' || coldRequestKeys.length) {
+    const archivedKeys = Object.keys(requests.archived);
+    if (getMeta(db, 'archived_requests_present') === '1' || archivedKeys.length) {
       const archivedRequestsPath = path.join(out, 'gateway-archived-requests.json');
       atomicWriteJson(archivedRequestsPath, {
         version: 1,
-        requests: requests.cold,
+        requests: requests.archived,
         archivedAt: getMeta(db, 'archived_requests_archived_at') ?? getMeta(db, 'archive_archived_at') ?? nowIso(),
       });
       written.push(archivedRequestsPath);
@@ -863,7 +1135,7 @@ export function exportSqliteToJson(dbPath: string, outDirectory: string): Export
       written.push(sessionPath);
     }
 
-    return { ok: true, dbPath: resolved, outDirectory: out, files: written, durationMs: Date.now() - startedAt };
+    return { ok: true, dbPath: resolved, outDirectory: out, files: written, durationMs: Date.now() - startedAt, ...(warnings.length ? { warnings } : {}) };
   } finally {
     db.close();
   }

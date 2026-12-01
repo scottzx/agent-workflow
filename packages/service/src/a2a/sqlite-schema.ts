@@ -247,9 +247,27 @@ export const gatewayTable = (name: string): TableSpec => {
  * NOT NULL`) partitions. These two partitions are *independent* snapshots: the same logical id can
  * legitimately appear in both (e.g. a gateway execution notice that was copied into the archive but
  * kept hot). A natural-key PRIMARY KEY + `INSERT OR REPLACE` would silently collapse those two rows,
- * so for these tables we keep no natural PK and insert plainly, letting hot and cold coexist.
+ * so for these tables we key rows by `(partition, ord)` (see {@link effectivePrimaryKey}) instead of
+ * the natural id, letting both partitions — and duplicate natural ids within one partition — coexist
+ * while still giving every row a clear, stable index position.
  */
 const isArrayHotCold = (spec: TableSpec): boolean => spec.kind === 'array' && spec.hotCold === true;
+
+/**
+ * The effective physical PRIMARY KEY for a table.
+ *
+ * Every hot/cold table (`map` or `array`) additionally keys on the explicit `partition` column
+ * (`'hot' | 'cold'`, derived from `archived_at`). Without it, `map` tables like `ledger_jobs`/
+ * `ledger_attempts` would use a single natural-key PRIMARY KEY and `INSERT OR REPLACE`, so a hot row
+ * would silently overwrite the cold row with the same id and the archive export would lose records.
+ * `map` hot/cold tables therefore use `(naturalKey..., partition)`; hot/cold `array` tables use
+ * `(partition, ord)` so the natural id is never a uniqueness constraint and nothing is dropped.
+ */
+function effectivePrimaryKey(spec: TableSpec): string[] {
+  if (spec.autoSeq) return [];
+  if (spec.hotCold) return spec.kind === 'map' ? [...spec.pk, 'partition'] : ['partition', 'ord'];
+  return spec.pk;
+}
 
 /** The ordered list of columns an insert writes (excludes the auto-increment `seq`). */
 export function canonicalInsertColumns(spec: TableSpec): string[] {
@@ -257,14 +275,17 @@ export function canonicalInsertColumns(spec: TableSpec): string[] {
   for (const computed of spec.computed ?? []) columns.push(computed.name);
   if (!spec.autoSeq && spec.ordinal !== false) columns.push('ord');
   if (spec.extra !== false) columns.push('extra_json');
-  if (spec.hotCold) columns.push('archived_at');
+  // `partition` must be listed before `archived_at`; {@link buildRowValues} fills both from the same
+  // `archivedAt` option so the physical partition always agrees with the archive timestamp.
+  if (spec.hotCold) { columns.push('partition'); columns.push('archived_at'); }
   return columns;
 }
 
 /**
- * `INSERT` statement for one table. `OR REPLACE` lets hot rows override overlapping cold rows for
- * `map` tables and for hot-only arrays; hot/cold `array` partitions use a plain `INSERT` so both are
- * preserved (see {@link isArrayHotCold}).
+ * `INSERT` statement for one table. `OR REPLACE` keeps map inserts idempotent; for hot/cold `map`
+ * tables the primary key now includes `partition`, so a hot row only replaces a row in the *same*
+ * partition and can never overwrite its cold twin. Hot/cold `array` partitions use a plain `INSERT`
+ * (their key is `(partition, ord)`, already unique per insert), so nothing is silently collapsed.
  */
 export function insertSql(spec: TableSpec): string {
   const columns = canonicalInsertColumns(spec);
@@ -322,10 +343,12 @@ export function buildRowValues(spec: TableSpec, record: Record<string, unknown>,
   }
 
   const values: SqlValue[] = [];
+  const partition = (options.archivedAt ?? null) === null ? 'hot' : 'cold';
   for (const column of canonicalInsertColumns(spec)) {
     if (column === 'ord') values.push(options.ord ?? 0);
     else if (column === 'extra_json') values.push(extraJson);
     else if (column === 'archived_at') values.push(options.archivedAt ?? null);
+    else if (column === 'partition') values.push(partition);
     else if (computed.has(column)) values.push(computed.get(column)!);
     else values.push(explicit.get(column) ?? null);
   }
@@ -357,8 +380,10 @@ export function rowMapKey(spec: TableSpec, row: Record<string, unknown>): string
 
 function columnDefinition(spec: TableSpec, column: ColumnSpec): string {
   let definition = `${column.name} ${column.type}`;
-  // Hot/cold array partitions deliberately carry no natural PK so the two can coexist.
-  if (!spec.autoSeq && !isArrayHotCold(spec) && spec.pk.length === 1 && spec.pk[0] === column.name) definition += ' PRIMARY KEY';
+  // Only a single-column primary key is declared inline; composite keys are added as a table
+  // constraint in {@link createTableSql}. Hot/cold tables always have a composite key.
+  const pk = effectivePrimaryKey(spec);
+  if (pk.length === 1 && pk[0] === column.name) definition += ' PRIMARY KEY';
   if (column.notNull) definition += ' NOT NULL';
   return definition;
 }
@@ -368,15 +393,16 @@ export function createTableSql(spec: TableSpec): string {
   const lines: string[] = [];
   if (spec.autoSeq) lines.push('seq INTEGER PRIMARY KEY AUTOINCREMENT');
   for (const column of spec.columns) lines.push(columnDefinition(spec, column));
+  const pk = effectivePrimaryKey(spec);
   for (const computed of spec.computed ?? []) {
     let definition = `${computed.name} ${computed.type}`;
-    if (!spec.autoSeq && !isArrayHotCold(spec) && spec.pk.length === 1 && spec.pk[0] === computed.name) definition += ' PRIMARY KEY';
+    if (pk.length === 1 && pk[0] === computed.name) definition += ' PRIMARY KEY';
     lines.push(definition);
   }
-  if (!spec.autoSeq && spec.ordinal !== false) lines.push('ord INTEGER');
+  if (!spec.autoSeq && spec.ordinal !== false) lines.push('ord INTEGER NOT NULL');
   if (spec.extra !== false) lines.push('extra_json TEXT');
-  if (spec.hotCold) lines.push('archived_at TEXT');
-  if (!spec.autoSeq && !isArrayHotCold(spec) && spec.pk.length > 1) lines.push(`PRIMARY KEY (${spec.pk.join(', ')})`);
+  if (spec.hotCold) lines.push('partition TEXT NOT NULL', 'archived_at TEXT');
+  if (pk.length > 1) lines.push(`PRIMARY KEY (${pk.join(', ')})`);
   return `CREATE TABLE IF NOT EXISTS ${spec.name} (\n  ${lines.join(',\n  ')}\n) STRICT`;
 }
 
