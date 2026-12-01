@@ -783,3 +783,27 @@ test('S9: unknown keys on the pptDeliveries sub-object survive migrate -> export
     rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+test('S-4 regression: session-delivery.json with a delivery that no longer matches its binding fails closed (shared validator)', () => {
+  // Before PR-C2 the migration kept a private copy of the schema that only re-checked duplicates and
+  // silently accepted a binding-mismatched delivery the live SessionDelivery loader rejects. This is
+  // the CR R2 C4/S-4 drift; the migration now reuses the one authoritative validator.
+  const dir = makeTempDir('a2a-sqlite-bindingmismatch-');
+  try {
+    const createdAt = iso(Date.parse('2026-10-01T00:00:00.000Z'));
+    const session = {
+      version: 1,
+      bindings: [{ originSessionId: 's1', host: 'dsh-local', sessionId: 's1', createdAt, hostFingerprint: 'fp-binding' }],
+      deliveries: [{
+        originSessionId: 's1', host: 'dsh-local', sessionId: 's1', createdAt, hostFingerprint: 'fp-other',
+        messageId: 'msg-1', text: 'body', status: 'pending', attempts: 0, updatedAt: createdAt,
+      }],
+    };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify({ version: 1, jobs: [], notices: [] }));
+    writeFileSync(path.join(dir, 'session-delivery.json'), JSON.stringify(session));
+    assert.throws(() => migrateJsonStateToSqlite(dir), /Session delivery binding mismatch/);
+    assert.equal(existsSync(path.join(dir, 'gateway.sqlite')), false, 'a rejected source leaves no database behind');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

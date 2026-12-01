@@ -1,9 +1,11 @@
 /** Durable admission to host-owned conversation queues; acceptance is not business completion. */
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { z } from 'zod';
 import { deliverSessionMessage, messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, SessionDeliveryError, sessionNoticeSchema, type MessageCorrelation, type SessionDeliveryMode, type SessionHost, type SessionNoticeMeta } from './session-hosts.js';
+import type { GatewaySqliteDatabase } from './sqlite-db.js';
 
 const id = z.string().trim().min(1).max(512);
 /** Pinned to the L0 vocabulary; the tuple is exported by session-hosts so it cannot drift. */
@@ -65,7 +67,7 @@ export interface SessionBinding {
   sessionId: string;
   createdAt: string;
 }
-interface StoredBinding extends SessionBinding { hostFingerprint: string }
+export interface StoredBinding extends SessionBinding { hostFingerprint: string }
 export type SessionDeliveryStatus = 'pending' | 'dispatching' | 'retrying' | 'accepted' | 'unknown' | 'rejected';
 export interface SessionDeliveryCounts {
   total: number;
@@ -106,7 +108,7 @@ export interface SessionDeliveryReceipt extends SessionBinding {
   processedAt?: string;
   resolutionNote?: string;
 }
-interface Delivery extends SessionDeliveryReceipt { text: string; textSha256?: string; hostFingerprint: string }
+export interface Delivery extends SessionDeliveryReceipt { text: string; textSha256?: string; hostFingerprint: string }
 const deliveryStatusSchema = z.enum(['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
 const bindingSchema = sessionBindSchema.extend({ createdAt: id, hostFingerprint: id }).strict();
 /** The stored body may be emptied once a delivery is admitted; its 64-byte digest then carries identity. */
@@ -147,14 +149,19 @@ const targetDeliverySchema = z.object({
   resolutionNote: id.optional(),
   ...textIdentity.shape,
 }).strict().superRefine(requireBodyOrDigest);
-const stateSchema = z.object({
+/**
+ * The authoritative on-disk contract for `session-delivery.json`. It is exported so every other
+ * consumer (the SQLite migration, the SQLite store import) validates against exactly this shape
+ * instead of maintaining a private mirror that can silently drift (PR #74 CR R2 C4 / S-4).
+ */
+export const sessionDeliveryStateSchema = z.object({
   version: z.literal(1),
   bindings: z.array(bindingSchema),
   deliveries: z.array(deliverySchema),
   targetDeliveries: z.array(targetDeliverySchema).optional(),
 }).strict();
-type TargetDelivery = z.output<typeof targetDeliverySchema>;
-type State = { version: 1; bindings: StoredBinding[]; deliveries: Delivery[]; targetDeliveries: TargetDelivery[] };
+export type TargetDelivery = z.output<typeof targetDeliverySchema>;
+export interface SessionDeliveryState { version: 1; bindings: StoredBinding[]; deliveries: Delivery[]; targetDeliveries: TargetDelivery[] }
 export interface TargetDeliveryReceipt {
   targetKey: string;
   host: string;
@@ -186,6 +193,76 @@ export interface TargetEnqueueInput {
   correlation?: MessageCorrelation;
 }
 
+/**
+ * Validate a raw persisted payload against the single authoritative session-delivery contract.
+ *
+ * Beyond the `.strict()` shape it enforces the semantic invariants the JSON loader has always
+ * enforced: unique `originSessionId` bindings, unique `(originSessionId, messageId)` deliveries,
+ * unique `(targetKey, messageId)` subscriber deliveries, and that every delivery's host/session/
+ * hostFingerprint still matches its owning binding (`Session delivery binding mismatch`). Returning
+ * the normalized state (`targetDeliveries` defaults to `[]`) keeps callers from re-deriving it.
+ */
+export function parseSessionDeliveryState(raw: unknown): SessionDeliveryState {
+  const result = sessionDeliveryStateSchema.safeParse(raw);
+  if (!result.success) throw new Error(`does not match the SessionDelivery state schema: ${result.error.message}`);
+  const state: SessionDeliveryState = { version: 1, bindings: result.data.bindings, deliveries: result.data.deliveries, targetDeliveries: result.data.targetDeliveries ?? [] };
+  const origins = new Set<string>();
+  for (const binding of state.bindings) {
+    if (origins.has(binding.originSessionId)) throw new Error(`duplicate binding for originSessionId ${JSON.stringify(binding.originSessionId)}`);
+    origins.add(binding.originSessionId);
+  }
+  const byOrigin = new Map(state.bindings.map(binding => [binding.originSessionId, binding] as const));
+  const messages = new Set<string>();
+  for (const delivery of state.deliveries) {
+    const key = JSON.stringify([delivery.originSessionId, delivery.messageId]);
+    if (messages.has(key)) throw new Error(`duplicate delivery for (originSessionId, messageId) ${key}`);
+    messages.add(key);
+    const binding = byOrigin.get(delivery.originSessionId);
+    if (!binding || binding.host !== delivery.host || binding.sessionId !== delivery.sessionId || binding.hostFingerprint !== delivery.hostFingerprint) throw new Error('Session delivery binding mismatch');
+  }
+  const targets = new Set<string>();
+  for (const delivery of state.targetDeliveries) {
+    const key = JSON.stringify([delivery.targetKey, delivery.messageId]);
+    if (targets.has(key)) throw new Error(`duplicate targetDelivery for (targetKey, messageId) ${key}`);
+    targets.add(key);
+  }
+  return state;
+}
+
+/**
+ * Apply the loader-time fixups the JSON backend has always performed: drop a meaningless
+ * `correlation: {}` (so the receipt, the stored bytes and the idempotency check agree) and turn a
+ * crashed `dispatching` admission into `unknown` so it blocks its FIFO until an operator resolves it.
+ * Returns the records that changed so a persistence backend can write exactly those rows back.
+ */
+export function normalizeLoadedSessionDeliveryState(state: SessionDeliveryState): { deliveries: Delivery[]; targets: TargetDelivery[] } {
+  const deliveries: Delivery[] = [];
+  const targets: TargetDelivery[] = [];
+  for (const delivery of state.deliveries) {
+    let changed = false;
+    if (delivery.correlation && !normalizeCorrelation(delivery.correlation)) { delete delivery.correlation; changed = true; }
+    if (delivery.status === 'dispatching') {
+      delivery.status = 'unknown';
+      delivery.error = 'Gateway restarted during host admission; verify the host before resolving';
+      delivery.updatedAt = new Date().toISOString();
+      changed = true;
+    }
+    if (changed) deliveries.push(delivery);
+  }
+  for (const delivery of state.targetDeliveries) {
+    let changed = false;
+    if (delivery.correlation && !normalizeCorrelation(delivery.correlation)) { delete delivery.correlation; changed = true; }
+    if (delivery.status === 'dispatching') {
+      delivery.status = 'unknown';
+      delivery.error = 'Gateway restarted during host admission; verify the host before resolving';
+      delivery.updatedAt = new Date().toISOString();
+      changed = true;
+    }
+    if (changed) targets.push(delivery);
+  }
+  return { deliveries, targets };
+}
+
 /** Credentials may rotate; a host alias must never silently redirect saved messages. */
 function fingerprint(host: SessionHost): string {
   const { headers, timeoutMs, ...locator } = host as SessionHost & { headers?: unknown; timeoutMs?: number };
@@ -200,53 +277,74 @@ function targetReceipt(delivery: TargetDelivery): TargetDeliveryReceipt {
   return { ...view };
 }
 
-/** Owned by the gateway's single-writer storage lease. */
-export class SessionDelivery {
-  private readonly file: string;
-  private readonly state: State;
-  private readonly controller = new AbortController();
-  private pumping?: Promise<void>;
-  private repump = false;
-  private closed = false;
-  private storageFailed = false;
+function emptyCounts(): SessionDeliveryCounts {
+  return { total: 0, pending: 0, dispatching: 0, retrying: 0, accepted: 0, unknown: 0, rejected: 0 };
+}
+function tally(deliveries: readonly { status: SessionDeliveryStatus; processedAt?: string }[]): SessionDeliveryCounts & { unprocessed: number } {
+  const counts: SessionDeliveryCounts & { unprocessed: number } = { ...emptyCounts(), unprocessed: 0 };
+  for (const delivery of deliveries) {
+    counts.total += 1;
+    counts[delivery.status] += 1;
+    if (!delivery.processedAt) counts.unprocessed += 1;
+  }
+  return counts;
+}
+function countsOf(deliveries: readonly { status: SessionDeliveryStatus; processedAt?: string }[]): SessionDeliveryCounts {
+  const counts = tally(deliveries);
+  return {
+    total: counts.total, pending: counts.pending, dispatching: counts.dispatching, retrying: counts.retrying,
+    accepted: counts.accepted, unknown: counts.unknown, rejected: counts.rejected,
+  };
+}
+function summaryOf(bindings: readonly StoredBinding[], deliveries: readonly Delivery[], targets: readonly TargetDelivery[]): SessionDeliverySummary {
+  const blockedOrigins = new Set(deliveries.flatMap(delivery => delivery.status === 'unknown' || delivery.status === 'rejected' ? [delivery.originSessionId] : []));
+  const blockedTargets = new Set(targets.flatMap(delivery => delivery.status === 'unknown' || delivery.status === 'rejected' ? [delivery.targetKey] : []));
+  return { bindings: bindings.length, deliveries: countsOf(deliveries), blockedOrigins: blockedOrigins.size, subscriberDeliveries: countsOf(targets), blockedTargets: blockedTargets.size };
+}
 
-  constructor(directory: string, private readonly hosts: Record<string, SessionHost>) {
+/**
+ * The synchronous persistence contract every backend must satisfy. `SessionDelivery` owns the
+ * delivery state machine (FIFO batching, retries, admission) and talks to storage only through this
+ * interface, so the JSON file backend and the SQLite backend are interchangeable.
+ */
+export interface SessionDeliveryStore {
+  readonly healthy: boolean;
+  loadBindings(): StoredBinding[];
+  upsertBinding(binding: StoredBinding): void;
+  findDelivery(originSessionId: string, messageId: string): Delivery | undefined;
+  insertDelivery(delivery: Delivery): void;
+  updateDeliveries(deliveries: readonly Delivery[]): void;
+  listActiveDeliveries(): Delivery[];
+  listDeliveriesByOrigin(originSessionId: string): Delivery[];
+  findTargetDelivery(targetKey: string, messageId: string): TargetDelivery | undefined;
+  insertTargetDelivery(delivery: TargetDelivery): void;
+  updateTargetDeliveries(deliveries: readonly TargetDelivery[]): void;
+  listActiveTargetDeliveries(): TargetDelivery[];
+  listTargetDeliveriesByTarget(targetKey: string): TargetDelivery[];
+  /** O(1) backend-computed counters for `/health`; never a scan of the retained history. */
+  summaryCounts(): SessionDeliverySummary;
+  transaction<T>(fn: () => T): T;
+  close(): void;
+}
+
+/**
+ * The default backend: a single `session-delivery.json` rewritten atomically after each mutation, the
+ * exact behavior the gateway shipped before the SQLite pilot. It keeps the parsed state in memory and
+ * hands callers live references, so the state machine's in-place edits are what get persisted.
+ */
+export class JsonSessionDeliveryStore implements SessionDeliveryStore {
+  private readonly file: string;
+  private state: SessionDeliveryState;
+  private storageFailed = false;
+  private closed = false;
+
+  constructor(directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.file = path.join(directory, 'session-delivery.json');
     try {
-      const parsed = stateSchema.parse(JSON.parse(readFileSync(this.file, 'utf8')));
-      this.state = { ...parsed, targetDeliveries: parsed.targetDeliveries ?? [] };
-      const origins = new Set<string>(), messages = new Set<string>(), targets = new Set<string>();
-      for (const binding of this.state.bindings) {
-        if (origins.has(binding.originSessionId)) throw new Error('Duplicate session binding');
-        origins.add(binding.originSessionId);
-      }
-      for (const delivery of this.state.deliveries) {
-        // An older version could persist a meaningless `correlation: {}`. Load it as absent so the
-        // receipt, the stored bytes and the idempotency check all agree with the current rule.
-        if (delivery.correlation && !normalizeCorrelation(delivery.correlation)) delete delivery.correlation;
-        const key = JSON.stringify([delivery.originSessionId, delivery.messageId]);
-        if (messages.has(key)) throw new Error('Duplicate session delivery');
-        messages.add(key);
-        const binding = this.state.bindings.find(value => value.originSessionId === delivery.originSessionId);
-        if (!binding || binding.host !== delivery.host || binding.sessionId !== delivery.sessionId || binding.hostFingerprint !== delivery.hostFingerprint) throw new Error('Session delivery binding mismatch');
-        if (delivery.status === 'dispatching') {
-          delivery.status = 'unknown';
-          delivery.error = 'Gateway restarted during host admission; verify the host before resolving';
-          delivery.updatedAt = new Date().toISOString();
-        }
-      }
-      for (const delivery of this.state.targetDeliveries) {
-        if (delivery.correlation && !normalizeCorrelation(delivery.correlation)) delete delivery.correlation;
-        const key = JSON.stringify([delivery.targetKey, delivery.messageId]);
-        if (targets.has(key)) throw new Error('Duplicate session delivery');
-        targets.add(key);
-        if (delivery.status === 'dispatching') {
-          delivery.status = 'unknown';
-          delivery.error = 'Gateway restarted during host admission; verify the host before resolving';
-          delivery.updatedAt = new Date().toISOString();
-        }
-      }
+      const state = parseSessionDeliveryState(JSON.parse(readFileSync(this.file, 'utf8')));
+      normalizeLoadedSessionDeliveryState(state);
+      this.state = state;
       this.save();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -254,6 +352,7 @@ export class SessionDelivery {
     }
   }
 
+  get healthy(): boolean { return !this.storageFailed; }
   private save(): void {
     if (this.storageFailed) throw new Error('Session delivery storage is unavailable; repair storage and restart the gateway');
     const temporary = `${this.file}.${randomUUID()}.tmp`;
@@ -271,24 +370,95 @@ export class SessionDelivery {
       throw new Error('Session delivery storage is unavailable; repair storage and restart the gateway');
     }
   }
-  get healthy(): boolean { return !this.storageFailed; }
+  loadBindings(): StoredBinding[] { return this.state.bindings; }
+  upsertBinding(binding: StoredBinding): void {
+    const index = this.state.bindings.findIndex(value => value.originSessionId === binding.originSessionId);
+    if (index >= 0) {
+      const previous = this.state.bindings[index]!;
+      this.state.bindings[index] = binding;
+      try { this.save(); } catch (error) { this.state.bindings[index] = previous; throw error; }
+    } else {
+      this.state.bindings.push(binding);
+      try { this.save(); } catch (error) { this.state.bindings.pop(); throw error; }
+    }
+  }
+  findDelivery(originSessionId: string, messageId: string): Delivery | undefined {
+    return this.state.deliveries.find(value => value.originSessionId === originSessionId && value.messageId === messageId);
+  }
+  insertDelivery(delivery: Delivery): void {
+    this.state.deliveries.push(delivery);
+    try { this.save(); } catch (error) { this.state.deliveries.pop(); throw error; }
+  }
+  updateDeliveries(): void { this.save(); }
+  listActiveDeliveries(): Delivery[] { return this.state.deliveries; }
+  listDeliveriesByOrigin(originSessionId: string): Delivery[] { return this.state.deliveries.filter(value => value.originSessionId === originSessionId); }
+  findTargetDelivery(targetKey: string, messageId: string): TargetDelivery | undefined {
+    return this.state.targetDeliveries.find(value => value.targetKey === targetKey && value.messageId === messageId);
+  }
+  insertTargetDelivery(delivery: TargetDelivery): void {
+    this.state.targetDeliveries.push(delivery);
+    try { this.save(); } catch (error) { this.state.targetDeliveries.pop(); throw error; }
+  }
+  updateTargetDeliveries(): void { this.save(); }
+  listActiveTargetDeliveries(): TargetDelivery[] { return this.state.targetDeliveries; }
+  listTargetDeliveriesByTarget(targetKey: string): TargetDelivery[] { return this.state.targetDeliveries.filter(value => value.targetKey === targetKey); }
+  summaryCounts(): SessionDeliverySummary { return summaryOf(this.state.bindings, this.state.deliveries, this.state.targetDeliveries); }
+  transaction<T>(fn: () => T): T { return fn(); }
+  close(): void { this.closed = true; }
+}
+
+export interface SessionDeliveryOptions {
+  storageBackend?: 'json' | 'sqlite';
+  db?: GatewaySqliteDatabase;
+  dbPath?: string;
+}
+
+const requireFromHere = createRequire(import.meta.url);
+type SqliteSessionDeliveryModule = typeof import('./session-delivery-sqlite.js');
+let cachedSqliteModule: SqliteSessionDeliveryModule | undefined;
+/**
+ * Synchronously load the SQLite backend only when explicitly selected. The `json` default never
+ * touches this path, so `node:sqlite` (and its `ExperimentalWarning`) is never loaded for ordinary
+ * `a2a invoke`/`a2a gateway` commands or default-backend unit tests.
+ */
+function loadSqliteModule(): SqliteSessionDeliveryModule {
+  if (!cachedSqliteModule) cachedSqliteModule = requireFromHere('./session-delivery-sqlite.js') as SqliteSessionDeliveryModule;
+  return cachedSqliteModule;
+}
+
+/** Owned by the gateway's single-writer storage lease. */
+export class SessionDelivery {
+  private readonly store: SessionDeliveryStore;
+  private readonly controller = new AbortController();
+  private pumping?: Promise<void>;
+  private repump = false;
+  private closed = false;
+
+  constructor(directory: string, private readonly hosts: Record<string, SessionHost>, options: SessionDeliveryOptions = {}) {
+    if ((options.storageBackend ?? 'json') === 'sqlite') {
+      const { SqliteSessionDeliveryStore } = loadSqliteModule();
+      this.store = new SqliteSessionDeliveryStore({ directory, db: options.db, dbPath: options.dbPath });
+    } else {
+      this.store = new JsonSessionDeliveryStore(directory);
+    }
+  }
+
+  get healthy(): boolean { return this.store.healthy; }
   private requireWritable(): void {
     if (this.closed) throw new Error('Session delivery is closed');
-    if (this.storageFailed) throw new Error('Session delivery storage is unavailable; repair storage and restart the gateway');
+    if (!this.store.healthy) throw new Error('Session delivery storage is unavailable; repair storage and restart the gateway');
   }
-  hasBinding(originSessionId: string): boolean { return this.state.bindings.some(value => value.originSessionId === originSessionId); }
-  hasDelivery(originSessionId: string, messageId: string): boolean {
-    return this.state.deliveries.some(value => value.originSessionId === originSessionId && value.messageId === messageId);
-  }
+  hasBinding(originSessionId: string): boolean { return this.store.loadBindings().some(value => value.originSessionId === originSessionId); }
+  hasDelivery(originSessionId: string, messageId: string): boolean { return this.store.findDelivery(originSessionId, messageId) !== undefined; }
   /** Configured host aliases, used to resolve an implicit cross-session message target. */
   hostNames(): string[] { return Object.keys(this.hosts); }
   /** Hosts already bound to one host session, without duplicates. */
   hostsForSession(sessionId: string): string[] {
-    return [...new Set(this.state.bindings.filter(value => value.sessionId === sessionId).map(value => value.host))];
+    return [...new Set(this.store.loadBindings().filter(value => value.sessionId === sessionId).map(value => value.host))];
   }
   /** The single owner origin of one (host, session) target. Ambiguous targets have no owner FIFO. */
   originForTarget(host: string, sessionId: string): string | undefined {
-    const origins = [...new Set(this.state.bindings
+    const origins = [...new Set(this.store.loadBindings()
       .filter(value => value.host === host && value.sessionId === sessionId)
       .map(value => value.originSessionId))];
     return origins.length === 1 ? origins[0] : undefined;
@@ -298,21 +468,20 @@ export class SessionDelivery {
     const host = this.hosts[input.host];
     if (!host) throw new Error('Unknown session host');
     if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
-    const previous = this.state.bindings.find(value => value.originSessionId === input.originSessionId);
+    const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
     if (previous) {
       if (previous.host !== input.host || previous.sessionId !== input.sessionId || previous.hostFingerprint !== fingerprint(host)) throw new Error('Origin session is already bound to a different host or session');
       const { hostFingerprint, ...view } = previous; return { ...view };
     }
-    const binding = { ...input, hostFingerprint: fingerprint(host), createdAt: new Date().toISOString() };
-    this.state.bindings.push(binding);
-    try { this.save(); } catch (error) { this.state.bindings.pop(); throw error; }
+    const binding: StoredBinding = { ...input, hostFingerprint: fingerprint(host), createdAt: new Date().toISOString() };
+    this.store.upsertBinding(binding);
     const { hostFingerprint, ...view } = binding; return view;
   }
   enqueue(input: z.output<typeof sessionSendSchema>): SessionDeliveryReceipt {
     this.requireWritable();
     // An empty `correlation: {}` names no context; store it as absent so the file and the receipt agree.
     const correlation = normalizeCorrelation(input.correlation);
-    const previous = this.state.deliveries.find(value => value.originSessionId === input.originSessionId && value.messageId === input.messageId);
+    const previous = this.store.findDelivery(input.originSessionId, input.messageId);
     if (previous) {
       const sameNotice = JSON.stringify(previous.notice ?? null) === JSON.stringify(input.notice ?? null);
       // The context tags are part of the payload: reusing an id for another context is a different message.
@@ -325,7 +494,7 @@ export class SessionDelivery {
       }
       return receipt(previous);
     }
-    const binding = this.state.bindings.find(value => value.originSessionId === input.originSessionId);
+    const binding = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
     if (!binding) throw new Error('Origin session is not bound');
     const now = new Date().toISOString();
     const delivery: Delivery = {
@@ -341,8 +510,7 @@ export class SessionDelivery {
       attempts: 0,
       status: 'pending',
     };
-    this.state.deliveries.push(delivery);
-    try { this.save(); } catch (error) { this.state.deliveries.pop(); throw error; }
+    this.store.insertDelivery(delivery);
     return receipt(delivery);
   }
   /**
@@ -354,7 +522,7 @@ export class SessionDelivery {
     const byHost = Boolean(input.host || input.sessionId);
     if (byOrigin === byHost) throw new Error('Subscription target must be exactly one of originSessionId or host+sessionId');
     if (byOrigin) {
-      const binding = this.state.bindings.find(value => value.originSessionId === input.originSessionId);
+      const binding = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
       if (!binding) throw new Error('Subscription origin session is not bound');
       if (!this.hosts[binding.host]) throw new Error('Unknown session host');
       return { host: binding.host, sessionId: binding.sessionId };
@@ -376,7 +544,7 @@ export class SessionDelivery {
     const text = sessionSendSchema.shape.text.parse(input.text);
     // Same rule as enqueue(): an empty correlation object is no context, so it is stored as absent.
     const correlation = normalizeCorrelation(input.correlation);
-    const previous = this.state.targetDeliveries.find(value => value.targetKey === targetKey && value.messageId === input.messageId);
+    const previous = this.store.findTargetDelivery(targetKey, input.messageId);
     if (previous) {
       const sameNotice = JSON.stringify(previous.notice ?? null) === JSON.stringify(input.notice ?? null);
       const sameCorrelation = JSON.stringify(previous.correlation ?? null) === JSON.stringify(correlation ?? null);
@@ -405,53 +573,29 @@ export class SessionDelivery {
       attempts: 0,
       status: 'pending',
     };
-    this.state.targetDeliveries.push(delivery);
-    try { this.save(); } catch (error) { this.state.targetDeliveries.pop(); throw error; }
+    this.store.insertTargetDelivery(delivery);
     return targetReceipt(delivery);
   }
   getTarget(input: { targetKey: string; messageId: string }): TargetDeliveryReceipt {
     this.requireWritable();
-    const delivery = this.state.targetDeliveries.find(value => value.targetKey === input.targetKey && value.messageId === input.messageId);
+    const delivery = this.store.findTargetDelivery(input.targetKey, input.messageId);
     if (!delivery) throw new Error('Delivery not found for this subscription target');
     return targetReceipt(delivery);
   }
   get(input: z.output<typeof sessionMessageSchema>): SessionDeliveryReceipt { this.requireWritable(); return receipt(this.find(input)); }
   getBindingStatus(originSessionId: string): SessionBindingStatus {
     this.requireWritable();
-    const stored = this.state.bindings.find(value => value.originSessionId === originSessionId);
-    const deliveries = this.tally(this.state.deliveries.filter(value => value.originSessionId === originSessionId));
+    const stored = this.store.loadBindings().find(value => value.originSessionId === originSessionId);
+    const deliveries = tally(this.store.listDeliveriesByOrigin(originSessionId));
     const blocked = deliveries.unknown > 0 || deliveries.rejected > 0;
     if (!stored) return { originSessionId, bound: false, deliveries, blocked };
     const { hostFingerprint, ...binding } = stored;
     return { originSessionId, bound: true, binding, deliveries, blocked };
   }
-  /** In-memory counters for /health. A storage failure stays on `healthy` and must not hide this read. */
-  summary(): SessionDeliverySummary {
-    const deliveries = this.countsOf(this.state.deliveries);
-    const subscriberDeliveries = this.countsOf(this.state.targetDeliveries);
-    const blockedOrigins = new Set(this.state.deliveries.flatMap(delivery => delivery.status === 'unknown' || delivery.status === 'rejected' ? [delivery.originSessionId] : []));
-    const blockedTargets = new Set(this.state.targetDeliveries.flatMap(delivery => delivery.status === 'unknown' || delivery.status === 'rejected' ? [delivery.targetKey] : []));
-    return { bindings: this.state.bindings.length, deliveries, blockedOrigins: blockedOrigins.size, subscriberDeliveries, blockedTargets: blockedTargets.size };
-  }
-  private countsOf(deliveries: readonly { status: SessionDeliveryStatus; processedAt?: string }[]): SessionDeliveryCounts {
-    const counts = this.tally(deliveries);
-    return {
-      total: counts.total, pending: counts.pending, dispatching: counts.dispatching, retrying: counts.retrying,
-      accepted: counts.accepted, unknown: counts.unknown, rejected: counts.rejected,
-    };
-  }
-  private tally(deliveries: readonly { status: SessionDeliveryStatus; processedAt?: string }[]): SessionDeliveryCounts & { unprocessed: number } {
-    const counts: SessionDeliveryCounts & { unprocessed: number } = {
-      total: deliveries.length, pending: 0, dispatching: 0, retrying: 0, accepted: 0, unknown: 0, rejected: 0, unprocessed: 0,
-    };
-    for (const delivery of deliveries) {
-      counts[delivery.status] += 1;
-      if (!delivery.processedAt) counts.unprocessed += 1;
-    }
-    return counts;
-  }
+  /** Backend-computed counters for /health. The SQLite backend answers in O(1); a storage failure stays on `healthy`. */
+  summary(): SessionDeliverySummary { return this.store.summaryCounts(); }
   private find(input: z.output<typeof sessionMessageSchema>): Delivery {
-    const delivery = this.state.deliveries.find(value => value.originSessionId === input.originSessionId && value.messageId === input.messageId);
+    const delivery = this.store.findDelivery(input.originSessionId, input.messageId);
     if (!delivery) throw new Error('Delivery not found for this origin session');
     return delivery;
   }
@@ -459,12 +603,14 @@ export class SessionDelivery {
     this.requireWritable();
     const delivery = this.find(input);
     if (!['unknown', 'rejected'].includes(delivery.status)) throw new Error('Only unknown or rejected host admission can be resolved');
-    delivery.status = input.accepted ? 'accepted' : 'pending';
-    delivery.resolutionNote = input.note;
-    if (input.hostReceiptId) delivery.hostReceiptId = input.hostReceiptId;
-    delivery.updatedAt = new Date().toISOString();
-    delete delivery.error; delete delivery.nextAttemptAt;
-    this.save(); return receipt(delivery);
+    this.mutateAndPersist([delivery], 'owner', () => {
+      delivery.status = input.accepted ? 'accepted' : 'pending';
+      delivery.resolutionNote = input.note;
+      if (input.hostReceiptId) delivery.hostReceiptId = input.hostReceiptId;
+      delivery.updatedAt = new Date().toISOString();
+      delete delivery.error; delete delivery.nextAttemptAt;
+    });
+    return receipt(delivery);
   }
   acknowledgeNotice(originSessionId: string, noticeId: string): void {
     this.acknowledgeMessage(originSessionId, `a2a-notice:${noticeId}`);
@@ -474,9 +620,11 @@ export class SessionDelivery {
   }
   acknowledgeMessage(originSessionId: string, messageId: string): void {
     this.requireWritable();
-    const delivery = this.state.deliveries.find(value => value.originSessionId === originSessionId && value.messageId === messageId);
+    const delivery = this.store.findDelivery(originSessionId, messageId);
     if (delivery && !delivery.processedAt) {
-      delivery.processedAt = new Date().toISOString(); delivery.updatedAt = delivery.processedAt; this.save();
+      this.mutateAndPersist([delivery], 'owner', () => {
+        delivery.processedAt = new Date().toISOString(); delivery.updatedAt = delivery.processedAt;
+      });
     }
   }
   /** One FIFO entry: an owner delivery or a subscriber/direct target delivery. */
@@ -521,19 +669,49 @@ export class SessionDelivery {
     }
     return batch.every(entry => entry.notice?.form === 'relay') ? { form: 'relay' } : undefined;
   }
+  private persistBatch(batch: readonly (Delivery | TargetDelivery)[], kind: 'owner' | 'target'): void {
+    this.store.transaction(() => {
+      if (kind === 'owner') this.store.updateDeliveries(batch as Delivery[]);
+      else this.store.updateTargetDeliveries(batch as TargetDelivery[]);
+    });
+  }
+  /**
+   * Apply in-place mutations to `entries` and persist them as one batch. The entries are live objects
+   * shared with the store's in-memory state, so a failed write must not leave them mutated: every
+   * entry's own properties are snapshotted first and restored exactly (new fields removed, dropped
+   * fields like `nextAttemptAt`/`error`/`text` reinstated) if the transaction rejects. Otherwise a
+   * storage failure would strand a delivery in `dispatching` or leak a half-applied status.
+   */
+  private mutateAndPersist(entries: readonly (Delivery | TargetDelivery)[], kind: 'owner' | 'target', mutate: () => void): void {
+    const snapshots = entries.map(entry => ({ entry, snapshot: { ...entry } as Record<string, unknown> }));
+    mutate();
+    try {
+      this.persistBatch(entries, kind);
+    } catch (error) {
+      for (const { entry, snapshot } of snapshots) {
+        const target = entry as unknown as Record<string, unknown>;
+        for (const key of Object.keys(target)) if (!(key in snapshot)) delete target[key];
+        Object.assign(target, snapshot);
+      }
+      throw error;
+    }
+  }
   /**
    * Deliver the head of one FIFO plus its mergeable queue tail. `scopeId` is the owner origin or the
    * subscriber target key, never mixed. A single message keeps its historical host message ID.
    */
-  private async pumpQueue(head: Delivery | TargetDelivery | undefined, scopeId: string, fifo: readonly (Delivery | TargetDelivery)[]): Promise<void> {
-    if (!head || this.closed || this.storageFailed) return;
+  private async pumpQueue(head: Delivery | TargetDelivery | undefined, scopeId: string, fifo: readonly (Delivery | TargetDelivery)[], kind: 'owner' | 'target'): Promise<void> {
+    if (!head || this.closed || !this.store.healthy) return;
     // The first unresolved admission holds later messages in this FIFO only.
     if (['unknown', 'rejected', 'dispatching'].includes(head.status)) return;
     if (head.nextAttemptAt && Date.parse(head.nextAttemptAt) > Date.now()) return;
     const host = this.hosts[head.host];
     if (!host || fingerprint(host) !== head.hostFingerprint) {
-      head.status = 'unknown'; head.error = 'Saved host configuration is missing or its destination changed';
-      head.updatedAt = new Date().toISOString(); this.save(); return;
+      this.mutateAndPersist([head], kind, () => {
+        head.status = 'unknown'; head.error = 'Saved host configuration is missing or its destination changed';
+        head.updatedAt = new Date().toISOString();
+      });
+      return;
     }
     const batch = this.collectBatch(head, fifo);
     const text = batch.length === 1 ? batch[0]!.text : formatMergedBatchText(batch);
@@ -541,16 +719,18 @@ export class SessionDelivery {
     const mode = batch.length > 1 ? 'queue' : (batch[0]!.mode ?? 'queue');
     const startedAt = new Date().toISOString();
     // Mark the whole batch in flight atomically before the host call, so a restart never re-sends part of it.
-    for (const entry of batch) {
-      entry.status = 'dispatching'; entry.attempts++; entry.updatedAt = startedAt;
-      delete entry.nextAttemptAt; delete entry.error;
-    }
-    this.save();
+    this.mutateAndPersist(batch, kind, () => {
+      for (const entry of batch) {
+        entry.status = 'dispatching'; entry.attempts++; entry.updatedAt = startedAt;
+        delete entry.nextAttemptAt; delete entry.error;
+      }
+    });
     let failure: { status: SessionDeliveryStatus; error: string; retryable: boolean } | undefined;
+    let result: Awaited<ReturnType<typeof deliverSessionMessage>> | undefined;
     try {
       // Host deduplication keeps the ledger scope; a merged batch hashes every message ID in order.
       const hostMessageId = `1agents-session:${createHash('sha256').update(JSON.stringify([scopeId, ...batch.map(entry => entry.messageId)])).digest('hex')}`;
-      const result = await deliverSessionMessage(host, {
+      result = await deliverSessionMessage(host, {
         sessionId: head.sessionId, messageId: hostMessageId, text,
         ...(mode === 'steer' ? { mode } : {}),
         ...(notice ? { notice } : {}),
@@ -558,14 +738,6 @@ export class SessionDelivery {
         // A merged segment carries several contexts, so only a single message can name one honestly.
         ...(batch.length === 1 && batch[0]!.correlation ? { correlation: batch[0]!.correlation } : {}),
       }, this.controller.signal);
-      const updatedAt = new Date().toISOString();
-      for (const entry of batch) {
-        entry.status = 'accepted'; entry.hostReceiptId = result.hostReceiptId; entry.updatedAt = updatedAt;
-        delete entry.error;
-        // Admitted and confirmed in the host queue: the body is no longer needed for a resend. Keep only a
-        // 64-byte digest so a repeat of the same messageId can still be told apart from different content.
-        if (entry.text) { entry.textSha256 = textDigest(entry.text); entry.text = ''; }
-      }
     } catch (error) {
       failure = error instanceof SessionDeliveryError && error.retryable && !error.outcomeUnknown
         ? { status: 'retrying', retryable: true, error: error.message }
@@ -576,40 +748,54 @@ export class SessionDelivery {
         };
     }
     if (failure) {
+      const failed = failure;
       const updatedAt = new Date().toISOString();
-      for (const entry of batch) {
-        entry.status = failure.status;
-        if (failure.retryable) {
-          entry.nextAttemptAt = new Date(Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(entry.attempts - 1, 6))).toISOString();
+      this.mutateAndPersist(batch, kind, () => {
+        for (const entry of batch) {
+          entry.status = failed.status;
+          if (failed.retryable) {
+            entry.nextAttemptAt = new Date(Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(entry.attempts - 1, 6))).toISOString();
+          }
+          entry.error = failed.error;
+          entry.updatedAt = updatedAt;
         }
-        entry.error = failure.error;
-        entry.updatedAt = updatedAt;
-      }
+      });
+      return;
     }
-    this.save();
+    const admitted = result!;
+    const updatedAt = new Date().toISOString();
+    this.mutateAndPersist(batch, kind, () => {
+      for (const entry of batch) {
+        entry.status = 'accepted'; entry.hostReceiptId = admitted.hostReceiptId; entry.updatedAt = updatedAt;
+        delete entry.error;
+        // Admitted and confirmed in the host queue: the body is no longer needed for a resend. Keep only a
+        // 64-byte digest so a repeat of the same messageId can still be told apart from different content.
+        if (entry.text) { entry.textSha256 = textDigest(entry.text); entry.text = ''; }
+      }
+    });
   }
   async reconcile(): Promise<void> {
-    if (this.closed || this.storageFailed) return;
+    if (this.closed || !this.store.healthy) return;
     if (this.pumping) { this.repump = true; return this.pumping; }
     const run = async (): Promise<void> => {
       do {
         this.repump = false;
         const ownerFifos = new Map<string, Delivery[]>();
-        for (const value of this.state.deliveries) {
+        for (const value of this.store.listActiveDeliveries()) {
           const fifo = ownerFifos.get(value.originSessionId);
           if (fifo) fifo.push(value); else ownerFifos.set(value.originSessionId, [value]);
         }
         const targetFifos = new Map<string, TargetDelivery[]>();
-        for (const value of this.state.targetDeliveries) {
+        for (const value of this.store.listActiveTargetDeliveries()) {
           const fifo = targetFifos.get(value.targetKey);
           if (fifo) fifo.push(value); else targetFifos.set(value.targetKey, [value]);
         }
         // Owner origins and subscriber targets are separate FIFOs and run side by side.
         await Promise.allSettled([
-          ...[...ownerFifos].map(([origin, fifo]) => this.pumpQueue(fifo.find(value => value.status !== 'accepted' && !value.processedAt), origin, fifo)),
-          ...[...targetFifos].map(([targetKey, fifo]) => this.pumpQueue(fifo.find(value => value.status !== 'accepted' && !value.processedAt), targetKey, fifo)),
+          ...[...ownerFifos].map(([origin, fifo]) => this.pumpQueue(fifo.find(value => value.status !== 'accepted' && !value.processedAt), origin, fifo, 'owner')),
+          ...[...targetFifos].map(([targetKey, fifo]) => this.pumpQueue(fifo.find(value => value.status !== 'accepted' && !value.processedAt), targetKey, fifo, 'target')),
         ]);
-      } while (this.repump && !this.closed && !this.storageFailed);
+      } while (this.repump && !this.closed && this.store.healthy);
     };
     this.pumping = run();
     try { await this.pumping; } finally { this.pumping = undefined; }
@@ -617,5 +803,6 @@ export class SessionDelivery {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true; this.controller.abort(); await this.pumping;
+    this.store.close();
   }
 }

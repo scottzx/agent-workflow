@@ -85,7 +85,11 @@ const configSchema = z.object({
   stateDirectory: string,
   /**
    * Storage engine for the gateway state. Defaults to the existing JSON files so behavior is unchanged.
-   * 'sqlite' is a foundation-layer option for upcoming PRs and is not yet wired into the read/write paths.
+   * Since PR-C2 the 'sqlite' option wires the `SessionDelivery` durable queues to their own
+   * `session-delivery.sqlite` (pilot): it is *not* written back to `session-delivery.json`, so
+   * switching back to 'json' resumes from the pre-pilot `session-delivery.json` snapshot. `JobLedger`
+   * and the rest of the gateway main state still live in JSON until PR-C3 unifies them into
+   * `gateway.sqlite` and ships the `export-json` rollback path.
    */
   storageBackend: z.enum(['json', 'sqlite']).default('json'),
   port: z.number().int().min(0).max(65535).default(36814),
@@ -443,7 +447,9 @@ export class RemoteAgentGateway {
       this.state = { version: 1, jobs: [], notices: [] };
     }
     try {
-      this.sessions = new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts);
+      // Default backend stays 'json'; the SQLite store is only loaded when explicitly configured, so
+      // ordinary gateways never touch node:sqlite.
+      this.sessions = new SessionDelivery(this.config.stateDirectory, this.config.sessionHosts, { storageBackend: this.config.storageBackend });
       this.targets = new TargetDirectory(this.config.stateDirectory, this.config.remotes);
       this.targets.ensureLegacyRemotes();
       this.agents = new AgentRegistry(this.config.stateDirectory);
@@ -3523,6 +3529,8 @@ export class RemoteAgentGateway {
     for (const controller of this.controllers) controller.abort();
     await this.projectDiscovery?.close();
     await this.workbenchQueue;
+    // Close the session-delivery store (and its private SQLite connection, when enabled) BEFORE the
+    // storage lease is released, so the durability boundary is still owned while the DB is checkpointed.
     await this.sessions.close();
     await Promise.allSettled([...this.refreshing.values(), ...this.operations, ...this.advancingDeliveries.values(), ...(this.reconciling ? [this.reconciling] : [])]);
     // Delivery promises release their controllers after abort; HTTP requests
