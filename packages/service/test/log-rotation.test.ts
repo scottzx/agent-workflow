@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { installDailyLogRotation, pruneExpiredLogs } from '../src/log-rotation.js';
+import { installDailyLogRotation, pruneExpiredLogs, parseByteCountStrict, resolveLogMaxBytes, DEFAULT_LOG_MAX_BYTES, MIN_LOG_MAX_BYTES } from '../src/log-rotation.js';
 
 function makeTmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'acp-log-rotation-'));
@@ -239,4 +239,42 @@ test('installDailyLogRotation keeps pure daily rotation when maxBytes is undefin
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+test('parseByteCountStrict accepts only non-negative decimal integers and rejects unit suffixes/signs/exponents', () => {
+  assert.equal(DEFAULT_LOG_MAX_BYTES, 50 * 1024 * 1024);
+  assert.equal(MIN_LOG_MAX_BYTES, 1024);
+  for (const [raw, expected] of [
+    ['0', 0],
+    ['1024', 1024],
+    ['52428800', 52428800],
+    ['  2048  ', 2048],
+  ] as const) {
+    assert.equal(parseByteCountStrict(raw), expected, `expected ${JSON.stringify(raw)} -> ${expected}`);
+  }
+  // `Number.parseInt` would silently collapse several of these to a tiny value; strict mode rejects them.
+  for (const bad of ['50MiB', 'abc', '-1', '1e9', '1.5', '', '   ', 'Infinity', 'NaN', '99999999999999999999', null, undefined, 123]) {
+    assert.equal(parseByteCountStrict(bad), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('resolveLogMaxBytes prefers a valid CLI value, then a valid env, and never collapses invalid env to a tiny cap', () => {
+  // No flag, no env -> 50 MiB default.
+  assert.deepEqual(resolveLogMaxBytes(undefined, undefined), { maxBytes: DEFAULT_LOG_MAX_BYTES });
+  assert.deepEqual(resolveLogMaxBytes(undefined, '   '), { maxBytes: DEFAULT_LOG_MAX_BYTES });
+  // Valid env: honored (including 0 = disable).
+  assert.deepEqual(resolveLogMaxBytes(undefined, '1024'), { maxBytes: 1024 });
+  assert.deepEqual(resolveLogMaxBytes(undefined, '0'), { maxBytes: 0 });
+  // Valid CLI wins over env.
+  assert.deepEqual(resolveLogMaxBytes(4096, '1024'), { maxBytes: 4096 });
+  assert.deepEqual(resolveLogMaxBytes(0, '1024'), { maxBytes: 0 });
+  // Invalid env never collapses to 1/50 bytes: it warns and falls back to the 50 MiB default.
+  for (const badEnv of ['50MiB', '1e9', 'abc', '-1', '500']) {
+    const resolved = resolveLogMaxBytes(undefined, badEnv);
+    assert.equal(resolved.maxBytes, DEFAULT_LOG_MAX_BYTES, `env ${badEnv} must fall back to default, not collapse`);
+    assert.match(resolved.warning ?? '', /invalid ACP_LOG_MAX_BYTES/i, `env ${badEnv} must warn`);
+  }
+  // An accepted but too-small CLI value is fail-closed.
+  assert.throws(() => resolveLogMaxBytes(500, undefined), /expected 0 or an integer >= 1024/);
+  assert.throws(() => resolveLogMaxBytes(-1, undefined), /Invalid log max bytes/);
 });

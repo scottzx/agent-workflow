@@ -24,6 +24,58 @@ export interface DailyLogRotationHandle {
 const DEFAULT_RETAIN_DAYS = 30;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
+/** Default per-file byte cap (50 MiB) used by the CLI when no explicit value is provided. */
+export const DEFAULT_LOG_MAX_BYTES = 50 * 1024 * 1024;
+/** Smallest per-file byte cap the CLI accepts for a positive value (0 still disables splitting). */
+export const MIN_LOG_MAX_BYTES = 1024;
+
+/**
+ * Strictly parse a byte-count value. Accepts only a non-negative decimal integer after trimming
+ * (so `"52428800"`, `"0"`, `" 1024 "` work) and rejects everything else with `null`:
+ * unit suffixes (`"50MiB"`), signs (`"-1"`), exponents (`"1e9"`), fractions (`"1.5"`), `"Infinity"`,
+ * empty/blank strings and non-strings. This replaces the tolerant `Number.parseInt` which silently
+ * collapsed `"50MiB"` to `50` and `"1e9"` to `1`, causing a 1-byte (or 50-byte) cap that shredded logs.
+ */
+export function parseByteCountStrict(raw: unknown): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 0) return null;
+  return value;
+}
+
+export interface LogMaxBytesResolution {
+  maxBytes: number;
+  warning?: string;
+}
+
+/**
+ * Resolve the effective per-file byte cap from an already-parsed CLI value (from `parseByteCountStrict`,
+ * or `undefined` when the flag is absent) and the raw `ACP_LOG_MAX_BYTES` env string. The CLI flag wins.
+ * A present-but-invalid env value never collapses to a tiny number: it warns and falls back to the
+ * 50 MiB default. Only `0` (disable) or `>= MIN_LOG_MAX_BYTES` is accepted so a 1-byte cap can never
+ * shred the disk. An accepted-but-too-small CLI value throws (the CLI is fail-closed on bad flags).
+ */
+export function resolveLogMaxBytes(cliValue: number | undefined, envRaw: string | undefined): LogMaxBytesResolution {
+  if (cliValue !== undefined) {
+    if (!(Number.isSafeInteger(cliValue) && (cliValue === 0 || cliValue >= MIN_LOG_MAX_BYTES))) {
+      throw new Error(`Invalid log max bytes ${cliValue}; expected 0 or an integer >= ${MIN_LOG_MAX_BYTES}`);
+    }
+    return { maxBytes: cliValue };
+  }
+  const trimmed = typeof envRaw === 'string' ? envRaw.trim() : '';
+  if (trimmed === '') return { maxBytes: DEFAULT_LOG_MAX_BYTES };
+  const parsed = parseByteCountStrict(trimmed);
+  if (parsed === null || !(parsed === 0 || parsed >= MIN_LOG_MAX_BYTES)) {
+    return {
+      maxBytes: DEFAULT_LOG_MAX_BYTES,
+      warning: `Ignoring invalid ACP_LOG_MAX_BYTES=${JSON.stringify(envRaw)}; expected 0 or an integer >= ${MIN_LOG_MAX_BYTES}. Falling back to ${DEFAULT_LOG_MAX_BYTES} bytes (50 MiB).`,
+    };
+  }
+  return { maxBytes: parsed };
+}
+
 function formatLocalDate(date: Date): string {
   const year = String(date.getFullYear());
   const month = String(date.getMonth() + 1).padStart(2, '0');

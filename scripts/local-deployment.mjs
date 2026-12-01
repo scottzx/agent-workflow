@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifyPackageBuild } from './verify-package-build.mjs';
 import { validateManifest } from './release-artifacts.mjs';
 
@@ -330,6 +330,7 @@ const COMMAND_FLAGS = {
   'verify-live-css': new Set(['gatewayUrl', 'desktopUrl']),
   'check-drain': new Set(['gatewayUrl', 'strict']),
   'check-acp-uptime': new Set(['serviceUrl', 'beforeUptime']),
+  'check-restart-target': new Set(['label']),
   rollback: new Set(['receiptPath']),
 };
 
@@ -543,18 +544,25 @@ export async function verifyLiveCssSync({
 
 /**
  * Fail-closed guard: the shared :36812 `acp-service` daemon must never be restarted by a gateway
- * deployment step. Accepts a launchd/service label (optionally prefixed, e.g.
- * `gui/502/com.1agents.acp-service`) and throws if it is empty or names a protected daemon.
- * Returns the trimmed label unchanged when it is safe to restart.
+ * deployment step. `local-deployment.mjs` itself never runs `launchctl`; external deploy/ops scripts
+ * call this (or the `check-restart-target` CLI) as a real gate before `launchctl kickstart`.
+ *
+ * The label is normalized by splitting on `/`, trimming every segment and dropping empty segments, so
+ * delimiter/whitespace/case tricks cannot smuggle the protected daemon past the check. Throws when the
+ * cleaned label is empty or when its last segment (case-insensitive) names a protected daemon, e.g.
+ * `com.1agents.acp-service`, `com.1agents.acp-service/`, `com.1agents.acp-service//`,
+ * `gui/502/ com.1agents.acp-service`, `COM.1AGENTS.ACP-SERVICE`, `com.1agents.ACP-service`.
+ * Returns the cleaned, trimmed label (`segments.join('/')`) when it is safe to restart.
  */
 export function assertRestartTargetAllowed(label) {
-  const normalized = typeof label === 'string' ? label.trim() : '';
-  if (!normalized) {
+  const segments = String(label ?? '').split('/').map(segment => segment.trim()).filter(Boolean);
+  if (segments.length === 0) {
     throw new Error('Restart target label is empty; :36812 shared `acp-service` daemon is excluded from gateway deployment restarts');
   }
-  const segments = normalized.split('/');
-  const last = segments[segments.length - 1];
-  if (PROTECTED_DAEMON_LABELS.has(normalized) || PROTECTED_DAEMON_LABELS.has(last)) {
+  const normalized = segments.join('/');
+  const lastSegment = segments[segments.length - 1].toLowerCase();
+  const isProtected = [...PROTECTED_DAEMON_LABELS].some(protectedLabel => protectedLabel.toLowerCase() === lastSegment);
+  if (isProtected) {
     throw new Error(`Refusing to restart "${normalized}"; :36812 shared \`acp-service\` daemon is excluded from gateway deployment restarts`);
   }
   return normalized;
@@ -583,35 +591,78 @@ async function fetchHealthJSON(label, baseUrl, fetchImpl) {
 }
 
 /**
- * Purely observational drain check for the a2a gateway. Never throws on a "not drained" result
- * unless `strict: true`, in which case it throws listing the reasons. A gateway is drained only when
- * it reports `status === 'ok'`, `sessionDelivery === 'ok'`, zero pending deliveries, and (when
- * present as numbers) zero blocked targets and blocked origins.
+ * Purely observational drain check for the a2a gateway `/health`. The real gateway nests delivery
+ * counters under `sessionDeliveryStats` (see `SessionDeliveryManager.summary()` in
+ * `packages/service/src/a2a/session-delivery.ts`), so this reads that shape — never the top level.
+ *
+ * Strict fail-closed semantics: a gateway is "drained" only when it reports `status === 'ok'`,
+ * `sessionDelivery === 'ok'`, a finite non-negative `deliveries.pending` that is 0, finite
+ * non-negative `blockedTargets`/`blockedOrigins` that are 0, and — only when `subscriberDeliveries`
+ * is present — a finite non-negative `subscriberDeliveries.pending` that is 0. A missing/garbled
+ * required counter is treated as NOT drained (never silently assumed to be 0). Never throws on a
+ * "not drained" observation unless `strict: true`.
+ *
+ * The returned object only exposes de-identified scalar fields; the full `health` body is dropped so
+ * that identifiers under `sessions.inputRequiredAlerts` (e.g. `sessionId`/`contextId`) can never leak
+ * to `check-drain` stdout.
  */
 export async function checkGatewayDrain({ gatewayUrl = DEFAULT_GATEWAY_URL, fetchImpl = globalThis.fetch, strict = false } = {}) {
   const health = await fetchHealthJSON('gateway', gatewayUrl, fetchImpl);
   const reasons = [];
   if (health?.status !== 'ok') reasons.push(`status=${JSON.stringify(health?.status)}`);
   if (health?.sessionDelivery !== 'ok') reasons.push(`sessionDelivery=${JSON.stringify(health?.sessionDelivery)}`);
-  const pending = health?.sessionDeliveryStats?.deliveries?.pending;
-  if (pending !== 0) reasons.push(`pending=${JSON.stringify(pending)}`);
-  const blockedTargets = health?.blockedTargets;
-  const blockedOrigins = health?.blockedOrigins;
-  if (typeof blockedTargets === 'number' && blockedTargets !== 0) reasons.push(`blockedTargets=${blockedTargets}`);
-  if (typeof blockedOrigins === 'number' && blockedOrigins !== 0) reasons.push(`blockedOrigins=${blockedOrigins}`);
+
+  const isCount = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+  const stats = health?.sessionDeliveryStats;
+
+  const pending = stats?.deliveries?.pending;
+  if (!isCount(pending)) reasons.push(`pending=${JSON.stringify(pending)}`);
+  else if (pending > 0) reasons.push(`pending=${pending}`);
+
+  const blockedTargets = stats?.blockedTargets;
+  if (!isCount(blockedTargets)) reasons.push(`blockedTargets=${JSON.stringify(blockedTargets)}`);
+  else if (blockedTargets > 0) reasons.push(`blockedTargets=${blockedTargets}`);
+
+  const blockedOrigins = stats?.blockedOrigins;
+  if (!isCount(blockedOrigins)) reasons.push(`blockedOrigins=${JSON.stringify(blockedOrigins)}`);
+  else if (blockedOrigins > 0) reasons.push(`blockedOrigins=${blockedOrigins}`);
+
+  const subscriberDeliveries = stats?.subscriberDeliveries;
+  let subscriberPending;
+  if (subscriberDeliveries !== undefined) {
+    subscriberPending = subscriberDeliveries?.pending;
+    if (!isCount(subscriberPending)) reasons.push(`subscriberPending=${JSON.stringify(subscriberPending)}`);
+    else if (subscriberPending > 0) reasons.push(`subscriberPending=${subscriberPending}`);
+  }
+
   const drained = reasons.length === 0;
-  const result = { drained, reasons, pending, blockedTargets, blockedOrigins, health };
+  const result = {
+    drained,
+    reasons,
+    status: health?.status ?? null,
+    sessionDelivery: health?.sessionDelivery ?? null,
+    pending,
+    subscriberPending,
+    blockedTargets,
+    blockedOrigins,
+  };
   if (strict && !drained) throw new Error(`Gateway is not drained: ${reasons.join('; ')}`);
   return result;
 }
 
 /**
  * Fail-closed uptime-invariant check for the shared :36812 `acp-service` daemon. Reads `/health`,
- * requires `status === 'ok'` and a finite non-negative `uptime`, and — when a finite, non-negative
- * `beforeUptime` is supplied — rejects any regression (a smaller `uptime` means the daemon silently
- * restarted and lost its process lifetime).
+ * requires `status === 'ok'` and a finite non-negative `uptime`, then compares against `beforeUptime`.
+ *
+ * When `beforeUptime` is supplied it MUST already be a finite non-negative number: any other value
+ * (NaN, Infinity, null, `"500"`, -1, ...) throws immediately — a caller-supplied baseline is never
+ * silently dropped into an `ok: true` result. Only `beforeUptime === undefined` skips the regression
+ * comparison. `baselineValidated` is `true` when a baseline was supplied and passed, else `false`.
  */
 export async function assertServiceUptimePreserved({ serviceUrl = DEFAULT_ACP_SERVICE_URL, beforeUptime, fetchImpl = globalThis.fetch } = {}) {
+  if (beforeUptime !== undefined && !(typeof beforeUptime === 'number' && Number.isFinite(beforeUptime) && beforeUptime >= 0)) {
+    throw new Error(`Invalid beforeUptime: ${JSON.stringify(beforeUptime)}; expected a finite non-negative number of seconds`);
+  }
   const health = await fetchHealthJSON('acp-service', serviceUrl, fetchImpl);
   if (health?.status !== 'ok') {
     throw new Error(`acp-service health status is not ok: ${JSON.stringify(health?.status)}`);
@@ -620,8 +671,8 @@ export async function assertServiceUptimePreserved({ serviceUrl = DEFAULT_ACP_SE
   if (!(typeof afterUptime === 'number' && Number.isFinite(afterUptime) && afterUptime >= 0)) {
     throw new Error(`acp-service reported an invalid uptime: ${JSON.stringify(afterUptime)}`);
   }
-  const hasBefore = typeof beforeUptime === 'number' && Number.isFinite(beforeUptime) && beforeUptime >= 0;
-  if (hasBefore && afterUptime < beforeUptime) {
+  const baselineValidated = beforeUptime !== undefined;
+  if (baselineValidated && afterUptime < beforeUptime) {
     throw new Error(`:36812 \`acp-service\` restarted unexpectedly: uptime regressed from ${beforeUptime}s to ${afterUptime}s`);
   }
   return {
@@ -629,14 +680,15 @@ export async function assertServiceUptimePreserved({ serviceUrl = DEFAULT_ACP_SE
     serviceUrl,
     beforeUptime,
     afterUptime,
-    deltaSeconds: hasBefore ? afterUptime - beforeUptime : null,
+    deltaSeconds: baselineValidated ? afterUptime - beforeUptime : null,
+    baselineValidated,
   };
 }
 
 export function parseCliArgs(argv) {
   const [command, ...args] = argv, options = {};
   const allowed = COMMAND_FLAGS[command];
-  assert.ok(allowed, 'Use capture, stage, verify, verify-release, activate, deploy, sync-desktop, verify-live-css, check-drain, check-acp-uptime or rollback');
+  assert.ok(allowed, 'Use capture, stage, verify, verify-release, activate, deploy, sync-desktop, verify-live-css, check-drain, check-acp-uptime, check-restart-target or rollback');
   for (let i = 0; i < args.length; ) {
     const token = args[i];
     assert.ok(token.startsWith('--') && token.length > 2, `Expected --flag, got ${token}`);
@@ -692,9 +744,33 @@ async function main() {
     return;
   }
   else if (command === 'check-acp-uptime') {
-    const parsedBefore = options.beforeUptime === undefined ? undefined : Number(options.beforeUptime);
-    const beforeUptime = Number.isFinite(parsedBefore) ? parsedBefore : undefined;
+    // Strictly parse an explicit baseline: any illegal value is a fail-closed error, never silently
+    // rewritten to `undefined` (which would drop the regressed-lifetime guard).
+    let beforeUptime;
+    if (options.beforeUptime !== undefined) {
+      const raw = String(options.beforeUptime).trim();
+      if (!/^\d+(?:\.\d+)?$/.test(raw)) {
+        console.error(`Invalid --before-uptime value ${JSON.stringify(options.beforeUptime)}; expected a non-negative number of seconds`);
+        process.exitCode = 1;
+        return;
+      }
+      const parsed = Number(raw);
+      if (!(Number.isFinite(parsed) && parsed >= 0)) {
+        console.error(`Invalid --before-uptime value ${JSON.stringify(options.beforeUptime)}; expected a finite non-negative number of seconds`);
+        process.exitCode = 1;
+        return;
+      }
+      beforeUptime = parsed;
+    }
     result = await assertServiceUptimePreserved({ ...(options.serviceUrl ? { serviceUrl: options.serviceUrl } : {}), ...(beforeUptime !== undefined ? { beforeUptime } : {}) });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  else if (command === 'check-restart-target') {
+    required(['label']);
+    // A pass prints the cleaned label with a non-zero-less exit; an unsafe/empty label throws and
+    // exits non-zero (fail-closed). External deploy/ops scripts gate `launchctl kickstart` on this.
+    result = { label: assertRestartTargetAllowed(options.label), safe: true };
     console.log(JSON.stringify(result, null, 2));
     return;
   }
@@ -702,7 +778,18 @@ async function main() {
   // Inventories can be large; the saved manifest is authoritative.
   console.log(JSON.stringify(command === 'capture' ? { releaseId: result.releaseId, output: resolve(options.output), packageSha256: result.package.sha256, sourceInventorySha256: result.source.inventorySha256, dirty: result.source.dirty } : result, null, 2));
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+// Normalize both sides through realpathSync so invoking this module through a symlinked path (e.g.
+// macOS `/tmp` -> `/private/tmp`, or a symlinked worktree) still runs `main()` instead of silently
+// exiting 0. Fall back to the plain resolve comparison if a path cannot be resolved.
+function invokedDirectly() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]));
+  } catch {
+    return import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+  }
+}
+if (invokedDirectly()) {
   main().catch(error => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

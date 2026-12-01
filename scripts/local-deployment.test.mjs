@@ -410,13 +410,36 @@ test('verifyLiveCssSync wraps body-phase timeout with endpoint identity and pars
   assert.throws(() => parseCliArgs(['deploy', '--env', 'test', '--root', '']), /Expected --root value/);
 });
 
-// --- RCA deploy-drain / uptime-preservation guards (#62) ---
+// --- RCA deploy-drain / uptime-preservation / restart-target guards (#61) ---
 
 const fetchReturning = (body, status = 200) => async () => ({ status, async json() { return body; } });
 
-test('assertRestartTargetAllowed rejects the shared :36812 acp-service daemon and empty labels, allows gateway labels', () => {
+// Real gateway `/health` shape: counters live under `sessionDeliveryStats` (see
+// `SessionDeliveryManager.summary()` in packages/service/src/a2a/session-delivery.ts), never at top level.
+const drainStats = (overrides = {}) => ({
+  bindings: 22,
+  deliveries: { total: 536, pending: 0, dispatching: 0, retrying: 0, accepted: 536, unknown: 0, rejected: 0 },
+  blockedOrigins: 0,
+  subscriberDeliveries: { total: 4, pending: 0, dispatching: 0, retrying: 0, accepted: 4, unknown: 0, rejected: 0 },
+  blockedTargets: 0,
+  ...overrides,
+});
+const gatewayHealth = (stats = drainStats(), top = {}) => ({ status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: stats, ...top });
+
+test('assertRestartTargetAllowed rejects the shared :36812 acp-service daemon across delimiter/whitespace/case bypasses', () => {
   assert.deepEqual([...PROTECTED_DAEMON_LABELS], ['com.1agents.acp-service']);
-  for (const label of ['com.1agents.acp-service', 'gui/502/com.1agents.acp-service', '  com.1agents.acp-service  ', '']) {
+  const rejected = [
+    'com.1agents.acp-service',
+    'com.1agents.acp-service/',
+    'com.1agents.acp-service//',
+    'gui/502/ com.1agents.acp-service',
+    'gui/502/com.1agents.acp-service',
+    'COM.1AGENTS.ACP-SERVICE',
+    'com.1agents.ACP-service',
+    '  com.1agents.acp-service  ',
+    '', '   ', '/', '//', null, undefined,
+  ];
+  for (const label of rejected) {
     assert.throws(
       () => assertRestartTargetAllowed(label),
       /excluded from gateway deployment restarts/,
@@ -425,35 +448,43 @@ test('assertRestartTargetAllowed rejects the shared :36812 acp-service daemon an
   }
   assert.equal(assertRestartTargetAllowed('com.1agents.a2a-gateway'), 'com.1agents.a2a-gateway');
   assert.equal(assertRestartTargetAllowed('  gui/502/com.1agents.a2a-gateway '), 'gui/502/com.1agents.a2a-gateway');
+  assert.equal(assertRestartTargetAllowed('gui/502/ com.1agents.a2a-gateway'), 'gui/502/com.1agents.a2a-gateway');
 });
 
-test('checkGatewayDrain reports drained only when delivery is clean and pending/block counts are zero', async () => {
+test('checkGatewayDrain reads the real nested /health shape and fails closed on missing/garbled counters', async () => {
   assert.equal(DEFAULT_GATEWAY_URL, 'http://127.0.0.1:36814');
-  const drained = await checkGatewayDrain({
-    gatewayUrl: 'http://gw.test',
-    fetchImpl: fetchReturning({ status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 0 }),
-  });
+
+  const drained = await checkGatewayDrain({ gatewayUrl: 'http://gw.test', fetchImpl: fetchReturning(gatewayHealth()) });
   assert.equal(drained.drained, true);
   assert.deepEqual(drained.reasons, []);
   assert.equal(drained.pending, 0);
+  assert.equal(drained.subscriberPending, 0);
   assert.equal(drained.blockedTargets, 0);
   assert.equal(drained.blockedOrigins, 0);
+  assert.equal(drained.status, 'ok');
+  assert.equal(drained.sessionDelivery, 'ok');
+  // M4: the full raw health body (with sessions/identifiers) must not be surfaced.
+  assert.equal('health' in drained, false);
 
-  // `blockedTargets`/`blockedOrigins` absent entirely must not block a drained verdict.
-  const withoutBlocks = await checkGatewayDrain({
-    gatewayUrl: 'http://gw.test',
-    fetchImpl: fetchReturning({ status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } } }),
-  });
-  assert.equal(withoutBlocks.drained, true);
-
+  const missing = (mutate) => { const stats = drainStats(); mutate(stats); return stats; };
   const cases = [
-    { body: { status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 2 } }, blockedTargets: 0, blockedOrigins: 0 }, match: /pending=2/ },
-    { body: { status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 1, blockedOrigins: 0 }, match: /blockedTargets=1/ },
-    { body: { status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 3 }, match: /blockedOrigins=3/ },
-    { body: { status: 'ok', sessionDelivery: 'degraded', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 0 }, match: /sessionDelivery="degraded"/ },
-    { body: { status: 'down', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 0 }, match: /status="down"/ },
+    { stats: drainStats({ deliveries: { ...drainStats().deliveries, pending: 2 } }), match: /pending=2/ },
+    { stats: drainStats({ blockedTargets: 1 }), match: /blockedTargets=1/ },
+    { stats: drainStats({ blockedOrigins: 3 }), match: /blockedOrigins=3/ },
+    { stats: drainStats({ subscriberDeliveries: { ...drainStats().subscriberDeliveries, pending: 4 } }), match: /subscriberPending=4/ },
+    // missing required counters must fail closed (never treated as 0)
+    { stats: missing(stats => { delete stats.blockedTargets; }), match: /blockedTargets=undefined/ },
+    { stats: missing(stats => { delete stats.blockedOrigins; }), match: /blockedOrigins=undefined/ },
+    { stats: missing(stats => { delete stats.deliveries.pending; }), match: /pending=undefined/ },
+    // garbled counter types must fail closed
+    { stats: drainStats({ blockedTargets: 'x' }), match: /blockedTargets="x"/ },
+    { stats: drainStats({ subscriberDeliveries: { ...drainStats().subscriberDeliveries, pending: 'nope' } }), match: /subscriberPending="nope"/ },
+    // status / sessionDelivery regressions
+    { top: { status: 'down' }, match: /status="down"/ },
+    { top: { sessionDelivery: 'degraded' }, match: /sessionDelivery="degraded"/ },
   ];
-  for (const { body, match } of cases) {
+  for (const { stats, top, match } of cases) {
+    const body = gatewayHealth(stats, top);
     const result = await checkGatewayDrain({ gatewayUrl: 'http://gw.test', fetchImpl: fetchReturning(body) });
     assert.equal(result.drained, false, `expected not drained for ${JSON.stringify(body)}`);
     assert.ok(result.reasons.some(reason => match.test(reason)), `expected ${match} in ${JSON.stringify(result.reasons)}`);
@@ -463,6 +494,13 @@ test('checkGatewayDrain reports drained only when delivery is clean and pending/
       'strict mode must throw listing the reasons',
     );
   }
+
+  // `subscriberDeliveries` absent entirely is tolerated (older gateways) when everything else is clean.
+  const noSubscriber = drainStats();
+  delete noSubscriber.subscriberDeliveries;
+  const withoutSubscriber = await checkGatewayDrain({ gatewayUrl: 'http://gw.test', fetchImpl: fetchReturning(gatewayHealth(noSubscriber)) });
+  assert.equal(withoutSubscriber.drained, true);
+  assert.equal(withoutSubscriber.subscriberPending, undefined);
 
   await assert.rejects(
     () => checkGatewayDrain({ gatewayUrl: 'http://gw.test', fetchImpl: fetchReturning({}, 503) }),
@@ -474,20 +512,38 @@ test('checkGatewayDrain reports drained only when delivery is clean and pending/
   );
 });
 
-test('assertServiceUptimePreserved passes on growing uptime and fails closed on regression or invalid health', async () => {
+test('assertServiceUptimePreserved validates baselines and fails closed on invalid beforeUptime', async () => {
   const ok = await assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', beforeUptime: 100, fetchImpl: fetchReturning({ status: 'ok', uptime: 160 }) });
   assert.equal(ok.ok, true);
   assert.equal(ok.afterUptime, 160);
   assert.equal(ok.deltaSeconds, 60);
+  assert.equal(ok.baselineValidated, true);
+
+  // No baseline: regression comparison is skipped, baselineValidated is false.
+  const noBaseline = await assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', fetchImpl: fetchReturning({ status: 'ok', uptime: 160 }) });
+  assert.equal(noBaseline.ok, true);
+  assert.equal(noBaseline.deltaSeconds, null);
+  assert.equal(noBaseline.baselineValidated, false);
 
   // Equal uptime is not a regression.
   const equal = await assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', beforeUptime: 160, fetchImpl: fetchReturning({ status: 'ok', uptime: 160 }) });
   assert.equal(equal.deltaSeconds, 0);
+  assert.equal(equal.baselineValidated, true);
 
   await assert.rejects(
     () => assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', beforeUptime: 500, fetchImpl: fetchReturning({ status: 'ok', uptime: 3 }) }),
     /restarted unexpectedly: uptime regressed/,
   );
+
+  // An invalid baseline must throw, never be silently dropped into an `ok: true` result.
+  for (const badBaseline of [Number.NaN, Number.POSITIVE_INFINITY, null, '500', -1]) {
+    await assert.rejects(
+      () => assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', beforeUptime: badBaseline, fetchImpl: fetchReturning({ status: 'ok', uptime: 100 }) }),
+      /Invalid beforeUptime/,
+      `beforeUptime=${String(badBaseline)} must be rejected`,
+    );
+  }
+
   await assert.rejects(
     () => assertServiceUptimePreserved({ serviceUrl: 'http://acp.test', fetchImpl: fetchReturning({ status: 'ok', uptime: -1 }) }),
     /invalid uptime/,
@@ -503,9 +559,9 @@ test('assertServiceUptimePreserved passes on growing uptime and fails closed on 
   assert.equal(DEFAULT_ACP_SERVICE_URL, 'http://127.0.0.1:36812');
 });
 
-test('CLI check-drain and check-acp-uptime print JSON and set the correct exit codes', async t => {
+test('CLI check-drain and check-acp-uptime print JSON and set the correct exit codes with real nested payloads', async t => {
   const scriptPath = fileURLToPath(new URL('./local-deployment.mjs', import.meta.url));
-  let gatewayState = { status: 'ok', sessionDelivery: 'ok', sessionDeliveryStats: { deliveries: { pending: 0 } }, blockedTargets: 0, blockedOrigins: 0 };
+  let gatewayState = gatewayHealth(drainStats());
   let acpState = { status: 'ok', uptime: 100 };
   const listen = handler => new Promise(resolve => {
     const server = http.createServer(handler);
@@ -522,7 +578,7 @@ test('CLI check-drain and check-acp-uptime print JSON and set the correct exit c
   const drainOk = await execFileAsync(process.execPath, [scriptPath, 'check-drain', '--gateway-url', gw.url], { encoding: 'utf8' });
   assert.equal(JSON.parse(drainOk.stdout).drained, true);
 
-  gatewayState = { ...gatewayState, sessionDeliveryStats: { deliveries: { pending: 5 } } };
+  gatewayState = gatewayHealth(drainStats({ deliveries: { ...drainStats().deliveries, pending: 5 } }));
   const drainBad = await execFileAsync(process.execPath, [scriptPath, 'check-drain', '--gateway-url', gw.url], { encoding: 'utf8' });
   assert.equal(JSON.parse(drainBad.stdout).drained, false);
   await assert.rejects(
@@ -534,10 +590,88 @@ test('CLI check-drain and check-acp-uptime print JSON and set the correct exit c
   const uptimeJson = JSON.parse(uptimeOk.stdout);
   assert.equal(uptimeJson.ok, true);
   assert.equal(uptimeJson.deltaSeconds, 50);
+  assert.equal(uptimeJson.baselineValidated, true);
 
   acpState = { status: 'ok', uptime: 2 };
   await assert.rejects(
     () => execFileAsync(process.execPath, [scriptPath, 'check-acp-uptime', '--service-url', acp.url, '--before-uptime', '500'], { encoding: 'utf8' }),
     err => { assert.equal(err.code, 1); assert.match(err.stderr, /restarted unexpectedly|regressed/); return true; },
   );
+
+  // Illegal `--before-uptime` values must exit non-zero and never emit an `ok: true` baseline.
+  for (const bad of ['abc', '-5', 'Infinity']) {
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [scriptPath, 'check-acp-uptime', '--service-url', acp.url, '--before-uptime', bad], { encoding: 'utf8' }),
+      err => { assert.equal(err.code, 1); assert.match(err.stderr, /Invalid --before-uptime/); return true; },
+      `--before-uptime ${bad} must fail closed`,
+    );
+  }
+  // Empty string is rejected by the arg parser itself (still a non-zero, non-ok path).
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [scriptPath, 'check-acp-uptime', '--service-url', acp.url, '--before-uptime', ''], { encoding: 'utf8' }),
+    err => { assert.equal(err.code, 1); return true; },
+  );
+});
+
+test('CLI check-restart-target blocks the protected daemon and passes safe gateway labels', async () => {
+  const scriptPath = fileURLToPath(new URL('./local-deployment.mjs', import.meta.url));
+  for (const label of ['com.1agents.acp-service', 'com.1agents.acp-service/', 'COM.1AGENTS.ACP-SERVICE', 'gui/502/ com.1agents.acp-service', 'com.1agents.ACP-service']) {
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [scriptPath, 'check-restart-target', '--label', label], { encoding: 'utf8' }),
+      err => { assert.equal(err.code, 1); assert.match(err.stderr, /excluded from gateway deployment restarts/); return true; },
+      `label=${JSON.stringify(label)} must be blocked`,
+    );
+  }
+  const ok = await execFileAsync(process.execPath, [scriptPath, 'check-restart-target', '--label', 'gui/502/com.1agents.a2a-gateway'], { encoding: 'utf8' });
+  const parsedOk = JSON.parse(ok.stdout);
+  assert.equal(parsedOk.safe, true);
+  assert.equal(parsedOk.label, 'gui/502/com.1agents.a2a-gateway');
+});
+
+test('CLI check-drain never leaks session identifiers from sessions.inputRequiredAlerts', async t => {
+  const scriptPath = fileURLToPath(new URL('./local-deployment.mjs', import.meta.url));
+  const secretSessionId = 'session-live-SECRET-abc123';
+  const secretContextId = 'ctx-live-SECRET-def456';
+  const body = gatewayHealth(drainStats(), {
+    sessions: { inputRequiredAlerts: [{ sessionId: secretSessionId, contextId: secretContextId }] },
+  });
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); }
+    else { res.writeHead(404); res.end('not found'); }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}`;
+
+  const { stdout } = await execFileAsync(process.execPath, [scriptPath, 'check-drain', '--gateway-url', url], { encoding: 'utf8' });
+  assert.equal(JSON.parse(stdout).drained, true);
+  assert.equal(stdout.includes(secretSessionId), false, 'check-drain stdout must not leak sessionId');
+  assert.equal(stdout.includes(secretContextId), false, 'check-drain stdout must not leak contextId');
+
+  const result = await checkGatewayDrain({ gatewayUrl: url });
+  assert.equal(JSON.stringify(result).includes(secretSessionId), false, 'library result must not leak sessionId');
+  assert.equal(JSON.stringify(result).includes(secretContextId), false, 'library result must not leak contextId');
+});
+
+test('CLI entry runs through a symlinked script path instead of silently exiting 0', async t => {
+  const realScript = fileURLToPath(new URL('./local-deployment.mjs', import.meta.url));
+  const linkDir = mkdtempSync(join(tmpdir(), '1acp-symlink-cli-'));
+  t.after(() => rmSync(linkDir, { recursive: true, force: true }));
+  const linkPath = join(linkDir, 'local-deployment-link.mjs');
+  symlinkSync(realScript, linkPath);
+
+  const body = gatewayHealth(drainStats());
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); }
+    else { res.writeHead(404); res.end('not found'); }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}`;
+
+  // Invoked through the symlink with --strict: a silent no-op (main() skipped) would print nothing and
+  // exit 0, which the assertions below catch. The realpathSync entry normalization must run main().
+  const { stdout } = await execFileAsync(process.execPath, [linkPath, 'check-drain', '--gateway-url', url, '--strict'], { encoding: 'utf8' });
+  assert.ok(stdout.trim().length > 0, 'symlinked CLI must produce output instead of silently exiting 0');
+  assert.equal(JSON.parse(stdout).drained, true);
 });
