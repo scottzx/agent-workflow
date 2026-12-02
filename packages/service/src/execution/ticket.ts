@@ -520,9 +520,13 @@ export function invokeTicket(ledger: JobLedger, method: string, raw: unknown, op
   const validateHostStepId = (origin: string, jobId: string, stepId: string | undefined): void => {
     if (stepId === undefined) return;
     const job = ledger.get(origin, jobId);
-    const stepIds = job.steps?.map(step => step.stepId) ?? [];
+    const steps = job.steps ?? [];
+    const stepIds = steps.map(step => step.stepId);
     if (!stepIds.length) throw new TicketError(`单步任务不能指定 stepId（收到 '${stepId}'）`, 'forbidden');
     if (!stepIds.includes(stepId)) throw new TicketError(`stepId '${stepId}' 不是本任务的合法步骤`, 'forbidden');
+    if (steps.find(step => step.stepId === stepId)?.status === 'locked') {
+      throw new TicketError(`stepId '${stepId}' 尚未解锁（locked），不能提前挂单或复审`, 'forbidden');
+    }
   };
   switch (method) {
     case 'ticket_get': { const input = jobSchema.parse(raw); return ledger.ticket(input.originSessionId, input.jobId); }

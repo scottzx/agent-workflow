@@ -13,13 +13,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import {
-  advanceStepJob, decideStepApproval, parseEvaluatorScore, prepareStepWorkflow, recoverBlockedStep,
+  advanceStepJob, decideStepApproval, parseCheckerVerdict, parseEvaluatorScore, prepareStepWorkflow, recoverBlockedStep,
   rollbackStepTo, runDefaultScriptGate,
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
 } from '../src/execution/step-driver.js';
 import { invokeTicket } from '../src/execution/ticket.js';
 import type { FrozenStepArtifact, StepStatus } from '../src/execution/step-orchestration.js';
-import type { StepWorkflow } from '../src/rsi/engine.js';
+import { stepWorkflowSchema, type StepWorkflow } from '../src/rsi/engine.js';
 import { createGatewayStorage } from '../src/a2a/gateway-storage.js';
 import { RemoteAgentGateway } from '../src/a2a/gateway.js';
 
@@ -88,7 +88,7 @@ type Scripted = { passed: boolean; artifacts?: FrozenStepArtifact[]; feedback?: 
 
 /** A fake adapter: scripts model turns and script gates, and tracks sessions exactly like a real host would. */
 class FakeAdapter implements StepDriverAdapter {
-  readonly turns: Array<{ role: string; stepId: string; sessionId?: string; prompt: string }> = [];
+  readonly turns: Array<{ role: string; stepId: string; sessionId?: string; inputSessionId?: string; resetSession?: boolean; prompt: string }> = [];
   readonly scriptQueues = new Map<string, Scripted[]>();
   readonly checklistQueues = new Map<string, string[]>();
   readonly rubricQueues = new Map<string, string[]>();
@@ -110,7 +110,7 @@ class FakeAdapter implements StepDriverAdapter {
     return `${role}-sess-${n}`;
   }
   async runRoleTurn(input: StepRoleTurnInput): Promise<StepRoleTurnResult> {
-    const record: { role: string; stepId: string; sessionId?: string; prompt: string } = { role: input.role, stepId: input.stepId, prompt: input.prompt };
+    const record: { role: string; stepId: string; sessionId?: string; inputSessionId?: string; resetSession?: boolean; prompt: string } = { role: input.role, stepId: input.stepId, ...(input.sessionId ? { inputSessionId: input.sessionId } : {}), ...(input.resetSession ? { resetSession: true } : {}), prompt: input.prompt };
     this.turns.push(record);
     const lostKey = `${input.role}:${input.stepId}`;
     const lost = this.lostQueues.get(lostKey)?.shift();
@@ -535,3 +535,214 @@ test('parseEvaluatorScore accepts a JSON block / score line and fails closed on 
 // A tiny type import keeps the SQLite test honest about the workflow shape at compile time.
 const _typecheck: StepStatus = 'passed';
 void _typecheck;
+
+// =============================================================================================
+// Round 2 (CR PR #83 @ 2f743606) — M1–M5 MUST + S1–S5 SHOULD regressions.
+// =============================================================================================
+
+// ---- M1: parseCheckerVerdict fail-closed ----------------------------------------------------
+test('M1: parseCheckerVerdict is fail-closed (negatives→revise, ambiguity→ok:false, never loose 通过)', () => {
+  assert.deepEqual(parseCheckerVerdict('结论：未通过'), { ok: true, verdict: 'revise' });
+  assert.deepEqual(parseCheckerVerdict('无法通过验收'), { ok: true, verdict: 'revise' });
+  assert.deepEqual(parseCheckerVerdict('没有通过'), { ok: true, verdict: 'revise' });
+  assert.deepEqual(parseCheckerVerdict('通过率不足'), { ok: true, verdict: 'revise' });
+  assert.deepEqual(parseCheckerVerdict('## VERDICT: PASS'), { ok: true, verdict: 'pass' });
+  assert.deepEqual(parseCheckerVerdict('```json\n{"verdict":"CHANGES_REQUESTED"}\n```'), { ok: true, verdict: 'revise' });
+  assert.equal(parseCheckerVerdict('```json\n{"verdict":"MAYBE"}\n```').ok, false);
+  assert.equal(parseCheckerVerdict('## VERDICT: PASS\n## VERDICT: REVISE').ok, false, 'dual conclusion fails closed');
+  assert.equal(parseCheckerVerdict('结论：PASS 但无法通过').ok, false, 'ambiguous single line fails closed');
+  assert.equal(parseCheckerVerdict('这是一段模糊的复审文本').ok, false);
+});
+
+test('M1 e2e: a checker "结论：未通过" bounces (revise), never passes', async (t) => {
+  const dir = roleDir(t, { 'step1.md': 'STEP1_CHECKLIST 说明' });
+  const wf: StepWorkflow = { schemaVersion: 2, steps: [{ id: 's1', title: 'S1', promptTemplate: 'prompts/step1.md', requiredArtifacts: ['out/a'],
+    gates: { script: { checks: ['S1'], maxBounces: 3 }, checklist: { checklistRefs: ['C1'], maxRevisions: 3 }, humanGate: false } }] };
+  const ledger = jsonLedger();
+  const { jobId } = seedStepJob(ledger, wf, { roleDir: dir, cwd: dir });
+  invokeTicket(ledger, 'ticket_open', { originSessionId: ORIGIN, jobId, roleId: 'r', caseId: 'c' });
+  const adapter = new FakeAdapter();
+  adapter.script('s1', [{ passed: true, artifacts: [{ path: 'out/a', digest: 'd', size: 1 }] }, { passed: true, artifacts: [{ path: 'out/a', digest: 'd', size: 1 }] }])
+    .checklist('s1', ['结论：未通过', '## VERDICT: PASS']);
+  await advanceStepJob(ledger, adapter, ORIGIN, jobId);
+  const step = stepOf(ledger, jobId, 's1');
+  assert.equal(step.status, 'passed');
+  assert.equal(step.qaRevisionCount, 1, 'the first “结论：未通过” was treated as REVISE (one checklist bounce)');
+});
+
+// ---- M2: script gate refuses undeclared-execution checks ------------------------------------
+test('M2: a declared non-builtin script check with no runner fails closed; an injected runner executes it', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'p2-m2-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const noRunner = await runDefaultScriptGate({ jobId: 'j', stepId: 's', checks: ['S2_video_duration_and_codec'], cwd: dir, requiredArtifacts: [] });
+  assert.equal(noRunner.passed, false);
+  assert.match(noRunner.error ?? '', /未配置脚本关口执行器.*S2_video_duration_and_codec/);
+  let ran: string[] = [];
+  const withRunner = await runDefaultScriptGate({ jobId: 'j', stepId: 's', checks: ['S2_video_duration_and_codec'], cwd: dir,
+    runner: (checks) => { ran = [...checks]; return { passed: true }; } });
+  assert.equal(withRunner.passed, true);
+  assert.deepEqual(ran, ['S2_video_duration_and_codec']);
+  const builtin = await runDefaultScriptGate({ jobId: 'j', stepId: 's', checks: ['required_artifacts'], cwd: dir, requiredArtifacts: [] });
+  assert.equal(builtin.passed, true, 'built-in-only checks need no runner');
+});
+
+// ---- M3: whole-job terminal notice suppressed per step, emitted exactly once ----------------
+test('M3: multi-step terminal notice is suppressed per step and emitted exactly once on completion', async (t) => {
+  const { gateway } = gatewayFixture(t);
+  const dir = roleDir(t, DIGITAL_HUMAN_PROMPTS);
+  await gateway.reconcile(); // drain the constructor's initial pass before seeding
+  const anyGw = gateway as unknown as { state: { notices: Array<{ notice: { noticeId: string } }> }; fanoutSubscribers: (input: { event?: string }) => void };
+  const terminalFanouts: Array<{ event?: string; status?: string }> = [];
+  const original = anyGw.fanoutSubscribers.bind(gateway);
+  anyGw.fanoutSubscribers = (input) => { if ((input as { event?: string }).event === 'terminal') terminalFanouts.push(input as never); return original(input as never); };
+  const noticeCount = () => anyGw.state.notices.length;
+
+  const { jobId } = seedStepJob(gateway.ledger, digitalHumanWorkflow(), { roleDir: dir, cwd: dir });
+  const adapter = new FakeAdapter();
+  adapter.script('clone_audio', [{ passed: true, artifacts: [{ path: 'audio/cloned.wav', digest: 'd-a', size: 1 }] }])
+    .script('drive_avatar', [{ passed: true, artifacts: [{ path: 'video/avatar_raw.mp4', digest: 'd-v', size: 1 }] }])
+    .script('compose_final', [{ passed: true, artifacts: [{ path: 'output/final.mp4', digest: 'd-f', size: 1 }] }])
+    .checklist('drive_avatar', ['## VERDICT: PASS']).checklist('compose_final', ['## VERDICT: PASS'])
+    .rubric('drive_avatar', ['```json\n{"pass":true,"score":5}\n```']).rubric('compose_final', ['```json\n{"pass":true,"score":5}\n```']);
+  await advanceStepJob(gateway.ledger, adapter, ORIGIN, jobId);
+  assert.equal(stepOf(gateway.ledger, jobId, 'compose_final').status, 'awaiting_approval');
+  assert.equal(noticeCount(), 0, 'no whole-job terminal notice while steps 1..N-1 finished');
+  assert.equal(terminalFanouts.length, 0, 'no terminal subscriber fan-out before completion');
+
+  const bound = candidate(gateway.ledger, jobId, 'compose_final');
+  await decideStepApproval(gateway.ledger, adapter, ORIGIN, jobId, 'compose_final', { action: 'approve', decidedBy: { kind: 'person' }, ...bound });
+  assert.equal(gateway.ledger.get(ORIGIN, jobId).executionStatus, 'completed');
+
+  await gateway.reconcile();
+  assert.equal(noticeCount(), 1, 'exactly one whole-job completed notice');
+  assert.equal(terminalFanouts.filter(item => item.status === 'completed').length, 1, 'exactly one terminal fan-out');
+  await gateway.reconcile();
+  assert.equal(noticeCount(), 1, 'repeated reconcile never duplicates the terminal notice');
+  assert.equal(terminalFanouts.filter(item => item.status === 'completed').length, 1, 'repeated reconcile never re-fans terminal');
+});
+
+// ---- M4: rubric threshold parsed and enforced ----------------------------------------------
+test('M4: rubric threshold parsed; block rubric cannot be overridden by the model self-report', async (t) => {
+  const parsed = stepWorkflowSchema.parse({ schemaVersion: 2, steps: [{ id: 'a', title: 'A', gates: { rubric: { enforcement: 'block', threshold: 0.8 } } }] });
+  assert.equal(parsed.steps[0]!.gates?.rubric?.threshold, 0.8);
+
+  const dir = roleDir(t, { 'step1.md': 'S' });
+  const ledger = jsonLedger();
+  // block + threshold: {pass:true, score:0.1} must be bounced, not passed
+  const wf: StepWorkflow = { schemaVersion: 2, steps: [{ id: 's1', title: 'S1', promptTemplate: 'prompts/step1.md', requiredArtifacts: ['o/a'],
+    gates: { script: { checks: ['S1'], maxBounces: 3 }, rubric: { enforcement: 'block', threshold: 0.8, maxBounces: 3 }, humanGate: false } }] };
+  const { jobId } = seedStepJob(ledger, wf, { roleDir: dir, cwd: dir });
+  const a = new FakeAdapter();
+  a.script('s1', [{ passed: true, artifacts: [{ path: 'o/a', digest: 'd', size: 1 }] }, { passed: true, artifacts: [{ path: 'o/a', digest: 'd', size: 1 }] }])
+    .rubric('s1', ['```json\n{"pass":true,"score":0.1}\n```', '```json\n{"pass":true,"score":0.9}\n```']);
+  await advanceStepJob(ledger, a, ORIGIN, jobId);
+  assert.equal(stepOf(ledger, jobId, 's1').status, 'passed');
+  assert.equal(stepOf(ledger, jobId, 's1').rubricBounceCount, 1, 'score 0.1 < threshold 0.8 was bounced despite pass:true');
+
+  // block without threshold + score-only → gate_error → blocked
+  const wf2: StepWorkflow = { schemaVersion: 2, steps: [{ id: 's1', title: 'S1', promptTemplate: 'prompts/step1.md', requiredArtifacts: ['o/a'],
+    gates: { script: { checks: ['S1'], maxBounces: 3 }, rubric: { enforcement: 'block', maxBounces: 3 }, humanGate: false } }] };
+  const j2 = seedStepJob(ledger, wf2, { roleDir: dir, cwd: dir });
+  const a2 = new FakeAdapter();
+  a2.script('s1', [{ passed: true, artifacts: [{ path: 'o/a', digest: 'd', size: 1 }] }]).rubric('s1', ['```json\n{"score":1}\n```']);
+  await advanceStepJob(ledger, a2, ORIGIN, j2.jobId);
+  assert.equal(stepOf(ledger, j2.jobId, 's1').status, 'blocked');
+  assert.equal(stepOf(ledger, j2.jobId, 's1').blockedReason, 'gate_error');
+});
+
+// ---- M5: same clientRequestId + different stepWorkflow is an idempotency conflict -----------
+test('M5: same clientRequestId with a different stepWorkflow is an idempotency conflict (never silent replay)', async (t) => {
+  const { gateway, dir } = gatewayFixture(t);
+  const wfA: StepWorkflow = { schemaVersion: 2, steps: [{ id: 'a', title: 'A', gates: { humanGate: false } }] };
+  const wfB: StepWorkflow = { schemaVersion: 2, steps: [{ id: 'b', title: 'B', gates: { humanGate: false } }] };
+  // The first submit reaches ledger.prepare (persisting the idempotency key) even if the dispatch to the fake
+  // host later fails, so swallow any dispatch error and assert the SECOND submit conflicts.
+  await gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'legacy:host', clientRequestId: 'req-same', input: { cwd: dir, prompt: 'x', stepWorkflow: wfA } }).catch(() => undefined);
+  await assert.rejects(
+    gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'legacy:host', clientRequestId: 'req-same', input: { cwd: dir, prompt: 'x', stepWorkflow: wfB } }),
+    /clientRequestId conflicts with an existing request/,
+  );
+});
+
+// ---- S1 + S2: reset_session clears the dead backendRunRef and injects ALL prior passed artifacts
+test('S1+S2: reset_session clears backendRunRef and the fresh executor prompt injects all prior passed artifacts', async (t) => {
+  const dir = roleDir(t, { 'step1.md': 'S1', 'step2.md': 'S2' });
+  const wf: StepWorkflow = { schemaVersion: 2, steps: [
+    { id: 's1', title: 'S1', promptTemplate: 'prompts/step1.md', requiredArtifacts: ['o/a'], gates: { script: { checks: ['A'], maxBounces: 3 }, humanGate: false } },
+    { id: 's2', title: 'S2', dependsOn: ['s1'], promptTemplate: 'prompts/step2.md', requiredArtifacts: ['o/b'], gates: { script: { checks: ['B'], maxBounces: 3 }, humanGate: false } },
+  ] };
+  const ledger = jsonLedger();
+  const { jobId } = seedStepJob(ledger, wf, { roleDir: dir, cwd: dir });
+  // Pre-seed a stale executor session with a dead backendRunRef we expect reset to clear.
+  ledger.updateCompanionSession(ORIGIN, jobId, 'executor', { status: 'active', sessionId: 'exec-old', backendRunRef: { contextId: 'ctx-dead', taskId: 't-old' }, resetCount: 0 });
+
+  const adapter = new FakeAdapter();
+  adapter.script('s1', [{ passed: true, artifacts: [{ path: 'o/a', digest: 'dig-A', size: 3 }] }])
+    .lose('executor', 's2', 'session_lost');
+  await advanceStepJob(ledger, adapter, ORIGIN, jobId);
+  assert.equal(stepOf(ledger, jobId, 's2').blockedReason, 'session_lost');
+  assert.equal(ledger.get(ORIGIN, jobId).sessions?.executor?.backendRunRef?.contextId, 'ctx-dead', 'stale context present before reset');
+
+  await recoverBlockedStep(ledger, adapter, ORIGIN, jobId, 's2', { action: 'reset_session', decidedBy: { kind: 'person' }, role: 'executor' });
+  const resetTurn = adapter.turns.filter(turn => turn.role === 'executor' && turn.stepId === 's2').at(-1)!;
+  assert.equal(resetTurn.resetSession, true, 'the new turn is flagged resetSession');
+  assert.equal(resetTurn.inputSessionId, undefined, 'no session id is inherited after a reset');
+  assert.equal(resetTurn.sessionId, 'executor-sess-1', 'the reset opened a brand-new session');
+  assert.match(resetTurn.prompt, /o\/a/, 'the fresh prompt injects the passed step-1 artifact path');
+  assert.match(resetTurn.prompt, /dig-A/, 'and its digest');
+  const after = ledger.get(ORIGIN, jobId);
+  assert.equal(after.sessions?.executor?.resetCount, 1);
+  assert.notEqual(after.sessions?.executor?.sessionId, 'exec-old', 'a brand-new session replaced the dead one');
+  assert.equal(after.sessions?.executor?.backendRunRef, undefined, 'the dead backendRunRef was cleared');
+});
+
+// ---- S3: /invoke rejects a self-declared decidedBy.via -------------------------------------
+test('S3: /invoke step_decide / step_recover reject a self-declared decidedBy.via', async (t) => {
+  const { gateway } = gatewayFixture(t);
+  const forbidden = (error: unknown) => /forbidden/i.test(((error as { code?: string }).code ?? '') + ' ' + (error as Error).message);
+  await assert.rejects(gateway.invoke('step_decide', { originSessionId: ORIGIN, jobId: 'j', stepId: 's', decision: 'approve', decidedBy: { kind: 'coach', agent: 'a', via: 'page' } }), forbidden);
+  await assert.rejects(gateway.invoke('step_recover', { originSessionId: ORIGIN, jobId: 'j', stepId: 's', action: 'retry', decidedBy: { kind: 'coach', agent: 'a', via: 'relay' } }), forbidden);
+});
+
+// ---- S4: ticket_checks / ticket_review reject a locked step --------------------------------
+test('S4: ticket_checks / ticket_review reject a locked (not-yet-unlocked) step', () => {
+  const ledger = jsonLedger();
+  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 't' }, input: {},
+    stepDefinitions: [{ stepId: 's1', title: 'S1', gates: { humanGate: false } }, { stepId: 's2', title: 'S2', dependsOn: ['s1'], gates: { humanGate: false } }] });
+  const jobId = prepared.job.jobId;
+  invokeTicket(ledger, 'ticket_open', { originSessionId: ORIGIN, jobId, roleId: 'r', caseId: 'c' });
+  const forbidden = (error: unknown) => error instanceof Error && /locked|尚未解锁/.test(error.message) && /forbidden/i.test((error as { code?: string }).code ?? (error as { code?: string }).code ?? '');
+  assert.throws(() => invokeTicket(ledger, 'ticket_checks', { originSessionId: ORIGIN, jobId, results: [], stepId: 's2' }), forbidden);
+  assert.throws(() => invokeTicket(ledger, 'ticket_review', { originSessionId: ORIGIN, jobId, stepId: 's2', review: { verdict: 'pass', summary: 'ok', scores: {}, issues: [] } }), forbidden);
+  // the current running step s1 is allowed
+  assert.equal(invokeTicket(ledger, 'ticket_checks', { originSessionId: ORIGIN, jobId, results: [], stepId: 's1' }).roleId, 'r');
+});
+
+// ---- S5: re-entrancy lock is per JobLedger instance (same sourceId on restart must not block)
+test('S5: two distinct JobLedger instances (same sourceId) do not share the advancement lock', async (t) => {
+  const dir = roleDir(t, { 'step1.md': 'S' });
+  const wf: StepWorkflow = { schemaVersion: 2, steps: [{ id: 's1', title: 'S1', promptTemplate: 'prompts/step1.md', requiredArtifacts: ['o/a'],
+    gates: { script: { checks: ['S1'], maxBounces: 3 }, humanGate: false } }] };
+  const l1 = jsonLedger();
+  const { jobId } = seedStepJob(l1, wf, { roleDir: dir, cwd: dir });
+  const l2 = new JobLedger(l1.snapshot(), () => { /* independent in-memory ledger with the SAME sourceId */ });
+  assert.equal(l1.sourceId, l2.sourceId);
+
+  let release!: (result: StepRoleTurnResult) => void;
+  const blocking: StepDriverAdapter = {
+    async runRoleTurn() { return new Promise<StepRoleTurnResult>(resolve => { release = resolve; }); },
+    async runScriptGate() { return { passed: true, artifacts: [] }; },
+  };
+  const normal = new FakeAdapter().script('s1', [{ passed: true, artifacts: [{ path: 'o/a', digest: 'd', size: 1 }] }]);
+
+  const p1 = advanceStepJob(l1, blocking, ORIGIN, jobId); // stuck in the executor turn
+  const raced = await Promise.race([
+    advanceStepJob(l2, normal, ORIGIN, jobId).then(() => 'done'),
+    new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 1500)),
+  ]);
+  assert.equal(raced, 'done', 'the second ledger advanced independently (not blocked by the first)');
+  // release and finish the first so nothing dangles
+  release({ status: 'completed', sessionId: 'exec-1', outputText: 'ok' });
+  await p1;
+  assert.equal(l1.get(ORIGIN, jobId).executionStatus, 'completed');
+  assert.equal(l2.get(ORIGIN, jobId).executionStatus, 'completed');
+});
