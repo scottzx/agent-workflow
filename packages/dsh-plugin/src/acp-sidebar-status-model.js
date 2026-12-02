@@ -30,6 +30,11 @@ const ENGINE_CATALOG = {
   kimi: { id: 'kimi', label: 'Kimi' },
   qwen: { id: 'qwen', label: 'Qwen' },
   grok: { id: 'grok', label: 'Grok' },
+  copilot: { id: 'copilot', label: 'Copilot' },
+  trae: { id: 'trae', label: 'Trae' },
+  kiro: { id: 'kiro', label: 'Kiro' },
+  openclaw: { id: 'openclaw', label: 'OpenClaw' },
+  codebuddy: { id: 'codebuddy', label: 'CodeBuddy' },
   deepseek: { id: 'deepseek', label: 'DeepSeek' },
   acp: { id: 'acp', label: 'ACP' },
 };
@@ -44,8 +49,15 @@ const ENGINE_PATTERNS = [
   [/^(?:kimi|moonshot)(?:$|[^a-z])/, 'kimi'],
   [/^qwen(?:$|[^a-z])/, 'qwen'],
   [/^grok(?:$|[^a-z])/, 'grok'],
+  [/^(?:copilot|github-?copilot)(?:$|[^a-z])/, 'copilot'],
+  [/^trae(?:$|[^a-z])/, 'trae'],
+  [/^kiro(?:$|[^a-z])/, 'kiro'],
+  [/^openclaw(?:$|[^a-z])/, 'openclaw'],
+  [/^codebuddy(?:$|[^a-z])/, 'codebuddy'],
   [/^deepseek(?:$|[^a-z])/, 'deepseek'],
 ];
+
+const NATIVE_DEEPSEEK_PRESETS = new Set(['standard', 'minimal', 'ptc', 'cordis']);
 
 /**
  * Resolve a DSH `agentPreset` string into a normalized engine descriptor (`{ id, label, isAcp }`).
@@ -57,7 +69,7 @@ export function resolveSessionEngine(agentPreset) {
   const raw = typeof agentPreset === 'string' ? agentPreset.trim().toLowerCase() : '';
   const isAcp = raw.startsWith('oneagents-acp-');
   const slug = isAcp ? raw.slice('oneagents-acp-'.length) : raw;
-  if (!slug || slug === 'standard' || slug === 'minimal' || slug === 'ptc' || slug.startsWith('dsh-superagent')) {
+  if (!slug || NATIVE_DEEPSEEK_PRESETS.has(slug) || slug.startsWith('dsh-superagent')) {
     return { ...ENGINE_CATALOG.deepseek, isAcp: false };
   }
   for (const [pattern, engineId] of ENGINE_PATTERNS) {
@@ -275,6 +287,8 @@ export function createAcpSidebarStatusController(ctx, a2aVisibility, options = {
       engine,
       agentPreset: preset,
       mainRunning: Boolean(summary?.running),
+      blank: Boolean(summary?.blank),
+      archived: Boolean(summary?.archived || summary?.archivedAt != null),
       isSelected,
       a2aPendingCount: counts.a2aPendingCount,
       a2aWorkingCount: counts.a2aWorkingCount,
@@ -297,6 +311,13 @@ export function createAcpSidebarStatusController(ctx, a2aVisibility, options = {
       emit();
     })
     : undefined;
+  const unsubReset = typeof ctx?.on === 'function'
+    ? ctx.on('connection/reset', () => {
+      if (disposed) return;
+      localSelectedPresets.clear();
+      reconcile();
+    })
+    : undefined;
 
   const onVisibilityChange = () => {
     if (typeof document !== 'undefined' && !document.hidden) reconcile();
@@ -307,13 +328,16 @@ export function createAcpSidebarStatusController(ctx, a2aVisibility, options = {
 
   reconcile();
 
+  const getVersion = () => version;
+  const subscribe = listener => {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  };
+
   return {
-    getVersion: () => version,
+    getVersion,
     getSessionFacts,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => { listeners.delete(listener); };
-    },
+    subscribe,
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -323,6 +347,7 @@ export function createAcpSidebarStatusController(ctx, a2aVisibility, options = {
       try { if (typeof unsubList === 'function') unsubList(); } catch { /* Ignore cleanup failure. */ }
       try { if (typeof unsubA2A === 'function') unsubA2A(); } catch { /* Ignore cleanup failure. */ }
       try { if (typeof unsubPreset === 'function') unsubPreset(); } catch { /* Ignore cleanup failure. */ }
+      try { if (typeof unsubReset === 'function') unsubReset(); } catch { /* Ignore cleanup failure. */ }
       listeners.clear();
       hadActiveChildren.clear();
       unseenCompleted.clear();

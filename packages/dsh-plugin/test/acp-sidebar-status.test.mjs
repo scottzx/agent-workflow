@@ -290,11 +290,18 @@ test('resolveSessionEngine recognizes mainstream ACP engines, multi-account alia
   assert.deepEqual(resolveSessionEngine('oneagents-acp-kimi'), { id: 'kimi', label: 'Kimi', isAcp: true });
   assert.deepEqual(resolveSessionEngine('oneagents-acp-qwen'), { id: 'qwen', label: 'Qwen', isAcp: true });
   assert.deepEqual(resolveSessionEngine('oneagents-acp-grok'), { id: 'grok', label: 'Grok', isAcp: true });
+  assert.deepEqual(resolveSessionEngine('oneagents-acp-copilot'), { id: 'copilot', label: 'Copilot', isAcp: true });
+  assert.deepEqual(resolveSessionEngine('oneagents-acp-github-copilot'), { id: 'copilot', label: 'Copilot', isAcp: true });
+  assert.deepEqual(resolveSessionEngine('oneagents-acp-trae'), { id: 'trae', label: 'Trae', isAcp: true });
+  assert.deepEqual(resolveSessionEngine('oneagents-acp-kiro'), { id: 'kiro', label: 'Kiro', isAcp: true });
+  assert.deepEqual(resolveSessionEngine('oneagents-acp-openclaw'), { id: 'openclaw', label: 'OpenClaw', isAcp: true });
+  assert.deepEqual(resolveSessionEngine('oneagents-acp-codebuddy'), { id: 'codebuddy', label: 'CodeBuddy', isAcp: true });
   assert.deepEqual(resolveSessionEngine('oneagents-acp-custom-agent'), { id: 'acp', label: 'ACP', isAcp: true });
 
   // Native DSH presets & empty/null default to DeepSeek
   assert.deepEqual(resolveSessionEngine('standard'), { id: 'deepseek', label: 'DeepSeek', isAcp: false });
   assert.deepEqual(resolveSessionEngine('minimal'), { id: 'deepseek', label: 'DeepSeek', isAcp: false });
+  assert.deepEqual(resolveSessionEngine('cordis'), { id: 'deepseek', label: 'DeepSeek', isAcp: false });
   assert.deepEqual(resolveSessionEngine('dsh-superagent-superagent'), { id: 'deepseek', label: 'DeepSeek', isAcp: false });
   assert.deepEqual(resolveSessionEngine(null), { id: 'deepseek', label: 'DeepSeek', isAcp: false });
   assert.deepEqual(resolveSessionEngine(undefined), { id: 'deepseek', label: 'DeepSeek', isAcp: false });
@@ -349,12 +356,19 @@ test('createAcpSidebarStatusController tracks A2A/subagent child completion -> u
   });
 
   let presetHandler;
+  let resetHandler;
   const ctx = {
+    on: (ev, fn) => {
+      if (ev === 'connection/reset') resetHandler = fn;
+      return () => { if (ev === 'connection/reset') resetHandler = undefined; };
+    },
     sessions: { list: listStore, binding: () => undefined },
     remote: { $on: (_ev, fn) => { presetHandler = fn; return () => { presetHandler = undefined; }; } },
   };
 
   const controller = createAcpSidebarStatusController(ctx, a2aStore);
+  assert.strictEqual(controller.subscribe, controller.subscribe);
+  assert.strictEqual(controller.getVersion, controller.getVersion);
 
   // Initially: main stopped, A2A child running -> children_running (blue), engine Antigravity.
   let facts = controller.getSessionFacts('s-agy');
@@ -406,10 +420,15 @@ test('createAcpSidebarStatusController tracks A2A/subagent child completion -> u
   presetHandler('s-other', 'oneagents-acp-claude');
   assert.equal(controller.getSessionFacts('s-other').engine.id, 'claude');
 
+  // connection/reset clears stale local preset cache so session falls back to server projection (`standard` -> DeepSeek).
+  resetHandler();
+  assert.equal(controller.getSessionFacts('s-other').engine.id, 'deepseek');
+
   controller.dispose();
   assert.equal(listStore._listeners.size, 0, 'dispose cleans up sessions.list subscription');
   assert.equal(a2aStore._listeners.size, 0, 'dispose cleans up a2a visibility subscription');
   assert.equal(presetHandler, undefined, 'dispose cleans up agent-preset/selected listener');
+  assert.equal(resetHandler, undefined, 'dispose cleans up connection/reset listener');
 });
 
 test('inspectRowSlot distinguishes archived blank slots, leading icons, and native warning/done/ongoing dots', () => {
@@ -457,16 +476,17 @@ test('inspectRowSlot distinguishes archived blank slots, leading icons, and nati
   });
 });
 
-test('bundled client mounts sidebar.session.row.{leading,trailing,hover}, preserves native loading when main runs, and overrides non-running dots with colored ACP icons', async () => {
+test('bundled client renders authentic agent brand icons with bottom-right status corner dots, preserves native loading, and respects accessibility & blank/archived suppression', async () => {
   // Note: loads freshly built `dist/client.js` (run `pnpm --filter @1agents/dsh-acp build` before `test:only`).
   const bundlePath = new URL(process.env.ACP_CLIENT_BUNDLE ?? '../dist/client.js', import.meta.url);
   const hooks = hookRenderer();
   const fakeDom = createFakeDom();
   const slots = new Map();
   const cleanups = [];
+  const subscribeRefs = [];
 
   const sessionList = createSnapshotStore({
-    ids: ['s-claude', 's-archived'],
+    ids: ['s-claude', 's-agy', 's-agy-2', 's-codex', 's-deepseek', 's-blank', 's-archived'],
     byId: {
       's-claude': {
         id: 's-claude',
@@ -475,9 +495,46 @@ test('bundled client mounts sidebar.session.row.{leading,trailing,hover}, preser
         retainedBy: {},
         projectionValues: { agentPreset: 'oneagents-acp-claude' },
       },
+      's-agy': {
+        id: 's-agy',
+        title: 'Research',
+        running: false,
+        retainedBy: {},
+        projectionValues: { agentPreset: 'oneagents-acp-agy2' },
+      },
+      's-agy-2': {
+        id: 's-agy-2',
+        title: 'Research 2',
+        running: false,
+        retainedBy: {},
+        projectionValues: { agentPreset: 'oneagents-acp-antigravity' },
+      },
+      's-codex': {
+        id: 's-codex',
+        title: 'Codex review',
+        running: false,
+        retainedBy: {},
+        projectionValues: { agentPreset: 'oneagents-acp-codex' },
+      },
+      's-deepseek': {
+        id: 's-deepseek',
+        title: 'Native session',
+        running: false,
+        retainedBy: {},
+        projectionValues: { agentPreset: 'standard' },
+      },
+      's-blank': {
+        id: 's-blank',
+        title: '',
+        blank: true,
+        running: false,
+        retainedBy: {},
+        projectionValues: { agentPreset: 'oneagents-acp-claude' },
+      },
       's-archived': {
         id: 's-archived',
         title: 'Old archived',
+        archived: true,
         running: false,
         retainedBy: {},
         projectionValues: { agentPreset: 'oneagents-acp-codex' },
@@ -526,7 +583,10 @@ test('bundled client mounts sidebar.session.row.{leading,trailing,hover}, preser
                 useEffect: hooks.hooks.useEffect,
                 useLayoutEffect: hooks.hooks.useLayoutEffect,
                 useRef: hooks.hooks.useRef,
-                useSyncExternalStore: hooks.hooks.useSyncExternalStore,
+                useSyncExternalStore: (sub, snap) => {
+                  subscribeRefs.push(sub);
+                  return hooks.hooks.useSyncExternalStore(sub, snap);
+                },
               };
             }
             if (id === 'react-dom') {
@@ -596,15 +656,55 @@ test('bundled client mounts sidebar.session.row.{leading,trailing,hover}, preser
 
   const Leading = slots.get(`sidebar.session.row.leading:${ACP_ROW_LEADING_ID}`).component;
   const Bridge = slots.get(`sidebar.session.row.trailing:${ACP_ROW_BRIDGE_ID}`).component;
+  const Hover = slots.get(`sidebar.session.row.hover:${ACP_ROW_HOVER_ID}`).component;
 
-  // 1. Leading slot renders blue Claude icon when main stopped & A2A child is running.
+  // Verify injected CSS narrows override selector to `[data-state]` (preserving `.visuallyHidden`)
+  // and styles the bottom-right `.oacp-row-status-dot` without whole-icon color tinting.
+  const injectedStyles = fakeDom.document.head.children.map(el => el.textContent).join('\n');
+  assert.match(injectedStyles, /\[data-oneagents-acp-override\]\s*>\s*\[data-state\]/);
+  assert.doesNotMatch(injectedStyles, /:not\(\[data-oneagents-acp-icon\]\)/);
+  assert.match(injectedStyles, /\.oacp-row-status-dot\[data-acp-status-dot="warning"\]/);
+  assert.match(injectedStyles, /\.oacp-row-status-dot\[data-acp-status-dot="completed"\]/);
+
+  // 1. Leading slot renders authentic Claude brand SVG (#D97757) + bottom-right blue corner dot when A2A child runs.
   let leadTree = hooks.render(Leading, { sessionId: 's-claude' }, 'lead');
   const leadBadge = findNodes(leadTree, n => n.props?.['data-oneagents-acp-icon'] !== undefined)[0];
   assert.equal(leadBadge.props['data-acp-engine'], 'claude');
   assert.equal(leadBadge.props['data-acp-state'], 'children_running');
+  assert.equal(findNodes(leadBadge, n => n.type === 'path' && n.props?.fill === '#D97757').length, 1);
+  assert.equal(findNodes(leadBadge, n => n.props?.['data-acp-status-dot'] === 'children_running').length, 1);
+
+  // Re-rendering Leading keeps the exact same `subscribe` function identity for useSyncExternalStore.
+  subscribeRefs.length = 0;
+  hooks.render(Leading, { sessionId: 's-claude' }, 'lead');
+  hooks.render(Leading, { sessionId: 's-claude' }, 'lead');
+  assert.equal(subscribeRefs.length, 2);
+  assert.strictEqual(subscribeRefs[0], subscribeRefs[1], 'useSyncExternalStore subscribe reference stays stable');
+
+  // Idle rows render their authentic brand SVG with NO bottom-right status dot!
+  const dsTree = hooks.render(Leading, { sessionId: 's-deepseek' }, 'lead-ds');
+  assert.equal(findNodes(dsTree, n => n.type === 'path' && n.props?.fill === '#4D6BFE').length, 1);
+  assert.equal(findNodes(dsTree, n => n.props?.['data-acp-status-dot'] !== undefined).length, 0, 'idle session shows clean icon without corner dot');
+
+  const codexTree = hooks.render(Leading, { sessionId: 's-codex' }, 'lead-codex');
+  assert.equal(findNodes(codexTree, n => n.type === 'path' && n.props?.fill === 'currentColor').length, 1);
+  assert.equal(findNodes(codexTree, n => n.props?.['data-acp-status-dot'] !== undefined).length, 0);
+
+  // Multiple Antigravity rows allocate distinct gradient IDs so hiding one row never breaks another's SVG fill.
+  const agyTree1 = hooks.render(Leading, { sessionId: 's-agy' }, 'lead-agy-1');
+  const agyTree2 = hooks.render(Leading, { sessionId: 's-agy-2' }, 'lead-agy-2');
+  const agyGrad1 = findNodes(agyTree1, n => n.type === 'linearGradient')[0]?.props?.id;
+  const agyGrad2 = findNodes(agyTree2, n => n.type === 'linearGradient')[0]?.props?.id;
+  assert.ok(agyGrad1 && agyGrad2 && agyGrad1 !== agyGrad2, 'gradient IDs are unique per rendered icon');
+
+  // Hover card suppresses blank & archived rows while rendering engine + status for active rows.
+  assert.equal(hooks.render(Hover, { sessionId: 's-blank' }, 'hover-blank'), null);
+  assert.equal(hooks.render(Hover, { sessionId: 's-archived' }, 'hover-archived'), null);
+  const hoverClaude = hooks.render(Hover, { sessionId: 's-claude' }, 'hover-claude');
+  assert.equal(findNodes(hoverClaude, n => n.props?.['data-acp-status-dot'] === 'children_running').length, 1);
 
   // 2. Build a real DSH row DOM (`[role="treeitem"] > .slot + .trailing`) where DSH put premature `done` dot
-  //    while A2A child is still running -> Bridge overrides `.slot` and portals BLUE Claude icon!
+  //    while A2A child is still running -> Bridge overrides `.slot` and portals Claude brand icon + BLUE corner dot!
   const rowEl = fakeDom.makeEl('div');
   rowEl.setAttribute('role', 'treeitem');
   const slotEl = fakeDom.makeEl('span');
@@ -629,6 +729,7 @@ test('bundled client mounts sidebar.session.row.{leading,trailing,hover}, preser
   assert.equal(portals.length, 1);
   assert.strictEqual(portals[0].container, slotEl);
   assert.equal(findNodes(portals[0], n => n.props?.['data-acp-state'] === 'children_running').length, 1);
+  assert.equal(findNodes(portals[0], n => n.props?.['data-acp-status-dot'] === 'children_running').length, 1);
 
   // 3. When main session starts running (`running: true`, no warning) -> Bridge drops override so DSH native loading spinner shows!
   sessionList.set({
@@ -642,13 +743,14 @@ test('bundled client mounts sidebar.session.row.{leading,trailing,hover}, preser
   assert.equal(slotEl.getAttribute('data-oneagents-acp-override'), null, 'main running preserves DSH native loading spinner');
   assert.equal(findNodes(bridgeTree, n => n.__portal === true).length, 0);
 
-  // 4. Native warning (`data-state="warning"`) arrives while main is running -> MutationObserver fires -> Bridge overrides with ORANGE Claude icon!
+  // 4. Native warning (`data-state="warning"`) arrives while main is running -> MutationObserver fires -> Bridge overrides with Claude brand icon + ORANGE corner dot!
   doneDot.setAttribute('data-state', 'warning');
   bridgeTree = hooks.render(Bridge, { sessionId: 's-claude' }, 'bridge');
   assert.equal(slotEl.getAttribute('data-oneagents-acp-override'), '', 'warning outranks main running');
   portals = findNodes(bridgeTree, n => n.__portal === true);
   assert.equal(portals.length, 1);
   assert.equal(findNodes(portals[0], n => n.props?.['data-acp-state'] === 'warning').length, 1);
+  assert.equal(findNodes(portals[0], n => n.props?.['data-acp-status-dot'] === 'warning').length, 1);
 
   // 5. Archived row (empty `.slot` with neither native dot nor leading icon) -> Bridge stays completely dormant!
   const archRow = fakeDom.makeEl('div');
