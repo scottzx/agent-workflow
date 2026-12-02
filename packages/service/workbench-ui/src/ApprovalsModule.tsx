@@ -52,6 +52,7 @@ export function ApprovalsModule({
     const [busy, setBusy] = useState(false);
     const [detail, setDetail] = useState<AcpTaskDetail | null>(null);
     const [note, setNote] = useState('');
+    const [confirmCancel, setConfirmCancel] = useState(false);
     const [shown, setShown] = useState(20);
     const [showDetail, setShowDetail] = useState(false);
     const now = Date.now();
@@ -69,6 +70,11 @@ export function ApprovalsModule({
         setShown(20);
     }, [kind, channel]);
 
+    // Selecting a different approval leaves any half-armed "abort whole job" confirmation behind.
+    useEffect(() => {
+        setConfirmCancel(false);
+    }, [selected?.id]);
+
     useEffect(() => {
         if (!selected || (selected.kind !== 'review' && selected.kind !== 'proposal')) {
             setDetail(null);
@@ -85,6 +91,7 @@ export function ApprovalsModule({
         setError('');
         setNotice('');
         setNote('');
+        setConfirmCancel(false);
         rememberSeen(approvalKey(item));
         onViewed();
     };
@@ -92,6 +99,7 @@ export function ApprovalsModule({
     const finish = (message: string) => {
         setNotice(message);
         setError('');
+        setConfirmCancel(false);
         const rest = queue.filter(item => item.id !== selected?.id);
         setSelectedId(rest[0]?.id);
         onReload();
@@ -171,7 +179,7 @@ export function ApprovalsModule({
                 ...(decision === 'approve' ? { resultRevision: gate.resultRevision, resultDigest: gate.resultDigest } : {}),
                 ...(note.trim() ? { note: note.trim() } : {}),
             });
-            finish(decision === 'approve' ? text('已批准放行。', 'Approved.') : decision === 'cancel' ? text('已中止。', 'Canceled.') : text('已退修。', 'Changes requested.'));
+            finish(decision === 'approve' ? text('已批准放行。', 'Approved.') : decision === 'cancel' ? text('已中止整单。', 'Whole job aborted.') : text('已退修。', 'Changes requested.'));
         } catch (err) { fail(err); }
         finally { setBusy(false); }
     };
@@ -359,7 +367,14 @@ export function ApprovalsModule({
                                                         disabled={busy || !canResetBlockedSession(selected.stepGate)}
                                                         title={canResetBlockedSession(selected.stepGate) ? text('仅重置断连的伴生会话', 'Reopen only the disconnected companion session') : text('仅当阻塞原因为「会话断连」且已记录断连会话时才可重开', 'Only available for a lost companion session')}
                                                         onClick={() => void recoverStep('reset_session')}>{text('批准仅重开断连会话（仅 session_lost）', 'Reopen the lost session only (session_lost)')}</button>
-                                                    <button type="button" class="acp-button" disabled={busy} onClick={() => void decideStep('cancel')}>{text('中止', 'Cancel')}</button>
+                                                    {!confirmCancel ? (
+                                                        <button type="button" class="acp-button" disabled={busy} onClick={() => setConfirmCancel(true)}>{text('中止整单', 'Abort whole job')}</button>
+                                                    ) : (
+                                                        <Fragment>
+                                                            <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => void decideStep('cancel')}>{text('确认中止整单', 'Confirm abort')}</button>
+                                                            <button type="button" class="acp-link" disabled={busy} onClick={() => setConfirmCancel(false)}>{text('取消', 'Cancel')}</button>
+                                                        </Fragment>
+                                                    )}
                                                     <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => onOpenTask(selected.jobId)}>{text('前往任务详情接管放行', 'Take over in task details')}</button>
                                                 </div>
                                                 {!canResetBlockedSession(selected.stepGate) && (
@@ -377,7 +392,14 @@ export function ApprovalsModule({
                                                 <div class="acp-review-buttons acp-sticky-actions">
                                                     <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => void decideStep('approve')}>{text('批准放行', 'Approve')}</button>
                                                     <button type="button" class="acp-button" disabled={busy || !note.trim()} onClick={() => void decideStep('request_changes')}>{text('退修', 'Request changes')}</button>
-                                                    <button type="button" class="acp-button" disabled={busy} onClick={() => void decideStep('cancel')}>{text('中止', 'Cancel')}</button>
+                                                    {!confirmCancel ? (
+                                                        <button type="button" class="acp-button" disabled={busy} onClick={() => setConfirmCancel(true)}>{text('中止整单', 'Abort whole job')}</button>
+                                                    ) : (
+                                                        <Fragment>
+                                                            <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => void decideStep('cancel')}>{text('确认中止整单', 'Confirm abort')}</button>
+                                                            <button type="button" class="acp-link" disabled={busy} onClick={() => setConfirmCancel(false)}>{text('取消', 'Cancel')}</button>
+                                                        </Fragment>
+                                                    )}
                                                 </div>
                                             </div>
                                         </Fragment>

@@ -85,9 +85,10 @@ function CompanionSessions({ sessions }: { sessions?: Partial<Record<AcpCompanio
             {ROLE_ORDER.map(role => {
                 const slot = sessions?.[role];
                 const usage = slot?.usage;
-                // A companion slot may carry the frozen target snapshot (targetName) and/or the backend run's
-                // remote. Show whichever is present, and degrade quietly when the ledger recorded neither.
-                const routeTarget = slot?.targetSnapshot?.targetName ?? slot?.backendRunRef?.remote;
+                // Route/label from real ledger fields only: the backend run (provider / remote) when present,
+                // otherwise the frozen target snapshot's targetId or roleId. No fabricated display field.
+                const runParts = [slot?.backendRunRef?.provider, slot?.backendRunRef?.remote].filter((part): part is string => Boolean(part));
+                const routeTarget = runParts.length ? runParts.join(' / ') : (slot?.targetSnapshot?.targetId ?? slot?.targetSnapshot?.roleId);
                 return (
                     <div class={`acp-companion-card${slot ? ` is-${slot.status}` : ''}`} key={role}>
                         <div class="acp-companion-head">
@@ -128,6 +129,7 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
     const [notice, setNotice] = useState('');
     const [note, setNote] = useState('');
     const [confirmRollback, setConfirmRollback] = useState(false);
+    const [confirmCancel, setConfirmCancel] = useState(false);
     const [takeoverRevision, setTakeoverRevision] = useState('');
     const [takeoverDigest, setTakeoverDigest] = useState('');
     const [takeoverPath, setTakeoverPath] = useState('');
@@ -140,7 +142,7 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
         try {
             await action();
             setNotice(message);
-            setNote(''); setConfirmRollback(false);
+            setNote(''); setConfirmRollback(false); setConfirmCancel(false);
             // Stay busy until the reload settles, so a second click cannot race the stale pre-decision
             // state and bounce off a 409 while the refreshed detail is still in flight.
             await onReload();
@@ -165,7 +167,7 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                     const icon = STATUS_ICON[step.status] ?? '•';
                     return (
                         <li key={step.stepId} class={`acp-step-chip acp-step-${step.status}${step.stepId === selected.stepId ? ' is-selected' : ''}`}>
-                            <button type="button" class="acp-step-chip-btn" onClick={() => { setSelectedId(step.stepId); setError(''); setNotice(''); }}>
+                            <button type="button" class="acp-step-chip-btn" onClick={() => { setSelectedId(step.stepId); setError(''); setNotice(''); setConfirmCancel(false); setConfirmRollback(false); }}>
                                 <span class="acp-step-number">{index + 1}</span>
                                 <span class="acp-step-title">{step.title}</span>
                                 <span class="acp-step-status">{icon} {stepStatusLabel(step.status, language)}</span>
@@ -225,10 +227,19 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                                 onClick={() => void run(() => acpTaskService.decideWorkbenchStep(detail.jobId, selected.stepId, { decision: 'request_changes', note: note.trim() }), text('已退修。', 'Changes requested.'))}>
                                 {text('退修', 'Request changes')}
                             </button>
-                            <button type="button" class="acp-button" disabled={busy}
-                                onClick={() => void run(() => acpTaskService.decideWorkbenchStep(detail.jobId, selected.stepId, { decision: 'cancel', ...(note.trim() ? { note: note.trim() } : {}) }), text('已中止。', 'Canceled.'))}>
-                                {text('中止', 'Cancel')}
-                            </button>
+                            {!confirmCancel ? (
+                                <button type="button" class="acp-button" disabled={busy} onClick={() => setConfirmCancel(true)}>
+                                    {text('中止整单', 'Abort whole job')}
+                                </button>
+                            ) : (
+                                <Fragment>
+                                    <button type="button" class="acp-button acp-primary" disabled={busy}
+                                        onClick={() => void run(() => acpTaskService.decideWorkbenchStep(detail.jobId, selected.stepId, { decision: 'cancel', ...(note.trim() ? { note: note.trim() } : {}) }), text('已中止整单。', 'Whole job aborted.'))}>
+                                        {text('确认中止整单', 'Confirm abort')}
+                                    </button>
+                                    <button type="button" class="acp-link" disabled={busy} onClick={() => setConfirmCancel(false)}>{text('取消', 'Cancel')}</button>
+                                </Fragment>
+                            )}
                         </div>
                     </div>
                 )}
@@ -246,10 +257,19 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                                 onClick={() => void run(() => acpTaskService.recoverWorkbenchStep(detail.jobId, selected.stepId, buildResetSessionRequest(selected, note)), text('已批准仅重开断连会话。', 'Reopened the lost session only.'))}>
                                 {text('批准仅重开断连会话', 'Reopen the lost session only')}
                             </button>
-                            <button type="button" class="acp-button" disabled={busy}
-                                onClick={() => void run(() => acpTaskService.decideWorkbenchStep(detail.jobId, selected.stepId, { decision: 'cancel', ...(note.trim() ? { note: note.trim() } : {}) }), text('已中止。', 'Canceled.'))}>
-                                {text('中止', 'Cancel')}
-                            </button>
+                            {!confirmCancel ? (
+                                <button type="button" class="acp-button" disabled={busy} onClick={() => setConfirmCancel(true)}>
+                                    {text('中止整单', 'Abort whole job')}
+                                </button>
+                            ) : (
+                                <Fragment>
+                                    <button type="button" class="acp-button acp-primary" disabled={busy}
+                                        onClick={() => void run(() => acpTaskService.decideWorkbenchStep(detail.jobId, selected.stepId, { decision: 'cancel', ...(note.trim() ? { note: note.trim() } : {}) }), text('已中止整单。', 'Whole job aborted.'))}>
+                                        {text('确认中止整单', 'Confirm abort')}
+                                    </button>
+                                    <button type="button" class="acp-link" disabled={busy} onClick={() => setConfirmCancel(false)}>{text('取消', 'Cancel')}</button>
+                                </Fragment>
+                            )}
                         </div>
                         <p class="acp-muted">
                             {canReset

@@ -515,12 +515,12 @@ export function AcpTaskDetailPanel({
                             <TaskOverview
                                 detail={detail}
                                 onReview={id => selectReview(id)}
-                                onReload={() => void load()}
+                                onReload={() => load()}
                                 onOpenFile={openFile}
                             />
                         )}
                         {tab === 'progress' && (
-                            <TaskProgress detail={detail} onReview={id => selectReview(id)} onReload={() => void load()} full={full} />
+                            <TaskProgress detail={detail} onReview={id => selectReview(id)} onReload={() => load()} full={full} />
                         )}
                         {tab === 'review' && (
                             <Fragment>
@@ -731,7 +731,7 @@ function TaskOverview({
 }: {
     detail: AcpTaskDetail;
     onReview: (id: string) => void;
-    onReload: () => void;
+    onReload: () => void | Promise<void>;
     onOpenFile: (path: string) => void;
 }) {
     const current = detail.attempts.find(attempt => attempt.attemptId === detail.currentAttemptId);

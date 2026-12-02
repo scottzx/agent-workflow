@@ -170,12 +170,17 @@ export interface AcpCompanionBackendRunRef {
     [key: string]: unknown;
 }
 
+/** Mirrors the real `LedgerTargetSnapshot` (`ledger.ts`): a frozen copy of the resolved target, not a
+ *  display alias. It has no `targetName`/`targetKind` field — route/label facts come from `targetId`,
+ *  `roleId`, `provider` and (for the run) `backendRunRef`. */
 export interface AcpCompanionTargetSnapshot {
     targetId?: string;
-    targetName?: string;
-    targetKind?: string;
-    roleId?: string;
+    configVersion?: number;
+    targetConfigVersion?: number;
+    connectionId?: string;
+    connectionVersion?: number;
     provider?: string;
+    roleId?: string;
     [key: string]: unknown;
 }
 
