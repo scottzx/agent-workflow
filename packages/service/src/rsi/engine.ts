@@ -59,7 +59,7 @@ const sessionSlotSchema = z.object({
 const stepGatesSchema = z.object({
   script: z.object({ checks: z.array(z.string().min(1)).optional(), maxBounces: z.number().int().nonnegative().optional() }).strict().nullable().optional(),
   checklist: z.object({ checklistRefs: z.array(z.string().min(1)).optional(), maxRevisions: z.number().int().nonnegative().optional() }).strict().nullable().optional(),
-  rubric: z.object({ dimensions: z.array(z.string().min(1)).optional(), enforcement: z.enum(['observe', 'block']).optional(), maxBounces: z.number().int().nonnegative().optional() }).strict().nullable().optional(),
+  rubric: z.object({ dimensions: z.array(z.string().min(1)).optional(), enforcement: z.enum(['observe', 'block']).optional(), maxBounces: z.number().int().nonnegative().optional(), threshold: z.number().finite().optional() }).strict().nullable().optional(),
   humanGate: z.boolean().optional(),
 }).strict();
 

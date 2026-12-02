@@ -872,9 +872,14 @@ test('M6 (SHOULD-3): ticket_mark refuses an item owned by another step', () => {
   const f = ledgerFixture();
   f.ledger.initializeJobSteps('root', f.jobId, linearDefs([{ gates: { script: {} } }, { gates: {} }])); // current step s1
   invokeTicket(f.ledger, 'ticket_open', { originSessionId: 'root', jobId: f.jobId, roleId: 'role', caseId: 'demo' });
-  invokeTicket(f.ledger, 'ticket_checks', { originSessionId: 'root', jobId: f.jobId, results: [{ itemId: 'P2', pass: false, evidence: [] }], stepId: 's2' });
+  // File the program item against the CURRENT (running) step s1 — S4 forbids filing against a locked step.
+  invokeTicket(f.ledger, 'ticket_checks', { originSessionId: 'root', jobId: f.jobId, results: [{ itemId: 'P1', pass: false, evidence: [] }], stepId: 's1' });
+  // Advance s1 to passed so s2 becomes the current step; the item stays owned by s1 (not locked → still addressable).
+  f.ledger.transitionJobStep('root', f.jobId, 's1', { type: 'submit' });
+  f.ledger.transitionJobStep('root', f.jobId, 's1', { type: 'gate_pass' });
+  assert.equal(f.ledger.get('root', f.jobId).currentStepId, 's2');
   invokeTicket(f.ledger, 'ticket_revise', { originSessionId: 'root', jobId: f.jobId, note: '打回' });
-  assert.throws(() => invokeTicket(f.ledger, 'ticket_mark', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', itemId: 'P1-P2', state: 'done', note: 'x' }),
+  assert.throws(() => invokeTicket(f.ledger, 'ticket_mark', { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', itemId: 'P1-P1', state: 'done', note: 'x' }),
     (error: unknown) => error instanceof TicketError && /属于其他步骤/.test((error as Error).message));
 });
 

@@ -12,6 +12,7 @@ import {
   type CompanionSessionRef, type CompanionSessionRole, type JobCompanionSessions,
   type StepAction, type StepDefinition, type StepRecord, type StepTransitionResult,
 } from './step-orchestration.js';
+import type { StepWorkflow } from '../rsi/engine.js';
 import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
 
 export type ExecutionStatus = 'not_started' | 'submitted' | 'working' | 'input_required' | 'auth_required' | 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown';
@@ -102,6 +103,14 @@ export interface LedgerJob {
   sessions?: JobCompanionSessions;
   steps?: StepRecord[];
   currentStepId?: string;
+  /**
+   * The validated step-workflow declaration this job was seeded from (design doc §5.1). Persisted with the
+   * job so a gateway restart can resume from the ledger alone — no second copy of step state is kept outside
+   * the `JobLedger`. Absent on legacy 1-step jobs.
+   */
+  stepWorkflow?: StepWorkflow;
+  /** Prompt-loading runtime for the step workflow (`roleDir` / `cwd` / `basePrompt`). Absent on legacy jobs. */
+  stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
 }
 export interface LedgerEvent {
   eventId: string; sourceId: string; sequence: number; jobId: string; attemptId?: string;
@@ -136,6 +145,12 @@ export interface LedgerPrepareInput {
    * persisted (there is no raw `StepRecord[]` passthrough), and the attempt may be tagged with its step/session.
    */
   stepDefinitions?: readonly StepDefinition[]; sessions?: JobCompanionSessions; stepId?: string; stepAttemptIndex?: number; sessionRole?: CompanionSessionRole;
+  /**
+   * The validated step-workflow declaration (and its prompt runtime) to persist with a newly seeded job, so the
+   * whole multi-step state survives a restart from the ledger alone. Ignored for a continue (the job keeps its
+   * original workflow). The gateway validates `stepWorkflowSchema` + `initializeSteps` before calling `prepare`.
+   */
+  stepWorkflow?: StepWorkflow; stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
@@ -725,6 +740,53 @@ export class JobLedger {
       return updated;
     });
   }
+  /**
+   * Lightweight, read-only list of the multi-step jobs still worth driving (not all steps `passed`/`canceled`).
+   * The gateway's reconcile pass uses this to resume the step funnel from the ledger alone after a restart —
+   * there is no second in-memory step scheduler to rebuild. Returns identity-only rows, never full clones.
+   */
+  listActiveStepJobs(): Array<{ jobId: string; originSessionId: string; currentStepId?: string; executionStatus: ExecutionStatus }> {
+    return Object.values(this.state.jobs)
+      .filter(job => Array.isArray(job.steps) && job.steps.length > 0
+        && !job.steps.every(step => step.status === 'passed' || step.status === 'canceled'))
+      .map(job => ({ jobId: job.jobId, originSessionId: job.originSessionId,
+        ...(job.currentStepId ? { currentStepId: job.currentStepId } : {}), executionStatus: job.executionStatus }));
+  }
+  /**
+   * Durable local rework of a RUNNING step that did not even clear its own submission precondition (e.g. a
+   * `ticket_submit` step whose ticket was not submitted). The pure state machine has no running→running
+   * bounce action, so this records the retry directly on the step: increment `attemptCount`, append a
+   * `step.bounced` event, and block with `bounce_limit_exceeded` once the local retry budget is exhausted.
+   * Returns the new steps plus whether the step blocked (so the driver knows to stop).
+   */
+  recordStepRework(originSessionId: string, jobId: string, stepId: string,
+    input: { note: string; role?: CompanionSessionRole; limit?: number; now?: string }): { steps: StepRecord[]; blocked: boolean; attemptCount: number } {
+    return this.mutate(state => {
+      const job = this.job(state, originSessionId, jobId);
+      if (!job.steps || !job.steps.length) throw new Error('Job has no steps to rework');
+      const step = job.steps.find(item => item.stepId === stepId);
+      if (!step) throw new Error(`Unknown step: ${stepId}`);
+      if (step.status !== 'running') throw new Error(`recordStepRework targets a running step (step '${stepId}' is ${step.status})`);
+      const timestamp = input.now ?? now();
+      const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit >= 0 ? input.limit : 3;
+      step.attemptCount += 1;
+      step.updatedAt = timestamp;
+      const exceeded = step.attemptCount - 1 > limit;
+      if (exceeded) {
+        step.status = 'blocked';
+        step.blockedReason = 'bounce_limit_exceeded';
+        delete step.blockedSessionRole;
+        step.blockedDetail = `step '${stepId}' submit precondition bounced ${step.attemptCount - 1} time(s) (limit ${limit}): ${input.note}`;
+      }
+      this.event(state, job, undefined, exceeded ? 'step.blocked' : 'step.bounced', {
+        stepId, stage: 'submit', status: step.status, attemptCount: step.attemptCount,
+        ...(exceeded ? { blockedReason: 'bounce_limit_exceeded', blockedDetail: step.blockedDetail } : { note: input.note }),
+      });
+      job.currentStepId = step.status === 'blocked' ? stepId : job.currentStepId;
+      job.executionStatus = foldStepsToExecutionStatus(job.steps, { hasPendingProcessRequest: false });
+      return { steps: structuredClone(job.steps), blocked: exceeded, attemptCount: step.attemptCount };
+    });
+  }
   private mutate<T>(operation: (next: LedgerState) => T): T {
     // Default JSON mode: mutate a single full working clone, persist it, then publish it. Unchanged for
     // compatibility; the SQLite path below never pays this whole-state clone.
@@ -884,6 +946,8 @@ export class JobLedger {
           ...(input.caseId ? { caseId: input.caseId } : {}),
           ...(input.initiatedBy ? { initiatedBy: clone(input.initiatedBy) } : {}),
           ...(seededSteps ? { steps: seededSteps, currentStepId: seededSteps.find(step => step.status === 'running')?.stepId } : {}),
+          ...(input.stepWorkflow ? { stepWorkflow: clone(input.stepWorkflow) } : {}),
+          ...(input.stepRuntime ? { stepRuntime: clone(input.stepRuntime) } : {}),
           ...(input.sessions ? { sessions: clone(input.sessions) } : {}) };
         state.jobs[job.jobId] = job;
       }

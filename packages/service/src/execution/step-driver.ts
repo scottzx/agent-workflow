@@ -1,0 +1,1020 @@
+/**
+ * Gateway-internal step driver: the impure orchestration that advances one multi-step job through the
+ * three-gate funnel (`script` → `checklist` → `rubric` → `humanGate`), driving three lazily-created
+ * companion sessions (`executor` / `checker` / `evaluator`).
+ *
+ * Design contract (docs/design/step-by-step-gated-orchestration-20261201.md §2–§6):
+ *
+ *  - **The ledger is the single source of truth.** No step/session state is kept a second time in memory;
+ *    every decision is persisted via {@link JobLedger} (`transitionJobStep` / `updateCompanionSession` /
+ *    `recordStepRework`). A gateway restart resumes from `LedgerJob.steps[]` alone.
+ *  - **The pure state machine lives elsewhere.** `step-orchestration.ts` owns the seven-state rules; this
+ *    module only decides *which* action to feed it after an adapter performs real work (a model turn, a
+ *    deterministic script gate).
+ *  - **Everything that touches the outside world goes through {@link StepDriverAdapter}.** That keeps the
+ *    driver unit-testable with a fake adapter while the gateway supplies a real A2A/filesystem adapter.
+ *  - **Fail closed, never silently re-open.** A lost `executor`/`checker` session (or a lost `evaluator` in
+ *    `block` mode) blocks the step; only an `observe`-mode evaluator loss degrades to a warning.
+ */
+import { createHash } from 'node:crypto';
+import { closeSync, constants as fsConstants, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
+import {
+  type CompanionSessionRef,
+  type CompanionSessionRole,
+  type CompanionSessionUsage,
+  type FrozenStepArtifact,
+  type StepDefinition,
+  type StepDecider,
+  type StepRecord,
+  initializeSteps as initializeStepsImpl,
+} from './step-orchestration.js';
+import type { JobLedger, LedgerJob, LedgerAttempt, LedgerJobView } from './ledger.js';
+import type { Ticket } from './ticket.js';
+import { TicketError, pendingItems, pendingSelfChecks, unsettledMust } from './ticket.js';
+import { stepWorkflowSchema, type StepWorkflow } from '../rsi/engine.js';
+import { formatScriptGateBounceFeedback } from '../rsi/cr-two-turn.js';
+
+// -------------------------------------------------------------------------------------------------
+// Adapter contract
+// -------------------------------------------------------------------------------------------------
+
+export interface StepRoleTurnInput {
+  jobId: string;
+  originSessionId: string;
+  role: CompanionSessionRole;
+  stepId: string;
+  prompt: string;
+  sessionId?: string;
+  cwd?: string;
+  targetId: string;
+  routingProfile?: string;
+  blind?: boolean;
+  resetSession?: boolean;
+}
+
+export interface StepRoleTurnResult {
+  status: 'completed' | 'session_lost' | 'failed';
+  sessionId?: string;
+  backendRunRef?: CompanionSessionRef['backendRunRef'];
+  targetSnapshot?: CompanionSessionRef['targetSnapshot'];
+  summary?: string;
+  outputText?: string;
+  error?: string;
+  usage?: CompanionSessionUsage;
+  candidateRevision?: string;
+  candidateDigest?: string;
+  artifacts?: FrozenStepArtifact[];
+}
+
+export interface ScriptCheckRunnerResult {
+  passed: boolean;
+  failedCheck?: string;
+  stdout?: string;
+  stderr?: string;
+  summary?: string;
+}
+
+export interface StepScriptGateInput {
+  jobId: string;
+  stepId: string;
+  checks: string[];
+  cwd?: string;
+  requiredArtifacts?: string[];
+  workDir?: string;
+  /** Optional external deterministic check runner injected by the adapter. */
+  runner?: (checks: string[], input: StepScriptGateInput) => Promise<ScriptCheckRunnerResult> | ScriptCheckRunnerResult;
+}
+
+export interface StepScriptGateResult {
+  passed: boolean;
+  artifacts: FrozenStepArtifact[];
+  failedCheck?: string;
+  /** System-level failure (e.g. no runner configured for declared checks); distinct from a product bounce. */
+  error?: string;
+  feedback?: string;
+}
+
+/** The injectable boundary. The gateway implements this over A2A dispatch + the filesystem. */
+export interface StepDriverAdapter {
+  runRoleTurn(input: StepRoleTurnInput): Promise<StepRoleTurnResult>;
+  runScriptGate(input: StepScriptGateInput): Promise<StepScriptGateResult>;
+  /** Flush durable decisions (approve / recover / rollback) to disk before control returns. */
+  flush?(): void | Promise<void>;
+}
+
+const BUILTIN_CHECKS = new Set(['required_artifacts']);
+const HASH_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * The default deterministic script gate: verifies required artifacts exist, are regular, non-empty and
+ * do not escape `cwd` (rejects `..` traversal and symlinked aliases via `O_NOFOLLOW`), then streams them
+ * (64 KiB chunks, constant O(1) memory) through sha256.
+ *
+ * Fail-closed on undeclared execution: if the step declares named checks beyond the built-in artifact
+ * validation and no `runner` is injected to execute them, this REFUSES to pass — silently passing checks
+ * that never ran would defeat the gate. Only an empty `checks` (or the built-in `required_artifacts`) may
+ * be satisfied by the artifact validation alone.
+ */
+export async function runDefaultScriptGate(input: StepScriptGateInput): Promise<StepScriptGateResult> {
+  const baseDir = input.workDir ?? input.cwd;
+  const artifacts: FrozenStepArtifact[] = [];
+  const fail = (checkId: string, detail: string): StepScriptGateResult => ({
+    passed: false, artifacts,
+    failedCheck: checkId,
+    feedback: formatScriptGateBounceFeedback({ checkId, exitCode: 1, stderr: detail }),
+  });
+  const declaredChecks = (input.checks ?? []).filter(check => !BUILTIN_CHECKS.has(check));
+  if (declaredChecks.length && !input.runner) {
+    const message = `未配置脚本关口执行器，无法运行声明的检查项: ${declaredChecks.join('、')}`;
+    return { passed: false, artifacts, failedCheck: 'script_runner_missing', error: message, feedback: message };
+  }
+  if (input.runner) {
+    const result = await input.runner(input.checks, input);
+    if (!result.passed) {
+      return { passed: false, artifacts, ...(result.failedCheck ? { failedCheck: result.failedCheck } : {}),
+        feedback: formatScriptGateBounceFeedback({ checkId: result.failedCheck ?? 'script', exitCode: 1,
+          ...(result.stdout ? { stdout: result.stdout } : {}), ...(result.stderr ? { stderr: result.stderr } : {}),
+          ...(result.summary ? { summary: result.summary } : {}) }) };
+    }
+  }
+  for (const relative of input.requiredArtifacts ?? []) {
+    if (path.isAbsolute(relative)) return fail('required_artifacts', `artifact must be a relative path: ${relative}`);
+    if (!baseDir) return fail('required_artifacts', `no working directory to resolve ${relative}`);
+    const target = path.resolve(baseDir, relative);
+    const rel = path.relative(baseDir, target);
+    if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      return fail('required_artifacts', `artifact escapes the working directory: ${relative}`);
+    }
+    try {
+      const linkStat = lstatSync(target);
+      if (linkStat.isSymbolicLink()) return fail('required_artifacts', `artifact must not be a symlink: ${relative}`);
+      const real = realpathSync(target);
+      const realBase = realpathSync(baseDir);
+      const realRel = path.relative(realBase, real);
+      if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+        return fail('required_artifacts', `artifact realpath escapes the working directory: ${relative}`);
+      }
+      const stat = statSync(real);
+      if (!stat.isFile()) return fail('required_artifacts', `artifact is not a regular file: ${relative}`);
+      if (stat.size === 0) return fail('required_artifacts', `artifact is empty: ${relative}`);
+      const fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+      try {
+        const hasher = createHash('sha256');
+        const chunk = Buffer.alloc(HASH_CHUNK_BYTES);
+        let position = 0;
+        for (;;) {
+          const bytesRead = readSync(fd, chunk, 0, chunk.length, position);
+          if (bytesRead <= 0) break;
+          hasher.update(chunk.subarray(0, bytesRead));
+          position += bytesRead;
+        }
+        if (position !== stat.size) return fail('required_artifacts', `artifact changed while reading: ${relative}`);
+        artifacts.push({ path: relative, size: position, digest: hasher.digest('hex') });
+      } finally { closeSync(fd); }
+    } catch (error) {
+      return fail('required_artifacts', `artifact missing or unreadable: ${relative} (${error instanceof Error ? error.message : String(error)})`);
+    }
+  }
+  return { passed: true, artifacts };
+}
+
+// -------------------------------------------------------------------------------------------------
+// Progressive-disclosure prompt builders (pure)
+// -------------------------------------------------------------------------------------------------
+
+const renderArtifacts = (artifacts: readonly FrozenStepArtifact[]): string =>
+  artifacts.length
+    ? artifacts.map(a => `- ${a.path}（digest=${a.digest}，size=${a.size}B）`).join('\n')
+    : '（无）';
+
+export interface StepDispatchPromptInput {
+  step: StepRecord;
+  title: string;
+  /** The current step's own instruction body (already loaded from a safe `promptTemplate` or the base prompt). */
+  targetPrompt: string;
+  requiredArtifacts?: string[];
+  injectedArtifacts?: FrozenStepArtifact[];
+}
+
+/**
+ * First entry into a step: disclose ONLY this step's title, objective, required artifacts and the frozen
+ * outputs of its `injectArtifactsFrom` predecessors. Nothing about a locked later step may appear here —
+ * the caller simply never passes it, so physical isolation is structural, not a filter.
+ */
+export function buildStepDispatchPrompt(input: StepDispatchPromptInput): string {
+  const lines = [
+    `你现在正在执行当前步骤：${input.title}（stepId=${input.step.stepId}）。`,
+    '',
+    '【本步目标】',
+    input.targetPrompt.trim() || `完成「${input.title}」。`,
+    '',
+    '【本步要求的产物】',
+    input.requiredArtifacts?.length ? input.requiredArtifacts.map(a => `- ${a}`).join('\n') : '（无硬性产物要求）',
+    '',
+    '【可用的前序冻结产物】',
+    renderArtifacts(input.injectedArtifacts ?? []),
+    '',
+    '只完成当前这一步，然后结束本轮；后续步骤在你通过本步门禁后才会被披露。不要假设或编造任何后续步骤。',
+  ];
+  return lines.join('\n');
+}
+
+export interface StepReworkPromptInput {
+  step: StepRecord;
+  title: string;
+  feedback: string;
+  requiredArtifacts?: string[];
+  injectedArtifacts?: FrozenStepArtifact[];
+}
+
+/** Local rework of the current step only: the sanitized bounce feedback (script log / checklist / human note). */
+export function buildReworkPrompt(input: StepReworkPromptInput): string {
+  const lines = [
+    `请在同一会话中针对当前步骤「${input.title}」（stepId=${input.step.stepId}）做局部返工。`,
+    '只修改本步产物，不要提前进入后续步骤。',
+    '',
+    '【本次退修意见（已脱敏）】',
+    input.feedback.trim() || '（无具体意见，请自查本步要求）',
+    '',
+    '【本步要求的产物】',
+    input.requiredArtifacts?.length ? input.requiredArtifacts.map(a => `- ${a}`).join('\n') : '（无硬性产物要求）',
+    '',
+    '【可用的前序冻结产物】',
+    renderArtifacts(input.injectedArtifacts ?? []),
+  ];
+  return lines.join('\n');
+}
+
+export interface StepCheckerPromptInput {
+  step: StepRecord;
+  title: string;
+  checklistRefs: string[];
+  artifacts: FrozenStepArtifact[];
+  summary?: string;
+  blind: boolean;
+  incremental: boolean;
+}
+
+/**
+ * Checklist cross-review (blind by default). Feeds only this step's artifacts / summary and its
+ * checklist refs — never the executor's self-justification. On a re-review of the same session it asks
+ * only to re-check the incremental change.
+ */
+export function buildCheckerPrompt(input: StepCheckerPromptInput): string {
+  const lines = [
+    `你是独立复核者，请对当前步骤「${input.title}」（stepId=${input.step.stepId}）做 Checklist 交叉复审。`,
+    input.blind ? '这是盲审：你只看到本步产物与硬性 Checklist，绝不提供执行者的自辩/执行摘要，请独立判断。' : '这是非盲审：可参考下面的执行者执行摘要。',
+    input.incremental ? '这是同一会话的复核：只需核对本轮增量改动是否解决了上次的问题，不要重跑全量检查。' : '',
+    '',
+    '【本步 Checklist 依据】',
+    input.checklistRefs.length ? input.checklistRefs.map(ref => `- ${ref}`).join('\n') : '（无显式 checklistRefs，按本步硬性要求判断）',
+    '',
+    '【本步候选冻结产物】',
+    renderArtifacts(input.artifacts),
+    ...(input.blind ? [] : ['', '【本步执行摘要】', input.summary?.trim() || '（无摘要）']),
+    '',
+    '请只输出一行结论：`## VERDICT: PASS` 或 `## VERDICT: REVISE`，REVISE 时在下一行列出必须修改项。',
+  ];
+  return lines.filter((line, index) => !(line === '' && lines[index - 1] === '')).join('\n');
+}
+
+export interface StepEvaluatorPromptInput {
+  step: StepRecord;
+  title: string;
+  rubricPath?: string;
+  dimensions: string[];
+  artifacts: FrozenStepArtifact[];
+  threshold?: number;
+}
+
+/** Unified-ruler rubric evaluation: injects the rubric path / dimensions + this step's artifacts and asks
+ *  for a structured score. The parser accepts a JSON block or a Markdown score line and fails closed. */
+export function buildEvaluatorPrompt(input: StepEvaluatorPromptInput): string {
+  const lines = [
+    `你是独立评分者，请用统一 Rubric 对当前步骤「${input.title}」（stepId=${input.step.stepId}）打分。`,
+    `评分标准：${input.rubricPath ?? '（默认 rubric）'}`,
+    `评分维度：${input.dimensions.length ? input.dimensions.join('、') : '（默认维度）'}`,
+    input.threshold !== undefined ? `通过阈值：${input.threshold}` : '',
+    '',
+    '【本步产物】',
+    renderArtifacts(input.artifacts),
+    '',
+    '请输出一个 JSON 块：```json',
+    '{ "pass": true, "score": 0, "dimensions": { "维度": 分数 }, "evidence": "path:line 或引文" }',
+    '```',
+  ];
+  return lines.join('\n');
+}
+
+// -------------------------------------------------------------------------------------------------
+// Prompt-template safe loading
+// -------------------------------------------------------------------------------------------------
+
+/** Resolve `template` under `baseDir`, rejecting absolute paths, `..` traversal and symlinked escapes. */
+export function resolvePromptTemplatePath(baseDir: string, template: string): string {
+  if (!template.trim()) throw new Error('promptTemplate must be a non-empty relative path');
+  if (path.isAbsolute(template)) throw new Error(`promptTemplate must be relative, not absolute: ${template}`);
+  const target = path.resolve(baseDir, template);
+  const rel = path.relative(baseDir, target);
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`promptTemplate escapes its base directory: ${template}`);
+  }
+  const realBase = realpathSync(baseDir);
+  const realTarget = realpathSync(target);
+  const realRel = path.relative(realBase, realTarget);
+  if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) {
+    throw new Error(`promptTemplate realpath escapes its base directory: ${template}`);
+  }
+  if (!statSync(realTarget).isFile()) throw new Error(`promptTemplate is not a regular file: ${template}`);
+  return realTarget;
+}
+
+/** Load one step's prompt body from a safe `promptTemplate`, falling back to a base prompt. */
+export function loadStepPromptText(template: string | undefined, options: { roleDir?: string; cwd?: string; basePrompt?: string }): string {
+  if (!template) return options.basePrompt ?? '';
+  const bases = [options.roleDir, options.cwd].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  let lastError: unknown;
+  for (const base of bases) {
+    try { return readFileSync(resolvePromptTemplatePath(base, template), 'utf8'); }
+    catch (error) { lastError = error; }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`Cannot resolve promptTemplate ${template}`);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Verdict / score parsers (fail-closed)
+// -------------------------------------------------------------------------------------------------
+
+/** The result of parsing a checker verdict. `ok:false` means the output was ambiguous and the caller must
+ *  fail closed (`gate_error` → `blocked`) rather than silently treating it as PASS. */
+export interface CheckerVerdictResult {
+  ok: boolean;
+  verdict?: 'pass' | 'revise';
+  reason?: string;
+}
+
+/** Negation phrases that ALWAYS mean REVISE — never a bare `通过` substring. */
+const NEGATIVE_CONCLUSION = /未通过|不通过|无法通过|没有通过|未达标|不合格|通过率不足|不能通过|不予通过|未予通过/g;
+const REVISE_WORDS = /REVISE|CHANGES_REQUESTED|NEEDS_REVISION|退修|需要修改/gi;
+const PASS_TOKEN = /\bPASS\b/; // uppercase token only; bare Chinese `通过` is NOT trusted outside an explicit conclusion
+
+/** Signals present in one conclusion blob: at most one verdict, or both (dual) → ambiguity. */
+function conclusionSignals(text: string): Set<'pass' | 'revise'> {
+  const signals = new Set<'pass' | 'revise'>();
+  let rest = text;
+  if (NEGATIVE_CONCLUSION.test(rest)) { signals.add('revise'); rest = rest.replace(NEGATIVE_CONCLUSION, ' '); }
+  NEGATIVE_CONCLUSION.lastIndex = 0;
+  if (REVISE_WORDS.test(rest)) { signals.add('revise'); rest = rest.replace(REVISE_WORDS, ' '); }
+  REVISE_WORDS.lastIndex = 0;
+  if (PASS_TOKEN.test(rest) || /通过/.test(rest) || /(^|[^不未])合格/.test(rest)) signals.add('pass');
+  return signals;
+}
+
+function classifyVerdictValue(value: unknown): 'pass' | 'revise' | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (normalized === 'PASS' || normalized === 'PASSED') return 'pass';
+  if (normalized === 'REVISE' || normalized === 'CHANGES_REQUESTED' || normalized === 'NEEDS_REVISION') return 'revise';
+  return undefined;
+}
+
+/** Collect explicit conclusion blobs: `## VERDICT` / `## 结论` sections, or `VERDICT:` / `结论：` lines. */
+function extractConclusions(body: string): string[] {
+  const lines = body.split(/\r?\n/);
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const heading = /^\s*#{1,6}\s*(VERDICT|结论)\b\s*[:：]?\s*(.*)$/i.exec(line);
+    if (heading) {
+      const inline = heading[2]!.trim();
+      if (inline) { out.push(inline); continue; }
+      const content: string[] = [];
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (/^\s*#{1,6}\s/.test(lines[j]!)) break;
+        content.push(lines[j]!);
+      }
+      const text = content.join('\n').trim();
+      if (text) out.push(text);
+      continue;
+    }
+    const inlineLine = /^\s*(?:[-*+>\s]*)?(VERDICT|结论)\s*[:：]\s*(.*)$/i.exec(line);
+    if (inlineLine && inlineLine[2]!.trim()) out.push(inlineLine[2]!.trim());
+  }
+  return out;
+}
+
+/**
+ * Parse a checker verdict fail-closed (design doc: a malformed / ambiguous checklist conclusion must trip
+ * `gate_error`, never silently pass).
+ *
+ *   1. A structured JSON `verdict` field (incl. a fenced ```json block) is authoritative — only the canonical
+ *      `PASS` / `REVISE` / `CHANGES_REQUESTED` values are accepted; anything else fails closed.
+ *   2. Otherwise an explicit conclusion line/section (`## VERDICT`, `VERDICT:`, `结论：`) must be present and
+ *      unambiguous. Negations (`未通过` / `无法通过` / `没有通过` / `通过率不足` …) always mean REVISE; a dual
+ *      (pass + revise) conclusion is ambiguous.
+ *   3. Free text with no explicit conclusion: negative phrases are trusted (→ revise); a bare `通过`/`PASS`
+ *      string on its own is not. Anything still unclear fails closed.
+ */
+export function parseCheckerVerdict(text: string): CheckerVerdictResult {
+  const body = typeof text === 'string' ? text : '';
+  // 1. structured JSON verdict
+  const jsonCandidates = [...extractJsonBlocks(body)];
+  const inline = /\{[\s\S]*\}/.exec(body);
+  if (inline) jsonCandidates.push(inline[0]);
+  for (const candidate of jsonCandidates) {
+    let parsed: Record<string, unknown>;
+    try { parsed = JSON.parse(candidate) as Record<string, unknown>; } catch { continue; }
+    if (parsed && typeof parsed === 'object' && 'verdict' in parsed) {
+      const verdict = classifyVerdictValue(parsed.verdict);
+      if (verdict) return { ok: true, verdict };
+      return { ok: false, reason: `unknown verdict value: ${JSON.stringify(parsed.verdict)}` };
+    }
+  }
+  // 2. explicit conclusion line/section(s) — must be unambiguous across all of them
+  const conclusions = extractConclusions(body);
+  if (conclusions.length) {
+    const aggregate = new Set<'pass' | 'revise'>();
+    for (const conclusion of conclusions) {
+      const signals = conclusionSignals(conclusion);
+      if (signals.size === 0) return { ok: false, reason: 'conclusion is not explicit' };
+      if (signals.size > 1) return { ok: false, reason: 'ambiguous (pass + revise) conclusion' };
+      for (const signal of signals) aggregate.add(signal);
+    }
+    if (aggregate.size === 1) return { ok: true, verdict: [...aggregate][0]! };
+    return { ok: false, reason: 'dual conclusion' };
+  }
+  // 3. no explicit conclusion: only negative phrases are trusted; a lone bare positive is not
+  const signals = conclusionSignals(body);
+  if (signals.size === 1) return { ok: true, verdict: [...signals][0]! };
+  return { ok: false, reason: signals.size > 1 ? 'ambiguous (pass + revise) text' : 'no explicit verdict' };
+}
+
+export interface EvaluatorScore {
+  ok: boolean;
+  reason?: string;
+  pass?: boolean;
+  score?: number;
+  dimensions?: Record<string, number>;
+  evidence?: string;
+}
+
+function extractJsonBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  const fence = /```(?:json)?\s*([\s\S]*?)```/gi;
+  for (const match of text.matchAll(fence)) blocks.push(match[1]!.trim());
+  return blocks;
+}
+
+/** Parse a rubric score from a JSON block, a JSON object, or a `score: N` line. Never guesses a pass. */
+export function parseEvaluatorScore(text: string): EvaluatorScore {
+  const body = typeof text === 'string' ? text : '';
+  const candidates = [...extractJsonBlocks(body)];
+  const inline = /\{[\s\S]*\}/.exec(body);
+  if (inline) candidates.push(inline[0]);
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as Record<string, unknown>;
+      const score = typeof parsed.score === 'number' ? parsed.score : undefined;
+      const pass = typeof parsed.pass === 'boolean' ? parsed.pass : undefined;
+      const dimensions = parsed.dimensions && typeof parsed.dimensions === 'object' && !Array.isArray(parsed.dimensions)
+        ? Object.fromEntries(Object.entries(parsed.dimensions as Record<string, unknown>).filter(([, v]) => typeof v === 'number')) as Record<string, number>
+        : undefined;
+      if (score !== undefined || pass !== undefined) {
+        return { ok: true, ...(score !== undefined ? { score } : {}), ...(pass !== undefined ? { pass } : {}),
+          ...(dimensions ? { dimensions } : {}), ...(typeof parsed.evidence === 'string' ? { evidence: parsed.evidence } : {}) };
+      }
+    } catch { /* try the next candidate */ }
+  }
+  const scoreLine = /(?:^|\n)\s*(?:score|分数|得分)\s*[:：]\s*([0-9]+(?:\.[0-9]+)?)/i.exec(body);
+  if (scoreLine) return { ok: true, score: Number(scoreLine[1]) };
+  if (/\bPASS\b/i.test(body) && !/REVISE|FAIL/i.test(body)) return { ok: true, pass: true };
+  if (/\bFAIL\b|REVISE/i.test(body)) return { ok: true, pass: false };
+  return { ok: false, reason: '无法解析评分结果（既非 JSON 块也非分数字段）' };
+}
+
+// -------------------------------------------------------------------------------------------------
+// Step-workflow preparation (validation before ledger.prepare — fail closed, zero orphans)
+// -------------------------------------------------------------------------------------------------
+
+export interface PrepareStepWorkflowInput {
+  stepWorkflow: unknown;
+  roleDir?: string;
+  cwd?: string;
+  basePrompt?: string;
+  stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
+}
+
+export interface PreparedStepWorkflow {
+  workflow: StepWorkflow;
+  definitions: StepDefinition[];
+  sessions: NonNullable<LedgerJob['sessions']>;
+  runtime: { roleDir?: string; cwd?: string; basePrompt?: string };
+  step1Prompt: string;
+}
+
+/** Convert a v2 workflow's steps into the pure `StepDefinition` shape consumed by `initializeSteps`. */
+export function stepDefinitionsFromWorkflow(workflow: StepWorkflow): StepDefinition[] {
+  return workflow.steps.map(step => ({
+    stepId: step.id,
+    title: step.title,
+    ...(step.dependsOn ? { dependsOn: [...step.dependsOn] } : {}),
+    ...(step.submitMode ? { submitMode: step.submitMode } : {}),
+    gates: {
+      ...(step.gates?.script ? { script: { ...step.gates.script } } : {}),
+      ...(step.gates?.checklist ? { checklist: { ...step.gates.checklist } } : {}),
+      ...(step.gates?.rubric ? { rubric: { ...step.gates.rubric } } : {}),
+      humanGate: step.gates?.humanGate ?? true,
+    },
+  }));
+}
+
+/**
+ * Parse + validate a step workflow and build the Step-1 progressive-disclosure prompt.
+ *
+ * This runs BEFORE `ledger.prepare` so a bad workflow (cycle / fan-out / `..` promptTemplate escape /
+ * missing template) fails closed without creating any orphan job or attempt.
+ */
+export function prepareStepWorkflow(input: PrepareStepWorkflowInput): PreparedStepWorkflow {
+  const workflow = stepWorkflowSchema.parse(input.stepWorkflow);
+  const roleDir = input.roleDir ?? input.stepRuntime?.roleDir;
+  const cwd = input.cwd ?? input.stepRuntime?.cwd;
+  const basePrompt = input.basePrompt ?? input.stepRuntime?.basePrompt;
+  const runtime = { ...(roleDir ? { roleDir } : {}), ...(cwd ? { cwd } : {}), ...(basePrompt ? { basePrompt } : {}) };
+  // Every promptTemplate must resolve safely (a structural chain check already ran inside stepWorkflowSchema).
+  for (const step of workflow.steps) {
+    if (step.promptTemplate) loadStepPromptText(step.promptTemplate, runtime);
+  }
+  const definitions = stepDefinitionsFromWorkflow(workflow);
+  // Re-validate the linear chain through the pure state machine (single source of the step rules).
+  initializeStepsImpl(definitions);
+  const sessions: NonNullable<LedgerJob['sessions']> = {};
+  for (const role of ['executor', 'checker', 'evaluator'] as const) {
+    if (workflow.sessions?.[role]) sessions[role] = { status: 'idle', resetCount: 0 };
+  }
+  const first = workflow.steps[0]!;
+  const firstRecord = { stepId: first.id, title: first.title, gates: {} } as unknown as StepRecord;
+  const step1Prompt = buildStepDispatchPrompt({
+    step: firstRecord, title: first.title,
+    targetPrompt: loadStepPromptText(first.promptTemplate, runtime) || basePrompt || '',
+    ...(first.requiredArtifacts ? { requiredArtifacts: first.requiredArtifacts } : {}),
+  });
+  return { workflow, definitions, sessions, runtime, step1Prompt };
+}
+
+// -------------------------------------------------------------------------------------------------
+// Resolved step context helpers
+// -------------------------------------------------------------------------------------------------
+
+interface StepContext {
+  job: LedgerJobView;
+  step: StepRecord;
+  workflowStep: StepWorkflow['steps'][number] | undefined;
+  runtime: { roleDir?: string; cwd?: string; basePrompt?: string };
+}
+
+function resolveStepContext(ledger: JobLedger, origin: string, jobId: string, stepId: string): StepContext {
+  const job = ledger.get(origin, jobId);
+  const step = job.steps?.find(item => item.stepId === stepId);
+  if (!step) throw new Error(`Unknown step '${stepId}' on job '${jobId}'`);
+  const workflowStep = job.stepWorkflow?.steps.find(item => item.id === stepId);
+  return { job, step, workflowStep, runtime: job.stepRuntime ?? {} };
+}
+
+function injectedArtifactsFor(ctx: StepContext): FrozenStepArtifact[] {
+  const refs = ctx.workflowStep?.injectArtifactsFrom ?? [];
+  const out: FrozenStepArtifact[] = [];
+  for (const ref of refs) {
+    const prev = ctx.job.steps?.find(item => item.stepId === ref);
+    if (prev?.status === 'passed' && prev.frozenArtifacts?.length) out.push(...prev.frozenArtifacts);
+  }
+  return out;
+}
+
+/** Every frozen artifact of ALL prior `passed` steps (design §6.3 reset-session injection). */
+function allPassedPriorArtifacts(job: LedgerJobView, stepId: string): FrozenStepArtifact[] {
+  const steps = job.steps ?? [];
+  const index = steps.findIndex(item => item.stepId === stepId);
+  if (index <= 0) return [];
+  const out: FrozenStepArtifact[] = [];
+  for (let i = 0; i < index; i += 1) {
+    const prev = steps[i]!;
+    if (prev.status === 'passed' && prev.frozenArtifacts?.length) out.push(...prev.frozenArtifacts);
+  }
+  return out;
+}
+
+/** True on the FIRST new turn after `reset_session`: the slot was cleared (no sessionId) and resetCount > 0. */
+function isResetSession(job: LedgerJobView, role: CompanionSessionRole): boolean {
+  const slot = job.sessions?.[role];
+  return Boolean(slot) && !slot!.sessionId && (slot!.resetCount ?? 0) > 0;
+}
+
+/** The executor attempt that already ran for this step attempt index (gateway-driven initial turn). */
+function completedExecutorTurn(job: LedgerJobView, step: StepRecord): LedgerAttempt | undefined {
+  const attempts = (job.attempts ?? []).filter(attempt =>
+    attempt.stepId === step.stepId
+    && attempt.sessionRole === 'executor'
+    && attempt.executionStatus === 'completed'
+    && (attempt.stepAttemptIndex ?? 1) === step.attemptCount);
+  return attempts.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))[0];
+}
+
+function artifactsDigest(artifacts: readonly FrozenStepArtifact[] | undefined, fallback: string): string {
+  if (artifacts && artifacts.length) {
+    return createHash('sha256').update(artifacts.map(a => `${a.path}:${a.digest}:${a.size}`).sort().join('|')).digest('hex');
+  }
+  return createHash('sha256').update(fallback).digest('hex');
+}
+
+// -------------------------------------------------------------------------------------------------
+// Driver: advanceStepJob
+// -------------------------------------------------------------------------------------------------
+
+export interface AdvanceStepOptions {
+  /** Local retry budget for a `ticket_submit` step that has not submitted its ticket. Default 3. */
+  maxLocalRetries?: number;
+  now?: string;
+}
+
+export interface AdvanceStepResult {
+  driven: boolean;
+  reason: string;
+  currentStepId?: string;
+  executionStatus?: string;
+}
+
+const MAX_STEP_ITERATIONS = 200;
+/** In-process re-entrancy guard: one advance per (sourceId, jobId) at a time; concurrent calls join. */
+/**
+ * In-process re-entrancy guard, isolated per `JobLedger` instance (a WeakMap keyed by the ledger): two
+ * independent ledgers (a restart, or two tests) never share or block each other's advancement.
+ */
+const advancingByLedger = new WeakMap<JobLedger, Map<string, Promise<AdvanceStepResult>>>();
+
+/**
+ * Drive one multi-step job as far as it can go without human input: run the current step's executor turn
+ * (or consume an already-completed gateway turn), then walk `script` → `checklist` → `rubric` → `humanGate`.
+ * Idempotent and restart-safe: it reads only the ledger and is safe to call again from `reconcile()`.
+ */
+export async function advanceStepJob(
+  ledger: JobLedger,
+  adapter: StepDriverAdapter,
+  originSessionId: string,
+  jobId: string,
+  options: AdvanceStepOptions = {},
+): Promise<AdvanceStepResult> {
+  let advancing = advancingByLedger.get(ledger);
+  if (!advancing) { advancing = new Map(); advancingByLedger.set(ledger, advancing); }
+  const running = advancing.get(jobId);
+  if (running) return running;
+  const task = doAdvance(ledger, adapter, originSessionId, jobId, options).finally(() => advancing!.delete(jobId));
+  advancing.set(jobId, task);
+  return task;
+}
+
+async function doAdvance(
+  ledger: JobLedger,
+  adapter: StepDriverAdapter,
+  origin: string,
+  jobId: string,
+  options: AdvanceStepOptions,
+): Promise<AdvanceStepResult> {
+  const initial = ledger.get(origin, jobId);
+  if (!initial.steps?.length) return { driven: false, reason: 'not-multi-step' };
+  const feedback = new Map<string, string>();
+  for (let i = 0; i < MAX_STEP_ITERATIONS; i += 1) {
+    const job = ledger.get(origin, jobId);
+    const step = job.steps!.find(item => item.status === 'running') ?? job.steps!.find(item => item.status === 'checking');
+    if (!step) return { driven: true, reason: 'stopped', ...(job.currentStepId ? { currentStepId: job.currentStepId } : {}), executionStatus: job.executionStatus };
+    if (step.status === 'running') await driveExecutorTurn(ledger, adapter, origin, jobId, step.stepId, options, feedback);
+    else await runGateFunnel(ledger, adapter, origin, jobId, step.stepId, options, feedback);
+  }
+  throw new Error('advanceStepJob exceeded the maximum number of step iterations (possible loop)');
+}
+
+async function driveExecutorTurn(
+  ledger: JobLedger,
+  adapter: StepDriverAdapter,
+  origin: string,
+  jobId: string,
+  stepId: string,
+  options: AdvanceStepOptions,
+  feedback: Map<string, string>,
+): Promise<void> {
+  let ctx = resolveStepContext(ledger, origin, jobId, stepId);
+  const { step, runtime, workflowStep } = ctx;
+  const existing = completedExecutorTurn(ctx.job, step);
+  const resetSession = isResetSession(ctx.job, 'executor');
+  // After a reset the new session must receive ALL prior passed artifacts (not only the injectArtifactsFrom subset).
+  const injected = resetSession ? allPassedPriorArtifacts(ctx.job, stepId) : injectedArtifactsFor(ctx);
+  const required = workflowStep?.requiredArtifacts;
+  let turn: StepRoleTurnResult;
+  if (existing) {
+    turn = {
+      status: 'completed',
+      ...(existing.backendRunRef?.sessionId ? { sessionId: String(existing.backendRunRef.sessionId) } : {}),
+      ...(existing.result?.resultSummary ? { outputText: existing.result.resultSummary } : {}),
+      ...(existing.result?.resultRevision ? { candidateRevision: existing.result.resultRevision } : {}),
+      ...(existing.result?.resultDigest ? { candidateDigest: existing.result.resultDigest } : {}),
+    };
+  } else {
+    const isRework = step.attemptCount > 1 || (step.scriptBounceCount + step.qaRevisionCount + step.rubricBounceCount) > 0;
+    const prompt = isRework
+      ? buildReworkPrompt({ step, title: ctx.workflowStep?.title ?? step.title, feedback: feedback.get(stepId) ?? reworkFeedback(step),
+        ...(required ? { requiredArtifacts: required } : {}), ...(injected.length ? { injectedArtifacts: injected } : {}) })
+      : buildStepDispatchPrompt({ step, title: ctx.workflowStep?.title ?? step.title,
+        targetPrompt: loadStepPromptText(workflowStep?.promptTemplate, runtime) || runtime.basePrompt || '',
+        ...(required ? { requiredArtifacts: required } : {}), ...(injected.length ? { injectedArtifacts: injected } : {}) });
+    const sessionId = ctx.job.sessions?.executor?.sessionId;
+    turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'executor', stepId, prompt,
+      ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId, ...(resetSession ? { resetSession: true } : {}) });
+  }
+  if (turn.status === 'session_lost') {
+    ledger.updateCompanionSession(origin, jobId, 'executor', { status: 'lost' });
+    ledger.transitionJobStep(origin, jobId, stepId, { type: 'session_lost', role: 'executor', ...(turn.error ? { detail: turn.error } : {}) });
+    await adapter.flush?.();
+    return;
+  }
+  if (turn.status === 'failed') {
+    // An unrecoverable executor failure is fail-closed: block the step, never silently re-open.
+    ledger.transitionJobStep(origin, jobId, stepId, { type: 'session_lost', role: 'executor', detail: turn.error ?? 'executor turn failed' });
+    await adapter.flush?.();
+    return;
+  }
+  ledger.updateCompanionSession(origin, jobId, 'executor', { status: 'active',
+    ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
+    ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}),
+    ...(turn.usage ? { usage: turn.usage } : {}) });
+  // ticket_submit: the executor must have submitted this step's ticket before the gate funnel opens.
+  if (step.submitMode === 'ticket_submit') {
+    const readiness = ticketReadiness(ledger, origin, jobId, stepId);
+    if (!readiness.ready) {
+      const note = `请先完成并提交本步任务单（${readiness.missing.join('；') || '尚未 ticket_submit'}），再用同一会话结束本轮。`;
+      ledger.recordStepRework(origin, jobId, stepId, { note, role: 'executor', ...(options.maxLocalRetries !== undefined ? { limit: options.maxLocalRetries } : {}) });
+      feedback.set(stepId, note);
+      await adapter.flush?.();
+      return;
+    }
+  }
+  // turn_end (or a submitted ticket): capture the candidate and open the gate funnel.
+  ctx = resolveStepContext(ledger, origin, jobId, stepId);
+  const revision = turn.candidateRevision ?? existing?.result?.resultRevision ?? ctx.step.resultRevision ?? `step-${stepId}-r${ctx.step.attemptCount}`;
+  const artifacts = turn.artifacts ?? ctx.step.frozenArtifacts;
+  const digest = turn.candidateDigest ?? existing?.result?.resultDigest ?? ctx.step.resultDigest
+    ?? artifactsDigest(artifacts, turn.outputText ?? turn.summary ?? revision);
+  ledger.transitionJobStep(origin, jobId, stepId, { type: 'submit', resultRevision: revision, resultDigest: digest, ...(artifacts ? { frozenArtifacts: artifacts } : {}) });
+  await adapter.flush?.();
+}
+
+function reworkFeedback(step: StepRecord): string {
+  const parts: string[] = [];
+  if (step.gateReceipts.script?.note) parts.push(`脚本关口：${step.gateReceipts.script.note}`);
+  if (step.gateReceipts.checklist?.note) parts.push(`Checklist 复审：${step.gateReceipts.checklist.note}`);
+  if (step.gateReceipts.human?.note) parts.push(`人工意见：${step.gateReceipts.human.note}`);
+  return parts.join('\n');
+}
+
+function ticketReadiness(ledger: JobLedger, origin: string, jobId: string, stepId: string): { ready: boolean; missing: string[] } {
+  let ticket: Ticket;
+  try { ticket = ledger.ticket(origin, jobId); }
+  catch { return { ready: false, missing: ['任务单尚未打开'] }; }
+  const missing: string[] = [];
+  if (ticket.status !== 'ready_for_review') missing.push(`任务单状态为 ${ticket.status}，尚未 ticket_submit`);
+  const items = pendingItems(ticket, stepId);
+  if (items.length) missing.push(`未处理退修项 ${items.map(item => item.id).join('、')}`);
+  const checks = pendingSelfChecks(ticket, stepId);
+  if (checks.length) missing.push(`未打卡必填自检 ${checks.map(check => check.id).join('、')}`);
+  const musts = unsettledMust(ticket, stepId);
+  if (musts.length) missing.push(`未确认 must 项 ${musts.map(item => item.id).join('、')}`);
+  return { ready: missing.length === 0, missing };
+}
+
+async function runGateFunnel(
+  ledger: JobLedger,
+  adapter: StepDriverAdapter,
+  origin: string,
+  jobId: string,
+  stepId: string,
+  options: AdvanceStepOptions,
+  feedback: Map<string, string>,
+): Promise<void> {
+  const ctx = resolveStepContext(ledger, origin, jobId, stepId);
+  const { step, runtime, workflowStep } = ctx;
+  const stage = step.gateStage;
+  if (stage === 'script') {
+    const checks = step.gates.script?.checks ?? [];
+    const requiredArtifacts = workflowStep?.requiredArtifacts ?? [];
+    const result = await adapter.runScriptGate({ jobId, stepId, checks,
+      ...(runtime.cwd ? { cwd: runtime.cwd } : {}), ...(requiredArtifacts.length ? { requiredArtifacts } : {}) });
+    if (result.passed) {
+      const revision = step.resultRevision ?? `step-${stepId}-r${step.attemptCount}`;
+      const digest = step.resultDigest ?? artifactsDigest(result.artifacts, revision);
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_pass', stage: 'script', resultRevision: revision, resultDigest: digest,
+        ...(result.artifacts.length ? { frozenArtifacts: result.artifacts } : {}) });
+    } else {
+      const note = result.feedback ?? `脚本关口未通过（${result.failedCheck ?? 'unknown'}）`;
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_bounce', stage: 'script', note });
+      feedback.set(stepId, note);
+    }
+    await adapter.flush?.();
+    return;
+  }
+  if (stage === 'checklist') {
+    const resetSession = isResetSession(ctx.job, 'checker');
+    const artifacts = resetSession ? [...allPassedPriorArtifacts(ctx.job, stepId), ...(step.frozenArtifacts ?? [])] : (step.frozenArtifacts ?? []);
+    const sessionId = ctx.job.sessions?.checker?.sessionId;
+    const checkerCfg = ctx.job.stepWorkflow?.sessions?.checker;
+    const blind = checkerCfg?.blind ?? true;
+    const prompt = buildCheckerPrompt({ step, title: workflowStep?.title ?? step.title,
+      checklistRefs: step.gates.checklist?.checklistRefs ?? [], artifacts,
+      ...(step.resultRevision ? { summary: step.resultRevision } : {}),
+      blind, incremental: Boolean(sessionId) });
+    const turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'checker', stepId, prompt,
+      ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId,
+      blind, ...(checkerCfg?.routingProfile ? { routingProfile: checkerCfg.routingProfile } : {}), ...(resetSession ? { resetSession: true } : {}) });
+    if (turn.status === 'session_lost') {
+      ledger.updateCompanionSession(origin, jobId, 'checker', { status: 'lost' });
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'session_lost', role: 'checker', ...(turn.error ? { detail: turn.error } : {}) });
+      await adapter.flush?.();
+      return;
+    }
+    if (turn.status === 'failed') {
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'checklist', detail: turn.error ?? 'checker turn failed' });
+      await adapter.flush?.();
+      return;
+    }
+    ledger.updateCompanionSession(origin, jobId, 'checker', { status: 'active',
+      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}), ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}),
+      ...(turn.usage ? { usage: turn.usage } : {}) });
+    const verdict = parseCheckerVerdict(turn.outputText ?? '');
+    if (!verdict.ok) {
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'checklist', detail: verdict.reason ?? 'checklist 结论无法明确解析' });
+    } else if (verdict.verdict === 'pass') {
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_pass', stage: 'checklist' });
+    } else {
+      const summary = (turn.outputText ?? 'Checklist 复审要求修改').slice(0, 4000);
+      writeChecklistItems(ledger, origin, jobId, stepId, summary);
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_bounce', stage: 'checklist', note: summary });
+      feedback.set(stepId, summary);
+    }
+    await adapter.flush?.();
+    return;
+  }
+  if (stage === 'rubric') {
+    const resetSession = isResetSession(ctx.job, 'evaluator');
+    const artifacts = resetSession ? [...allPassedPriorArtifacts(ctx.job, stepId), ...(step.frozenArtifacts ?? [])] : (step.frozenArtifacts ?? []);
+    const sessionId = ctx.job.sessions?.evaluator?.sessionId;
+    const evaluatorCfg = ctx.job.stepWorkflow?.sessions?.evaluator;
+    const dimensions = step.gates.rubric?.dimensions ?? [];
+    const prompt = buildEvaluatorPrompt({ step, title: workflowStep?.title ?? step.title,
+      ...(evaluatorCfg?.rubricPath ? { rubricPath: evaluatorCfg.rubricPath } : {}), dimensions, artifacts,
+      ...(step.gates.rubric?.threshold !== undefined ? { threshold: step.gates.rubric.threshold } : {}) });
+    const turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'evaluator', stepId, prompt,
+      ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId,
+      ...(evaluatorCfg?.routingProfile ? { routingProfile: evaluatorCfg.routingProfile } : {}), ...(resetSession ? { resetSession: true } : {}) });
+    if (turn.status === 'session_lost') {
+      ledger.updateCompanionSession(origin, jobId, 'evaluator', { status: 'lost' });
+      // In observe mode the pure machine downgrades this to a non-blocking warning; in block mode it blocks.
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'session_lost', role: 'evaluator', ...(turn.error ? { detail: turn.error } : {}) });
+      await adapter.flush?.();
+      return;
+    }
+    if (turn.status === 'failed') {
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'rubric', detail: turn.error ?? 'evaluator turn failed' });
+      await adapter.flush?.();
+      return;
+    }
+    ledger.updateCompanionSession(origin, jobId, 'evaluator', { status: 'active',
+      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}), ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}),
+      ...(turn.usage ? { usage: turn.usage } : {}) });
+    const parsed = parseEvaluatorScore(turn.outputText ?? '');
+    if (!parsed.ok) {
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'rubric', detail: parsed.reason ?? '无法解析评分结果' });
+      await adapter.flush?.();
+      return;
+    }
+    const enforcement = step.gates.rubric?.enforcement ?? 'observe';
+    const threshold = step.gates.rubric?.threshold;
+    let pass: boolean;
+    if (enforcement === 'block') {
+      // A block-mode rubric must be provable. A model's self-reported `pass:true` cannot override a threshold.
+      if (threshold !== undefined) {
+        if (typeof parsed.score !== 'number' || !Number.isFinite(parsed.score)) {
+          ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'rubric', detail: `block rubric threshold=${threshold} 要求有限数字 score，收到 ${JSON.stringify(parsed.score)}` });
+          await adapter.flush?.();
+          return;
+        }
+        pass = parsed.score >= threshold && parsed.pass !== false;
+      } else {
+        if (typeof parsed.pass !== 'boolean') {
+          ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'rubric', detail: 'block rubric 未配置 threshold 时要求布尔 pass，score-only 结果不足以判定通过' });
+          await adapter.flush?.();
+          return;
+        }
+        pass = parsed.pass;
+      }
+    } else {
+      // observe: never blocks. Prefer a numeric threshold when configured, else the model's own pass.
+      pass = parsed.pass ?? (threshold !== undefined ? (typeof parsed.score === 'number' && parsed.score >= threshold) : true);
+    }
+    if (pass) ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_pass', stage: 'rubric' });
+    else ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_bounce', stage: 'rubric', note: `rubric score ${parsed.score ?? '(未给出)'} 未达标` });
+    await adapter.flush?.();
+    return;
+  }
+  throw new Error(`Step '${stepId}' is checking with no gate stage`);
+}
+
+function writeChecklistItems(ledger: JobLedger, origin: string, jobId: string, stepId: string, summary: string): void {
+  try { ledger.ticket(origin, jobId); } catch { return; }
+  ledger.changeTicket(origin, jobId, ticket => {
+    const target = ticket!;
+    const id = `Q-${stepId}-${target.items.length + 1}`;
+    target.items.push({ id, source: 'qa', raisedInRound: target.round, severity: 'must', where: stepId,
+      problem: summary, suggestion: '按 Checklist 复审意见修改本步', state: 'open',
+      log: [{ round: target.round, by: 'qa', action: 'raised', note: summary.slice(0, 200) }], stepId });
+    return { ticket: target, changes: [{ type: 'ticket.item_raised', data: { actor: 'qa', round: target.round, itemId: id, source: 'qa',
+      severity: 'must', where: stepId, problem: summary.slice(0, 2000), stepId } }] };
+  });
+}
+
+// -------------------------------------------------------------------------------------------------
+// Human-gate / recovery / rollback drivers
+// -------------------------------------------------------------------------------------------------
+
+export interface StepDecision {
+  action: 'approve' | 'request_changes' | 'cancel';
+  decidedBy: StepDecider;
+  resultRevision?: string;
+  resultDigest?: string;
+  note?: string;
+}
+
+/** Apply a human-gate decision and resume driving (`approve`/`request_changes` continue the funnel). */
+export async function decideStepApproval(
+  ledger: JobLedger, adapter: StepDriverAdapter, origin: string, jobId: string, stepId: string, decision: StepDecision,
+): Promise<void> {
+  if (decision.action === 'approve') {
+    if (!decision.resultRevision || !decision.resultDigest) throw new Error('approve requires resultRevision and resultDigest');
+    ledger.transitionJobStep(origin, jobId, stepId, { type: 'approve', decidedBy: decision.decidedBy,
+      resultRevision: decision.resultRevision, resultDigest: decision.resultDigest, ...(decision.note ? { note: decision.note } : {}) });
+  } else if (decision.action === 'request_changes') {
+    if (!decision.note?.trim()) throw new Error('request_changes requires a non-empty note');
+    ledger.transitionJobStep(origin, jobId, stepId, { type: 'request_changes', decidedBy: decision.decidedBy, note: decision.note });
+  } else {
+    ledger.transitionJobStep(origin, jobId, stepId, { type: 'cancel', ...(decision.note ? { note: decision.note } : {}) });
+  }
+  await adapter.flush?.();
+  if (decision.action !== 'cancel') await advanceStepJob(ledger, adapter, origin, jobId);
+}
+
+export interface StepRecovery {
+  action: 'retry' | 'reset_session' | 'takeover_pass';
+  decidedBy: StepDecider;
+  role?: CompanionSessionRole;
+  resultRevision?: string;
+  resultDigest?: string;
+  frozenArtifacts?: FrozenStepArtifact[];
+  note?: string;
+}
+
+/** Apply one of the three blocked-step recovery actions (§6.3) and resume driving. */
+export async function recoverBlockedStep(
+  ledger: JobLedger, adapter: StepDriverAdapter, origin: string, jobId: string, stepId: string, recovery: StepRecovery,
+): Promise<void> {
+  if (recovery.action === 'retry') {
+    ledger.transitionJobStep(origin, jobId, stepId, { type: 'recover_retry', ...(recovery.note ? { note: recovery.note } : {}) });
+  } else if (recovery.action === 'reset_session') {
+    const transition = ledger.transitionJobStep(origin, jobId, stepId, { type: 'recover_reset_session', ...(recovery.role ? { role: recovery.role } : {}), ...(recovery.note ? { note: recovery.note } : {}) });
+    const role = transition.resetSessionRole ?? recovery.role;
+    if (role) {
+      const job = ledger.get(origin, jobId);
+      const current = job.sessions?.[role];
+      // Reset ONLY the disconnected companion session; every healthy slot keeps its sessionId/backendRunRef.
+      // Clear the stale sessionId AND backendRunRef (and target snapshot) so the next turn opens a genuinely
+      // new session instead of resuming the dead context.
+      ledger.updateCompanionSession(origin, jobId, role, { status: 'idle', sessionId: undefined, backendRunRef: undefined, targetSnapshot: undefined, resetCount: (current?.resetCount ?? 0) + 1 });
+    }
+  } else {
+    if (!recovery.resultRevision || !recovery.resultDigest) throw new Error('takeover_pass requires resultRevision and resultDigest');
+    if (!recovery.frozenArtifacts?.length) throw new Error('takeover_pass requires frozenArtifacts');
+    ledger.transitionJobStep(origin, jobId, stepId, { type: 'recover_takeover_pass', decidedBy: recovery.decidedBy,
+      resultRevision: recovery.resultRevision, resultDigest: recovery.resultDigest, frozenArtifacts: recovery.frozenArtifacts,
+      ...(recovery.note ? { note: recovery.note } : {}) });
+  }
+  await adapter.flush?.();
+  await advanceStepJob(ledger, adapter, origin, jobId);
+}
+
+/** Roll back to an earlier step (person only) and resume driving the target step. */
+export async function rollbackStepTo(
+  ledger: JobLedger, adapter: StepDriverAdapter, origin: string, jobId: string, stepId: string, decidedBy: StepDecider, note?: string,
+): Promise<void> {
+  if (!decidedBy || decidedBy.kind !== 'person') {
+    throw new TicketError('rollback_to_step 仅允许人（person）在工作台页面发起', 'forbidden');
+  }
+  ledger.transitionJobStep(origin, jobId, stepId, { type: 'rollback_to_step', decidedBy, ...(note ? { note } : {}) });
+  await adapter.flush?.();
+  await advanceStepJob(ledger, adapter, origin, jobId);
+}
