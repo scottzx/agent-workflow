@@ -72,7 +72,7 @@ function FrozenArtifacts({ artifacts }: { artifacts?: AcpFrozenArtifact[] }) {
             {artifacts.map(item => (
                 <li key={`${item.path}:${item.digest}`}>
                     <code>{item.path}</code>
-                    <span class="acp-muted">digest {shortDigest(item.digest)} · {item.size}B</span>
+                    <span class="acp-muted">digest {shortDigest(item.digest)}{typeof item.size === 'number' ? ` · ${item.size}B` : ''}</span>
                 </li>
             ))}
         </ul>
@@ -157,7 +157,6 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
     const blocked = selected.status === 'blocked';
     const canRollback = selected.status === 'passed' || selected.status === 'blocked';
     const canReset = canResetBlockedSession(selected);
-    const takeoverSummary = note.trim() || `人工接管放行 ${takeoverPath.trim()}`.trim();
 
     return (
         <section class="acp-detail-section acp-step-orchestration">
@@ -284,9 +283,8 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                             <button type="button" class="acp-button acp-primary" disabled={busy || !takeoverRevision.trim() || !takeoverDigest.trim() || !takeoverPath.trim()}
                                 onClick={() => void run(() => acpTaskService.recoverWorkbenchStep(detail.jobId, selected.stepId, {
                                     action: 'takeover_pass', resultRevision: takeoverRevision.trim(), resultDigest: takeoverDigest.trim(),
-                                    // `FrozenStepArtifact.size` is required, but the page cannot stat a remote artifact. Record the
-                                    // real UTF-8 byte length of the takeover explanation instead of a fabricated `0 B`.
-                                    frozenArtifacts: [{ path: takeoverPath.trim(), digest: takeoverDigest.trim(), size: new TextEncoder().encode(takeoverSummary).length }],
+                                    // The page cannot stat a remote artifact, so it omits `size` entirely instead of fabricating a fake byte count.
+                                    frozenArtifacts: [{ path: takeoverPath.trim(), digest: takeoverDigest.trim() }],
                                 }), text('已人工接管放行。', 'Taken over and passed.'))}>
                                 {text('人工接管放行', 'Take over and pass')}
                             </button>

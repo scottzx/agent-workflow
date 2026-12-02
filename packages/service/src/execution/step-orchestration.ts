@@ -53,11 +53,13 @@ export type BlockedReason = 'bounce_limit_exceeded' | 'session_lost' | 'gate_err
 export type StepSubmitMode = 'turn_end' | 'ticket_submit';
 export type RubricEnforcement = 'observe' | 'block';
 
-/** A frozen artifact receipt captured when a step passes (`resultRevision` / `resultDigest` bind it). */
+/** A frozen artifact receipt captured when a step passes (`resultRevision` / `resultDigest` bind it).
+ *  `size` is optional: a real disk artifact always records its `stat.size`, but a human takeover from a
+ *  remote page cannot stat the file, so it omits `size` rather than fabricating a fake byte count. */
 export interface FrozenStepArtifact {
   path: string;
   digest: string;
-  size: number;
+  size?: number;
   mediaType?: string;
 }
 
