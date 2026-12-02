@@ -273,6 +273,39 @@ test('AcpSubagentMirror mirrors async invoke_subagent even when zero prefixed ch
   assert.equal(store.closed, true);
 });
 
+test('AcpSubagentMirror waits for Role/Prompt when an initial invoke_subagent frame lacks rawInput', async () => {
+  const { ctx, parentAgent, parentSession, sessions } = createFakeHost();
+  const mirror = new AcpSubagentMirror(ctx, parentAgent, 'req-late-input');
+
+  // Frame 1: in_progress without rawInput yet — must not lock in generic "ACP Subagent" label.
+  mirror.noteParentInvoke({
+    toolCallId: 'call-late-1',
+    title: 'Run invoke_subagent',
+    status: 'in_progress',
+  });
+  assert.equal(sessions.size, 1, 'must defer child creation until rawInput arrives or call settles');
+
+  // Frame 2: update arrives with Role/Prompt — now creates child with real metadata.
+  mirror.noteParentInvoke({
+    toolCallId: 'call-late-1',
+    title: 'Run invoke_subagent',
+    status: 'in_progress',
+    rawInput: {
+      Role: 'Late Metadata Researcher',
+      TypeName: 'research',
+      Prompt: 'Inspect delayed prompt',
+    },
+  });
+  await mirror.finishAll('completed');
+
+  const child = sessions.get('acp-sub-call-late-1');
+  assert.ok(child);
+  assert.equal(parentSession.events.length, 1);
+  assert.equal(parentSession.events[0].data.label, 'Late Metadata Researcher');
+  assert.equal(child.events[2].type, 'user/message');
+  assert.equal(child.events[2].data.content[0].text, 'Inspect delayed prompt');
+});
+
 test('AcpSubagentMirror bounds finishAll persistence teardown and cleans up orphan handles on catalog failure', async () => {
   // S1 regression: a hung persistence flush must not stall finishAll past persistenceTimeoutMs.
   const hung = createFakeHost({ hangFlush: true });

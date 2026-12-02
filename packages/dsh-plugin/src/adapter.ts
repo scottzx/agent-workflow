@@ -687,7 +687,7 @@ export class AcpAdapter implements LlmAdapter {
         question: String(q.question ?? ''),
         ...(typeof q.header === 'string' && q.header.trim() ? { header: q.header } : {}),
         ...(options && options.length > 0 ? { options } : {}),
-        multiSelect: q.multiSelect === true || q.is_multi_select === true,
+        multiSelect: q.multiSelect === true || q.is_multi_select === true || q.multi_select === true,
       };
     });
   }

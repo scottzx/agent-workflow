@@ -148,6 +148,10 @@ export class AcpSubagentMirror {
     if (!tool.toolCallId || this.seenInvokeCallIds.has(tool.toolCallId)) return;
     const info = extractSubagentInvokeInfo(tool);
     if (!info) return;
+    // Wait for `Role`/`TypeName`/`Prompt` when an initial `tool_call` frame arrives
+    // without `rawInput`, so we do not lock in a generic label before `tool_call_update`.
+    const hasDetails = Boolean(info.role || info.typeName || info.prompt);
+    if (!hasDetails && tool.status !== 'completed' && tool.status !== 'failed') return;
     this.seenInvokeCallIds.add(tool.toolCallId);
     if (!this.canMirror()) return;
     const child = this.createChild(sanitizeSessionSuffix(tool.toolCallId), info);
