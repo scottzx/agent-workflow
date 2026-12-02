@@ -563,6 +563,70 @@ for (const storageBackend of ['json', 'sqlite'] as const) {
     }
   });
 
+  test(`session_message_send discards the never-sent pending row behind a freshly rejected head (${storageBackend})`, async t => {
+    // Owner queue race: a queue-mode head is still pending when a `steer` message arrives in the same round.
+    // `collectBatch` keeps the steer message out of the head's batch, the host 404s the head, and the new row
+    // ends up `pending` with `attempts === 0`. The old `discardRejectedDelivery` was a no-op on that pending
+    // row (dead code), stranding it at the tail and blocking `check-drain --strict`. `discardPendingDelivery`
+    // must delete it while leaving the original rejected head in place.
+    {
+      const root = await mkdtemp(join(tmpdir(), `session-msg-race-owner-${storageBackend}-`));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const host = await routingHost(t, sessionId => sessionId === 'missing-owner');
+      const gateway = new RemoteAgentGateway(storageConfig(root, host.url, storageBackend));
+      t.after(() => gateway.close());
+      await gateway.invoke('session_bind', { originSessionId: 'race-owner', host: 'dsh', sessionId: 'missing-owner' });
+      // A still-unreconciled queue head that the host will reject with 404.
+      gateway.sessions.enqueue({ originSessionId: 'race-owner', messageId: 'seed-head', text: 'head pending', notice: { form: 'notice', summary: 'seed' } });
+      assert.equal(gateway.sessions.get({ originSessionId: 'race-owner', messageId: 'seed-head' }).status, 'pending');
+
+      await assert.rejects(
+        gateway.invoke('session_message_send', { fromSessionId: 'sender-a', toSessionId: 'missing-owner', text: 'new steer', mode: 'steer', messageId: 'race-new-owner' }),
+        (error: Error) => {
+          assert.match(error.message, /Cannot deliver cross-session message to dsh\/missing-owner/);
+          assert.match(error.message, /Session not found/);
+          return true;
+        },
+      );
+
+      // The brand-new steer message never left this process and was discarded; only the rejected head remains.
+      assert.equal(gateway.sessions.hasDelivery('race-owner', 'race-new-owner'), false, 'the never-sent pending row was removed');
+      assert.equal(gateway.sessions.get({ originSessionId: 'race-owner', messageId: 'seed-head' }).status, 'rejected');
+      const summary = gateway.sessions.summary();
+      assert.equal(summary.deliveries.total, 1, 'only the rejected head remains');
+      assert.equal(summary.deliveries.pending, 0, 'no dirty pending row was stranded at the tail');
+      assert.equal(summary.blockedOrigins, 1, 'the rejected head is the only blocked origin');
+    }
+
+    // Target queue race: the same shape on an unbound subscriber/direct-target queue.
+    {
+      const root = await mkdtemp(join(tmpdir(), `session-msg-race-target-${storageBackend}-`));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const host = await routingHost(t, sessionId => sessionId === 'missing-target');
+      const gateway = new RemoteAgentGateway(storageConfig(root, host.url, storageBackend));
+      t.after(() => gateway.close());
+      const targetKey = 'session-msg:dsh:missing-target';
+      gateway.sessions.enqueueTarget({ targetKey, host: 'dsh', sessionId: 'missing-target', messageId: 'seed-head-target', text: 'head pending', notice: { form: 'notice', summary: 'seed' } });
+      assert.equal(gateway.sessions.getTarget({ targetKey, messageId: 'seed-head-target' }).status, 'pending');
+
+      await assert.rejects(
+        gateway.invoke('session_message_send', { fromSessionId: 'sender-a', toSessionId: 'missing-target', text: 'new steer', mode: 'steer', messageId: 'race-new-target' }),
+        (error: Error) => {
+          assert.match(error.message, /Cannot deliver cross-session message to dsh\/missing-target/);
+          assert.match(error.message, /Session not found/);
+          return true;
+        },
+      );
+
+      assert.equal(gateway.sessions.hasTargetDelivery(targetKey, 'race-new-target'), false, 'the never-sent pending target row was removed');
+      assert.equal(gateway.sessions.getTarget({ targetKey, messageId: 'seed-head-target' }).status, 'rejected');
+      const summary = gateway.sessions.summary();
+      assert.equal(summary.subscriberDeliveries.total, 1, 'only the rejected head remains');
+      assert.equal(summary.subscriberDeliveries.pending, 0, 'no dirty pending target row was stranded at the tail');
+      assert.equal(summary.blockedTargets, 1, 'the rejected head is the only blocked target');
+    }
+  });
+
   test(`session_message_send returns accepted immediately for a valid target on both queues (${storageBackend})`, async t => {
     const root = await mkdtemp(join(tmpdir(), `session-msg-valid-${storageBackend}-`));
     t.after(() => rm(root, { recursive: true, force: true }));

@@ -629,6 +629,24 @@ export class SessionDelivery {
       ? this.store.deleteDelivery(scopeId, messageId)
       : this.store.deleteTargetDelivery(scopeId, messageId);
   }
+  /**
+   * Delete one brand-new message row that provably never left this process, so a rejected queue head
+   * cannot strand a dirty `pending` row at the tail. The guard `status === 'pending' && attempts === 0`
+   * is a mathematical proof the message was never handed to a host: the pump increments `attempts`
+   * and flips the row to `dispatching` atomically before any host call, so such a row carries zero
+   * duplicate-delivery risk. It never touches `dispatching`/`accepted`/`unknown`/`retrying`/`rejected`
+   * or any row with `attempts > 0`.
+   */
+  discardPendingDelivery(kind: 'owner' | 'target', scopeId: string, messageId: string): boolean {
+    this.requireWritable();
+    const record = kind === 'owner'
+      ? this.store.findDelivery(scopeId, messageId)
+      : this.store.findTargetDelivery(scopeId, messageId);
+    if (!record || record.status !== 'pending' || record.attempts !== 0) return false;
+    return kind === 'owner'
+      ? this.store.deleteDelivery(scopeId, messageId)
+      : this.store.deleteTargetDelivery(scopeId, messageId);
+  }
   get(input: z.output<typeof sessionMessageSchema>): SessionDeliveryReceipt { this.requireWritable(); return receipt(this.find(input)); }
   getBindingStatus(originSessionId: string): SessionBindingStatus {
     this.requireWritable();

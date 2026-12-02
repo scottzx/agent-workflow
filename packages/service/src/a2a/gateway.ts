@@ -2757,9 +2757,10 @@ export class RemoteAgentGateway {
    * rejected call leaves no dirty delivery. A bound target joins its owner FIFO and therefore merges
    * with that session's A2A notices; an unbound target gets its own queue.
    *
-   * The call awaits the durable queue's own reconcile (not the whole gateway) so the real host verdict
-   * is known before returning: a wrong/nonexistent `toSessionId` is refused synchronously (and its row
-   * discarded) instead of leaving a `pending`/`rejected` record that blocks `/health`.
+   * The call awaits `this.sessions.reconcile()` — the serial, shared delivery pump that prevents
+   * duplicate sends — so this one delivery's real host verdict is best-effort known before returning:
+   * a wrong/nonexistent `toSessionId` is refused synchronously (and its never-sent row discarded)
+   * instead of leaving a `pending`/`rejected` record that blocks `/health`.
    */
   private async sessionMessageSend(input: z.output<typeof sessionMessageSendSchema>) {
     const { fromSessionId, toSessionId } = input;
@@ -2810,7 +2811,8 @@ export class RemoteAgentGateway {
       this.sessions.enqueueTarget({ targetKey, host: toHost, sessionId: toSessionId, messageId, text, mode, fromSessionId, notice,
         ...(correlation ? { correlation } : {}) });
     }
-    // Wait only for the delivery queue (serialised, no resends) — never the whole remote A2A reconcile.
+    // Wait only for `this.sessions.reconcile()` — the serial, shared delivery pump (no duplicate sends) —
+    // never the whole remote A2A reconcile; this is a best-effort verdict for this one delivery.
     await this.sessions.reconcile();
     const latest = owner
       ? this.sessions.get({ originSessionId: owner, messageId })
@@ -2821,10 +2823,14 @@ export class RemoteAgentGateway {
       throw new Error(`Cannot deliver cross-session message to ${toHost}/${toSessionId}: ${latest.error ?? 'DSH rejected the session message.'}`);
     }
     if (latest.status === 'pending') {
-      // Race fallback: our row is still pending, but a rejected head is already blocking the queue.
+      // Race fallback: our row is still pending, but a rejected head is already blocking the queue. Because
+      // `collectBatch` never merges a `steer` message behind a queue head (and the pump stops at a rejected
+      // head), this row was never dispatched: status `pending` + `attempts === 0` proves it. Discard it with
+      // `discardPendingDelivery` (NOT `discardRejectedDelivery`, which only deletes `rejected` rows and would
+      // leave this `pending` row as dead-code dirt at the tail).
       const blocked = this.sessions.blockedHeadError(kind, scopeId);
       if (blocked?.status === 'rejected') {
-        if (!existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
+        if (!existed) this.sessions.discardPendingDelivery(kind, scopeId, messageId);
         throw new Error(`Cannot deliver cross-session message to ${toHost}/${toSessionId}: ${blocked.error ?? 'DSH rejected the session message.'}`);
       }
     }
