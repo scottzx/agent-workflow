@@ -476,6 +476,19 @@ export const TICKET_RETURNS: Record<string, JsonSchema> = {
 };
 
 /**
+ * The three step-gate RPCs return a ledger job view (folded from `job.steps[]`). Declared compactly so
+ * the manifest stays well under its size budget: a full `ledgerView` inlined three times would push the
+ * published manifest past the 256 KiB safety headroom. They are attached to the descriptors directly and
+ * are deliberately NOT part of `CORE_RETURNS_METHODS` — `step_rollback` only ever returns a fail-closed
+ * `forbidden`, so it has no success value to reconcile against.
+ */
+export const STEP_RETURNS: Record<string, JsonSchema> = {
+  step_decide: object({ jobId: str, executionStatus, currentStepId: nullableStr }, ['jobId', 'executionStatus']),
+  step_recover: object({ jobId: str, executionStatus, currentStepId: nullableStr }, ['jobId', 'executionStatus']),
+  step_rollback: object({ jobId: str, executionStatus, currentStepId: nullableStr }, ['jobId', 'executionStatus']),
+};
+
+/**
  * Attach the declared returns to a method table without rewriting its entries. A method with no
  * declared returns keeps its descriptor untouched: the node's `returns` is optional.
  */

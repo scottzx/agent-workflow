@@ -106,7 +106,8 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   let pollController;
   let listening = false;
   let disposers = [];
-  const visibility = createA2ASidebarVisibility(ctx);
+  const ownedVisibility = !options.visibility;
+  const visibility = options.visibility ?? createA2ASidebarVisibility(ctx);
 
   const onApprovalsMessage = event => {
     if (event.origin !== location.origin) return;
@@ -211,7 +212,7 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     clearRetry();
     controller?.abort();
     unmount();
-    visibility.dispose();
+    if (ownedVisibility) visibility.dispose();
   });
   probe(0);
 }

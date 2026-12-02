@@ -1,4 +1,4 @@
-/** Pure status classification and task-tree ordering helpers for the A2A header dropdown. */
+/** Pure status classification, task-tree ordering, and lineage helpers for A2A subagent UI. */
 
 const ACTIVE_STATUSES = new Set(['working', 'submitted', 'not_started', 'resuming']);
 const PENDING_STATUSES = new Set(['awaiting_human', 'changes_requested']);
@@ -62,4 +62,28 @@ export function orderOriginTasks(items) {
   for (const root of roots) walk(root, 0);
   for (const item of items) if (!visited.has(item.jobId)) walk(item, 0);
   return rows;
+}
+
+/**
+ * Resolve ancestor session IDs from outermost root to direct parent for breadcrumb navigation.
+ * Guards against cycles and bounds depth.
+ *
+ * @param {string} sessionId
+ * @param {Map<string, string>} parentBySessionId
+ * @param {number} [maxDepth]
+ * @returns {string[]}
+ */
+export function resolveAncestorChain(sessionId, parentBySessionId, maxDepth = 6) {
+  if (typeof sessionId !== 'string' || !sessionId || !(parentBySessionId instanceof Map)) return [];
+  const chain = [];
+  const visited = new Set([sessionId]);
+  let current = sessionId;
+  for (let i = 0; i < maxDepth; i += 1) {
+    const parent = parentBySessionId.get(current);
+    if (typeof parent !== 'string' || !parent || visited.has(parent)) break;
+    visited.add(parent);
+    chain.unshift(parent);
+    current = parent;
+  }
+  return chain;
 }
