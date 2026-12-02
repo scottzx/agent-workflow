@@ -110,6 +110,8 @@ export interface AcpFrozenArtifact {
     digest: string;
     size?: number;
     mediaType?: string;
+    /** A safe http(s) preview / online-video link for this artifact. */
+    url?: string;
 }
 
 export interface AcpStepGates {

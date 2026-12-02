@@ -1,6 +1,6 @@
 /** Main-agent tools backed by standard A2A, with a durable completion inbox. */
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -62,7 +62,7 @@ import {
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
   type ScriptCheckRunnerResult, type StepDecision, type StepRecovery,
 } from '../execution/step-driver.js';
-import { StepOrchestrationError, type StepDecider } from '../execution/step-orchestration.js';
+import { StepOrchestrationError, type FrozenStepArtifact, type StepDecider } from '../execution/step-orchestration.js';
 
 import { assertSafeRoleId, assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/index.js';
 import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
@@ -213,7 +213,12 @@ const executionCancelSchema = executionJobSchema.extend({ cascade: z.boolean().o
 const executionListSchema = z.object({ ...originFields, targetId: string.optional(), executionStatus: string.optional(),
   limit: z.number().int().min(1).max(200).default(50), offset: z.number().int().min(0).default(0) }).strict();
 const executionContinueSchema = executionJobSchema.extend({ input: z.record(z.string(), z.unknown()), clientRequestId: string.optional(), initiatedBy: actorSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
-const frozenArtifactSchema = z.object({ path: string, digest: string, size: z.number().int().nonnegative().optional(), mediaType: string.optional() }).strict();
+/** A preview link is only ever an absolute http(s) URL: no `javascript:` / `data:` / `file:` can ride the schema. */
+const safeArtifactUrl = z.string().max(2048).refine(value => {
+  try { const parsed = new URL(value); return parsed.protocol === 'http:' || parsed.protocol === 'https:'; } catch { return false; }
+}, 'url must be an absolute http(s) URL');
+export const frozenArtifactSchema = z.object({ path: string, digest: string, size: z.number().int().nonnegative().optional(), mediaType: string.optional(),
+  url: safeArtifactUrl.optional() }).strict();
 /** RPC schemas for the three step-gate actions. Each is `type: "object"` for the node registration contract. */
 const stepDecideSchema = z.object({ ...originFields, jobId: string, stepId: string,
   decision: z.enum(['approve', 'request_changes', 'cancel']), decidedBy: actorSchema,
@@ -2333,7 +2338,7 @@ export class RemoteAgentGateway {
       [what, version, '若不是你本人操作，请立即核对'].filter(Boolean).join('；').slice(0, 240), config.publicBaseUrl);
   }
   async workbenchArtifact(jobId: string, sha256: string): Promise<{ content: Buffer; name: string; mediaType?: string }> {
-    this.workbenchTask(jobId);
+    const detail = this.workbenchTask(jobId);
     for (const raw of this.state.jobs) {
       if (raw.ledgerJobId !== jobId) continue;
       const result = Task.fromJSON(raw.task).metadata?.['1agents']?.result as Partial<A2AResultMetadata> | undefined;
@@ -2365,7 +2370,65 @@ export class RemoteAgentGateway {
         throw new WorkbenchArtifactError(502, 'artifact-host-unreachable');
       } finally { this.controllers.delete(controller); }
     }
+    // Not a live task artifact: fall back to a step-frozen artifact of this authorized job. The file is read
+    // straight from a safe root (stepRuntime.cwd, the attempt's snapshot cwd, or the case artifact space),
+    // with the same non-escape + digest invariants as a host artifact.
+    const job = this.ledger.get(detail.originSessionId, jobId);
+    const frozen = (job.steps ?? []).flatMap(step => step.frozenArtifacts ?? []).find(item => item.digest === sha256);
+    if (frozen) {
+      const found = this.readFrozenStepArtifact(job, frozen, sha256);
+      if (found) return found;
+    }
     throw new WorkbenchArtifactError(404, 'artifact-not-found');
+  }
+  /** Safe read roots for a step-frozen artifact, in order: runtime cwd, the attempt's snapshot cwd, the case space. */
+  private stepArtifactRoots(job: LedgerJob): string[] {
+    const roots: string[] = [];
+    if (job.stepRuntime?.cwd) roots.push(job.stepRuntime.cwd);
+    let snapshotCwd: unknown;
+    try { snapshotCwd = this.ledger.getAttempt(job.currentAttemptId).targetSnapshot?.cwd; } catch { /* attempt may be pruned */ }
+    if (typeof snapshotCwd === 'string' && snapshotCwd) roots.push(snapshotCwd);
+    if (job.caseId) {
+      const space = this.ledger.artifactSpace(job.originSessionId, job.caseId);
+      if (space?.root) roots.push(space.root);
+    }
+    return [...new Set(roots)];
+  }
+  /**
+   * Read one step-frozen artifact by digest from the first safe root that holds it. Rejects `..` traversal,
+   * symlink escapes and non-regular files (→ not found), refuses oversize bytes (413), and re-hashes the disk
+   * bytes so a modified file is refused as `artifact-digest-mismatch` (409) — never served stale.
+   */
+  private readFrozenStepArtifact(job: LedgerJob, item: FrozenStepArtifact, sha256: string): { content: Buffer; name: string; mediaType?: string } | undefined {
+    for (const root of this.stepArtifactRoots(job)) {
+      let realRoot: string;
+      try { realRoot = realpathSync(root); } catch { continue; }
+      const target = path.isAbsolute(item.path) ? item.path : path.resolve(realRoot, item.path);
+      const rel = path.relative(realRoot, target);
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+      let linkStat;
+      try { linkStat = lstatSync(target); } catch { continue; }
+      if (linkStat.isSymbolicLink()) continue;
+      let realTarget: string;
+      try { realTarget = realpathSync(target); } catch { continue; }
+      const realRel = path.relative(realRoot, realTarget);
+      if (!realRel || realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) continue;
+      let info;
+      try { info = statSync(realTarget); } catch { continue; }
+      if (!info.isFile()) continue;
+      if (info.size > ARTIFACT_CONTENT_LIMIT) throw new WorkbenchArtifactError(413, 'artifact-too-large');
+      let fd: number | undefined;
+      let content: Buffer;
+      try {
+        fd = openSync(realTarget, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+        content = readFileSync(fd);
+      } catch { continue; }
+      finally { if (fd !== undefined) { try { closeSync(fd); } catch { /* already closed */ } } }
+      if (content.length > ARTIFACT_CONTENT_LIMIT) throw new WorkbenchArtifactError(413, 'artifact-too-large');
+      if (createHash('sha256').update(content).digest('hex') !== sha256) throw new WorkbenchArtifactError(409, 'artifact-digest-mismatch');
+      return { content, name: path.basename(item.path), ...(item.mediaType ? { mediaType: item.mediaType } : {}) };
+    }
+    return undefined;
   }
   private async checkDispatch(remote: string, cwd: string, requirements?: z.output<typeof a2aPreflightRequirementsSchema>, pinnedEndpoint?: string): Promise<void> {
     if (!requirements) return;
@@ -3526,13 +3589,20 @@ export class RemoteAgentGateway {
     const currentAttempt = job.attempts.find(item => item.attemptId === job.currentAttemptId);
     const baseInput = (currentAttempt?.input && typeof currentAttempt.input === 'object' ? currentAttempt.input : {}) as Record<string, unknown>;
     const step = job.steps?.find(item => item.stepId === input.stepId);
+    // Route each companion slot from its own declaration first, then fall back to the job's base input.
+    // The slot name ('checker' / 'evaluator') is NOT a host role id; only an explicitly configured
+    // non-empty `roleId` may travel to the remote host, or it rejects the turn as `Unknown host role`.
+    const slotConfig = job.stepWorkflow?.sessions?.[input.role];
+    const slotProvider = slotConfig?.provider ?? (typeof baseInput.provider === 'string' ? baseInput.provider : undefined);
+    const slotModel = slotConfig?.model ?? (typeof baseInput.model === 'string' ? baseInput.model : undefined);
+    const slotRoleId = typeof slotConfig?.roleId === 'string' && slotConfig.roleId.trim() ? slotConfig.roleId : undefined;
     let resolved;
     try {
       resolved = this.targets.resolve(job.targetId, {
         ...(baseInput.cwd !== undefined ? { cwd: baseInput.cwd } : {}),
         ...(baseInput.agentPreset !== undefined ? { agentPreset: baseInput.agentPreset } : {}),
-        ...(baseInput.provider !== undefined ? { provider: baseInput.provider } : {}),
-        ...(baseInput.model !== undefined ? { model: baseInput.model } : {}),
+        ...(slotProvider !== undefined ? { provider: slotProvider } : {}),
+        ...(slotModel !== undefined ? { model: slotModel } : {}),
         prompt: input.prompt,
       });
     } catch (error) {
@@ -3553,6 +3623,9 @@ export class RemoteAgentGateway {
     const contextId = input.resetSession ? undefined : (input.role === 'executor'
       ? (job.sessions?.executor?.backendRunRef?.contextId as string | undefined) ?? (currentAttempt?.backendRunRef?.contextId as string | undefined)
       : (job.sessions?.[input.role]?.backendRunRef?.contextId as string | undefined));
+    // Keep provider and model paired: a slot's own route wins, then the target's fixed default model.
+    const routeProvider = slotProvider ?? (typeof resolved.target.binding.provider === 'string' ? resolved.target.binding.provider : undefined);
+    const routeModel = slotModel ?? (typeof resolved.target.binding.model === 'string' ? resolved.target.binding.model : undefined);
     try {
       const client = await this.client(resolved.remote, resolved.endpoint);
       this.ledger.markDispatching(prepared.attempt.attemptId);
@@ -3561,7 +3634,12 @@ export class RemoteAgentGateway {
         message: { messageId: randomUUID(), role: 'ROLE_USER', ...(contextId ? { contextId } : {}), parts: [{ text: input.prompt }] },
         metadata: { '1agents': { ...(contextId ? {} : { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
           ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) }),
-          ...(input.role !== 'executor' ? { roleId: input.role } : {}), execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
+          // Only an explicitly configured slot `roleId` is a host role; the companion slot name is not.
+          ...(slotRoleId ? { roleId: slotRoleId } : {}),
+          ...(routeProvider && routeModel ? { provider: routeProvider, model: routeModel } : {}),
+          // A blind cross-review never needs write access; tell the host to sandbox it read-only.
+          ...(input.role === 'checker' && (slotConfig?.blind ?? true) ? { sandboxMode: 'read-only' as const } : {}),
+          execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
         configuration: { returnImmediately: true },
       }), this.auth(resolved.remote));
       if (!('id' in task)) throw new Error('Remote did not return an A2A Task');
@@ -3580,13 +3658,52 @@ export class RemoteAgentGateway {
       const text = resultText(latest);
       if (failedStates.has(finalState)) return { status: 'failed', error: text || `remote ${input.role} turn ${finalState}`, ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
       if (!terminal.has(finalState)) return { status: 'failed', error: `remote ${input.role} turn did not finish in time`, ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
-      return { status: 'completed', ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef, outputText: text };
+      // Carry the executor's verified artifacts / safe links forward as frozen step artifacts so a human
+      // gate can preview them without digging through a directory.
+      const artifacts = this.stepTurnArtifacts(latest);
+      return { status: 'completed', ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef, outputText: text,
+        ...(artifacts.length ? { artifacts } : {}) };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       try { this.ledger.knownNotSubmitted(prepared.attempt.attemptId, { executionStatus: 'failed', diagnostic: message.slice(0, 500) }); } catch { /* already accepted or unknown */ }
       if (/session|context|not found|lost|closed|expired/i.test(message)) return { status: 'session_lost', error: message };
       return { status: 'failed', error: message };
     }
+  }
+  private isSafeHttpUrl(value: string): boolean {
+    try { const parsed = new URL(value); return parsed.protocol === 'http:' || parsed.protocol === 'https:'; } catch { return false; }
+  }
+  /**
+   * Map a finished companion turn's safe receipts into {@link FrozenStepArtifact}-shaped records: the host's
+   * verified `resultArtifacts` (path/sha256/size/mediaType) plus any safe http(s) `artifactLinks`. A link
+   * without a verified sha256 receives a deterministic URL digest so the page can still preview it by URL.
+   */
+  private stepTurnArtifacts(task: Task): NonNullable<StepRoleTurnResult['artifacts']> {
+    const observation = this.resultObservation(task);
+    const artifacts: NonNullable<StepRoleTurnResult['artifacts']> = [];
+    const seen = new Set<string>();
+    for (const raw of observation.resultArtifacts ?? []) {
+      const item = raw as { path?: unknown; sha256?: unknown; size?: unknown; mediaType?: unknown; url?: unknown };
+      if (typeof item.path !== 'string' || !item.path) continue;
+      if (typeof item.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.sha256)) continue;
+      const key = `${item.path}:${item.sha256}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      artifacts.push({ path: item.path, digest: item.sha256,
+        ...(typeof item.size === 'number' ? { size: item.size } : {}),
+        ...(typeof item.mediaType === 'string' && item.mediaType ? { mediaType: item.mediaType } : {}),
+        ...(typeof item.url === 'string' && this.isSafeHttpUrl(item.url) ? { url: item.url } : {}) });
+    }
+    for (const raw of observation.artifactLinks ?? []) {
+      const link = raw as { name?: unknown; url?: unknown; mediaType?: unknown; sha256?: unknown };
+      if (typeof link.url !== 'string' || !this.isSafeHttpUrl(link.url)) continue;
+      if (artifacts.some(item => item.url === link.url)) continue;
+      const digest = typeof link.sha256 === 'string' && /^[a-f0-9]{64}$/.test(link.sha256)
+        ? link.sha256 : createHash('sha256').update(link.url).digest('hex');
+      artifacts.push({ path: typeof link.name === 'string' && link.name ? link.name : link.url, digest,
+        ...(typeof link.mediaType === 'string' && link.mediaType ? { mediaType: link.mediaType } : {}), url: link.url });
+    }
+    return artifacts;
   }
   /** Workbench page: approve / request_changes / cancel one awaiting_approval step as a person. */
   async decideWorkbenchStep(jobId: string, stepId: string, input: unknown, via: 'page' | 'relay') {
