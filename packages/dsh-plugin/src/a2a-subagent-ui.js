@@ -1,8 +1,8 @@
 /**
  * Native-aligned A2A subagent UI inside DSH:
- * 1. Parent-session header count pill + dropdown (`conversation.session.header.actions`)
+ * 1. Parent-session header count pill + portaled fixed dropdown (`conversation.session.header.actions`)
  * 2. Child-session native breadcrumb & sibling switcher (`conversation.session.header.lineage`)
- * 3. Left-sidebar quick toggle button (`sidebar.panellist`) + `/a2a-sessions` command palette entry
+ * 3. Sidebar hide/show options inside DSH's "View options" (视图选项) menu + `/a2a-sessions` command
  *
  * Leaves A2A execution on ordinary DSH sessions while borrowing DSH's native subagent navigation UX.
  */
@@ -12,11 +12,24 @@ import { classifyTaskStatus, orderOriginTasks, resolveAncestorChain } from './a2
 export { classifyTaskStatus, orderOriginTasks, resolveAncestorChain };
 export const A2A_HEADER_ACTION_ID = 'oneagents-a2a-tasks';
 export const A2A_HEADER_LINEAGE_ID = 'oneagents-a2a-lineage';
-export const A2A_SIDEBAR_TOGGLE_ID = 'oneagents-a2a-sidebar-toggle';
 export const A2A_SIDEBAR_COMMAND_NAME = 'a2a-sessions';
 const DEFAULT_WORKBENCH_PANEL = 'oneagents-a2a-workbench';
 
 const STYLE_ID = 'oneagents-a2a-subagent-ui-style';
+const VIEW_OPTIONS_ATTR = 'data-oneagents-a2a-view-options';
+
+function loadOptional(loader) {
+  try { return loader(); } catch { return undefined; }
+}
+
+const reactDom = loadOptional(() => require('react-dom'));
+
+function renderPortal(node) {
+  if (typeof reactDom?.createPortal === 'function' && typeof document !== 'undefined' && document.body) {
+    return reactDom.createPortal(node, document.body);
+  }
+  return node;
+}
 
 const dictionaries = {
   zh: {
@@ -46,11 +59,10 @@ const dictionaries = {
     hideSidebarLabel: '左侧边栏隐藏 A2A 会话',
     hiddenCount: '已隐藏 {count}',
     shownState: '已显示',
-    sidebarToggleLabel: 'A2A 子会话',
-    sidebarToggleHiddenTitle: '左侧边栏已收起 A2A 会话（已隐藏 {count} 个）— 点击展开显示',
-    sidebarToggleHiddenEmptyTitle: '左侧边栏已开启隐藏 A2A 会话 — 点击展开显示',
-    sidebarToggleShownTitle: '左侧边栏正在显示 A2A 会话（共 {count} 个）— 点击收起隐藏',
-    sidebarToggleShownEmptyTitle: '左侧边栏正在显示 A2A 会话 — 点击收起隐藏',
+    viewOptionsSection: 'A2A 子会话',
+    viewOptionsHide: '隐藏 A2A 子会话',
+    viewOptionsHideCount: '隐藏 A2A 子会话 ({count})',
+    viewOptionsShow: '显示全部 A2A 子会话',
     commandLabel: 'A2A 侧边栏显示',
     commandDesc: '切换是否在左侧边栏隐藏本机 A2A 子会话',
     commandHide: '隐藏左侧边栏中的 A2A 会话',
@@ -89,11 +101,10 @@ const dictionaries = {
     hideSidebarLabel: 'Hide A2A sessions in sidebar',
     hiddenCount: '{count} hidden',
     shownState: 'Shown',
-    sidebarToggleLabel: 'A2A Sessions',
-    sidebarToggleHiddenTitle: 'A2A sessions hidden in sidebar ({count} hidden) — click to expand',
-    sidebarToggleHiddenEmptyTitle: 'Hiding A2A sessions in sidebar — click to show',
-    sidebarToggleShownTitle: 'A2A sessions visible in sidebar ({count} local) — click to collapse',
-    sidebarToggleShownEmptyTitle: 'Showing A2A sessions in sidebar — click to hide',
+    viewOptionsSection: 'A2A Sessions',
+    viewOptionsHide: 'Hide A2A sessions',
+    viewOptionsHideCount: 'Hide A2A sessions ({count})',
+    viewOptionsShow: 'Show all A2A sessions',
     commandLabel: 'A2A Sidebar',
     commandDesc: 'Toggle hiding local A2A child sessions from the left sidebar',
     commandHide: 'Hide A2A sessions in left sidebar',
@@ -164,13 +175,13 @@ const STYLES = `
 }
 .oacp-a2a-switcher-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oacp-a2a-menu {
-  position: absolute; top: calc(100% + 6px); right: 0; z-index: 95; width: 340px; max-width: calc(100vw - 24px);
+  box-sizing: border-box;
+  position: fixed; z-index: 1200; width: 340px; max-width: calc(100vw - 24px);
   border-radius: 10px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
   background: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base, #1f232b));
   color: var(--dsw-alias-label-primary, inherit);
-  box-shadow: 0 12px 32px rgba(0,0,0,.22); overflow: hidden;
+  box-shadow: var(--dsw-elevation-prominent, 0 12px 32px rgba(0,0,0,.28)); overflow: hidden;
 }
-.oacp-a2a-menu-left { right: auto; left: 0; }
 .oacp-a2a-menu-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px;
   border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18));
@@ -184,7 +195,7 @@ const STYLES = `
   cursor: pointer;
 }
 .oacp-a2a-icon-btn:hover { background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.15)); color: var(--dsw-alias-label-primary, inherit); }
-.oacp-a2a-list { max-height: 360px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+.oacp-a2a-list { max-height: min(360px, calc(100dvh - 140px)); overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
 .oacp-a2a-row {
   display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 8px 9px; border: 0; border-radius: 7px;
   background: transparent; color: inherit; text-align: left; cursor: pointer;
@@ -222,6 +233,32 @@ const STYLES = `
 .oacp-a2a-toggle[aria-pressed="true"] {
   border-color: var(--dsw-alias-state-business-primary, #3b82f6);
   background: rgba(59,130,246,.12);
+}
+.oacp-a2a-vo-sep {
+  height: 1px; margin: 4px 6px;
+  background: var(--dsw-alias-border-l2, rgba(128,128,128,.18));
+}
+.oacp-a2a-vo-label {
+  padding: 4px 10px 3px; font-size: 11px; font-weight: 500; line-height: 16px;
+  color: var(--dsw-alias-label-tertiary, rgba(128,128,128,.85)); user-select: none;
+}
+.oacp-a2a-vo-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
+  height: 28px; padding: 0 10px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--dsw-alias-label-primary, inherit);
+  font-size: 12.5px; line-height: 18px; text-align: left; cursor: pointer;
+}
+.oacp-a2a-vo-item:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.14));
+}
+.oacp-a2a-vo-item-icon {
+  display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: none;
+  color: var(--dsw-alias-label-secondary, inherit);
+}
+.oacp-a2a-vo-item-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oacp-a2a-vo-item-check {
+  display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: none;
+  color: var(--dsw-alias-label-primary, inherit);
 }
 `;
 
@@ -273,8 +310,24 @@ function remoteAlias(task) {
   return task.execution?.serviceInfo?.connectionAlias || task.execution?.service || '';
 }
 
-function badgeLabel(count) {
-  return count > 99 ? '99+' : String(count);
+function computeFixedMenuCoords(triggerEl, align, menuEl) {
+  if (!triggerEl || typeof triggerEl.getBoundingClientRect !== 'function') {
+    return { top: 44, left: 16 };
+  }
+  const rect = triggerEl.getBoundingClientRect();
+  const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 800;
+  const measured = menuEl && typeof menuEl.getBoundingClientRect === 'function' ? menuEl.getBoundingClientRect() : null;
+  const menuWidth = measured && measured.width > 0 ? measured.width : Math.min(340, Math.max(220, vw - 24));
+  const menuHeight = measured && measured.height > 0 ? measured.height : Math.min(440, Math.max(200, vh - 48));
+  const rawLeft = align === 'left' ? rect.left : rect.right - menuWidth;
+  const left = Math.max(12, Math.min(rawLeft, vw - menuWidth - 12));
+  const preferredTop = rect.bottom + 6;
+  const fitsBelow = preferredTop + menuHeight <= vh - 12;
+  const aboveTop = rect.top - menuHeight - 6;
+  const rawTop = fitsBelow ? preferredTop : (aboveTop >= 12 ? aboveTop : vh - menuHeight - 12);
+  const top = Math.max(12, Math.min(rawTop, Math.max(12, vh - menuHeight - 12)));
+  return { top: Math.round(top), left: Math.round(left) };
 }
 
 function SubagentBranchIcon() {
@@ -323,24 +376,9 @@ function BackArrowIcon() {
   h('path', { d: 'M15 18l-6-6 6-6' }));
 }
 
-function EyeOffIcon({ size = 18 }) {
-  return h('svg', {
-    width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-    strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
-  },
-  h('path', { d: 'M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94' }),
-  h('path', { d: 'M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19' }),
-  h('line', { x1: 1, y1: 1, x2: 23, y2: 23 }));
-}
-
-function EyeIcon({ size = 18 }) {
-  return h('svg', {
-    width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-    strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
-  },
-  h('path', { d: 'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z' }),
-  h('circle', { cx: 12, cy: 12, r: 3 }));
-}
+const EYE_OFF_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+const EYE_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+const CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
 
 const NOOP_USE_SESSION = selector => selector(undefined);
 
@@ -348,16 +386,161 @@ function resolveNativeLineage(ctx) {
   const entries = ctx.slots?.entries?.('conversation.session.header.lineage');
   if (!Array.isArray(entries) && !(entries && typeof entries[Symbol.iterator] === 'function')) return undefined;
   const candidates = [...entries].filter(entry => entry?.options?.id !== A2A_HEADER_LINEAGE_ID);
-  // Prefer DSH's built-in `dsh-client-ui-subagent` lineage entry (`locale === 'subagent'`),
-  // otherwise fall back to the highest-priority (lowest numeric priority) remaining registrant.
   return candidates.find(entry => entry?.locale === 'subagent' || entry?.options?.locale === 'subagent')
     ?? candidates.sort((a, b) => (a?.options?.priority ?? 0) - (b?.options?.priority ?? 0))[0];
 }
 
 /**
- * Mount the A2A header actions dropdown, native header breadcrumb switcher, left-sidebar
- * visibility toggle button, and command-palette sidebar toggle.
- * Returns a disposer cleanly removing all slots, commands, and listeners.
+ * Identify DSH's portaled Workspace "View options" (视图选项) menu (`WorkspaceBrowser.tsx:ViewOptionsMenu`),
+ * whose `listClassName` includes `viewOptionsMenu`.
+ */
+export function isViewOptionsMenuElement(node) {
+  if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return false;
+  if (node.getAttribute('role') !== 'menu') return false;
+  const cls = typeof node.className === 'string' ? node.className : (node.getAttribute('class') ?? '');
+  if (cls.includes('viewOptionsMenu')) return true;
+  // Resilient text fallback if CSS module class naming changes in a future DSH build.
+  const text = typeof node.textContent === 'string' ? node.textContent : '';
+  const lower = text.toLowerCase();
+  return (text.includes('隐藏已归档') && text.includes('分组方式'))
+    || (lower.includes('hide archived') && lower.includes('group by'));
+}
+
+/**
+ * Inject our A2A hide/show options directly into DSH's portaled "View options" (视图选项)
+ * dropdown menu alongside group/order/archived filters.
+ * Appends a single owned `<div data-oneagents-a2a-view-options="">` wrapper without mutating
+ * React-owned menu items, and cleans up completely on disposal.
+ */
+export function installViewOptionsToggle(visibility, t) {
+  if (typeof document === 'undefined' || !document.body) return () => {};
+  const mountedWrappers = new Set();
+
+  const updateWrapper = (wrapper, snap) => {
+    const hideBtn = wrapper.querySelector?.('[data-a2a-vo-option="hide"]');
+    const showBtn = wrapper.querySelector?.('[data-a2a-vo-option="show"]');
+    if (hideBtn) {
+      hideBtn.setAttribute('aria-checked', snap.enabled ? 'true' : 'false');
+      const textEl = hideBtn.querySelector?.('.oacp-a2a-vo-item-text');
+      if (textEl) {
+        textEl.textContent = snap.localSessionCount > 0
+          ? formatCopy(t, 'viewOptionsHideCount', { count: snap.localSessionCount })
+          : t('viewOptionsHide');
+      }
+      const checkEl = hideBtn.querySelector?.('.oacp-a2a-vo-item-check');
+      if (checkEl) checkEl.innerHTML = snap.enabled ? CHECK_SVG : '';
+    }
+    if (showBtn) {
+      showBtn.setAttribute('aria-checked', snap.enabled ? 'false' : 'true');
+      const checkEl = showBtn.querySelector?.('.oacp-a2a-vo-item-check');
+      if (checkEl) checkEl.innerHTML = snap.enabled ? '' : CHECK_SVG;
+    }
+  };
+
+  const makeOptionButton = (optionId, iconSvg, labelText, onPick) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'oacp-a2a-vo-item';
+    btn.setAttribute('role', 'menuitem');
+    btn.setAttribute('data-a2a-vo-option', optionId);
+
+    const icon = document.createElement('span');
+    icon.className = 'oacp-a2a-vo-item-icon';
+    icon.innerHTML = iconSvg;
+
+    const text = document.createElement('span');
+    text.className = 'oacp-a2a-vo-item-text';
+    text.textContent = labelText;
+
+    const check = document.createElement('span');
+    check.className = 'oacp-a2a-vo-item-check';
+
+    btn.append(icon, text, check);
+    // Keep click bubbling to DSH's `<Menu>` list handler (`closest('button[role="menuitem"]')`)
+    // so selecting an option closes the menu naturally like DSH's own view-options items.
+    btn.addEventListener('click', event => {
+      event.preventDefault?.();
+      onPick();
+    });
+    return btn;
+  };
+
+  const attachToMenu = menuEl => {
+    if (!menuEl || menuEl.querySelector?.(`[${VIEW_OPTIONS_ATTR}]`)) return;
+    const wrapper = document.createElement('div');
+    wrapper.setAttribute(VIEW_OPTIONS_ATTR, '');
+
+    const sep = document.createElement('div');
+    sep.className = 'oacp-a2a-vo-sep';
+    sep.setAttribute('role', 'separator');
+
+    const label = document.createElement('div');
+    label.className = 'oacp-a2a-vo-label';
+    label.textContent = t('viewOptionsSection');
+
+    const hideBtn = makeOptionButton('hide', EYE_OFF_SVG, t('viewOptionsHide'), () => visibility.setEnabled(true));
+    const showBtn = makeOptionButton('show', EYE_SVG, t('viewOptionsShow'), () => visibility.setEnabled(false));
+
+    wrapper.append(sep, label, hideBtn, showBtn);
+    menuEl.append(wrapper);
+    mountedWrappers.add(wrapper);
+    updateWrapper(wrapper, visibility.getSnapshot());
+  };
+
+  const scanNode = node => {
+    if (!node || typeof node !== 'object') return;
+    if (isViewOptionsMenuElement(node)) {
+      attachToMenu(node);
+      return;
+    }
+    if (typeof node.querySelectorAll === 'function') {
+      for (const candidate of node.querySelectorAll('[role="menu"]')) {
+        if (isViewOptionsMenuElement(candidate)) attachToMenu(candidate);
+      }
+    }
+  };
+
+  const pruneDetached = () => {
+    for (const wrapper of [...mountedWrappers]) {
+      if (wrapper.isConnected === false) mountedWrappers.delete(wrapper);
+    }
+  };
+
+  const unsubVis = visibility.subscribe(snap => {
+    pruneDetached();
+    for (const wrapper of mountedWrappers) updateWrapper(wrapper, snap);
+  });
+
+  // Scan any already-open View Options menu on mount.
+  scanNode(document.body);
+
+  let observer;
+  if (typeof MutationObserver === 'function') {
+    // DSH's `<Menu portal>` mounts its overlay as a direct child of `document.body`;
+    // observing only direct `childList` avoids scanning unrelated DOM mutations in chat streams.
+    observer = new MutationObserver(mutations => {
+      pruneDetached();
+      for (const mutation of mutations) {
+        for (const added of mutation.addedNodes ?? []) scanNode(added);
+      }
+    });
+    observer.observe(document.body, { childList: true });
+  }
+
+  return () => {
+    observer?.disconnect?.();
+    unsubVis();
+    for (const wrapper of [...mountedWrappers]) {
+      try { wrapper.remove?.(); } catch { /* Ignore teardown DOM errors. */ }
+    }
+    mountedWrappers.clear();
+  };
+}
+
+/**
+ * Mount the A2A header actions dropdown (portaled fixed), native header breadcrumb switcher,
+ * View Options menu integration, and command-palette sidebar toggle.
+ * Returns a disposer cleanly removing all slots, commands, observers, and listeners.
  *
  * @param {any} ctx - DSH client context.
  * @param {ReturnType<import('./a2a-sidebar-visibility.js').createA2ASidebarVisibility>} visibility
@@ -396,8 +579,6 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
       ctx.uiWorkspace?.openSession?.(targetSessionId);
       return;
     }
-    // Remote task: switch to the A2A Workbench panel via DSH's real layout service,
-    // falling back to an inline notice if layout is absent or throws.
     const layout = ctx.get?.('layout') ?? ctx.layout;
     if (typeof layout?.selectPanel === 'function') {
       try {
@@ -409,7 +590,7 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     setNotice(task.backendTaskId ? t('remoteNotice') : t('openError'));
   };
 
-  /** Shared dropdown menu + trigger for both parent-session count pill and breadcrumb sibling switcher. */
+  /** Shared portaled dropdown menu + trigger for both parent count pill and breadcrumb sibling switcher. */
   function A2ATaskDropdown({
     tasks,
     vis,
@@ -422,7 +603,10 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   }) {
     const [open, setOpen] = useState(false);
     const [notice, setNotice] = useState('');
+    const [coords, setCoords] = useState(() => ({ top: 44, left: 16 }));
     const rootRef = useRef(null);
+    const triggerRef = useRef(null);
+    const menuRef = useRef(null);
     const hoverOpenTimer = useRef(undefined);
     const hoverCloseTimer = useRef(undefined);
     const pinnedRef = useRef(false);
@@ -430,6 +614,17 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     const clearHoverTimers = () => {
       if (hoverOpenTimer.current !== undefined) { clearTimeout(hoverOpenTimer.current); hoverOpenTimer.current = undefined; }
       if (hoverCloseTimer.current !== undefined) { clearTimeout(hoverCloseTimer.current); hoverCloseTimer.current = undefined; }
+    };
+
+    const syncCoords = () => {
+      setCoords(computeFixedMenuCoords(triggerRef.current, align, menuRef.current));
+    };
+
+    const openMenu = (pinned = false) => {
+      clearHoverTimers();
+      if (pinned) pinnedRef.current = true;
+      syncCoords();
+      setOpen(true);
     };
 
     const closeMenu = () => {
@@ -443,7 +638,7 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
       if (open) return;
       hoverOpenTimer.current = setTimeout(() => {
         hoverOpenTimer.current = undefined;
-        setOpen(true);
+        openMenu(false);
       }, 150);
     };
 
@@ -465,23 +660,28 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     }, [currentSessionId, variant]);
 
     useEffect(() => {
-      if (!open || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+      if (!open) return;
+      syncCoords();
       const onKey = event => {
         if (event.key === 'Escape') closeMenu();
       };
       const onPointerDown = event => {
-        const container = rootRef.current;
-        if (container && typeof container.contains === 'function' && !container.contains(event.target)) {
-          closeMenu();
-        }
+        const inRoot = rootRef.current && typeof rootRef.current.contains === 'function' && rootRef.current.contains(event.target);
+        const inMenu = menuRef.current && typeof menuRef.current.contains === 'function' && menuRef.current.contains(event.target);
+        if (!inRoot && !inMenu) closeMenu();
       };
-      document.addEventListener('keydown', onKey);
-      document.addEventListener('pointerdown', onPointerDown);
+      const onReposition = () => syncCoords();
+      document?.addEventListener?.('keydown', onKey);
+      document?.addEventListener?.('pointerdown', onPointerDown);
+      window?.addEventListener?.('resize', onReposition);
+      window?.addEventListener?.('scroll', onReposition, true);
       return () => {
-        document.removeEventListener('keydown', onKey);
-        document.removeEventListener('pointerdown', onPointerDown);
+        document?.removeEventListener?.('keydown', onKey);
+        document?.removeEventListener?.('pointerdown', onPointerDown);
+        window?.removeEventListener?.('resize', onReposition);
+        window?.removeEventListener?.('scroll', onReposition, true);
       };
-    }, [open]);
+    }, [open, align]);
 
     const ordered = orderOriginTasks(tasks);
     const runningCount = tasks.filter(task => classifyTaskStatus(task) === 'working').length;
@@ -503,55 +703,20 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
         closeMenu();
         return;
       }
-      pinnedRef.current = true;
-      setOpen(true);
+      openMenu(true);
       setNotice('');
       void visibility.refresh();
     };
 
-    return h('div', {
-      ref: rootRef,
-      className: 'oacp-a2a-hdr',
-      onPointerLeave: scheduleHoverClose,
-    },
-    variant === 'switcher'
-      ? h('button', {
-        type: 'button',
-        className: 'oacp-a2a-switcher',
-        'aria-haspopup': 'menu',
-        'aria-expanded': open ? 'true' : 'false',
-        'aria-label': formatCopy(t, 'switcherAria', { title: displayTitle || currentSessionId }),
-        'data-a2a-breadcrumb-switcher': currentSessionId,
-        onPointerEnter: event => { if (event?.pointerType !== 'touch') scheduleHoverOpen(); },
-        onClick: onTriggerClick,
-      },
-      h('span', { className: 'oacp-a2a-switcher-title' }, displayTitle || currentSessionId),
-      h(ChevronDownIcon))
-      : h('button', {
-        type: 'button',
-        className: 'oacp-a2a-btn',
-        title: t('triggerTitle'),
-        'aria-haspopup': 'menu',
-        'aria-expanded': open ? 'true' : 'false',
-        'data-a2a-tasks-trigger': '',
-        onPointerEnter: event => { if (event?.pointerType !== 'touch') scheduleHoverOpen(); },
-        onClick: onTriggerClick,
-      },
-      h(SubagentBranchIcon),
-      h('span', null, t('triggerLabel')),
-      pendingCount > 0
-        ? h('span', { className: 'oacp-a2a-dot oacp-a2a-dot-pending', 'data-a2a-indicator': 'pending' })
-        : runningCount > 0
-          ? h('span', { className: 'oacp-a2a-dot oacp-a2a-dot-working', 'data-a2a-indicator': 'working' })
-          : null,
-      h('span', { className: 'oacp-a2a-count', 'data-a2a-count': String(tasks.length) },
-        runningCount > 0 ? `${runningCount}/${tasks.length}` : String(tasks.length))),
-    open
+    const menuNode = open
       ? h('div', {
-        className: `oacp-a2a-menu${align === 'left' ? ' oacp-a2a-menu-left' : ''}`,
+        ref: menuRef,
+        className: 'oacp-a2a-menu',
+        style: { top: `${coords.top}px`, left: `${coords.left}px` },
         role: 'menu',
         'data-a2a-tasks-menu': '',
         onPointerEnter: event => { if (event?.pointerType !== 'touch') clearHoverTimers(); },
+        onPointerLeave: scheduleHoverClose,
       },
       h('div', { className: 'oacp-a2a-menu-head' },
         h('div', { className: 'oacp-a2a-menu-title' },
@@ -614,12 +779,53 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
         }, vis.enabled
           ? formatCopy(t, 'hiddenCount', { count: vis.hiddenCount })
           : t('shownState'))))
-      : null);
+      : null;
+
+    return h('div', {
+      ref: rootRef,
+      className: 'oacp-a2a-hdr',
+      onPointerLeave: scheduleHoverClose,
+    },
+    variant === 'switcher'
+      ? h('button', {
+        ref: triggerRef,
+        type: 'button',
+        className: 'oacp-a2a-switcher',
+        'aria-haspopup': 'menu',
+        'aria-expanded': open ? 'true' : 'false',
+        'aria-label': formatCopy(t, 'switcherAria', { title: displayTitle || currentSessionId }),
+        'data-a2a-breadcrumb-switcher': currentSessionId,
+        onPointerEnter: event => { if (event?.pointerType !== 'touch') scheduleHoverOpen(); },
+        onClick: onTriggerClick,
+      },
+      h('span', { className: 'oacp-a2a-switcher-title' }, displayTitle || currentSessionId),
+      h(ChevronDownIcon))
+      : h('button', {
+        ref: triggerRef,
+        type: 'button',
+        className: 'oacp-a2a-btn',
+        title: t('triggerTitle'),
+        'aria-haspopup': 'menu',
+        'aria-expanded': open ? 'true' : 'false',
+        'data-a2a-tasks-trigger': '',
+        onPointerEnter: event => { if (event?.pointerType !== 'touch') scheduleHoverOpen(); },
+        onClick: onTriggerClick,
+      },
+      h(SubagentBranchIcon),
+      h('span', null, t('triggerLabel')),
+      pendingCount > 0
+        ? h('span', { className: 'oacp-a2a-dot oacp-a2a-dot-pending', 'data-a2a-indicator': 'pending' })
+        : runningCount > 0
+          ? h('span', { className: 'oacp-a2a-dot oacp-a2a-dot-working', 'data-a2a-indicator': 'working' })
+          : null,
+      h('span', { className: 'oacp-a2a-count', 'data-a2a-count': String(tasks.length) },
+        runningCount > 0 ? `${runningCount}/${tasks.length}` : String(tasks.length))),
+    menuNode ? renderPortal(menuNode) : null);
   }
 
   /**
    * Look up originSessionId via `/workbench/ui/api/dsh/sessions/:id` -> `/workbench/ui/api/tasks/:jobId`
-   * when an older local A2A child session fell outside the latest 200 tasks page.
+   * when an older local A2A child session fell outside the paged `/tasks` window.
    */
   function useFallbackParentDiscovery(sessionId, vis) {
     useEffect(() => {
@@ -674,9 +880,6 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     const tasks = vis.tasks.filter(item => item?.originSessionId === sessionId);
     const parentOriginId = vis.parentBySessionId.get(sessionId) ?? '';
 
-    // When the native `conversation.session.header.lineage` breadcrumb slot is active,
-    // child sessions navigate parent/siblings/nested-children from the breadcrumb bar,
-    // matching DSH's native `SubagentCatalogAction`.
     if (lineageSlotMounted && parentOriginId) {
       return null;
     }
@@ -708,11 +911,11 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   /**
    * Native breadcrumb integration (`conversation.session.header.lineage`):
    * - Delegates real native/mirrored DSH subagents directly to DSH's `SubagentHeaderLineage`.
-   * - For A2A child sessions, checks whether DSH's own `ConversationSessionHeader.deriveAncestry`
-   *   already derived & rendered the parent crumb (`byId[id].origin === 'subagent' && parentId`
-   *   with `byId[parentId]` present). When DSH already rendered the parent, renders only the
-   *   current segment switcher (`Child ⌄`) so the parent is never duplicated; when hiding is off
-   *   (or parent is absent from `byId`), renders the full clickable `Parent / Child ⌄` trail.
+   * - For A2A child sessions, checks whether DSH's `ConversationSessionHeader.deriveAncestry`
+   *   already derived & rendered the parent crumb (`byId[id].origin === 'subagent'` with host
+   *   `parentId` present in `byId`). When DSH already rendered the parent, renders only the
+   *   current segment switcher (`Child ⌄`); when hiding is off (or parent is absent from `byId`),
+   *   renders the full clickable `Parent / Child ⌄` trail.
    */
   function A2AHeaderLineage(props) {
     const { lineageSessionId, displayTitle, openTitle } = props;
@@ -748,15 +951,11 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
       : [];
 
     // Mirror DSH 0.2.2-rc.5 `ConversationSession.tsx` (`deriveAncestry`):
-    // DSH walks `summary.parentId` while `summary.origin === 'subagent'` and the parent exists in `byId`,
-    // rendering a normal parent as a plain crumb button without invoking this lineage slot for it.
+    // use the host snapshot's own effective `parentId` when `origin === 'subagent'`.
     const projectedById = ctx.sessions?.list?.getSnapshot?.()?.byId;
     const selfSummary = projectedById?.[lineageSessionId];
-    const hostDerivedParent = Boolean(
-      selfSummary?.origin === 'subagent'
-      && selfSummary.parentId === parentId
-      && projectedById?.[parentId],
-    );
+    const hostParentId = selfSummary?.origin === 'subagent' ? selfSummary.parentId : undefined;
+    const hostDerivedParent = Boolean(hostParentId && projectedById?.[hostParentId]);
 
     const ancestors = hostDerivedParent || typeof openTitle === 'function'
       ? []
@@ -811,114 +1010,6 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     return h('div', { className: 'oacp-a2a-crumb', 'data-oneagents-a2a-lineage': lineageSessionId }, ...children);
   }
 
-  /**
-   * Left-sidebar toggle icon mounted directly into `sidebar.panellist` right below
-   * "A2A Workbench". Intercepts clicks on its host sidebar `<button>` so clicking toggles
-   * A2A session hiding immediately without navigating away from the active conversation.
-   */
-  function A2ASidebarToggleIcon({ size = 18 } = {}) {
-    const [vis, setVis] = useState(() => visibility.getSnapshot());
-    const iconRef = useRef(null);
-    const hostButtonRef = useRef(null);
-    const clickHandlerRef = useRef(null);
-
-    useEffect(() => {
-      setVis(visibility.getSnapshot());
-      return visibility.subscribe(next => setVis(next));
-    }, []);
-
-    const tooltip = vis.enabled
-      ? (vis.hiddenCount > 0
-        ? formatCopy(t, 'sidebarToggleHiddenTitle', { count: vis.hiddenCount })
-        : t('sidebarToggleHiddenEmptyTitle'))
-      : (vis.localSessionCount > 0
-        ? formatCopy(t, 'sidebarToggleShownTitle', { count: vis.localSessionCount })
-        : t('sidebarToggleShownEmptyTitle'));
-
-    const stateRef = useRef({ enabled: vis.enabled, tooltip });
-    stateRef.current = { enabled: vis.enabled, tooltip };
-
-    const syncHostButton = button => {
-      if (!button) return;
-      button.setAttribute?.('aria-pressed', stateRef.current.enabled ? 'true' : 'false');
-      button.setAttribute?.('title', stateRef.current.tooltip);
-    };
-
-    const detachHostButton = () => {
-      if (hostButtonRef.current && clickHandlerRef.current) {
-        hostButtonRef.current.removeEventListener?.('click', clickHandlerRef.current, true);
-      }
-      hostButtonRef.current = null;
-      clickHandlerRef.current = null;
-    };
-
-    const attachIconNode = node => {
-      iconRef.current = node;
-      const nextButton = node?.closest?.('button') ?? null;
-      if (nextButton === hostButtonRef.current) {
-        syncHostButton(nextButton);
-        return;
-      }
-      detachHostButton();
-      if (nextButton && typeof nextButton.addEventListener === 'function') {
-        const onHostClick = event => {
-          event.preventDefault?.();
-          event.stopPropagation?.();
-          event.stopImmediatePropagation?.();
-          visibility.toggle();
-        };
-        nextButton.addEventListener('click', onHostClick, true);
-        hostButtonRef.current = nextButton;
-        clickHandlerRef.current = onHostClick;
-        syncHostButton(nextButton);
-      }
-    };
-
-    useEffect(() => {
-      syncHostButton(hostButtonRef.current);
-    }, [vis.enabled, tooltip]);
-
-    useEffect(() => detachHostButton, []);
-
-    const badge = vis.enabled && vis.hiddenCount > 0 ? badgeLabel(vis.hiddenCount) : '';
-
-    return h('span', {
-      ref: attachIconNode,
-      className: 'oneagents-a2a-sidebar-toggle-icon',
-      title: tooltip,
-      'data-a2a-sidebar-rail-toggle': '',
-      'data-a2a-sidebar-state': vis.enabled ? 'hidden' : 'shown',
-      style: { position: 'relative', display: 'inline-flex', width: size, height: size, alignItems: 'center', justifyContent: 'center' },
-      onClick: event => {
-        // When mounted inside DSH's `<button>`, the capture listener on `hostButton` handles
-        // the toggle; this handler covers standalone renders outside a `<button>`.
-        if (iconRef.current?.closest?.('button')) return;
-        event?.preventDefault?.();
-        event?.stopPropagation?.();
-        visibility.toggle();
-      },
-    },
-    vis.enabled ? h(EyeOffIcon, { size }) : h(EyeIcon, { size }),
-    badge
-      ? h('span', {
-        'data-a2a-hidden-badge': badge,
-        style: {
-          position: 'absolute', top: -4, right: -6, minWidth: 14, height: 14, padding: '0 3px',
-          borderRadius: 999, background: '#3b82f6', color: '#fff', fontSize: 9, lineHeight: '14px',
-          textAlign: 'center', fontWeight: 700,
-        },
-      }, badge)
-      : !vis.enabled
-        ? h('span', {
-          'data-a2a-shown-dot': 'true',
-          style: {
-            position: 'absolute', top: -2, right: -3, width: 7, height: 7,
-            borderRadius: 999, background: '#16a34a',
-          },
-        })
-        : null);
-  }
-
   const disposers = [];
   if (typeof disposeLocale === 'function') disposers.push(disposeLocale);
 
@@ -948,11 +1039,8 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   });
   if (typeof disposeLineage === 'function') disposers.push(disposeLineage);
 
-  const disposeSidebarToggle = ctx.slots?.inject?.('sidebar.panellist', () => ctx.slots.register(
-    { name: 'sidebar.panellist', id: A2A_SIDEBAR_TOGGLE_ID, order: 21, label: () => t('sidebarToggleLabel') },
-    A2ASidebarToggleIcon,
-  ));
-  if (typeof disposeSidebarToggle === 'function') disposers.push(disposeSidebarToggle);
+  const disposeViewOptions = installViewOptionsToggle(visibility, t);
+  if (typeof disposeViewOptions === 'function') disposers.push(disposeViewOptions);
 
   if (typeof ctx.commandUi?.register === 'function') {
     const disposeCommand = ctx.commandUi.register({
