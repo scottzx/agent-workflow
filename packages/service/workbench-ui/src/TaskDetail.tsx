@@ -4,6 +4,7 @@ import { acpTaskService, AcpTaskApiError } from './api';
 import type { AcpDecisionInput, AcpDshSession, AcpExecution, AcpReview, AcpReviewAction, AcpTaskDetail } from './types';
 import { acpTaskHash, executionLabels, latestReview } from './model';
 import { ProcessRequestPanel } from './ProcessRequests';
+import { StepOrchestrationPanel } from './StepOrchestrationPanel';
 import type { ArtifactRef } from './Preview';
 import {
     LazyArtifactDrawer as ArtifactDrawer,
@@ -514,12 +515,12 @@ export function AcpTaskDetailPanel({
                             <TaskOverview
                                 detail={detail}
                                 onReview={id => selectReview(id)}
-                                onReload={() => void load()}
+                                onReload={() => load()}
                                 onOpenFile={openFile}
                             />
                         )}
                         {tab === 'progress' && (
-                            <TaskProgress detail={detail} onReview={id => selectReview(id)} onReload={() => void load()} full={full} />
+                            <TaskProgress detail={detail} onReview={id => selectReview(id)} onReload={() => load()} full={full} />
                         )}
                         {tab === 'review' && (
                             <Fragment>
@@ -730,13 +731,14 @@ function TaskOverview({
 }: {
     detail: AcpTaskDetail;
     onReview: (id: string) => void;
-    onReload: () => void;
+    onReload: () => void | Promise<void>;
     onOpenFile: (path: string) => void;
 }) {
     const current = detail.attempts.find(attempt => attempt.attemptId === detail.currentAttemptId);
     const answer = current?.result?.resultSummary;
     return (
         <Fragment>
+            {!!detail.stepOrchestration?.steps?.length && <StepOrchestrationPanel detail={detail} onReload={onReload} />}
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status === 'pending')}
