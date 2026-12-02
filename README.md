@@ -1,21 +1,21 @@
 # agent-workflow — the agent task-flow engine
 
-[agent-workflow 发布页](https://scottzx.github.io/agent-workflow/) · [npm package](https://www.npmjs.com/package/@1agents/acp-service) · [变更日志](CHANGELOG.md)
+[agent-workflow 发布页](https://scottzx.github.io/agent-workflow/) · [产品特色](docs/product-highlights.md) · [npm package](https://www.npmjs.com/package/@1agents/acp-service) · [变更日志](CHANGELOG.md)
 
-agent-workflow is the agent task-flow engine in 一芥天地 (DreamMate World), from 一芥智能. It creates and runs A2A tasks: register a resident role or a one-off host, submit the work, and keep the job, its attempts and its results on the execution ledger. DeepSeek Harness (DSH) hosts the sessions. Codex, Claude Code, Pi and Cursor are built-in ACP agents, together with the other agents this runtime already registers.
+**agent-workflow** 是**一芥天地（DreamMate World）**的智能体任务流引擎（由一芥智能开发）——面向长程任务的受治理编排与交付平台，兼容单步委派与多步步进门阀编排，把一次成功的人机探索沉淀为越跑越稳的组织级资产。**给 Agent 猛猛套上缰绳，库库干活。**
 
-agent-workflow dispatches that work and accepts it. In the delivery flows in this repository, a stage's output moves on when that stage's acceptance passes, and a person stays on the loop. 给 Agent 猛猛套上缰绳，库库干活。
+Package names and command names remain unchanged for compatibility: `@scottzx/1acp`, `@1agents/acp-service`, `@1agents/dsh-acp`, and the `1acp`, `acpx`, and `acp-service` commands. Project role definitions and local state stay under [`.1agents/`](.1agents/README.md).
 
-Package names and command names are unchanged for compatibility: `@scottzx/1acp`, `@1agents/acp-service`, `@1agents/dsh-acp`, and the `1acp`, `acpx`, and `acp-service` commands. Role and state files stay under [`.1agents/`](.1agents/README.md).
+## 核心特色
 
-A PPT script is structure-checked and, under the default policy, waits for a human decision before production starts. The deck then goes through a deterministic machine check. An independent agent reviewer is dispatched after that check passes, and the deck is delivered after that review passes. A report workflow file-checks the Markdown, then finishes when a person approves that exact file. Code checks, a separate agent reviewer and a human decision are the acceptance steps these deliveries use, each tied to its own stage.
+- **渐进式任务披露 + 单调冻结**：长程任务按关键节点锁步推进，当前节点通过验收并冻结产物摘要后，才向同会话披露下一节点说明书（prompt）；打回只局部返工当前步，绝不破坏前序已通过成果。
+- **三道门阀漏斗 + 可审计人机边界**：由便宜到贵逐级短路（确定性脚本 → 异模型盲审 Checklist → Rubric 评分 → 人工关口）；工作台页线写路由物理隔离真人裁决权限，会话断连零静默重开，交由人按需恢复或回退。
+- **受治理的 RSI 持续学习**：任务完成后从方法、步骤、标准与流程维度优化技能、脚本、Checklist 与 Rubric，经 `trial` 试用、防退化校准与人类审批后晋升 `formal`，让任务越做越稳、越做越快、越做越好。
+- **旧资产盘活**：支持冻结与压缩历史任务/对话轨迹样本（`exemplar`），并向自动拆解关键节点与门阀资产演进，让偶然成功的探索沉淀为可持续复用的组织资产。
+- **ACP / A2A 开放兼容与异模型协同**：基于 DeepSeek Harness (DSH) 与 ACP/A2A 协议，兼容 Codex、Claude Code、Cursor、Pi、Antigravity、WorkBuddy 等主流框架，保留原生会话与工具审批，支持异模型交叉质检。
+- **场景泛化与本地资产化**：不绑死代码场景，同样覆盖代码 PR 交付、PPT 制作、报告验收、多媒体分步生产与定时业务流；角色与门阀声明沉淀在项目 `.1agents/`（可入 Git 版本化），并支持跨设备分布式调度。
 
-Use Codex, Claude Code, Grok Build and other locally discovered ACP Agents inside DeepSeek Harness (DSH). Continue persistent native sessions, choose the models and settings exposed by each Agent, and handle tool permissions in DSH's approval UI. The same **`@1agents/acp-service`** package also provides a standalone CLI and ACP HTTP/WebSocket service.
-
-- Keep the native Agent's workspace, tools and session identity when reconnecting.
-- Select native models, reasoning settings, modes and advertised slash commands from the session UI.
-- Optionally continue native history with `@1agents/session-reader`.
-- Enable A2A 1.0 task delegation, status queries and completion callbacks when needed. A2A is off by default; waking a caller's main Agent requires its receiving host adapter.
+> 更完整的产品定位、对比视角与对外素材底稿见 [docs/product-highlights.md](docs/product-highlights.md)；步进门阀编排机制详见 [设计文档](docs/design/step-by-step-gated-orchestration-20261201.md)。
 
 ## 快速开始
 
