@@ -7,7 +7,8 @@ import { executionLabels, navigateCase, taskDepth } from './model';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
 import { hashForModule, moduleFromHash, type AcpModule } from './routing';
 import { TicketLights } from './TicketLights';
-import type { AcpApprovals, AcpTaskFilter, AcpTaskSummary } from './types';
+import { formatStepProgressBadge } from './step-viz';
+import type { AcpApprovals, AcpStepProgress, AcpTaskFilter, AcpTaskSummary } from './types';
 import {
     channelLabel,
     date,
@@ -46,6 +47,13 @@ function TabIcon({ name }: { name: 'approvals' | 'cases' | 'tasks' | 'agents' })
             <path d={paths[name]} />
         </svg>
     );
+}
+
+/** A compact per-row badge for a multi-step task; single-step legacy rows render nothing. */
+function StepProgressPill({ progress }: { progress: AcpStepProgress }) {
+    const badge = formatStepProgressBadge(progress, language);
+    if (!badge) return null;
+    return <span class={`acp-step-progress-pill is-${progress.currentStatus ?? 'unknown'}`}>{badge}</span>;
 }
 
 function Login({ onDone }: { onDone: () => void }) {
@@ -360,6 +368,7 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                                             </td>
                                             <td>
                                                 <Status value={taskStatus(task)} />
+                                                {task.stepProgress && <StepProgressPill progress={task.stepProgress} />}
                                                 {!!task.unresolvedAttemptIds?.length && (
                                                     <small class="acp-stale">{text('有待核实的历史执行', 'Prior execution needs verification')}</small>
                                                 )}
@@ -421,6 +430,7 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                                             <span class="acp-mode-label">{channelLabel(task.channel)}</span>
                                             <span class="acp-mode-label">{executionLabels(task.execution, language).mode}</span>
                                             <TicketLights summary={task.ticketSummary} />
+                                            {task.stepProgress && <StepProgressPill progress={task.stepProgress} />}
                                         </span>
                                         <span class="acp-task-blocker">
                                             {task.pendingReviewId
