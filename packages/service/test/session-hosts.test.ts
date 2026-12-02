@@ -268,6 +268,86 @@ test('DSH structured notice prefers /api/1agents-acp/session/deliver, falls back
     res.statusCode = 404;
     reply(res, req, { ok: false, error: { message: 'Session not found' } });
   });
-  await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: missingSession.url }), { ...input, mode: 'steer', notice }), false, false);
-  assert.equal(missingSession.requests.length, 1);
+  const missingError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: missingSession.url }), { ...input, mode: 'steer', notice }), false, false);
+  assert.equal(missingError.httpStatus, 404);
+  assert.equal(missingError.code, 'SESSION_NOT_FOUND');
+  assert.match(missingError.message, /DSH rejected the session message \(404\): Session not found/);
+  assert.equal(missingSession.requests.length, 1, 'a structured RPC 404 must not fall back to /api/session/prompt');
+});
+
+test('DSH structured 404 never echoes the host error text and fails closed with fixed facts', async t => {
+  const notice = { form: 'notice' as const, summary: '跨会话留言' };
+  // Even a structured 404 that carries a hostile, secret-bearing `error.message` must be replaced by the
+  // fixed controlled string: no host free text may leak into the error or the durable ledger.
+  const leaky = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 404;
+    reply(res, req, { ok: false, error: { message: 'raw business error secret-auth' } });
+  });
+  const leakError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: leaky.url }), { ...input, notice }), false, false);
+  assert.equal(leakError.message, 'DSH rejected the session message (404): Session not found.');
+  assert.doesNotMatch(leakError.message, /secret-auth|raw business error/);
+  assert.equal(leakError.httpStatus, 404);
+  assert.equal(leakError.code, 'SESSION_NOT_FOUND');
+  assert.equal(leakError.retryable, false);
+  assert.equal(leakError.outcomeUnknown, false);
+  assert.equal(leaky.requests.length, 1, 'the structured route must not fall back');
+
+  // A structured 404 with no `error` body still yields the same fixed string and facts.
+  const bare = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 404;
+    reply(res, req, { ok: false });
+  });
+  const bareError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: bare.url }), { ...input, notice }), false, false);
+  assert.equal(bareError.message, 'DSH rejected the session message (404): Session not found.');
+  assert.equal(bareError.httpStatus, 404);
+  assert.equal(bareError.code, 'SESSION_NOT_FOUND');
+  assert.equal(bare.requests.length, 1);
+});
+
+test('DSH ignores a host-supplied error code on a structured 404 rejection', async t => {
+  const notice = { form: 'notice' as const, summary: '跨会话留言' };
+  const custom = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 404;
+    reply(res, req, { ok: false, error: { message: 'Session not found', code: 'SESSION_GONE' } });
+  });
+  const customError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: custom.url }), { ...input, notice }), false, false);
+  assert.equal(customError.httpStatus, 404);
+  assert.equal(customError.code, 'SESSION_NOT_FOUND', 'a fixed controlled code, never the host-supplied one');
+  assert.equal(customError.message, 'DSH rejected the session message (404): Session not found.');
+  assert.doesNotMatch(customError.message, /SESSION_GONE/);
+});
+
+test('DSH non-404 refusal keeps the fixed generic message but exposes httpStatus without leaking host detail', async t => {
+  // A hostile non-404 body must not leak: the historical generic message is kept, but `httpStatus`
+  // is now surfaced as a structured fact so a caller can fail closed without host free text.
+  const noisy = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 400;
+    reply(res, req, { ok: false, error: { message: 'bad\r\n  request\u0000 raw business error secret-auth' } });
+  });
+  const noisyError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: noisy.url }), input), false, false);
+  assert.equal(noisyError.message, 'DSH rejected the session message.');
+  assert.doesNotMatch(noisyError.message, /secret-auth|raw business error|bad request body/);
+  assert.equal(noisyError.httpStatus, 400);
+  assert.equal(noisyError.code, undefined, 'no host-supplied code is surfaced');
+
+  // A temporary 503 refusal is retryable but still keeps the fixed generic message and httpStatus.
+  const temp = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 503;
+    reply(res, req, { ok: false, error: { message: 'secret unavailable' } });
+  });
+  const tempError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: temp.url }), input), true, false);
+  assert.equal(tempError.message, 'DSH rejected the session message.');
+  assert.equal(tempError.httpStatus, 503);
+  assert.doesNotMatch(tempError.message, /secret unavailable/);
+});
+
+test('DSH 404 whose body is not a reply envelope still falls back to /api/session/prompt', async t => {
+  const notice = { form: 'notice' as const, summary: '跨会话留言' };
+  const legacy = await fixtureDsh(t, (req, res) => {
+    if (req.url === '/api/1agents-acp/session/deliver') { res.statusCode = 404; res.end('route not mounted'); return; }
+    reply(res, req);
+  });
+  const receipt = await deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: legacy.url }), { ...input, notice });
+  assert.deepEqual(receipt, { hostReceiptId: input.messageId });
+  assert.deepEqual(legacy.requests.map(r => r.url), ['/api/1agents-acp/session/deliver', '/api/session/prompt']);
 });
