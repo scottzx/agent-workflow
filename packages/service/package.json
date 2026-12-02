@@ -75,6 +75,14 @@
       "types": "./vendor/dsh/magpie-quota.d.ts",
       "import": "./vendor/dsh/magpie-quota.js"
     },
+    "./path-fence": {
+      "types": "./vendor/dsh-path-fence/index.d.ts",
+      "import": "./vendor/dsh-path-fence/index.js"
+    },
+    "./path-fence/sandbox": {
+      "types": "./vendor/dsh-path-fence/sandbox-provider.d.ts",
+      "import": "./vendor/dsh-path-fence/sandbox-provider.js"
+    },
     "./cordis.patch.yml": "./vendor/dsh/cordis.patch.yml",
     "./a2a": {
       "types": "./dist/src/a2a/index.d.ts",

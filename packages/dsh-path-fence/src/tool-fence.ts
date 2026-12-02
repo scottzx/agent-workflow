@@ -54,10 +54,30 @@ export interface ToolExecutionResultLike {
 /** The structural host context the fence reads. */
 export interface ToolFenceContext extends LineageContext {
   on?(event: string, handler: (...args: never[]) => unknown): unknown;
+  /**
+   * Cordis `ctx.get(name)` — reads a sibling fiber's service safely, returning
+   * `undefined` when it is absent. On a real Cordis 4.1.0 proxy a direct
+   * `ctx.workingDirectory` read throws `cannot get property "workingDirectory"
+   * without inject`, so every service read must go through `get` when present.
+   */
+  get?(name: string): unknown;
   pathFence?: PathFenceService;
   /** Live working-directory service, used to resolve relative paths like the host does. */
   workingDirectory?: WorkingDirectoryLike;
   [key: string]: unknown;
+}
+
+/**
+ * Read the live working-directory service without tripping Cordis' inject
+ * guard. `ctx.get('workingDirectory')` is safe on a real Cordis 4.1.0 proxy
+ * (it reads a sibling fiber's service and returns `undefined` when missing);
+ * only a plain structural mock falls back to the direct property.
+ */
+function readWorkingDirectory(ctx: ToolFenceContext): WorkingDirectoryLike | undefined {
+  if (typeof ctx.get === 'function') {
+    return ctx.get('workingDirectory') as WorkingDirectoryLike | undefined;
+  }
+  return ctx.workingDirectory;
 }
 
 /** Tools whose path arguments require READ access. */
@@ -230,7 +250,7 @@ function denyDecision(reason: string, code: string): PreToolDecisionLike {
 
 /** Read the committed live working directory from the projection (no I/O, no waterfall). */
 function committedCwd(ctx: ToolFenceContext, session: SessionLike | undefined): string | undefined {
-  const wd = ctx.workingDirectory;
+  const wd = readWorkingDirectory(ctx);
   if (wd === undefined || session === undefined || typeof wd.get !== 'function') return undefined;
   try {
     const committed = wd.get(session as never);
@@ -259,7 +279,7 @@ async function cwdOf(
 ): Promise<string> {
   const committed = committedCwd(ctx, session);
   if (committed !== undefined) return committed;
-  const wd = ctx.workingDirectory;
+  const wd = readWorkingDirectory(ctx);
   if (wd !== undefined && exec.agent !== undefined && typeof wd.ensure === 'function') {
     try {
       const ensured = await wd.ensure(exec.agent);

@@ -301,6 +301,23 @@ export interface EffectiveSessionFence {
 export interface LineageContext {
   pathFence?: { resolveSessionFence(session: SessionLike | null | undefined): PathFenceState | null };
   sessions?: { get(id: string): SessionLike | undefined };
+  /**
+   * Cordis `ctx.get(name)` — reads a sibling fiber's service safely, returning
+   * `undefined` when absent. On a real Cordis 4.1.0 proxy a direct
+   * `ctx.pathFence` read throws `cannot get property "pathFence" without
+   * inject`, so resolve the service through `get` when the host provides it.
+   */
+  get?(name: string): unknown;
+}
+
+/**
+ * Read the `pathFence` service without tripping Cordis' inject guard:
+ * `ctx.get('pathFence')` is safe on a real Cordis 4.1.0 proxy, and only a plain
+ * structural mock falls back to the direct property.
+ */
+function readPathFence(ctx: LineageContext): PathFenceService | undefined {
+  if (typeof ctx.get === 'function') return ctx.get('pathFence') as PathFenceService | undefined;
+  return ctx.pathFence as PathFenceService | undefined;
 }
 
 /** The parent session id in DSH preference order (`parentSession`, then legacy `parentSessionId`). */
@@ -334,7 +351,7 @@ export function resolveEffectiveSessionFence(
   sessionOrId: SessionLike | string | undefined | null,
   options: { service?: PathFenceService } = {},
 ): EffectiveSessionFence {
-  const service = options.service ?? (ctx.pathFence as PathFenceService | undefined);
+  const service = options.service ?? readPathFence(ctx);
   const getSession = (id: string): SessionLike | undefined => ctx.sessions?.get?.(id);
   const session = typeof sessionOrId === 'string' ? getSession(sessionOrId) : sessionOrId;
   const result: EffectiveSessionFence = {

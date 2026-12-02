@@ -8,6 +8,7 @@ export const flowReplacement = 'new Set(["acpx/flows", "@scottzx/1acp/flows", "@
 export const runtimeCopyEntries = ['dist', 'skills', 'LICENSE', 'README.md'];
 export const dshSidecarFiles = ['cordis.patch.yml', 'README.md', 'LICENSE'];
 export const dshA2ASidecarFiles = ['README.md'];
+export const dshPathFenceSidecarFiles = ['README.md'];
 
 export function rewriteRuntimeSource(source) {
   const flowHooks = source.split(flowOriginal).length - 1;
@@ -32,8 +33,18 @@ export function assertServiceDeclaresRuntimeDeps(serviceManifest, runtimeManifes
   }
 }
 
-export function assertPluginDepsDeclared(pluginManifest, serviceManifest) {
+export function assertPluginDepsDeclared(pluginManifest, serviceManifest, options = {}) {
   if (pluginManifest.private !== true) throw new Error('DSH source package must not be published');
+  // Every ordinary plugin MUST declare a `dependencies` map: a missing map is a
+  // packaging error, not "zero dependencies". Only a genuinely zero-runtime-dep
+  // plugin may opt out explicitly via `{ allowZeroDeps: true }` (the unified
+  // service must then declare none of its packages).
+  if (pluginManifest.dependencies === undefined) {
+    if (options.allowZeroDeps !== true) {
+      throw new Error(`DSH source package ${pluginManifest.name ?? '(unknown)'} must declare its dependencies`);
+    }
+    return;
+  }
   for (const [name, range] of Object.entries(pluginManifest.dependencies)) {
     if (name === serviceManifest.name) continue;
     if (serviceManifest.dependencies[name] !== range) {
@@ -101,6 +112,14 @@ export function expectedDshA2AFiles(pluginRoot) {
   const files = new Map();
   for (const rel of listFiles(join(pluginRoot, 'dist'))) files.set(rel, readFileSync(join(pluginRoot, 'dist', rel)));
   for (const name of dshA2ASidecarFiles) files.set(name, readFileSync(join(pluginRoot, name)));
+  return files;
+}
+
+/** Built DSH Path Fence modules and docs staged into `packages/service/vendor/dsh-path-fence`. */
+export function expectedDshPathFenceFiles(pluginRoot) {
+  const files = new Map();
+  for (const rel of listFiles(join(pluginRoot, 'dist'))) files.set(rel, readFileSync(join(pluginRoot, 'dist', rel)));
+  for (const name of dshPathFenceSidecarFiles) files.set(name, readFileSync(join(pluginRoot, name)));
   return files;
 }
 

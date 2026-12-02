@@ -26,6 +26,7 @@ try {
     assert.throws(() => require.resolve('@scottzx/1acp'));
     assert.throws(() => require.resolve('@1agents/dsh-acp'));
     assert.throws(() => require.resolve('@1agents/dsh-a2a'));
+    assert.throws(() => require.resolve('@1agents/dsh-path-fence'));
     assert.throws(() => require.resolve('@deepseek-ai/cordis'));
     const cli = require.resolve('@1agents/acp-service/runtime-cli');
     assert.match(execFileSync(process.execPath, [cli, '--help'], { encoding: 'utf8' }), /Usage:/);
@@ -39,6 +40,11 @@ try {
     assert.equal(typeof dshA2A.apply, 'function');
     assert.equal(typeof (await import('@1agents/acp-service/dsh-a2a/server')).startA2AService, 'function');
     assert.equal(typeof (await import('@1agents/acp-service/dsh-a2a/executor')).HeadlessDshBackend, 'function');
+    const pathFence = await import('@1agents/acp-service/path-fence');
+    assert.equal(pathFence.name, 'oneagents-path-fence');
+    assert.equal(typeof pathFence.apply, 'function');
+    const pathFenceSandbox = await import('@1agents/acp-service/path-fence/sandbox');
+    assert.equal(typeof pathFenceSandbox.PathFenceSandboxProvider, 'function');
     const packageRoot = dirname(require.resolve('@1agents/acp-service/package.json'));
     const skill = readFileSync(join(packageRoot, 'skills/acp-service/SKILL.md'), 'utf8');
     const listedSkills = JSON.parse(execFileSync(process.execPath, [service, '--skill', 'list', '--json'], { encoding: 'utf8' }));
