@@ -529,6 +529,7 @@ export function AcpTaskDetailPanel({
                                 onReview={id => selectReview(id)}
                                 onReload={() => reload()}
                                 onOpenFile={openFile}
+                                onPreviewArtifact={setPreviewing}
                             />
                         )}
                         {tab === 'progress' && (
@@ -740,17 +741,19 @@ function TaskOverview({
     onReview,
     onReload,
     onOpenFile,
+    onPreviewArtifact,
 }: {
     detail: AcpTaskDetail;
     onReview: (id: string) => void;
     onReload: () => void | Promise<void>;
     onOpenFile: (path: string) => void;
+    onPreviewArtifact: (artifact: ArtifactRef) => void;
 }) {
     const current = detail.attempts.find(attempt => attempt.attemptId === detail.currentAttemptId);
     const answer = current?.result?.resultSummary;
     return (
         <Fragment>
-            {!!detail.stepOrchestration?.steps?.length && <StepOrchestrationPanel detail={detail} onReload={onReload} onOpenFile={onOpenFile} />}
+            {!!detail.stepOrchestration?.steps?.length && <StepOrchestrationPanel detail={detail} onReload={onReload} onOpenFile={onOpenFile} onPreviewArtifact={onPreviewArtifact} />}
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status === 'pending')}

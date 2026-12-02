@@ -186,9 +186,11 @@ export async function runDefaultScriptGate(input: StepScriptGateInput): Promise<
 const renderArtifacts = (artifacts: readonly FrozenStepArtifact[]): string =>
   artifacts.length
     ? artifacts
-        .map(a => (typeof a.size === 'number'
-          ? `- ${a.path}（digest=${a.digest}，size=${a.size}B）`
-          : `- ${a.path}（digest=${a.digest}）`))
+        .map(a => {
+          const size = typeof a.size === 'number' ? `，size=${a.size}B` : '';
+          const url = a.url ? `，url=${a.url}` : '';
+          return `- ${a.path}（digest=${a.digest}${size}${url}）`;
+        })
         .join('\n')
     : '（无）';
 
@@ -627,11 +629,67 @@ function completedExecutorTurn(job: LedgerJobView, step: StepRecord): LedgerAtte
 export function artifactsDigest(artifacts: readonly FrozenStepArtifact[] | undefined, fallback: string): string {
   if (artifacts && artifacts.length) {
     // Never splice the literal string `undefined` into the hash input: an omitted size uses the same
-    // two-field key as a real one would minus its size, so the digest stays deterministic.
-    const parts = artifacts.map(a => (typeof a.size === 'number' ? `${a.path}:${a.digest}:${a.size}` : `${a.path}:${a.digest}`));
+    // two-field key as a real one would minus its size, so the digest stays deterministic. A `url` is
+    // folded in only when present, so artifacts without one keep their existing digest untouched.
+    const parts = artifacts.map(a => {
+      const base = typeof a.size === 'number' ? `${a.path}:${a.digest}:${a.size}` : `${a.path}:${a.digest}`;
+      return a.url ? `${base}:${a.url}` : base;
+    });
     return createHash('sha256').update(parts.sort().join('|')).digest('hex');
   }
   return createHash('sha256').update(fallback).digest('hex');
+}
+
+/**
+ * Merge a script gate's own frozen artifacts (base) with the executor turn's receipts (extra): keep every
+ * script-frozen entry, and add any extra artifact — most importantly a web `url` — that the script gate did
+ * not produce, deduplicated by `digest`/`path`. A matching entry gains the extra `url`/`mediaType` rather than
+ * being lost, so a script `required_artifacts` list never discards an executor's preview link.
+ */
+export function mergeFrozenArtifacts(base: readonly FrozenStepArtifact[], extra: readonly FrozenStepArtifact[]): FrozenStepArtifact[] {
+  const merged = base.map(item => ({ ...item }));
+  for (const candidate of extra) {
+    const match = merged.find(item => item.digest === candidate.digest || item.path === candidate.path);
+    if (match) {
+      if (!match.url && candidate.url) match.url = candidate.url;
+      if (match.size === undefined && candidate.size !== undefined) match.size = candidate.size;
+      if (!match.mediaType && candidate.mediaType) match.mediaType = candidate.mediaType;
+      continue;
+    }
+    merged.push({ ...candidate });
+  }
+  return merged;
+}
+
+/** Map a finished attempt's stored receipts back into frozen artifacts (restart-safe reconcile path). */
+function frozenArtifactsFromReceipts(resultArtifacts?: readonly unknown[], links?: readonly unknown[]): FrozenStepArtifact[] {
+  const safeUrl = (value: unknown): value is string => {
+    if (typeof value !== 'string') return false;
+    try { const parsed = new URL(value); return parsed.protocol === 'http:' || parsed.protocol === 'https:'; } catch { return false; }
+  };
+  const out: FrozenStepArtifact[] = [];
+  const seen = new Set<string>();
+  for (const raw of resultArtifacts ?? []) {
+    const item = raw as { path?: unknown; sha256?: unknown; size?: unknown; mediaType?: unknown; url?: unknown };
+    if (typeof item.path !== 'string' || !item.path) continue;
+    if (typeof item.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.sha256)) continue;
+    const key = `${item.path}:${item.sha256}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ path: item.path, digest: item.sha256,
+      ...(typeof item.size === 'number' ? { size: item.size } : {}),
+      ...(typeof item.mediaType === 'string' && item.mediaType ? { mediaType: item.mediaType } : {}),
+      ...(safeUrl(item.url) ? { url: item.url } : {}) });
+  }
+  for (const raw of links ?? []) {
+    const link = raw as { name?: unknown; url?: unknown; mediaType?: unknown; sha256?: unknown };
+    if (!safeUrl(link.url) || out.some(item => item.url === link.url)) continue;
+    const digest = typeof link.sha256 === 'string' && /^[a-f0-9]{64}$/.test(link.sha256)
+      ? link.sha256 : createHash('sha256').update(link.url).digest('hex');
+    out.push({ path: typeof link.name === 'string' && link.name ? link.name : link.url, digest,
+      ...(typeof link.mediaType === 'string' && link.mediaType ? { mediaType: link.mediaType } : {}), url: link.url });
+  }
+  return out;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -718,12 +776,14 @@ async function driveExecutorTurn(
   const required = workflowStep?.requiredArtifacts;
   let turn: StepRoleTurnResult;
   if (existing) {
+    const receipts = frozenArtifactsFromReceipts(existing.result?.resultArtifacts, existing.result?.artifactLinks);
     turn = {
       status: 'completed',
       ...(existing.backendRunRef?.sessionId ? { sessionId: String(existing.backendRunRef.sessionId) } : {}),
       ...(existing.result?.resultSummary ? { outputText: existing.result.resultSummary } : {}),
       ...(existing.result?.resultRevision ? { candidateRevision: existing.result.resultRevision } : {}),
       ...(existing.result?.resultDigest ? { candidateDigest: existing.result.resultDigest } : {}),
+      ...(receipts.length ? { artifacts: receipts } : {}),
     };
   } else {
     const isRework = step.attemptCount > 1 || (step.scriptBounceCount + step.qaRevisionCount + step.rubricBounceCount) > 0;
@@ -816,9 +876,12 @@ async function runGateFunnel(
       ...(runtime.cwd ? { cwd: runtime.cwd } : {}), ...(requiredArtifacts.length ? { requiredArtifacts } : {}) });
     if (result.passed) {
       const revision = step.resultRevision ?? `step-${stepId}-r${step.attemptCount}`;
-      const digest = step.resultDigest ?? artifactsDigest(result.artifacts, revision);
+      // Keep the script's own requiredArtifacts frozen list, and fold in any extra executor receipt (a web
+      // `url`, a richer mediaType) by digest/path so the script gate never discards a preview link.
+      const frozen = mergeFrozenArtifacts(result.artifacts, step.frozenArtifacts ?? []);
+      const digest = step.resultDigest ?? artifactsDigest(frozen.length ? frozen : result.artifacts, revision);
       ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_pass', stage: 'script', resultRevision: revision, resultDigest: digest,
-        ...(result.artifacts.length ? { frozenArtifacts: result.artifacts } : {}) });
+        ...(frozen.length ? { frozenArtifacts: frozen } : {}) });
     } else {
       const note = result.feedback ?? `脚本关口未通过（${result.failedCheck ?? 'unknown'}）`;
       ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_bounce', stage: 'script', note });
