@@ -43,11 +43,17 @@ export type SessionHost = z.output<typeof sessionHostSchema>;
 export class SessionDeliveryError extends Error {
   readonly retryable: boolean;
   readonly outcomeUnknown: boolean;
-  constructor(message: string, options: { retryable: boolean; outcomeUnknown: boolean }) {
+  /** Optional HTTP status from the host reply, so a caller can distinguish a hard 404 from other refusals. */
+  readonly httpStatus?: number;
+  /** Optional host-provided error code; defaults to `SESSION_NOT_FOUND` for a structured 404. */
+  readonly code?: string;
+  constructor(message: string, options: { retryable: boolean; outcomeUnknown: boolean; httpStatus?: number; code?: string }) {
     super(message);
     this.name = 'SessionDeliveryError';
     this.retryable = options.retryable;
     this.outcomeUnknown = options.outcomeUnknown;
+    this.httpStatus = options.httpStatus;
+    this.code = options.code;
   }
 }
 
@@ -198,9 +204,30 @@ const dshReplySchema = z.object({
   type: z.literal('server-response'), rpcId: z.string(),
   result: z.discriminatedUnion('ok', [
     z.object({ ok: z.literal(true), value: z.object({ accepted: z.literal(true) }) }),
+    // Older hosts send a bare `{ ok: false }`; newer ones add a structured reason. Any extra `error`
+    // payload is intentionally stripped here: the host's free text must never reach the caller or the
+    // durable ledger, so both shapes collapse to the same controlled failure below.
     z.object({ ok: z.literal(false) }),
   ]),
 });
+
+/**
+ * Build the fixed, caller-safe failure for an `ok: false` host reply. The host's own `error.message`
+ * / `error.code` is deliberately never copied into the message or persisted: a self-described reason
+ * could leak credentials or internal detail. A structured 404 means the target session does not exist;
+ * every other refusal keeps the historical generic message. `httpStatus` is surfaced as a structured
+ * fact so a caller can still fail closed on a hard 404 or a temporary 429/503 without host free text.
+ */
+function dshRejection(status: number): SessionDeliveryError {
+  if (status === 404) {
+    return new SessionDeliveryError('DSH rejected the session message (404): Session not found.', {
+      retryable: false, outcomeUnknown: false, httpStatus: 404, code: 'SESSION_NOT_FOUND',
+    });
+  }
+  return new SessionDeliveryError('DSH rejected the session message.', {
+    retryable: status === 429 || status === 503, outcomeUnknown: false, httpStatus: status,
+  });
+}
 
 async function deliverDshRpc(
   host: Extract<SessionHost, { kind: 'dsh' }>,
@@ -221,9 +248,16 @@ async function deliverDshRpc(
     });
     if (allowNotFoundFallback && response.status === 404) {
       const raw = await readDshReply(response);
+      const parsed = dshReplySchema.safeParse(raw);
       // Only fall back when the route itself is absent (not an RPC-level "session not found").
-      if (!dshReplySchema.safeParse(raw).success) return 'not_found';
-      throw new SessionDeliveryError('DSH rejected the session message.', { retryable: false, outcomeUnknown: false });
+      if (!parsed.success) return 'not_found';
+      if (parsed.data.rpcId !== messageId) {
+        throw new SessionDeliveryError('DSH returned an invalid delivery receipt.', { retryable: false, outcomeUnknown: true });
+      }
+      // A structured 404 is the host saying the target session does not exist: fail closed with a fixed
+      // controlled string and structured facts, never the host's own reason.
+      if (!parsed.data.result.ok) throw dshRejection(response.status);
+      throw new SessionDeliveryError('DSH returned an invalid delivery receipt.', { retryable: false, outcomeUnknown: true });
     }
     const raw = await readDshReply(response);
     const parsed = dshReplySchema.safeParse(raw);
@@ -231,8 +265,7 @@ async function deliverDshRpc(
       throw new SessionDeliveryError('DSH returned an invalid delivery receipt.', { retryable: false, outcomeUnknown: true });
     }
     if (!parsed.data.result.ok) {
-      const retryable = response.status === 429 || response.status === 503;
-      throw new SessionDeliveryError('DSH rejected the session message.', { retryable, outcomeUnknown: false });
+      throw dshRejection(response.status);
     }
     if (!response.ok) {
       throw new SessionDeliveryError('DSH returned an invalid delivery receipt.', { retryable: false, outcomeUnknown: true });

@@ -379,6 +379,54 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
   listActiveTargetDeliveries(): TargetDelivery[] { return this.state.targetDeliveries; }
   listTargetDeliveriesByTarget(key: string): TargetDelivery[] { return this.state.targetDeliveries.filter(value => value.targetKey === key); }
 
+  /** Delete one owner delivery row inside a transaction, keeping the O(1) counters and blocked set exact. */
+  deleteDelivery(originSessionId: string, messageId: string): boolean {
+    this.assertOpen();
+    const index = this.state.deliveries.findIndex(value => value.originSessionId === originSessionId && value.messageId === messageId);
+    if (index < 0) return false;
+    const delivery = this.state.deliveries[index]!;
+    const key = deliveryKey(originSessionId, messageId);
+    const status = delivery.status;
+    this.transaction(() => {
+      this.db.run('DELETE FROM session_deliveries WHERE origin_session_id = ? AND message_id = ?', originSessionId, messageId);
+      this.state.deliveries.splice(index, 1);
+      this.recordUndo(() => { this.state.deliveries.splice(index, 0, delivery); });
+      this.recordDeleteStatus(this.deliveryCounts, this.deliveryStatusByKey, this.deliveryBlocked, this.blockedOrigins, key, originSessionId, status);
+    });
+    return true;
+  }
+
+  /** Delete one subscriber/direct-target row inside a transaction, keeping counters and blocked set exact. */
+  deleteTargetDelivery(key: string, messageId: string): boolean {
+    this.assertOpen();
+    const index = this.state.targetDeliveries.findIndex(value => value.targetKey === key && value.messageId === messageId);
+    if (index < 0) return false;
+    const delivery = this.state.targetDeliveries[index]!;
+    const mapKey = targetKey(key, messageId);
+    const status = delivery.status;
+    this.transaction(() => {
+      this.db.run('DELETE FROM session_target_deliveries WHERE target_key = ? AND message_id = ?', key, messageId);
+      this.state.targetDeliveries.splice(index, 1);
+      this.recordUndo(() => { this.state.targetDeliveries.splice(index, 0, delivery); });
+      this.recordDeleteStatus(this.targetCounts, this.targetStatusByKey, this.targetBlocked, this.blockedTargets, mapKey, key, status);
+    });
+    return true;
+  }
+
+  /** Reverse a status transition into the O(1) counters for a deleted row (undoable inside a transaction). */
+  private recordDeleteStatus(counts: SessionDeliveryCounts, statusByKey: Map<string, SessionDeliveryStatus>, blocked: BlockedCounts, blockedSet: Set<string>, key: string, scope: string, status: SessionDeliveryStatus): void {
+    if (this.txFrames.length) {
+      const had = statusByKey.has(key);
+      const previous = statusByKey.get(key);
+      this.txFrames[this.txFrames.length - 1]!.undoOps.push(() => { if (had) statusByKey.set(key, previous!); else statusByKey.delete(key); });
+    }
+    statusByKey.delete(key);
+    this.stageCounter(() => {
+      counts.total -= 1; counts[status] -= 1;
+      applyBlocked(blocked, blockedSet, scope, status, -1);
+    });
+  }
+
   /** Apply a status transition to the O(1) counters (and blocked sets), staging the delta inside a transaction. */
   private recordStatusChange(counts: SessionDeliveryCounts, statusByKey: Map<string, SessionDeliveryStatus>, blocked: BlockedCounts, blockedSet: Set<string>, key: string, scope: string, status: SessionDeliveryStatus): void {
     const previous = statusByKey.get(key);
