@@ -398,8 +398,19 @@ export function applySandboxProvider(ctx: SandboxPluginContext, config: PathFenc
     );
   }
   const provider = new PathFenceSandboxProvider(ctx, config);
+  // Register `sandbox` through Cordis' own service channel. A real Cordis 4.1.0
+  // `Context` exposes every service as a READ-ONLY proxy getter, so a plain
+  // `ctx.sandbox = provider` throws `Error ("cannot set property ... without
+  // provide")`; only assign the property on a plain structural mock whose
+  // `get('sandbox')` does not already return us.
   if (typeof ctx.provide === 'function') ctx.provide('sandbox', provider);
-  ctx.sandbox = provider;
+  if (ctx.get?.('sandbox') !== provider) {
+    try {
+      ctx.sandbox = provider;
+    } catch {
+      // Real Cordis Context: `sandbox` is a read-only getter, already provided above.
+    }
+  }
   return provider;
 }
 
