@@ -42,12 +42,34 @@ class CompletingBackend implements A2ABackend {
   async status() { return { attached: true, activeTurn: false }; }
 }
 
+/**
+ * A fake A2A host whose task stays WORKING until the test calls `finish(run)`, so a test can drive the
+ * exact WORKING -> COMPLETED transition (and inspect what the gateway persisted between the two states).
+ */
+class ControllableBackend implements A2ABackend {
+  readonly runs: Array<{ prompt: string; finish: (result: A2ARunResult) => void }> = [];
+  async prepare(input: A2APrepareInput): Promise<A2ATarget> {
+    return { sessionId: input.sessionId ?? `sess-${this.runs.length + 1}`, cwd: input.cwd!, agentPreset: input.agentPreset };
+  }
+  async run(_target: A2ATarget, prompt: string, options: { signal: AbortSignal }): Promise<A2ARunResult> {
+    return new Promise<A2ARunResult>((resolve, reject) => {
+      const abort = () => reject(options.signal.reason);
+      options.signal.addEventListener('abort', abort, { once: true });
+      this.runs.push({ prompt, finish: result => { options.signal.removeEventListener('abort', abort); resolve(result); } });
+      if (options.signal.aborted) abort();
+    });
+  }
+  async close() { return { processReleased: true as const, acp: false }; }
+  async status() { return { attached: true, activeTurn: false }; }
+}
+
 async function listen(server: Server): Promise<string> {
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const address = server.address(); assert.ok(address && typeof address !== 'string');
   return `http://127.0.0.1:${address.port}`;
 }
 async function stop(server: Server): Promise<void> {
+  if (!server.listening) return;
   const done = new Promise<void>(resolve => server.close(() => resolve()));
   server.closeAllConnections(); await done;
 }
@@ -82,10 +104,10 @@ async function until<T>(operation: () => Promise<T>, predicate: (value: T) => bo
 type GatewayConfig = ConstructorParameters<typeof RemoteAgentGateway>[0];
 type GatewayOptions = ConstructorParameters<typeof RemoteAgentGateway>[1];
 
-interface HostFixture { root: string; backend: CompletingBackend; config: GatewayConfig; gateways: Set<RemoteAgentGateway>; newGateway: (input?: Partial<GatewayConfig>, options?: GatewayOptions) => RemoteAgentGateway }
+interface HostFixture { root: string; backend: A2ABackend; config: GatewayConfig; gateways: Set<RemoteAgentGateway>; server: Server; newGateway: (input?: Partial<GatewayConfig>, options?: GatewayOptions) => RemoteAgentGateway }
 
 /** A gateway fixture backed by a real fake A2A host, defaulting to storageBackend 'sqlite'. */
-async function hostFixture(t: TestContext, sessionUrl?: string): Promise<HostFixture> {
+async function hostFixture(t: TestContext, sessionUrl?: string, backend: A2ABackend = new CompletingBackend()): Promise<HostFixture> {
   const root = mkdtempSync(join(tmpdir(), 'gw-sqlite-'));
   const capacity = testCapacity(root);
   let host: Awaited<ReturnType<typeof createA2AServer>>;
@@ -94,7 +116,6 @@ async function hostFixture(t: TestContext, sessionUrl?: string): Promise<HostFix
     else void host.handler(req, res);
   });
   const url = await listen(server);
-  const backend = new CompletingBackend();
   host = await createA2AServer({ backend, capacity, publicUrl: url, stateDirectory: join(root, 'host'), token: 'host-token', defaultAgentPreset: 'coding' });
   const config: GatewayConfig = {
     stateDirectory: join(root, 'client'), port: 0, remotes: { wsl: { url, token: 'host-token' } }, pollIntervalMs: 50,
@@ -103,7 +124,7 @@ async function hostFixture(t: TestContext, sessionUrl?: string): Promise<HostFix
   };
   const gateways = new Set<RemoteAgentGateway>();
   t.after(async () => { for (const gw of gateways) await gw.close(); await host.close(); await stop(server); rmSync(root, { recursive: true, force: true }); });
-  return { root, backend, config, gateways, newGateway: (input = {}, options = {}) => {
+  return { root, backend, config, gateways, server, newGateway: (input = {}, options = {}) => {
     const gw = new RemoteAgentGateway({ ...config, ...input }, options); gateways.add(gw); return gw;
   } };
 }
@@ -236,6 +257,69 @@ test('2: a full gateway lifecycle on gateway.sqlite (spawn, completion, inbox, s
   await restarted.close();
   const third = f.newGateway();
   assert.equal(third.ledger.findCase('origin', 'case-1')?.goal, 'ship it');
+});
+
+// =================================================================================================
+// 2b. M2 regression: an update() completion must persist a2a_jobs.task and a2a_notices to SQLite so a
+//     graceful restart (remote gone) still serves the COMPLETED snapshot and the durable notice.
+// =================================================================================================
+test('2b: a polled WORKING->COMPLETED update() persists a2a_jobs.task and a2a_notices to SQLite and survives a restart with the remote offline', async t => {
+  const backend = new ControllableBackend();
+  const f = await hostFixture(t, undefined, backend);
+  // A long poll interval keeps the background timer from racing the explicit reconcile() below.
+  const gateway = f.newGateway({ pollIntervalMs: 60_000 });
+  const spawned = await gateway.invoke('remote_agent_spawn', { remote: 'wsl', originSessionId: 'origin', cwd: '/work', prompt: 'hello', agentPreset: 'coding' }) as any;
+  assert.ok(['TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING'].includes(spawned.state), 'the task is accepted but not yet finished');
+  await until(async () => backend.runs.length, value => value === 1);
+  // Drain the spawn's coalesced save (SAVE_COALESCE_MS=200) so the completion races against a clean slate,
+  // not a pending timer that would incidentally flush the mutated state.
+  await new Promise(resolve => setTimeout(resolve, 300));
+
+  // The remote task advances to COMPLETED with a result body; reconcile() -> refresh() -> update() observes
+  // it (ledger.observe returns persisted:true) and pushes the completion notice.
+  backend.runs[0]!.finish({ outcome: 'completed', text: 'the final result body' });
+  await gateway.reconcile();
+  // Immediately, gracefully close: this is the durability boundary that must have flushed both tables.
+  await gateway.close();
+
+  // Restart with the remote no longer reachable, so the assertions can only be satisfied by persisted data.
+  await stop(f.server);
+  const restarted = f.newGateway({ pollIntervalMs: 60_000 });
+  // 1. a2a_jobs.task: the COMPLETED snapshot survived, not the stale WORKING one.
+  const view = await restarted.invoke('remote_agent_get', { remote: 'wsl', originSessionId: 'origin', taskId: spawned.taskId }) as any;
+  assert.equal(view.state, 'TASK_STATE_COMPLETED', 'the persisted task advanced to COMPLETED');
+  assert.equal(view.result, 'the final result body', 'the result body is intact');
+  // 2. a2a_notices: the completion notice survived.
+  const inbox = await restarted.invoke('remote_agent_inbox', { originSessionId: 'origin' }) as any;
+  assert.equal(inbox.notices.length, 1, 'the completion notice is durable');
+  assert.equal(inbox.notices[0].taskId, spawned.taskId);
+  await restarted.close();
+});
+
+// =================================================================================================
+// 2c. M2 regression: a refresh() remote failure must persist job.stale = true to a2a_jobs across a restart.
+// =================================================================================================
+test('2c: a failed refresh() persists job.stale = true to a2a_jobs so it survives a graceful restart', async t => {
+  const backend = new ControllableBackend();
+  const f = await hostFixture(t, undefined, backend);
+  const gateway = f.newGateway({ pollIntervalMs: 60_000 });
+  const spawned = await gateway.invoke('remote_agent_spawn', { remote: 'wsl', originSessionId: 'origin', cwd: '/work', prompt: 'hello', agentPreset: 'coding' }) as any;
+  await until(async () => backend.runs.length, value => value === 1);
+  await new Promise(resolve => setTimeout(resolve, 300));
+
+  // The remote goes away; the next poll cannot read it, so refresh() marks the job stale.
+  await stop(f.server);
+  await gateway.reconcile();
+  await gateway.close();
+
+  // Read the freshly-loaded job straight from the database: the persisted stale flag must be true. (Calling
+  // remote_agent_get first would re-mark it stale in memory even if it had never been written, so inspect the
+  // loaded record directly instead.)
+  const restarted = f.newGateway({ pollIntervalMs: 60_000 });
+  const persisted = ((restarted as any).state.jobs as Array<{ taskId: string; stale?: boolean }>).find(job => job.taskId === spawned.taskId);
+  assert.ok(persisted, 'the job survived the restart');
+  assert.equal(persisted!.stale, true, 'job.stale = true was persisted');
+  await restarted.close();
 });
 
 // =================================================================================================
@@ -401,20 +485,57 @@ test('7: a sqlite run (hot + archived jobs + session queue) exports to JSON and 
 });
 
 // =================================================================================================
-// 8. Default 'json' keeps stderr clean (no ExperimentalWarning / node:sqlite load)
+// 8. JSON escape hatch keeps stderr clean (no ExperimentalWarning / node:sqlite load)
 // =================================================================================================
-test('8: the default json backend constructs and closes with an empty stderr (never loads node:sqlite)', async t => {
+test('8: storageBackend json (and A2A_GATEWAY_STORAGE=json) construct and close with an empty stderr (never loads node:sqlite)', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'gw-json-clean-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const here = fileURLToPath(import.meta.url);
   const gatewaySource = pathToFileURL(join(here, '..', '..', 'src', 'a2a', 'gateway.ts')).href;
-  const script = join(dir, 'probe.mjs');
-  writeFileSync(script, `const { RemoteAgentGateway } = await import(${JSON.stringify(gatewaySource)});\n` +
-    `const gw = new RemoteAgentGateway({ stateDirectory: ${JSON.stringify(join(dir, 'state'))}, remotes: {} });\n` +
-    `await gw.close();\n`, 'utf8');
-  const { stderr } = await execFileAsync(process.execPath, ['--import', 'tsx', script], { cwd: join(here, '..', '..') });
-  assert.equal(stderr.trim(), '', `default json backend must not write to stderr, got: ${stderr}`);
-  assert.ok(!/ExperimentalWarning/.test(stderr));
+  const runProbe = async (stateDir: string, body: string, env: NodeJS.ProcessEnv): Promise<string> => {
+    const script = join(dir, `probe-${Math.random().toString(36).slice(2)}.mjs`);
+    writeFileSync(script, `const { RemoteAgentGateway } = await import(${JSON.stringify(gatewaySource)});\n` +
+      `const gw = new RemoteAgentGateway(${body});\nawait gw.close();\n`, 'utf8');
+    const { stderr } = await execFileAsync(process.execPath, ['--import', 'tsx', script], { cwd: join(here, '..', '..'), env });
+    void stateDir;
+    return stderr;
+  };
+  const explicit = await runProbe(join(dir, 'state-explicit'),
+    `{ stateDirectory: ${JSON.stringify(join(dir, 'state-explicit'))}, remotes: {}, storageBackend: 'json' }`, process.env);
+  assert.equal(explicit.trim(), '', `explicit json backend must not write to stderr, got: ${explicit}`);
+  assert.ok(!/ExperimentalWarning/.test(explicit));
+  const viaEnv = await runProbe(join(dir, 'state-env'),
+    `{ stateDirectory: ${JSON.stringify(join(dir, 'state-env'))}, remotes: {} }`, { ...process.env, A2A_GATEWAY_STORAGE: 'json' });
+  assert.equal(viaEnv.trim(), '', `A2A_GATEWAY_STORAGE=json must not write to stderr, got: ${viaEnv}`);
+  assert.ok(!/ExperimentalWarning/.test(viaEnv));
+});
+
+// =================================================================================================
+// 8b. Default backend is 'sqlite' (gateway.sqlite, no gateway.json); A2A_GATEWAY_STORAGE=json rolls back
+// =================================================================================================
+test('8b: without storageBackend the gateway defaults to sqlite, and A2A_GATEWAY_STORAGE=json overrides it back to JSON', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'gw-default-sqlite-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const defDir = join(dir, 'default');
+  const gateway = new RemoteAgentGateway({ stateDirectory: defDir, remotes: {} });
+  try { assert.equal((gateway as any).storage.kind, 'sqlite', 'no storageBackend resolves to sqlite'); }
+  finally { await gateway.close(); }
+  assert.ok(existsSync(stateDbPath(defDir)), 'the default backend creates gateway.sqlite');
+  assert.ok(!existsSync(join(defDir, 'gateway.json')), 'the default backend does not write gateway.json');
+
+  const overrideDir = join(dir, 'override-to-json');
+  const previous = process.env.A2A_GATEWAY_STORAGE;
+  process.env.A2A_GATEWAY_STORAGE = 'json';
+  try {
+    const jsonGateway = new RemoteAgentGateway({ stateDirectory: overrideDir, remotes: {} });
+    try { assert.equal((jsonGateway as any).storage.kind, 'json', 'A2A_GATEWAY_STORAGE=json wins over the sqlite default'); }
+    finally { await jsonGateway.close(); }
+  } finally {
+    if (previous === undefined) delete process.env.A2A_GATEWAY_STORAGE; else process.env.A2A_GATEWAY_STORAGE = previous;
+  }
+  assert.ok(existsSync(join(overrideDir, 'gateway.json')), 'the JSON override writes gateway.json');
+  assert.ok(!existsSync(stateDbPath(overrideDir)), 'the JSON override creates no sqlite database');
 });
 
 // =================================================================================================

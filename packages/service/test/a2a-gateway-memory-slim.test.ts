@@ -105,7 +105,7 @@ test('findArchivedJob(): archive parse is cached by mtime+size and refreshed on 
         cwd: '/workspace', task: { id: 'task-old', status: { state: 'TASK_STATE_COMPLETED' } }, checkedAt: old, closedAt: old }],
     }), 'utf8');
     const params = { remote: 'test-remote', taskId: 'task-old', originSessionId: 'sess-old' };
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
     try {
       const internals = gateway as any;
       assert.ok(existsSync(archiveFile));
@@ -191,7 +191,7 @@ test('ledger archiveCold(): a request key no longer pins its terminal job hot, a
       nextSequence: 2, acceptances: {}, tickets: {}, handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [],
     };
     writeFileSync(stateFile, JSON.stringify({ version: 2, jobs: [], notices: [], ledger: ledgerState }), 'utf8');
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, coldRetentionDays: 7 }, { now: () => now });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, coldRetentionDays: 7 }, { now: () => now });
     try {
       const archive = JSON.parse(readFileSync(path.join(dir, 'gateway-archive.json'), 'utf8'));
       assert.ok(archive.ledgerJobs && archive.ledgerJobs['job-old'], 'cold ledger job written to the archive file');
@@ -227,7 +227,7 @@ test('archiveColdState(): finished process requests and processed execution noti
       executionStatus: 'completed', resultSummary: 'new', artifactLinks: [], createdAt: recent, text: 'new' };
     writeFileSync(stateFile, JSON.stringify({ version: 2, jobs: [], notices: [],
       processRequests: [oldRequest, pendingRequest], executionNotices: [oldNotice, liveNotice] }), 'utf8');
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, coldRetentionDays: 7 }, { now: () => now });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, coldRetentionDays: 7 }, { now: () => now });
     try {
       const archive = JSON.parse(readFileSync(path.join(dir, 'gateway-archive.json'), 'utf8'));
       assert.ok(archive.processRequests.some((item: any) => item.requestId === 'prc-old'), 'finished request archived');
@@ -334,7 +334,7 @@ test('M1: a corrupt archive fails cold archiving closed, keeping every hot ledge
     writeFileSync(stateFile, JSON.stringify({ version: 2, jobs: [terminalGatewayJob()], notices: [], ledger: terminalLedgerState('src-m1') }), 'utf8');
     // A pre-existing but corrupt archive: parsing it must fail closed, never be overwritten with `{}`.
     writeFileSync(archiveFile, '{ this is not valid json', 'utf8');
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
     try {
       const onDisk = JSON.parse(readFileSync(stateFile, 'utf8'));
       assert.ok(onDisk.jobs.some((job: any) => job.taskId === 'task-old'), 'the hot gateway job survives a failed archive write');
@@ -355,7 +355,7 @@ test('M2: an archived terminal job/attempt is served read-only by get/cancel/eve
   try {
     const now = Date.now(), stateFile = path.join(dir, 'gateway.json'), archiveFile = path.join(dir, 'gateway-archive.json');
     writeFileSync(stateFile, JSON.stringify({ version: 2, jobs: [terminalGatewayJob()], notices: [], ledger: terminalLedgerState('src-m2') }), 'utf8');
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
     try {
       // Both the gateway wrapper job and the real ledger job/attempt moved cold.
       const archive = JSON.parse(readFileSync(archiveFile, 'utf8'));
@@ -441,7 +441,7 @@ test('S1/S5: a dirty task snapshot is persisted even when observe() is a no-op, 
   const dir = mkdtempSync(path.join(tmpdir(), 'a2a-dirty-save-'));
   const stateFile = path.join(dir, 'gateway.json');
   try {
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
     const internals = gateway as any;
     clearInterval(internals.timer);
     try {

@@ -35,7 +35,7 @@ export interface DshA2AOptions extends Omit<A2AServerOptions, 'backend' | 'token
 }
 
 /** In-process takeover controls of the mounted host; absent while A2A is disabled or closed. */
-export type A2AHostControls = Pick<Awaited<ReturnType<typeof createA2AServer>>, 'sessionTask' | 'taskSession' | 'resubmit'>;
+export type A2AHostControls = Pick<Awaited<ReturnType<typeof createA2AServer>>, 'sessionTask' | 'taskSession' | 'listSessions' | 'resubmit'>;
 
 /** Live reference shared via Cordis so `/workbench/ui` can resolve in-process A2A sessions. */
 export interface A2AHostRef {
@@ -117,7 +117,7 @@ export async function mountDshA2A(ctx: Context, options: DshA2AOptions, stateDir
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/status`, handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/delete`, handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/artifacts/content`, handler: server.handler }));
-      expose?.({ sessionTask: server.sessionTask, taskSession: server.taskSession, resubmit: server.resubmit });
+      expose?.({ sessionTask: server.sessionTask, taskSession: server.taskSession, listSessions: server.listSessions, resubmit: server.resubmit });
     } catch (error) {
       failures.push(error);
     }

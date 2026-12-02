@@ -360,6 +360,54 @@ export function createHostWorkbench(options = {}) {
       return json(res, 200, { authenticated: true, loginRequired: false }, extraHeaders);
     }
 
+    // Enumerate local DSH sessions that ran A2A tasks on this host so the GUI can
+    // hide A2A child sessions from the left sidebar and identify locally openable tasks.
+    if (route === '/dsh/sessions') {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+      const controls = typeof options.hostControls === 'function' ? options.hostControls() : undefined;
+      if (controls && typeof controls.listSessions === 'function') {
+        try {
+          const listed = controls.listSessions() ?? {};
+          return json(res, 200, {
+            available: true,
+            sessionIds: Array.isArray(listed.sessionIds) ? listed.sessionIds : [],
+            runningSessionIds: Array.isArray(listed.runningSessionIds) ? listed.runningSessionIds : [],
+          });
+        } catch {
+          return json(res, 200, { available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] });
+        }
+      }
+      return json(res, 200, { available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] });
+    }
+
+    const sessionRoute = /^\/dsh\/sessions\/([^/]+)$/.exec(route);
+    if (sessionRoute) {
+      if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+      const controls = typeof options.hostControls === 'function' ? options.hostControls() : undefined;
+      if (controls) {
+        let sessionId;
+        try { sessionId = decodeURIComponent(sessionRoute[1]); } catch { return json(res, 400, { error: 'Invalid session ID' }); }
+        if (!sessionId || sessionId.includes('\0')) return json(res, 400, { error: 'Invalid session ID' });
+        let info;
+        try { info = controls.sessionTask?.(sessionId); } catch {
+          return json(res, 200, { available: false, reason: 'headless_runtime', task: null });
+        }
+        if (!info) return json(res, 200, { available: true, sessionId, task: null });
+        return json(res, 200, {
+          available: true,
+          sessionId,
+          task: {
+            taskId: info.taskId,
+            ...(info.jobId ? { jobId: info.jobId } : {}),
+            state: info.state,
+            running: info.running,
+            resubmittable: info.resubmittable,
+          },
+        });
+      }
+      return json(res, 200, { available: false, reason: 'headless_runtime', task: null });
+    }
+
     // When the in-process A2A host is mounted on this DSH instance, resolve the live
     // session so the workbench can offer "Take over in DSH". Headless executions have
     // no DSH GUI session on this host and report `headless_runtime`.

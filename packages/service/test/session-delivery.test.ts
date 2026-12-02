@@ -253,7 +253,7 @@ test('gateway session_binding_get and health expose binding stats without creden
   const root = await mkdtemp(join(tmpdir(), 'session-binding-gateway-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const host = await serveA2AGateway({
-    stateDirectory: root, port: 0, remotes: {}, pollIntervalMs: 60_000,
+    stateDirectory: root, port: 0, storageBackend: 'json', remotes: {}, pollIntervalMs: 60_000,
     sessionHosts: { 'dsh-local': { kind: 'dsh', url: 'http://127.0.0.1:9', headers: { Authorization: 'Bearer gateway-status-secret' } } },
   }, { report: false });
   t.after(() => host.close());

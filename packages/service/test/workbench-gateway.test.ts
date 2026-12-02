@@ -18,9 +18,9 @@ const preview = { title: '待审核文字稿', slides: Array.from({ length: 6 },
   sources: ['README.md:1'], facts: ['基于项目文件'], notes: '',
 })) };
 
-async function fixture(t: TestContext, workbench = true) {
+async function fixture(t: TestContext, workbench = true, storageBackend: 'json' | 'sqlite' = 'sqlite') {
   const root = await mkdtemp(join(tmpdir(), 'workbench-gateway-'));
-  const config: A2AGatewayConfig = { stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000,
+  const config: A2AGatewayConfig = { stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000, storageBackend,
     ...(workbench ? { workbench: { token, reviewerId: 'local-owner', reviewerName: '本机用户', allowedOrigins: ['allowed-root'], pageRelaySecret: relaySecret } } : {}) };
   let host = await serveA2AGateway(config, { report: false });
   // The constructor's initial reconcile is empty; no background dispatch is
@@ -176,7 +176,7 @@ test('old review cannot approve a new version and repeated approval records one 
 });
 
 test('canceling a waiting task removes its actionable review and pending view entry', async t => {
-  const f = await fixture(t), item = await f.seed('allowed-root', '取消等待任务');
+  const f = await fixture(t, true, 'json'), item = await f.seed('allowed-root', '取消等待任务');
   await f.gateway.invoke('execution_cancel', { originSessionId: 'allowed-root', jobId: item.jobId });
   const response = await f.request(`/workbench/tasks/${item.jobId}`);
   assert.equal(response.status, 200);

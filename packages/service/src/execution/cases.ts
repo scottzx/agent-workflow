@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { JobLedger, LedgerActor } from './ledger.js';
+import type { JobLedger, LedgerActor, LedgerJob } from './ledger.js';
 
 export interface CaseRecord {
   caseId: string;
@@ -59,10 +59,13 @@ export function openCase(ledger: JobLedger, raw: unknown): CaseRecord {
 export function projectCase(ledger: JobLedger, originSessionId: string, caseId: string): CaseRecord | undefined {
   const record = ledger.findCase(originSessionId, caseId);
   if (record) return record;
-  const jobs = Object.values(ledger.snapshot().jobs)
-    .filter(job => job.originSessionId === originSessionId && job.caseId === caseId);
-  if (!jobs.length) return undefined;
-  const oldest = jobs.reduce((first, job) => ((first.createdAt ?? '') <= (job.createdAt ?? '') ? first : job));
+  // Read the live hot state directly (no whole-ledger clone); only raw string fields are copied out.
+  let oldest: { title?: string; createdAt: string | null; updatedAt: string } | undefined;
+  for (const job of Object.values(ledger.readonlyState().jobs)) {
+    if (job.originSessionId !== originSessionId || job.caseId !== caseId) continue;
+    if (!oldest || (job.createdAt ?? '') < (oldest.createdAt ?? '')) oldest = job;
+  }
+  if (!oldest) return undefined;
   return { caseId, originSessionId, goal: oldest.title ?? '', createdAt: oldest.createdAt ?? new Date(0).toISOString(),
     updatedAt: oldest.updatedAt, legacy: true };
 }
@@ -77,14 +80,23 @@ export function requireCase(ledger: JobLedger, originSessionId: string, caseId: 
 /** Every case this origin owns, opened ones first and compatibility projections last. */
 export function listCases(ledger: JobLedger, originSessionId?: string): CaseRecord[] {
   const opened = ledger.casesFor(originSessionId);
-  const projected = new Map<string, CaseRecord>();
-  for (const job of Object.values(ledger.snapshot().jobs)) {
+  const openedKeys = new Set(opened.map(item => caseKey(item.originSessionId, item.caseId)));
+  // One linear pass over the live jobs: keep only the oldest job for each (origin, case) that is not
+  // already an opened case. This removes the old O(N²) `opened.some(...)` scan and the per-legacy-case
+  // rescan of the whole jobs map that `projectCase()` used to trigger.
+  const oldestByKey = new Map<string, LedgerJob>();
+  for (const job of Object.values(ledger.readonlyState().jobs)) {
     if (!job.caseId || (originSessionId && job.originSessionId !== originSessionId)) continue;
     const key = caseKey(job.originSessionId, job.caseId);
-    if (projected.has(key) || opened.some(item => caseKey(item.originSessionId, item.caseId) === key)) continue;
-    const record = projectCase(ledger, job.originSessionId, job.caseId);
-    if (record) projected.set(key, record);
+    if (openedKeys.has(key)) continue;
+    const current = oldestByKey.get(key);
+    if (!current || (job.createdAt ?? '') < (current.createdAt ?? '')) oldestByKey.set(key, job);
   }
-  return [...opened, ...projected.values()]
+  const projected: CaseRecord[] = [];
+  for (const job of oldestByKey.values()) {
+    projected.push({ caseId: job.caseId!, originSessionId: job.originSessionId, goal: job.title ?? '',
+      createdAt: job.createdAt ?? new Date(0).toISOString(), updatedAt: job.updatedAt, legacy: true });
+  }
+  return [...opened, ...projected]
     .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
 }
