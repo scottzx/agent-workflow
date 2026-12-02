@@ -877,6 +877,16 @@ function requestBuckets(db: GatewaySqliteDatabase): RequestBuckets {
   const spec = gatewayTable('ledger_requests');
   const all = new Map<string, Record<string, unknown>>();
   for (const row of db.all('SELECT * FROM ledger_requests ORDER BY rowid')) all.set(rowMapKey(spec, row), rowToRecord(spec, row));
+  // Runtime-written database: idempotency keys created after migration are not in the frozen
+  // `ledger_request_keys_*` sets, so split by the job's *current* hot/cold state instead. A cold key is
+  // restored to both the archive and the archived-requests file so JSON replay still works from either.
+  if (getMeta(db, 'live_sqlite_writes') === '1') {
+    const hotJobIds = new Set(db.all('SELECT job_id FROM ledger_jobs WHERE archived_at IS NULL').map(row => String(row.job_id)));
+    const hot: Record<string, unknown> = {};
+    const cold: Record<string, unknown> = {};
+    for (const [key, record] of all) (hotJobIds.has(typeof record.jobId === 'string' ? record.jobId : '') ? hot : cold)[key] = record;
+    return { hot, archive: cold, archived: cold };
+  }
   const hotRaw = getMeta(db, 'ledger_request_keys_hot');
   const archiveRaw = getMeta(db, 'ledger_request_keys_archive');
   const archivedRaw = getMeta(db, 'ledger_request_keys_archived');
@@ -909,8 +919,23 @@ function parseMetaJson<T>(db: GatewaySqliteDatabase, key: string, fallback: T): 
   try { return JSON.parse(raw) as T; } catch { return fallback; }
 }
 
-function buildLedgerHot(db: GatewaySqliteDatabase, requests: RequestBuckets): Record<string, unknown> {
-  const presentKeys = parseMetaJson<string[]>(db, 'ledger_present_keys', ['version', 'sourceId', 'jobs', 'attempts', 'requests', 'events', 'nextSequence', 'acceptances']);
+/** Rows in a table, optionally limited to the hot or cold partition. */
+function countRows(db: GatewaySqliteDatabase, table: string, partition?: 'hot' | 'cold'): number {
+  const where = partition === 'hot' ? ' WHERE archived_at IS NULL' : partition === 'cold' ? ' WHERE archived_at IS NOT NULL' : '';
+  return Number((db.get(`SELECT COUNT(*) AS c FROM ${table}${where}`)?.c as number | bigint | undefined) ?? 0);
+}
+
+/** Optional ledger collections, restored only when non-empty so a live export does not add phantom keys. */
+const LEDGER_OPTIONAL_TABLES: Array<[string, string]> = [
+  ['tickets', 'ledger_tickets'], ['handoffs', 'ledger_handoffs'], ['conventions', 'ledger_conventions'],
+  ['artifactSpaces', 'ledger_artifact_spaces'], ['cases', 'ledger_cases'], ['receipts', 'ledger_receipts'], ['facts', 'ledger_facts'],
+];
+
+function buildLedgerHot(db: GatewaySqliteDatabase, requests: RequestBuckets, live: boolean): Record<string, unknown> {
+  const presentKeys = live
+    ? ['version', 'sourceId', 'jobs', 'attempts', 'requests', 'events', 'nextSequence', 'acceptances',
+      ...LEDGER_OPTIONAL_TABLES.filter(([, table]) => countRows(db, table) > 0).map(([key]) => key)]
+    : parseMetaJson<string[]>(db, 'ledger_present_keys', ['version', 'sourceId', 'jobs', 'attempts', 'requests', 'events', 'nextSequence', 'acceptances']);
   const builders: Record<string, () => unknown> = {
     version: () => Number(getMeta(db, 'ledger_version') ?? 1),
     sourceId: () => getMeta(db, 'ledger_source_id') ?? '',
@@ -936,8 +961,15 @@ function buildLedgerHot(db: GatewaySqliteDatabase, requests: RequestBuckets): Re
   return ledger;
 }
 
-function buildArchive(db: GatewaySqliteDatabase, requests: RequestBuckets): Record<string, unknown> {
-  const presentKeys = parseMetaJson<string[]>(db, 'archive_present_keys', []);
+function buildArchive(db: GatewaySqliteDatabase, requests: RequestBuckets, live: boolean): Record<string, unknown> {
+  const presentKeys = live
+    ? ['version', 'jobs', 'notices', 'cancellations', 'pptRuns', 'reportRuns', 'archivedAt',
+      ...([
+        ['ledgerJobs', 'ledger_jobs'], ['ledgerAttempts', 'ledger_attempts'], ['ledgerEvents', 'ledger_events'],
+        ['processRequests', 'process_requests'], ['executionNotices', 'execution_notices'],
+      ] as Array<[string, string]>).filter(([, table]) => countRows(db, table, 'cold') > 0).map(([key]) => key),
+      ...(Object.keys(requests.archive).length ? ['ledgerRequests'] : [])]
+    : parseMetaJson<string[]>(db, 'archive_present_keys', []);
   const builders: Record<string, () => unknown> = {
     version: () => 1,
     jobs: () => readArrayRecords(db, 'a2a_jobs', 'cold'),
@@ -962,13 +994,22 @@ function buildArchive(db: GatewaySqliteDatabase, requests: RequestBuckets): Reco
   return archive;
 }
 
-function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets): Record<string, unknown> {
-  const presentKeys = parseMetaJson<string[]>(db, 'gateway_present_keys', ['version', 'jobs', 'notices']);
+function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, live: boolean): Record<string, unknown> {
+  const presentKeys = live
+    ? ['version', 'jobs', 'notices', 'ledger',
+      ...([
+        ['executionNotices', 'execution_notices'], ['executionCancellations', 'execution_cancellations'],
+        ['pptDeliveries', 'ppt_delivery_runs'], ['reportReviews', 'report_review_runs'],
+        ['processRequests', 'process_requests'],
+      ] as Array<[string, string]>).filter(([, table]) => countRows(db, table, 'hot') > 0).map(([key]) => key),
+      ...(countRows(db, 'subscriptions') > 0 ? ['subscriptions'] : []),
+      ...(countRows(db, 'artifact_space_refusals') > 0 ? ['artifactSpaceRefusals'] : [])]
+    : parseMetaJson<string[]>(db, 'gateway_present_keys', ['version', 'jobs', 'notices']);
   const builders: Record<string, () => unknown> = {
     version: () => Number(getMeta(db, 'gateway_version') ?? 2),
     jobs: () => readArrayRecords(db, 'a2a_jobs', 'hot'),
     notices: () => readArrayRecords(db, 'a2a_notices', 'hot'),
-    ledger: () => buildLedgerHot(db, requests),
+    ledger: () => buildLedgerHot(db, requests, live),
     executionNotices: () => readArrayRecords(db, 'execution_notices', 'hot'),
     executionCancellations: () => readMapRecords(db, 'execution_cancellations', 'hot'),
     pptDeliveries: () => ({
@@ -991,9 +1032,11 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets): 
   return gateway;
 }
 
-function buildSessionDelivery(db: GatewaySqliteDatabase): Record<string, unknown> | undefined {
+function buildSessionDelivery(db: GatewaySqliteDatabase, live: boolean): Record<string, unknown> | undefined {
   if (getMeta(db, 'session_present') !== '1') return undefined;
-  const presentKeys = parseMetaJson<string[]>(db, 'session_present_keys', ['version', 'bindings', 'deliveries']);
+  const presentKeys = live
+    ? ['version', 'bindings', 'deliveries', ...(countRows(db, 'session_target_deliveries') > 0 ? ['targetDeliveries'] : [])]
+    : parseMetaJson<string[]>(db, 'session_present_keys', ['version', 'bindings', 'deliveries']);
   const builders: Record<string, () => unknown> = {
     version: () => 1,
     bindings: () => readArrayRecords(db, 'session_bindings'),
@@ -1043,16 +1086,17 @@ export function exportSqliteToJson(dbPath: string, outDirectory: string, options
   const db = openGatewaySqlite(resolved, { securePermissions: false, readOnly: true });
   try {
     runIntegrityChecks(db);
+    const live = getMeta(db, 'live_sqlite_writes') === '1';
     const requests = requestBuckets(db);
     const written: string[] = [];
 
     const gatewayPath = path.join(out, 'gateway.json');
-    atomicWriteJson(gatewayPath, buildGatewayJson(db, requests));
+    atomicWriteJson(gatewayPath, buildGatewayJson(db, requests, live));
     written.push(gatewayPath);
 
     if (getMeta(db, 'archive_present') === '1') {
       const archivePath = path.join(out, 'gateway-archive.json');
-      atomicWriteJson(archivePath, buildArchive(db, requests));
+      atomicWriteJson(archivePath, buildArchive(db, requests, live));
       written.push(archivePath);
     }
 
@@ -1067,7 +1111,7 @@ export function exportSqliteToJson(dbPath: string, outDirectory: string, options
       written.push(archivedRequestsPath);
     }
 
-    const session = buildSessionDelivery(db);
+    const session = buildSessionDelivery(db, live);
     if (session) {
       const sessionPath = path.join(out, 'session-delivery.json');
       atomicWriteJson(sessionPath, session);

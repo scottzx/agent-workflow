@@ -264,14 +264,24 @@ test('a remote call no host view claims falls back to the plugin row', () => {
   assert.equal(fallback.children[0].children[0], 'Delete a.md');
 });
 
-test('unmapped MCP and update_steps tools route to DSH DetailsRow with readable summaries', () => {
+test('update_steps mounts native DSH TodoRow with todo history while unmapped MCP tools route to DetailsRow', () => {
+  const hostTodo = {
+    options: { key: 'todo_write' },
+    component: ({ toolName, block, useTodoHistory, useSession }) => ({
+      kind: 'host-todo',
+      toolName,
+      args: JSON.parse(block.call.argsRaw),
+      previous: useTodoHistory(map => map?.get(block.callId)),
+      hasMore: useSession(s => s.hasMore),
+    }),
+  };
   const hostDetails = {
     options: { key: 'workflow' },
     component: ({ toolName, block }) => ({ kind: 'host-details', toolName, description: block.args.text('description') }),
   };
-  const { slots } = mount({ extraToolViews: [hostDetails] });
+  const { slots } = mount({ extraToolViews: [hostTodo, hostDetails] });
   const row = slots.get('assistant-step').component;
-  const updateSteps = {
+  const firstSteps = {
     toolCallId: 'steps-1',
     name: 'Tool',
     title: 'Run update_steps',
@@ -281,6 +291,19 @@ test('unmapped MCP and update_steps tools route to DSH DetailsRow with readable 
       steps: [
         { status: 'in_progress', title: 'Survey code and pr-delivery rules' },
         { status: 'pending', title: 'Merge green PRs and report' },
+      ],
+    },
+  };
+  const secondSteps = {
+    toolCallId: 'steps-2',
+    name: 'Tool',
+    title: 'Run update_steps',
+    status: 'completed',
+    kind: 'other',
+    rawInput: {
+      steps: [
+        { status: 'done', title: 'Survey code and pr-delivery rules' },
+        { status: 'in_progress', title: 'Merge green PRs and report' },
       ],
     },
   };
@@ -295,20 +318,102 @@ test('unmapped MCP and update_steps tools route to DSH DetailsRow with readable 
   const element = row(assistantProps({
     groupPart: 'reasoning',
     useTurnData: () => ({
-      steps: [{ step: '1', visible: true, tools: [observation(1, updateSteps), observation(2, mcpTool)] }],
+      steps: [{ step: '1', visible: true, tools: [observation(1, firstSteps), observation(2, secondSteps), observation(3, mcpTool)] }],
     }),
   }));
   const rendered = element.type(element.props);
   const firstCard = rendered.children[0][1].children[0].children[0];
   const secondCard = rendered.children[0][2].children[0].children[0];
-  assert.deepEqual(firstCard.type(firstCard.props), {
-    kind: 'host-details',
-    toolName: 'update_steps',
-    description: 'Survey code and pr-delivery rules (0/2)',
+  const thirdCard = rendered.children[0][3].children[0].children[0];
+  const firstRendered = firstCard.type(firstCard.props);
+  assert.equal(firstRendered.kind, 'host-todo');
+  assert.equal(firstRendered.toolName, 'todo_write');
+  assert.deepEqual(firstRendered.args, {
+    todos: [
+      { content: 'Survey code and pr-delivery rules', status: 'in_progress' },
+      { content: 'Merge green PRs and report', status: 'pending' },
+    ],
   });
-  assert.deepEqual(secondCard.type(secondCard.props), {
+  assert.equal(firstRendered.previous.todos, undefined);
+  assert.equal(firstRendered.hasMore, false);
+
+  const secondRendered = secondCard.type(secondCard.props);
+  assert.equal(secondRendered.kind, 'host-todo');
+  assert.equal(secondRendered.toolName, 'todo_write');
+  assert.deepEqual(secondRendered.args, {
+    todos: [
+      { content: 'Survey code and pr-delivery rules', status: 'completed' },
+      { content: 'Merge green PRs and report', status: 'in_progress' },
+    ],
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(secondRendered.previous)), {
+    todos: [
+      { content: 'Survey code and pr-delivery rules', status: 'in_progress' },
+      { content: 'Merge green PRs and report', status: 'pending' },
+    ],
+  });
+  assert.equal(secondRendered.hasMore, false);
+  assert.deepEqual(thirdCard.type(thirdCard.props), {
     kind: 'host-details',
     toolName: 'mcp_oneagents-review_role_rules_get',
     description: 'Load current pr-delivery role rules',
+  });
+});
+
+test('ask_question mounts native DSH AskQuestionRow with normalized questions and answer payload', () => {
+  const hostAsk = {
+    options: { key: 'ask_user_question' },
+    component: ({ toolName, block }) => ({
+      kind: 'host-ask',
+      toolName,
+      args: JSON.parse(block.call.argsRaw),
+      content: JSON.parse(JSON.stringify(block.content)),
+      isError: block.isError,
+      errorCode: block.error?.code,
+    }),
+  };
+  const { slots } = mount({ extraToolViews: [hostAsk] });
+  const row = slots.get('assistant-step').component;
+  const answerText = JSON.stringify({ answers: [{ id: 'q-1', selected: ['隐藏'] }] });
+  const askTool = {
+    toolCallId: 'ask-1',
+    name: 'Tool',
+    title: 'Run ask_question',
+    status: 'completed',
+    kind: 'other',
+    rawInput: {
+      questions: [
+        {
+          question: '底部 4-Tab 栏该如何显示？',
+          is_multi_select: false,
+          options: ['隐藏', '保留'],
+        },
+      ],
+    },
+    content: [{ type: 'content', content: { type: 'text', text: answerText } }],
+  };
+  const element = row(assistantProps({
+    groupPart: 'reasoning',
+    useTurnData: () => ({
+      steps: [{ step: '1', visible: true, tools: [observation(1, askTool)] }],
+    }),
+  }));
+  const rendered = element.type(element.props);
+  const card = rendered.children[0][1].children[0].children[0];
+  assert.deepEqual(card.type(card.props), {
+    kind: 'host-ask',
+    toolName: 'ask_user_question',
+    args: {
+      questions: [
+        {
+          id: 'q-1',
+          question: '底部 4-Tab 栏该如何显示？',
+          options: [{ label: '隐藏' }, { label: '保留' }],
+        },
+      ],
+    },
+    content: [{ type: 'text', text: answerText }],
+    isError: false,
+    errorCode: undefined,
   });
 });

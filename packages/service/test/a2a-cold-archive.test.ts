@@ -73,6 +73,7 @@ test('cold state archiving: archives terminal jobs and notices older than 7 days
 
     const gateway = new RemoteAgentGateway({
       stateDirectory: dir,
+      storageBackend: 'json',
       remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'dummy-token' } },
       coldRetentionDays: 7,
     }, { now: () => now });
