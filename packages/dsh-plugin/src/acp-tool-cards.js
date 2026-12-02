@@ -57,15 +57,41 @@ function renderNative(native, props) {
 const GENERIC_HOST_TOOLVIEW_KEYS = ['workflow', 'job_list', 'ralph'];
 
 /**
+ * Build a per-call todo predecessor map for DSH's native `TodoRow` diff view.
+ * @param {readonly any[]} blocks - ordered ToolCall blocks in the current step.
+ * @returns {Map<string, { todos: readonly any[] | undefined }>} baseline map by callId.
+ */
+function buildTodoHistory(blocks) {
+  const history = new Map();
+  let previous;
+  for (const block of blocks) {
+    const name = block?.call?.name ?? block?.name ?? '';
+    if (name !== 'todo_write') continue;
+    history.set(block.callId, { todos: previous });
+    if (block.isError) continue;
+    const raw = block.call?.argsRaw ?? block.argsRaw;
+    if (typeof raw !== 'string') continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.todos)) previous = parsed.todos;
+    } catch {
+      // Ignore malformed JSON; leave previous baseline intact.
+    }
+  }
+  return history;
+}
+
+/**
  * One remote call drawn with a host Tool row, falling back to DSH's generic
  * DetailsRow for unmapped / MCP tools, and to the plugin's own row only when
  * no host view is available or a host view throws.
  * @param {any} ctx - the client context.
  * @param {any} block - the host Tool block of one remote call.
  * @param {any} props - the props of the owning Assistant row.
+ * @param {(selector: (history: Map<string, any> | undefined) => any) => any} [useTodoHistory] - step todo predecessor hook.
  * @returns {any} the rendered row.
  */
-function renderTool(ctx, block, props) {
+function renderTool(ctx, block, props, useTodoHistory) {
   const name = block.call?.name ?? block.name ?? '';
   const entries = [...ctx.slots.entries('tool.call.toolview')].reverse();
   // An entry that owns child slots needs the host's own seat; an atomic row
@@ -73,6 +99,8 @@ function renderTool(ctx, block, props) {
   const entry = entries.find(candidate => candidate.options.key === name && !candidate.children)
     ?? entries.find(candidate => GENERIC_HOST_TOOLVIEW_KEYS.includes(candidate.options.key) && !candidate.children && !candidate.inject);
   if (entry === undefined) return h(GenericToolRow, { block });
+  const todoHistoryHook = props.useTodoHistory ?? useTodoHistory ?? (selector => selector(undefined));
+  const sessionHook = props.useSession ?? (selector => selector({ hasMore: false }));
   return h(ToolCardBoundary, { block }, h(entry.component, {
     ...props,
     key: block.callId,
@@ -82,6 +110,8 @@ function renderTool(ctx, block, props) {
     block,
     home: ctx.remote.$host?.home,
     inspect: undefined,
+    useTodoHistory: todoHistoryHook,
+    useSession: sessionHook,
     t: ctx.locale.bind('conversation'),
   }));
 }
@@ -222,11 +252,16 @@ function AcpAssistant({ ctx, native, ...props }) {
     if (last?.kind === 'blocks' && last.row === rows[index]) last.blocks.push(part.block);
     else segments.push({ kind: 'blocks', row: rows[index], blocks: [part.block] });
   }
+  const allBlocks = observations.map(observation => toolBlock(observation, { closed: turnData?.closed }));
+  const blockByCallId = new Map(allBlocks.map(block => [block.callId, block]));
+  const todoHistory = buildTodoHistory(allBlocks);
+  const useTodoHistory = selector => selector(todoHistory);
   return h(Fragment, null, segments.map((segment, index) => {
     if (segment.kind === 'tool') {
-      const block = toolBlock(segment.observation, { closed: turnData?.closed });
+      const callId = `${segment.observation.data.requestId ?? ''}:${segment.observation.data.tool.toolCallId}`;
+      const block = blockByCallId.get(callId) ?? toolBlock(segment.observation, { closed: turnData?.closed });
       return h(Fragment, { key: segment.observation.data.tool.toolCallId ?? index },
-        renderTool(ctx, block, props));
+        renderTool(ctx, block, props, useTodoHistory));
     }
     const node = { ...props.node, data: { ...props.node.data, blocks: segment.blocks } };
     return h(Fragment, { key: `blocks-${index}` }, renderNative(native, { ...props, node }));
@@ -242,8 +277,10 @@ function AcpAssistant({ ctx, native, ...props }) {
 function AcpToolCards({ ctx, ...props }) {
   const tools = props.node?.data?.tools ?? [];
   if (tools.length === 0) return null;
+  const todoHistory = buildTodoHistory(tools);
+  const useTodoHistory = selector => selector(todoHistory);
   return h('div', { 'data-oneagents-acp-tools': '' },
-    tools.map(block => h(Fragment, { key: block.callId }, renderTool(ctx, block, props))));
+    tools.map(block => h(Fragment, { key: block.callId }, renderTool(ctx, block, props, useTodoHistory))));
 }
 
 /**

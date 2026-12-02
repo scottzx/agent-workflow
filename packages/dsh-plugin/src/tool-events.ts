@@ -183,7 +183,7 @@ function compactRawInput(rawInput: unknown): unknown {
     } else {
       const normalized = compactJsonValue(value, {
         maxStringChars: 512,
-        maxDepth: 3,
+        maxDepth: 5,
         maxArrayItems: 32,
         maxObjectKeys: 24,
       }, 1);
@@ -414,4 +414,202 @@ export function shouldEmitToolUpdate(previous: RemoteTool | undefined, next: Rem
     if (sameWithoutStatus) return false;
   }
   return JSON.stringify(previous) !== JSON.stringify(next);
+}
+
+export interface TodoItem {
+  content: string;
+  status: 'pending' | 'in_progress' | 'completed';
+}
+
+export interface NormalizedQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface NormalizedQuestion {
+  id: string;
+  question: string;
+  header?: string;
+  options?: NormalizedQuestionOption[];
+  multiSelect: boolean;
+}
+
+export interface QuestionAnswerItem {
+  id: string;
+  selected: string[];
+  custom?: string;
+}
+
+export interface SubagentInvokeInfo {
+  toolCallId: string;
+  label: string;
+  role?: string;
+  typeName?: string;
+  prompt?: string;
+  model?: string;
+}
+
+function cleanToolIdentifier(tool: RemoteTool): string {
+  const rawName = typeof tool.name === 'string' ? tool.name.trim() : '';
+  if (rawName && rawName !== 'Tool') return rawName;
+  const rawTitle = typeof tool.title === 'string' ? tool.title.trim() : '';
+  const match = /^Run\s+([a-zA-Z0-9_.:/-]+)$/.exec(rawTitle);
+  return match ? match[1]! : rawTitle;
+}
+
+export function normalizeTodoStatus(status: unknown): TodoItem['status'] {
+  if (status === 'completed' || status === 'done' || status === 'skipped') return 'completed';
+  if (status === 'in_progress' || status === 'running' || status === 'active') return 'in_progress';
+  return 'pending';
+}
+
+/**
+ * Normalize Antigravity `steps`, DSH `todos`, or ACP `plan.entries` into
+ * deduplicated DSH `TodoItem[]` (matching `@deepseek-ai/dsh-tool-todo`).
+ */
+export function normalizeTodoList(items: unknown): TodoItem[] {
+  if (!Array.isArray(items)) return [];
+  const byContent = new Map<string, TodoItem>();
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const rawText = typeof record.content === 'string' ? record.content : typeof record.title === 'string' ? record.title : '';
+    const content = rawText.trim();
+    if (!content) continue;
+    byContent.set(content, { content, status: normalizeTodoStatus(record.status) });
+  }
+  return [...byContent.values()];
+}
+
+const TODO_TOOL_IDS = new Set(['update_steps', 'todo_write', 'TodoWrite']);
+
+export function extractTodosFromTool(tool: RemoteTool): TodoItem[] | undefined {
+  const id = cleanToolIdentifier(tool);
+  const input = tool.rawInput;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const record = input as Record<string, unknown>;
+  if (!TODO_TOOL_IDS.has(id) && !Array.isArray(record.steps)) return undefined;
+  const todos = normalizeTodoList(Array.isArray(record.todos) ? record.todos : record.steps);
+  return todos.length > 0 ? todos : undefined;
+}
+
+export function extractTodosFromPlan(update: SessionUpdate): TodoItem[] | undefined {
+  if (update.sessionUpdate !== 'plan') return undefined;
+  const entries = (update as { entries?: unknown }).entries;
+  const todos = normalizeTodoList(entries);
+  return todos.length > 0 ? todos : undefined;
+}
+
+const ASK_QUESTION_TOOL_IDS = new Set(['ask_question', 'ask_user_question']);
+
+export function isAskQuestionTool(tool: RemoteTool): boolean {
+  return ASK_QUESTION_TOOL_IDS.has(cleanToolIdentifier(tool));
+}
+
+export function extractQuestionItems(tool: RemoteTool): NormalizedQuestion[] {
+  const input = tool.rawInput;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return [];
+  const rawQuestions = (input as { questions?: unknown }).questions;
+  if (!Array.isArray(rawQuestions)) return [];
+  const result: NormalizedQuestion[] = [];
+  const usedIds = new Set<string>();
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const item = rawQuestions[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const q = item as Record<string, unknown>;
+    const question = typeof q.question === 'string' ? q.question.trim() : '';
+    if (!question) continue;
+    const rawId = typeof q.id === 'string' && q.id.trim() !== '' ? q.id.trim() : `q-${i + 1}`;
+    let id = rawId;
+    let suffix = 2;
+    while (usedIds.has(id)) { id = `${rawId}-${suffix++}`; }
+    usedIds.add(id);
+    const header = typeof q.header === 'string' && q.header.trim() !== '' ? q.header.trim() : undefined;
+    let options: NormalizedQuestionOption[] | undefined;
+    if (Array.isArray(q.options)) {
+      const parsed: NormalizedQuestionOption[] = [];
+      for (const opt of q.options) {
+        if (typeof opt === 'string') {
+          const label = opt.trim();
+          if (label) parsed.push({ label });
+        } else if (opt && typeof opt === 'object' && !Array.isArray(opt)) {
+          const rec = opt as Record<string, unknown>;
+          const label = typeof rec.label === 'string' ? rec.label.trim() : '';
+          if (!label) continue;
+          const description = typeof rec.description === 'string' && rec.description.trim() !== '' ? rec.description.trim() : undefined;
+          parsed.push(description ? { label, description } : { label });
+        }
+      }
+      if (parsed.length > 0) options = parsed;
+    }
+    const multiSelect = q.multiSelect === true || q.is_multi_select === true;
+    result.push({
+      id,
+      question,
+      ...(header ? { header } : {}),
+      ...(options ? { options } : {}),
+      multiSelect,
+    });
+  }
+  return result;
+}
+
+/**
+ * Format structured DSH user-question answers into a clear reply prompt for
+ * ACP agents (like Antigravity) whose `ask_question` tool yields the turn.
+ */
+export function formatQuestionAnswersForPrompt(
+  questions: readonly NormalizedQuestion[],
+  answers: readonly QuestionAnswerItem[],
+): string {
+  const byId = new Map(answers.map(a => [a.id, a]));
+  const answerText = (q: NormalizedQuestion): string => {
+    const a = byId.get(q.id);
+    if (!a) return '(skipped)';
+    const parts = [...a.selected.filter(s => s.trim() !== '')];
+    if (typeof a.custom === 'string' && a.custom.trim() !== '') parts.push(a.custom.trim());
+    return parts.length > 0 ? parts.join(', ') : '(skipped)';
+  };
+  if (questions.length === 1) return answerText(questions[0]!);
+  return questions.map((q, idx) => `${idx + 1}. ${q.question}\nAnswer: ${answerText(q)}`).join('\n\n');
+}
+
+const SUBAGENT_TOOL_PREFIX_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i;
+
+export function parsePrefixedSubagentToolId(
+  toolCallId: string,
+): { subagentId: string; innerToolCallId: string } | null {
+  const match = SUBAGENT_TOOL_PREFIX_RE.exec(toolCallId);
+  if (!match) return null;
+  return { subagentId: match[1]!.toLowerCase(), innerToolCallId: match[2]! };
+}
+
+export function isSubagentInvokeTool(tool: RemoteTool): boolean {
+  const id = cleanToolIdentifier(tool);
+  return id === 'invoke_subagent' || id === 'subagent';
+}
+
+export function extractSubagentInvokeInfo(tool: RemoteTool): SubagentInvokeInfo | undefined {
+  if (!isSubagentInvokeTool(tool) || typeof tool.toolCallId !== 'string' || tool.toolCallId === '') return undefined;
+  const input = tool.rawInput;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { toolCallId: tool.toolCallId, label: 'ACP Subagent' };
+  }
+  const rec = input as Record<string, unknown>;
+  const role = typeof rec.Role === 'string' && rec.Role.trim() ? rec.Role.trim()
+    : typeof rec.description === 'string' && rec.description.trim() ? rec.description.trim() : undefined;
+  const typeName = typeof rec.TypeName === 'string' && rec.TypeName.trim() ? rec.TypeName.trim()
+    : typeof rec.subagent_type === 'string' && rec.subagent_type.trim() ? rec.subagent_type.trim() : undefined;
+  const prompt = typeof rec.Prompt === 'string' && rec.Prompt.trim() ? rec.Prompt.trim()
+    : typeof rec.prompt === 'string' && rec.prompt.trim() ? rec.prompt.trim() : undefined;
+  const model = typeof rec.Model === 'string' && rec.Model.trim() ? rec.Model.trim() : undefined;
+  const label = role ?? (typeName ? `${typeName} subagent` : 'ACP Subagent');
+  return {
+    toolCallId: tool.toolCallId,
+    label,
+    ...(role ? { role } : {}),
+    ...(typeName ? { typeName } : {}),
+    ...(prompt ? { prompt } : {}),
+    ...(model ? { model } : {}),
+  };
 }

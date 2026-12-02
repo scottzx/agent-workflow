@@ -2,11 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   compactRemoteTool,
+  extractQuestionItems,
+  extractSubagentInvokeInfo,
+  extractTodosFromPlan,
+  extractTodosFromTool,
+  formatQuestionAnswersForPrompt,
+  isAskQuestionTool,
+  isSubagentInvokeTool,
   MAX_TOOL_CONTENT_ITEMS,
   MAX_TOOL_INPUT_FIELD_CHARS,
   MAX_TOOL_LOCATIONS,
   MAX_TOOL_TEXT_CHARS,
   mergeTool,
+  normalizeTodoList,
+  parsePrefixedSubagentToolId,
   shouldEmitToolUpdate,
 } from '../dist/tool-events.js';
 
@@ -366,4 +375,190 @@ test('compactRemoteTool and mergeTool never emit a non-string toolCallId (M1 reg
   });
   assertLosslessJson(mergedObject);
   assert.equal(mergedObject.toolCallId, 'exec-keep');
+});
+
+test('compactRemoteTool preserves nested ask_question options (depth >= 3) as lossless JSON', () => {
+  const tool = {
+    toolCallId: 'ask-1',
+    title: 'Run ask_question',
+    status: 'pending',
+    kind: 'other',
+    rawInput: {
+      questions: [
+        {
+          question: '聊天页默认直达对话且左抽屉全宽时，底部 4-Tab 栏该如何显示？',
+          is_multi_select: false,
+          options: [
+            '(Recommended) 在聊天气泡下方隐藏',
+            '保留底部 Tab 栏',
+            '仅在抽屉展开时显示',
+          ],
+        },
+        {
+          id: 'layout',
+          question: '选择要启用的模块',
+          multiSelect: true,
+          options: [
+            { label: '任务栏', description: '实时同步 update_steps' },
+            { label: '子智能体', description: '镜像调研子智能体会话' },
+          ],
+        },
+      ],
+    },
+  };
+
+  const compacted = compactRemoteTool(tool);
+  assertLosslessJson(compacted);
+  assert.deepEqual(compacted.rawInput.questions[0].options, [
+    '(Recommended) 在聊天气泡下方隐藏',
+    '保留底部 Tab 栏',
+    '仅在抽屉展开时显示',
+  ]);
+  assert.deepEqual(compacted.rawInput.questions[1].options, [
+    { label: '任务栏', description: '实时同步 update_steps' },
+    { label: '子智能体', description: '镜像调研子智能体会话' },
+  ]);
+});
+
+test('todo extraction normalizes update_steps, todo_write, and ACP plan updates', () => {
+  assert.deepEqual(
+    normalizeTodoList([
+      { title: 'Read files', status: 'done' },
+      { title: 'Edit plugin', status: 'in_progress' },
+      { title: 'Skipped step', status: 'skipped' },
+      { title: 'Failed step', status: 'failed' },
+      { content: 'Run tests', status: 'pending' },
+      { content: '   ', status: 'pending' },
+    ]),
+    [
+      { content: 'Read files', status: 'completed' },
+      { content: 'Edit plugin', status: 'in_progress' },
+      { content: 'Skipped step', status: 'completed' },
+      { content: 'Failed step', status: 'pending' },
+      { content: 'Run tests', status: 'pending' },
+    ],
+  );
+
+  const fromUpdateSteps = extractTodosFromTool({
+    toolCallId: 'steps-1',
+    title: 'Run update_steps',
+    rawInput: {
+      steps: [
+        { title: 'Survey code', status: 'done' },
+        { title: 'Write tests', status: 'in_progress' },
+      ],
+    },
+  });
+  assertLosslessJson(fromUpdateSteps);
+  assert.deepEqual(fromUpdateSteps, [
+    { content: 'Survey code', status: 'completed' },
+    { content: 'Write tests', status: 'in_progress' },
+  ]);
+
+  assert.equal(
+    extractTodosFromTool({ toolCallId: 'bash-1', title: 'Run bash', rawInput: { command: 'ls' } }),
+    undefined,
+  );
+
+  const fromPlan = extractTodosFromPlan({
+    sessionUpdate: 'plan',
+    entries: [
+      { content: 'Plan step 1', status: 'completed', priority: 'high' },
+      { content: 'Plan step 2', status: 'in_progress', priority: 'medium' },
+    ],
+  });
+  assertLosslessJson(fromPlan);
+  assert.deepEqual(fromPlan, [
+    { content: 'Plan step 1', status: 'completed' },
+    { content: 'Plan step 2', status: 'in_progress' },
+  ]);
+});
+
+test('ask_question extraction and answer prompt formatting support Antigravity and Grok shapes', () => {
+  const tool = {
+    toolCallId: 'ask-2',
+    title: 'Run ask_question',
+    status: 'pending',
+    rawInput: {
+      questions: [
+        {
+          question: 'Deploy target?',
+          is_multi_select: false,
+          options: ['Staging', 'Production'],
+        },
+        {
+          id: 'q-1',
+          question: 'Enable checks?',
+          header: 'Checks',
+          multiSelect: true,
+          options: [{ label: 'Lint', description: 'Run eslint' }, { label: 'Tests' }],
+        },
+      ],
+    },
+  };
+  assert.equal(isAskQuestionTool(tool), true);
+  assert.equal(isAskQuestionTool({ toolCallId: 'r-1', title: 'read_file' }), false);
+
+  const items = extractQuestionItems(tool);
+  assertLosslessJson(items);
+  assert.deepEqual(items, [
+    {
+      id: 'q-1',
+      question: 'Deploy target?',
+      options: [{ label: 'Staging' }, { label: 'Production' }],
+      multiSelect: false,
+    },
+    {
+      id: 'q-1-2',
+      question: 'Enable checks?',
+      header: 'Checks',
+      options: [{ label: 'Lint', description: 'Run eslint' }, { label: 'Tests' }],
+      multiSelect: true,
+    },
+  ]);
+
+  assert.equal(
+    formatQuestionAnswersForPrompt([items[0]], [{ id: 'q-1', selected: ['Staging'] }]),
+    'Staging',
+  );
+  assert.equal(
+    formatQuestionAnswersForPrompt(items, [
+      { id: 'q-1', selected: ['Staging'] },
+      { id: 'q-1-2', selected: ['Lint'], custom: 'Also typecheck' },
+    ]),
+    '1. Deploy target?\nAnswer: Staging\n\n2. Enable checks?\nAnswer: Lint, Also typecheck',
+  );
+});
+
+test('subagent helpers parse UUID-prefixed child tool ids and extract invoke_subagent metadata', () => {
+  const uuid = 'A1B2C3D4-E5F6-4789-ABCD-0123456789AB';
+  assert.deepEqual(parsePrefixedSubagentToolId(`${uuid}:grep_search_1`), {
+    subagentId: uuid.toLowerCase(),
+    innerToolCallId: 'grep_search_1',
+  });
+  assert.equal(parsePrefixedSubagentToolId('not-a-uuid:grep_search_1'), null);
+  assert.equal(parsePrefixedSubagentToolId('plain-tool-id'), null);
+
+  const invokeTool = {
+    toolCallId: 'inv-1',
+    title: 'Run invoke_subagent',
+    rawInput: {
+      Role: '调研子智能体',
+      TypeName: 'research',
+      Prompt: 'Inspect DSH UI components',
+      Model: 'flash',
+    },
+  };
+  assert.equal(isSubagentInvokeTool(invokeTool), true);
+  const info = extractSubagentInvokeInfo(invokeTool);
+  assertLosslessJson(info);
+  assert.deepEqual(info, {
+    toolCallId: 'inv-1',
+    label: '调研子智能体',
+    role: '调研子智能体',
+    typeName: 'research',
+    prompt: 'Inspect DSH UI components',
+    model: 'flash',
+  });
+  assert.equal(extractSubagentInvokeInfo({ title: 'Run invoke_subagent', rawInput: {} }), undefined);
 });

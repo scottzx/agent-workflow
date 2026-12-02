@@ -38,6 +38,11 @@ const TOOL_NAME_ALIASES = {
   subagent: 'subagent',
   invoke_subagent: 'subagent',
   send_message: 'send_message',
+  update_steps: 'todo_write',
+  todo_write: 'todo_write',
+  TodoWrite: 'todo_write',
+  ask_question: 'ask_user_question',
+  ask_user_question: 'ask_user_question',
 };
 
 /**
@@ -79,19 +84,74 @@ export function toolLabel(tool) {
 }
 
 /**
- * Summarize an `update_steps` checklist payload for one-line ToolRow headers.
- * @param {readonly any[]} steps - checklist steps.
- * @returns {string | undefined} compact progress label, or undefined when empty.
+ * Normalize an `update_steps` or `todo_write` checklist into DSH's exact
+ * `TodoItem[]` shape (`{ content, status: 'pending' | 'in_progress' | 'completed' }`).
+ * @param {readonly any[]} items - raw steps or todos.
+ * @returns {{ content: string, status: 'pending' | 'in_progress' | 'completed' }[]} normalized deduplicated items.
  */
-function summarizeSteps(steps) {
-  const items = steps.filter(item => typeof item === 'object' && item !== null && typeof item.title === 'string' && item.title.trim() !== '');
-  if (items.length === 0) return undefined;
-  const done = items.filter(item => item.status === 'done').length;
-  const active = items.find(item => item.status === 'in_progress')
-    ?? items.find(item => item.status === 'failed')
-    ?? items.find(item => item.status === 'pending')
-    ?? items.at(-1);
-  return `${active.title.trim()} (${done}/${items.length})`;
+function normalizeTodos(items) {
+  const byContent = new Map();
+  for (const item of items) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const rawText = typeof item.content === 'string' ? item.content : typeof item.title === 'string' ? item.title : '';
+    const content = rawText.trim();
+    if (!content) continue;
+    const status = item.status === 'completed' || item.status === 'done' || item.status === 'skipped'
+      ? 'completed'
+      : item.status === 'in_progress' || item.status === 'running' || item.status === 'active'
+        ? 'in_progress'
+        : 'pending';
+    byContent.set(content, { content, status });
+  }
+  return [...byContent.values()];
+}
+
+/**
+ * Normalize Antigravity `ask_question` or DSH/Grok `ask_user_question` entries
+ * into the exact shape DSH's native `AskQuestionRow` expects (with stable `id`).
+ * @param {readonly any[]} rawQuestions - raw questions array.
+ * @returns {Array<Record<string, unknown>>} normalized questions.
+ */
+function normalizeQuestions(rawQuestions) {
+  const result = [];
+  const usedIds = new Set();
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const q = rawQuestions[i];
+    if (typeof q !== 'object' || q === null || Array.isArray(q)) continue;
+    const question = typeof q.question === 'string' ? q.question.trim() : '';
+    if (!question) continue;
+    const rawId = typeof q.id === 'string' && q.id.trim() !== '' ? q.id.trim() : `q-${i + 1}`;
+    let id = rawId;
+    let suffix = 2;
+    while (usedIds.has(id)) { id = `${rawId}-${suffix++}`; }
+    usedIds.add(id);
+    const header = typeof q.header === 'string' && q.header.trim() !== '' ? q.header.trim() : undefined;
+    let options;
+    if (Array.isArray(q.options)) {
+      const parsed = [];
+      for (const opt of q.options) {
+        if (typeof opt === 'string') {
+          const label = opt.trim();
+          if (label) parsed.push({ label });
+        } else if (typeof opt === 'object' && opt !== null && !Array.isArray(opt)) {
+          const label = typeof opt.label === 'string' ? opt.label.trim() : '';
+          if (!label) continue;
+          const description = typeof opt.description === 'string' && opt.description.trim() !== '' ? opt.description.trim() : undefined;
+          parsed.push(description ? { label, description } : { label });
+        }
+      }
+      if (parsed.length > 0) options = parsed;
+    }
+    const multiSelect = q.multiSelect === true || q.is_multi_select === true;
+    result.push({
+      id,
+      question,
+      ...(header ? { header } : {}),
+      ...(options ? { options } : {}),
+      ...(multiSelect ? { multiSelect: true } : {}),
+    });
+  }
+  return result;
 }
 
 /**
@@ -130,19 +190,17 @@ export function toolArguments(tool) {
   }
   if (typeof input.Url === 'string') return { url: input.Url };
   if (typeof input.Query === 'string') return { query: input.Query };
-  if (Array.isArray(input.steps)) {
-    const description = typeof input.description === 'string' && input.description.trim() !== ''
-      ? input.description
-      : summarizeSteps(input.steps);
-    return {
-      ...input,
-      ...(description ? { description } : {}),
-    };
+  if (Array.isArray(input.todos) || Array.isArray(input.steps)) {
+    return { todos: normalizeTodos(Array.isArray(input.todos) ? input.todos : input.steps) };
+  }
+  if (Array.isArray(input.questions)) {
+    return { questions: normalizeQuestions(input.questions) };
   }
   if (typeof input.Role === 'string') {
     return {
       ...input,
       description: input.Role,
+      ...(typeof input.TypeName === 'string' ? { subagent_type: input.TypeName } : {}),
       ...(typeof input.Prompt === 'string' ? { prompt: input.Prompt } : {}),
     };
   }
@@ -321,6 +379,19 @@ export function toolBlock(observation, options = {}) {
   const settled = tool.status === 'completed' || tool.status === 'failed';
   const head = { callId, name, argsRaw, args: sealedArguments(args), turn: data.turn, step: data.step, time, subCalls: [] };
   if (!settled && options.closed === undefined) return { ...head, phase: 'start' };
+  const rawErrorCode = tool.status === 'failed'
+    && typeof tool.rawOutput === 'object'
+    && tool.rawOutput !== null
+    && (tool.rawOutput.code === 'ASK_CANCELLED' || tool.rawOutput.code === 'ASK_ABORTED')
+    ? tool.rawOutput.code
+    : undefined;
+  const error = rawErrorCode
+    ? { name: 'UserQuestionError', code: rawErrorCode }
+    : !settled
+      ? (name === 'ask_user_question'
+        ? { name: 'UserQuestionError', code: 'ASK_ABORTED' }
+        : { name: 'Interrupted', code: 'interrupted' })
+      : undefined;
   return {
     kind: 'tool-result',
     seq,
@@ -330,9 +401,9 @@ export function toolBlock(observation, options = {}) {
     args: sealedArguments(args),
     call: { name, argsRaw },
     callTime: time,
-    content: toolContent(tool),
+    content: rawErrorCode ? [] : toolContent(tool),
     isError: tool.status === 'failed' || !settled,
-    ...(settled ? {} : { error: { name: 'Interrupted', code: 'interrupted' } }),
+    ...(error ? { error } : {}),
     meta: { acp: tool },
     subCalls: [],
   };

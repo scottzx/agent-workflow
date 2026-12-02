@@ -86,13 +86,15 @@ test('remote arguments reach the host rows in the shape those rows read', () => 
   assert.equal(toolName({ name: 'run_terminal_command' }), 'bash');
   assert.equal(toolName({ name: 'search_replace' }), 'edit');
   assert.equal(toolName({ kind: 'other', title: 'Run invoke_subagent' }), 'subagent');
+  assert.equal(toolName({ kind: 'other', title: 'Run update_steps' }), 'todo_write');
+  assert.equal(toolName({ kind: 'other', title: 'Run ask_question' }), 'ask_user_question');
   assert.equal(toolLabel({ kind: 'delete', title: 'Delete a.md' }), 'Delete a.md');
   assert.equal(toolLabel({ kind: 'other', title: 'Run update_steps' }), 'update_steps');
   assert.equal(
     toolLabel({ kind: 'other', title: 'Run mcp_oneagents-review_role_rules_get' }),
     'mcp_oneagents-review_role_rules_get',
   );
-  assert.equal(
+  assert.deepEqual(
     toolArguments({
       rawInput: {
         steps: [
@@ -101,8 +103,47 @@ test('remote arguments reach the host rows in the shape those rows read', () => 
           { status: 'pending', title: 'Merge green PRs' },
         ],
       },
-    }).description,
-    'Survey code and pr-delivery rules (1/3)',
+    }),
+    {
+      todos: [
+        { content: 'Read files', status: 'completed' },
+        { content: 'Survey code and pr-delivery rules', status: 'in_progress' },
+        { content: 'Merge green PRs', status: 'pending' },
+      ],
+    },
+  );
+  assert.deepEqual(
+    toolArguments({
+      rawInput: {
+        questions: [
+          {
+            question: 'Choose layout',
+            is_multi_select: false,
+            options: ['Compact', 'Full'],
+          },
+          {
+            question: 'Choose modules',
+            is_multi_select: true,
+            options: ['Tasks', 'Subagents'],
+          },
+        ],
+      },
+    }),
+    {
+      questions: [
+        {
+          id: 'q-1',
+          question: 'Choose layout',
+          options: [{ label: 'Compact' }, { label: 'Full' }],
+        },
+        {
+          id: 'q-2',
+          question: 'Choose modules',
+          options: [{ label: 'Tasks' }, { label: 'Subagents' }],
+          multiSelect: true,
+        },
+      ],
+    },
   );
   assert.equal(
     toolArguments({
@@ -110,9 +151,16 @@ test('remote arguments reach the host rows in the shape those rows read', () => 
     }).description,
     'Load current pr-delivery role rules',
   );
-  assert.equal(
-    toolArguments({ rawInput: { Role: 'Codebase Researcher', Prompt: 'Inspect tests' } }).description,
-    'Codebase Researcher',
+  assert.deepEqual(
+    toolArguments({ rawInput: { Role: 'Codebase Researcher', TypeName: 'research', Prompt: 'Inspect tests' } }),
+    {
+      Role: 'Codebase Researcher',
+      TypeName: 'research',
+      Prompt: 'Inspect tests',
+      description: 'Codebase Researcher',
+      subagent_type: 'research',
+      prompt: 'Inspect tests',
+    },
   );
 });
 
@@ -162,6 +210,46 @@ test('an unfinished remote call stays running and closes as interrupted when its
   assert.equal(closed.kind, 'tool-result');
   assert.equal(closed.error.code, 'interrupted');
   assert.equal(closed.isError, true);
+});
+
+test('ask_question maps unsettled close to ASK_ABORTED, cancel to ASK_CANCELLED, and answered JSON cleanly', () => {
+  const pendingAsk = {
+    toolCallId: 'ask-1',
+    title: 'Run ask_question',
+    status: 'pending',
+    kind: 'other',
+    rawInput: {
+      questions: [{ question: 'Pick one', is_multi_select: false, options: ['A', 'B'] }],
+    },
+  };
+  const pendingObs = foldObservations(undefined, live(2, chunk(0, pendingAsk))).steps.get('1').tools.get('ask-1');
+  const closedUnsettled = toolBlock(pendingObs, { closed: { time: 1500 } });
+  assert.equal(closedUnsettled.call.name, 'ask_user_question');
+  assert.equal(closedUnsettled.isError, true);
+  assert.equal(closedUnsettled.error.code, 'ASK_ABORTED');
+  assert.deepEqual(closedUnsettled.content, []);
+
+  const cancelledObs = foldObservations(
+    undefined,
+    live(3, chunk(0, { ...pendingAsk, status: 'failed', rawOutput: { code: 'ASK_CANCELLED' } }, 2)),
+  ).steps.get('1').tools.get('ask-1');
+  const cancelledBlock = toolBlock(cancelledObs);
+  assert.equal(cancelledBlock.isError, true);
+  assert.equal(cancelledBlock.error.code, 'ASK_CANCELLED');
+  assert.deepEqual(cancelledBlock.content, []);
+
+  const answeredPayload = JSON.stringify({ answers: [{ id: 'q-1', selected: ['A'] }] });
+  const answeredObs = foldObservations(
+    undefined,
+    live(4, chunk(0, {
+      ...pendingAsk,
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: answeredPayload } }],
+    }, 3)),
+  ).steps.get('1').tools.get('ask-1');
+  const answeredBlock = toolBlock(answeredObs);
+  assert.equal(answeredBlock.isError, false);
+  assert.deepEqual(answeredBlock.content, [{ type: 'text', text: answeredPayload }]);
 });
 
 test('a remote diff and a raw output both reach the result content', () => {
