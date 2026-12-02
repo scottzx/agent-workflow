@@ -326,7 +326,12 @@ export function markSelfCheck(ticket: Ticket, checkId: string, status: string, n
  * a locked later step's pending self-checks never dead-lock the current step. Omitting it keeps old behavior.
  * A supplied `stepId` is validated: it must be non-blank, within `options.validStepIds` when given, and — for a
  * bare pure-function call — must be one of the step ids the ticket actually declares, so a fabricated step can
- * never bypass a step-scoped check. */
+ * never bypass a step-scoped check.
+ *
+ * Scope note: **current-step binding is `invokeTicket`'s responsibility**, not this pure function's. The pure
+ * function only guarantees the supplied step number is legal *within the ticket's declared steps / the caller's
+ * `validStepIds`*; the RPC layer resolves `job.currentStepId` and rejects a fabricated or single-step `stepId`
+ * (see `invokeTicket`) before ever reaching here. */
 export function submitTicket(ticket: Ticket, round: number = ticket.round, actor: TicketActor = 'executor', stepId?: string,
   options?: { validStepIds?: readonly string[] }): TicketChange[] {
   expect(ticket, ['drafting', 'in_revision'], '现在不能提交');
@@ -506,6 +511,19 @@ export function invokeTicket(ledger: JobLedger, method: string, raw: unknown, op
     writeExport(ticket);
     return ticket;
   };
+  /**
+   * A host-supplied `stepId` on `ticket_checks` / `ticket_review` must be a real step of a multi-step job.
+   * On a legacy single-step job (no `job.steps`) any explicit `stepId` is forbidden, and a fabricated /
+   * out-of-range `stepId` on a multi-step job would otherwise let the host tag items against a step that
+   * never resolves, stranding them forever. Fail closed *before* the ticket is mutated.
+   */
+  const validateHostStepId = (origin: string, jobId: string, stepId: string | undefined): void => {
+    if (stepId === undefined) return;
+    const job = ledger.get(origin, jobId);
+    const stepIds = job.steps?.map(step => step.stepId) ?? [];
+    if (!stepIds.length) throw new TicketError(`单步任务不能指定 stepId（收到 '${stepId}'）`, 'forbidden');
+    if (!stepIds.includes(stepId)) throw new TicketError(`stepId '${stepId}' 不是本任务的合法步骤`, 'forbidden');
+  };
   switch (method) {
     case 'ticket_get': { const input = jobSchema.parse(raw); return ledger.ticket(input.originSessionId, input.jobId); }
     case 'ticket_open': {
@@ -515,8 +533,8 @@ export function invokeTicket(ledger: JobLedger, method: string, raw: unknown, op
       writeExport(ticket);
       return ticket;
     }
-    case 'ticket_checks': { const input = checksSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => applyChecks(ticket, input.results, (input.observeItemIds || input.stepId) ? { ...(input.observeItemIds ? { observeItemIds: input.observeItemIds } : {}), ...(input.stepId ? { stepId: input.stepId } : {}) } : undefined)); }
-    case 'ticket_review': { const input = reviewSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => applyReview(ticket, input.review, input.qaJobId, input.stepId ? { stepId: input.stepId } : undefined)); }
+    case 'ticket_checks': { const input = checksSchema.parse(raw); validateHostStepId(input.originSessionId, input.jobId, input.stepId); return change(input.originSessionId, input.jobId, ticket => applyChecks(ticket, input.results, (input.observeItemIds || input.stepId) ? { ...(input.observeItemIds ? { observeItemIds: input.observeItemIds } : {}), ...(input.stepId ? { stepId: input.stepId } : {}) } : undefined)); }
+    case 'ticket_review': { const input = reviewSchema.parse(raw); validateHostStepId(input.originSessionId, input.jobId, input.stepId); return change(input.originSessionId, input.jobId, ticket => applyReview(ticket, input.review, input.qaJobId, input.stepId ? { stepId: input.stepId } : undefined)); }
     case 'ticket_revise': { const input = reviseSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => startRevision(ticket, input.note)); }
     case 'ticket_proposal_raise': { const input = proposalRaiseSchema.parse(raw); return change(input.originSessionId, input.jobId, ticket => raiseGovernanceProposal(ticket, { kind: input.kind, text: input.text, evidence: input.evidence, ...(input.actor ? { actor: input.actor } : {}) })); }
     case 'ticket_proposal': {
