@@ -1,7 +1,8 @@
 /**
- * Mirror Antigravity / ACP subagent tool streams (`<subagentUuid>:<innerCallId>`)
- * into native DSH `origin: 'subagent'` child sessions and parent `subagent/catalog`
- * entries so they appear in DSH's SubagentHeaderLineage directory and sidebar.
+ * Mirror Antigravity / ACP subagent invocations (`invoke_subagent`) and tool streams
+ * (`<subagentUuid>:<innerCallId>`) into native DSH `origin: 'subagent'` child sessions
+ * and parent `subagent/catalog` entries so they appear in DSH's SubagentHeaderLineage
+ * directory and sidebar.
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -22,6 +23,7 @@ const SUBAGENT_DESCRIPTOR_VERSION = 3;
 const SUBAGENT_CATALOG_VERSION = 0;
 const SUBAGENT_PROVIDER = 'oneagents-acp-subagent';
 const MAX_CHILD_PROMPT_CHARS = 8192;
+const DEFAULT_PERSISTENCE_TIMEOUT_MS = 3000;
 
 interface ChildSessionHandle {
   append?(events: readonly unknown[]): Promise<void>;
@@ -37,7 +39,7 @@ interface ChildSessionLike {
 }
 
 interface MirroredChild {
-  readonly subagentId: string;
+  readonly key: string;
   readonly childSessionId: string;
   readonly requestId: string;
   readonly session: ChildSessionLike;
@@ -52,12 +54,22 @@ interface MirroredChild {
   closed: boolean;
 }
 
+export interface AcpSubagentMirrorOptions {
+  /** Upper bound (ms) for best-effort child persistence flush/close in `finishAll`. */
+  readonly persistenceTimeoutMs?: number;
+}
+
 function truncatePrompt(text: string): string {
   if (text.length <= MAX_CHILD_PROMPT_CHARS) return text;
   let end = MAX_CHILD_PROMPT_CHARS;
   const last = text.charCodeAt(end - 1);
   if (last >= 0xd800 && last <= 0xdbff) end -= 1;
   return `${text.slice(0, end)}\n… [truncated, ${text.length - end} chars omitted]`;
+}
+
+function sanitizeSessionSuffix(raw: string): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 96);
+  return cleaned || 'subagent';
 }
 
 function normalizeSequence(sequence: number): number {
@@ -84,16 +96,38 @@ function buildTurnEndReason(reasonKind: 'completed' | 'aborted' | 'error'): Reco
   return { kind: 'error', error: { code: 'UNKNOWN', message: 'Parent ACP turn ended with an error' } };
 }
 
+function raceWithTimeout(work: Promise<void>, timeoutMs: number): Promise<void> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return work;
+  return new Promise<void>(resolve => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    work.then(done, done);
+  });
+}
+
 export class AcpSubagentMirror {
-  private readonly pendingInvokes: SubagentInvokeInfo[] = [];
   private readonly seenInvokeCallIds = new Set<string>();
-  private readonly children = new Map<string, MirroredChild>();
+  private readonly unmatchedChildren: MirroredChild[] = [];
+  private readonly childrenBySubagentId = new Map<string, MirroredChild>();
+  private readonly allChildren = new Set<MirroredChild>();
+  private readonly persistenceTimeoutMs: number;
 
   constructor(
     private readonly ctx: Context,
     private readonly parentAgent: Agent,
     private readonly parentRequestId: string,
-  ) {}
+    options: AcpSubagentMirrorOptions = {},
+  ) {
+    this.persistenceTimeoutMs = typeof options.persistenceTimeoutMs === 'number' && Number.isFinite(options.persistenceTimeoutMs)
+      ? Math.max(0, options.persistenceTimeoutMs)
+      : DEFAULT_PERSISTENCE_TIMEOUT_MS;
+  }
 
   private canMirror(): boolean {
     const sessions = (this.ctx as unknown as { sessions?: { create?: unknown } }).sessions;
@@ -104,13 +138,22 @@ export class AcpSubagentMirror {
       && parentHeader.id !== '';
   }
 
-  /** Record a parent `invoke_subagent` call so the next spawned child inherits its Role/Prompt. */
+  /**
+   * Eagerly mirror a parent `invoke_subagent` call into a DSH `origin: 'subagent'`
+   * child session so async/background subagents (which may emit no `<uuid>:*` child
+   * tool calls during the parent turn) still appear in DSH's subagent directory.
+   * Subsequent `<uuid>:<innerCallId>` events bind to the same child without duplicating it.
+   */
   noteParentInvoke(tool: RemoteTool): void {
     if (!tool.toolCallId || this.seenInvokeCallIds.has(tool.toolCallId)) return;
     const info = extractSubagentInvokeInfo(tool);
     if (!info) return;
     this.seenInvokeCallIds.add(tool.toolCallId);
-    this.pendingInvokes.push(info);
+    if (!this.canMirror()) return;
+    const child = this.createChild(sanitizeSessionSuffix(tool.toolCallId), info);
+    if (child && !child.closed) {
+      this.unmatchedChildren.push(child);
+    }
   }
 
   /**
@@ -121,7 +164,7 @@ export class AcpSubagentMirror {
   handleToolEvent(update: ToolUpdate, sequence: number): boolean {
     const parsed = parsePrefixedSubagentToolId(update.toolCallId);
     if (!parsed || !this.canMirror()) return false;
-    const child = this.ensureChild(parsed.subagentId);
+    const child = this.ensureChildForSubagentId(parsed.subagentId);
     if (!child || child.closed) return false;
 
     const seq = normalizeSequence(sequence);
@@ -188,7 +231,7 @@ export class AcpSubagentMirror {
         turn: 1,
         step,
         message: {
-          id: `acp-sub-msg-${child.subagentId}-${step}`,
+          id: `acp-sub-msg-${child.key}-${step}`,
           role: 'assistant',
           content,
         },
@@ -201,14 +244,31 @@ export class AcpSubagentMirror {
     }
   }
 
-  private ensureChild(subagentId: string): MirroredChild | undefined {
-    const existing = this.children.get(subagentId);
+  private ensureChildForSubagentId(subagentId: string): MirroredChild | undefined {
+    const existing = this.childrenBySubagentId.get(subagentId);
     if (existing) return existing;
 
+    // Bind to an eagerly created child from `noteParentInvoke` when available so
+    // we never create a second duplicate DSH session for the same subagent run.
+    while (this.unmatchedChildren.length > 0) {
+      const candidate = this.unmatchedChildren.shift()!;
+      if (!candidate.closed) {
+        this.childrenBySubagentId.set(subagentId, candidate);
+        return candidate;
+      }
+    }
+
+    const created = this.createChild(subagentId, undefined);
+    if (created) this.childrenBySubagentId.set(subagentId, created);
+    return created;
+  }
+
+  private createChild(key: string, info: SubagentInvokeInfo | undefined): MirroredChild | undefined {
     const host = this.ctx as unknown as {
       sessions?: {
         get?: (id: string) => ChildSessionLike | undefined;
         create?: (id: string, options: { meta: Record<string, unknown> }) => ChildSessionLike;
+        delete?: (id: string) => unknown;
       };
       sessionPersistence?: {
         create?: (header: unknown, options?: { inheritedEventCount?: number }) => Promise<ChildSessionHandle>;
@@ -220,14 +280,14 @@ export class AcpSubagentMirror {
     } | undefined)?.header;
     if (!sessions?.create || typeof parentHeader?.id !== 'string' || parentHeader.id === '') return undefined;
 
-    const childSessionId = `acp-sub-${subagentId}`;
-    const info = this.pendingInvokes.shift();
-    const label = info?.label ?? `Subagent ${subagentId.slice(0, 8)}`;
+    const childSessionId = `acp-sub-${key}`;
+    const label = info?.label ?? `Subagent ${key.slice(0, 8)}`;
 
     let session = sessions.get?.(childSessionId);
     let persistencePromise: Promise<ChildSessionHandle | undefined> | undefined;
     const recordedEvents: unknown[] = [];
     const isNew = !session;
+    let createdInStore = false;
     try {
       if (!session) {
         const agentPreset = (this.parentAgent as unknown as {
@@ -244,6 +304,7 @@ export class AcpSubagentMirror {
         if (typeof agentPreset === 'string' && agentPreset !== '') meta.agentPreset = agentPreset;
 
         session = sessions.create(childSessionId, { meta });
+        createdInStore = true;
 
         if (typeof host.sessionPersistence?.create === 'function') {
           persistencePromise = Promise.resolve(
@@ -264,7 +325,7 @@ export class AcpSubagentMirror {
         });
         if (info?.prompt) {
           pushInit('user/message', {
-            id: `acp-sub-prompt-${subagentId}`,
+            id: `acp-sub-prompt-${key}`,
             role: 'user',
             content: [{ type: 'text', text: truncatePrompt(info.prompt) }],
             source: { kind: 'user' },
@@ -280,13 +341,24 @@ export class AcpSubagentMirror {
         });
       }
     } catch {
+      // Clean up partially initialized persistence handle or in-memory session so no orphans leak.
+      if (persistencePromise) {
+        void persistencePromise.then(handle => handle?.close?.()).catch(() => {});
+      }
+      if (createdInStore) {
+        try {
+          sessions.delete?.(childSessionId);
+        } catch {
+          // Best-effort cleanup only.
+        }
+      }
       return undefined;
     }
 
     const mirrored: MirroredChild = {
-      subagentId,
+      key,
       childSessionId,
-      requestId: `${this.parentRequestId}:sub:${subagentId}`,
+      requestId: `${this.parentRequestId}:sub:${key}`,
       session,
       ...(persistencePromise ? { persistencePromise } : {}),
       tools: new Map(),
@@ -298,13 +370,14 @@ export class AcpSubagentMirror {
       nextStep: 1,
       closed: !isNew,
     };
-    this.children.set(subagentId, mirrored);
+    this.allChildren.add(mirrored);
     return mirrored;
   }
 
-  /** Settle all newly mirrored child sessions when the parent turn ends. */
+  /** Settle all newly mirrored child sessions when the parent turn ends (bounded by persistenceTimeoutMs). */
   async finishAll(reasonKind: 'completed' | 'aborted' | 'error' = 'completed'): Promise<void> {
-    for (const child of this.children.values()) {
+    const persistTasks: Promise<void>[] = [];
+    for (const child of this.allChildren) {
       if (child.closed) continue;
       child.closed = true;
       try {
@@ -323,20 +396,23 @@ export class AcpSubagentMirror {
         // Best-effort mirror settlement must never fail the parent turn.
       }
       if (child.persistencePromise) {
-        try {
-          const handle = await child.persistencePromise;
-          if (handle) {
+        const teardown = (async () => {
+          try {
+            const handle = await child.persistencePromise;
+            if (!handle) return;
             const events = typeof child.session.snapshotEvents === 'function'
               ? child.session.snapshotEvents(0)
               : child.recordedEvents;
             if (events.length > 0) await handle.append?.(events);
             await handle.flush?.();
             await handle.close?.();
+          } catch {
+            // Ignore persistence teardown errors on mirrored child logs.
           }
-        } catch {
-          // Ignore persistence teardown errors on mirrored child logs.
-        }
+        })();
+        persistTasks.push(raceWithTimeout(teardown, this.persistenceTimeoutMs));
       }
     }
+    if (persistTasks.length > 0) await Promise.allSettled(persistTasks);
   }
 }

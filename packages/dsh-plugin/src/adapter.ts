@@ -885,7 +885,8 @@ export class AcpAdapter implements LlmAdapter {
     const subagentMirror = new AcpSubagentMirror(this.ctx, agent, requestId);
     let lastTodosJson = '';
     const syncTodos = (todos: TodoItem[] | undefined) => {
-      if (!todos || todos.length === 0) return;
+      if (!todos) return;
+      if (todos.length === 0 && lastTodosJson === '') return;
       const serialized = JSON.stringify(todos);
       if (serialized === lastTodosJson) return;
       lastTodosJson = serialized;
@@ -896,6 +897,13 @@ export class AcpAdapter implements LlmAdapter {
         // Ignore when the host session does not register the todo/write event.
       }
     };
+    type BufferedTextChunk = { text: string; identity: Pick<AcpStream, 'messagePhase' | 'messageId'> };
+    let pendingAskFallback: BufferedTextChunk[] = [];
+    const hasPendingAskTool = () => [...tools.values()].some(
+      t => typeof t.toolCallId === 'string' && t.toolCallId !== ''
+        && isAskQuestionTool(t) && t.status !== 'completed' && t.status !== 'failed'
+        && !answeredAskIds.has(t.toolCallId),
+    );
     const boundary = this.ctx.sessionProjections.stateOf(agent.session, 'turnBoundary');
     const stepStart = boundary?.lastStepStartSeq == null ? undefined : agent.session.eventAt(boundary.lastStepStartSeq);
     const turn = boundary?.lastTurn ?? 0;
@@ -936,6 +944,12 @@ export class AcpAdapter implements LlmAdapter {
       const chunk = kind === 'text' ? { type: 'text-delta' as const, index, text, acpStream: stream } : { type: 'reasoning-delta' as const, index, text, acpStream: stream };
       queue.push(chunk);
     };
+    const flushPendingAskFallback = () => {
+      if (pendingAskFallback.length === 0) return;
+      const buffered = pendingAskFallback;
+      pendingAskFallback = [];
+      for (const item of buffered) emit('text', item.text, item.identity);
+    };
     const update = (u: SessionUpdate) => {
       const meta = u._meta?.['1agents'] as JsonObject | undefined;
       if (meta?.turnId !== activeRequestId) return;
@@ -951,16 +965,24 @@ export class AcpAdapter implements LlmAdapter {
       }
       if ((u.sessionUpdate === 'agent_message_chunk' || u.sessionUpdate === 'agent_thought_chunk')
         && u.content.type === 'text' && typeof u.content.text === 'string') {
-        emit(u.sessionUpdate === 'agent_message_chunk' ? 'text' : 'reasoning', u.content.text, {
+        const identity: Pick<AcpStream, 'messagePhase' | 'messageId'> = {
           ...(meta.messagePhase === 'commentary' || meta.messagePhase === 'final_answer' ? { messagePhase: meta.messagePhase } : {}),
           ...(typeof meta.messageId === 'string' ? { messageId: meta.messageId } : {}),
-        });
+        };
+        if (u.sessionUpdate === 'agent_message_chunk' && hasPendingAskTool()) {
+          // Buffer plain-text CLI fallback emitted after a pending `ask_question`
+          // so DSH does not duplicate the interactive QuestionComposer card in prose.
+          pendingAskFallback.push({ text: u.content.text, identity });
+          return;
+        }
+        emit(u.sessionUpdate === 'agent_message_chunk' ? 'text' : 'reasoning', u.content.text, identity);
       }
       else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
         if (answeredAskIds.has(u.toolCallId)) return;
         if (subagentMirror.handleToolEvent(u, sequence)) return;
         const tool = mergeTool(tools.get(u.toolCallId), u);
         tools.set(u.toolCallId, tool);
+        if (!hasPendingAskTool()) flushPendingAskFallback();
         syncTodos(extractTodosFromTool(tool));
         subagentMirror.noteParentInvoke(tool);
         const compacted = compactRemoteTool(tool);
@@ -1030,9 +1052,11 @@ export class AcpAdapter implements LlmAdapter {
           // A received terminal reply establishes the outcome even if the consumer
           // just aborted. Preserve cancellation without emitting any more chunks.
           if (signal.aborted) {
+            pendingAskFallback = [];
             mirrorOutcome = 'aborted';
             throw cancelled(false, result.stopReason === 'cancelled' ? 'acp' : 'dsh');
           }
+          let askHandledByHost = false;
           if (result.stopReason !== 'cancelled' && askRound < MAX_ASK_ROUNDS) {
             const pendingAsk = [...tools.values()].reverse().find(
               t => typeof t.toolCallId === 'string' && t.toolCallId !== ''
@@ -1045,6 +1069,8 @@ export class AcpAdapter implements LlmAdapter {
               endBlock();
               const collected = await this.collectInteractiveQuestionAnswers(agent, pendingQuestions, signal);
               if (collected.outcome === 'accepted') {
+                // Native UI handled the question; discard CLI plain-text fallback.
+                pendingAskFallback = [];
                 const settledAsk = compactRemoteTool({
                   ...pendingAsk,
                   status: 'completed',
@@ -1068,6 +1094,9 @@ export class AcpAdapter implements LlmAdapter {
                 continue;
               }
               if (collected.outcome === 'cancelled') {
+                // Native UI handled cancellation; discard CLI plain-text fallback.
+                askHandledByHost = true;
+                pendingAskFallback = [];
                 const { content: _dropContent, ...pendingBase } = pendingAsk;
                 const cancelledAsk = compactRemoteTool({
                   ...pendingBase,
@@ -1080,11 +1109,15 @@ export class AcpAdapter implements LlmAdapter {
                   mirrorOutcome = 'aborted';
                   throw cancelled(false, 'dsh');
                 }
+              } else {
+                // Non-interactive host: keep the plain-text fallback visible.
+                flushPendingAskFallback();
               }
             }
           }
+          if (!askHandledByHost) flushPendingAskFallback();
           const meta = result._meta?.['1agents'] as JsonObject | undefined;
-          if (typeof meta?.finalAnswer === 'string' && (!answer || (hasPhasedText && !streamedFinalAnswer))) {
+          if (!askHandledByHost && typeof meta?.finalAnswer === 'string' && (!answer || (hasPhasedText && !streamedFinalAnswer))) {
             emit('text', meta.finalAnswer, { messagePhase: 'final_answer' });
           }
           endBlock();

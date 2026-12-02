@@ -1376,3 +1376,134 @@ test('adapter emits lossless stream chunks for a newly created file diff without
       `stream chunk is not lossless JSON: ${JSON.stringify(chunk)}`);
   }
 });
+
+test('adapter suppresses duplicate ask_question fallback text when DSH handles the prompt, and flushes it when headless', { timeout: 10000 }, async t => {
+  async function runScenario(mode) {
+    const directory = mkdtempSync(join(tmpdir(), 'dsh-acp-ask-'));
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise(r => wss.once('listening', r));
+    const receivedPrompts = [];
+    const receivedTurnIds = [];
+    const fallbackText = '\nPick mode?\n- [1] Fast\n- [2] Full\n';
+
+    wss.on('connection', ws => {
+      let connection;
+      const app = acpAgent()
+        .onRequest('initialize', () => ({ protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { '1agents': { version: 1 } } } }))
+        .onRequest('session/new', () => ({ sessionId: 'remote-ask-1', configOptions: [] }))
+        .onRequest('session/prompt', async ({ params }) => {
+          const turnId = params._meta['1agents'].turnId;
+          receivedTurnIds.push(turnId);
+          receivedPrompts.push(params.prompt.map(p => p.text).join(''));
+          const notify = (sequence, update) => connection.client.notify('session/update', {
+            sessionId: params.sessionId,
+            update: { ...update, _meta: { '1agents': { turnId, sequence } } },
+          });
+          if (!turnId.endsWith(':q1')) {
+            await notify(1, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Before question. ' } });
+            await notify(2, { sessionUpdate: 'tool_call', toolCallId: 'call-ask-1', title: 'Run ask_question', kind: 'other', status: 'in_progress' });
+            await notify(3, {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'call-ask-1',
+              title: 'Run ask_question',
+              kind: 'other',
+              status: 'pending',
+              rawInput: {
+                questions: [{ question: 'Pick mode?', is_multi_select: false, options: ['Fast', 'Full'] }],
+              },
+            });
+            await notify(4, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: fallbackText } });
+            return { stopReason: 'end_turn', _meta: { '1agents': { finalAnswer: fallbackText } } };
+          }
+          // Turn 2: agy acp replays the answered ask_question with empty text, then streams the real answer.
+          await notify(1, { sessionUpdate: 'tool_call_update', toolCallId: 'call-ask-1', title: 'Run ask_question', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '' } }] });
+          await notify(2, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All done with Fast.' } });
+          return { stopReason: 'end_turn', _meta: { '1agents': { finalAnswer: 'All done with Fast.' } } };
+        });
+      connection = app.connect(stream(ws));
+    });
+
+    const local = {
+      id: 'dsh-ask-session',
+      session: {
+        header: { id: 'dsh-ask-session', cwd: directory, agentPreset: 'oneagents-acp-codex' },
+        boundary: { openTurnStartSeq: null, lastTurn: 1 },
+        append: () => {},
+        eventAt: () => undefined,
+      },
+      ctx: { inject: async () => ({ dispose: async () => {} }) },
+    };
+    const ctx = {
+      sessionProjections: { stateOf: (session, key) => (key === 'turnBoundary' ? session.boundary : session.header.agentPreset) },
+      agents: { get: id => (id === local.id ? local : undefined) },
+      ...(mode === 'unavailable'
+        ? {}
+        : {
+          userQuestions: {
+            ask: async req => {
+              if (mode === 'cancelled') {
+                const err = new Error('cancelled');
+                err.code = 'ASK_CANCELLED';
+                throw err;
+              }
+              assert.equal(req.questions.length, 1);
+              assert.equal(req.questions[0].id, 'q-1');
+              return { answers: [{ id: req.questions[0].id, selected: ['Fast'] }] };
+            },
+          },
+        }),
+    };
+    const adapter = new AcpAdapter(ctx, {
+      serviceUrl: `http://127.0.0.1:${wss.address().port}`,
+      agents: ['codex'],
+      stateDirectory: directory,
+      reconnectAttempts: 1,
+      reconnectDelayMs: 1,
+    });
+    try {
+      const chunks = await collect(adapter, {
+        sessionId: local.id,
+        model: 'codex',
+        messages: [{ id: `msg-${mode}`, role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+      });
+      for (const chunk of chunks) assertLosslessJson(chunk);
+      return { chunks, receivedPrompts, receivedTurnIds, fallbackText };
+    } finally {
+      await adapter.dispose();
+      for (const ws of wss.clients) ws.terminate();
+      await new Promise(r => wss.close(r));
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  // 1. Accepted: CLI fallback text is suppressed, settled card carries answers, Turn 2 continues with :q1 and replay is ignored.
+  const accepted = await runScenario('accepted');
+  assert.deepEqual(accepted.receivedPrompts, ['hello', 'Fast']);
+  assert.equal(accepted.receivedTurnIds[1], `${accepted.receivedTurnIds[0]}:q1`);
+  const acceptedText = accepted.chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(acceptedText, 'Before question. All done with Fast.');
+  const askSnapshots = accepted.chunks
+    .filter(c => c.type === 'block-end' && c.block.acpTool?.tool?.toolCallId === 'call-ask-1')
+    .map(c => c.block.acpTool.tool);
+  const lastAsk = askSnapshots.at(-1);
+  assert.equal(lastAsk.status, 'completed');
+  assert.equal(lastAsk.content[0].content.text, JSON.stringify({ answers: [{ id: 'q-1', selected: ['Fast'] }] }));
+
+  // 2. Cancelled: CLI fallback text and meta.finalAnswer are both suppressed; failed snapshot carries ASK_CANCELLED.
+  const cancelled = await runScenario('cancelled');
+  assert.deepEqual(cancelled.receivedPrompts, ['hello']);
+  const cancelledText = cancelled.chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(cancelledText, 'Before question. ');
+  const cancelledAsk = cancelled.chunks
+    .filter(c => c.type === 'block-end' && c.block.acpTool?.tool?.toolCallId === 'call-ask-1')
+    .map(c => c.block.acpTool.tool)
+    .at(-1);
+  assert.equal(cancelledAsk.status, 'failed');
+  assert.deepEqual(cancelledAsk.rawOutput, { code: 'ASK_CANCELLED' });
+
+  // 3. Unavailable (headless host): buffered CLI fallback text is flushed so non-interactive clients still see the prompt.
+  const unavailable = await runScenario('unavailable');
+  assert.deepEqual(unavailable.receivedPrompts, ['hello']);
+  const unavailableText = unavailable.chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('');
+  assert.equal(unavailableText, `Before question. ${unavailable.fallbackText}`);
+});

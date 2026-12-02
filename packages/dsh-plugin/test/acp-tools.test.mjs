@@ -141,6 +141,7 @@ test('remote arguments reach the host rows in the shape those rows read', () => 
           question: 'Choose modules',
           options: [{ label: 'Tasks' }, { label: 'Subagents' }],
           multiSelect: true,
+          multi_select: true,
         },
       ],
     },
