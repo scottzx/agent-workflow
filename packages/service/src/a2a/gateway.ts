@@ -48,7 +48,7 @@ import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
-import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, type WorkbenchListQuery } from '../execution/workbench.js';
+import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, type WorkbenchListQuery } from '../execution/workbench.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
@@ -223,6 +223,36 @@ const stepRecoverSchema = z.object({ ...originFields, jobId: string, stepId: str
   role: z.enum(['executor', 'checker', 'evaluator']).optional(), resultRevision: string.optional(), resultDigest: string.optional(),
   frozenArtifacts: z.array(frozenArtifactSchema).max(200).optional(), note: z.string().trim().max(4000).optional() }).strict();
 const stepRollbackSchema = z.object({ ...originFields, jobId: string, stepId: string, decidedBy: actorSchema, note: z.string().trim().max(4000).optional() }).strict();
+/**
+ * Workbench page schemas for step decisions / recoveries. Same shape as the RPC schemas but with a
+ * `.superRefine` so a semantically incomplete body (approve without a bound candidate, request_changes
+ * without a note, takeover_pass without a candidate/artifact) fails as a `z.ZodError` → HTTP 400 before it
+ * can reach the state machine as a bare error. The RPC schemas stay plain objects so their JSON-Schema
+ * registration (`z.toJSONSchema`, used by the DreamMate node) stays representable.
+ */
+const workbenchStepDecideSchema = z.object({ decision: z.enum(['approve', 'request_changes', 'cancel']),
+  resultRevision: string.optional(), resultDigest: string.optional(), note: z.string().trim().max(4000).optional() }).strict()
+  .superRefine((value, ctx) => {
+    if (value.decision === 'approve') {
+      if (!value.resultRevision?.trim()) ctx.addIssue({ code: 'custom', message: 'approve requires resultRevision and resultDigest', path: ['resultRevision'] });
+      if (!value.resultDigest?.trim()) ctx.addIssue({ code: 'custom', message: 'approve requires resultRevision and resultDigest', path: ['resultDigest'] });
+    }
+    if (value.decision === 'request_changes' && !value.note?.trim()) {
+      ctx.addIssue({ code: 'custom', message: 'request_changes requires a non-empty note', path: ['note'] });
+    }
+  });
+const workbenchStepRecoverSchema = z.object({ action: z.enum(['retry', 'reset_session', 'takeover_pass']),
+  role: z.enum(['executor', 'checker', 'evaluator']).optional(), resultRevision: string.optional(), resultDigest: string.optional(),
+  frozenArtifacts: z.array(frozenArtifactSchema).max(200).optional(), note: z.string().trim().max(4000).optional() }).strict()
+  .superRefine((value, ctx) => {
+    if (value.action === 'takeover_pass') {
+      if (!value.resultRevision?.trim()) ctx.addIssue({ code: 'custom', message: 'takeover_pass requires resultRevision and resultDigest', path: ['resultRevision'] });
+      if (!value.resultDigest?.trim()) ctx.addIssue({ code: 'custom', message: 'takeover_pass requires resultRevision and resultDigest', path: ['resultDigest'] });
+      if (!value.frozenArtifacts?.length) ctx.addIssue({ code: 'custom', message: 'takeover_pass requires frozenArtifacts', path: ['frozenArtifacts'] });
+    }
+  });
+/** Parameter-validation messages the step drivers throw — a bad request (400), never a missing route (404). */
+const STEP_REQUEST_PARAM_ERROR = /requires resultRevision and resultDigest|requires a non-empty note|requires frozenArtifacts/;
 const executionEventsSchema = z.object({ ...originFields, jobId: string.optional(), afterSequence: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(500).default(100) }).strict();
 const executionReviewSchema = executionJobSchema.extend({ attemptId: string, resultRevision: string, resultDigest: string,
@@ -2519,9 +2549,7 @@ export class RemoteAgentGateway {
     if (!view.steps?.length) return;
     if (['completed', 'canceled', 'failed', 'rejected'].includes(view.executionStatus)) return;
     const steps = view.steps, total = steps.length;
-    let index = view.currentStepId ? steps.findIndex(step => step.stepId === view.currentStepId) : -1;
-    if (index < 0) index = steps.findIndex(step => ['running', 'checking', 'awaiting_approval', 'blocked'].includes(step.status));
-    if (index < 0) index = 0;
+    const index = resolveActiveStepIndex(steps, view.currentStepId);
     const step = steps[index]!;
     const stage = step.gateStage ?? 'none';
     const eventKey = `step-progress:${jobId}:${step.stepId}:${step.status}:${stage}:${view.jobVersion}`;
@@ -3564,8 +3592,7 @@ export class RemoteAgentGateway {
   async decideWorkbenchStep(jobId: string, stepId: string, input: unknown, via: 'page' | 'relay') {
     return this.workbench(async () => {
       const scope = this.workbenchTask(jobId);
-      const parsed = z.object({ decision: z.enum(['approve', 'request_changes', 'cancel']),
-        resultRevision: string.optional(), resultDigest: string.optional(), note: z.string().trim().max(4000).optional() }).strict().parse(input);
+      const parsed = workbenchStepDecideSchema.parse(input);
       const reviewer = this.config.workbench!.reviewerId;
       await decideStepApproval(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, {
         action: parsed.decision, decidedBy: { kind: 'person', id: reviewer, via },
@@ -3582,10 +3609,7 @@ export class RemoteAgentGateway {
   async recoverWorkbenchStep(jobId: string, stepId: string, input: unknown, via: 'page' | 'relay') {
     return this.workbench(async () => {
       const scope = this.workbenchTask(jobId);
-      const parsed = z.object({ action: z.enum(['retry', 'reset_session', 'takeover_pass']),
-        role: z.enum(['executor', 'checker', 'evaluator']).optional(),
-        resultRevision: string.optional(), resultDigest: string.optional(),
-        frozenArtifacts: z.array(frozenArtifactSchema).max(200).optional(), note: z.string().trim().max(4000).optional() }).strict().parse(input);
+      const parsed = workbenchStepRecoverSchema.parse(input);
       const reviewer = this.config.workbench!.reviewerId;
       await recoverBlockedStep(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, {
         action: parsed.action, decidedBy: { kind: 'person', id: reviewer, via },
@@ -4424,12 +4448,22 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           }
           if (error instanceof TicketError) return json(res, error.code === 'forbidden' ? 403 : 409, { error: error.code === 'forbidden' ? 'forbidden' : 'conflict', message: error.message });
           // A step transition that is illegal for the step's current state is a 409 conflict; an unknown
-          // step id is a 404. Neither is ever a bare 500.
+          // step id is a 404. A parameter-validation failure (missing candidate / note / artifacts) is a
+          // 400 bad request, never a missing route.
           if (error instanceof StepOrchestrationError) {
-            const notFound = /unknown step/i.test(error.message);
-            return json(res, notFound ? 404 : 409, { error: notFound ? 'not_found' : 'conflict', message: error.message });
+            if (/unknown step/i.test(error.message)) return json(res, 404, { error: 'not_found', message: error.message });
+            if (STEP_REQUEST_PARAM_ERROR.test(error.message)) return json(res, 400, { error: 'invalid_step_request', message: error.message });
+            return json(res, 409, { error: 'conflict', message: error.message });
           }
           if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
+          // A malformed percent-encoding in a URL segment (`decodeURIComponent`) is a bad request, not a
+          // missing route: an invalid `%`-encoded stepId must answer 400 exactly like an invalid jobId.
+          if (error instanceof URIError) return json(res, 400, { error: 'invalid_step_request', message: error.message });
+          // Defense in depth behind the schema refinement: a plain parameter-validation error thrown by
+          // `decideStepApproval` / `recoverBlockedStep` is a 400, never the generic 404 below.
+          if (error instanceof Error && STEP_REQUEST_PARAM_ERROR.test(error.message)) {
+            return json(res, 400, { error: 'invalid_step_request', message: error.message });
+          }
           return json(res, 404, { error: error instanceof Error ? error.message : 'Task not found' });
         }
       }

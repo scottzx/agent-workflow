@@ -262,14 +262,33 @@ function summarizeTicket(ticket: Ticket | undefined): TicketSummary | undefined 
   };
 }
 
+/**
+ * The index of the job's "current" step, shared by the workbench projection and the gateway's step-level
+ * `progress` subscriber event so both name the same k/N. Preference order: the explicit `currentStepId`,
+ * then the first active step (`running` / `checking` / `awaiting_approval` / `blocked`), then the first
+ * step that has not yet finished (`passed` / `canceled`), and finally the last step (0 for an empty list).
+ */
+export function resolveActiveStepIndex(
+  steps: readonly { stepId: string; status: StepStatus }[],
+  currentStepId?: string,
+): number {
+  if (!steps.length) return 0;
+  if (currentStepId) {
+    const explicit = steps.findIndex(step => step.stepId === currentStepId);
+    if (explicit >= 0) return explicit;
+  }
+  const active = steps.findIndex(step => ['running', 'checking', 'awaiting_approval', 'blocked'].includes(step.status));
+  if (active >= 0) return active;
+  const pending = steps.findIndex(step => step.status !== 'passed' && step.status !== 'canceled');
+  if (pending >= 0) return pending;
+  return steps.length - 1;
+}
+
 /** The next-step progress facts for a multi-step job, focused on the current active step (1-based index). */
 function stepProgressOf(job: LedgerJob): NonNullable<AcpTaskSummary['stepProgress']> {
   const steps = job.steps!;
   const total = steps.length;
-  let index = job.currentStepId ? steps.findIndex(step => step.stepId === job.currentStepId) : -1;
-  if (index < 0) index = steps.findIndex(step => ['running', 'checking', 'awaiting_approval', 'blocked'].includes(step.status));
-  if (index < 0) index = steps.findIndex(step => step.status !== 'passed' && step.status !== 'canceled');
-  if (index < 0) index = total - 1;
+  const index = resolveActiveStepIndex(steps, job.currentStepId);
   const current = steps[index]!;
   return {
     currentIndex: index + 1, total,

@@ -18,12 +18,13 @@ import {
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
 } from '../src/execution/step-driver.js';
 import { projectApprovals } from '../src/execution/approvals-view.js';
-import { projectWorkbenchTask, type WorkbenchSource } from '../src/execution/workbench.js';
+import { projectWorkbenchTask, resolveActiveStepIndex, type WorkbenchSource } from '../src/execution/workbench.js';
 import type { FrozenStepArtifact } from '../src/execution/step-orchestration.js';
 import { type StepWorkflow } from '../src/rsi/engine.js';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { approvalKindLabel, blockedReasonLabel, companionRoleLabel, gateStageLabel, stepStatusLabel } from '../workbench-ui/src/glossary.js';
 import { filterApprovalQueue, sortApprovalQueue } from '../workbench-ui/src/approvals-queue.js';
+import { buildResetSessionRequest, canResetBlockedSession } from '../workbench-ui/src/step-actions.js';
 
 const ORIGIN = 'root';
 const TOKEN = 'p3-workbench-token';
@@ -460,4 +461,147 @@ test('frontend source contains none of the deprecated abstract legacy terms (0 v
     });
   }
   assert.deepEqual(violations, [], violations.join('\n'));
+});
+
+// ---------------------------------------------------------------------------------------------
+// 6. CR Round 1 regression (M1 / M3 / S5 / S6): route status codes, queue cleanup after a
+//    decision, reset_session never touching a healthy slot, cancel-from-blocked, and the pure
+//    step-action helpers plus the shared active-step resolver.
+// ---------------------------------------------------------------------------------------------
+
+/** One job whose only step is blocked at `bounce_limit_exceeded` with NO recorded lost session. */
+function seedBounceBlocked(ledger: JobLedger): string {
+  const { jobId } = seedJob(ledger, { schemaVersion: 2, steps: [
+    { id: 'b1', title: '打回超限步', gates: { script: { checks: ['S1'], maxBounces: 0 }, humanGate: false } },
+  ] });
+  ledger.transitionJobStep(ORIGIN, jobId, 'b1', { type: 'submit' });
+  ledger.transitionJobStep(ORIGIN, jobId, 'b1', { type: 'gate_bounce', stage: 'script' });
+  return jobId;
+}
+
+const stepGateItemsFor = (ledger: JobLedger, jobId: string) =>
+  projectApprovals(sourceOf(ledger)).items.filter(item => item.kind === 'step_gate' && item.jobId === jobId);
+
+test('M1: GET /decide is 405, semantic-invalid bodies & malformed URI stepId are 400, bearer-only recover/rollback are 403', async (t) => {
+  const f = await httpFixture(t);
+  const adapter = new FakeAdapter();
+  (f.gateway as unknown as { stepAdapter: () => StepDriverAdapter }).stepAdapter = () => adapter;
+
+  const { jobId } = seedJob(f.gateway.ledger, { schemaVersion: 2, steps: [{ id: 's1', title: '第一步', gates: { humanGate: true } }] });
+  f.gateway.ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'submit', resultRevision: 'r1', resultDigest: 'd1' });
+  const blockedJob = seedBounceBlocked(f.gateway.ledger);
+
+  // A read verb on a write route is 405, not 404 and not a decision.
+  assert.equal((await f.request(decidePath(jobId, 's1'), { method: 'GET' })).status, 405);
+  assert.equal((await f.request(recoverPath(blockedJob, 'b1'), { method: 'GET' })).status, 405);
+
+  // Semantically incomplete bodies are 400 (Zod refinement), never the generic 404.
+  assert.equal((await f.request(decidePath(jobId, 's1'), relayed({ decision: 'approve' }))).status, 400, 'approve without candidate is 400');
+  assert.equal((await f.request(decidePath(jobId, 's1'), relayed({ decision: 'request_changes' }))).status, 400, 'request_changes without note is 400');
+  assert.equal((await f.request(recoverPath(blockedJob, 'b1'), relayed({ action: 'takeover_pass' }))).status, 400, 'takeover_pass without candidate/artifacts is 400');
+
+  // A malformed %-encoded stepId is a bad request (400) exactly like a bad jobId, never a 404.
+  assert.equal((await f.request(`/workbench/tasks/${jobId}/steps/%E0%A4%A/decide`, relayed({ decision: 'approve', resultRevision: 'r1', resultDigest: 'd1' }))).status, 400);
+  assert.equal((await f.request(`/workbench/tasks/${jobId}/steps/%E0%A4%A/recover`, relayed({ action: 'retry' }))).status, 400);
+
+  // A plain bearer token with no page relay may not reach the page-only recover/rollback routes.
+  assert.equal((await f.request(recoverPath(blockedJob, 'b1'), postBody({ action: 'retry' }))).status, 403);
+  assert.equal((await f.request(rollbackPath(blockedJob, 'b1'), postBody({}))).status, 403);
+});
+
+test('M3/S6: a decided step leaves the workbenchApprovals step_gate queue (approve / recover / cancel / request_changes)', async (t) => {
+  const f = await httpFixture(t);
+  const adapter = new FakeAdapter();
+  (f.gateway as unknown as { stepAdapter: () => StepDriverAdapter }).stepAdapter = () => adapter;
+
+  // approve → the step passes and its gate item is gone.
+  const approved = seedJob(f.gateway.ledger, { schemaVersion: 2, steps: [{ id: 'a1', title: '放行步', gates: { humanGate: true } }] });
+  f.gateway.ledger.transitionJobStep(ORIGIN, approved.jobId, 'a1', { type: 'submit', resultRevision: 'ra', resultDigest: 'da' });
+  assert.equal(stepGateItemsFor(f.gateway.ledger, approved.jobId).length, 1);
+  assert.equal((await f.request(decidePath(approved.jobId, 'a1'), relayed({ decision: 'approve', resultRevision: 'ra', resultDigest: 'da' }))).status, 200);
+  assert.equal(stepGateItemsFor(f.gateway.ledger, approved.jobId).length, 0, 'approve empties the queue');
+
+  // recover(retry) → the lost executor resumes, passes, and its gate item is gone.
+  const recovered = seedJob(f.gateway.ledger, { schemaVersion: 2, steps: [{ id: 'r1', title: '恢复步', gates: { humanGate: false } }] });
+  f.gateway.ledger.transitionJobStep(ORIGIN, recovered.jobId, 'r1', { type: 'session_lost', role: 'executor', detail: 'lost' });
+  assert.equal(stepGateItemsFor(f.gateway.ledger, recovered.jobId).length, 1);
+  assert.equal((await f.request(recoverPath(recovered.jobId, 'r1'), relayed({ action: 'retry' }))).status, 200);
+  assert.equal(stepGateItemsFor(f.gateway.ledger, recovered.jobId).length, 0, 'recover empties the queue');
+
+  // cancel a blocked step → canceled, gate item gone.
+  const canceled = seedJob(f.gateway.ledger, { schemaVersion: 2, steps: [{ id: 'c1', title: '中止步', gates: { humanGate: false } }] });
+  f.gateway.ledger.transitionJobStep(ORIGIN, canceled.jobId, 'c1', { type: 'session_lost', role: 'executor', detail: 'lost' });
+  assert.equal(stepGateItemsFor(f.gateway.ledger, canceled.jobId).length, 1);
+  assert.equal((await f.request(decidePath(canceled.jobId, 'c1'), relayed({ decision: 'cancel', note: '中止' }))).status, 200);
+  assert.equal(stepGateItemsFor(f.gateway.ledger, canceled.jobId).length, 0, 'cancel empties the queue');
+
+  // request_changes → the awaiting_approval gate leaves the queue (the step resumes and then blocks again).
+  adapter.failExecutor = true;
+  const revised = seedJob(f.gateway.ledger, { schemaVersion: 2, steps: [{ id: 'q1', title: '退修步', gates: { humanGate: true } }] });
+  f.gateway.ledger.transitionJobStep(ORIGIN, revised.jobId, 'q1', { type: 'submit', resultRevision: 'rq', resultDigest: 'dq' });
+  assert.ok(stepGateItemsFor(f.gateway.ledger, revised.jobId).some(item => item.stepGate?.mode === 'awaiting_approval'));
+  assert.equal((await f.request(decidePath(revised.jobId, 'q1'), relayed({ decision: 'request_changes', note: '请重做' }))).status, 200);
+  assert.ok(!stepGateItemsFor(f.gateway.ledger, revised.jobId).some(item => item.stepGate?.mode === 'awaiting_approval'), 'the awaiting gate left the queue after request_changes');
+});
+
+test('S6: bounce_limit_exceeded reset_session without a role never touches a healthy executor slot', async (t) => {
+  const f = await httpFixture(t);
+  const adapter = new FakeAdapter();
+  adapter.failExecutor = true; // keep the post-reset advance from rewriting the executor slot
+  (f.gateway as unknown as { stepAdapter: () => StepDriverAdapter }).stepAdapter = () => adapter;
+
+  const jobId = seedBounceBlocked(f.gateway.ledger);
+  const blocked = stepOf(f.gateway.ledger, jobId, 'b1');
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.blockedReason, 'bounce_limit_exceeded');
+  assert.equal(blocked.blockedSessionRole, undefined, 'a bounce-limit block names no lost session');
+  f.gateway.ledger.updateCompanionSession(ORIGIN, jobId, 'executor', { status: 'active', sessionId: 'exec-healthy', resetCount: 5 });
+
+  const res = await f.request(recoverPath(jobId, 'b1'), relayed({ action: 'reset_session' }));
+  assert.equal(res.status, 200);
+  const after = f.gateway.ledger.get(ORIGIN, jobId);
+  assert.equal(after.sessions?.executor?.sessionId, 'exec-healthy', 'healthy executor session id is untouched');
+  assert.equal(after.sessions?.executor?.resetCount, 5, 'healthy executor resetCount is untouched');
+});
+
+test('S6: a blocked step can be aborted whole with /decide { decision: cancel }', async (t) => {
+  const f = await httpFixture(t);
+  const adapter = new FakeAdapter();
+  (f.gateway as unknown as { stepAdapter: () => StepDriverAdapter }).stepAdapter = () => adapter;
+
+  const { jobId } = seedJob(f.gateway.ledger, { schemaVersion: 2, steps: [{ id: 'k1', title: '阻塞步', gates: { humanGate: false } }] });
+  f.gateway.ledger.transitionJobStep(ORIGIN, jobId, 'k1', { type: 'session_lost', role: 'executor', detail: 'lost' });
+  assert.equal(stepOf(f.gateway.ledger, jobId, 'k1').status, 'blocked');
+
+  const res = await f.request(decidePath(jobId, 'k1'), relayed({ decision: 'cancel', note: '人工中止整单' }));
+  assert.equal(res.status, 200);
+  assert.equal(stepOf(f.gateway.ledger, jobId, 'k1').status, 'canceled');
+  assert.equal(f.gateway.ledger.get(ORIGIN, jobId).executionStatus, 'canceled');
+});
+
+test('S5/S6: reset-session pure helpers never fabricate a role, and resolveActiveStepIndex names the same step', () => {
+  // Only a lost session that names its role may be reopened.
+  assert.equal(canResetBlockedSession({ blockedReason: 'session_lost', blockedSessionRole: 'checker' }), true);
+  assert.equal(canResetBlockedSession({ blockedReason: 'session_lost' }), false);
+  assert.equal(canResetBlockedSession({ blockedReason: 'bounce_limit_exceeded' }), false);
+  assert.equal(canResetBlockedSession({ blockedReason: 'gate_error' }), false);
+
+  // The request carries `role` only when the block recorded one; no `'executor'` default is invented.
+  assert.deepEqual(buildResetSessionRequest({ blockedReason: 'session_lost', blockedSessionRole: 'checker' }, ' 重开 '), { action: 'reset_session', role: 'checker', note: '重开' });
+  assert.deepEqual(buildResetSessionRequest({ blockedReason: 'session_lost', blockedSessionRole: 'executor' }), { action: 'reset_session', role: 'executor' });
+  assert.deepEqual(buildResetSessionRequest({ blockedReason: 'bounce_limit_exceeded' }, '  '), { action: 'reset_session' });
+  assert.deepEqual(buildResetSessionRequest({ blockedReason: 'gate_error' }), { action: 'reset_session' });
+
+  // resolveActiveStepIndex: explicit currentStepId → first active → first pending → last.
+  const steps = [
+    { stepId: 's1', status: 'passed' as const },
+    { stepId: 's2', status: 'awaiting_approval' as const },
+    { stepId: 's3', status: 'locked' as const },
+  ];
+  assert.equal(resolveActiveStepIndex(steps), 1);
+  assert.equal(resolveActiveStepIndex(steps, 's3'), 2);
+  assert.equal(resolveActiveStepIndex([{ stepId: 'a', status: 'passed' as const }, { stepId: 'b', status: 'running' as const }, { stepId: 'c', status: 'locked' as const }]), 1);
+  assert.equal(resolveActiveStepIndex([{ stepId: 'a', status: 'passed' as const }, { stepId: 'b', status: 'locked' as const }]), 1);
+  assert.equal(resolveActiveStepIndex([{ stepId: 'a', status: 'passed' as const }, { stepId: 'b', status: 'canceled' as const }]), 1);
+  assert.equal(resolveActiveStepIndex([], undefined), 0);
 });

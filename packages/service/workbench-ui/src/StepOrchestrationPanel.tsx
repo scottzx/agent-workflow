@@ -15,7 +15,8 @@ import type {
     AcpStepRecord,
     AcpTaskDetail,
 } from './types';
-import { date, duration, text } from './ui';
+import { canResetBlockedSession, buildResetSessionRequest } from './step-actions';
+import { date, duration, language, text } from './ui';
 
 const shortDigest = (digest?: string) => (digest ? digest.slice(0, 12) : '—');
 const STATUS_ICON: Record<string, string> = {
@@ -23,7 +24,7 @@ const STATUS_ICON: Record<string, string> = {
 };
 const ROLE_ORDER: AcpCompanionRole[] = ['executor', 'checker', 'evaluator'];
 
-function sessionStatusLabel(status: AcpCompanionSessionRef['status'], lang: 'zh-CN' | 'en'): string {
+function sessionStatusLabel(status: AcpCompanionSessionRef['status']): string {
     const map: Record<string, [string, string]> = {
         idle: ['未启用（懒创建）', 'Not started (lazy)'],
         active: ['活跃', 'Active'],
@@ -31,16 +32,16 @@ function sessionStatusLabel(status: AcpCompanionSessionRef['status'], lang: 'zh-
         closed: ['已关闭', 'Closed'],
     };
     const entry = map[status] ?? ['未启用（懒创建）', 'Not started (lazy)'];
-    return lang === 'zh-CN' ? entry[0] : entry[1];
+    return text(entry[0], entry[1]);
 }
 
 /** One read-only row of a step's three automated gate receipts, plus the human receipt if present. */
 function GateReceipts({ receipts }: { receipts: AcpStepGateReceipts }) {
     const rows: { key: string; stage: string; outcome: string; note?: string; warn?: string }[] = [
-        { key: 'script', stage: gateStageLabel('script', 'zh-CN'), outcome: receipts.script?.outcome ?? 'skipped', note: receipts.script?.note },
-        { key: 'checklist', stage: gateStageLabel('checklist', 'zh-CN'), outcome: receipts.checklist?.outcome ?? 'skipped', note: receipts.checklist?.note,
+        { key: 'script', stage: gateStageLabel('script', language), outcome: receipts.script?.outcome ?? 'skipped', note: receipts.script?.note },
+        { key: 'checklist', stage: gateStageLabel('checklist', language), outcome: receipts.checklist?.outcome ?? 'skipped', note: receipts.checklist?.note,
             warn: receipts.checklist?.outcome === 'warning' ? text('告警', 'Warning') : undefined },
-        { key: 'rubric', stage: gateStageLabel('rubric', 'zh-CN'), outcome: receipts.rubric?.outcome ?? 'skipped', note: receipts.rubric?.note,
+        { key: 'rubric', stage: gateStageLabel('rubric', language), outcome: receipts.rubric?.outcome ?? 'skipped', note: receipts.rubric?.note,
             warn: receipts.rubricWarning ? text(`observe 告警：${receipts.rubricWarning.message}`, `observe warning: ${receipts.rubricWarning.message}`) : undefined },
     ];
     return (
@@ -55,7 +56,7 @@ function GateReceipts({ receipts }: { receipts: AcpStepGateReceipts }) {
             ))}
             {receipts.human && (
                 <div class="acp-gate-card acp-gate-human">
-                    <strong>{text('人工裁决', 'Human decision')}</strong>
+                    <strong>{text('人工关口', 'Human gate')}</strong>
                     <span class="acp-gate-outcome">{receipts.human.outcome}</span>
                     {receipts.human.note && <small class="acp-muted">{receipts.human.note}</small>}
                 </div>
@@ -84,15 +85,19 @@ function CompanionSessions({ sessions }: { sessions?: Partial<Record<AcpCompanio
             {ROLE_ORDER.map(role => {
                 const slot = sessions?.[role];
                 const usage = slot?.usage;
+                // A companion slot may carry the frozen target snapshot (targetName) and/or the backend run's
+                // remote. Show whichever is present, and degrade quietly when the ledger recorded neither.
+                const routeTarget = slot?.targetSnapshot?.targetName ?? slot?.backendRunRef?.remote;
                 return (
                     <div class={`acp-companion-card${slot ? ` is-${slot.status}` : ''}`} key={role}>
                         <div class="acp-companion-head">
-                            <strong>{companionRoleLabel(role, 'zh-CN')}</strong>
-                            <span class="acp-muted">{sessionStatusLabel(slot?.status ?? 'idle', 'zh-CN')}</span>
+                            <strong>{companionRoleLabel(role, language)}</strong>
+                            <span class="acp-muted">{sessionStatusLabel(slot?.status ?? 'idle')}</span>
                         </div>
                         {slot ? (
                             <dl class="acp-companion-facts">
                                 <div><dt>sessionId</dt><dd>{slot.sessionId ? slot.sessionId.slice(0, 12) : '—'}</dd></div>
+                                {routeTarget && <div><dt>{text('路由 / 目标', 'Route / target')}</dt><dd title={routeTarget}>{routeTarget}</dd></div>}
                                 <div><dt>{text('重置次数', 'Reset count')}</dt><dd>{slot.resetCount}</dd></div>
                                 {usage?.inputTokens !== undefined && <div><dt>input</dt><dd>{usage.inputTokens}</dd></div>}
                                 {usage?.outputTokens !== undefined && <div><dt>output</dt><dd>{usage.outputTokens}</dd></div>}
@@ -109,7 +114,7 @@ function CompanionSessions({ sessions }: { sessions?: Partial<Record<AcpCompanio
 }
 
 /** The step-by-step orchestration panel: progress bar, gate receipts, companion sessions, human actions. */
-export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDetail; onReload: () => void }) {
+export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDetail; onReload: () => void | Promise<void> }) {
     const orchestration = detail.stepOrchestration!;
     const steps = orchestration.steps;
     const progress = detail.stepProgress;
@@ -136,7 +141,9 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
             await action();
             setNotice(message);
             setNote(''); setConfirmRollback(false);
-            onReload();
+            // Stay busy until the reload settles, so a second click cannot race the stale pre-decision
+            // state and bounce off a 409 while the refreshed detail is still in flight.
+            await onReload();
         } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
         } finally {
@@ -147,7 +154,8 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
     if (!selected) return null;
     const blocked = selected.status === 'blocked';
     const canRollback = selected.status === 'passed' || selected.status === 'blocked';
-    const blockedRole = selected.blockedSessionRole ?? 'executor';
+    const canReset = canResetBlockedSession(selected);
+    const takeoverSummary = note.trim() || `人工接管放行 ${takeoverPath.trim()}`.trim();
 
     return (
         <section class="acp-detail-section acp-step-orchestration">
@@ -160,8 +168,8 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                             <button type="button" class="acp-step-chip-btn" onClick={() => { setSelectedId(step.stepId); setError(''); setNotice(''); }}>
                                 <span class="acp-step-number">{index + 1}</span>
                                 <span class="acp-step-title">{step.title}</span>
-                                <span class="acp-step-status">{icon} {stepStatusLabel(step.status, 'zh-CN')}</span>
-                                {step.gateStage && <span class="acp-step-stage">{gateStageLabel(step.gateStage, 'zh-CN')}</span>}
+                                <span class="acp-step-status">{icon} {stepStatusLabel(step.status, language)}</span>
+                                {step.gateStage && <span class="acp-step-stage">{gateStageLabel(step.gateStage, language)}</span>}
                             </button>
                         </li>
                     );
@@ -171,15 +179,15 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
             <div class="acp-step-detail">
                 <header class="acp-step-detail-head">
                     <h4>{text(`第 ${selectedIndex + 1}/${steps.length} 步`, `Step ${selectedIndex + 1}/${steps.length}`)} · {selected.title}</h4>
-                    <span class={`acp-kind-tag acp-step-${selected.status}`}>{stepStatusLabel(selected.status, 'zh-CN')}</span>
+                    <span class={`acp-kind-tag acp-step-${selected.status}`}>{stepStatusLabel(selected.status, language)}</span>
                 </header>
                 {selected.status === 'checking' && selected.gateStage && (
-                    <p class="acp-muted">{text('当前门阀子阶段：', 'Current gate stage: ')}{gateStageLabel(selected.gateStage, 'zh-CN')}</p>
+                    <p class="acp-muted">{text('当前门阀子阶段：', 'Current gate stage: ')}{gateStageLabel(selected.gateStage, language)}</p>
                 )}
                 {blocked && (
                     <p class="acp-step-blocked">
-                        {text('阻塞原因：', 'Blocked: ')}{blockedReasonLabel(selected.blockedReason, 'zh-CN')}
-                        {selected.blockedSessionRole ? ` · ${companionRoleLabel(selected.blockedSessionRole, 'zh-CN')}` : ''}
+                        {text('阻塞原因：', 'Blocked: ')}{blockedReasonLabel(selected.blockedReason, language)}
+                        {selected.blockedSessionRole ? ` · ${companionRoleLabel(selected.blockedSessionRole, language)}` : ''}
                         {selected.blockedDetail ? ` — ${selected.blockedDetail}` : ''}
                     </p>
                 )}
@@ -233,12 +241,21 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                                 onClick={() => void run(() => acpTaskService.recoverWorkbenchStep(detail.jobId, selected.stepId, { action: 'retry', ...(note.trim() ? { note: note.trim() } : {}) }), text('已重试续发原会话。', 'Retry dispatched.'))}>
                                 {text('重试续发原会话', 'Retry original session')}
                             </button>
-                            <button type="button" class="acp-button" disabled={busy}
-                                onClick={() => void run(() => acpTaskService.recoverWorkbenchStep(detail.jobId, selected.stepId, { action: 'reset_session', role: blockedRole, ...(note.trim() ? { note: note.trim() } : {}) }), text('已批准仅重开断连会话。', 'Reopened the lost session only.'))}>
+                            <button type="button" class="acp-button" disabled={busy || !canReset}
+                                title={canReset ? text('仅重置断连的伴生会话', 'Reopen only the disconnected companion session') : text('仅当阻塞原因为「会话断连」且已记录断连会话时才可重开', 'Only available for a lost companion session')}
+                                onClick={() => void run(() => acpTaskService.recoverWorkbenchStep(detail.jobId, selected.stepId, buildResetSessionRequest(selected, note)), text('已批准仅重开断连会话。', 'Reopened the lost session only.'))}>
                                 {text('批准仅重开断连会话', 'Reopen the lost session only')}
                             </button>
+                            <button type="button" class="acp-button" disabled={busy}
+                                onClick={() => void run(() => acpTaskService.decideWorkbenchStep(detail.jobId, selected.stepId, { decision: 'cancel', ...(note.trim() ? { note: note.trim() } : {}) }), text('已中止。', 'Canceled.'))}>
+                                {text('中止', 'Cancel')}
+                            </button>
                         </div>
-                        <p class="acp-muted">{text('仅重开断连会话会自动注入已锁定前序步骤的产物摘要，健康伴生会话保持不变。', 'Reopening the lost session injects the locked prior-step artifact summaries; healthy companion sessions stay untouched.')}</p>
+                        <p class="acp-muted">
+                            {canReset
+                                ? text('仅重开断连会话会自动注入已锁定前序步骤的产物摘要，健康伴生会话保持不变。', 'Reopening the lost session injects the locked prior-step artifact summaries; healthy companion sessions stay untouched.')
+                                : text('「批准仅重开断连会话」仅在阻塞原因为「会话断连」且已记录断连会话时可用；其它阻塞请用重试或人工接管放行。', 'Reopening the lost session is only available for a lost companion session; otherwise retry or take over.')}
+                        </p>
                         <div class="acp-takeover-form">
                             <strong>{text('人工接管放行', 'Manual takeover')}</strong>
                             <input value={takeoverRevision} placeholder={text('resultRevision', 'resultRevision')} onInput={event => setTakeoverRevision(event.currentTarget.value)} />
@@ -247,7 +264,9 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                             <button type="button" class="acp-button acp-primary" disabled={busy || !takeoverRevision.trim() || !takeoverDigest.trim() || !takeoverPath.trim()}
                                 onClick={() => void run(() => acpTaskService.recoverWorkbenchStep(detail.jobId, selected.stepId, {
                                     action: 'takeover_pass', resultRevision: takeoverRevision.trim(), resultDigest: takeoverDigest.trim(),
-                                    frozenArtifacts: [{ path: takeoverPath.trim(), digest: takeoverDigest.trim(), size: 0 }],
+                                    // `FrozenStepArtifact.size` is required, but the page cannot stat a remote artifact. Record the
+                                    // real UTF-8 byte length of the takeover explanation instead of a fabricated `0 B`.
+                                    frozenArtifacts: [{ path: takeoverPath.trim(), digest: takeoverDigest.trim(), size: new TextEncoder().encode(takeoverSummary).length }],
                                 }), text('已人工接管放行。', 'Taken over and passed.'))}>
                                 {text('人工接管放行', 'Take over and pass')}
                             </button>

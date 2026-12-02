@@ -112,6 +112,22 @@ export interface AcpFrozenArtifact {
     mediaType?: string;
 }
 
+export interface AcpStepGates {
+    script?: { checks?: string[]; maxBounces?: number; [key: string]: unknown };
+    checklist?: { checklistRefs?: string[]; maxRevisions?: number; [key: string]: unknown };
+    rubric?: { dimensions?: string[]; enforcement?: 'observe' | 'block'; maxBounces?: number; threshold?: number; [key: string]: unknown };
+    humanGate?: boolean;
+    [key: string]: unknown;
+}
+
+export interface AcpStepDecision {
+    kind: 'person' | 'coach' | 'application';
+    id?: string;
+    agent?: string;
+    sessionId?: string;
+    via?: 'page' | 'relay';
+}
+
 export interface AcpStepRecord {
     stepId: string;
     title: string;
@@ -123,6 +139,7 @@ export interface AcpStepRecord {
     scriptBounceCount: number;
     qaRevisionCount: number;
     rubricBounceCount: number;
+    gates?: AcpStepGates;
     blockedReason?: AcpBlockedReason;
     blockedSessionRole?: AcpCompanionRole;
     blockedDetail?: string;
@@ -130,6 +147,7 @@ export interface AcpStepRecord {
     frozenArtifacts?: AcpFrozenArtifact[];
     resultRevision?: string;
     resultDigest?: string;
+    decidedBy?: AcpStepDecision;
     startedAt?: string;
     passedAt?: string;
     updatedAt: string;
@@ -142,8 +160,29 @@ export interface AcpCompanionSessionUsage {
     [key: string]: unknown;
 }
 
+export interface AcpCompanionBackendRunRef {
+    provider?: string;
+    remote?: string;
+    taskId?: string;
+    contextId?: string;
+    sessionId?: string;
+    flowRunId?: string;
+    [key: string]: unknown;
+}
+
+export interface AcpCompanionTargetSnapshot {
+    targetId?: string;
+    targetName?: string;
+    targetKind?: string;
+    roleId?: string;
+    provider?: string;
+    [key: string]: unknown;
+}
+
 export interface AcpCompanionSessionRef {
     sessionId?: string;
+    backendRunRef?: AcpCompanionBackendRunRef;
+    targetSnapshot?: AcpCompanionTargetSnapshot;
     status: 'idle' | 'active' | 'lost' | 'closed';
     resetCount: number;
     updatedAt?: string;

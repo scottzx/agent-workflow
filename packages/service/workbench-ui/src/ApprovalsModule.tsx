@@ -2,6 +2,7 @@ import { Fragment } from 'preact';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { acpCaseService, acpTaskService, AcpTaskApiError } from './api';
 import { approvalsEmptyText, filterApprovalQueue } from './approvals-queue';
+import { buildResetSessionRequest, canResetBlockedSession } from './step-actions';
 import { approvalKey, readSeen, rememberSeen } from './approvals-sync';
 import { ProcessRequestPanel } from './ProcessRequests';
 import {
@@ -180,11 +181,12 @@ export function ApprovalsModule({
         if (!gate) return;
         setBusy(true);
         try {
-            await acpTaskService.recoverWorkbenchStep(selected!.jobId, gate.stepId, {
-                action,
-                ...(action === 'reset_session' ? { role: gate.blockedSessionRole ?? 'executor' } : {}),
-                ...(note.trim() ? { note: note.trim() } : {}),
-            });
+            // Reopening a lost session uses the block's recorded role only; a retry carries just the note.
+            // Never default the role to `'executor'`: that would reset a healthy executor on a bounce/gate error.
+            const request = action === 'reset_session'
+                ? buildResetSessionRequest(gate, note)
+                : { action: 'retry' as const, ...(note.trim() ? { note: note.trim() } : {}) };
+            await acpTaskService.recoverWorkbenchStep(selected!.jobId, gate.stepId, request);
             finish(action === 'retry' ? text('已重试续发原会话。', 'Retry dispatched.') : text('已批准仅重开断连会话。', 'Reopened the lost session only.'));
         } catch (err) { fail(err); }
         finally { setBusy(false); }
@@ -353,9 +355,16 @@ export function ApprovalsModule({
                                                 <textarea value={note} maxLength={4000} placeholder={text('备注（可选）', 'Note (optional)')} onInput={event => setNote(event.currentTarget.value)} />
                                                 <div class="acp-review-buttons acp-sticky-actions">
                                                     <button type="button" class="acp-button" disabled={busy} onClick={() => void recoverStep('retry')}>{text('重试续发原会话', 'Retry original session')}</button>
-                                                    <button type="button" class="acp-button" disabled={busy} onClick={() => void recoverStep('reset_session')}>{text('批准仅重开断连会话', 'Reopen the lost session only')}</button>
-                                                    <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => onOpenTask(selected.jobId)}>{text('到任务详情做人工接管', 'Take over in task details')}</button>
+                                                    <button type="button" class="acp-button"
+                                                        disabled={busy || !canResetBlockedSession(selected.stepGate)}
+                                                        title={canResetBlockedSession(selected.stepGate) ? text('仅重置断连的伴生会话', 'Reopen only the disconnected companion session') : text('仅当阻塞原因为「会话断连」且已记录断连会话时才可重开', 'Only available for a lost companion session')}
+                                                        onClick={() => void recoverStep('reset_session')}>{text('批准仅重开断连会话（仅 session_lost）', 'Reopen the lost session only (session_lost)')}</button>
+                                                    <button type="button" class="acp-button" disabled={busy} onClick={() => void decideStep('cancel')}>{text('中止', 'Cancel')}</button>
+                                                    <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => onOpenTask(selected.jobId)}>{text('前往任务详情接管放行', 'Take over in task details')}</button>
                                                 </div>
+                                                {!canResetBlockedSession(selected.stepGate) && (
+                                                    <p class="acp-muted">{text('「批准仅重开断连会话」仅在阻塞原因为「会话断连」且已记录断连会话时可用。', 'Reopening the lost session is only available for a lost companion session.')}</p>
+                                                )}
                                             </div>
                                         </Fragment>
                                     ) : (
