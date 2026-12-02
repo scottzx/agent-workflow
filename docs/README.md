@@ -49,6 +49,7 @@ docs/
 
 ### 3. 架构设计与规划（`docs/design/`）
 - **复合智能体与 RSI 工作台**：
+  - [step-by-step-gated-orchestration-20261201.md](design/step-by-step-gated-orchestration-20261201.md)
   - [compound-agent-architecture-synthesis-20261127.md](design/compound-agent-architecture-synthesis-20261127.md)
   - [compound-agent-business-flow-and-gap-map-20261127.md](design/compound-agent-business-flow-and-gap-map-20261127.md)
   - [compound-agent-staged-pr-plan-20261127.md](design/compound-agent-staged-pr-plan-20261127.md)

@@ -42,7 +42,90 @@ export const workflowSchema = z.object({
   workspace: worktreeConfigSchema.optional(),
 }).strict();
 
+/**
+ * `schemaVersion: 2` adds same-session step-by-step orchestration (design doc §5.1): a `sessions`
+ * block (up to three companion-session slots) and an ordered, linear `steps[]`. A v2 workflow does
+ * not touch the v1 micro-DAG above; `anyWorkflowSchema` accepts either shape.
+ */
+const sessionSlotSchema = z.object({
+  roleId: z.string().min(1).optional(),
+  routingProfile: z.string().min(1).optional(),
+  blind: z.boolean().optional(),
+  rubricPath: z.string().min(1).optional(),
+  provider: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+}).strict();
+
+const stepGatesSchema = z.object({
+  script: z.object({ checks: z.array(z.string().min(1)).optional(), maxBounces: z.number().int().nonnegative().optional() }).strict().nullable().optional(),
+  checklist: z.object({ checklistRefs: z.array(z.string().min(1)).optional(), maxRevisions: z.number().int().nonnegative().optional() }).strict().nullable().optional(),
+  rubric: z.object({ dimensions: z.array(z.string().min(1)).optional(), enforcement: z.enum(['observe', 'block']).optional(), maxBounces: z.number().int().nonnegative().optional() }).strict().nullable().optional(),
+  humanGate: z.boolean().optional(),
+}).strict();
+
+const stepSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  dependsOn: z.array(z.string().min(1)).optional(),
+  submitMode: z.enum(['turn_end', 'ticket_submit']).optional(),
+  promptTemplate: z.string().min(1).optional(),
+  injectArtifactsFrom: z.array(z.string().min(1)).optional(),
+  requiredArtifacts: z.array(z.string().min(1)).optional(),
+  gates: stepGatesSchema.optional(),
+}).strict();
+
+/** `workflow.json` v2 object shape, before the cross-field linear-chain validation in `.superRefine()`. */
+const stepWorkflowObjectSchema = z.object({
+  schemaVersion: z.literal(2),
+  sessions: z.object({
+    executor: sessionSlotSchema.optional(),
+    checker: sessionSlotSchema.optional(),
+    evaluator: sessionSlotSchema.optional(),
+  }).strict().optional(),
+  steps: z.array(stepSchema).min(1),
+}).strict();
+
+export const stepWorkflowSchema = stepWorkflowObjectSchema.superRefine((workflow, ctx) => {
+  const ids = workflow.steps.map(step => step.id);
+  const seen = new Set<string>();
+  workflow.steps.forEach((step, index) => {
+    if (seen.has(step.id)) {
+      ctx.addIssue({ code: 'custom', path: ['steps', index, 'id'], message: `Duplicate step id: ${step.id}` });
+    }
+    seen.add(step.id);
+  });
+  workflow.steps.forEach((step, index) => {
+    const deps = step.dependsOn ?? [];
+    for (const dep of deps) {
+      if (!ids.includes(dep)) ctx.addIssue({ code: 'custom', path: ['steps', index, 'dependsOn'], message: `Unknown dependency '${dep}'` });
+    }
+    if (index === 0) {
+      if (deps.length) ctx.addIssue({ code: 'custom', path: ['steps', index, 'dependsOn'], message: `First step '${step.id}' must not declare dependsOn` });
+    } else {
+      const previous = ids[index - 1]!;
+      if (deps.length !== 1 || deps[0] !== previous) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['steps', index, 'dependsOn'],
+          message: `Step '${step.id}' must depend on exactly its previous step '${previous}' (Phase 1 allows only a linear chain; fan-out or reordering is rejected)`,
+        });
+      }
+    }
+    for (const ref of step.injectArtifactsFrom ?? []) {
+      const refIndex = ids.indexOf(ref);
+      if (refIndex === -1) ctx.addIssue({ code: 'custom', path: ['steps', index, 'injectArtifactsFrom'], message: `injectArtifactsFrom references an unknown step '${ref}'` });
+      else if (refIndex >= index) ctx.addIssue({ code: 'custom', path: ['steps', index, 'injectArtifactsFrom'], message: `injectArtifactsFrom may only reference a prior step, not '${ref}'` });
+    }
+  });
+});
+
+/** Either a legacy v1 micro-DAG or a v2 step workflow, discriminated by `schemaVersion`. */
+export const anyWorkflowSchema = z.union([workflowSchema, stepWorkflowSchema]);
+
 export type Workflow = z.infer<typeof workflowSchema>;
+export type StepWorkflow = z.infer<typeof stepWorkflowObjectSchema>;
+export type AnyWorkflow = z.infer<typeof anyWorkflowSchema>;
+export type StepWorkflowStep = StepWorkflow['steps'][number];
 export type WorkflowNode = Workflow['nodes'][number];
 export type WorkflowPolicy = Workflow['policies']['trial'];
 export type NodeStatus = 'completed' | 'failed' | 'skipped';
@@ -153,6 +236,21 @@ export async function loadWorkflow(roleDirectory: string): Promise<Workflow> {
     throw error;
   }
   return workflowSchema.parse(JSON.parse(text));
+}
+
+/**
+ * Load `workflow.json` accepting either schema version. A missing file still falls back to the
+ * default v1 outline workflow, so a role without a workflow keeps working unchanged.
+ */
+export async function loadAnyWorkflow(roleDirectory: string): Promise<AnyWorkflow> {
+  const file = path.join(roleDirectory, 'workflow.json');
+  let text: string;
+  try { text = await readFile(file, 'utf8'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaultOutlineWorkflow();
+    throw error;
+  }
+  return anyWorkflowSchema.parse(JSON.parse(text));
 }
 
 /** `P2..P15` expands to known checklist ids with that prefix; an explicit id is kept. */
