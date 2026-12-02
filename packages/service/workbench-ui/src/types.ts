@@ -108,7 +108,7 @@ export interface AcpStepGateReceipts {
 export interface AcpFrozenArtifact {
     path: string;
     digest: string;
-    size: number;
+    size?: number;
     mediaType?: string;
 }
 
@@ -521,7 +521,7 @@ export interface AcpCaseConvention {
 }
 
 export interface AcpInboxItem {
-    kind: 'review' | 'process_request' | 'handoff' | 'proposal';
+    kind: 'review' | 'process_request' | 'handoff' | 'proposal' | 'step_gate';
     id: string;
     caseId?: string;
     jobId: string;
@@ -537,6 +537,8 @@ export interface AcpInboxItem {
     text?: string;
     evidence?: string;
     roleId?: string;
+    /** Present only on a `step_gate` item: the step-level facts needed to release or recover one step. */
+    stepGate?: AcpApprovalStepGate;
 }
 
 export interface AcpCaseArtifact {

@@ -185,7 +185,11 @@ export async function runDefaultScriptGate(input: StepScriptGateInput): Promise<
 
 const renderArtifacts = (artifacts: readonly FrozenStepArtifact[]): string =>
   artifacts.length
-    ? artifacts.map(a => `- ${a.path}（digest=${a.digest}，size=${a.size}B）`).join('\n')
+    ? artifacts
+        .map(a => (typeof a.size === 'number'
+          ? `- ${a.path}（digest=${a.digest}，size=${a.size}B）`
+          : `- ${a.path}（digest=${a.digest}）`))
+        .join('\n')
     : '（无）';
 
 export interface StepDispatchPromptInput {
@@ -620,9 +624,12 @@ function completedExecutorTurn(job: LedgerJobView, step: StepRecord): LedgerAtte
   return attempts.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))[0];
 }
 
-function artifactsDigest(artifacts: readonly FrozenStepArtifact[] | undefined, fallback: string): string {
+export function artifactsDigest(artifacts: readonly FrozenStepArtifact[] | undefined, fallback: string): string {
   if (artifacts && artifacts.length) {
-    return createHash('sha256').update(artifacts.map(a => `${a.path}:${a.digest}:${a.size}`).sort().join('|')).digest('hex');
+    // Never splice the literal string `undefined` into the hash input: an omitted size uses the same
+    // two-field key as a real one would minus its size, so the digest stays deterministic.
+    const parts = artifacts.map(a => (typeof a.size === 'number' ? `${a.path}:${a.digest}:${a.size}` : `${a.path}:${a.digest}`));
+    return createHash('sha256').update(parts.sort().join('|')).digest('hex');
   }
   return createHash('sha256').update(fallback).digest('hex');
 }

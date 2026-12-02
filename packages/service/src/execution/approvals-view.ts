@@ -12,8 +12,6 @@ import type { LedgerJob } from './ledger.js';
 import type { BlockedReason, CompanionSessionRole, FrozenStepArtifact, StepGateReceipts, StepRecord } from './step-orchestration.js';
 
 export type ApprovalKind = 'process_request' | 'step_gate' | 'review' | 'handoff' | 'proposal';
-/** Everything except the step-level gate: a case inbox keeps this narrower kind so its own projection stays unchanged. */
-export type CaseApprovalKind = Exclude<ApprovalKind, 'step_gate'>;
 export type ApprovalChannel = 'trial' | 'formal' | 'standalone';
 
 export interface ApprovalCounts {
@@ -53,7 +51,7 @@ export interface ApprovalStepGate {
 }
 
 export interface ApprovalItem {
-  kind: CaseApprovalKind;
+  kind: ApprovalKind;
   id: string;
   jobId: string;
   originSessionId: string;
@@ -92,12 +90,13 @@ export interface ApprovalsView {
   items: AnyApprovalItem[];
 }
 
-/** The narrow view a scoped (case inbox) read returns: it never carries a step-level gate item. */
+/** The view a scoped (case inbox) read returns: the same item union, now including `step_gate` items for
+ *  the multi-step jobs this scope can see (isolation is still enforced by `visible(source, jobId, scope)`). */
 export interface ScopedApprovalsView {
   totalPending: number;
   counts: ApprovalCounts;
   latestCreatedAt: string | null;
-  items: ApprovalItem[];
+  items: AnyApprovalItem[];
 }
 
 export interface ApprovalsScope {
@@ -233,18 +232,16 @@ export function projectApprovals(source: WorkbenchSource, scope?: ApprovalsScope
     const item = processItem(source, request, now);
     if (item) items.push(item);
   }
-  // A step-level gate is only surfaced on the global approvals queue. Any scoped read (e.g. a case
-  // inbox, whose own projection type carries no `step_gate` kind) stays narrow and reaches the same
-  // steps via the task detail page.
-  if (!scope) {
-    for (const job of Object.values(source.ledger.jobs)) {
-      if (!job.steps?.length) continue;
-      if (!visible(source, job.jobId, scope)) continue;
-      job.steps.forEach((step, index) => {
-        const item = stepGateItem(source, job, step, index);
-        if (item) items.push(item);
-      });
-    }
+  // A step-level gate is surfaced on both the global queue and a scoped read (e.g. a case inbox). The
+  // `visible()` boundary is the isolation guard: a scoped read still only reaches steps of the multi-step
+  // jobs its own `jobIds` can see, so no cross-case step gate ever leaks.
+  for (const job of Object.values(source.ledger.jobs)) {
+    if (!job.steps?.length) continue;
+    if (!visible(source, job.jobId, scope)) continue;
+    job.steps.forEach((step, index) => {
+      const item = stepGateItem(source, job, step, index);
+      if (item) items.push(item);
+    });
   }
   for (const review of source.reviews) {
     if (!visible(source, review.jobId, scope)) continue;
