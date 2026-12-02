@@ -142,27 +142,38 @@ function flush() {
   return new Promise(resolve => setImmediate(resolve));
 }
 
-/** Faithful mirror of DSH 0.2.2-rc.5 `createSnapshotStore` (`getSnapshot`, `subscribe`, `update`, `set`). */
-function createDshSnapshotStore(initial) {
+/**
+ * Faithful mirror of DSH 0.2.2-rc.5 `createSnapshotStore`:
+ * - `set(next)` replaces state directly (`i.setState(o, true)`).
+ * - `update(recipe)` runs immer `produce(state, draft => { recipe(draft) })`, deliberately
+ *   DISCARDING any return value from `recipe` and only emitting when `draft` was mutated in place.
+ */
+function createDshSnapshotStore(initial, { includeSet = true } = {}) {
   let state = initial;
   const listeners = new Set();
   const emit = () => { for (const fn of [...listeners]) fn(); };
-  return {
+  const store = {
     _listeners: listeners,
     getSnapshot: () => state,
     subscribe: fn => { listeners.add(fn); return () => { listeners.delete(fn); }; },
-    set: next => {
-      if (Object.is(state, next)) return;
-      state = next;
-      emit();
-    },
-    update: updater => {
-      const next = updater(state);
-      if (Object.is(state, next)) return;
-      state = next;
+    update: recipe => {
+      const prevJson = JSON.stringify(state);
+      const draft = structuredClone(state);
+      // Mirror real DSH `l => { o(l) }`: ignore any value returned by `recipe`!
+      recipe(draft);
+      if (JSON.stringify(draft) === prevJson) return;
+      state = draft;
       emit();
     },
   };
+  if (includeSet) {
+    store.set = next => {
+      if (Object.is(state, next)) return;
+      state = next;
+      emit();
+    };
+  }
+  return store;
 }
 
 /** Minimal DOM tree factory for testing `installViewOptionsToggle` + `MutationObserver` in node:test. */
@@ -219,8 +230,13 @@ function createFakeDom() {
         listeners.get(type)?.delete(fn);
       },
       click() {
-        const ev = { preventDefault() {}, stopPropagation() {} };
+        let stopped = false;
+        const ev = {
+          preventDefault() {},
+          stopPropagation() { stopped = true; },
+        };
         for (const fn of [...(listeners.get('click') ?? [])]) fn(ev);
+        return { stopped };
       },
       contains(target) {
         if (target === this) return true;
@@ -262,14 +278,14 @@ function createFakeDom() {
     removeEventListener: () => {},
   };
   class FakeMutationObserver {
-    constructor(callback) { this.callback = callback; }
-    observe() { observers.push(this); }
+    constructor(callback) { this.callback = callback; this.options = null; }
+    observe(_target, opts) { this.options = opts; observers.push(this); }
     disconnect() {
       const idx = observers.indexOf(this);
       if (idx >= 0) observers.splice(idx, 1);
     }
   }
-  return { document: doc, MutationObserver: FakeMutationObserver, makeEl };
+  return { document: doc, MutationObserver: FakeMutationObserver, makeEl, observers };
 }
 
 test('direct store sync wakes pre-existing WorkspaceBrowser subscriber, re-applies across server refreshes, paginates >200 tasks, and restores cleanly on toggle/dispose', async () => {
@@ -380,6 +396,49 @@ test('direct store sync wakes pre-existing WorkspaceBrowser subscriber, re-appli
   assert.equal(store.getSnapshot().byId['a2a-3466-1'].origin, undefined, 'dispose restores original ordinary origin');
   assert.equal(store._listeners.size, 1, 'only pre-existing workspace listener remains after dispose');
   origUnsubWorkspace();
+});
+
+test('immer-only update store (no .set, discards recipe return value) still projects and restores via draft mutation', async () => {
+  const store = createDshSnapshotStore({
+    ids: ['parent-1', 'a2a-immer-1'],
+    byId: {
+      'parent-1': { id: 'parent-1', title: 'Main', blank: false, running: false, updatedAt: 10 },
+      'a2a-immer-1': { id: 'a2a-immer-1', title: 'Immer Child', blank: false, running: false, updatedAt: 20 },
+    },
+  }, { includeSet: false });
+
+  let woke = 0;
+  const unsub = store.subscribe(() => { woke += 1; });
+  const visibility = createA2ASidebarVisibility(
+    { sessions: { list: store } },
+    {
+      storage: fakeStorage(),
+      pollMs: 0,
+      fetchImpl: async url => {
+        if (String(url) === '/workbench/ui/api/dsh/sessions') {
+          return { ok: true, status: 200, json: async () => ({ available: false, sessionIds: [], runningSessionIds: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [{ jobId: 'j-1', originSessionId: 'parent-1', backendSessionId: 'a2a-immer-1', executionStatus: 'completed', displayStatus: 'completed', updatedAt: '2026-12-02T01:00:00Z' }] }),
+        };
+      },
+    },
+  );
+  visibility.start();
+  await flush();
+  await flush();
+
+  assert.equal(store.getSnapshot().byId['a2a-immer-1'].origin, 'subagent', 'mutating immer draft in place works when recipe return value is discarded');
+  assert.equal(store.getSnapshot().byId['a2a-immer-1'].parentId, 'parent-1');
+  assert.ok(woke >= 1);
+
+  visibility.toggle();
+  assert.equal(store.getSnapshot().byId['a2a-immer-1'].origin, undefined);
+  assert.equal(store.getSnapshot().byId['a2a-immer-1'].parentId, undefined);
+  visibility.dispose();
+  unsub();
 });
 
 test('fallback wrapper mode (store without update/set) projects snapshot, restores inherited prototype methods via delete, and cleans up HMR subscriptions', async () => {
@@ -716,6 +775,9 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
   assert.ok(commands.has('a2a-sessions'));
 
   // 2. Simulate DSH opening its portaled "View options" (视图选项) menu -> plugin injects A2A toggle options inside it!
+  assert.equal(fakeDom.observers.length, 1);
+  assert.equal(fakeDom.observers[0].options.childList, true, 'observes direct document.body childList');
+  assert.equal(fakeDom.observers[0].options.subtree, undefined, 'does not observe full-app subtree');
   const voMenu = fakeDom.makeEl('div');
   voMenu.setAttribute('role', 'menu');
   voMenu.setAttribute('class', 'menu-root Kjh-qa_viewOptionsMenu');
@@ -728,14 +790,16 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
   assert.equal(voHideBtn.getAttribute('aria-checked'), 'true');
   assert.equal(voShowBtn.getAttribute('aria-checked'), 'false');
 
-  // Click "show" inside View Options menu -> immediately reveals A2A sessions in sidebar store & updates checkmarks!
-  voShowBtn.click();
+  // Click "show" inside View Options menu -> immediately reveals A2A sessions without stopping click bubble to DSH <Menu>!
+  const showClick = voShowBtn.click();
+  assert.equal(showClick.stopped, false, 'click bubbles to DSH <Menu> list handler so menu closes naturally');
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined);
   assert.equal(voHideBtn.getAttribute('aria-checked'), 'false');
   assert.equal(voShowBtn.getAttribute('aria-checked'), 'true');
 
   // Click "hide" inside View Options menu -> hides them again!
-  voHideBtn.click();
+  const hideClick = voHideBtn.click();
+  assert.equal(hideClick.stopped, false);
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, 'subagent');
   assert.equal(voHideBtn.getAttribute('aria-checked'), 'true');
 

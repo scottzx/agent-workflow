@@ -310,17 +310,23 @@ function remoteAlias(task) {
   return task.execution?.serviceInfo?.connectionAlias || task.execution?.service || '';
 }
 
-function computeFixedMenuCoords(triggerEl, align) {
+function computeFixedMenuCoords(triggerEl, align, menuEl) {
   if (!triggerEl || typeof triggerEl.getBoundingClientRect !== 'function') {
     return { top: 44, left: 16 };
   }
   const rect = triggerEl.getBoundingClientRect();
   const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1280;
   const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 800;
-  const menuWidth = Math.min(340, Math.max(220, vw - 24));
+  const measured = menuEl && typeof menuEl.getBoundingClientRect === 'function' ? menuEl.getBoundingClientRect() : null;
+  const menuWidth = measured && measured.width > 0 ? measured.width : Math.min(340, Math.max(220, vw - 24));
+  const menuHeight = measured && measured.height > 0 ? measured.height : Math.min(440, Math.max(200, vh - 48));
   const rawLeft = align === 'left' ? rect.left : rect.right - menuWidth;
   const left = Math.max(12, Math.min(rawLeft, vw - menuWidth - 12));
-  const top = Math.max(12, Math.min(rect.bottom + 6, Math.max(12, vh - 120)));
+  const preferredTop = rect.bottom + 6;
+  const fitsBelow = preferredTop + menuHeight <= vh - 12;
+  const aboveTop = rect.top - menuHeight - 6;
+  const rawTop = fitsBelow ? preferredTop : (aboveTop >= 12 ? aboveTop : vh - menuHeight - 12);
+  const top = Math.max(12, Math.min(rawTop, Math.max(12, vh - menuHeight - 12)));
   return { top: Math.round(top), left: Math.round(left) };
 }
 
@@ -395,8 +401,9 @@ export function isViewOptionsMenuElement(node) {
   if (cls.includes('viewOptionsMenu')) return true;
   // Resilient text fallback if CSS module class naming changes in a future DSH build.
   const text = typeof node.textContent === 'string' ? node.textContent : '';
-  return (text.includes('隐藏已归档') && text.includes('仅显示已归档'))
-    || (text.includes('Hide archived') && text.includes('Archived only'));
+  const lower = text.toLowerCase();
+  return (text.includes('隐藏已归档') && text.includes('分组方式'))
+    || (lower.includes('hide archived') && lower.includes('group by'));
 }
 
 /**
@@ -449,9 +456,10 @@ export function installViewOptionsToggle(visibility, t) {
     check.className = 'oacp-a2a-vo-item-check';
 
     btn.append(icon, text, check);
+    // Keep click bubbling to DSH's `<Menu>` list handler (`closest('button[role="menuitem"]')`)
+    // so selecting an option closes the menu naturally like DSH's own view-options items.
     btn.addEventListener('click', event => {
       event.preventDefault?.();
-      event.stopPropagation?.();
       onPick();
     });
     return btn;
@@ -508,13 +516,15 @@ export function installViewOptionsToggle(visibility, t) {
 
   let observer;
   if (typeof MutationObserver === 'function') {
+    // DSH's `<Menu portal>` mounts its overlay as a direct child of `document.body`;
+    // observing only direct `childList` avoids scanning unrelated DOM mutations in chat streams.
     observer = new MutationObserver(mutations => {
       pruneDetached();
       for (const mutation of mutations) {
         for (const added of mutation.addedNodes ?? []) scanNode(added);
       }
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true });
   }
 
   return () => {
@@ -607,7 +617,7 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     };
 
     const syncCoords = () => {
-      setCoords(computeFixedMenuCoords(triggerRef.current, align));
+      setCoords(computeFixedMenuCoords(triggerRef.current, align, menuRef.current));
     };
 
     const openMenu = (pinned = false) => {

@@ -211,23 +211,18 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
    * Synchronize projected `origin: 'subagent'` / `parentId` directly into DSH's in-memory
    * `createSnapshotStore`, synchronously waking every pre-existing subscriber (such as
    * `WorkspaceBrowser` mounted before this plugin applied).
+   *
+   * Prefers `origSet(nextState)` (real DSH `createSnapshotStore.set` = `i.setState(o, true)`),
+   * which replaces the snapshot cleanly without immer `autoFreeze` side effects and avoids
+   * DSH's `update(recipe)` contract (`produce(state, draft => { recipe(draft) })`) discarding
+   * return values. If a store exposes only `update` (no `set`), mutates the immer `draft` in place.
    */
   const syncHostStore = () => {
     if (!directStoreSync || !patchedList || syncingStore) return false;
     syncingStore = true;
     let mutated = false;
     try {
-      if (typeof origUpdate === 'function') {
-        origUpdate.call(patchedList, prev => {
-          const result = applyProjectionToState(prev);
-          lastHiddenCount = result.hiddenCount;
-          if (result.changed) {
-            mutated = true;
-            return result.state;
-          }
-          return prev;
-        });
-      } else if (typeof origSet === 'function' && typeof origGetSnapshot === 'function') {
+      if (typeof origSet === 'function' && typeof origGetSnapshot === 'function') {
         const prev = origGetSnapshot.call(patchedList);
         const result = applyProjectionToState(prev);
         lastHiddenCount = result.hiddenCount;
@@ -235,6 +230,15 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
           mutated = true;
           origSet.call(patchedList, result.state);
         }
+      } else if (typeof origUpdate === 'function') {
+        origUpdate.call(patchedList, draft => {
+          const result = applyProjectionToState(draft);
+          lastHiddenCount = result.hiddenCount;
+          if (result.changed && draft && typeof draft === 'object') {
+            mutated = true;
+            draft.byId = result.state.byId;
+          }
+        });
       }
     } catch { /* Ignore detached store update errors. */ }
     finally {
