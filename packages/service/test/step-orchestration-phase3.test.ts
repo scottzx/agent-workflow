@@ -9,10 +9,11 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { Task } from '@a2a-js/sdk';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import {
   advanceStepJob, prepareStepWorkflow, buildStepDispatchPrompt, buildCheckerPrompt, artifactsDigest,
@@ -23,7 +24,7 @@ import { workbenchCases, projectWorkbenchCase, projectWorkbenchCaseList } from '
 import { projectWorkbenchTask, resolveActiveStepIndex, workbenchSnapshot, type WorkbenchSource } from '../src/execution/workbench.js';
 import { initializeSteps, type FrozenStepArtifact, type StepRecord } from '../src/execution/step-orchestration.js';
 import { type StepWorkflow } from '../src/rsi/engine.js';
-import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { serveA2AGateway, frozenArtifactSchema, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { approvalKindLabel, blockedReasonLabel, companionRoleLabel, gateStageLabel, stepStatusLabel } from '../workbench-ui/src/glossary.js';
 import { filterApprovalQueue, sortApprovalQueue } from '../workbench-ui/src/approvals-queue.js';
 import { buildResetSessionRequest, canResetBlockedSession } from '../workbench-ui/src/step-actions.js';
@@ -1043,5 +1044,160 @@ test('step-viz: the new pure module and edited views contain none of the depreca
       }
     });
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// 8. Task A regression: companion-slot routing. A checker/evaluator turn must never send the slot
+//    name as a host roleId; an explicitly configured slot provider/model/roleId travels verbatim.
+// ---------------------------------------------------------------------------------------------
+
+async function remoteFixture(t: { after: (fn: () => unknown) => void }) {
+  const root = mkdtempSync(join(tmpdir(), 'p3-remote-'));
+  const config: A2AGatewayConfig = { stateDirectory: join(root, 'state'), port: 0,
+    remotes: {}, pollIntervalMs: 60_000, storageBackend: 'json' };
+  const host = await serveA2AGateway(config, { report: false });
+  await new Promise<void>(done => setImmediate(done));
+  // The fixture remote is not a real server; keep the read-only probe from marking the target unavailable.
+  (host.gateway as any).probeTarget = async () => {};
+  host.gateway.config.remotes.fixture = { url: 'http://127.0.0.1:1', token: 'fixture-a2a-token' };
+  host.gateway.targets.ensureLegacyRemotes();
+  (host.gateway.targets as any).health.clear();
+  t.after(async () => { try { await host.close(); } catch { /* already closed */ } rmSync(root, { recursive: true, force: true }); });
+  return host.gateway;
+}
+
+function seedRemoteStepJob(ledger: JobLedger, workflow: StepWorkflow, cwd: string): { jobId: string; stepId: string } {
+  const plan = prepareStepWorkflow({ stepWorkflow: workflow });
+  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:fixture' }, input: { cwd },
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, sessions: plan.sessions,
+    stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
+  return { jobId: prepared.job.jobId, stepId: plan.workflow.steps[0]!.id };
+}
+
+test('companion dispatch: checker/evaluator never fake a host roleId; a configured slot provider/model/roleId passes through', async (t) => {
+  const gateway = await remoteFixture(t);
+  const sent: any[] = [];
+  (gateway as any).client = async () => ({
+    sendMessage: async (request: any) => {
+      sent.push(request);
+      return Task.fromJSON({ id: `remote-${sent.length}`, contextId: 'ctx', status: { state: 'TASK_STATE_COMPLETED' } });
+    },
+    getTask: async () => Task.fromJSON({ id: 'unused', contextId: 'ctx', status: { state: 'TASK_STATE_COMPLETED' } }),
+  });
+  const cwd = tmpdir();
+
+  // No slot config: roleId/provider/model must all stay undefined. In particular 'checker'/'evaluator'
+  // must not travel as a host roleId (the production `Unknown host role` bug).
+  const plain = seedRemoteStepJob(gateway.ledger, { schemaVersion: 2, steps: [{ id: 's1', title: '步一', gates: { humanGate: true } }] }, cwd);
+  for (const role of ['checker', 'evaluator'] as const) {
+    const result = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: plain.jobId, role,
+      stepId: plain.stepId, prompt: '复核', targetId: 'legacy:fixture' });
+    assert.equal(result.status, 'completed', `${role} dispatch failed: ${JSON.stringify(result)}`);
+    const meta = sent.at(-1).metadata['1agents'];
+    assert.equal(meta.roleId, undefined, `${role} turn must not send a fabricated host roleId`);
+    assert.equal(meta.provider, undefined, `${role} turn must not invent a provider`);
+    assert.equal(meta.model, undefined, `${role} turn must not invent a model`);
+  }
+
+  // Explicit slot provider/model/roleId travel verbatim; provider and model stay paired.
+  const configured = seedRemoteStepJob(gateway.ledger, { schemaVersion: 2,
+    sessions: { checker: { provider: 'magpie', model: 'gpt-5', roleId: 'qa-reviewer', blind: true },
+      evaluator: { provider: 'group', model: 'deepseek-v4.1', roleId: 'rubric-judge' } },
+    steps: [{ id: 's2', title: '步二', gates: { humanGate: true } }] }, cwd);
+  const stepId2 = gateway.ledger.get(ORIGIN, configured.jobId).steps![0]!.stepId;
+  const checker = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: configured.jobId, role: 'checker',
+    stepId: stepId2, prompt: '盲审', targetId: 'legacy:fixture', blind: true });
+  assert.equal(checker.status, 'completed');
+  const checkerMeta = sent.at(-1).metadata['1agents'];
+  assert.equal(checkerMeta.roleId, 'qa-reviewer');
+  assert.equal(checkerMeta.provider, 'magpie');
+  assert.equal(checkerMeta.model, 'gpt-5');
+
+  const evaluator = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: configured.jobId, role: 'evaluator',
+    stepId: stepId2, prompt: '评分', targetId: 'legacy:fixture' });
+  assert.equal(evaluator.status, 'completed');
+  const evaluatorMeta = sent.at(-1).metadata['1agents'];
+  assert.equal(evaluatorMeta.roleId, 'rubric-judge');
+  assert.equal(evaluatorMeta.provider, 'group');
+  assert.equal(evaluatorMeta.model, 'deepseek-v4.1');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 9. Task B regression: step-frozen artifact direct read (200 / 409 tamper / 404 escape & symlink)
+//    and the safe `url` schema + render/digest handling.
+// ---------------------------------------------------------------------------------------------
+
+function seedFrozenJob(ledger: JobLedger, workflow: StepWorkflow, cwd: string, frozenArtifacts: FrozenStepArtifact[]): { jobId: string } {
+  const plan = prepareStepWorkflow({ stepWorkflow: workflow });
+  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: {},
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: { cwd }, sessions: plan.sessions,
+    stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
+  ledger.transitionJobStep(ORIGIN, prepared.job.jobId, plan.workflow.steps[0]!.id,
+    { type: 'submit', resultRevision: 'r', resultDigest: 'd', frozenArtifacts });
+  return { jobId: prepared.job.jobId };
+}
+
+test('workbench artifact: a step-frozen file is served securely, tampered bytes 409, escape/symlink 404', async (t) => {
+  const f = await httpFixture(t);
+  const filesDir = mkdtempSync(join(tmpdir(), 'p3-art-'));
+  t.after(() => rmSync(filesDir, { recursive: true, force: true }));
+  const wf: StepWorkflow = { schemaVersion: 2, steps: [{ id: 's1', title: '产物步', gates: { humanGate: true } }] };
+  const route = (id: string, sha: string) => `/workbench/tasks/${id}/artifacts/${sha}`;
+
+  const body = 'hello review material\n';
+  writeFileSync(join(filesDir, '01-script.md'), body);
+  const digest = createHash('sha256').update(body).digest('hex');
+  const { jobId } = seedFrozenJob(f.gateway.ledger, wf, filesDir, [{ path: '01-script.md', digest, size: Buffer.byteLength(body) }]);
+  // Not registered in state.jobs result.artifacts: only the step-frozen list can answer.
+  assert.equal((f.gateway as any).state.jobs.some((job: any) => job.ledgerJobId === jobId), false);
+
+  const ok = await f.request(route(jobId, digest));
+  assert.equal(ok.status, 200, 'step-frozen artifact is served');
+  assert.equal(await ok.text(), body);
+  assert.match(ok.headers.get('content-security-policy') ?? '', /sandbox/, 'served under a sandbox CSP');
+  assert.equal(ok.headers.get('x-content-type-options'), 'nosniff');
+
+  // Same digest, changed disk bytes -> 409 artifact-digest-mismatch (never serve stale bytes).
+  writeFileSync(join(filesDir, '01-script.md'), 'tampered\n');
+  const tampered = await f.request(route(jobId, digest));
+  assert.equal(tampered.status, 409);
+  assert.equal((await tampered.json() as any).error, 'artifact-digest-mismatch');
+
+  // Traversal escape (`../file`) -> 404.
+  const outsideName = `outside-${process.pid}.md`;
+  const outsidePath = join(filesDir, '..', outsideName);
+  writeFileSync(outsidePath, 'outside\n');
+  t.after(() => rmSync(outsidePath, { force: true }));
+  const outsideDigest = createHash('sha256').update('outside\n').digest('hex');
+  const traversal = seedFrozenJob(f.gateway.ledger, wf, filesDir, [{ path: `../${outsideName}`, digest: outsideDigest }]);
+  assert.equal((await f.request(route(traversal.jobId, outsideDigest))).status, 404, 'path traversal is refused');
+
+  // Symlink escape (a link inside the root pointing outside) -> 404.
+  const linkDir = mkdtempSync(join(tmpdir(), 'p3-art-link-'));
+  t.after(() => rmSync(linkDir, { recursive: true, force: true }));
+  const secretPath = join(linkDir, 'secret.txt');
+  writeFileSync(secretPath, 'secret\n');
+  const linkDigest = createHash('sha256').update('secret\n').digest('hex');
+  symlinkSync(secretPath, join(filesDir, 'link.md'));
+  const linked = seedFrozenJob(f.gateway.ledger, wf, filesDir, [{ path: 'link.md', digest: linkDigest }]);
+  assert.equal((await f.request(route(linked.jobId, linkDigest))).status, 404, 'symlink escape is refused');
+});
+
+test('artifact url schema + render/digest: safe https url accepted, javascript/file/data rejected, url folded into render & digest', () => {
+  const base = { path: 'report.md', digest: 'd'.repeat(64) };
+  assert.equal(frozenArtifactSchema.safeParse({ ...base, url: 'https://example.com/report' }).success, true);
+  for (const bad of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,hi']) {
+    assert.equal(frozenArtifactSchema.safeParse({ ...base, url: bad }).success, false, `${bad} must be rejected`);
+  }
+
+  const step = initializeSteps([{ stepId: 's1', title: 'Step 1', gates: { humanGate: true } }], '2026-12-02T00:00:00.000Z')[0]!;
+  const withUrl = buildStepDispatchPrompt({ step, title: 'Step 1', targetPrompt: 'x', injectedArtifacts: [{ ...base, url: 'https://example.com/a' }] });
+  assert.match(withUrl, /url=https:\/\/example\.com\/a/, 'renderArtifacts shows the url when present');
+  const withoutUrl = buildStepDispatchPrompt({ step, title: 'Step 1', targetPrompt: 'x', injectedArtifacts: [base] });
+  assert.doesNotMatch(withoutUrl, /url=/, 'renderArtifacts stays unchanged without a url');
+
+  const plainDigest = artifactsDigest([{ ...base }], 'fallback');
+  assert.equal(artifactsDigest([{ ...base }], 'fallback'), plainDigest, 'digest is deterministic');
+  assert.notEqual(artifactsDigest([{ ...base, url: 'https://example.com/a' }], 'fallback'), plainDigest, 'url is folded into the digest');
 });
 

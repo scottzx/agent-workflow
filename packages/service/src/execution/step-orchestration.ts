@@ -61,6 +61,8 @@ export interface FrozenStepArtifact {
   digest: string;
   size?: number;
   mediaType?: string;
+  /** A safe http(s) page / online video / preview link for this artifact. Never a local path or file: URL. */
+  url?: string;
 }
 
 export interface ScriptGateConfig {

@@ -18,6 +18,8 @@ import type {
 } from './types';
 import { canResetBlockedSession, buildResetSessionRequest } from './step-actions';
 import { collectPreviewableArtifactPaths, summarizeStepControlNodes } from './step-viz';
+import { safeArtifactUrl } from './model';
+import type { ArtifactRef } from './Preview';
 import { date, duration, language, text } from './ui';
 
 const shortDigest = (digest?: string) => (digest ? digest.slice(0, 12) : '—');
@@ -67,25 +69,42 @@ function GateReceipts({ receipts }: { receipts: AcpStepGateReceipts }) {
     );
 }
 
-function FrozenArtifacts({ artifacts, onOpenFile, previewablePaths }: {
+function FrozenArtifacts({ artifacts, onOpenFile, onPreviewArtifact, previewablePaths }: {
     artifacts?: AcpFrozenArtifact[];
     onOpenFile?: (path: string) => void;
+    onPreviewArtifact?: (artifact: ArtifactRef) => void;
     previewablePaths: Set<string>;
 }) {
     if (!artifacts?.length) return <p class="acp-muted">{text('暂无冻结产物', 'No frozen artifacts')}</p>;
     return (
         <ul class="acp-frozen-list">
-            {artifacts.map(item => (
-                <li key={`${item.path}:${item.digest}`}>
-                    <code>{item.path}</code>
-                    <span class="acp-muted">digest {shortDigest(item.digest)}{typeof item.size === 'number' ? ` · ${item.size}B` : ''}</span>
-                    {onOpenFile && previewablePaths.has(item.path) && (
-                        <button type="button" class="acp-link acp-frozen-preview" onClick={() => onOpenFile(item.path)}>
-                            {text('预览', 'Preview')}
-                        </button>
-                    )}
-                </li>
-            ))}
+            {artifacts.map(item => {
+                const safeUrl = item.url ? safeArtifactUrl(item.url) : undefined;
+                const validDigest = /^[a-f0-9]{64}$/.test(item.digest);
+                const canPreview = Boolean(onPreviewArtifact) && (Boolean(safeUrl) || validDigest);
+                const ref: ArtifactRef = { path: item.path, url: item.url, mediaType: item.mediaType, sha256: item.digest };
+                return (
+                    <li key={`${item.path}:${item.digest}`}>
+                        <code>{item.path}</code>
+                        <span class="acp-muted">digest {shortDigest(item.digest)}{typeof item.size === 'number' ? ` · ${item.size}B` : ''}</span>
+                        {canPreview && (
+                            <button type="button" class="acp-link acp-frozen-preview" onClick={() => onPreviewArtifact!(ref)}>
+                                {text('在线预览', 'Preview')}
+                            </button>
+                        )}
+                        {safeUrl && (
+                            <a class="acp-frozen-link" href={safeUrl} target="_blank" rel="noopener noreferrer">
+                                {text('打开链接', 'Open link')}
+                            </a>
+                        )}
+                        {!canPreview && onOpenFile && previewablePaths.has(item.path) && (
+                            <button type="button" class="acp-link acp-frozen-preview" onClick={() => onOpenFile(item.path)}>
+                                {text('预览', 'Preview')}
+                            </button>
+                        )}
+                    </li>
+                );
+            })}
         </ul>
     );
 }
@@ -149,10 +168,11 @@ function CompanionSessions({ sessions }: { sessions?: Partial<Record<AcpCompanio
 }
 
 /** The step-by-step orchestration panel: progress bar, gate receipts, companion sessions, human actions. */
-export function StepOrchestrationPanel({ detail, onReload, onOpenFile }: {
+export function StepOrchestrationPanel({ detail, onReload, onOpenFile, onPreviewArtifact }: {
     detail: AcpTaskDetail;
     onReload: () => void | Promise<void>;
     onOpenFile?: (path: string) => void;
+    onPreviewArtifact?: (artifact: ArtifactRef) => void;
 }) {
     const orchestration = detail.stepOrchestration!;
     const steps = orchestration.steps;
@@ -257,7 +277,7 @@ export function StepOrchestrationPanel({ detail, onReload, onOpenFile }: {
                 <GateReceipts receipts={selected.gateReceipts} />
 
                 <h5>{text('冻结产物', 'Frozen artifacts')}</h5>
-                <FrozenArtifacts artifacts={selected.frozenArtifacts} onOpenFile={onOpenFile} previewablePaths={previewablePaths} />
+                <FrozenArtifacts artifacts={selected.frozenArtifacts} onOpenFile={onOpenFile} onPreviewArtifact={onPreviewArtifact} previewablePaths={previewablePaths} />
                 <p class="acp-muted">
                     {text('执行轮次', 'Attempts')} {selected.attemptCount} · {text('脚本打回', 'Script bounces')} {selected.scriptBounceCount}
                     {' '}· {text('复审退修', 'QA revisions')} {selected.qaRevisionCount} · {text('评分打回', 'Rubric bounces')} {selected.rubricBounceCount}
@@ -271,6 +291,12 @@ export function StepOrchestrationPanel({ detail, onReload, onOpenFile }: {
 
                 {selected.status === 'awaiting_approval' && (
                     <div class="acp-step-actions">
+                        {!selected.frozenArtifacts?.length && (
+                            <p class="acp-step-missing-material" role="status">
+                                {text('该步骤尚未提交可预览的审核产物或链接，建议先退修补充审核材料后再放行。',
+                                    'This step has no previewable review artifact or link yet; request changes to add review material before approving.')}
+                            </p>
+                        )}
                         <p class="acp-muted">
                             {text('候选版本', 'Candidate')} {selected.resultRevision ?? '—'} · {text('摘要', 'digest')} {shortDigest(selected.resultDigest)}
                         </p>

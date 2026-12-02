@@ -5,6 +5,9 @@ import { approvalsEmptyText, filterApprovalQueue } from './approvals-queue';
 import { buildResetSessionRequest, canResetBlockedSession } from './step-actions';
 import { approvalKey, readSeen, rememberSeen } from './approvals-sync';
 import { ProcessRequestPanel } from './ProcessRequests';
+import { LazyArtifactDrawer } from './lazy-panels';
+import { safeArtifactUrl } from './model';
+import type { ArtifactRef } from './Preview';
 import {
     approvalKindLabel,
     blockedReasonLabel,
@@ -15,7 +18,7 @@ import {
     proposalKindLabel as formatProposalKindLabel,
     stageFilterLabel,
 } from './glossary';
-import type { AcpApprovalItem, AcpApprovalKind, AcpApprovals, AcpTaskDetail } from './types';
+import type { AcpApprovalItem, AcpApprovalKind, AcpApprovals, AcpFrozenArtifact, AcpTaskDetail } from './types';
 import { date, ErrorState, errorText, language, stageLabel, text } from './ui';
 
 const kindLabel = (kind: AcpApprovalKind | 'all') => approvalKindLabel(kind, language);
@@ -27,6 +30,39 @@ function urgent(item: AcpApprovalItem, now: number): boolean {
     if (!item.deadlineAt) return false;
     const deadline = Date.parse(item.deadlineAt);
     return Number.isFinite(deadline) && deadline - now < 60_000;
+}
+
+/** The review material of one step gate, previewable right here in the approvals centre. */
+function ApprovalArtifacts({ artifacts, onPreview }: { artifacts?: AcpFrozenArtifact[]; onPreview: (artifact: ArtifactRef) => void }) {
+    if (!artifacts?.length) return null;
+    return (
+        <div class="acp-approval-artifacts">
+            <strong>{text('审核材料', 'Review material')}</strong>
+            <ul class="acp-frozen-list">
+                {artifacts.map(item => {
+                    const safeUrl = item.url ? safeArtifactUrl(item.url) : undefined;
+                    const validDigest = /^[a-f0-9]{64}$/.test(item.digest);
+                    const canPreview = Boolean(safeUrl) || validDigest;
+                    const ref: ArtifactRef = { path: item.path, url: item.url, mediaType: item.mediaType, sha256: item.digest };
+                    return (
+                        <li key={`${item.path}:${item.digest}`}>
+                            <code>{item.path}</code>
+                            {canPreview && (
+                                <button type="button" class="acp-link acp-frozen-preview" onClick={() => onPreview(ref)}>
+                                    {text('在线预览', 'Preview')}
+                                </button>
+                            )}
+                            {safeUrl && (
+                                <a class="acp-frozen-link" href={safeUrl} target="_blank" rel="noopener noreferrer">
+                                    {text('打开链接', 'Open link')}
+                                </a>
+                            )}
+                        </li>
+                    );
+                })}
+            </ul>
+        </div>
+    );
 }
 
 export function ApprovalsModule({
@@ -52,6 +88,7 @@ export function ApprovalsModule({
     const [busy, setBusy] = useState(false);
     const [detail, setDetail] = useState<AcpTaskDetail | null>(null);
     const [note, setNote] = useState('');
+    const [artifact, setArtifact] = useState<ArtifactRef | undefined>();
     const [confirmCancel, setConfirmCancel] = useState(false);
     const [shown, setShown] = useState(20);
     const [showDetail, setShowDetail] = useState(false);
@@ -347,6 +384,13 @@ export function ApprovalsModule({
                                     <p class="acp-muted">
                                         {text('第', 'Step')} {selected.stepGate.stepIndex}/{selected.stepGate.totalSteps} · {selected.stepGate.stepTitle}
                                     </p>
+                                    {selected.stepGate.mode === 'awaiting_approval' && !selected.stepGate.frozenArtifacts?.length && (
+                                        <p class="acp-step-missing-material" role="status">
+                                            {text('该步骤尚未提交可预览的审核产物或链接，建议先退修补充审核材料后再放行。',
+                                                'This step has no previewable review artifact or link yet; request changes to add review material before approving.')}
+                                        </p>
+                                    )}
+                                    <ApprovalArtifacts artifacts={selected.stepGate.frozenArtifacts} onPreview={setArtifact} />
                                     <div class="acp-gate-summary">
                                         <span>{gateStageLabel('script', language)}：{selected.stepGate.gateReceipts.script?.outcome ?? 'skipped'}</span>
                                         <span>{gateStageLabel('checklist', language)}：{selected.stepGate.gateReceipts.checklist?.outcome ?? 'skipped'}</span>
@@ -409,6 +453,9 @@ export function ApprovalsModule({
                         </section>
                     )}
                 </div>
+            )}
+            {artifact && selected && (
+                <LazyArtifactDrawer jobId={selected.jobId} artifact={artifact} onClose={() => setArtifact(undefined)} />
             )}
         </div>
     );
