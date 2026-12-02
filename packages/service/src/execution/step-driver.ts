@@ -54,7 +54,7 @@ export interface StepRoleTurnInput {
 }
 
 export interface StepRoleTurnResult {
-  status: 'completed' | 'session_lost' | 'failed';
+  status: 'completed' | 'pending' | 'session_lost' | 'failed';
   sessionId?: string;
   backendRunRef?: CompanionSessionRef['backendRunRef'];
   targetSnapshot?: CompanionSessionRef['targetSnapshot'];
@@ -105,6 +105,27 @@ export interface StepDriverAdapter {
 
 const BUILTIN_CHECKS = new Set(['required_artifacts']);
 const HASH_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * The single safe-URL normaliser shared by every artifact surface (the frozen-artifact schema, the gateway's
+ * `stepTurnArtifacts` and this driver's `frozenArtifactsFromReceipts`). It only ever returns a canonical
+ * `http:`/`https:` `href`:
+ *
+ *  - rejects a non-string or one longer than 2048 chars (no oversized payloads),
+ *  - rejects any ASCII control character (NUL..US and DEL) — those can smuggle header/CRLF tricks,
+ *  - rejects embedded credentials (userinfo `username`/`password`),
+ *  - rejects every non-`http(s)` scheme (`javascript:`, `data:`, `file:`, ...),
+ *  - returns `parsed.href` so the stored value is the normalised form, never the raw input.
+ */
+export function normalizeSafeHttpUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length > 2048) return undefined;
+  if (/[\u0000-\u001F\u007F]/.test(value)) return undefined;
+  let parsed: URL;
+  try { parsed = new URL(value); } catch { return undefined; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  if (parsed.username || parsed.password) return undefined;
+  return parsed.href;
+}
 
 /**
  * The default deterministic script gate: verifies required artifacts exist, are regular, non-empty and
@@ -616,14 +637,86 @@ function isResetSession(job: LedgerJobView, role: CompanionSessionRole): boolean
   return Boolean(slot) && !slot!.sessionId && (slot!.resetCount ?? 0) > 0;
 }
 
-/** The executor attempt that already ran for this step attempt index (gateway-driven initial turn). */
-function completedExecutorTurn(job: LedgerJobView, step: StepRecord): LedgerAttempt | undefined {
-  const attempts = (job.attempts ?? []).filter(attempt =>
+/**
+ * The newest USABLE attempt a companion role already ran for this step attempt index. "Usable" means it is
+ * either still running (in-flight), completed, or terminally failed — never a `prepared` / `not_started`
+ * placeholder. This is the async-turn replacement for the old `completedExecutorTurn`: it serves the
+ * `executor`, `checker` and `evaluator` slots alike, and a restart simply re-reads the ledger.
+ *
+ * Rollback-epoch guard (`step.rolled_back`): rolling back increments (or resets) the step's `attemptCount`,
+ * so a pre-rollback attempt can carry the same `stepAttemptIndex` as the fresh round. Any attempt created
+ * before the latest `step.rolled_back` event that reset this step (i.e. whose target step is this step or an
+ * earlier one) belongs to the previous epoch and must never be consumed as this round's result.
+ */
+function latestStepRoleAttempt(job: LedgerJobView, step: StepRecord, role: CompanionSessionRole, rollbackEpochMs = 0): LedgerAttempt | undefined {
+  const isRunning = (attempt: LedgerAttempt): boolean =>
+    job.inFlightAttemptIds.includes(attempt.attemptId)
+    || (attempt.submissionStatus === 'accepted' && ['submitted', 'working', 'input_required'].includes(attempt.executionStatus));
+  const isUsable = (attempt: LedgerAttempt): boolean =>
+    isRunning(attempt) || attempt.executionStatus === 'completed' || ['failed', 'canceled', 'rejected'].includes(attempt.executionStatus);
+  const matches = (job.attempts ?? []).filter(attempt =>
     attempt.stepId === step.stepId
-    && attempt.sessionRole === 'executor'
-    && attempt.executionStatus === 'completed'
-    && (attempt.stepAttemptIndex ?? 1) === step.attemptCount);
-  return attempts.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))[0];
+    && attempt.sessionRole === role
+    && (attempt.stepAttemptIndex ?? 1) === step.attemptCount
+    // Only exclude an attempt created strictly before the rollback epoch; an equal millisecond is kept so a
+    // Step 1 initial `submit` whose `createdAt` ties `step.startedAt` is never mistaken for a stale attempt.
+    && (rollbackEpochMs === 0 || !attempt.createdAt || Date.parse(attempt.createdAt) >= rollbackEpochMs));
+  return matches.filter(isUsable).sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))[0];
+}
+
+/**
+ * The latest rollback epoch (epoch ms) that reset `step`: the `observedAt` of the most recent
+ * `step.rolled_back` audit event that targets this step or an earlier one. A rollback to a later step
+ * leaves this step passed (never re-driven), so it does not reset it and is ignored here.
+ */
+function rollbackEpochMsFor(ledger: JobLedger, origin: string, job: LedgerJobView, step: StepRecord): number {
+  let events;
+  try { events = ledger.events(origin, job.jobId); } catch { return 0; }
+  const steps = job.steps ?? [];
+  const stepIndex = steps.findIndex(item => item.stepId === step.stepId);
+  let epoch = 0;
+  for (const event of events) {
+    if (event.type !== 'step.rolled_back') continue;
+    const data = event.data as { rolledBackTo?: unknown; stepId?: unknown } | undefined;
+    const target = typeof data?.rolledBackTo === 'string' ? data.rolledBackTo : (typeof data?.stepId === 'string' ? data.stepId : undefined);
+    if (!target) continue;
+    const targetIndex = steps.findIndex(item => item.stepId === target);
+    if (targetIndex < 0 || targetIndex > stepIndex) continue;
+    const at = Date.parse(event.observedAt);
+    if (Number.isFinite(at) && at > epoch) epoch = at;
+  }
+  return epoch;
+}
+
+/** Convert a stored attempt into a uniform turn result: pending / completed / session_lost / failed. */
+function turnResultFromAttempt(job: LedgerJobView, attempt: LedgerAttempt): StepRoleTurnResult {
+  const sessionId = attempt.backendRunRef?.sessionId ? String(attempt.backendRunRef.sessionId) : undefined;
+  const backendRunRef = attempt.backendRunRef;
+  const running = job.inFlightAttemptIds.includes(attempt.attemptId)
+    || (attempt.submissionStatus === 'accepted' && ['submitted', 'working', 'input_required'].includes(attempt.executionStatus));
+  if (running) {
+    return { status: 'pending', ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}) };
+  }
+  if (attempt.executionStatus === 'completed') {
+    const receipts = frozenArtifactsFromReceipts(attempt.result?.resultArtifacts, attempt.result?.artifactLinks);
+    return {
+      status: 'completed',
+      ...(sessionId ? { sessionId } : {}),
+      ...(backendRunRef ? { backendRunRef } : {}),
+      ...(attempt.result?.resultSummary !== undefined ? { outputText: attempt.result.resultSummary } : {}),
+      ...(attempt.result?.resultRevision ? { candidateRevision: attempt.result.resultRevision } : {}),
+      ...(attempt.result?.resultDigest ? { candidateDigest: attempt.result.resultDigest } : {}),
+      ...(receipts.length ? { artifacts: receipts } : {}),
+    };
+  }
+  // failed | canceled | rejected: fail closed. A session-ish error is a lost session; anything else is a hard
+  // failure. Either way the step blocks — an async failure is never retried in an endless dispatch loop.
+  const message = attempt.error?.message || attempt.result?.resultSummary || attempt.diagnostic
+    || `remote ${attempt.sessionRole ?? 'companion'} turn ${attempt.executionStatus}`;
+  if (/session|context|not found|lost|closed|expired/i.test(message)) {
+    return { status: 'session_lost', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}) };
+  }
+  return { status: 'failed', error: message, ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}) };
 }
 
 export function artifactsDigest(artifacts: readonly FrozenStepArtifact[] | undefined, fallback: string): string {
@@ -663,10 +756,6 @@ export function mergeFrozenArtifacts(base: readonly FrozenStepArtifact[], extra:
 
 /** Map a finished attempt's stored receipts back into frozen artifacts (restart-safe reconcile path). */
 function frozenArtifactsFromReceipts(resultArtifacts?: readonly unknown[], links?: readonly unknown[]): FrozenStepArtifact[] {
-  const safeUrl = (value: unknown): value is string => {
-    if (typeof value !== 'string') return false;
-    try { const parsed = new URL(value); return parsed.protocol === 'http:' || parsed.protocol === 'https:'; } catch { return false; }
-  };
   const out: FrozenStepArtifact[] = [];
   const seen = new Set<string>();
   for (const raw of resultArtifacts ?? []) {
@@ -676,18 +765,20 @@ function frozenArtifactsFromReceipts(resultArtifacts?: readonly unknown[], links
     const key = `${item.path}:${item.sha256}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const url = normalizeSafeHttpUrl(item.url);
     out.push({ path: item.path, digest: item.sha256,
       ...(typeof item.size === 'number' ? { size: item.size } : {}),
       ...(typeof item.mediaType === 'string' && item.mediaType ? { mediaType: item.mediaType } : {}),
-      ...(safeUrl(item.url) ? { url: item.url } : {}) });
+      ...(url ? { url } : {}) });
   }
   for (const raw of links ?? []) {
     const link = raw as { name?: unknown; url?: unknown; mediaType?: unknown; sha256?: unknown };
-    if (!safeUrl(link.url) || out.some(item => item.url === link.url)) continue;
+    const url = normalizeSafeHttpUrl(link.url);
+    if (!url || out.some(item => item.url === url)) continue;
     const digest = typeof link.sha256 === 'string' && /^[a-f0-9]{64}$/.test(link.sha256)
-      ? link.sha256 : createHash('sha256').update(link.url).digest('hex');
-    out.push({ path: typeof link.name === 'string' && link.name ? link.name : link.url, digest,
-      ...(typeof link.mediaType === 'string' && link.mediaType ? { mediaType: link.mediaType } : {}), url: link.url });
+      ? link.sha256 : createHash('sha256').update(url).digest('hex');
+    out.push({ path: typeof link.name === 'string' && link.name ? link.name : url, digest,
+      ...(typeof link.mediaType === 'string' && link.mediaType ? { mediaType: link.mediaType } : {}), url });
   }
   return out;
 }
@@ -752,8 +843,15 @@ async function doAdvance(
     const job = ledger.get(origin, jobId);
     const step = job.steps!.find(item => item.status === 'running') ?? job.steps!.find(item => item.status === 'checking');
     if (!step) return { driven: true, reason: 'stopped', ...(job.currentStepId ? { currentStepId: job.currentStepId } : {}), executionStatus: job.executionStatus };
-    if (step.status === 'running') await driveExecutorTurn(ledger, adapter, origin, jobId, step.stepId, options, feedback);
-    else await runGateFunnel(ledger, adapter, origin, jobId, step.stepId, options, feedback);
+    const outcome = step.status === 'running'
+      ? await driveExecutorTurn(ledger, adapter, origin, jobId, step.stepId, options, feedback)
+      : await runGateFunnel(ledger, adapter, origin, jobId, step.stepId, options, feedback);
+    // An async companion turn was dispatched and is still running: stop cleanly and let `reconcile()` observe
+    // its terminal state. The step keeps its `running` / `checking` status — never `blocked`, never re-driven.
+    if (outcome === 'waiting') {
+      const waiting = ledger.get(origin, jobId);
+      return { driven: true, reason: 'waiting-turn', ...(waiting.currentStepId ? { currentStepId: waiting.currentStepId } : {}), executionStatus: waiting.executionStatus };
+    }
   }
   throw new Error('advanceStepJob exceeded the maximum number of step iterations (possible loop)');
 }
@@ -766,25 +864,20 @@ async function driveExecutorTurn(
   stepId: string,
   options: AdvanceStepOptions,
   feedback: Map<string, string>,
-): Promise<void> {
+): Promise<'waiting' | undefined> {
   let ctx = resolveStepContext(ledger, origin, jobId, stepId);
   const { step, runtime, workflowStep } = ctx;
-  const existing = completedExecutorTurn(ctx.job, step);
+  // Consume an already-recorded executor attempt for THIS step attempt index first (initial `submit` turn or a
+  // finished async turn resumed after a restart); only dispatch when there is no usable attempt yet.
+  const rollbackEpoch = rollbackEpochMsFor(ledger, origin, ctx.job, step);
+  const existing = latestStepRoleAttempt(ctx.job, step, 'executor', rollbackEpoch);
   const resetSession = isResetSession(ctx.job, 'executor');
   // After a reset the new session must receive ALL prior passed artifacts (not only the injectArtifactsFrom subset).
   const injected = resetSession ? allPassedPriorArtifacts(ctx.job, stepId) : injectedArtifactsFor(ctx);
   const required = workflowStep?.requiredArtifacts;
   let turn: StepRoleTurnResult;
   if (existing) {
-    const receipts = frozenArtifactsFromReceipts(existing.result?.resultArtifacts, existing.result?.artifactLinks);
-    turn = {
-      status: 'completed',
-      ...(existing.backendRunRef?.sessionId ? { sessionId: String(existing.backendRunRef.sessionId) } : {}),
-      ...(existing.result?.resultSummary ? { outputText: existing.result.resultSummary } : {}),
-      ...(existing.result?.resultRevision ? { candidateRevision: existing.result.resultRevision } : {}),
-      ...(existing.result?.resultDigest ? { candidateDigest: existing.result.resultDigest } : {}),
-      ...(receipts.length ? { artifacts: receipts } : {}),
-    };
+    turn = turnResultFromAttempt(ctx.job, existing);
   } else {
     const isRework = step.attemptCount > 1 || (step.scriptBounceCount + step.qaRevisionCount + step.rubricBounceCount) > 0;
     const prompt = isRework
@@ -796,6 +889,13 @@ async function driveExecutorTurn(
     const sessionId = ctx.job.sessions?.executor?.sessionId;
     turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'executor', stepId, prompt,
       ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId, ...(resetSession ? { resetSession: true } : {}) });
+  }
+  if (turn.status === 'pending') {
+    // An async executor turn is still running: record its session and let `reconcile()` observe the terminal.
+    ledger.updateCompanionSession(origin, jobId, 'executor', { status: 'active',
+      ...(turn.sessionId ? { sessionId: turn.sessionId } : {}), ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}) });
+    await adapter.flush?.();
+    return 'waiting';
   }
   if (turn.status === 'session_lost') {
     ledger.updateCompanionSession(origin, jobId, 'executor', { status: 'lost' });
@@ -865,7 +965,7 @@ async function runGateFunnel(
   stepId: string,
   options: AdvanceStepOptions,
   feedback: Map<string, string>,
-): Promise<void> {
+): Promise<'waiting' | undefined> {
   const ctx = resolveStepContext(ledger, origin, jobId, stepId);
   const { step, runtime, workflowStep } = ctx;
   const stage = step.gateStage;
@@ -896,13 +996,26 @@ async function runGateFunnel(
     const sessionId = ctx.job.sessions?.checker?.sessionId;
     const checkerCfg = ctx.job.stepWorkflow?.sessions?.checker;
     const blind = checkerCfg?.blind ?? true;
-    const prompt = buildCheckerPrompt({ step, title: workflowStep?.title ?? step.title,
-      checklistRefs: step.gates.checklist?.checklistRefs ?? [], artifacts,
-      ...(step.resultRevision ? { summary: step.resultRevision } : {}),
-      blind, incremental: Boolean(sessionId) });
-    const turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'checker', stepId, prompt,
-      ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId,
-      blind, ...(checkerCfg?.routingProfile ? { routingProfile: checkerCfg.routingProfile } : {}), ...(resetSession ? { resetSession: true } : {}) });
+    const rollbackEpoch = rollbackEpochMsFor(ledger, origin, ctx.job, step);
+    const existing = latestStepRoleAttempt(ctx.job, step, 'checker', rollbackEpoch);
+    let turn: StepRoleTurnResult;
+    if (existing) {
+      turn = turnResultFromAttempt(ctx.job, existing);
+    } else {
+      const prompt = buildCheckerPrompt({ step, title: workflowStep?.title ?? step.title,
+        checklistRefs: step.gates.checklist?.checklistRefs ?? [], artifacts,
+        ...(step.resultRevision ? { summary: step.resultRevision } : {}),
+        blind, incremental: Boolean(sessionId) });
+      turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'checker', stepId, prompt,
+        ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId,
+        blind, ...(checkerCfg?.routingProfile ? { routingProfile: checkerCfg.routingProfile } : {}), ...(resetSession ? { resetSession: true } : {}) });
+    }
+    if (turn.status === 'pending') {
+      ledger.updateCompanionSession(origin, jobId, 'checker', { status: 'active',
+        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}), ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}) });
+      await adapter.flush?.();
+      return 'waiting';
+    }
     if (turn.status === 'session_lost') {
       ledger.updateCompanionSession(origin, jobId, 'checker', { status: 'lost' });
       ledger.transitionJobStep(origin, jobId, stepId, { type: 'session_lost', role: 'checker', ...(turn.error ? { detail: turn.error } : {}) });
@@ -937,12 +1050,25 @@ async function runGateFunnel(
     const sessionId = ctx.job.sessions?.evaluator?.sessionId;
     const evaluatorCfg = ctx.job.stepWorkflow?.sessions?.evaluator;
     const dimensions = step.gates.rubric?.dimensions ?? [];
-    const prompt = buildEvaluatorPrompt({ step, title: workflowStep?.title ?? step.title,
-      ...(evaluatorCfg?.rubricPath ? { rubricPath: evaluatorCfg.rubricPath } : {}), dimensions, artifacts,
-      ...(step.gates.rubric?.threshold !== undefined ? { threshold: step.gates.rubric.threshold } : {}) });
-    const turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'evaluator', stepId, prompt,
-      ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId,
-      ...(evaluatorCfg?.routingProfile ? { routingProfile: evaluatorCfg.routingProfile } : {}), ...(resetSession ? { resetSession: true } : {}) });
+    const rollbackEpoch = rollbackEpochMsFor(ledger, origin, ctx.job, step);
+    const existing = latestStepRoleAttempt(ctx.job, step, 'evaluator', rollbackEpoch);
+    let turn: StepRoleTurnResult;
+    if (existing) {
+      turn = turnResultFromAttempt(ctx.job, existing);
+    } else {
+      const prompt = buildEvaluatorPrompt({ step, title: workflowStep?.title ?? step.title,
+        ...(evaluatorCfg?.rubricPath ? { rubricPath: evaluatorCfg.rubricPath } : {}), dimensions, artifacts,
+        ...(step.gates.rubric?.threshold !== undefined ? { threshold: step.gates.rubric.threshold } : {}) });
+      turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'evaluator', stepId, prompt,
+        ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId,
+        ...(evaluatorCfg?.routingProfile ? { routingProfile: evaluatorCfg.routingProfile } : {}), ...(resetSession ? { resetSession: true } : {}) });
+    }
+    if (turn.status === 'pending') {
+      ledger.updateCompanionSession(origin, jobId, 'evaluator', { status: 'active',
+        ...(turn.sessionId ? { sessionId: turn.sessionId } : {}), ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}) });
+      await adapter.flush?.();
+      return 'waiting';
+    }
     if (turn.status === 'session_lost') {
       ledger.updateCompanionSession(origin, jobId, 'evaluator', { status: 'lost' });
       // In observe mode the pure machine downgrades this to a non-blocking warning; in block mode it blocks.

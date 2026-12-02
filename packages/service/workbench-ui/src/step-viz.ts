@@ -254,3 +254,28 @@ export function collectPreviewableArtifactPaths(detail: Pick<AcpTaskDetail, 'art
     }
     return paths;
 }
+
+/**
+ * Whether one frozen artifact can actually be previewed: a legal 64-hex `digest` (the secure artifact route
+ * resolves it) OR a safe absolute `http(s)` `url`. Shared by the step panel and the approvals centre so the
+ * "no previewable review artifact yet" warning is decided by the SAME rule the preview button uses.
+ */
+export function isPreviewableArtifact(artifact: { digest?: string; url?: string } | undefined | null): boolean {
+    if (!artifact) return false;
+    const validDigest = typeof artifact.digest === 'string' && /^[a-f0-9]{64}$/.test(artifact.digest);
+    let safeUrl: string | undefined;
+    if (typeof artifact.url === 'string' && artifact.url) {
+        // Same rule as `model.safeArtifactUrl` (kept inline so this pure helper never drags the DOM-only
+        // `model.ts` into the NodeNext service typecheck): absolute http(s), no embedded credentials.
+        try {
+            const parsed = new URL(artifact.url);
+            safeUrl = ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password ? parsed.href : undefined;
+        } catch { safeUrl = undefined; }
+    }
+    return Boolean(validDigest || safeUrl);
+}
+
+/** True when at least one frozen artifact is previewable (see {@link isPreviewableArtifact}). */
+export function hasPreviewableArtifact(artifacts: readonly { digest?: string; url?: string }[] | undefined): boolean {
+    return Array.isArray(artifacts) && artifacts.some(item => isPreviewableArtifact(item));
+}

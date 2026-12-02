@@ -16,7 +16,7 @@ import test from 'node:test';
 import { Task } from '@a2a-js/sdk';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import {
-  advanceStepJob, prepareStepWorkflow, buildStepDispatchPrompt, buildCheckerPrompt, artifactsDigest,
+  advanceStepJob, prepareStepWorkflow, buildStepDispatchPrompt, buildCheckerPrompt, artifactsDigest, normalizeSafeHttpUrl,
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
 } from '../src/execution/step-driver.js';
 import { projectApprovals } from '../src/execution/approvals-view.js';
@@ -1199,5 +1199,320 @@ test('artifact url schema + render/digest: safe https url accepted, javascript/f
   const plainDigest = artifactsDigest([{ ...base }], 'fallback');
   assert.equal(artifactsDigest([{ ...base }], 'fallback'), plainDigest, 'digest is deterministic');
   assert.notEqual(artifactsDigest([{ ...base, url: 'https://example.com/a' }], 'fallback'), plainDigest, 'url is folded into the digest');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 11. P0 async companion turns: non-blocking dispatch + reconcile-driven continuation.
+//     A fake remote parks every companion turn at WORKING; the driver must return `pending`
+//     immediately, register the companion task in `state.jobs`, and let each later reconcile observe
+//     progress with NO duplicate `sendMessage` until the remote reaches a terminal state.
+// ---------------------------------------------------------------------------------------------
+
+interface FakeTurn { text?: string; artifacts?: unknown[] }
+
+/** A controllable fake remote: `sendMessage` parks a task at WORKING; `getTask` returns the stored task
+ *  which a test advances to completed / failed / input_required. */
+function fakeRemote() {
+  const tasks = new Map<string, Task>();
+  const sent: Array<{ request: any; id: string }> = [];
+  let n = 0;
+  const build = (id: string, state: string, opts: FakeTurn = {}): Task => Task.fromJSON({
+    id, contextId: `ctx-${id}`,
+    status: { state, ...(opts.text ? { message: { messageId: `msg-${id}`, role: 'ROLE_AGENT', parts: [{ text: opts.text }] } } : {}) },
+    artifacts: [],
+    metadata: { '1agents': { sessionId: `sess-${id}`, ...(opts.artifacts ? { result: { artifacts: opts.artifacts } } : {}) } },
+  });
+  const client = {
+    sendMessage: async (request: any): Promise<Task> => {
+      n += 1;
+      const id = `task-${n}`;
+      sent.push({ request, id });
+      const task = build(id, 'TASK_STATE_WORKING');
+      tasks.set(id, task);
+      return task;
+    },
+    getTask: async (request: any): Promise<Task> => {
+      const task = tasks.get(request.id);
+      if (!task) throw new Error(`fake remote: unknown task ${request.id}`);
+      return task;
+    },
+  };
+  return {
+    client, sent,
+    count: () => sent.length,
+    taskIdAt: (index: number) => sent[index]?.id,
+    advance: (id: string, state: string, opts: FakeTurn = {}) => { tasks.set(id, build(id, state, opts)); },
+    meta: (index: number) => (sent[index]?.request?.metadata?.['1agents'] ?? {}) as Record<string, unknown>,
+  };
+}
+
+/** Step 2 auto-passes script, blind-checks (checker slot = magpie/gpt-5) then waits for a human gate. */
+const twoStepAsyncWorkflow = (): StepWorkflow => ({
+  schemaVersion: 2,
+  sessions: { checker: { provider: 'magpie', model: 'gpt-5', blind: true } },
+  steps: [
+    { id: 'step1', title: '第一步', gates: { humanGate: false } },
+    { id: 'step2', title: '第二步', dependsOn: ['step1'],
+      gates: { script: { checks: [] }, checklist: { checklistRefs: ['C1'] }, humanGate: true } },
+  ],
+});
+
+/** Step 2 auto-passes script then waits for a human gate (no checker — the restart/failure cases stay simple). */
+const twoStepHumanWorkflow = (): StepWorkflow => ({
+  schemaVersion: 2,
+  steps: [
+    { id: 'step1', title: '第一步', gates: { humanGate: false } },
+    { id: 'step2', title: '第二步', dependsOn: ['step1'], gates: { script: { checks: [] }, humanGate: true } },
+  ],
+});
+
+/** Boot a gateway on `root` with a `fixture` remote whose client is the test's fake (probe disabled). */
+async function startAsyncGateway(root: string, remote: ReturnType<typeof fakeRemote>) {
+  const config: A2AGatewayConfig = { stateDirectory: join(root, 'state'), port: 0,
+    remotes: {}, pollIntervalMs: 60_000, storageBackend: 'json' };
+  const host = await serveA2AGateway(config, { report: false });
+  await new Promise<void>(done => setImmediate(done));
+  (host.gateway as any).probeTarget = async () => {};
+  host.gateway.config.remotes.fixture = { url: 'http://127.0.0.1:1', token: 'fixture-a2a-token' };
+  host.gateway.targets.ensureLegacyRemotes();
+  (host.gateway.targets as any).health.clear();
+  (host.gateway as any).client = async () => remote.client;
+  // The gateway constructor fires one eager reconcile() with the REAL client (a refusal for this fake
+  // remote), which arms a long refresh backoff. Drain it and clear the backoff so the test's explicit
+  // reconcile() actually polls the fake's getTask.
+  try { await (host.gateway as any).reconciling; } catch { /* eager reconcile best-effort */ }
+  (host.gateway as any).refreshBackoff?.clear?.();
+  for (const job of (host.gateway as any).state.jobs) job.stale = false;
+  return host;
+}
+
+const wrapperJobOf = (gateway: any, jobId: string, taskId: string) =>
+  gateway.state.jobs.find((job: any) => job.ledgerJobId === jobId && job.taskId === taskId);
+
+test('P0 async loop: step2 executor + checker dispatch non-blocking, never re-dispatch while WORKING, and resume script → checker → awaiting_approval', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'p3-async-'));
+  const remote = fakeRemote();
+  const host = await startAsyncGateway(root, remote);
+  t.after(async () => { try { await host.close(); } catch { /* closed */ } rmSync(root, { recursive: true, force: true }); });
+  const gateway: any = host.gateway;
+  const { jobId } = seedRemoteStepJob(gateway.ledger, twoStepAsyncWorkflow(), tmpdir());
+
+  // Step 1 executor turn is async (WORKING) → returns pending, step1 keeps running.
+  await gateway.reconcile();
+  assert.equal(stepOf(gateway.ledger, jobId, 'step1').status, 'running', 'step1 stays running while its executor turn is pending');
+  assert.equal(remote.count(), 1);
+
+  // Complete step 1 → same reconcile consumes it, passes step1, dispatches step2 executor.
+  remote.advance(remote.taskIdAt(0)!, 'TASK_STATE_COMPLETED', { text: 'step1 done' });
+  await gateway.reconcile();
+  assert.equal(stepOf(gateway.ledger, jobId, 'step1').status, 'passed');
+  assert.equal(stepOf(gateway.ledger, jobId, 'step2').status, 'running', 'step2 is dispatched and stays running (never blocked)');
+  assert.equal(remote.count(), 2, 'exactly one step2 executor dispatch');
+  const step2TaskId = remote.taskIdAt(1)!;
+  assert.ok(wrapperJobOf(gateway, jobId, step2TaskId), 'the step2 companion task is registered in state.jobs (a2a_jobs)');
+
+  // Still WORKING / INPUT_REQUIRED across reconciles: NO duplicate dispatch.
+  await gateway.reconcile();
+  assert.equal(remote.count(), 2, 'no redispatch while WORKING');
+  remote.advance(step2TaskId, 'TASK_STATE_INPUT_REQUIRED');
+  await gateway.reconcile();
+  assert.equal(remote.count(), 2, 'no redispatch while INPUT_REQUIRED (mid-turn process approval)');
+
+  // Complete the step2 executor → consume → script gate passes → async checker dispatch (checking + pending).
+  remote.advance(step2TaskId, 'TASK_STATE_COMPLETED', { text: 'step2 done',
+    artifacts: [{ path: 'video/avatar.mp4', sha256: 'a'.repeat(64), url: 'https://EXAMPLE.com/avatar' }] });
+  await gateway.reconcile();
+  const checking = stepOf(gateway.ledger, jobId, 'step2');
+  assert.equal(checking.status, 'checking', 'step2 is checking at the checklist gate');
+  assert.equal(checking.gateStage, 'checklist');
+  assert.equal(remote.count(), 3, 'the checker turn is dispatched asynchronously');
+  const checkerMeta = remote.meta(2);
+  assert.equal(checkerMeta.provider, 'magpie', 'blind review uses the checker-slot provider (异模型)');
+  assert.equal(checkerMeta.model, 'gpt-5');
+  assert.equal(checkerMeta.sandboxMode, 'read-only', 'a blind checker is sandboxed read-only');
+  assert.equal(checking.frozenArtifacts?.find(item => item.path === 'video/avatar.mp4')?.url, 'https://example.com/avatar',
+    'S5: the executor receipt URL is stored normalised (frozenArtifactsFromReceipts)');
+
+  // Complete the checker with PASS → next reconcile advances the human gate; no new dispatch.
+  const checkerTaskId = remote.taskIdAt(2)!;
+  remote.advance(checkerTaskId, 'TASK_STATE_COMPLETED', { text: '## VERDICT: PASS' });
+  await gateway.reconcile();
+  assert.equal(stepOf(gateway.ledger, jobId, 'step2').status, 'awaiting_approval');
+  assert.equal(remote.count(), 3, 'completing the checker dispatches nothing new');
+  const view = gateway.ledger.get(ORIGIN, jobId);
+  assert.equal(view.sessions?.checker?.sessionId, `sess-${checkerTaskId}`, 'the checker slot adopts the async sessionId');
+  const checkerAttempt = view.attempts.find((a: any) => a.sessionRole === 'checker' && a.stepId === 'step2')!;
+  assert.equal(checkerAttempt.routing?.selected.model, 'gpt-5', 'the checker attempt records the blind-review model route');
+});
+
+test('P0 restart recovery: a WORKING step2 companion task resumes across a gateway restart with zero duplicate dispatch', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'p3-restart-'));
+  const remote = fakeRemote();
+  let host = await startAsyncGateway(root, remote);
+  const gateway0: any = host.gateway;
+  const { jobId } = seedRemoteStepJob(gateway0.ledger, twoStepHumanWorkflow(), tmpdir());
+
+  await gateway0.reconcile();
+  remote.advance(remote.taskIdAt(0)!, 'TASK_STATE_COMPLETED', { text: 'step1 done' });
+  await gateway0.reconcile();
+  const step2TaskId = remote.taskIdAt(1)!;
+  assert.equal(stepOf(gateway0.ledger, jobId, 'step2').status, 'running');
+  assert.equal(remote.count(), 2);
+
+  // Graceful shutdown persists the JSON wrapper/ledger state to the same stateDirectory.
+  await host.close();
+
+  // Remote finishes while the gateway is down; boot a NEW gateway on the same state directory.
+  remote.advance(step2TaskId, 'TASK_STATE_COMPLETED', { text: 'step2 done' });
+  host = await startAsyncGateway(root, remote);
+  const gateway: any = host.gateway;
+  t.after(async () => { try { await host.close(); } catch { /* closed */ } rmSync(root, { recursive: true, force: true }); });
+
+  await gateway.reconcile();
+  assert.equal(stepOf(gateway.ledger, jobId, 'step2').status, 'awaiting_approval', 'the funnel resumes after a restart');
+  assert.equal(remote.count(), 2, 'the step2 executor turn is never re-dispatched after a restart');
+  const execAttempts = gateway.ledger.get(ORIGIN, jobId).attempts.filter((a: any) => a.stepId === 'step2' && a.sessionRole === 'executor');
+  assert.equal(execAttempts.length, 1, 'exactly one step2 executor attempt survives the restart');
+});
+
+test('P0 async failure fail-closed: a companion turn ending TASK_STATE_FAILED blocks the step and stops re-dispatch', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'p3-fail-'));
+  const remote = fakeRemote();
+  const host = await startAsyncGateway(root, remote);
+  t.after(async () => { try { await host.close(); } catch { /* closed */ } rmSync(root, { recursive: true, force: true }); });
+  const gateway: any = host.gateway;
+  const { jobId } = seedRemoteStepJob(gateway.ledger, twoStepHumanWorkflow(), tmpdir());
+
+  await gateway.reconcile();
+  remote.advance(remote.taskIdAt(0)!, 'TASK_STATE_COMPLETED', { text: 'step1 done' });
+  await gateway.reconcile();
+  const step2TaskId = remote.taskIdAt(1)!;
+  assert.equal(remote.count(), 2);
+
+  remote.advance(step2TaskId, 'TASK_STATE_FAILED', { text: 'simulated executor failure' });
+  await gateway.reconcile();
+  assert.equal(stepOf(gateway.ledger, jobId, 'step2').status, 'blocked', 'a failed async turn fail-closes the step');
+  const afterBlock = remote.count();
+  await gateway.reconcile();
+  await gateway.reconcile();
+  assert.equal(remote.count(), afterBlock, 'a blocked step is never re-dispatched');
+});
+
+test('rollback epoch: a pre-rollback step2 attempt at the same attemptCount is never consumed after rollback', async () => {
+  const ledger = jsonLedger();
+  const wf: StepWorkflow = { schemaVersion: 2, steps: [
+    { id: 's1', title: '第一步', gates: { humanGate: false } },
+    { id: 's2', title: '第二步', dependsOn: ['s1'], gates: { humanGate: false } },
+  ] };
+  const { jobId } = seedJob(ledger, wf);
+  // Pass s1 (no gates) directly → s2 unlocks as running, attemptCount 1.
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'submit' });
+  assert.equal(stepOf(ledger, jobId, 's2').status, 'running');
+  assert.equal(stepOf(ledger, jobId, 's2').attemptCount, 1);
+
+  // Fabricate a COMPLETED s2 executor attempt for attemptCount 1 — this is the pre-rollback epoch result.
+  const old = ledger.prepare({ originSessionId: ORIGIN, jobId, targetSnapshot: { targetId: 'legacy:host' }, operation: 'step_turn',
+    input: {}, stepId: 's2', sessionRole: 'executor', stepAttemptIndex: 1 });
+  ledger.markDispatching(old.attempt.attemptId);
+  ledger.accept(old.attempt.attemptId, { provider: 'a2a', remote: 'x', taskId: 'old-s2' }, { executionStatus: 'completed', resultSummary: 'OLD-STEP2-RESULT' });
+  // Guarantee the rollback audit event lands strictly after the old attempt's createdAt.
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  // Roll the job back to s1 (person only) — resets s2 to locked / attemptCount 0 and emits step.rolled_back.
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'rollback_to_step', decidedBy: { kind: 'person', id: 'local-owner' } });
+  assert.equal(stepOf(ledger, jobId, 's1').status, 'running');
+  assert.equal(stepOf(ledger, jobId, 's2').status, 'locked');
+  assert.equal(stepOf(ledger, jobId, 's2').attemptCount, 0);
+
+  // Re-drive: s1 passes again, s2 unlocks at attemptCount 1. The stale completed attempt shares that index,
+  // so ONLY the rollback-epoch guard can keep it from being consumed — a fresh executor turn must run.
+  let s2ExecutorTurns = 0;
+  const adapter: StepDriverAdapter = {
+    async runRoleTurn(input: StepRoleTurnInput): Promise<StepRoleTurnResult> {
+      if (input.role === 'executor' && input.stepId === 's2') s2ExecutorTurns += 1;
+      return { status: 'completed', sessionId: `${input.role}-fresh`, outputText: input.role === 'executor' ? 'NEW-STEP2-RESULT' : 'pass' };
+    },
+    async runScriptGate(): Promise<StepScriptGateResult> { return { passed: true, artifacts: [] }; },
+  };
+  await advanceStepJob(ledger, adapter, ORIGIN, jobId);
+
+  assert.equal(stepOf(ledger, jobId, 's2').status, 'passed');
+  assert.equal(s2ExecutorTurns, 1, 'a fresh step2 executor turn was dispatched, not the stale pre-rollback one');
+});
+
+test('P1 baseInput: a step_turn keeps the initial submit provider/model/agentPreset; S5 stores the normalised href', async (t) => {
+  const gateway = await remoteFixture(t);
+  const sent: any[] = [];
+  let n = 0;
+  (gateway as any).client = async () => ({
+    sendMessage: async (request: any) => {
+      sent.push(request); n += 1;
+      return Task.fromJSON({ id: `t-${n}`, contextId: 'ctx', status: { state: 'TASK_STATE_COMPLETED' }, artifacts: [],
+        metadata: { '1agents': { sessionId: 'sess-x', result: { artifacts: [{ path: 'a.md', sha256: 'a'.repeat(64), url: 'https://EXAMPLE.com/a' }] } } } });
+    },
+    getTask: async () => Task.fromJSON({ id: 'unused', contextId: 'ctx', status: { state: 'TASK_STATE_COMPLETED' } }),
+  });
+  const cwd = tmpdir();
+  const plan = prepareStepWorkflow({ stepWorkflow: { schemaVersion: 2, steps: [{ id: 's1', title: '步一', gates: { humanGate: true } }] } });
+  const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:fixture' },
+    input: { cwd, provider: 'group', model: 'deepseek-v4.1', agentPreset: 'standard' },
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
+    stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
+  const jobId = prepared.job.jobId;
+  // Simulate a prior `step_turn` turn that overwrote currentAttemptId WITHOUT the original route fields.
+  gateway.ledger.prepare({ originSessionId: ORIGIN, jobId, targetSnapshot: { targetId: 'legacy:fixture' }, operation: 'step_turn',
+    input: { cwd, prompt: 'previous step turn' }, stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
+
+  const result = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId, role: 'executor', stepId: 's1', prompt: '继续', targetId: 'legacy:fixture' });
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  const meta = sent.at(-1).metadata['1agents'];
+  assert.equal(meta.provider, 'group', 'P1: the step turn keeps the submit attempt provider, not currentAttemptId');
+  assert.equal(meta.model, 'deepseek-v4.1');
+  const view = gateway.ledger.get(ORIGIN, jobId);
+  const turnAttempt = view.attempts.find((a: any) => a.operation === 'step_turn' && a.routing?.selected)!;
+  assert.equal((turnAttempt.input as any).model, 'deepseek-v4.1', 'the resolved pair is recorded on the attempt input');
+  assert.equal(turnAttempt.routing?.selected.model, 'deepseek-v4.1', 'the resolved pair is recorded on the accepted routing');
+  // S5: stepTurnArtifacts stores the normalised href.
+  assert.equal(result.artifacts?.[0]?.url, 'https://example.com/a');
+});
+
+test('S4 half-configured companion slot fails closed before ledger.prepare (zero orphan attempt, no dispatch)', async (t) => {
+  const gateway = await remoteFixture(t);
+  let sends = 0;
+  (gateway as any).client = async () => ({
+    sendMessage: async () => { sends += 1; throw new Error('must not dispatch a half-configured slot'); },
+    getTask: async () => { throw new Error('unused'); },
+  });
+  const cwd = tmpdir();
+
+  for (const partial of [{ provider: 'magpie' }, { model: 'gpt-5' }] as const) {
+    const plan = prepareStepWorkflow({ stepWorkflow: { schemaVersion: 2, sessions: { checker: partial },
+      steps: [{ id: 's1', title: '步一', gates: { humanGate: false } }] } });
+    const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:fixture' }, input: { cwd },
+      stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
+      stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
+    const before = gateway.ledger.get(ORIGIN, prepared.job.jobId).attempts.length;
+    const res = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: prepared.job.jobId, role: 'checker', stepId: 's1', prompt: 'x', targetId: 'legacy:fixture' });
+    assert.equal(res.status, 'failed', `half slot ${JSON.stringify(partial)} is refused`);
+    assert.match(res.error, /provider and model together/);
+    assert.equal(gateway.ledger.get(ORIGIN, prepared.job.jobId).attempts.length, before, 'no orphan attempt is created');
+  }
+  assert.equal(sends, 0, 'a half-configured slot never dispatches');
+});
+
+test('S5 normalizeSafeHttpUrl + frozenArtifactSchema: reject control chars / userinfo / oversize, store normalised href', () => {
+  assert.equal(normalizeSafeHttpUrl('https://example.com/a'), 'https://example.com/a');
+  assert.equal(normalizeSafeHttpUrl('https://EXAMPLE.com/a/../b'), 'https://example.com/b', 'host is lowercased and path resolved');
+  assert.equal(normalizeSafeHttpUrl('http://x'), 'http://x/');
+  for (const bad of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,hi',
+    'https://user:pass@example.com/x', 'https://example.com/a\u0001b', `https://example.com/${'a'.repeat(3000)}`]) {
+    assert.equal(normalizeSafeHttpUrl(bad), undefined, `rejected: ${bad.slice(0, 24)}`);
+  }
+  const base = { path: 'a', digest: 'd'.repeat(64) };
+  assert.equal(frozenArtifactSchema.safeParse({ ...base, url: 'https://user:pass@example.com/x' }).success, false);
+  assert.equal(frozenArtifactSchema.safeParse({ ...base, url: 'https://example.com/a\u0001b' }).success, false);
+  assert.equal(frozenArtifactSchema.safeParse({ ...base, url: `https://example.com/${'a'.repeat(3000)}` }).success, false);
+  const parsed = frozenArtifactSchema.parse({ ...base, url: 'https://EXAMPLE.com/a/../b' });
+  assert.equal(parsed.url, 'https://example.com/b', 'the schema stores the normalised href');
 });
 
