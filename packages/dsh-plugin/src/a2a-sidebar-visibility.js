@@ -1,14 +1,15 @@
 /**
  * Client-side shared A2A task store and reversible sidebar visibility controller.
  *
- * Isolates the sidebar hiding mechanism into a thin, reversible wrapper around `ctx.sessions.list`
- * so A2A execution stays on ordinary DSH sessions (`sessionController`) without modifying
- * server-side `SessionHeader.origin` or DSH host code.
+ * Isolates the sidebar hiding mechanism into a thin, reversible browser-side projection on
+ * `ctx.sessions.list` so A2A execution stays on ordinary DSH sessions (`sessionController`)
+ * without modifying server-side `SessionHeader.origin` or DSH host code.
  *
- * Aggregates known A2A child sessions from BOTH `/workbench/ui/api/dsh/sessions` (in-process A2A
- * host) AND `/workbench/ui/api/tasks?limit=200` (`items[].backendSessionId`), so DSH Desktop
- * sharing `~/.dsh` with a separate `dsh web` A2A host (e.g. `:3466`) still recognizes, hides,
- * locally opens, and breadcrumbs every A2A child session.
+ * When DSH's `createSnapshotStore` exposes `.update` / `.set` (real DSH 0.2.2-rc.5+), we sync
+ * the immutable projection through the store itself (tracking original fields in `markedByUs`
+ * for 100% clean restore on toggle-off / dispose) so even core plugins like
+ * `dsh-client-ui-workspace` that subscribed BEFORE our plugin loaded re-render immediately.
+ * When `.update` / `.set` are absent, falls back cleanly to wrapping `getSnapshot` / `subscribe`.
  */
 import { classifyTaskStatus } from './a2a-subagent-model.js';
 
@@ -16,6 +17,8 @@ export const HIDE_A2A_STORAGE_KEY = '1agents.dsh.hideA2ASessions';
 
 const ACTIVE_POLL_MS = 6_000;
 const IDLE_POLL_MS = 15_000;
+const TASKS_PAGE_SIZE = 200;
+const MAX_TASKS_PAGES = 5;
 
 function readInitialEnabled(storage) {
   try {
@@ -76,11 +79,6 @@ function parseTimestamp(iso) {
  * Create a shared A2A task/lineage store and reversible sidebar visibility controller
  * bound to a DSH client context.
  *
- * When `enabled` is true, known local A2A child sessions present in `ctx.sessions.list`
- * are projected with `origin: 'subagent'` (and `parentId` when known) solely in the
- * browser's snapshot, so DSH's workspace tree hides them cleanly (along with group counts
- * and search) while keeping the underlying session ordinary.
- *
  * @param {any} ctx - DSH client plugin context.
  * @param {{ fetchImpl?: typeof fetch; storage?: Storage; pollMs?: number }} [options]
  */
@@ -108,31 +106,146 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   let pollIntervalMs = 0;
   let refreshSeq = 0;
   let active = false;
+  let syncingStore = false;
 
   const uiListeners = new Set();
   /** Map from subscriber listener -> underlying store unsubscribe fn for complete HMR teardown. */
   const listListeners = new Map();
+  /** Original metadata for sessions whose in-memory store entry we projected, for exact restore. */
+  const markedByUs = new Map();
 
   let patchedList;
   let origGetSnapshot;
   let origSubscribe;
+  let origUpdate;
+  let origSet;
   let origRawUnsub;
   let hadOwnGetSnapshot = false;
   let hadOwnSubscribe = false;
   let supported = false;
+  let directStoreSync = false;
   let cachedRaw;
   let cachedVersion = -1;
   let cachedResult;
   let lastHiddenCount = 0;
 
-  const readRawSnapshot = () => {
+  const readStoreSnapshot = () => {
     if (origGetSnapshot && patchedList) {
       try { return origGetSnapshot.call(patchedList); } catch { return undefined; }
     }
     try { return ctx?.sessions?.list?.getSnapshot?.(); } catch { return undefined; }
   };
 
+  /**
+   * Build the next immutable `SessionListState` for direct store sync (`origUpdate` / `origSet`).
+   * Only touches ordinary sessions in `sessionIds` (never overwrites real native subagents),
+   * and restores every entry in `markedByUs` when hiding is turned off or disposed.
+   */
+  const applyProjectionToState = state => {
+    if (!state || typeof state !== 'object' || !state.byId || typeof state.byId !== 'object') {
+      return { state, changed: false, hiddenCount: 0 };
+    }
+    const byId = state.byId;
+    let nextById;
+    let hiddenCount = 0;
+
+    if (active && enabled && sessionIds.size > 0) {
+      for (const [id, orig] of [...markedByUs.entries()]) {
+        if (sessionIds.has(id)) continue;
+        markedByUs.delete(id);
+        const entry = byId[id];
+        if (!entry) continue;
+        if (!nextById) nextById = { ...byId };
+        const restored = { ...entry };
+        if (orig.hadOrigin) restored.origin = orig.origin; else delete restored.origin;
+        if (orig.hadParentId) restored.parentId = orig.parentId; else delete restored.parentId;
+        nextById[id] = restored;
+      }
+      for (const id of sessionIds) {
+        const entry = byId[id];
+        if (!entry) continue;
+        const alreadyMarked = markedByUs.has(id);
+        if (!alreadyMarked && entry.origin === 'subagent') continue;
+        if (!alreadyMarked) {
+          markedByUs.set(id, {
+            hadOrigin: Object.prototype.hasOwnProperty.call(entry, 'origin'),
+            origin: entry.origin,
+            hadParentId: Object.prototype.hasOwnProperty.call(entry, 'parentId'),
+            parentId: entry.parentId,
+          });
+        }
+        hiddenCount += 1;
+        const orig = markedByUs.get(id);
+        const desiredParent = orig?.hadParentId && orig.parentId
+          ? orig.parentId
+          : parentBySessionId.get(id);
+        const needsOrigin = entry.origin !== 'subagent';
+        const needsParent = Boolean(desiredParent && entry.parentId !== desiredParent);
+        if (needsOrigin || needsParent) {
+          if (!nextById) nextById = { ...byId };
+          nextById[id] = {
+            ...entry,
+            origin: 'subagent',
+            ...(desiredParent ? { parentId: desiredParent } : {}),
+          };
+        }
+      }
+    } else if (markedByUs.size > 0) {
+      for (const [id, orig] of [...markedByUs.entries()]) {
+        markedByUs.delete(id);
+        const entry = byId[id];
+        if (!entry) continue;
+        if (!nextById) nextById = { ...byId };
+        const restored = { ...entry };
+        if (orig.hadOrigin) restored.origin = orig.origin; else delete restored.origin;
+        if (orig.hadParentId) restored.parentId = orig.parentId; else delete restored.parentId;
+        nextById[id] = restored;
+      }
+    }
+
+    if (!nextById) return { state, changed: false, hiddenCount };
+    return { state: { ...state, byId: nextById }, changed: true, hiddenCount };
+  };
+
+  /**
+   * Synchronize projected `origin: 'subagent'` / `parentId` directly into DSH's in-memory
+   * `createSnapshotStore`, synchronously waking every pre-existing subscriber (such as
+   * `WorkspaceBrowser` mounted before this plugin applied).
+   */
+  const syncHostStore = () => {
+    if (!directStoreSync || !patchedList || syncingStore) return false;
+    syncingStore = true;
+    let mutated = false;
+    try {
+      if (typeof origUpdate === 'function') {
+        origUpdate.call(patchedList, prev => {
+          const result = applyProjectionToState(prev);
+          lastHiddenCount = result.hiddenCount;
+          if (result.changed) {
+            mutated = true;
+            return result.state;
+          }
+          return prev;
+        });
+      } else if (typeof origSet === 'function' && typeof origGetSnapshot === 'function') {
+        const prev = origGetSnapshot.call(patchedList);
+        const result = applyProjectionToState(prev);
+        lastHiddenCount = result.hiddenCount;
+        if (result.changed) {
+          mutated = true;
+          origSet.call(patchedList, result.state);
+        }
+      }
+    } catch { /* Ignore detached store update errors. */ }
+    finally {
+      syncingStore = false;
+    }
+    return mutated;
+  };
+
+  /** Fallback derived snapshot projection when the store does not expose `.update` / `.set`. */
   const computeSnapshot = raw => {
+    if (directStoreSync) return raw;
     if (!raw || typeof raw !== 'object' || !raw.byId || typeof raw.byId !== 'object') {
       lastHiddenCount = 0;
       return raw;
@@ -166,11 +279,9 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   const nudgeHostStore = () => {
     const refreshProjections = ctx?.sessions?.refreshProjections;
     if (typeof refreshProjections !== 'function') return;
-    const raw = readRawSnapshot();
+    const raw = readStoreSnapshot();
     const byId = raw?.byId;
     if (!byId || typeof byId !== 'object') return;
-    // Nudge one relevant existing session so any pre-existing `origSubscribe` listener
-    // (such as WorkspaceBrowser mounted before plugin apply) re-reads our patched snapshot.
     let targetId;
     for (const id of sessionIds) {
       if (byId[id]) { targetId = id; break; }
@@ -193,14 +304,17 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
 
   const notifyAll = (shouldNudge = false) => {
     version += 1;
-    // Recompute hiddenCount immediately when list is readable so UI badges stay fresh.
-    if (origGetSnapshot && patchedList) {
-      try { computeSnapshot(origGetSnapshot.call(patchedList)); } catch { /* Ignore detached store reads. */ }
+    if (directStoreSync) {
+      syncHostStore();
+    } else {
+      if (origGetSnapshot && patchedList) {
+        try { computeSnapshot(origGetSnapshot.call(patchedList)); } catch { /* Ignore detached store reads. */ }
+      }
+      for (const listener of [...listListeners.keys()]) {
+        try { listener(); } catch { /* Listener failure must not break other subscribers. */ }
+      }
+      if (shouldNudge) nudgeHostStore();
     }
-    for (const listener of [...listListeners.keys()]) {
-      try { listener(); } catch { /* Listener failure must not break other subscribers. */ }
-    }
-    if (shouldNudge) nudgeHostStore();
     emitUi();
   };
 
@@ -269,35 +383,51 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       supported = false;
       return;
     }
+    const canDirectSync = typeof list.update === 'function' || typeof list.set === 'function';
     const getDesc = Object.getOwnPropertyDescriptor(list, 'getSnapshot');
     const subDesc = Object.getOwnPropertyDescriptor(list, 'subscribe');
-    if ((getDesc && !getDesc.writable && !getDesc.configurable) || (subDesc && !subDesc.writable && !subDesc.configurable)) {
+    const canWrapProps = !(getDesc && !getDesc.writable && !getDesc.configurable)
+      && !(subDesc && !subDesc.writable && !subDesc.configurable);
+    if (!canDirectSync && !canWrapProps) {
       supported = false;
       return;
     }
     try {
-      hadOwnGetSnapshot = Object.prototype.hasOwnProperty.call(list, 'getSnapshot');
-      hadOwnSubscribe = Object.prototype.hasOwnProperty.call(list, 'subscribe');
+      patchedList = list;
       origGetSnapshot = list.getSnapshot;
       origSubscribe = list.subscribe;
-      patchedList = list;
-      list.getSnapshot = () => computeSnapshot(origGetSnapshot.call(list));
-      list.subscribe = listener => {
-        const unsub = origSubscribe.call(list, listener);
-        listListeners.set(listener, typeof unsub === 'function' ? unsub : undefined);
-        return () => {
-          const savedUnsub = listListeners.get(listener);
-          listListeners.delete(listener);
-          if (typeof savedUnsub === 'function') savedUnsub();
+      origUpdate = typeof list.update === 'function' ? list.update : undefined;
+      origSet = typeof list.set === 'function' ? list.set : undefined;
+      directStoreSync = canDirectSync;
+
+      if (!directStoreSync && canWrapProps) {
+        hadOwnGetSnapshot = Object.prototype.hasOwnProperty.call(list, 'getSnapshot');
+        hadOwnSubscribe = Object.prototype.hasOwnProperty.call(list, 'subscribe');
+        list.getSnapshot = () => computeSnapshot(origGetSnapshot.call(list));
+        list.subscribe = listener => {
+          const unsub = origSubscribe.call(list, listener);
+          listListeners.set(listener, typeof unsub === 'function' ? unsub : undefined);
+          return () => {
+            const savedUnsub = listListeners.get(listener);
+            listListeners.delete(listener);
+            if (typeof savedUnsub === 'function') savedUnsub();
+          };
         };
-      };
-      // Observe host session-list hydration so hiddenCount / localSessionCount badges update
-      // as soon as DSH finishes loading `raw.byId` even if our poll finished earlier.
+      }
+
+      // Observe host session-list updates (e.g. `ClientSessions.projectList()`):
+      // - In direct-sync mode, re-apply our reversible projection whenever DSH pushes fresh rows.
+      // - In wrapper mode, update UI badges when `raw.byId` hydrates.
       const rawUnsub = origSubscribe.call(list, () => {
-        if (disposed || !active) return;
+        if (disposed || !active || syncingStore) return;
         const prevHidden = lastHiddenCount;
-        try { computeSnapshot(origGetSnapshot.call(list)); } catch { return; }
-        if (lastHiddenCount !== prevHidden) emitUi();
+        if (directStoreSync) {
+          const changed = syncHostStore();
+          if (changed || lastHiddenCount !== prevHidden) emitUi();
+        } else {
+          try { computeSnapshot(origGetSnapshot.call(list)); } catch { return; }
+          if (lastHiddenCount !== prevHidden) emitUi();
+        }
       });
       origRawUnsub = typeof rawUnsub === 'function' ? rawUnsub : undefined;
       supported = true;
@@ -308,8 +438,11 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       origRawUnsub = undefined;
       origGetSnapshot = undefined;
       origSubscribe = undefined;
+      origUpdate = undefined;
+      origSet = undefined;
       hadOwnGetSnapshot = false;
       hadOwnSubscribe = false;
+      directStoreSync = false;
       patchedList = undefined;
       supported = false;
     }
@@ -317,23 +450,34 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
 
   const uninstallPatch = () => {
     if (!patchedList) return;
+    if (directStoreSync) {
+      // Ensure every session we marked is cleanly restored before releasing the store.
+      active = false;
+      syncHostStore();
+    }
     if (typeof origRawUnsub === 'function') {
       try { origRawUnsub(); } catch { /* Ignore teardown unsubscribe errors. */ }
     }
     origRawUnsub = undefined;
-    try {
-      if (hadOwnGetSnapshot) patchedList.getSnapshot = origGetSnapshot;
-      else delete patchedList.getSnapshot;
-      if (hadOwnSubscribe) patchedList.subscribe = origSubscribe;
-      else delete patchedList.subscribe;
-    } catch { /* Ignore teardown restore errors on frozen objects. */ }
+    if (!directStoreSync) {
+      try {
+        if (hadOwnGetSnapshot) patchedList.getSnapshot = origGetSnapshot;
+        else delete patchedList.getSnapshot;
+        if (hadOwnSubscribe) patchedList.subscribe = origSubscribe;
+        else delete patchedList.subscribe;
+      } catch { /* Ignore teardown restore errors on frozen objects. */ }
+    }
     const entries = [...listListeners.entries()];
     listListeners.clear();
+    markedByUs.clear();
     patchedList = undefined;
     origGetSnapshot = undefined;
     origSubscribe = undefined;
+    origUpdate = undefined;
+    origSet = undefined;
     hadOwnGetSnapshot = false;
     hadOwnSubscribe = false;
+    directStoreSync = false;
     supported = false;
     cachedRaw = undefined;
     cachedResult = undefined;
@@ -342,6 +486,44 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       try { if (typeof unsub === 'function') unsub(); } catch { /* Ignore teardown unsubscribe errors. */ }
       try { listener(); } catch { /* Ignore post-unmount listener errors. */ }
     }
+  };
+
+  const fetchAllTasks = async signal => {
+    const safeJson = async url => {
+      try {
+        const response = await fetchImpl(url, { credentials: 'same-origin', signal });
+        if (!response || !response.ok) return null;
+        return await response.json();
+      } catch {
+        return null;
+      }
+    };
+    const first = await safeJson(`/workbench/ui/api/tasks?limit=${TASKS_PAGE_SIZE}`);
+    if (!first || !Array.isArray(first.items)) return null;
+    const collected = [...first.items];
+    const total = typeof first.total === 'number' && Number.isFinite(first.total) ? first.total : collected.length;
+    const cappedTotal = Math.min(total, TASKS_PAGE_SIZE * MAX_TASKS_PAGES);
+    if (cappedTotal > collected.length && !signal.aborted) {
+      const offsets = [];
+      for (let offset = TASKS_PAGE_SIZE; offset < cappedTotal; offset += TASKS_PAGE_SIZE) {
+        offsets.push(offset);
+      }
+      const extraPages = await Promise.all(
+        offsets.map(offset => safeJson(`/workbench/ui/api/tasks?limit=${TASKS_PAGE_SIZE}&offset=${offset}`)),
+      );
+      if (signal.aborted) return null;
+      const seen = new Set(collected.map(item => item?.jobId).filter(Boolean));
+      for (const page of extraPages) {
+        if (!page || !Array.isArray(page.items)) continue;
+        for (const item of page.items) {
+          if (!item || typeof item !== 'object') continue;
+          if (item.jobId && seen.has(item.jobId)) continue;
+          if (item.jobId) seen.add(item.jobId);
+          collected.push(item);
+        }
+      }
+    }
+    return collected;
   };
 
   const refresh = async () => {
@@ -365,9 +547,9 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     };
 
     try {
-      const [sessionsBody, tasksBody] = await Promise.all([
+      const [sessionsBody, allTaskItems] = await Promise.all([
         safeJson('/workbench/ui/api/dsh/sessions'),
-        safeJson('/workbench/ui/api/tasks?limit=200'),
+        fetchAllTasks(current.signal),
       ]);
       if (disposed || current.signal.aborted || seq !== refreshSeq) return;
 
@@ -390,8 +572,8 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
         }
       }
 
-      if (tasksBody && Array.isArray(tasksBody.items)) {
-        const nextTasks = tasksBody.items.filter(item => item && typeof item === 'object');
+      if (Array.isArray(allTaskItems)) {
+        const nextTasks = allTaskItems.filter(item => item && typeof item === 'object');
         const nextSig = tasksSignature(nextTasks);
         if (nextSig !== lastTasksSig) {
           tasks = nextTasks;
@@ -497,14 +679,14 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   const isLocalSession = sessionId => {
     if (typeof sessionId !== 'string' || !sessionId) return false;
     if (dshSessionIds.has(sessionId)) return true;
-    const raw = readRawSnapshot();
-    return Boolean(raw?.byId && raw.byId[sessionId]);
+    const snap = readStoreSnapshot();
+    return Boolean(snap?.byId && snap.byId[sessionId]);
   };
 
   const getSessionTitle = sessionId => {
     if (typeof sessionId !== 'string' || !sessionId) return '';
-    const raw = readRawSnapshot();
-    const summary = raw?.byId?.[sessionId];
+    const snap = readStoreSnapshot();
+    const summary = snap?.byId?.[sessionId];
     const displayTitle = summary?.displayTitle;
     if (typeof displayTitle === 'string' && displayTitle.trim()) return displayTitle.trim();
     const rawTitle = summary?.title;
@@ -515,17 +697,24 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   };
 
   const getSnapshot = () => {
-    const raw = readRawSnapshot();
+    const snap = readStoreSnapshot();
     let hiddenCount = lastHiddenCount;
     let localSessionCount = 0;
-    if (raw && raw.byId && typeof raw.byId === 'object') {
+    if (snap && snap.byId && typeof snap.byId === 'object') {
       for (const id of sessionIds) {
-        const entry = raw.byId[id];
-        if (entry && entry.origin !== 'subagent') localSessionCount += 1;
+        const entry = snap.byId[id];
+        if (!entry) continue;
+        if (markedByUs.has(id) || entry.origin !== 'subagent') localSessionCount += 1;
       }
-      if (supported && origGetSnapshot && patchedList) {
+      if (directStoreSync) {
+        let liveMarked = 0;
+        for (const id of markedByUs.keys()) {
+          if (snap.byId[id]) liveMarked += 1;
+        }
+        hiddenCount = active && enabled ? liveMarked : 0;
+      } else if (supported && origGetSnapshot && patchedList) {
         try {
-          computeSnapshot(raw);
+          computeSnapshot(snap);
           hiddenCount = lastHiddenCount;
         } catch { /* Ignore detached store reads. */ }
       } else {
@@ -569,8 +758,6 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     uiListeners.clear();
   };
 
-  // Install the pass-through subscribe wrapper immediately during plugin apply so
-  // React sidebar subscribers mounted before the async workbench probe resolves are captured.
   installPatch();
 
   return {
