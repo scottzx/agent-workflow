@@ -57,7 +57,7 @@ async function fixture(t: TestContext) {
   const url = await listen(server);
   host = await createA2AServer({ backend, capacity: testCapacity(root), publicUrl: url, stateDirectory: join(root, 'host'), token: 'test-token' });
   const stateDirectory = join(root, 'client');
-  const config: A2AGatewayConfig = { stateDirectory, port: 0, remotes: { local: { url, token: 'test-token' } }, pollIntervalMs: 60_000 };
+  const config: A2AGatewayConfig = { stateDirectory, port: 0, storageBackend: 'json', remotes: { local: { url, token: 'test-token' } }, pollIntervalMs: 60_000 };
   const gateways = new Set<RemoteAgentGateway>();
   t.after(async () => {
     for (const gateway of gateways) await gateway.close();

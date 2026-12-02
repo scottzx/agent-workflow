@@ -48,7 +48,7 @@ test('timestamp-only observations never persist and coalesced poll saves collaps
   const dir = mkdtempSync(path.join(tmpdir(), 'a2a-coalesce-'));
   try {
     const stateFile = path.join(dir, 'gateway.json');
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60000 }, { now: () => Date.now() });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, pollIntervalMs: 60000 }, { now: () => Date.now() });
     const internals = gateway as any;
     clearInterval(internals.timer);
     try {
@@ -191,7 +191,7 @@ test('coldRetentionDays defaults to 1 day and the gateway and ledger agree on "t
       ledgerJobId: undefined, task: { id: taskId, status: { state: 'TASK_STATE_COMPLETED' } }, checkedAt: when, closedAt: when });
     writeFileSync(stateFile, JSON.stringify({ version: 2, jobs: [gatewayJob('g-old', old), gatewayJob('g-new', recent)], notices: [], ledger }), 'utf8');
     // No coldRetentionDays given: the default must be one day.
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } } }, { now: () => now });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } } }, { now: () => now });
     try {
       assert.equal(gateway.config.coldRetentionDays, 1, 'default retention is one day');
       const archive = JSON.parse(readFileSync(archiveFile, 'utf8'));
@@ -230,7 +230,7 @@ test('M1: a brand-new clientRequestId submit never re-parses the cold archive; a
       ledgerJobs: plan.jobs, ledgerAttempts: plan.attempts, ledgerEvents: plan.events, ledgerRequests: plan.requests, filler,
     }), 'utf8');
 
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, coldRetentionDays: 365 }, { now: () => now });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, coldRetentionDays: 365 }, { now: () => now });
     try {
       // The upgrade path rebuilt the small index from the big archive and persisted it.
       assert.ok(existsSync(path.join(dir, 'gateway-archived-requests.json')), 'the small archived-request index is written');
@@ -261,7 +261,7 @@ test('M2: cancelExecution persists the cancellation record to disk before contac
   const dir = mkdtempSync(path.join(tmpdir(), 'a2a-cancel-flush-'));
   const stateFile = path.join(dir, 'gateway.json');
   try {
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
     const internals = gateway as any;
     clearInterval(internals.timer);
     try {
@@ -291,7 +291,7 @@ test('M2: cancelExecution persists the cancellation record to disk before contac
 test('M3: attachSubscriptions rolls memory back and rethrows when the write fails', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'a2a-sub-rollback-'));
   try {
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
     const internals = gateway as any;
     clearInterval(internals.timer);
     try {
@@ -316,7 +316,7 @@ test('S5: a coalesced save auto-flushes to disk within the save window with no m
   const dir = mkdtempSync(path.join(tmpdir(), 'a2a-autosave-'));
   const stateFile = path.join(dir, 'gateway.json');
   try {
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: {}, pollIntervalMs: 60_000 }, { now: () => Date.now() });
     const internals = gateway as any;
     clearInterval(internals.timer);
     try {
@@ -349,7 +349,7 @@ test('S4: an active cancellation protects the wrapper job through its ledgerJobI
       ledger: { version: 1, sourceId: 'src-s4', jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1,
         acceptances: {}, tickets: {}, handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [] },
     }), 'utf8');
-    const gateway = new RemoteAgentGateway({ stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
+    const gateway = new RemoteAgentGateway({ storageBackend: 'json', stateDirectory: dir, remotes: { 'test-remote': { url: 'http://127.0.0.1:3000', token: 'x' } }, coldRetentionDays: 7 }, { now: () => now });
     try {
       const hot = JSON.parse(readFileSync(stateFile, 'utf8'));
       assert.ok(hot.jobs.some((j: any) => j.taskId === 'task-old'), 'the wrapper job of an active cancellation stays hot');

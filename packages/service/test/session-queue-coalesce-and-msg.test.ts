@@ -218,7 +218,7 @@ test('merge budget is the exact formatted UTF-8 size, so long attribution fields
 
 function gatewayConfig(root: string): A2AGatewayConfig {
   return {
-    stateDirectory: root, port: 0, remotes: {}, pollIntervalMs: 60_000,
+    stateDirectory: root, port: 0, storageBackend: 'json', remotes: {}, pollIntervalMs: 60_000,
     sessionHosts: {
       'dsh-local': { kind: 'dsh', url: 'http://127.0.0.1:9', timeoutMs: 500 },
       'dsh-alt': { kind: 'dsh', url: 'http://127.0.0.1:9', timeoutMs: 500 },
