@@ -11,6 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Task } from '@a2a-js/sdk';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import {
   advanceStepJob, decideStepApproval, parseCheckerVerdict, parseEvaluatorScore, prepareStepWorkflow, recoverBlockedStep,
@@ -745,4 +746,78 @@ test('S5: two distinct JobLedger instances (same sourceId) do not share the adva
   await p1;
   assert.equal(l1.get(ORIGIN, jobId).executionStatus, 'completed');
   assert.equal(l2.get(ORIGIN, jobId).executionStatus, 'completed');
+});
+
+// =============================================================================================
+// Round 3 (CR PR #83 @ 09bcc305) — M6 (single terminal-notice outlet) + S-A (cancel sync) + S-B (webhook target).
+// =============================================================================================
+
+test('M6: a completing Step-1 wrapper never emits a second (completed) notice for a multi-step job', async (t) => {
+  const { gateway } = gatewayFixture(t);
+  await gateway.reconcile();
+  const anyGw = gateway as unknown as {
+    state: { jobs: Array<Record<string, unknown>>; notices: Array<{ notice: { noticeId: string; state: string }; target?: string }> };
+    fanoutSubscribers: (input: { event?: string; status?: string }) => void;
+    update: (job: unknown, task: Task) => void;
+    emitStepJobTerminalNoticeIfReady: (origin: string, jobId: string) => void;
+  };
+  const terminalFanouts: Array<{ event?: string; status?: string }> = [];
+  const original = anyGw.fanoutSubscribers.bind(gateway);
+  anyGw.fanoutSubscribers = (input) => { if ((input as { event?: string }).event === 'terminal') terminalFanouts.push(input as never); return original(input as never); };
+  const notices = () => anyGw.state.notices;
+
+  const dir = roleDir(t, { 'step1.md': 'S1', 'step2.md': 'S2' });
+  const wf: StepWorkflow = { schemaVersion: 2, steps: [
+    { id: 's1', title: 'S1', promptTemplate: 'prompts/step1.md', gates: { script: { checks: ['S1'] }, humanGate: false } },
+    { id: 's2', title: 'S2', dependsOn: ['s1'], promptTemplate: 'prompts/step2.md', gates: { script: { checks: ['S2'] }, humanGate: false } },
+  ] };
+  const { jobId, attemptId } = seedStepJob(gateway.ledger, wf, { roleDir: dir, cwd: dir });
+  gateway.ledger.markDispatching(attemptId); // the Step-1 wrapper turn is in flight (accept-able)
+  const taskJson = (state: string) => ({ id: 'task-m6', contextId: 'ctx-m6', status: { state, timestamp: new Date().toISOString() } });
+  // A still-WORKING Step-1 wrapper job, wired to the ledger job + a legacy webhook target (covers S-B).
+  const wrapper: Record<string, unknown> = { remote: 'host', originSessionId: ORIGIN, taskId: 'task-m6', contextId: 'ctx-m6', cwd: dir,
+    notificationTarget: 'hook-1', task: taskJson('TASK_STATE_WORKING'), checkedAt: new Date().toISOString(), ledgerJobId: jobId, attemptId };
+  anyGw.state.jobs.push(wrapper);
+
+  // Cancel the running step → the whole job folds to canceled, and the one terminal notice is emitted.
+  gateway.ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'cancel', note: '用户中止' });
+  anyGw.emitStepJobTerminalNoticeIfReady(ORIGIN, jobId);
+  assert.equal(notices().length, 1, 'exactly one terminal notice so far');
+  assert.equal(notices()[0]!.notice.state, 'TASK_STATE_CANCELED');
+  assert.equal(notices()[0]!.target, 'hook-1', 'S-B: legacy webhook target fallback is preserved');
+  assert.equal(terminalFanouts.filter(item => item.status === 'canceled').length, 1);
+
+  // The Step-1 wrapper task now completes → update() must NOT emit a contradictory completed notice/fan-out.
+  anyGw.update(wrapper, Task.fromJSON(taskJson('TASK_STATE_COMPLETED')));
+  assert.equal(notices().length, 1, 'the completing wrapper produced NO second notice');
+  assert.equal(notices()[0]!.notice.state, 'TASK_STATE_CANCELED');
+  assert.equal(terminalFanouts.filter(item => item.status === 'completed').length, 0, 'no completed terminal fan-out');
+  assert.equal(terminalFanouts.filter(item => item.status === 'canceled').length, 1);
+});
+
+test('S-A: execution_cancel on a multi-step job cancels the active step and reconcile stops driving', async (t) => {
+  const { gateway } = gatewayFixture(t);
+  await gateway.reconcile();
+  const dir = roleDir(t, { 'step1.md': 'S1', 'step2.md': 'S2' });
+  const wf: StepWorkflow = { schemaVersion: 2, steps: [
+    { id: 's1', title: 'S1', promptTemplate: 'prompts/step1.md', gates: { script: { checks: ['S1'] }, humanGate: false } },
+    { id: 's2', title: 'S2', dependsOn: ['s1'], promptTemplate: 'prompts/step2.md', gates: { script: { checks: ['S2'] }, humanGate: false } },
+  ] };
+  const { jobId } = seedStepJob(gateway.ledger, wf, { roleDir: dir, cwd: dir });
+  await gateway.invoke('execution_cancel', { originSessionId: ORIGIN, jobId });
+
+  const view = gateway.ledger.get(ORIGIN, jobId);
+  assert.equal(view.executionStatus, 'canceled');
+  assert.equal(view.steps![0]!.status, 'canceled', 'the active step is canceled with the job');
+  assert.ok(view.steps!.every(step => ['canceled', 'passed'].includes(step.status)));
+
+  // Further reconcile() must not dispatch a new turn for the canceled job.
+  let driven = 0;
+  (gateway as unknown as { stepAdapter: () => StepDriverAdapter }).stepAdapter = () => ({
+    runRoleTurn: async () => { driven += 1; return { status: 'failed', error: 'should not run' }; },
+    runScriptGate: async () => ({ passed: true, artifacts: [] }),
+    flush: () => {},
+  });
+  await gateway.reconcile();
+  assert.equal(driven, 0, 'reconcile does not advance a canceled multi-step job');
 });

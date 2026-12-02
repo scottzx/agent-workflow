@@ -1696,6 +1696,17 @@ export class RemoteAgentGateway {
     const job = this.ledger.get(origin, jobId), run = this.state.pptDeliveries.runs[job.currentAttemptId] as PptDeliveryRun | undefined;
     if (this.state.reportReviews?.[job.currentAttemptId] && cascade === false) throw new Error('Report cancellation must include its child task');
     if (run && cascade === false) throw new Error('PPT delivery cancellation must include its child tasks');
+    // Multi-step: cancel every still-active step so `reconcile()` never keeps driving the funnel, then emit the
+    // single integer-job canceled notice (the only terminal notice出口 for a multi-step job).
+    if (job.steps?.length) {
+      for (const step of job.steps) {
+        if (['running', 'checking', 'awaiting_approval', 'blocked', 'locked'].includes(step.status)) {
+          try { this.ledger.transitionJobStep(origin, jobId, step.stepId, { type: 'cancel', ...(reason ? { note: reason } : {}) }); }
+          catch { /* already terminal — leave it */ }
+        }
+      }
+      this.emitStepJobTerminalNoticeIfReady(origin, jobId);
+    }
     let record = this.state.executionCancellations![job.currentAttemptId];
     if (record && cascade === true && !record.cascade) { record.cascade = true; record.status = 'pending'; }
     if (!record) {
@@ -2436,13 +2447,17 @@ export class RemoteAgentGateway {
     try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
   }
   /** True when this wrapper job belongs to a multi-step ledger job that has not yet passed every step. */
+  /**
+   * True for ANY multi-step job (steps.length > 0), regardless of its folded status. This is the single guard
+   * that keeps a per-step wrapper `Job`'s `update()` / `notifyTaskSubscribers` from ever emitting a second
+   * notice (or `terminal` fan-out) for a multi-step job. The ONLY place a multi-step job's整单 terminal notice
+   * and terminal fan-out are produced is {@link emitStepJobTerminalNoticeIfReady}.
+   */
   private stepJobIncomplete(job: Job): boolean {
     if (!job.ledgerJobId) return false;
     try {
       const view = this.ledger.get(job.originSessionId, job.ledgerJobId);
-      if (!view.steps?.length) return false;
-      if (['completed', 'canceled', 'failed', 'rejected'].includes(view.executionStatus)) return false;
-      return !view.steps.every(step => step.status === 'passed' || step.status === 'canceled');
+      return Boolean(view.steps?.length);
     } catch { return false; }
   }
   /**
@@ -2473,7 +2488,10 @@ export class RemoteAgentGateway {
       ...(view.title ? { title: view.title } : {}),
       state: taskStateValue, result, createdAt: new Date().toISOString(),
     };
-    this.state.notices.push({ ...(this.sessions.hasBinding(originSessionId) ? { sessionDeliveryId: `a2a-notice:${noticeId}` } : {}), notice });
+    // Same delivery fallback as the single-step `update()` path: a bound owner gets a SessionDelivery id,
+    // otherwise fall back to the wrapper job's legacy webhook `notificationTarget`.
+    const ownerBound = this.sessions.hasBinding(originSessionId);
+    this.state.notices.push({ ...(ownerBound ? { sessionDeliveryId: `a2a-notice:${noticeId}` } : (raw?.notificationTarget ? { target: raw.notificationTarget } : {})), notice });
     this.save();
     if (this.sessions.healthy && this.sessions.hasBinding(originSessionId)) {
       try { this.sessions.enqueue({ originSessionId, messageId: `a2a-notice:${noticeId}`, notice: { form: 'notice', summary: formatNoticeSummary(notice) }, text: formatNotice(notice) }); }
