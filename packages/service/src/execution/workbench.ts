@@ -11,6 +11,7 @@ import { projectProcessRequest, type ProcessRequest } from './process-request.js
 import { describeTaskDevelopment, projectWorkbenchAgents, type AgentDraft, type AgentRelease, type AgentTaskRef, type ResidentAgentRef, type WorkbenchAgentRow } from './agent-registry.js';
 import type { Handoff, HandoffConvention, LegalNext } from './handoff.js';
 import { factSatisfied, type FactOperator } from './externals.js';
+import type { BlockedReason, CompanionSessionRole, GateStage, JobCompanionSessions, StepRecord, StepStatus } from './step-orchestration.js';
 
 export interface WorkbenchServiceInfo {
   kind: 'a2a' | 'gateway_workflow' | 'activepieces' | 'unknown';
@@ -45,6 +46,8 @@ export interface AcpTaskSummary {
   /** Current attempt's execution-host task and session identifiers, when recorded by the backend. */
   backendTaskId?: string;
   backendSessionId?: string;
+  /** Multi-step progress: 1-based current step, total, status and gate/block facts. Absent on single-step legacy jobs. */
+  stepProgress?: { currentIndex: number; total: number; currentStepId?: string; currentStepTitle?: string; currentStatus?: StepStatus; gateStage?: GateStage; blockedReason?: BlockedReason; blockedSessionRole?: CompanionSessionRole };
 }
 export interface TicketSummary {
   status: string; round: number; selfCheckDone: number; selfCheckTotal: number;
@@ -71,6 +74,8 @@ export interface AcpTaskDetail extends AcpTaskSummary {
   ticket?: Ticket;
   /** Micro-DAG node records from the task work directory's `run-state.json`, when that file is readable. */
   workflowRun?: { nodes: unknown[] };
+  /** Full multi-step orchestration state (steps, gate receipts, frozen artifacts, 3 companion sessions). Absent on single-step legacy jobs. */
+  stepOrchestration?: { currentStepId?: string; steps: StepRecord[]; sessions?: JobCompanionSessions };
 }
 export interface WorkbenchSource { ledger: LedgerState; runs: readonly PptDeliveryRun[]; reviews: readonly HumanReviewRequest[];
   reportRuns?: readonly ReportReviewRun[]; processRequests?: readonly ProcessRequest[]; actorId: string; allowedOrigins?: readonly string[]; now?: number }
@@ -257,6 +262,26 @@ function summarizeTicket(ticket: Ticket | undefined): TicketSummary | undefined 
   };
 }
 
+/** The next-step progress facts for a multi-step job, focused on the current active step (1-based index). */
+function stepProgressOf(job: LedgerJob): NonNullable<AcpTaskSummary['stepProgress']> {
+  const steps = job.steps!;
+  const total = steps.length;
+  let index = job.currentStepId ? steps.findIndex(step => step.stepId === job.currentStepId) : -1;
+  if (index < 0) index = steps.findIndex(step => ['running', 'checking', 'awaiting_approval', 'blocked'].includes(step.status));
+  if (index < 0) index = steps.findIndex(step => step.status !== 'passed' && step.status !== 'canceled');
+  if (index < 0) index = total - 1;
+  const current = steps[index]!;
+  return {
+    currentIndex: index + 1, total,
+    ...(current.stepId ? { currentStepId: current.stepId } : {}),
+    ...(current.title ? { currentStepTitle: current.title } : {}),
+    currentStatus: current.status,
+    ...(current.gateStage ? { gateStage: current.gateStage } : {}),
+    ...(current.blockedReason ? { blockedReason: current.blockedReason } : {}),
+    ...(current.blockedSessionRole ? { blockedSessionRole: current.blockedSessionRole } : {}),
+  };
+}
+
 /** `run-state.json` beside the ticket export. A missing, huge, or non-file path is omitted rather than failing the projection. */
 function workflowRunOf(ticket: Ticket | undefined): { nodes: unknown[] } | undefined {
   const exportPath = ticket?.exportPath;
@@ -307,7 +332,8 @@ function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: reado
     ...(job.executionStatus === 'failed' && !run && !job.parentJobRef && !job.unresolvedAttemptIds.length ? { canContinue: true } : {}),
     ...(job.executionStatus === 'completed' && !run && !job.parentJobRef && !acceptance && attempt?.result?.resultAvailable && attempt.result.resultRevision && attempt.result.resultDigest ? { canAccept: true } : {}),
     ...(job.initiatedBy ? { initiatedBy: job.initiatedBy } : {}), ...(ticketSummary ? { ticketSummary } : {}),
-    ...(backendTaskId ? { backendTaskId } : {}), ...(backendSessionId ? { backendSessionId } : {}) };
+    ...(backendTaskId ? { backendTaskId } : {}), ...(backendSessionId ? { backendSessionId } : {}),
+    ...(job.steps?.length ? { stepProgress: stepProgressOf(job) } : {}) };
 }
 function bubbleProcessWait(summaries: Map<string, AcpTaskSummary>, childrenByParent: Map<string, LedgerJob[]>): void {
   const tasks = [...summaries.values()];
@@ -511,7 +537,8 @@ function buildTaskDetail(job: LedgerJob, ctx: DetailContext): AcpTaskDetail {
         && latestReview(index.reviewsByJob.get(review.jobId) ?? [], ledger.jobs[review.jobId]!)?.reviewId === review.reviewId,
         ...(review.resume ? { resumeStatus: review.resume.status } : {}), ...(resumeError ? { resumeError: resumeError.slice('Human continuation deferred:'.length).trim() } : {}) };
     }),
-    events: [...(index.eventsByJob.get(job.jobId) ?? []).map(eventView), ...humanEvents].sort((a, b) => a.observedAt.localeCompare(b.observedAt)), dependencies, artifacts };
+    events: [...(index.eventsByJob.get(job.jobId) ?? []).map(eventView), ...humanEvents].sort((a, b) => a.observedAt.localeCompare(b.observedAt)), dependencies, artifacts,
+    ...(job.steps?.length ? { stepOrchestration: { ...(job.currentStepId ? { currentStepId: job.currentStepId } : {}), steps: structuredClone(job.steps), ...(job.sessions ? { sessions: structuredClone(job.sessions) } : {}) } } : {}) };
 }
 interface DetailContext { source: WorkbenchSource; ledger: LedgerState; actorId: string; now: number; index: WorkbenchIndex; summaries: Map<string, AcpTaskSummary>; visible: ReadonlySet<string> }
 /** Fill in a report-review task's own stage ladder on the already built detail(s). */

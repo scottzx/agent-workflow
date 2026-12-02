@@ -62,7 +62,8 @@ import {
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
   type ScriptCheckRunnerResult, type StepDecision, type StepRecovery,
 } from '../execution/step-driver.js';
-import type { StepDecider } from '../execution/step-orchestration.js';
+import { StepOrchestrationError, type StepDecider } from '../execution/step-orchestration.js';
+
 import { assertSafeRoleId, assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/index.js';
 import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
 import {
@@ -2503,6 +2504,35 @@ export class RemoteAgentGateway {
     } catch { /* subscriber fan-out must never break the terminal emission */ }
     this.flush();
   }
+  /**
+   * Emit a deterministic per-step `progress` subscriber event while a multi-step job is still active.
+   *
+   * Scope: ONLY step-level progress. The whole-job `terminal` event stays uniquely owned by
+   * {@link emitStepJobTerminalNoticeIfReady}; this method returns early for every terminal status so a
+   * completed/canceled/failed job never produces a progress fan-out. The `eventKey` embeds the step,
+   * status, gate stage and `jobVersion`, so a repeated reconcile at the same version de-duplicates at the
+   * subscriber queue while a genuine advance produces a fresh key.
+   */
+  private emitStepJobProgressIfActive(originSessionId: string, jobId: string): void {
+    let view: ReturnType<JobLedger['get']>;
+    try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
+    if (!view.steps?.length) return;
+    if (['completed', 'canceled', 'failed', 'rejected'].includes(view.executionStatus)) return;
+    const steps = view.steps, total = steps.length;
+    let index = view.currentStepId ? steps.findIndex(step => step.stepId === view.currentStepId) : -1;
+    if (index < 0) index = steps.findIndex(step => ['running', 'checking', 'awaiting_approval', 'blocked'].includes(step.status));
+    if (index < 0) index = 0;
+    const step = steps[index]!;
+    const stage = step.gateStage ?? 'none';
+    const eventKey = `step-progress:${jobId}:${step.stepId}:${step.status}:${stage}:${view.jobVersion}`;
+    const statusZh = ({ locked: '未解锁', running: '执行中', checking: '门阀检查中', awaiting_approval: '待人工放行', passed: '已通过', blocked: '阻塞待处理', canceled: '已中止' } as Record<string, string>)[step.status] ?? step.status;
+    const stageZh = step.gateStage ? `（${({ script: '脚本关口', checklist: '交叉复审', rubric: '评分评价' } as Record<string, string>)[step.gateStage]}）` : '';
+    const summary = `第 ${index + 1}/${total} 步 · ${step.title} · ${statusZh}${stageZh}`;
+    try {
+      this.fanoutSubscribers({ originSessionId, jobId, ...(view.caseId ? { caseId: view.caseId } : {}), ...(view.purpose ? { purpose: view.purpose } : {}),
+        targetId: view.targetId, event: 'progress', eventKey, status: view.executionStatus, ...(view.title ? { title: view.title } : {}), summary });
+    } catch { /* subscriber fan-out must never break the step transition */ }
+  }
   private jobRefreshKey(job: Job): string { return `${job.remote}:${job.taskId}`; }
   /** An explicit read (execution_get / remote_agent_get / remote_agent_message) clears a job's polling backoff. */
   private resetRefreshBackoff(job: Job): void { this.refreshBackoff.delete(this.jobRefreshKey(job)); }
@@ -2586,6 +2616,7 @@ export class RemoteAgentGateway {
               { status: 'active', sessionId: String(current.backendRunRef.sessionId), backendRunRef: current.backendRunRef });
           }
           await advanceStepJob(this.ledger, this.stepAdapter(), row.originSessionId, row.jobId);
+          this.emitStepJobProgressIfActive(row.originSessionId, row.jobId);
           this.emitStepJobTerminalNoticeIfReady(row.originSessionId, row.jobId);
         } catch (error) {
           console.error(`[a2a-gateway] step advance failed for job ${row.jobId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -2865,6 +2896,7 @@ export class RemoteAgentGateway {
         ...(input.resultRevision ? { resultRevision: input.resultRevision } : {}),
         ...(input.resultDigest ? { resultDigest: input.resultDigest } : {}),
         ...(input.note ? { note: input.note } : {}) } as StepDecision);
+      this.emitStepJobProgressIfActive(input.originSessionId, input.jobId);
       this.emitStepJobTerminalNoticeIfReady(input.originSessionId, input.jobId);
       this.flush();
       return this.ledgerView(input.originSessionId, input.jobId);
@@ -2880,6 +2912,7 @@ export class RemoteAgentGateway {
         ...(input.resultDigest ? { resultDigest: input.resultDigest } : {}),
         ...(input.frozenArtifacts ? { frozenArtifacts: input.frozenArtifacts } : {}),
         ...(input.note ? { note: input.note } : {}) } as StepRecovery);
+      this.emitStepJobProgressIfActive(input.originSessionId, input.jobId);
       this.emitStepJobTerminalNoticeIfReady(input.originSessionId, input.jobId);
       this.flush();
       return this.ledgerView(input.originSessionId, input.jobId);
@@ -3539,6 +3572,7 @@ export class RemoteAgentGateway {
         ...(parsed.resultRevision ? { resultRevision: parsed.resultRevision } : {}),
         ...(parsed.resultDigest ? { resultDigest: parsed.resultDigest } : {}),
         ...(parsed.note ? { note: parsed.note } : {}) });
+      this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
       this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
       this.flush();
       return this.workbenchTask(jobId);
@@ -3560,6 +3594,7 @@ export class RemoteAgentGateway {
         ...(parsed.resultDigest ? { resultDigest: parsed.resultDigest } : {}),
         ...(parsed.frozenArtifacts ? { frozenArtifacts: parsed.frozenArtifacts } : {}),
         ...(parsed.note ? { note: parsed.note } : {}) });
+      this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
       this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
       this.flush();
       return this.workbenchTask(jobId);
@@ -3572,6 +3607,7 @@ export class RemoteAgentGateway {
       const parsed = z.object({ note: z.string().trim().max(4000).optional() }).strict().parse(input ?? {});
       const reviewer = this.config.workbench!.reviewerId;
       await rollbackStepTo(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, { kind: 'person', id: reviewer, via }, parsed.note);
+      this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
       this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
       this.flush();
       return this.workbenchTask(jobId);
@@ -4003,7 +4039,8 @@ function authenticated(req: IncomingMessage, token: string): boolean {
 }
 /** Publishing, review decisions and handoff decisions are a person's acts, made on the workbench page. */
 const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench\/tasks\/[^/]+\/reviews\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/continue$/, /^\/workbench\/tasks\/[^/]+\/acceptance$/,
-  /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/];
+  /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
+  /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/];
 function relayedFromPage(req: IncomingMessage, secret: string | undefined): boolean {
   if (!secret) return false;
   const expected = Buffer.from(secret), supplied = Buffer.from(String(req.headers['x-workbench-page-relay'] ?? ''));
@@ -4316,6 +4353,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         const answer = /^\/process-requests\/([^/]+)\/answers$/.exec(rest);
         const one = /^\/process-requests\/([^/]+)$/.exec(rest);
         const proposal = /^\/ticket\/proposals\/([^/]+)$/.exec(rest);
+        const stepAction = /^\/steps\/([^/]+)\/(decide|recover|rollback)$/.exec(rest);
         try {
           if (rest === '' && req.method === 'GET') return reply(200, gateway.workbenchTask(jobId));
           if (rest === '/refresh' && req.method === 'POST') return reply(200, await gateway.refreshWorkbenchTask(jobId));
@@ -4367,7 +4405,16 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             return reply(200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), { ...(input as object), decidedBy: { kind: 'person' } }));
           }
           if (one && req.method === 'GET') return reply(200, gateway.processRequest(jobId, decodeURIComponent(one[1]!)));
-          if (rest === '' || rest === '/refresh' || rest === '/continue' || rest === '/acceptance' || review || answer || one || proposal || rest === '/process-requests') return json(res, 405, { error: 'Method not allowed' });
+          if (stepAction && req.method === 'POST') {
+            // Step-level human actions are page-only (PAGE_ONLY_ROUTES already admitted page or a verified
+            // pageRelaySecret). `via` records which channel really carried the person's decision.
+            const stepId = decodeURIComponent(stepAction[1]!), action = stepAction[2]!;
+            const payload = await body(req), via = page ? ('page' as const) : ('relay' as const);
+            if (action === 'decide') return reply(200, await gateway.decideWorkbenchStep(jobId, stepId, payload, via));
+            if (action === 'recover') return reply(200, await gateway.recoverWorkbenchStep(jobId, stepId, payload, via));
+            return reply(200, await gateway.rollbackWorkbenchStep(jobId, stepId, payload, via));
+          }
+          if (rest === '' || rest === '/refresh' || rest === '/continue' || rest === '/acceptance' || review || answer || one || proposal || stepAction || rest === '/process-requests') return json(res, 405, { error: 'Method not allowed' });
           return json(res, 404, { error: 'No workbench route' });
         } catch (error) {
           if (error instanceof HumanReviewError) return json(res, error.code === 'forbidden' ? 403 : 409, { error: error.code, message: error.message });
@@ -4376,6 +4423,12 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             return json(res, status, { error: error.code, message: error.message });
           }
           if (error instanceof TicketError) return json(res, error.code === 'forbidden' ? 403 : 409, { error: error.code === 'forbidden' ? 'forbidden' : 'conflict', message: error.message });
+          // A step transition that is illegal for the step's current state is a 409 conflict; an unknown
+          // step id is a 404. Neither is ever a bare 500.
+          if (error instanceof StepOrchestrationError) {
+            const notFound = /unknown step/i.test(error.message);
+            return json(res, notFound ? 404 : 409, { error: notFound ? 'not_found' : 'conflict', message: error.message });
+          }
           if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
           return json(res, 404, { error: error instanceof Error ? error.message : 'Task not found' });
         }

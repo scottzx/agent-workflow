@@ -62,6 +62,124 @@ export interface AcpTaskSummary {
     canAccept?: boolean;
     pendingHandoffId?: string;
     ticketSummary?: AcpTicketSummary;
+    /** Multi-step progress: 1-based current step, total, status and gate/block facts. Absent on single-step legacy jobs. */
+    stepProgress?: AcpStepProgress;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Step-by-step gated orchestration (Phase 3 workbench projection). All fields mirror the backend
+// `step-orchestration.ts` contracts; a single-step legacy task simply omits `stepProgress` /
+// `stepOrchestration`, so no existing view changes.
+// ---------------------------------------------------------------------------------------------
+export type AcpStepStatus = 'locked' | 'running' | 'checking' | 'awaiting_approval' | 'passed' | 'blocked' | 'canceled';
+export type AcpGateStage = 'script' | 'checklist' | 'rubric';
+export type AcpBlockedReason = 'bounce_limit_exceeded' | 'session_lost' | 'gate_error';
+export type AcpCompanionRole = 'executor' | 'checker' | 'evaluator';
+
+export interface AcpStepGateReceipt {
+    stage: AcpGateStage;
+    outcome: 'pass' | 'bounce' | 'skipped' | 'warning';
+    observedAt: string;
+    note?: string;
+}
+
+export interface AcpRubricWarning {
+    stage: 'rubric';
+    reason: 'bounce' | 'session_lost' | 'gate_error' | 'observe';
+    message: string;
+    observedAt: string;
+}
+
+export interface AcpHumanGateReceipt {
+    decidedBy: { kind: 'person' | 'coach' | 'application'; id?: string; agent?: string; sessionId?: string; via?: 'page' | 'relay' };
+    outcome: 'approved' | 'changes_requested' | 'takeover_passed';
+    observedAt: string;
+    note?: string;
+}
+
+export interface AcpStepGateReceipts {
+    script?: AcpStepGateReceipt;
+    checklist?: AcpStepGateReceipt;
+    rubric?: AcpStepGateReceipt;
+    rubricWarning?: AcpRubricWarning;
+    human?: AcpHumanGateReceipt;
+}
+
+export interface AcpFrozenArtifact {
+    path: string;
+    digest: string;
+    size: number;
+    mediaType?: string;
+}
+
+export interface AcpStepRecord {
+    stepId: string;
+    title: string;
+    dependsOn: string[];
+    submitMode: 'turn_end' | 'ticket_submit';
+    status: AcpStepStatus;
+    gateStage?: AcpGateStage;
+    attemptCount: number;
+    scriptBounceCount: number;
+    qaRevisionCount: number;
+    rubricBounceCount: number;
+    blockedReason?: AcpBlockedReason;
+    blockedSessionRole?: AcpCompanionRole;
+    blockedDetail?: string;
+    gateReceipts: AcpStepGateReceipts;
+    frozenArtifacts?: AcpFrozenArtifact[];
+    resultRevision?: string;
+    resultDigest?: string;
+    startedAt?: string;
+    passedAt?: string;
+    updatedAt: string;
+}
+
+export interface AcpCompanionSessionUsage {
+    inputTokens?: number;
+    outputTokens?: number;
+    elapsedMs?: number;
+    [key: string]: unknown;
+}
+
+export interface AcpCompanionSessionRef {
+    sessionId?: string;
+    status: 'idle' | 'active' | 'lost' | 'closed';
+    resetCount: number;
+    updatedAt?: string;
+    usage?: AcpCompanionSessionUsage;
+}
+
+export interface AcpStepOrchestration {
+    currentStepId?: string;
+    steps: AcpStepRecord[];
+    sessions?: Partial<Record<AcpCompanionRole, AcpCompanionSessionRef>>;
+}
+
+export interface AcpStepProgress {
+    currentIndex: number;
+    total: number;
+    currentStepId?: string;
+    currentStepTitle?: string;
+    currentStatus?: AcpStepStatus;
+    gateStage?: AcpGateStage;
+    blockedReason?: AcpBlockedReason;
+    blockedSessionRole?: AcpCompanionRole;
+}
+
+export interface AcpApprovalStepGate {
+    stepId: string;
+    stepTitle: string;
+    stepIndex: number;
+    totalSteps: number;
+    mode: 'awaiting_approval' | 'blocked';
+    blockedReason?: AcpBlockedReason;
+    blockedSessionRole?: AcpCompanionRole;
+    blockedDetail?: string;
+    resultRevision?: string;
+    resultDigest?: string;
+    gateReceipts: AcpStepGateReceipts;
+    frozenArtifacts?: AcpFrozenArtifact[];
 }
 
 export interface AcpBusinessAcceptance {
@@ -281,6 +399,8 @@ export interface AcpTaskDetail extends AcpTaskSummary {
     artifacts?: { revision: string; digest?: string; artifacts: unknown[] }[];
     ticket?: AcpTicket;
     workflowRun?: { nodes: AcpWorkflowNode[] };
+    /** Full multi-step orchestration state (steps, gate receipts, frozen artifacts, 3 companion sessions). Absent on single-step legacy jobs. */
+    stepOrchestration?: AcpStepOrchestration;
 }
 export interface AcpDecisionInput {
     action: AcpReviewAction;
@@ -521,7 +641,7 @@ export interface AcpWorkflowNode {
     inputDigest?: string;
 }
 
-export type AcpApprovalKind = 'process_request' | 'review' | 'handoff' | 'proposal';
+export type AcpApprovalKind = 'process_request' | 'step_gate' | 'review' | 'handoff' | 'proposal';
 
 export interface AcpApprovalItem {
     kind: AcpApprovalKind;
@@ -544,6 +664,8 @@ export interface AcpApprovalItem {
     text?: string;
     evidence?: string;
     processRequest?: AcpProcessRequest;
+    /** Present only on a `step_gate` item: the step-level facts needed to release or recover one step. */
+    stepGate?: AcpApprovalStepGate;
     handoff?: {
         handoffId: string;
         toTargetId: string;
@@ -557,6 +679,7 @@ export interface AcpApprovalItem {
 
 export interface AcpApprovalCounts {
     process_request: number;
+    step_gate: number;
     review: number;
     handoff: number;
     proposal: number;

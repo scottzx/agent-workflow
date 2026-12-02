@@ -4,6 +4,7 @@ import { acpTaskService, AcpTaskApiError } from './api';
 import type { AcpDecisionInput, AcpDshSession, AcpExecution, AcpReview, AcpReviewAction, AcpTaskDetail } from './types';
 import { acpTaskHash, executionLabels, latestReview } from './model';
 import { ProcessRequestPanel } from './ProcessRequests';
+import { StepOrchestrationPanel } from './StepOrchestrationPanel';
 import type { ArtifactRef } from './Preview';
 import {
     LazyArtifactDrawer as ArtifactDrawer,
@@ -737,6 +738,7 @@ function TaskOverview({
     const answer = current?.result?.resultSummary;
     return (
         <Fragment>
+            {!!detail.stepOrchestration?.steps?.length && <StepOrchestrationPanel detail={detail} onReload={onReload} />}
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status === 'pending')}
