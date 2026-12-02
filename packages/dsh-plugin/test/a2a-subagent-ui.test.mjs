@@ -179,6 +179,7 @@ function createDshSnapshotStore(initial, { includeSet = true } = {}) {
 /** Minimal DOM tree factory for testing `installViewOptionsToggle` + `MutationObserver` in node:test. */
 function createFakeDom() {
   const observers = [];
+  const dispatchedDocEvents = [];
   const makeEl = tag => {
     const attrs = new Map();
     const listeners = new Map();
@@ -188,6 +189,8 @@ function createFakeDom() {
       textContent: '',
       innerHTML: '',
       parentNode: null,
+      get parentElement() { return this.parentNode; },
+      get ownerDocument() { return doc; },
       children: [],
       get isConnected() {
         let cur = this;
@@ -205,14 +208,31 @@ function createFakeDom() {
         if (k === 'class') return this.className || attrs.get('class') || null;
         return attrs.has(k) ? attrs.get(k) : null;
       },
+      cloneNode(deep = false) {
+        const copy = makeEl(this.tagName);
+        copy.className = this.className;
+        copy.textContent = this.textContent;
+        copy.innerHTML = this.innerHTML;
+        for (const [k, v] of attrs.entries()) copy.setAttribute(k, v);
+        if (deep) {
+          for (const child of this.children) {
+            const childCopy = child.cloneNode(true);
+            childCopy.parentNode = copy;
+            copy.children.push(childCopy);
+          }
+        }
+        return copy;
+      },
       append(...nodes) {
         for (const child of nodes) {
           if (!child || typeof child !== 'object') continue;
           child.parentNode = this;
           this.children.push(child);
         }
-        for (const obs of observers) {
-          obs.callback([{ addedNodes: nodes }]);
+        if (this === doc.body) {
+          for (const obs of observers) {
+            obs.callback([{ addedNodes: nodes }]);
+          }
         }
       },
       remove() {
@@ -276,6 +296,7 @@ function createFakeDom() {
     getElementById: () => null,
     addEventListener: () => {},
     removeEventListener: () => {},
+    dispatchEvent: ev => { dispatchedDocEvents.push(ev); return true; },
   };
   class FakeMutationObserver {
     constructor(callback) { this.callback = callback; this.options = null; }
@@ -285,7 +306,7 @@ function createFakeDom() {
       if (idx >= 0) observers.splice(idx, 1);
     }
   }
-  return { document: doc, MutationObserver: FakeMutationObserver, makeEl, observers };
+  return { document: doc, MutationObserver: FakeMutationObserver, makeEl, observers, dispatchedDocEvents };
 }
 
 test('direct store sync wakes pre-existing WorkspaceBrowser subscriber, re-applies across server refreshes, paginates >200 tasks, and restores cleanly on toggle/dispose', async () => {
@@ -774,34 +795,112 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
   assert.ok(slots.has('conversation.session.header.lineage:oneagents-a2a-lineage'));
   assert.ok(commands.has('a2a-sessions'));
 
-  // 2. Simulate DSH opening its portaled "View options" (视图选项) menu -> plugin injects A2A toggle options inside it!
+  // 2. Simulate DSH 0.2.2-rc.5 opening its portaled "View options" (视图选项) menu ->
+  // plugin mounts inside `.viewport`, inherits exact native CSS module classes + check SVG,
+  // and dispatches Escape on selection to dismiss DSH's `<Menu>`.
   assert.equal(fakeDom.observers.length, 1);
   assert.equal(fakeDom.observers[0].options.childList, true, 'observes direct document.body childList');
   assert.equal(fakeDom.observers[0].options.subtree, undefined, 'does not observe full-app subtree');
+
   const voMenu = fakeDom.makeEl('div');
   voMenu.setAttribute('role', 'menu');
-  voMenu.setAttribute('class', 'menu-root Kjh-qa_viewOptionsMenu');
+  voMenu.setAttribute('class', '_surface_1w4el_1 _list_70kcw_7 Kjh-qa_viewOptionsMenu _denseList_70kcw_209 _portal_70kcw_43');
+  const material = fakeDom.makeEl('div');
+  material.setAttribute('aria-hidden', 'true');
+  material.setAttribute('class', '_material_1w4el_21');
+  const viewport = fakeDom.makeEl('div');
+  viewport.setAttribute('role', 'presentation');
+  viewport.setAttribute('class', '_viewport_70kcw_19');
+
+  const nativeLabel = fakeDom.makeEl('div');
+  nativeLabel.setAttribute('role', 'presentation');
+  nativeLabel.setAttribute('class', '_label_70kcw_214');
+  nativeLabel.textContent = '分组方式';
+
+  const makeNativeRow = (text, selected) => {
+    const wrap = fakeDom.makeEl('div');
+    wrap.setAttribute('class', '_itemWrap_70kcw_173');
+    const btn = fakeDom.makeEl('button');
+    btn.setAttribute('role', 'menuitem');
+    btn.setAttribute('class', selected ? '_item_70kcw_173 _selected_70kcw_308' : '_item_70kcw_173');
+    const icon = fakeDom.makeEl('span');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.setAttribute('class', '_itemIcon_70kcw_233');
+    const labelSpan = fakeDom.makeEl('span');
+    labelSpan.setAttribute('class', '_itemLabel_70kcw_276');
+    labelSpan.textContent = text;
+    btn.append(icon, labelSpan);
+    if (selected) {
+      const checkSvg = fakeDom.makeEl('svg');
+      checkSvg.setAttribute('class', '_check_70kcw_265');
+      checkSvg.innerHTML = '<path d="M5 13l4 4L19 7"/>';
+      btn.append(checkSvg);
+    }
+    wrap.append(btn);
+    return wrap;
+  };
+  const nativeSep = fakeDom.makeEl('div');
+  nativeSep.setAttribute('role', 'separator');
+  nativeSep.setAttribute('class', '_separator_70kcw_157');
+
+  viewport.append(nativeLabel, makeNativeRow('按工作区', true), makeNativeRow('平铺列表', false), nativeSep);
+  voMenu.append(material, viewport);
   fakeDom.document.body.append(voMenu);
 
-  const injected = voMenu.querySelector('[data-oneagents-a2a-view-options]');
-  assert.ok(injected, 'A2A hide/show section is injected into DSH View Options menu');
+  const injected = viewport.querySelector('[data-oneagents-a2a-view-options]');
+  assert.ok(injected, 'A2A hide/show section is mounted inside DSH .viewport container');
+  assert.strictEqual(injected.parentNode, viewport, 'mounts as child of .viewport rather than outer menuEl');
+  const injectedSep = injected.querySelector('[role="separator"]');
+  const injectedLabel = injected.querySelector('[role="presentation"]');
+  assert.equal(injectedSep.className, '_separator_70kcw_157', 'inherits DSH native separator class');
+  assert.equal(injectedLabel.className, '_label_70kcw_214', 'inherits DSH native section label class');
+
   const voHideBtn = injected.querySelector('[data-a2a-vo-option="hide"]');
   const voShowBtn = injected.querySelector('[data-a2a-vo-option="show"]');
+  assert.equal(voHideBtn.parentNode.className, '_itemWrap_70kcw_173', 'wraps button with DSH native itemWrap class');
+  assert.equal(voHideBtn.className, '_item_70kcw_173', 'inherits pure DSH native item class (without selected modifier)');
+  assert.equal(voHideBtn.children[0].className, '_itemIcon_70kcw_233', 'inherits DSH native itemIcon class');
+  assert.equal(voHideBtn.children[1].className, '_itemLabel_70kcw_276', 'inherits DSH native itemLabel class');
   assert.equal(voHideBtn.getAttribute('aria-checked'), 'true');
   assert.equal(voShowBtn.getAttribute('aria-checked'), 'false');
+  const initialHideCheck = voHideBtn.querySelector('[data-a2a-vo-check]');
+  assert.ok(initialHideCheck, 'checked option renders cloned native check SVG');
+  assert.equal(initialHideCheck.tagName, 'SVG');
+  assert.equal(initialHideCheck.className, '_check_70kcw_265');
+  assert.equal(voShowBtn.querySelector('[data-a2a-vo-check]'), null, 'unchecked option omits check node like native DSH items');
 
-  // Click "show" inside View Options menu -> immediately reveals A2A sessions without stopping click bubble to DSH <Menu>!
+  // Click "show" inside View Options menu -> reveals A2A sessions, swaps check SVG, bubbles click, and dispatches Escape to close menu.
+  fakeDom.dispatchedDocEvents.length = 0;
   const showClick = voShowBtn.click();
-  assert.equal(showClick.stopped, false, 'click bubbles to DSH <Menu> list handler so menu closes naturally');
+  assert.equal(showClick.stopped, false, 'click still bubbles to DSH <Menu> list handler');
+  assert.equal(fakeDom.dispatchedDocEvents.length, 1, 'dispatches Escape keydown on document so DSH ViewOptionsMenu closes');
+  assert.equal(fakeDom.dispatchedDocEvents[0].key, 'Escape');
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined);
   assert.equal(voHideBtn.getAttribute('aria-checked'), 'false');
   assert.equal(voShowBtn.getAttribute('aria-checked'), 'true');
+  assert.equal(voHideBtn.querySelector('[data-a2a-vo-check]'), null);
+  assert.equal(voShowBtn.querySelector('[data-a2a-vo-check]')?.className, '_check_70kcw_265');
 
-  // Click "hide" inside View Options menu -> hides them again!
+  // Click "hide" inside View Options menu -> hides them again and dispatches Escape!
   const hideClick = voHideBtn.click();
   assert.equal(hideClick.stopped, false);
+  assert.equal(fakeDom.dispatchedDocEvents.length, 2);
+  assert.equal(fakeDom.dispatchedDocEvents[1].key, 'Escape');
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, 'subagent');
   assert.equal(voHideBtn.getAttribute('aria-checked'), 'true');
+  assert.equal(voHideBtn.querySelector('[data-a2a-vo-check]')?.className, '_check_70kcw_265');
+  assert.equal(voShowBtn.querySelector('[data-a2a-vo-check]'), null);
+
+  // Fallback check: bare ViewOptionsMenu without native sibling nodes still renders with DSH-token `.oacp-a2a-vo-*` classes.
+  const bareMenu = fakeDom.makeEl('div');
+  bareMenu.setAttribute('role', 'menu');
+  bareMenu.setAttribute('class', 'Kjh-qa_viewOptionsMenu');
+  fakeDom.document.body.append(bareMenu);
+  const bareInjected = bareMenu.querySelector('[data-oneagents-a2a-view-options]');
+  assert.ok(bareInjected);
+  assert.equal(bareInjected.querySelector('[data-a2a-vo-option="hide"]').className, 'oacp-a2a-vo-item');
+  assert.equal(bareInjected.querySelector('[data-a2a-vo-option="hide"]').querySelector('[data-a2a-vo-check]')?.className, 'oacp-a2a-vo-item-check');
+  bareMenu.remove();
 
   // 3. Parent conversation header dropdown portals into document.body with fixed viewport coordinates (no header clipping!).
   const HeaderComp = slots.get('conversation.session.header.actions:oneagents-a2a-tasks').component;
