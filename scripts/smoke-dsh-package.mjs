@@ -100,7 +100,7 @@ try {
   // services (tools/sessions/sessionProjections/approval) are already provided
   // above (the `api.inject` loop + `ctx.set('tools', ...)`), so the Cordis Loader
   // can mount it; after the fiber settles `ctx.pathFence` must be the live service.
-  const pathFenceId = await ctx.loader.create({ name: pathFenceRow.name, config: {} });
+  const pathFenceId = await ctx.loader.create({ name: pathFenceRow.name, config: { ...pathFenceRow.config } });
   const pathFenceFiber = ctx.loader.resolve(pathFenceId).fiber;
   assert.ok(pathFenceFiber);
   await pathFenceFiber.await();
@@ -127,4 +127,7 @@ try {
 assert.equal(presets.size, 0);
 assert.equal(routes.size, 0);
 await assert.rejects(fetch(`${serviceUrl}/health`, { signal: AbortSignal.timeout(3000) }));
+// After the root fiber disposes, the path-fence service must leave no residual
+// throwable behind: reading it back through ctx.get must not raise.
+assert.doesNotThrow(() => ctx.get('pathFence'));
 console.log('Installed unified package passed DSH profile, Loader, browser and service lifecycle smoke tests');

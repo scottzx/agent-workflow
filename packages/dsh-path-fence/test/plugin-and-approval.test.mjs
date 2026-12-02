@@ -651,3 +651,162 @@ test('plugin metadata matches the real Cordis Loader contract; read-only pathFen
   dispose();
   assert.equal(toolDisposals, 1, 'the tool registration disposer runs exactly once');
 });
+
+/**
+ * Build a STRICT Cordis 4.1.0 `Context` proxy. Reading any property that is not
+ * declared in the plugin's `inject` list and is not a core method throws
+ * `cannot get property "..." without inject`; writing ANY property throws
+ * `cannot set property "..." without provide`. Core methods (`provide`/`get`/
+ * `effect`/`inject`/`on`) behave like the real host: `get(name)` reads a sibling
+ * fiber's service and returns `undefined` when absent (never throws), and
+ * `inject(deps, cb)` runs `cb` with a child scope where the declared deps are
+ * readable. This is the falsifying harness for M1 (ctx.systemPrompt) and M2
+ * (ctx.workingDirectory / ctx.pathFence) — reverting either defect makes it red.
+ */
+function makeStrictCordisHost({ sessions, projections, approval, tools, workingDirectory, systemPrompt }) {
+  const services = new Map([
+    ['tools', tools],
+    ['sessions', sessions],
+    ['sessionProjections', projections],
+    ['approval', approval],
+    ['workingDirectory', workingDirectory],
+    ['systemPrompt', systemPrompt],
+  ]);
+  const DECLARED = new Set(['tools', 'sessions', 'sessionProjections', 'approval']); // plugin.inject
+  const CORE = new Set(['provide', 'get', 'effect', 'inject', 'on']);
+  const handlers = new Map();
+  const effectDisposers = [];
+  const methods = {
+    provide(name, value) { services.set(name, value); },
+    get(name) { return services.get(name); },
+    effect(factory) { const disposer = factory(); effectDisposers.push(disposer); return () => {}; },
+    inject(deps, callback) {
+      const scope = new Proxy({}, {
+        get(_target, prop) {
+          if (typeof prop === 'symbol') return undefined;
+          if (CORE.has(prop)) return methods[prop];
+          if (deps.includes(prop)) return services.get(prop);
+          throw new Error(`cannot get property "${String(prop)}" without inject`);
+        },
+        set(_target, prop) { throw new Error(`cannot set property "${String(prop)}" without provide`); },
+      });
+      callback(scope);
+      return () => {};
+    },
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => { handlers.delete(event); };
+    },
+  };
+  const proxy = new Proxy({}, {
+    get(_target, prop) {
+      if (typeof prop === 'symbol') return undefined;
+      if (prop === '__handlers') return handlers;
+      if (prop === '__effectDisposers') return effectDisposers;
+      if (CORE.has(prop)) return methods[prop];
+      if (DECLARED.has(prop)) return services.get(prop);
+      throw new Error(`cannot get property "${String(prop)}" without inject`);
+    },
+    set(_target, prop) { throw new Error(`cannot set property "${String(prop)}" without provide`); },
+  });
+  return proxy;
+}
+
+test('M3: real Cordis 4.1.0 strict proxy — apply via ctx.inject, ctx.get service reads, structured denies, idempotent dispose', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-fence-cordis-'));
+  try {
+    const ws = join(base, 'ws');
+    mkdirSync(ws);
+
+    // Backing services the host provides. `systemPrompt` / `workingDirectory`
+    // are NOT in the plugin `inject` list, so a direct `ctx.X` read throws; only
+    // `ctx.get('X')` (or the `ctx.inject` child scope) may reach them.
+    const sessionsMap = new Map();
+    const sessions = { get: (id) => sessionsMap.get(id), list: () => [...sessionsMap.values()] };
+    const projections = {
+      async register(definition) {
+        const handle = {
+          stateOf(session) {
+            let state = definition.init(session.header, 0);
+            for (const event of session.events) state = definition.apply(state, event);
+            return state;
+          },
+          readerFor(session) { return () => handle.stateOf(session); },
+          async dispose() {},
+        };
+        return handle;
+      },
+    };
+    const approval = { request: async () => 'rejected' };
+    let toolDisposals = 0;
+    const tools = { registered: [], register(definition) { this.registered.push(definition); return () => { toolDisposals += 1; }; } };
+    const workingDirectory = { get: () => ws };
+    const systemPrompt = {
+      contexts: [],
+      context(definition) { this.contexts.push(definition); },
+      getContextOrder() { return 42; },
+    };
+
+    const host = makeStrictCordisHost({ sessions, projections, approval, tools, workingDirectory, systemPrompt });
+    const mod = await import('../dist/index.js');
+
+    // ① apply() mounts on the strict proxy; systemPrompt is registered ONLY
+    //    through ctx.inject(['systemPrompt'], scope => …).
+    const dispose = await mod.apply(host, {});
+    assert.equal(systemPrompt.contexts.length, 1, 'systemPrompt.context registered exactly once via ctx.inject');
+    assert.equal(systemPrompt.contexts[0].name, 'oneagents:path-fence');
+    assert.equal(systemPrompt.contexts[0].order, 42, 'order comes from systemPrompt.getContextOrder');
+    const mounted = host.get('pathFence');
+    assert.equal(typeof mounted?.grantRoot, 'function', 'ctx.provide must expose the pathFence service');
+    assert.equal(typeof mounted?.getSessionFence, 'function');
+
+    const strictSess = {
+      id: 'strict',
+      header: { cwd: ws },
+      events: [],
+      append(type, data) { this.events.push({ type, data }); },
+    };
+    sessionsMap.set(strictSess.id, strictSess);
+    mounted.setPathBoundary(strictSess, { boundary: 'strict' });
+
+    // Rendering the registered context text exercises the resolver with the real
+    // (strict-proxy) ctx — it must not read any un-injected property.
+    const rendered = systemPrompt.contexts[0].text({ agent: { session: strictSess } });
+    assert.match(rendered, /boundary=strict/);
+
+    // ② tools/pre-execute reading an external path: ctx.get('workingDirectory')
+    //    reaches the sibling service, producing a STRUCTURED deny instead of an
+    //    internal `cannot get property "workingDirectory" without inject` throw.
+    const pre = host.__handlers.get('tools/pre-execute');
+    assert.equal(typeof pre, 'function', 'tools/pre-execute handler installed via ctx.on');
+    const decision = await pre(
+      { name: 'read', arguments: { path: '/etc/passwd' }, agent: { session: strictSess } },
+      async () => ({ kind: 'allow' }),
+    );
+    assert.equal(decision.kind, 'deny');
+    assert.equal(decision.info?.name, 'PathFenceError');
+    assert.equal(decision.info?.code, 'PATH_OUT_OF_BOUNDARY');
+
+    // working-directory/access cd to an external path: a controlled PathFenceError
+    // (code PATH_OUT_OF_BOUNDARY), never a raw inject/`without inject` throw.
+    const wd = host.__handlers.get('working-directory/access');
+    assert.equal(typeof wd, 'function', 'working-directory/access handler installed via ctx.on');
+    await assert.rejects(
+      () => wd({ agent: { session: strictSess }, path: '/etc' }, async () => 'committed'),
+      (error) => error instanceof Error
+        && error.code === 'PATH_OUT_OF_BOUNDARY'
+        && !/without inject/.test(error.message),
+      'cd /etc must be a structured boundary denial, not an inject-guard crash',
+    );
+
+    // ③ The ctx.effect disposer unloads everything exactly once (idempotent).
+    assert.equal(host.__effectDisposers.length, 1, 'ctx.effect registered the disposer');
+    host.__effectDisposers[0]();
+    host.__effectDisposers[0]();
+    dispose();
+    assert.equal(toolDisposals, 1, 'the tool registration disposer runs exactly once');
+    assert.equal(host.__handlers.size, 0, 'all waterfall handlers are removed on dispose');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

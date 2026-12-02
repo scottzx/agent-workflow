@@ -61,6 +61,13 @@ export interface PathFencePluginContext extends ToolFenceContext, DirectoryToolC
   get?(name: string): unknown;
   /** Cordis `ctx.effect(factory)` — registers a fiber-scoped disposer. */
   effect?(callback: () => (() => void) | void): unknown;
+  /**
+   * Cordis `ctx.inject(deps, callback)` — runs `callback` with a child scope in
+   * which every declared dependency is a readable service; the scope is disposed
+   * with the fiber. This is the ONLY safe way to reach a service like
+   * `systemPrompt` on a real Cordis 4.1.0 proxy.
+   */
+  inject?(deps: string[], callback: (scope: PathFencePluginContext) => void): unknown;
   pathFence?: PathFenceService;
   tools?: DirectoryToolContext['tools'];
 }
@@ -90,9 +97,10 @@ export async function apply(ctx: PathFencePluginContext, config: PathFenceConfig
   await service.init();
 
   // Register `ctx.pathFence` through Cordis' own service channel. A real Cordis
-  // `Context` exposes every service as a READ-ONLY proxy getter, so a plain
-  // `ctx.pathFence = service` throws `TypeError`; only assign the property on a
-  // plain structural mock whose `get('pathFence')` does not already return us.
+  // 4.1.0 `Context` exposes every service as a READ-ONLY proxy getter, so a plain
+  // `ctx.pathFence = service` throws `Error ("cannot set property ... without
+  // provide")`; only assign the property on a plain structural mock whose
+  // `get('pathFence')` does not already return us.
   if (typeof ctx.provide === 'function') ctx.provide('pathFence', service);
   if (ctx.get?.('pathFence') !== service) {
     try {
@@ -119,17 +127,41 @@ export async function apply(ctx: PathFencePluginContext, config: PathFenceConfig
     if (typeof handle === 'function') disposers.push(handle as () => void);
   }
 
-  const prompt = ctx.systemPrompt;
-  if (prompt !== undefined && typeof prompt.context === 'function') {
-    const order = typeof prompt.getContextOrder === 'function' ? prompt.getContextOrder('SANDBOX_POLICY') : 100;
-    prompt.context({
-      name: 'oneagents:path-fence',
-      order,
-      text: (context) => {
-        const session = context?.agent?.session;
-        return renderPathFenceContext(resolveEffectiveSessionFence(ctx, session, { service }), session);
-      },
+  // Inject the `oneagents:path-fence` runtime-context section. A real Cordis
+  // 4.1.0 `Context` exposes services only through its inject proxy, so reading
+  // `ctx.systemPrompt` directly throws `cannot get property "systemPrompt"
+  // without inject`. Declare the dependency via `ctx.inject`; the registered
+  // context is attached to the child scope and disposed with it. Minimal hosts
+  // that lack `systemPrompt` (e.g. `smoke-dsh-package.mjs`) simply never fire the
+  // callback and never throw. Plain structural mocks fall back to a safe read.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['systemPrompt'], (scope) => {
+      const prompt = scope.systemPrompt;
+      if (prompt !== undefined && typeof prompt.context === 'function') {
+        const order = typeof prompt.getContextOrder === 'function' ? prompt.getContextOrder('SANDBOX_POLICY') : 100;
+        prompt.context({
+          name: 'oneagents:path-fence',
+          order,
+          text: (context) => {
+            const session = context?.agent?.session;
+            return renderPathFenceContext(resolveEffectiveSessionFence(ctx, session, { service }), session);
+          },
+        });
+      }
     });
+  } else {
+    const prompt = typeof ctx.get === 'function' ? (ctx.get('systemPrompt') as SystemPromptLike | undefined) : ctx.systemPrompt;
+    if (prompt !== undefined && typeof prompt.context === 'function') {
+      const order = typeof prompt.getContextOrder === 'function' ? prompt.getContextOrder('SANDBOX_POLICY') : 100;
+      prompt.context({
+        name: 'oneagents:path-fence',
+        order,
+        text: (context) => {
+          const session = context?.agent?.session;
+          return renderPathFenceContext(resolveEffectiveSessionFence(ctx, session, { service }), session);
+        },
+      });
+    }
   }
 
   // One idempotent dispose: both the Cordis effect/`dispose` listener and the
@@ -142,9 +174,11 @@ export async function apply(ctx: PathFencePluginContext, config: PathFenceConfig
     for (const fn of disposers) fn();
   };
 
-  // Cordis unload lifecycle: prefer `ctx.effect` (matches `magpie-quota.ts` and
-  // `dsh-a2a/src/index.js`); fall back to a `dispose` listener; always return
-  // `dispose` for every standalone caller and the existing wiring tests.
+  // Cordis unload lifecycle: the REAL-host cleanup relies on `ctx.effect` and the
+  // returned disposer — Cordis runs the effect factory and invokes the returned
+  // disposer when the fiber is disposed. `ctx.on('dispose')` is ONLY a non-Cordis
+  // compatibility fallback for plain structural mocks and is NOT a dependency of
+  // the real host path. Always return `dispose` for standalone callers/tests.
   if (typeof ctx.effect === 'function') ctx.effect(() => dispose);
   else if (typeof ctx.on === 'function') ctx.on('dispose', dispose);
 

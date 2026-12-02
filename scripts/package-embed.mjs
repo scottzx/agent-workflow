@@ -33,11 +33,19 @@ export function assertServiceDeclaresRuntimeDeps(serviceManifest, runtimeManifes
   }
 }
 
-export function assertPluginDepsDeclared(pluginManifest, serviceManifest) {
+export function assertPluginDepsDeclared(pluginManifest, serviceManifest, options = {}) {
   if (pluginManifest.private !== true) throw new Error('DSH source package must not be published');
-  // A zero-runtime-dependency plugin (e.g. @1agents/dsh-path-fence) omits the
-  // `dependencies` field entirely, so treat it as an empty map.
-  for (const [name, range] of Object.entries(pluginManifest.dependencies ?? {})) {
+  // Every ordinary plugin MUST declare a `dependencies` map: a missing map is a
+  // packaging error, not "zero dependencies". Only a genuinely zero-runtime-dep
+  // plugin may opt out explicitly via `{ allowZeroDeps: true }` (the unified
+  // service must then declare none of its packages).
+  if (pluginManifest.dependencies === undefined) {
+    if (options.allowZeroDeps !== true) {
+      throw new Error(`DSH source package ${pluginManifest.name ?? '(unknown)'} must declare its dependencies`);
+    }
+    return;
+  }
+  for (const [name, range] of Object.entries(pluginManifest.dependencies)) {
     if (name === serviceManifest.name) continue;
     if (serviceManifest.dependencies[name] !== range) {
       throw new Error(`Unified package must declare DSH dependency ${name}`);

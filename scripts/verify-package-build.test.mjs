@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { embedRuntime } from './embed-runtime.mjs';
 import { stageDsh } from './embed-dsh.mjs';
-import { rewriteRuntimeSource } from './package-embed.mjs';
+import { assertPluginDepsDeclared, rewriteRuntimeSource } from './package-embed.mjs';
 import { verifyPackageBuild } from './verify-package-build.mjs';
 
 const flow = 'new Set(["acpx/flows", "@scottzx/1acp/flows"])';
@@ -50,7 +50,16 @@ function consistent(t) {
   }));
   save(join(root, 'packages/dsh-plugin/dist/client.js'), 'load({id:"@1agents/acp-service"});\n');
   save(join(root, 'packages/dsh-plugin/dist/service-worker.js'), 'export const worker = 1;\n');
-  save(join(root, 'packages/dsh-plugin/cordis.patch.yml'), `- name: '${service.name}'\n- name: '${service.name}/dsh-a2a'\n- name: '${service.name}/path-fence'\n`);
+  save(join(root, 'packages/dsh-plugin/cordis.patch.yml'), [
+    '- id: oneagents-acp',
+    `  name: '${service.name}'`,
+    '- id: oneagents-dsh-a2a',
+    `  name: '${service.name}/dsh-a2a'`,
+    '  disabled: true',
+    '- id: oneagents-path-fence',
+    `  name: '${service.name}/path-fence'`,
+    '',
+  ].join('\n'));
   save(join(root, 'packages/dsh-plugin/README.md'), 'plugin\n');
   save(join(root, 'packages/dsh-plugin/LICENSE'), 'MIT\n');
   save(join(root, 'packages/dsh-a2a/package.json'), JSON.stringify({
@@ -112,6 +121,14 @@ test('verify accepts an embed and rejects a stale byte, an unrewritten runtime, 
   assert.throws(() => verifyPackageBuild(root), /path-fence subpath row/);
   writeFileSync(bundledPatch, originalPatch);
 
+  // S1: the path-fence row (id: oneagents-path-fence) must be present AND enabled.
+  writeFileSync(bundledPatch, originalPatch.replace(
+    /(- id: oneagents-path-fence\n\s+name: [^\n]+\n)/,
+    '$1  disabled: true\n',
+  ));
+  assert.throws(() => verifyPackageBuild(root), /path-fence row \(id: oneagents-path-fence\) must not be disabled/);
+  writeFileSync(bundledPatch, originalPatch);
+
   const cli = join(root, 'packages/service/vendor/runtime/dist/cli.js');
   const rewritten = readFileSync(cli, 'utf8');
   writeFileSync(cli, rewritten.replaceAll('@1agents/acp-runtime-sdk', '@agentclientprotocol/sdk'));
@@ -121,4 +138,27 @@ test('verify accepts an embed and rejects a stale byte, an unrewritten runtime, 
   embedded.dependencies['@1agents/acp-runtime-sdk'] = 'npm:@agentclientprotocol/sdk@^1.5.0';
   writeFileSync(join(root, 'packages/service/vendor/runtime/package.json'), JSON.stringify(embedded, null, 2) + '\n');
   assert.throws(() => verifyPackageBuild(root), /vendor\/runtime content mismatch: package\.json/);
+});
+
+test('S2: assertPluginDepsDeclared requires a dependencies map unless allowZeroDeps is set', () => {
+  const service = { name: '@1agents/acp-service', dependencies: { ws: '^8.18.0' } };
+  // A normal plugin that omits `dependencies` is a packaging error, not "zero deps".
+  assert.throws(
+    () => assertPluginDepsDeclared({ name: '@1agents/dsh-acp', private: true }, service),
+    /must declare its dependencies/,
+  );
+  // The genuinely zero-runtime-dependency path-fence opts in explicitly.
+  assert.doesNotThrow(
+    () => assertPluginDepsDeclared({ name: '@1agents/dsh-path-fence', private: true }, service, { allowZeroDeps: true }),
+  );
+  // A declared dependency the unified package omits is still rejected.
+  assert.throws(
+    () => assertPluginDepsDeclared({ name: 'x', private: true, dependencies: { 'left-pad': '1.0.0' } }, service),
+    /must declare DSH dependency left-pad/,
+  );
+  // A non-private source package is never allowed.
+  assert.throws(
+    () => assertPluginDepsDeclared({ name: 'x', dependencies: {} }, service, { allowZeroDeps: true }),
+    /must not be published/,
+  );
 });

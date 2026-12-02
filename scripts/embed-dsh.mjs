@@ -21,7 +21,7 @@ export function stageDsh(root = resolve(import.meta.dirname, '..')) {
   const target = JSON.parse(readFileSync(join(service, 'package.json'), 'utf8'));
   assertPluginDepsDeclared(source, target);
   assertPluginDepsDeclared(a2aSource, target);
-  assertPluginDepsDeclared(pathFenceSource, target);
+  assertPluginDepsDeclared(pathFenceSource, target, { allowZeroDeps: true });
 
   const destination = join(service, 'vendor/dsh');
   rmSync(destination, { recursive: true, force: true });
