@@ -750,7 +750,7 @@ function TaskOverview({
     const answer = current?.result?.resultSummary;
     return (
         <Fragment>
-            {!!detail.stepOrchestration?.steps?.length && <StepOrchestrationPanel detail={detail} onReload={onReload} />}
+            {!!detail.stepOrchestration?.steps?.length && <StepOrchestrationPanel detail={detail} onReload={onReload} onOpenFile={onOpenFile} />}
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status === 'pending')}

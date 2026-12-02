@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { acpTaskService, AcpTaskApiError } from './api';
+import { gateStageLabel } from './glossary';
 import { roleRsiNotice } from './rsi-notice';
+import { parseWorkflowBlueprint, type WorkflowBlueprint, type WorkflowV2SessionView } from './step-viz';
 import type { AcpAgentCatalog, AcpAgentOption, AcpAgentRow, AcpRoleRsi, AcpTaskSummary } from './types';
 import { EmptyState, ErrorState, language, text } from './ui';
 
@@ -453,7 +455,7 @@ function RoleRsi({ roleId, showPublishHint }: { roleId: string; showPublishHint:
     }, [roleId, attempt]);
     const notice = failure ? roleRsiNotice(failure.status, failure.code, roleId, language) : null;
     const checklist = rsi?.checklist as { items?: { id: string; kind?: string; locked?: boolean; severity?: string; rule?: string }[] } | null;
-    const workflow = rsi?.workflow as { nodes?: { id: string; type?: string; dependsOn?: string[] }[]; policies?: { trial?: Record<string, unknown>; formal?: Record<string, unknown> }; cycles?: { programBounce?: { from: string; to: string }; qaRevise?: { from: string; to: string } } } | null;
+    const blueprint = parseWorkflowBlueprint(rsi?.workflow);
     const ready = rsi?.gate?.ready === true && !rsi.gate.error;
     return (
         <section class="acp-detail-section acp-rsi">
@@ -488,16 +490,18 @@ function RoleRsi({ roleId, showPublishHint }: { roleId: string; showPublishHint:
                         ) : <p class="acp-muted">{text('没有 checklist.json。', 'No checklist.json.')}</p>
                     )}
                     {view === 'workflow' && (
-                        workflow?.nodes?.length ? (
+                        blueprint.kind === 'v2' ? (
+                            <WorkflowV2Blueprint blueprint={blueprint} />
+                        ) : blueprint.kind === 'v1' ? (
                             <>
                                 <ul class="acp-stage-list">
-                                    {workflow.nodes.map(node => <li key={node.id}><span>·</span><div><strong>{node.id}</strong> <small>{node.type}{node.dependsOn?.length ? ` ← ${node.dependsOn.join(', ')}` : ''}</small></div></li>)}
+                                    {blueprint.nodes.map(node => <li key={node.id}><span>·</span><div><strong>{node.id}</strong> <small>{node.type}{node.dependsOn?.length ? ` ← ${node.dependsOn.join(', ')}` : ''}</small></div></li>)}
                                 </ul>
                                 <table class="acp-rsi-policies">
                                     <thead><tr><th>{text('策略', 'Policy')}</th><th>trial</th><th>formal</th></tr></thead>
                                     <tbody>
                                         {['maxProgramBounces', 'maxQaRevisions', 'enforceObserveAsBlock', 'requireQa'].map(key => (
-                                            <tr key={key}><td>{key}</td><td>{String(workflow.policies?.trial?.[key] ?? '—')}</td><td>{String(workflow.policies?.formal?.[key] ?? '—')}</td></tr>
+                                            <tr key={key}><td>{key}</td><td>{String(blueprint.policies?.trial?.[key] ?? '—')}</td><td>{String(blueprint.policies?.formal?.[key] ?? '—')}</td></tr>
                                         ))}
                                     </tbody>
                                 </table>
@@ -526,6 +530,73 @@ function RoleRsi({ roleId, showPublishHint }: { roleId: string; showPublishHint:
                 </>
             )}
         </section>
+    );
+}
+
+type WorkflowV2View = Extract<WorkflowBlueprint, { kind: 'v2' }>;
+
+/** Read-only blueprint of a v2 `workflow.json`: the settled key control nodes and companion slots. */
+function WorkflowV2Blueprint({ blueprint }: { blueprint: WorkflowV2View }) {
+    const roleLabel = (role: WorkflowV2SessionView['role']) =>
+        role === 'executor' ? text('执行会话', 'Executor') : role === 'checker' ? text('交叉复审会话', 'Checker') : text('评分评价会话', 'Evaluator');
+    return (
+        <>
+            <p class="acp-workflow-v2-summary">
+                {text(
+                    `已沉淀 ${blueprint.totalSteps} 个关键控制节点 · 人工关口 ${blueprint.humanGateCount} 个 · 自动放行 ${blueprint.autoPassCount} 个`,
+                    `${blueprint.totalSteps} key control nodes settled · ${blueprint.humanGateCount} human gate · ${blueprint.autoPassCount} auto-pass`,
+                )}
+            </p>
+            <ol class="acp-workflow-v2-steps">
+                {blueprint.steps.map((step, index) => (
+                    <li class="acp-workflow-v2-step" key={step.id || index}>
+                        <div class="acp-workflow-v2-step-head">
+                            <span class="acp-step-number">{index + 1}</span>
+                            <strong>{step.id}</strong>
+                            {step.title && step.title !== step.id && <span class="acp-muted">{step.title}</span>}
+                            <span class={`acp-step-policy-tag ${step.humanGate ? 'is-human' : 'is-auto'}`}>
+                                {step.humanGate ? text('需人审（人工关口）', 'Human review') : text('自动放行', 'Auto-pass')}
+                            </span>
+                        </div>
+                        {step.dependsOn.length > 0 && (
+                            <p class="acp-muted">{text('前置依赖：', 'Depends on: ')}{step.dependsOn.join(', ')}</p>
+                        )}
+                        {step.injectArtifactsFrom.length > 0 && (
+                            <p class="acp-muted">{text('产物注入来源：', 'Injects artifacts from: ')}{step.injectArtifactsFrom.join(', ')}</p>
+                        )}
+                        {(step.hasScript || step.hasChecklist || step.hasRubric) && (
+                            <div class="acp-workflow-v2-gates">
+                                {step.hasScript && <span class="acp-kind-tag">{gateStageLabel('script', language)}</span>}
+                                {step.hasChecklist && <span class="acp-kind-tag">{gateStageLabel('checklist', language)}</span>}
+                                {step.hasRubric && <span class="acp-kind-tag">{gateStageLabel('rubric', language)} ({step.rubricEnforcement ?? 'observe'})</span>}
+                            </div>
+                        )}
+                    </li>
+                ))}
+            </ol>
+            {blueprint.sessions.length > 0 && (
+                <>
+                    <h5>{text('伴生会话配置', 'Companion sessions')}</h5>
+                    <div class="acp-companion-grid">
+                        {blueprint.sessions.map(session => (
+                            <div class="acp-companion-card is-idle" key={session.role}>
+                                <div class="acp-companion-head"><strong>{roleLabel(session.role)}</strong></div>
+                                <dl class="acp-companion-facts">
+                                    {session.provider && <div><dt>provider</dt><dd>{session.provider}</dd></div>}
+                                    {session.model && <div><dt>model</dt><dd>{session.model}</dd></div>}
+                                    {session.targetId && <div><dt>targetId</dt><dd>{session.targetId}</dd></div>}
+                                    {session.roleId && <div><dt>roleId</dt><dd>{session.roleId}</dd></div>}
+                                    {session.preset && <div><dt>preset</dt><dd>{session.preset}</dd></div>}
+                                    {session.routingProfile && <div><dt>routingProfile</dt><dd>{session.routingProfile}</dd></div>}
+                                    {session.blind !== undefined && <div><dt>blind</dt><dd>{String(session.blind)}</dd></div>}
+                                    {session.rubricPath && <div><dt>rubricPath</dt><dd>{session.rubricPath}</dd></div>}
+                                </dl>
+                            </div>
+                        ))}
+                    </div>
+                </>
+            )}
+        </>
     );
 }
 

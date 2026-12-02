@@ -12,10 +12,12 @@ import type {
     AcpCompanionSessionRef,
     AcpFrozenArtifact,
     AcpStepGateReceipts,
+    AcpStepGates,
     AcpStepRecord,
     AcpTaskDetail,
 } from './types';
 import { canResetBlockedSession, buildResetSessionRequest } from './step-actions';
+import { collectPreviewableArtifactPaths, summarizeStepControlNodes } from './step-viz';
 import { date, duration, language, text } from './ui';
 
 const shortDigest = (digest?: string) => (digest ? digest.slice(0, 12) : '—');
@@ -65,7 +67,11 @@ function GateReceipts({ receipts }: { receipts: AcpStepGateReceipts }) {
     );
 }
 
-function FrozenArtifacts({ artifacts }: { artifacts?: AcpFrozenArtifact[] }) {
+function FrozenArtifacts({ artifacts, onOpenFile, previewablePaths }: {
+    artifacts?: AcpFrozenArtifact[];
+    onOpenFile?: (path: string) => void;
+    previewablePaths: Set<string>;
+}) {
     if (!artifacts?.length) return <p class="acp-muted">{text('暂无冻结产物', 'No frozen artifacts')}</p>;
     return (
         <ul class="acp-frozen-list">
@@ -73,9 +79,37 @@ function FrozenArtifacts({ artifacts }: { artifacts?: AcpFrozenArtifact[] }) {
                 <li key={`${item.path}:${item.digest}`}>
                     <code>{item.path}</code>
                     <span class="acp-muted">digest {shortDigest(item.digest)}{typeof item.size === 'number' ? ` · ${item.size}B` : ''}</span>
+                    {onOpenFile && previewablePaths.has(item.path) && (
+                        <button type="button" class="acp-link acp-frozen-preview" onClick={() => onOpenFile(item.path)}>
+                            {text('预览', 'Preview')}
+                        </button>
+                    )}
                 </li>
             ))}
         </ul>
+    );
+}
+
+/** A small policy badge: whether this control node waits for a person or passes on its own. */
+function StepPolicyTag({ humanGate }: { humanGate: boolean }) {
+    return (
+        <span class={`acp-step-policy-tag ${humanGate ? 'is-human' : 'is-auto'}`}>
+            {humanGate ? text('人工关口', 'Human gate') : text('自动放行', 'Auto-pass')}
+        </span>
+    );
+}
+
+/** The configured gate combination for the selected step, shown right above the three gate results. */
+function StepGateCombo({ gates }: { gates: AcpStepGates }) {
+    const enforcement = gates.rubric?.enforcement === 'block' ? 'block' : 'observe';
+    return (
+        <div class="acp-step-gate-combo">
+            <span class="acp-muted">{text('本步门阀组合', 'Configured gates')}</span>
+            {gates.script && <span class="acp-kind-tag">{gateStageLabel('script', language)}</span>}
+            {gates.checklist && <span class="acp-kind-tag">{gateStageLabel('checklist', language)}</span>}
+            {gates.rubric && <span class="acp-kind-tag">{gateStageLabel('rubric', language)} ({enforcement})</span>}
+            <StepPolicyTag humanGate={gates.humanGate === true} />
+        </div>
     );
 }
 
@@ -115,10 +149,16 @@ function CompanionSessions({ sessions }: { sessions?: Partial<Record<AcpCompanio
 }
 
 /** The step-by-step orchestration panel: progress bar, gate receipts, companion sessions, human actions. */
-export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDetail; onReload: () => void | Promise<void> }) {
+export function StepOrchestrationPanel({ detail, onReload, onOpenFile }: {
+    detail: AcpTaskDetail;
+    onReload: () => void | Promise<void>;
+    onOpenFile?: (path: string) => void;
+}) {
     const orchestration = detail.stepOrchestration!;
     const steps = orchestration.steps;
     const progress = detail.stepProgress;
+    const summary = summarizeStepControlNodes(steps);
+    const previewablePaths = collectPreviewableArtifactPaths(detail);
     const initialId = orchestration.currentStepId
         ?? progress?.currentStepId
         ?? steps.find(step => ['running', 'checking', 'awaiting_approval', 'blocked'].includes(step.status))?.stepId
@@ -161,6 +201,22 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
     return (
         <section class="acp-detail-section acp-step-orchestration">
             <h3>{text('步骤编排', 'Step orchestration')}</h3>
+            <div class="acp-step-summary">
+                <span class="acp-step-summary-stat">{text(`共 ${summary.total} 个关键控制节点`, `${summary.total} key control nodes`)}</span>
+                <span class="acp-step-summary-stat">{text(`已冻结 ${summary.passed}/${summary.total}`, `Frozen ${summary.passed}/${summary.total}`)}</span>
+                {summary.humanGateCount + summary.autoPassCount > 0 && (
+                    <Fragment>
+                        <span class="acp-step-summary-stat">{text(`人工关口 ${summary.humanGateCount} 个`, `${summary.humanGateCount} human gate`)}</span>
+                        <span class="acp-step-summary-stat">{text(`自动放行 ${summary.autoPassCount} 个`, `${summary.autoPassCount} auto-pass`)}</span>
+                    </Fragment>
+                )}
+                {summary.awaitingApproval > 0 && (
+                    <span class="acp-step-summary-stat is-attention">{text(`待人工放行 ${summary.awaitingApproval}`, `${summary.awaitingApproval} awaiting approval`)}</span>
+                )}
+                {summary.blocked > 0 && (
+                    <span class="acp-step-summary-stat is-blocked">{text(`阻塞待处理 ${summary.blocked}`, `${summary.blocked} blocked`)}</span>
+                )}
+            </div>
             <ol class="acp-step-bar" aria-label={text('步骤进度', 'Step progress')}>
                 {steps.map((step, index) => {
                     const icon = STATUS_ICON[step.status] ?? '•';
@@ -171,6 +227,7 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                                 <span class="acp-step-title">{step.title}</span>
                                 <span class="acp-step-status">{icon} {stepStatusLabel(step.status, language)}</span>
                                 {step.gateStage && <span class="acp-step-stage">{gateStageLabel(step.gateStage, language)}</span>}
+                                {step.gates && <StepPolicyTag humanGate={step.gates.humanGate === true} />}
                             </button>
                         </li>
                     );
@@ -181,6 +238,7 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                 <header class="acp-step-detail-head">
                     <h4>{text(`第 ${selectedIndex + 1}/${steps.length} 步`, `Step ${selectedIndex + 1}/${steps.length}`)} · {selected.title}</h4>
                     <span class={`acp-kind-tag acp-step-${selected.status}`}>{stepStatusLabel(selected.status, language)}</span>
+                    {selected.gates && <StepPolicyTag humanGate={selected.gates.humanGate === true} />}
                 </header>
                 {selected.status === 'checking' && selected.gateStage && (
                     <p class="acp-muted">{text('当前门阀子阶段：', 'Current gate stage: ')}{gateStageLabel(selected.gateStage, language)}</p>
@@ -193,11 +251,13 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                     </p>
                 )}
 
+                {selected.gates && <StepGateCombo gates={selected.gates} />}
+
                 <h5>{text('三道检查结果', 'Three gate results')}</h5>
                 <GateReceipts receipts={selected.gateReceipts} />
 
                 <h5>{text('冻结产物', 'Frozen artifacts')}</h5>
-                <FrozenArtifacts artifacts={selected.frozenArtifacts} />
+                <FrozenArtifacts artifacts={selected.frozenArtifacts} onOpenFile={onOpenFile} previewablePaths={previewablePaths} />
                 <p class="acp-muted">
                     {text('执行轮次', 'Attempts')} {selected.attemptCount} · {text('脚本打回', 'Script bounces')} {selected.scriptBounceCount}
                     {' '}· {text('复审退修', 'QA revisions')} {selected.qaRevisionCount} · {text('评分打回', 'Rubric bounces')} {selected.rubricBounceCount}
@@ -285,6 +345,7 @@ export function StepOrchestrationPanel({ detail, onReload }: { detail: AcpTaskDe
                                     action: 'takeover_pass', resultRevision: takeoverRevision.trim(), resultDigest: takeoverDigest.trim(),
                                     // The page cannot stat a remote artifact, so it omits `size` entirely instead of fabricating a fake byte count.
                                     frozenArtifacts: [{ path: takeoverPath.trim(), digest: takeoverDigest.trim() }],
+                                    ...(note.trim() ? { note: note.trim() } : {}),
                                 }), text('已人工接管放行。', 'Taken over and passed.'))}>
                                 {text('人工接管放行', 'Take over and pass')}
                             </button>

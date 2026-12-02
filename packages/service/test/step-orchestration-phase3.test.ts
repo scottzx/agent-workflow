@@ -28,6 +28,10 @@ import { approvalKindLabel, blockedReasonLabel, companionRoleLabel, gateStageLab
 import { filterApprovalQueue, sortApprovalQueue } from '../workbench-ui/src/approvals-queue.js';
 import { buildResetSessionRequest, canResetBlockedSession } from '../workbench-ui/src/step-actions.js';
 import { createTaskReloader } from '../workbench-ui/src/task-reload.js';
+import {
+  collectPreviewableArtifactPaths, formatStepProgressBadge, parseWorkflowBlueprint, summarizeStepControlNodes,
+} from '../workbench-ui/src/step-viz.js';
+import type { AcpStepRecord } from '../workbench-ui/src/types.js';
 
 const ORIGIN = 'root';
 const TOKEN = 'p3-workbench-token';
@@ -848,5 +852,169 @@ test('P4-opt3: reset() isolates a new job from an old in-flight response', async
   releaseOld('old-job');
   assert.equal(await oldJob, 'old-job');
   assert.deepEqual(seen, [], 'a response that resolves after reset() never applies to the new job');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 10. PR #89 follow-up · Key-control-node visualisation pure functions (`workbench-ui/src/step-viz.ts`).
+//     All pure, in-memory: they run in a read-only sandbox with no DOM, no network and no build.
+// ---------------------------------------------------------------------------------------------
+
+/** Build a well-formed `AcpStepRecord` with sane defaults so each test only states what it exercises. */
+function stepRec(partial: Partial<AcpStepRecord> & { stepId: string; status: AcpStepRecord['status'] }): AcpStepRecord {
+  return {
+    title: partial.stepId,
+    dependsOn: [],
+    submitMode: 'turn_end',
+    attemptCount: 0,
+    scriptBounceCount: 0,
+    qaRevisionCount: 0,
+    rubricBounceCount: 0,
+    gateReceipts: {},
+    updatedAt: '2026-12-02T00:00:00.000Z',
+    ...partial,
+  };
+}
+
+test('step-viz: summarizeStepControlNodes counts frozen / human-gate / auto-pass and every status (no-gates compatible)', () => {
+  const steps: AcpStepRecord[] = [
+    stepRec({ stepId: 's1', status: 'passed', gates: { humanGate: false } }),
+    stepRec({ stepId: 's2', status: 'awaiting_approval', gates: { humanGate: true } }),
+    stepRec({ stepId: 's3', status: 'blocked', gates: { humanGate: false } }),
+    stepRec({ stepId: 's4', status: 'running', gates: { humanGate: true } }),
+    stepRec({ stepId: 's5', status: 'locked' }), // no gates at all: neither human nor auto, must not throw
+    stepRec({ stepId: 's6', status: 'canceled', gates: { humanGate: false } }),
+    stepRec({ stepId: 's7', status: 'checking', gates: { humanGate: true } }),
+  ];
+  const summary = summarizeStepControlNodes(steps);
+  assert.equal(summary.total, 7);
+  assert.equal(summary.passed, 1, 'one frozen / passed node');
+  assert.equal(summary.humanGateCount, 3, 's2 / s4 / s7 declare humanGate:true');
+  assert.equal(summary.autoPassCount, 3, 's1 / s3 / s6 declare humanGate:false; the no-gates step is counted in neither');
+  assert.equal(summary.awaitingApproval, 1);
+  assert.equal(summary.blocked, 1);
+  assert.equal(summary.running, 1, 'only the running step; checking is a transient sub-phase of total');
+  assert.equal(summary.locked, 1);
+  assert.equal(summary.canceled, 1);
+  // An empty list is a clean all-zero object, never NaN or a partial shape.
+  assert.deepEqual(summarizeStepControlNodes([]), {
+    total: 0, passed: 0, humanGateCount: 0, autoPassCount: 0, awaitingApproval: 0, blocked: 0, running: 0, locked: 0, canceled: 0,
+  });
+});
+
+test('step-viz: parseWorkflowBlueprint reads the 数字人口播 3-step v2 blueprint, safe sessions, v1 compatibility and graceful none', () => {
+  const v2 = {
+    schemaVersion: 2,
+    sessions: {
+      executor: { provider: 'group', model: 'deepseek-v4.1', roleId: 'executor', secretToken: 'leak-me' },
+      checker: { provider: 'magpie', model: 'gpt-5', blind: true },
+      evaluator: { routingProfile: 'rubric', rubricPath: 'evals/rubric.json' },
+    },
+    steps: [
+      { id: 'clone_audio', title: '获取并验证克隆音频', requiredArtifacts: ['audio/cloned.wav'],
+        gates: { script: { checks: ['S1'] }, humanGate: false } },
+      { id: 'drive_avatar', title: '驱动数字人生成口播视频', dependsOn: ['clone_audio'], injectArtifactsFrom: ['clone_audio'],
+        gates: { script: { checks: ['S2'] }, checklist: { checklistRefs: ['C1'] }, rubric: { dimensions: ['lip_sync'], enforcement: 'observe' }, humanGate: false } },
+      { id: 'compose_final', title: '字幕排版与最终成片', dependsOn: ['drive_avatar'], gates: { humanGate: true } },
+    ],
+  };
+  const blueprint = parseWorkflowBlueprint(v2);
+  assert.equal(blueprint.kind, 'v2');
+  assert.ok(blueprint.kind === 'v2', 'narrowed to the v2 branch');
+  if (blueprint.kind !== 'v2') return;
+  assert.equal(blueprint.totalSteps, 3);
+  assert.equal(blueprint.humanGateCount, 1, 'only compose_final is a human gate');
+  assert.equal(blueprint.autoPassCount, 2, 'clone_audio and drive_avatar auto-pass');
+  assert.deepEqual(blueprint.steps.map(step => step.id), ['clone_audio', 'drive_avatar', 'compose_final']);
+
+  const [clone, drive, compose] = blueprint.steps;
+  assert.equal(clone!.hasScript, true);
+  assert.deepEqual(clone!.scriptChecks, ['S1']);
+  assert.equal(clone!.hasChecklist, false);
+  assert.equal(clone!.hasRubric, false);
+  assert.equal(clone!.humanGate, false);
+  assert.deepEqual(drive!.dependsOn, ['clone_audio']);
+  assert.deepEqual(drive!.injectArtifactsFrom, ['clone_audio']);
+  assert.equal(drive!.hasScript, true);
+  assert.deepEqual(drive!.scriptChecks, ['S2']);
+  assert.equal(drive!.hasChecklist, true);
+  assert.deepEqual(drive!.checklistRefs, ['C1']);
+  assert.equal(drive!.hasRubric, true);
+  assert.equal(drive!.rubricEnforcement, 'observe', 'observe rubric stays observe, never upgraded to block');
+  assert.equal(compose!.humanGate, true);
+  assert.equal(compose!.hasScript, false);
+  assert.deepEqual(compose!.dependsOn, ['drive_avatar']);
+
+  // Sessions expose only declared safe display fields; an unknown secret never leaks.
+  assert.deepEqual(blueprint.sessions.map(session => session.role), ['executor', 'checker', 'evaluator']);
+  assert.equal(blueprint.sessions[0]!.provider, 'group');
+  assert.equal(blueprint.sessions[0]!.model, 'deepseek-v4.1');
+  assert.equal(blueprint.sessions[1]!.blind, true);
+  assert.equal(blueprint.sessions[2]!.rubricPath, 'evals/rubric.json');
+  assert.equal('secretToken' in blueprint.sessions[0]!, false, 'unknown session fields are dropped');
+  assert.doesNotMatch(JSON.stringify(blueprint.sessions), /leak-me/, 'no sensitive field value leaks out');
+
+  // v1 micro-DAG stays 100% compatible: nodes/policies/cycles preserved.
+  const v1 = parseWorkflowBlueprint({
+    schemaVersion: 1,
+    entry: 'implement',
+    nodes: [{ id: 'l1_gate', type: 'program_check', dependsOn: ['implement'] }, { id: 'implement', type: 'executor_turn' }],
+    cycles: { programBounce: { from: 'l1_gate', to: 'implement' }, qaRevise: { from: 'cr', to: 'implement' } },
+    policies: { trial: { maxProgramBounces: 1 }, formal: { maxProgramBounces: 2 } },
+  });
+  assert.equal(v1.kind, 'v1');
+  if (v1.kind === 'v1') {
+    assert.equal(v1.nodes.length, 2);
+    assert.equal(v1.nodes[0]!.id, 'l1_gate');
+    assert.equal(v1.nodes[0]!.type, 'program_check');
+    assert.deepEqual(v1.nodes[0]!.dependsOn, ['implement']);
+    assert.equal(v1.policies?.trial?.maxProgramBounces, 1);
+    assert.deepEqual(v1.cycles?.programBounce, { from: 'l1_gate', to: 'implement' });
+  }
+
+  // Malformed / empty / wrong-schema inputs degrade to `none`, never throw.
+  for (const broken of [null, undefined, 'garbage', 42, {}, { schemaVersion: 2, steps: [] }, { schemaVersion: 2 },
+    { nodes: [] }, { schemaVersion: 3, steps: [{ id: 'x' }] }]) {
+    assert.deepEqual(parseWorkflowBlueprint(broken), { kind: 'none' }, `none for ${JSON.stringify(broken)}`);
+  }
+});
+
+test('step-viz: formatStepProgressBadge renders bilingual multi-step text and null for a single-step legacy job', () => {
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3, currentStatus: 'awaiting_approval' }, 'zh-CN'), '第 2/3 步 · 待人工放行');
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3, currentStatus: 'awaiting_approval' }, 'en'), 'Step 2/3 · Awaiting approval');
+  assert.equal(formatStepProgressBadge({ currentIndex: 1, total: 1, currentStatus: 'passed' }, 'zh-CN'), '第 1/1 步 · 已通过');
+  assert.equal(formatStepProgressBadge({ currentIndex: 1, total: 1, currentStatus: 'passed' }, 'en'), 'Step 1/1 · Passed');
+  assert.equal(formatStepProgressBadge(undefined, 'zh-CN'), null, 'a single-step legacy job has no badge');
+  assert.equal(formatStepProgressBadge({ currentIndex: 0, total: 0 }, 'en'), null, 'a non-positive total is a legacy job');
+});
+
+test('step-viz: collectPreviewableArtifactPaths keeps only registered non-empty string paths and ignores junk', () => {
+  const detail = {
+    artifacts: [
+      { revision: 'r1', artifacts: [
+        { path: 'a/one.mp4' }, { path: '' }, { path: '   ' }, { url: 'http://x/y.png' }, null, 'string-only', { path: 42 },
+      ] as unknown[] },
+      { revision: 'r2', artifacts: [{ path: 'b/two.mp4' }, { path: 'a/one.mp4' }] as unknown[] },
+    ],
+  };
+  const paths = collectPreviewableArtifactPaths(detail);
+  assert.deepEqual([...paths].sort(), ['a/one.mp4', 'b/two.mp4'], 'the duplicate is de-duped and invalid entries are ignored');
+  assert.equal(collectPreviewableArtifactPaths({ artifacts: undefined }).size, 0);
+  assert.equal(collectPreviewableArtifactPaths({}).size, 0);
+});
+
+test('step-viz: the new pure module and edited views contain none of the deprecated glossary terms', () => {
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const uiSrcDir = join(repoRoot, 'packages/service/workbench-ui/src');
+  const deprecated = ['全部渠道', '过程请求', '规范提议', '交接提议', '程序检查', '晋升 Formal', '任务单'];
+  for (const file of ['step-viz.ts', 'StepOrchestrationPanel.tsx', 'TaskDetail.tsx', 'main.tsx', 'AgentModule.tsx']) {
+    const lines = readFileSync(join(uiSrcDir, file), 'utf8').split('\n');
+    lines.forEach((line, index) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return;
+      for (const term of deprecated) {
+        assert.ok(!line.includes(term), `${file}:${index + 1} contains deprecated term "${term}"`);
+      }
+    });
+  }
 });
 
