@@ -829,6 +829,23 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-step-blocked { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--danger-bg); color: var(--danger); }
 .acp-step-actions { display: grid; gap: var(--space-2); }
 
+/* Review material that reaches a human gate: previewable right on the page in both light and dark themes. */
+.acp-frozen-link { margin-left: 4px; font-size: 12px; color: var(--accent); text-decoration: underline; }
+.acp-frozen-link:hover { text-decoration: none; }
+.acp-step-missing-material {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--danger);
+  border-left-width: 4px;
+  border-radius: 8px;
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 13px;
+}
+.acp-approval-artifacts { display: grid; gap: 6px; margin: 8px 0; }
+.acp-approval-artifacts > strong { font-size: 13px; color: var(--text-secondary); }
+.acp-approval-artifacts .acp-frozen-list li { background: var(--bg-card); }
+
 .acp-workflow-v2-summary {
   margin: 0;
   padding: 10px 12px;
