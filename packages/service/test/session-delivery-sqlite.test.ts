@@ -341,6 +341,98 @@ function memoryDeliveryCounts(sessions: SessionDelivery, originSessionId: string
   return counts;
 }
 
+/** The backend's own `deleteDelivery`/`deleteTargetDelivery`, reached through the private store. */
+function storeOf(sessions: SessionDelivery): {
+  deleteDelivery(originSessionId: string, messageId: string): boolean;
+  deleteTargetDelivery(targetKey: string, messageId: string): boolean;
+} {
+  return (sessions as unknown as { store: {
+    deleteDelivery(originSessionId: string, messageId: string): boolean;
+    deleteTargetDelivery(targetKey: string, messageId: string): boolean;
+  } }).store;
+}
+
+test('SQLite: deleting delivery rows keeps O(1) counters and blocked sets exact and survives restart', async t => {
+  const root = await makeRoot(t);
+  const host = await startHost(t, sessionId => sessionId === 'bad-unknown' ? 'disconnect' : sessionId === 'bad-rejected' ? 'reject' : 'accept');
+  const sessions = new SessionDelivery(root, hostsFor(host.url), { storageBackend: 'sqlite' });
+  sessions.bind({ originSessionId: 'owner', host: 'dsh', sessionId: 'owner-session' });
+  sessions.bind({ originSessionId: 'broken', host: 'dsh', sessionId: 'bad-unknown' });
+  sessions.enqueue({ originSessionId: 'owner', messageId: 'ok-1', text: 'ok' });
+  sessions.enqueue({ originSessionId: 'broken', messageId: 'bad-1', text: 'unknown body' });
+  sessions.enqueueTarget({ targetKey: 'sub:healthy', host: 'dsh', sessionId: 'healthy', messageId: 't1', text: 'ok target' });
+  sessions.enqueueTarget({ targetKey: 'sub:bad', host: 'dsh', sessionId: 'bad-rejected', messageId: 't1', text: 'bad target' });
+  await sessions.reconcile();
+  assert.deepEqual(sessions.summary(), fullScan(dbPathOf(root)), 'baseline counters match a full scan');
+  assert.equal(sessions.summary().blockedOrigins, 1);
+  assert.equal(sessions.summary().blockedTargets, 1);
+  assert.equal(sessions.summary().deliveries.total, 2);
+  assert.equal(sessions.summary().subscriberDeliveries.total, 2);
+
+  const store = storeOf(sessions);
+  // Deleting the blocking owner (unknown) row clears blockedOrigins and decrements the unknown bucket.
+  assert.equal(store.deleteDelivery('broken', 'bad-1'), true);
+  assert.deepEqual(sessions.summary(), fullScan(dbPathOf(root)));
+  assert.equal(sessions.summary().blockedOrigins, 0);
+  assert.equal(sessions.summary().deliveries.total, 1);
+  assert.equal(sessions.summary().deliveries.unknown, 0);
+  assert.equal(sessions.summary().deliveries.accepted, 1);
+
+  // Deleting the blocking target (rejected) row clears blockedTargets and the rejected bucket.
+  assert.equal(store.deleteTargetDelivery('sub:bad', 't1'), true);
+  assert.deepEqual(sessions.summary(), fullScan(dbPathOf(root)));
+  assert.equal(sessions.summary().blockedTargets, 0);
+  assert.equal(sessions.summary().subscriberDeliveries.total, 1);
+  assert.equal(sessions.summary().subscriberDeliveries.rejected, 0);
+  assert.equal(sessions.summary().subscriberDeliveries.accepted, 1);
+
+  // Deleting a row that does not exist is a no-op that returns false.
+  assert.equal(store.deleteDelivery('broken', 'bad-1'), false);
+  assert.equal(store.deleteTargetDelivery('sub:bad', 't1'), false);
+  assert.deepEqual(sessions.summary(), fullScan(dbPathOf(root)));
+
+  await sessions.close();
+  // Re-open the same DB file: the deletions persisted and counters rebuild to the same exact values.
+  const restored = new SessionDelivery(root, hostsFor(host.url), { storageBackend: 'sqlite' });
+  t.after(() => restored.close());
+  assert.deepEqual(restored.summary(), fullScan(dbPathOf(root)));
+  assert.equal(restored.summary().deliveries.total, 1);
+  assert.equal(restored.summary().subscriberDeliveries.total, 1);
+  assert.equal(restored.get({ originSessionId: 'owner', messageId: 'ok-1' }).status, 'accepted');
+  assert.equal(restored.getTarget({ targetKey: 'sub:healthy', messageId: 't1' }).status, 'accepted');
+});
+
+test('SQLite: discardRejectedDelivery removes only rejected rows and refuses accepted/absent ones', async t => {
+  const root = await makeRoot(t);
+  const host = await startHost(t, sessionId => sessionId === 'bad-rejected' ? 'reject' : 'accept');
+  const sessions = new SessionDelivery(root, hostsFor(host.url), { storageBackend: 'sqlite' });
+  t.after(() => sessions.close());
+  sessions.bind({ originSessionId: 'ok-owner', host: 'dsh', sessionId: 'healthy-owner' });
+  sessions.bind({ originSessionId: 'bad-owner', host: 'dsh', sessionId: 'bad-rejected' });
+  sessions.enqueue({ originSessionId: 'ok-owner', messageId: 'ok', text: 'ok body' });
+  sessions.enqueue({ originSessionId: 'bad-owner', messageId: 'bad', text: 'bad body' });
+  sessions.enqueueTarget({ targetKey: 'sub:bad', host: 'dsh', sessionId: 'bad-rejected', messageId: 't-bad', text: 'bad target' });
+  await sessions.reconcile();
+  assert.equal(sessions.get({ originSessionId: 'bad-owner', messageId: 'bad' }).status, 'rejected');
+  assert.equal(sessions.getTarget({ targetKey: 'sub:bad', messageId: 't-bad' }).status, 'rejected');
+
+  const before = sessions.summary();
+  // Accepted rows and absent ids are never discarded.
+  assert.equal(sessions.discardRejectedDelivery('owner', 'ok-owner', 'ok'), false);
+  assert.equal(sessions.discardRejectedDelivery('target', 'sub:healthy', 'missing'), false);
+  assert.deepEqual(sessions.summary(), before);
+
+  // Genuinely rejected rows are removed with exact O(1) counters and no blocked scope left behind.
+  assert.equal(sessions.discardRejectedDelivery('owner', 'bad-owner', 'bad'), true);
+  assert.equal(sessions.discardRejectedDelivery('target', 'sub:bad', 't-bad'), true);
+  assert.deepEqual(sessions.summary(), fullScan(dbPathOf(root)));
+  assert.equal(sessions.summary().blockedOrigins, 0);
+  assert.equal(sessions.summary().blockedTargets, 0);
+  assert.equal(sessions.summary().deliveries.rejected, 0);
+  assert.equal(sessions.summary().subscriberDeliveries.rejected, 0);
+});
+
+
 test('SQLite M1+M2: a failing BEGIN rolls back to pending and keeps memory, counters and DB in agreement', async t => {
   const root = await makeRoot(t);
   const real = openGatewaySqlite(dbPathOf(root));

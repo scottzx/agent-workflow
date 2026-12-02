@@ -321,6 +321,10 @@ export interface SessionDeliveryStore {
   updateTargetDeliveries(deliveries: readonly TargetDelivery[]): void;
   listActiveTargetDeliveries(): TargetDelivery[];
   listTargetDeliveriesByTarget(targetKey: string): TargetDelivery[];
+  /** Remove one owner delivery row (used only to clean up a just-admitted-then-rejected record). */
+  deleteDelivery(originSessionId: string, messageId: string): boolean;
+  /** Remove one subscriber/direct-target delivery row. */
+  deleteTargetDelivery(targetKey: string, messageId: string): boolean;
   /** O(1) backend-computed counters for `/health`; never a scan of the retained history. */
   summaryCounts(): SessionDeliverySummary;
   transaction<T>(fn: () => T): T;
@@ -402,6 +406,20 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
   updateTargetDeliveries(): void { this.save(); }
   listActiveTargetDeliveries(): TargetDelivery[] { return this.state.targetDeliveries; }
   listTargetDeliveriesByTarget(targetKey: string): TargetDelivery[] { return this.state.targetDeliveries.filter(value => value.targetKey === targetKey); }
+  deleteDelivery(originSessionId: string, messageId: string): boolean {
+    const index = this.state.deliveries.findIndex(value => value.originSessionId === originSessionId && value.messageId === messageId);
+    if (index < 0) return false;
+    const removed = this.state.deliveries.splice(index, 1)[0]!;
+    try { this.save(); } catch (error) { this.state.deliveries.splice(index, 0, removed); throw error; }
+    return true;
+  }
+  deleteTargetDelivery(targetKey: string, messageId: string): boolean {
+    const index = this.state.targetDeliveries.findIndex(value => value.targetKey === targetKey && value.messageId === messageId);
+    if (index < 0) return false;
+    const removed = this.state.targetDeliveries.splice(index, 1)[0]!;
+    try { this.save(); } catch (error) { this.state.targetDeliveries.splice(index, 0, removed); throw error; }
+    return true;
+  }
   summaryCounts(): SessionDeliverySummary { return summaryOf(this.state.bindings, this.state.deliveries, this.state.targetDeliveries); }
   transaction<T>(fn: () => T): T { return fn(); }
   close(): void { this.closed = true; }
@@ -450,6 +468,7 @@ export class SessionDelivery {
   }
   hasBinding(originSessionId: string): boolean { return this.store.loadBindings().some(value => value.originSessionId === originSessionId); }
   hasDelivery(originSessionId: string, messageId: string): boolean { return this.store.findDelivery(originSessionId, messageId) !== undefined; }
+  hasTargetDelivery(targetKey: string, messageId: string): boolean { return this.store.findTargetDelivery(targetKey, messageId) !== undefined; }
   /** Configured host aliases, used to resolve an implicit cross-session message target. */
   hostNames(): string[] { return Object.keys(this.hosts); }
   /** Hosts already bound to one host session, without duplicates. */
@@ -581,6 +600,34 @@ export class SessionDelivery {
     const delivery = this.store.findTargetDelivery(input.targetKey, input.messageId);
     if (!delivery) throw new Error('Delivery not found for this subscription target');
     return targetReceipt(delivery);
+  }
+  /**
+   * The blocking reason at the head of one FIFO, if any. The head is the first message the pump would
+   * consider (`status !== 'accepted' && !processedAt`); only a `rejected` or `unknown` head blocks the
+   * queue, so callers can fail closed before appending behind an already-refused admission.
+   */
+  blockedHeadError(kind: 'owner' | 'target', scopeId: string): { status: 'rejected' | 'unknown'; error?: string } | undefined {
+    const fifo: readonly (Delivery | TargetDelivery)[] = kind === 'owner'
+      ? this.store.listDeliveriesByOrigin(scopeId)
+      : this.store.listTargetDeliveriesByTarget(scopeId);
+    const head = fifo.find(entry => entry.status !== 'accepted' && !entry.processedAt);
+    if (!head || (head.status !== 'rejected' && head.status !== 'unknown')) return undefined;
+    return { status: head.status, ...(head.error ? { error: head.error } : {}) };
+  }
+  /**
+   * Delete one just-enqueued record that the host explicitly rejected, so a failed cross-session send
+   * leaves no dirty delivery (and no `blockedTargets`/`blockedOrigins`). Guarded on the exact
+   * `rejected` status: an `accepted`/`pending`/`dispatching`/`retrying`/`unknown` row is never touched.
+   */
+  discardRejectedDelivery(kind: 'owner' | 'target', scopeId: string, messageId: string): boolean {
+    this.requireWritable();
+    const record = kind === 'owner'
+      ? this.store.findDelivery(scopeId, messageId)
+      : this.store.findTargetDelivery(scopeId, messageId);
+    if (!record || record.status !== 'rejected') return false;
+    return kind === 'owner'
+      ? this.store.deleteDelivery(scopeId, messageId)
+      : this.store.deleteTargetDelivery(scopeId, messageId);
   }
   get(input: z.output<typeof sessionMessageSchema>): SessionDeliveryReceipt { this.requireWritable(); return receipt(this.find(input)); }
   getBindingStatus(originSessionId: string): SessionBindingStatus {

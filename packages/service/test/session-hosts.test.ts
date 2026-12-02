@@ -175,9 +175,9 @@ test('DSH delivers through authenticated Web RPC and only returns its confirmed 
   assert.doesNotMatch(JSON.stringify(receipt), /secret|Cookie|Authorization/);
 });
 
-test('DSH business refusal and malformed acknowledgements never claim acceptance or reveal raw errors', async t => {
+test('DSH business refusal and malformed acknowledgements never claim acceptance and keep reasons sanitized', async t => {
   for (const [name, send, unknown] of [
-    ['business rejection', (request: Request, response: ServerResponse) => reply(response, request, { ok: false, error: { message: 'raw business error secret-auth' } }), false],
+    ['business rejection', (request: Request, response: ServerResponse) => reply(response, request, { ok: false, error: { message: 'unsupported request form' } }), false],
     ['accepted false', (request: Request, response: ServerResponse) => reply(response, request, { ok: true, value: { accepted: false } }), true],
     ['uncorrelated response', (_request: Request, response: ServerResponse) => response.end(JSON.stringify({ type: 'server-response', rpcId: 'other', result: { ok: true, value: { accepted: true } } })), true],
     ['invalid JSON', (_request: Request, response: ServerResponse) => response.end('secret invalid response'), true],
@@ -191,7 +191,7 @@ test('DSH business refusal and malformed acknowledgements never claim acceptance
 
 test('DSH retries an explicit temporary rejection with the same request ID', async t => {
   const f = await fixtureDsh(t, (request, response, index) => {
-    if (index === 1) { response.statusCode = 503; reply(response, request, { ok: false, error: { message: 'secret unavailable' } }); }
+    if (index === 1) { response.statusCode = 503; reply(response, request, { ok: false, error: { message: 'temporarily unavailable' } }); }
     else reply(response, request);
   });
   const host = sessionHostSchema.parse({ kind: 'dsh', url: f.url });
@@ -210,7 +210,7 @@ test('DSH only retries correlated RPC rejection and refuses redirects', async t 
     await t.test(`${status} ${structured ? 'RPC rejection' : 'unstructured'}`, async t => {
       const f = await fixtureDsh(t, (request, response) => {
         response.statusCode = status; response.setHeader('Location', '/secret-redirect');
-        if (structured) reply(response, request, { ok: false, error: { message: 'secret' } });
+        if (structured) reply(response, request, { ok: false, error: { message: 'refused' } });
         else response.end('secret');
       });
       await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: f.url }), input), retryable, unknown);
@@ -268,6 +268,70 @@ test('DSH structured notice prefers /api/1agents-acp/session/deliver, falls back
     res.statusCode = 404;
     reply(res, req, { ok: false, error: { message: 'Session not found' } });
   });
-  await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: missingSession.url }), { ...input, mode: 'steer', notice }), false, false);
-  assert.equal(missingSession.requests.length, 1);
+  const missingError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: missingSession.url }), { ...input, mode: 'steer', notice }), false, false);
+  assert.equal(missingError.httpStatus, 404);
+  assert.equal(missingError.code, 'SESSION_NOT_FOUND');
+  assert.match(missingError.message, /DSH rejected the session message \(404\): Session not found/);
+  assert.equal(missingSession.requests.length, 1, 'a structured RPC 404 must not fall back to /api/session/prompt');
+});
+
+test('DSH structured 404 keeps the Session not found reason, connection facts and never falls back', async t => {
+  const notice = { form: 'notice' as const, summary: '跨会话留言' };
+  // A structured 404 with DSH's own reason: fail closed with 404/SESSION_NOT_FOUND, no fallback.
+  const withReason = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 404;
+    reply(res, req, { ok: false, error: { message: 'Session not found' } });
+  });
+  const reasonError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: withReason.url }), { ...input, notice }), false, false);
+  assert.equal(reasonError.httpStatus, 404);
+  assert.equal(reasonError.code, 'SESSION_NOT_FOUND');
+  assert.equal(reasonError.retryable, false);
+  assert.equal(reasonError.outcomeUnknown, false);
+  assert.match(reasonError.message, /DSH rejected the session message \(404\): Session not found/);
+  assert.equal(withReason.requests.length, 1, 'the structured route must not fall back');
+
+  // A structured 404 with no `error` body still defaults the reason to "Session not found".
+  const bare = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 404;
+    reply(res, req, { ok: false });
+  });
+  const bareError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: bare.url }), { ...input, notice }), false, false);
+  assert.equal(bareError.httpStatus, 404);
+  assert.equal(bareError.code, 'SESSION_NOT_FOUND');
+  assert.match(bareError.message, /DSH rejected the session message \(404\): Session not found/);
+  assert.equal(bare.requests.length, 1);
+});
+
+test('DSH keeps a custom error code on a structured 404 rejection', async t => {
+  const notice = { form: 'notice' as const, summary: '跨会话留言' };
+  const custom = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 404;
+    reply(res, req, { ok: false, error: { message: 'Session not found', code: 'SESSION_GONE' } });
+  });
+  const customError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: custom.url }), { ...input, notice }), false, false);
+  assert.equal(customError.httpStatus, 404);
+  assert.equal(customError.code, 'SESSION_GONE');
+  assert.match(customError.message, /Session not found/);
+});
+
+test('DSH non-404 refusal surfaces the sanitized reason without setting connection facts', async t => {
+  const noisy = await fixtureDsh(t, (req, res) => {
+    res.statusCode = 400;
+    reply(res, req, { ok: false, error: { message: 'bad\r\n  request\u0000 body' } });
+  });
+  const noisyError = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: noisy.url }), input), false, false);
+  assert.equal(noisyError.message, 'DSH rejected the session message: bad request body');
+  assert.equal(noisyError.httpStatus, undefined);
+  assert.equal(noisyError.code, undefined);
+});
+
+test('DSH 404 whose body is not a reply envelope still falls back to /api/session/prompt', async t => {
+  const notice = { form: 'notice' as const, summary: '跨会话留言' };
+  const legacy = await fixtureDsh(t, (req, res) => {
+    if (req.url === '/api/1agents-acp/session/deliver') { res.statusCode = 404; res.end('route not mounted'); return; }
+    reply(res, req);
+  });
+  const receipt = await deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: legacy.url }), { ...input, notice });
+  assert.deepEqual(receipt, { hostReceiptId: input.messageId });
+  assert.deepEqual(legacy.requests.map(r => r.url), ['/api/1agents-acp/session/deliver', '/api/session/prompt']);
 });

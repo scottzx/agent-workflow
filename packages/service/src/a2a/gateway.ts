@@ -2756,8 +2756,12 @@ export class RemoteAgentGateway {
    * Send one cross-session message. Every parameter is validated before anything is persisted, so a
    * rejected call leaves no dirty delivery. A bound target joins its owner FIFO and therefore merges
    * with that session's A2A notices; an unbound target gets its own queue.
+   *
+   * The call awaits the durable queue's own reconcile (not the whole gateway) so the real host verdict
+   * is known before returning: a wrong/nonexistent `toSessionId` is refused synchronously (and its row
+   * discarded) instead of leaving a `pending`/`rejected` record that blocks `/health`.
    */
-  private sessionMessageSend(input: z.output<typeof sessionMessageSendSchema>) {
+  private async sessionMessageSend(input: z.output<typeof sessionMessageSendSchema>) {
     const { fromSessionId, toSessionId } = input;
     const messageId = input.messageId ?? `session-msg:${randomUUID()}`;
     if (isReservedMessageId(messageId)) {
@@ -2785,21 +2789,47 @@ export class RemoteAgentGateway {
     const summary = rawSummary.length <= 240 ? rawSummary : `${rawSummary.slice(0, 239)}…`;
     const notice = { form: 'notice' as const, summary };
     const owner = this.sessions.originForTarget(toHost, toSessionId);
+    const targetKey = `session-msg:${toHost}:${toSessionId}`;
+    const kind = owner ? 'owner' as const : 'target' as const;
+    const scopeId = owner ?? targetKey;
     const correlation = normalizeCorrelation(input.correlation);
-    if (owner) {
-      const receipt = this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId, notice,
-        ...(correlation ? { correlation } : {}) });
-      void this.reconcile().catch(() => {});
-      return { messageId, fromSessionId, toHost, toSessionId, mode, status: receipt.status, queuedOn: 'owner' as const,
-        ...(correlation ? { correlation } : {}), receipt };
+    const existed = owner
+      ? this.sessions.hasDelivery(owner, messageId)
+      : this.sessions.hasTargetDelivery(targetKey, messageId);
+    // A queue already blocked by a rejected head must fail closed before appending another pending row.
+    if (!existed) {
+      const blocked = this.sessions.blockedHeadError(kind, scopeId);
+      if (blocked?.status === 'rejected') {
+        throw new Error(`Cannot deliver cross-session message to ${toHost}/${toSessionId}: target queue is blocked by a rejected delivery (${blocked.error ?? 'rejected'})`);
+      }
     }
-    const receipt = this.sessions.enqueueTarget({
-      targetKey: `session-msg:${toHost}:${toSessionId}`, host: toHost, sessionId: toSessionId, messageId, text, mode, fromSessionId, notice,
-      ...(correlation ? { correlation } : {}),
-    });
-    void this.reconcile().catch(() => {});
-    return { messageId, fromSessionId, toHost, toSessionId, mode, status: receipt.status, queuedOn: 'target' as const,
-      ...(correlation ? { correlation } : {}), receipt };
+    if (owner) {
+      this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId, notice,
+        ...(correlation ? { correlation } : {}) });
+    } else {
+      this.sessions.enqueueTarget({ targetKey, host: toHost, sessionId: toSessionId, messageId, text, mode, fromSessionId, notice,
+        ...(correlation ? { correlation } : {}) });
+    }
+    // Wait only for the delivery queue (serialised, no resends) — never the whole remote A2A reconcile.
+    await this.sessions.reconcile();
+    const latest = owner
+      ? this.sessions.get({ originSessionId: owner, messageId })
+      : this.sessions.getTarget({ targetKey, messageId });
+    if (latest.status === 'rejected') {
+      // The host explicitly refused this brand-new admission: remove it so there is zero dirty record.
+      if (!existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
+      throw new Error(`Cannot deliver cross-session message to ${toHost}/${toSessionId}: ${latest.error ?? 'DSH rejected the session message.'}`);
+    }
+    if (latest.status === 'pending') {
+      // Race fallback: our row is still pending, but a rejected head is already blocking the queue.
+      const blocked = this.sessions.blockedHeadError(kind, scopeId);
+      if (blocked?.status === 'rejected') {
+        if (!existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
+        throw new Error(`Cannot deliver cross-session message to ${toHost}/${toSessionId}: ${blocked.error ?? 'DSH rejected the session message.'}`);
+      }
+    }
+    return { messageId, fromSessionId, toHost, toSessionId, mode, status: latest.status, queuedOn: kind,
+      ...(correlation ? { correlation } : {}), receipt: latest };
   }
   async invoke(method: string, params: unknown): Promise<unknown> {
     if (this.closed) throw new Error('Gateway is closed');

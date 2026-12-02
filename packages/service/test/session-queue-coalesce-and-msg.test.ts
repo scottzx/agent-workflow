@@ -427,3 +427,181 @@ test('acp-service session send delivers with an explicit or environment sender a
   }
   assert.equal(requests.length, 2);
 });
+
+/**
+ * Regression for the `conversation_send`/`session_message_send` 404 bug: a wrong or nonexistent
+ * `toSessionId` must be refused synchronously by `session_message_send` (not returned as `pending`
+ * and later left as a `rejected` row blocking `/health`), for both the JSON and SQLite backends.
+ */
+async function routingHost(t: TestContext, isMissing: (sessionId: string) => boolean): Promise<{ calls: Array<{ url: string; sessionId: string }>; url: string }> {
+  const calls: Array<{ url: string; sessionId: string }> = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    void (async () => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw || '{}') as { rpcId?: string; payload?: { args?: { request?: Record<string, unknown> } } };
+      const request = body.payload?.args?.request ?? {};
+      const sessionId = String(request.sessionId ?? '');
+      calls.push({ url: req.url ?? '', sessionId });
+      if (isMissing(sessionId)) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: false, error: { message: 'Session not found' } } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { accepted: true } } }));
+    })().catch(() => { if (!res.headersSent) { res.writeHead(400); res.end(); } });
+  });
+  await listen(server);
+  t.after(() => stop(server));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return { calls, url: `http://127.0.0.1:${address.port}` };
+}
+
+function storageConfig(root: string, url: string, storageBackend: 'json' | 'sqlite', timeoutMs = 2_000): A2AGatewayConfig {
+  return {
+    stateDirectory: root, port: 0, storageBackend, remotes: {}, pollIntervalMs: 60_000,
+    sessionHosts: { dsh: sessionHostSchema.parse({ kind: 'dsh', url, timeoutMs }) },
+  };
+}
+
+/** Assert no owner/target record and no blocked scope remain (zero dirty records). */
+function assertNoDirty(sessions: SessionDelivery): void {
+  const summary = sessions.summary();
+  assert.equal(summary.deliveries.total, 0, 'no owner delivery row');
+  assert.equal(summary.deliveries.pending, 0, 'no pending owner row');
+  assert.equal(summary.deliveries.rejected, 0, 'no rejected owner row');
+  assert.equal(summary.subscriberDeliveries.total, 0, 'no target delivery row');
+  assert.equal(summary.subscriberDeliveries.pending, 0, 'no pending target row');
+  assert.equal(summary.subscriberDeliveries.rejected, 0, 'no rejected target row');
+  assert.equal(summary.blockedOrigins, 0, 'no blocked origin');
+  assert.equal(summary.blockedTargets, 0, 'no blocked target');
+}
+
+const rejectInvalidTarget = (gateway: RemoteAgentGateway, toSessionId: string): Promise<unknown> =>
+  assert.rejects(
+    gateway.invoke('session_message_send', { fromSessionId: 'sender-a', toSessionId, text: 'hello' }),
+    (error: Error) => {
+      assert.match(error.message, new RegExp(`Cannot deliver cross-session message to dsh/${toSessionId}`));
+      assert.match(error.message, /Session not found/);
+      return true;
+    },
+  ) as Promise<unknown>;
+
+for (const storageBackend of ['json', 'sqlite'] as const) {
+  test(`session_message_send rejects a nonexistent toSessionId with zero dirty records (${storageBackend})`, async t => {
+    // Unbound target: the message would otherwise create a target queue.
+    {
+      const root = await mkdtemp(join(tmpdir(), `session-msg-invalid-unbound-${storageBackend}-`));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const host = await routingHost(t, sessionId => sessionId === 'missing-unbound');
+      const gateway = new RemoteAgentGateway(storageConfig(root, host.url, storageBackend));
+      t.after(() => gateway.close());
+      await rejectInvalidTarget(gateway, 'missing-unbound');
+      assertNoDirty(gateway.sessions);
+      // Sending the same bad target twice must fail both times instead of getting stuck at attempts: 0.
+      await rejectInvalidTarget(gateway, 'missing-unbound');
+      assertNoDirty(gateway.sessions);
+      assert.equal(host.calls.length, 2, 'each attempt reached the host exactly once');
+    }
+    // Bound owner: the message would otherwise join the owner FIFO.
+    {
+      const root = await mkdtemp(join(tmpdir(), `session-msg-invalid-owner-${storageBackend}-`));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const host = await routingHost(t, sessionId => sessionId === 'missing-owner');
+      const gateway = new RemoteAgentGateway(storageConfig(root, host.url, storageBackend));
+      t.after(() => gateway.close());
+      await gateway.invoke('session_bind', { originSessionId: 'owner-origin', host: 'dsh', sessionId: 'missing-owner' });
+      await rejectInvalidTarget(gateway, 'missing-owner');
+      assertNoDirty(gateway.sessions);
+      assert.equal(gateway.sessions.summary().bindings, 1, 'the pre-existing binding is untouched');
+    }
+  });
+
+  test(`session_message_send fails closed when a rejected delivery already blocks the queue (${storageBackend})`, async t => {
+    // Target queue with a historical rejected head.
+    {
+      const root = await mkdtemp(join(tmpdir(), `session-msg-blocked-target-${storageBackend}-`));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const host = await routingHost(t, sessionId => sessionId === 'blocked-target');
+      const gateway = new RemoteAgentGateway(storageConfig(root, host.url, storageBackend));
+      t.after(() => gateway.close());
+      const targetKey = 'session-msg:dsh:blocked-target';
+      gateway.sessions.enqueueTarget({ targetKey, host: 'dsh', sessionId: 'blocked-target', messageId: 'seed',
+        text: 'seed', notice: { form: 'notice', summary: 'seed' } });
+      await gateway.sessions.reconcile();
+      assert.equal(gateway.sessions.getTarget({ targetKey, messageId: 'seed' }).status, 'rejected');
+      const before = gateway.sessions.summary().subscriberDeliveries.total;
+      await assert.rejects(
+        gateway.invoke('session_message_send', { fromSessionId: 'sender-a', toSessionId: 'blocked-target', text: 'new' }),
+        /target queue is blocked by a rejected delivery/,
+      );
+      assert.equal(gateway.sessions.summary().subscriberDeliveries.total, before, 'no new record was appended');
+      assert.equal(gateway.sessions.summary().subscriberDeliveries.pending, 0);
+      assert.equal(gateway.sessions.summary().blockedTargets, 1, 'only the historical rejected head remains');
+    }
+    // Owner queue with a historical rejected head.
+    {
+      const root = await mkdtemp(join(tmpdir(), `session-msg-blocked-owner-${storageBackend}-`));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const host = await routingHost(t, sessionId => sessionId === 'blocked-owner');
+      const gateway = new RemoteAgentGateway(storageConfig(root, host.url, storageBackend));
+      t.after(() => gateway.close());
+      await gateway.invoke('session_bind', { originSessionId: 'blocked-origin', host: 'dsh', sessionId: 'blocked-owner' });
+      gateway.sessions.enqueue({ originSessionId: 'blocked-origin', messageId: 'seed', text: 'seed',
+        notice: { form: 'notice', summary: 'seed' } });
+      await gateway.sessions.reconcile();
+      assert.equal(gateway.sessions.get({ originSessionId: 'blocked-origin', messageId: 'seed' }).status, 'rejected');
+      const before = gateway.sessions.summary().deliveries.total;
+      await assert.rejects(
+        gateway.invoke('session_message_send', { fromSessionId: 'sender-a', toSessionId: 'blocked-owner', text: 'new' }),
+        /target queue is blocked by a rejected delivery/,
+      );
+      assert.equal(gateway.sessions.summary().deliveries.total, before, 'no new owner record was appended');
+      assert.equal(gateway.sessions.summary().deliveries.pending, 0);
+    }
+  });
+
+  test(`session_message_send returns accepted immediately for a valid target on both queues (${storageBackend})`, async t => {
+    const root = await mkdtemp(join(tmpdir(), `session-msg-valid-${storageBackend}-`));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const host = await routingHost(t, () => false);
+    const gateway = new RemoteAgentGateway(storageConfig(root, host.url, storageBackend));
+    t.after(() => gateway.close());
+
+    const targeted = await gateway.invoke('session_message_send', {
+      fromSessionId: 'sender-a', toSessionId: 'healthy-target', text: 'hello',
+    }) as { status: string; queuedOn: string; messageId: string; receipt: { hostReceiptId?: string } };
+    assert.equal(targeted.status, 'accepted');
+    assert.equal(targeted.queuedOn, 'target');
+    assert.ok(targeted.receipt.hostReceiptId, 'the DSH host receipt is surfaced');
+    assert.equal(gateway.sessions.getTarget({ targetKey: 'session-msg:dsh:healthy-target', messageId: targeted.messageId }).status, 'accepted');
+
+    await gateway.invoke('session_bind', { originSessionId: 'owner-origin', host: 'dsh', sessionId: 'healthy-owner' });
+    const owned = await gateway.invoke('session_message_send', {
+      fromSessionId: 'sender-b', toSessionId: 'healthy-owner', text: 'hi',
+    }) as { status: string; queuedOn: string; messageId: string; receipt: { hostReceiptId?: string } };
+    assert.equal(owned.status, 'accepted');
+    assert.equal(owned.queuedOn, 'owner');
+    assert.ok(owned.receipt.hostReceiptId);
+    assert.equal(gateway.sessions.get({ originSessionId: 'owner-origin', messageId: owned.messageId }).status, 'accepted');
+  });
+
+  test(`session_message_send keeps an unreachable host as unknown without throwing or deleting (${storageBackend})`, async t => {
+    const root = await mkdtemp(join(tmpdir(), `session-msg-unreachable-${storageBackend}-`));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    // Nothing listens on port 9: the fetch fails with ECONNREFUSED, an unknown (not rejected) verdict.
+    const gateway = new RemoteAgentGateway(storageConfig(root, 'http://127.0.0.1:9', storageBackend, 500));
+    t.after(() => gateway.close());
+    const result = await gateway.invoke('session_message_send', {
+      fromSessionId: 'sender-a', toSessionId: 'nowhere-session', text: 'hello',
+    }) as { status: string; queuedOn: string; messageId: string };
+    assert.equal(result.status, 'unknown');
+    assert.equal(result.queuedOn, 'target');
+    const stored = gateway.sessions.getTarget({ targetKey: 'session-msg:dsh:nowhere-session', messageId: result.messageId });
+    assert.equal(stored.status, 'unknown', 'the unknown admission is durably kept, never discarded');
+    assert.equal(gateway.sessions.summary().subscriberDeliveries.unknown, 1);
+    assert.equal(gateway.sessions.summary().blockedTargets, 1);
+  });
+}
