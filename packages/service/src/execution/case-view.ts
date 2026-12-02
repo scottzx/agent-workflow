@@ -9,7 +9,7 @@ import type { Handoff, HandoffConvention, HandoffStatus, HandoffWhen, HandoffSna
 import type { CaseFact, CaseReceipt } from './externals.js';
 import type { AcpTaskDetail, AcpTaskSummary, WorkbenchSnapshot, WorkbenchSource } from './workbench.js';
 import { legalNextForJob, projectWorkbenchSummaries, projectSummariesFromIndex, indexWorkbenchSource, projectTaskArtifacts } from './workbench.js';
-import { projectApprovals, type ApprovalItem } from './approvals-view.js';
+import { projectApprovals, type ApprovalItem, type ApprovalStepGate } from './approvals-view.js';
 import type { ProposalKind } from './ticket.js';
 
 export interface WorkbenchCaseSummary {
@@ -71,7 +71,7 @@ export interface WorkbenchCaseArtifact {
 }
 
 export interface WorkbenchInboxItem {
-  kind: 'review' | 'process_request' | 'handoff' | 'proposal';
+  kind: 'review' | 'process_request' | 'handoff' | 'proposal' | 'step_gate';
   id: string;
   caseId?: string;
   jobId: string;
@@ -88,6 +88,8 @@ export interface WorkbenchInboxItem {
   text?: string;
   evidence?: string;
   roleId?: string;
+  /** Present only on a `step_gate` item: the step-level facts needed to release or recover one step. */
+  stepGate?: ApprovalStepGate;
 }
 
 export interface WorkbenchCaseDetail extends WorkbenchCaseSummary {
@@ -217,7 +219,8 @@ function inboxItem(item: ApprovalItem): WorkbenchInboxItem {
     title: item.title, summary: item.summary, createdAt: item.createdAt, canDecide: item.canDecide, channel: item.channel,
     ...(item.revision ? { revision: item.revision } : {}), ...(item.digest ? { digest: item.digest } : {}),
     ...(item.proposalId ? { proposalId: item.proposalId } : {}), ...(item.proposalKind ? { proposalKind: item.proposalKind } : {}),
-    ...(item.text ? { text: item.text } : {}), ...(item.evidence ? { evidence: item.evidence } : {}), ...(item.roleId ? { roleId: item.roleId } : {}) };
+    ...(item.text ? { text: item.text } : {}), ...(item.evidence ? { evidence: item.evidence } : {}), ...(item.roleId ? { roleId: item.roleId } : {}),
+    ...(item.kind === 'step_gate' && item.stepGate ? { stepGate: item.stepGate } : {}) };
 }
 
 /** The same four gates as the approvals tab, limited to this case, newest first. */

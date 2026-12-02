@@ -636,6 +636,223 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-detail-heading:focus-visible { outline: 2px solid var(--accent-bg); outline-offset: 4px; border-radius: 6px; }
 .acp-gate-card.is-ready { background: var(--success-bg); }
 
+/* ---- Phase 3 key-control-node visualisation ---------------------------------------------- */
+/* Everything below is additive; the legacy RSI gate card above keeps its own look because the
+   receipt grid styles are scoped to `.acp-gate-cards .acp-gate-card`. */
+.acp-step-orchestration { gap: var(--space-3); }
+
+.acp-step-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+.acp-step-summary-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  border-radius: var(--radius-small);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.acp-step-summary-stat.is-attention { background: var(--warning-bg); color: var(--warning); }
+.acp-step-summary-stat.is-blocked { background: var(--danger-bg); color: var(--danger); }
+
+.acp-step-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.acp-step-chip {
+  flex: 1 1 168px;
+  min-width: 0;
+  border: 1px solid var(--border-color);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-1);
+}
+.acp-step-chip.is-selected { border-color: var(--accent); background: var(--accent-bg); }
+.acp-step-chip-btn {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.acp-step-chip-btn:hover { background: color-mix(in srgb, var(--bg-panel) 60%, transparent); }
+.acp-step-number {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.acp-step-title { font-weight: 500; font-size: 13px; overflow-wrap: anywhere; }
+.acp-step-status { font-size: 12px; color: var(--text-secondary); }
+.acp-step-stage { font-size: 11px; color: var(--text-muted); }
+
+/* The seven step states colour the chip edge and its status word; the detail-head tag reuses the same suffix. */
+.acp-step-chip.acp-step-passed { border-left-color: var(--success); }
+.acp-step-chip.acp-step-running,
+.acp-step-chip.acp-step-checking { border-left-color: var(--accent); }
+.acp-step-chip.acp-step-awaiting_approval { border-left-color: var(--warning); }
+.acp-step-chip.acp-step-blocked { border-left-color: var(--danger); }
+.acp-step-chip.acp-step-locked,
+.acp-step-chip.acp-step-canceled { border-left-color: var(--text-muted); }
+.acp-step-chip.acp-step-passed .acp-step-status { color: var(--success); }
+.acp-step-chip.acp-step-running .acp-step-status,
+.acp-step-chip.acp-step-checking .acp-step-status { color: var(--accent); }
+.acp-step-chip.acp-step-awaiting_approval .acp-step-status { color: var(--warning); }
+.acp-step-chip.acp-step-blocked .acp-step-status { color: var(--danger); }
+.acp-step-chip.acp-step-locked .acp-step-status,
+.acp-step-chip.acp-step-canceled .acp-step-status { color: var(--text-muted); }
+.acp-kind-tag.acp-step-passed { background: var(--success-bg); color: var(--success); }
+.acp-kind-tag.acp-step-running,
+.acp-kind-tag.acp-step-checking { background: var(--accent-bg); color: var(--accent); }
+.acp-kind-tag.acp-step-awaiting_approval { background: var(--warning-bg); color: var(--warning); }
+.acp-kind-tag.acp-step-blocked { background: var(--danger-bg); color: var(--danger); }
+.acp-kind-tag.acp-step-locked,
+.acp-kind-tag.acp-step-canceled { background: var(--bg-panel); color: var(--text-muted); }
+
+.acp-step-policy-tag {
+  display: inline-block;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.acp-step-policy-tag.is-human { background: var(--warning-bg); color: var(--warning); }
+.acp-step-policy-tag.is-auto { background: var(--accent-bg); color: var(--accent); }
+
+.acp-step-progress-pill {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.acp-step-progress-pill.is-passed { background: var(--success-bg); color: var(--success); }
+.acp-step-progress-pill.is-running,
+.acp-step-progress-pill.is-checking { background: var(--accent-bg); color: var(--accent); }
+.acp-step-progress-pill.is-awaiting_approval { background: var(--warning-bg); color: var(--warning); }
+.acp-step-progress-pill.is-blocked { background: var(--danger-bg); color: var(--danger); }
+.acp-step-progress-pill.is-locked,
+.acp-step-progress-pill.is-canceled { background: var(--bg-panel); color: var(--text-muted); }
+
+.acp-step-detail { display: grid; gap: var(--space-2); }
+.acp-step-detail-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.acp-step-detail-head h4 { margin: 0; }
+.acp-step-gate-combo { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+
+.acp-gate-cards { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.acp-gate-cards .acp-gate-card {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 140px;
+  min-width: 0;
+  margin-top: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+}
+.acp-gate-cards .acp-gate-card strong { font-size: 12px; }
+.acp-gate-outcome { font-size: 12px; color: var(--text-secondary); }
+.acp-gate-cards .acp-gate-pass { border-left-color: var(--success); }
+.acp-gate-cards .acp-gate-bounce { border-left-color: var(--danger); }
+.acp-gate-cards .acp-gate-warning { border-left-color: var(--warning); }
+.acp-gate-cards .acp-gate-skipped { border-left-color: var(--text-muted); }
+.acp-gate-cards .acp-gate-human { border-left-color: var(--accent); }
+.acp-gate-warning { color: var(--warning); }
+
+.acp-companion-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-2); }
+.acp-companion-card {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.acp-companion-card.is-active { border-left-color: var(--success); }
+.acp-companion-card.is-idle { border-left-color: var(--text-muted); }
+.acp-companion-card.is-lost { border-left-color: var(--danger); }
+.acp-companion-card.is-closed { border-left-color: var(--text-muted); }
+.acp-companion-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.acp-companion-facts { display: grid; gap: 3px; margin: 0; font-size: 12px; }
+.acp-companion-facts > div { display: grid; grid-template-columns: max-content 1fr; gap: 8px; }
+
+.acp-frozen-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.acp-frozen-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.acp-frozen-list code { overflow-wrap: anywhere; }
+.acp-frozen-preview { margin-left: auto; font-size: 12px; }
+
+.acp-step-blocked { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--danger-bg); color: var(--danger); }
+.acp-step-actions { display: grid; gap: var(--space-2); }
+
+.acp-workflow-v2-summary {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.acp-workflow-v2-steps { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--space-2); }
+.acp-workflow-v2-step {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.acp-workflow-v2-step-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.acp-workflow-v2-step p { margin: 0; font-size: 12px; }
+.acp-workflow-v2-gates { display: flex; flex-wrap: wrap; gap: 6px; }
+/* ------------------------------------------------------------------------------------------ */
+
+
 /* Counts, clocks and revisions stay aligned when digits change width. */
 .acp-nums, .acp-task-updated, .acp-tab-count, .acp-pagination, .acp-task-facts strong, time, .acp-dag-sub {
   font-variant-numeric: tabular-nums;

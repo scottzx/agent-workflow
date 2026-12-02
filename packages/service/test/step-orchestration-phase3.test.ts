@@ -8,23 +8,30 @@
  * injected through a fake {@link StepDriverAdapter}, exactly as the gateway drives it.
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import {
-  advanceStepJob, prepareStepWorkflow,
+  advanceStepJob, prepareStepWorkflow, buildStepDispatchPrompt, buildCheckerPrompt, artifactsDigest,
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
 } from '../src/execution/step-driver.js';
 import { projectApprovals } from '../src/execution/approvals-view.js';
-import { projectWorkbenchTask, resolveActiveStepIndex, type WorkbenchSource } from '../src/execution/workbench.js';
-import type { FrozenStepArtifact } from '../src/execution/step-orchestration.js';
+import { workbenchCases, projectWorkbenchCase, projectWorkbenchCaseList } from '../src/execution/case-view.js';
+import { projectWorkbenchTask, resolveActiveStepIndex, workbenchSnapshot, type WorkbenchSource } from '../src/execution/workbench.js';
+import { initializeSteps, type FrozenStepArtifact, type StepRecord } from '../src/execution/step-orchestration.js';
 import { type StepWorkflow } from '../src/rsi/engine.js';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { approvalKindLabel, blockedReasonLabel, companionRoleLabel, gateStageLabel, stepStatusLabel } from '../workbench-ui/src/glossary.js';
 import { filterApprovalQueue, sortApprovalQueue } from '../workbench-ui/src/approvals-queue.js';
 import { buildResetSessionRequest, canResetBlockedSession } from '../workbench-ui/src/step-actions.js';
+import { createTaskReloader } from '../workbench-ui/src/task-reload.js';
+import {
+  collectPreviewableArtifactPaths, formatStepProgressBadge, parseWorkflowBlueprint, summarizeStepControlNodes,
+} from '../workbench-ui/src/step-viz.js';
+import type { AcpStepRecord } from '../workbench-ui/src/types.js';
 
 const ORIGIN = 'root';
 const TOKEN = 'p3-workbench-token';
@@ -201,10 +208,14 @@ test('approvals: only awaiting_approval / blocked steps become step_gate items, 
   const queuedJobIds = new Set(gates.map(item => item.jobId));
   assert.deepEqual([...queuedJobIds].sort(), [awaiting.jobId, blocked.jobId].sort());
 
-  // A scoped (case-inbox) read never carries step_gate items; its counts still default step_gate to 0.
+  // A scoped (case-inbox) read now also surfaces its own step gates: the awaiting step's gate for this
+  // job scope is visible, while the blocked job (a different jobId, outside this scope) never leaks in.
   const scoped = projectApprovals(sourceOf(ledger), { jobIds: new Set([awaiting.jobId]) });
-  assert.equal(scoped.items.length, 0, 'a scoped (case-inbox) read carries no step_gate items');
-  assert.equal(scoped.counts.step_gate, 0);
+  const scopedGates = scoped.items.filter(item => item.kind === 'step_gate');
+  assert.equal(scopedGates.length, 1, 'a scoped read carries its own in-scope step_gate');
+  assert.equal(scopedGates[0]!.jobId, awaiting.jobId);
+  assert.equal(scoped.counts.step_gate, 1, 'the scoped read counts its step_gate');
+  assert.equal(scoped.items.some(item => item.jobId === blocked.jobId), false, 'a step gate from an out-of-scope job never leaks');
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -605,3 +616,432 @@ test('S5/S6: reset-session pure helpers never fabricate a role, and resolveActiv
   assert.equal(resolveActiveStepIndex([{ stepId: 'a', status: 'passed' as const }, { stepId: 'b', status: 'canceled' as const }]), 1);
   assert.equal(resolveActiveStepIndex([], undefined), 0);
 });
+
+// ---------------------------------------------------------------------------------------------
+// 7. PR #85 follow-up · Optimization 1: `FrozenStepArtifact.size` is optional end to end. A human
+//    takeover from a remote page omits `size` (no fabricated byte count); the prompt builders and the
+//    candidate digest never splice a literal `undefined` / `undefinedB`; the gateway still rejects an
+//    invalid size when one is supplied.
+// ---------------------------------------------------------------------------------------------
+
+test('P4-opt1: a takeover artifact with no size flows through the state machine and never fabricates a byte count', () => {
+  const ledger = jsonLedger();
+  const { jobId } = seedJob(ledger, { schemaVersion: 2, steps: [{ id: 's1', title: '接管步', gates: { humanGate: false } }] });
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'session_lost', role: 'executor', detail: 'lost' });
+  ledger.transitionJobStep(ORIGIN, jobId, 's1', {
+    type: 'recover_takeover_pass', decidedBy: { kind: 'person', id: 'local-owner' },
+    resultRevision: 'r1', resultDigest: 'd1', frozenArtifacts: [{ path: 'out/final.mp4', digest: 'd1' }],
+  });
+  const step = stepOf(ledger, jobId, 's1');
+  assert.equal(step.status, 'passed');
+  assert.deepEqual(step.frozenArtifacts, [{ path: 'out/final.mp4', digest: 'd1' }]);
+  assert.equal(Object.prototype.hasOwnProperty.call(step.frozenArtifacts![0], 'size'), false, 'no size key is injected');
+});
+
+test('P4-opt1: prompt builders render a size-less artifact without "undefinedB"; a real size still renders', () => {
+  const step = initializeSteps([{ stepId: 's1', title: 'Step 1', gates: { humanGate: false } }], '2026-12-02T00:00:00.000Z')[0]!;
+  const injected: FrozenStepArtifact[] = [
+    { path: 'audio/cloned.wav', digest: 'd-audio' },
+    { path: 'video/avatar.mp4', digest: 'd-video', size: 2048 },
+  ];
+
+  const dispatch = buildStepDispatchPrompt({ step, title: 'Step 1', targetPrompt: 'do it', injectedArtifacts: injected });
+  assert.match(dispatch, /- audio\/cloned\.wav（digest=d-audio）/);
+  assert.match(dispatch, /- video\/avatar\.mp4（digest=d-video，size=2048B）/);
+  assert.doesNotMatch(dispatch, /undefinedB/, 'no fabricated byte count for a size-less artifact');
+
+  const checker = buildCheckerPrompt({ step, title: 'Step 1', checklistRefs: ['C1'], artifacts: injected, blind: true, incremental: false });
+  assert.match(checker, /- audio\/cloned\.wav（digest=d-audio）/);
+  assert.match(checker, /- video\/avatar\.mp4（digest=d-video，size=2048B）/);
+  assert.doesNotMatch(checker, /undefinedB/);
+});
+
+test('P4-opt1: artifactsDigest omits the size field entirely when absent and never hashes the literal "undefined"', () => {
+  const noSize: FrozenStepArtifact[] = [{ path: 'a.wav', digest: 'd1' }];
+  assert.equal(artifactsDigest(noSize, 'fallback'), createHash('sha256').update('a.wav:d1').digest('hex'));
+  assert.notEqual(artifactsDigest(noSize, 'fallback'), createHash('sha256').update('a.wav:d1:undefined').digest('hex'));
+  const withSize: FrozenStepArtifact[] = [{ path: 'a.wav', digest: 'd1', size: 2048 }];
+  assert.equal(artifactsDigest(withSize, 'fallback'), createHash('sha256').update('a.wav:d1:2048').digest('hex'));
+});
+
+test('P4-opt1: HTTP /recover takeover_pass accepts a size-less artifact; a negative/non-integer size is still 400', async (t) => {
+  const f = await httpFixture(t);
+  const adapter = new FakeAdapter();
+  (f.gateway as unknown as { stepAdapter: () => StepDriverAdapter }).stepAdapter = () => adapter;
+
+  const blockedJob = (stepId: string) => {
+    const seeded = seedJob(f.gateway.ledger, { schemaVersion: 2, steps: [{ id: stepId, title: '接管步', gates: { humanGate: false } }] });
+    f.gateway.ledger.transitionJobStep(ORIGIN, seeded.jobId, stepId, { type: 'session_lost', role: 'executor', detail: 'executor lost' });
+    return seeded.jobId;
+  };
+
+  const okJob = blockedJob('z1');
+  const ok = await f.request(recoverPath(okJob, 'z1'), relayed({
+    action: 'takeover_pass', resultRevision: 'm1', resultDigest: 'd1',
+    frozenArtifacts: [{ path: 'out/final.mp4', digest: 'd1' }],
+  }));
+  assert.equal(ok.status, 200, 'a size-less takeover is accepted');
+  const landed = stepOf(f.gateway.ledger, okJob, 'z1');
+  assert.equal(landed.status, 'passed');
+  assert.deepEqual(landed.frozenArtifacts, [{ path: 'out/final.mp4', digest: 'd1' }]);
+  assert.equal(landed.frozenArtifacts![0]!.size, undefined, 'no fabricated byte count lands on disk');
+
+  const negJob = blockedJob('z2');
+  assert.equal((await f.request(recoverPath(negJob, 'z2'), relayed({
+    action: 'takeover_pass', resultRevision: 'm2', resultDigest: 'd2',
+    frozenArtifacts: [{ path: 'a', digest: 'd2', size: -1 }],
+  }))).status, 400, 'a negative size is still rejected');
+
+  const fracJob = blockedJob('z3');
+  assert.equal((await f.request(recoverPath(fracJob, 'z3'), relayed({
+    action: 'takeover_pass', resultRevision: 'm3', resultDigest: 'd3',
+    frozenArtifacts: [{ path: 'a', digest: 'd3', size: 1.5 }],
+  }))).status, 400, 'a non-integer size is still rejected');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 8. PR #85 follow-up · Optimization 2: a case inbox surfaces its own multi-step `step_gate` items
+//    (awaiting_approval + blocked) with metadata, excludes non-gate steps, and never leaks another
+//    case's gate. The full snapshot and the on-demand projections stay 100% deep-equal.
+// ---------------------------------------------------------------------------------------------
+
+/** Seed a job with a step list AND a caseId so it groups into a case for the inbox projection. */
+function seedCaseJob(ledger: JobLedger, workflow: StepWorkflow, caseId: string, title: string, origin = ORIGIN): { jobId: string } {
+  const plan = prepareStepWorkflow({ stepWorkflow: workflow });
+  const prepared = ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: 'legacy:host' }, input: {}, caseId, title,
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
+    stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
+  return { jobId: prepared.job.jobId };
+}
+
+test('P4-opt2: a case inbox surfaces its own step_gate items (awaiting + blocked) with metadata and never another case\'s', () => {
+  const ledger = jsonLedger();
+  const awaiting = seedCaseJob(ledger, { schemaVersion: 2, steps: [{ id: 'a1', title: '待放行步', gates: { humanGate: true } }] }, 'case-A', 'Case A awaiting');
+  ledger.transitionJobStep(ORIGIN, awaiting.jobId, 'a1', { type: 'submit', resultRevision: 'ra', resultDigest: 'da' });
+  const blocked = seedCaseJob(ledger, { schemaVersion: 2, steps: [{ id: 'b1', title: '阻塞步', gates: { humanGate: false } }] }, 'case-A', 'Case A blocked');
+  ledger.transitionJobStep(ORIGIN, blocked.jobId, 'b1', { type: 'session_lost', role: 'checker', detail: 'checker lost' });
+  // A running step is not a gate: it must never enter the inbox.
+  const running = seedCaseJob(ledger, { schemaVersion: 2, steps: [{ id: 'r1', title: '执行中步', gates: { humanGate: false } }] }, 'case-A', 'Case A running');
+  // Another case's awaiting gate must never leak into case-A.
+  const other = seedCaseJob(ledger, { schemaVersion: 2, steps: [{ id: 'o1', title: '别的放行步', gates: { humanGate: true } }] }, 'case-B', 'Case B awaiting');
+  ledger.transitionJobStep(ORIGIN, other.jobId, 'o1', { type: 'submit', resultRevision: 'ro', resultDigest: 'do' });
+
+  const source = sourceOf(ledger);
+  const snapshot = workbenchSnapshot(source);
+  const cases = workbenchCases(source, snapshot);
+  const detailA = Object.values(cases.details).find(detail => detail.caseId === 'case-A')!;
+  assert.ok(detailA, 'case-A detail exists');
+
+  const aGates = detailA.inbox.filter(item => item.kind === 'step_gate');
+  assert.equal(aGates.length, 2, 'both the awaiting and the blocked step of case-A are in its inbox');
+  const awaitingItem = aGates.find(item => item.stepGate?.mode === 'awaiting_approval')!;
+  assert.ok(awaitingItem, 'awaiting gate present');
+  assert.equal(awaitingItem.stepGate!.stepId, 'a1');
+  assert.equal(awaitingItem.stepGate!.resultRevision, 'ra');
+  assert.equal(awaitingItem.stepGate!.resultDigest, 'da');
+  assert.equal(typeof awaitingItem.stepGate!.stepIndex, 'number');
+  assert.equal(awaitingItem.stepGate!.totalSteps >= 1, true);
+  const blockedItem = aGates.find(item => item.stepGate?.mode === 'blocked')!;
+  assert.ok(blockedItem, 'blocked gate present');
+  assert.equal(blockedItem.stepGate!.blockedReason, 'session_lost');
+  assert.equal(blockedItem.stepGate!.blockedSessionRole, 'checker');
+
+  assert.equal(detailA.pendingCount >= 2, true, 'summary.pendingCount auto-counts the step_gate items');
+  assert.equal(detailA.inbox.some(item => item.jobId === running.jobId), false, 'a running step never enters the inbox');
+  assert.equal(detailA.inbox.some(item => item.jobId === other.jobId), false, 'another case\'s step gate never leaks');
+
+  const detailB = Object.values(cases.details).find(detail => detail.caseId === 'case-B')!;
+  assert.equal(detailB.inbox.filter(item => item.kind === 'step_gate').every(item => item.jobId === other.jobId), true);
+  assert.equal(detailB.inbox.some(item => item.jobId === awaiting.jobId || item.jobId === blocked.jobId), false, 'case-B never shows case-A gates');
+
+  // PR-C4 equivalence: the full snapshot and the on-demand projections remain 100% deep-equal.
+  assert.deepEqual(projectWorkbenchCaseList(source), cases.list);
+  assert.deepEqual(projectWorkbenchCase(source, 'case-A', ORIGIN), detailA);
+  assert.deepEqual(projectWorkbenchCase(source, 'case-B', ORIGIN), detailB);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 9. PR #85 follow-up · Optimization 3: the single-flight task reloader. Pure in-memory tests of
+//    `workbench-ui/src/task-reload.ts`: poll single-flight, post-write forced refresh that waits out
+//    an older poll and only resolves on a newer request, merged concurrent reloads, failure recovery,
+//    and reset isolation.
+// ---------------------------------------------------------------------------------------------
+
+test('P4-opt3: concurrent load() reuses the same in-flight promise (fetcher called once)', async () => {
+  let calls = 0;
+  const releases: Array<(value: string) => void> = [];
+  const reloader = createTaskReloader(() => { calls += 1; return new Promise<string>(resolve => { releases.push(resolve); }); });
+  const first = reloader.load();
+  const second = reloader.load();
+  assert.equal(first, second, 'load() hands back the same in-flight promise');
+  assert.equal(calls, 1, 'the fetcher runs once for overlapping polls');
+  releases[0]!('v1');
+  assert.equal(await first, 'v1');
+  assert.equal(await second, 'v1');
+});
+
+test('P4-opt3: reload() during a slow poll waits for it, then fires one fresh request and resolves only after it lands', async () => {
+  let calls = 0;
+  const releases: Array<(value: string) => void> = [];
+  const reloader = createTaskReloader(() => { calls += 1; return new Promise<string>(resolve => { releases.push(resolve); }); });
+
+  const poll = reloader.load();
+  assert.equal(calls, 1);
+  let reloadSettled = false;
+  const reload = reloader.reload().then(value => { reloadSettled = true; return value; });
+  await Promise.resolve();
+  assert.equal(calls, 1, 'reload() does not fire a fresh request while the old poll is still in flight');
+  assert.equal(reloadSettled, false, 'reload() never resolves on the old poll result');
+
+  releases[0]!('old-poll');
+  assert.equal(await poll, 'old-poll');
+  assert.equal(calls, 2, 'exactly one fresh request fires after the old poll settles');
+  assert.equal(reloadSettled, false, 'reload() stays pending until the fresh request lands');
+
+  releases[1]!('fresh');
+  assert.equal(await reload, 'fresh');
+  assert.equal(reloadSettled, true);
+});
+
+test('P4-opt3: several concurrent reload() calls merge into exactly one follow-up fresh request', async () => {
+  let calls = 0;
+  const releases: Array<(value: string) => void> = [];
+  const reloader = createTaskReloader(() => { calls += 1; return new Promise<string>(resolve => { releases.push(resolve); }); });
+
+  const poll = reloader.load();
+  const reloads = [reloader.reload(), reloader.reload(), reloader.reload()];
+  assert.equal(calls, 1, 'the three reloads add no request while the poll is in flight');
+
+  releases[0]!('old-poll');
+  await poll;
+  assert.equal(calls, 2, 'the three reloads collapse into exactly one fresh request');
+
+  releases[1]!('fresh');
+  assert.deepEqual(await Promise.all(reloads), ['fresh', 'fresh', 'fresh']);
+  assert.equal(calls, 2, 'still exactly one follow-up request in total');
+});
+
+test('P4-opt3: a failed in-flight request does not deadlock a later reload()', async () => {
+  let calls = 0;
+  const releases: Array<(value: string) => void> = [];
+  const rejects: Array<(error: unknown) => void> = [];
+  const reloader = createTaskReloader(() => {
+    calls += 1;
+    return new Promise<string>((resolve, reject) => { releases.push(resolve); rejects.push(reject); });
+  });
+
+  const poll = reloader.load().then(() => 'poll-ok', () => 'poll-failed');
+  const reload = reloader.reload();
+  assert.equal(calls, 1);
+
+  rejects[0]!(new Error('boom'));
+  assert.equal(await poll, 'poll-failed', 'the failed poll surfaces to its own caller');
+  assert.equal(calls, 2, 'a fresh request fires even though the old poll rejected');
+
+  releases[1]!('fresh');
+  assert.equal(await reload, 'fresh', 'the later reload still resolves with a fresh value');
+});
+
+test('P4-opt3: reset() isolates a new job from an old in-flight response', async () => {
+  const seen: string[] = [];
+  let releaseOld!: (value: string) => void;
+  const reloader = createTaskReloader(() => new Promise<string>(resolve => { releaseOld = resolve; }), { onData: value => seen.push(value) });
+
+  const oldJob = reloader.load();
+  reloader.reset();
+  releaseOld('old-job');
+  assert.equal(await oldJob, 'old-job');
+  assert.deepEqual(seen, [], 'a response that resolves after reset() never applies to the new job');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 10. PR #89 follow-up · Key-control-node visualisation pure functions (`workbench-ui/src/step-viz.ts`).
+//     All pure, in-memory: they run in a read-only sandbox with no DOM, no network and no build.
+// ---------------------------------------------------------------------------------------------
+
+/** Build a well-formed `AcpStepRecord` with sane defaults so each test only states what it exercises. */
+function stepRec(partial: Partial<AcpStepRecord> & { stepId: string; status: AcpStepRecord['status'] }): AcpStepRecord {
+  return {
+    title: partial.stepId,
+    dependsOn: [],
+    submitMode: 'turn_end',
+    attemptCount: 0,
+    scriptBounceCount: 0,
+    qaRevisionCount: 0,
+    rubricBounceCount: 0,
+    gateReceipts: {},
+    updatedAt: '2026-12-02T00:00:00.000Z',
+    ...partial,
+  };
+}
+
+test('step-viz: summarizeStepControlNodes counts frozen / human-gate / auto-pass and every status (no-gates compatible)', () => {
+  const steps: AcpStepRecord[] = [
+    stepRec({ stepId: 's1', status: 'passed', gates: { humanGate: false } }),
+    stepRec({ stepId: 's2', status: 'awaiting_approval', gates: { humanGate: true } }),
+    stepRec({ stepId: 's3', status: 'blocked', gates: { humanGate: false } }),
+    stepRec({ stepId: 's4', status: 'running', gates: { humanGate: true } }),
+    stepRec({ stepId: 's5', status: 'locked' }), // no gates at all: neither human nor auto, must not throw
+    stepRec({ stepId: 's6', status: 'canceled', gates: { humanGate: false } }),
+    stepRec({ stepId: 's7', status: 'checking', gates: { humanGate: true } }),
+  ];
+  const summary = summarizeStepControlNodes(steps);
+  assert.equal(summary.total, 7);
+  assert.equal(summary.passed, 1, 'one frozen / passed node');
+  assert.equal(summary.humanGateCount, 3, 's2 / s4 / s7 declare humanGate:true');
+  assert.equal(summary.autoPassCount, 3, 's1 / s3 / s6 declare humanGate:false; the no-gates step is counted in neither');
+  assert.equal(summary.awaitingApproval, 1);
+  assert.equal(summary.blocked, 1);
+  assert.equal(summary.running, 1, 'only the running step; checking is a transient sub-phase of total');
+  assert.equal(summary.locked, 1);
+  assert.equal(summary.canceled, 1);
+  // An empty list is a clean all-zero object, never NaN or a partial shape.
+  assert.deepEqual(summarizeStepControlNodes([]), {
+    total: 0, passed: 0, humanGateCount: 0, autoPassCount: 0, awaitingApproval: 0, blocked: 0, running: 0, locked: 0, canceled: 0,
+  });
+});
+
+test('step-viz: parseWorkflowBlueprint reads the 数字人口播 3-step v2 blueprint, safe sessions, v1 compatibility and graceful none', () => {
+  const v2 = {
+    schemaVersion: 2,
+    sessions: {
+      executor: { provider: 'group', model: 'deepseek-v4.1', roleId: 'executor', secretToken: 'leak-me', targetId: 'legacy:host', preset: 'x' },
+      checker: { provider: 'magpie', model: 'gpt-5', blind: true },
+      evaluator: { routingProfile: 'rubric', rubricPath: 'evals/rubric.json' },
+    },
+    steps: [
+      { id: 'clone_audio', title: '获取并验证克隆音频', requiredArtifacts: ['audio/cloned.wav'],
+        gates: { script: { checks: ['S1'] }, humanGate: false } },
+      { id: 'drive_avatar', title: '驱动数字人生成口播视频', dependsOn: ['clone_audio'], injectArtifactsFrom: ['clone_audio'],
+        gates: { script: { checks: ['S2'] }, checklist: { checklistRefs: ['C1'] }, rubric: { dimensions: ['lip_sync'], enforcement: 'observe' }, humanGate: false } },
+      { id: 'compose_final', title: '字幕排版与最终成片', dependsOn: ['drive_avatar'], gates: { humanGate: true } },
+    ],
+  };
+  const blueprint = parseWorkflowBlueprint(v2);
+  assert.equal(blueprint.kind, 'v2');
+  assert.ok(blueprint.kind === 'v2', 'narrowed to the v2 branch');
+  if (blueprint.kind !== 'v2') return;
+  assert.equal(blueprint.totalSteps, 3);
+  assert.equal(blueprint.humanGateCount, 1, 'only compose_final is a human gate');
+  assert.equal(blueprint.autoPassCount, 2, 'clone_audio and drive_avatar auto-pass');
+  assert.deepEqual(blueprint.steps.map(step => step.id), ['clone_audio', 'drive_avatar', 'compose_final']);
+
+  const [clone, drive, compose] = blueprint.steps;
+  assert.equal(clone!.hasScript, true);
+  assert.deepEqual(clone!.scriptChecks, ['S1']);
+  assert.equal(clone!.hasChecklist, false);
+  assert.equal(clone!.hasRubric, false);
+  assert.equal(clone!.humanGate, false);
+  assert.deepEqual(drive!.dependsOn, ['clone_audio']);
+  assert.deepEqual(drive!.injectArtifactsFrom, ['clone_audio']);
+  assert.equal(drive!.hasScript, true);
+  assert.deepEqual(drive!.scriptChecks, ['S2']);
+  assert.equal(drive!.hasChecklist, true);
+  assert.deepEqual(drive!.checklistRefs, ['C1']);
+  assert.equal(drive!.hasRubric, true);
+  assert.equal(drive!.rubricEnforcement, 'observe', 'observe rubric stays observe, never upgraded to block');
+  assert.equal(compose!.humanGate, true);
+  assert.equal(compose!.hasScript, false);
+  assert.deepEqual(compose!.dependsOn, ['drive_avatar']);
+
+  // Sessions expose only declared safe display fields; an unknown secret never leaks.
+  assert.deepEqual(blueprint.sessions.map(session => session.role), ['executor', 'checker', 'evaluator']);
+  assert.equal(blueprint.sessions[0]!.provider, 'group');
+  assert.equal(blueprint.sessions[0]!.model, 'deepseek-v4.1');
+  assert.equal(blueprint.sessions[1]!.blind, true);
+  assert.equal(blueprint.sessions[2]!.rubricPath, 'evals/rubric.json');
+  assert.equal('secretToken' in blueprint.sessions[0]!, false, 'unknown session fields are dropped');
+  assert.equal('targetId' in blueprint.sessions[0]!, false, 'targetId is not in the backend sessionSlotSchema and is dropped');
+  assert.equal('preset' in blueprint.sessions[0]!, false, 'preset is not in the backend sessionSlotSchema and is dropped');
+  assert.doesNotMatch(JSON.stringify(blueprint.sessions), /leak-me/, 'no sensitive field value leaks out');
+
+  // v1 micro-DAG stays 100% compatible: nodes/policies/cycles preserved.
+  const v1 = parseWorkflowBlueprint({
+    schemaVersion: 1,
+    entry: 'implement',
+    nodes: [{ id: 'l1_gate', type: 'program_check', dependsOn: ['implement'] }, { id: 'implement', type: 'executor_turn' }],
+    cycles: { programBounce: { from: 'l1_gate', to: 'implement' }, qaRevise: { from: 'cr', to: 'implement' } },
+    policies: { trial: { maxProgramBounces: 1 }, formal: { maxProgramBounces: 2 } },
+  });
+  assert.equal(v1.kind, 'v1');
+  if (v1.kind === 'v1') {
+    assert.equal(v1.nodes.length, 2);
+    assert.equal(v1.nodes[0]!.id, 'l1_gate');
+    assert.equal(v1.nodes[0]!.type, 'program_check');
+    assert.deepEqual(v1.nodes[0]!.dependsOn, ['implement']);
+    assert.equal(v1.policies?.trial?.maxProgramBounces, 1);
+    assert.deepEqual(v1.cycles?.programBounce, { from: 'l1_gate', to: 'implement' });
+  }
+
+  // Malformed / empty / wrong-schema inputs degrade to `none`, never throw.
+  for (const broken of [null, undefined, 'garbage', 42, {}, { schemaVersion: 2, steps: [] }, { schemaVersion: 2 },
+    { nodes: [] }, { schemaVersion: 3, steps: [{ id: 'x' }] }]) {
+    assert.deepEqual(parseWorkflowBlueprint(broken), { kind: 'none' }, `none for ${JSON.stringify(broken)}`);
+  }
+});
+
+test('step-viz: parseWorkflowBlueprint defaults humanGate to true when gates / humanGate are omitted (backend `?? true` semantics)', () => {
+  const blueprint = parseWorkflowBlueprint({
+    schemaVersion: 2,
+    steps: [
+      { id: 'no_gates', title: '无 gates' },                                                          // omitted entirely -> human gate
+      { id: 'gates_no_human', title: '有 gates 但省略 humanGate', gates: { script: { checks: ['S1'] } } }, // omitted humanGate -> human gate
+      { id: 'auto', title: '显式自动放行', gates: { script: { checks: ['S2'] }, humanGate: false } },      // explicit false -> auto-pass
+      { id: 'human', title: '显式人工关口', gates: { humanGate: true } },                                 // explicit true -> human gate
+    ],
+  });
+  assert.equal(blueprint.kind, 'v2');
+  if (blueprint.kind !== 'v2') return;
+  assert.equal(blueprint.totalSteps, 4);
+  assert.equal(blueprint.humanGateCount, 3, 'no gates / omitted humanGate / explicit true are all human gates');
+  assert.equal(blueprint.autoPassCount, 1, 'only the explicit humanGate:false step auto-passes');
+  assert.equal(blueprint.steps[0]!.humanGate, true, 'omitted gates defaults to a human gate');
+  assert.equal(blueprint.steps[1]!.humanGate, true, 'gates without humanGate defaults to a human gate');
+  assert.equal(blueprint.steps[2]!.humanGate, false, 'explicit humanGate:false auto-passes');
+  assert.equal(blueprint.steps[3]!.humanGate, true, 'explicit humanGate:true stays a human gate');
+});
+
+test('step-viz: formatStepProgressBadge renders bilingual multi-step text and null for a single-step legacy job', () => {
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3, currentStatus: 'awaiting_approval' }, 'zh-CN'), '第 2/3 步 · 待人工放行');
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3, currentStatus: 'awaiting_approval' }, 'en'), 'Step 2/3 · Awaiting approval');
+  assert.equal(formatStepProgressBadge({ currentIndex: 1, total: 1, currentStatus: 'passed' }, 'zh-CN'), '第 1/1 步 · 已通过');
+  assert.equal(formatStepProgressBadge({ currentIndex: 1, total: 1, currentStatus: 'passed' }, 'en'), 'Step 1/1 · Passed');
+  // A missing status must not leave a dangling `· `.
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3 }, 'zh-CN'), '第 2/3 步', 'no status -> no trailing separator (zh)');
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3 }, 'en'), 'Step 2/3', 'no status -> no trailing separator (en)');
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3, currentStatus: '' as never }, 'zh-CN'), '第 2/3 步', 'empty status -> no trailing separator');
+  assert.equal(formatStepProgressBadge(undefined, 'zh-CN'), null, 'a single-step legacy job has no badge');
+  assert.equal(formatStepProgressBadge({ currentIndex: 0, total: 0 }, 'en'), null, 'a non-positive total is a legacy job');
+});
+
+test('step-viz: collectPreviewableArtifactPaths keeps only registered non-empty string paths and ignores junk', () => {
+  const detail = {
+    artifacts: [
+      { revision: 'r1', artifacts: [
+        { path: 'a/one.mp4' }, { path: '' }, { path: '   ' }, { url: 'http://x/y.png' }, null, 'string-only', { path: 42 },
+      ] as unknown[] },
+      { revision: 'r2', artifacts: [{ path: 'b/two.mp4' }, { path: 'a/one.mp4' }] as unknown[] },
+    ],
+  };
+  const paths = collectPreviewableArtifactPaths(detail);
+  assert.deepEqual([...paths].sort(), ['a/one.mp4', 'b/two.mp4'], 'the duplicate is de-duped and invalid entries are ignored');
+  assert.equal(collectPreviewableArtifactPaths({ artifacts: undefined }).size, 0);
+  assert.equal(collectPreviewableArtifactPaths({}).size, 0);
+});
+
+test('step-viz: the new pure module and edited views contain none of the deprecated glossary terms', () => {
+  const repoRoot = resolve(import.meta.dirname, '../../..');
+  const uiSrcDir = join(repoRoot, 'packages/service/workbench-ui/src');
+  const deprecated = ['全部渠道', '过程请求', '规范提议', '交接提议', '程序检查', '晋升 Formal', '任务单'];
+  for (const file of ['step-viz.ts', 'StepOrchestrationPanel.tsx', 'TaskDetail.tsx', 'main.tsx', 'AgentModule.tsx']) {
+    const lines = readFileSync(join(uiSrcDir, file), 'utf8').split('\n');
+    lines.forEach((line, index) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) return;
+      for (const term of deprecated) {
+        assert.ok(!line.includes(term), `${file}:${index + 1} contains deprecated term "${term}"`);
+      }
+    });
+  }
+});
+

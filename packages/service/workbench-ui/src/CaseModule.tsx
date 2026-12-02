@@ -5,7 +5,8 @@ import type { AcpCaseDetail, AcpCaseEdge, AcpCaseSummary, AcpInboxItem, AcpTaskS
 import { Skeleton } from './LazyView';
 import { LazyArtifactDrawer, LazyArtifactItem } from './lazy-panels';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
-import { channelLabel, date, EmptyState, ErrorState, errorText, navigateAcpTask, Status, taskStatus, text } from './ui';
+import { channelLabel, date, EmptyState, ErrorState, errorText, language, navigateAcpTask, Status, taskStatus, text } from './ui';
+import { approvalKindLabel } from './glossary';
 
 export { navigateCase };
 
@@ -117,11 +118,14 @@ function InboxRow({ item, onOpen }: { item: AcpInboxItem; onOpen: (item: AcpInbo
             ? text('产物审核', 'Review')
             : item.kind === 'process_request'
               ? text('执行求助', 'Runtime Request')
-              : item.kind === 'proposal'
-                ? item.proposalKind === 'eval_change' || item.proposalKind === 'permission_escalation' || item.proposalKind === 'promote_formal'
-                  ? text('高危治理审批', 'Governance Approval')
-                  : text('规则改进建议', 'Rule Suggestion')
-                : text('交接申请', 'Handoff Request');
+              : item.kind === 'step_gate'
+                ? approvalKindLabel('step_gate', language)
+                : item.kind === 'proposal'
+                  ? item.proposalKind === 'eval_change' || item.proposalKind === 'permission_escalation' || item.proposalKind === 'promote_formal'
+                    ? text('高危治理审批', 'Governance Approval')
+                    : text('规则改进建议', 'Rule Suggestion')
+                  : text('交接申请', 'Handoff Request');
+    const openLabel = item.kind === 'step_gate' ? text('查看步骤', 'Open step') : text('去处理', 'Open');
     return (
         <li class="acp-inbox-row">
             <span class={`acp-mode-label${item.proposalKind === 'locked' ? ' is-locked' : ''}`}>{kind}</span>
@@ -134,7 +138,7 @@ function InboxRow({ item, onOpen }: { item: AcpInboxItem; onOpen: (item: AcpInbo
                 </small>
             </div>
             <button type="button" class="acp-link" onClick={() => onOpen(item)}>
-                {text('去处理', 'Open')}
+                {openLabel}
             </button>
         </li>
     );

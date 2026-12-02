@@ -234,27 +234,35 @@ const STYLES = `
   border-color: var(--dsw-alias-state-business-primary, #3b82f6);
   background: rgba(59,130,246,.12);
 }
+.oacp-a2a-vo-group { display: flex; flex-direction: column; }
 .oacp-a2a-vo-sep {
-  height: 1px; margin: 4px 6px;
-  background: var(--dsw-alias-border-l2, rgba(128,128,128,.18));
+  height: 0.5px; margin: 3px 8px;
+  background: var(--dsw-alias-border-l2, rgba(128,128,128,.2));
 }
 .oacp-a2a-vo-label {
-  padding: 4px 10px 3px; font-size: 11px; font-weight: 500; line-height: 16px;
+  padding: 3px 8px; font-size: 11px; line-height: 15px;
   color: var(--dsw-alias-label-tertiary, rgba(128,128,128,.85)); user-select: none;
 }
+.oacp-a2a-vo-wrap { position: relative; }
 .oacp-a2a-vo-item {
-  display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
-  height: 28px; padding: 0 10px; border: 0; border-radius: 6px;
+  display: flex; align-items: center; gap: 6px; width: 100%; box-sizing: border-box;
+  min-height: 30px; padding: 4px 8px; border: none; border-radius: var(--dsw-radius-md, 8px);
   background: transparent; color: var(--dsw-alias-label-primary, inherit);
-  font-size: 12.5px; line-height: 18px; text-align: left; cursor: pointer;
+  font-size: 13px; line-height: 20px; text-align: left; cursor: pointer;
 }
-.oacp-a2a-vo-item:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.14));
+@media (hover: hover) {
+  .oacp-a2a-vo-item:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.14));
+  }
+}
+.oacp-a2a-vo-item:focus-visible:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.14)); outline: none;
 }
 .oacp-a2a-vo-item-icon {
-  display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: none;
-  color: var(--dsw-alias-label-secondary, inherit);
+  display: inline-flex; flex: none; width: 14px; height: 14px; align-items: center; justify-content: center;
+  color: var(--dsw-alias-menu-icon, var(--dsw-alias-label-tertiary, inherit));
 }
+.oacp-a2a-vo-item-icon svg, .oacp-a2a-vo-item-check svg { width: 14px; height: 14px; }
 .oacp-a2a-vo-item-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oacp-a2a-vo-item-check {
   display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: none;
@@ -378,9 +386,97 @@ function BackArrowIcon() {
 
 const EYE_OFF_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
 const EYE_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
-const CHECK_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+const CHECK_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
 
 const NOOP_USE_SESSION = selector => selector(undefined);
+
+function getClassString(el) {
+  if (!el || typeof el !== 'object') return '';
+  if (typeof el.getAttribute === 'function') {
+    const attr = el.getAttribute('class');
+    if (typeof attr === 'string' && attr.trim()) return attr.trim();
+  }
+  return typeof el.className === 'string' ? el.className.trim() : '';
+}
+
+function childElementsOf(el) {
+  if (!el || !el.children) return [];
+  return Array.isArray(el.children) ? el.children : Array.from(el.children);
+}
+
+function tagOf(el) {
+  return typeof el?.tagName === 'string' ? el.tagName.toLowerCase() : '';
+}
+
+/**
+ * Inspect DSH's rendered `<Menu dense>` DOM to mount inside `.viewport` (`[role="presentation"]`)
+ * and inherit the exact native CSS module class names + check SVG of sibling menu items.
+ * Falls back cleanly to our `--dsw-*`-aligned `.oacp-a2a-vo-*` classes when native nodes are absent.
+ */
+function inspectNativeViewOptionsMenu(menuEl) {
+  const directChildren = childElementsOf(menuEl);
+  const viewport = directChildren.find(child =>
+    child?.getAttribute?.('role') === 'presentation'
+    && (child.querySelector?.('[role="menuitem"]') || child.querySelector?.('[role="separator"]'))
+  ) ?? directChildren.find(child => child?.getAttribute?.('role') === 'presentation')
+    ?? menuEl;
+
+  const viewportChildren = childElementsOf(viewport);
+  const sepEl = viewport.querySelector?.('[role="separator"]') ?? null;
+  const labelEl = viewportChildren.find(child =>
+    child?.getAttribute?.('role') === 'presentation'
+    && !child.querySelector?.('[role="menuitem"]')
+  ) ?? null;
+
+  const nativeBtns = (typeof viewport.querySelectorAll === 'function'
+    ? Array.from(viewport.querySelectorAll('[role="menuitem"]'))
+    : []
+  ).filter(btn => tagOf(btn) === 'button' && !btn.getAttribute?.('data-a2a-vo-option'));
+
+  const directSvgOf = btn => childElementsOf(btn).find(child => tagOf(child) === 'svg') ?? null;
+  const selectedBtn = nativeBtns.find(btn => Boolean(directSvgOf(btn))) ?? null;
+  // Prefer an unselected native item so we inherit pure `.item` without `.selected`/`.selectedFill`.
+  const plainBtn = nativeBtns.find(btn => !directSvgOf(btn)) ?? nativeBtns[0] ?? null;
+
+  const parentOfPlain = plainBtn?.parentElement ?? plainBtn?.parentNode ?? null;
+  const itemWrapEl = parentOfPlain && parentOfPlain !== viewport && parentOfPlain !== menuEl
+    ? parentOfPlain
+    : null;
+
+  const plainChildren = childElementsOf(plainBtn);
+  const iconEl = plainChildren.find(child =>
+    tagOf(child) === 'span' && child.getAttribute?.('aria-hidden') === 'true'
+  ) ?? null;
+  const textEl = plainChildren.find(child =>
+    tagOf(child) === 'span' && child !== iconEl
+  ) ?? null;
+  const nativeCheckSvg = selectedBtn ? directSvgOf(selectedBtn) : null;
+
+  return {
+    viewport,
+    sepClass: getClassString(sepEl),
+    labelClass: getClassString(labelEl),
+    itemWrapClass: getClassString(itemWrapEl),
+    itemClass: getClassString(plainBtn),
+    iconClass: getClassString(iconEl),
+    textClass: getClassString(textEl),
+    checkClass: getClassString(nativeCheckSvg),
+    nativeCheckSvg,
+  };
+}
+
+function dismissHostMenu(menuEl) {
+  const doc = menuEl?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+  if (!doc || typeof doc.dispatchEvent !== 'function') return;
+  try {
+    // DSH `<Menu>` listens on `document` capture-phase `keydown` for `Escape` to run `onClose()`
+    // and restore focus to the anchor button.
+    const event = typeof KeyboardEvent === 'function'
+      ? new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      : { type: 'keydown', key: 'Escape', bubbles: true, cancelable: true, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    doc.dispatchEvent(event);
+  } catch { /* Ignore menu dismiss errors in non-browser environments. */ }
+}
 
 function resolveNativeLineage(ctx) {
   const entries = ctx.slots?.entries?.('conversation.session.header.lineage');
@@ -409,80 +505,112 @@ export function isViewOptionsMenuElement(node) {
 /**
  * Inject our A2A hide/show options directly into DSH's portaled "View options" (视图选项)
  * dropdown menu alongside group/order/archived filters.
- * Appends a single owned `<div data-oneagents-a2a-view-options="">` wrapper without mutating
- * React-owned menu items, and cleans up completely on disposal.
+ * Mounts inside DSH's `.viewport` (`[role="presentation"]`), inherits native sibling item
+ * classes and check SVG so visual styling matches 1:1, dismisses the menu via `Escape` on
+ * selection, and cleans up completely on disposal.
  */
 export function installViewOptionsToggle(visibility, t) {
   if (typeof document === 'undefined' || !document.body) return () => {};
   const mountedWrappers = new Set();
+  const wrapperMeta = new WeakMap();
+
+  const syncButtonCheck = (btn, checked, native) => {
+    const existing = btn.querySelector?.('[data-a2a-vo-check]');
+    if (!checked) {
+      existing?.remove?.();
+      return;
+    }
+    if (existing) return;
+    if (native?.nativeCheckSvg && typeof native.nativeCheckSvg.cloneNode === 'function') {
+      const cloned = native.nativeCheckSvg.cloneNode(true);
+      cloned.setAttribute?.('data-a2a-vo-check', '');
+      cloned.setAttribute?.('aria-hidden', 'true');
+      btn.append(cloned);
+      return;
+    }
+    const check = document.createElement('span');
+    check.className = native?.checkClass || 'oacp-a2a-vo-item-check';
+    check.setAttribute('data-a2a-vo-check', '');
+    check.setAttribute('aria-hidden', 'true');
+    check.innerHTML = CHECK_SVG;
+    btn.append(check);
+  };
 
   const updateWrapper = (wrapper, snap) => {
+    const native = wrapperMeta.get(wrapper);
     const hideBtn = wrapper.querySelector?.('[data-a2a-vo-option="hide"]');
     const showBtn = wrapper.querySelector?.('[data-a2a-vo-option="show"]');
     if (hideBtn) {
       hideBtn.setAttribute('aria-checked', snap.enabled ? 'true' : 'false');
-      const textEl = hideBtn.querySelector?.('.oacp-a2a-vo-item-text');
+      const textEl = hideBtn.querySelector?.('[data-a2a-vo-text]');
       if (textEl) {
         textEl.textContent = snap.localSessionCount > 0
           ? formatCopy(t, 'viewOptionsHideCount', { count: snap.localSessionCount })
           : t('viewOptionsHide');
       }
-      const checkEl = hideBtn.querySelector?.('.oacp-a2a-vo-item-check');
-      if (checkEl) checkEl.innerHTML = snap.enabled ? CHECK_SVG : '';
+      syncButtonCheck(hideBtn, snap.enabled, native);
     }
     if (showBtn) {
       showBtn.setAttribute('aria-checked', snap.enabled ? 'false' : 'true');
-      const checkEl = showBtn.querySelector?.('.oacp-a2a-vo-item-check');
-      if (checkEl) checkEl.innerHTML = snap.enabled ? '' : CHECK_SVG;
+      syncButtonCheck(showBtn, !snap.enabled, native);
     }
   };
 
-  const makeOptionButton = (optionId, iconSvg, labelText, onPick) => {
+  const makeOptionRow = (optionId, iconSvg, labelText, native, menuEl, onPick) => {
+    const itemWrap = document.createElement('div');
+    itemWrap.className = native.itemWrapClass || 'oacp-a2a-vo-wrap';
+
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'oacp-a2a-vo-item';
+    btn.className = native.itemClass || 'oacp-a2a-vo-item';
     btn.setAttribute('role', 'menuitem');
     btn.setAttribute('data-a2a-vo-option', optionId);
 
     const icon = document.createElement('span');
-    icon.className = 'oacp-a2a-vo-item-icon';
+    icon.className = native.iconClass || 'oacp-a2a-vo-item-icon';
+    icon.setAttribute('aria-hidden', 'true');
     icon.innerHTML = iconSvg;
 
     const text = document.createElement('span');
-    text.className = 'oacp-a2a-vo-item-text';
+    text.className = native.textClass || 'oacp-a2a-vo-item-text';
+    text.setAttribute('data-a2a-vo-text', '');
     text.textContent = labelText;
 
-    const check = document.createElement('span');
-    check.className = 'oacp-a2a-vo-item-check';
-
-    btn.append(icon, text, check);
-    // Keep click bubbling to DSH's `<Menu>` list handler (`closest('button[role="menuitem"]')`)
-    // so selecting an option closes the menu naturally like DSH's own view-options items.
+    btn.append(icon, text);
+    // Keep click bubbling to DSH's `<Menu>` list handler (`afterSelection` focus hook) and
+    // dispatch `Escape` so DSH's menu closes cleanly like native `onSelect` options.
     btn.addEventListener('click', event => {
       event.preventDefault?.();
       onPick();
+      dismissHostMenu(menuEl);
     });
-    return btn;
+    itemWrap.append(btn);
+    return itemWrap;
   };
 
   const attachToMenu = menuEl => {
     if (!menuEl || menuEl.querySelector?.(`[${VIEW_OPTIONS_ATTR}]`)) return;
+    const native = inspectNativeViewOptionsMenu(menuEl);
+
     const wrapper = document.createElement('div');
+    wrapper.className = 'oacp-a2a-vo-group';
     wrapper.setAttribute(VIEW_OPTIONS_ATTR, '');
 
     const sep = document.createElement('div');
-    sep.className = 'oacp-a2a-vo-sep';
+    sep.className = native.sepClass || 'oacp-a2a-vo-sep';
     sep.setAttribute('role', 'separator');
 
     const label = document.createElement('div');
-    label.className = 'oacp-a2a-vo-label';
+    label.className = native.labelClass || 'oacp-a2a-vo-label';
+    label.setAttribute('role', 'presentation');
     label.textContent = t('viewOptionsSection');
 
-    const hideBtn = makeOptionButton('hide', EYE_OFF_SVG, t('viewOptionsHide'), () => visibility.setEnabled(true));
-    const showBtn = makeOptionButton('show', EYE_SVG, t('viewOptionsShow'), () => visibility.setEnabled(false));
+    const hideRow = makeOptionRow('hide', EYE_OFF_SVG, t('viewOptionsHide'), native, menuEl, () => visibility.setEnabled(true));
+    const showRow = makeOptionRow('show', EYE_SVG, t('viewOptionsShow'), native, menuEl, () => visibility.setEnabled(false));
 
-    wrapper.append(sep, label, hideBtn, showBtn);
-    menuEl.append(wrapper);
+    wrapper.append(sep, label, hideRow, showRow);
+    wrapperMeta.set(wrapper, native);
+    native.viewport.append(wrapper);
     mountedWrappers.add(wrapper);
     updateWrapper(wrapper, visibility.getSnapshot());
   };
