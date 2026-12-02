@@ -549,7 +549,7 @@ function WorkflowV2Blueprint({ blueprint }: { blueprint: WorkflowV2View }) {
             </p>
             <ol class="acp-workflow-v2-steps">
                 {blueprint.steps.map((step, index) => (
-                    <li class="acp-workflow-v2-step" key={step.id || index}>
+                    <li class="acp-workflow-v2-step" key={`${step.id}-${index}`}>
                         <div class="acp-workflow-v2-step-head">
                             <span class="acp-step-number">{index + 1}</span>
                             <strong>{step.id}</strong>
@@ -584,9 +584,7 @@ function WorkflowV2Blueprint({ blueprint }: { blueprint: WorkflowV2View }) {
                                 <dl class="acp-companion-facts">
                                     {session.provider && <div><dt>provider</dt><dd>{session.provider}</dd></div>}
                                     {session.model && <div><dt>model</dt><dd>{session.model}</dd></div>}
-                                    {session.targetId && <div><dt>targetId</dt><dd>{session.targetId}</dd></div>}
                                     {session.roleId && <div><dt>roleId</dt><dd>{session.roleId}</dd></div>}
-                                    {session.preset && <div><dt>preset</dt><dd>{session.preset}</dd></div>}
                                     {session.routingProfile && <div><dt>routingProfile</dt><dd>{session.routingProfile}</dd></div>}
                                     {session.blind !== undefined && <div><dt>blind</dt><dd>{String(session.blind)}</dd></div>}
                                     {session.rubricPath && <div><dt>rubricPath</dt><dd>{session.rubricPath}</dd></div>}

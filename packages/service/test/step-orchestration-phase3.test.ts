@@ -905,7 +905,7 @@ test('step-viz: parseWorkflowBlueprint reads the 数字人口播 3-step v2 bluep
   const v2 = {
     schemaVersion: 2,
     sessions: {
-      executor: { provider: 'group', model: 'deepseek-v4.1', roleId: 'executor', secretToken: 'leak-me' },
+      executor: { provider: 'group', model: 'deepseek-v4.1', roleId: 'executor', secretToken: 'leak-me', targetId: 'legacy:host', preset: 'x' },
       checker: { provider: 'magpie', model: 'gpt-5', blind: true },
       evaluator: { routingProfile: 'rubric', rubricPath: 'evals/rubric.json' },
     },
@@ -951,6 +951,8 @@ test('step-viz: parseWorkflowBlueprint reads the 数字人口播 3-step v2 bluep
   assert.equal(blueprint.sessions[1]!.blind, true);
   assert.equal(blueprint.sessions[2]!.rubricPath, 'evals/rubric.json');
   assert.equal('secretToken' in blueprint.sessions[0]!, false, 'unknown session fields are dropped');
+  assert.equal('targetId' in blueprint.sessions[0]!, false, 'targetId is not in the backend sessionSlotSchema and is dropped');
+  assert.equal('preset' in blueprint.sessions[0]!, false, 'preset is not in the backend sessionSlotSchema and is dropped');
   assert.doesNotMatch(JSON.stringify(blueprint.sessions), /leak-me/, 'no sensitive field value leaks out');
 
   // v1 micro-DAG stays 100% compatible: nodes/policies/cycles preserved.
@@ -978,11 +980,36 @@ test('step-viz: parseWorkflowBlueprint reads the 数字人口播 3-step v2 bluep
   }
 });
 
+test('step-viz: parseWorkflowBlueprint defaults humanGate to true when gates / humanGate are omitted (backend `?? true` semantics)', () => {
+  const blueprint = parseWorkflowBlueprint({
+    schemaVersion: 2,
+    steps: [
+      { id: 'no_gates', title: '无 gates' },                                                          // omitted entirely -> human gate
+      { id: 'gates_no_human', title: '有 gates 但省略 humanGate', gates: { script: { checks: ['S1'] } } }, // omitted humanGate -> human gate
+      { id: 'auto', title: '显式自动放行', gates: { script: { checks: ['S2'] }, humanGate: false } },      // explicit false -> auto-pass
+      { id: 'human', title: '显式人工关口', gates: { humanGate: true } },                                 // explicit true -> human gate
+    ],
+  });
+  assert.equal(blueprint.kind, 'v2');
+  if (blueprint.kind !== 'v2') return;
+  assert.equal(blueprint.totalSteps, 4);
+  assert.equal(blueprint.humanGateCount, 3, 'no gates / omitted humanGate / explicit true are all human gates');
+  assert.equal(blueprint.autoPassCount, 1, 'only the explicit humanGate:false step auto-passes');
+  assert.equal(blueprint.steps[0]!.humanGate, true, 'omitted gates defaults to a human gate');
+  assert.equal(blueprint.steps[1]!.humanGate, true, 'gates without humanGate defaults to a human gate');
+  assert.equal(blueprint.steps[2]!.humanGate, false, 'explicit humanGate:false auto-passes');
+  assert.equal(blueprint.steps[3]!.humanGate, true, 'explicit humanGate:true stays a human gate');
+});
+
 test('step-viz: formatStepProgressBadge renders bilingual multi-step text and null for a single-step legacy job', () => {
   assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3, currentStatus: 'awaiting_approval' }, 'zh-CN'), '第 2/3 步 · 待人工放行');
   assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3, currentStatus: 'awaiting_approval' }, 'en'), 'Step 2/3 · Awaiting approval');
   assert.equal(formatStepProgressBadge({ currentIndex: 1, total: 1, currentStatus: 'passed' }, 'zh-CN'), '第 1/1 步 · 已通过');
   assert.equal(formatStepProgressBadge({ currentIndex: 1, total: 1, currentStatus: 'passed' }, 'en'), 'Step 1/1 · Passed');
+  // A missing status must not leave a dangling `· `.
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3 }, 'zh-CN'), '第 2/3 步', 'no status -> no trailing separator (zh)');
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3 }, 'en'), 'Step 2/3', 'no status -> no trailing separator (en)');
+  assert.equal(formatStepProgressBadge({ currentIndex: 2, total: 3, currentStatus: '' as never }, 'zh-CN'), '第 2/3 步', 'empty status -> no trailing separator');
   assert.equal(formatStepProgressBadge(undefined, 'zh-CN'), null, 'a single-step legacy job has no badge');
   assert.equal(formatStepProgressBadge({ currentIndex: 0, total: 0 }, 'en'), null, 'a non-positive total is a legacy job');
 });

@@ -5,7 +5,7 @@
  * read-only sandbox without rendering Preact or touching the network:
  *
  *   - {@link summarizeStepControlNodes} rolls a step list up into frozen / human-gate / auto-pass
- *     and per-status counts for the summary bar.
+ *     and the counted per-status totals declared on {@link StepControlNodeSummary}.
  *   - {@link parseWorkflowBlueprint} reads the raw `workflow.json` a `role-rsi` call returns and
  *     normalises it into either a v2 step blueprint or the legacy v1 micro-DAG (or `none`).
  *   - {@link formatStepProgressBadge} renders the compact `第 k/N 步 · status` list badge and returns
@@ -30,9 +30,13 @@ export interface StepControlNodeSummary {
 }
 
 /**
- * Count the key control nodes of a job. `humanGateCount` / `autoPassCount` read the explicit
- * `gates.humanGate` boolean only, so a historical step without `gates` simply contributes to neither
- * (never throws). Status counts are exact for all seven states.
+ * Count the key control nodes of a job. Returns exactly the fields declared on
+ * {@link StepControlNodeSummary}: `total`, `passed`, `humanGateCount`, `autoPassCount`,
+ * `awaitingApproval`, `blocked`, `running`, `locked`, `canceled` — there is no separate `checking`
+ * counter. `humanGateCount` / `autoPassCount` read the explicit `gates.humanGate` boolean only, so a
+ * historical step without `gates` contributes to neither (never throws). Status counts are exact for
+ * the five counted states; `checking` (a transient sub-phase of `running`) and any unknown status
+ * contribute to `total` only.
  */
 export function summarizeStepControlNodes(steps: readonly AcpStepRecord[]): StepControlNodeSummary {
     const summary: StepControlNodeSummary = {
@@ -81,17 +85,15 @@ export interface WorkflowV2StepView {
 
 export type WorkflowV2SessionRole = 'executor' | 'checker' | 'evaluator';
 
-/** Safe, display-only projection of one declared companion-session slot. */
+/** Safe, display-only projection of one declared companion-session slot (mirrors `sessionSlotSchema`). */
 export interface WorkflowV2SessionView {
     role: WorkflowV2SessionRole;
     roleId?: string;
-    provider?: string;
-    model?: string;
-    targetId?: string;
-    preset?: string;
     routingProfile?: string;
     blind?: boolean;
     rubricPath?: string;
+    provider?: string;
+    model?: string;
 }
 
 /** Legacy v1 micro-DAG node, narrowed to the fields the existing renderer reads. */
@@ -134,8 +136,8 @@ const stringField = (value: unknown): string | undefined =>
 
 const boolField = (value: unknown): boolean | undefined => (typeof value === 'boolean' ? value : undefined);
 
-/** The session-slot keys that are safe to display; any unknown key is dropped, never passed through. */
-const SESSION_SAFE_KEYS = ['roleId', 'provider', 'model', 'targetId', 'preset', 'routingProfile', 'rubricPath'] as const;
+/** The session-slot keys the backend `sessionSlotSchema` actually declares and that are safe to display. */
+const SESSION_SAFE_KEYS = ['roleId', 'routingProfile', 'provider', 'model', 'rubricPath'] as const;
 
 function readSessionSlot(role: WorkflowV2SessionRole, slot: unknown): WorkflowV2SessionView | undefined {
     if (!isObject(slot)) return undefined;
@@ -167,7 +169,10 @@ function readV2Step(raw: unknown): WorkflowV2StepView {
         checklistRefs: checklist ? stringList(checklist.checklistRefs) : [],
         hasRubric: Boolean(rubric),
         rubricEnforcement: enforcement,
-        humanGate: gates?.humanGate === true,
+        // Mirror the backend's authoritative default (`step.gates?.humanGate ?? true`, see
+        // step-orchestration.ts and step-driver.ts): a step that omits `gates` or `gates.humanGate`
+        // is a human gate, not an auto-pass. Only an explicit `gates.humanGate: false` auto-passes.
+        humanGate: gates?.humanGate !== false,
     };
 }
 
@@ -216,18 +221,20 @@ export function parseWorkflowBlueprint(workflow: unknown): WorkflowBlueprint {
 
 /**
  * Compact list badge for a multi-step job, e.g. `第 2/3 步 · 待人工放行`
- * (`Step 2/3 · Awaiting approval`). A single-step legacy job (`!progress || progress.total <= 0`)
- * returns `null` so its row stays unchanged.
+ * (`Step 2/3 · Awaiting approval`). When the status is missing or unrecognised the badge degrades to
+ * just `第 k/N 步` / `Step k/N` without a trailing `· `. A single-step legacy job
+ * (`!progress || progress.total <= 0`) returns `null` so its row stays unchanged.
  */
 export function formatStepProgressBadge(
     progress: AcpStepProgress | undefined,
     language: GlossaryLanguage,
 ): string | null {
     if (!progress || !(progress.total > 0)) return null;
+    const base = language === 'zh-CN'
+        ? `第 ${progress.currentIndex}/${progress.total} 步`
+        : `Step ${progress.currentIndex}/${progress.total}`;
     const status = stepStatusLabel(progress.currentStatus, language);
-    return language === 'zh-CN'
-        ? `第 ${progress.currentIndex}/${progress.total} 步 · ${status}`
-        : `Step ${progress.currentIndex}/${progress.total} · ${status}`;
+    return status ? `${base} · ${status}` : base;
 }
 
 /**

@@ -108,7 +108,7 @@ function StepGateCombo({ gates }: { gates: AcpStepGates }) {
             {gates.script && <span class="acp-kind-tag">{gateStageLabel('script', language)}</span>}
             {gates.checklist && <span class="acp-kind-tag">{gateStageLabel('checklist', language)}</span>}
             {gates.rubric && <span class="acp-kind-tag">{gateStageLabel('rubric', language)} ({enforcement})</span>}
-            <StepPolicyTag humanGate={gates.humanGate === true} />
+            <StepPolicyTag humanGate={gates.humanGate !== false} />
         </div>
     );
 }
@@ -227,7 +227,7 @@ export function StepOrchestrationPanel({ detail, onReload, onOpenFile }: {
                                 <span class="acp-step-title">{step.title}</span>
                                 <span class="acp-step-status">{icon} {stepStatusLabel(step.status, language)}</span>
                                 {step.gateStage && <span class="acp-step-stage">{gateStageLabel(step.gateStage, language)}</span>}
-                                {step.gates && <StepPolicyTag humanGate={step.gates.humanGate === true} />}
+                                {step.gates && <StepPolicyTag humanGate={step.gates.humanGate !== false} />}
                             </button>
                         </li>
                     );
@@ -238,7 +238,7 @@ export function StepOrchestrationPanel({ detail, onReload, onOpenFile }: {
                 <header class="acp-step-detail-head">
                     <h4>{text(`第 ${selectedIndex + 1}/${steps.length} 步`, `Step ${selectedIndex + 1}/${steps.length}`)} · {selected.title}</h4>
                     <span class={`acp-kind-tag acp-step-${selected.status}`}>{stepStatusLabel(selected.status, language)}</span>
-                    {selected.gates && <StepPolicyTag humanGate={selected.gates.humanGate === true} />}
+                    {selected.gates && <StepPolicyTag humanGate={selected.gates.humanGate !== false} />}
                 </header>
                 {selected.status === 'checking' && selected.gateStage && (
                     <p class="acp-muted">{text('当前门阀子阶段：', 'Current gate stage: ')}{gateStageLabel(selected.gateStage, language)}</p>

@@ -284,7 +284,7 @@ export function AcpTaskDetailPanel({
     const openFile = (path: string) => {
         const found = (detail?.artifacts || [])
             .flatMap(result => result.artifacts)
-            .find(item => typeof item === 'object' && (item as ArtifactRef).path === path) as ArtifactRef | undefined;
+            .find(item => item !== null && typeof item === 'object' && (item as ArtifactRef).path === path) as ArtifactRef | undefined;
         if (found) setPreviewing(found);
     };
 
