@@ -213,7 +213,7 @@ const executionCancelSchema = executionJobSchema.extend({ cascade: z.boolean().o
 const executionListSchema = z.object({ ...originFields, targetId: string.optional(), executionStatus: string.optional(),
   limit: z.number().int().min(1).max(200).default(50), offset: z.number().int().min(0).default(0) }).strict();
 const executionContinueSchema = executionJobSchema.extend({ input: z.record(z.string(), z.unknown()), clientRequestId: string.optional(), initiatedBy: actorSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
-const frozenArtifactSchema = z.object({ path: string, digest: string, size: z.number().int().nonnegative(), mediaType: string.optional() }).strict();
+const frozenArtifactSchema = z.object({ path: string, digest: string, size: z.number().int().nonnegative().optional(), mediaType: string.optional() }).strict();
 /** RPC schemas for the three step-gate actions. Each is `type: "object"` for the node registration contract. */
 const stepDecideSchema = z.object({ ...originFields, jobId: string, stepId: string,
   decision: z.enum(['approve', 'request_changes', 'cancel']), decidedBy: actorSchema,

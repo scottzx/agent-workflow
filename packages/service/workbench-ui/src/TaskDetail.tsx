@@ -1,8 +1,9 @@
 import { Fragment } from 'preact';
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { acpTaskService, AcpTaskApiError } from './api';
 import type { AcpDecisionInput, AcpDshSession, AcpExecution, AcpReview, AcpReviewAction, AcpTaskDetail } from './types';
 import { acpTaskHash, executionLabels, latestReview } from './model';
+import { createTaskReloader } from './task-reload';
 import { ProcessRequestPanel } from './ProcessRequests';
 import { StepOrchestrationPanel } from './StepOrchestrationPanel';
 import type { ArtifactRef } from './Preview';
@@ -153,32 +154,43 @@ export function AcpTaskDetailPanel({
     const closePreview = useCallback(() => setPreviewing(undefined), []);
     const decisionRequest = useRef<{ key: string; id: string } | null>(null);
     const alive = useRef(true);
-    const requestInFlight = useRef(false);
     const heading = useRef<HTMLHeadingElement>(null);
+    // Keep the current review id in a ref so the reloader (created per jobId) never captures a stale prop.
+    const requestedReviewIdRef = useRef(requestedReviewId);
+    requestedReviewIdRef.current = requestedReviewId;
     const currentReview = detail?.reviews.find(review => review.reviewId === reviewId);
     const latest = latestReview(detail?.reviews || []);
 
-    const load = useCallback(async () => {
-        if (requestInFlight.current) return;
-        requestInFlight.current = true;
-        try {
-            const next = await acpTaskService.get(jobId);
-            if (!alive.current) return;
-            setDetail(next);
-            setError('');
-            setReviewId(
-                previous =>
-                    previous || requestedReviewId || next.pendingReviewId || latestReview(next.reviews)?.reviewId
-            );
-        } catch (err) {
-            if (alive.current) setError(errorText(err));
-        } finally {
-            if (alive.current) {
+    // Single-flight reload controller: overlapping 5s polls reuse one in-flight request, while a post-write
+    // `reload()` waits out an older poll and resolves only once a fresher request (started after the write)
+    // lands. Recreated per `jobId` so an old job's response can never apply to a new one.
+    const reloader = useMemo(
+        () => createTaskReloader<AcpTaskDetail>(() => acpTaskService.get(jobId), {
+            onData: next => {
+                if (!alive.current) return;
+                setDetail(next);
+                setError('');
+                setReviewId(
+                    previous =>
+                        previous || requestedReviewIdRef.current || next.pendingReviewId || latestReview(next.reviews)?.reviewId
+                );
                 setLoading(false);
-                requestInFlight.current = false;
-            }
-        }
-    }, [jobId]);
+            },
+            onError: err => {
+                if (!alive.current) return;
+                setError(errorText(err));
+                setLoading(false);
+            },
+        }),
+        [jobId],
+    );
+    // Background refresh (poll / focus / visibility): single-flight, reuses any in-flight request.
+    // Both wrappers always resolve (errors surface through `onError`), so a fire-and-forget call can
+    // never raise an unhandled rejection, and an awaited refresh never throws past its own catch.
+    const load = useCallback((): Promise<void> => reloader.load().then(() => undefined, () => undefined), [reloader]);
+    // Post-write refresh: force a request that starts after the write; waits out any older poll first.
+    const reload = useCallback((): Promise<void> => reloader.reload().then(() => undefined, () => undefined), [reloader]);
+    useEffect(() => () => reloader.reset(), [reloader]);
 
     /** A task its caller stopped waiting on may have finished unseen; this asks the execution host now. */
     const requery = async () => {
@@ -311,7 +323,7 @@ export function AcpTaskDetailPanel({
                     ? text('评论已保存，审核仍待确认。', 'Comment saved. Review remains pending.')
                     : text('决定已保存，正在同步任务进展。', 'Decision saved. Synchronizing task progress.')
             );
-            await load();
+            await reload();
             onChanged();
         } catch (err) {
             if (!alive.current) return;
@@ -330,7 +342,7 @@ export function AcpTaskDetailPanel({
                         )
                       : errorText(err)
             );
-            if (err instanceof AcpTaskApiError && err.status === 409) await load();
+            if (err instanceof AcpTaskApiError && err.status === 409) await reload();
         } finally {
             if (alive.current) setBusy(false);
         }
@@ -510,17 +522,17 @@ export function AcpTaskDetailPanel({
                 )}
                 {detail && (
                     <Fragment>
-                        {tab === 'ticket' && detail && <TicketPanel detail={detail} onChanged={() => { void load(); onChanged(); }} />}
+                        {tab === 'ticket' && detail && <TicketPanel detail={detail} onChanged={() => { void reload(); onChanged(); }} />}
                         {tab === 'overview' && (
                             <TaskOverview
                                 detail={detail}
                                 onReview={id => selectReview(id)}
-                                onReload={() => load()}
+                                onReload={() => reload()}
                                 onOpenFile={openFile}
                             />
                         )}
                         {tab === 'progress' && (
-                            <TaskProgress detail={detail} onReview={id => selectReview(id)} onReload={() => load()} full={full} />
+                            <TaskProgress detail={detail} onReview={id => selectReview(id)} onReload={() => reload()} full={full} />
                         )}
                         {tab === 'review' && (
                             <Fragment>
