@@ -14,6 +14,7 @@ import type { LifecycleMode } from '@1agents/dreammate-network';
 import { FileA2AStore } from './store.js';
 import { createGatewayStorage, type GatewayStorage, type GatewayWrapperState } from './gateway-storage.js';
 import { attachMethodReturns } from './method-returns.js';
+import { STEP_RETURNS } from './method-returns.js';
 import { A2ADispatchRejectedError } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
@@ -56,6 +57,12 @@ import { agentNamePattern, listAgentFiles } from '../execution/agent-files.js';
 import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverable, advancePptDelivery, pptDeliveryInputSchema, pptDeliveryPolicySchema, pptDeliveryRecoveryInputSchema,
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
+import {
+  advanceStepJob, decideStepApproval, prepareStepWorkflow, recoverBlockedStep, rollbackStepTo, runDefaultScriptGate,
+  type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
+  type ScriptCheckRunnerResult, type StepDecision, type StepRecovery,
+} from '../execution/step-driver.js';
+import type { StepDecider } from '../execution/step-orchestration.js';
 import { assertSafeRoleId, assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/index.js';
 import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
 import {
@@ -107,6 +114,12 @@ const configSchema = z.object({
   refreshMaxBackoffMs: z.number().int().min(50).max(24 * 60 * 60_000).default(5 * 60_000),
   pptDelivery: pptDeliveryPolicySchema.optional(),
   reportReview: reportReviewPolicySchema.optional(),
+  /**
+   * Optional host-provided deterministic runner for step `script` gates. When a step declares named checks
+   * beyond the built-in `required_artifacts`, the default gate refuses to pass unless such a runner executes
+   * them. Injected via config so a host/test can run real custom script checks.
+   */
+  stepScriptRunner: z.custom<(checks: string[], input: StepScriptGateInput) => ScriptCheckRunnerResult | Promise<ScriptCheckRunnerResult>>().optional(),
   workbench: z.object({ /** Omit on a trusted network: the page opens without login and the API needs no bearer. */ token: string.optional(), reviewerId: string.default('local-owner'), reviewerName: string.optional(),
     /** Who may decide each gate. A gate with nobody named falls back to the reviewer. */
     gateReviewers: z.object({ handoff: string.optional(), publish: string.optional(), acceptance: string.optional() }).strict().optional(),
@@ -199,6 +212,16 @@ const executionCancelSchema = executionJobSchema.extend({ cascade: z.boolean().o
 const executionListSchema = z.object({ ...originFields, targetId: string.optional(), executionStatus: string.optional(),
   limit: z.number().int().min(1).max(200).default(50), offset: z.number().int().min(0).default(0) }).strict();
 const executionContinueSchema = executionJobSchema.extend({ input: z.record(z.string(), z.unknown()), clientRequestId: string.optional(), initiatedBy: actorSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
+const frozenArtifactSchema = z.object({ path: string, digest: string, size: z.number().int().nonnegative(), mediaType: string.optional() }).strict();
+/** RPC schemas for the three step-gate actions. Each is `type: "object"` for the node registration contract. */
+const stepDecideSchema = z.object({ ...originFields, jobId: string, stepId: string,
+  decision: z.enum(['approve', 'request_changes', 'cancel']), decidedBy: actorSchema,
+  resultRevision: string.optional(), resultDigest: string.optional(), note: z.string().trim().max(4000).optional() }).strict();
+const stepRecoverSchema = z.object({ ...originFields, jobId: string, stepId: string,
+  action: z.enum(['retry', 'reset_session', 'takeover_pass']), decidedBy: actorSchema,
+  role: z.enum(['executor', 'checker', 'evaluator']).optional(), resultRevision: string.optional(), resultDigest: string.optional(),
+  frozenArtifacts: z.array(frozenArtifactSchema).max(200).optional(), note: z.string().trim().max(4000).optional() }).strict();
+const stepRollbackSchema = z.object({ ...originFields, jobId: string, stepId: string, decidedBy: actorSchema, note: z.string().trim().max(4000).optional() }).strict();
 const executionEventsSchema = z.object({ ...originFields, jobId: string.optional(), afterSequence: z.number().int().nonnegative().optional(),
   limit: z.number().int().min(1).max(500).default(100) }).strict();
 const executionReviewSchema = executionJobSchema.extend({ attemptId: string, resultRevision: string, resultDigest: string,
@@ -236,6 +259,21 @@ function takeLifecycleModeInput(input: Record<string, unknown>): { mode?: Lifecy
   return { mode: parsed.data, rest };
 }
 
+/**
+ * Split a v2 step workflow (and its prompt runtime) out of `input.input` before dispatch, so the whole
+ * workflow and any later step's instructions are NEVER forwarded to the remote executor — only the Step-1
+ * progressive-disclosure prompt is. The caller validates + turns it into that prompt before `ledger.prepare`.
+ */
+function takeStepWorkflowInput(input: Record<string, unknown>): {
+  rest: Record<string, unknown>; workflow?: unknown; runtime?: { roleDir?: string; cwd?: string; basePrompt?: string };
+} {
+  if (input.stepWorkflow === undefined) return { rest: input };
+  const { stepWorkflow, stepRuntime, ...rest } = input;
+  const runtime = stepRuntime && typeof stepRuntime === 'object' && !Array.isArray(stepRuntime)
+    ? stepRuntime as { roleDir?: string; cwd?: string; basePrompt?: string } : undefined;
+  return { rest, workflow: stepWorkflow, ...(runtime ? { runtime } : {}) };
+}
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -246,6 +284,9 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
   execution_list: { description: '按来源范围、目标与状态分页列出统一任务。', parameters: z.toJSONSchema(executionListSchema) },
   execution_events: { description: '读取本来源范围内持久任务事件，不派单。', parameters: z.toJSONSchema(executionEventsSchema) },
+  step_decide: { description: '多步任务：对处于 awaiting_approval 的步骤做人工裁决（approve 批准并推进 / request_changes 退修并局部打回 / cancel 中止）。RPC 不可自称 person：人必须在工作台页面（decideWorkbenchStep）裁决；教练经 /invoke 只能以 coach 身份记录。持久决策返回前落盘。', parameters: z.toJSONSchema(stepDecideSchema), returns: STEP_RETURNS.step_decide },
+  step_recover: { description: '多步任务：对 blocked 步骤做三种恢复动作之一（retry 原会话重试 / reset_session 仅重置断连的那条伴生会话 / takeover_pass 人工接管放行）。RPC 不可自称 person；人经工作台页面（recoverWorkbenchStep）执行。', parameters: z.toJSONSchema(stepRecoverSchema), returns: STEP_RETURNS.step_recover },
+  step_rollback: { description: '多步任务：回退到指定步骤并重锁后续步骤。回退仅限认证工作台页面（rollbackWorkbenchStep）以 person 身份执行；/invoke 一律 fail-closed 拒绝。', parameters: z.toJSONSchema(stepRollbackSchema), returns: STEP_RETURNS.step_rollback },
   execution_review: { description: '保存绑定当前执行轮次、结果版本和hash的业务接受/退回；decidedBy 必填，写明是人还是教练；不等于通知ack。', parameters: z.toJSONSchema(executionReviewSchema) },
   execution_rewatch: { description: '发起方重新等待任务当前这一轮，撤销 execution_unwatch 的记录。', parameters: z.toJSONSchema(executionJobSchema) },
   execution_unwatch: { description: '发起方不再等待任务当前这一轮（等待超时，或自己出错），reason 写原因。执行轮次本身不变；工作台把它列为异常，可以之后重新查询执行宿主。', parameters: z.toJSONSchema(executionUnwatchSchema) },
@@ -931,6 +972,9 @@ export class RemoteAgentGateway {
   }
   private notifyTaskSubscribers(job: Job, task: Task): void {
     if (!job.ledgerJobId) return;
+    // A multi-step job folds its own status; a single step's task completion must never fan out a terminal
+    // "completed" to subscribers while later steps are still locked/running (design §4.4 invariant 3).
+    if (this.stepJobIncomplete(job)) return;
     let view: { caseId?: string; purpose?: string; targetId: string; title?: string };
     try { view = this.ledger.get(job.originSessionId, job.ledgerJobId); }
     catch { return; }
@@ -954,6 +998,9 @@ export class RemoteAgentGateway {
     // not a dispatch parameter, and an older host would reject the unknown metadata key.
     const lifecycleInput = takeLifecycleModeInput(input.input);
     input = { ...input, input: lifecycleInput.rest };
+    // Pull a v2 step workflow out of the forwarded input: only its Step-1 prompt is ever dispatched.
+    const stepExtract = takeStepWorkflowInput(input.input);
+    input = { ...input, input: stepExtract.rest };
     if (input.handoffId) {
       const handoff = this.ledger.findHandoff(input.originSessionId, input.handoffId);
       if (!handoff || handoff.status === 'rejected' || handoff.status === 'proposed') throw new Error('Handoff must be accepted before it opens a job');
@@ -982,10 +1029,18 @@ export class RemoteAgentGateway {
     this.validateSubscriptions(input.originSessionId, input.notifySessions, {
       scope: 'job', jobId: options.jobId, caseId: input.caseId, pendingJob: !options.jobId,
     });
-    // The lifecycle mode is part of what the caller asked for, even though it is never dispatched:
-    // two requests that differ only by tier must not look like one idempotent request.
+    // The lifecycle mode AND the step workflow/runtime are part of what the caller asked for, even though
+    // they are never dispatched: two requests that differ only by tier — or by stepWorkflow — must not look
+    // like one idempotent request. Re-add the stripped fields so replay/prepare see a digest over them.
+    const hadStepInput = stepExtract.workflow !== undefined || stepExtract.runtime !== undefined;
+    const stepDigestFields = {
+      ...(stepExtract.workflow !== undefined ? { stepWorkflow: stepExtract.workflow } : {}),
+      ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
+    };
     const requestDigestInput = options.requestDigestInput
-      ?? (lifecycleInput.mode !== undefined ? { ...lifecycleInput.rest, lifecycleMode: lifecycleInput.mode } : undefined);
+      ?? (hadStepInput
+        ? { ...input.input, ...stepDigestFields, ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
+        : (lifecycleInput.mode !== undefined ? { ...lifecycleInput.rest, lifecycleMode: lifecycleInput.mode } : undefined));
     const replay = this.ledger.replay({ ...input, requestDigestInput, jobId: options.jobId, operation: options.jobId ? 'continue' : 'submit', targetSnapshot: { targetId: input.targetId } });
     if (replay) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: replay.job.jobId, caseId: replay.job.caseId ?? input.caseId });
@@ -993,6 +1048,26 @@ export class RemoteAgentGateway {
     }
     this.assertDispatchOpen(input.originSessionId, options.jobId ?? input.parentJobRef?.jobId);
     const resolved = this.targets.resolve(input.targetId, input.input);
+    // Validate + build the Step-1 progressive-disclosure prompt BEFORE `ledger.prepare`, so an invalid
+    // workflow (cycle / fan-out / `..` promptTemplate escape / missing template) fails closed with 0 orphans.
+    let stepPlan: ReturnType<typeof prepareStepWorkflow> | undefined;
+    if (stepExtract.workflow !== undefined && !options.jobId) {
+      const explicitRoleId = typeof input.input.roleId === 'string' ? input.input.roleId : undefined;
+      const roleId = resolved.target.binding.roleId ?? explicitRoleId;
+      const derivedRoleDir = stepExtract.runtime?.roleDir
+        ?? (roleId && resolved.cwd ? path.join(resolved.cwd, '.1agents', 'roles', roleId) : undefined);
+      stepPlan = prepareStepWorkflow({
+        stepWorkflow: stepExtract.workflow,
+        ...(derivedRoleDir ? { roleDir: derivedRoleDir } : {}),
+        ...(resolved.cwd ? { cwd: resolved.cwd } : {}),
+        basePrompt: stepExtract.runtime?.basePrompt ?? (typeof input.input.prompt === 'string' ? input.input.prompt : ''),
+        ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
+      });
+      // Only the Step-1 prompt reaches the remote executor; the workflow body / later steps stay here.
+      resolved.input.prompt = stepPlan.step1Prompt;
+    } else if (stepExtract.workflow !== undefined && options.jobId) {
+      throw new Error('input.stepWorkflow is only accepted on execution_submit, not on execution_continue');
+    }
     if (options.previous && (options.previous.remote !== resolved.remote || (options.previous.remoteEndpoint && options.previous.remoteEndpoint !== resolved.endpoint) || options.previous.cwd !== resolved.cwd || options.previous.agentPreset !== resolved.agentPreset)) {
       throw new RemoteAgentError('SESSION_CONFLICT', 'Continue must preserve the original remote, cwd and preset');
     }
@@ -1155,7 +1230,8 @@ export class RemoteAgentGateway {
       await this.assertFormalLifecycleAdmissible({ resolved, ...(development ? { development } : {}), declared: resolved.input });
     }
     const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
-    const prepared = this.ledger.prepare({ ...input, requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
+    const prepared = this.ledger.prepare({ ...input, ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
+      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1 } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: prepared.job.jobId, caseId: prepared.job.caseId ?? input.caseId });
@@ -1620,6 +1696,17 @@ export class RemoteAgentGateway {
     const job = this.ledger.get(origin, jobId), run = this.state.pptDeliveries.runs[job.currentAttemptId] as PptDeliveryRun | undefined;
     if (this.state.reportReviews?.[job.currentAttemptId] && cascade === false) throw new Error('Report cancellation must include its child task');
     if (run && cascade === false) throw new Error('PPT delivery cancellation must include its child tasks');
+    // Multi-step: cancel every still-active step so `reconcile()` never keeps driving the funnel, then emit the
+    // single integer-job canceled notice (the only terminal notice出口 for a multi-step job).
+    if (job.steps?.length) {
+      for (const step of job.steps) {
+        if (['running', 'checking', 'awaiting_approval', 'blocked', 'locked'].includes(step.status)) {
+          try { this.ledger.transitionJobStep(origin, jobId, step.stepId, { type: 'cancel', ...(reason ? { note: reason } : {}) }); }
+          catch { /* already terminal — leave it */ }
+        }
+      }
+      this.emitStepJobTerminalNoticeIfReady(origin, jobId);
+    }
     let record = this.state.executionCancellations![job.currentAttemptId];
     if (record && cascade === true && !record.cascade) { record.cascade = true; record.status = 'pending'; }
     if (!record) {
@@ -2332,7 +2419,8 @@ export class RemoteAgentGateway {
     const state = taskState(job);
     // A job that has just entered a terminal state has nothing left to back off for.
     if (terminal.has(state)) this.refreshBackoff.delete(this.jobRefreshKey(job));
-    if (actionable.has(state)) {
+    const stepIncomplete = this.stepJobIncomplete(job);
+    if (actionable.has(state) && !stepIncomplete) {
       const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
       const failure = failureOf(task);
       const noticeId = createHash('sha256').update(JSON.stringify([job.remote, job.taskId, state, task.status?.timestamp])).digest('hex');
@@ -2357,6 +2445,63 @@ export class RemoteAgentGateway {
     if (dirty) this.save();
     if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
     try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
+  }
+  /** True when this wrapper job belongs to a multi-step ledger job that has not yet passed every step. */
+  /**
+   * True for ANY multi-step job (steps.length > 0), regardless of its folded status. This is the single guard
+   * that keeps a per-step wrapper `Job`'s `update()` / `notifyTaskSubscribers` from ever emitting a second
+   * notice (or `terminal` fan-out) for a multi-step job. The ONLY place a multi-step job's整单 terminal notice
+   * and terminal fan-out are produced is {@link emitStepJobTerminalNoticeIfReady}.
+   */
+  private stepJobIncomplete(job: Job): boolean {
+    if (!job.ledgerJobId) return false;
+    try {
+      const view = this.ledger.get(job.originSessionId, job.ledgerJobId);
+      return Boolean(view.steps?.length);
+    } catch { return false; }
+  }
+  /**
+   * Emit the integer-job terminal notice for a multi-step job EXACTLY ONCE (deterministic noticeId dedupe),
+   * once every step passed or the job folded to canceled/failed. This is the only place a multi-step 整单
+   * completion reaches the owner inbox / subscribers — per-step wrapper task completions are suppressed.
+   */
+  private emitStepJobTerminalNoticeIfReady(originSessionId: string, jobId: string): void {
+    let view: ReturnType<JobLedger['get']>;
+    try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
+    if (!view.steps?.length) return;
+    const status = view.executionStatus;
+    if (!['completed', 'canceled', 'failed', 'rejected'].includes(status)) return;
+    const noticeId = createHash('sha256').update(JSON.stringify(['step-job-terminal', this.ledger.sourceId, jobId, status])).digest('hex');
+    if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return;
+    const raw = this.state.jobs.find(item => item.ledgerJobId === jobId);
+    const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    const snap = attempt?.targetSnapshot as { remote?: unknown; cwd?: unknown } | undefined;
+    const result = status === 'completed' ? '全部步骤已通过' : status === 'canceled' ? '任务已中止' : '任务失败';
+    const taskStateValue = status === 'completed' ? 'TASK_STATE_COMPLETED' : status === 'canceled' ? 'TASK_STATE_CANCELED' : 'TASK_STATE_FAILED';
+    const notice: RemoteAgentNotice = {
+      noticeId, originSessionId,
+      remote: raw?.remote ?? String(snap?.remote ?? ''),
+      taskId: raw?.taskId ?? '',
+      contextId: raw?.contextId ?? '',
+      cwd: raw?.cwd ?? String(snap?.cwd ?? ''),
+      ...(raw?.agentPreset ? { agentPreset: raw.agentPreset } : {}),
+      ...(view.title ? { title: view.title } : {}),
+      state: taskStateValue, result, createdAt: new Date().toISOString(),
+    };
+    // Same delivery fallback as the single-step `update()` path: a bound owner gets a SessionDelivery id,
+    // otherwise fall back to the wrapper job's legacy webhook `notificationTarget`.
+    const ownerBound = this.sessions.hasBinding(originSessionId);
+    this.state.notices.push({ ...(ownerBound ? { sessionDeliveryId: `a2a-notice:${noticeId}` } : (raw?.notificationTarget ? { target: raw.notificationTarget } : {})), notice });
+    this.save();
+    if (this.sessions.healthy && this.sessions.hasBinding(originSessionId)) {
+      try { this.sessions.enqueue({ originSessionId, messageId: `a2a-notice:${noticeId}`, notice: { form: 'notice', summary: formatNoticeSummary(notice) }, text: formatNotice(notice) }); }
+      catch { /* durable notice is already in state.notices; reconcile drains it */ }
+    }
+    try {
+      this.fanoutSubscribers({ originSessionId, jobId, ...(view.caseId ? { caseId: view.caseId } : {}), ...(view.purpose ? { purpose: view.purpose } : {}),
+        targetId: view.targetId, event: 'terminal', eventKey: `step-terminal:${jobId}:${status}`, status, ...(view.title ? { title: view.title } : {}), summary: result });
+    } catch { /* subscriber fan-out must never break the terminal emission */ }
+    this.flush();
   }
   private jobRefreshKey(job: Job): string { return `${job.remote}:${job.taskId}`; }
   /** An explicit read (execution_get / remote_agent_get / remote_agent_message) clears a job's polling backoff. */
@@ -2426,6 +2571,32 @@ export class RemoteAgentGateway {
         .map(target => this.probeTarget(target.targetId)));
       await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
       this.pruneRefreshBackoff();
+      // Resume the step funnel for every active multi-step job whose current executor turn has finished.
+      // The ledger is the only state: a restart simply re-runs this loop from `job.steps[]`.
+      for (const row of this.ledger.listActiveStepJobs()) {
+        if (this.closed) break;
+        try {
+          const view = this.ledger.get(row.originSessionId, row.jobId);
+          if (view.inFlightAttemptIds.length) continue; // a companion/executor turn is still running
+          const current = view.attempts.find(attempt => attempt.attemptId === view.currentAttemptId);
+          // Adopt the finished executor turn's session so the next step continues the SAME session.
+          if (current?.sessionRole === 'executor' && current.backendRunRef?.sessionId
+              && view.steps?.some(step => step.status === 'running') && !view.sessions?.executor?.sessionId) {
+            this.ledger.updateCompanionSession(row.originSessionId, row.jobId, 'executor',
+              { status: 'active', sessionId: String(current.backendRunRef.sessionId), backendRunRef: current.backendRunRef });
+          }
+          await advanceStepJob(this.ledger, this.stepAdapter(), row.originSessionId, row.jobId);
+          this.emitStepJobTerminalNoticeIfReady(row.originSessionId, row.jobId);
+        } catch (error) {
+          console.error(`[a2a-gateway] step advance failed for job ${row.jobId}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      // A step job that has folded to a terminal status emits its integer-job notice exactly once here.
+      for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+        if (!job.steps?.length) continue;
+        if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
+        this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
+      }
       for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
         if (cancellation.status !== 'completed') await this.reconcileCancellation(cancellation);
       }
@@ -2683,6 +2854,40 @@ export class RemoteAgentGateway {
       const input = executionEventsSchema.parse(params);
       const events = this.ledger.events(input.originSessionId, input.jobId, input.afterSequence), page = events.slice(0, input.limit);
       return { sourceId: this.ledger.sourceId, events: page, hasMore: events.length > page.length, nextSequence: page.at(-1)?.sequence };
+    }
+    if (method === 'step_decide') {
+      const input = stepDecideSchema.parse(params);
+      // RPC must never claim to be a person, nor claim a page/relay `via`; both only come from the workbench page.
+      if (input.decidedBy.kind === 'person') throw new TicketError('step_decide cannot claim decidedBy.kind="person" over RPC; human step decisions must use the workbench page (decideWorkbenchStep)', 'forbidden');
+      if (input.decidedBy.via !== undefined) throw new TicketError('step_decide cannot claim decidedBy.via over RPC; only the workbench page records via="page"|"relay"', 'forbidden');
+      await decideStepApproval(this.ledger, this.stepAdapter(), input.originSessionId, input.jobId, input.stepId, {
+        action: input.decision, decidedBy: this.stepDecider(input.decidedBy),
+        ...(input.resultRevision ? { resultRevision: input.resultRevision } : {}),
+        ...(input.resultDigest ? { resultDigest: input.resultDigest } : {}),
+        ...(input.note ? { note: input.note } : {}) } as StepDecision);
+      this.emitStepJobTerminalNoticeIfReady(input.originSessionId, input.jobId);
+      this.flush();
+      return this.ledgerView(input.originSessionId, input.jobId);
+    }
+    if (method === 'step_recover') {
+      const input = stepRecoverSchema.parse(params);
+      if (input.decidedBy.kind === 'person') throw new TicketError('step_recover cannot claim decidedBy.kind="person" over RPC; human recovery must use the workbench page (recoverWorkbenchStep)', 'forbidden');
+      if (input.decidedBy.via !== undefined) throw new TicketError('step_recover cannot claim decidedBy.via over RPC; only the workbench page records via="page"|"relay"', 'forbidden');
+      await recoverBlockedStep(this.ledger, this.stepAdapter(), input.originSessionId, input.jobId, input.stepId, {
+        action: input.action, decidedBy: this.stepDecider(input.decidedBy),
+        ...(input.role ? { role: input.role } : {}),
+        ...(input.resultRevision ? { resultRevision: input.resultRevision } : {}),
+        ...(input.resultDigest ? { resultDigest: input.resultDigest } : {}),
+        ...(input.frozenArtifacts ? { frozenArtifacts: input.frozenArtifacts } : {}),
+        ...(input.note ? { note: input.note } : {}) } as StepRecovery);
+      this.emitStepJobTerminalNoticeIfReady(input.originSessionId, input.jobId);
+      this.flush();
+      return this.ledgerView(input.originSessionId, input.jobId);
+    }
+    if (method === 'step_rollback') {
+      // Rollback is person-only and only the authenticated workbench page injects a person; /invoke never runs it.
+      stepRollbackSchema.parse(params);
+      throw new TicketError('step_rollback 只能经认证工作台页面（rollbackWorkbenchStep）以 person 身份执行；/invoke 一律拒绝', 'forbidden');
     }
     if (method === 'execution_review') {
       const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
@@ -3230,6 +3435,146 @@ export class RemoteAgentGateway {
       // A person's proposal decision is a durable approval: land it before the response is returned.
       this.flush();
       return { ticket, task: this.workbenchTask(jobId) };
+    });
+  }
+  /**
+   * The gateway's real step adapter. Companion-session turns dispatch over the same A2A transport the job
+   * itself uses; deterministic script gates run against the local filesystem. `flush` lands every durable
+   * step decision (approve / recover / rollback) before control returns.
+   */
+  private stepAdapter(): StepDriverAdapter {
+    return {
+      runRoleTurn: (input) => this.dispatchStepCompanionTurn(input),
+      runScriptGate: (input) => runDefaultScriptGate({ ...input, ...(this.config.stepScriptRunner ? { runner: this.config.stepScriptRunner } : {}) }),
+      flush: () => { this.flush(); },
+    };
+  }
+  /** Convert a validated RPC actor into a step decider (kind stays coach/application on /invoke). */
+  private stepDecider(actor: z.output<typeof actorSchema>): StepDecider {
+    return { kind: actor.kind, ...(actor.id ? { id: actor.id } : {}), ...(actor.agent ? { agent: actor.agent } : {}),
+      ...(actor.sessionId ? { sessionId: actor.sessionId } : {}), ...(actor.via ? { via: actor.via } : {}) };
+  }
+  /**
+   * Dispatch one companion-session turn (executor continuation for the next step, or a lazy checker /
+   * evaluator session) as a new attempt under the SAME job, then wait for it to finish. A brand-new session
+   * is opened when the slot has no context yet; otherwise the recorded contextId resumes the same session.
+   */
+  private async dispatchStepCompanionTurn(input: StepRoleTurnInput): Promise<StepRoleTurnResult> {
+    const taskStateOf = (task: Task): string => wire(task).status?.state ?? 'TASK_STATE_UNSPECIFIED';
+    const job = this.ledger.get(input.originSessionId, input.jobId);
+    const currentAttempt = job.attempts.find(item => item.attemptId === job.currentAttemptId);
+    const baseInput = (currentAttempt?.input && typeof currentAttempt.input === 'object' ? currentAttempt.input : {}) as Record<string, unknown>;
+    const step = job.steps?.find(item => item.stepId === input.stepId);
+    let resolved;
+    try {
+      resolved = this.targets.resolve(job.targetId, {
+        ...(baseInput.cwd !== undefined ? { cwd: baseInput.cwd } : {}),
+        ...(baseInput.agentPreset !== undefined ? { agentPreset: baseInput.agentPreset } : {}),
+        ...(baseInput.provider !== undefined ? { provider: baseInput.provider } : {}),
+        ...(baseInput.model !== undefined ? { model: baseInput.model } : {}),
+        prompt: input.prompt,
+      });
+    } catch (error) {
+      return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
+    }
+    let prepared;
+    try {
+      prepared = this.ledger.prepare({
+        originSessionId: input.originSessionId, jobId: input.jobId, targetSnapshot: this.targetSnapshot(resolved), operation: 'step_turn',
+        input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}), prompt: input.prompt },
+        stepId: input.stepId, sessionRole: input.role, stepAttemptIndex: step?.attemptCount ?? 1,
+      });
+    } catch (error) {
+      return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
+    }
+    // Which context (if any) resumes the same companion session. A reset asks for a genuinely NEW session,
+    // so it must never fall back to the dead attempt's contextId.
+    const contextId = input.resetSession ? undefined : (input.role === 'executor'
+      ? (job.sessions?.executor?.backendRunRef?.contextId as string | undefined) ?? (currentAttempt?.backendRunRef?.contextId as string | undefined)
+      : (job.sessions?.[input.role]?.backendRunRef?.contextId as string | undefined));
+    try {
+      const client = await this.client(resolved.remote, resolved.endpoint);
+      this.ledger.markDispatching(prepared.attempt.attemptId);
+      this.flush();
+      const task = await client.sendMessage(SendMessageRequest.fromJSON({
+        message: { messageId: randomUUID(), role: 'ROLE_USER', ...(contextId ? { contextId } : {}), parts: [{ text: input.prompt }] },
+        metadata: { '1agents': { ...(contextId ? {} : { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
+          ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) }),
+          ...(input.role !== 'executor' ? { roleId: input.role } : {}), execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
+        configuration: { returnImmediately: true },
+      }), this.auth(resolved.remote));
+      if (!('id' in task)) throw new Error('Remote did not return an A2A Task');
+      const meta = (task.metadata?.['1agents'] ?? {}) as { sessionId?: string };
+      const backendRunRef = { provider: 'a2a', remote: resolved.remote, taskId: task.id,
+        ...((task as { contextId?: string }).contextId ? { contextId: (task as { contextId?: string }).contextId } : {}),
+        ...(meta.sessionId ? { sessionId: meta.sessionId } : {}) };
+      this.ledger.accept(prepared.attempt.attemptId, backendRunRef, { executionStatus: this.standardState(taskStateOf(task)) });
+      let latest = task;
+      for (let i = 0; i < 120 && !terminal.has(taskStateOf(latest)); i += 1) {
+        await delay(50);
+        latest = await client.getTask(GetTaskRequest.fromJSON({ id: task.id }), this.auth(resolved.remote));
+      }
+      const finalState = taskStateOf(latest);
+      this.ledger.observe(prepared.attempt.attemptId, this.resultObservation(latest));
+      const text = resultText(latest);
+      if (failedStates.has(finalState)) return { status: 'failed', error: text || `remote ${input.role} turn ${finalState}`, ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
+      if (!terminal.has(finalState)) return { status: 'failed', error: `remote ${input.role} turn did not finish in time`, ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
+      return { status: 'completed', ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef, outputText: text };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      try { this.ledger.knownNotSubmitted(prepared.attempt.attemptId, { executionStatus: 'failed', diagnostic: message.slice(0, 500) }); } catch { /* already accepted or unknown */ }
+      if (/session|context|not found|lost|closed|expired/i.test(message)) return { status: 'session_lost', error: message };
+      return { status: 'failed', error: message };
+    }
+  }
+  /** Workbench page: approve / request_changes / cancel one awaiting_approval step as a person. */
+  async decideWorkbenchStep(jobId: string, stepId: string, input: unknown, via: 'page' | 'relay') {
+    return this.workbench(async () => {
+      const scope = this.workbenchTask(jobId);
+      const parsed = z.object({ decision: z.enum(['approve', 'request_changes', 'cancel']),
+        resultRevision: string.optional(), resultDigest: string.optional(), note: z.string().trim().max(4000).optional() }).strict().parse(input);
+      const reviewer = this.config.workbench!.reviewerId;
+      await decideStepApproval(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, {
+        action: parsed.decision, decidedBy: { kind: 'person', id: reviewer, via },
+        ...(parsed.resultRevision ? { resultRevision: parsed.resultRevision } : {}),
+        ...(parsed.resultDigest ? { resultDigest: parsed.resultDigest } : {}),
+        ...(parsed.note ? { note: parsed.note } : {}) });
+      this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
+      this.flush();
+      return this.workbenchTask(jobId);
+    });
+  }
+  /** Workbench page: one of the three blocked-step recovery actions as a person. */
+  async recoverWorkbenchStep(jobId: string, stepId: string, input: unknown, via: 'page' | 'relay') {
+    return this.workbench(async () => {
+      const scope = this.workbenchTask(jobId);
+      const parsed = z.object({ action: z.enum(['retry', 'reset_session', 'takeover_pass']),
+        role: z.enum(['executor', 'checker', 'evaluator']).optional(),
+        resultRevision: string.optional(), resultDigest: string.optional(),
+        frozenArtifacts: z.array(frozenArtifactSchema).max(200).optional(), note: z.string().trim().max(4000).optional() }).strict().parse(input);
+      const reviewer = this.config.workbench!.reviewerId;
+      await recoverBlockedStep(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, {
+        action: parsed.action, decidedBy: { kind: 'person', id: reviewer, via },
+        ...(parsed.role ? { role: parsed.role } : {}),
+        ...(parsed.resultRevision ? { resultRevision: parsed.resultRevision } : {}),
+        ...(parsed.resultDigest ? { resultDigest: parsed.resultDigest } : {}),
+        ...(parsed.frozenArtifacts ? { frozenArtifacts: parsed.frozenArtifacts } : {}),
+        ...(parsed.note ? { note: parsed.note } : {}) });
+      this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
+      this.flush();
+      return this.workbenchTask(jobId);
+    });
+  }
+  /** Workbench page: roll back to an earlier step as a person and re-lock the later steps. */
+  async rollbackWorkbenchStep(jobId: string, stepId: string, input: unknown, via: 'page' | 'relay') {
+    return this.workbench(async () => {
+      const scope = this.workbenchTask(jobId);
+      const parsed = z.object({ note: z.string().trim().max(4000).optional() }).strict().parse(input ?? {});
+      const reviewer = this.config.workbench!.reviewerId;
+      await rollbackStepTo(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, { kind: 'person', id: reviewer, via }, parsed.note);
+      this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
+      this.flush();
+      return this.workbenchTask(jobId);
     });
   }
   workbenchTask(jobId: string) { return projectWorkbenchTask(this.workbenchSource(), jobId); }
