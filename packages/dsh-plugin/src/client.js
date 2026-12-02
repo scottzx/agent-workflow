@@ -11,6 +11,7 @@ import {
   resolveLocalizedText,
 } from './model-select.js';
 import { registerWorkbenchPanel } from './workbench-panel.js';
+import { createA2ASidebarVisibility } from './a2a-sidebar-visibility.js';
 import { registerRowConfigPanels } from './row-config-panel.js';
 import { acpToolDefinition } from './acp-tool-definition.js';
 import { installAcpToolCards } from './acp-tool-cards.js';
@@ -113,6 +114,11 @@ async function acpRequest(sessionId, change, signal) {
 
 export function apply(ctx) {
   installModelSelectStyles(ctx);
+  // Install the pass-through `ctx.sessions.list` visibility wrapper at the very start of
+  // plugin apply (before `ctx.inject(['uiWorkspace'])` and before React mounts sidebar rows)
+  // so workspace sidebar subscribers are captured immediately.
+  const a2aVisibility = createA2ASidebarVisibility(ctx);
+  ctx.effect(() => () => a2aVisibility.dispose());
   // Remote ACP tool calls are projected onto the host's own Tool rows. The
   // Definition folds them from the Assistant stream; the row draws them.
   if (ctx.uiConversation?.events?.register) ctx.uiConversation.events.register(acpToolDefinition);
@@ -411,9 +417,9 @@ export function apply(ctx) {
   // serves `/workbench/ui/`. Using `ctx.inject` keeps `uiWorkspace` optional for hosts
   // without a workspace shell while reusing the single bundle client face.
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['slots', 'locale', 'uiWorkspace'], subCtx => registerWorkbenchPanel(subCtx));
+    ctx.inject(['slots', 'locale', 'uiWorkspace'], subCtx => registerWorkbenchPanel(subCtx, { visibility: a2aVisibility }));
   } else if (ctx.uiWorkspace) {
-    registerWorkbenchPanel(ctx);
+    registerWorkbenchPanel(ctx, { visibility: a2aVisibility });
   }
 
   // Register per-row `plugins.row.config` panels for `oneagents-acp` and `oneagents-dsh-a2a`
