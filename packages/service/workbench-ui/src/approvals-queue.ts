@@ -2,9 +2,9 @@
  * Approval queue ordering and the empty-state wording. Plain data in, plain data out: the filter bar and the
  * empty state must be verifiable without rendering the module.
  */
-export type ApprovalKind = 'process_request' | 'review' | 'handoff' | 'proposal';
+export type ApprovalKind = 'process_request' | 'step_gate' | 'review' | 'handoff' | 'proposal';
 
-const KIND_ORDER: Record<ApprovalKind, number> = { process_request: 0, review: 1, handoff: 2, proposal: 3 };
+const KIND_ORDER: Record<ApprovalKind, number> = { process_request: 0, step_gate: 1, review: 2, handoff: 3, proposal: 4 };
 
 /** What the queue needs from one approval: its kind, its channel and how long it has waited. */
 export interface ApprovalQueueEntry {

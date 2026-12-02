@@ -1,10 +1,15 @@
+import { Fragment } from 'preact';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { acpCaseService, acpTaskService, AcpTaskApiError } from './api';
 import { approvalsEmptyText, filterApprovalQueue } from './approvals-queue';
+import { buildResetSessionRequest, canResetBlockedSession } from './step-actions';
 import { approvalKey, readSeen, rememberSeen } from './approvals-sync';
 import { ProcessRequestPanel } from './ProcessRequests';
 import {
     approvalKindLabel,
+    blockedReasonLabel,
+    companionRoleLabel,
+    gateStageLabel,
     isGovernanceProposalKind,
     proposalGroupLabel,
     proposalKindLabel as formatProposalKindLabel,
@@ -47,6 +52,7 @@ export function ApprovalsModule({
     const [busy, setBusy] = useState(false);
     const [detail, setDetail] = useState<AcpTaskDetail | null>(null);
     const [note, setNote] = useState('');
+    const [confirmCancel, setConfirmCancel] = useState(false);
     const [shown, setShown] = useState(20);
     const [showDetail, setShowDetail] = useState(false);
     const now = Date.now();
@@ -64,6 +70,11 @@ export function ApprovalsModule({
         setShown(20);
     }, [kind, channel]);
 
+    // Selecting a different approval leaves any half-armed "abort whole job" confirmation behind.
+    useEffect(() => {
+        setConfirmCancel(false);
+    }, [selected?.id]);
+
     useEffect(() => {
         if (!selected || (selected.kind !== 'review' && selected.kind !== 'proposal')) {
             setDetail(null);
@@ -80,6 +91,7 @@ export function ApprovalsModule({
         setError('');
         setNotice('');
         setNote('');
+        setConfirmCancel(false);
         rememberSeen(approvalKey(item));
         onViewed();
     };
@@ -87,6 +99,7 @@ export function ApprovalsModule({
     const finish = (message: string) => {
         setNotice(message);
         setError('');
+        setConfirmCancel(false);
         const rest = queue.filter(item => item.id !== selected?.id);
         setSelectedId(rest[0]?.id);
         onReload();
@@ -152,10 +165,45 @@ export function ApprovalsModule({
         finally { setBusy(false); }
     };
 
+    const decideStep = async (decision: 'approve' | 'request_changes' | 'cancel') => {
+        const gate = selected?.stepGate;
+        if (!gate) return;
+        if (decision === 'request_changes' && !note.trim()) {
+            setError(text('退修必须写明意见。', 'A note is required to request changes.'));
+            return;
+        }
+        setBusy(true);
+        try {
+            await acpTaskService.decideWorkbenchStep(selected!.jobId, gate.stepId, {
+                decision,
+                ...(decision === 'approve' ? { resultRevision: gate.resultRevision, resultDigest: gate.resultDigest } : {}),
+                ...(note.trim() ? { note: note.trim() } : {}),
+            });
+            finish(decision === 'approve' ? text('已批准放行。', 'Approved.') : decision === 'cancel' ? text('已中止整单。', 'Whole job aborted.') : text('已退修。', 'Changes requested.'));
+        } catch (err) { fail(err); }
+        finally { setBusy(false); }
+    };
+
+    const recoverStep = async (action: 'retry' | 'reset_session') => {
+        const gate = selected?.stepGate;
+        if (!gate) return;
+        setBusy(true);
+        try {
+            // Reopening a lost session uses the block's recorded role only; a retry carries just the note.
+            // Never default the role to `'executor'`: that would reset a healthy executor on a bounce/gate error.
+            const request = action === 'reset_session'
+                ? buildResetSessionRequest(gate, note)
+                : { action: 'retry' as const, ...(note.trim() ? { note: note.trim() } : {}) };
+            await acpTaskService.recoverWorkbenchStep(selected!.jobId, gate.stepId, request);
+            finish(action === 'retry' ? text('已重试续发原会话。', 'Retry dispatched.') : text('已批准仅重开断连会话。', 'Reopened the lost session only.'));
+        } catch (err) { fail(err); }
+        finally { setBusy(false); }
+    };
+
     return (
         <div class="acp-approvals">
             <div class="acp-workbench-views" role="toolbar" aria-label={text('审批筛选', 'Approval filters')}>
-                {(['all', 'process_request', 'review', 'handoff', 'proposal'] as const).map(value => (
+                {(['all', 'process_request', 'step_gate', 'review', 'handoff', 'proposal'] as const).map(value => (
                     <button key={value} type="button" aria-pressed={kind === value} onClick={() => setKind(value)}>
                         {kindLabel(value)}
                         {view && value !== 'all' && <span>{view.counts[value]}</span>}
@@ -292,6 +340,70 @@ export function ApprovalsModule({
                                             <button type="button" class="acp-button" disabled={busy} onClick={() => void decideProposal('done')}>{text('已完成', 'Done')}</button>
                                         </div>
                                     </div>
+                                </div>
+                            )}
+                            {selected.kind === 'step_gate' && selected.stepGate && (
+                                <div class="acp-review-form">
+                                    <p class="acp-muted">
+                                        {text('第', 'Step')} {selected.stepGate.stepIndex}/{selected.stepGate.totalSteps} · {selected.stepGate.stepTitle}
+                                    </p>
+                                    <div class="acp-gate-summary">
+                                        <span>{gateStageLabel('script', language)}：{selected.stepGate.gateReceipts.script?.outcome ?? 'skipped'}</span>
+                                        <span>{gateStageLabel('checklist', language)}：{selected.stepGate.gateReceipts.checklist?.outcome ?? 'skipped'}</span>
+                                        <span>{gateStageLabel('rubric', language)}：{selected.stepGate.gateReceipts.rubric?.outcome ?? 'skipped'}</span>
+                                    </div>
+                                    {selected.stepGate.mode === 'blocked' ? (
+                                        <Fragment>
+                                            <p class="acp-step-blocked">
+                                                {text('阻塞原因：', 'Blocked: ')}{blockedReasonLabel(selected.stepGate.blockedReason, language)}
+                                                {selected.stepGate.blockedSessionRole ? ` · ${companionRoleLabel(selected.stepGate.blockedSessionRole, language)}` : ''}
+                                                {selected.stepGate.blockedDetail ? ` — ${selected.stepGate.blockedDetail}` : ''}
+                                            </p>
+                                            <div class="acp-decision-box">
+                                                <textarea value={note} maxLength={4000} placeholder={text('备注（可选）', 'Note (optional)')} onInput={event => setNote(event.currentTarget.value)} />
+                                                <div class="acp-review-buttons acp-sticky-actions">
+                                                    <button type="button" class="acp-button" disabled={busy} onClick={() => void recoverStep('retry')}>{text('重试续发原会话', 'Retry original session')}</button>
+                                                    <button type="button" class="acp-button"
+                                                        disabled={busy || !canResetBlockedSession(selected.stepGate)}
+                                                        title={canResetBlockedSession(selected.stepGate) ? text('仅重置断连的伴生会话', 'Reopen only the disconnected companion session') : text('仅当阻塞原因为「会话断连」且已记录断连会话时才可重开', 'Only available for a lost companion session')}
+                                                        onClick={() => void recoverStep('reset_session')}>{text('批准仅重开断连会话（仅 session_lost）', 'Reopen the lost session only (session_lost)')}</button>
+                                                    {!confirmCancel ? (
+                                                        <button type="button" class="acp-button" disabled={busy} onClick={() => setConfirmCancel(true)}>{text('中止整单', 'Abort whole job')}</button>
+                                                    ) : (
+                                                        <Fragment>
+                                                            <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => void decideStep('cancel')}>{text('确认中止整单', 'Confirm abort')}</button>
+                                                            <button type="button" class="acp-link" disabled={busy} onClick={() => setConfirmCancel(false)}>{text('取消', 'Cancel')}</button>
+                                                        </Fragment>
+                                                    )}
+                                                    <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => onOpenTask(selected.jobId)}>{text('前往任务详情接管放行', 'Take over in task details')}</button>
+                                                </div>
+                                                {!canResetBlockedSession(selected.stepGate) && (
+                                                    <p class="acp-muted">{text('「批准仅重开断连会话」仅在阻塞原因为「会话断连」且已记录断连会话时可用。', 'Reopening the lost session is only available for a lost companion session.')}</p>
+                                                )}
+                                            </div>
+                                        </Fragment>
+                                    ) : (
+                                        <Fragment>
+                                            <p class="acp-muted">
+                                                {text('候选版本', 'Candidate')} {selected.stepGate.resultRevision ?? '—'} · {text('摘要', 'digest')} {(selected.stepGate.resultDigest ?? '').slice(0, 12) || '—'}
+                                            </p>
+                                            <div class="acp-decision-box">
+                                                <textarea value={note} maxLength={4000} placeholder={text('备注（退修时必填）', 'Note, required to request changes')} onInput={event => setNote(event.currentTarget.value)} />
+                                                <div class="acp-review-buttons acp-sticky-actions">
+                                                    <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => void decideStep('approve')}>{text('批准放行', 'Approve')}</button>
+                                                    <button type="button" class="acp-button" disabled={busy || !note.trim()} onClick={() => void decideStep('request_changes')}>{text('退修', 'Request changes')}</button>
+                                                    {!confirmCancel ? (
+                                                        <button type="button" class="acp-button" disabled={busy} onClick={() => setConfirmCancel(true)}>{text('中止整单', 'Abort whole job')}</button>
+                                                    ) : (
+                                                        <Fragment>
+                                                            <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => void decideStep('cancel')}>{text('确认中止整单', 'Confirm abort')}</button>
+                                                            <button type="button" class="acp-link" disabled={busy} onClick={() => setConfirmCancel(false)}>{text('取消', 'Cancel')}</button>
+                                                        </Fragment>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </Fragment>
+                                    )}
                                 </div>
                             )}
                         </section>

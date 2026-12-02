@@ -49,7 +49,7 @@ test('approvals view aggregates the four gates and the case inbox uses the same 
   const source: WorkbenchSource = { ledger: ledger as LedgerState, runs: [], reviews: [review, foreignReview], processRequests: [request],
     actorId: 'person', allowedOrigins: ['owner'], now: Date.parse('2026-01-01T01:30:00.000Z') };
   const view = projectApprovals(source);
-  assert.deepEqual(view.counts, { process_request: 1, review: 1, handoff: 1, proposal: 2 });
+  assert.deepEqual(view.counts, { process_request: 1, step_gate: 0, review: 1, handoff: 1, proposal: 2 });
   assert.equal(view.totalPending, 5);
   assert.equal(view.latestCreatedAt, '2026-01-03T00:00:00.000Z');
   assert.deepEqual(view.items.map(item => item.kind), ['process_request', 'review', 'handoff', 'proposal', 'proposal']);
@@ -92,7 +92,7 @@ test('GET /workbench/approvals summary omits rows and stays inside the allowed o
   const summary = await empty.json() as { totalPending: number; items?: unknown; counts: Record<string, number> };
   assert.equal(summary.totalPending, 0);
   assert.equal(summary.items, undefined);
-  assert.deepEqual(summary.counts, { process_request: 0, review: 0, handoff: 0, proposal: 0 });
+  assert.deepEqual(summary.counts, { process_request: 0, step_gate: 0, review: 0, handoff: 0, proposal: 0 });
 
   const prepared = f.gateway.ledger.prepare({ originSessionId: 'owner', title: '待批任务', caseId: 'case-1',
     targetSnapshot: { targetId: 'executor', provider: 'a2a', development: { channel: 'trial', phase: 'developing', agentId: 'draft-1', name: '试用' } },

@@ -39,6 +39,7 @@ docs/
 ## 快速索引
 
 ### 1. 常青指南（`docs/` 根）
+- [product-highlights.md](product-highlights.md) — 产品定位、七大核心特色与对外素材底稿（含已落地与演进边界）
 - [session-delivery.md](session-delivery.md) — 宿主会话可靠投递配置与恢复契约
 - [activepieces-automation.md](activepieces-automation.md) — Activepieces 定时任务自动化集成
 - [local-reproducible-deployment.md](local-reproducible-deployment.md) — 本机可复现离线打包、部署与回滚
@@ -50,6 +51,7 @@ docs/
 ### 3. 架构设计与规划（`docs/design/`）
 - **复合智能体与 RSI 工作台**：
   - [step-by-step-gated-orchestration-20261201.md](design/step-by-step-gated-orchestration-20261201.md)
+  - [step-by-step-gated-orchestration-visual.html](design/step-by-step-gated-orchestration-visual.html) — 同会话步进门阀编排交互式单页可视化演示（离线可用）
   - [compound-agent-architecture-synthesis-20261127.md](design/compound-agent-architecture-synthesis-20261127.md)
   - [compound-agent-business-flow-and-gap-map-20261127.md](design/compound-agent-business-flow-and-gap-map-20261127.md)
   - [compound-agent-staged-pr-plan-20261127.md](design/compound-agent-staged-pr-plan-20261127.md)

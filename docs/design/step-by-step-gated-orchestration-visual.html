@@ -1,0 +1,1288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agent-workflow · Step-by-Step 同会话步进门阀编排机制</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-soft: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --subtle: #64748b;
+      --primary: #4f46e5;
+      --primary-soft: #eef2ff;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --rose: #e11d48;
+      --rose-soft: #fff1f2;
+      --sky: #0284c7;
+      --sky-soft: #f0f9ff;
+      --violet: #7c3aed;
+      --violet-soft: #f5f3ff;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.04);
+      --radius: 14px;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Inter", system-ui, sans-serif;
+      background: radial-gradient(circle at top right, #eef2ff 0%, var(--bg) 42%);
+      color: var(--text);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+
+    /* Header */
+    .hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 26px 28px;
+      box-shadow: var(--shadow);
+      margin-bottom: 22px;
+      position: relative;
+      overflow: hidden;
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 4px;
+      background: linear-gradient(90deg, #4f46e5, #0ea5e9, #10b981);
+    }
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      border: 1px solid #c7d2fe;
+    }
+    .pill.green { background: var(--emerald-soft); color: var(--emerald); border-color: #a7f3d0; }
+    .pill.slate { background: var(--surface-soft); color: var(--muted); border-color: var(--border); }
+    .hero h1 {
+      margin: 0 0 8px;
+      font-size: 26px;
+      letter-spacing: -0.02em;
+    }
+    .hero p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14.5px;
+      max-width: 860px;
+    }
+
+    /* Axioms */
+    .axioms {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .axiom {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .axiom strong {
+      display: block;
+      font-size: 13.5px;
+      margin-bottom: 4px;
+      color: var(--text);
+    }
+    .axiom span {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    /* Section Card */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      box-shadow: var(--shadow);
+      margin-bottom: 20px;
+    }
+    .card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .card-title {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card-sub {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--subtle);
+    }
+
+    /* Controls */
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    button {
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: all 0.16s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover:not(:disabled) {
+      transform: translateY(-1px);
+      border-color: var(--primary);
+      color: var(--primary);
+      box-shadow: 0 3px 10px rgba(79, 70, 229, 0.1);
+    }
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--primary);
+      color: #fff;
+      border-color: var(--primary);
+    }
+    button.primary:hover:not(:disabled) {
+      background: #4338ca;
+      color: #fff;
+    }
+    button.amber {
+      background: var(--amber-soft);
+      color: #b45309;
+      border-color: #fcd34d;
+    }
+    button.rose {
+      background: var(--rose-soft);
+      color: var(--rose);
+      border-color: #fecdd3;
+    }
+    button.emerald {
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      border-color: #6ee7b7;
+    }
+    button.active-tab {
+      background: var(--text);
+      color: #fff;
+      border-color: var(--text);
+    }
+
+    /* Step strip */
+    .step-strip {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .step-strip.single {
+      grid-template-columns: 1fr;
+      max-width: 520px;
+    }
+    .step-node {
+      border: 1.5px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      background: var(--surface);
+      position: relative;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .step-node.selected {
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.14);
+      border-color: var(--primary);
+    }
+    .step-node.locked { background: #f8fafc; opacity: 0.78; }
+    .step-node.running { border-color: var(--sky); background: linear-gradient(180deg, #f0f9ff 0%, #fff 55%); }
+    .step-node.checking { border-color: var(--violet); background: linear-gradient(180deg, #f5f3ff 0%, #fff 55%); }
+    .step-node.awaiting_approval { border-color: var(--amber); background: linear-gradient(180deg, #fffbeb 0%, #fff 55%); }
+    .step-node.passed { border-color: var(--emerald); background: linear-gradient(180deg, #ecfdf5 0%, #fff 55%); }
+    .step-node.blocked { border-color: var(--rose); background: linear-gradient(180deg, #fff1f2 0%, #fff 55%); }
+    .step-node.canceled { border-color: #94a3b8; background: #f1f5f9; opacity: 0.75; }
+
+    .step-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      gap: 8px;
+    }
+    .step-index {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--subtle);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .status-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+    .tag-locked { background: #e2e8f0; color: #475569; }
+    .tag-running { background: #e0f2fe; color: #0369a1; border-color: #bae6fd; }
+    .tag-checking { background: #ede9fe; color: #6d28d9; border-color: #ddd6fe; }
+    .tag-awaiting_approval { background: #fef3c7; color: #b45309; border-color: #fde68a; }
+    .tag-passed { background: #d1fae5; color: #047857; border-color: #a7f3d0; }
+    .tag-blocked { background: #ffe4e6; color: #be123c; border-color: #fecdd3; }
+    .tag-canceled { background: #e2e8f0; color: #334155; }
+
+    .step-name { font-size: 14.5px; font-weight: 700; margin-bottom: 4px; }
+    .step-meta { font-size: 12px; color: var(--muted); }
+    .frozen-chip {
+      margin-top: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: #065f46;
+      background: #d1fae5;
+      border: 1px solid #a7f3d0;
+      border-radius: 6px;
+      padding: 4px 7px;
+      display: inline-block;
+    }
+
+    /* Main simulator grid */
+    .sim-grid {
+      display: grid;
+      grid-template-columns: 1.35fr 0.95fr;
+      gap: 16px;
+    }
+    .subpanel {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 15px;
+    }
+    .subpanel h3 {
+      margin: 0 0 10px;
+      font-size: 13.5px;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* Companion sessions */
+    .sessions-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .session-card {
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 11px;
+      transition: all 0.2s ease;
+    }
+    .session-card.active {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+    }
+    .session-card.lost {
+      border-color: var(--rose);
+      background: var(--rose-soft);
+    }
+    .session-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 4px;
+    }
+    .session-role { font-size: 12.5px; font-weight: 700; }
+    .dot {
+      width: 8px; height: 8px; border-radius: 50%; display: inline-block;
+    }
+    .dot.idle { background: #cbd5e1; }
+    .dot.active { background: #10b981; box-shadow: 0 0 0 3px rgba(16,185,129,0.25); }
+    .dot.lost { background: #e11d48; box-shadow: 0 0 0 3px rgba(225,29,72,0.25); }
+    .session-kv {
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    /* 3-Gate Funnel */
+    .funnel {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+    .gate-box {
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      position: relative;
+      transition: all 0.2s ease;
+    }
+    .gate-box.running { border-color: var(--violet); background: var(--violet-soft); }
+    .gate-box.pass { border-color: var(--emerald); background: var(--emerald-soft); }
+    .gate-box.fail { border-color: var(--rose); background: var(--rose-soft); }
+    .gate-box.warn { border-color: var(--amber); background: var(--amber-soft); }
+    .gate-box.waiting { border-color: var(--amber); background: var(--amber-soft); box-shadow: 0 0 0 2px rgba(217,119,6,0.16); }
+    .gate-box.skipped { opacity: 0.55; border-style: dashed; }
+
+    .gate-num { font-size: 10.5px; font-weight: 700; color: var(--subtle); text-transform: uppercase; }
+    .gate-title { font-size: 12.5px; font-weight: 700; margin: 2px 0 4px; }
+    .gate-desc { font-size: 11.5px; color: var(--muted); }
+
+    /* Workbench Recovery Drawer */
+    .workbench-box {
+      margin-top: 12px;
+      background: var(--surface);
+      border: 1.5px solid #fde68a;
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .workbench-box.blocked-box { border-color: #fecdd3; background: #fffafb; }
+    .workbench-box h4 {
+      margin: 0 0 6px;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .workbench-box p {
+      margin: 0 0 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .action-row { display: flex; flex-wrap: wrap; gap: 7px; }
+
+    /* Event Log */
+    .log-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .log-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--primary);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+    .log-item.warn { border-left-color: var(--amber); }
+    .log-item.err { border-left-color: var(--rose); }
+    .log-item.ok { border-left-color: var(--emerald); }
+    .log-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--subtle);
+      margin-bottom: 2px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    /* Two column lower cards */
+    .two-col {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 18px;
+    }
+
+    /* Diagram SVG */
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+    }
+
+    /* Security Table */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--subtle);
+      background: var(--bg);
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      background: var(--surface-soft);
+      padding: 1px 5px;
+      border-radius: 5px;
+      color: #334155;
+    }
+
+    /* Phase timeline */
+    .phases {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    .phase {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .phase-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    .phase h4 { margin: 0; font-size: 14px; }
+    .phase p { margin: 6px 0 0; font-size: 12.5px; color: var(--muted); }
+
+    .footer-note {
+      text-align: center;
+      font-size: 12px;
+      color: var(--subtle);
+      margin-top: 26px;
+    }
+
+    @media (max-width: 960px) {
+      .axioms, .step-strip, .sessions-grid, .funnel, .sim-grid, .two-col, .phases {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="badge-row">
+        <span class="pill">agent-workflow · 最新工作机制</span>
+        <span class="pill green">Phase 1 (PR #78) · Phase 2 (PR #83) · Phase 3 (PR #85 Ready)</span>
+        <span class="pill slate">设计真源: step-by-step-gated-orchestration-20261201.md</span>
+      </div>
+      <h1>Step-by-Step 同会话步进门阀编排机制</h1>
+      <p>
+        面向复杂长程任务的新一代网关编排架构：<strong>默认完全兼容既有单步任务（退化特例）</strong>；多步任务按「渐进披露 → 单调冻结 → 三伴生会话复用 → 三道门阀漏斗 → 人工关口与异常安全恢复」闭环推进，兼顾上下文连续性、低成本短路质检与绝对可控的人工裁决边界。
+      </p>
+      <div class="axioms">
+        <div class="axiom">
+          <strong>1. 单步退化零破坏</strong>
+          <span>不声明 <code>steps</code> 时走原单步路径；所有新字段可选，历史账本与旧接口零破坏兼容。</span>
+        </div>
+        <div class="axiom">
+          <strong>2. 渐进披露 + 单调冻结</strong>
+          <span>未解锁步（<code>locked</code>）绝不提前暴露；<code>passed</code> 步产物以 SHA-256 冻结，打回仅重做当前步。</span>
+        </div>
+        <div class="axiom">
+          <strong>3. 三伴生会话常驻复用</strong>
+          <span><code>executor</code> / <code>checker</code> / <code>evaluator</code> 按需惰性创建，跨步与返工走 <code>execution_continue</code> 复用上下文。</span>
+        </div>
+        <div class="axiom">
+          <strong>4. 断连零静默重开</strong>
+          <span><code>executor</code> / <code>checker</code> 或 <code>block</code> 评价会话断连时直转 <code>blocked</code>，交由人在工作台做可审计恢复。</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Simulator -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">交互式步进沙盘 · 亲手体验机制流转</h2>
+          <p class="card-sub">点击下方按钮驱动网关步进引擎，观察步骤条、三伴生会话、三道门阀漏斗、工作台恢复动作与订阅通知的变化。</p>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+          <button id="modeMulti" class="active-tab" onclick="setMode('multi')">多步编排模式（3 步）</button>
+          <button id="modeSingle" onclick="setMode('single')">传统单步退化模式（1 步）</button>
+        </div>
+      </div>
+
+      <div class="controls" id="simControls"></div>
+
+      <!-- Step Strip -->
+      <div class="step-strip" id="stepStrip"></div>
+
+      <!-- Details & Event Stream -->
+      <div class="sim-grid">
+        <div class="subpanel">
+          <h3>
+            <span>三伴生会话观测 &amp; 当前步三道门阀漏斗</span>
+            <span id="rubricModeBadge" class="pill slate" style="cursor:pointer;" onclick="toggleRubricMode()" title="点击切换 Rubric 模式">
+              Rubric 模式: observe（默认观察）
+            </span>
+          </h3>
+
+          <div class="sessions-grid" id="sessionsGrid"></div>
+
+          <div class="funnel" id="funnelGrid"></div>
+
+          <div id="workbenchActionArea"></div>
+        </div>
+
+        <div class="subpanel">
+          <h3>
+            <span>网关账本 &amp; 订阅通知流</span>
+            <span id="jobStatusBadge" class="status-tag tag-running">working</span>
+          </h3>
+          <div style="font-size:12px; color:var(--muted); margin-bottom:10px; background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:8px 10px;">
+            <strong>通知不变式：</strong>进行中按步发送幂等去重 <code>progress</code> 订阅事件；单步内部完成全部抑制；<strong>整单终态恰好发送 1 次 <code>terminal</code> 通知</strong>（<code>emitStepJobTerminalNoticeIfReady</code>）。
+          </div>
+          <div class="log-list" id="logList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- State Machine + Security Boundaries -->
+    <div class="two-col">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">7 态步骤状态机 &amp; 门阀短路路径</h2>
+            <p class="card-sub">严格 fail-closed：非法迁移一律抛出 <code>StepOrchestrationError</code>（HTTP 409）。</p>
+          </div>
+        </div>
+        <div class="svg-wrap">
+          <svg viewBox="0 0 620 295" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+              </marker>
+              <marker id="arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#e11d48" />
+              </marker>
+              <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" />
+              </marker>
+            </defs>
+
+            <!-- Main happy flow -->
+            <rect x="16" y="42" width="88" height="44" rx="10" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
+            <text x="60" y="61" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">locked</text>
+            <text x="60" y="76" text-anchor="middle" font-size="10" fill="#64748b">未解锁</text>
+
+            <rect x="132" y="42" width="96" height="44" rx="10" fill="#e0f2fe" stroke="#0284c7" stroke-width="1.5"/>
+            <text x="180" y="61" text-anchor="middle" font-size="12" font-weight="700" fill="#0369a1">running</text>
+            <text x="180" y="76" text-anchor="middle" font-size="10" fill="#0369a1">executor 执行</text>
+
+            <rect x="256" y="42" width="110" height="44" rx="10" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.5"/>
+            <text x="311" y="61" text-anchor="middle" font-size="12" font-weight="700" fill="#6d28d9">checking</text>
+            <text x="311" y="76" text-anchor="middle" font-size="10" fill="#6d28d9">三道门阀漏斗</text>
+
+            <rect x="394" y="42" width="112" height="44" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/>
+            <text x="450" y="61" text-anchor="middle" font-size="11.5" font-weight="700" fill="#b45309">awaiting_approval</text>
+            <text x="450" y="76" text-anchor="middle" font-size="10" fill="#b45309">人工关口</text>
+
+            <rect x="530" y="42" width="76" height="44" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="1.5"/>
+            <text x="568" y="61" text-anchor="middle" font-size="12" font-weight="700" fill="#047857">passed</text>
+            <text x="568" y="76" text-anchor="middle" font-size="10" fill="#047857">冻结产物</text>
+
+            <!-- Blocked & Canceled -->
+            <rect x="256" y="170" width="132" height="50" rx="10" fill="#ffe4e6" stroke="#e11d48" stroke-width="1.5"/>
+            <text x="322" y="191" text-anchor="middle" font-size="12" font-weight="700" fill="#be123c">blocked</text>
+            <text x="322" y="207" text-anchor="middle" font-size="9.5" fill="#be123c">session_lost / bounce / error</text>
+
+            <rect x="478" y="170" width="112" height="50" rx="10" fill="#e2e8f0" stroke="#64748b" stroke-width="1.5"/>
+            <text x="534" y="191" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">canceled</text>
+            <text x="534" y="207" text-anchor="middle" font-size="9.5" fill="#475569">整单中止（折叠终态）</text>
+
+            <!-- Forward arrows -->
+            <line x1="104" y1="64" x2="128" y2="64" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+            <line x1="228" y1="64" x2="252" y2="64" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+            <line x1="366" y1="64" x2="390" y2="64" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+            <line x1="506" y1="64" x2="526" y2="64" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+            <!-- Bounce back: checking -> running -->
+            <path d="M 311 42 C 311 10, 180 10, 180 38" fill="none" stroke="#d97706" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+            <text x="246" y="15" text-anchor="middle" font-size="10" font-weight="600" fill="#b45309">门阀打回（仅当前步局部返工）</text>
+
+            <!-- Human request_changes -> running -->
+            <path d="M 450 86 C 450 124, 196 124, 196 90" fill="none" stroke="#d97706" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+            <text x="348" y="117" text-anchor="middle" font-size="10" fill="#b45309">人工退修 (request_changes)</text>
+
+            <!-- To blocked -->
+            <path d="M 168 86 C 168 195, 224 195, 252 195" fill="none" stroke="#e11d48" stroke-width="1.5" marker-end="url(#arrow-rose)"/>
+            <line x1="311" y1="86" x2="311" y2="166" stroke="#e11d48" stroke-width="1.5" marker-end="url(#arrow-rose)"/>
+            <text x="195" y="166" text-anchor="middle" font-size="9.5" fill="#be123c">断连 / 超限</text>
+
+            <!-- Recover from blocked -->
+            <path d="M 272 170 C 235 142, 186 135, 180 90" fill="none" stroke="#059669" stroke-width="1.5" marker-end="url(#arrow)"/>
+            <text x="234" y="146" text-anchor="middle" font-size="9.5" font-weight="600" fill="#047857">retry / reset</text>
+
+            <!-- Takeover pass -->
+            <path d="M 388 182 C 446 155, 558 140, 568 90" fill="none" stroke="#059669" stroke-width="1.4" stroke-dasharray="3 3" marker-end="url(#arrow)"/>
+            <text x="488" y="142" text-anchor="middle" font-size="9.5" fill="#047857">人工接管放行</text>
+
+            <!-- Rollback -->
+            <path d="M 568 42 C 568 258, 150 278, 150 90" fill="none" stroke="#4f46e5" stroke-width="1.4" stroke-dasharray="5 3" marker-end="url(#arrow)"/>
+            <text x="358" y="274" text-anchor="middle" font-size="10" font-weight="600" fill="#4f46e5">仅真人触发 rollback_to_step：解冻目标步，后续步骤重新 locked</text>
+
+            <!-- Cancel -->
+            <line x1="388" y1="202" x2="474" y2="202" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
+            <text x="431" y="196" text-anchor="middle" font-size="9.5" fill="#475569">中止整单</text>
+          </svg>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">权限隔离 &amp; 工程安全边界</h2>
+            <p class="card-sub">绝不允许模型/代理通过普通接口冒充真人越权放行或回退。</p>
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>通道 / 操作</th>
+              <th>守卫机制</th>
+              <th>拒绝码</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>工作台页面写路由</strong><br/><code>/steps/:stepId/{decide,recover,rollback}</code></td>
+              <td>全部纳入 <code>PAGE_ONLY_ROUTES</code>：浏览器页线走 <code>sameOriginBrowser</code> + 会话 Cookie + 拒绝 <code>Authorization</code>/Agent 头（前端附 <code>X-Workbench-Csrf</code> 交宿主 DSH 校验）；中继走 <code>pageRelaySecret</code></td>
+              <td>纯代理 Token → <strong>403</strong><br/>非 POST → <strong>405</strong></td>
+            </tr>
+            <tr>
+              <td><strong>步骤写参数校验</strong><br/><code>workbenchStepDecide/RecoverSchema</code></td>
+              <td><code>.strict().superRefine</code> 按分支校验必填（如 <code>approve</code> 必带 revision+digest、<code>request_changes</code> 必带 note、<code>takeover_pass</code> 必带冻结产物）；非法 <code>%</code> 编码 <code>stepId</code> 同步拦截</td>
+              <td>语义/编码非法 → <strong>400</strong><br/>未知步 → <strong>404</strong><br/>状态冲突 → <strong>409</strong></td>
+            </tr>
+            <tr>
+              <td><strong>代理直调 RPC</strong><br/><code>/invoke</code> <code>step_decide/recover/rollback</code></td>
+              <td>强制拒绝自称 <code>decidedBy.kind === 'person'</code> 或携带 <code>via</code>；<code>step_rollback</code> 对代理一律禁止（仅真人页线可执行）</td>
+              <td>越权冒充 → <strong>403</strong></td>
+            </tr>
+            <tr>
+              <td><strong>仅重开断连会话</strong><br/><code>reset_session</code></td>
+              <td>前后端双保险：仅当 <code>blockedReason === 'session_lost'</code> 且存在 <code>blockedSessionRole</code> 时才开放并下发该角色，绝不伪造 <code>executor</code> 误清健康伴生会话</td>
+              <td>健康槽位零重置</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </div>
+
+    <!-- Delivery Architecture & Future Reservations -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">三阶段演进全景 &amp; <code>pr-delivery</code> 异模型闭环</h2>
+          <p class="card-sub">每个阶段均在隔离 Worktree 内实现、过 <code>l1-gate.mjs</code> 机检，并经异模型只读 CR（DeepSeek 实现 × MiniMax 审查）三绿后交付人验收。</p>
+        </div>
+      </div>
+      <div class="phases">
+        <div class="phase">
+          <div class="phase-top">
+            <h4>Phase 1 · 纯状态机与账本</h4>
+            <span class="pill green">PR #78 已合并</span>
+          </div>
+          <p><code>step-orchestration.ts</code> 7 态纯函数机、<code>workflow.json v2</code> 线性校验、<code>ledger.ts</code> 持久化与单步兼容、<code>ticket.ts</code> 步骤作用域自动绑定、L0 折叠投影。</p>
+        </div>
+        <div class="phase">
+          <div class="phase-top">
+            <h4>Phase 2 · 步进引擎与三伴生驱动</h4>
+            <span class="pill green">PR #83 已合并</span>
+          </div>
+          <p><code>step-driver.ts</code> 渐进提示词、真实路径/流式 SHA-256 冻结、三伴生会话驱动、严苛 <code>parseCheckerVerdict</code>、整单唯一幂等终态通知与防重入锁。</p>
+        </div>
+        <div class="phase">
+          <div class="phase-top">
+            <h4>Phase 3 · 工作台可视化与恢复闭环</h4>
+            <span class="pill">PR #85 Ready</span>
+          </div>
+          <p>工作台步骤条 + 三伴生会话卡片 + <code>step_gate</code> 审批中心 + <code>PAGE_ONLY_ROUTES</code> 页线写接口 + <code>progress</code> 去重订阅 + 「中止整单」两段确认。</p>
+        </div>
+      </div>
+      <div style="margin-top:14px; padding:12px 14px; border-radius:10px; background:var(--primary-soft); border:1px solid #c7d2fe; font-size:12.5px; color:#312e81;">
+        <strong>§8 面向未来的零成本结构预留：</strong>当前 1–3 期聚焦线性步进，不在状态机引入 DAG 复杂度；同时已在数据模型中预留 <code>dependsOn: string[]</code>、结构化 <code>gateReceipts</code> 与 <code>frozenArtifacts</code>，未来扩展条件分支与并行 DAG 无需推翻账本契约。
+      </div>
+    </section>
+
+    <div class="footer-note">
+      agent-workflow（一芥天地 / DreamMate World）· 机制可视化演示页 · 纯静态单文件，可离线打开
+    </div>
+  </div>
+
+  <script>
+    const STATUS_LABEL = {
+      locked: '未解锁',
+      running: '执行中',
+      checking: '门阀检查中',
+      awaiting_approval: '待人工关口',
+      passed: '已通过冻结',
+      blocked: '阻塞待恢复',
+      canceled: '已中止整单'
+    };
+
+    const initialMultiSteps = () => ([
+      {
+        id: 'step-script',
+        title: '脚本与分镜大纲',
+        roleHint: '输出结构化剧本 JSON + 分镜表',
+        status: 'running',
+        attempt: 1,
+        stage: null,
+        gateResults: { script: 'pending', checklist: 'pending', rubric: 'pending', human: 'pending' },
+        frozen: null,
+        blockedReason: null,
+        blockedRole: null,
+        humanGate: true
+      },
+      {
+        id: 'step-visual',
+        title: '角色设定与视觉分镜',
+        roleHint: '基于冻结剧本生成分镜图（解锁前不可见）',
+        status: 'locked',
+        attempt: 0,
+        stage: null,
+        gateResults: { script: 'pending', checklist: 'pending', rubric: 'pending', human: 'pending' },
+        frozen: null,
+        blockedReason: null,
+        blockedRole: null,
+        humanGate: true
+      },
+      {
+        id: 'step-render',
+        title: '成片合成与交付校验',
+        roleHint: '基于前序冻结产物合成最终视频（解锁前不可见）',
+        status: 'locked',
+        attempt: 0,
+        stage: null,
+        gateResults: { script: 'pending', checklist: 'pending', rubric: 'pending', human: 'pending' },
+        frozen: null,
+        blockedReason: null,
+        blockedRole: null,
+        humanGate: false
+      }
+    ]);
+
+    const initialSingleSteps = () => ([
+      {
+        id: 'single-default',
+        title: '传统单步任务（steps 未声明 / 退化特例）',
+        roleHint: '直接走原单步 A2A 生命周期，零额外门阀与步骤条开销',
+        status: 'running',
+        attempt: 1,
+        stage: null,
+        gateResults: { script: 'skipped', checklist: 'skipped', rubric: 'skipped', human: 'pending' },
+        frozen: null,
+        blockedReason: null,
+        blockedRole: null,
+        humanGate: false
+      }
+    ]);
+
+    let state = null;
+
+    function makeInitialState(mode = 'multi', rubricMode = 'observe') {
+      return {
+        mode,
+        rubricMode, // 'observe' | 'block'
+        steps: mode === 'multi' ? initialMultiSteps() : initialSingleSteps(),
+        selectedIndex: 0,
+        jobStatus: 'working',
+        terminalSent: false,
+        confirmCancel: false,
+        sessions: {
+          executor: { id: 'sess-exec-8f2a', status: 'active', turns: 1, resets: 0, route: 'deepseek-v4.1' },
+          checker:  { id: null, status: 'idle', turns: 0, resets: 0, route: 'minimax-m3.1 (盲审)' },
+          evaluator:{ id: null, status: 'idle', turns: 0, resets: 0, route: 'rubric-scorer' }
+        },
+        logs: [
+          {
+            type: 'info',
+            tag: mode === 'multi' ? 'step-progress' : 'legacy-single',
+            text: mode === 'multi'
+              ? '任务启动：仅向 executor 披露第 1 步「脚本与分镜大纲」，第 2/3 步处于 locked 隐藏状态。'
+              : '传统单步任务启动：stepProgress/stepOrchestration 均为 undefined，100% 向后兼容。'
+          }
+        ]
+      };
+    }
+
+    function activeIndex() {
+      const idx = state.steps.findIndex(s => ['running', 'checking', 'awaiting_approval', 'blocked'].includes(s.status));
+      if (idx >= 0) return idx;
+      const lastPassed = state.steps.map(s => s.status).lastIndexOf('passed');
+      return lastPassed >= 0 ? lastPassed : 0;
+    }
+
+    function addLog(tag, text, type = 'info') {
+      const now = new Date();
+      const ts = now.toTimeString().slice(0, 8);
+      state.logs.unshift({ ts, tag, text, type });
+      if (state.logs.length > 24) state.logs.pop();
+    }
+
+    function recomputeJobStatus() {
+      if (state.steps.some(s => s.status === 'canceled')) {
+        state.jobStatus = 'canceled';
+        if (!state.terminalSent) {
+          state.terminalSent = true;
+          addLog('terminal (1/1)', '整单中止：emitStepJobTerminalNoticeIfReady 仅发送 1 次终态通知并停止 progress 扇出。', 'err');
+        }
+        return;
+      }
+      if (state.steps.every(s => s.status === 'passed')) {
+        state.jobStatus = 'completed';
+        if (!state.terminalSent) {
+          state.terminalSent = true;
+          addLog('terminal (1/1)', '全部步骤已通过冻结！emitStepJobTerminalNoticeIfReady 唯一发送 1 次整单完成通知。', 'ok');
+        }
+        return;
+      }
+      if (state.steps.some(s => s.status === 'awaiting_approval' || s.status === 'blocked')) {
+        state.jobStatus = 'input_required';
+        return;
+      }
+      state.jobStatus = 'working';
+    }
+
+    function unlockNext(idx) {
+      const s = state.steps[idx];
+      s.status = 'passed';
+      s.stage = null;
+      s.frozen = `sha256:${Math.random().toString(16).slice(2, 10)}… (已冻结)`;
+      if (idx + 1 < state.steps.length) {
+        const next = state.steps[idx + 1];
+        next.status = 'running';
+        next.attempt = Math.max(1, next.attempt + 1);
+        state.selectedIndex = idx + 1;
+        state.sessions.executor.status = 'active';
+        state.sessions.executor.turns += 1;
+        addLog('step-progress', `第 ${idx + 1}/${state.steps.length} 步冻结通过 → 解锁并渐进披露第 ${idx + 2} 步「${next.title}」（复用 executor 会话 ${state.sessions.executor.id}）。`, 'ok');
+      } else {
+        state.sessions.executor.status = 'idle';
+        state.sessions.checker.status = 'idle';
+        state.sessions.evaluator.status = 'idle';
+      }
+      recomputeJobStatus();
+    }
+
+    function stepForward() {
+      if (state.jobStatus === 'completed' || state.jobStatus === 'canceled') return;
+      const idx = activeIndex();
+      state.selectedIndex = idx;
+      const s = state.steps[idx];
+
+      if (state.mode === 'single') {
+        s.status = 'passed';
+        s.frozen = '单步结果已交付';
+        state.sessions.executor.status = 'idle';
+        recomputeJobStatus();
+        render();
+        return;
+      }
+
+      if (s.status === 'running') {
+        s.status = 'checking';
+        s.stage = 'script';
+        s.gateResults.script = 'pass';
+        addLog('gate:script', `第 ${idx + 1} 步通过 ① 脚本关口（低成本机器校验）。进入 ② Checklist 异模型盲审。`, 'info');
+        if (!state.sessions.checker.id) state.sessions.checker.id = 'sess-chk-4c91';
+        state.sessions.executor.status = 'idle';
+        state.sessions.checker.status = 'active';
+        state.sessions.checker.turns += 1;
+        s.stage = 'checklist';
+        s.gateResults.checklist = 'running';
+      } else if (s.status === 'checking' && s.stage === 'checklist') {
+        s.gateResults.checklist = 'pass';
+        state.sessions.checker.status = 'idle';
+        if (!state.sessions.evaluator.id) state.sessions.evaluator.id = 'sess-eval-9d02';
+        state.sessions.evaluator.status = 'active';
+        state.sessions.evaluator.turns += 1;
+        s.stage = 'rubric';
+        s.gateResults.rubric = 'running';
+        addLog('gate:checklist', `第 ${idx + 1} 步通过 ② 异模型盲审（复用 ${state.sessions.checker.id}）。进入 ③ Rubric 评分评价。`, 'info');
+      } else if (s.status === 'checking' && s.stage === 'rubric') {
+        s.gateResults.rubric = state.rubricMode === 'observe' ? 'pass' : 'pass';
+        state.sessions.evaluator.status = 'idle';
+        if (s.humanGate) {
+          s.status = 'awaiting_approval';
+          s.stage = null;
+          s.gateResults.human = 'waiting';
+          addLog('step_gate', `第 ${idx + 1} 步三道自动门阀全绿，进入 ④ 人工关口（同步出现在工作台「待我确认 · step_gate」队列）。`, 'warn');
+        } else {
+          s.gateResults.human = 'skipped';
+          addLog('auto-pass', `第 ${idx + 1} 步无人工关口（humanGate=false），三道门阀通过后自动冻结产物。`, 'ok');
+          unlockNext(idx);
+        }
+      } else if (s.status === 'awaiting_approval') {
+        humanApprove();
+        return;
+      }
+      recomputeJobStatus();
+      render();
+    }
+
+    function simulateBounce() {
+      if (state.mode !== 'multi' || state.jobStatus === 'completed' || state.jobStatus === 'canceled') return;
+      const idx = activeIndex();
+      state.selectedIndex = idx;
+      const s = state.steps[idx];
+      if (s.status === 'blocked') return;
+
+      if (!state.sessions.checker.id) state.sessions.checker.id = 'sess-chk-4c91';
+      state.sessions.checker.turns += 1;
+      s.status = 'running';
+      s.stage = null;
+      s.attempt += 1;
+      s.gateResults = { script: 'pass', checklist: 'fail', rubric: 'skipped', human: 'pending' };
+      state.sessions.checker.status = 'idle';
+      state.sessions.executor.status = 'active';
+      state.sessions.executor.turns += 1;
+
+      if (s.attempt >= 4) {
+        s.status = 'blocked';
+        s.blockedReason = 'bounce_limit_exceeded';
+        s.blockedRole = null;
+        state.sessions.executor.status = 'idle';
+        addLog('blocked', `第 ${idx + 1} 步连续打回达上限（bounce_limit_exceeded）→ 进入阻塞态，等待工作台人工决策（不清空任何健康会话）。`, 'err');
+      } else {
+        addLog('gate:bounce', `② Checklist 盲审退修 → 短路跳过 ③ Rubric，仅打回第 ${idx + 1} 步交由 executor 同会话局部返工（第 ${s.attempt} 轮），已冻结前序步骤纹丝不动。`, 'warn');
+      }
+      recomputeJobStatus();
+      render();
+    }
+
+    function simulateSessionLost() {
+      if (state.mode !== 'multi' || state.jobStatus === 'completed' || state.jobStatus === 'canceled') return;
+      const idx = activeIndex();
+      state.selectedIndex = idx;
+      const s = state.steps[idx];
+      if (s.status === 'blocked') return;
+
+      const role = s.status === 'checking' ? 'checker' : 'executor';
+      if (role === 'checker' && !state.sessions.checker.id) state.sessions.checker.id = 'sess-chk-4c91';
+      state.sessions[role].status = 'lost';
+      s.status = 'blocked';
+      s.stage = null;
+      s.blockedReason = 'session_lost';
+      s.blockedRole = role;
+      addLog('session_lost', `${role} 伴生会话断连！系统绝不静默重开新会话 → 立刻进入 blocked(session_lost, role=${role})，已推送至工作台审批中心。`, 'err');
+      recomputeJobStatus();
+      render();
+    }
+
+    function humanApprove() {
+      const idx = activeIndex();
+      const s = state.steps[idx];
+      if (s.status !== 'awaiting_approval') return;
+      s.gateResults.human = 'pass';
+      state.confirmCancel = false;
+      addLog('page:decide', `真人通过页线路由批准第 ${idx + 1} 步（via=page, kind=person），产物摘要已锁定冻结。`, 'ok');
+      unlockNext(idx);
+      render();
+    }
+
+    function humanRequestChanges() {
+      const idx = activeIndex();
+      const s = state.steps[idx];
+      if (s.status !== 'awaiting_approval') return;
+      s.status = 'running';
+      s.attempt += 1;
+      s.gateResults = { script: 'pending', checklist: 'pending', rubric: 'pending', human: 'fail' };
+      state.sessions.executor.status = 'active';
+      state.sessions.executor.turns += 1;
+      state.confirmCancel = false;
+      addLog('page:decide', `真人退修第 ${idx + 1} 步（request_changes，附带修改意见）→ executor 同会话第 ${s.attempt} 轮局部返工。`, 'warn');
+      recomputeJobStatus();
+      render();
+    }
+
+    function recover(action) {
+      const idx = activeIndex();
+      const s = state.steps[idx];
+      if (s.status !== 'blocked') return;
+      state.confirmCancel = false;
+
+      if (action === 'retry') {
+        if (s.blockedRole) state.sessions[s.blockedRole].status = 'active';
+        else state.sessions.executor.status = 'active';
+        s.status = 'running';
+        s.blockedReason = null;
+        s.blockedRole = null;
+        addLog('page:recover', `人工选择「重试续发原会话」：尝试继续复用原会话 ID，继续第 ${idx + 1} 步。`, 'ok');
+      } else if (action === 'reset_session') {
+        if (s.blockedReason !== 'session_lost' || !s.blockedRole) return;
+        const r = s.blockedRole;
+        state.sessions[r].id = `sess-${r.slice(0,4)}-${Math.random().toString(16).slice(2,6)}`;
+        state.sessions[r].status = 'active';
+        state.sessions[r].resets += 1;
+        s.status = 'running';
+        s.blockedReason = null;
+        s.blockedRole = null;
+        addLog('page:recover', `人工批准「仅重开断连会话 (${r})」：已重建 ${r} 会话（${state.sessions[r].id}）并注入前序冻结产物；其余健康伴生会话零影响！`, 'ok');
+      } else if (action === 'takeover_pass') {
+        if (s.blockedRole) state.sessions[s.blockedRole].status = 'idle';
+        s.blockedReason = null;
+        s.blockedRole = null;
+        s.gateResults.human = 'pass';
+        addLog('page:recover', `人工执行「接管放行」（takeover_pass）：校验修订号与冻结产物后放行第 ${idx + 1} 步。`, 'ok');
+        unlockNext(idx);
+      }
+      recomputeJobStatus();
+      render();
+    }
+
+    function cancelJob() {
+      if (!state.confirmCancel) {
+        state.confirmCancel = true;
+        render();
+        return;
+      }
+      const idx = activeIndex();
+      state.steps[idx].status = 'canceled';
+      state.confirmCancel = false;
+      state.sessions.executor.status = 'idle';
+      state.sessions.checker.status = 'idle';
+      state.sessions.evaluator.status = 'idle';
+      recomputeJobStatus();
+      render();
+    }
+
+    function rollbackTo(targetIdx) {
+      if (state.mode !== 'multi' || state.steps[targetIdx].status !== 'passed') return;
+      state.steps[targetIdx].status = 'running';
+      state.steps[targetIdx].frozen = null;
+      state.steps[targetIdx].attempt += 1;
+      state.steps[targetIdx].gateResults = { script: 'pending', checklist: 'pending', rubric: 'pending', human: 'pending' };
+      for (let i = targetIdx + 1; i < state.steps.length; i++) {
+        state.steps[i].status = 'locked';
+        state.steps[i].frozen = null;
+        state.steps[i].stage = null;
+        state.steps[i].blockedReason = null;
+        state.steps[i].blockedRole = null;
+        state.steps[i].gateResults = { script: 'pending', checklist: 'pending', rubric: 'pending', human: 'pending' };
+      }
+      state.selectedIndex = targetIdx;
+      state.terminalSent = false;
+      state.confirmCancel = false;
+      state.sessions.executor.status = 'active';
+      state.sessions.executor.turns += 1;
+      addLog('page:rollback', `真人执行 rollback_to_step(${state.steps[targetIdx].id})：已解冻第 ${targetIdx + 1} 步，后续步骤全部重置为 locked。`, 'warn');
+      recomputeJobStatus();
+      render();
+    }
+
+    function toggleRubricMode() {
+      state.rubricMode = state.rubricMode === 'observe' ? 'block' : 'observe';
+      addLog('config', `Rubric 门阀策略切换为 ${state.rubricMode}（${state.rubricMode === 'observe' ? '观察模式：低分/断连记警告不阻塞' : '阻塞模式：断连或超限 fail-closed 进 blocked'}）。`, 'info');
+      render();
+    }
+
+    function setMode(mode) {
+      state = makeInitialState(mode, state ? state.rubricMode : 'observe');
+      document.getElementById('modeMulti').className = mode === 'multi' ? 'active-tab' : '';
+      document.getElementById('modeSingle').className = mode === 'single' ? 'active-tab' : '';
+      render();
+    }
+
+    function resetDemo() {
+      state = makeInitialState(state.mode, state.rubricMode);
+      render();
+    }
+
+    function selectStep(i) {
+      state.selectedIndex = i;
+      state.confirmCancel = false;
+      render();
+    }
+
+    function render() {
+      const done = state.jobStatus === 'completed' || state.jobStatus === 'canceled';
+      const idx = activeIndex();
+      const cur = state.steps[idx];
+
+      // Controls
+      const ctrl = document.getElementById('simControls');
+      ctrl.innerHTML = `
+        <button class="primary" onclick="stepForward()" ${done || cur.status === 'blocked' ? 'disabled' : ''}>
+          ▶ ${state.mode === 'single' ? '完成单步执行' : cur.status === 'awaiting_approval' ? '人工关口放行 → 下一步' : '推进下一步流转'}
+        </button>
+        ${state.mode === 'multi' ? `
+          <button class="amber" onclick="simulateBounce()" ${done || cur.status === 'blocked' ? 'disabled' : ''}>↩ 模拟 Checklist 门阀打回</button>
+          <button class="rose" onclick="simulateSessionLost()" ${done || cur.status === 'blocked' ? 'disabled' : ''}>⚡ 模拟伴生会话断连 (session_lost)</button>
+        ` : ''}
+        <button onclick="resetDemo()">↺ 重置沙盘</button>
+      `;
+
+      // Step strip
+      const strip = document.getElementById('stepStrip');
+      strip.className = 'step-strip' + (state.mode === 'single' ? ' single' : '');
+      strip.innerHTML = state.steps.map((s, i) => `
+        <div class="step-node ${s.status} ${state.selectedIndex === i ? 'selected' : ''}" onclick="selectStep(${i})">
+          <div class="step-top">
+            <span class="step-index">${state.mode === 'single' ? 'Single Job' : `Step ${i + 1} / ${state.steps.length}`}</span>
+            <span class="status-tag tag-${s.status}">${STATUS_LABEL[s.status]}</span>
+          </div>
+          <div class="step-name">${s.title}</div>
+          <div class="step-meta">${s.status === 'locked' ? '🔒 渐进披露：前序通过后才向执行会话公开' : s.roleHint}</div>
+          ${s.attempt > 0 ? `<div class="step-meta" style="margin-top:4px;">执行轮次: #${s.attempt}${s.humanGate ? ' · 含人工关口' : ' · 自动放行'}</div>` : ''}
+          ${s.frozen ? `<div class="frozen-chip">❄ ${s.frozen}</div>` : ''}
+          ${state.mode === 'multi' && s.status === 'passed' && state.jobStatus !== 'canceled' ? `
+            <div style="margin-top:8px;">
+              <button style="padding:4px 9px; font-size:11.5px;" onclick="event.stopPropagation(); rollbackTo(${i})">⏪ 真人回退到此步重跑</button>
+            </div>
+          ` : ''}
+        </div>
+      `).join('');
+
+      // Rubric badge
+      const rb = document.getElementById('rubricModeBadge');
+      rb.textContent = state.rubricMode === 'observe' ? 'Rubric 模式: observe（默认观察）' : 'Rubric 模式: block（严格阻塞）';
+      rb.style.display = state.mode === 'multi' ? 'inline-flex' : 'none';
+
+      // Sessions
+      const sGrid = document.getElementById('sessionsGrid');
+      const roleMeta = [
+        ['executor', 'Executor · 执行会话'],
+        ['checker', 'Checker · 盲审质检'],
+        ['evaluator', 'Evaluator · 评分评价']
+      ];
+      sGrid.innerHTML = roleMeta.map(([key, label]) => {
+        const sess = state.sessions[key];
+        return `
+          <div class="session-card ${sess.status}">
+            <div class="session-head">
+              <span class="session-role">${label}</span>
+              <span class="dot ${sess.status}" title="${sess.status}"></span>
+            </div>
+            <div class="session-kv">ID: ${sess.id ?? '未创建（惰性）'}</div>
+            <div class="session-kv">路由: ${sess.route}</div>
+            <div class="session-kv">复用轮次: ${sess.turns} · 重开: ${sess.resets}</div>
+          </div>
+        `;
+      }).join('');
+
+      // Funnel for selected step
+      const sel = state.steps[state.selectedIndex];
+      const fGrid = document.getElementById('funnelGrid');
+      const gates = [
+        ['① SCRIPT', '脚本关口', sel.gateResults.script, '零模型成本，机器确定性检验'],
+        ['② CHECKLIST', '异模型盲审', sel.gateResults.checklist, '独立 Checker，严格 PASS/REVISE 解析'],
+        ['③ RUBRIC', '评分评价', sel.gateResults.rubric, state.rubricMode === 'observe' ? 'observe：仅警告不阻塞' : 'block：失败/断连进 blocked'],
+        ['④ HUMAN', '人工关口', sel.gateResults.human, sel.humanGate ? '进入工作台待我确认队列' : '本步未启用，自动冻结']
+      ];
+      fGrid.innerHTML = gates.map(([num, title, st, desc]) => `
+        <div class="gate-box ${st}">
+          <div class="gate-num">${num} · ${st}</div>
+          <div class="gate-title">${title}</div>
+          <div class="gate-desc">${desc}</div>
+        </div>
+      `).join('');
+
+      // Workbench inline action area
+      const wb = document.getElementById('workbenchActionArea');
+      if (sel.status === 'awaiting_approval') {
+        wb.innerHTML = `
+          <div class="workbench-box">
+            <h4>🧑‍⚖️ A2A 工作台 · 人工关口操作面板（页线路由 <code>POST /steps/${sel.id}/decide</code>）</h4>
+            <p>三道自动门阀已通过，正在等待真人裁决（同时在审批中心 <code>step_gate</code> 队列可见）。</p>
+            <div class="action-row">
+              <button class="emerald" onclick="humanApprove()">✓ 批准并冻结产物</button>
+              <button class="amber" onclick="humanRequestChanges()">↩ 退修当前步（需说明）</button>
+              ${state.confirmCancel
+                ? `<button class="rose" onclick="cancelJob()">确认中止整单</button><button onclick="state.confirmCancel=false;render()">取消</button>`
+                : `<button class="rose" onclick="cancelJob()">✕ 中止整单</button>`}
+            </div>
+          </div>
+        `;
+      } else if (sel.status === 'blocked') {
+        const canReset = sel.blockedReason === 'session_lost' && Boolean(sel.blockedRole);
+        wb.innerHTML = `
+          <div class="workbench-box blocked-box">
+            <h4>🚨 A2A 工作台 · 阻塞恢复面板（原因: <code>${sel.blockedReason}</code>${sel.blockedRole ? ` · 槽位: <code>${sel.blockedRole}</code>` : ''}）</h4>
+            <p>${canReset ? '仅允许重开断连的那一条伴生会话，其余健康伴生会话保持原样不受影响。' : '当前非会话断连阻塞，已禁用「仅重开断连会话」以防止误清健康会话。'}</p>
+            <div class="action-row">
+              <button onclick="recover('retry')">↻ 重试续发原会话</button>
+              <button class="amber" onclick="recover('reset_session')" ${canReset ? '' : 'disabled'}>🔑 批准仅重开断连会话</button>
+              <button class="emerald" onclick="recover('takeover_pass')">✋ 人工接管放行</button>
+              ${state.confirmCancel
+                ? `<button class="rose" onclick="cancelJob()">确认中止整单</button><button onclick="state.confirmCancel=false;render()">取消</button>`
+                : `<button class="rose" onclick="cancelJob()">✕ 中止整单</button>`}
+            </div>
+          </div>
+        `;
+      } else {
+        wb.innerHTML = '';
+      }
+
+      // Job status badge & logs
+      const jb = document.getElementById('jobStatusBadge');
+      jb.textContent = `Job: ${state.jobStatus}`;
+      jb.className = 'status-tag ' + (
+        state.jobStatus === 'completed' ? 'tag-passed' :
+        state.jobStatus === 'canceled' ? 'tag-canceled' :
+        state.jobStatus === 'input_required' ? 'tag-awaiting_approval' : 'tag-running'
+      );
+
+      document.getElementById('logList').innerHTML = state.logs.map(l => `
+        <div class="log-item ${l.type}">
+          <div class="log-head"><span>${l.tag}</span><span>${l.ts || 'init'}</span></div>
+          <div>${l.text}</div>
+        </div>
+      `).join('');
+    }
+
+    setMode('multi');
+  </script>
+</body>
+</html>

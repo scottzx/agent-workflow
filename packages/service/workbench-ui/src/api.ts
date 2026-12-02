@@ -182,6 +182,15 @@ export const acpTaskService = {
         post(`/tasks/${encodeURIComponent(jobId)}/continue`, { prompt }),
     /** Marks the task's current result as read (已阅). */
     accept: (jobId: string): Promise<AcpTaskDetail> => post(`/tasks/${encodeURIComponent(jobId)}/acceptance`, {}),
+    /** Step gate: approve / request changes / cancel one `awaiting_approval` step as a person. */
+    decideWorkbenchStep: (jobId: string, stepId: string, input: { decision: 'approve' | 'request_changes' | 'cancel'; resultRevision?: string; resultDigest?: string; note?: string }): Promise<AcpTaskDetail> =>
+        post(`/tasks/${encodeURIComponent(jobId)}/steps/${encodeURIComponent(stepId)}/decide`, input),
+    /** Step gate: retry / reset a lost companion session / take over a blocked step. */
+    recoverWorkbenchStep: (jobId: string, stepId: string, input: { action: 'retry' | 'reset_session' | 'takeover_pass'; role?: 'executor' | 'checker' | 'evaluator'; resultRevision?: string; resultDigest?: string; frozenArtifacts?: { path: string; digest: string; size: number; mediaType?: string }[]; note?: string }): Promise<AcpTaskDetail> =>
+        post(`/tasks/${encodeURIComponent(jobId)}/steps/${encodeURIComponent(stepId)}/recover`, input),
+    /** Step gate: roll back to a passed/blocked step, unfreeze it and re-lock the later steps. */
+    rollbackWorkbenchStep: (jobId: string, stepId: string, input: { note?: string } = {}): Promise<AcpTaskDetail> =>
+        post(`/tasks/${encodeURIComponent(jobId)}/steps/${encodeURIComponent(stepId)}/rollback`, input),
     answerProcessRequest: (jobId: string, requestId: string, input: AcpProcessAnswerInput): Promise<AcpTaskDetail> =>
         post(`/tasks/${encodeURIComponent(jobId)}/process-requests/${encodeURIComponent(requestId)}/answers`, input),
     listAgents: (): Promise<AcpAgentCatalog> => call('/agents'),

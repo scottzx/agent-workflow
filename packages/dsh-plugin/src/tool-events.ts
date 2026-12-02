@@ -489,15 +489,16 @@ export function extractTodosFromTool(tool: RemoteTool): TodoItem[] | undefined {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
   const record = input as Record<string, unknown>;
   if (!TODO_TOOL_IDS.has(id) && !Array.isArray(record.steps)) return undefined;
-  const todos = normalizeTodoList(Array.isArray(record.todos) ? record.todos : record.steps);
-  return todos.length > 0 ? todos : undefined;
+  const rawList = Array.isArray(record.todos) ? record.todos : Array.isArray(record.steps) ? record.steps : undefined;
+  if (!rawList) return undefined;
+  return normalizeTodoList(rawList);
 }
 
 export function extractTodosFromPlan(update: SessionUpdate): TodoItem[] | undefined {
   if (update.sessionUpdate !== 'plan') return undefined;
   const entries = (update as { entries?: unknown }).entries;
-  const todos = normalizeTodoList(entries);
-  return todos.length > 0 ? todos : undefined;
+  if (!Array.isArray(entries)) return undefined;
+  return normalizeTodoList(entries);
 }
 
 const ASK_QUESTION_TOOL_IDS = new Set(['ask_question', 'ask_user_question']);
@@ -542,7 +543,7 @@ export function extractQuestionItems(tool: RemoteTool): NormalizedQuestion[] {
       }
       if (parsed.length > 0) options = parsed;
     }
-    const multiSelect = q.multiSelect === true || q.is_multi_select === true;
+    const multiSelect = q.multiSelect === true || q.is_multi_select === true || q.multi_select === true;
     result.push({
       id,
       question,

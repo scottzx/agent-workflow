@@ -142,13 +142,13 @@ function normalizeQuestions(rawQuestions) {
       }
       if (parsed.length > 0) options = parsed;
     }
-    const multiSelect = q.multiSelect === true || q.is_multi_select === true;
+    const multiSelect = q.multiSelect === true || q.is_multi_select === true || q.multi_select === true;
     result.push({
       id,
       question,
       ...(header ? { header } : {}),
       ...(options ? { options } : {}),
-      ...(multiSelect ? { multiSelect: true } : {}),
+      ...(multiSelect ? { multiSelect: true, multi_select: true } : {}),
     });
   }
   return result;

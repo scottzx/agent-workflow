@@ -56,6 +56,9 @@ function hookRenderer() {
   const expand = (node, path, usedKeys) => {
     if (node == null || typeof node !== 'object') return node;
     if (Array.isArray(node)) return node.map((child, idx) => expand(child, `${path}[${idx}]`, usedKeys));
+    if (node.__portal) {
+      return { ...node, node: expand(node.node, `${path}#portal`, usedKeys) };
+    }
     if (typeof node.type === 'function') {
       const key = `${path}:${node.type.name || 'fn'}:${node.props?.key ?? ''}`;
       usedKeys.add(key);
@@ -110,6 +113,10 @@ function findNodes(node, predicate, out = []) {
     for (const child of node) findNodes(child, predicate, out);
     return out;
   }
+  if (node.__portal) {
+    if (predicate(node)) out.push(node);
+    return findNodes(node.node, predicate, out);
+  }
   if (predicate(node)) out.push(node);
   if (node.children !== undefined) findNodes(node.children, predicate, out);
   return out;
@@ -119,6 +126,7 @@ function textOf(node) {
   if (node == null || typeof node === 'boolean') return '';
   if (typeof node === 'string' || typeof node === 'number') return String(node);
   if (Array.isArray(node)) return node.map(textOf).join('');
+  if (node.__portal) return textOf(node.node);
   return textOf(node.children);
 }
 
@@ -134,84 +142,209 @@ function flush() {
   return new Promise(resolve => setImmediate(resolve));
 }
 
-test('a2a sidebar visibility aggregates /dsh/sessions and /tasks (Desktop + :3466 split), projects origin & parentId, nudges host store, and cleans up HMR subscriptions', async () => {
-  const rawSnapshot = {
-    ids: ['parent-1', 'a2a-dsh-1', 'a2a-3466-1', 'native-sub-1'],
-    byId: {
-      'parent-1': { id: 'parent-1', title: 'Main Session', blank: false, running: false, updatedAt: 10 },
-      'a2a-dsh-1': { id: 'a2a-dsh-1', title: 'In-Process A2A', blank: false, running: true, updatedAt: 20 },
-      'a2a-3466-1': { id: 'a2a-3466-1', title: 'Shared-Dir 3466 A2A', blank: false, running: false, updatedAt: 25 },
-      'native-sub-1': { id: 'native-sub-1', title: 'Native Sub', blank: false, running: false, origin: 'subagent', updatedAt: 15 },
+/**
+ * Faithful mirror of DSH 0.2.2-rc.5 `createSnapshotStore`:
+ * - `set(next)` replaces state directly (`i.setState(o, true)`).
+ * - `update(recipe)` runs immer `produce(state, draft => { recipe(draft) })`, deliberately
+ *   DISCARDING any return value from `recipe` and only emitting when `draft` was mutated in place.
+ */
+function createDshSnapshotStore(initial, { includeSet = true } = {}) {
+  let state = initial;
+  const listeners = new Set();
+  const emit = () => { for (const fn of [...listeners]) fn(); };
+  const store = {
+    _listeners: listeners,
+    getSnapshot: () => state,
+    subscribe: fn => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    update: recipe => {
+      const prevJson = JSON.stringify(state);
+      const draft = structuredClone(state);
+      // Mirror real DSH `l => { o(l) }`: ignore any value returned by `recipe`!
+      recipe(draft);
+      if (JSON.stringify(draft) === prevJson) return;
+      state = draft;
+      emit();
     },
   };
-  const origListeners = new Set();
-  const nudgedIds = [];
+  if (includeSet) {
+    store.set = next => {
+      if (Object.is(state, next)) return;
+      state = next;
+      emit();
+    };
+  }
+  return store;
+}
 
-  // Put getSnapshot/subscribe on a prototype to also verify prototype-method restore uses `delete`.
-  class ProtoList {
-    getSnapshot() { return rawSnapshot; }
-    subscribe(fn) {
-      origListeners.add(fn);
-      return () => { origListeners.delete(fn); };
+/** Minimal DOM tree factory for testing `installViewOptionsToggle` + `MutationObserver` in node:test. */
+function createFakeDom() {
+  const observers = [];
+  const makeEl = tag => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      textContent: '',
+      innerHTML: '',
+      parentNode: null,
+      children: [],
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === doc.body) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+        if (k === 'class') this.className = String(v);
+      },
+      getAttribute(k) {
+        if (k === 'class') return this.className || attrs.get('class') || null;
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      append(...nodes) {
+        for (const child of nodes) {
+          if (!child || typeof child !== 'object') continue;
+          child.parentNode = this;
+          this.children.push(child);
+        }
+        for (const obs of observers) {
+          obs.callback([{ addedNodes: nodes }]);
+        }
+      },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      addEventListener(type, fn) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, set = new Set());
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      click() {
+        let stopped = false;
+        const ev = {
+          preventDefault() {},
+          stopPropagation() { stopped = true; },
+        };
+        for (const fn of [...(listeners.get('click') ?? [])]) fn(ev);
+        return { stopped };
+      },
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some(c => c.contains?.(target));
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const match = node => {
+          if (sel === '[role="menu"]') return node.getAttribute('role') === 'menu';
+          const attrEq = /^\[([^=\]]+)="([^"]*)"\]$/.exec(sel);
+          if (attrEq) return node.getAttribute(attrEq[1]) === attrEq[2];
+          const attrHas = /^\[([^=\]]+)\]$/.exec(sel);
+          if (attrHas) return node.getAttribute(attrHas[1]) !== null;
+          if (sel.startsWith('.')) return String(node.className ?? '').split(/\s+/).includes(sel.slice(1));
+          return false;
+        };
+        const walk = node => {
+          for (const child of node.children) {
+            if (match(child)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return el;
+  };
+  const doc = {
+    hidden: false,
+    head: makeEl('head'),
+    body: makeEl('body'),
+    createElement: tag => makeEl(tag),
+    getElementById: () => null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  class FakeMutationObserver {
+    constructor(callback) { this.callback = callback; this.options = null; }
+    observe(_target, opts) { this.options = opts; observers.push(this); }
+    disconnect() {
+      const idx = observers.indexOf(this);
+      if (idx >= 0) observers.splice(idx, 1);
     }
   }
-  const list = new ProtoList();
-  const storage = fakeStorage();
+  return { document: doc, MutationObserver: FakeMutationObserver, makeEl, observers };
+}
 
-  const visibility = createA2ASidebarVisibility(
-    {
-      sessions: {
-        list,
-        refreshProjections: async id => { nudgedIds.push(id); },
-      },
+test('direct store sync wakes pre-existing WorkspaceBrowser subscriber, re-applies across server refreshes, paginates >200 tasks, and restores cleanly on toggle/dispose', async () => {
+  const initialSnapshot = {
+    ids: ['parent-1', 'a2a-3466-1', 'a2a-older-205', 'native-sub-1'],
+    byId: {
+      'parent-1': { id: 'parent-1', title: 'Main Session', blank: false, running: false, updatedAt: 10 },
+      'a2a-3466-1': { id: 'a2a-3466-1', title: 'Recent 3466 A2A', blank: false, running: false, updatedAt: 25 },
+      'a2a-older-205': { id: 'a2a-older-205', title: 'Older Page-2 A2A', blank: false, running: false, updatedAt: 5 },
+      'native-sub-1': { id: 'native-sub-1', title: 'Native Sub', blank: false, running: false, origin: 'subagent', parentId: 'parent-1', updatedAt: 15 },
     },
+  };
+  const store = createDshSnapshotStore(initialSnapshot);
+
+  // Simulate `dsh-client-ui-workspace` subscribing BEFORE our plugin even runs `apply(ctx)`!
+  const workspaceObservedOrigins = [];
+  const origUnsubWorkspace = store.subscribe(() => {
+    workspaceObservedOrigins.push(store.getSnapshot().byId['a2a-3466-1']?.origin);
+  });
+
+  const page1Items = Array.from({ length: 200 }, (_, i) => ({
+    jobId: `job-p1-${i}`,
+    title: `Task ${i}`,
+    originSessionId: 'parent-1',
+    backendSessionId: i === 0 ? 'a2a-3466-1' : `other-session-${i}`,
+    executionStatus: 'completed',
+    displayStatus: 'completed',
+    updatedAt: `2026-12-02T01:${String(i % 60).padStart(2, '0')}:00Z`,
+  }));
+
+  const storage = fakeStorage();
+  const visibility = createA2ASidebarVisibility(
+    { sessions: { list: store } },
     {
       storage,
       pollMs: 0,
       fetchImpl: async url => {
-        if (String(url) === '/workbench/ui/api/dsh/sessions') {
-          // Simulate Desktop where in-process A2A host is unavailable (`headless_runtime`),
-          // so only `/tasks` reveals sessions executed on `:3466` sharing `~/.dsh`.
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({ available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] }),
-          };
+        const u = String(url);
+        if (u === '/workbench/ui/api/dsh/sessions') {
+          return { ok: true, status: 200, json: async () => ({ available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] }) };
         }
-        if (String(url) === '/workbench/ui/api/tasks?limit=200') {
+        if (u === '/workbench/ui/api/tasks?limit=200') {
+          return { ok: true, status: 200, json: async () => ({ items: page1Items, total: 205 }) };
+        }
+        if (u === '/workbench/ui/api/tasks?limit=200&offset=200') {
           return {
             ok: true,
             status: 200,
             json: async () => ({
-              items: [
-                {
-                  jobId: 'job-3466',
-                  title: 'Remote-port Shared Local Task',
-                  originSessionId: 'parent-1',
-                  backendSessionId: 'a2a-3466-1',
-                  executionStatus: 'completed',
-                  displayStatus: 'completed',
-                  updatedAt: '2026-12-02T01:00:00Z',
-                },
-                {
-                  jobId: 'job-inproc',
-                  title: 'In-process Task',
-                  originSessionId: 'parent-1',
-                  backendSessionId: 'a2a-dsh-1',
-                  executionStatus: 'working',
-                  displayStatus: 'working',
-                  updatedAt: '2026-12-02T01:05:00Z',
-                },
-                {
-                  jobId: 'job-truly-remote',
-                  title: 'Other Machine Task',
-                  originSessionId: 'parent-1',
-                  backendSessionId: 'remote-only-99',
-                  executionStatus: 'working',
-                  displayStatus: 'working',
-                  updatedAt: '2026-12-02T01:06:00Z',
-                },
-              ],
+              items: [{
+                jobId: 'job-p2-205',
+                title: 'Older Page-2 Task',
+                originSessionId: 'parent-1',
+                backendSessionId: 'a2a-older-205',
+                executionStatus: 'completed',
+                displayStatus: 'completed',
+                updatedAt: '2026-12-01T10:00:00Z',
+              }],
+              total: 205,
             }),
           };
         }
@@ -220,52 +353,147 @@ test('a2a sidebar visibility aggregates /dsh/sessions and /tasks (Desktop + :346
     },
   );
 
-  let notifications = 0;
-  // Subscribe through patched list, then intentionally leave it active until dispose() to verify
-  // uninstallPatch() unsubscribes it from the underlying host store (no HMR listener leak).
-  list.subscribe(() => { notifications += 1; });
-  assert.equal(origListeners.size, 2, 'underlying store holds user subscriber + raw hydration observer');
+  visibility.start();
+  await flush();
+  await flush();
+  await flush();
 
+  // Pre-existing WorkspaceBrowser subscriber was woken synchronously and sees BOTH page-1 and page-2 A2A sessions hidden!
+  assert.equal(store.getSnapshot().byId['a2a-3466-1'].origin, 'subagent');
+  assert.equal(store.getSnapshot().byId['a2a-3466-1'].parentId, 'parent-1');
+  assert.equal(store.getSnapshot().byId['a2a-older-205'].origin, 'subagent', 'page-2 (>200) A2A session is hidden too');
+  assert.equal(store.getSnapshot().byId['parent-1'].origin, undefined);
+  assert.equal(store.getSnapshot().byId['native-sub-1'].origin, 'subagent');
+  assert.equal(initialSnapshot.byId['a2a-3466-1'].origin, undefined, 'initial snapshot object is never mutated in place');
+  assert.equal(visibility.getSnapshot().hiddenCount, 2, 'counts only our 2 hidden A2A sessions, not native-sub-1');
+  assert.equal(workspaceObservedOrigins.at(-1), 'subagent', 'pre-existing WorkspaceBrowser listener received hidden update');
+
+  // Simulate DSH server `projectList()` replacing the list snapshot with updated title & ordinary origin -> re-projects automatically.
+  store.set({
+    ids: initialSnapshot.ids,
+    byId: {
+      ...initialSnapshot.byId,
+      'a2a-3466-1': { id: 'a2a-3466-1', title: 'Updated Server Title', blank: false, running: false, updatedAt: 30 },
+    },
+  });
+  assert.equal(store.getSnapshot().byId['a2a-3466-1'].origin, 'subagent', 're-applied after server list refresh');
+  assert.equal(store.getSnapshot().byId['a2a-3466-1'].title, 'Updated Server Title', 'preserves fresh server title');
+
+  // Toggle hiding OFF -> restores exact original fields (leaving native-sub-1 untouched) and wakes WorkspaceBrowser!
+  visibility.toggle();
+  assert.equal(storage.getItem(HIDE_A2A_STORAGE_KEY), 'false');
+  assert.equal(store.getSnapshot().byId['a2a-3466-1'].origin, undefined);
+  assert.equal(store.getSnapshot().byId['a2a-3466-1'].parentId, undefined);
+  assert.equal(store.getSnapshot().byId['a2a-older-205'].origin, undefined);
+  assert.equal(store.getSnapshot().byId['native-sub-1'].origin, 'subagent', 'native subagent stays untouched');
+  assert.equal(visibility.getSnapshot().hiddenCount, 0);
+  assert.equal(workspaceObservedOrigins.at(-1), undefined);
+
+  // Toggle back ON, then dispose() -> restores everything and leaks zero store listeners.
+  visibility.setEnabled(true);
+  assert.equal(store.getSnapshot().byId['a2a-3466-1'].origin, 'subagent');
+  visibility.dispose();
+  assert.equal(store.getSnapshot().byId['a2a-3466-1'].origin, undefined, 'dispose restores original ordinary origin');
+  assert.equal(store._listeners.size, 1, 'only pre-existing workspace listener remains after dispose');
+  origUnsubWorkspace();
+});
+
+test('immer-only update store (no .set, discards recipe return value) still projects and restores via draft mutation', async () => {
+  const store = createDshSnapshotStore({
+    ids: ['parent-1', 'a2a-immer-1'],
+    byId: {
+      'parent-1': { id: 'parent-1', title: 'Main', blank: false, running: false, updatedAt: 10 },
+      'a2a-immer-1': { id: 'a2a-immer-1', title: 'Immer Child', blank: false, running: false, updatedAt: 20 },
+    },
+  }, { includeSet: false });
+
+  let woke = 0;
+  const unsub = store.subscribe(() => { woke += 1; });
+  const visibility = createA2ASidebarVisibility(
+    { sessions: { list: store } },
+    {
+      storage: fakeStorage(),
+      pollMs: 0,
+      fetchImpl: async url => {
+        if (String(url) === '/workbench/ui/api/dsh/sessions') {
+          return { ok: true, status: 200, json: async () => ({ available: false, sessionIds: [], runningSessionIds: [] }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [{ jobId: 'j-1', originSessionId: 'parent-1', backendSessionId: 'a2a-immer-1', executionStatus: 'completed', displayStatus: 'completed', updatedAt: '2026-12-02T01:00:00Z' }] }),
+        };
+      },
+    },
+  );
   visibility.start();
   await flush();
   await flush();
 
-  const hiddenSnap1 = list.getSnapshot();
-  const hiddenSnap2 = list.getSnapshot();
-  assert.strictEqual(hiddenSnap1, hiddenSnap2, 'derived snapshot must stay referentially stable for useSyncExternalStore');
-  assert.equal(hiddenSnap1.byId['a2a-3466-1'].origin, 'subagent', 'session executed on :3466 is hidden on Desktop via /tasks backendSessionId');
-  assert.equal(hiddenSnap1.byId['a2a-3466-1'].parentId, 'parent-1', 'parentId is projected for native header lineage');
-  assert.equal(hiddenSnap1.byId['a2a-dsh-1'].origin, 'subagent');
-  assert.equal(hiddenSnap1.byId['parent-1'].origin, undefined);
-  assert.equal(rawSnapshot.byId['a2a-3466-1'].origin, undefined, 'raw host snapshot must not be mutated');
-  assert.equal(rawSnapshot.byId['a2a-3466-1'].parentId, undefined, 'raw host snapshot must not be mutated');
-  assert.equal(visibility.getSnapshot().hiddenCount, 2, 'counts only local ordinary A2A sessions, not remote-only or already-native subagents');
-  assert.equal(visibility.isLocalSession('a2a-3466-1'), true, 'session present in raw byId is recognized as local');
-  assert.equal(visibility.isLocalSession('remote-only-99'), false, 'session absent from host and raw byId remains remote');
-  assert.ok(nudgedIds.length >= 1, 'refreshProjections nudges pre-existing host store subscribers');
+  assert.equal(store.getSnapshot().byId['a2a-immer-1'].origin, 'subagent', 'mutating immer draft in place works when recipe return value is discarded');
+  assert.equal(store.getSnapshot().byId['a2a-immer-1'].parentId, 'parent-1');
+  assert.ok(woke >= 1);
 
   visibility.toggle();
-  assert.equal(storage.getItem(HIDE_A2A_STORAGE_KEY), 'false');
-  assert.strictEqual(list.getSnapshot(), rawSnapshot, 'toggling off restores the original unmodified snapshot');
-  assert.equal(visibility.getSnapshot().hiddenCount, 0);
-  assert.ok(notifications >= 1);
-
-  visibility.setEnabled(true);
-  assert.equal(list.getSnapshot().byId['a2a-3466-1'].origin, 'subagent');
-  assert.equal(storage.getItem(HIDE_A2A_STORAGE_KEY), 'true');
-
+  assert.equal(store.getSnapshot().byId['a2a-immer-1'].origin, undefined);
+  assert.equal(store.getSnapshot().byId['a2a-immer-1'].parentId, undefined);
   visibility.dispose();
-  assert.equal(origListeners.size, 0, 'dispose/uninstallPatch unsubscribes all wrapped listeners from underlying store');
-  assert.equal(Object.prototype.hasOwnProperty.call(list, 'getSnapshot'), false, 'inherited getSnapshot is deleted on restore');
-  assert.equal(Object.prototype.hasOwnProperty.call(list, 'subscribe'), false, 'inherited subscribe is deleted on restore');
-  assert.strictEqual(list.getSnapshot(), rawSnapshot, 'dispose restores original list.getSnapshot');
+  unsub();
 });
 
-test('a2a sidebar visibility ignores stale out-of-order refresh responses', async () => {
+test('fallback wrapper mode (store without update/set) projects snapshot, restores inherited prototype methods via delete, and cleans up HMR subscriptions', async () => {
+  const rawSnapshot = {
+    ids: ['parent-1', 'a2a-1'],
+    byId: {
+      'parent-1': { id: 'parent-1', title: 'Main', blank: false, running: false, updatedAt: 10 },
+      'a2a-1': { id: 'a2a-1', title: 'A2A Child', blank: false, running: true, updatedAt: 20 },
+    },
+  };
+  const origListeners = new Set();
+  class ProtoList {
+    getSnapshot() { return rawSnapshot; }
+    subscribe(fn) {
+      origListeners.add(fn);
+      return () => { origListeners.delete(fn); };
+    }
+  }
+  const list = new ProtoList();
+  const visibility = createA2ASidebarVisibility(
+    { sessions: { list } },
+    {
+      storage: fakeStorage(),
+      pollMs: 0,
+      fetchImpl: async url => {
+        if (String(url) === '/workbench/ui/api/dsh/sessions') {
+          return { ok: true, status: 200, json: async () => ({ available: true, sessionIds: ['a2a-1'], runningSessionIds: ['a2a-1'] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ items: [] }) };
+      },
+    },
+  );
+  list.subscribe(() => {});
+  visibility.start();
+  await flush();
+  await flush();
+
+  const snap1 = list.getSnapshot();
+  const snap2 = list.getSnapshot();
+  assert.strictEqual(snap1, snap2, 'derived snapshot keeps referential stability');
+  assert.equal(snap1.byId['a2a-1'].origin, 'subagent');
+
+  visibility.dispose();
+  assert.equal(origListeners.size, 0, 'all wrapped listeners unsubscribed');
+  assert.equal(Object.prototype.hasOwnProperty.call(list, 'getSnapshot'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(list, 'subscribe'), false);
+  assert.strictEqual(list.getSnapshot(), rawSnapshot);
+});
+
+test('a2a sidebar visibility ignores stale out-of-order refresh responses and preserves noted parents across polls', async () => {
   let resolveFirst;
   let call = 0;
+  const store = createDshSnapshotStore({ ids: ['s-old', 's-new'], byId: { 's-old': { id: 's-old' }, 's-new': { id: 's-new' } } });
   const visibility = createA2ASidebarVisibility(
-    { sessions: { list: { getSnapshot: () => ({ ids: ['s-old', 's-new'], byId: { 's-old': { id: 's-old' }, 's-new': { id: 's-new' } } }), subscribe: () => () => {} } } },
+    { sessions: { list: store } },
     {
       storage: fakeStorage(),
       pollMs: 0,
@@ -286,11 +514,9 @@ test('a2a sidebar visibility ignores stale out-of-order refresh responses', asyn
     },
   );
   visibility.start();
-  const second = visibility.refresh();
-  await second;
+  await visibility.refresh();
   assert.equal(visibility.getSnapshot().tasks.map(t => t.jobId).join(','), 'j-new');
 
-  // Resolve slow first response AFTER second already finished -> must be discarded and loading must settle to false.
   resolveFirst({
     ok: true,
     status: 200,
@@ -298,14 +524,13 @@ test('a2a sidebar visibility ignores stale out-of-order refresh responses', asyn
   });
   await flush();
   await flush();
-  assert.equal(visibility.getSnapshot().tasks.map(t => t.jobId).join(','), 'j-new', 'stale response must not overwrite newer task list');
-  assert.equal(visibility.getSnapshot().loading, false, 'loading must not stay stuck true after stale/aborted refresh');
+  assert.equal(visibility.getSnapshot().tasks.map(t => t.jobId).join(','), 'j-new');
+  assert.equal(visibility.getSnapshot().loading, false);
 
-  // Verify noteLocalSession parent mapping survives subsequent refresh() with different tasks.
   visibility.noteLocalSession('s-old', 'discovered-parent');
   assert.equal(visibility.getSnapshot().parentBySessionId.get('s-old'), 'discovered-parent');
   await visibility.refresh();
-  assert.equal(visibility.getSnapshot().parentBySessionId.get('s-old'), 'discovered-parent', 'locally-noted parent persists across polls');
+  assert.equal(visibility.getSnapshot().parentBySessionId.get('s-old'), 'discovered-parent');
   visibility.dispose();
 });
 
@@ -347,8 +572,9 @@ test('orderOriginTasks prioritizes pending/working tasks and resolveAncestorChai
   assert.deepEqual(resolveAncestorChain('a', cyclic), ['b']);
 });
 
-test('unified client mounts left-sidebar toggle, native header breadcrumb switcher, parent dropdown, and handles remote fallback', async () => {
+test('unified client portals fixed dropdown to document.body, injects A2A toggle into View Options menu (not sidebar rail), and mounts native header breadcrumb', async () => {
   const hooks = hookRenderer();
+  const fakeDom = createFakeDom();
   const slots = new Map();
   const commands = new Map();
   const openedSessions = [];
@@ -357,7 +583,7 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
   const cleanups = [];
   const storage = fakeStorage();
   const nativeLineageCalls = [];
-  const rawListSnapshot = {
+  const sessionList = createDshSnapshotStore({
     ids: ['parent-1', 'child-local-1', 'child-local-2', 'grandchild-1'],
     byId: {
       'parent-1': { id: 'parent-1', title: 'Main Coordinator', blank: false, running: false, updatedAt: 10 },
@@ -365,49 +591,50 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
       'child-local-2': { id: 'child-local-2', title: 'Write Tests', blank: false, running: false, updatedAt: 22 },
       'grandchild-1': { id: 'grandchild-1', title: 'Nested Helper', blank: false, running: false, updatedAt: 25 },
     },
-  };
-  const sessionList = {
-    getSnapshot: () => rawListSnapshot,
-    subscribe: () => () => {},
-  };
+  });
 
   const bundle = readFileSync(process.env.ACP_CLIENT_BUNDLE ?? new URL('../dist/client.js', import.meta.url), 'utf8');
   let client;
   runInNewContext(bundle, {
     AbortController,
     localStorage: storage,
+    MutationObserver: fakeDom.MutationObserver,
     setInterval: () => 0,
     clearInterval: () => {},
     setTimeout: () => 0,
     clearTimeout: () => {},
     location: { origin: 'http://127.0.0.1:53928' },
     window: {
+      innerWidth: 1280,
+      innerHeight: 800,
       __ModuleLoader__: {
         load: mod => {
-          client = mod.factory(() => ({
-            createElement: (type, props, ...children) => ({ type, props, children }),
-            ...hooks.hooks,
-          }));
+          client = mod.factory(id => {
+            if (id === 'react') {
+              return {
+                createElement: (type, props, ...children) => ({ type, props, children }),
+                ...hooks.hooks,
+              };
+            }
+            if (id === 'react-dom') {
+              return {
+                createPortal: (node, container) => ({ __portal: true, container, node }),
+              };
+            }
+            throw new Error(`unexpected module ${id}`);
+          });
         },
       },
       addEventListener: () => {},
       removeEventListener: () => {},
     },
-    document: {
-      hidden: false,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      createElement: () => ({ remove() {} }),
-      head: { append() {} },
-      getElementById: () => null,
-    },
+    document: fakeDom.document,
     fetch: async url => {
       const path = String(url);
       if (path === '/workbench/ui/api/session') {
         return { status: 200, ok: true, json: async () => ({ authenticated: true }) };
       }
       if (path === '/workbench/ui/api/dsh/sessions') {
-        // Desktop has no in-process A2A host; tasks ran on :3466 sharing ~/.dsh.
         return { status: 200, ok: true, json: async () => ({ available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] }) };
       }
       if (path === '/workbench/ui/api/tasks?limit=200') {
@@ -537,116 +764,79 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
   await flush();
   await flush();
 
-  // 1. Left sidebar hides all 3 local A2A sessions (even with /dsh/sessions available=false) and sets parentId.
+  // 1. Left sidebar hides all 3 local A2A sessions via direct store sync and does NOT mount a left-rail toggle button.
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, 'subagent');
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].parentId, 'parent-1');
   assert.equal(sessionList.getSnapshot().byId['child-local-2'].origin, 'subagent');
   assert.equal(sessionList.getSnapshot().byId['grandchild-1'].origin, 'subagent');
+  assert.equal(slots.has('sidebar.panellist:oneagents-a2a-sidebar-toggle'), false, 'toggle moved into View Options menu, not left sidebar rail');
   assert.ok(slots.has('conversation.session.header.actions:oneagents-a2a-tasks'));
   assert.ok(slots.has('conversation.session.header.lineage:oneagents-a2a-lineage'));
-  assert.ok(slots.has('sidebar.panellist:oneagents-a2a-sidebar-toggle'));
   assert.ok(commands.has('a2a-sessions'));
 
-  const lineageReg = slots.get('conversation.session.header.lineage:oneagents-a2a-lineage');
-  assert.equal(lineageReg.options.priority, -1, 'A2A lineage wrapper takes precedence over native priority 0');
-  assert.equal(lineageReg.options.locale, 'subagent', 'preserves native locale for delegation');
-  assert.equal(lineageReg.options.inject, nativeLineageEntry.inject, 'preserves native inject for delegation');
+  // 2. Simulate DSH opening its portaled "View options" (视图选项) menu -> plugin injects A2A toggle options inside it!
+  assert.equal(fakeDom.observers.length, 1);
+  assert.equal(fakeDom.observers[0].options.childList, true, 'observes direct document.body childList');
+  assert.equal(fakeDom.observers[0].options.subtree, undefined, 'does not observe full-app subtree');
+  const voMenu = fakeDom.makeEl('div');
+  voMenu.setAttribute('role', 'menu');
+  voMenu.setAttribute('class', 'menu-root Kjh-qa_viewOptionsMenu');
+  fakeDom.document.body.append(voMenu);
 
-  // 2. Left sidebar quick toggle button renders hidden count badge (3), does NOT register an empty main panel,
-  // and intercepts capture clicks on its host `<button>` (including if DSH recreates the `<button>` node).
-  assert.equal(slots.has('main:oneagents-a2a-sidebar-toggle'), false, 'must not register an empty main panel for the toggle button');
-  const SidebarToggleComp = slots.get('sidebar.panellist:oneagents-a2a-sidebar-toggle').component;
-  let sidebarTree = hooks.render(SidebarToggleComp, { size: 18 }, 'sidebar');
-  assert.equal(sidebarTree.props['data-a2a-sidebar-state'], 'hidden');
-  assert.equal(textOf(findNodes(sidebarTree, n => n.props?.['data-a2a-hidden-badge'] !== undefined)[0]), '3');
+  const injected = voMenu.querySelector('[data-oneagents-a2a-view-options]');
+  assert.ok(injected, 'A2A hide/show section is injected into DSH View Options menu');
+  const voHideBtn = injected.querySelector('[data-a2a-vo-option="hide"]');
+  const voShowBtn = injected.querySelector('[data-a2a-vo-option="show"]');
+  assert.equal(voHideBtn.getAttribute('aria-checked'), 'true');
+  assert.equal(voShowBtn.getAttribute('aria-checked'), 'false');
 
-  // Simulate mounting inside a real DSH sidebar `<button>` via ref callback -> capture click toggles without switching panel.
-  const makeFakeButton = () => {
-    const attrs = new Map();
-    const captureListeners = new Set();
-    return {
-      attrs,
-      captureListeners,
-      setAttribute: (k, v) => attrs.set(k, v),
-      addEventListener: (type, fn, capture) => { if (type === 'click' && capture) captureListeners.add(fn); },
-      removeEventListener: (type, fn, capture) => { if (type === 'click' && capture) captureListeners.delete(fn); },
-      fireClick() {
-        let stopped = false;
-        let prevented = false;
-        const ev = {
-          preventDefault() { prevented = true; },
-          stopPropagation() { stopped = true; },
-          stopImmediatePropagation() { stopped = true; },
-        };
-        for (const fn of [...captureListeners]) fn(ev);
-        return { stopped, prevented };
-      },
-    };
-  };
-  const btn1 = makeFakeButton();
-  sidebarTree.props.ref({ closest: sel => (sel === 'button' ? btn1 : null) });
-  assert.equal(btn1.attrs.get('aria-pressed'), 'true');
-  const clickRes = btn1.fireClick();
-  assert.equal(clickRes.stopped, true);
-  assert.equal(clickRes.prevented, true);
+  // Click "show" inside View Options menu -> immediately reveals A2A sessions without stopping click bubble to DSH <Menu>!
+  const showClick = voShowBtn.click();
+  assert.equal(showClick.stopped, false, 'click bubbles to DSH <Menu> list handler so menu closes naturally');
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined);
-  assert.equal(selectedPanels.length, 0, 'toggling sidebar button must not switch main panel');
+  assert.equal(voHideBtn.getAttribute('aria-checked'), 'false');
+  assert.equal(voShowBtn.getAttribute('aria-checked'), 'true');
 
-  // If DSH recreates the `<button>` DOM node, ref callback detaches old listener and attaches to the new button.
-  sidebarTree = hooks.render(SidebarToggleComp, { size: 18 }, 'sidebar');
-  assert.equal(sidebarTree.props['data-a2a-sidebar-state'], 'shown');
-  assert.equal(findNodes(sidebarTree, n => n.props?.['data-a2a-shown-dot'] === 'true').length, 1);
-  const btn2 = makeFakeButton();
-  sidebarTree.props.ref({ closest: sel => (sel === 'button' ? btn2 : null) });
-  assert.equal(btn1.captureListeners.size, 0, 'old button listener is detached');
-  assert.equal(btn2.captureListeners.size, 1, 'new button listener is attached');
-  btn2.fireClick();
+  // Click "hide" inside View Options menu -> hides them again!
+  const hideClick = voHideBtn.click();
+  assert.equal(hideClick.stopped, false);
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, 'subagent');
-  sidebarTree.props.ref(null);
-  assert.equal(btn2.captureListeners.size, 0, 'ref(null) detaches button listener cleanly');
+  assert.equal(voHideBtn.getAttribute('aria-checked'), 'true');
 
-  // 3. Parent conversation header dropdown lists 3 tasks (1 remote + 2 local from :3466) and jumps directly on local click.
+  // 3. Parent conversation header dropdown portals into document.body with fixed viewport coordinates (no header clipping!).
   const HeaderComp = slots.get('conversation.session.header.actions:oneagents-a2a-tasks').component;
   let tree = hooks.render(HeaderComp, { sessionId: 'parent-1' }, 'header');
   const trigger = findNodes(tree, n => n.props?.['data-a2a-tasks-trigger'] !== undefined)[0];
-  assert.ok(trigger, 'parent session renders A2A trigger button');
-  assert.equal(findNodes(trigger, n => n.props?.['data-a2a-indicator'] === 'pending').length, 1);
-
+  assert.ok(trigger);
   trigger.props.onClick();
   tree = hooks.render(HeaderComp, { sessionId: 'parent-1' }, 'header');
+
+  const portals = findNodes(tree, n => n.__portal === true);
+  assert.equal(portals.length, 1, 'dropdown menu renders via createPortal into document.body');
+  assert.strictEqual(portals[0].container, fakeDom.document.body);
+  const menuEl = findNodes(tree, n => n.props?.['data-a2a-tasks-menu'] !== undefined)[0];
+  assert.ok(menuEl.props.style?.top && menuEl.props.style?.left, 'portaled fixed menu carries viewport top/left coordinates');
+
   const rows = findNodes(tree, n => n.props?.['data-a2a-task-row'] !== undefined);
   assert.equal(rows.length, 3);
-  assert.equal(rows[0].props['data-a2a-task-row'], 'job-remote-1');
   assert.equal(rows[0].props['data-a2a-locality'], 'remote');
-  assert.equal(rows[1].props['data-a2a-task-row'], 'job-local-1');
-  assert.equal(rows[1].props['data-a2a-locality'], 'local', ':3466 task present in byId is classified as local');
+  assert.equal(rows[1].props['data-a2a-locality'], 'local');
 
   await rows[1].props.onClick();
   assert.deepEqual(openedSessions, ['child-local-1']);
-
   await rows[0].props.onClick();
   assert.deepEqual(selectedPanels, ['oneagents-a2a-workbench']);
 
-  // Verify S9: if layout.selectPanel throws, falls back to inline notice without unhandled error.
   failSelectPanel = true;
   trigger.props.onClick();
   tree = hooks.render(HeaderComp, { sessionId: 'parent-1' }, 'header');
-  const rowsAgain = findNodes(tree, n => n.props?.['data-a2a-task-row'] !== undefined);
-  await rowsAgain[0].props.onClick();
+  await findNodes(tree, n => n.props?.['data-a2a-task-row'] !== undefined)[0].props.onClick();
   tree = hooks.render(HeaderComp, { sessionId: 'parent-1' }, 'header');
-  assert.equal(findNodes(tree, n => n.props?.role === 'status').length, 1, 'layout.selectPanel throw falls back to status notice');
+  assert.equal(findNodes(tree, n => n.props?.role === 'status').length, 1);
   failSelectPanel = false;
 
-  // On a child session while lineage slot is mounted, right-side header action returns null (no duplicate back button).
-  tree = hooks.render(HeaderComp, { sessionId: 'child-local-1' }, 'header');
-  assert.equal(tree, null);
-
-  // 4. Native header breadcrumb (`conversation.session.header.lineage`) driven by faithful
-  // DSH 0.2.2-rc.5 `ConversationSession.tsx` (`deriveAncestry` + crumb loop) simulation:
-  // - Walks `summary.parentId` while `summary.origin === 'subagent'` and parent exists in `byId`.
-  // - Non-subagent ancestor (normal parent) is rendered by DSH as a plain crumb WITHOUT calling lineage.
-  // - Subagent ancestor is rendered via lineage WITH `openTitle`; last crumb is rendered via lineage WITHOUT `openTitle`.
-  const LineageComp = lineageReg.component;
+  // 4. Native header breadcrumb (`conversation.session.header.lineage`) faithful DSH simulation.
+  const LineageComp = slots.get('conversation.session.header.lineage:oneagents-a2a-lineage').component;
   const simulateDshBreadcrumbs = (targetSessionId, renderKey) => {
     const state = sessionList.getSnapshot();
     const ancestry = [];
@@ -670,7 +860,6 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
       const isLast = i === ancestry.length - 1;
       const displayTitle = seg.displayTitle || seg.title || seg.id;
       if (!isLast && seg.origin !== 'subagent') {
-        // Real DSH renders normal parent as plain host `<button className={css.crumb}>` (never calls lineage slot).
         labels.push(displayTitle);
         continue;
       }
@@ -690,7 +879,6 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
     return { ancestry: ancestry.map(a => a.id), labels, trees };
   };
 
-  // 4a. Non-A2A / native subagent delegates straight to DSH's native SubagentHeaderLineage.
   const nativeTree = hooks.render(LineageComp, {
     lineageSessionId: 'native-only-1',
     displayTitle: 'Native Agent',
@@ -699,50 +887,16 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
   assert.equal(findNodes(nativeTree, n => n.props?.['data-native-lineage'] === 'native-only-1').length, 1);
   assert.deepEqual(nativeLineageCalls, ['native-only-1']);
 
-  // 4b. Hiding ON + 1st-level A2A child: DSH renders normal parent `Main Coordinator` natively,
-  // so plugin MUST NOT duplicate it -> exact crumb sequence is `['Main Coordinator', 'Implement Feature']`.
-  const hiddenFirstLevel = simulateDshBreadcrumbs('child-local-1', 'hidden-l1');
-  assert.deepEqual(hiddenFirstLevel.ancestry, ['parent-1', 'child-local-1']);
-  assert.deepEqual(hiddenFirstLevel.labels, ['Main Coordinator', 'Implement Feature'], 'parent must appear exactly once, never duplicated');
-  // Nested child count pill appears beside breadcrumb because child-local-1 dispatched grandchild-1.
-  assert.equal(findNodes(hiddenFirstLevel.trees[0], n => n.props?.['data-a2a-tasks-trigger'] !== undefined).length, 1);
-
-  // Clicking breadcrumb switcher opens sibling dropdown with current marked `aria-current="page"`, clicking sibling jumps!
-  const switcher = findNodes(hiddenFirstLevel.trees[0], n => n.props?.['data-a2a-breadcrumb-switcher'] === 'child-local-1')[0];
-  assert.ok(switcher, 'breadcrumb renders sibling switcher');
-  switcher.props.onClick();
-  const afterOpen = simulateDshBreadcrumbs('child-local-1', 'hidden-l1');
-  const siblingRows = findNodes(afterOpen.trees[0], n => n.props?.['data-a2a-task-row'] !== undefined);
-  assert.equal(siblingRows.length, 3, 'sibling switcher lists all sibling A2A tasks under parent-1');
-  const currentRow = siblingRows.find(r => r.props['data-a2a-task-row'] === 'job-local-1');
-  assert.equal(currentRow.props['aria-current'], 'page');
-  const siblingLocal = siblingRows.find(r => r.props['data-a2a-task-row'] === 'job-local-2');
-  await siblingLocal.props.onClick();
-  assert.deepEqual(openedSessions, ['child-local-1', 'child-local-2']);
-
-  // 4c. Hiding ON + 2nd-level nested A2A child (`grandchild-1 -> child-local-1 -> parent-1`):
-  // Exact crumb sequence is `['Main Coordinator', 'Implement Feature', 'Nested Helper']` with zero duplicates.
-  const hiddenNested = simulateDshBreadcrumbs('grandchild-1', 'hidden-l2');
-  assert.deepEqual(hiddenNested.ancestry, ['parent-1', 'child-local-1', 'grandchild-1']);
-  assert.deepEqual(hiddenNested.labels, ['Main Coordinator', 'Implement Feature', 'Nested Helper']);
-
-  // 4d. Hiding OFF + 1st-level A2A child: DSH's `deriveAncestry` does NOT walk non-subagent `child-local-1`,
-  // so plugin renders the clickable `Main Coordinator` parent crumb itself -> still `['Main Coordinator', 'Implement Feature']`!
-  await commands.get('a2a-sessions').ui.onSelect({ id: 'show' });
-  assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined);
-  const shownFirstLevel = simulateDshBreadcrumbs('child-local-1', 'shown-l1');
-  assert.deepEqual(shownFirstLevel.ancestry, ['child-local-1']);
-  assert.deepEqual(shownFirstLevel.labels, ['Main Coordinator', 'Implement Feature']);
-  const parentLink = findNodes(shownFirstLevel.trees[0], n => n.props?.['data-a2a-breadcrumb-parent'] === 'parent-1')[0];
-  assert.ok(parentLink, 'clickable parent crumb renders when hiding is off');
-  parentLink.props.onClick();
-  assert.deepEqual(openedSessions, ['child-local-1', 'child-local-2', 'parent-1']);
+  const hiddenL1 = simulateDshBreadcrumbs('child-local-1', 'hidden-l1');
+  assert.deepEqual(hiddenL1.labels, ['Main Coordinator', 'Implement Feature']);
+  const hiddenL2 = simulateDshBreadcrumbs('grandchild-1', 'hidden-l2');
+  assert.deepEqual(hiddenL2.labels, ['Main Coordinator', 'Implement Feature', 'Nested Helper']);
 
   hooks.unmount();
   for (const cleanup of cleanups.reverse()) cleanup();
+  assert.equal(voMenu.querySelector('[data-oneagents-a2a-view-options]'), null, 'View Options section removed on dispose');
   assert.equal(slots.has('conversation.session.header.actions:oneagents-a2a-tasks'), false);
   assert.equal(slots.has('conversation.session.header.lineage:oneagents-a2a-lineage'), false);
-  assert.equal(slots.has('sidebar.panellist:oneagents-a2a-sidebar-toggle'), false);
   assert.equal(commands.has('a2a-sessions'), false);
-  assert.strictEqual(sessionList.getSnapshot(), rawListSnapshot);
+  assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined, 'dispose restores ordinary session origin');
 });

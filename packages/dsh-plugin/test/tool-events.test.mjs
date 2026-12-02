@@ -472,6 +472,16 @@ test('todo extraction normalizes update_steps, todo_write, and ACP plan updates'
     { content: 'Plan step 1', status: 'completed' },
     { content: 'Plan step 2', status: 'in_progress' },
   ]);
+
+  // Explicit empty lists return [] so callers can clear an existing Tasks panel.
+  assert.deepEqual(
+    extractTodosFromTool({ toolCallId: 'steps-empty', title: 'Run update_steps', rawInput: { steps: [] } }),
+    [],
+  );
+  assert.deepEqual(
+    extractTodosFromPlan({ sessionUpdate: 'plan', entries: [] }),
+    [],
+  );
 });
 
 test('ask_question extraction and answer prompt formatting support Antigravity and Grok shapes', () => {
