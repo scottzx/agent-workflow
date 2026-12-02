@@ -12,6 +12,7 @@ import {
 } from './model-select.js';
 import { registerWorkbenchPanel } from './workbench-panel.js';
 import { createA2ASidebarVisibility } from './a2a-sidebar-visibility.js';
+import { mountAcpSidebarStatus } from './acp-sidebar-status.js';
 import { registerRowConfigPanels } from './row-config-panel.js';
 import { acpToolDefinition } from './acp-tool-definition.js';
 import { installAcpToolCards } from './acp-tool-cards.js';
@@ -413,13 +414,21 @@ export function apply(ctx) {
     },
   }));
 
-  // Mount the A2A Workbench sidebar panel when the bundled `oneagents-dsh-a2a` host row
-  // serves `/workbench/ui/`. Using `ctx.inject` keeps `uiWorkspace` optional for hosts
-  // without a workspace shell while reusing the single bundle client face.
+  // Mount the A2A Workbench sidebar panel and ACP engine sidebar status icons when
+  // the workspace shell is present. Using `ctx.inject` keeps `uiWorkspace` optional for
+  // hosts without a workspace shell while reusing the single bundle client face.
+  const mountWorkspaceFeatures = subCtx => {
+    registerWorkbenchPanel(subCtx, { visibility: a2aVisibility });
+    const disposeSidebarStatus = mountAcpSidebarStatus(subCtx, a2aVisibility, {
+      getSelectedPreset: id => selectedPresets.get(id),
+    });
+    if (typeof subCtx.effect === 'function') subCtx.effect(() => disposeSidebarStatus);
+    else if (typeof ctx.effect === 'function') ctx.effect(() => disposeSidebarStatus);
+  };
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['slots', 'locale', 'uiWorkspace'], subCtx => registerWorkbenchPanel(subCtx, { visibility: a2aVisibility }));
+    ctx.inject(['slots', 'locale', 'uiWorkspace'], mountWorkspaceFeatures);
   } else if (ctx.uiWorkspace) {
-    registerWorkbenchPanel(ctx, { visibility: a2aVisibility });
+    mountWorkspaceFeatures(ctx);
   }
 
   // Register per-row `plugins.row.config` panels for `oneagents-acp` and `oneagents-dsh-a2a`
