@@ -16,7 +16,12 @@ function consistent(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const service = {
     name: '@1agents/acp-service', version: '0.0.0',
-    exports: { './client': './vendor/dsh/client.js', './dsh-a2a': './vendor/dsh-a2a/index.js' },
+    exports: {
+      './client': './vendor/dsh/client.js',
+      './dsh-a2a': './vendor/dsh-a2a/index.js',
+      './path-fence': { types: './vendor/dsh-path-fence/index.d.ts', import: './vendor/dsh-path-fence/index.js' },
+      './path-fence/sandbox': { types: './vendor/dsh-path-fence/sandbox-provider.d.ts', import: './vendor/dsh-path-fence/sandbox-provider.js' },
+    },
     bin: { 'acp-service': 'dist/bin/acp-service.js', 'dsh-a2a': 'vendor/dsh-a2a/cli.js' },
     dsh: { bundle: { patch: './vendor/dsh/cordis.patch.yml' } },
     dependencies: {
@@ -45,7 +50,7 @@ function consistent(t) {
   }));
   save(join(root, 'packages/dsh-plugin/dist/client.js'), 'load({id:"@1agents/acp-service"});\n');
   save(join(root, 'packages/dsh-plugin/dist/service-worker.js'), 'export const worker = 1;\n');
-  save(join(root, 'packages/dsh-plugin/cordis.patch.yml'), `- name: '${service.name}'\n- name: '${service.name}/dsh-a2a'\n`);
+  save(join(root, 'packages/dsh-plugin/cordis.patch.yml'), `- name: '${service.name}'\n- name: '${service.name}/dsh-a2a'\n- name: '${service.name}/path-fence'\n`);
   save(join(root, 'packages/dsh-plugin/README.md'), 'plugin\n');
   save(join(root, 'packages/dsh-plugin/LICENSE'), 'MIT\n');
   save(join(root, 'packages/dsh-a2a/package.json'), JSON.stringify({
@@ -55,6 +60,14 @@ function consistent(t) {
   save(join(root, 'packages/dsh-a2a/dist/index.js'), 'export const name = "oneagents-dsh-a2a";\n');
   save(join(root, 'packages/dsh-a2a/dist/cli.js'), '#!/usr/bin/env node\n');
   save(join(root, 'packages/dsh-a2a/README.md'), 'dsh-a2a\n');
+  save(join(root, 'packages/dsh-path-fence/package.json'), JSON.stringify({
+    name: '@1agents/dsh-path-fence', private: true,
+  }));
+  save(join(root, 'packages/dsh-path-fence/dist/index.js'), 'export const name = "oneagents-path-fence";\nexport function apply() {}\n');
+  save(join(root, 'packages/dsh-path-fence/dist/index.d.ts'), 'export declare const name: string;\n');
+  save(join(root, 'packages/dsh-path-fence/dist/sandbox-provider.js'), 'export class PathFenceSandboxProvider {}\n');
+  save(join(root, 'packages/dsh-path-fence/dist/sandbox-provider.d.ts'), 'export declare class PathFenceSandboxProvider {}\n');
+  save(join(root, 'packages/dsh-path-fence/README.md'), 'path-fence\n');
   embedRuntime(root);
   stageDsh(root);
   return root;
@@ -85,6 +98,19 @@ test('verify accepts an embed and rejects a stale byte, an unrewritten runtime, 
   writeFileSync(dshA2AIndex, originalA2A + '// drift\n');
   assert.throws(() => verifyPackageBuild(root), /vendor\/dsh-a2a content mismatch: index\.js/);
   writeFileSync(dshA2AIndex, originalA2A);
+
+  const pathFenceIndex = join(root, 'packages/service/vendor/dsh-path-fence/index.js');
+  const originalPathFence = readFileSync(pathFenceIndex, 'utf8');
+  writeFileSync(pathFenceIndex, originalPathFence + '// drift\n');
+  assert.throws(() => verifyPackageBuild(root), /vendor\/dsh-path-fence content mismatch: index\.js/);
+  writeFileSync(pathFenceIndex, originalPathFence);
+
+  // A bundled patch missing the path-fence subpath row must fail verification.
+  const bundledPatch = join(root, 'packages/service/vendor/dsh/cordis.patch.yml');
+  const originalPatch = readFileSync(bundledPatch, 'utf8');
+  writeFileSync(bundledPatch, originalPatch.split('\n').filter(line => !line.includes('path-fence')).join('\n'));
+  assert.throws(() => verifyPackageBuild(root), /path-fence subpath row/);
+  writeFileSync(bundledPatch, originalPatch);
 
   const cli = join(root, 'packages/service/vendor/runtime/dist/cli.js');
   const rewritten = readFileSync(cli, 'utf8');

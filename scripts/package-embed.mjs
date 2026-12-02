@@ -8,6 +8,7 @@ export const flowReplacement = 'new Set(["acpx/flows", "@scottzx/1acp/flows", "@
 export const runtimeCopyEntries = ['dist', 'skills', 'LICENSE', 'README.md'];
 export const dshSidecarFiles = ['cordis.patch.yml', 'README.md', 'LICENSE'];
 export const dshA2ASidecarFiles = ['README.md'];
+export const dshPathFenceSidecarFiles = ['README.md'];
 
 export function rewriteRuntimeSource(source) {
   const flowHooks = source.split(flowOriginal).length - 1;
@@ -34,7 +35,9 @@ export function assertServiceDeclaresRuntimeDeps(serviceManifest, runtimeManifes
 
 export function assertPluginDepsDeclared(pluginManifest, serviceManifest) {
   if (pluginManifest.private !== true) throw new Error('DSH source package must not be published');
-  for (const [name, range] of Object.entries(pluginManifest.dependencies)) {
+  // A zero-runtime-dependency plugin (e.g. @1agents/dsh-path-fence) omits the
+  // `dependencies` field entirely, so treat it as an empty map.
+  for (const [name, range] of Object.entries(pluginManifest.dependencies ?? {})) {
     if (name === serviceManifest.name) continue;
     if (serviceManifest.dependencies[name] !== range) {
       throw new Error(`Unified package must declare DSH dependency ${name}`);
@@ -101,6 +104,14 @@ export function expectedDshA2AFiles(pluginRoot) {
   const files = new Map();
   for (const rel of listFiles(join(pluginRoot, 'dist'))) files.set(rel, readFileSync(join(pluginRoot, 'dist', rel)));
   for (const name of dshA2ASidecarFiles) files.set(name, readFileSync(join(pluginRoot, name)));
+  return files;
+}
+
+/** Built DSH Path Fence modules and docs staged into `packages/service/vendor/dsh-path-fence`. */
+export function expectedDshPathFenceFiles(pluginRoot) {
+  const files = new Map();
+  for (const rel of listFiles(join(pluginRoot, 'dist'))) files.set(rel, readFileSync(join(pluginRoot, 'dist', rel)));
+  for (const name of dshPathFenceSidecarFiles) files.set(name, readFileSync(join(pluginRoot, name)));
   return files;
 }
 

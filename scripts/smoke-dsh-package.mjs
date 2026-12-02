@@ -22,6 +22,7 @@ assert.equal(typeof api.apply, 'function');
 assert.equal(api.default, undefined, 'Cordis must see the namespace and its inject metadata');
 assert.throws(() => require.resolve('@1agents/dsh-acp'), 'No separately installed plugin');
 assert.throws(() => require.resolve('@1agents/dsh-a2a'), 'No separately installed DSH A2A plugin');
+assert.throws(() => require.resolve('@1agents/dsh-path-fence'), 'No separately installed DSH path-fence plugin');
 assert.throws(() => require.resolve('@deepseek-ai/cordis'), 'DSH must not be an installed package dependency');
 
 // Exercise the same profile metadata/patch reader used by `dsh plugin add`.
@@ -38,6 +39,9 @@ assert.equal(row.name, '@1agents/acp-service');
 const a2aRow = rows.find(value => value.id === 'oneagents-dsh-a2a');
 assert.equal(a2aRow.name, '@1agents/acp-service/dsh-a2a');
 assert.equal(a2aRow.disabled, true);
+const pathFenceRow = rows.find(value => value.id === 'oneagents-path-fence');
+assert.equal(pathFenceRow.name, '@1agents/acp-service/path-fence');
+assert.ok(!pathFenceRow.disabled, 'the path-fence row must be enabled by default');
 assert.ok(patch.some(value => value.id === 'ui-model-selection' && value.disabled));
 
 // Activate the installed package root through DSH's real Cordis Loader.
@@ -91,6 +95,18 @@ try {
   assert.ok(a2aFiber);
   await a2aFiber.await();
   assert.equal(typeof routes.get('/workbench/ui')?.handler, 'function');
+
+  // Activate the 4th built-in plugin (path fence) the same way. Its `inject`
+  // services (tools/sessions/sessionProjections/approval) are already provided
+  // above (the `api.inject` loop + `ctx.set('tools', ...)`), so the Cordis Loader
+  // can mount it; after the fiber settles `ctx.pathFence` must be the live service.
+  const pathFenceId = await ctx.loader.create({ name: pathFenceRow.name, config: {} });
+  const pathFenceFiber = ctx.loader.resolve(pathFenceId).fiber;
+  assert.ok(pathFenceFiber);
+  await pathFenceFiber.await();
+  const mountedPathFence = ctx.get('pathFence');
+  assert.equal(typeof mountedPathFence?.grantRoot, 'function');
+  assert.equal(typeof mountedPathFence?.getSessionFence, 'function');
 
   // Verify DSH discovers, serves and registers this same package's client face.
   await ctx.plugin(ClientModuleRegistry);

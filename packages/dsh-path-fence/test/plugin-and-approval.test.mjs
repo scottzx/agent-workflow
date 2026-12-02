@@ -605,3 +605,49 @@ test('M1: PathFenceService.grantRoot itself enforces assertSafeExtraRoot (PATH_U
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('plugin metadata matches the real Cordis Loader contract; read-only pathFence proxy + idempotent effect dispose', async () => {
+  const mod = await import('../dist/index.js');
+
+  // Cordis Loader reads the ESM namespace, so `name`/`inject`/`apply` must be
+  // top-level named exports and there must be NO default export.
+  assert.equal(mod.name, 'oneagents-path-fence');
+  assert.deepEqual([...mod.inject], ['tools', 'sessions', 'sessionProjections', 'approval']);
+  assert.equal(mod.default, undefined, 'no default export: the Cordis Loader must read the ESM namespace');
+  assert.equal(mod.plugin.name, 'oneagents-path-fence');
+  assert.deepEqual([...mod.plugin.inject], [...mod.inject]);
+  assert.equal(typeof mod.plugin.apply, 'function');
+
+  // A Cordis-style ctx: only `provide`/`get`, with `pathFence` exposed as a
+  // READ-ONLY getter (as the real Context proxy is). A naive
+  // `ctx.pathFence = service` would throw a TypeError in this strict ESM module,
+  // so apply must route through `ctx.provide` and skip the assignment.
+  const provided = new Map();
+  let toolDisposals = 0;
+  let effectDisposer;
+  const ctx = {
+    provide(name, value) { provided.set(name, value); },
+    get(name) { return provided.get(name); },
+    effect(factory) { effectDisposer = factory(); return () => {}; },
+    tools: { register() { return () => { toolDisposals += 1; }; } },
+  };
+  Object.defineProperty(ctx, 'pathFence', {
+    configurable: true,
+    get() { return provided.get('pathFence'); },
+    set() { throw new TypeError('Cannot set property pathFence of #<Context> which has only a getter'); },
+  });
+
+  const dispose = await mod.apply(ctx, {});
+  const mounted = provided.get('pathFence');
+  assert.equal(typeof mounted?.grantRoot, 'function', 'ctx.provide must expose the pathFence service');
+  assert.equal(typeof mounted?.getSessionFence, 'function');
+  assert.equal(typeof dispose, 'function');
+  assert.equal(typeof effectDisposer, 'function', 'ctx.effect must register the disposer');
+
+  // The effect disposer and the returned handle are the same idempotent dispose:
+  // invoking them repeatedly must run each cleanup exactly once (no double-free).
+  effectDisposer();
+  effectDisposer();
+  dispose();
+  assert.equal(toolDisposals, 1, 'the tool registration disposer runs exactly once');
+});
