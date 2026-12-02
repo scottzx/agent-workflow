@@ -8,12 +8,17 @@ import { projectProcessRequest, type ProcessRequest } from './process-request.js
 import { isGovernanceProposalKind, type Ticket, type TicketProposal } from './ticket.js';
 import { describeTaskDevelopment } from './agent-registry.js';
 import type { WorkbenchSource } from './workbench.js';
+import type { LedgerJob } from './ledger.js';
+import type { BlockedReason, CompanionSessionRole, FrozenStepArtifact, StepGateReceipts, StepRecord } from './step-orchestration.js';
 
-export type ApprovalKind = 'process_request' | 'review' | 'handoff' | 'proposal';
+export type ApprovalKind = 'process_request' | 'step_gate' | 'review' | 'handoff' | 'proposal';
+/** Everything except the step-level gate: a case inbox keeps this narrower kind so its own projection stays unchanged. */
+export type CaseApprovalKind = Exclude<ApprovalKind, 'step_gate'>;
 export type ApprovalChannel = 'trial' | 'formal' | 'standalone';
 
 export interface ApprovalCounts {
   process_request: number;
+  step_gate: number;
   review: number;
   handoff: number;
   proposal: number;
@@ -30,8 +35,25 @@ export interface ApprovalHandoff {
   snapshots?: Handoff['snapshots'];
 }
 
+/** The step-level facts a person needs to release or recover one `awaiting_approval` / `blocked` step. */
+export interface ApprovalStepGate {
+  stepId: string;
+  stepTitle: string;
+  /** 1-based position of this step in the job's ordered steps. */
+  stepIndex: number;
+  totalSteps: number;
+  mode: 'awaiting_approval' | 'blocked';
+  blockedReason?: BlockedReason;
+  blockedSessionRole?: CompanionSessionRole;
+  blockedDetail?: string;
+  resultRevision?: string;
+  resultDigest?: string;
+  gateReceipts: StepGateReceipts;
+  frozenArtifacts?: FrozenStepArtifact[];
+}
+
 export interface ApprovalItem {
-  kind: ApprovalKind;
+  kind: CaseApprovalKind;
   id: string;
   jobId: string;
   originSessionId: string;
@@ -53,12 +75,27 @@ export interface ApprovalItem {
   /** The pending process request, so the page can answer it in place. */
   processRequest?: ProcessRequest & { canAnswer: boolean };
   handoff?: ApprovalHandoff;
+  /** Present only on a `step_gate` item. */
+  stepGate?: ApprovalStepGate;
 }
+
+/** A `step_gate` item: a normal approval item whose `kind` is `step_gate` and which always names its step gate. */
+export type StepGateApprovalItem = Omit<ApprovalItem, 'kind' | 'stepGate'> & { kind: 'step_gate'; stepGate: ApprovalStepGate };
+
+export type AnyApprovalItem = ApprovalItem | StepGateApprovalItem;
 
 export interface ApprovalsView {
   totalPending: number;
   counts: ApprovalCounts;
   /** Newest `createdAt` among the pending items, or null when the queue is empty. */
+  latestCreatedAt: string | null;
+  items: AnyApprovalItem[];
+}
+
+/** The narrow view a scoped (case inbox) read returns: it never carries a step-level gate item. */
+export interface ScopedApprovalsView {
+  totalPending: number;
+  counts: ApprovalCounts;
   latestCreatedAt: string | null;
   items: ApprovalItem[];
 }
@@ -70,8 +107,8 @@ export interface ApprovalsScope {
   caseId?: string;
 }
 
-const PRIORITY: Record<ApprovalKind, number> = { process_request: 0, review: 1, handoff: 2, proposal: 3 };
-const emptyCounts = (): ApprovalCounts => ({ process_request: 0, review: 0, handoff: 0, proposal: 0 });
+const PRIORITY: Record<ApprovalKind, number> = { process_request: 0, step_gate: 1, review: 2, handoff: 3, proposal: 4 };
+const emptyCounts = (): ApprovalCounts => ({ process_request: 0, step_gate: 0, review: 0, handoff: 0, proposal: 0 });
 
 function channelOf(source: WorkbenchSource, jobId: string): ApprovalChannel {
   const job = source.ledger.jobs[jobId];
@@ -147,14 +184,67 @@ function proposalItem(source: WorkbenchSource, jobId: string, ticket: Ticket, pr
     ...(proposal.evidence ? { evidence: proposal.evidence } : {}) };
 }
 
-/** Pending process requests, reviews this person may decide, proposed handoffs, and open locked/check proposals. */
-export function projectApprovals(source: WorkbenchSource, scope?: ApprovalsScope): ApprovalsView {
+const BLOCKED_REASON_LABEL: Record<BlockedReason, string> = {
+  bounce_limit_exceeded: '打回超限', session_lost: '会话断连', gate_error: '门禁异常',
+};
+const SESSION_ROLE_LABEL: Record<CompanionSessionRole, string> = {
+  executor: '执行工位', checker: '交叉复审', evaluator: '评分评价',
+};
+
+/** One step waiting for a person: `awaiting_approval` (release) or `blocked` (recover). `running`/`checking`/... never qualify. */
+function stepGateItem(source: WorkbenchSource, job: LedgerJob, step: StepRecord, index: number): StepGateApprovalItem | undefined {
+  if (step.status !== 'awaiting_approval' && step.status !== 'blocked') return;
+  const total = job.steps!.length, k = index + 1;
+  const blocked = step.status === 'blocked';
+  const mode: ApprovalStepGate['mode'] = blocked ? 'blocked' : 'awaiting_approval';
+  const reasonLabel = step.blockedReason ? BLOCKED_REASON_LABEL[step.blockedReason] : '阻塞待处理';
+  const roleLabel = step.blockedSessionRole ? SESSION_ROLE_LABEL[step.blockedSessionRole] : undefined;
+  const title = blocked
+    ? `第 ${k}/${total} 步 · ${step.title} · 阻塞待处理（${reasonLabel}${roleLabel ? `：${roleLabel}` : ''}）`
+    : `第 ${k}/${total} 步 · ${step.title} · 待人工放行`;
+  const summary = blocked
+    ? (step.blockedDetail ? `阻塞原因：${reasonLabel}${roleLabel ? `（${roleLabel}）` : ''}；${step.blockedDetail}` : `阻塞原因：${reasonLabel}${roleLabel ? `（${roleLabel}）` : ''}`)
+    : `三道自动检查已通过，等待人工放行${step.resultRevision ? `（${step.resultRevision}）` : ''}。`;
+  const stepGate: ApprovalStepGate = {
+    stepId: step.stepId, stepTitle: step.title, stepIndex: k, totalSteps: total, mode,
+    ...(step.blockedReason ? { blockedReason: step.blockedReason } : {}),
+    ...(step.blockedSessionRole ? { blockedSessionRole: step.blockedSessionRole } : {}),
+    ...(step.blockedDetail ? { blockedDetail: step.blockedDetail } : {}),
+    ...(step.resultRevision ? { resultRevision: step.resultRevision } : {}),
+    ...(step.resultDigest ? { resultDigest: step.resultDigest } : {}),
+    gateReceipts: step.gateReceipts,
+    ...(step.frozenArtifacts ? { frozenArtifacts: step.frozenArtifacts } : {}),
+  };
+  return { kind: 'step_gate', id: `${job.jobId}:${step.stepId}`, jobId: job.jobId, originSessionId: job.originSessionId,
+    ...(job.caseId ? { caseId: job.caseId } : {}), channel: channelOf(source, job.jobId), title, summary,
+    createdAt: step.updatedAt || job.updatedAt, updatedAt: step.updatedAt || job.updatedAt,
+    canDecide: true, ...(step.resultRevision ? { revision: step.resultRevision } : {}),
+    ...(step.resultDigest ? { digest: step.resultDigest } : {}), stepGate };
+}
+
+/** Pending process requests, reviews this person may decide, proposed handoffs, open locked/check proposals and step gates. */
+export function projectApprovals(source: WorkbenchSource, scope: ApprovalsScope): ScopedApprovalsView;
+export function projectApprovals(source: WorkbenchSource): ApprovalsView;
+export function projectApprovals(source: WorkbenchSource, scope?: ApprovalsScope): ApprovalsView | ScopedApprovalsView {
   const now = source.now ?? Date.now();
-  const items: ApprovalItem[] = [];
+  const items: AnyApprovalItem[] = [];
   for (const request of source.processRequests ?? []) {
     if (!visible(source, request.jobId, scope)) continue;
     const item = processItem(source, request, now);
     if (item) items.push(item);
+  }
+  // A step-level gate is only surfaced on the global approvals queue. Any scoped read (e.g. a case
+  // inbox, whose own projection type carries no `step_gate` kind) stays narrow and reaches the same
+  // steps via the task detail page.
+  if (!scope) {
+    for (const job of Object.values(source.ledger.jobs)) {
+      if (!job.steps?.length) continue;
+      if (!visible(source, job.jobId, scope)) continue;
+      job.steps.forEach((step, index) => {
+        const item = stepGateItem(source, job, step, index);
+        if (item) items.push(item);
+      });
+    }
   }
   for (const review of source.reviews) {
     if (!visible(source, review.jobId, scope)) continue;

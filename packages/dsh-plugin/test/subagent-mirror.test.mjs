@@ -30,9 +30,10 @@ function assertLosslessJson(value, path = '$', ancestors = new Set()) {
   ancestors.delete(value);
 }
 
-function createFakeHost() {
+function createFakeHost(options = {}) {
   const sessions = new Map();
   const persisted = new Map();
+  const deletedSessionIds = [];
 
   function makeSession(id, meta = {}) {
     const events = [];
@@ -48,6 +49,9 @@ function createFakeHost() {
       header,
       events,
       append(type, data) {
+        if (options.failParentCatalog && id === 'parent-session-1' && type === 'subagent/catalog') {
+          throw new Error('catalog write failed');
+        }
         assertLosslessJson(data, `${id}:${type}`);
         const ev = { type, seq: events.length + 1, time: 1700000000000 + events.length + 1, data };
         events.push(ev);
@@ -70,14 +74,18 @@ function createFakeHost() {
     sessions: {
       get: id => sessions.get(id),
       create: (id, { meta }) => makeSession(id, meta),
+      delete: id => { deletedSessionIds.push(id); return sessions.delete(id); },
     },
     sessionPersistence: {
-      async create(header, options) {
-        const record = { header, options, appended: [], flushed: false, closed: false };
+      async create(header, createOpts) {
+        const record = { header, options: createOpts, appended: [], flushed: false, closed: false };
         persisted.set(header.id, record);
         return {
           async append(events) { record.appended.push(...events); },
-          async flush() { record.flushed = true; },
+          async flush() {
+            if (options.hangFlush) return new Promise(() => {});
+            record.flushed = true;
+          },
           async close() { record.closed = true; },
         };
       },
@@ -95,10 +103,10 @@ function createFakeHost() {
     },
   };
 
-  return { ctx, parentAgent, parentSession, sessions, persisted };
+  return { ctx, parentAgent, parentSession, sessions, persisted, deletedSessionIds };
 }
 
-test('AcpSubagentMirror creates DSH subagent child sessions, catalogs them, and persists durable steps', async () => {
+test('AcpSubagentMirror eagerly mirrors invoke_subagent and binds UUID-prefixed child tool events without duplicates', async () => {
   const { ctx, parentAgent, parentSession, sessions, persisted } = createFakeHost();
   const mirror = new AcpSubagentMirror(ctx, parentAgent, 'req-1');
 
@@ -112,6 +120,11 @@ test('AcpSubagentMirror creates DSH subagent child sessions, catalogs them, and 
     },
   });
 
+  // Child session is already created & cataloged immediately on invoke_subagent.
+  const childId = 'acp-sub-inv-1';
+  assert.ok(sessions.get(childId), 'child session should exist immediately on invoke_subagent');
+  assert.equal(parentSession.events.length, 1);
+
   const subUuid = '11111111-2222-4333-8444-555555555555';
 
   // Unprefixed parent tool is not intercepted.
@@ -120,7 +133,7 @@ test('AcpSubagentMirror creates DSH subagent child sessions, catalogs them, and 
     false,
   );
 
-  // Prefixed subagent tool calls are routed into the mirrored child session.
+  // Prefixed subagent tool calls bind to the eagerly created child (no duplicate session).
   assert.equal(
     mirror.handleToolEvent(
       {
@@ -166,16 +179,17 @@ test('AcpSubagentMirror creates DSH subagent child sessions, catalogs them, and 
 
   await mirror.finishAll('completed');
 
-  const childId = `acp-sub-${subUuid}`;
+  // Exactly 2 sessions exist in total: parent + 1 child (no duplicate created for subUuid).
+  assert.equal(sessions.size, 2);
   const child = sessions.get(childId);
-  assert.ok(child, 'child session should be registered in ctx.sessions');
+  assert.ok(child);
   assert.equal(child.header.origin, 'subagent');
   assert.equal(child.header.parentSession, 'parent-session-1');
   assert.equal(child.header.cwd, '/repo/project');
   assert.equal(child.header.agentPreset, 'antigravity-preset');
   assert.equal(child.header.delegationDepth, 1);
 
-  // Parent session received a valid subagent/catalog entry.
+  // Parent session received exactly one valid subagent/catalog entry.
   assert.equal(parentSession.events.length, 1);
   assert.equal(parentSession.events[0].type, 'subagent/catalog');
   assert.deepEqual(parentSession.events[0].data, {
@@ -222,6 +236,100 @@ test('AcpSubagentMirror creates DSH subagent child sessions, catalogs them, and 
   assert.equal(store.appended.length, child.events.length);
   assert.equal(store.flushed, true);
   assert.equal(store.closed, true);
+});
+
+test('AcpSubagentMirror mirrors async invoke_subagent even when zero prefixed child tool events arrive', async () => {
+  const { ctx, parentAgent, parentSession, sessions, persisted } = createFakeHost();
+  const mirror = new AcpSubagentMirror(ctx, parentAgent, 'req-async');
+
+  mirror.noteParentInvoke({
+    toolCallId: 'call_17847140444304689929',
+    title: 'Run invoke_subagent',
+    status: 'completed',
+    rawInput: {
+      Role: 'OpenMotion README Researcher',
+      TypeName: 'research',
+      Prompt: 'Search OpenMotion README via search_web',
+    },
+  });
+
+  await mirror.finishAll('completed');
+
+  const childId = 'acp-sub-call_17847140444304689929';
+  const child = sessions.get(childId);
+  assert.ok(child, 'async subagent should still produce a DSH child session');
+  assert.deepEqual(child.events.map(e => e.type), [
+    'turn/start',
+    'subagent/descriptor',
+    'user/message',
+    'turn/end',
+  ]);
+  assert.equal(parentSession.events.length, 1);
+  assert.equal(parentSession.events[0].data.label, 'OpenMotion README Researcher');
+  const store = persisted.get(childId);
+  assert.ok(store);
+  assert.equal(store.appended.length, 4);
+  assert.equal(store.flushed, true);
+  assert.equal(store.closed, true);
+});
+
+test('AcpSubagentMirror waits for Role/Prompt when an initial invoke_subagent frame lacks rawInput', async () => {
+  const { ctx, parentAgent, parentSession, sessions } = createFakeHost();
+  const mirror = new AcpSubagentMirror(ctx, parentAgent, 'req-late-input');
+
+  // Frame 1: in_progress without rawInput yet — must not lock in generic "ACP Subagent" label.
+  mirror.noteParentInvoke({
+    toolCallId: 'call-late-1',
+    title: 'Run invoke_subagent',
+    status: 'in_progress',
+  });
+  assert.equal(sessions.size, 1, 'must defer child creation until rawInput arrives or call settles');
+
+  // Frame 2: update arrives with Role/Prompt — now creates child with real metadata.
+  mirror.noteParentInvoke({
+    toolCallId: 'call-late-1',
+    title: 'Run invoke_subagent',
+    status: 'in_progress',
+    rawInput: {
+      Role: 'Late Metadata Researcher',
+      TypeName: 'research',
+      Prompt: 'Inspect delayed prompt',
+    },
+  });
+  await mirror.finishAll('completed');
+
+  const child = sessions.get('acp-sub-call-late-1');
+  assert.ok(child);
+  assert.equal(parentSession.events.length, 1);
+  assert.equal(parentSession.events[0].data.label, 'Late Metadata Researcher');
+  assert.equal(child.events[2].type, 'user/message');
+  assert.equal(child.events[2].data.content[0].text, 'Inspect delayed prompt');
+});
+
+test('AcpSubagentMirror bounds finishAll persistence teardown and cleans up orphan handles on catalog failure', async () => {
+  // S1 regression: a hung persistence flush must not stall finishAll past persistenceTimeoutMs.
+  const hung = createFakeHost({ hangFlush: true });
+  const slowMirror = new AcpSubagentMirror(hung.ctx, hung.parentAgent, 'req-slow', { persistenceTimeoutMs: 40 });
+  slowMirror.noteParentInvoke({
+    toolCallId: 'inv-slow',
+    title: 'Run invoke_subagent',
+    rawInput: { Role: 'Slow Worker', TypeName: 'research', Prompt: 'Do work' },
+  });
+  const t0 = Date.now();
+  await slowMirror.finishAll('completed');
+  assert.ok(Date.now() - t0 < 500, 'finishAll must resolve promptly when persistence flush hangs');
+
+  // S2 regression: if catalog registration fails after session creation, close persistence handle and delete session.
+  const broken = createFakeHost({ failParentCatalog: true });
+  const brokenMirror = new AcpSubagentMirror(broken.ctx, broken.parentAgent, 'req-broken');
+  brokenMirror.noteParentInvoke({
+    toolCallId: 'inv-broken',
+    title: 'Run invoke_subagent',
+    rawInput: { Role: 'Broken Worker', TypeName: 'research', Prompt: 'Fail catalog' },
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(broken.deletedSessionIds, ['acp-sub-inv-broken']);
+  assert.equal(broken.persisted.get('acp-sub-inv-broken')?.closed, true);
 });
 
 test('AcpSubagentMirror emits valid aborted/error TurnEndReason and falls back cleanly without host sessions', async () => {

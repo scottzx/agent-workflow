@@ -32,3 +32,11 @@
     - id: oneagents-magpie-quota
       name: '@1agents/acp-service/magpie-quota'
       config: {}
+    # 4th built-in plugin: registers `ctx.pathFence`, the 1A tool path fence, the
+    # 3A `request_directory_access` tool and subagent-lineage inheritance. It
+    # coexists with the official `id: sandbox` by default (zero conflict); to use
+    # the 2A OS sandbox replacement instead, disable `id: sandbox` and switch to
+    # `@1agents/acp-service/path-fence/sandbox`.
+    - id: oneagents-path-fence
+      name: '@1agents/acp-service/path-fence'
+      config: {}
