@@ -284,7 +284,7 @@ export function AcpTaskDetailPanel({
     const openFile = (path: string) => {
         const found = (detail?.artifacts || [])
             .flatMap(result => result.artifacts)
-            .find(item => typeof item === 'object' && (item as ArtifactRef).path === path) as ArtifactRef | undefined;
+            .find(item => item !== null && typeof item === 'object' && (item as ArtifactRef).path === path) as ArtifactRef | undefined;
         if (found) setPreviewing(found);
     };
 
@@ -750,7 +750,7 @@ function TaskOverview({
     const answer = current?.result?.resultSummary;
     return (
         <Fragment>
-            {!!detail.stepOrchestration?.steps?.length && <StepOrchestrationPanel detail={detail} onReload={onReload} />}
+            {!!detail.stepOrchestration?.steps?.length && <StepOrchestrationPanel detail={detail} onReload={onReload} onOpenFile={onOpenFile} />}
             <ProcessRequestPanel
                 jobId={detail.jobId}
                 requests={detail.processRequests?.filter(request => request.status === 'pending')}
