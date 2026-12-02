@@ -14,6 +14,8 @@ export function createWorkbench(options, loginToken) {
     if (!routed) return;
     const route = routed.route;
     // Standalone headless has no parent DSH GUI to receive open-session events.
+    if (route === '/workbench/dsh/sessions') return json(res, 200, { available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] });
+    if (/^\/workbench\/dsh\/sessions\/[^/]+$/.test(route)) return json(res, 200, { available: false, reason: 'headless_runtime', task: null });
     if (/^\/workbench\/dsh\/tasks\/[^/]+$/.test(route)) return json(res, 200, { available: false, reason: 'headless_runtime' });
     if (!gateway) return json(res, 503, { error: 'workbench_not_configured', message: '请配置 workbench.url 连接任务网关。' });
     if (req.method === 'POST' && /^\/workbench\/tasks\/[^/]+\/process-requests$/.test(route)) return json(res, 403, { error: 'browser_action_required' });

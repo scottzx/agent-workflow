@@ -737,7 +737,7 @@ test('delete is refused unless allowDelete is set, and a deleted session is neve
 test('a host store with a deleted target rejects a later message without preparing a session', async t => {
   const backend = new DeletingBackend();
   const f = await fixture(t, backend);
-  const gateway = f.gateway({ ...f.config, sessionLifecycle: { allowDelete: true } });
+  const gateway = f.gateway({ ...f.config, storageBackend: 'json', sessionLifecycle: { allowDelete: true } });
   const task = await gateway.invoke('remote_agent_spawn', { ...spawn, originSessionId: 'parent-host-deleted', agentPreset: 'oneagents-acp-codex' }) as Record<string, unknown>;
   await until(async () => backend.runs.length, value => value === 1);
   backend.runs[0]!.finish({ outcome: 'completed', text: 'done' });
@@ -749,7 +749,7 @@ test('a host store with a deleted target rejects a later message without prepari
   const saved = JSON.parse(readFileSync(state, 'utf8'));
   for (const job of saved.jobs) { delete job.sessionState; delete job.closeReason; }
   writeFileSync(state, JSON.stringify(saved));
-  const fresh = f.gateway();
+  const fresh = f.gateway({ ...f.config, storageBackend: 'json' });
   const follow = await fresh.invoke('remote_agent_message', { remote: 'wsl', originSessionId: 'parent-host-deleted', taskId: task.taskId, prompt: 'continue' }) as Record<string, unknown>;
   await until(() => fresh.invoke('remote_agent_get', { remote: 'wsl', originSessionId: 'parent-host-deleted', taskId: follow.taskId }) as Promise<Record<string, unknown>>, value => value.state === 'TASK_STATE_FAILED');
   assert.equal(backend.runs.length, 1);

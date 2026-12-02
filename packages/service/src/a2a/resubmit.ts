@@ -58,6 +58,16 @@ export function a2aTaskSession(deps: Pick<Deps, 'store'>, taskId: string): strin
   return deps.store.sessionOfTask(taskId, hostContext());
 }
 
+/** All local DSH sessions that ran A2A tasks on this host, plus those with an active turn (single pass). */
+export function a2aListSessions(deps: Pick<Deps, 'store' | 'executor'>): { sessionIds: string[]; runningSessionIds: string[] } {
+  const { sessionIds, latestTaskBySession } = deps.store.listSessionsWithLatestTask(hostContext());
+  const runningSessionIds: string[] = [];
+  for (const [sessionId, taskId] of latestTaskBySession.entries()) {
+    if (deps.executor.isRunning(taskId)) runningSessionIds.push(sessionId);
+  }
+  return { sessionIds, runningSessionIds };
+}
+
 export async function resubmitA2ASession(deps: Deps, input: { sessionId: string; summary: string }): Promise<A2AResubmission> {
   const summary = input.summary.trim();
   if (!summary || Buffer.byteLength(summary) > SUMMARY_LIMIT) throw new A2AResubmitError('INVALID_SUMMARY', 'summary must be non-empty text of at most 64 KiB');

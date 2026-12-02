@@ -4,7 +4,9 @@ import { createA2AServer, type A2AServerOptions } from '@1agents/acp-service/a2a
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-host-webserver';
 import type { DiagnosticLog } from './diagnostics.js';
-import { DshA2ABackend, type SessionControl } from './a2a-executor.js';
+import { DshA2ABackend, type DshA2APathFenceOptions, type SessionControl } from './a2a-executor.js';
+
+export type { DshA2APathFenceOptions } from './a2a-executor.js';
 
 /** Optional host configuration; omitted configuration leaves A2A disabled. */
 export interface DshA2AOptions extends Omit<A2AServerOptions, 'backend' | 'token' | 'stateDirectory' | 'publicUrl'> {
@@ -24,10 +26,16 @@ export interface DshA2AOptions extends Omit<A2AServerOptions, 'backend' | 'token
   workbenchConfigFile?: string;
   /** How sandbox-bypass / privilege-escalation approvals are answered: `workbench` (default, only a person may approve) or `native` (DSH's own prompt). */
   bypassApprovalMode?: 'workbench' | 'native';
+  /**
+   * Strict path fence applied to every A2A session by this host. The service is
+   * reached from `ctx.pathFence`, so `@1agents/dsh-path-fence` stays optional and
+   * is never imported by the embedded `@1agents/acp-service` build.
+   */
+  pathFence?: DshA2APathFenceOptions;
 }
 
 /** In-process takeover controls of the mounted host; absent while A2A is disabled or closed. */
-export type A2AHostControls = Pick<Awaited<ReturnType<typeof createA2AServer>>, 'sessionTask' | 'taskSession' | 'resubmit'>;
+export type A2AHostControls = Pick<Awaited<ReturnType<typeof createA2AServer>>, 'sessionTask' | 'taskSession' | 'listSessions' | 'resubmit'>;
 
 /** Live reference shared via Cordis so `/workbench/ui` can resolve in-process A2A sessions. */
 export interface A2AHostRef {
@@ -79,8 +87,8 @@ export async function mountDshA2A(ctx: Context, options: DshA2AOptions, stateDir
   if (!token) throw new Error('Set DSH_A2A_TOKEN, a2a.token, or a2a.tokenFile before enabling DSH A2A');
   let close = async () => {};
   const start = async () => {
-    const { workbench: _workbench, workbenchConfigFile: _workbenchConfigFile, tokenFile: _tokenFile, bypassApprovalMode: _bypassApprovalMode, ...serverOptions } = options;
-    const server = await createA2AServer({ ...serverOptions, token, backend: new DshA2ABackend(ctx, diagnostics, sessions),
+    const { workbench: _workbench, workbenchConfigFile: _workbenchConfigFile, tokenFile: _tokenFile, bypassApprovalMode: _bypassApprovalMode, pathFence, ...serverOptions } = options;
+    const server = await createA2AServer({ ...serverOptions, token, backend: new DshA2ABackend(ctx, diagnostics, sessions, pathFence),
       stateDirectory: options.stateDirectory ?? stateDirectory,
       publicUrl: options.publicUrl ?? `http://127.0.0.1:${ctx.webServer.port}`,
       storage: { onConflict: 'readonly' } });
@@ -109,7 +117,7 @@ export async function mountDshA2A(ctx: Context, options: DshA2AOptions, stateDir
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/status`, handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/delete`, handler: server.handler }));
       routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/artifacts/content`, handler: server.handler }));
-      expose?.({ sessionTask: server.sessionTask, taskSession: server.taskSession, resubmit: server.resubmit });
+      expose?.({ sessionTask: server.sessionTask, taskSession: server.taskSession, listSessions: server.listSessions, resubmit: server.resubmit });
     } catch (error) {
       failures.push(error);
     }

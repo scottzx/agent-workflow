@@ -94,6 +94,7 @@ async function fixture(t: TestContext) {
   host = await createA2AServer({ backend, capacity: testCapacity(root), publicUrl: remoteUrl, stateDirectory: join(root, 'remote'), token: 'synthetic-remote-token', defaultAgentPreset: 'coding' });
   const config: GatewayConfig = {
     stateDirectory: join(root, 'gateway'), port: 0,
+    storageBackend: 'json',
     remotes: { remote: { url: remoteUrl, token: 'synthetic-remote-token' } },
     sessionHosts: {
       dsh: { kind: 'dsh', url: dshUrl, headers: { Authorization: 'Bearer synthetic-dsh-token' }, timeoutMs: 1000 },

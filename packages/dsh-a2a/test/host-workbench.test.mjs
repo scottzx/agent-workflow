@@ -153,6 +153,67 @@ test('host workbench resolves in-process A2A sessions when hostControls is activ
   assert.deepEqual(await foreign.json(), { available: false, reason: 'not_on_this_host' });
 });
 
+test('host workbench serves /dsh/sessions and /dsh/sessions/:sessionId with owner admission', async t => {
+  const controls = {
+    listSessions: () => ({ sessionIds: ['session-live-1', 'session-done-2'], runningSessionIds: ['session-live-1'] }),
+    sessionTask: sid => (sid === 'session-live-1'
+      ? { taskId: 'task-live', contextId: 'ctx-1', jobId: 'job-1', state: 'TASK_STATE_WORKING', running: true, resubmittable: false }
+      : undefined),
+  };
+  const handler = createHostWorkbench({
+    workbench: { url: 'http://127.0.0.1:1' },
+    hostControls: () => controls,
+  });
+  const origin = await listen(t, handler);
+
+  const list = await fetch(`${origin}${WORKBENCH_UI_PATH}/api/dsh/sessions`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(list.status, 200);
+  assert.deepEqual(await list.json(), {
+    available: true,
+    sessionIds: ['session-live-1', 'session-done-2'],
+    runningSessionIds: ['session-live-1'],
+  });
+
+  const known = await fetch(`${origin}${WORKBENCH_UI_PATH}/api/dsh/sessions/session-live-1`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(known.status, 200);
+  assert.deepEqual(await known.json(), {
+    available: true,
+    sessionId: 'session-live-1',
+    task: { taskId: 'task-live', jobId: 'job-1', state: 'TASK_STATE_WORKING', running: true, resubmittable: false },
+  });
+
+  const ordinary = await fetch(`${origin}${WORKBENCH_UI_PATH}/api/dsh/sessions/ordinary-session`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(ordinary.status, 200);
+  assert.deepEqual(await ordinary.json(), { available: true, sessionId: 'ordinary-session', task: null });
+
+  const badEncoding = await fetch(`${origin}${WORKBENCH_UI_PATH}/api/dsh/sessions/%E0%A4%A`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(badEncoding.status, 400);
+
+  const wrongMethod = await fetch(`${origin}${WORKBENCH_UI_PATH}/api/dsh/sessions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' }, body: '{}',
+  });
+  assert.equal(wrongMethod.status, 405);
+
+  const headlessOrigin = await listen(t, createHostWorkbench({ workbench: { url: 'http://127.0.0.1:1' } }));
+  const headless = await fetch(`${headlessOrigin}${WORKBENCH_UI_PATH}/api/dsh/sessions`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(headless.status, 200);
+  assert.deepEqual(await headless.json(), { available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] });
+
+  const closingOrigin = await listen(t, createHostWorkbench({
+    workbench: { url: 'http://127.0.0.1:1' },
+    hostControls: () => ({
+      listSessions: () => { throw new Error('A2A store is closed'); },
+      sessionTask: () => { throw new Error('A2A store is closed'); },
+    }),
+  }));
+  const closingList = await fetch(`${closingOrigin}${WORKBENCH_UI_PATH}/api/dsh/sessions`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(closingList.status, 200);
+  assert.deepEqual(await closingList.json(), { available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] });
+  const closingOne = await fetch(`${closingOrigin}${WORKBENCH_UI_PATH}/api/dsh/sessions/session-live-1`, { headers: { 'sec-fetch-site': 'same-origin' } });
+  assert.equal(closingOne.status, 200);
+  assert.deepEqual(await closingOne.json(), { available: false, reason: 'headless_runtime', task: null });
+});
+
 test('host workbench refuses process requests from the page and reports a missing gateway', async t => {
   const { origin: gatewayOrigin, seen } = await gateway(t);
   const configured = createHostWorkbench({ workbench: { url: gatewayOrigin, token: 'private' } });

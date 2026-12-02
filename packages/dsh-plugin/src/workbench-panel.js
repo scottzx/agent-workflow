@@ -7,6 +7,8 @@
  * that component row is disabled.
  */
 import { createElement as h, useEffect, useRef, useState } from 'react';
+import { createA2ASidebarVisibility } from './a2a-sidebar-visibility.js';
+import { mountA2ASubagentHeader } from './a2a-subagent-ui.js';
 
 export const WORKBENCH_PANEL = 'oneagents-a2a-workbench';
 
@@ -104,6 +106,7 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   let pollController;
   let listening = false;
   let disposers = [];
+  const visibility = createA2ASidebarVisibility(ctx);
 
   const onApprovalsMessage = event => {
     if (event.origin !== location.origin) return;
@@ -160,13 +163,15 @@ export function registerWorkbenchPanel(ctx, options = {}) {
 
   const mount = () => {
     if (disposed || disposers.length > 0) return;
+    visibility.start();
     startApprovals();
     const disposeMain = ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: WORKBENCH_PANEL }, WorkbenchPanel));
     const disposeSidebar = ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
       { name: 'sidebar.panellist', id: WORKBENCH_PANEL, order: 20, label: () => t('workbench') },
       WorkbenchIcon,
     ));
-    disposers = [disposeMain, disposeSidebar];
+    const disposeSubagentHeader = mountA2ASubagentHeader(ctx, visibility, { workbenchPanelId: WORKBENCH_PANEL });
+    disposers = [() => visibility.stop(), disposeMain, disposeSidebar, disposeSubagentHeader];
   };
 
   const clearRetry = () => {
@@ -206,6 +211,7 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     clearRetry();
     controller?.abort();
     unmount();
+    visibility.dispose();
   });
   probe(0);
 }
