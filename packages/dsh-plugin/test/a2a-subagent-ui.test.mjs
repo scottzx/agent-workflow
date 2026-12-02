@@ -290,7 +290,7 @@ test('a2a sidebar visibility ignores stale out-of-order refresh responses', asyn
   await second;
   assert.equal(visibility.getSnapshot().tasks.map(t => t.jobId).join(','), 'j-new');
 
-  // Resolve slow first response AFTER second already finished -> must be discarded.
+  // Resolve slow first response AFTER second already finished -> must be discarded and loading must settle to false.
   resolveFirst({
     ok: true,
     status: 200,
@@ -299,6 +299,13 @@ test('a2a sidebar visibility ignores stale out-of-order refresh responses', asyn
   await flush();
   await flush();
   assert.equal(visibility.getSnapshot().tasks.map(t => t.jobId).join(','), 'j-new', 'stale response must not overwrite newer task list');
+  assert.equal(visibility.getSnapshot().loading, false, 'loading must not stay stuck true after stale/aborted refresh');
+
+  // Verify noteLocalSession parent mapping survives subsequent refresh() with different tasks.
+  visibility.noteLocalSession('s-old', 'discovered-parent');
+  assert.equal(visibility.getSnapshot().parentBySessionId.get('s-old'), 'discovered-parent');
+  await visibility.refresh();
+  assert.equal(visibility.getSnapshot().parentBySessionId.get('s-old'), 'discovered-parent', 'locally-noted parent persists across polls');
   visibility.dispose();
 });
 
@@ -545,23 +552,58 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
   assert.equal(lineageReg.options.locale, 'subagent', 'preserves native locale for delegation');
   assert.equal(lineageReg.options.inject, nativeLineageEntry.inject, 'preserves native inject for delegation');
 
-  // 2. Left sidebar quick toggle button renders hidden count badge (3) and toggles sidebar visibility cleanly.
+  // 2. Left sidebar quick toggle button renders hidden count badge (3), does NOT register an empty main panel,
+  // and intercepts capture clicks on its host `<button>` (including if DSH recreates the `<button>` node).
+  assert.equal(slots.has('main:oneagents-a2a-sidebar-toggle'), false, 'must not register an empty main panel for the toggle button');
   const SidebarToggleComp = slots.get('sidebar.panellist:oneagents-a2a-sidebar-toggle').component;
   let sidebarTree = hooks.render(SidebarToggleComp, { size: 18 }, 'sidebar');
   assert.equal(sidebarTree.props['data-a2a-sidebar-state'], 'hidden');
   assert.equal(textOf(findNodes(sidebarTree, n => n.props?.['data-a2a-hidden-badge'] !== undefined)[0]), '3');
 
-  // Click standalone sidebar toggle -> expands A2A sessions in sidebar without switching main panel.
-  sidebarTree.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  // Simulate mounting inside a real DSH sidebar `<button>` via ref callback -> capture click toggles without switching panel.
+  const makeFakeButton = () => {
+    const attrs = new Map();
+    const captureListeners = new Set();
+    return {
+      attrs,
+      captureListeners,
+      setAttribute: (k, v) => attrs.set(k, v),
+      addEventListener: (type, fn, capture) => { if (type === 'click' && capture) captureListeners.add(fn); },
+      removeEventListener: (type, fn, capture) => { if (type === 'click' && capture) captureListeners.delete(fn); },
+      fireClick() {
+        let stopped = false;
+        let prevented = false;
+        const ev = {
+          preventDefault() { prevented = true; },
+          stopPropagation() { stopped = true; },
+          stopImmediatePropagation() { stopped = true; },
+        };
+        for (const fn of [...captureListeners]) fn(ev);
+        return { stopped, prevented };
+      },
+    };
+  };
+  const btn1 = makeFakeButton();
+  sidebarTree.props.ref({ closest: sel => (sel === 'button' ? btn1 : null) });
+  assert.equal(btn1.attrs.get('aria-pressed'), 'true');
+  const clickRes = btn1.fireClick();
+  assert.equal(clickRes.stopped, true);
+  assert.equal(clickRes.prevented, true);
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined);
   assert.equal(selectedPanels.length, 0, 'toggling sidebar button must not switch main panel');
+
+  // If DSH recreates the `<button>` DOM node, ref callback detaches old listener and attaches to the new button.
   sidebarTree = hooks.render(SidebarToggleComp, { size: 18 }, 'sidebar');
   assert.equal(sidebarTree.props['data-a2a-sidebar-state'], 'shown');
   assert.equal(findNodes(sidebarTree, n => n.props?.['data-a2a-shown-dot'] === 'true').length, 1);
-
-  // Toggle back on.
-  sidebarTree.props.onClick({ preventDefault() {}, stopPropagation() {} });
+  const btn2 = makeFakeButton();
+  sidebarTree.props.ref({ closest: sel => (sel === 'button' ? btn2 : null) });
+  assert.equal(btn1.captureListeners.size, 0, 'old button listener is detached');
+  assert.equal(btn2.captureListeners.size, 1, 'new button listener is attached');
+  btn2.fireClick();
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, 'subagent');
+  sidebarTree.props.ref(null);
+  assert.equal(btn2.captureListeners.size, 0, 'ref(null) detaches button listener cleanly');
 
   // 3. Parent conversation header dropdown lists 3 tasks (1 remote + 2 local from :3466) and jumps directly on local click.
   const HeaderComp = slots.get('conversation.session.header.actions:oneagents-a2a-tasks').component;
@@ -599,8 +641,54 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
   tree = hooks.render(HeaderComp, { sessionId: 'child-local-1' }, 'header');
   assert.equal(tree, null);
 
-  // 4. Native header breadcrumb (`conversation.session.header.lineage`):
+  // 4. Native header breadcrumb (`conversation.session.header.lineage`) driven by faithful
+  // DSH 0.2.2-rc.5 `ConversationSession.tsx` (`deriveAncestry` + crumb loop) simulation:
+  // - Walks `summary.parentId` while `summary.origin === 'subagent'` and parent exists in `byId`.
+  // - Non-subagent ancestor (normal parent) is rendered by DSH as a plain crumb WITHOUT calling lineage.
+  // - Subagent ancestor is rendered via lineage WITH `openTitle`; last crumb is rendered via lineage WITHOUT `openTitle`.
   const LineageComp = lineageReg.component;
+  const simulateDshBreadcrumbs = (targetSessionId, renderKey) => {
+    const state = sessionList.getSnapshot();
+    const ancestry = [];
+    const seen = new Set();
+    let cur = targetSessionId;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const summary = state.byId[cur];
+      if (!summary) break;
+      ancestry.unshift(summary);
+      if (summary.origin === 'subagent' && summary.parentId && state.byId[summary.parentId]) {
+        cur = summary.parentId;
+      } else {
+        break;
+      }
+    }
+    const labels = [];
+    const trees = [];
+    for (let i = 0; i < ancestry.length; i += 1) {
+      const seg = ancestry[i];
+      const isLast = i === ancestry.length - 1;
+      const displayTitle = seg.displayTitle || seg.title || seg.id;
+      if (!isLast && seg.origin !== 'subagent') {
+        // Real DSH renders normal parent as plain host `<button className={css.crumb}>` (never calls lineage slot).
+        labels.push(displayTitle);
+        continue;
+      }
+      const rendered = hooks.render(LineageComp, {
+        lineageSessionId: seg.id,
+        displayTitle,
+        ...(isLast ? {} : { openTitle: () => openedSessions.push(seg.id) }),
+        useSession: sel => sel({ subagent: null }),
+      }, `${renderKey}:${seg.id}`);
+      trees.push(rendered);
+      for (const p of findNodes(rendered, n => n.props?.['data-a2a-breadcrumb-parent'] !== undefined)) {
+        labels.push(textOf(p));
+      }
+      const sw = findNodes(rendered, n => n.props?.['data-a2a-breadcrumb-switcher'] !== undefined)[0];
+      if (sw) labels.push(textOf(sw));
+    }
+    return { ancestry: ancestry.map(a => a.id), labels, trees };
+  };
 
   // 4a. Non-A2A / native subagent delegates straight to DSH's native SubagentHeaderLineage.
   const nativeTree = hooks.render(LineageComp, {
@@ -611,52 +699,44 @@ test('unified client mounts left-sidebar toggle, native header breadcrumb switch
   assert.equal(findNodes(nativeTree, n => n.props?.['data-native-lineage'] === 'native-only-1').length, 1);
   assert.deepEqual(nativeLineageCalls, ['native-only-1']);
 
-  // 4b. A2A child session when DSH did NOT render parent -> renders `Parent / Child ⌄` + nested child count.
-  let crumbTree = hooks.render(LineageComp, {
-    lineageSessionId: 'child-local-1',
-    displayTitle: 'Implement Feature',
-    useSession: sel => sel({ subagent: null }),
-  }, 'lineage-child');
-  const parentLink = findNodes(crumbTree, n => n.props?.['data-a2a-breadcrumb-parent'] === 'parent-1')[0];
-  assert.ok(parentLink, 'breadcrumb renders clickable parent link');
-  assert.equal(textOf(parentLink), 'Main Coordinator');
-  parentLink.props.onClick();
-  assert.deepEqual(openedSessions, ['child-local-1', 'parent-1']);
-
+  // 4b. Hiding ON + 1st-level A2A child: DSH renders normal parent `Main Coordinator` natively,
+  // so plugin MUST NOT duplicate it -> exact crumb sequence is `['Main Coordinator', 'Implement Feature']`.
+  const hiddenFirstLevel = simulateDshBreadcrumbs('child-local-1', 'hidden-l1');
+  assert.deepEqual(hiddenFirstLevel.ancestry, ['parent-1', 'child-local-1']);
+  assert.deepEqual(hiddenFirstLevel.labels, ['Main Coordinator', 'Implement Feature'], 'parent must appear exactly once, never duplicated');
   // Nested child count pill appears beside breadcrumb because child-local-1 dispatched grandchild-1.
-  assert.equal(findNodes(crumbTree, n => n.props?.['data-a2a-tasks-trigger'] !== undefined).length, 1);
+  assert.equal(findNodes(hiddenFirstLevel.trees[0], n => n.props?.['data-a2a-tasks-trigger'] !== undefined).length, 1);
 
   // Clicking breadcrumb switcher opens sibling dropdown with current marked `aria-current="page"`, clicking sibling jumps!
-  const switcher = findNodes(crumbTree, n => n.props?.['data-a2a-breadcrumb-switcher'] === 'child-local-1')[0];
+  const switcher = findNodes(hiddenFirstLevel.trees[0], n => n.props?.['data-a2a-breadcrumb-switcher'] === 'child-local-1')[0];
   assert.ok(switcher, 'breadcrumb renders sibling switcher');
   switcher.props.onClick();
-  crumbTree = hooks.render(LineageComp, {
-    lineageSessionId: 'child-local-1',
-    displayTitle: 'Implement Feature',
-    useSession: sel => sel({ subagent: null }),
-  }, 'lineage-child');
-  const siblingRows = findNodes(crumbTree, n => n.props?.['data-a2a-task-row'] !== undefined);
+  const afterOpen = simulateDshBreadcrumbs('child-local-1', 'hidden-l1');
+  const siblingRows = findNodes(afterOpen.trees[0], n => n.props?.['data-a2a-task-row'] !== undefined);
   assert.equal(siblingRows.length, 3, 'sibling switcher lists all sibling A2A tasks under parent-1');
   const currentRow = siblingRows.find(r => r.props['data-a2a-task-row'] === 'job-local-1');
   assert.equal(currentRow.props['aria-current'], 'page');
   const siblingLocal = siblingRows.find(r => r.props['data-a2a-task-row'] === 'job-local-2');
   await siblingLocal.props.onClick();
-  assert.deepEqual(openedSessions, ['child-local-1', 'parent-1', 'child-local-2']);
+  assert.deepEqual(openedSessions, ['child-local-1', 'child-local-2']);
 
-  // 4c. When DSH ALREADY rendered parent segment (`openTitle` present), child breadcrumb does NOT duplicate parent link.
-  hooks.render(LineageComp, {
-    lineageSessionId: 'parent-1',
-    displayTitle: 'Main Coordinator',
-    openTitle: () => openedSessions.push('parent-via-host'),
-    useSession: sel => sel({ subagent: null }),
-  }, 'lineage-host-parent');
-  crumbTree = hooks.render(LineageComp, {
-    lineageSessionId: 'child-local-1',
-    displayTitle: 'Implement Feature',
-    useSession: sel => sel({ subagent: null }),
-  }, 'lineage-child');
-  assert.equal(findNodes(crumbTree, n => n.props?.['data-a2a-breadcrumb-parent'] !== undefined).length, 0, 'avoids duplicate parent link when DSH already rendered ancestor');
-  assert.equal(findNodes(crumbTree, n => n.props?.['data-a2a-breadcrumb-switcher'] === 'child-local-1').length, 1);
+  // 4c. Hiding ON + 2nd-level nested A2A child (`grandchild-1 -> child-local-1 -> parent-1`):
+  // Exact crumb sequence is `['Main Coordinator', 'Implement Feature', 'Nested Helper']` with zero duplicates.
+  const hiddenNested = simulateDshBreadcrumbs('grandchild-1', 'hidden-l2');
+  assert.deepEqual(hiddenNested.ancestry, ['parent-1', 'child-local-1', 'grandchild-1']);
+  assert.deepEqual(hiddenNested.labels, ['Main Coordinator', 'Implement Feature', 'Nested Helper']);
+
+  // 4d. Hiding OFF + 1st-level A2A child: DSH's `deriveAncestry` does NOT walk non-subagent `child-local-1`,
+  // so plugin renders the clickable `Main Coordinator` parent crumb itself -> still `['Main Coordinator', 'Implement Feature']`!
+  await commands.get('a2a-sessions').ui.onSelect({ id: 'show' });
+  assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined);
+  const shownFirstLevel = simulateDshBreadcrumbs('child-local-1', 'shown-l1');
+  assert.deepEqual(shownFirstLevel.ancestry, ['child-local-1']);
+  assert.deepEqual(shownFirstLevel.labels, ['Main Coordinator', 'Implement Feature']);
+  const parentLink = findNodes(shownFirstLevel.trees[0], n => n.props?.['data-a2a-breadcrumb-parent'] === 'parent-1')[0];
+  assert.ok(parentLink, 'clickable parent crumb renders when hiding is off');
+  parentLink.props.onClick();
+  assert.deepEqual(openedSessions, ['child-local-1', 'child-local-2', 'parent-1']);
 
   hooks.unmount();
   for (const cleanup of cleanups.reverse()) cleanup();

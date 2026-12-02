@@ -342,10 +342,16 @@ function EyeIcon({ size = 18 }) {
   h('circle', { cx: 12, cy: 12, r: 3 }));
 }
 
+const NOOP_USE_SESSION = selector => selector(undefined);
+
 function resolveNativeLineage(ctx) {
   const entries = ctx.slots?.entries?.('conversation.session.header.lineage');
   if (!Array.isArray(entries) && !(entries && typeof entries[Symbol.iterator] === 'function')) return undefined;
-  return [...entries].reverse().find(entry => entry?.options?.id !== A2A_HEADER_LINEAGE_ID);
+  const candidates = [...entries].filter(entry => entry?.options?.id !== A2A_HEADER_LINEAGE_ID);
+  // Prefer DSH's built-in `dsh-client-ui-subagent` lineage entry (`locale === 'subagent'`),
+  // otherwise fall back to the highest-priority (lowest numeric priority) remaining registrant.
+  return candidates.find(entry => entry?.locale === 'subagent' || entry?.options?.locale === 'subagent')
+    ?? candidates.sort((a, b) => (a?.options?.priority ?? 0) - (b?.options?.priority ?? 0))[0];
 }
 
 /**
@@ -364,15 +370,6 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   const disposeLocale = ctx.locale?.register?.('oneagentsA2ASubagent', dictionaries);
   const t = ctx.locale?.bind?.('oneagentsA2ASubagent') ?? (key => dictionaries.zh[key] ?? key);
 
-  // Track which ancestor session IDs DSH's own header has already rendered as breadcrumb segments
-  // (`typeof openTitle === 'function'`), so we never render duplicate parent links.
-  const mountedAncestors = new Map();
-  const ancestorListeners = new Set();
-  const notifyAncestors = () => {
-    for (const listener of [...ancestorListeners]) {
-      try { listener(); } catch { /* Ignore subscriber failures. */ }
-    }
-  };
   let lineageSlotMounted = false;
 
   const openTaskFromUi = async (task, setNotice, closeMenu) => {
@@ -711,13 +708,15 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   /**
    * Native breadcrumb integration (`conversation.session.header.lineage`):
    * - Delegates real native/mirrored DSH subagents directly to DSH's `SubagentHeaderLineage`.
-   * - Renders `Parent / Child ⌄` (and nested child count) for A2A child sessions so clicking
-   *   parent or siblings jumps immediately, matching DSH's native breadcrumb interaction.
+   * - For A2A child sessions, checks whether DSH's own `ConversationSessionHeader.deriveAncestry`
+   *   already derived & rendered the parent crumb (`byId[id].origin === 'subagent' && parentId`
+   *   with `byId[parentId]` present). When DSH already rendered the parent, renders only the
+   *   current segment switcher (`Child ⌄`) so the parent is never duplicated; when hiding is off
+   *   (or parent is absent from `byId`), renders the full clickable `Parent / Child ⌄` trail.
    */
   function A2AHeaderLineage(props) {
     const { lineageSessionId, displayTitle, openTitle } = props;
     const [vis, setVis] = useState(() => visibility.getSnapshot());
-    const [, setAncestorTick] = useState(0);
     const mountedRef = useRef(true);
 
     useEffect(() => {
@@ -726,37 +725,17 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
       const unsubVis = visibility.subscribe(next => {
         if (mountedRef.current) setVis(next);
       });
-      const onAncestor = () => {
-        if (mountedRef.current) setAncestorTick(n => n + 1);
-      };
-      ancestorListeners.add(onAncestor);
       return () => {
         mountedRef.current = false;
         unsubVis();
-        ancestorListeners.delete(onAncestor);
       };
     }, []);
 
-    // Track ancestor segments already rendered by DSH's conversation header so we never duplicate them.
-    const isRenderedAncestor = typeof openTitle === 'function' && typeof lineageSessionId === 'string' && Boolean(lineageSessionId);
-    useEffect(() => {
-      if (!isRenderedAncestor) return;
-      mountedAncestors.set(lineageSessionId, (mountedAncestors.get(lineageSessionId) ?? 0) + 1);
-      notifyAncestors();
-      return () => {
-        const nextCount = (mountedAncestors.get(lineageSessionId) ?? 1) - 1;
-        if (nextCount <= 0) mountedAncestors.delete(lineageSessionId);
-        else mountedAncestors.set(lineageSessionId, nextCount);
-        notifyAncestors();
-      };
-    }, [isRenderedAncestor, lineageSessionId]);
-
     useFallbackParentDiscovery(lineageSessionId, vis);
 
+    const readSession = typeof props.useSession === 'function' ? props.useSession : NOOP_USE_SESSION;
+    const isNativeSubagent = Boolean(readSession(session => session?.subagent !== null && session?.subagent !== undefined));
     const parentId = typeof lineageSessionId === 'string' ? vis.parentBySessionId.get(lineageSessionId) : undefined;
-    const isNativeSubagent = typeof props.useSession === 'function'
-      ? Boolean(props.useSession(session => session?.subagent !== null && session?.subagent !== undefined))
-      : false;
 
     if (!parentId || isNativeSubagent) {
       const native = resolveNativeLineage(ctx);
@@ -767,8 +746,19 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     const ownChildren = openTitle === undefined
       ? vis.tasks.filter(item => item?.originSessionId === lineageSessionId)
       : [];
-    const hostRenderedParent = (mountedAncestors.get(parentId) ?? 0) > 0;
-    const ancestors = hostRenderedParent || typeof openTitle === 'function'
+
+    // Mirror DSH 0.2.2-rc.5 `ConversationSession.tsx` (`deriveAncestry`):
+    // DSH walks `summary.parentId` while `summary.origin === 'subagent'` and the parent exists in `byId`,
+    // rendering a normal parent as a plain crumb button without invoking this lineage slot for it.
+    const projectedById = ctx.sessions?.list?.getSnapshot?.()?.byId;
+    const selfSummary = projectedById?.[lineageSessionId];
+    const hostDerivedParent = Boolean(
+      selfSummary?.origin === 'subagent'
+      && selfSummary.parentId === parentId
+      && projectedById?.[parentId],
+    );
+
+    const ancestors = hostDerivedParent || typeof openTitle === 'function'
       ? []
       : resolveAncestorChain(lineageSessionId, vis.parentBySessionId);
     const currentTask = vis.taskBySessionId.get(lineageSessionId);
@@ -829,6 +819,8 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   function A2ASidebarToggleIcon({ size = 18 } = {}) {
     const [vis, setVis] = useState(() => visibility.getSnapshot());
     const iconRef = useRef(null);
+    const hostButtonRef = useRef(null);
+    const clickHandlerRef = useRef(null);
 
     useEffect(() => {
       setVis(visibility.getSnapshot());
@@ -843,27 +835,55 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
         ? formatCopy(t, 'sidebarToggleShownTitle', { count: vis.localSessionCount })
         : t('sidebarToggleShownEmptyTitle'));
 
+    const stateRef = useRef({ enabled: vis.enabled, tooltip });
+    stateRef.current = { enabled: vis.enabled, tooltip };
+
+    const syncHostButton = button => {
+      if (!button) return;
+      button.setAttribute?.('aria-pressed', stateRef.current.enabled ? 'true' : 'false');
+      button.setAttribute?.('title', stateRef.current.tooltip);
+    };
+
+    const detachHostButton = () => {
+      if (hostButtonRef.current && clickHandlerRef.current) {
+        hostButtonRef.current.removeEventListener?.('click', clickHandlerRef.current, true);
+      }
+      hostButtonRef.current = null;
+      clickHandlerRef.current = null;
+    };
+
+    const attachIconNode = node => {
+      iconRef.current = node;
+      const nextButton = node?.closest?.('button') ?? null;
+      if (nextButton === hostButtonRef.current) {
+        syncHostButton(nextButton);
+        return;
+      }
+      detachHostButton();
+      if (nextButton && typeof nextButton.addEventListener === 'function') {
+        const onHostClick = event => {
+          event.preventDefault?.();
+          event.stopPropagation?.();
+          event.stopImmediatePropagation?.();
+          visibility.toggle();
+        };
+        nextButton.addEventListener('click', onHostClick, true);
+        hostButtonRef.current = nextButton;
+        clickHandlerRef.current = onHostClick;
+        syncHostButton(nextButton);
+      }
+    };
+
     useEffect(() => {
-      const hostButton = iconRef.current?.closest?.('button');
-      if (!hostButton || typeof hostButton.addEventListener !== 'function') return;
-      hostButton.setAttribute('aria-pressed', vis.enabled ? 'true' : 'false');
-      hostButton.setAttribute('title', tooltip);
-      const onHostClick = event => {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        event.stopImmediatePropagation?.();
-        visibility.toggle();
-      };
-      hostButton.addEventListener('click', onHostClick, true);
-      return () => {
-        hostButton.removeEventListener('click', onHostClick, true);
-      };
+      syncHostButton(hostButtonRef.current);
     }, [vis.enabled, tooltip]);
+
+    useEffect(() => detachHostButton, []);
 
     const badge = vis.enabled && vis.hiddenCount > 0 ? badgeLabel(vis.hiddenCount) : '';
 
     return h('span', {
-      ref: iconRef,
+      ref: attachIconNode,
       className: 'oneagents-a2a-sidebar-toggle-icon',
       title: tooltip,
       'data-a2a-sidebar-rail-toggle': '',
@@ -897,25 +917,6 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
           },
         })
         : null);
-  }
-
-  /** Safety fallback if `selectPanel(A2A_SIDEBAR_TOGGLE_ID)` is ever triggered programmatically. */
-  function A2ASidebarTogglePanelFallback() {
-    useEffect(() => {
-      visibility.toggle();
-      const layout = ctx.get?.('layout') ?? ctx.layout;
-      const entries = ctx.slots?.entries?.('sidebar.panellist');
-      const list = Array.isArray(entries) || (entries && typeof entries[Symbol.iterator] === 'function')
-        ? [...entries]
-        : [];
-      const primaryPanelId = list
-        .map(entry => entry?.options?.id)
-        .find(id => typeof id === 'string' && id && id !== A2A_SIDEBAR_TOGGLE_ID && id !== workbenchPanelId);
-      if (primaryPanelId && typeof layout?.selectPanel === 'function') {
-        try { layout.selectPanel(primaryPanelId); } catch { /* Ignore fallback switch errors. */ }
-      }
-    }, []);
-    return null;
   }
 
   const disposers = [];
@@ -953,12 +954,6 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   ));
   if (typeof disposeSidebarToggle === 'function') disposers.push(disposeSidebarToggle);
 
-  const disposeMainToggleFallback = ctx.slots?.inject?.('main', () => ctx.slots.register(
-    { name: 'main', key: A2A_SIDEBAR_TOGGLE_ID },
-    A2ASidebarTogglePanelFallback,
-  ));
-  if (typeof disposeMainToggleFallback === 'function') disposers.push(disposeMainToggleFallback);
-
   if (typeof ctx.commandUi?.register === 'function') {
     const disposeCommand = ctx.commandUi.register({
       name: A2A_SIDEBAR_COMMAND_NAME,
@@ -993,8 +988,6 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   }
 
   return () => {
-    mountedAncestors.clear();
-    ancestorListeners.clear();
     for (const dispose of disposers.splice(0).reverse()) {
       try { dispose?.(); } catch { /* Ignore teardown errors. */ }
     }

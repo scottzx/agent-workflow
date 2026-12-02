@@ -52,6 +52,10 @@ function tasksSignature(tasks) {
     task.originSessionId ?? '',
     task.backendSessionId ?? '',
     task.backendTaskId ?? '',
+    task.parentJobRef?.jobId ?? '',
+    task.execution?.roleId ?? '',
+    task.execution?.targetName ?? '',
+    task.execution?.serviceInfo?.connectionAlias ?? '',
     task.title ?? '',
     task.displayStatus ?? '',
     task.executionStatus ?? '',
@@ -92,6 +96,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   let runningSessionIds = new Set();
   let tasks = [];
   let lastTasksSig = '';
+  let notedParents = new Map();
   let parentBySessionId = new Map();
   let taskBySessionId = new Map();
   let available = false;
@@ -202,7 +207,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   const rebuildDerivedSets = () => {
     const nextSessionIds = new Set(dshSessionIds);
     const nextRunningIds = new Set(dshRunningIds);
-    const nextParents = new Map();
+    const nextParents = new Map(notedParents);
     const nextTasksBySession = new Map();
     const bestTsBySession = new Map();
 
@@ -398,15 +403,15 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       if (changed) {
         listProjectionChanged = rebuildDerivedSets();
       }
-      loading = false;
       if (listProjectionChanged) {
+        loading = false;
         notifyAll(true);
-      } else {
-        emitUi();
       }
       reschedulePoll();
     } catch {
-      if (!disposed && seq === refreshSeq) {
+      /* Network / abort failures leave current known set intact. */
+    } finally {
+      if (!disposed && seq === refreshSeq && loading) {
         loading = false;
         emitUi();
       }
@@ -439,6 +444,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     }
     pollController?.abort();
     pollController = undefined;
+    loading = false;
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', onVisible);
     }
@@ -470,10 +476,16 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       sessionIds.add(sessionId);
       changed = true;
     }
-    if (typeof originSessionId === 'string' && originSessionId && originSessionId !== sessionId && parentBySessionId.get(sessionId) !== originSessionId) {
-      parentBySessionId = new Map(parentBySessionId);
-      parentBySessionId.set(sessionId, originSessionId);
-      changed = true;
+    if (typeof originSessionId === 'string' && originSessionId && originSessionId !== sessionId) {
+      if (notedParents.get(sessionId) !== originSessionId) {
+        notedParents = new Map(notedParents);
+        notedParents.set(sessionId, originSessionId);
+      }
+      if (parentBySessionId.get(sessionId) !== originSessionId) {
+        parentBySessionId = new Map(parentBySessionId);
+        parentBySessionId.set(sessionId, originSessionId);
+        changed = true;
+      }
     }
     if (changed) notifyAll(true);
   };
@@ -492,7 +504,10 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   const getSessionTitle = sessionId => {
     if (typeof sessionId !== 'string' || !sessionId) return '';
     const raw = readRawSnapshot();
-    const rawTitle = raw?.byId?.[sessionId]?.title;
+    const summary = raw?.byId?.[sessionId];
+    const displayTitle = summary?.displayTitle;
+    if (typeof displayTitle === 'string' && displayTitle.trim()) return displayTitle.trim();
+    const rawTitle = summary?.title;
     if (typeof rawTitle === 'string' && rawTitle.trim()) return rawTitle.trim();
     const taskTitle = taskBySessionId.get(sessionId)?.title;
     if (typeof taskTitle === 'string' && taskTitle.trim()) return taskTitle.trim();
