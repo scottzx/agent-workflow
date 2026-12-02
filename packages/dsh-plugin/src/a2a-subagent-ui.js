@@ -1,24 +1,29 @@
 /**
- * Parent-session header dropdown for A2A dispatched tasks, styled after DSH's
- * native subagent catalog while leaving A2A execution on ordinary DSH sessions.
+ * Native-aligned A2A subagent UI inside DSH:
+ * 1. Parent-session header count pill + dropdown (`conversation.session.header.actions`)
+ * 2. Child-session native breadcrumb & sibling switcher (`conversation.session.header.lineage`)
+ * 3. Left-sidebar quick toggle button (`sidebar.panellist`) + `/a2a-sessions` command palette entry
+ *
+ * Leaves A2A execution on ordinary DSH sessions while borrowing DSH's native subagent navigation UX.
  */
 import { createElement as h, useEffect, useRef, useState } from 'react';
-import { classifyTaskStatus, orderOriginTasks } from './a2a-subagent-model.js';
+import { classifyTaskStatus, orderOriginTasks, resolveAncestorChain } from './a2a-subagent-model.js';
 
-export { classifyTaskStatus, orderOriginTasks };
+export { classifyTaskStatus, orderOriginTasks, resolveAncestorChain };
 export const A2A_HEADER_ACTION_ID = 'oneagents-a2a-tasks';
+export const A2A_HEADER_LINEAGE_ID = 'oneagents-a2a-lineage';
+export const A2A_SIDEBAR_TOGGLE_ID = 'oneagents-a2a-sidebar-toggle';
 export const A2A_SIDEBAR_COMMAND_NAME = 'a2a-sessions';
 const DEFAULT_WORKBENCH_PANEL = 'oneagents-a2a-workbench';
 
 const STYLE_ID = 'oneagents-a2a-subagent-ui-style';
-const ACTIVE_POLL_MS = 6_000;
-const IDLE_POLL_MS = 20_000;
 
 const dictionaries = {
   zh: {
     triggerLabel: 'A2A 子任务',
     triggerTitle: '当前会话派发的 A2A 任务',
     panelTitle: 'A2A 子任务',
+    siblingsTitle: '同级 A2A 子任务',
     refresh: '刷新',
     empty: '当前会话尚未派发 A2A 任务',
     runningSummary: '{count} 运行中',
@@ -37,9 +42,15 @@ const dictionaries = {
     openError: '无法打开该任务对应的会话。',
     backToParent: '返回父会话',
     backToParentTitle: '切换回派发该 A2A 任务的父会话',
+    switcherAria: '切换同级 A2A 子任务，当前 {title}',
     hideSidebarLabel: '左侧边栏隐藏 A2A 会话',
     hiddenCount: '已隐藏 {count}',
     shownState: '已显示',
+    sidebarToggleLabel: 'A2A 子会话',
+    sidebarToggleHiddenTitle: '左侧边栏已收起 A2A 会话（已隐藏 {count} 个）— 点击展开显示',
+    sidebarToggleHiddenEmptyTitle: '左侧边栏已开启隐藏 A2A 会话 — 点击展开显示',
+    sidebarToggleShownTitle: '左侧边栏正在显示 A2A 会话（共 {count} 个）— 点击收起隐藏',
+    sidebarToggleShownEmptyTitle: '左侧边栏正在显示 A2A 会话 — 点击收起隐藏',
     commandLabel: 'A2A 侧边栏显示',
     commandDesc: '切换是否在左侧边栏隐藏本机 A2A 子会话',
     commandHide: '隐藏左侧边栏中的 A2A 会话',
@@ -55,6 +66,7 @@ const dictionaries = {
     triggerLabel: 'A2A Tasks',
     triggerTitle: 'A2A tasks dispatched from this session',
     panelTitle: 'A2A Tasks',
+    siblingsTitle: 'Sibling A2A Tasks',
     refresh: 'Refresh',
     empty: 'No A2A tasks dispatched from this session',
     runningSummary: '{count} running',
@@ -73,9 +85,15 @@ const dictionaries = {
     openError: 'Could not open the session for this task.',
     backToParent: 'Parent',
     backToParentTitle: 'Return to the parent session that dispatched this A2A task',
+    switcherAria: 'Switch sibling A2A task, current {title}',
     hideSidebarLabel: 'Hide A2A sessions in sidebar',
     hiddenCount: '{count} hidden',
     shownState: 'Shown',
+    sidebarToggleLabel: 'A2A Sessions',
+    sidebarToggleHiddenTitle: 'A2A sessions hidden in sidebar ({count} hidden) — click to expand',
+    sidebarToggleHiddenEmptyTitle: 'Hiding A2A sessions in sidebar — click to show',
+    sidebarToggleShownTitle: 'A2A sessions visible in sidebar ({count} local) — click to collapse',
+    sidebarToggleShownEmptyTitle: 'Showing A2A sessions in sidebar — click to hide',
     commandLabel: 'A2A Sidebar',
     commandDesc: 'Toggle hiding local A2A child sessions from the left sidebar',
     commandHide: 'Hide A2A sessions in left sidebar',
@@ -90,20 +108,23 @@ const dictionaries = {
 };
 
 const STYLES = `
-.oacp-a2a-hdr { position: relative; display: inline-flex; align-items: center; gap: 6px; }
+.oacp-a2a-hdr { position: relative; display: inline-flex; align-items: center; gap: 4px; }
 .oacp-a2a-btn {
-  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px;
-  border-radius: 7px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.24));
-  background: var(--dsw-alias-bg-layer-1, transparent); color: var(--dsw-alias-label-primary, inherit);
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px;
+  border-radius: 6px; border: 1px solid transparent;
+  background: transparent; color: var(--dsw-alias-label-secondary, inherit);
   font-size: 12px; font-weight: 500; line-height: 1; cursor: pointer; white-space: nowrap;
-  transition: background-color .12s ease, border-color .12s ease;
+  transition: background-color .12s ease, border-color .12s ease, color .12s ease;
 }
-.oacp-a2a-btn:hover { background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12)); }
-.oacp-a2a-btn[aria-expanded="true"] { border-color: var(--dsw-alias-state-business-primary, #3b82f6); }
+.oacp-a2a-btn:hover, .oacp-a2a-btn[aria-expanded="true"] {
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.oacp-a2a-btn[aria-expanded="true"] { border-color: var(--dsw-alias-border-l2, rgba(128,128,128,.24)); }
 .oacp-a2a-count {
   display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px;
   padding: 0 4px; border-radius: 999px; font-size: 11px; font-weight: 600;
-  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16)); color: var(--dsw-alias-label-secondary, inherit);
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16)); color: var(--dsw-alias-label-primary, inherit);
 }
 .oacp-a2a-dot { width: 7px; height: 7px; border-radius: 999px; flex: none; display: inline-block; }
 .oacp-a2a-dot-working { background: #3b82f6; box-shadow: 0 0 0 2px rgba(59,130,246,.28); }
@@ -111,6 +132,37 @@ const STYLES = `
 .oacp-a2a-dot-completed { background: #16a34a; }
 .oacp-a2a-dot-failed { background: #ef4444; }
 .oacp-a2a-dot-idle { background: #9ca3af; }
+.oacp-a2a-crumb {
+  display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%;
+  font-size: 13px; line-height: 1.3;
+}
+.oacp-a2a-crumb-parent {
+  display: inline-flex; align-items: center; max-width: 180px; height: 26px; padding: 0 6px;
+  border: 0; border-radius: 6px; background: transparent;
+  color: var(--dsw-alias-label-secondary, rgba(128,128,128,.9));
+  font-size: inherit; font-weight: 500; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  transition: background-color .12s ease, color .12s ease;
+}
+.oacp-a2a-crumb-parent:hover {
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.12));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.oacp-a2a-crumb-sep {
+  color: var(--dsw-alias-label-tertiary, rgba(128,128,128,.55));
+  user-select: none; padding: 0 1px; flex: none;
+}
+.oacp-a2a-switcher {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 240px; height: 26px; padding: 0 7px;
+  border: 0; border-radius: 6px; background: transparent;
+  color: var(--dsw-alias-label-primary, inherit);
+  font-size: inherit; font-weight: 600; cursor: pointer; min-width: 0;
+  transition: background-color .12s ease;
+}
+.oacp-a2a-switcher:hover, .oacp-a2a-switcher[aria-expanded="true"] {
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.14));
+}
+.oacp-a2a-switcher-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .oacp-a2a-menu {
   position: absolute; top: calc(100% + 6px); right: 0; z-index: 95; width: 340px; max-width: calc(100vw - 24px);
   border-radius: 10px; border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.28));
@@ -118,6 +170,7 @@ const STYLES = `
   color: var(--dsw-alias-label-primary, inherit);
   box-shadow: 0 12px 32px rgba(0,0,0,.22); overflow: hidden;
 }
+.oacp-a2a-menu-left { right: auto; left: 0; }
 .oacp-a2a-menu-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px;
   border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18));
@@ -137,6 +190,7 @@ const STYLES = `
   background: transparent; color: inherit; text-align: left; cursor: pointer;
 }
 .oacp-a2a-row:hover { background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.14)); }
+.oacp-a2a-row[aria-current="page"] { background: rgba(59,130,246,.1); }
 .oacp-a2a-row-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
 .oacp-a2a-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .oacp-a2a-row-title { font-size: 12.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
@@ -149,6 +203,7 @@ const STYLES = `
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   font-size: 11px; color: var(--dsw-alias-label-secondary, rgba(128,128,128,.9));
 }
+.oacp-a2a-check { flex: none; color: #3b82f6; margin-top: 2px; }
 .oacp-a2a-empty { padding: 18px 12px; text-align: center; font-size: 12px; color: var(--dsw-alias-label-secondary, rgba(128,128,128,.9)); }
 .oacp-a2a-notice {
   margin: 0 8px 6px; padding: 7px 9px; border-radius: 7px; font-size: 11.5px; line-height: 1.4;
@@ -218,6 +273,10 @@ function remoteAlias(task) {
   return task.execution?.serviceInfo?.connectionAlias || task.execution?.service || '';
 }
 
+function badgeLabel(count) {
+  return count > 99 ? '99+' : String(count);
+}
+
 function SubagentBranchIcon() {
   return h('svg', {
     width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
@@ -227,6 +286,24 @@ function SubagentBranchIcon() {
   h('circle', { cx: 18, cy: 6, r: 2.5 }),
   h('circle', { cx: 12, cy: 18, r: 2.5 }),
   h('path', { d: 'M8.2 7.2L11 15.6M15.8 7.2L13 15.6' }));
+}
+
+function ChevronDownIcon() {
+  return h('svg', {
+    width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+    style: { flex: 'none', opacity: 0.72 },
+  },
+  h('polyline', { points: '6 9 12 15 18 9' }));
+}
+
+function CheckIcon() {
+  return h('svg', {
+    width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 2.2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+    className: 'oacp-a2a-check',
+  },
+  h('polyline', { points: '20 6 9 17 4 12' }));
 }
 
 function RefreshIcon() {
@@ -246,13 +323,39 @@ function BackArrowIcon() {
   h('path', { d: 'M15 18l-6-6 6-6' }));
 }
 
+function EyeOffIcon({ size = 18 }) {
+  return h('svg', {
+    width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+  },
+  h('path', { d: 'M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94' }),
+  h('path', { d: 'M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19' }),
+  h('line', { x1: 1, y1: 1, x2: 23, y2: 23 }));
+}
+
+function EyeIcon({ size = 18 }) {
+  return h('svg', {
+    width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+    strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+  },
+  h('path', { d: 'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z' }),
+  h('circle', { cx: 12, cy: 12, r: 3 }));
+}
+
+function resolveNativeLineage(ctx) {
+  const entries = ctx.slots?.entries?.('conversation.session.header.lineage');
+  if (!Array.isArray(entries) && !(entries && typeof entries[Symbol.iterator] === 'function')) return undefined;
+  return [...entries].reverse().find(entry => entry?.options?.id !== A2A_HEADER_LINEAGE_ID);
+}
+
 /**
- * Mount the header A2A tasks dropdown + command-palette sidebar toggle.
- * Returns a disposer cleanly removing all slots, commands, and timers.
+ * Mount the A2A header actions dropdown, native header breadcrumb switcher, left-sidebar
+ * visibility toggle button, and command-palette sidebar toggle.
+ * Returns a disposer cleanly removing all slots, commands, and listeners.
  *
  * @param {any} ctx - DSH client context.
  * @param {ReturnType<import('./a2a-sidebar-visibility.js').createA2ASidebarVisibility>} visibility
- * @param {{ fetchImpl?: typeof fetch }} [options]
+ * @param {{ fetchImpl?: typeof fetch; workbenchPanelId?: string }} [options]
  */
 export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   const fetchImpl = options.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
@@ -261,16 +364,301 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   const disposeLocale = ctx.locale?.register?.('oneagentsA2ASubagent', dictionaries);
   const t = ctx.locale?.bind?.('oneagentsA2ASubagent') ?? (key => dictionaries.zh[key] ?? key);
 
-  function A2AHeaderAction({ sessionId }) {
-    const [tasks, setTasks] = useState([]);
+  // Track which ancestor session IDs DSH's own header has already rendered as breadcrumb segments
+  // (`typeof openTitle === 'function'`), so we never render duplicate parent links.
+  const mountedAncestors = new Map();
+  const ancestorListeners = new Set();
+  const notifyAncestors = () => {
+    for (const listener of [...ancestorListeners]) {
+      try { listener(); } catch { /* Ignore subscriber failures. */ }
+    }
+  };
+  let lineageSlotMounted = false;
+
+  const openTaskFromUi = async (task, setNotice, closeMenu) => {
+    setNotice('');
+    let targetSessionId = task.backendSessionId && visibility.isLocalSession(task.backendSessionId)
+      ? task.backendSessionId
+      : undefined;
+    if (!targetSessionId && task.backendTaskId && fetchImpl) {
+      try {
+        const response = await fetchImpl(`/workbench/ui/api/dsh/tasks/${encodeURIComponent(task.backendTaskId)}`, {
+          credentials: 'same-origin',
+        });
+        if (response.ok) {
+          const resolved = await response.json();
+          if (resolved?.available === true && typeof resolved.sessionId === 'string' && resolved.sessionId) {
+            targetSessionId = resolved.sessionId;
+            visibility.noteLocalSession(targetSessionId, task.originSessionId);
+          }
+        }
+      } catch { /* Fall through to remote / workbench handling. */ }
+    }
+    if (targetSessionId) {
+      closeMenu();
+      ctx.uiWorkspace?.openSession?.(targetSessionId);
+      return;
+    }
+    // Remote task: switch to the A2A Workbench panel via DSH's real layout service,
+    // falling back to an inline notice if layout is absent or throws.
+    const layout = ctx.get?.('layout') ?? ctx.layout;
+    if (typeof layout?.selectPanel === 'function') {
+      try {
+        layout.selectPanel(workbenchPanelId);
+        closeMenu();
+        return;
+      } catch { /* Fall through to inline notice. */ }
+    }
+    setNotice(task.backendTaskId ? t('remoteNotice') : t('openError'));
+  };
+
+  /** Shared dropdown menu + trigger for both parent-session count pill and breadcrumb sibling switcher. */
+  function A2ATaskDropdown({
+    tasks,
+    vis,
+    variant,
+    align = 'right',
+    currentSessionId,
+    displayTitle,
+    openTitle,
+    titleKey,
+  }) {
     const [open, setOpen] = useState(false);
-    const [loading, setLoading] = useState(false);
     const [notice, setNotice] = useState('');
-    const [parentOriginId, setParentOriginId] = useState('');
-    const [vis, setVis] = useState(() => visibility.getSnapshot());
     const rootRef = useRef(null);
+    const hoverOpenTimer = useRef(undefined);
+    const hoverCloseTimer = useRef(undefined);
+    const pinnedRef = useRef(false);
+
+    const clearHoverTimers = () => {
+      if (hoverOpenTimer.current !== undefined) { clearTimeout(hoverOpenTimer.current); hoverOpenTimer.current = undefined; }
+      if (hoverCloseTimer.current !== undefined) { clearTimeout(hoverCloseTimer.current); hoverCloseTimer.current = undefined; }
+    };
+
+    const closeMenu = () => {
+      clearHoverTimers();
+      pinnedRef.current = false;
+      setOpen(false);
+    };
+
+    const scheduleHoverOpen = () => {
+      clearHoverTimers();
+      if (open) return;
+      hoverOpenTimer.current = setTimeout(() => {
+        hoverOpenTimer.current = undefined;
+        setOpen(true);
+      }, 150);
+    };
+
+    const scheduleHoverClose = () => {
+      clearHoverTimers();
+      if (pinnedRef.current) return;
+      hoverCloseTimer.current = setTimeout(() => {
+        hoverCloseTimer.current = undefined;
+        setOpen(false);
+      }, 140);
+    };
+
+    useEffect(() => () => clearHoverTimers(), []);
+
+    useEffect(() => {
+      setOpen(false);
+      setNotice('');
+      pinnedRef.current = false;
+    }, [currentSessionId, variant]);
+
+    useEffect(() => {
+      if (!open || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+      const onKey = event => {
+        if (event.key === 'Escape') closeMenu();
+      };
+      const onPointerDown = event => {
+        const container = rootRef.current;
+        if (container && typeof container.contains === 'function' && !container.contains(event.target)) {
+          closeMenu();
+        }
+      };
+      document.addEventListener('keydown', onKey);
+      document.addEventListener('pointerdown', onPointerDown);
+      return () => {
+        document.removeEventListener('keydown', onKey);
+        document.removeEventListener('pointerdown', onPointerDown);
+      };
+    }, [open]);
+
+    const ordered = orderOriginTasks(tasks);
+    const runningCount = tasks.filter(task => classifyTaskStatus(task) === 'working').length;
+    const pendingCount = tasks.filter(task => classifyTaskStatus(task) === 'pending').length;
+
+    const summaryParts = [];
+    if (runningCount > 0) summaryParts.push(formatCopy(t, 'runningSummary', { count: runningCount }));
+    if (pendingCount > 0) summaryParts.push(formatCopy(t, 'pendingSummary', { count: pendingCount }));
+    summaryParts.push(formatCopy(t, 'totalSummary', { count: tasks.length }));
+
+    const onTriggerClick = () => {
+      clearHoverTimers();
+      if (variant === 'switcher' && typeof openTitle === 'function') {
+        closeMenu();
+        openTitle();
+        return;
+      }
+      if (open && pinnedRef.current) {
+        closeMenu();
+        return;
+      }
+      pinnedRef.current = true;
+      setOpen(true);
+      setNotice('');
+      void visibility.refresh();
+    };
+
+    return h('div', {
+      ref: rootRef,
+      className: 'oacp-a2a-hdr',
+      onPointerLeave: scheduleHoverClose,
+    },
+    variant === 'switcher'
+      ? h('button', {
+        type: 'button',
+        className: 'oacp-a2a-switcher',
+        'aria-haspopup': 'menu',
+        'aria-expanded': open ? 'true' : 'false',
+        'aria-label': formatCopy(t, 'switcherAria', { title: displayTitle || currentSessionId }),
+        'data-a2a-breadcrumb-switcher': currentSessionId,
+        onPointerEnter: event => { if (event?.pointerType !== 'touch') scheduleHoverOpen(); },
+        onClick: onTriggerClick,
+      },
+      h('span', { className: 'oacp-a2a-switcher-title' }, displayTitle || currentSessionId),
+      h(ChevronDownIcon))
+      : h('button', {
+        type: 'button',
+        className: 'oacp-a2a-btn',
+        title: t('triggerTitle'),
+        'aria-haspopup': 'menu',
+        'aria-expanded': open ? 'true' : 'false',
+        'data-a2a-tasks-trigger': '',
+        onPointerEnter: event => { if (event?.pointerType !== 'touch') scheduleHoverOpen(); },
+        onClick: onTriggerClick,
+      },
+      h(SubagentBranchIcon),
+      h('span', null, t('triggerLabel')),
+      pendingCount > 0
+        ? h('span', { className: 'oacp-a2a-dot oacp-a2a-dot-pending', 'data-a2a-indicator': 'pending' })
+        : runningCount > 0
+          ? h('span', { className: 'oacp-a2a-dot oacp-a2a-dot-working', 'data-a2a-indicator': 'working' })
+          : null,
+      h('span', { className: 'oacp-a2a-count', 'data-a2a-count': String(tasks.length) },
+        runningCount > 0 ? `${runningCount}/${tasks.length}` : String(tasks.length))),
+    open
+      ? h('div', {
+        className: `oacp-a2a-menu${align === 'left' ? ' oacp-a2a-menu-left' : ''}`,
+        role: 'menu',
+        'data-a2a-tasks-menu': '',
+        onPointerEnter: event => { if (event?.pointerType !== 'touch') clearHoverTimers(); },
+      },
+      h('div', { className: 'oacp-a2a-menu-head' },
+        h('div', { className: 'oacp-a2a-menu-title' },
+          h('strong', null, t(titleKey || 'panelTitle')),
+          h('span', null, summaryParts.join(' · '))),
+        h('button', {
+          type: 'button',
+          className: 'oacp-a2a-icon-btn',
+          title: t('refresh'),
+          disabled: vis.loading,
+          onClick: () => { void visibility.refresh(); },
+        }, h(RefreshIcon))),
+      notice ? h('div', { className: 'oacp-a2a-notice', role: 'status' }, notice) : null,
+      h('div', { className: 'oacp-a2a-list' },
+        ordered.length === 0
+          ? h('div', { className: 'oacp-a2a-empty' }, t('empty'))
+          : ordered.map(({ task, depth }) => {
+            const kind = classifyTaskStatus(task);
+            const isLocal = Boolean(task.backendSessionId && visibility.isLocalSession(task.backendSessionId));
+            const isCurrent = Boolean(currentSessionId && task.backendSessionId === currentSessionId);
+            const alias = remoteAlias(task);
+            const role = targetHint(task);
+            const when = relativeTime(task.updatedAt, t);
+            const badgeText = isLocal
+              ? t('localBadge')
+              : alias
+                ? `${t('remoteBadge')} · ${alias}`
+                : t('remoteBadge');
+            return h('button', {
+              key: task.jobId,
+              type: 'button',
+              role: 'menuitem',
+              className: 'oacp-a2a-row',
+              'aria-current': isCurrent ? 'page' : undefined,
+              style: depth > 0 ? { paddingLeft: `${9 + depth * 14}px` } : undefined,
+              title: isLocal ? t('openLocalHint') : t('openRemoteHint'),
+              'data-a2a-task-row': task.jobId,
+              'data-a2a-locality': isLocal ? 'local' : 'remote',
+              onClick: () => openTaskFromUi(task, setNotice, closeMenu),
+            },
+            h('span', { className: `oacp-a2a-dot oacp-a2a-dot-${kind}`, style: { marginTop: '5px' } }),
+            h('div', { className: 'oacp-a2a-row-body' },
+              h('div', { className: 'oacp-a2a-row-top' },
+                h('span', { className: 'oacp-a2a-row-title' }, task.title || task.jobId),
+                h('span', { className: `oacp-a2a-pill${isLocal ? ' oacp-a2a-pill-local' : ''}` }, badgeText)),
+              h('div', { className: 'oacp-a2a-row-meta' },
+                h('span', null, statusLabel(kind, t)),
+                role ? h('span', null, `· ${role}`) : null,
+                when ? h('span', null, `· ${when}`) : null)),
+            isCurrent ? h(CheckIcon) : null);
+          })),
+      h('div', { className: 'oacp-a2a-foot' },
+        h('span', null, t('hideSidebarLabel')),
+        h('button', {
+          type: 'button',
+          className: 'oacp-a2a-toggle',
+          'aria-pressed': vis.enabled ? 'true' : 'false',
+          'data-a2a-sidebar-toggle': '',
+          onClick: () => { visibility.toggle(); },
+        }, vis.enabled
+          ? formatCopy(t, 'hiddenCount', { count: vis.hiddenCount })
+          : t('shownState'))))
+      : null);
+  }
+
+  /**
+   * Look up originSessionId via `/workbench/ui/api/dsh/sessions/:id` -> `/workbench/ui/api/tasks/:jobId`
+   * when an older local A2A child session fell outside the latest 200 tasks page.
+   */
+  function useFallbackParentDiscovery(sessionId, vis) {
+    useEffect(() => {
+      if (!sessionId || !fetchImpl) return;
+      if (vis.parentBySessionId.has(sessionId)) return;
+      if (!vis.dshSessionIds.has(sessionId)) return;
+      const controller = new AbortController();
+      void fetchImpl(`/workbench/ui/api/dsh/sessions/${encodeURIComponent(sessionId)}`, {
+        credentials: 'same-origin',
+        signal: controller.signal,
+      })
+        .then(res => (res.ok ? res.json() : null))
+        .then(info => {
+          const jobId = info?.task?.jobId;
+          if (!jobId || controller.signal.aborted) return null;
+          return fetchImpl(`/workbench/ui/api/tasks/${encodeURIComponent(jobId)}`, {
+            credentials: 'same-origin',
+            signal: controller.signal,
+          }).then(res => (res.ok ? res.json() : null));
+        })
+        .then(detail => {
+          if (controller.signal.aborted) return;
+          const origin = detail?.originSessionId;
+          if (typeof origin === 'string' && origin && origin !== sessionId) {
+            visibility.noteLocalSession(sessionId, origin);
+          }
+        })
+        .catch(() => {});
+      return () => { controller.abort(); };
+    }, [sessionId, vis.dshSessionIds, vis.parentBySessionId]);
+  }
+
+  /** Parent-session header action pill (`conversation.session.header.actions`). */
+  function A2AHeaderAction({ sessionId }) {
+    const [vis, setVis] = useState(() => visibility.getSnapshot());
     const mountedRef = useRef(true);
-    const loadSeqRef = useRef(0);
 
     useEffect(() => {
       mountedRef.current = true;
@@ -284,146 +672,21 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
       };
     }, []);
 
-    const loadTasks = async signal => {
-      if (!fetchImpl || !sessionId) return;
-      if (typeof document !== 'undefined' && document.hidden) return;
-      const seq = ++loadSeqRef.current;
-      try {
-        setLoading(true);
-        const response = await fetchImpl(
-          '/workbench/ui/api/tasks?limit=200',
-          { credentials: 'same-origin', signal },
-        );
-        if (!response.ok || !mountedRef.current || signal?.aborted || seq !== loadSeqRef.current) return;
-        const body = await response.json();
-        if (!mountedRef.current || signal?.aborted || seq !== loadSeqRef.current) return;
-        const allItems = Array.isArray(body?.items) ? body.items : [];
-        const owned = allItems.filter(item => item?.originSessionId === sessionId);
-        setTasks(owned);
-        const parentMatch = allItems.find(item => item?.backendSessionId === sessionId && typeof item.originSessionId === 'string' && item.originSessionId && item.originSessionId !== sessionId);
-        if (parentMatch) setParentOriginId(parentMatch.originSessionId);
-      } catch { /* Transient fetch failures leave the last known task list intact. */ }
-      finally {
-        if (mountedRef.current && seq === loadSeqRef.current) setLoading(false);
-      }
-    };
+    useFallbackParentDiscovery(sessionId, vis);
 
-    // Reset state and fetch whenever session changes.
-    useEffect(() => {
-      setOpen(false);
-      setNotice('');
-      setTasks([]);
-      setParentOriginId('');
-      if (!sessionId || !fetchImpl) return;
-      const controller = new AbortController();
-      void loadTasks(controller.signal);
-      const isChild = visibility.getSnapshot().sessionIds.has(sessionId);
-      if (isChild) {
-        void fetchImpl(`/workbench/ui/api/dsh/sessions/${encodeURIComponent(sessionId)}`, {
-          credentials: 'same-origin',
-          signal: controller.signal,
-        })
-          .then(res => (res.ok ? res.json() : null))
-          .then(info => {
-            const jobId = info?.task?.jobId;
-            if (!jobId || controller.signal.aborted) return null;
-            return fetchImpl(`/workbench/ui/api/tasks/${encodeURIComponent(jobId)}`, {
-              credentials: 'same-origin',
-              signal: controller.signal,
-            }).then(res => (res.ok ? res.json() : null));
-          })
-          .then(detail => {
-            if (!mountedRef.current || controller.signal.aborted) return;
-            const origin = detail?.originSessionId;
-            if (typeof origin === 'string' && origin && origin !== sessionId) setParentOriginId(origin);
-          })
-          .catch(() => {});
-      }
-      return () => { controller.abort(); };
-    }, [sessionId]);
+    const tasks = vis.tasks.filter(item => item?.originSessionId === sessionId);
+    const parentOriginId = vis.parentBySessionId.get(sessionId) ?? '';
 
-    // Adaptive polling: faster when dropdown is open or tasks are active.
-    const hasActive = tasks.some(task => {
-      const kind = classifyTaskStatus(task);
-      return kind === 'working' || kind === 'pending';
-    });
-    useEffect(() => {
-      if (!sessionId || !fetchImpl) return;
-      const interval = open || hasActive ? ACTIVE_POLL_MS : IDLE_POLL_MS;
-      const timer = setInterval(() => {
-        void loadTasks();
-      }, interval);
-      return () => { clearInterval(timer); };
-    }, [sessionId, open, hasActive]);
-
-    // Dismiss on Escape or outside click while open.
-    useEffect(() => {
-      if (!open || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
-      const onKey = event => {
-        if (event.key === 'Escape') setOpen(false);
-      };
-      const onPointerDown = event => {
-        const container = rootRef.current;
-        if (container && typeof container.contains === 'function' && !container.contains(event.target)) {
-          setOpen(false);
-        }
-      };
-      document.addEventListener('keydown', onKey);
-      document.addEventListener('pointerdown', onPointerDown);
-      return () => {
-        document.removeEventListener('keydown', onKey);
-        document.removeEventListener('pointerdown', onPointerDown);
-      };
-    }, [open]);
-
-    const openTask = async task => {
-      setNotice('');
-      const localIds = visibility.getSnapshot().sessionIds;
-      let targetSessionId = task.backendSessionId && localIds.has(task.backendSessionId)
-        ? task.backendSessionId
-        : undefined;
-      if (!targetSessionId && task.backendTaskId && fetchImpl) {
-        try {
-          const response = await fetchImpl(`/workbench/ui/api/dsh/tasks/${encodeURIComponent(task.backendTaskId)}`, {
-            credentials: 'same-origin',
-          });
-          if (response.ok) {
-            const resolved = await response.json();
-            if (resolved?.available === true && typeof resolved.sessionId === 'string' && resolved.sessionId) {
-              targetSessionId = resolved.sessionId;
-              visibility.noteLocalSession(targetSessionId);
-            }
-          }
-        } catch { /* Fall through to remote / workbench handling. */ }
-      }
-      if (targetSessionId) {
-        setOpen(false);
-        ctx.uiWorkspace?.openSession?.(targetSessionId);
-        return;
-      }
-      // Remote task: switch to the A2A Workbench panel via DSH's real layout service,
-      // otherwise show an inline hint.
-      const layout = ctx.get?.('layout') ?? ctx.layout;
-      if (typeof layout?.selectPanel === 'function') {
-        setOpen(false);
-        layout.selectPanel(workbenchPanelId);
-        return;
-      }
-      setNotice(task.backendTaskId ? t('remoteNotice') : t('openError'));
-    };
-
-    const ordered = orderOriginTasks(tasks);
-    const runningCount = tasks.filter(task => classifyTaskStatus(task) === 'working').length;
-    const pendingCount = tasks.filter(task => classifyTaskStatus(task) === 'pending').length;
+    // When the native `conversation.session.header.lineage` breadcrumb slot is active,
+    // child sessions navigate parent/siblings/nested-children from the breadcrumb bar,
+    // matching DSH's native `SubagentCatalogAction`.
+    if (lineageSlotMounted && parentOriginId) {
+      return null;
+    }
 
     if (tasks.length === 0 && !parentOriginId) return null;
 
-    const summaryParts = [];
-    if (runningCount > 0) summaryParts.push(formatCopy(t, 'runningSummary', { count: runningCount }));
-    if (pendingCount > 0) summaryParts.push(formatCopy(t, 'pendingSummary', { count: pendingCount }));
-    summaryParts.push(formatCopy(t, 'totalSummary', { count: tasks.length }));
-
-    return h('div', { ref: rootRef, className: 'oacp-a2a-hdr', 'data-oneagents-a2a-header': '' },
+    return h('div', { className: 'oacp-a2a-hdr', 'data-oneagents-a2a-header': '' },
       parentOriginId
         ? h('button', {
           type: 'button',
@@ -434,94 +697,225 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
         }, h(BackArrowIcon), h('span', null, t('backToParent')))
         : null,
       tasks.length > 0
-        ? h('button', {
-          type: 'button',
-          className: 'oacp-a2a-btn',
-          title: t('triggerTitle'),
-          'aria-haspopup': 'menu',
-          'aria-expanded': open ? 'true' : 'false',
-          'data-a2a-tasks-trigger': '',
-          onClick: () => {
-            const next = !open;
-            setOpen(next);
-            setNotice('');
-            if (next) {
-              void loadTasks();
-              void visibility.refresh();
-            }
-          },
-        },
-        h(SubagentBranchIcon),
-        h('span', null, t('triggerLabel')),
-        pendingCount > 0
-          ? h('span', { className: 'oacp-a2a-dot oacp-a2a-dot-pending', 'data-a2a-indicator': 'pending' })
-          : runningCount > 0
-            ? h('span', { className: 'oacp-a2a-dot oacp-a2a-dot-working', 'data-a2a-indicator': 'working' })
-            : null,
-        h('span', { className: 'oacp-a2a-count', 'data-a2a-count': String(tasks.length) },
-          runningCount > 0 ? `${runningCount}/${tasks.length}` : String(tasks.length)))
-        : null,
-      open
-        ? h('div', { className: 'oacp-a2a-menu', role: 'menu', 'data-a2a-tasks-menu': '' },
-          h('div', { className: 'oacp-a2a-menu-head' },
-            h('div', { className: 'oacp-a2a-menu-title' },
-              h('strong', null, t('panelTitle')),
-              h('span', null, summaryParts.join(' · '))),
-            h('button', {
-              type: 'button',
-              className: 'oacp-a2a-icon-btn',
-              title: t('refresh'),
-              disabled: loading,
-              onClick: () => { void loadTasks(); void visibility.refresh(); },
-            }, h(RefreshIcon))),
-          notice ? h('div', { className: 'oacp-a2a-notice', role: 'status' }, notice) : null,
-          h('div', { className: 'oacp-a2a-list' },
-            ordered.length === 0
-              ? h('div', { className: 'oacp-a2a-empty' }, t('empty'))
-              : ordered.map(({ task, depth }) => {
-                const kind = classifyTaskStatus(task);
-                const isLocal = Boolean(task.backendSessionId && vis.sessionIds.has(task.backendSessionId));
-                const alias = remoteAlias(task);
-                const role = targetHint(task);
-                const when = relativeTime(task.updatedAt, t);
-                const badgeText = isLocal
-                  ? t('localBadge')
-                  : alias
-                    ? `${t('remoteBadge')} · ${alias}`
-                    : t('remoteBadge');
-                return h('button', {
-                  key: task.jobId,
-                  type: 'button',
-                  role: 'menuitem',
-                  className: 'oacp-a2a-row',
-                  style: depth > 0 ? { paddingLeft: `${9 + depth * 14}px` } : undefined,
-                  title: isLocal ? t('openLocalHint') : t('openRemoteHint'),
-                  'data-a2a-task-row': task.jobId,
-                  'data-a2a-locality': isLocal ? 'local' : 'remote',
-                  onClick: () => openTask(task),
-                },
-                h('span', { className: `oacp-a2a-dot oacp-a2a-dot-${kind}`, style: { marginTop: '5px' } }),
-                h('div', { className: 'oacp-a2a-row-body' },
-                  h('div', { className: 'oacp-a2a-row-top' },
-                    h('span', { className: 'oacp-a2a-row-title' }, task.title || task.jobId),
-                    h('span', { className: `oacp-a2a-pill${isLocal ? ' oacp-a2a-pill-local' : ''}` }, badgeText)),
-                  h('div', { className: 'oacp-a2a-row-meta' },
-                    h('span', null, statusLabel(kind, t)),
-                    role ? h('span', null, `· ${role}`) : null,
-                    when ? h('span', null, `· ${when}`) : null)));
-              })),
-          h('div', { className: 'oacp-a2a-foot' },
-            h('span', null, t('hideSidebarLabel')),
-            h('button', {
-              type: 'button',
-              className: 'oacp-a2a-toggle',
-              'aria-pressed': vis.enabled ? 'true' : 'false',
-              'data-a2a-sidebar-toggle': '',
-              onClick: () => { visibility.toggle(); },
-            }, vis.enabled
-              ? formatCopy(t, 'hiddenCount', { count: vis.hiddenCount })
-              : t('shownState'))))
+        ? h(A2ATaskDropdown, {
+          tasks,
+          vis,
+          variant: 'count',
+          align: 'right',
+          currentSessionId: sessionId,
+          titleKey: 'panelTitle',
+        })
         : null);
+  }
+
+  /**
+   * Native breadcrumb integration (`conversation.session.header.lineage`):
+   * - Delegates real native/mirrored DSH subagents directly to DSH's `SubagentHeaderLineage`.
+   * - Renders `Parent / Child ⌄` (and nested child count) for A2A child sessions so clicking
+   *   parent or siblings jumps immediately, matching DSH's native breadcrumb interaction.
+   */
+  function A2AHeaderLineage(props) {
+    const { lineageSessionId, displayTitle, openTitle } = props;
+    const [vis, setVis] = useState(() => visibility.getSnapshot());
+    const [, setAncestorTick] = useState(0);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      setVis(visibility.getSnapshot());
+      const unsubVis = visibility.subscribe(next => {
+        if (mountedRef.current) setVis(next);
+      });
+      const onAncestor = () => {
+        if (mountedRef.current) setAncestorTick(n => n + 1);
+      };
+      ancestorListeners.add(onAncestor);
+      return () => {
+        mountedRef.current = false;
+        unsubVis();
+        ancestorListeners.delete(onAncestor);
+      };
+    }, []);
+
+    // Track ancestor segments already rendered by DSH's conversation header so we never duplicate them.
+    const isRenderedAncestor = typeof openTitle === 'function' && typeof lineageSessionId === 'string' && Boolean(lineageSessionId);
+    useEffect(() => {
+      if (!isRenderedAncestor) return;
+      mountedAncestors.set(lineageSessionId, (mountedAncestors.get(lineageSessionId) ?? 0) + 1);
+      notifyAncestors();
+      return () => {
+        const nextCount = (mountedAncestors.get(lineageSessionId) ?? 1) - 1;
+        if (nextCount <= 0) mountedAncestors.delete(lineageSessionId);
+        else mountedAncestors.set(lineageSessionId, nextCount);
+        notifyAncestors();
+      };
+    }, [isRenderedAncestor, lineageSessionId]);
+
+    useFallbackParentDiscovery(lineageSessionId, vis);
+
+    const parentId = typeof lineageSessionId === 'string' ? vis.parentBySessionId.get(lineageSessionId) : undefined;
+    const isNativeSubagent = typeof props.useSession === 'function'
+      ? Boolean(props.useSession(session => session?.subagent !== null && session?.subagent !== undefined))
+      : false;
+
+    if (!parentId || isNativeSubagent) {
+      const native = resolveNativeLineage(ctx);
+      return native && typeof native.component === 'function' ? h(native.component, props) : null;
+    }
+
+    const siblings = vis.tasks.filter(item => item?.originSessionId === parentId);
+    const ownChildren = openTitle === undefined
+      ? vis.tasks.filter(item => item?.originSessionId === lineageSessionId)
+      : [];
+    const hostRenderedParent = (mountedAncestors.get(parentId) ?? 0) > 0;
+    const ancestors = hostRenderedParent || typeof openTitle === 'function'
+      ? []
+      : resolveAncestorChain(lineageSessionId, vis.parentBySessionId);
+    const currentTask = vis.taskBySessionId.get(lineageSessionId);
+    const currentLabel = displayTitle || currentTask?.title || visibility.getSessionTitle(lineageSessionId);
+
+    const children = [];
+    for (const ancestorId of ancestors) {
+      const ancestorTitle = visibility.getSessionTitle(ancestorId);
+      children.push(
+        h('button', {
+          key: `ancestor:${ancestorId}`,
+          type: 'button',
+          className: 'oacp-a2a-crumb-parent',
+          title: t('backToParentTitle'),
+          'data-a2a-breadcrumb-parent': ancestorId,
+          onClick: () => { ctx.uiWorkspace?.openSession?.(ancestorId); },
+        }, ancestorTitle),
+        h('span', { key: `sep:${ancestorId}`, className: 'oacp-a2a-crumb-sep', 'aria-hidden': true }, '/'),
+      );
+    }
+
+    children.push(
+      h(A2ATaskDropdown, {
+        key: `switcher:${lineageSessionId}`,
+        tasks: siblings,
+        vis,
+        variant: 'switcher',
+        align: 'left',
+        currentSessionId: lineageSessionId,
+        displayTitle: currentLabel,
+        openTitle,
+        titleKey: 'siblingsTitle',
+      }),
+    );
+
+    if (openTitle === undefined && ownChildren.length > 0) {
+      children.push(
+        h(A2ATaskDropdown, {
+          key: `children:${lineageSessionId}`,
+          tasks: ownChildren,
+          vis,
+          variant: 'count',
+          align: 'left',
+          currentSessionId: lineageSessionId,
+          titleKey: 'panelTitle',
+        }),
+      );
+    }
+
+    return h('div', { className: 'oacp-a2a-crumb', 'data-oneagents-a2a-lineage': lineageSessionId }, ...children);
+  }
+
+  /**
+   * Left-sidebar toggle icon mounted directly into `sidebar.panellist` right below
+   * "A2A Workbench". Intercepts clicks on its host sidebar `<button>` so clicking toggles
+   * A2A session hiding immediately without navigating away from the active conversation.
+   */
+  function A2ASidebarToggleIcon({ size = 18 } = {}) {
+    const [vis, setVis] = useState(() => visibility.getSnapshot());
+    const iconRef = useRef(null);
+
+    useEffect(() => {
+      setVis(visibility.getSnapshot());
+      return visibility.subscribe(next => setVis(next));
+    }, []);
+
+    const tooltip = vis.enabled
+      ? (vis.hiddenCount > 0
+        ? formatCopy(t, 'sidebarToggleHiddenTitle', { count: vis.hiddenCount })
+        : t('sidebarToggleHiddenEmptyTitle'))
+      : (vis.localSessionCount > 0
+        ? formatCopy(t, 'sidebarToggleShownTitle', { count: vis.localSessionCount })
+        : t('sidebarToggleShownEmptyTitle'));
+
+    useEffect(() => {
+      const hostButton = iconRef.current?.closest?.('button');
+      if (!hostButton || typeof hostButton.addEventListener !== 'function') return;
+      hostButton.setAttribute('aria-pressed', vis.enabled ? 'true' : 'false');
+      hostButton.setAttribute('title', tooltip);
+      const onHostClick = event => {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        event.stopImmediatePropagation?.();
+        visibility.toggle();
+      };
+      hostButton.addEventListener('click', onHostClick, true);
+      return () => {
+        hostButton.removeEventListener('click', onHostClick, true);
+      };
+    }, [vis.enabled, tooltip]);
+
+    const badge = vis.enabled && vis.hiddenCount > 0 ? badgeLabel(vis.hiddenCount) : '';
+
+    return h('span', {
+      ref: iconRef,
+      className: 'oneagents-a2a-sidebar-toggle-icon',
+      title: tooltip,
+      'data-a2a-sidebar-rail-toggle': '',
+      'data-a2a-sidebar-state': vis.enabled ? 'hidden' : 'shown',
+      style: { position: 'relative', display: 'inline-flex', width: size, height: size, alignItems: 'center', justifyContent: 'center' },
+      onClick: event => {
+        // When mounted inside DSH's `<button>`, the capture listener on `hostButton` handles
+        // the toggle; this handler covers standalone renders outside a `<button>`.
+        if (iconRef.current?.closest?.('button')) return;
+        event?.preventDefault?.();
+        event?.stopPropagation?.();
+        visibility.toggle();
+      },
+    },
+    vis.enabled ? h(EyeOffIcon, { size }) : h(EyeIcon, { size }),
+    badge
+      ? h('span', {
+        'data-a2a-hidden-badge': badge,
+        style: {
+          position: 'absolute', top: -4, right: -6, minWidth: 14, height: 14, padding: '0 3px',
+          borderRadius: 999, background: '#3b82f6', color: '#fff', fontSize: 9, lineHeight: '14px',
+          textAlign: 'center', fontWeight: 700,
+        },
+      }, badge)
+      : !vis.enabled
+        ? h('span', {
+          'data-a2a-shown-dot': 'true',
+          style: {
+            position: 'absolute', top: -2, right: -3, width: 7, height: 7,
+            borderRadius: 999, background: '#16a34a',
+          },
+        })
+        : null);
+  }
+
+  /** Safety fallback if `selectPanel(A2A_SIDEBAR_TOGGLE_ID)` is ever triggered programmatically. */
+  function A2ASidebarTogglePanelFallback() {
+    useEffect(() => {
+      visibility.toggle();
+      const layout = ctx.get?.('layout') ?? ctx.layout;
+      const entries = ctx.slots?.entries?.('sidebar.panellist');
+      const list = Array.isArray(entries) || (entries && typeof entries[Symbol.iterator] === 'function')
+        ? [...entries]
+        : [];
+      const primaryPanelId = list
+        .map(entry => entry?.options?.id)
+        .find(id => typeof id === 'string' && id && id !== A2A_SIDEBAR_TOGGLE_ID && id !== workbenchPanelId);
+      if (primaryPanelId && typeof layout?.selectPanel === 'function') {
+        try { layout.selectPanel(primaryPanelId); } catch { /* Ignore fallback switch errors. */ }
+      }
+    }, []);
+    return null;
   }
 
   const disposers = [];
@@ -530,10 +924,40 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   const disposeHeader = ctx.slots?.inject?.('conversation.session.header.actions', () => ctx.slots.register({
     name: 'conversation.session.header.actions',
     id: A2A_HEADER_ACTION_ID,
-    order: 12,
+    order: 11,
     inject: sessionId => ({ sessionId }),
   }, A2AHeaderAction));
   if (typeof disposeHeader === 'function') disposers.push(disposeHeader);
+
+  const disposeLineage = ctx.slots?.inject?.('conversation.session.header.lineage', () => {
+    const native = resolveNativeLineage(ctx);
+    const priority = (native?.options?.priority ?? 0) - 1;
+    lineageSlotMounted = true;
+    const unregister = ctx.slots.register({
+      name: 'conversation.session.header.lineage',
+      id: A2A_HEADER_LINEAGE_ID,
+      priority,
+      ...(native?.locale ? { locale: native.locale } : {}),
+      ...(native?.inject ? { inject: native.inject } : {}),
+    }, A2AHeaderLineage);
+    return () => {
+      lineageSlotMounted = false;
+      unregister?.();
+    };
+  });
+  if (typeof disposeLineage === 'function') disposers.push(disposeLineage);
+
+  const disposeSidebarToggle = ctx.slots?.inject?.('sidebar.panellist', () => ctx.slots.register(
+    { name: 'sidebar.panellist', id: A2A_SIDEBAR_TOGGLE_ID, order: 21, label: () => t('sidebarToggleLabel') },
+    A2ASidebarToggleIcon,
+  ));
+  if (typeof disposeSidebarToggle === 'function') disposers.push(disposeSidebarToggle);
+
+  const disposeMainToggleFallback = ctx.slots?.inject?.('main', () => ctx.slots.register(
+    { name: 'main', key: A2A_SIDEBAR_TOGGLE_ID },
+    A2ASidebarTogglePanelFallback,
+  ));
+  if (typeof disposeMainToggleFallback === 'function') disposers.push(disposeMainToggleFallback);
 
   if (typeof ctx.commandUi?.register === 'function') {
     const disposeCommand = ctx.commandUi.register({
@@ -569,6 +993,8 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   }
 
   return () => {
+    mountedAncestors.clear();
+    ancestorListeners.clear();
     for (const dispose of disposers.splice(0).reverse()) {
       try { dispose?.(); } catch { /* Ignore teardown errors. */ }
     }
