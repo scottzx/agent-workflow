@@ -1464,7 +1464,7 @@ test('adapter suppresses duplicate ask_question fallback text when DSH handles t
       const chunks = await collect(adapter, {
         sessionId: local.id,
         model: 'codex',
-        messages: [{ id: `msg-${mode}`, role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+        messages: [{ id: `msg-${mode}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }],
       });
       for (const chunk of chunks) assertLosslessJson(chunk);
       return { chunks, receivedPrompts, receivedTurnIds, fallbackText };
