@@ -29,7 +29,7 @@ import {
   type StepRecord,
   initializeSteps as initializeStepsImpl,
 } from './step-orchestration.js';
-import type { JobLedger, LedgerJob, LedgerAttempt, LedgerJobView } from './ledger.js';
+import type { JobLedger, LedgerJob, LedgerAttempt, LedgerEvent, LedgerJobView } from './ledger.js';
 import type { Ticket } from './ticket.js';
 import { TicketError, pendingItems, pendingSelfChecks, unsettledMust } from './ticket.js';
 import { stepWorkflowSchema, type StepWorkflow } from '../rsi/engine.js';
@@ -124,6 +124,8 @@ export function normalizeSafeHttpUrl(value: unknown): string | undefined {
   try { parsed = new URL(value); } catch { return undefined; }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
   if (parsed.username || parsed.password) return undefined;
+  // Re-check the NORMALISED href: percent-encoding (e.g. spaces → %20) can expand a <=2048 input past the cap.
+  if (parsed.href.length > 2048) return undefined;
   return parsed.href;
 }
 
@@ -637,44 +639,31 @@ function isResetSession(job: LedgerJobView, role: CompanionSessionRole): boolean
   return Boolean(slot) && !slot!.sessionId && (slot!.resetCount ?? 0) > 0;
 }
 
-/**
- * The newest USABLE attempt a companion role already ran for this step attempt index. "Usable" means it is
- * either still running (in-flight), completed, or terminally failed — never a `prepared` / `not_started`
- * placeholder. This is the async-turn replacement for the old `completedExecutorTurn`: it serves the
- * `executor`, `checker` and `evaluator` slots alike, and a restart simply re-reads the ledger.
- *
- * Rollback-epoch guard (`step.rolled_back`): rolling back increments (or resets) the step's `attemptCount`,
- * so a pre-rollback attempt can carry the same `stepAttemptIndex` as the fresh round. Any attempt created
- * before the latest `step.rolled_back` event that reset this step (i.e. whose target step is this step or an
- * earlier one) belongs to the previous epoch and must never be consumed as this round's result.
- */
-function latestStepRoleAttempt(job: LedgerJobView, step: StepRecord, role: CompanionSessionRole, rollbackEpochMs = 0): LedgerAttempt | undefined {
-  const isRunning = (attempt: LedgerAttempt): boolean =>
-    job.inFlightAttemptIds.includes(attempt.attemptId)
-    || (attempt.submissionStatus === 'accepted' && ['submitted', 'working', 'input_required'].includes(attempt.executionStatus));
-  const isUsable = (attempt: LedgerAttempt): boolean =>
-    isRunning(attempt) || attempt.executionStatus === 'completed' || ['failed', 'canceled', 'rejected'].includes(attempt.executionStatus);
-  const matches = (job.attempts ?? []).filter(attempt =>
-    attempt.stepId === step.stepId
-    && attempt.sessionRole === role
-    && (attempt.stepAttemptIndex ?? 1) === step.attemptCount
-    // Only exclude an attempt created strictly before the rollback epoch; an equal millisecond is kept so a
-    // Step 1 initial `submit` whose `createdAt` ties `step.startedAt` is never mistaken for a stale attempt.
-    && (rollbackEpochMs === 0 || !attempt.createdAt || Date.parse(attempt.createdAt) >= rollbackEpochMs));
-  return matches.filter(isUsable).sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))[0];
+/** Per-attempt `sequence` of that attempt's earliest audit event (its `attempt.prepared`, or any first one). */
+function attemptEarliestSeq(events: readonly LedgerEvent[]): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const event of events) {
+    if (!event.attemptId) continue;
+    const current = map.get(event.attemptId);
+    if (current === undefined || event.sequence < current) map.set(event.attemptId, event.sequence);
+  }
+  return map;
 }
 
 /**
- * The latest rollback epoch (epoch ms) that reset `step`: the `observedAt` of the most recent
- * `step.rolled_back` audit event that targets this step or an earlier one. A rollback to a later step
- * leaves this step passed (never re-driven), so it does not reset it and is ignored here.
+ * The rollback guard for one step, keyed on the ledger's MONOTONIC `event.sequence` (never wall-clock time,
+ * which ties on the same millisecond). `rollbackSeq` is the sequence of the most recent `step.rolled_back`
+ * event that reset this step (target == this step or an earlier one); a rollback to a later step leaves this
+ * step passed (never re-driven), so it is ignored. `attemptSeqOf` maps each attempt to its earliest event
+ * sequence so the caller can drop attempts prepared strictly before `rollbackSeq`.
  */
-function rollbackEpochMsFor(ledger: JobLedger, origin: string, job: LedgerJobView, step: StepRecord): number {
-  let events;
-  try { events = ledger.events(origin, job.jobId); } catch { return 0; }
+function rollbackGuardFor(ledger: JobLedger, origin: string, job: LedgerJobView, step: StepRecord):
+  { rollbackSeq: number; attemptSeqOf: Map<string, number> } {
+  let events: LedgerEvent[];
+  try { events = ledger.events(origin, job.jobId); } catch { return { rollbackSeq: 0, attemptSeqOf: new Map() }; }
   const steps = job.steps ?? [];
   const stepIndex = steps.findIndex(item => item.stepId === step.stepId);
-  let epoch = 0;
+  let rollbackSeq = 0;
   for (const event of events) {
     if (event.type !== 'step.rolled_back') continue;
     const data = event.data as { rolledBackTo?: unknown; stepId?: unknown } | undefined;
@@ -682,10 +671,40 @@ function rollbackEpochMsFor(ledger: JobLedger, origin: string, job: LedgerJobVie
     if (!target) continue;
     const targetIndex = steps.findIndex(item => item.stepId === target);
     if (targetIndex < 0 || targetIndex > stepIndex) continue;
-    const at = Date.parse(event.observedAt);
-    if (Number.isFinite(at) && at > epoch) epoch = at;
+    if (event.sequence > rollbackSeq) rollbackSeq = event.sequence;
   }
-  return epoch;
+  return { rollbackSeq, attemptSeqOf: attemptEarliestSeq(events) };
+}
+
+/**
+ * The newest USABLE attempt a companion role already ran for this step attempt index. "Usable" means it is
+ * either still running (in-flight), completed, or terminally failed — never a `prepared` / `not_started`
+ * placeholder. This is the async-turn replacement for the old `completedExecutorTurn`: it serves the
+ * `executor`, `checker` and `evaluator` slots alike, and a restart simply re-reads the ledger.
+ *
+ * Rollback guard: a pre-rollback attempt can carry the same `stepAttemptIndex` as the fresh round, so an
+ * attempt whose earliest event sequence is STRICTLY before the guard's `rollbackSeq` belongs to the previous
+ * epoch and must never be consumed as this round's result. Using `sequence` (not time) makes even a same-ms
+ * compact rollback deterministic.
+ */
+function latestStepRoleAttempt(job: LedgerJobView, step: StepRecord, role: CompanionSessionRole,
+  guard?: { rollbackSeq: number; attemptSeqOf: Map<string, number> }): LedgerAttempt | undefined {
+  const rollbackSeq = guard?.rollbackSeq ?? 0;
+  const attemptSeqOf = guard?.attemptSeqOf;
+  const isRunning = (attempt: LedgerAttempt): boolean =>
+    job.inFlightAttemptIds.includes(attempt.attemptId)
+    || (attempt.submissionStatus === 'accepted' && ['submitted', 'working', 'input_required'].includes(attempt.executionStatus));
+  const isUsable = (attempt: LedgerAttempt): boolean =>
+    isRunning(attempt) || attempt.executionStatus === 'completed' || ['failed', 'canceled', 'rejected'].includes(attempt.executionStatus);
+  const matches = (job.attempts ?? []).filter(attempt => {
+    if (attempt.stepId !== step.stepId || attempt.sessionRole !== role) return false;
+    if ((attempt.stepAttemptIndex ?? 1) !== step.attemptCount) return false;
+    if (rollbackSeq === 0 || !attemptSeqOf) return true;
+    const attemptSeq = attemptSeqOf.get(attempt.attemptId);
+    // Keep attempts prepared at or after the rollback (strictly-before is the stale previous epoch).
+    return attemptSeq === undefined || attemptSeq >= rollbackSeq;
+  });
+  return matches.filter(isUsable).sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))[0];
 }
 
 /** Convert a stored attempt into a uniform turn result: pending / completed / session_lost / failed. */
@@ -869,8 +888,8 @@ async function driveExecutorTurn(
   const { step, runtime, workflowStep } = ctx;
   // Consume an already-recorded executor attempt for THIS step attempt index first (initial `submit` turn or a
   // finished async turn resumed after a restart); only dispatch when there is no usable attempt yet.
-  const rollbackEpoch = rollbackEpochMsFor(ledger, origin, ctx.job, step);
-  const existing = latestStepRoleAttempt(ctx.job, step, 'executor', rollbackEpoch);
+  const rollbackGuard = rollbackGuardFor(ledger, origin, ctx.job, step);
+  const existing = latestStepRoleAttempt(ctx.job, step, 'executor', rollbackGuard);
   const resetSession = isResetSession(ctx.job, 'executor');
   // After a reset the new session must receive ALL prior passed artifacts (not only the injectArtifactsFrom subset).
   const injected = resetSession ? allPassedPriorArtifacts(ctx.job, stepId) : injectedArtifactsFor(ctx);
@@ -996,8 +1015,8 @@ async function runGateFunnel(
     const sessionId = ctx.job.sessions?.checker?.sessionId;
     const checkerCfg = ctx.job.stepWorkflow?.sessions?.checker;
     const blind = checkerCfg?.blind ?? true;
-    const rollbackEpoch = rollbackEpochMsFor(ledger, origin, ctx.job, step);
-    const existing = latestStepRoleAttempt(ctx.job, step, 'checker', rollbackEpoch);
+    const rollbackGuard = rollbackGuardFor(ledger, origin, ctx.job, step);
+    const existing = latestStepRoleAttempt(ctx.job, step, 'checker', rollbackGuard);
     let turn: StepRoleTurnResult;
     if (existing) {
       turn = turnResultFromAttempt(ctx.job, existing);
@@ -1050,8 +1069,8 @@ async function runGateFunnel(
     const sessionId = ctx.job.sessions?.evaluator?.sessionId;
     const evaluatorCfg = ctx.job.stepWorkflow?.sessions?.evaluator;
     const dimensions = step.gates.rubric?.dimensions ?? [];
-    const rollbackEpoch = rollbackEpochMsFor(ledger, origin, ctx.job, step);
-    const existing = latestStepRoleAttempt(ctx.job, step, 'evaluator', rollbackEpoch);
+    const rollbackGuard = rollbackGuardFor(ledger, origin, ctx.job, step);
+    const existing = latestStepRoleAttempt(ctx.job, step, 'evaluator', rollbackGuard);
     let turn: StepRoleTurnResult;
     if (existing) {
       turn = turnResultFromAttempt(ctx.job, existing);

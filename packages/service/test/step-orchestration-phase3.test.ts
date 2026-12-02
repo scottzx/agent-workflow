@@ -30,7 +30,8 @@ import { filterApprovalQueue, sortApprovalQueue } from '../workbench-ui/src/appr
 import { buildResetSessionRequest, canResetBlockedSession } from '../workbench-ui/src/step-actions.js';
 import { createTaskReloader } from '../workbench-ui/src/task-reload.js';
 import {
-  collectPreviewableArtifactPaths, formatStepProgressBadge, parseWorkflowBlueprint, summarizeStepControlNodes,
+  collectPreviewableArtifactPaths, formatStepProgressBadge, hasPreviewableArtifact, isPreviewableArtifact,
+  parseWorkflowBlueprint, summarizeStepControlNodes,
 } from '../workbench-ui/src/step-viz.js';
 import type { AcpStepRecord } from '../workbench-ui/src/types.js';
 
@@ -1415,8 +1416,7 @@ test('rollback epoch: a pre-rollback step2 attempt at the same attemptCount is n
     input: {}, stepId: 's2', sessionRole: 'executor', stepAttemptIndex: 1 });
   ledger.markDispatching(old.attempt.attemptId);
   ledger.accept(old.attempt.attemptId, { provider: 'a2a', remote: 'x', taskId: 'old-s2' }, { executionStatus: 'completed', resultSummary: 'OLD-STEP2-RESULT' });
-  // Guarantee the rollback audit event lands strictly after the old attempt's createdAt.
-  await new Promise(resolve => setTimeout(resolve, 20));
+  // No wall-clock gap: the monotonic event sequence must exclude the stale attempt even on a same-ms rollback.
 
   // Roll the job back to s1 (person only) — resets s2 to locked / attemptCount 0 and emits step.rolled_back.
   ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'rollback_to_step', decidedBy: { kind: 'person', id: 'local-owner' } });
@@ -1438,6 +1438,40 @@ test('rollback epoch: a pre-rollback step2 attempt at the same attemptCount is n
 
   assert.equal(stepOf(ledger, jobId, 's2').status, 'passed');
   assert.equal(s2ExecutorTurns, 1, 'a fresh step2 executor turn was dispatched, not the stale pre-rollback one');
+});
+
+test('M1: a half-pinned submit provider survives into the companion turn, merged per-field with the target binding model', async (t) => {
+  const gateway = await remoteFixture(t);
+  const sent: any[] = [];
+  (gateway as any).client = async () => ({
+    sendMessage: async (request: any) => {
+      sent.push(request);
+      return Task.fromJSON({ id: 't-1', contextId: 'ctx', status: { state: 'TASK_STATE_COMPLETED' }, artifacts: [],
+        metadata: { '1agents': { sessionId: 'sess-1' } } });
+    },
+    getTask: async () => Task.fromJSON({ id: 'unused', contextId: 'ctx', status: { state: 'TASK_STATE_COMPLETED' } }),
+  });
+  // The target binding pins a default provider+model; the initial submit only pins the PROVIDER. Exactly like a
+  // normal submit (gateway.ts ~1318), the companion turn must merge field-by-field: pinned provider + binding model.
+  (gateway as any).targets.resolve = () => ({
+    target: { targetId: 'agent:bound', kind: 'agent_host', name: 'bound', binding: { provider: 'binding-provider', model: 'binding-model' } },
+    connection: { connectionId: 'c' }, configVersion: 1, connectionVersion: 1, remote: 'fixture', endpoint: 'http://127.0.0.1:1', cwd: tmpdir(), input: {},
+  });
+  const cwd = tmpdir();
+  const plan = prepareStepWorkflow({ stepWorkflow: { schemaVersion: 2, steps: [{ id: 's1', title: '步一', gates: { humanGate: true } }] } });
+  const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'agent:bound' },
+    input: { cwd, provider: 'pinned-provider' },
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
+    stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
+
+  const res = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: prepared.job.jobId, role: 'executor', stepId: 's1', prompt: '继续', targetId: 'agent:bound' });
+  assert.equal(res.status, 'completed', JSON.stringify(res));
+  const meta = sent.at(-1).metadata['1agents'];
+  assert.equal(meta.provider, 'pinned-provider', 'the pinned submit provider must not be dropped');
+  assert.equal(meta.model, 'binding-model', 'the model comes from the target binding (per-field merge)');
+  const turn = gateway.ledger.get(ORIGIN, prepared.job.jobId).attempts.find((a: any) => a.operation === 'step_turn' && a.routing?.selected)!;
+  assert.equal(turn.routing?.selected.provider, 'pinned-provider');
+  assert.equal(turn.routing?.selected.model, 'binding-model');
 });
 
 test('P1 baseInput: a step_turn keeps the initial submit provider/model/agentPreset; S5 stores the normalised href', async (t) => {
@@ -1509,10 +1543,27 @@ test('S5 normalizeSafeHttpUrl + frozenArtifactSchema: reject control chars / use
     assert.equal(normalizeSafeHttpUrl(bad), undefined, `rejected: ${bad.slice(0, 24)}`);
   }
   const base = { path: 'a', digest: 'd'.repeat(64) };
+  // A <=2048 raw URL whose spaces percent-encode (%20) past the 2048 cap: the NORMALISED href length is what counts.
+  const spaced = 'https://example.com/' + 'a'.repeat(900) + ' '.repeat(100) + 'b'.repeat(1010);
+  assert.equal(spaced.length, 2030, 'raw length stays within the 2048 cap');
+  assert.equal(normalizeSafeHttpUrl(spaced), undefined, 'percent-encoding pushes the normalised href past 2048');
+  assert.equal(frozenArtifactSchema.safeParse({ ...base, url: spaced }).success, false);
   assert.equal(frozenArtifactSchema.safeParse({ ...base, url: 'https://user:pass@example.com/x' }).success, false);
   assert.equal(frozenArtifactSchema.safeParse({ ...base, url: 'https://example.com/a\u0001b' }).success, false);
   assert.equal(frozenArtifactSchema.safeParse({ ...base, url: `https://example.com/${'a'.repeat(3000)}` }).success, false);
   const parsed = frozenArtifactSchema.parse({ ...base, url: 'https://EXAMPLE.com/a/../b' });
   assert.equal(parsed.url, 'https://example.com/b', 'the schema stores the normalised href');
+});
+
+test('S2 previewability: digest / safe url / registered preview path all count for the step-panel warning', () => {
+  assert.equal(isPreviewableArtifact({ digest: 'a'.repeat(64) }), true);
+  assert.equal(isPreviewableArtifact({ digest: 'not-a-digest' }), false);
+  assert.equal(isPreviewableArtifact({ url: 'https://example.com/y' }), true);
+  assert.equal(isPreviewableArtifact({ url: 'javascript:alert(1)' }), false);
+  assert.equal(isPreviewableArtifact({ path: 'a.mp4' }), false, 'a bare path needs a registered previewable set');
+  assert.equal(isPreviewableArtifact({ path: 'a.mp4' }, new Set(['a.mp4'])), true, 'a registered path is previewable');
+  assert.equal(hasPreviewableArtifact([{ digest: 'x' }, { path: 'a.mp4' }], new Set(['a.mp4'])), true);
+  assert.equal(hasPreviewableArtifact([{ digest: 'x' }], new Set()), false);
+  assert.equal(hasPreviewableArtifact([], new Set(['a.mp4'])), false);
 });
 

@@ -3650,26 +3650,30 @@ export class RemoteAgentGateway {
       return { status: 'failed', error: `companion slot '${input.role}' must declare provider and model together (got ${slotProvider === undefined ? 'model only' : 'provider only'})` };
     }
     const slotRoleId = typeof slotConfig?.roleId === 'string' && slotConfig.roleId.trim() ? slotConfig.roleId : undefined;
-    // A pinned pair only ever comes from ONE source: the slot, else the initial submit input, else the resolved
-    // target binding — never one half of a source with the other half of another.
     const pairedRoute = (provider: unknown, model: unknown): { provider: string; model: string } | undefined =>
       typeof provider === 'string' && provider.trim() && typeof model === 'string' && model.trim() ? { provider, model } : undefined;
     const slotRoute = slotProvider && slotModel ? { provider: slotProvider, model: slotModel } : undefined;
-    const baseRoute = pairedRoute(baseInput.provider, baseInput.model);
+    // When the slot declares no route, merge the initial `submit` input with the target's fixed binding on a
+    // PER-FIELD basis, exactly like a normal submit (gateway.ts ~1318): a pinned `provider` from the submit
+    // input must survive even when only the `model` comes from the binding. (S4 still guards the slot itself.)
+    const baseProvider = typeof baseInput.provider === 'string' && baseInput.provider.trim() ? baseInput.provider : undefined;
+    const baseModel = typeof baseInput.model === 'string' && baseInput.model.trim() ? baseInput.model : undefined;
     let resolved;
     try {
-      const presetRoute = slotRoute ?? baseRoute;
       resolved = this.targets.resolve(job.targetId, {
         ...(baseInput.cwd !== undefined ? { cwd: baseInput.cwd } : {}),
         ...(baseInput.agentPreset !== undefined ? { agentPreset: baseInput.agentPreset } : {}),
-        ...(presetRoute ? { provider: presetRoute.provider, model: presetRoute.model } : {}),
+        // A slot pair wins; otherwise pass the base-input halves individually (targets.resolve applies defaults).
+        ...(slotRoute
+          ? { provider: slotRoute.provider, model: slotRoute.model }
+          : { ...(baseProvider ? { provider: baseProvider } : {}), ...(baseModel ? { model: baseModel } : {}) }),
         prompt: input.prompt,
       });
     } catch (error) {
       return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
     }
-    // The pair actually bound to this turn: slot → base input → the target's fixed default, always paired.
-    const route = slotRoute ?? baseRoute ?? pairedRoute(resolved.target.binding.provider, resolved.target.binding.model);
+    // Final bound pair: the slot pair, else field-by-field `baseInput ?? target.binding` merged into a pair.
+    const route = slotRoute ?? pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model);
     let prepared;
     try {
       prepared = this.ledger.prepare({

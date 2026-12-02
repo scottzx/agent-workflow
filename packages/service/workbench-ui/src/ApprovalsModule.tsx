@@ -89,7 +89,7 @@ export function ApprovalsModule({
     const [busy, setBusy] = useState(false);
     const [detail, setDetail] = useState<AcpTaskDetail | null>(null);
     const [note, setNote] = useState('');
-    const [artifact, setArtifact] = useState<ArtifactRef | undefined>();
+    const [artifact, setArtifact] = useState<{ itemId: string; ref: ArtifactRef } | undefined>();
     const [confirmCancel, setConfirmCancel] = useState(false);
     const [shown, setShown] = useState(20);
     const [showDetail, setShowDetail] = useState(false);
@@ -132,6 +132,9 @@ export function ApprovalsModule({
         setNotice('');
         setNote('');
         setConfirmCancel(false);
+        // Frame-level isolation: clear any preview drawer synchronously in the switch itself, so the A→B
+        // frame can never pair A's artifact with B's jobId (the effect alone clears one render too late).
+        setArtifact(undefined);
         rememberSeen(approvalKey(item));
         onViewed();
     };
@@ -393,7 +396,7 @@ export function ApprovalsModule({
                                                 'This step has no previewable review artifact or link yet; request changes to add review material before approving.')}
                                         </p>
                                     )}
-                                    <ApprovalArtifacts artifacts={selected.stepGate.frozenArtifacts} onPreview={setArtifact} />
+                                    <ApprovalArtifacts artifacts={selected.stepGate.frozenArtifacts} onPreview={ref => setArtifact({ itemId: selected.id, ref })} />
                                     <div class="acp-gate-summary">
                                         <span>{gateStageLabel('script', language)}：{selected.stepGate.gateReceipts.script?.outcome ?? 'skipped'}</span>
                                         <span>{gateStageLabel('checklist', language)}：{selected.stepGate.gateReceipts.checklist?.outcome ?? 'skipped'}</span>
@@ -457,8 +460,8 @@ export function ApprovalsModule({
                     )}
                 </div>
             )}
-            {artifact && selected && (
-                <LazyArtifactDrawer jobId={selected.jobId} artifact={artifact} onClose={() => setArtifact(undefined)} />
+            {artifact && selected && artifact.itemId === selected.id && (
+                <LazyArtifactDrawer key={selected.id} jobId={selected.jobId} artifact={artifact.ref} onClose={() => setArtifact(undefined)} />
             )}
         </div>
     );
