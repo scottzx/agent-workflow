@@ -81,8 +81,13 @@ export function renderPathFenceContext(effective: EffectiveSessionFence, session
     'Current oneagents path-fence: boundary=strict.',
     `Workspace: ${JSON.stringify(workspace)}.`,
     `Authorized add-dir roots: ${extra.length > 0 ? extra.join(', ') : '(none)'}.`,
-    'Prefer relative paths inside the workspace. To work across directories, call request_directory_access to request access.',
   ];
+  // A read-only session CAN write its own isolated temp dir; say so explicitly so a
+  // reviewer does not conclude "no temp writes at all" and escalate to 3A.
+  if (effective.isolatedTempDir !== undefined && effective.isolatedTempDir.length > 0) {
+    lines.push(`Isolated temp dir (TMPDIR): ${JSON.stringify(effective.isolatedTempDir)}.`);
+  }
+  lines.push('Prefer relative paths inside the workspace. To work across directories, call request_directory_access to request access.');
   return lines.join(' ');
 }
 

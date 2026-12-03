@@ -485,9 +485,10 @@ test('a cached l1_crosscheck still applies ticket_checks when a resumed ticket i
   // Seed a clean passing outline and run round 1's DAG into run-state.json as if l1_crosscheck had already been cached
   // before the gateway ticket received ticket_checks (ticket is still stopped from drafting).
   await writeFile(join(work, 'outline.json'), JSON.stringify(outline('example/demo', f.commit)));
-  const { runRoundDag, loadWorkflow } = await import('../src/rsi/engine.js');
+  const { runRoundDag, defaultOutlineWorkflow } = await import('../src/rsi/engine.js');
   const { loadChecklist } = await import('../src/rsi/checklist.js');
-  const wf = await loadWorkflow(f.role);
+  // The outline run always drives the built-in check graph; a role directory has no workflow.json.
+  const wf = defaultOutlineWorkflow();
   const cl = await loadChecklist(f.role);
   const checkOut = spawnSync(PYTHON, ['-I', join(work, 'checks', 'check_outline.py'), join(work, 'outline.json'), join(work, 'features.json'), join(work, 'project')], { encoding: 'utf8' });
   const checkResults = JSON.parse(checkOut.stdout) as { itemId: string; pass: boolean; evidence: unknown[] }[];

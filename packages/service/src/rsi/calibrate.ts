@@ -27,13 +27,13 @@ import {
   type CheckEnforcement,
   type NormalizedCheckItem,
 } from './checklist.js';
-import { loadWorkflow } from './engine.js';
+import { defaultOutlineWorkflow } from './engine.js';
 import { type LedgerEntry, ledgerPath, type RoleVersion, roleVersion, type StopReason } from './outline-run.js';
 
 const execFileAsync = promisify(execFile);
 const UNFINISHED: StopReason[] = ['not_completed', 'review_failed', 'host_error'];
 const SAFE_ROLE_ID = /^[A-Za-z0-9._-]+$/;
-const ROLE_DIGEST_TOP_FILES = ['profile.json', 'ROLE.md', 'QA.md', 'checklist.json', 'rubric.json', 'workflow.json', 'routing.json'] as const;
+const ROLE_DIGEST_TOP_FILES = ['profile.json', 'ROLE.md', 'QA.md', 'checklist.json', 'rubric.json', 'routing.json'] as const;
 const ROLE_DIGEST_SUBDIRS = ['checks', 'skills', 'evals'] as const;
 
 export function assertSafeRoleWorkspaceId(roleId: string): void {
@@ -88,7 +88,7 @@ export interface CalibrationReportV2 {
   role: RoleVersion;
   /** SHA-256 of `checklist.json` plus every regular file under `checks/`, in sorted path order. */
   checksDigest: string;
-  /** SHA-256 of the role directory including ROLE.md, QA.md, checklist.json, checks/, skills/, evals/, workflow.json, routing.json. */
+  /** SHA-256 of the role directory including ROLE.md, QA.md, checklist.json, checks/, skills/, evals/, routing.json. */
   roleDigest: string;
   calibratedAt: string;
   /** Set when the replay only scored these item ids (diagnostic-only; never written to calibration.json). */
@@ -254,7 +254,7 @@ export async function computeChecksDigest(roleDirectory: string): Promise<string
   return digestFiles(root, files);
 }
 
-/** Stable SHA-256 over the role directory (`ROLE.md`, `QA.md`, `checklist.json`, `checks/`, `skills/`, `evals/`, `workflow.json`, `routing.json`, `profile.json`). */
+/** Stable SHA-256 over the role directory (`ROLE.md`, `QA.md`, `checklist.json`, `checks/`, `skills/`, `evals/`, `routing.json`, `profile.json`). */
 export async function computeRoleDigest(roleDirectory: string): Promise<string> {
   const root = path.resolve(roleDirectory);
   const files: string[] = [];
@@ -451,10 +451,12 @@ export async function calibrateRole(options: CalibrateRoleOptions): Promise<Cali
   const roleId = z.object({ id: z.string().min(1) }).passthrough().parse(JSON.parse(await readFile(path.join(roleDirectory, 'profile.json'), 'utf8'))).id;
   assertSafeRoleWorkspaceId(roleId);
 
-  const [role, checksDigest, roleDigest, checklist, workflow] = await Promise.all([
-    roleVersion(roleDirectory), computeChecksDigest(roleDirectory), computeRoleDigest(roleDirectory), loadChecklist(roleDirectory), loadWorkflow(roleDirectory),
+  // Calibration replays the role's checks; it never needs a workflow of its own. The built-in outline
+  // check graph supplies the trial/formal policy the effective-enforcement decision reads.
+  const [role, checksDigest, roleDigest, checklist] = await Promise.all([
+    roleVersion(roleDirectory), computeChecksDigest(roleDirectory), computeRoleDigest(roleDirectory), loadChecklist(roleDirectory),
   ]);
-  const enforce = workflow.policies.formal.enforceObserveAsBlock;
+  const enforce = defaultOutlineWorkflow().policies.formal.enforceObserveAsBlock;
   const known = new Map<string, NormalizedCheckItem>(checklist.items.map(item => [item.id, item]));
   const lines = await readLedger(options.workspace, roleId);
   const latest = lines.filter((entry, index) => !lines.slice(index + 1).some(later => later.workDirectory === entry.workDirectory));

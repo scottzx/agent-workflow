@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, sep } from 'node:path';
 import { PathFenceError } from './types.js';
 import type { FenceRoot, PathFencePolicy } from './types.js';
-import { detectWorktreeGitGrants, sandboxReadableRoots, sandboxWritableRoots } from './roots.js';
+import { assertSafeIsolatedTempDir, detectWorktreeGitGrants, sandboxReadableRoots, sandboxWritableRoots } from './roots.js';
 import { resolveEffectiveSessionFence } from './session-state.js';
 import type { LineageContext } from './session-state.js';
 
@@ -152,6 +152,20 @@ function protectedRoots(policy: PathFencePolicy): string[] {
 }
 
 /**
+ * The validated isolated temp dir of a `read-only` policy, or `undefined`.
+ *
+ * `read-only` derives exactly one writable root when (and only when) the value is
+ * safe, so this reuses the same derivation instead of a second, drifting check.
+ *
+ * @throws {PathFenceError} `PATH_UNSAFE` when the value is set but unsafe.
+ */
+function isolatedTempDirOfPolicy(policy: PathFencePolicy): string | undefined {
+  if (policy.isolatedTempDir === undefined || policy.isolatedTempDir.length === 0) return undefined;
+  const writable = sandboxWritableRoots(policy);
+  return writable.length === 1 ? writable[0] : undefined;
+}
+
+/**
  * Build the macOS Seatbelt profile string for one policy.
  *
  * Semantics (SBPL is last-match-wins):
@@ -208,6 +222,20 @@ export function buildBwrapArgs(policy: PathFencePolicy): string[] {
       if (keyOf(root) === '/tmp') continue; // already provided as an ephemeral tmpfs
       args.push('--bind', root, root);
     }
+  } else if (policy.mode === 'read-only') {
+    // `read-only` binds ONLY the per-session isolated temp dir (never the workspace,
+    // never `.git`) and points every temp variable at it. No ephemeral `/tmp` tmpfs:
+    // a shared world-writable `/tmp` is exactly what this mode must deny, and
+    // `--setenv` is what actually redirects `node` / `pnpm` / subcommand temp writes.
+    const writable = sandboxWritableRoots(policy);
+    for (const root of writable) {
+      if (keyOf(root) === '/tmp') continue;
+      args.push('--bind', root, root);
+    }
+    const isolated = writable[0];
+    if (isolated !== undefined) {
+      args.push('--setenv', 'TMPDIR', isolated, '--setenv', 'TEMP', isolated, '--setenv', 'TMP', isolated);
+    }
   }
   return args;
 }
@@ -229,7 +257,10 @@ export interface LandlockGrants {
  */
 export function buildLandlockGrants(policy: PathFencePolicy): LandlockGrants {
   const readWrite = ['/dev/null'];
-  if (policy.mode === 'workspace-write') readWrite.push(...sandboxWritableRoots(policy));
+  // Seatbelt / bwrap / Landlock must agree: `read-only` is read-write ONLY on
+  // `/dev/null` plus the validated isolated temp dir (empty when unset), never on
+  // the workspace or `.git`.
+  readWrite.push(...sandboxWritableRoots(policy));
   return { readOnly: ['/'], readWrite: dedupe(readWrite) };
 }
 
@@ -270,6 +301,19 @@ export function resolvePathFencePolicy(
         ...effective.protectedProjectRoots,
       ]);
       resolved.allowedExtraRoots = dedupe([...(policy.allowedExtraRoots ?? []), ...effective.allowedExtraRoots]);
+      // A configured session fence carries its isolated temp dir through. Re-validate
+      // against THIS call's workspace / protected roots so a stale or hostile value
+      // can never widen the sandbox (fail-closed, never silently dropped).
+      if (effective.isolatedTempDir !== undefined && effective.isolatedTempDir.length > 0) {
+        const options: { workspaceRoot?: string; protectedProjectRoots?: readonly string[] } = {};
+        if (typeof resolved.workspaceRoot === 'string' && resolved.workspaceRoot.length > 0) {
+          options.workspaceRoot = resolved.workspaceRoot;
+        }
+        if (resolved.protectedProjectRoots !== undefined && resolved.protectedProjectRoots.length > 0) {
+          options.protectedProjectRoots = resolved.protectedProjectRoots;
+        }
+        resolved.isolatedTempDir = assertSafeIsolatedTempDir(effective.isolatedTempDir, options);
+      }
     }
   }
   if (resolved.worktreeGrants === undefined) {
@@ -327,8 +371,20 @@ export class PathFenceSandboxProvider {
       if (!this.runnerAvailable('sandbox-exec')) {
         throw new SandboxUnavailableError(mode, 'sandbox-exec probe failed on this macOS host.');
       }
+      // DSH's `SandboxBashExecutor` and the agent terminals spawn this argv verbatim,
+      // so a `/usr/bin/env` prefix INSIDE `sandbox-exec` is what actually redirects
+      // every subcommand's temp writes (`node --test`, `pnpm`, nested tools, ...).
+      // No DSH host core change is needed for `TMPDIR` to take effect.
+      const isolated = resolved.mode === 'read-only' ? isolatedTempDirOfPolicy(resolved) : undefined;
+      if (isolated !== undefined) {
+        // Refuse NUL / CR / LF in the env value too (sbplString is the shared guard).
+        sbplString(isolated);
+      }
+      const envPrefix: string[] = isolated === undefined
+        ? []
+        : ['/usr/bin/env', `TMPDIR=${isolated}`, `TEMP=${isolated}`, `TMP=${isolated}`];
       return {
-        argv: ['sandbox-exec', ...buildSeatbeltArgs(resolved), '--', ...argv],
+        argv: ['sandbox-exec', ...buildSeatbeltArgs(resolved), '--', ...envPrefix, ...argv],
         enforcement: 'full',
         // Seatbelt denials surface as EPERM ("Operation not permitted").
         denialSignatures: ['operation not permitted'],

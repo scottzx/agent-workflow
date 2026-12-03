@@ -89,6 +89,18 @@ export interface LedgerAttempt {
   stepAttemptIndex?: number;
   sessionRole?: CompanionSessionRole;
 }
+/**
+ * Which workflow a job was seeded from, frozen at prepare time. `source: 'file'` names a first-class
+ * `.1agents/workflows/<workflowId>.json` asset (the exact bytes that were read), `source: 'inline'`
+ * a workflow handed in with the request. The digest is the anchor: editing the file afterwards does
+ * not change a running job.
+ */
+export interface WorkflowRef {
+  workflowId?: string;
+  version?: string;
+  digest: string;
+  source: 'file' | 'inline';
+}
 export interface LedgerJob {
   sourceId: string; jobId: string; title?: string; originSessionId: string; accessScopeRef: string;
   originKind: 'session' | 'legacy'; originRef: string; targetId: string; roleId?: string;
@@ -109,6 +121,8 @@ export interface LedgerJob {
    * the `JobLedger`. Absent on legacy 1-step jobs.
    */
   stepWorkflow?: StepWorkflow;
+  /** Which first-class workflow (or inline workflow) this job was seeded from, frozen for its whole life. */
+  workflowRef?: WorkflowRef;
   /** Prompt-loading runtime for the step workflow (`roleDir` / `cwd` / `basePrompt`). Absent on legacy jobs. */
   stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
   /**
@@ -158,6 +172,8 @@ export interface LedgerPrepareInput {
    * original workflow). The gateway validates `stepWorkflowSchema` + `initializeSteps` before calling `prepare`.
    */
   stepWorkflow?: StepWorkflow; stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
+  /** The frozen workflow provenance: a first-class file reference (id/version/digest) or an inline digest. */
+  workflowRef?: WorkflowRef;
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
@@ -222,6 +238,16 @@ function canonical(value: unknown): string {
   }
   throw new Error('Ledger request must contain JSON values');
 }
+/** A frozen workflow reference: a 64-hex digest names exactly the bytes the job runs. */
+function validatedWorkflowRef(ref: WorkflowRef): WorkflowRef {
+  if (!ref || typeof ref !== 'object') throw new Error('workflowRef must be an object');
+  if (typeof ref.digest !== 'string' || !/^[a-f0-9]{64}$/.test(ref.digest)) throw new Error('workflowRef.digest must be a SHA-256 hex digest');
+  if (ref.source !== 'file' && ref.source !== 'inline') throw new Error('workflowRef.source must be "file" or "inline"');
+  if (ref.workflowId !== undefined && (typeof ref.workflowId !== 'string' || !ref.workflowId.trim())) throw new Error('workflowRef.workflowId must be a nonempty string');
+  if (ref.version !== undefined && (typeof ref.version !== 'string' || !ref.version.trim())) throw new Error('workflowRef.version must be a nonempty string');
+  return { ...(ref.workflowId ? { workflowId: ref.workflowId } : {}), ...(ref.version ? { version: ref.version } : {}), digest: ref.digest, source: ref.source };
+}
+
 function safeSnapshot(value: LedgerTargetSnapshot): void {
   nonempty(value.targetId, 'targetId');
   const inspect = (item: unknown): void => {
@@ -954,6 +980,7 @@ export class JobLedger {
           ...(input.initiatedBy ? { initiatedBy: clone(input.initiatedBy) } : {}),
           ...(seededSteps ? { steps: seededSteps, currentStepId: seededSteps.find(step => step.status === 'running')?.stepId } : {}),
           ...(input.stepWorkflow ? { stepWorkflow: clone(input.stepWorkflow) } : {}),
+          ...(input.workflowRef ? { workflowRef: validatedWorkflowRef(input.workflowRef) } : {}),
           ...(input.stepRuntime ? { stepRuntime: clone(input.stepRuntime) } : {}),
           ...(input.sessions ? { sessions: clone(input.sessions) } : {}) };
         state.jobs[job.jobId] = job;

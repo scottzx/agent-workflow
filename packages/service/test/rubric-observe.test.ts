@@ -6,7 +6,8 @@ import { join, resolve } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { checkResultSchema, qualityReviewSchema } from '../src/execution/ticket.js';
 import { loadChecklist } from '../src/rsi/checklist.js';
-import { defaultOutlineWorkflow, loadWorkflow } from '../src/rsi/engine.js';
+import { defaultOutlineWorkflow } from '../src/rsi/engine.js';
+import { readWorkflow } from '../src/execution/workflows.js';
 
 const REPO = resolve(import.meta.dirname, '../../..');
 const SCHEMA = join(REPO, '.1agents', 'schemas', 'rubric.schema.json');
@@ -121,14 +122,21 @@ test('both product-intro-outline and ppt-beautifier rubric.json pass rubric_lint
   assert.deepEqual((review.rubric as { roleId: string }).roleId, 'product-intro-outline');
 });
 
-test('ppt-beautifier loadWorkflow loads real check_pptx node (never silently falls back to defaultOutlineWorkflow)', async () => {
-  const wf = await loadWorkflow(PPT_ROLE);
+test('ppt-beautifier first-class workflow declares the PPTX checks instead of falling back to the outline graph', async () => {
+  // A role carries no workflow any more: the workflow is `.1agents/workflows/ppt-beautifier.json`.
+  await assert.rejects(readFile(join(PPT_ROLE, 'workflow.json'), 'utf8'), /ENOENT/, 'no role-local workflow.json may exist');
+  const record = await readWorkflow([REPO], 'ppt-beautifier');
+  assert.equal(record.relativePath, '.1agents/workflows/ppt-beautifier.json');
+  assert.equal(record.version, '1.0.0');
+  const wf = record.workflow;
   const fallback = defaultOutlineWorkflow();
-  assert.notDeepEqual(wf.nodes.map(n => n.id), fallback.nodes.map(n => n.id));
-  const pptxNode = wf.nodes.find(n => n.id === 'check_pptx');
-  assert.ok(pptxNode, 'ppt-beautifier workflow must declare check_pptx node');
-  assert.equal(pptxNode.type, 'program_check');
-  assert.deepEqual(pptxNode.checks, ['V1..V4']);
+  assert.notDeepEqual(wf.steps.map(step => step.id), fallback.nodes.map(node => node.id));
+  const first = wf.steps[0]!;
+  assert.ok(first.gates?.script?.checks?.length, 'the first step must declare a deterministic script gate');
+  assert.deepEqual(first.gates?.checklist?.checklistRefs, ['V1..V4'], 'the PPTX checklist items are the step gate');
+  assert.deepEqual(first.requiredArtifacts, ['output/deck.pptx']);
+  assert.equal(record.summary.humanGateCount, 1);
+  assert.equal(record.summary.autoPassCount, 2);
 
   const cl = await loadChecklist(PPT_ROLE);
   assert.equal(cl.roleId, 'ppt-beautifier');

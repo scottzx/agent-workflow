@@ -56,6 +56,9 @@ import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWor
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
+import {
+  discoverWorkflowRoots, listWorkflows, readWorkflow, readWorkflowSource, WorkflowError, WorkflowVersionStore, inlineWorkflowDigest,
+} from '../execution/workflows.js';
 import { AgentRegistry, AgentRegistryError, readDevelopment, type DevelopmentAdmission } from '../execution/agent-registry.js';
 import { agentNamePattern, listAgentFiles } from '../execution/agent-files.js';
 import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverable, advancePptDelivery, pptDeliveryInputSchema, pptDeliveryPolicySchema, pptDeliveryRecoveryInputSchema,
@@ -117,6 +120,15 @@ const configSchema = z.object({
   pollIntervalMs: z.number().int().min(50).max(60_000).default(3000),
   /** Upper bound for the in-memory exponential backoff applied to a stuck or failing non-terminal job. */
   refreshMaxBackoffMs: z.number().int().min(50).max(24 * 60 * 60_000).default(5 * 60_000),
+  /**
+   * Safety window after which a `submission_unknown` attempt that never obtained ANY remote task reference
+   * (no `taskId`/`flowRunId`/`runId`) and has no local wrapper/PPT/report run is converged to a deterministic
+   * terminal `known_not_submitted` + `failed`, so a zombie unknown can leave the active view and be archived.
+   * Default 24h. Only positive integers are accepted; tests may inject a small value to exercise the window.
+   * A dispatch-time ambiguity (`markUnknown`) is still fail-closed: it is never downgraded before this window,
+   * and an attempt carrying a remote reference is never converged at all.
+   */
+  unknownConvergenceTimeoutMs: z.number().int().positive().default(24 * 60 * 60 * 1000),
   pptDelivery: pptDeliveryPolicySchema.optional(),
   reportReview: reportReviewPolicySchema.optional(),
   /**
@@ -217,6 +229,12 @@ const sessionMessageSendSchema = z.object({
   /** Optional L0 `MessageCorrelation` tags carried to the DSH host envelope; unknown keys are rejected. */
   correlation: messageCorrelationSchema.optional(),
 }).strict();
+const workflowListSchema = z.object({ originSessionId: string.optional(), projectRoot: string.optional() }).strict();
+const workflowGetSchema = z.object({ originSessionId: string.optional(), projectRoot: string.optional(), workflowId: string }).strict();
+/** Promote needs only the evidence line: the workflow bytes are read from disk and anchored by digest. */
+const workflowPromoteSchema = z.object({ evidence: z.string().trim().max(2000).optional() }).strict();
+/** Rollback moves the formal pointer to a stored snapshot; the reason is mandatory audit text. */
+const workflowRollbackSchema = z.object({ targetDigest: z.string().regex(/^[a-f0-9]{64}$/), reason: z.string().trim().min(1).max(2000) }).strict();
 const executionSubmitSchema = z.object({ ...originFields, targetId: string, input: z.record(z.string(), z.unknown()),
   clientRequestId: string.optional(), title: string.optional(), parentJobRef: z.object({ sourceId: string, jobId: string }).strict().optional(),
   parentAttemptId: string.optional(), purpose: string.optional(), resultRevision: string.optional(), caseId: string.optional(),
@@ -331,6 +349,26 @@ function takeStepWorkflowInput(input: Record<string, unknown>): {
   return { rest, workflow: stepWorkflow, ...(runtime ? { runtime } : {}) };
 }
 
+/**
+ * Split a first-class workflow reference (`workflowId`, optional `workflowDigest`) out of `input.input`.
+ * Like the step workflow, it is a gateway-side instruction: the resolved workflow body is frozen into
+ * the ledger and never forwarded to the remote executor.
+ */
+function takeWorkflowIdInput(input: Record<string, unknown>): { rest: Record<string, unknown>; workflowId?: string; workflowDigest?: string } {
+  const workflowId = input.workflowId;
+  const workflowDigest = input.workflowDigest;
+  if (workflowId === undefined && workflowDigest === undefined) return { rest: input };
+  if (workflowId !== undefined && (typeof workflowId !== 'string' || !workflowId.trim())) throw new Error('input.workflowId must be a nonempty string');
+  // A digest alone asserts nothing: it is an integrity check ON a named workflow. Refusing it here keeps
+  // the promise that a bad request never reaches `ledger.prepare` (zero orphan jobs).
+  if (workflowDigest !== undefined && workflowId === undefined) throw new Error('input.workflowDigest requires input.workflowId');
+  if (workflowDigest !== undefined && (typeof workflowDigest !== 'string' || !/^[a-f0-9]{64}$/.test(workflowDigest))) {
+    throw new Error('input.workflowDigest must be a SHA-256 hex digest');
+  }
+  const { workflowId: _id, workflowDigest: _digest, ...rest } = input;
+  return { rest, ...(typeof workflowId === 'string' ? { workflowId } : {}), ...(typeof workflowDigest === 'string' ? { workflowDigest } : {}) };
+}
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -341,6 +379,10 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
   execution_list: { description: '按来源范围、目标与状态分页列出统一任务。', parameters: z.toJSONSchema(executionListSchema) },
   execution_events: { description: '读取本来源范围内持久任务事件，不派单。', parameters: z.toJSONSchema(executionEventsSchema) },
+  workflow_list: { description: '列出一等资产工作流（.1agents/workflows/<workflowId>.json）：摘要、关键控制节点统计、版本生命周期状态与关联任务数。只读，不派单、不改文件。', parameters: z.toJSONSchema(workflowListSchema),
+    returns: { type: 'object', additionalProperties: true, properties: {}, description: 'workflows / errors / roots' } },
+  workflow_get: { description: '按 workflowId 读取单个一等工作流的完整定义、摘要、版本历史与关联的近期任务。只读；不存在返回 404。', parameters: z.toJSONSchema(workflowGetSchema),
+    returns: { type: 'object', additionalProperties: true, properties: {}, description: 'workflow / relatedJobs' } },
   step_decide: { description: '多步任务：对处于 awaiting_approval 的步骤做人工裁决（approve 批准并推进 / request_changes 退修并局部打回 / cancel 中止）。RPC 不可自称 person：人必须在工作台页面（decideWorkbenchStep）裁决；教练经 /invoke 只能以 coach 身份记录。持久决策返回前落盘。', parameters: z.toJSONSchema(stepDecideSchema), returns: STEP_RETURNS.step_decide },
   step_recover: { description: '多步任务：对 blocked 步骤做三种恢复动作之一（retry 原会话重试 / reset_session 仅重置断连的那条伴生会话 / takeover_pass 人工接管放行）。RPC 不可自称 person；人经工作台页面（recoverWorkbenchStep）执行。', parameters: z.toJSONSchema(stepRecoverSchema, { io: 'input' }), returns: STEP_RETURNS.step_recover },
   step_rollback: { description: '多步任务：回退到指定步骤并重锁后续步骤。回退仅限认证工作台页面（rollbackWorkbenchStep）以 person 身份执行；/invoke 一律 fail-closed 拒绝。', parameters: z.toJSONSchema(stepRollbackSchema), returns: STEP_RETURNS.step_rollback },
@@ -456,6 +498,47 @@ function failureOf(task: Task): SafeErrorSummary | undefined {
   return { category: 'unknown', message: text, retryable: false };
 }
 
+/**
+ * The ONLY diagnostics that may converge a zombie `submission_unknown` immediately: the structured,
+ * self-certifying prefix `dispatch()` writes when NO hop was ever in doubt. The prefix names the routing
+ * code, so the claim is falsifiable from the stored record itself.
+ *
+ * Pre-PR code also wrote the bare text "All routing primary and fallback candidates have been exhausted"
+ * after a real transport ambiguity (the trailing failure message of the last hop, with no prefix at all),
+ * so that text proves nothing about the earlier hops. Such records are NOT matched here and must wait out
+ * `unknownConvergenceTimeoutMs` like every other unprovable record; see `convergeZombieUnknownAttempts()`.
+ */
+const DETERMINISTIC_ROUTING_EXHAUSTION_PATTERNS = [
+  /^Routing candidates exhausted \((?:NO_ELIGIBLE_FALLBACK|SAME_MODEL_FAMILY)\):/,
+] as const;
+/**
+ * Transport/network signatures that mean a request MAY have reached the remote: never converge on these.
+ * Fail-closed by design: waiting out `unknownConvergenceTimeoutMs` is always safe, while treating a
+ * potentially accepted send as never sent would release it for a duplicate re-send.
+ */
+const AMBIGUOUS_TRANSPORT_SIGNATURE = [
+  /Ambiguous dispatch outcome/i,
+  /\btimeout\b/i, /\btimed out\b/i, /\bETIMEDOUT\b/, /\bECONNRESET\b/, /\bECONNREFUSED\b/,
+  /\bsocket hang up\b/i, /\bnetwork\b/i, /\bfetch failed\b/i, /\bHTTP[ _-]?5\d\d\b/i, /\bhttp_5xx\b/i,
+  /\bdisconnect(?:ed|ion)?\b/i, /\boutcome unknown\b/i, /\baborted due to timeout\b/i,
+] as const;
+
+/**
+ * Whether a stored diagnostic is a SELF-CERTIFIED deterministic routing exhaustion (not a transport
+ * ambiguity). Only the structured `Routing candidates exhausted (<CODE>):` prefix counts; bare historical
+ * texts such as "All routing primary and fallback candidates have been exhausted" do not, because the
+ * pre-PR writer could produce them after an ambiguous hop and they therefore cannot exclude a re-send.
+ * The exhaustion match is taken from the failure message (before our appended `Fallback trail:`), while
+ * the ambiguity signature is checked across the WHOLE diagnostic: a trail hop labelled `timeout`/`http_5xx`
+ * may have reached the remote, so it must fall back to the time window instead of immediate convergence.
+ */
+function isDeterministicRoutingExhaustion(diagnostic: string | undefined): boolean {
+  if (!diagnostic) return false;
+  const failure = diagnostic.split(' Fallback trail:')[0]!;
+  if (!DETERMINISTIC_ROUTING_EXHAUSTION_PATTERNS.some(pattern => pattern.test(failure))) return false;
+  return !AMBIGUOUS_TRANSPORT_SIGNATURE.some(pattern => pattern.test(diagnostic));
+}
+
 function atomicJson(file: string, value: unknown): void {
   const temp = `${file}.${randomUUID()}.tmp`;
   const fd = openSync(temp, 'wx', 0o600);
@@ -523,6 +606,8 @@ export class RemoteAgentGateway {
   private closeFailures = 0;
   private reconciling?: Promise<void>;
   private workbenchQueue: Promise<void> = Promise.resolve();
+  /** Immutable, digest-anchored workflow version history; the formal pointer is a person's decision only. */
+  private readonly workflowVersions: WorkflowVersionStore;
   private readonly timer: NodeJS.Timeout;
   private closed = false;
   /** Coalesced-write bookkeeping: `dirty` means an atomic write is pending; the timer batches saves. */
@@ -545,6 +630,7 @@ export class RemoteAgentGateway {
     this.archiveFile = path.join(this.config.stateDirectory, 'gateway-archive.json');
     this.archivedRequestsFile = path.join(this.config.stateDirectory, 'gateway-archived-requests.json');
     this.snapshots = new SnapshotStore(path.join(this.config.stateDirectory, 'handoff-snapshots'));
+    this.workflowVersions = WorkflowVersionStore.forStateDirectory(this.config.stateDirectory);
     // Resolve the effective backend: an explicit config value wins; otherwise an A2A_GATEWAY_STORAGE
     // environment override may select 'json' | 'sqlite'. The default (no explicit value, no env) is 'sqlite'.
     const explicitBackend = (input as { storageBackend?: unknown }).storageBackend;
@@ -1064,8 +1150,18 @@ export class RemoteAgentGateway {
     const lifecycleInput = takeLifecycleModeInput(input.input);
     input = { ...input, input: lifecycleInput.rest };
     // Pull a v2 step workflow out of the forwarded input: only its Step-1 prompt is ever dispatched.
-    const stepExtract = takeStepWorkflowInput(input.input);
+    let stepExtract = takeStepWorkflowInput(input.input);
     input = { ...input, input: stepExtract.rest };
+    // A first-class workflow reference is a third, mutually exclusive way to seed the step list.
+    // Reject the conflicting shapes BEFORE `ledger.prepare` so a bad request leaves zero orphan attempts.
+    const workflowInput = takeWorkflowIdInput(input.input);
+    input = { ...input, input: workflowInput.rest };
+    if (workflowInput.workflowId !== undefined && options.jobId) {
+      throw new Error('input.workflowId is only accepted on execution_submit, not on execution_continue');
+    }
+    if (workflowInput.workflowId !== undefined && stepExtract.workflow !== undefined) {
+      throw new Error('input.workflowId and input.stepWorkflow are mutually exclusive; pass exactly one');
+    }
     if (input.handoffId) {
       const handoff = this.ledger.findHandoff(input.originSessionId, input.handoffId);
       if (!handoff || handoff.status === 'rejected' || handoff.status === 'proposed') throw new Error('Handoff must be accepted before it opens a job');
@@ -1097,10 +1193,13 @@ export class RemoteAgentGateway {
     // The lifecycle mode AND the step workflow/runtime are part of what the caller asked for, even though
     // they are never dispatched: two requests that differ only by tier — or by stepWorkflow — must not look
     // like one idempotent request. Re-add the stripped fields so replay/prepare see a digest over them.
-    const hadStepInput = stepExtract.workflow !== undefined || stepExtract.runtime !== undefined;
+    const hadStepInput = stepExtract.workflow !== undefined || stepExtract.runtime !== undefined
+      || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined;
     const stepDigestFields = {
       ...(stepExtract.workflow !== undefined ? { stepWorkflow: stepExtract.workflow } : {}),
       ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
+      ...(workflowInput.workflowId !== undefined ? { workflowId: workflowInput.workflowId } : {}),
+      ...(workflowInput.workflowDigest !== undefined ? { workflowDigest: workflowInput.workflowDigest } : {}),
     };
     const requestDigestInput = options.requestDigestInput
       ?? (hadStepInput
@@ -1116,6 +1215,19 @@ export class RemoteAgentGateway {
     // Validate + build the Step-1 progressive-disclosure prompt BEFORE `ledger.prepare`, so an invalid
     // workflow (cycle / fan-out / `..` promptTemplate escape / missing template) fails closed with 0 orphans.
     let stepPlan: ReturnType<typeof prepareStepWorkflow> | undefined;
+    let workflowRef: { workflowId?: string; version?: string; digest: string; source: 'file' | 'inline' } | undefined;
+    if (workflowInput.workflowId !== undefined && !options.jobId) {
+      // Resolve the asset from the caller's working directory first, then the configured project, so a
+      // worktree task reads the workflow of the repository it is actually running in.
+      const roots = this.workflowRoots([resolved.cwd]);
+      const record = await readWorkflow(roots, workflowInput.workflowId, this.workflowVersions);
+      if (workflowInput.workflowDigest !== undefined && workflowInput.workflowDigest !== record.digest) {
+        throw new Error(`input.workflowDigest does not match ${record.relativePath} (expected ${record.digest}, got ${workflowInput.workflowDigest})`);
+      }
+      // The parsed snapshot is what the job freezes; later edits to the file cannot reach this job.
+      stepExtract = { ...stepExtract, workflow: record.workflow };
+      workflowRef = { workflowId: record.workflowId, ...(record.version ? { version: record.version } : {}), digest: record.digest, source: 'file' };
+    }
     if (stepExtract.workflow !== undefined && !options.jobId) {
       const explicitRoleId = typeof input.input.roleId === 'string' ? input.input.roleId : undefined;
       const roleId = resolved.target.binding.roleId ?? explicitRoleId;
@@ -1128,6 +1240,17 @@ export class RemoteAgentGateway {
         basePrompt: stepExtract.runtime?.basePrompt ?? (typeof input.input.prompt === 'string' ? input.input.prompt : ''),
         ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
       });
+      // An inline workflow still gets a frozen provenance digest over its canonical JSON, so a task can
+      // always be traced back to the exact declaration it ran — file or inline.
+      if (!workflowRef) {
+        const declared = stepPlan.workflow;
+        workflowRef = {
+          ...(declared.id ? { workflowId: declared.id } : {}),
+          ...(declared.version ? { version: declared.version } : {}),
+          digest: inlineWorkflowDigest(declared),
+          source: 'inline',
+        };
+      }
       // Only the Step-1 prompt reaches the remote executor; the workflow body / later steps stay here.
       resolved.input.prompt = stepPlan.step1Prompt;
     } else if (stepExtract.workflow !== undefined && options.jobId) {
@@ -1296,7 +1419,7 @@ export class RemoteAgentGateway {
     }
     const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
     const prepared = this.ledger.prepare({ ...input, ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
-      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1 } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
+      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: prepared.job.jobId, caseId: prepared.job.caseId ?? input.caseId });
@@ -1306,8 +1429,18 @@ export class RemoteAgentGateway {
     const { job, attempt } = prepared;
     this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: job.jobId, caseId: job.caseId ?? input.caseId });
     if (input.handoffId) this.noteHandoffTaken(input.originSessionId, input.handoffId, job.jobId);
-    let sent = false;
-    let allRejectedPreTask = false;
+    // The last hop's failure, kept at function scope so the outer failure path can report it even when the
+    // final control-flow throw is a routing/candidate exhaustion instead of the hop error itself.
+    let lastError: unknown;
+    // Fail-closed dispatch accounting: only a real transport ambiguity may become `submission_unknown`.
+    // A clean pre-Task rejection or an explicit terminal failure receipt proves the remote never accepted work.
+    let hadAmbiguousDispatch = false;
+    let sawTerminalCandidateFailure = false;
+    // A remote Task was definitely allocated: if persisting/returning it then fails, the outcome is still
+    // fail-closed `unknown` (the remote may hold work), never `known_not_submitted`.
+    let remoteTaskAccepted = false;
+    // Recorded here (not inside the try) so the failure path can attach the full fallback trail to the diagnostic.
+    const fallbackEvents: { from: string; to: string; trigger: FallbackTriggerKind; elapsedMs: number }[] = [];
     try {
       if (reportRequest !== undefined) {
         const { reportReview: _review, ...authorInput } = resolved.input;
@@ -1438,7 +1571,7 @@ export class RemoteAgentGateway {
       let hasTicket = false;
       try { this.ledger.ticket(input.originSessionId, job.jobId); hasTicket = true; }
       catch (error) { if (!(error instanceof TicketError)) throw error; }
-      this.ledger.markDispatching(attempt.attemptId); sent = true;
+      this.ledger.markDispatching(attempt.attemptId);
       // The dispatch decision must be durable before we contact the provider, so a crash mid-send can never
       // silently re-send a task whose acceptance is unknown (recoverAfterRestart marks it submission_unknown).
       this.flush();
@@ -1472,16 +1605,27 @@ export class RemoteAgentGateway {
       let task: Task;
       let selectedRoute: RoutingEndpoint | undefined;
       let selectedHop: typeof dispatchHop | undefined;
-      const fallbackEvents: { from: string; to: string; trigger: FallbackTriggerKind; elapsedMs: number }[] = [];
 
       if (preRoutingPolicy) {
         const attemptedKeys = new Set<string>();
         const maxDurationMs = preRoutingPolicy.slot.maxFallbackDurationMs ?? DEFAULT_MAX_FALLBACK_DURATION_MS;
         const allowedTriggers = preRoutingPolicy.slot.fallbackOn ?? [...FALLBACK_TRIGGER_KINDS];
-        let lastError: unknown;
         let acceptedTask: Task | undefined;
-        let sawPreTaskRejection = false;
-        let hadAmbiguousDispatch = false;
+        // Records the hop that is about to run. A RoutingInvariantError here (candidates exhausted) is a
+        // deterministic routing outcome, never a transport ambiguity: it is thrown outside the send try/catch.
+        const recordFallbackHop = (from: RoutingEndpoint, trigger: FallbackTriggerKind, elapsedMs: number): void => {
+          const peek = selectDispatchCandidate({
+            slot: preRoutingPolicy.slot,
+            attemptedKeys,
+            ...(preRoutingPolicy.peerActualEndpoint ? { peerActualEndpoint: preRoutingPolicy.peerActualEndpoint } : {}),
+          });
+          fallbackEvents.push({
+            from: `${from.provider}/${from.model}`,
+            to: `${peek.endpoint.provider}/${peek.endpoint.model}`,
+            trigger,
+            elapsedMs,
+          });
+        };
 
         for (;;) {
           const picked = selectDispatchCandidate({
@@ -1496,9 +1640,19 @@ export class RemoteAgentGateway {
           const candidateHop = hopContexts.get(candidateMode) ?? hopContextFor(candidateMode);
           attemptedKeys.add(endpointKey(candidate));
           const msgId = attemptedKeys.size === 1 ? attempt.attemptId : `${attempt.attemptId}-fb${attemptedKeys.size - 1}`;
+          // Only `sendWithRoute` may be judged as a transport outcome. Control-flow throws below (duration
+          // budget, candidate exhaustion) must never be mistaken for an uncertain send.
+          let candidateTask: Task | undefined;
+          let dispatchError: unknown;
+          let dispatched = false;
           try {
-            const candidateTask = await sendWithRoute(candidate.provider, candidate.model, msgId, candidateHop, candidate.readOnly);
-            const dispatchFailure = failureOf(candidateTask);
+            candidateTask = await sendWithRoute(candidate.provider, candidate.model, msgId, candidateHop, candidate.readOnly);
+            dispatched = true;
+          } catch (error) {
+            dispatchError = error;
+          }
+          if (dispatched) {
+            const dispatchFailure = failureOf(candidateTask!);
             const trigger = dispatchFailure ? classifyFallbackTrigger(dispatchFailure, allowedTriggers) : undefined;
             if (!trigger) {
               acceptedTask = candidateTask;
@@ -1506,53 +1660,38 @@ export class RemoteAgentGateway {
               selectedHop = candidateHop;
               break;
             }
-            hadAmbiguousDispatch = true;
-            lastError = new Error(`Dispatch failed on ${candidate.provider}/${candidate.model} (${trigger}): ${dispatchFailure?.message ?? 'rejected'}`);
+            // The remote answered with an explicit terminal failure receipt: the Task was allocated and ran,
+            // so this hop is a known failure, never an "unknown whether it was accepted" ambiguity.
+            sawTerminalCandidateFailure = true;
+            // Keep the allocated Task id in the audit text: it distinguishes a remote Task that actually ran
+            // and failed from a pre-Task rejection, which never owns an id.
+            const failedTaskId = typeof candidateTask?.id === 'string' && candidateTask.id.trim() ? ` taskId=${candidateTask.id.trim()}` : '';
+            lastError = new Error(`Dispatch failed on ${candidate.provider}/${candidate.model} (${trigger})${failedTaskId}: ${dispatchFailure?.message ?? 'rejected'}`);
             const elapsedMs = this.now() - dispatchStartedAt;
             if (elapsedMs > maxDurationMs) throw lastError;
-            const peek = selectDispatchCandidate({
-              slot: preRoutingPolicy.slot,
-              attemptedKeys,
-              ...(preRoutingPolicy.peerActualEndpoint ? { peerActualEndpoint: preRoutingPolicy.peerActualEndpoint } : {}),
-            });
-            fallbackEvents.push({
-              from: `${candidate.provider}/${candidate.model}`,
-              to: `${peek.endpoint.provider}/${peek.endpoint.model}`,
-              trigger,
-              elapsedMs,
-            });
-          } catch (dispatchError) {
-            if (dispatchError instanceof A2ADispatchRejectedError) {
-              sawPreTaskRejection = true;
-            } else {
-              hadAmbiguousDispatch = true;
-            }
-            allRejectedPreTask = sawPreTaskRejection && !hadAmbiguousDispatch;
+            recordFallbackHop(candidate, trigger, elapsedMs);
+          } else {
+            // A pre-Task rejection is a deterministic "not submitted"; every other throw (socket hang up,
+            // HTTP 5xx without an explicit rejection receipt, timeout, ...) leaves acceptance genuinely unknown.
+            if (!(dispatchError instanceof A2ADispatchRejectedError)) hadAmbiguousDispatch = true;
             const trigger = classifyFallbackTrigger(dispatchError, allowedTriggers);
             if (!trigger) throw dispatchError;
             lastError = dispatchError;
             const elapsedMs = this.now() - dispatchStartedAt;
             if (elapsedMs > maxDurationMs) throw dispatchError;
-            const peek = selectDispatchCandidate({
-              slot: preRoutingPolicy.slot,
-              attemptedKeys,
-              ...(preRoutingPolicy.peerActualEndpoint ? { peerActualEndpoint: preRoutingPolicy.peerActualEndpoint } : {}),
-            });
-            fallbackEvents.push({
-              from: `${candidate.provider}/${candidate.model}`,
-              to: `${peek.endpoint.provider}/${peek.endpoint.model}`,
-              trigger,
-              elapsedMs,
-            });
+            recordFallbackHop(candidate, trigger, elapsedMs);
           }
         }
         if (!acceptedTask) throw lastError ?? new Error('Routing fallback failed without accepted task');
         task = acceptedTask;
+        remoteTaskAccepted = true;
       } else {
         try {
           task = await sendWithRoute(provider, model, attempt.attemptId, dispatchHop);
+          remoteTaskAccepted = true;
         } catch (error) {
-          if (error instanceof A2ADispatchRejectedError) allRejectedPreTask = true;
+          // Same rule as the fallback loop: only a non-rejection throw is an uncertain transport outcome.
+          if (!(error instanceof A2ADispatchRejectedError)) hadAmbiguousDispatch = true;
           throw error;
         }
       }
@@ -1570,11 +1709,32 @@ export class RemoteAgentGateway {
         ...(routingRecord ? { routing: routingRecord } : {}) });
       return this.ledgerView(input.originSessionId, job.jobId);
     } catch (error) {
-      const diagnostic = error instanceof Error ? error.message : 'Execution dispatch failed';
-      if (sent && !allRejectedPreTask) this.ledger.markUnknown(attempt.attemptId, diagnostic);
+      const message = error instanceof Error ? error.message : 'Execution dispatch failed';
+      // When the final throw is a candidate/duration exhaustion, keep the last hop's own failure in the audit
+      // text; otherwise the diagnostic would only say "no candidate left" and lose what actually failed.
+      const lastHop = lastError instanceof Error ? lastError.message : undefined;
+      const explanation = lastHop && !message.includes(lastHop) ? `${message} Last failed hop: ${lastHop}` : message;
+      // Keep the full fallback trail in the diagnostic: it is the audit evidence for why the job is terminal.
+      const trace = fallbackEvents.length
+        ? ` Fallback trail: ${fallbackEvents.map(event => `${event.from} -> ${event.to} [${event.trigger} @${event.elapsedMs}ms]`).join('; ')}`
+        : '';
+      const routingCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code : undefined;
+      // Name a deterministic routing exhaustion explicitly, so a historic `submission_unknown` carrying this
+      // exact diagnostic can be converged later without guessing (see convergeZombieUnknownAttempts()).
+      const exhausted = !hadAmbiguousDispatch && (routingCode === 'NO_ELIGIBLE_FALLBACK' || routingCode === 'SAME_MODEL_FAMILY');
+      // An uncertain transport outcome is labelled explicitly: convergence must never mistake this record's
+      // routing-exhaustion text for a deterministic failure (it stays fail-closed).
+      const diagnostic = `${hadAmbiguousDispatch ? 'Ambiguous dispatch outcome (remote acceptance unknown): '
+        : remoteTaskAccepted ? 'Remote task accepted but local acceptance was not persisted (outcome unknown): '
+        : exhausted ? `Routing candidates exhausted (${routingCode!}): ` : ''}${explanation}${trace}`;
+      if (hadAmbiguousDispatch || remoteTaskAccepted) this.ledger.markUnknown(attempt.attemptId, diagnostic);
       else if (this.ledger.getAttempt(attempt.attemptId).submissionStatus !== 'known_not_submitted')
-        this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: 'rejected', diagnostic });
-      return { ...this.ledgerView(input.originSessionId, job.jobId), error: diagnostic };
+        // No hop was ever in doubt: a terminal failure receipt proves the remote ran and failed; otherwise the
+        // request was refused before a Task existed. Neither outcome may be reported as `submission_unknown`.
+        this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: sawTerminalCandidateFailure ? 'failed' : 'rejected', diagnostic });
+      // The caller-facing error stays the raw failure message; the audit labels live on the ledger diagnostic.
+      return { ...this.ledgerView(input.originSessionId, job.jobId), error: message };
     }
   }
   private resolvePeerActualEndpoint(originSessionId: string, peerJobId: string, required: boolean): RoutingEndpoint | undefined {
@@ -2713,6 +2873,75 @@ export class RemoteAgentGateway {
     const live = new Set(this.state.jobs.map(job => this.jobRefreshKey(job)));
     for (const key of [...this.refreshBackoff.keys()]) if (!live.has(key)) this.refreshBackoff.delete(key);
   }
+  /**
+   * Converge zombie `submission_unknown` attempts to a deterministic terminal state.
+   *
+   * A dispatch that genuinely timed out is fail-closed and stays `submission_unknown` (it must never be
+   * re-sent). But a `submission_unknown` that provably never reached a remote Task has no remote work to
+   * reconcile: leaving it unresolved forever keeps the job in the active view and blocks the SQLite
+   * session-archive scan. This sweep therefore only touches an attempt when ALL of the following hold:
+   *   1. it carries NO remote identity at all (`taskId` / `flowRunId` / `runId` are absent);
+   *   2. no local wrapper job (`state.jobs`) exists for it;
+   *   3. it is not a live local PPT-delivery / report-review run;
+   *   4. either its diagnostic carries the self-certifying `Routing candidates exhausted (<CODE>):` prefix,
+   *      or it has exceeded `unknownConvergenceTimeoutMs` (an unparsable timestamp fails closed). Historical
+   *      bare exhaustion texts take the timeout branch too: they cannot exclude an earlier ambiguity.
+   *
+   * The ledger rows (job/attempt/request) are kept, so `clientRequestId` idempotency is preserved; the
+   * attempt becomes `known_not_submitted`/`failed`, an auditable `attempt.submission_failed` event is
+   * written, and `job.unresolvedAttemptIds` is cleared. Idempotent: a second call converges nothing.
+   */
+  convergeZombieUnknownAttempts(): { converged: number; attemptIds: string[] } {
+    const state = this.ledger.readonlyState();
+    // Fast path: `reconcile()` runs this sweep on every tick (~3s). With no hot job holding an unresolved
+    // attempt there is nothing to converge, so skip building the wrapper/run index and scanning every attempt.
+    let hasUnresolved = false;
+    for (const jobId in state.jobs) {
+      if ((state.jobs[jobId]?.unresolvedAttemptIds?.length ?? 0) > 0) { hasUnresolved = true; break; }
+    }
+    if (!hasUnresolved) return { converged: 0, attemptIds: [] };
+    const timeoutMs = this.config.unknownConvergenceTimeoutMs;
+    const now = this.now();
+    const wrapperAttemptIds = new Set(this.state.jobs.map(job => job.attemptId).filter((id): id is string => typeof id === 'string'));
+    const localRunActive = (attemptId: string): boolean => {
+      const delivery = this.state.pptDeliveries?.runs?.[attemptId] as PptDeliveryRun | undefined;
+      if (delivery && !ledgerTerminalStatuses.has(delivery.executionStatus as ExecutionStatus)) return true;
+      const report = this.state.reportReviews?.[attemptId];
+      if (report && !ledgerTerminalStatuses.has(report.executionStatus as ExecutionStatus)) return true;
+      return false;
+    };
+    const converged: string[] = [];
+    for (const attempt of Object.values(state.attempts)) {
+      if (attempt.submissionStatus !== 'submission_unknown') continue;
+      // Safety 1: any remote identity means a real remote task may exist and must be reconciled instead.
+      const ref = attempt.backendRunRef;
+      if (ref && [ref.taskId, ref.flowRunId, ref.runId].some(value => typeof value === 'string' && value.trim())) continue;
+      // Safety 2/3: a wrapper or a live local run still owns the attempt.
+      if (wrapperAttemptIds.has(attempt.attemptId) || localRunActive(attempt.attemptId)) continue;
+      const deterministic = isDeterministicRoutingExhaustion(attempt.diagnostic);
+      let reason: string | undefined = deterministic ? 'routing-exhausted' : undefined;
+      if (!reason) {
+        const stamp = Date.parse(attempt.updatedAt || attempt.createdAt || '');
+        // An invalid timestamp fails closed: never converge on a record whose age cannot be proven.
+        if (!Number.isFinite(stamp) || now - stamp < timeoutMs) continue;
+        reason = 'timeout-no-remote-ref';
+      }
+      const previous = attempt.diagnostic?.trim();
+      const diagnostic = `${previous ? `${previous} ` : ''}[converged: ${reason}${reason === 'timeout-no-remote-ref' ? ` after ${Math.max(0, now - Date.parse(attempt.updatedAt || attempt.createdAt || '0'))}ms` : ''}]`;
+      try {
+        this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: 'failed', diagnostic });
+        converged.push(attempt.attemptId);
+      } catch {
+        // A concurrent transition (accept/cancel/reconcile) won the race; it is no longer a zombie. Never
+        // let one attempt abort the whole sweep (or `reconcile()`).
+      }
+    }
+    if (converged.length) {
+      try { this.flush(); } catch { /* storage unavailable: the ledger write is durable, retry on the next tick */ }
+    }
+    return { converged: converged.length, attemptIds: converged };
+  }
+
   async reconcile(): Promise<void> {
     if (this.closed) return;
     if (this.reconciling) return this.reconciling;
@@ -2721,6 +2950,9 @@ export class RemoteAgentGateway {
         .map(target => this.probeTarget(target.targetId)));
       await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
       this.pruneRefreshBackoff();
+      // Converge zombie `submission_unknown` attempts that provably never reached a remote Task before any
+      // consumer drives the job again, so the active view and the later session-archive scan see a terminal job.
+      if (this.storage.healthy) this.convergeZombieUnknownAttempts();
       // Resume the step funnel for every active multi-step job whose current executor turn has finished.
       // The ledger is the only state: a restart simply re-runs this loop from `job.steps[]`.
       for (const row of this.ledger.listActiveStepJobs()) {
@@ -3112,6 +3344,15 @@ export class RemoteAgentGateway {
       return this.targets.invoke(method, params);
     }
     if (method === 'execution_submit') return this.submitExecution(executionSubmitSchema.parse(params));
+    if (method === 'workflow_list') {
+      const parsed = workflowListSchema.parse(params);
+      // An explicit projectRoot scopes the list to exactly that project.
+      return this.workbenchWorkflowList([parsed.projectRoot], { isolated: parsed.projectRoot !== undefined });
+    }
+    if (method === 'workflow_get') {
+      const parsed = workflowGetSchema.parse(params);
+      return this.workbenchWorkflow(parsed.workflowId, [parsed.projectRoot]);
+    }
     if (method === 'case_open') {
       const { notifySessions, ...input } = caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict().parse(params);
       // This channel is an agent's. It may not write that a person opened the case.
@@ -3129,6 +3370,10 @@ export class RemoteAgentGateway {
     }
     if (method === 'execution_continue') {
       const input = executionContinueSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
+      // A workflow is frozen when a job is created; a continue round can never re-seed it.
+      if (input.input.workflowId !== undefined || input.input.workflowDigest !== undefined) {
+        throw new Error('input.workflowId is only accepted on execution_submit, not on execution_continue');
+      }
       const continueInput = { ...input.input, ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}) };
       const replay = this.ledger.replay({ originSessionId: input.originSessionId, jobId: job.jobId,
         operation: 'continue', title: job.title, targetSnapshot: { targetId: job.targetId },
@@ -3731,7 +3976,78 @@ export class RemoteAgentGateway {
   }
   /** The four gates a person still has to clear. `summary` drops the rows and keeps the counts. */
   workbenchApprovals() { return projectApprovals(this.workbenchSource()); }
-  /** Checklist, workflow, gate and calibration for one role directory. The role id cannot leave `.1agents/roles`. */
+  /**
+   * Project roots that may hold `.1agents/workflows`. The caller's own working directory wins (a task in
+   * an isolated worktree reads that worktree's workflow), then the configured project root, and the
+   * remaining roots are discovered by walking up from the state directory and the process cwd.
+   */
+  private workflowRoots(extra: (string | undefined)[] = [], options: { isolated?: boolean } = {}): string[] {
+    const explicit = extra.filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    // An explicit projectRoot is a scope, not a hint: the caller asked for THAT project's workflows only,
+    // so the gateway's own discovery (other repos, the process cwd) must not leak into the answer.
+    if (options.isolated && explicit.length > 0) {
+      // Canonical paths keep the reported `roots` identical to the ones `readWorkflow` resolves against.
+      return [...new Set(explicit.map(value => { try { return realpathSync(value); } catch { return value; } }))];
+    }
+    const seeds = [...explicit, this.config.workbench?.projectRoot, this.config.stateDirectory, process.cwd()]
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    const direct = [...explicit, ...(this.config.workbench?.projectRoot ? [this.config.workbench.projectRoot] : [])];
+    // A project may hold `.1agents/workflows` without `.1agents/roles`, so both discovery rules run.
+    const discovered = [...discoverProjectRoots(seeds), ...discoverWorkflowRoots(seeds)];
+    return [...new Set([...direct, ...discovered])];
+  }
+  /** Jobs seeded from a workflow (all of them when no id is named), newest first. */
+  private workflowJobs(workflowId?: string) {
+    const jobs = Object.values(this.ledger.readonlyState().jobs)
+      .filter(job => job.workflowRef && (workflowId === undefined || job.workflowRef.workflowId === workflowId));
+    return jobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+  private static workflowJobView(job: LedgerJob) {
+    return { jobId: job.jobId, title: job.title ?? null, executionStatus: job.executionStatus, updatedAt: job.updatedAt,
+      workflowRef: job.workflowRef ?? null, currentStepId: job.currentStepId ?? null };
+  }
+  /** All discovered first-class workflows with their summary, lifecycle and job count. Read-only. */
+  async workbenchWorkflowList(seeds: (string | undefined)[] = [], options: { isolated?: boolean } = {}) {
+    const roots = this.workflowRoots(seeds, options);
+    const { workflows, errors } = await listWorkflows(roots, this.workflowVersions);
+    return {
+      roots,
+      workflows: workflows.map(record => ({ ...record, jobCount: this.workflowJobs(record.workflowId).length })),
+      errors,
+    };
+  }
+  /** One first-class workflow: full definition, lifecycle history and its most recent jobs. Read-only. */
+  async workbenchWorkflow(workflowId: string, seeds: (string | undefined)[] = []) {
+    const roots = this.workflowRoots(seeds);
+    const record = await readWorkflow(roots, workflowId, this.workflowVersions);
+    const jobs = this.workflowJobs(workflowId);
+    return { workflow: { ...record, jobCount: jobs.length }, relatedJobs: jobs.slice(0, 20).map(job => RemoteAgentGateway.workflowJobView(job)) };
+  }
+  /**
+   * A person publishes the current file bytes as `formal`. The store refuses every non-person actor,
+   * and the gateway only calls it from the page/relay channels — never from `/invoke`.
+   */
+  async promoteWorkbenchWorkflow(workflowId: string, input: unknown, via: 'page' | 'relay') {
+    const parsed = workflowPromoteSchema.parse(input);
+    const roots = this.workflowRoots();
+    const source = await readWorkflowSource(roots, workflowId, this.workflowVersions);
+    await this.workflowVersions.promoteFormal(source, {
+      decidedBy: { kind: 'person', id: this.config.workbench!.reviewerId, via },
+      ...(parsed.evidence ? { evidence: parsed.evidence } : {}),
+    });
+    return this.workbenchWorkflow(workflowId);
+  }
+  /** A person rolls the formal pointer back to an already-stored snapshot; disk bytes stay untouched. */
+  async rollbackWorkbenchWorkflow(workflowId: string, input: unknown, via: 'page' | 'relay') {
+    const parsed = workflowRollbackSchema.parse(input);
+    await this.workflowVersions.rollbackFormal(workflowId, {
+      targetDigest: parsed.targetDigest,
+      decidedBy: { kind: 'person', id: this.config.workbench!.reviewerId, via },
+      reason: parsed.reason,
+    });
+    return this.workbenchWorkflow(workflowId);
+  }
+  /** Checklist, default workflow hint, gate and calibration for one role directory. The role id cannot leave `.1agents/roles`. */
   workbenchRoleRsi(roleId: string) {
     const root = this.config.workbench?.projectRoot;
     const roots = root ? [root] : discoverProjectRoots([this.config.stateDirectory, process.cwd()]);
@@ -4433,7 +4749,14 @@ function authenticated(req: IncomingMessage, token: string): boolean {
 /** Publishing, review decisions and handoff decisions are a person's acts, made on the workbench page. */
 const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench\/tasks\/[^/]+\/reviews\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/continue$/, /^\/workbench\/tasks\/[^/]+\/acceptance$/,
   /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
-  /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/];
+  /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/,
+  /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/];
+/** A workflow read/decision failure keeps its status (400/403/404/409); anything else stays a 500. */
+function workflowErrorReply(res: ServerResponse, error: unknown): void {
+  if (error instanceof WorkflowError) return void json(res, error.status, { error: 'workflow_error', message: error.message });
+  if (error instanceof z.ZodError) return void json(res, 400, { error: 'Invalid workbench parameters' });
+  throw error;
+}
 function relayedFromPage(req: IncomingMessage, secret: string | undefined): boolean {
   if (!secret) return false;
   const expected = Buffer.from(secret), supplied = Buffer.from(String(req.headers['x-workbench-page-relay'] ?? ''));
@@ -4628,6 +4951,30 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             if (error instanceof RoleRsiError) return json(res, error.status, { error: error.status === 400 ? 'invalid_role' : 'not_found', message: error.message });
             throw error;
           }
+        }
+        if (pathname === '/workbench/workflows') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+          try { return reply(200, await gateway.workbenchWorkflowList()); }
+          catch (error) { return workflowErrorReply(res, error); }
+        }
+        const workflowRoute = /^\/workbench\/workflows\/([^/]+)(.*)$/.exec(pathname);
+        if (workflowRoute) {
+          let workflowId: string;
+          try { workflowId = decodeURIComponent(workflowRoute[1]!); }
+          catch { return json(res, 400, { error: 'invalid_workflow_id' }); }
+          const rest = workflowRoute[2] ?? '';
+          try {
+            if (rest === '' && req.method === 'GET') {
+              if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+              return reply(200, await gateway.workbenchWorkflow(workflowId));
+            }
+            // PAGE_ONLY_ROUTES has already admitted only the page or a relayed page request here.
+            const writer = page ? 'page' as const : 'relay' as const;
+            if (rest === '/versions/promote' && req.method === 'POST') return reply(200, await gateway.promoteWorkbenchWorkflow(workflowId, await body(req), writer));
+            if (rest === '/versions/rollback' && req.method === 'POST') return reply(200, await gateway.rollbackWorkbenchWorkflow(workflowId, await body(req), writer));
+            return json(res, 404, { error: 'No workbench route' });
+          } catch (error) { return workflowErrorReply(res, error); }
         }
         if (pathname === '/workbench/cases') {
           if (req.method === 'GET') {

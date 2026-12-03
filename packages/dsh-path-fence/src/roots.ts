@@ -378,6 +378,132 @@ export function assertSafeExtraRoot(targetPath: string, baseDir?: string): strin
   return canonical;
 }
 
+/** Shared OS temp roots that may never be an isolated temp dir themselves. */
+const SHARED_TEMP_ROOTS: readonly string[] = ['/tmp', '/private/tmp', '/var/tmp', '/private/var/tmp'];
+
+/** Options for {@link assertSafeIsolatedTempDir}. */
+export interface SafeIsolatedTempDirOptions {
+  /** Workspace root of the session; the isolated dir must be disjoint from it. */
+  workspaceRoot?: string;
+  /** Protected project roots; the isolated dir must be disjoint from them. */
+  protectedProjectRoots?: readonly string[];
+}
+
+/** The live shared temp roots (fixed spellings + the platform `tmpdir()`), canonical and deduped. */
+function sharedTempRoots(): string[] {
+  return dedupePaths([...SHARED_TEMP_ROOTS, tmpdir()]
+    .filter((root) => typeof root === 'string' && root.length > 0)
+    .map((root) => canonicalizeMaybe(root)));
+}
+
+function unsafeIsolatedTempDir(canonical: string, detail: string): PathFenceError {
+  return new PathFenceError(
+    'PATH_UNSAFE',
+    `refusing to use ${JSON.stringify(canonical)} as an isolated temp dir: ${detail}`,
+  );
+}
+
+/**
+ * Fail closed unless `rawPath` is a usable, dedicated, per-session temp directory.
+ *
+ * A `read-only` sandbox may write exactly one place — its own private temp dir —
+ * so that directory is a capability, not a convenience. It must therefore:
+ *
+ * 1. be a non-empty absolute path without NUL / CR / LF, canonicalized through
+ *    {@link canonicalizePath} (symlinks and `..` resolved physically);
+ * 2. clear the high-risk host blacklist via {@link assertSafeExtraRoot}
+ *    (`$HOME`, `/`, `/Users`, `~/.ssh`, `~/.dsh`, system directories, ...);
+ * 3. NOT be a shared temp root itself: `/tmp`, `/private/tmp`, `/var/tmp`,
+ *    `/private/var/tmp` or `os.tmpdir()` (and none of their ancestors) qualify —
+ *    only a dedicated subdirectory such as `<tmpdir>/oneagents-ro-tmp-<random>`;
+ * 4. NOT overlap the workspace or a protected project root in EITHER direction
+ *    (inside it, or containing it);
+ * 5. NOT be (or sit under) any `.git` path.
+ *
+ * @throws {PathFenceError} `PATH_UNSAFE` for every one of the refusals above.
+ */
+export function assertSafeIsolatedTempDir(rawPath: string, options: SafeIsolatedTempDirOptions = {}): string {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+    throw new PathFenceError('PATH_UNSAFE', 'refusing an empty isolated temp dir path');
+  }
+  if (rawPath.includes('\0') || /[\r\n]/.test(rawPath)) {
+    throw new PathFenceError('PATH_UNSAFE', `refusing an isolated temp dir with NUL or newline: ${JSON.stringify(rawPath)}`);
+  }
+  let canonical: string;
+  try {
+    canonical = canonicalizePath(rawPath);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new PathFenceError('PATH_UNSAFE', `refusing an isolated temp dir that cannot be canonicalized: ${JSON.stringify(rawPath)} (${reason})`);
+  }
+  const target = stripTrailingSep(canonical);
+  if (target === '' || target === sep || !isAbsolute(target)) {
+    throw unsafeIsolatedTempDir(target, 'it is not an absolute directory path');
+  }
+  // (3) A session must own a DEDICATED subdirectory: granting the shared temp root
+  // itself (or an ancestor of it) would hand the sandbox the whole world-writable
+  // area, which is exactly what `read-only` must not do.
+  for (const shared of sharedTempRoots()) {
+    if (withinOrEqual(shared, target)) {
+      throw unsafeIsolatedTempDir(
+        target,
+        `it is the shared temp root ${JSON.stringify(shared)} or an ancestor of it; use a dedicated subdirectory instead`,
+      );
+    }
+  }
+  // (5) `.git` is never writable from a read-only sandbox, so it can never BE the temp dir.
+  if (target.split(sep).some((segment) => segment.includes('.git'))) {
+    throw unsafeIsolatedTempDir(target, 'a `.git` path may never be used as a temp dir');
+  }
+  // (4) Never overlap the repository the reviewer is inspecting.
+  const guarded: string[] = [];
+  if (typeof options.workspaceRoot === 'string' && options.workspaceRoot.length > 0) {
+    guarded.push(canonicalizeMaybe(options.workspaceRoot));
+  }
+  for (const root of options.protectedProjectRoots ?? []) {
+    if (typeof root === 'string' && root.length > 0) guarded.push(canonicalizeMaybe(root));
+  }
+  for (const guard of guarded) {
+    if (withinOrEqual(target, guard)) throw unsafeIsolatedTempDir(target, `it is inside ${JSON.stringify(guard)}`);
+    if (withinOrEqual(guard, target)) throw unsafeIsolatedTempDir(target, `it contains ${JSON.stringify(guard)}`);
+  }
+  // (2) Reuse the established host-path blacklist instead of a second, drifting copy.
+  try {
+    assertSafeExtraRoot(target);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw unsafeIsolatedTempDir(target, reason);
+  }
+  return target;
+}
+
+/**
+ * The validated isolated temp dir for a policy, or `undefined` when unset.
+ *
+ * @throws {PathFenceError} `PATH_UNSAFE` when set but unsafe.
+ */
+function isolatedTempDirOf(policy: PathFencePolicy): string | undefined {
+  const raw = policy.isolatedTempDir;
+  if (typeof raw !== 'string' || raw.length === 0) return undefined;
+  const options: SafeIsolatedTempDirOptions = {};
+  if (typeof policy.workspaceRoot === 'string' && policy.workspaceRoot.length > 0) {
+    options.workspaceRoot = policy.workspaceRoot;
+  }
+  if (policy.protectedProjectRoots !== undefined && policy.protectedProjectRoots.length > 0) {
+    options.protectedProjectRoots = policy.protectedProjectRoots;
+  }
+  return assertSafeIsolatedTempDir(raw, options);
+}
+
+/** Read-side variant: an invalid value is ignored (reads stay conservative) instead of failing the read path. */
+function isolatedTempDirForRead(policy: PathFencePolicy): string | undefined {
+  try {
+    return isolatedTempDirOf(policy);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Whether a path is an existing directory (used by the 3A directory tool). */
 export function isExistingDirectory(canonicalPath: string): boolean {
   try {
@@ -405,6 +531,13 @@ function tempRoots(policy: PathFencePolicy): string[] {
  * treat full access as unrestricted before deriving roots).
  */
 export function deriveWritableRoots(policy: PathFencePolicy): string[] {
+  // `read-only` may write exactly one place: its own per-session isolated temp dir.
+  // The workspace, `.git` and the shared temp root stay unwritable. The directory is
+  // validated here (fail-closed) so an unsafe value can never widen the sandbox.
+  if (policy.mode === 'read-only') {
+    const isolated = isolatedTempDirOf(policy);
+    return isolated === undefined ? [] : [isolated];
+  }
   if (policy.mode !== 'workspace-write') return [];
   const roots: string[] = [canonicalizeMaybe(policy.workspaceRoot)];
   for (const root of policy.extraRoots ?? []) {
@@ -424,6 +557,10 @@ export function deriveWritableRoots(policy: PathFencePolicy): string[] {
  */
 export function deriveReadableRoots(policy: PathFencePolicy): string[] {
   const roots: string[] = [canonicalizeMaybe(policy.workspaceRoot)];
+  // Read isolation must still let a `read-only` session read back what it wrote into
+  // its isolated temp dir (strict boundaries deny the shared temp root's siblings).
+  const isolated = isolatedTempDirForRead(policy);
+  if (isolated !== undefined) roots.push(isolated);
   for (const root of policy.extraRoots ?? []) {
     roots.push(canonicalizeMaybe(root.path));
   }
@@ -435,6 +572,10 @@ export function deriveReadableRoots(policy: PathFencePolicy): string[] {
 /** The writable roots including read-write Git worktree grants (used by 2A). */
 export function sandboxWritableRoots(policy: PathFencePolicy): string[] {
   const roots = deriveWritableRoots(policy);
+  // SECURITY: read-write Git worktree grants belong to `workspace-write` ONLY.
+  // Appending them for every mode leaked a writable `.git` (and the workspace) into
+  // `read-only` confinement; a read-only reviewer must never be able to write `.git`.
+  if (policy.mode !== 'workspace-write') return dedupePaths(roots);
   for (const grant of policy.worktreeGrants ?? []) {
     if (grant.access === 'rw') roots.push(canonicalizeMaybe(grant.path));
   }

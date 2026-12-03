@@ -14,7 +14,13 @@ import { z } from 'zod';
 
 const identifier = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/);
 const requirement = z.object({ key: identifier, name: z.string().min(1) }).strict();
+/**
+ * `defaultWorkflowId` only recommends a first-class workflow (`.1agents/workflows/<workflowId>.json`)
+ * for this role. It binds nothing: a task still names the workflow it runs, and the role package no
+ * longer carries a workflow of its own.
+ */
 export const roleSkillProfileSchema = z.object({ id: identifier, version: z.string().min(1), instructionsPath: z.string().min(1).optional(),
+  defaultWorkflowId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,127}$/i, 'defaultWorkflowId must be a single safe path segment').optional(),
   skills: z.array(requirement).min(1).max(100), entrySkill: identifier.optional() }).strict().superRefine((value, ctx) => {
   if (new Set(value.skills.map(skill => skill.key)).size !== value.skills.length) ctx.addIssue({ code: 'custom', message: 'Duplicate skill key' });
   if (value.entrySkill && !value.skills.some(skill => skill.key === value.entrySkill)) ctx.addIssue({ code: 'custom', message: 'Unknown entrySkill' });

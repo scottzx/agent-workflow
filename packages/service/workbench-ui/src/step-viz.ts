@@ -6,8 +6,8 @@
  *
  *   - {@link summarizeStepControlNodes} rolls a step list up into frozen / human-gate / auto-pass
  *     and the counted per-status totals declared on {@link StepControlNodeSummary}.
- *   - {@link parseWorkflowBlueprint} reads the raw `workflow.json` a `role-rsi` call returns and
- *     normalises it into either a v2 step blueprint or the legacy v1 micro-DAG (or `none`).
+ *   - {@link parseWorkflowBlueprint} reads a first-class workflow (`.1agents/workflows/<workflowId>.json`)
+ *     and normalises it into either a v2 step blueprint or the legacy v1 micro-DAG (or `none`).
  *   - {@link formatStepProgressBadge} renders the compact `第 k/N 步 · status` list badge and returns
  *     `null` for a single-step legacy job so its row is byte-for-byte unchanged.
  *   - {@link collectPreviewableArtifactPaths} collects the artifact paths the detail actually
@@ -179,7 +179,7 @@ function readV2Step(raw: unknown): WorkflowV2StepView {
 const SESSION_ROLES: WorkflowV2SessionRole[] = ['executor', 'checker', 'evaluator'];
 
 /**
- * Normalise the raw `workflow.json` a `role-rsi` call returns.
+ * Normalise a first-class workflow (`.1agents/workflows/<workflowId>.json`) into the control-node view.
  *  - v2: object with `schemaVersion === 2` and a non-empty `steps[]`.
  *  - v1: object with a non-empty `nodes[]` (legacy micro-DAG, rendered exactly as before).
  *  - otherwise `none`.

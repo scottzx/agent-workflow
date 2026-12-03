@@ -744,7 +744,8 @@ export interface AcpRoleRsi {
     roleId: string;
     version: { commit?: string; dirty: boolean };
     checklist: unknown;
-    workflow: unknown;
+    /** The role's recommended first-class workflow (`.1agents/workflows/<id>.json`), or null when it names none. */
+    defaultWorkflowId?: string | null;
     gate: {
         ready?: boolean;
         reasons?: string[];

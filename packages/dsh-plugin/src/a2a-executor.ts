@@ -1,7 +1,7 @@
 /** DSH session execution behind the shared A2A service's transport-independent backend. */
-import { realpathSync } from 'node:fs';
+import { chmodSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { homedir, userInfo } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -198,6 +198,8 @@ interface SessionFenceSnapshot {
   extraRoots?: Array<{ path: string; access: 'ro' | 'rw'; source?: 'delegation' | 'worktree' | 'approval' | 'user' }>;
   allowedExtraRoots?: string[];
   protectedProjectRoots?: string[];
+  /** Per-session isolated temp dir previously recorded for a `read-only` session. */
+  isolatedTempDir?: string;
 }
 
 /** Structural subset of `@1agents/dsh-path-fence`'s `PathFenceService` the A2A backend needs. */
@@ -207,6 +209,7 @@ interface PathFenceHost {
     allowedExtraRoots?: string[];
     protectedProjectRoots?: string[];
     source?: 'delegation' | 'user';
+    isolatedTempDir?: string;
   }): unknown;
   grantRoot?(session: unknown, root: {
     path: string;
@@ -230,6 +233,31 @@ function canonicalMaybe(path: string): string {
     return realpathSync(path);
   } catch {
     return resolve(path);
+  }
+}
+
+/** Directory-name prefix of a per-session `read-only` temp dir. */
+const READONLY_TEMP_PREFIX = 'oneagents-ro-tmp-';
+
+/**
+ * Delete one per-session `read-only` temp dir.
+ *
+ * Fail-safe by construction: the target must canonicalize to a STRICT child of
+ * `realpath(os.tmpdir())` whose basename starts with `oneagents-ro-tmp-`. A
+ * corrupted, forged or parent-level value therefore can never delete the shared
+ * temp root, its ancestors, the workspace or anything else. Every error is
+ * swallowed — best-effort cleanup must never fail an otherwise fine task.
+ */
+function removeReadonlyTempDir(dir: string): void {
+  try {
+    const parent = realpathSync(tmpdir());
+    const resolved = canonicalMaybe(dir);
+    if (resolved === parent) return;
+    if (!resolved.startsWith(`${parent}${sep}`)) return;
+    if (!basename(resolved).startsWith(READONLY_TEMP_PREFIX)) return;
+    rmSync(resolved, { recursive: true, force: true });
+  } catch {
+    // Best effort: a vanished dir, a permission glitch or a concurrent race is not an error.
   }
 }
 
@@ -531,6 +559,8 @@ async function waitForIdle(agent: Agent, signal: AbortSignal): Promise<void> {
 /** Uses public session-controller and inbox events to account for one A2A prompt's exact DSH turn. */
 export class DshA2ABackend implements A2ABackend {
   private readonly executions = new Map<string, Promise<void>>();
+  /** Per-session `read-only` isolated temp dirs; removed when the session closes. */
+  private readonly readonlyTempDirs = new Map<string, string>();
   /** @param ctx DSH plugin context that owns session-controller and execution event registrations. */
   constructor(
     private readonly ctx: Context,
@@ -540,6 +570,9 @@ export class DshA2ABackend implements A2ABackend {
   ) {}
 
   async close(target: A2ATarget): Promise<{ processReleased: true | 'pending'; acp?: boolean }> {
+    // Clean up before any early return: a read-only session's private temp dir must
+    // never outlive the session, whatever preset its target carries.
+    this.disposeReadonlyTempDir(target.sessionId);
     if (!target.agentPreset?.startsWith('oneagents-acp-')) return { processReleased: true, acp: false };
     if (!this.sessions) {
       const error = new Error('Host close is not supported') as Error & { code: string };
@@ -551,6 +584,7 @@ export class DshA2ABackend implements A2ABackend {
 
   /** Non-ACP presets only drop the A2A binding; DSH session history is never deleted. */
   async delete(target: A2ATarget): Promise<{ processReleased: true | 'pending'; acp?: boolean }> {
+    this.disposeReadonlyTempDir(target.sessionId);
     if (!target.agentPreset?.startsWith('oneagents-acp-')) return { processReleased: true, acp: false };
     if (!this.sessions?.delete) {
       const error = new Error('Host delete is not supported') as Error & { code: string };
@@ -826,6 +860,46 @@ export class DshA2ABackend implements A2ABackend {
   }
 
   /**
+   * The per-session isolated temp dir of a `read-only` session, creating it on demand.
+   *
+   * A `read-only` A2A worker cannot write the workspace, `.git` or the shared temp
+   * root, so it gets one private `os.tmpdir()/oneagents-ro-tmp-*` directory instead.
+   * Reuse is preferred (this map, then the fence state the host reported) as long as
+   * the directory still exists, so a follow-up turn of the same session keeps its
+   * temp files and never creates a second dir.
+   *
+   * @param sessionId The DSH session the temp dir belongs to.
+   * @param existing Folded fence state of a reused session (may carry a recorded dir).
+   * @returns The canonical temp dir (mode `0700`, inside `realpath(os.tmpdir())`).
+   */
+  private isolatedTempDirFor(sessionId: string, existing: SessionFenceSnapshot): string {
+    const recorded = this.readonlyTempDirs.get(sessionId)
+      ?? (typeof existing.isolatedTempDir === 'string' ? existing.isolatedTempDir : undefined);
+    if (recorded !== undefined && recorded.length > 0) {
+      try {
+        if (statSync(recorded).isDirectory()) {
+          this.readonlyTempDirs.set(sessionId, recorded);
+          return recorded;
+        }
+      } catch {
+        // Gone (or unreadable): fall through and create a fresh dir.
+      }
+    }
+    const dir = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), READONLY_TEMP_PREFIX)));
+    chmodSync(dir, 0o700);
+    this.readonlyTempDirs.set(sessionId, dir);
+    return dir;
+  }
+
+  /** Remove one session's isolated temp dir (safe no-op when it never had one). */
+  private disposeReadonlyTempDir(sessionId: string): void {
+    const dir = this.readonlyTempDirs.get(sessionId);
+    if (dir === undefined) return;
+    this.readonlyTempDirs.delete(sessionId);
+    removeReadonlyTempDir(dir);
+  }
+
+  /**
    * Apply the strict 1A + 2A path fence to one A2A session (new or reused).
    *
    * Writes `boundary: 'strict'` for exactly this session, protects the main
@@ -873,6 +947,12 @@ export class DshA2ABackend implements A2ABackend {
     // that does not restate its preflight directories must never silently narrow
     // what the previous turn was allowed to reach.
     const existing = this.readSessionFence(host, agent.session);
+    // A `read-only` task gets one private temp dir: it is the ONLY writable root of
+    // its OS sandbox (`TMPDIR`), so it must exist before the boundary is written.
+    // `workspace-write` (and every other mode) keeps the previous behaviour.
+    const isolatedTempDir = input.sandboxMode === 'read-only'
+      ? this.isolatedTempDirFor(agent.session.id, existing)
+      : undefined;
     // The workspace itself (or a subtree of it) is never "protected": that would
     // deny the task its own files. A configured ancestor stays protected — 2A
     // re-allows the readable roots after the deny, so the workspace survives.
@@ -900,6 +980,7 @@ export class DshA2ABackend implements A2ABackend {
         ...(protectedRoots.length === 0 ? {} : { protectedProjectRoots: protectedRoots }),
         // Marks the boundary as inherited from the A2A dispatch, not a user choice.
         source: 'delegation',
+        ...(isolatedTempDir === undefined ? {} : { isolatedTempDir }),
       });
     } catch (error) {
       throw Object.assign(sessionError('PATH_FENCE_UNAVAILABLE', 'The DSH path-fence service refused the A2A strict boundary'), { cause: error });
@@ -920,6 +1001,10 @@ export class DshA2ABackend implements A2ABackend {
         .filter((path): path is string => typeof path === 'string')
         .map((path) => ({ path, access: 'rw' as const, source: 'delegation' as const, reason: 'A2A task directory' })),
     ])
+      // A `read-only` session must NEVER hold a writable grant: every candidate,
+      // including the worktree `.git` and the declared task directories, is
+      // downgraded to `ro` so 2A can never write them either.
+      .map((entry) => (input.sandboxMode === 'read-only' ? { ...entry, access: 'ro' as const } : entry))
       // Roots already inside the workspace are writable by the boundary itself.
       .filter((entry) => !underOrEqual(entry.path, cwd))
       // A worktree `.git` grant legitimately lives under the protected main root;

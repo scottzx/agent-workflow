@@ -9,7 +9,8 @@ import { roleSkillProfileSchema } from '../src/roles/skills.js';
 import { deliveryInstructions } from '../src/a2a/job-directory.js';
 import { AGENTS_LOCAL_GENERATED_HEADER, agentsLocalGeneratedHeader, projectRoleToWorktree, readRoleRules, validateSkillFrontmatter } from '../src/roles/index.js';
 import { loadChecklist } from '../src/rsi/checklist.js';
-import { loadWorkflow, runRoundDag } from '../src/rsi/engine.js';
+import { runRoundDag, workflowSchema } from '../src/rsi/engine.js';
+import { readWorkflow } from '../src/execution/workflows.js';
 import { createLearningsLookupHandler, type LearningsLookupReport } from '../src/rsi/learnings-lookup.js';
 
 const exec = promisify(execFile);
@@ -83,25 +84,31 @@ test('the tracked pr-delivery role matches the schema, workflow, checklist and s
   assert.equal(profile.entrySkill, 'three-green');
   assert.deepEqual(profile.skills, [{ key: 'three-green', name: 'pr-three-green-delivery' }]);
 
-  const workflow = await loadWorkflow(roleDir);
-  assert.equal(workflow.schemaVersion, 1);
-  assert.equal(workflow.entry, 'implement');
-  assert.deepEqual(workflow.nodes.map(node => node.id), ['learnings_lookup', 'implement', 'l1_gate', 'draft_pr', 'cross_model_cr', 'rubric_observe', 'ready_for_human']);
-  assert.deepEqual(workflow.nodes.find(node => node.id === 'implement')?.dependsOn, ['learnings_lookup']);
-  assert.equal(workflow.nodes.find(node => node.id === 'learnings_lookup')?.type, 'learnings_lookup');
-  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.type, 'qa_rubric_observe');
-  assert.deepEqual(workflow.nodes.find(node => node.id === 'rubric_observe')?.dependsOn, ['cross_model_cr']);
-  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.when, 'cr_passed');
-  assert.equal(workflow.nodes.find(node => node.id === 'rubric_observe')?.continueSessionFrom, 'cross_model_cr');
-  assert.deepEqual(workflow.nodes.find(node => node.id === 'ready_for_human')?.dependsOn, ['cross_model_cr'],
-    'observe-only rubric_observe must never gate the human acceptance node');
-  assert.equal(workflow.cycles.programBounce.when, 'block_failed');
-  assert.equal(workflow.cycles.programBounce.from, 'l1_gate');
-  assert.equal(workflow.cycles.qaRevise.when, 'verdict_revise');
-  assert.equal(workflow.cycles.qaRevise.to, 'implement');
-  assert.equal(workflow.policies.trial.requireQa, true);
-  assert.equal(workflow.policies.formal.enforceObserveAsBlock, true);
-  assert.equal('routing' in workflow, false);
+  // The workflow is a first-class asset now, not a file in the role package.
+  assert.equal(profile.defaultWorkflowId, 'pr-delivery');
+  await assert.rejects(access(join(roleDir, 'workflow.json')), /ENOENT/);
+  const record = await readWorkflow([repoRoot], 'pr-delivery');
+  assert.equal(record.workflowId, 'pr-delivery');
+  assert.equal(record.relativePath, '.1agents/workflows/pr-delivery.json');
+  assert.equal(record.version, '1.0.0');
+  assert.equal(record.name, 'PR 三绿交付');
+  assert.match(record.digest, /^[a-f0-9]{64}$/);
+  const workflow = record.workflow;
+  assert.equal(workflow.schemaVersion, 2);
+  assert.equal(workflow.id, 'pr-delivery');
+  assert.deepEqual(workflow.steps.map(step => step.id), ['implement_and_l1', 'draft_pr_and_cr', 'human_merge']);
+  assert.deepEqual(workflow.steps[1]!.dependsOn, ['implement_and_l1']);
+  assert.deepEqual(workflow.steps[2]!.dependsOn, ['draft_pr_and_cr']);
+  assert.deepEqual(workflow.steps[0]!.gates?.script?.checks, ['l1_deterministic'], 'the L1 machine gate is the first gate');
+  assert.match(workflow.steps[1]!.gates?.rubric?.dimensions?.join(',') ?? '', /correctness/, 'cross-model CR scores a rubric');
+  assert.equal(workflow.steps[1]!.gates?.humanGate, false);
+  assert.equal(workflow.steps[2]!.gates?.humanGate, true, 'only the merge acceptance needs a person');
+  assert.equal(record.summary.totalSteps, 3);
+  assert.equal(record.summary.humanGateCount, 1);
+  assert.equal(record.summary.autoPassCount, 2);
+  assert.deepEqual(record.summary.sessions, ['executor', 'checker']);
+  assert.equal(record.lifecycle.currentLifecycle, 'trial');
+  assert.deepEqual(record.lifecycle.versions, []);
 
   const checklist = await loadChecklist(roleDir);
   assert.equal(checklist.schemaVersion, 2);
@@ -581,8 +588,29 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
   t.after(() => rm(workDir, { recursive: true, force: true }));
 
   const rules = await readRoleRules({ projectRoot: repoRoot, roleId: 'pr-delivery', phase: 'all' });
-  const workflow = await loadWorkflow(rules.roleDir);
   assert.ok(rules.checklist);
+  // The v1 check graph is an in-memory primitive now; the role package ships no workflow of its own.
+  const workflow = workflowSchema.parse({
+    schemaVersion: 1,
+    entry: 'implement',
+    nodes: [
+      { id: 'learnings_lookup', type: 'learnings_lookup', checks: ['learnings_lookup'] },
+      { id: 'implement', type: 'executor_turn', dependsOn: ['learnings_lookup'], requireTicketSubmit: false },
+      { id: 'l1_gate', type: 'program_check', checks: ['l1_deterministic'], dependsOn: ['implement'] },
+      { id: 'draft_pr', type: 'executor_turn', dependsOn: ['l1_gate'], when: 'checks_passed' },
+      { id: 'cross_model_cr', type: 'qa_session_review', dependsOn: ['draft_pr'], when: 'checks_passed' },
+      { id: 'rubric_observe', type: 'qa_rubric_observe', dependsOn: ['cross_model_cr'], when: 'cr_passed', continueSessionFrom: 'cross_model_cr' },
+      { id: 'ready_for_human', type: 'ticket_apply_review', dependsOn: ['cross_model_cr'] },
+    ],
+    cycles: {
+      programBounce: { from: 'l1_gate', to: 'implement', when: 'block_failed' },
+      qaRevise: { from: 'cross_model_cr', to: 'implement', when: 'verdict_revise' },
+    },
+    policies: {
+      trial: { maxProgramBounces: 1, maxQaRevisions: 2, enforceObserveAsBlock: false, requireQa: true, collectProposals: true, allowExternalHandoff: false },
+      formal: { maxProgramBounces: 2, maxQaRevisions: 5, enforceObserveAsBlock: true, requireQa: true, collectProposals: false, allowExternalHandoff: true },
+    },
+  });
 
   // Seed a temporary repo with 5 active knowledge entries to verify <=3 recall cap.
   const sampleRepo = join(workDir, 'sample-repo');

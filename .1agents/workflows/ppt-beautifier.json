@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 2,
+  "id": "ppt-beautifier",
+  "version": "1.0.0",
+  "name": "PPT 美化交付",
+  "description": "先产出 PPTX 成稿并过结构化检查与视觉 rubric，再交独立评审会话复核，最后由人验收成稿。",
+  "sessions": {
+    "executor": {
+      "roleId": "ppt-beautifier",
+      "routingProfile": "worker"
+    },
+    "checker": {
+      "roleId": "ppt-beautifier",
+      "routingProfile": "reviewer",
+      "blind": true,
+      "rubricPath": "rubric.json"
+    }
+  },
+  "steps": [
+    {
+      "id": "produce_pptx",
+      "title": "制作并检查 PPTX 成稿",
+      "submitMode": "turn_end",
+      "requiredArtifacts": ["output/deck.pptx"],
+      "gates": {
+        "script": { "checks": ["pptx_structure"], "maxBounces": 2 },
+        "checklist": { "checklistRefs": ["V1..V4"], "maxRevisions": 2 },
+        "humanGate": false
+      }
+    },
+    {
+      "id": "review_deck",
+      "title": "独立评审视觉与内容",
+      "dependsOn": ["produce_pptx"],
+      "submitMode": "turn_end",
+      "injectArtifactsFrom": ["produce_pptx"],
+      "gates": {
+        "rubric": { "dimensions": ["visual_hierarchy", "readability", "content_fidelity"], "enforcement": "block", "threshold": 0.8, "maxBounces": 2 },
+        "humanGate": false
+      }
+    },
+    {
+      "id": "human_accept",
+      "title": "人工验收成稿",
+      "dependsOn": ["review_deck"],
+      "submitMode": "turn_end",
+      "injectArtifactsFrom": ["review_deck"],
+      "gates": {
+        "humanGate": true
+      }
+    }
+  ]
+}

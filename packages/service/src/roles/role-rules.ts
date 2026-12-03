@@ -8,12 +8,17 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { loadChecklist, type NormalizedChecklist } from '../rsi/checklist.js';
-import { loadWorkflow, type Workflow } from '../rsi/engine.js';
 import { roleRoutingSchema, type RoleRouting } from './routing.js';
 import { roleSkillProfileSchema, type RoleSkillProfile } from './skills.js';
 
 const ROLE_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
-const ROLE_FILES = ['profile.json', 'workflow.json', 'checklist.json', 'routing.json', 'ROLE.md', 'QA.md', 'AGENTS.local.template.md'] as const;
+const ROLE_FILES = ['profile.json', 'checklist.json', 'routing.json', 'ROLE.md', 'QA.md', 'AGENTS.local.template.md'] as const;
+/**
+ * A workflow is a first-class asset under `.1agents/workflows/<workflowId>.json`, never a role file.
+ * A residual `<roleDir>/workflow.json` (a regular file OR a symlink) is refused outright instead of
+ * being read: this is the breaking move away from the per-role workflow location, not a compatibility shim.
+ */
+const LEGACY_WORKFLOW_FILE = 'workflow.json';
 type RoleFileName = typeof ROLE_FILES[number];
 
 export const roleRulesPhaseSchema = z.enum(['all', 'implement', 'review', 'gate', 'coach']);
@@ -35,7 +40,6 @@ export interface RoleRules {
   digest: string;
   files: string[];
   profile: RoleSkillProfile;
-  workflow?: Workflow;
   checklist?: NormalizedChecklist;
   routing?: RoleRouting;
   roleInstructions?: string;
@@ -44,9 +48,9 @@ export interface RoleRules {
 }
 
 const PHASE_FILES: Record<RoleRulesPhase, readonly RoleFileName[]> = {
-  implement: ['profile.json', 'workflow.json', 'checklist.json', 'ROLE.md', 'AGENTS.local.template.md'],
+  implement: ['profile.json', 'checklist.json', 'ROLE.md', 'AGENTS.local.template.md'],
   review: ['profile.json', 'checklist.json', 'routing.json', 'QA.md'],
-  gate: ['profile.json', 'workflow.json', 'checklist.json', 'routing.json'],
+  gate: ['profile.json', 'checklist.json', 'routing.json'],
   coach: ROLE_FILES,
   all: ROLE_FILES,
 };
@@ -280,6 +284,19 @@ async function resolveRoleDir(rolesRootReal: string, roleId: string): Promise<st
   return roleReal;
 }
 
+/**
+ * First-class workflows no longer live in a role directory. Any residual `<roleDir>/workflow.json`,
+ * regular file or symlink, fails closed with the new location, so a half-migrated role package is
+ * noticed immediately instead of silently reading a workflow nobody maintains any more.
+ */
+async function assertNoLegacyRoleWorkflow(roleId: string, roleReal: string): Promise<void> {
+  const legacy = await lstatOrUndefined(join(roleReal, LEGACY_WORKFLOW_FILE));
+  if (!legacy) return;
+  const workflowId = roleId;
+  throw new Error(`Role "${roleId}" still has a ${LEGACY_WORKFLOW_FILE}; workflows are first-class assets now. `
+    + `Move it to .1agents/workflows/${workflowId}.json (the old per-role path is no longer read).`);
+}
+
 async function readRoleFile(rolesRootReal: string, roleReal: string, name: RoleFileName): Promise<RoleFile | undefined> {
   if (basename(name) !== name) throw new Error(`Unsafe role file name: ${name}`);
   const target = join(roleReal, name);
@@ -333,6 +350,7 @@ export async function readRoleRules(options: { projectRoot: string; roleId: stri
   });
   const rolesRootReal = await resolveRolesRoot(projectRootReal);
   const roleReal = await resolveRoleDir(rolesRootReal, parsed.roleId);
+  await assertNoLegacyRoleWorkflow(parsed.roleId, roleReal);
   const wanted = new Set<RoleFileName>(PHASE_FILES[phase]);
   const present = new Map<RoleFileName, RoleFile>();
   for (const name of ROLE_FILES) {
@@ -345,7 +363,6 @@ export async function readRoleRules(options: { projectRoot: string; roleId: stri
   const profile = roleSkillProfileSchema.parse(parseJson(profileFile.text, 'profile.json'));
   if (profile.id !== parsed.roleId) throw new Error(`profile.json id "${profile.id}" does not match role directory "${parsed.roleId}"`);
 
-  const workflow = wanted.has('workflow.json') && present.has('workflow.json') ? await loadWorkflow(roleReal) : undefined;
   const checklist = wanted.has('checklist.json') && present.has('checklist.json') ? await loadChecklist(roleReal) : undefined;
   const routing = wanted.has('routing.json') && present.has('routing.json')
     ? roleRoutingSchema.parse(parseJson(present.get('routing.json')!.text, 'routing.json'))
@@ -366,7 +383,6 @@ export async function readRoleRules(options: { projectRoot: string; roleId: stri
     digest: digestOf(included),
     files: included.map(file => file.path),
     profile,
-    ...(workflow && wanted.has('workflow.json') ? { workflow } : {}),
     ...(checklist ? { checklist } : {}),
     ...(routing && wanted.has('routing.json') ? { routing } : {}),
     ...(roleInstructions !== undefined ? { roleInstructions } : {}),

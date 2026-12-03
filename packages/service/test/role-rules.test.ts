@@ -35,7 +35,7 @@ test('readRoleRules loads the tracked pr-delivery role and isolates phases', asy
   assert.match(all.roleInstructions ?? '', /你在隔离 git worktree/);
   assert.match(all.qaInstructions ?? '', /异模型审查者/);
   assert.match(all.agentsLocalTemplate ?? '', /AUTO-GENERATED FROM \.1agents\/roles\/pr-delivery/);
-  assert.equal(all.workflow?.entry, 'implement');
+  assert.equal('workflow' in all, false, 'a workflow is a first-class asset, not a role file');
   assert.equal(all.checklist?.roleId, 'pr-delivery');
   assert.equal(all.routing?.schemaVersion, 2);
   if (all.routing?.schemaVersion === 2) {
@@ -46,7 +46,7 @@ test('readRoleRules loads the tracked pr-delivery role and isolates phases', asy
   }
   assert.match(all.digest, /^[a-f0-9]{64}$/);
   assert.deepEqual(all.files, [...all.files].sort());
-  for (const name of ['AGENTS.local.template.md', 'QA.md', 'ROLE.md', 'checklist.json', 'profile.json', 'routing.json', 'workflow.json']) {
+  for (const name of ['AGENTS.local.template.md', 'QA.md', 'ROLE.md', 'checklist.json', 'profile.json', 'routing.json']) {
     assert.ok(all.files.includes(name), name);
   }
   const again = await readRoleRules({ projectRoot: repoRoot, roleId: 'pr-delivery', phase: 'all' });
@@ -60,7 +60,7 @@ test('readRoleRules loads the tracked pr-delivery role and isolates phases', asy
   assert.equal(implement.files.includes('QA.md'), false);
   assert.equal(implement.files.includes('ROLE.md'), true);
   assert.ok(implement.checklist);
-  assert.ok(implement.workflow);
+  assert.equal('workflow' in implement, false);
   assert.notEqual(implement.digest, all.digest);
 
   const review = await readRoleRules({ projectRoot: repoRoot, roleId: 'pr-delivery', phase: 'review' });
@@ -81,8 +81,8 @@ test('readRoleRules loads the tracked pr-delivery role and isolates phases', asy
   assert.equal('agentsLocalTemplate' in gate, false);
   assert.equal(JSON.stringify(gate).includes('异模型审查者'), false);
   assert.equal(JSON.stringify(gate).includes('你在隔离 git worktree'), false);
-  assert.ok(gate.profile && gate.checklist && gate.workflow && gate.routing);
-  assert.deepEqual(gate.files, ['checklist.json', 'profile.json', 'routing.json', 'workflow.json']);
+  assert.ok(gate.profile && gate.checklist && gate.routing);
+  assert.deepEqual(gate.files, ['checklist.json', 'profile.json', 'routing.json']);
 
   const coach = await readRoleRules({ projectRoot: repoRoot, roleId: 'pr-delivery', phase: 'coach' });
   assert.equal(coach.digest, all.digest);
@@ -126,11 +126,22 @@ test('readRoleRules sees disk edits on the next call and keeps phase digests dis
   assert.equal(implementAfter.checklist?.items.some(item => item.id === 'qa_only_note' && item.locked === false && item.kind === 'self'), true);
   assert.match(implementAfter.checklist?.items[0]?.rule ?? '', /HOT-CHECK/);
   assert.notEqual(implementAfter.digest, implement.digest);
-  await writeFile(join(copy, 'workflow.json'), '{ broken');
-  const reviewDespiteWorkflow = await readRoleRules({ projectRoot: parent, roleId: 'pr-delivery', phase: 'review' });
-  assert.equal('workflow' in reviewDespiteWorkflow, false);
-  assert.match(reviewDespiteWorkflow.qaInstructions ?? '', /HOT-QA/);
-  await assert.rejects(readRoleRules({ projectRoot: parent, roleId: 'pr-delivery', phase: 'implement' }), /JSON|workflow/i);
+  // The old per-role workflow location is gone: a residual workflow.json fails closed on EVERY phase,
+  // because the runtime would otherwise silently ignore a workflow nobody maintains any more.
+  await writeFile(join(copy, 'workflow.json'), '{ "schemaVersion": 1, "entry": "produce" }');
+  for (const phase of ['all', 'implement', 'review', 'gate', 'coach'] as const) {
+    await assert.rejects(readRoleRules({ projectRoot: parent, roleId: 'pr-delivery', phase }),
+      /workflow\.json|first-class assets/, `phase ${phase} must refuse a residual role workflow.json`);
+  }
+  await rm(join(copy, 'workflow.json'));
+  // A symlink named workflow.json is refused just the same — it must not become a read path back in.
+  const outsideWorkflow = join(parent, 'outside-workflow.json');
+  await writeFile(outsideWorkflow, '{}');
+  await symlink(outsideWorkflow, join(copy, 'workflow.json'));
+  await assert.rejects(readRoleRules({ projectRoot: parent, roleId: 'pr-delivery' }), /workflow\.json|first-class assets/);
+  await rm(join(copy, 'workflow.json'));
+  const reviewAfterMigration = await readRoleRules({ projectRoot: parent, roleId: 'pr-delivery', phase: 'review' });
+  assert.match(reviewAfterMigration.qaInstructions ?? '', /HOT-QA/);
 });
 
 test('readRoleRules rejects roleId traversal and symlink escapes', async t => {

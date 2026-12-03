@@ -10,7 +10,7 @@
  * @module @1agents/dsh-path-fence/session-state
  */
 import { sep } from 'node:path';
-import { assertSafeExtraRoot, canonicalizePath } from './roots.js';
+import { assertSafeExtraRoot, assertSafeIsolatedTempDir, canonicalizePath } from './roots.js';
 import type { FenceRoot, PathBoundary, PathFenceState, SandboxRootsEvent, PathBoundaryEvent, RootSource, BoundarySource } from './types.js';
 
 /** The projection key the folded state is published under. */
@@ -126,6 +126,9 @@ export function applyPathFenceEvent(
         data.protectedProjectRoots === undefined
           ? base.protectedProjectRoots
           : data.protectedProjectRoots.map(safeCanonical),
+      // A boundary event without an isolated temp dir keeps the inherited one: a
+      // reused session must not silently lose its (already validated) temp dir.
+      isolatedTempDir: data.isolatedTempDir === undefined ? base.isolatedTempDir : data.isolatedTempDir,
     };
   }
   return state;
@@ -181,6 +184,7 @@ export function appendBoundary(
     allowedExtraRoots?: string[];
     protectedProjectRoots?: string[];
     source?: BoundarySource;
+    isolatedTempDir?: string;
   },
 ): void {
   const data: PathBoundaryEvent = { boundary: config.boundary, source: config.source ?? 'user' };
@@ -188,6 +192,9 @@ export function appendBoundary(
   if (config.protectedProjectRoots !== undefined) {
     data.protectedProjectRoots = config.protectedProjectRoots.map(safeCanonical);
   }
+  // Validate BEFORE the event is logged: an unsafe temp dir must never become
+  // recoverable session state that a later fold would trust.
+  if (config.isolatedTempDir !== undefined) data.isolatedTempDir = assertSafeIsolatedTempDir(config.isolatedTempDir);
   session.append('oneagents/path-boundary', data);
 }
 
@@ -274,6 +281,7 @@ export class PathFenceService {
       allowedExtraRoots?: string[];
       protectedProjectRoots?: string[];
       source?: BoundarySource;
+      isolatedTempDir?: string;
     },
   ): void {
     appendBoundary(session, config);
@@ -286,6 +294,11 @@ export interface EffectiveSessionFence {
   extraRoots: FenceRoot[];
   allowedExtraRoots: string[];
   protectedProjectRoots: string[];
+  /**
+   * Per-session isolated temp dir for `read-only` confinement, inherited from the
+   * nearest ancestor that configured one (self first).
+   */
+  isolatedTempDir?: string;
   /** Whether any session in the chain configured a fence. */
   configured: boolean;
   /** The session-id chain walked (self first). */
@@ -424,6 +437,11 @@ export function resolveEffectiveSessionFence(
     for (const root of state.extraRoots) addRoot(root);
     for (const path of state.allowedExtraRoots) addUnique(result.allowedExtraRoots, path);
     for (const path of state.protectedProjectRoots) addUnique(result.protectedProjectRoots, path);
+    // Inheritance is self-first: the closest session's temp dir wins, ancestors
+    // only fill in when the child configured a boundary without one.
+    if (result.isolatedTempDir === undefined && state.isolatedTempDir !== undefined) {
+      result.isolatedTempDir = state.isolatedTempDir;
+    }
   }
   if (overflowed) {
     // Fail closed: an unverifiable lineage is treated as strict (the safest boundary).
