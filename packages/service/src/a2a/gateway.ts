@@ -498,15 +498,24 @@ function failureOf(task: Task): SafeErrorSummary | undefined {
   return { category: 'unknown', message: text, retryable: false };
 }
 
-/** Diagnostics that prove the router exhausted candidates without ever putting a request in doubt. */
-const DETERMINISTIC_ROUTING_EXHAUSTION = [
-  /Routing candidates exhausted/i,
-  /No eligible routing candidate/i,
-  /\bNO_ELIGIBLE_FALLBACK\b/,
-  /\bSAME_MODEL_FAMILY\b/,
-  /All routing primary and fallback candidates have been exhausted/i,
+/**
+ * The ONLY diagnostics that may converge a zombie `submission_unknown` immediately: the structured,
+ * self-certifying prefix `dispatch()` writes when NO hop was ever in doubt. The prefix names the routing
+ * code, so the claim is falsifiable from the stored record itself.
+ *
+ * Pre-PR code also wrote the bare text "All routing primary and fallback candidates have been exhausted"
+ * after a real transport ambiguity (the trailing failure message of the last hop, with no prefix at all),
+ * so that text proves nothing about the earlier hops. Such records are NOT matched here and must wait out
+ * `unknownConvergenceTimeoutMs` like every other unprovable record; see `convergeZombieUnknownAttempts()`.
+ */
+const DETERMINISTIC_ROUTING_EXHAUSTION_PATTERNS = [
+  /^Routing candidates exhausted \((?:NO_ELIGIBLE_FALLBACK|SAME_MODEL_FAMILY)\):/,
 ] as const;
-/** Transport/network signatures that mean a request MAY have reached the remote: never converge on these. */
+/**
+ * Transport/network signatures that mean a request MAY have reached the remote: never converge on these.
+ * Fail-closed by design: waiting out `unknownConvergenceTimeoutMs` is always safe, while treating a
+ * potentially accepted send as never sent would release it for a duplicate re-send.
+ */
 const AMBIGUOUS_TRANSPORT_SIGNATURE = [
   /Ambiguous dispatch outcome/i,
   /\btimeout\b/i, /\btimed out\b/i, /\bETIMEDOUT\b/, /\bECONNRESET\b/, /\bECONNREFUSED\b/,
@@ -515,7 +524,10 @@ const AMBIGUOUS_TRANSPORT_SIGNATURE = [
 ] as const;
 
 /**
- * Whether a stored diagnostic is a deterministic routing exhaustion (not a transport ambiguity).
+ * Whether a stored diagnostic is a SELF-CERTIFIED deterministic routing exhaustion (not a transport
+ * ambiguity). Only the structured `Routing candidates exhausted (<CODE>):` prefix counts; bare historical
+ * texts such as "All routing primary and fallback candidates have been exhausted" do not, because the
+ * pre-PR writer could produce them after an ambiguous hop and they therefore cannot exclude a re-send.
  * The exhaustion match is taken from the failure message (before our appended `Fallback trail:`), while
  * the ambiguity signature is checked across the WHOLE diagnostic: a trail hop labelled `timeout`/`http_5xx`
  * may have reached the remote, so it must fall back to the time window instead of immediate convergence.
@@ -523,7 +535,7 @@ const AMBIGUOUS_TRANSPORT_SIGNATURE = [
 function isDeterministicRoutingExhaustion(diagnostic: string | undefined): boolean {
   if (!diagnostic) return false;
   const failure = diagnostic.split(' Fallback trail:')[0]!;
-  if (!DETERMINISTIC_ROUTING_EXHAUSTION.some(pattern => pattern.test(failure))) return false;
+  if (!DETERMINISTIC_ROUTING_EXHAUSTION_PATTERNS.some(pattern => pattern.test(failure))) return false;
   return !AMBIGUOUS_TRANSPORT_SIGNATURE.some(pattern => pattern.test(diagnostic));
 }
 
@@ -1651,7 +1663,10 @@ export class RemoteAgentGateway {
             // The remote answered with an explicit terminal failure receipt: the Task was allocated and ran,
             // so this hop is a known failure, never an "unknown whether it was accepted" ambiguity.
             sawTerminalCandidateFailure = true;
-            lastError = new Error(`Dispatch failed on ${candidate.provider}/${candidate.model} (${trigger}): ${dispatchFailure?.message ?? 'rejected'}`);
+            // Keep the allocated Task id in the audit text: it distinguishes a remote Task that actually ran
+            // and failed from a pre-Task rejection, which never owns an id.
+            const failedTaskId = typeof candidateTask?.id === 'string' && candidateTask.id.trim() ? ` taskId=${candidateTask.id.trim()}` : '';
+            lastError = new Error(`Dispatch failed on ${candidate.provider}/${candidate.model} (${trigger})${failedTaskId}: ${dispatchFailure?.message ?? 'rejected'}`);
             const elapsedMs = this.now() - dispatchStartedAt;
             if (elapsedMs > maxDurationMs) throw lastError;
             recordFallbackHop(candidate, trigger, elapsedMs);
@@ -2868,8 +2883,9 @@ export class RemoteAgentGateway {
    *   1. it carries NO remote identity at all (`taskId` / `flowRunId` / `runId` are absent);
    *   2. no local wrapper job (`state.jobs`) exists for it;
    *   3. it is not a live local PPT-delivery / report-review run;
-   *   4. either its diagnostic is a deterministic routing exhaustion, or it has exceeded
-   *      `unknownConvergenceTimeoutMs` (an unparsable timestamp fails closed).
+   *   4. either its diagnostic carries the self-certifying `Routing candidates exhausted (<CODE>):` prefix,
+   *      or it has exceeded `unknownConvergenceTimeoutMs` (an unparsable timestamp fails closed). Historical
+   *      bare exhaustion texts take the timeout branch too: they cannot exclude an earlier ambiguity.
    *
    * The ledger rows (job/attempt/request) are kept, so `clientRequestId` idempotency is preserved; the
    * attempt becomes `known_not_submitted`/`failed`, an auditable `attempt.submission_failed` event is
@@ -2877,6 +2893,13 @@ export class RemoteAgentGateway {
    */
   convergeZombieUnknownAttempts(): { converged: number; attemptIds: string[] } {
     const state = this.ledger.readonlyState();
+    // Fast path: `reconcile()` runs this sweep on every tick (~3s). With no hot job holding an unresolved
+    // attempt there is nothing to converge, so skip building the wrapper/run index and scanning every attempt.
+    let hasUnresolved = false;
+    for (const jobId in state.jobs) {
+      if ((state.jobs[jobId]?.unresolvedAttemptIds?.length ?? 0) > 0) { hasUnresolved = true; break; }
+    }
+    if (!hasUnresolved) return { converged: 0, attemptIds: [] };
     const timeoutMs = this.config.unknownConvergenceTimeoutMs;
     const now = this.now();
     const wrapperAttemptIds = new Set(this.state.jobs.map(job => job.attemptId).filter((id): id is string => typeof id === 'string'));

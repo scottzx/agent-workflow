@@ -1,17 +1,18 @@
 /**
  * Regression tests for zombie `submission_unknown` convergence.
  *
- * Everything here runs against the REAL `RemoteAgentGateway` with the REAL SQLite storage backend
- * (`storageBackend: 'sqlite'`, `gateway.sqlite`) and a local stub A2A host that only substitutes the
- * remote provider's transport answers (pre-Task 429, plain 503, socket destruction, terminal failed
- * Task). No gateway/ledger internals are mocked: the ledger rows, the idempotency keys, the
- * `attempt.submission_failed` events and the PR #98 physical session-archive scan are exercised end
- * to end, including a process restart of the gateway against the same database file.
+ * Everything here runs against the REAL `RemoteAgentGateway` with the REAL storage backend — the unified
+ * SQLite one (`storageBackend: 'sqlite'`, `gateway.sqlite`) for most cases and the historical JSON one
+ * (`storageBackend: 'json'`, `gateway.json`) for the backend-compatibility case — plus a local stub A2A
+ * host that only substitutes the remote provider's transport answers (pre-Task 429, plain 503, socket
+ * destruction, terminal failed Task). No gateway/ledger internals are mocked: the ledger rows, the
+ * idempotency keys, the `attempt.submission_failed` events and the PR #98 physical session-archive scan are
+ * exercised end to end, including a process restart of the gateway against the same state files.
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -270,6 +271,8 @@ test('terminal TASK_STATE_FAILED receipts exhausting candidates land known_not_s
   assert.match(diagnostic, /Fallback trail:/, 'the fallback trail is preserved for audit');
   assert.match(diagnostic, /Last failed hop: Dispatch failed on magpie\/b\/model-two \(quota\)/,
     'the last terminal hop failure survives the final candidate-exhaustion throw');
+  assert.match(diagnostic, /Last failed hop: Dispatch failed on magpie\/b\/model-two \(quota\) taskId=remote-/,
+    'the allocated remote Task id is kept in the audit text, distinguishing it from a pre-Task rejection');
 
   // The same classification holds when the duration budget (not candidate exhaustion) stops the chain after
   // the first terminal failed Task: still a known failure, never an uncertain send.
@@ -380,7 +383,62 @@ test('historical routing-exhaustion submission_unknown converges, stays idempote
 });
 
 // -------------------------------------------------------------------------------------------------
-// 5) The safety window: no early convergence, convergence after the window, remote refs never touched.
+// 5) PRE-PR bare exhaustion text proves nothing about earlier hops: it waits out the safety window.
+// -------------------------------------------------------------------------------------------------
+test('pre-PR bare exhaustion text stays submission_unknown inside the window and converges after it', async t => {
+  const originSessionId = 'session-zombie-bare-history';
+  // The exact diagnostic the PRE-PR writer stored when candidates ran out, even after a real transport
+  // ambiguity: no prefix, so it cannot exclude an earlier accepted send. Immediate convergence off this
+  // text was the M1 defect (it would release a possibly-accepted job for a duplicate re-send).
+  const bareDiagnostic = 'All routing primary and fallback candidates have been exhausted';
+
+  // (a) Inside a 1h safety window both the sweep AND the reconcile tick must leave it fail-closed.
+  const longWindow = await fixture(t, { gateway: () => ({ unknownConvergenceTimeoutMs: 60 * 60 * 1000 }) });
+  const fresh = seedZombie(longWindow.gateway, longWindow.root, {
+    originSessionId, clientRequestId: 'bare-history-fresh-1', diagnostic: bareDiagnostic,
+  });
+  assert.deepEqual(longWindow.gateway.convergeZombieUnknownAttempts(), { converged: 0, attemptIds: [] });
+  await longWindow.gateway.reconcile();
+  const still = attemptOf(longWindow.gateway, originSessionId, fresh.jobId);
+  assert.equal(still.attempt.diagnostic, bareDiagnostic, 'the record is left exactly as it was');
+  assert.equal(still.attempt.submissionStatus, 'submission_unknown');
+  assert.equal(still.view.executionStatus, 'unknown');
+  assert.deepEqual(still.view.unresolvedAttemptIds, [fresh.attemptId]);
+
+  // (b) Past the window, with no remote reference and no wrapper, it converges like any other zombie.
+  const shortWindow = await fixture(t, { gateway: () => ({ unknownConvergenceTimeoutMs: 1 }) });
+  const clientRequestId = 'bare-history-expired-1';
+  const expired = seedZombie(shortWindow.gateway, shortWindow.root, {
+    originSessionId, clientRequestId, diagnostic: bareDiagnostic,
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(shortWindow.gateway.convergeZombieUnknownAttempts(), { converged: 1, attemptIds: [expired.attemptId] });
+  const after = attemptOf(shortWindow.gateway, originSessionId, expired.jobId);
+  assert.equal(after.attempt.submissionStatus, 'known_not_submitted');
+  assert.equal(after.attempt.executionStatus, 'failed');
+  assert.equal(after.view.executionStatus, 'failed');
+  assert.equal(after.view.unresolvedAttemptIds.length, 0);
+  assert.match(after.attempt.diagnostic ?? '',
+    /^All routing primary and fallback candidates have been exhausted \[converged: timeout-no-remote-ref after \d+ms\]$/,
+    'the timeout branch (never the routing-exhausted branch) explains the convergence');
+  assert.equal(shortWindow.gateway.ledger.events(originSessionId, expired.jobId)
+    .some(event => event.type === 'attempt.submission_failed'), true, 'the convergence is auditable');
+
+  // The ledger rows are kept: the original clientRequestId replays onto the same terminal attempt.
+  const replay = await shortWindow.gateway.invoke('execution_submit', {
+    originSessionId, targetId: 'legacy:drill', clientRequestId,
+    input: { cwd: shortWindow.root, prompt: 'historical zombie submission' },
+  }) as ExecutionView;
+  assert.equal(replay.jobId, expired.jobId);
+  assert.equal(replay.attemptId, expired.attemptId);
+  assert.equal(replay.submissionStatus, 'known_not_submitted');
+  assert.equal(replay.executionStatus, 'failed');
+  assert.equal(shortWindow.gateway.ledger.list(originSessionId).length, 1, 'no duplicate job/attempt/request row');
+  assert.deepEqual(shortWindow.gateway.convergeZombieUnknownAttempts(), { converged: 0, attemptIds: [] });
+});
+
+// -------------------------------------------------------------------------------------------------
+// 6) The safety window: no early convergence, convergence after the window, remote refs never touched.
 // -------------------------------------------------------------------------------------------------
 test('unknownConvergenceTimeoutMs protects fresh unknowns and never converges an attempt with a remote taskId', async t => {
   const originSessionId = 'session-zombie-window';
@@ -444,7 +502,7 @@ test('unknownConvergenceTimeoutMs protects fresh unknowns and never converges an
 });
 
 // -------------------------------------------------------------------------------------------------
-// 6) Convergence feeds PR #98's physical DSH session-archive scan.
+// 7) Convergence feeds PR #98's physical DSH session-archive scan.
 // -------------------------------------------------------------------------------------------------
 test('a converged zombie becomes terminal and can be hidden by the SQLite session-archive scan', async t => {
   const sessionsDir = join(tmpdir(), `zombie-sessions-${randomUUID()}`);
@@ -489,4 +547,52 @@ test('a converged zombie becomes terminal and can be hidden by the SQLite sessio
   assert.equal(afterRestart.hiddenLedgerJobs, 0);
   assert.equal(afterRestart.restoredLedgerJobs, 0);
   assert.equal(ctx.gateway.ledger.readonlyState().jobs[jobId], undefined, 'the archived session keeps the job hidden');
+});
+
+// -------------------------------------------------------------------------------------------------
+// 8) The JSON backend converges the same way, persists it, and keeps the terminal state across restart.
+// -------------------------------------------------------------------------------------------------
+test('a JSON-backend zombie converges after the window, persists and survives a restart', async t => {
+  const originSessionId = 'session-zombie-json';
+  const clientRequestId = 'json-zombie-request-1';
+  const ctx = await fixture(t, { gateway: () => ({ storageBackend: 'json', unknownConvergenceTimeoutMs: 1 }) });
+  assert.equal(existsSync(join(ctx.stateDirectory, 'gateway.sqlite')), false, 'no unified SQLite database is involved');
+
+  const { jobId, attemptId } = seedZombie(ctx.gateway, ctx.root, {
+    originSessionId, clientRequestId,
+    diagnostic: 'Ambiguous dispatch outcome (remote acceptance unknown): socket hang up',
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(ctx.gateway.convergeZombieUnknownAttempts(), { converged: 1, attemptIds: [attemptId] });
+  const after = attemptOf(ctx.gateway, originSessionId, jobId);
+  assert.equal(after.attempt.submissionStatus, 'known_not_submitted');
+  assert.equal(after.attempt.executionStatus, 'failed');
+  assert.equal(after.view.executionStatus, 'failed');
+  assert.equal(after.view.unresolvedAttemptIds.length, 0);
+
+  // The converged state is physically persisted in the historical `gateway.json` backend.
+  const stateFile = join(ctx.stateDirectory, 'gateway.json');
+  assert.ok(existsSync(stateFile), 'the JSON backend keeps its state in gateway.json');
+  const persisted = JSON.parse(await readFile(stateFile, 'utf8')) as {
+    ledger: { jobs: Record<string, { unresolvedAttemptIds: string[] }>; attempts: Record<string, { submissionStatus: string; executionStatus: string }> };
+  };
+  assert.equal(persisted.ledger.attempts[attemptId]?.submissionStatus, 'known_not_submitted');
+  assert.equal(persisted.ledger.attempts[attemptId]?.executionStatus, 'failed');
+  assert.deepEqual(persisted.ledger.jobs[jobId]?.unresolvedAttemptIds, []);
+
+  // A real restart against the same gateway.json keeps the terminal state and the idempotency key.
+  await ctx.gateway.close();
+  ctx.gateway = ctx.make();
+  await ctx.gateway.reconcile();
+  const restarted = await ctx.gateway.invoke('execution_get', { originSessionId, jobId }) as ExecutionView;
+  assert.equal(restarted.submissionStatus, 'known_not_submitted');
+  assert.equal(restarted.executionStatus, 'failed');
+  assert.equal(restarted.unresolvedAttemptIds?.length ?? 0, 0);
+  const replay = await ctx.gateway.invoke('execution_submit', {
+    originSessionId, targetId: 'legacy:drill', clientRequestId,
+    input: { cwd: ctx.root, prompt: 'historical zombie submission' },
+  }) as ExecutionView;
+  assert.equal(replay.jobId, jobId);
+  assert.equal(replay.attemptId, attemptId);
+  assert.equal(ctx.gateway.ledger.list(originSessionId).length, 1, 'no duplicate job/attempt/request row');
 });
