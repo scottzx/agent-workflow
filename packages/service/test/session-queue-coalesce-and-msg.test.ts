@@ -669,3 +669,49 @@ for (const storageBackend of ['json', 'sqlite'] as const) {
     assert.equal(gateway.sessions.summary().blockedTargets, 1);
   });
 }
+
+test('session_message_send keeps a DSH 5xx as unknown instead of discarding the ledger row', async t => {
+  // End-to-end proof for the false-rejection bug: a DSH 5xx means the host may have admitted before it
+  // crashed, so the row must stay in the ledger as `unknown`. It must never be rewritten to `rejected`
+  // and discarded, which would let the caller resend and double-deliver.
+  const root = await mkdtemp(join(tmpdir(), 'session-msg-5xx-unknown-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const calls: string[] = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    void (async () => {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw || '{}') as { rpcId?: string };
+      calls.push(req.url ?? '');
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: false } }));
+    })().catch(() => { if (!res.headersSent) { res.writeHead(500); res.end(); } });
+  });
+  await listen(server);
+  t.after(() => stop(server));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const url = `http://127.0.0.1:${address.port}`;
+
+  const gateway = new RemoteAgentGateway(storageConfig(root, url, 'json'));
+  t.after(() => gateway.close());
+  await gateway.invoke('session_bind', { originSessionId: 'owner-origin', host: 'dsh', sessionId: 'boom-owner' });
+
+  const sent = await gateway.invoke('session_message_send', {
+    fromSessionId: 'sender-a', toSessionId: 'boom-owner', text: 'hello 5xx',
+  }) as { status: string; queuedOn: string; messageId: string };
+  assert.equal(sent.status, 'unknown', 'a 5xx admission is unknown, not rejected');
+  assert.equal(sent.queuedOn, 'owner');
+  assert.equal(calls.length, 1, 'the notice route was attempted once and not retried in-process');
+
+  // The ledger row is retained as unknown (not discarded) and is still queryable.
+  const stored = gateway.sessions.get({ originSessionId: 'owner-origin', messageId: sent.messageId });
+  assert.equal(stored.status, 'unknown');
+  const fetched = await gateway.invoke('session_delivery_get', {
+    originSessionId: 'owner-origin', messageId: sent.messageId,
+  }) as { status: string };
+  assert.equal(fetched.status, 'unknown', 'session_delivery_get still finds the retained row');
+  const summary = gateway.sessions.summary();
+  assert.equal(summary.deliveries.rejected, 0, 'a 5xx must never be recorded as rejected');
+  assert.equal(summary.deliveries.unknown, 1);
+});
