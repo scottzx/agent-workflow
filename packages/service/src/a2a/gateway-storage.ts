@@ -105,8 +105,9 @@ export interface GatewayWrapperState {
 
 /**
  * One cold-partition ledger job reduced to the facts the physical DSH session-archive scanner needs to
- * decide whether it should be restored to hot: the associated origin session and the current attempt's
- * backend session id / remote (read from `ledger_attempts.backend_run_ref_json`).
+ * decide whether it should be restored to hot: the associated origin session, the current attempt's
+ * backend session id / remote (read from `ledger_attempts.backend_run_ref_json`), and the parent job id
+ * (from `ledger_jobs.parentJobRef`) so a restored child can drag a still-cold parent back hot.
  */
 export interface ColdLedgerJobInfo {
   jobId: string;
@@ -115,6 +116,8 @@ export interface ColdLedgerJobInfo {
   currentAttemptId?: string;
   backendSessionId?: string;
   remote?: string;
+  /** The parent ledger job id (within the same source), for the transitive cold-parent restore closure. */
+  parentJobId?: string;
 }
 
 /** Counts returned by {@link GatewayStorage.hideJobsForArchivedSessions}. */

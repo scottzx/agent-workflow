@@ -42,6 +42,9 @@ export function isLoopbackEndpointUrl(url: string | undefined): boolean {
  * A "local DSH origin" is a `session-*` id that is not bound to a non-loopback remote session host.
  * Remote hosts (e.g. `wsl-dsh`) own their `session-*` ids on their own disk, so their absence from
  * the local sessions directory must never be read as "the origin went away".
+ *
+ * Fail-closed: when `boundHost` is non-empty but `sessionHosts[boundHost]` is missing or has no usable
+ * `url` (e.g. a `kind: 'codex'` host, or a removed remote alias), the origin is treated as remote.
  */
 export function isLocalDshOrigin(
   originSessionId: unknown,
@@ -49,11 +52,15 @@ export function isLocalDshOrigin(
   sessionHosts: Record<string, unknown>,
 ): boolean {
   if (!isDshSessionId(originSessionId)) return false;
+  // No explicit binding means the default local host.
   if (!boundHost) return true;
   const host = sessionHosts[boundHost] as { url?: unknown } | undefined;
-  const url = host && typeof host.url === 'string' ? host.url : undefined;
-  if (url && !isLoopbackEndpointUrl(url)) return false;
-  return true;
+  const url = host && typeof host.url === 'string' && host.url ? host.url : undefined;
+  // Fail-closed: a non-empty binding we cannot resolve to a URL (`kind: 'codex'` has no `url`, or a
+  // removed remote alias) must be treated as a real remote origin, never as "local and gone". Otherwise
+  // a missing `url` would silently read as loopback and wrongly hide a remote task.
+  if (!url) return false;
+  return isLoopbackEndpointUrl(url);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -127,6 +134,19 @@ export async function scanDshSessionDirs(sessionsDir: string, sessionsArchiveDir
       return { ok: false, reason: archived.reason, activeSessions: new Set(), archivedSessions: new Set() };
     }
     if (archived.ok) archivedSessions = archived.sessionIds;
+  }
+  // Empty-tree / layout-change fail-safe: two readable roots that between them contain zero `session-*`
+  // directories almost certainly mean the layout moved (a migration, a renamed/mounted root), not that
+  // every session was simultaneously archived or deleted. Skip the round rather than hide every terminal
+  // task in one shot. Note: `archivedSessions.size > 0` with an empty live tree is a legitimate state
+  // (the only session was just archived) and must still proceed.
+  if (active.sessionIds.size === 0 && archivedSessions.size === 0) {
+    return {
+      ok: false,
+      reason: 'no DSH session directories found in sessions or archive roots',
+      activeSessions: new Set(),
+      archivedSessions: new Set(),
+    };
   }
   return { ok: true, activeSessions: active.sessionIds, archivedSessions };
 }
@@ -217,10 +237,29 @@ export function computeHideSessionJobIds(jobs: readonly SessionArchiveJob[], ctx
   return hide;
 }
 
-/** The set of cold job ids to restore. */
+/**
+ * The set of cold job ids to restore, incl. the transitive parent closure.
+ *
+ * A restored (now hot) child must not point at a still-cold parent. Mirroring `computeHideSessionJobIds`
+ * (a hot child keeps its parent hot), any restored job whose `parentJobId` is itself a cold job drags
+ * that parent — and, recursively, the parent's parent when it is also cold — back into the restore set.
+ */
 export function computeRestoreSessionJobIds(jobs: readonly SessionArchiveJob[], ctx: SessionArchiveContext): Set<string> {
+  const parentOf = new Map<string, string | undefined>();
+  const coldJobIds = new Set<string>();
+  for (const job of jobs) {
+    coldJobIds.add(job.jobId);
+    parentOf.set(job.jobId, job.parentJobId);
+  }
   const restore = new Set<string>();
-  for (const job of jobs) if (shouldRestoreSessionJob(job, ctx)) restore.add(job.jobId);
+  for (const job of jobs) {
+    if (!shouldRestoreSessionJob(job, ctx)) continue;
+    let current: string | undefined = job.jobId;
+    while (current !== undefined && coldJobIds.has(current) && !restore.has(current)) {
+      restore.add(current);
+      current = parentOf.get(current);
+    }
+  }
   return restore;
 }
 

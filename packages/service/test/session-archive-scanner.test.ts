@@ -16,6 +16,11 @@
  *      stays visible after a restart, with a complete `attemptsByJob` index.
  *   8. Fail-safe: a missing `sessionsDir` returns `scanned: false` and hides nothing (no data loss).
  *   9. 24 h cadence: the first reconcile scans immediately, not again within the interval, then again after.
+ *
+ * Tests 10–16 close CR Round 1 (M1 + S1–S8): disabled scan is a hard no-op; the hide fixed-point keeps a
+ * live child's parent hot; the restore closure drags a still-cold parent back with its child; `isLocalDshOrigin`
+ * fails closed for a bound host with no `url`; an empty live+archive layout fails safe; and restoring a cold
+ * wrapper row de-dupes against an already-hot row with the same natural key.
  */
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,7 +30,8 @@ import { join } from 'node:path';
 import { RemoteAgentGateway } from '../src/a2a/gateway.js';
 import type { JobLedger } from '../src/execution/ledger.js';
 import {
-  isDshSessionId, isLocalDshOrigin, isLoopbackEndpointUrl, shouldHideSessionJob, type SessionArchiveContext,
+  computeHideSessionJobIds, computeRestoreSessionJobIds, isDshSessionId, isLocalDshOrigin, isLoopbackEndpointUrl,
+  scanDshSessionDirs, shouldHideSessionJob, shouldRestoreSessionJob, type SessionArchiveContext,
 } from '../src/a2a/session-archive-scanner.js';
 type GatewayConfig = ConstructorParameters<typeof RemoteAgentGateway>[0];
 type GatewayOptions = ConstructorParameters<typeof RemoteAgentGateway>[1];
@@ -411,4 +417,215 @@ test('9: reconcile scans immediately on first run, not again within intervalMs, 
   clock += interval + 5;
   await gateway.reconcile();
   assert.equal(scans, 2, 'a scan runs once the interval elapses');
+});
+
+// =================================================================================================
+// 10 (S7.1 / M1). A disabled scan is a hard no-op even with a real sessionsDir and an archived session.
+// =================================================================================================
+test('10 (S7.1): sessionArchiveScan.enabled=false is a hard no-op — zero hides in scanArchivedSessions and reconcile', async t => {
+  const root = newRoot(t, 'disabled');
+  const sessionsDir = join(root, 'sessions'), archiveDir = join(root, 'sessions-archive');
+  mkdirSync(sessionsDir, { recursive: true });
+  liveSession(archiveDir, 'session-archived-10');           // physically archived: would be hidden if scanning
+  const gateway = sqliteGateway(t, {
+    stateDirectory: join(root, 'state'),
+    sessionArchiveScan: { enabled: false, sessionsDir, sessionsArchiveDir: archiveDir },
+  });
+  await settle();
+  const job = completedJob(gateway.ledger, { origin: 'session-archived-10', taskId: 'no-hide-10' });
+
+  const stats = await gateway.scanArchivedSessions();
+  assert.equal(stats.scanned, false, 'disabled => scanned stays false');
+  assert.match(String(stats.skippedReason), /disabled/, 'skip reason names the disabled config');
+  assert.equal(stats.hiddenLedgerJobs, 0, 'nothing hidden');
+  assert.equal(stats.restoredLedgerJobs, 0, 'nothing restored');
+  assert.ok(hot(gateway, job.job.jobId), 'the task is untouched by the explicit scan');
+  assert.equal(partitionOf(gateway, job.job.jobId), 'hot');
+
+  await gateway.reconcile();
+  assert.ok(hot(gateway, job.job.jobId), 'reconcile never hides while the scan is disabled');
+  assert.equal(partitionOf(gateway, job.job.jobId), 'hot', 'reconcile leaves the row hot');
+});
+
+// =================================================================================================
+// 11 (S7.2). computeHideSessionJobIds: a hot child keeps a (would-be-hidden) parent hot (fixed point).
+// =================================================================================================
+test('11 (S7.2): computeHideSessionJobIds keeps a terminal parent hot while an active hot child still points at it', () => {
+  const ctx: SessionArchiveContext = {
+    activeSessions: new Set(['session-child-live']),
+    archivedSessions: new Set(['session-parent-archived']),
+    isLocalRemote: () => true,
+    isLocalOrigin: () => true,
+  };
+  const jobs = [
+    { jobId: 'parent', originSessionId: 'session-parent-archived', terminal: true, protectedByActivity: false },
+    { jobId: 'child', originSessionId: 'session-child-live', terminal: true, protectedByActivity: false, parentJobId: 'parent' },
+  ];
+  // The parent alone would hide (archived origin); the active child is not hidden and pins its parent hot.
+  assert.equal(shouldHideSessionJob(jobs[0], ctx), true, 'parent would hide on its own');
+  assert.equal(shouldHideSessionJob(jobs[1], ctx), false, 'active child is not hidden');
+  const hide = computeHideSessionJobIds(jobs, ctx);
+  assert.equal(hide.has('parent'), false, 'the parent stays hot so the hot child is never orphaned');
+  assert.equal(hide.has('child'), false, 'the active child is never hidden');
+});
+
+// =================================================================================================
+// 12 (S7.3, pure). computeRestoreSessionJobIds drags a still-cold parent back with its restored child.
+// =================================================================================================
+test('12 (S7.3 pure): computeRestoreSessionJobIds restores a cold parent together with its restored child', () => {
+  const ctx: SessionArchiveContext = {
+    activeSessions: new Set(['session-child-live']),
+    archivedSessions: new Set(),
+    isLocalRemote: () => false,   // non-local remote: a cold backend session is never treated as missing locally
+    isLocalOrigin: () => false,   // non-local origin: the child is restored only via its live backend session
+  };
+  const jobs = [
+    { jobId: 'child', originSessionId: 'session-remote-origin', backendSessionId: 'session-child-live', remote: 'wsl', terminal: true, protectedByActivity: false, parentJobId: 'parent' },
+    { jobId: 'parent', originSessionId: 'session-remote-origin', backendSessionId: 'session-parent-cold', remote: 'wsl', terminal: true, protectedByActivity: false },
+  ];
+  assert.equal(shouldRestoreSessionJob(jobs[0], ctx), true, 'child restored via its live backend session');
+  assert.equal(shouldRestoreSessionJob(jobs[1], ctx), false, 'parent is not restored on its own');
+  const restore = computeRestoreSessionJobIds(jobs, ctx);
+  assert.ok(restore.has('child'), 'the child is restored');
+  assert.ok(restore.has('parent'), 'the cold parent is pulled back hot to avoid a hot-child -> cold-parent ref');
+});
+
+// =================================================================================================
+// 13 (S7.3, SQLite). Real DB: restoring a cold child also rehydrates its still-cold parent into hot.
+// =================================================================================================
+test('13 (S7.3 sqlite): restoring a cold child also moves its still-cold parent back to the hot partition', async t => {
+  const root = newRoot(t, 'parent-restore');
+  const sessionsDir = join(root, 'sessions'), archiveDir = join(root, 'sessions-archive');
+  liveSession(sessionsDir, 'session-child-live-13');       // the child's backend session is live again
+  let clock = Date.now() + 3600_000;                       // a clock ahead of real job creation so archiveColdState(0) bites
+  const gateway = sqliteGateway(t, {
+    stateDirectory: join(root, 'state'),
+    sessionHosts: { codex: { kind: 'codex' } },
+    remotes: { 'wsl-local': { url: 'http://127.0.0.1:3466', token: 'x' } },
+    sessionArchiveScan: { enabled: true, sessionsDir, sessionsArchiveDir: archiveDir },
+  }, { now: () => clock });
+  await settle();
+  // Bind the shared origin to a codex host (fail-closed => non-local), so the restore is driven solely by
+  // the child's live backend session, not by the origin appearing in activeSessions.
+  (gateway as any).sessions.store.state.bindings.push({ originSessionId: 'session-family-13', host: 'codex' });
+
+  const parent = completedJob(gateway.ledger, { origin: 'session-family-13', remote: 'wsl-local', sessionId: 'session-parent-cold-13', taskId: 'parent-13' });
+  const prepared = gateway.ledger.prepare({
+    originSessionId: 'session-family-13', targetSnapshot: { targetId: 'target-x', provider: 'a2a' },
+    input: { prompt: 'child-13' }, parentJobRef: { sourceId: gateway.ledger.sourceId, jobId: parent.job.jobId }, parentAttemptId: parent.attempt.attemptId,
+  });
+  gateway.ledger.markDispatching(prepared.attempt.attemptId);
+  gateway.ledger.accept(prepared.attempt.attemptId, { provider: 'a2a', remote: 'wsl-local', taskId: 'child-13', sessionId: 'session-child-live-13' }, { executionStatus: 'working' });
+  gateway.ledger.observe(prepared.attempt.attemptId, { executionStatus: 'completed', resultSummary: 'done' });
+
+  gateway.archiveColdState(0);
+  assert.equal(partitionOf(gateway, parent.job.jobId), 'cold', 'the parent starts cold');
+  assert.equal(partitionOf(gateway, prepared.job.jobId), 'cold', 'the child starts cold');
+
+  const stats = await gateway.scanArchivedSessions();
+  assert.ok(stats.restoredLedgerJobs >= 2, 'both the child and its cold parent were restored');
+  assert.ok(hot(gateway, prepared.job.jobId), 'the child is hot again');
+  assert.equal(partitionOf(gateway, prepared.job.jobId), 'hot', 'child moved to the hot partition');
+  assert.ok(hot(gateway, parent.job.jobId), 'the cold parent is hot again (no dangling hot-child -> cold-parent ref)');
+  assert.equal(partitionOf(gateway, parent.job.jobId), 'hot', 'parent moved to the hot partition');
+});
+
+// =================================================================================================
+// 14 (S7.4). isLocalDshOrigin fails closed for a bound host with no url; the task is never hidden.
+// =================================================================================================
+test('14 (S7.4): isLocalDshOrigin fails closed for a missing/no-url bound host and the task is not hidden', async t => {
+  // Pure classification: a codex host (no url) or a removed alias is treated as remote (fail-closed).
+  assert.equal(isLocalDshOrigin('session-x', 'codex', { codex: { kind: 'codex' } }), false);
+  assert.equal(isLocalDshOrigin('session-x', 'removed-host', {}), false);
+  assert.equal(isLocalDshOrigin('session-x', undefined, {}), true, 'no binding => default local');
+  assert.equal(isLocalDshOrigin('session-x', 'dsh', { dsh: { url: 'http://127.0.0.1:1' } }), true, 'loopback binding => local');
+
+  // Integration: a real SQLite gateway bound to a codex host must not hide a terminal task whose
+  // `session-*` origin is simply absent from the live tree.
+  const root = newRoot(t, 'codex-binding');
+  const sessionsDir = join(root, 'sessions'), archiveDir = join(root, 'sessions-archive');
+  liveSession(sessionsDir, 'session-live-14');             // keep the round non-empty / not skipped
+  const gateway = sqliteGateway(t, {
+    stateDirectory: join(root, 'state'),
+    sessionHosts: { codex: { kind: 'codex' } },
+    sessionArchiveScan: { enabled: true, sessionsDir, sessionsArchiveDir: archiveDir },
+  });
+  await settle();
+  (gateway as any).sessions.store.state.bindings.push({ originSessionId: 'session-codex-14', host: 'codex' });
+  const job = completedJob(gateway.ledger, { origin: 'session-codex-14', taskId: 'codex-task-14' });
+
+  const stats = await gateway.scanArchivedSessions();
+  assert.equal(stats.scanned, true);
+  assert.equal(stats.hiddenLedgerJobs, 0, 'a codex-bound (no url) origin is treated as remote, not hidden');
+  assert.ok(hot(gateway, job.job.jobId), 'the codex-bound task stays hot');
+  assert.equal(partitionOf(gateway, job.job.jobId), 'hot');
+});
+
+// =================================================================================================
+// 15 (S7.5). Both roots readable but with zero session-* dirs is a layout-change fail-safe skip.
+// =================================================================================================
+test('15 (S7.5): empty live+archive roots fail safe (scanned:false, zero hides) instead of hiding everything', async t => {
+  const root = newRoot(t, 'empty-layout');
+  const sessionsDir = join(root, 'sessions'), archiveDir = join(root, 'sessions-archive');
+  mkdirSync(sessionsDir, { recursive: true });
+  mkdirSync(archiveDir, { recursive: true });              // both readable, both empty of session-* dirs
+
+  const direct = await scanDshSessionDirs(sessionsDir, archiveDir);
+  assert.equal(direct.ok, false, 'the scanner refuses an empty layout');
+  assert.match(String(direct.reason), /no DSH session directories/, 'reason explains the fail-safe');
+
+  const gateway = sqliteGateway(t, {
+    stateDirectory: join(root, 'state'),
+    sessionArchiveScan: { enabled: true, sessionsDir, sessionsArchiveDir: archiveDir },
+  });
+  await settle();
+  const job = completedJob(gateway.ledger, { origin: 'session-layout-15', taskId: 'keep-15' });
+  const stats = await gateway.scanArchivedSessions();
+  assert.equal(stats.scanned, false, 'the round is skipped');
+  assert.match(String(stats.skippedReason), /no DSH session directories/, 'the skip reason is surfaced');
+  assert.equal(stats.hiddenLedgerJobs, 0, 'nothing is hidden on a layout-change fail-safe');
+  assert.ok(hot(gateway, job.job.jobId), 'the task is untouched');
+  assert.equal(partitionOf(gateway, job.job.jobId), 'hot');
+});
+
+// =================================================================================================
+// 16 (S7.6). restoreWrapperJobRows de-dupe: a pre-existing hot wrapper row with the same natural key
+// does not cause an error or a duplicate when the cold copy is restored.
+// =================================================================================================
+test('16 (S7.6): restoring a cold wrapper row when a hot row with the same natural key exists does not duplicate or throw', async t => {
+  const root = newRoot(t, 'wrapper-dedup');
+  const sessionsDir = join(root, 'sessions'), archiveDir = join(root, 'sessions-archive');
+  liveSession(sessionsDir, 'session-live-16');
+  const gateway = sqliteGateway(t, { stateDirectory: join(root, 'state'), sessionArchiveScan: { enabled: true, sessionsDir, sessionsArchiveDir: archiveDir } });
+  await settle();
+
+  const job = completedJob(gateway.ledger, { origin: 'session-live-16', taskId: 'dedup-16' });
+  const wrapper = {
+    remote: 'wsl', originSessionId: 'session-live-16', taskId: 'dedup-16', contextId: 'ctx-16', cwd: '/w',
+    ledgerJobId: job.job.jobId, attemptId: job.attempt.attemptId,
+    task: { id: 'dedup-16', contextId: 'ctx-16', status: { state: 'TASK_STATE_COMPLETED' } }, checkedAt: new Date().toISOString(),
+  };
+  (gateway as any).state.jobs.push({ ...wrapper });
+  (gateway as any).save(); gateway.flush();
+
+  const storage = (gateway as any).storage;
+  const hidden = storage.hideJobsForArchivedSessions({ ledgerJobIds: [job.job.jobId], nowIso: new Date().toISOString() });
+  assert.ok(hidden.hiddenLedgerJobs >= 1 && hidden.hiddenWrapperJobs >= 1, 'the ledger job + wrapper moved cold');
+
+  // The wrapper is still in memory; flush it back so a HOT row with the same natural key exists again.
+  (gateway as any).dirty = true;
+  gateway.flush();
+  const db = storage.db;
+  const count = (sql: string) => Number(db.get(sql, 'session-live-16', 'wsl', 'dedup-16')?.c ?? 0);
+  const hotBefore = count("SELECT COUNT(*) AS c FROM a2a_jobs WHERE origin_session_id = ? AND remote = ? AND task_id = ? AND archived_at IS NULL");
+  const coldBefore = count("SELECT COUNT(*) AS c FROM a2a_jobs WHERE origin_session_id = ? AND remote = ? AND task_id = ? AND archived_at IS NOT NULL");
+  assert.equal(hotBefore, 1, 'a hot wrapper row exists before restore');
+  assert.equal(coldBefore, 1, 'a cold wrapper row exists before restore');
+
+  // Restoring the cold job must not throw and must not create a second hot row.
+  const restored = storage.restoreColdJobs([job.job.jobId]);
+  assert.ok(restored.ledger.length >= 1, 'the ledger job was rehydrated');
+  assert.equal(restored.wrapperJobs.length, 0, 'the already-hot wrapper is not re-inserted');
+  assert.equal(count("SELECT COUNT(*) AS c FROM a2a_jobs WHERE origin_session_id = ? AND remote = ? AND task_id = ? AND archived_at IS NULL"), 1, 'still exactly one hot wrapper row');
+  assert.equal(count("SELECT COUNT(*) AS c FROM a2a_jobs WHERE origin_session_id = ? AND remote = ? AND task_id = ? AND archived_at IS NOT NULL"), 0, 'the cold duplicate was removed');
 });

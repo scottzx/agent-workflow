@@ -653,12 +653,16 @@ export class SqliteGatewayStorage implements GatewayStorage {
             remote = attempt.backendRunRef?.remote;
           }
         }
+        const parentJobRef = record.parentJobRef as { jobId?: unknown } | undefined;
+        const parentJobId = parentJobRef && typeof parentJobRef === 'object' && typeof parentJobRef.jobId === 'string'
+          ? parentJobRef.jobId : undefined;
         out.push({
           jobId: String(record.jobId ?? ''), originSessionId: String(record.originSessionId ?? ''),
           executionStatus: String(record.executionStatus ?? 'unknown'),
           ...(currentAttemptId ? { currentAttemptId } : {}),
           ...(backendSessionId !== undefined ? { backendSessionId } : {}),
           ...(remote !== undefined ? { remote } : {}),
+          ...(parentJobId !== undefined ? { parentJobId } : {}),
         });
       }
       return out;

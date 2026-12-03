@@ -12,7 +12,7 @@ import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-nod
 import { z } from 'zod';
 import type { LifecycleMode } from '@1agents/dreammate-network';
 import { FileA2AStore } from './store.js';
-import { createGatewayStorage, type GatewayStorage, type GatewayWrapperState } from './gateway-storage.js';
+import { createGatewayStorage, type GatewayStorage, type GatewayWrapperState, type ColdLedgerJobInfo } from './gateway-storage.js';
 import {
   computeHideSessionJobIds, computeRestoreSessionJobIds, isLocalDshOrigin, isLoopbackEndpointUrl, scanDshSessionDirs,
   type SessionArchiveContext, type SessionArchiveJob, type SessionArchiveScanStats,
@@ -2828,11 +2828,12 @@ export class RemoteAgentGateway {
         if (this.now() - this.lastArchivedAt >= 24 * 60 * 60 * 1000) {
           this.archiveColdState();
         }
-      } else {
+      } else if (this.config.sessionArchiveScan?.enabled !== false) {
         // SQLite backend: retire the day-based cold archive; instead run the physical DSH session-archive
         // scan on its own interval (immediately on first reconcile, then once per `intervalMs`). The scan is
         // fail-safe and serialized; a skipped/failed round advances `lastSessionArchiveScanAt` so it can
         // never hot-loop against an unreadable directory, and it never throws into the main reconcile.
+        // A disabled scan short-circuits here so the throttle branch is never re-entered every tick.
         const intervalMs = this.config.sessionArchiveScan?.intervalMs ?? 24 * 60 * 60 * 1000;
         if (this.lastSessionArchiveScanAt === 0 || this.now() - this.lastSessionArchiveScanAt >= intervalMs) {
           await this.scanArchivedSessions();
@@ -2856,6 +2857,9 @@ export class RemoteAgentGateway {
       scanned: false, hiddenLedgerJobs: 0, restoredLedgerJobs: 0, hiddenWrapperJobs: 0, restoredWrapperJobs: 0, activeSessions: 0, archivedSessions: 0,
     };
     if (this.storage.kind !== 'sqlite') return { ...empty, skippedReason: 'storage backend is not sqlite' };
+    // M1: an explicitly disabled scan must be a hard no-op even when a real `sessionsDir` is configured.
+    // Checked before anything else (and before touching the schedule) so nothing is ever hidden/restored.
+    if (this.config.sessionArchiveScan?.enabled === false) return { ...empty, skippedReason: 'session archive scan disabled' };
     if (this.sessionArchiveScanInFlight) return { ...empty, skippedReason: 'session archive scan already in flight' };
     const config = this.config.sessionArchiveScan;
     const sessionsDir = config?.sessionsDir;
@@ -2907,10 +2911,13 @@ export class RemoteAgentGateway {
       }
     }
     // 2) Restore cold jobs whose local session is live again.
-    const coldJobs = this.storage.listColdLedgerJobs?.() ?? [];
+    let coldJobs: ColdLedgerJobInfo[];
+    try { coldJobs = this.storage.listColdLedgerJobs?.() ?? []; }
+    catch (error) { return { ...stats, skippedReason: error instanceof Error ? error.message : 'cold ledger job listing failed' }; }
     const restoreCandidates: SessionArchiveJob[] = coldJobs.map(job => ({
       jobId: job.jobId, originSessionId: job.originSessionId, backendSessionId: job.backendSessionId,
-      remote: job.remote, terminal: true, protectedByActivity: protectedIds.has(job.jobId),
+      remote: job.remote, terminal: ledgerTerminalStatuses.has(job.executionStatus as ExecutionStatus),
+      protectedByActivity: protectedIds.has(job.jobId), parentJobId: job.parentJobId,
     }));
     const restoreIds = computeRestoreSessionJobIds(restoreCandidates, ctx);
     if (restoreIds.size && this.storage.restoreColdJobs) {
