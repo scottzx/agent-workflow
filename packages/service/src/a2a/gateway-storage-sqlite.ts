@@ -37,7 +37,8 @@ import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
 import type {
-  ColdArchiveBatch, GatewayStorage, GatewayWrapperState, LedgerBackend, LedgerDelta,
+  ColdArchiveBatch, ColdLedgerJobInfo, GatewayStorage, GatewayWrapperState, HideArchivedSessionsResult, LedgerBackend, LedgerDelta,
+  RestoredLedgerJob, RestoreColdJobsResult,
 } from './gateway-storage.js';
 
 const PILOT_SQLITE_FILENAME = 'session-delivery.sqlite';
@@ -625,6 +626,152 @@ export class SqliteGatewayStorage implements GatewayStorage {
       setMeta(this.db, 'archive_archived_at', batch.nowIso);
       this.markLiveWrites();
     }));
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Physical DSH session-archive scanning: cold-job listing, atomic hide, atomic restore.
+  // These reuse the existing `partition = 'cold'` + `archived_at` layout (no schema change) and keep the
+  // `a2a_jobs` wrapper rows in lock-step so the workbench/inbox never show a physically archived task.
+  // -----------------------------------------------------------------------------------------------
+
+  listColdLedgerJobs(): ColdLedgerJobInfo[] {
+    return runStorage(() => {
+      const jobSpec = gatewayTable('ledger_jobs');
+      const attemptSpec = gatewayTable('ledger_attempts');
+      const out: ColdLedgerJobInfo[] = [];
+      for (const row of this.db.all("SELECT * FROM ledger_jobs WHERE partition = 'cold'")) {
+        const record = rowToRecord(jobSpec, row) as Record<string, unknown>;
+        const currentAttemptId = typeof record.currentAttemptId === 'string' ? record.currentAttemptId : undefined;
+        let backendSessionId: string | undefined;
+        let remote: string | undefined;
+        if (currentAttemptId) {
+          const attemptRow = this.db.get("SELECT * FROM ledger_attempts WHERE attempt_id = ? AND partition = 'cold'", currentAttemptId)
+            ?? this.db.get("SELECT * FROM ledger_attempts WHERE attempt_id = ? ORDER BY CASE WHEN partition = 'hot' THEN 0 ELSE 1 END LIMIT 1", currentAttemptId);
+          if (attemptRow) {
+            const attempt = rowToRecord(attemptSpec, attemptRow) as unknown as LedgerAttempt;
+            backendSessionId = attempt.backendRunRef?.sessionId;
+            remote = attempt.backendRunRef?.remote;
+          }
+        }
+        const parentJobRef = record.parentJobRef as { jobId?: unknown } | undefined;
+        const parentJobId = parentJobRef && typeof parentJobRef === 'object' && typeof parentJobRef.jobId === 'string'
+          ? parentJobRef.jobId : undefined;
+        out.push({
+          jobId: String(record.jobId ?? ''), originSessionId: String(record.originSessionId ?? ''),
+          executionStatus: String(record.executionStatus ?? 'unknown'),
+          ...(currentAttemptId ? { currentAttemptId } : {}),
+          ...(backendSessionId !== undefined ? { backendSessionId } : {}),
+          ...(remote !== undefined ? { remote } : {}),
+          ...(parentJobId !== undefined ? { parentJobId } : {}),
+        });
+      }
+      return out;
+    });
+  }
+
+  hideJobsForArchivedSessions(input: { ledgerJobIds: string[]; nowIso?: string }): HideArchivedSessionsResult {
+    const jobIds = [...new Set(input.ledgerJobIds.filter(id => typeof id === 'string' && id.length > 0))];
+    if (!jobIds.length) return { hiddenLedgerJobs: 0, hiddenWrapperJobs: 0 };
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    return this.transaction(() => runStorage(() => {
+      const hiddenLedger = this.hideLedgerJobRecords(jobIds, nowIso);
+      const hiddenWrapper = this.hideWrapperJobRows(new Set(jobIds), nowIso);
+      // The wrapper table was mutated behind `persistGatewayState`'s back, so force the next flush to
+      // rewrite its hot rows instead of trusting a now-stale fingerprint.
+      this.wrapperFingerprints.delete('a2a_jobs');
+      if (hiddenLedger || hiddenWrapper) this.markLiveWrites();
+      return { hiddenLedgerJobs: hiddenLedger, hiddenWrapperJobs: hiddenWrapper };
+    }));
+  }
+
+  restoreColdJobs(jobIds: string[]): RestoreColdJobsResult {
+    const ids = [...new Set(jobIds.filter(id => typeof id === 'string' && id.length > 0))];
+    if (!ids.length) return { ledger: [], wrapperJobs: [] };
+    return this.transaction(() => runStorage(() => {
+      const ledger: RestoredLedgerJob[] = [];
+      const restoredIds = new Set<string>();
+      for (const jobId of ids) {
+        const rehydrated = this.ledgerBackend.rehydrateJob(jobId);
+        if (!rehydrated) continue;
+        const job = this.clearArchiveMarkers(rehydrated.job);
+        ledger.push({ job, attempts: rehydrated.attempts, events: rehydrated.events });
+        restoredIds.add(jobId);
+      }
+      const wrapperJobs = this.restoreWrapperJobRows(restoredIds);
+      this.wrapperFingerprints.delete('a2a_jobs');
+      if (ledger.length || wrapperJobs.length) this.markLiveWrites();
+      return { ledger, wrapperJobs };
+    }));
+  }
+
+  /** Move each still-hot job's row + attempts/events to cold and stamp the session-archive marker. */
+  private hideLedgerJobRecords(jobIds: string[], nowIso: string): number {
+    const jobSpec = gatewayTable('ledger_jobs');
+    let hidden = 0;
+    for (const jobId of jobIds) {
+      const hot = this.db.get("SELECT 1 AS hit FROM ledger_jobs WHERE job_id = ? AND partition = 'hot' LIMIT 1", jobId);
+      if (!hot) continue;
+      const job = this.ledgerBackend.findJob(jobId);
+      if (!job) continue;
+      this.moveLedgerHotToCold([jobId], nowIso);
+      const marked = { ...job, sessionArchivedAt: nowIso, archiveReason: 'session_physically_archived' } as unknown as Record<string, unknown>;
+      const ordRow = this.db.get("SELECT ord FROM ledger_jobs WHERE job_id = ? AND partition = 'cold'", jobId);
+      this.stmt(insertSql(jobSpec)).run(...buildRowValues(jobSpec, marked, { ord: Number(ordRow?.ord ?? 0), archivedAt: nowIso }));
+      hidden += 1;
+    }
+    return hidden;
+  }
+
+  /** Move `a2a_jobs` wrapper rows whose `ledgerJobId` is hidden into the cold partition. */
+  private hideWrapperJobRows(ledgerJobIds: Set<string>, nowIso: string): number {
+    const spec = gatewayTable('a2a_jobs');
+    const wrappers = this.db.all("SELECT * FROM a2a_jobs WHERE archived_at IS NULL")
+      .map(row => rowToRecord(spec, row))
+      .filter(record => record.ledgerJobId !== undefined && ledgerJobIds.has(String(record.ledgerJobId)));
+    if (!wrappers.length) return 0;
+    this.moveArrayHotToCold('a2a_jobs', wrappers, nowIso);
+    return wrappers.length;
+  }
+
+  /** Remove the session-archive marker from a just-rehydrated hot job row (kept in `extra_json`). */
+  private clearArchiveMarkers(job: LedgerJob): LedgerJob {
+    if (job.sessionArchivedAt === undefined && job.archiveReason === undefined) return job;
+    const jobSpec = gatewayTable('ledger_jobs');
+    const cleaned = { ...job } as Record<string, unknown>;
+    delete cleaned.sessionArchivedAt;
+    delete cleaned.archiveReason;
+    const ordRow = this.db.get("SELECT ord FROM ledger_jobs WHERE job_id = ? AND partition = 'hot'", job.jobId);
+    this.stmt(insertSql(jobSpec)).run(...buildRowValues(jobSpec, cleaned, { ord: Number(ordRow?.ord ?? 0), archivedAt: null }));
+    return cleaned as unknown as LedgerJob;
+  }
+
+  /** Move matching cold `a2a_jobs` wrapper rows back to hot, de-duplicated by natural key. */
+  private restoreWrapperJobRows(ledgerJobIds: Set<string>): unknown[] {
+    if (!ledgerJobIds.size) return [];
+    const spec = gatewayTable('a2a_jobs');
+    const restored: unknown[] = [];
+    let hotOrd = this.maxOrd('a2a_jobs', 'hot') + 1;
+    const cold = this.db.all("SELECT * FROM a2a_jobs WHERE archived_at IS NOT NULL")
+      .map(row => rowToRecord(spec, row))
+      .filter(record => record.ledgerJobId !== undefined && ledgerJobIds.has(String(record.ledgerJobId)));
+    for (const record of cold) {
+      const originSessionId = String(record.originSessionId), remote = String(record.remote), taskId = String(record.taskId);
+      const hotExists = this.db.get(
+        "SELECT 1 AS hit FROM a2a_jobs WHERE origin_session_id = ? AND remote = ? AND task_id = ? AND archived_at IS NULL LIMIT 1",
+        originSessionId, remote, taskId,
+      );
+      this.db.run("DELETE FROM a2a_jobs WHERE origin_session_id = ? AND remote = ? AND task_id = ? AND archived_at IS NOT NULL", originSessionId, remote, taskId);
+      if (hotExists) continue;
+      this.stmt(insertSql(spec)).run(...buildRowValues(spec, record, { ord: hotOrd++, archivedAt: null }));
+      restored.push(record);
+    }
+    return restored;
+  }
+
+  private maxOrd(table: string, partition: 'hot' | 'cold'): number {
+    const clause = partition === 'hot' ? 'archived_at IS NULL' : 'archived_at IS NOT NULL';
+    const row = this.db.get(`SELECT COALESCE(MAX(ord), -1) AS m FROM ${table} WHERE ${clause}`);
+    return Number(row?.m ?? -1);
   }
 
   private moveArrayHotToCold(table: string, records: Array<Record<string, unknown>>, nowIso: string): void {

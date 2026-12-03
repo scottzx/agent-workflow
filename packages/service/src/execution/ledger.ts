@@ -111,6 +111,13 @@ export interface LedgerJob {
   stepWorkflow?: StepWorkflow;
   /** Prompt-loading runtime for the step workflow (`roleDir` / `cwd` / `basePrompt`). Absent on legacy jobs. */
   stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
+  /**
+   * Read-only provenance left on a job that the physical DSH session-archive scanner moved to the cold
+   * partition: when it was hidden, and why. Cleared automatically when the job is restored to hot. Kept
+   * in `extra_json`, so it is preserved across export/import without a schema change.
+   */
+  sessionArchivedAt?: string;
+  archiveReason?: 'session_physically_archived';
 }
 export interface LedgerEvent {
   eventId: string; sourceId: string; sequence: number; jobId: string; attemptId?: string;
@@ -1519,5 +1526,29 @@ export class JobLedger {
     }
     if (this.state.events.length) this.state.events = this.state.events.filter(event => !cold.has(event.jobId));
     for (const [key, record] of Object.entries(this.state.requests)) if (cold.has(record.jobId)) delete this.state.requests[key];
+  }
+  /**
+   * SQLite mode: load records that {@link LedgerBackend.rehydrateJob} already moved back to hot inside the
+   * caller's restore transaction into hot memory, without re-persisting (the rows are already hot). The
+   * per-job `attemptsByJob` index is kept authoritative by indexing every restored attempt exactly once;
+   * events are de-duplicated by `eventId` against the hot event stream, mirroring `rehydrateInto`.
+   */
+  applyRehydratedRecords(items: Iterable<{ job: LedgerJob; attempts: LedgerAttempt[]; events: LedgerEvent[] }>): void {
+    for (const { job, attempts, events } of items) {
+      this.state.jobs[job.jobId] = clone(job);
+      for (const attempt of attempts) {
+        if (Object.hasOwn(this.state.attempts, attempt.attemptId)) continue;
+        this.state.attempts[attempt.attemptId] = clone(attempt);
+        this.indexAttempt(attempt.jobId, attempt.attemptId);
+      }
+      if (events.length) {
+        const seen = new Set(this.state.events.map(event => event.eventId));
+        for (const event of events) {
+          if (seen.has(event.eventId)) continue;
+          this.state.events.push(clone(event));
+          seen.add(event.eventId);
+        }
+      }
+    }
   }
 }
