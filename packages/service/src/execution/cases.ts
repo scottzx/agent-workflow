@@ -3,8 +3,10 @@
  * The ledger keeps the record. Nothing here dispatches work, judges a result or accepts a handoff.
  */
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { JobLedger, LedgerActor, LedgerJob } from './ledger.js';
+import { caseExternalRefSchema, caseMandateEnvelopeSchema, createCaseGraph, type CaseExternalRef, type CaseGraphState, type CaseMandateEnvelope } from './case-dag.js';
 
 export interface CaseRecord {
   caseId: string;
@@ -18,6 +20,12 @@ export interface CaseRecord {
   updatedAt: string;
   /** True when the record is projected from older jobs instead of opened through case_open. */
   legacy?: boolean;
+  /** Optional alignment with an external ticket/mandate; never grants authority by itself. */
+  externalRef?: CaseExternalRef;
+  /** Explicit authority envelope for automatic routing. */
+  mandateEnvelope?: CaseMandateEnvelope;
+  /** Immutable-node runtime DAG; absent on cases opened before the runtime DAG existed. */
+  graph?: CaseGraphState;
 }
 
 export class CaseError extends Error {
@@ -32,6 +40,7 @@ export const caseActorSchema = z.object({ kind: z.enum(['person', 'coach']), id:
   agent: z.string().trim().min(1).max(512).optional(), sessionId: z.string().trim().min(1).max(512).optional() }).strict();
 export const caseOpenSchema = z.object({ originSessionId: id, caseId: id.optional(),
   goal: z.string().trim().min(1).max(4000), title: z.string().trim().min(1).max(200).optional(),
+  externalRef: caseExternalRefSchema.optional(), mandateEnvelope: caseMandateEnvelopeSchema.optional(),
   createdBy: caseActorSchema.optional() }).strict();
 
 /** The ledger keys cases by origin and id together; the page never shows one origin's case to another. */
@@ -47,11 +56,18 @@ export function openCase(ledger: JobLedger, raw: unknown): CaseRecord {
   const existing = ledger.findCase(input.originSessionId, caseId);
   if (existing) {
     if (existing.goal !== input.goal) throw new CaseError('conflict', 'This case already exists with another goal');
+    // Reopen is idempotent, but an authority envelope may never be silently replaced or weakened.
+    if (input.mandateEnvelope && !isDeepStrictEqual(existing.mandateEnvelope, input.mandateEnvelope)) {
+      throw new CaseError('conflict', 'This case already exists with another mandateEnvelope');
+    }
     return existing;
   }
   const now = new Date().toISOString();
   return ledger.commitCase({ caseId, originSessionId: input.originSessionId, goal: input.goal,
     ...(input.title ? { title: input.title } : {}), createdAt: now, updatedAt: now,
+    ...(input.externalRef ? { externalRef: input.externalRef } : {}),
+    ...(input.mandateEnvelope ? { mandateEnvelope: input.mandateEnvelope } : {}),
+    graph: createCaseGraph(now, input.mandateEnvelope?.maxCycles ?? 5),
     ...(input.createdBy ? { createdBy: input.createdBy } : {}) });
 }
 
