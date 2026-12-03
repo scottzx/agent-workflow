@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 2,
+  "id": "product-intro-outline",
+  "version": "1.0.0",
+  "name": "产品介绍大纲",
+  "description": "按功能清单产出产品介绍大纲，先过结构化机检，再由评分评价会话按 rubric 复核，最后由人确认可交付。",
+  "sessions": {
+    "executor": {
+      "roleId": "product-intro-outline",
+      "routingProfile": "worker"
+    },
+    "checker": {
+      "roleId": "product-intro-outline",
+      "routingProfile": "reviewer",
+      "blind": true
+    },
+    "evaluator": {
+      "roleId": "product-intro-outline",
+      "rubricPath": "rubric.json"
+    }
+  },
+  "steps": [
+    {
+      "id": "produce_outline",
+      "title": "产出产品介绍大纲",
+      "submitMode": "turn_end",
+      "gates": {
+        "script": { "checks": ["outline_structure"], "maxBounces": 2 },
+        "checklist": { "checklistRefs": ["P1..P16"], "maxRevisions": 3 },
+        "humanGate": false
+      }
+    },
+    {
+      "id": "score_outline",
+      "title": "评分评价会话按 rubric 复核",
+      "dependsOn": ["produce_outline"],
+      "submitMode": "turn_end",
+      "injectArtifactsFrom": ["produce_outline"],
+      "gates": {
+        "checklist": { "checklistRefs": ["A1", "A2"], "maxRevisions": 2 },
+        "rubric": { "dimensions": ["structure", "evidence", "usability"], "enforcement": "block", "threshold": 0.8, "maxBounces": 2 },
+        "humanGate": false
+      }
+    },
+    {
+      "id": "human_confirm",
+      "title": "人工确认可交付",
+      "dependsOn": ["score_outline"],
+      "submitMode": "turn_end",
+      "injectArtifactsFrom": ["score_outline"],
+      "gates": {
+        "humanGate": true
+      }
+    }
+  ]
+}

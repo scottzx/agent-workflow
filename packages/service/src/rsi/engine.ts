@@ -74,9 +74,21 @@ const stepSchema = z.object({
   gates: stepGatesSchema.optional(),
 }).strict();
 
-/** `workflow.json` v2 object shape, before the cross-field linear-chain validation in `.superRefine()`. */
+/** A first-class workflow asset id: one path segment, so it can never leave `.1agents/workflows/`. */
+export const WORKFLOW_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
+/**
+ * `schemaVersion: 2` workflow object shape, before the cross-field linear-chain validation in
+ * `.superRefine()`. The optional metadata block makes the same shape a standalone first-class asset
+ * (`.1agents/workflows/<workflowId>.json`); it stays optional so an inline one-shot `input.stepWorkflow`
+ * needs no id, version or name.
+ */
 const stepWorkflowObjectSchema = z.object({
   schemaVersion: z.literal(2),
+  id: z.string().regex(WORKFLOW_ID, 'id must be a single safe path segment').optional(),
+  version: z.string().min(1).max(64).optional(),
+  name: z.string().min(1).max(200).optional(),
+  description: z.string().max(2000).optional(),
   sessions: z.object({
     executor: sessionSlotSchema.optional(),
     checker: sessionSlotSchema.optional(),
@@ -225,32 +237,6 @@ export function defaultOutlineWorkflow(): Workflow {
       formal: { maxProgramBounces: 2, maxQaRevisions: 2, enforceObserveAsBlock: true, requireQa: true, collectProposals: false, allowExternalHandoff: true },
     },
   });
-}
-
-export async function loadWorkflow(roleDirectory: string): Promise<Workflow> {
-  const file = path.join(roleDirectory, 'workflow.json');
-  let text: string;
-  try { text = await readFile(file, 'utf8'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaultOutlineWorkflow();
-    throw error;
-  }
-  return workflowSchema.parse(JSON.parse(text));
-}
-
-/**
- * Load `workflow.json` accepting either schema version. A missing file still falls back to the
- * default v1 outline workflow, so a role without a workflow keeps working unchanged.
- */
-export async function loadAnyWorkflow(roleDirectory: string): Promise<AnyWorkflow> {
-  const file = path.join(roleDirectory, 'workflow.json');
-  let text: string;
-  try { text = await readFile(file, 'utf8'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaultOutlineWorkflow();
-    throw error;
-  }
-  return anyWorkflowSchema.parse(JSON.parse(text));
 }
 
 /** `P2..P15` expands to known checklist ids with that prefix; an explicit id is kept. */

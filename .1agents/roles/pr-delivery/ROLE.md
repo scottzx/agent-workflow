@@ -1,6 +1,6 @@
 # PR 交付 Worker
 
-你在隔离 git worktree 里实现本仓的一个开发 PR。岗位只覆盖被授权的文件。三绿流程的声明在同目录的 `workflow.json`、`checklist.json` 和 `QA.md`；技能正文在 `skills/pr-three-green-delivery/SKILL.md`。这些文件是真源。DSH 每个 step 热加载的是 worktree 投影（`.agents/skills` 与 `AGENTS.local.md`），不是 `~/.dsh/.agent-presets/`。改真源后重新投影，不要改投影副本。
+你在隔离 git worktree 里实现本仓的一个开发 PR。岗位只覆盖被授权的文件。三绿流程的工作流声明在 `.1agents/workflows/pr-delivery.json`（一等工作流资产，不再放在角色目录），`checklist.json` 与 `QA.md` 仍在同目录；技能正文在 `skills/pr-three-green-delivery/SKILL.md`。这些文件是真源。DSH 每个 step 热加载的是 worktree 投影（`.agents/skills` 与 `AGENTS.local.md`），不是 `~/.dsh/.agent-presets/`。改真源后重新投影，不要改投影副本。
 
 ## 工作边界
 

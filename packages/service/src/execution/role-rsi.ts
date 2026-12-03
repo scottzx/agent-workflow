@@ -1,10 +1,13 @@
 /**
  * Read-only RSI projection for one role directory under `<project>/.1agents/roles/<roleId>`.
  * The role id is a single path segment. A symlink that leaves the roles directory is not a role.
+ * A workflow is NOT read from the role: it is a first-class `.1agents/workflows/<workflowId>.json`
+ * asset, and a role only names a recommended `defaultWorkflowId` in `profile.json`.
  */
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { WORKFLOW_ID } from '../rsi/engine.js';
 import { loadCalibration, type CalibrationReport } from '../rsi/calibrate.js';
 import { checkGate, type GateReport } from '../rsi/gate.js';
 import { roleVersion, type RoleVersion } from '../rsi/outline-run.js';
@@ -22,7 +25,8 @@ export interface RoleRsiView {
   roleId: string;
   version: RoleVersion;
   checklist: unknown;
-  workflow: unknown;
+  /** The role's recommended first-class workflow id, or `null` when it names none. Read-only advice, not a binding. */
+  defaultWorkflowId: string | null;
   gate: GateReport | { ready: false; reasons: string[]; error: string };
   calibration: CalibrationReport | null;
 }
@@ -74,7 +78,7 @@ function newerCalibration(left: CalibrationReport | undefined, right: Calibratio
   return (right.calibratedAt > left.calibratedAt ? right : left);
 }
 
-/** Checklist, workflow, gate and the newest calibration for one role. Missing files stay null; a missing role is 404. */
+/** Checklist, default-workflow hint, gate and the newest calibration for one role. Missing files stay null; a missing role is 404. */
 export async function readRoleRsi(projectRoots: readonly string[], rawRoleId: string): Promise<RoleRsiView> {
   const roleId = decodeRoleId(rawRoleId);
   let directory: string | undefined;
@@ -85,17 +89,26 @@ export async function readRoleRsi(projectRoots: readonly string[], rawRoleId: st
   if (!directory) throw new RoleRsiError('Role not found', 404);
   const agentsDir = path.dirname(path.dirname(directory));
   const workspace = path.join(agentsDir, 'runtime');
-  const [checklist, workflow, runtimeCalibration, roleCalibration] = await Promise.all([
+  const [checklist, profile, runtimeCalibration, roleCalibration] = await Promise.all([
     readJson(path.join(directory, 'checklist.json')),
-    readJson(path.join(directory, 'workflow.json')),
+    readJson(path.join(directory, 'profile.json')),
     loadCalibration(workspace, roleId),
     readRoleCalibration(path.join(directory, 'calibration.json')),
   ]);
+  const defaultWorkflowId = readDefaultWorkflowId(profile);
   let gate: RoleRsiView['gate'];
   try { gate = await checkGate({ roleDirectory: directory, workspace }); }
   catch (error) { gate = { ready: false, reasons: [], error: error instanceof Error ? error.message : String(error) }; }
   const version = 'role' in gate && gate.role ? gate.role : await roleVersion(directory).catch(() => ({ dirty: true }));
-  return { roleId, version, checklist, workflow, gate, calibration: newerCalibration(runtimeCalibration, roleCalibration) };
+  return { roleId, version, checklist, defaultWorkflowId, gate, calibration: newerCalibration(runtimeCalibration, roleCalibration) };
+}
+
+/** `profile.json`'s optional `defaultWorkflowId`, or null. A malformed value is ignored, never trusted as a path. */
+function readDefaultWorkflowId(profile: unknown): string | null {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) return null;
+  const declared = (profile as Record<string, unknown>).defaultWorkflowId;
+  if (typeof declared !== 'string' || !WORKFLOW_ID.test(declared)) return null;
+  return declared;
 }
 
 /** Walk up from a seed until a directory that contains `.1agents/roles`. */
