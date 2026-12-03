@@ -418,3 +418,99 @@ test('an invalid correlation is rejected with 400 before the delivery reaches th
   assert.equal(steered.length, 1);
   assert.equal(Object.hasOwn(steered[0].source, 'correlation'), false);
 });
+
+// --- Delivered-but-reported-rejected regression (cross-session send falsely rejected) ---------------
+
+function singleAgentContext(overrides = {}) {
+  const followed = [];
+  const steered = [];
+  const agent = {
+    id: 'session-origin',
+    inbox: { nextTurn: [], nextStep: [] },
+    session: { snapshotEvents: () => [] },
+    steer(msg) { steered.push(msg); agent.inbox.nextStep.push(msg); },
+    followup(msg) { followed.push(msg); agent.inbox.nextTurn.push(msg); },
+    ...overrides,
+  };
+  const ctx = {
+    sessionController: {
+      async resolveAgent(id) {
+        if (overrides.resolveAgentThrows) throw overrides.resolveAgentThrows;
+        return id === 'session-origin' ? { agent } : { error: { code: 'session/not-found', message: 'missing' } };
+      },
+    },
+    sessionPersistence: { async flush() {} },
+    ...(overrides.sessionPersistence ? { sessionPersistence: overrides.sessionPersistence } : {}),
+  };
+  return { agent, followed, steered, ctx };
+}
+
+const postTo = (base, body, headers = {}) => fetch(`${base}${SESSION_DELIVER_PATH}`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+});
+
+test('A: a persistence flush failure after a successful enqueue still returns 200 accepted, never 400', async t => {
+  const followed = [];
+  const { agent, ctx } = singleAgentContext({
+    followup(msg) { followed.push(msg); agent.inbox.nextTurn.push(msg); },
+    sessionPersistence: { async flush() { throw new Error('disk full while persisting secret-token'); } },
+  });
+  const base = await startServer(t, ctx);
+
+  const response = await postTo(base, deliveryEnvelope('flush-fail-1', { mode: 'queue', form: 'relay', text: '已经入队的正文' }));
+  assert.equal(response.status, 200, 'a flush failure must never become a 400 rejection');
+  assert.deepEqual(await response.json(), {
+    type: 'server-response', rpcId: 'flush-fail-1', result: { ok: true, value: { accepted: true } },
+  });
+  assert.equal(followed.length, 1, 'the message was enqueued exactly once');
+  assert.equal(agent.inbox.nextTurn.length, 1);
+});
+
+test('B: a followup that throws after pushing the message into the inbox still reports 200 accepted', async t => {
+  const followed = [];
+  const { agent, ctx } = singleAgentContext({
+    followup(msg) {
+      followed.push(msg);
+      agent.inbox.nextTurn.push(msg);
+      throw new Error('host callback failed after enqueue secret-token');
+    },
+  });
+  const base = await startServer(t, ctx);
+
+  const response = await postTo(base, deliveryEnvelope('post-admission-1', { mode: 'queue', form: 'relay', text: '已压入队列的正文' }));
+  assert.equal(response.status, 200, 'a throw after the message reached inbox.nextTurn is still a delivery');
+  assert.deepEqual(await response.json(), {
+    type: 'server-response', rpcId: 'post-admission-1', result: { ok: true, value: { accepted: true } },
+  });
+  assert.equal(followed.length, 1);
+  assert.equal(agent.inbox.nextTurn.length, 1, 'the injected message proves the delivery happened');
+});
+
+test('C: an unexpected runtime failure before admission is a 500, while client input errors stay 400', async t => {
+  const { ctx } = singleAgentContext({ resolveAgentThrows: new Error('boom internal secret detail') });
+  const base = await startServer(t, ctx);
+
+  // An unexpected runtime failure carries no status: it is a server-side 500, not a client rejection.
+  const runtime = await postTo(base, deliveryEnvelope('runtime-500-1', { mode: 'queue', form: 'relay', text: '正文' }));
+  assert.equal(runtime.status, 500);
+  const runtimeBody = await runtime.json();
+  assert.equal(runtimeBody.result.ok, false);
+  assert.doesNotMatch(runtimeBody.result.error.message, /boom internal|secret/, 'a 5xx must not echo internal detail');
+
+  // A missing sessionId is a client input error: still 400.
+  const missingSession = await postTo(base, {
+    type: 'client-request',
+    rpcId: 'missing-session-1',
+    method: '1agents-acp/session/deliver',
+    payload: { args: { request: { requestId: 'missing-session-1', mode: 'queue', form: 'relay', text: '正文' } } },
+  });
+  assert.equal(missingSession.status, 400);
+  assert.equal((await missingSession.json()).result.ok, false);
+
+  // Malformed JSON is a client input error: still 400.
+  const badJson = await fetch(`${base}${SESSION_DELIVER_PATH}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{not json',
+  });
+  assert.equal(badJson.status, 400);
+  assert.equal((await badJson.json()).result.ok, false);
+});
