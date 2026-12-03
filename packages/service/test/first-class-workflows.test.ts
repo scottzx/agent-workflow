@@ -236,6 +236,11 @@ test('execution_submit freezes a first-class workflow and refuses workflowId + s
     originSessionId: ORIGIN, jobId: submitted.jobId, input: { workflowId: 'demo' },
   }), /only accepted on execution_submit/);
 
+  // A digest without a workflowId asserts nothing: it is refused before ledger.prepare as well.
+  await assert.rejects(gateway.invoke('execution_submit', {
+    originSessionId: ORIGIN, targetId: 'legacy:host', input: { cwd: root, prompt: 'x', workflowDigest: 'b'.repeat(64) },
+  }), /input\.workflowDigest requires input\.workflowId/);
+
   const listed = await gateway.invoke('execution_list', { originSessionId: ORIGIN }) as { total: number; jobs: { jobId: string }[] };
   assert.equal(listed.total, before, 'no conflicting request created a job');
   assert.deepEqual(listed.jobs.map(item => item.jobId), [submitted.jobId]);
@@ -294,6 +299,17 @@ test('workflow_list / workflow_get and the workbench HTTP routes return one cons
   assert.deepEqual(gotHttp.workflow, got.workflow);
   assert.deepEqual(gotHttp.workflow.workflow.steps.map(step => step.id), ['draft', 'review', 'accept']);
   assert.deepEqual(got.relatedJobs, []);
+
+  // An explicit projectRoot scopes `workflow_list` to exactly that project: nothing from the gateway's
+  // own discovery (this repository, the process cwd) may leak into the answer.
+  const otherRoot = await projectWithWorkflows(['other']);
+  t.after(() => rm(otherRoot, { recursive: true, force: true }));
+  const scoped = await f.gateway.invoke('workflow_list', { projectRoot: otherRoot }) as { workflows: { workflowId: string }[]; roots: string[] };
+  assert.deepEqual(scoped.roots, [await realpath(otherRoot)]);
+  assert.deepEqual(scoped.workflows.map(item => item.workflowId), ['other'], 'only the named project is scanned');
+  const unscoped = await f.gateway.invoke('workflow_list', {}) as { workflows: { workflowId: string }[]; roots: string[] };
+  assert.ok(unscoped.roots.length > 1, 'without projectRoot the default multi-root discovery stays in effect');
+  assert.ok(unscoped.workflows.some(item => item.workflowId === 'demo'));
 
   // Unknown ids answer 404 and traversal is a 400, never a bare 500.
   assert.equal((await f.request('/workbench/workflows/ghost')).status, 404);
@@ -366,6 +382,33 @@ test('promote and rollback are page/relay-only and the formal pointer round-trip
   const lifecycle = await reopened.read('demo');
   assert.equal(lifecycle.formalDigest, first.digest);
   assert.deepEqual(lifecycle.versions.filter(item => item.lifecycle === 'formal').map(item => item.digest), [first.digest, secondRecord.digest]);
+});
+
+test('a tampered version snapshot is refused instead of being rolled back onto', async t => {
+  const root = await projectWithWorkflows(['demo']);
+  const state = await mkdtemp(join(tmpdir(), 'workflow-store-'));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); await rm(state, { recursive: true, force: true }); });
+  const store = WorkflowVersionStore.forStateDirectory(state);
+  const source = await readWorkflowSource([root], 'demo', store);
+  await store.recordTrial(source, { kind: 'coach', id: 'coach-1' });
+  const formal = await store.promoteFormal(source, { decidedBy: { kind: 'person', id: 'local-owner', via: 'page' } });
+  assert.equal(formal.formalDigest, source.record.digest);
+
+  // Tamper with the stored snapshot content while leaving its recorded digest untouched.
+  const storeFile = join(state, 'workflow-versions.json');
+  const parsed = JSON.parse(await readFile(storeFile, 'utf8')) as { workflows: Record<string, { versions: { content: string }[] }> };
+  const versions = parsed.workflows.demo!.versions;
+  versions[0]!.content = versions[0]!.content.replace('Workflow demo', 'Workflow TAMPERED');
+  await writeFile(storeFile, JSON.stringify(parsed, null, 2));
+
+  // The corrupted store is refused outright, so a rollback can never point the formal pointer at
+  // content whose bytes no longer match the digest that anchors it.
+  const reopened = WorkflowVersionStore.forStateDirectory(state);
+  await assert.rejects(
+    reopened.rollbackFormal('demo', { targetDigest: source.record.digest, decidedBy: { kind: 'person', id: 'local-owner', via: 'page' }, reason: 'tamper test' }),
+    (error: unknown) => error instanceof WorkflowError && error.status === 409 && /does not match its digest/.test(error.message),
+  );
+  await assert.rejects(reopened.read('demo'), /does not match its digest/);
 });
 
 test('discoverWorkflowRoots deduplicates the ancestors that hold .1agents/workflows', async t => {

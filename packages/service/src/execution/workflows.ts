@@ -264,7 +264,7 @@ export async function readWorkflowSource(projectRoots: readonly string[], workfl
   const content = bytes.toString('utf8');
   const workflow = parseWorkflowBody(workflowId, content);
   const digest = workflowDigest(content);
-  const stored = versionStore ? await versionStore.read(workflowId) : EMPTY_LIFECYCLE();
+  const lifecycle = versionStore ? await versionStore.read(workflowId, digest) : EMPTY_LIFECYCLE();
   return {
     content,
     record: {
@@ -276,11 +276,7 @@ export async function readWorkflowSource(projectRoots: readonly string[], workfl
       relativePath: `${WORKFLOWS_DIRECTORY}/${workflowId}.json`,
       gitVersion: await gitVersionOf(located.projectRoot, located.file),
       summary: summarizeWorkflow(workflow),
-      lifecycle: {
-        currentLifecycle: stored.formalDigest === digest ? 'formal' : 'trial',
-        versions: stored.versions,
-        formalDigest: stored.formalDigest,
-      },
+      lifecycle,
       workflow,
     },
   };
@@ -357,6 +353,21 @@ function assertPerson(actor: WorkflowVersionActor, action: string): WorkflowVers
 }
 
 /**
+ * Every stored snapshot is anchored by the digest of its own bytes. A snapshot whose content no longer
+ * hashes to its recorded digest has been tampered with, so the store refuses to be used at all rather
+ * than letting a promote/rollback point at content nobody can verify.
+ */
+function assertSnapshotIntegrity(state: StoreFile): void {
+  for (const [workflowId, entry] of Object.entries(state.workflows)) {
+    for (const version of entry.versions ?? []) {
+      if (typeof version.content !== 'string' || workflowDigest(version.content) !== version.digest) {
+        throw new WorkflowError(`Workflow "${workflowId}" snapshot ${version.versionId ?? '(unknown)'} content does not match its digest; refusing a corrupted version store`, 409);
+      }
+    }
+  }
+}
+
+/**
  * Durable, file-backed workflow lifecycle ledger: `<stateDirectory>/workflow-versions.json`.
  *
  * Trial snapshots are idempotent (the same digest is recorded once). `promoteFormal` and
@@ -387,6 +398,7 @@ export class WorkflowVersionStore {
     if (!store || store.schemaVersion !== 1 || !store.workflows || typeof store.workflows !== 'object' || Array.isArray(store.workflows)) {
       throw new WorkflowError(`Workflow version store is unreadable: ${this.file}`, 409);
     }
+    assertSnapshotIntegrity(store);
     return store;
   }
 
@@ -404,10 +416,15 @@ export class WorkflowVersionStore {
     return next;
   }
 
-  private static project(entry: StoredWorkflowVersions | undefined): WorkflowLifecycle {
+  /**
+   * `currentLifecycle` answers "are the bytes on disk the published formal ones?" — so it needs the
+   * digest of those bytes. Without `currentDigest` that question cannot be answered, and the honest
+   * answer is `trial` (never a `formal` claim for bytes nobody compared).
+   */
+  private static project(entry: StoredWorkflowVersions | undefined, currentDigest?: string): WorkflowLifecycle {
     if (!entry) return EMPTY_LIFECYCLE();
     return {
-      currentLifecycle: entry.formalDigest ? 'formal' : 'trial',
+      currentLifecycle: Boolean(currentDigest && entry.formalDigest && entry.formalDigest === currentDigest) ? 'formal' : 'trial',
       versions: entry.versions.map(version => ({ ...version, createdBy: { ...version.createdBy } })),
       formalDigest: entry.formalDigest ?? null,
     };
@@ -417,10 +434,11 @@ export class WorkflowVersionStore {
     return { currentLifecycle: 'trial', formalDigest: null, versions: [], events: [] };
   }
 
-  async read(workflowId: string): Promise<WorkflowLifecycle> {
+  /** The stored lifecycle. Pass the current file digest to have `currentLifecycle` describe the bytes on disk. */
+  async read(workflowId: string, currentDigest?: string): Promise<WorkflowLifecycle> {
     assertSafeWorkflowId(workflowId);
     const state = await this.load();
-    return WorkflowVersionStore.project(state.workflows[workflowId]);
+    return WorkflowVersionStore.project(state.workflows[workflowId], currentDigest);
   }
 
   /** Register the current bytes as a `trial` snapshot. Repeating the same digest is a no-op. */
@@ -432,7 +450,7 @@ export class WorkflowVersionStore {
       const state = await this.load();
       const entry = state.workflows[workflowId] ?? WorkflowVersionStore.blank();
       if (entry.versions.some(item => item.digest === digest && item.lifecycle === 'trial')) {
-        return { recorded: false, lifecycle: WorkflowVersionStore.project(entry) };
+        return { recorded: false, lifecycle: WorkflowVersionStore.project(entry, digest) };
       }
       entry.versions.push({
         versionId: `trial-${digest.slice(0, 16)}`,
@@ -444,10 +462,10 @@ export class WorkflowVersionStore {
         content: source.content,
       });
       entry.events.push({ at: new Date().toISOString(), action: 'record_trial', by, digest });
-      entry.currentLifecycle = entry.formalDigest ? 'formal' : 'trial';
+      entry.currentLifecycle = entry.formalDigest === digest ? 'formal' : 'trial';
       state.workflows[workflowId] = entry;
       await this.save(state);
-      return { recorded: true, lifecycle: WorkflowVersionStore.project(entry) };
+      return { recorded: true, lifecycle: WorkflowVersionStore.project(entry, digest) };
     });
   }
 
@@ -476,7 +494,7 @@ export class WorkflowVersionStore {
       entry.events.push({ at: new Date().toISOString(), action: 'promote_formal', by, digest, ...(options.evidence ? { note: options.evidence } : {}) });
       state.workflows[workflowId] = entry;
       await this.save(state);
-      return WorkflowVersionStore.project(entry);
+      return WorkflowVersionStore.project(entry, digest);
     });
   }
 

@@ -239,34 +239,6 @@ export function defaultOutlineWorkflow(): Workflow {
   });
 }
 
-/**
- * Load a v1 micro-DAG check graph from an explicit file. First-class workflows live in
- * `.1agents/workflows/<workflowId>.json` and are read through `execution/workflows.ts`; a role
- * directory's `workflow.json` is no longer a supported location (see `roles/role-rules.ts`, which
- * fails closed on a residual one). A missing file still falls back to `defaultOutlineWorkflow()`,
- * which is how the built-in outline check graph is selected.
- */
-export async function loadWorkflowFile(file: string): Promise<Workflow> {
-  let text: string;
-  try { text = await readFile(file, 'utf8'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaultOutlineWorkflow();
-    throw error;
-  }
-  return workflowSchema.parse(JSON.parse(text));
-}
-
-/** Load an explicit workflow file accepting either schema version, falling back to the outline graph. */
-export async function loadAnyWorkflowFile(file: string): Promise<AnyWorkflow> {
-  let text: string;
-  try { text = await readFile(file, 'utf8'); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaultOutlineWorkflow();
-    throw error;
-  }
-  return anyWorkflowSchema.parse(JSON.parse(text));
-}
-
 /** `P2..P15` expands to known checklist ids with that prefix; an explicit id is kept. */
 export function expandCheckRefs(refs: readonly string[] | undefined, knownIds?: readonly string[]): string[] {
   if (!refs?.length) return [];

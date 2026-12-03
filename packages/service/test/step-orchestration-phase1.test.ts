@@ -17,7 +17,7 @@ import {
 } from '../src/execution/step-orchestration.js';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import { projectDelegationMirror } from '../src/execution/delegation-mirror.js';
-import { anyWorkflowSchema, stepWorkflowSchema } from '../src/rsi/engine.js';
+import { anyWorkflowSchema, stepWorkflowSchema, workflowSchema } from '../src/rsi/engine.js';
 import { readWorkflow } from '../src/execution/workflows.js';
 import {
   applyChecks,
@@ -436,10 +436,35 @@ test('the real pr-delivery workflow is a first-class v2 asset and no role carrie
   const record = await readWorkflow([resolve(import.meta.dirname, '../../..')], 'pr-delivery');
   assert.equal(record.relativePath, '.1agents/workflows/pr-delivery.json');
   assert.equal(record.workflow.schemaVersion, 2);
-  // `stepWorkflowSchema` (not the v1 branch of the union) is the only accepted first-class shape.
+  // `stepWorkflowSchema` (the v2 branch) is the only accepted first-class shape.
   assert.equal(stepWorkflowSchema.parse(record.workflow).schemaVersion, 2);
-  assert.throws(() => anyWorkflowSchema.parse({ schemaVersion: 1, entry: 'produce', nodes: [] }), /./,
-    'a v1 micro-DAG is not a first-class workflow asset');
+
+  // A COMPLETE v1 micro-DAG is a valid internal check graph (the union still accepts it) but is NOT a
+  // first-class workflow asset: `stepWorkflowSchema` must reject it outright.
+  const fullV1 = {
+    schemaVersion: 1,
+    entry: 'implement',
+    nodes: [
+      { id: 'learnings_lookup', type: 'learnings_lookup', checks: ['learnings_lookup'] },
+      { id: 'implement', type: 'executor_turn', dependsOn: ['learnings_lookup'], requireTicketSubmit: false },
+      { id: 'l1_gate', type: 'program_check', checks: ['l1_deterministic'], dependsOn: ['implement'] },
+      { id: 'draft_pr', type: 'executor_turn', dependsOn: ['l1_gate'], when: 'checks_passed' },
+      { id: 'cross_model_cr', type: 'qa_session_review', dependsOn: ['draft_pr'], when: 'checks_passed' },
+      { id: 'rubric_observe', type: 'qa_rubric_observe', dependsOn: ['cross_model_cr'], when: 'cr_passed', continueSessionFrom: 'cross_model_cr' },
+      { id: 'ready_for_human', type: 'ticket_apply_review', dependsOn: ['cross_model_cr'] },
+    ],
+    cycles: {
+      programBounce: { from: 'l1_gate', to: 'implement', when: 'block_failed' },
+      qaRevise: { from: 'cross_model_cr', to: 'implement', when: 'verdict_revise' },
+    },
+    policies: {
+      trial: { maxProgramBounces: 1, maxQaRevisions: 2, enforceObserveAsBlock: false, requireQa: true, collectProposals: true, allowExternalHandoff: false },
+      formal: { maxProgramBounces: 2, maxQaRevisions: 5, enforceObserveAsBlock: true, requireQa: true, collectProposals: false, allowExternalHandoff: true },
+    },
+  };
+  assert.equal(workflowSchema.parse(fullV1).schemaVersion, 1, 'the complete v1 graph is valid as a check graph');
+  assert.equal(anyWorkflowSchema.parse(fullV1).schemaVersion, 1, 'the internal union still accepts the v1 primitive');
+  assert.equal(stepWorkflowSchema.safeParse(fullV1).success, false, 'a v1 micro-DAG is not a first-class workflow asset');
   await assert.rejects(readFile(join(roleDir, 'workflow.json'), 'utf8'), /ENOENT/);
 });
 

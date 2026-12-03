@@ -350,6 +350,9 @@ function takeWorkflowIdInput(input: Record<string, unknown>): { rest: Record<str
   const workflowDigest = input.workflowDigest;
   if (workflowId === undefined && workflowDigest === undefined) return { rest: input };
   if (workflowId !== undefined && (typeof workflowId !== 'string' || !workflowId.trim())) throw new Error('input.workflowId must be a nonempty string');
+  // A digest alone asserts nothing: it is an integrity check ON a named workflow. Refusing it here keeps
+  // the promise that a bad request never reaches `ledger.prepare` (zero orphan jobs).
+  if (workflowDigest !== undefined && workflowId === undefined) throw new Error('input.workflowDigest requires input.workflowId');
   if (workflowDigest !== undefined && (typeof workflowDigest !== 'string' || !/^[a-f0-9]{64}$/.test(workflowDigest))) {
     throw new Error('input.workflowDigest must be a SHA-256 hex digest');
   }
@@ -3184,7 +3187,8 @@ export class RemoteAgentGateway {
     if (method === 'execution_submit') return this.submitExecution(executionSubmitSchema.parse(params));
     if (method === 'workflow_list') {
       const parsed = workflowListSchema.parse(params);
-      return this.workbenchWorkflowList([parsed.projectRoot]);
+      // An explicit projectRoot scopes the list to exactly that project.
+      return this.workbenchWorkflowList([parsed.projectRoot], { isolated: parsed.projectRoot !== undefined });
     }
     if (method === 'workflow_get') {
       const parsed = workflowGetSchema.parse(params);
@@ -3818,13 +3822,20 @@ export class RemoteAgentGateway {
    * an isolated worktree reads that worktree's workflow), then the configured project root, and the
    * remaining roots are discovered by walking up from the state directory and the process cwd.
    */
-  private workflowRoots(extra: (string | undefined)[] = []): string[] {
-    const explicit = [...extra, this.config.workbench?.projectRoot]
+  private workflowRoots(extra: (string | undefined)[] = [], options: { isolated?: boolean } = {}): string[] {
+    const explicit = extra.filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    // An explicit projectRoot is a scope, not a hint: the caller asked for THAT project's workflows only,
+    // so the gateway's own discovery (other repos, the process cwd) must not leak into the answer.
+    if (options.isolated && explicit.length > 0) {
+      // Canonical paths keep the reported `roots` identical to the ones `readWorkflow` resolves against.
+      return [...new Set(explicit.map(value => { try { return realpathSync(value); } catch { return value; } }))];
+    }
+    const seeds = [...explicit, this.config.workbench?.projectRoot, this.config.stateDirectory, process.cwd()]
       .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
-    const seeds = [...explicit, this.config.stateDirectory, process.cwd()];
+    const direct = [...explicit, ...(this.config.workbench?.projectRoot ? [this.config.workbench.projectRoot] : [])];
     // A project may hold `.1agents/workflows` without `.1agents/roles`, so both discovery rules run.
     const discovered = [...discoverProjectRoots(seeds), ...discoverWorkflowRoots(seeds)];
-    return [...new Set([...explicit, ...discovered])];
+    return [...new Set([...direct, ...discovered])];
   }
   /** Jobs seeded from a workflow (all of them when no id is named), newest first. */
   private workflowJobs(workflowId?: string) {
@@ -3837,8 +3848,8 @@ export class RemoteAgentGateway {
       workflowRef: job.workflowRef ?? null, currentStepId: job.currentStepId ?? null };
   }
   /** All discovered first-class workflows with their summary, lifecycle and job count. Read-only. */
-  async workbenchWorkflowList(seeds: (string | undefined)[] = []) {
-    const roots = this.workflowRoots(seeds);
+  async workbenchWorkflowList(seeds: (string | undefined)[] = [], options: { isolated?: boolean } = {}) {
+    const roots = this.workflowRoots(seeds, options);
     const { workflows, errors } = await listWorkflows(roots, this.workflowVersions);
     return {
       roots,

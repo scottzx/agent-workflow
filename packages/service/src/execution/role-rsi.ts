@@ -7,6 +7,7 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { WORKFLOW_ID } from '../rsi/engine.js';
 import { loadCalibration, type CalibrationReport } from '../rsi/calibrate.js';
 import { checkGate, type GateReport } from '../rsi/gate.js';
 import { roleVersion, type RoleVersion } from '../rsi/outline-run.js';
@@ -101,9 +102,6 @@ export async function readRoleRsi(projectRoots: readonly string[], rawRoleId: st
   const version = 'role' in gate && gate.role ? gate.role : await roleVersion(directory).catch(() => ({ dirty: true }));
   return { roleId, version, checklist, defaultWorkflowId, gate, calibration: newerCalibration(runtimeCalibration, roleCalibration) };
 }
-
-/** The same single-segment id rule the profile schema uses; anything else is not a workflow id. */
-const WORKFLOW_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 
 /** `profile.json`'s optional `defaultWorkflowId`, or null. A malformed value is ignored, never trusted as a path. */
 function readDefaultWorkflowId(profile: unknown): string | null {
