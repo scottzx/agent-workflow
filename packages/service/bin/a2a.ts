@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { resolveCapacityDirectory } from '../src/capacity.js';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 
@@ -48,6 +50,17 @@ execution targets or starting tasks. Optional interval mode runs in the gateway.
     if (process.platform !== 'win32' && (stat.mode & 0o077)) throw new Error('Gateway config contains credentials; set chmod 600');
     const config = JSON.parse(fs.readFileSync(file, 'utf8')) as A2AGatewayConfig;
     if (!config.capacityDirectory) config.capacityDirectory = resolveCapacityDirectory();
+    // The daemon enables the physical DSH session-archive scan by default and points it at the real DSH
+    // home trees. A library/test caller that constructs `RemoteAgentGateway` directly never gets these
+    // defaults, so its scanner stays inert unless it explicitly passes `sessionArchiveScan.sessionsDir`.
+    if (config.sessionArchiveScan?.enabled !== false) {
+      config.sessionArchiveScan = {
+        ...config.sessionArchiveScan,
+        enabled: config.sessionArchiveScan?.enabled ?? true,
+        sessionsDir: config.sessionArchiveScan?.sessionsDir ?? path.join(os.homedir(), '.dsh', 'sessions'),
+        sessionsArchiveDir: config.sessionArchiveScan?.sessionsArchiveDir ?? path.join(os.homedir(), '.dsh', 'sessions-archive'),
+      };
+    }
     const host = await serveA2AGateway(config, { report: !args.includes('--no-report') });
     const registration = host.registration?.ok ?? false;
     const reason = host.registration && !host.registration.ok ? ` reason=${host.registration?.reason ?? 'unknown reason'}` : '';

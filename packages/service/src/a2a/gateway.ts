@@ -12,7 +12,11 @@ import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-nod
 import { z } from 'zod';
 import type { LifecycleMode } from '@1agents/dreammate-network';
 import { FileA2AStore } from './store.js';
-import { createGatewayStorage, type GatewayStorage, type GatewayWrapperState } from './gateway-storage.js';
+import { createGatewayStorage, type GatewayStorage, type GatewayWrapperState, type ColdLedgerJobInfo } from './gateway-storage.js';
+import {
+  computeHideSessionJobIds, computeRestoreSessionJobIds, isLocalDshOrigin, isLoopbackEndpointUrl, scanDshSessionDirs,
+  type SessionArchiveContext, type SessionArchiveJob, type SessionArchiveScanStats,
+} from './session-archive-scanner.js';
 import { attachMethodReturns } from './method-returns.js';
 import { STEP_RETURNS } from './method-returns.js';
 import { A2ADispatchRejectedError } from './types.js';
@@ -141,6 +145,19 @@ const configSchema = z.object({
   /** P3 idle close for persistent ACP sessions. idleTtlSeconds on a job overrides persistentIdleTtlSeconds. */
   /** Retention days for active gateway state. Terminal tasks and completed records whose last activity is older than this are archived. Default 1 day. */
   coldRetentionDays: z.number().int().min(1).max(365).default(1),
+  /**
+   * SQLite mode: once per `intervalMs`, physically scan the DSH session trees and hide tasks whose own DSH
+   * session has been moved to `sessionsArchiveDir`, restoring cold tasks whose session is live again. When
+   * `enabled` is false it is off. `sessionsDir`/`sessionsArchiveDir` are absolute paths; a library/test
+   * caller that omits `sessionsDir` never causes the scanner to read the host's real `~/.dsh/sessions`
+   * (the same safety convention as `capacityDirectory`). The `acp-service a2a gateway` daemon fills them in.
+   */
+  sessionArchiveScan: z.object({
+    enabled: z.boolean().default(true),
+    sessionsDir: z.string().min(1).refine(value => path.isAbsolute(value) && !value.includes('\0'), 'sessionsDir must be an absolute path').optional(),
+    sessionsArchiveDir: z.string().min(1).refine(value => path.isAbsolute(value) && !value.includes('\0'), 'sessionsArchiveDir must be an absolute path').optional(),
+    intervalMs: z.number().int().min(1000).max(30 * 24 * 60 * 60 * 1000).default(24 * 60 * 60 * 1000),
+  }).strict().optional(),
   sessionLifecycle: z.object({
     persistentIdleTtlSeconds: z.number().int().min(0).max(30 * 24 * 60 * 60).default(600),
     idleScanIntervalMs: z.number().int().min(50).max(10 * 60_000).default(60_000),
@@ -414,6 +431,8 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   /** A shared space or role directory the host refused for a job; the task ran without it. */
   artifactSpaceRefusals?: Record<string, { at: string; path: string; reason: string }> }
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
+/** Terminal ledger execution statuses (the wire `TASK_STATE_*` set above is for wrapper tasks). */
+const ledgerTerminalStatuses = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
 const actionable = new Set([...terminal, 'TASK_STATE_INPUT_REQUIRED', 'TASK_STATE_AUTH_REQUIRED']);
 const wire = (task: Task): Record<string, any> => Task.toJSON(task) as Record<string, any>;
 const taskState = (job: Job): string => wire(Task.fromJSON(job.task)).status?.state ?? 'TASK_STATE_UNSPECIFIED';
@@ -478,6 +497,10 @@ export class RemoteAgentGateway {
   /** O(1) index of archived idempotency keys, so a brand-new submit's replay never re-parses the big archive. */
   private archivedRequestsIndex: Record<string, RequestRecord> = {};
   private lastArchivedAt = Number.NEGATIVE_INFINITY;
+  /** When the physical DSH session-archive scan last ran (0 = never, so the first reconcile scans immediately). */
+  private lastSessionArchiveScanAt = 0;
+  /** Serializes {@link scanArchivedSessions} so a slow scan can never overlap itself. */
+  private sessionArchiveScanInFlight?: Promise<SessionArchiveScanStats>;
   private readonly snapshots: SnapshotStore;
   private readonly state: State;
   private readonly clients = new Map<string, Promise<Client>>();
@@ -607,8 +630,10 @@ export class RemoteAgentGateway {
       }
       this.save();
       this.flush();
-      this.archiveColdState();
-      this.flush();
+      // SQLite mode retires the wall-clock cold archive entirely (it hid live parent/child sessions after a
+      // day); only the JSON backend keeps the historical startup archive. SQLite uses the physical DSH
+      // session-archive scan instead, driven from `reconcile()`.
+      if (this.storage.kind === 'json') { this.archiveColdState(); this.flush(); }
       if (this.config.automation) this.automation = new A2AAutomation(this, this.config.automation);
       if (this.config.projectDiscovery) {
         this.projectDiscovery = new ProjectRoleDiscovery({ stateDirectory: path.join(this.config.stateDirectory, 'project-discovery'), config: this.config.projectDiscovery });
@@ -2798,12 +2823,168 @@ export class RemoteAgentGateway {
       }
       await this.reconcileIdleSessions();
       await this.automation?.reconcileAcknowledgements();
-      if (this.now() - this.lastArchivedAt >= 24 * 60 * 60 * 1000) {
-        this.archiveColdState();
+      if (this.storage.kind === 'json') {
+        // JSON backend keeps the historical wall-clock retention archive.
+        if (this.now() - this.lastArchivedAt >= 24 * 60 * 60 * 1000) {
+          this.archiveColdState();
+        }
+      } else if (this.config.sessionArchiveScan?.enabled !== false) {
+        // SQLite backend: retire the day-based cold archive; instead run the physical DSH session-archive
+        // scan on its own interval (immediately on first reconcile, then once per `intervalMs`). The scan is
+        // fail-safe and serialized; a skipped/failed round advances `lastSessionArchiveScanAt` so it can
+        // never hot-loop against an unreadable directory, and it never throws into the main reconcile.
+        // A disabled scan short-circuits here so the throttle branch is never re-entered every tick.
+        const intervalMs = this.config.sessionArchiveScan?.intervalMs ?? 24 * 60 * 60 * 1000;
+        if (this.lastSessionArchiveScanAt === 0 || this.now() - this.lastSessionArchiveScanAt >= intervalMs) {
+          await this.scanArchivedSessions();
+        }
       }
     })();
     this.reconciling = pending;
     try { await pending; } finally { this.reconciling = undefined; }
+  }
+
+  /**
+   * Run the physical DSH session-archive scan (SQLite mode). Hides terminal ledger/wrapper tasks whose own
+   * DSH session has left the live `sessionsDir` (moved to `sessionsArchiveDir`), and restores cold tasks
+   * whose DSH session is live again. Never throws: a skipped round just reports a `skippedReason`.
+   *
+   * Unit-test isolation: with no `sessionArchiveScan.sessionsDir` configured this returns `scanned: false`
+   * and never reads the host's real `~/.dsh/sessions`.
+   */
+  async scanArchivedSessions(): Promise<SessionArchiveScanStats> {
+    const empty: SessionArchiveScanStats = {
+      scanned: false, hiddenLedgerJobs: 0, restoredLedgerJobs: 0, hiddenWrapperJobs: 0, restoredWrapperJobs: 0, activeSessions: 0, archivedSessions: 0,
+    };
+    if (this.storage.kind !== 'sqlite') return { ...empty, skippedReason: 'storage backend is not sqlite' };
+    // M1: an explicitly disabled scan must be a hard no-op even when a real `sessionsDir` is configured.
+    // Checked before anything else (and before touching the schedule) so nothing is ever hidden/restored.
+    if (this.config.sessionArchiveScan?.enabled === false) return { ...empty, skippedReason: 'session archive scan disabled' };
+    if (this.sessionArchiveScanInFlight) return { ...empty, skippedReason: 'session archive scan already in flight' };
+    const config = this.config.sessionArchiveScan;
+    const sessionsDir = config?.sessionsDir;
+    if (!sessionsDir) return { ...empty, skippedReason: 'sessionArchiveScan.sessionsDir is not configured' };
+    // Advance the schedule up front: a skipped or failing round (unreadable/unmounted directory) must not
+    // make the scan re-run on every 3 s reconcile tick.
+    this.lastSessionArchiveScanAt = this.now();
+    const run = this.runSessionArchiveScan(sessionsDir, config?.sessionsArchiveDir);
+    this.sessionArchiveScanInFlight = run;
+    try { return await run; } finally { this.sessionArchiveScanInFlight = undefined; }
+  }
+
+  private async runSessionArchiveScan(sessionsDir: string, sessionsArchiveDir?: string): Promise<SessionArchiveScanStats> {
+    const stats: SessionArchiveScanStats = {
+      scanned: false, hiddenLedgerJobs: 0, restoredLedgerJobs: 0, hiddenWrapperJobs: 0, restoredWrapperJobs: 0, activeSessions: 0, archivedSessions: 0,
+    };
+    let scan: Awaited<ReturnType<typeof scanDshSessionDirs>>;
+    try { scan = await scanDshSessionDirs(sessionsDir, sessionsArchiveDir); }
+    catch (error) { return { ...stats, skippedReason: error instanceof Error ? error.message : 'session scan failed' }; }
+    if (!scan.ok) return { ...stats, skippedReason: scan.reason ?? 'session scan skipped' };
+    stats.scanned = true;
+    stats.activeSessions = scan.activeSessions.size;
+    stats.archivedSessions = scan.archivedSessions.size;
+    const originHosts = this.sessionOriginHosts();
+    const ctx: SessionArchiveContext = {
+      activeSessions: scan.activeSessions,
+      archivedSessions: scan.archivedSessions,
+      isLocalRemote: (remote) => (typeof remote === 'string' && remote ? isLoopbackEndpointUrl(this.config.remotes[remote]?.url) : false),
+      isLocalOrigin: (originSessionId) => isLocalDshOrigin(originSessionId, originHosts.get(originSessionId), this.config.sessionHosts),
+    };
+    const protectedIds = this.sessionScanProtectedJobIds();
+    // 1) Hide hot terminal jobs whose session left the live tree.
+    const ledgerState = this.ledger.readonlyState();
+    const hotJobs: SessionArchiveJob[] = Object.values(ledgerState.jobs)
+      .map(job => this.sessionArchiveJobOf(job, ledgerState, protectedIds));
+    const hideIds = computeHideSessionJobIds(hotJobs, ctx);
+    if (hideIds.size && this.storage.hideJobsForArchivedSessions) {
+      try {
+        const result = this.storage.hideJobsForArchivedSessions({ ledgerJobIds: [...hideIds], nowIso: new Date(this.now()).toISOString() });
+        stats.hiddenLedgerJobs = result.hiddenLedgerJobs;
+        stats.hiddenWrapperJobs = result.hiddenWrapperJobs;
+        // Only after the durable move: drop the hot copies from memory and persist the trimmed wrapper list.
+        this.ledger.discardHotRecords(hideIds);
+        this.state.jobs = this.state.jobs.filter(job => !(job.ledgerJobId && hideIds.has(job.ledgerJobId)));
+        this.dirty = true;
+        this.flush();
+      } catch (error) {
+        stats.skippedReason = error instanceof Error ? error.message : 'session hide failed';
+      }
+    }
+    // 2) Restore cold jobs whose local session is live again.
+    let coldJobs: ColdLedgerJobInfo[];
+    try { coldJobs = this.storage.listColdLedgerJobs?.() ?? []; }
+    catch (error) { return { ...stats, skippedReason: error instanceof Error ? error.message : 'cold ledger job listing failed' }; }
+    const restoreCandidates: SessionArchiveJob[] = coldJobs.map(job => ({
+      jobId: job.jobId, originSessionId: job.originSessionId, backendSessionId: job.backendSessionId,
+      remote: job.remote, terminal: ledgerTerminalStatuses.has(job.executionStatus as ExecutionStatus),
+      protectedByActivity: protectedIds.has(job.jobId), parentJobId: job.parentJobId,
+    }));
+    const restoreIds = computeRestoreSessionJobIds(restoreCandidates, ctx);
+    if (restoreIds.size && this.storage.restoreColdJobs) {
+      try {
+        const restored = this.storage.restoreColdJobs([...restoreIds]);
+        if (restored.ledger.length) this.ledger.applyRehydratedRecords(restored.ledger);
+        if (restored.wrapperJobs.length) this.state.jobs.push(...(restored.wrapperJobs as Job[]));
+        stats.restoredLedgerJobs = restored.ledger.length;
+        stats.restoredWrapperJobs = restored.wrapperJobs.length;
+        if (restored.ledger.length || restored.wrapperJobs.length) { this.dirty = true; this.flush(); }
+      } catch (error) {
+        stats.skippedReason = error instanceof Error ? error.message : 'session restore failed';
+      }
+    }
+    return stats;
+  }
+
+  /** Build the scanner's per-job envelope from a hot ledger job + its current attempt's backend run ref. */
+  private sessionArchiveJobOf(job: LedgerJob, state: LedgerState, protectedIds: ReadonlySet<string>): SessionArchiveJob {
+    const attempt = state.attempts[job.currentAttemptId];
+    return {
+      jobId: job.jobId,
+      originSessionId: job.originSessionId,
+      backendSessionId: attempt?.backendRunRef?.sessionId,
+      remote: attempt?.backendRunRef?.remote,
+      terminal: ledgerTerminalStatuses.has(job.executionStatus),
+      protectedByActivity: protectedIds.has(job.jobId),
+      parentJobId: job.parentJobRef?.jobId,
+    };
+  }
+
+  /**
+   * Ledger job ids that must stay hot: unfinished cancellations, unprocessed execution notices, un-acked
+   * /un-delivered notices, open tickets, proposed handoffs, and pending process requests. Mirrors the
+   * protection set `archiveColdState()` builds, plus tickets/handoffs so a physical hide never strands a
+   * half-open workflow.
+   */
+  private sessionScanProtectedJobIds(): Set<string> {
+    const protectedIds = new Set<string>();
+    for (const request of this.state.processRequests ?? []) if (request.status === 'pending') protectedIds.add(request.jobId);
+    for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
+      if (cancellation.status === 'completed') continue;
+      protectedIds.add(cancellation.jobId);
+      for (const target of cancellation.targets) protectedIds.add(target.jobId);
+    }
+    for (const notice of this.state.executionNotices ?? []) if (!notice.processedAt) protectedIds.add(notice.jobId);
+    for (const record of this.state.notices) {
+      if (record.acknowledged || record.delivered) continue;
+      const owner = this.state.jobs.find(job => job.taskId === record.notice.taskId && job.originSessionId === record.notice.originSessionId);
+      if (owner?.ledgerJobId) protectedIds.add(owner.ledgerJobId);
+    }
+    const ledgerState = this.ledger.readonlyState();
+    for (const [jobId, ticket] of Object.entries(ledgerState.tickets ?? {})) if (ticket.status !== 'closed') protectedIds.add(jobId);
+    for (const handoff of ledgerState.handoffs ?? []) {
+      if (handoff.status !== 'proposed') continue;
+      protectedIds.add(handoff.fromJobId);
+      if (handoff.childJobId) protectedIds.add(handoff.childJobId);
+    }
+    return protectedIds;
+  }
+
+  /** origin session id -> bound session host alias (empty when the store exposes no bindings). */
+  private sessionOriginHosts(): Map<string, string> {
+    const store = (this.sessions as unknown as { store?: { loadBindings?: () => Array<{ originSessionId: string; host: string }> } }).store;
+    let bindings: Array<{ originSessionId: string; host: string }> = [];
+    try { bindings = typeof store?.loadBindings === 'function' ? store.loadBindings() : []; } catch { bindings = []; }
+    return new Map(bindings.map(binding => [binding.originSessionId, binding.host] as const));
   }
   private async deliver(record: NoticeRecord): Promise<void> {
     const id = record.notice.noticeId;

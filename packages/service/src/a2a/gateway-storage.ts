@@ -103,6 +103,42 @@ export interface GatewayWrapperState {
   artifactSpaceRefusals?: Record<string, unknown>;
 }
 
+/**
+ * One cold-partition ledger job reduced to the facts the physical DSH session-archive scanner needs to
+ * decide whether it should be restored to hot: the associated origin session, the current attempt's
+ * backend session id / remote (read from `ledger_attempts.backend_run_ref_json`), and the parent job id
+ * (from `ledger_jobs.parentJobRef`) so a restored child can drag a still-cold parent back hot.
+ */
+export interface ColdLedgerJobInfo {
+  jobId: string;
+  originSessionId: string;
+  executionStatus: string;
+  currentAttemptId?: string;
+  backendSessionId?: string;
+  remote?: string;
+  /** The parent ledger job id (within the same source), for the transitive cold-parent restore closure. */
+  parentJobId?: string;
+}
+
+/** Counts returned by {@link GatewayStorage.hideJobsForArchivedSessions}. */
+export interface HideArchivedSessionsResult {
+  hiddenLedgerJobs: number;
+  hiddenWrapperJobs: number;
+}
+
+/** One ledger job rehydrated from cold back to hot inside {@link GatewayStorage.restoreColdJobs}. */
+export interface RestoredLedgerJob {
+  job: LedgerJob;
+  attempts: LedgerAttempt[];
+  events: LedgerEvent[];
+}
+
+/** The result of {@link GatewayStorage.restoreColdJobs}: ledger records and wrapper rows now hot. */
+export interface RestoreColdJobsResult {
+  ledger: RestoredLedgerJob[];
+  wrapperJobs: unknown[];
+}
+
 /** The hot-to-cold batch produced by `archiveColdState()` in SQLite mode. */
 export interface ColdArchiveBatch {
   nowIso: string;
@@ -137,6 +173,23 @@ export interface GatewayStorage {
   findColdJob?(params: { originSessionId: string; remote: string; taskId: string }): unknown | undefined;
   /** Move the batch's hot rows to the cold partition in one transaction (SQLite only). */
   archiveColdBatch?(batch: ColdArchiveBatch): void;
+  /**
+   * List the cold-partition ledger jobs (with their current attempt's backend session/remote) so the
+   * physical session-archive scanner can decide which cold tasks to restore to hot. SQLite only.
+   */
+  listColdLedgerJobs?(): ColdLedgerJobInfo[];
+  /**
+   * Atomically move the given hot ledger jobs (with their attempts/events) and the matching `a2a_jobs`
+   * wrapper rows into the cold partition, stamping `archived_at` and a session-archive marker. Clears
+   * the affected wrapper fingerprint cache. SQLite only.
+   */
+  hideJobsForArchivedSessions?(input: { ledgerJobIds: string[]; nowIso?: string }): HideArchivedSessionsResult;
+  /**
+   * Atomically rehydrate the given cold ledger jobs back to hot and move their matching cold `a2a_jobs`
+   * wrapper rows back, returning the restored ledger records + wrapper rows for in-memory sync. Clears
+   * the affected wrapper fingerprint cache. SQLite only.
+   */
+  restoreColdJobs?(jobIds: string[]): RestoreColdJobsResult;
   /**
    * S1: mark the unified database as owning the SessionDelivery queues. Called only after
    * `SessionDelivery` has been successfully constructed on this database, so a failed start never
