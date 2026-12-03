@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -18,9 +18,9 @@ function routing(overrides: Record<string, unknown> = {}) {
     worker: { primary: { provider: 'worker', model: 'deepseek-v4.1', deliveryMode: 'workspace_files', family: 'deepseek' },
       fallbacks: [{ provider: 'worker-fb', model: 'grok-4', deliveryMode: 'workspace_files', family: 'grok' }],
       fallbackOn: ['quota', 'rate_limit', 'http_429', 'http_5xx', 'timeout'], maxFallbackDurationMs: 60_000 },
-    reviewer: { primary: { provider: 'reviewer', model: 'minimax-m3', deliveryMode: 'none', family: 'minimax', readOnly: true },
-      fallbacks: [{ provider: 'reviewer-fb', model: 'qwen3', deliveryMode: 'none', family: 'qwen', readOnly: true },
-        { provider: 'same-family', model: 'deepseek-r1', deliveryMode: 'none', family: 'deepseek', readOnly: true }],
+    reviewer: { primary: { provider: 'reviewer', model: 'minimax-m3', deliveryMode: 'none', family: 'minimax' },
+      fallbacks: [{ provider: 'reviewer-fb', model: 'qwen3', deliveryMode: 'none', family: 'qwen' },
+        { provider: 'same-family', model: 'deepseek-r1', deliveryMode: 'none', family: 'deepseek' }],
       fallbackOn: ['quota', 'rate_limit', 'http_429', 'http_5xx', 'timeout'], maxFallbackDurationMs: 60_000 },
     ...overrides,
   };
@@ -90,10 +90,32 @@ test('caseGoal opens idempotently, binds subscriptions/digest, and rejects inval
   assert.equal(gateway.ledger.casesFor(ORIGIN).length, 1, 'failed routing/target validation leaves no orphan Case');
   const c = await gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: TARGET, input, caseGoal: 'different digest goal', clientRequestId: 'req-3' }) as any;
   assert.notEqual(c.jobId, a.jobId, 'caseGoal participates in requestDigestInput');
-  const caseScoped = await gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: TARGET, input, caseGoal: 'different digest goal', clientRequestId: 'req-2',
+  const freshGoal = 'brand new case with first-submit subscription';
+  const caseScoped = await gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: TARGET, input, caseGoal: freshGoal, clientRequestId: 'req-2',
     notifySessions: [{ target: { originSessionId: 'peer' }, role: 'observer', scope: 'case' }] }) as any;
-  assert.equal(caseScoped.caseId, c.caseId);
-  assert.equal(gateway.ledger.findCase(ORIGIN, c.caseId)?.goal, 'different digest goal');
+  assert.equal(gateway.ledger.findCase(ORIGIN, caseScoped.caseId)?.goal, freshGoal);
+  assert.ok((gateway as any).state.subscriptions.some((subscription: any) => subscription.scope === 'case'
+    && subscription.caseId === caseScoped.caseId && subscription.jobId === undefined), 'first submit materializes a real case subscription');
+});
+
+test('caseGoal prepare failures roll back Case, Job and Attempt atomically', async t => {
+  const { root, gateway } = await fixture(t);
+  mockClient(gateway);
+  const casesBefore = gateway.ledger.casesFor(ORIGIN).length;
+  const jobsBefore = gateway.ledger.list(ORIGIN).length;
+  const attemptsBefore = Object.keys(gateway.ledger.readonlyState().attempts).length;
+  const input = { cwd: root, prompt: 'implement' };
+  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: TARGET, input,
+    caseGoal: 'orphan missing parent ref', parentAttemptId: 'att-1' }), /parentJobRef and parentAttemptId/);
+  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: TARGET, input,
+    caseGoal: 'orphan unknown parent', parentJobRef: { sourceId: gateway.ledger.sourceId, jobId: 'missing-job' }, parentAttemptId: 'att-1' }), /not found|missing/i);
+  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: TARGET, input,
+    caseGoal: 'orphan cross source', parentJobRef: { sourceId: 'another-source', jobId: 'missing-job' }, parentAttemptId: 'att-1' }), /not found|same ledger source/i);
+  assert.throws(() => gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: TARGET }, input: { cwd: root, prompt: 'direct' },
+    autoCase: { goal: 'direct ledger cross-source rollback' }, parentJobRef: { sourceId: 'another-source', jobId: 'missing-job' }, parentAttemptId: 'att-1' }), /same ledger source/i);
+  assert.equal(gateway.ledger.casesFor(ORIGIN).length, casesBefore);
+  assert.equal(gateway.ledger.list(ORIGIN).length, jobsBefore);
+  assert.equal(Object.keys(gateway.ledger.readonlyState().attempts).length, attemptsBefore);
 });
 
 test('routingProfile worker consumes routing.json and records 429 fallback actual route on the step attempt', async t => {
@@ -125,15 +147,17 @@ test('routingProfile reviewer skips the executor family, is read-only, and all-s
   mkdirSync(role, { recursive: true });
   writeFileSync(join(role, 'routing.json'), JSON.stringify(routing()));
   const sent = mockClient(gateway);
-  const { jobId } = seed(gateway, root, { checker: { roleId: 'demo', routingProfile: 'reviewer', blind: true } });
+  const { jobId } = seed(gateway, root, { checker: { roleId: 'demo', routingProfile: 'reviewer', blind: false } });
   const result = await dispatch(gateway, jobId, 'checker');
   assert.equal(result.status, 'completed', JSON.stringify(result));
   assert.equal(sent[0].metadata['1agents'].model, 'minimax-m3');
   assert.equal(sent[0].metadata['1agents'].sandboxMode, 'read-only');
   assert.match(JSON.stringify(sent[0].message.parts), /read-only/);
+  const reviewerAttempt = gateway.ledger.get(ORIGIN, jobId).attempts.find(a => a.operation === 'step_turn')!;
+  assert.equal(sent[0].message.parts[0].content.value, (reviewerAttempt.input as any).prompt, 'attempt records the exact dispatched read-only prompt');
   const same = routing();
-  same.reviewer.fallbacks = [{ provider: 'same', model: 'deepseek-r1', deliveryMode: 'none', family: 'deepseek', readOnly: true }];
-  same.reviewer.primary = { provider: 'same', model: 'deepseek-v4.1', deliveryMode: 'none', family: 'deepseek', readOnly: true };
+  same.reviewer.fallbacks = [{ provider: 'same', model: 'deepseek-r1', deliveryMode: 'none', family: 'deepseek' }];
+  same.reviewer.primary = { provider: 'same', model: 'deepseek-v4.1', deliveryMode: 'none', family: 'deepseek' };
   writeFileSync(join(role, 'routing.json'), JSON.stringify(same));
   const other = seed(gateway, root, { checker: { roleId: 'demo', routingProfile: 'reviewer' } });
   const before = gateway.ledger.get(ORIGIN, other.jobId).attempts.length;
@@ -201,25 +225,55 @@ test('checklist runner executes no-shell commands, bounces failures, and rejects
   writeFileSync(join(role, 'checklist.json'), JSON.stringify(checklist('custom', 'sh')));
   assert.equal((await runner(input.checks, input)).passed, false);
   writeFileSync(join(root, 'outside.mjs'), 'process.exit(0)');
+  writeFileSync(join(role, 'outside.mjs'), 'process.exit(0)');
+  writeFileSync(join(role, 'checklist.json'), JSON.stringify(checklist('custom', '.1agents/roles/demo/outside.mjs')));
+  assert.equal((await runner(input.checks, input)).passed, false, 'scripts outside role checks never execute');
+  const arbitrary = join(root, 'arbitrary-dir');
+  mkdirSync(arbitrary);
+  writeFileSync(join(arbitrary, 'checklist.json'), JSON.stringify(checklist('custom', 'checks/pass.mjs')));
+  assert.equal((await runner(input.checks, { ...input, roleDir: 'arbitrary-dir' })).passed, false, 'caller-selected role directories never execute');
   symlinkSync(join(root, 'outside.mjs'), join(role, 'checks', 'link.mjs'));
   writeFileSync(join(role, 'checklist.json'), JSON.stringify(checklist('custom', '.1agents/roles/demo/checks/link.mjs')));
   assert.equal((await runner(input.checks, input)).passed, false);
 });
 
-test('checklist runner preserves the real l1-gate CLI and safely supplies worktree flags', async () => {
+test('checklist runner preserves the real l1-gate CLI with an explicit allowed-path boundary', async t => {
   const repo = join(import.meta.dirname, '../../..');
+  const root = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const role = join(root, '.1agents', 'roles', 'pr-delivery');
+  mkdirSync(join(role, 'checks'), { recursive: true });
+  copyFileSync(join(repo, '.1agents', 'roles', 'pr-delivery', 'checks', 'l1-gate.mjs'), join(role, 'checks', 'l1-gate.mjs'));
+  const allowed = ['packages/service/src/a2a/gateway.ts', 'packages/service/src/execution/ledger.ts', 'packages/service/src/execution/step-driver.ts',
+    'packages/service/src/execution/step-script-runner.ts', 'packages/service/test/workflow-v2-runtime-bridge.test.ts', 'changelog/2026-12-03.md'].join(',');
+  writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [{ id: 'l1_deterministic', kind: 'program', severity: 'must', locked: true, rule: 'run',
+    runner: { id: 'l1-gate', cmd: ['node', '.1agents/roles/pr-delivery/checks/l1-gate.mjs', '--worktree', repo,
+      '--role-dir', join(repo, '.1agents', 'roles', 'pr-delivery'), '--allowed-paths', allowed] } }] }));
   const result = await createChecklistScriptRunner()(['l1_deterministic'], { jobId: 'j', stepId: 's', checks: ['l1_deterministic'],
-    cwd: repo, roleDir: '.1agents/roles/pr-delivery' });
+    cwd: root, roleDir: '.1agents/roles/pr-delivery' });
   assert.equal(result.passed, true, result.stderr);
   assert.match(result.summary ?? '', /1 program check/);
+});
+
+test('execution_submit refuses caller-selected stepRuntime.roleDir before creating a job', async t => {
+  const { root, gateway } = await fixture(t);
+  mockClient(gateway);
+  const arbitrary = join(root, 'arbitrary-dir');
+  mkdirSync(arbitrary);
+  const before = gateway.ledger.list(ORIGIN).length;
+  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: TARGET,
+    input: { cwd: root, prompt: 'implement', stepWorkflow: { schemaVersion: 2, steps: [{ id: 's1', title: 's', gates: { humanGate: true } }] },
+      stepRuntime: { roleDir: arbitrary } } }), /trusted executor role directory/);
+  assert.equal(gateway.ledger.list(ORIGIN).length, before);
 });
 
 test('gateway.stepAdapter prioritizes explicit runner and default runner receives stepRuntime roleDir', async t => {
   const { root, gateway } = await fixture(t);
   const role = join(root, '.1agents', 'roles', 'demo');
   mkdirSync(role, { recursive: true });
-  writeFileSync(join(role, 'checks.mjs'), 'process.exit(0)');
-  writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'demo', artifacts: [], items: [{ id: 'custom', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'custom', cmd: ['node', '.1agents/roles/demo/checks.mjs'] } }] }));
+  mkdirSync(join(role, 'checks'), { recursive: true });
+  writeFileSync(join(role, 'checks', 'check.mjs'), 'process.exit(0)');
+  writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'demo', artifacts: [], items: [{ id: 'custom', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'custom', cmd: ['node', '.1agents/roles/demo/checks/check.mjs'] } }] }));
   const plan = prepareStepWorkflow({ stepWorkflow: { schemaVersion: 2, steps: [{ id: 's1', title: 's', gates: { script: { checks: ['custom'] } } }] }, roleDir: role, cwd: root });
   const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: TARGET }, input: { cwd: root }, stepDefinitions: plan.definitions,
     stepWorkflow: plan.workflow, stepRuntime: plan.runtime, stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });

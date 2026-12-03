@@ -1205,6 +1205,7 @@ export class RemoteAgentGateway {
     // Reject the whole notifySessions batch before prepare, so a bad subscriber cannot persist an orphan request id.
     this.validateSubscriptions(input.originSessionId, input.notifySessions, {
       scope: 'job', jobId: options.jobId, caseId: input.caseId, pendingJob: !options.jobId,
+      pendingCase: input.caseGoal !== undefined,
     });
     // The lifecycle mode AND the step workflow/runtime are part of what the caller asked for, even though
     // they are never dispatched: two requests that differ only by tier — or by stepWorkflow — must not look
@@ -1234,6 +1235,7 @@ export class RemoteAgentGateway {
     // workflow (cycle / fan-out / `..` promptTemplate escape / missing template) fails closed with 0 orphans.
     let stepPlan: ReturnType<typeof prepareStepWorkflow> | undefined;
     let workflowRef: { workflowId?: string; version?: string; digest: string; source: 'file' | 'inline' } | undefined;
+    let trustedFileRoleId: string | undefined;
     if (workflowInput.workflowId !== undefined && !options.jobId) {
       // Resolve the asset from the caller's working directory first, then the configured project, so a
       // worktree task reads the workflow of the repository it is actually running in.
@@ -1244,13 +1246,21 @@ export class RemoteAgentGateway {
       }
       // The parsed snapshot is what the job freezes; later edits to the file cannot reach this job.
       stepExtract = { ...stepExtract, workflow: record.workflow };
+      trustedFileRoleId = record.workflow.sessions?.executor?.roleId;
       workflowRef = { workflowId: record.workflowId, ...(record.version ? { version: record.version } : {}), digest: record.digest, source: 'file' };
     }
     if (stepExtract.workflow !== undefined && !options.jobId) {
-      const explicitRoleId = typeof input.input.roleId === 'string' ? input.input.roleId : undefined;
-      const roleId = resolved.target.binding.roleId ?? explicitRoleId;
-      const derivedRoleDir = stepExtract.runtime?.roleDir
-        ?? (roleId && resolved.cwd ? path.join(resolved.cwd, '.1agents', 'roles', roleId) : undefined);
+      // Checklist sources are host-trusted role packages, never caller-selected directories. Inline
+      // workflows may name roles for routing, but only a target binding or a disk workflow asset can
+      // authorize the executor's checklist role.
+      const trustedRoleId = resolved.target.binding.roleId ?? trustedFileRoleId;
+      if (trustedRoleId) assertSafeRoleId(trustedRoleId);
+      const derivedRoleDir = trustedRoleId && resolved.cwd
+        ? path.join(resolved.cwd, '.1agents', 'roles', trustedRoleId) : undefined;
+      const suppliedRoleDir = stepExtract.runtime?.roleDir;
+      if (suppliedRoleDir && (!derivedRoleDir || path.resolve(resolved.cwd!, suppliedRoleDir) !== path.resolve(derivedRoleDir))) {
+        throw new Error('input.stepRuntime.roleDir must resolve to the trusted executor role directory');
+      }
       stepPlan = prepareStepWorkflow({
         stepWorkflow: stepExtract.workflow,
         ...(derivedRoleDir ? { roleDir: derivedRoleDir } : {}),
@@ -1436,12 +1446,11 @@ export class RemoteAgentGateway {
       await this.assertFormalLifecycleAdmissible({ resolved, ...(development ? { development } : {}), declared: resolved.input });
     }
     const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
-    // All preflight gates above are read-only. This is the first write, immediately before prepare: an
-    // invalid submission cannot leave an orphan Case, and a valid replay reuses the same opened case.
-    if (input.caseGoal !== undefined) input = { ...input, caseId: openCase(this.ledger, {
-      originSessionId: input.originSessionId, goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}),
-    }).caseId };
-    const prepared = this.ledger.prepare({ ...input, ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
+    // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
+    // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.
+    const prepared = this.ledger.prepare({ ...input,
+      ...(input.caseGoal !== undefined ? { autoCase: { goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}) } } : {}),
+      ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
       stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
@@ -4226,10 +4235,15 @@ export class RemoteAgentGateway {
         const workerAttempt = [...job.attempts].reverse().find(attempt => attempt.operation === 'submit' || attempt.sessionRole === 'executor');
         const actual = workerAttempt?.routing?.selected;
         const workerInput = workerAttempt?.input as Record<string, unknown> | undefined;
-        if (actual) peerActualEndpoint = { provider: actual.provider, model: actual.model, deliveryMode: deliveryModeSchema.parse(actual.deliveryMode ?? 'workspace_git'),
-          ...(actual.readOnly !== undefined ? { readOnly: actual.readOnly } : {}), ...(actual.family ? { family: actual.family } : {}) };
-        else if (workerInput && typeof workerInput.provider === 'string' && typeof workerInput.model === 'string') {
-          peerActualEndpoint = { provider: workerInput.provider, model: workerInput.model, deliveryMode: deliveryModeSchema.parse(workerInput.deliveryMode ?? 'workspace_git') };
+        if (actual) {
+          try {
+            peerActualEndpoint = { provider: actual.provider, model: actual.model, deliveryMode: deliveryModeSchema.parse(actual.deliveryMode ?? 'workspace_git'),
+              ...(actual.readOnly !== undefined ? { readOnly: actual.readOnly } : {}), ...(actual.family ? { family: actual.family } : {}) };
+          } catch { return { status: 'failed', error: 'Executor attempt has an invalid recorded deliveryMode' }; }
+        } else if (workerInput && typeof workerInput.provider === 'string' && typeof workerInput.model === 'string') {
+          try {
+            peerActualEndpoint = { provider: workerInput.provider, model: workerInput.model, deliveryMode: deliveryModeSchema.parse(workerInput.deliveryMode ?? 'workspace_git') };
+          } catch { return { status: 'failed', error: 'Executor attempt has an invalid recorded deliveryMode' }; }
         }
         if (!peerActualEndpoint) return { status: 'failed', error: 'routingProfile reviewer requires a recorded actual executor route' };
         try { selectDispatchCandidate({ slot: slotRouting, attemptedKeys: new Set(), peerActualEndpoint }); }
@@ -4239,7 +4253,7 @@ export class RemoteAgentGateway {
     // Final bound pair: the slot pair, else field-by-field `baseInput ?? target.binding` merged into a pair.
     // With no routingProfile this is exactly the legacy slotRoute ?? baseRoute behavior.
     const route = slotRoute ?? pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model);
-    const readOnly = Boolean(slotRouting && ([slotRouting.primary, ...slotRouting.fallbacks].some(candidate => candidate.readOnly === true)
+    const readOnly = slotRoutingProfile === 'reviewer' || Boolean(slotRouting && ([slotRouting.primary, ...slotRouting.fallbacks].some(candidate => candidate.readOnly === true)
       || (input.role === 'checker' && (slotConfig?.blind ?? true))));
     const dispatchPrompt = readOnly ? input.prompt + '\n\n[Routing constraint: this turn must run read-only; do not modify repository files, commit, or push.]' : input.prompt;
     let prepared;
@@ -4247,7 +4261,7 @@ export class RemoteAgentGateway {
       prepared = this.ledger.prepare({
         originSessionId: input.originSessionId, jobId: input.jobId, targetSnapshot: this.targetSnapshot(resolved), operation: 'step_turn',
         input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
-          ...(route ? { provider: route.provider, model: route.model } : {}), prompt: input.prompt },
+          ...(route ? { provider: route.provider, model: route.model } : {}), prompt: dispatchPrompt },
         stepId: input.stepId, sessionRole: input.role, stepAttemptIndex: step?.attemptCount ?? 1,
       });
     } catch (error) {

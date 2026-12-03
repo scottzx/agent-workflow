@@ -10,7 +10,9 @@ const execFileAsync = promisify(execFile);
 const BUILTIN_CHECKS = new Set(['required_artifacts']);
 const MAX_CHECKLIST_BYTES = 1024 * 1024;
 const MAX_OUTPUT_CHARS = 16 * 1024;
-const SAFE_RELATIVE_SCRIPT = /^[A-Za-z0-9_./-]+\.(?:[cm]?js|mjs|cjs)$/;
+const SAFE_RELATIVE_SCRIPT = /^[A-Za-z0-9_./-]+\.(?:js|mjs|cjs)$/;
+const SAFE_ROLE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const ROLE_PREFIX = /^\.1agents[\\/]roles[\\/]([a-z0-9]+(?:-[a-z0-9]+)*)$/;
 const L1_GATE_SCRIPT = /(?:^|\/)l1-gate\.mjs$/;
 
 const escapes = (root: string, target: string): boolean => {
@@ -18,21 +20,21 @@ const escapes = (root: string, target: string): boolean => {
   return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
 };
 
-/** Resolve a role directory without allowing traversal or a symlinked alias outside cwd. */
+/** Only the canonical role-package layout is eligible; caller-selected directories never are. */
 async function safeRoleDirectory(cwd: string, roleDir: string): Promise<string> {
-  const raw = path.isAbsolute(roleDir) ? path.relative(cwd, roleDir) : roleDir;
-  if (!raw || raw.split(/[\\/]/).includes('..') || path.isAbsolute(raw)) throw new Error('roleDir must be a safe path inside cwd');
-  const root = await realpath(cwd);
-  const candidate = path.resolve(cwd, raw);
-  // lstat every component, including the final directory, so an in-tree symlink cannot redirect reads.
-  const parts = raw.split(/[\\/]/).filter(Boolean);
-  let current = cwd;
-  for (const part of parts) {
+  const lexicalCwd = path.resolve(cwd);
+  const candidate = path.resolve(lexicalCwd, roleDir);
+  const raw = path.relative(lexicalCwd, candidate);
+  const match = ROLE_PREFIX.exec(raw);
+  if (!match || !SAFE_ROLE_ID.test(match[1]!)) throw new Error('roleDir must be <cwd>/.1agents/roles/<safeRoleId>');
+  let current = lexicalCwd;
+  for (const part of raw.split('/').filter(Boolean)) {
     current = path.join(current, part);
     if ((await lstat(current)).isSymbolicLink()) throw new Error('roleDir must not contain symbolic links');
   }
+  const root = await realpath(lexicalCwd);
   const real = await realpath(candidate);
-  if (escapes(root, real)) throw new Error('roleDir realpath escapes cwd');
+  if (real !== path.join(root, raw) || escapes(root, real)) throw new Error('roleDir realpath escapes the canonical role directory');
   return real;
 }
 
@@ -50,17 +52,30 @@ function truncated(value: string | Buffer | undefined): string | undefined {
   return text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n[output truncated]` : text;
 }
 
-async function safeScript(cwd: string, script: string): Promise<string> {
-  if (!SAFE_RELATIVE_SCRIPT.test(script) || script.split(/[\\/]/).includes('..') || path.isAbsolute(script)) {
+async function safeScript(cwd: string, roleDirectory: string, script: string): Promise<string> {
+  if (!SAFE_RELATIVE_SCRIPT.test(script) || script.split(/[\\/]/).includes('..')) {
     throw new Error(`unsafe executable script path: ${script}`);
   }
-  let current = cwd;
-  for (const part of script.split('/').filter(Boolean)) {
+  // Workspace-relative paths name the canonical role explicitly; short paths such as checks/foo.mjs
+  // are relative to the role. Compare realpaths so /var -> /private/var aliases cannot cause false escapes.
+  const candidate = path.isAbsolute(script) ? path.normalize(script)
+    : script.replaceAll('\\', '/').startsWith('.1agents/roles/') ? path.resolve(cwd, script)
+      : path.resolve(roleDirectory, script);
+  const checksDirectory = path.join(roleDirectory, 'checks');
+  const checksInfo = await lstat(checksDirectory);
+  if (!checksInfo.isDirectory() || checksInfo.isSymbolicLink()) throw new Error('role checks must be a regular directory');
+  const lexicalChecks = path.isAbsolute(script) || script.replaceAll('\\', '/').startsWith('.1agents/roles/')
+    ? path.resolve(cwd, '.1agents', 'roles', path.basename(roleDirectory), 'checks') : checksDirectory;
+  const realChecks = await realpath(checksDirectory);
+  const real = await realpath(candidate);
+  if (escapes(realChecks, real) || escapes(lexicalChecks, candidate)) throw new Error(`script escapes <roleDir>/checks: ${script}`);
+  let current = lexicalChecks;
+  for (const part of path.relative(lexicalChecks, candidate).split('/').filter(Boolean)) {
     current = path.join(current, part);
     if ((await lstat(current)).isSymbolicLink()) throw new Error(`script must not contain symbolic links: ${script}`);
   }
-  const real = await realpath(path.resolve(cwd, script));
-  if (escapes(await realpath(cwd), real)) throw new Error(`script realpath escapes cwd: ${script}`);
+  if (escapes(realChecks, real)) throw new Error(`script realpath escapes <roleDir>/checks: ${script}`);
+  if (!(await lstat(real)).isFile()) throw new Error(`script is not a regular file: ${script}`);
   return real;
 }
 
@@ -97,16 +112,16 @@ export function createChecklistScriptRunner(): (checks: string[], input: StepScr
           const script = args[0];
           if (!script) return fail(check, `program check "${check}" requires a script argument`);
           executable = exe === 'node' ? process.execPath : exe;
-          safeArgs = [await safeScript(cwd, script), ...args.slice(1)];
+          safeArgs = [await safeScript(cwd, roleDirectory, script), ...args.slice(1)];
         } else if (SAFE_RELATIVE_SCRIPT.test(exe) && !exe.split(/[\\/]/).includes('..')) {
-          executable = await safeScript(cwd, exe);
+          executable = await safeScript(cwd, roleDirectory, exe);
         } else {
           return fail(check, `program check "${check}" uses an executable outside the allowlist: ${exe}`);
         }
         // Only the known L1 gate receives these flags; arbitrary no-argument check scripts stay untouched.
         if (safeArgs[0] && L1_GATE_SCRIPT.test(safeArgs[0])) {
-          if (!safeArgs.includes('--worktree')) safeArgs.push('--worktree', cwd);
-          if (!safeArgs.includes('--role-dir')) safeArgs.push('--role-dir', roleDirectory);
+          if (!safeArgs.some(arg => arg === '--worktree' || arg.startsWith('--worktree='))) safeArgs.push('--worktree', cwd);
+          if (!safeArgs.some(arg => arg === '--role-dir' || arg.startsWith('--role-dir='))) safeArgs.push('--role-dir', roleDirectory);
         }
         const result = await execFileAsync(executable, safeArgs, {
           cwd, timeout: item.runner.timeoutMs ?? 60_000, maxBuffer: MAX_OUTPUT_CHARS * 2, encoding: 'utf8',
