@@ -16,14 +16,29 @@
  *   --allowed-paths <spec>    Authorization whitelist, repeatable and comma separated. Every changed
  *                             path must match one entry: an exact file, a directory prefix (`dir/` or
  *                             `dir`) or a glob (`*` inside one segment, `**` across segments).
+ *   --help, -h                Print this usage text (including the check list and `workflow-source`
+ *                             preconditions) and exit 0.
  *
  * Git-derived checks share resolveBaseline(): merge-base(HEAD, refs/remotes/origin/main). The gate
  * never fetches, so a missing or stale origin/main fails closed, and the changed-path window covers
  * committed (baseSha..HEAD), staged, unstaged and untracked paths including rename/copy source+target.
+ *
+ * Checks: git-anchor, skill-frontmatter, agents-local, claude-skills-link, no-hooks, git-status,
+ * aoci_block_immutable, evals_immutable, allowed_paths (only with --allowed-paths), role-source
+ * (only with --role-dir) and workflow-source.
+ *
+ *   workflow-source   First-class workflows are `.1agents/workflows/<workflowId>.json`. When that
+ *                     directory exists in the worktree, every `*.json` in it must be a regular file
+ *                     (a symlink is refused), named as one safe WORKFLOW_ID segment, parse as JSON,
+ *                     declare `schemaVersion: 2` with a non-empty `steps` array, and — when it
+ *                     declares `id` — use a file name equal to that id. When the role package
+ *                     (--role-dir) names `defaultWorkflowId`, `<worktree>/.1agents/workflows/<id>.json`
+ *                     must exist there as a regular file too, so a recommendation can never dangle.
  */
 import { execFile } from 'node:child_process';
 import { lstat, readFile, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -32,8 +47,10 @@ const AOCI_BEGIN = '<!-- aoci:begin -->';
 const AOCI_END = '<!-- aoci:end -->';
 const CONFIG_EXAMPLE = /^\.1agents\/config\/[^/]+\.example\.(?:json|yml)$/;
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-/** One path segment, safe as a file name: the same shape `WORKFLOW_ID` enforces in the runtime. */
-const WORKFLOW_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+/** One path segment, safe as a file name: the same shape `WORKFLOW_ID` enforces in the runtime
+ *  (`packages/service/src/rsi/engine.ts` and `packages/service/src/roles/skills.ts` both allow up to
+ *  128 characters, so this gate must not be stricter than the code it guards). */
+const WORKFLOW_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const EVALS_PATH = /^\.1agents\/roles\/[^/]+\/evals(?:\/|$)/;
 const PROJECTION_PATHS = ['AGENTS.local.md', 'CLAUDE.local.md'];
 
@@ -49,6 +66,7 @@ let roleDir;
 let baseRef;
 let hasBaseRef = false;
 let allowEvalChange = false;
+let wantsHelp = false;
 const allowedPathArgs = [];
 let missingAllowedPathsValue = false;
 for (let index = 0; index < args.length; index += 1) {
@@ -77,6 +95,7 @@ for (let index = 0; index < args.length; index += 1) {
     }
   }
   else if (arg === '--allow-eval-change') allowEvalChange = true;
+  else if (arg === '--help' || arg === '-h') wantsHelp = true;
   else if (arg === '--allowed-paths') {
     const spec = args[++index];
     if (spec === undefined) missingAllowedPathsValue = true;
@@ -90,6 +109,9 @@ for (let index = 0; index < args.length; index += 1) {
     });
   }
 }
+// `--help` prints this script's own header block, so the documented checks (including
+// `workflow-source` and its preconditions) have exactly one source of truth.
+if (wantsHelp) await printHelp();
 if (!worktree) {
   await finish({
     ok: false,
@@ -133,6 +155,15 @@ if (roleDir) checks.push(await checkRoleSource(resolve(roleDir)));
 checks.push(await checkWorkflowSource(root, roleDir ? resolve(roleDir) : undefined));
 
 await finish({ ok: checks.every(item => item.ok), worktree: root, checks });
+
+async function printHelp() {
+  const source = await readFile(fileURLToPath(import.meta.url), 'utf8');
+  const block = /^#![^\n]*\n\/\*\*([\s\S]*?)\*\//.exec(source);
+  const text = block ? block[1].replace(/^[ \t]*\*[ \t]?/gm, '').trim() : 'l1-gate';
+  return new Promise(() => {
+    process.stdout.write(`${text}\n`, () => process.exit(0));
+  });
+}
 
 function finish(result) {
   const payload = `${JSON.stringify(result, null, 2)}\n`;

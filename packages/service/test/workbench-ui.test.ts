@@ -136,6 +136,18 @@ test('the workbench entry is code-split and only hashed chunks are immutable', a
   for (const layout of ['.acp-workbench-body', '.acp-approvals-split', '.acp-agent-layout', '.acp-workflow-layout']) {
     assert.match(cssText, new RegExp(`\\.acp-workbench:not\\(\\.is-full-detail\\)\\s+\\${layout}[^{]*\\{[^}]*flex:\\s*1;[^}]*min-height:\\s*0;[^}]*grid-template-rows:\\s*minmax\\(0,\\s*1fr\\);`));
   }
+  // Cascade regression (PR #101 CR M1): the workflow module's desktop two-column rule must be
+  // declared BEFORE the `@media (max-width: 768px)` single-column override. Equal specificity means
+  // source order decides, so a later base rule would silently keep two columns on a phone.
+  const workflowColumnRules = [...cssText.matchAll(/\.acp-workflow-layout[^{}]*\{[^}]*\}/g)]
+    .filter(match => (match[0] ?? '').includes('grid-template-columns'));
+  assert.equal(workflowColumnRules.length, 2, 'only the desktop rule and the mobile override set columns');
+  assert.match(workflowColumnRules[0]![0], /grid-template-columns:\s*minmax\(240px,\s*330px\)\s*minmax\(0,\s*1fr\)/);
+  assert.match(workflowColumnRules[1]![0], /grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  const firstMobileBreakpoint = cssText.indexOf('@media (max-width: 768px)');
+  assert.ok(firstMobileBreakpoint > 0, 'the mobile breakpoint must exist');
+  assert.ok(workflowColumnRules[0]!.index! < firstMobileBreakpoint, 'the desktop rule must precede the mobile breakpoint');
+  assert.ok(workflowColumnRules[1]!.index! > firstMobileBreakpoint, 'the single-column override must sit inside a mobile breakpoint');
   for (const pane of ['.acp-workbench-table', '.acp-detail', '.acp-approval-queue', '.acp-approval-detail', '.acp-agent-list', '.acp-agent-detail', '.acp-workflow-list', '.acp-workflow-detail']) {
     assert.match(cssText, new RegExp(`\\.acp-workbench:not\\(\\.is-full-detail\\)\\s+\\${pane}[^{]*\\{[^}]*min-height:\\s*0;[^}]*overflow-y:\\s*auto;[^}]*overscroll-behavior:\\s*contain;`));
   }

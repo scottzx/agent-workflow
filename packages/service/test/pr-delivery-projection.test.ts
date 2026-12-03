@@ -765,6 +765,20 @@ test('l1-gate workflow-source validates first-class workflow assets and the role
   assert.equal(clean.check?.ok, true, JSON.stringify(clean.body));
   assert.equal((clean.check as { checked?: number }).checked, 1);
 
+  // The id upper bound matches the runtime (both `WORKFLOW_ID` regexes allow 128 characters), so a
+  // 65–128 character id must pass while a 129+ one is refused. A stricter gate would reject a legal
+  // asset the service happily reads.
+  const longId = `w${'a'.repeat(99)}`; // 100 characters
+  await writeFile(join(workflows, `${longId}.json`), valid(longId));
+  const longIdCheck = await details();
+  assert.equal(longIdCheck.check?.ok, true, JSON.stringify(longIdCheck.check));
+  assert.equal((longIdCheck.check as { checked?: number }).checked, 2);
+  await rm(join(workflows, `${longId}.json`));
+  const oversizedId = `w${'a'.repeat(128)}`; // 129 characters
+  await writeFile(join(workflows, `${oversizedId}.json`), valid(oversizedId));
+  assert.match((await details()).check?.detail ?? '', /one safe workflow id segment/);
+  await rm(join(workflows, `${oversizedId}.json`));
+
   // v1 is refused: a first-class workflow is schemaVersion 2 only.
   await writeFile(join(workflows, 'v1.json'), JSON.stringify({ schemaVersion: 1, entry: 'produce', nodes: [{ id: 'produce', type: 'executor_turn' }] }));
   const v1 = await details();
@@ -810,4 +824,11 @@ test('l1-gate workflow-source validates first-class workflow assets and the role
   await rm(join(workflows, 'ghost.json'));
   await symlink(join(workflows, 'demo.json'), join(workflows, 'ghost.json'));
   assert.match((await details(['--role-dir', role])).check?.detail ?? '', /resolves to a symlink/);
+
+  // `--help` is real: it prints the usage text (including this check and its preconditions) and
+  // exits 0 instead of failing as an unknown argument.
+  const help = await exec(process.execPath, [gate, '--help'], { encoding: 'utf8' });
+  assert.match(help.stdout, /workflow-source/);
+  assert.match(help.stdout, /defaultWorkflowId/);
+  assert.match(help.stdout, /--allowed-paths/);
 });

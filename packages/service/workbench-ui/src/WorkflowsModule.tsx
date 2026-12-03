@@ -424,6 +424,9 @@ export function WorkflowsModule({
 
     const rows = filterWorkflows(list?.workflows ?? [], { stage, query });
     const showDetail = Boolean(selectedId);
+    // Second guard, at the DOM layer: the effect above clears the old detail on an id change, but the
+    // first frame of that change must never mount another workflow's promote/rollback form either.
+    const activeDetail = detail && detail.workflow.workflowId === selectedId ? detail : null;
 
     return (
         <div class="acp-workflow-module">
@@ -526,42 +529,42 @@ export function WorkflowsModule({
                             {notice}
                         </p>
                     )}
-                    {detail && !detailError && (
+                    {activeDetail && !detailError && (
                         <>
                             <header class="acp-workflow-detail-head">
-                                <h3>{detail.workflow.name}</h3>
-                                <StageBadge stage={detail.workflow.lifecycle.currentLifecycle} />
+                                <h3>{activeDetail.workflow.name}</h3>
+                                <StageBadge stage={activeDetail.workflow.lifecycle.currentLifecycle} />
                             </header>
                             <dl class="acp-workflow-facts">
                                 <div>
                                     <dt>workflowId</dt>
-                                    <dd>{detail.workflow.workflowId}</dd>
+                                    <dd>{activeDetail.workflow.workflowId}</dd>
                                 </div>
                                 <div>
                                     <dt>{text('版本', 'Version')}</dt>
-                                    <dd>{detail.workflow.version ?? '—'}</dd>
+                                    <dd>{activeDetail.workflow.version ?? '—'}</dd>
                                 </div>
                                 <div>
                                     <dt>{text('文件', 'File')}</dt>
-                                    <dd>{detail.workflow.relativePath}</dd>
+                                    <dd>{activeDetail.workflow.relativePath}</dd>
                                 </div>
                                 <div>
                                     <dt>{text('摘要', 'Digest')}</dt>
                                     <dd>
-                                        <code>{detail.workflow.digest}</code>
+                                        <code>{activeDetail.workflow.digest}</code>
                                     </dd>
                                 </div>
                                 <div>
                                     <dt>{text('Git 版本', 'Git version')}</dt>
-                                    <dd>{gitVersionLine(detail.workflow.gitVersion)}</dd>
+                                    <dd>{gitVersionLine(activeDetail.workflow.gitVersion)}</dd>
                                 </div>
                                 <div>
                                     <dt>{text('关联任务', 'Related jobs')}</dt>
-                                    <dd>{detail.workflow.jobCount}</dd>
+                                    <dd>{activeDetail.workflow.jobCount}</dd>
                                 </div>
                             </dl>
-                            {detail.workflow.description && <p>{detail.workflow.description}</p>}
-                            {summarizeWorkflowVersions(detail.workflow).hasDivergedFormal && (
+                            {activeDetail.workflow.description && <p>{activeDetail.workflow.description}</p>}
+                            {summarizeWorkflowVersions(activeDetail.workflow).hasDivergedFormal && (
                                 <p class="acp-workflow-diverged" role="status">
                                     {text(
                                         '当前磁盘文件与已发布的正式版摘要不同，因此这里按试跑版展示；已发布的正式版仍是版本历史里的那一条。',
@@ -571,10 +574,10 @@ export function WorkflowsModule({
                             )}
                             <section class="acp-workflow-blueprint">
                                 <h4>{text('关键控制节点', 'Control nodes')}</h4>
-                                <Blueprint record={detail.workflow} />
+                                <Blueprint record={activeDetail.workflow} />
                             </section>
                             <VersionPanel
-                                detail={detail}
+                                detail={activeDetail}
                                 onChanged={next => {
                                     setDetail(next);
                                     setReload(value => value + 1);
@@ -583,12 +586,12 @@ export function WorkflowsModule({
                             />
                             <section class="acp-workflow-related">
                                 <h4>{text('关联任务', 'Related jobs')}</h4>
-                                {detail.relatedJobs.length === 0 && (
+                                {activeDetail.relatedJobs.length === 0 && (
                                     <p class="acp-muted">{text('还没有任务用这份工作流启动过。', 'No job has started from this workflow yet.')}</p>
                                 )}
                                 <ul class="acp-workflow-jobs">
-                                    {detail.relatedJobs.map(job => (
-                                        <RelatedJob key={job.jobId} job={job} currentDigest={detail.workflow.digest} onOpenTask={onOpenTask} />
+                                    {activeDetail.relatedJobs.map(job => (
+                                        <RelatedJob key={job.jobId} job={job} currentDigest={activeDetail.workflow.digest} onOpenTask={onOpenTask} />
                                     ))}
                                 </ul>
                             </section>

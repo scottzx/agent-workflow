@@ -178,6 +178,10 @@ test('a workflow hash round-trips and refuses traversal, separators and control 
         '#acp/workflows/a%0Ab',
         '#acp/workflows/x?y=1',
         '#acp/workflows/',
+        // A bare dot segment would make a path join resolve to the directory or its parent.
+        '#acp/workflows/.',
+        '#acp/workflows/..',
+        '#acp/workflows/%2e%2e',
         `#acp/workflows/${'a'.repeat(129)}`,
         '#acp/tasks/job-1',
         '',

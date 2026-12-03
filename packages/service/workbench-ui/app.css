@@ -372,6 +372,8 @@ tbody tr:last-child td { border-bottom: 0; }
 
 .acp-agent-note { margin: 0 0 12px; color: var(--text-secondary); }
 .acp-agent-layout { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: 16px; margin-top: 12px; }
+/* Declared here, before the mobile breakpoint: the single-column override below must win by order. */
+.acp-workflow-layout { display: grid; grid-template-columns: minmax(240px, 330px) minmax(0, 1fr); gap: 16px; margin-top: 12px; }
 .acp-agent-list {
   display: grid;
   gap: 0;
@@ -1109,7 +1111,6 @@ tbody tr:last-child td { border-bottom: 0; }
 }
 
 /* ---- Workflows: its own top-level module. List on the left, one workflow's definition and version ledger on the right. ---- */
-.acp-workflow-layout { display: grid; grid-template-columns: minmax(240px, 330px) minmax(0, 1fr); gap: 16px; margin-top: 12px; }
 .acp-workflow-list {
   display: grid;
   gap: 0;

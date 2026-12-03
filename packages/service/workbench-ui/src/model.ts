@@ -143,8 +143,17 @@ export function parseAcpWorkflowHash(hash: string): AcpWorkflowRoute | null {
     if (!match) return null;
     try {
         const workflowId = match[1] ? decodeURIComponent(match[1]) : undefined;
-        // A workflowId is one path segment: no control characters, no separator, and not unbounded.
-        if (workflowId && (workflowId.length > 128 || /[\u0000-\u001f/\\]/.test(workflowId))) return null;
+        // A workflowId is one path segment: no control characters, no separator, not unbounded, and
+        // never a bare `.` / `..` that a path join would resolve as "the directory" or "the parent".
+        if (
+            workflowId &&
+            (workflowId.length > 128 ||
+                workflowId === '.' ||
+                workflowId === '..' ||
+                /[\u0000-\u001f/\\]/.test(workflowId))
+        ) {
+            return null;
+        }
         return { workflowId };
     } catch {
         return null;
