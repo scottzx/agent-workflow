@@ -82,6 +82,8 @@ export interface StepScriptGateInput {
   cwd?: string;
   requiredArtifacts?: string[];
   workDir?: string;
+  /** Role package containing checklist.json; resolved inside cwd by the default runner. */
+  roleDir?: string;
   /** Optional external deterministic check runner injected by the adapter. */
   runner?: (checks: string[], input: StepScriptGateInput) => Promise<ScriptCheckRunnerResult> | ScriptCheckRunnerResult;
 }
@@ -992,7 +994,8 @@ async function runGateFunnel(
     const checks = step.gates.script?.checks ?? [];
     const requiredArtifacts = workflowStep?.requiredArtifacts ?? [];
     const result = await adapter.runScriptGate({ jobId, stepId, checks,
-      ...(runtime.cwd ? { cwd: runtime.cwd } : {}), ...(requiredArtifacts.length ? { requiredArtifacts } : {}) });
+      ...(runtime.cwd ? { cwd: runtime.cwd } : {}), ...(runtime.roleDir ? { roleDir: runtime.roleDir } : {}),
+      ...(requiredArtifacts.length ? { requiredArtifacts } : {}) });
     if (result.passed) {
       const revision = step.resultRevision ?? `step-${stepId}-r${step.attemptCount}`;
       // Keep the script's own requiredArtifacts frozen list, and fold in any extra executor receipt (a web
