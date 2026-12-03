@@ -254,3 +254,37 @@ export function collectPreviewableArtifactPaths(detail: Pick<AcpTaskDetail, 'art
     }
     return paths;
 }
+
+/**
+ * Whether one frozen artifact can actually be previewed. A legal 64-hex `digest` (the secure artifact route
+ * resolves it), a safe absolute `http(s)` `url`, or — when `previewablePaths` is supplied — a path the task
+ * detail registered so the third "open file" preview channel can serve it. Shared by the step panel and the
+ * approvals centre so the "no previewable review artifact yet" warning is decided by the SAME rule the
+ * preview buttons use.
+ */
+export function isPreviewableArtifact(
+    artifact: { digest?: string; url?: string; path?: string } | undefined | null,
+    previewablePaths?: ReadonlySet<string>,
+): boolean {
+    if (!artifact) return false;
+    const validDigest = typeof artifact.digest === 'string' && /^[a-f0-9]{64}$/.test(artifact.digest);
+    let safeUrl: string | undefined;
+    if (typeof artifact.url === 'string' && artifact.url) {
+        // Same rule as `model.safeArtifactUrl` (kept inline so this pure helper never drags the DOM-only
+        // `model.ts` into the NodeNext service typecheck): absolute http(s), no embedded credentials.
+        try {
+            const parsed = new URL(artifact.url);
+            safeUrl = ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password ? parsed.href : undefined;
+        } catch { safeUrl = undefined; }
+    }
+    const filePreviewable = typeof artifact.path === 'string' && Boolean(previewablePaths?.has(artifact.path));
+    return Boolean(validDigest || safeUrl || filePreviewable);
+}
+
+/** True when at least one frozen artifact is previewable (see {@link isPreviewableArtifact}). */
+export function hasPreviewableArtifact(
+    artifacts: readonly { digest?: string; url?: string; path?: string }[] | undefined,
+    previewablePaths?: ReadonlySet<string>,
+): boolean {
+    return Array.isArray(artifacts) && artifacts.some(item => isPreviewableArtifact(item, previewablePaths));
+}

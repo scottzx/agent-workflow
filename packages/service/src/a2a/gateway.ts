@@ -58,7 +58,7 @@ import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverab
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
 import {
-  advanceStepJob, decideStepApproval, prepareStepWorkflow, recoverBlockedStep, rollbackStepTo, runDefaultScriptGate,
+  advanceStepJob, decideStepApproval, prepareStepWorkflow, recoverBlockedStep, rollbackStepTo, runDefaultScriptGate, normalizeSafeHttpUrl,
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
   type ScriptCheckRunnerResult, type StepDecision, type StepRecovery,
 } from '../execution/step-driver.js';
@@ -214,9 +214,13 @@ const executionListSchema = z.object({ ...originFields, targetId: string.optiona
   limit: z.number().int().min(1).max(200).default(50), offset: z.number().int().min(0).default(0) }).strict();
 const executionContinueSchema = executionJobSchema.extend({ input: z.record(z.string(), z.unknown()), clientRequestId: string.optional(), initiatedBy: actorSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
 /** A preview link is only ever an absolute http(s) URL: no `javascript:` / `data:` / `file:` can ride the schema. */
-const safeArtifactUrl = z.string().max(2048).refine(value => {
-  try { const parsed = new URL(value); return parsed.protocol === 'http:' || parsed.protocol === 'https:'; } catch { return false; }
-}, 'url must be an absolute http(s) URL');
+// S5: the schema both rejects an unsafe URL and stores the normalised `href` (control chars, userinfo, >2048
+// bytes and every non-http(s) scheme are refused by the shared `normalizeSafeHttpUrl`).
+const safeArtifactUrl = z.string().max(2048)
+  .superRefine((value, ctx) => {
+    if (normalizeSafeHttpUrl(value) === undefined) ctx.addIssue({ code: 'custom', message: 'url must be an absolute http(s) URL without credentials or control characters' });
+  })
+  .transform(value => normalizeSafeHttpUrl(value)!);
 export const frozenArtifactSchema = z.object({ path: string, digest: string, size: z.number().int().nonnegative().optional(), mediaType: string.optional(),
   url: safeArtifactUrl.optional() }).strict();
 /** RPC schemas for the three step-gate actions. Each is `type: "object"` for the node registration contract. */
@@ -321,7 +325,7 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_list: { description: '按来源范围、目标与状态分页列出统一任务。', parameters: z.toJSONSchema(executionListSchema) },
   execution_events: { description: '读取本来源范围内持久任务事件，不派单。', parameters: z.toJSONSchema(executionEventsSchema) },
   step_decide: { description: '多步任务：对处于 awaiting_approval 的步骤做人工裁决（approve 批准并推进 / request_changes 退修并局部打回 / cancel 中止）。RPC 不可自称 person：人必须在工作台页面（decideWorkbenchStep）裁决；教练经 /invoke 只能以 coach 身份记录。持久决策返回前落盘。', parameters: z.toJSONSchema(stepDecideSchema), returns: STEP_RETURNS.step_decide },
-  step_recover: { description: '多步任务：对 blocked 步骤做三种恢复动作之一（retry 原会话重试 / reset_session 仅重置断连的那条伴生会话 / takeover_pass 人工接管放行）。RPC 不可自称 person；人经工作台页面（recoverWorkbenchStep）执行。', parameters: z.toJSONSchema(stepRecoverSchema), returns: STEP_RETURNS.step_recover },
+  step_recover: { description: '多步任务：对 blocked 步骤做三种恢复动作之一（retry 原会话重试 / reset_session 仅重置断连的那条伴生会话 / takeover_pass 人工接管放行）。RPC 不可自称 person；人经工作台页面（recoverWorkbenchStep）执行。', parameters: z.toJSONSchema(stepRecoverSchema, { io: 'input' }), returns: STEP_RETURNS.step_recover },
   step_rollback: { description: '多步任务：回退到指定步骤并重锁后续步骤。回退仅限认证工作台页面（rollbackWorkbenchStep）以 person 身份执行；/invoke 一律 fail-closed 拒绝。', parameters: z.toJSONSchema(stepRollbackSchema), returns: STEP_RETURNS.step_rollback },
   execution_review: { description: '保存绑定当前执行轮次、结果版本和hash的业务接受/退回；decidedBy 必填，写明是人还是教练；不等于通知ack。', parameters: z.toJSONSchema(executionReviewSchema) },
   execution_rewatch: { description: '发起方重新等待任务当前这一轮，撤销 execution_unwatch 的记录。', parameters: z.toJSONSchema(executionJobSchema) },
@@ -3616,39 +3620,66 @@ export class RemoteAgentGateway {
   }
   /**
    * Dispatch one companion-session turn (executor continuation for the next step, or a lazy checker /
-   * evaluator session) as a new attempt under the SAME job, then wait for it to finish. A brand-new session
-   * is opened when the slot has no context yet; otherwise the recorded contextId resumes the same session.
+   * evaluator session) as a new attempt under the SAME job. A brand-new session is opened when the slot has
+   * no context yet; otherwise the recorded contextId resumes the same session.
+   *
+   * The turn is ASYNC: `returnImmediately` hands back the remote Task immediately, we persist it as a tracked
+   * wrapper job (SQLite/JSON `a2a_jobs`), and return `pending` so `reconcile()` observes the terminal state
+   * with backoff until it can resume the funnel. A real dev/vision turn takes 30s–20min and may sit in
+   * `INPUT_REQUIRED` for a process approval, so a bounded synchronous wait can never be correct.
    */
   private async dispatchStepCompanionTurn(input: StepRoleTurnInput): Promise<StepRoleTurnResult> {
     const taskStateOf = (task: Task): string => wire(task).status?.state ?? 'TASK_STATE_UNSPECIFIED';
     const job = this.ledger.get(input.originSessionId, input.jobId);
     const currentAttempt = job.attempts.find(item => item.attemptId === job.currentAttemptId);
-    const baseInput = (currentAttempt?.input && typeof currentAttempt.input === 'object' ? currentAttempt.input : {}) as Record<string, unknown>;
+    // P1 (hidden Step 3+ model-route loss): the base input must come from the job's INITIAL `submit` attempt,
+    // never `currentAttemptId`. By step 3 the current attempt is a `step_turn` (executor/checker) whose input
+    // no longer carries the original provider/model/cwd/agentPreset, so reading it silently drops the route.
+    const baseAttempt = job.attempts.find(item => item.operation === 'submit') ?? job.attempts[0];
+    const baseInput = (baseAttempt?.input && typeof baseAttempt.input === 'object' ? baseAttempt.input : {}) as Record<string, unknown>;
     const step = job.steps?.find(item => item.stepId === input.stepId);
     // Route each companion slot from its own declaration first, then fall back to the job's base input.
     // The slot name ('checker' / 'evaluator') is NOT a host role id; only an explicitly configured
     // non-empty `roleId` may travel to the remote host, or it rejects the turn as `Unknown host role`.
     const slotConfig = job.stepWorkflow?.sessions?.[input.role];
-    const slotProvider = slotConfig?.provider ?? (typeof baseInput.provider === 'string' ? baseInput.provider : undefined);
-    const slotModel = slotConfig?.model ?? (typeof baseInput.model === 'string' ? baseInput.model : undefined);
+    const slotProvider = typeof slotConfig?.provider === 'string' && slotConfig.provider.trim() ? slotConfig.provider : undefined;
+    const slotModel = typeof slotConfig?.model === 'string' && slotConfig.model.trim() ? slotConfig.model : undefined;
+    // S4 fail-closed BEFORE `ledger.prepare` (zero orphan attempt): a slot may declare provider+model together
+    // or neither. A half-declared slot must never be spliced onto another source's other half.
+    if ((slotProvider === undefined) !== (slotModel === undefined)) {
+      return { status: 'failed', error: `companion slot '${input.role}' must declare provider and model together (got ${slotProvider === undefined ? 'model only' : 'provider only'})` };
+    }
     const slotRoleId = typeof slotConfig?.roleId === 'string' && slotConfig.roleId.trim() ? slotConfig.roleId : undefined;
+    const pairedRoute = (provider: unknown, model: unknown): { provider: string; model: string } | undefined =>
+      typeof provider === 'string' && provider.trim() && typeof model === 'string' && model.trim() ? { provider, model } : undefined;
+    const slotRoute = slotProvider && slotModel ? { provider: slotProvider, model: slotModel } : undefined;
+    // When the slot declares no route, merge the initial `submit` input with the target's fixed binding on a
+    // PER-FIELD basis, exactly like a normal submit (gateway.ts ~1318): a pinned `provider` from the submit
+    // input must survive even when only the `model` comes from the binding. (S4 still guards the slot itself.)
+    const baseProvider = typeof baseInput.provider === 'string' && baseInput.provider.trim() ? baseInput.provider : undefined;
+    const baseModel = typeof baseInput.model === 'string' && baseInput.model.trim() ? baseInput.model : undefined;
     let resolved;
     try {
       resolved = this.targets.resolve(job.targetId, {
         ...(baseInput.cwd !== undefined ? { cwd: baseInput.cwd } : {}),
         ...(baseInput.agentPreset !== undefined ? { agentPreset: baseInput.agentPreset } : {}),
-        ...(slotProvider !== undefined ? { provider: slotProvider } : {}),
-        ...(slotModel !== undefined ? { model: slotModel } : {}),
+        // A slot pair wins; otherwise pass the base-input halves individually (targets.resolve applies defaults).
+        ...(slotRoute
+          ? { provider: slotRoute.provider, model: slotRoute.model }
+          : { ...(baseProvider ? { provider: baseProvider } : {}), ...(baseModel ? { model: baseModel } : {}) }),
         prompt: input.prompt,
       });
     } catch (error) {
       return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
     }
+    // Final bound pair: the slot pair, else field-by-field `baseInput ?? target.binding` merged into a pair.
+    const route = slotRoute ?? pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model);
     let prepared;
     try {
       prepared = this.ledger.prepare({
         originSessionId: input.originSessionId, jobId: input.jobId, targetSnapshot: this.targetSnapshot(resolved), operation: 'step_turn',
-        input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}), prompt: input.prompt },
+        input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
+          ...(route ? { provider: route.provider, model: route.model } : {}), prompt: input.prompt },
         stepId: input.stepId, sessionRole: input.role, stepAttemptIndex: step?.attemptCount ?? 1,
       });
     } catch (error) {
@@ -3659,9 +3690,9 @@ export class RemoteAgentGateway {
     const contextId = input.resetSession ? undefined : (input.role === 'executor'
       ? (job.sessions?.executor?.backendRunRef?.contextId as string | undefined) ?? (currentAttempt?.backendRunRef?.contextId as string | undefined)
       : (job.sessions?.[input.role]?.backendRunRef?.contextId as string | undefined));
-    // Keep provider and model paired: a slot's own route wins, then the target's fixed default model.
-    const routeProvider = slotProvider ?? (typeof resolved.target.binding.provider === 'string' ? resolved.target.binding.provider : undefined);
-    const routeModel = slotModel ?? (typeof resolved.target.binding.model === 'string' ? resolved.target.binding.model : undefined);
+    const routingRecord: AttemptRoutingRecord | undefined = route
+      ? { selected: { provider: route.provider, model: route.model }, fallbacks: [], elapsedMs: 0 }
+      : undefined;
     try {
       const client = await this.client(resolved.remote, resolved.endpoint);
       this.ledger.markDispatching(prepared.attempt.attemptId);
@@ -3672,7 +3703,7 @@ export class RemoteAgentGateway {
           ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) }),
           // Only an explicitly configured slot `roleId` is a host role; the companion slot name is not.
           ...(slotRoleId ? { roleId: slotRoleId } : {}),
-          ...(routeProvider && routeModel ? { provider: routeProvider, model: routeModel } : {}),
+          ...(route ? { provider: route.provider, model: route.model } : {}),
           // A blind cross-review never needs write access; tell the host to sandbox it read-only.
           ...(input.role === 'checker' && (slotConfig?.blind ?? true) ? { sandboxMode: 'read-only' as const } : {}),
           execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
@@ -3683,22 +3714,26 @@ export class RemoteAgentGateway {
       const backendRunRef = { provider: 'a2a', remote: resolved.remote, taskId: task.id,
         ...((task as { contextId?: string }).contextId ? { contextId: (task as { contextId?: string }).contextId } : {}),
         ...(meta.sessionId ? { sessionId: meta.sessionId } : {}) };
-      this.ledger.accept(prepared.attempt.attemptId, backendRunRef, { executionStatus: this.standardState(taskStateOf(task)) });
-      let latest = task;
-      for (let i = 0; i < 120 && !terminal.has(taskStateOf(latest)); i += 1) {
-        await delay(50);
-        latest = await client.getTask(GetTaskRequest.fromJSON({ id: task.id }), this.auth(resolved.remote));
+      // Persist the companion Task as a tracked wrapper job (SQLite/JSON `a2a_jobs`), then hand liveness to
+      // `reconcile()` — no synchronous poll. `stepJobIncomplete` is true for this wrapper (it carries a
+      // `ledgerJobId` with a step list), so accepting it never emits a duplicate per-step notice.
+      this.accept(task, { remote: resolved.remote, remoteEndpoint: resolved.endpoint, originSessionId: input.originSessionId,
+        cwd: resolved.cwd!, agentPreset: resolved.agentPreset, title: job.title, ledgerJobId: job.jobId,
+        attemptId: prepared.attempt.attemptId, ...(routingRecord ? { routing: routingRecord } : {}) });
+      const initialState = taskStateOf(task);
+      if (failedStates.has(initialState)) {
+        return { status: 'failed', error: resultText(task) || `remote ${input.role} turn ${initialState}`,
+          ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
       }
-      const finalState = taskStateOf(latest);
-      this.ledger.observe(prepared.attempt.attemptId, this.resultObservation(latest));
-      const text = resultText(latest);
-      if (failedStates.has(finalState)) return { status: 'failed', error: text || `remote ${input.role} turn ${finalState}`, ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
-      if (!terminal.has(finalState)) return { status: 'failed', error: `remote ${input.role} turn did not finish in time`, ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
-      // Carry the executor's verified artifacts / safe links forward as frozen step artifacts so a human
-      // gate can preview them without digging through a directory.
-      const artifacts = this.stepTurnArtifacts(latest);
-      return { status: 'completed', ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef, outputText: text,
-        ...(artifacts.length ? { artifacts } : {}) };
+      if (terminal.has(initialState)) {
+        // Keep 100% compatibility with an immediate-completion mock: consume the finished task in place.
+        const artifacts = this.stepTurnArtifacts(task);
+        return { status: 'completed', ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef,
+          outputText: resultText(task), ...(artifacts.length ? { artifacts } : {}) };
+      }
+      // SUBMITTED / WORKING / INPUT_REQUIRED: return immediately. `reconcile()` observes with backoff, survives
+      // a gateway restart and mid-turn process approvals, then resumes the funnel once the turn is terminal.
+      return { status: 'pending', ...(meta.sessionId ? { sessionId: meta.sessionId } : {}), backendRunRef };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       try { this.ledger.knownNotSubmitted(prepared.attempt.attemptId, { executionStatus: 'failed', diagnostic: message.slice(0, 500) }); } catch { /* already accepted or unknown */ }
@@ -3706,13 +3741,11 @@ export class RemoteAgentGateway {
       return { status: 'failed', error: message };
     }
   }
-  private isSafeHttpUrl(value: string): boolean {
-    try { const parsed = new URL(value); return parsed.protocol === 'http:' || parsed.protocol === 'https:'; } catch { return false; }
-  }
   /**
    * Map a finished companion turn's safe receipts into {@link FrozenStepArtifact}-shaped records: the host's
    * verified `resultArtifacts` (path/sha256/size/mediaType) plus any safe http(s) `artifactLinks`. A link
    * without a verified sha256 receives a deterministic URL digest so the page can still preview it by URL.
+   * S5: every URL is normalised by {@link normalizeSafeHttpUrl} and the stored `url` is the normalised `href`.
    */
   private stepTurnArtifacts(task: Task): NonNullable<StepRoleTurnResult['artifacts']> {
     const observation = this.resultObservation(task);
@@ -3725,19 +3758,21 @@ export class RemoteAgentGateway {
       const key = `${item.path}:${item.sha256}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      const url = normalizeSafeHttpUrl(item.url);
       artifacts.push({ path: item.path, digest: item.sha256,
         ...(typeof item.size === 'number' ? { size: item.size } : {}),
         ...(typeof item.mediaType === 'string' && item.mediaType ? { mediaType: item.mediaType } : {}),
-        ...(typeof item.url === 'string' && this.isSafeHttpUrl(item.url) ? { url: item.url } : {}) });
+        ...(url ? { url } : {}) });
     }
     for (const raw of observation.artifactLinks ?? []) {
       const link = raw as { name?: unknown; url?: unknown; mediaType?: unknown; sha256?: unknown };
-      if (typeof link.url !== 'string' || !this.isSafeHttpUrl(link.url)) continue;
-      if (artifacts.some(item => item.url === link.url)) continue;
+      const url = normalizeSafeHttpUrl(link.url);
+      if (!url) continue;
+      if (artifacts.some(item => item.url === url)) continue;
       const digest = typeof link.sha256 === 'string' && /^[a-f0-9]{64}$/.test(link.sha256)
-        ? link.sha256 : createHash('sha256').update(link.url).digest('hex');
-      artifacts.push({ path: typeof link.name === 'string' && link.name ? link.name : link.url, digest,
-        ...(typeof link.mediaType === 'string' && link.mediaType ? { mediaType: link.mediaType } : {}), url: link.url });
+        ? link.sha256 : createHash('sha256').update(url).digest('hex');
+      artifacts.push({ path: typeof link.name === 'string' && link.name ? link.name : url, digest,
+        ...(typeof link.mediaType === 'string' && link.mediaType ? { mediaType: link.mediaType } : {}), url });
     }
     return artifacts;
   }

@@ -17,7 +17,7 @@ import type {
     AcpTaskDetail,
 } from './types';
 import { canResetBlockedSession, buildResetSessionRequest } from './step-actions';
-import { collectPreviewableArtifactPaths, summarizeStepControlNodes } from './step-viz';
+import { collectPreviewableArtifactPaths, hasPreviewableArtifact, summarizeStepControlNodes } from './step-viz';
 import { safeArtifactUrl } from './model';
 import type { ArtifactRef } from './Preview';
 import { date, duration, language, text } from './ui';
@@ -291,7 +291,7 @@ export function StepOrchestrationPanel({ detail, onReload, onOpenFile, onPreview
 
                 {selected.status === 'awaiting_approval' && (
                     <div class="acp-step-actions">
-                        {!selected.frozenArtifacts?.length && (
+                        {!hasPreviewableArtifact(selected.frozenArtifacts, onOpenFile ? previewablePaths : undefined) && (
                             <p class="acp-step-missing-material" role="status">
                                 {text('该步骤尚未提交可预览的审核产物或链接，建议先退修补充审核材料后再放行。',
                                     'This step has no previewable review artifact or link yet; request changes to add review material before approving.')}
