@@ -5,12 +5,16 @@
  * - Main icon always renders the authentic agent/brand icon (Claude, Codex/OpenAI, Antigravity,
  *   Gemini, Cursor, OpenCode, Kimi, Qwen, Grok, Copilot, Trae, Kiro, OpenClaw, CodeBuddy,
  *   native DeepSeek, or generic ACP) without tinting the icon itself.
- * - Session status is communicated via a crisp bottom-right corner dot (highest priority first):
- *   1. `warning`          (orange corner dot)  : Main session pending question/approval OR any A2A child pending.
- *   2. `running`          (DSH native loading) : Main session itself is actively running (preserves native spinner).
- *   3. `children_running` (blue pulsing dot)   : Main session finished, while A2A or native subagent children still run.
- *   4. `completed`        (green corner dot)   : Main + all child sessions finished and not yet viewed by user.
- *   5. `idle`             (no corner dot)      : Completely finished and already viewed by the user.
+ * - Session status is communicated via a crisp bottom-right corner indicator (highest priority first):
+ *   1. `warning`          (orange corner dot)      : Main session pending question/approval OR any A2A child pending.
+ *   2. `running`          (DSH native loading)     : Main session itself is actively running (preserves native spinner).
+ *   3. `children_running` (DSH-style loading spin) : Main session finished, while A2A or native subagent children still run.
+ *   4. `completed`        (green corner dot)       : Main + all child sessions finished and not yet viewed by user.
+ *   5. `idle`             (no corner indicator)    : Completely finished and already viewed by the user.
+ *
+ * `children_running` / `running` badges share the exact loading-spinner design language of DSH's
+ * native `StateDot` `ongoing` state (thin brand-blue arc + faint full track, 1.5s spin/dash loop,
+ * reduced-motion aware) so sub-agent activity reads consistently with the host UI.
  *
  * Uses official DSH slots (`sidebar.session.row.leading`, `sidebar.session.row.trailing`,
  * `sidebar.session.row.hover`) without activating/retaining listed sessions, and portals
@@ -43,6 +47,7 @@ export {
 
 const STYLE_ID = 'oneagents-acp-sidebar-status-style';
 let gradientSeq = 0;
+let activeMountCount = 0;
 
 function loadOptional(loader) {
   try { return loader(); } catch { return undefined; }
@@ -75,7 +80,7 @@ const STYLES = `
   position: relative; width: 16px; height: 16px; flex: none;
   color: var(--dsw-alias-label-primary, #e5e7eb);
 }
-.oacp-row-icon svg { width: 14px; height: 14px; display: block; flex: none; }
+.oacp-row-icon > svg { width: 14px; height: 14px; display: block; flex: none; }
 .oacp-row-status-dot {
   position: absolute; right: -1px; bottom: -1px;
   width: 6px; height: 6px; border-radius: 999px;
@@ -85,21 +90,32 @@ const STYLES = `
 .oacp-row-status-dot[data-acp-status-dot="warning"] {
   background: var(--dsw-alias-state-warn-primary, #f59e0b);
 }
-.oacp-row-status-dot[data-acp-status-dot="children_running"],
-.oacp-row-status-dot[data-acp-status-dot="running"] {
-  background: var(--dsw-alias-state-business-primary, #3b82f6);
-  animation: oacp-dot-pulse 1.8s ease-in-out infinite;
-}
 .oacp-row-status-dot[data-acp-status-dot="completed"] {
   background: var(--dsw-alias-state-success-primary, #22c55e);
 }
-@keyframes oacp-dot-pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.48; transform: scale(0.84); }
+.oacp-row-status-spinner {
+  position: absolute; right: -2px; bottom: -2px;
+  width: 9px; height: 9px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; box-sizing: border-box; pointer-events: none;
+  background: var(--oacp-badge-ring, var(--dsw-specific-sidebar-fill, #1f2024));
+  box-shadow: 0 0 0 1px var(--oacp-badge-ring, var(--dsw-specific-sidebar-fill, #1f2024));
+  color: var(--dsw-alias-state-business-primary, #3b82f6);
+}
+.oacp-row-status-spinner > svg { width: 9px; height: 9px; display: block; flex: none; }
+.oacp-spinner-motion { transform-origin: center; animation: oacp-spinner-spin 1.5s linear infinite; }
+.oacp-spinner-track, .oacp-spinner-arc { fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; }
+.oacp-spinner-track { opacity: 0.25; }
+.oacp-spinner-arc { stroke-dasharray: 14 150; animation: oacp-spinner-dash 1.5s ease-in-out infinite; }
+@keyframes oacp-spinner-spin { to { transform: rotate(360deg); } }
+@keyframes oacp-spinner-dash {
+  0% { stroke-dasharray: 14 150; stroke-dashoffset: 0; }
+  50% { stroke-dasharray: 28 150; stroke-dashoffset: -6; }
+  100% { stroke-dasharray: 14 150; stroke-dashoffset: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .oacp-row-status-dot[data-acp-status-dot="children_running"],
-  .oacp-row-status-dot[data-acp-status-dot="running"] { animation: none; }
+  .oacp-spinner-motion { animation: none; }
+  .oacp-spinner-arc { animation: none; stroke-dasharray: 20 150; stroke-dashoffset: -3; }
 }
 [${OVERRIDE_ATTR}] > [data-state] { display: none !important; }
 .oacp-row-hover {
@@ -120,11 +136,27 @@ const STYLES = `
 
 function ensureStyles() {
   if (typeof document === 'undefined' || !document.head) return;
-  if (typeof document.getElementById === 'function' && document.getElementById(STYLE_ID)) return;
+  const existing = typeof document.getElementById === 'function' ? document.getElementById(STYLE_ID) : null;
+  if (existing) {
+    // DSH plugin hot-reload keeps the previous <style> node alive; refresh its text in place so
+    // upgraded CSS (e.g. the new loading spinner) applies immediately without a full Cmd+R reload.
+    existing.textContent = STYLES;
+    return;
+  }
   const style = document.createElement('style');
   style.id = STYLE_ID;
   style.textContent = STYLES;
   document.head.append(style);
+}
+
+function removeStyles() {
+  if (typeof document === 'undefined' || !document.head) return;
+  try {
+    const existing = typeof document.getElementById === 'function' ? document.getElementById(STYLE_ID) : null;
+    if (!existing) return;
+    if (typeof existing.remove === 'function') existing.remove();
+    else existing.parentNode?.removeChild?.(existing);
+  } catch { /* Ignore teardown DOM error. */ }
 }
 
 function formatCopy(t, key, vars = {}) {
@@ -296,7 +328,8 @@ function statusDescription(state, facts, t) {
 function AcpStatusBadge({ engine, state, facts, t, isLeading }) {
   const desc = statusDescription(state, facts, t);
   const title = desc ? `${engine.label} · ${desc}` : engine.label;
-  const showDot = state !== 'idle';
+  const showSpinner = state === 'children_running' || state === 'running';
+  const showDot = !showSpinner && state !== 'idle';
   return h('span', {
     className: 'oacp-row-icon',
     [ICON_ATTR]: '',
@@ -308,13 +341,26 @@ function AcpStatusBadge({ engine, state, facts, t, isLeading }) {
     title,
   },
   h(EngineGlyph, { engineId: engine.id }),
-  showDot
+  showSpinner
     ? h('span', {
-      className: 'oacp-row-status-dot',
+      className: 'oacp-row-status-spinner',
       'data-acp-status-dot': state,
+      'data-acp-status-spinner': state,
       'aria-hidden': true,
-    })
-    : null);
+    },
+    h('svg', { viewBox: '0 0 24 24', width: 9, height: 9, 'aria-hidden': true },
+      h('g', { className: 'oacp-spinner-motion' },
+        h('circle', { className: 'oacp-spinner-track', cx: 12, cy: 12, r: 9 }),
+        h('circle', { className: 'oacp-spinner-arc', cx: 12, cy: 12, r: 9 }),
+      ),
+    ))
+    : (showDot
+      ? h('span', {
+        className: 'oacp-row-status-dot',
+        'data-acp-status-dot': state,
+        'aria-hidden': true,
+      })
+      : null));
 }
 
 /**
@@ -322,6 +368,7 @@ function AcpStatusBadge({ engine, state, facts, t, isLeading }) {
  * Workspace browser slots. Returns a disposer removing all registrations, observers, and subscriptions.
  */
 export function mountAcpSidebarStatus(ctx, a2aVisibility, options = {}) {
+  activeMountCount += 1;
   ensureStyles();
   const disposeLocale = ctx.locale?.register?.('oneagentsAcpSidebarStatus', dictionaries);
   const t = ctx.locale?.bind?.('oneagentsAcpSidebarStatus') ?? (key => dictionaries.zh[key] ?? key);
@@ -487,11 +534,16 @@ export function mountAcpSidebarStatus(ctx, a2aVisibility, options = {}) {
   registerSlot('sidebar.session.row.trailing', ACP_ROW_BRIDGE_ID, 100, AcpRowSlotBridge);
   registerSlot('sidebar.session.row.hover', ACP_ROW_HOVER_ID, 10, AcpRowHoverSummary);
 
+  let disposed = false;
   return () => {
+    if (disposed) return;
+    disposed = true;
     for (const cleanup of cleanups) {
       try { cleanup(); } catch { /* Ignore teardown errors. */ }
     }
     controller.dispose();
     try { if (typeof disposeLocale === 'function') disposeLocale(); } catch { /* Ignore teardown errors. */ }
+    activeMountCount = Math.max(0, activeMountCount - 1);
+    if (activeMountCount === 0) removeStyles();
   };
 }
