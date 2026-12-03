@@ -215,13 +215,24 @@ const dshReplySchema = z.object({
  * Build the fixed, caller-safe failure for an `ok: false` host reply. The host's own `error.message`
  * / `error.code` is deliberately never copied into the message or persisted: a self-described reason
  * could leak credentials or internal detail. A structured 404 means the target session does not exist;
- * every other refusal keeps the historical generic message. `httpStatus` is surfaced as a structured
- * fact so a caller can still fail closed on a hard 404 or a temporary 429/503 without host free text.
+ * a 5xx (other than a retryable 503) means the host crashed with the delivery outcome unknown, so it is
+ * surfaced as `outcomeUnknown: true` and must never be treated as a definitive rejection. Every other
+ * refusal keeps the historical generic message. `httpStatus` is surfaced as a structured fact so a
+ * caller can fail closed on a hard 404 or a temporary 429/503 without host free text.
  */
 function dshRejection(status: number): SessionDeliveryError {
   if (status === 404) {
     return new SessionDeliveryError('DSH rejected the session message (404): Session not found.', {
       retryable: false, outcomeUnknown: false, httpStatus: 404, code: 'SESSION_NOT_FOUND',
+    });
+  }
+  // A 5xx other than the explicitly retryable 503 means the host crashed internally after it may have
+  // admitted the message. Its outcome is unknown, so the ledger must record `unknown` and never
+  // `rejected`: a `rejected` verdict would make the gateway discard the delivery and invite a duplicate
+  // resend of a message the target session already received.
+  if (status >= 500 && status !== 503) {
+    return new SessionDeliveryError(`DSH delivery could not be confirmed (${status}).`, {
+      retryable: false, outcomeUnknown: true, httpStatus: status,
     });
   }
   return new SessionDeliveryError('DSH rejected the session message.', {

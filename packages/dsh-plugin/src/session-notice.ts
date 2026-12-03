@@ -33,6 +33,31 @@ const MAX_CORRELATION_VALUE = 512;
 const controlCharRun = /[\u0000-\u001f\u007f]/;
 
 /**
+ * Mark a client input error so the HTTP handler answers `400` instead of the `500` default. Only the
+ * envelope/argument validators below use it; an unexpected runtime failure carries no `status` and
+ * therefore surfaces as a server error, never masquerading as a client-side rejection.
+ */
+function badRequest(message: string): Error & { status: number } {
+  const error = new Error(message) as Error & { status: number };
+  error.status = 400;
+  return error;
+}
+
+/** The error's class name only, so a warning can name the failure without echoing its payload. */
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/** Parse the request body, mapping malformed JSON to a `400` client error rather than a server failure. */
+function parseJsonBody(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw badRequest('Invalid JSON body');
+  }
+}
+
+/**
  * Strictly validate the optional L0 `MessageCorrelation` tags. Unknown keys, non-strings, empty values,
  * control characters and over-long values are rejected before the delivery reaches the agent, so a
  * malformed request is a 400 instead of a half-tagged message in the host queue. An empty object
@@ -40,15 +65,15 @@ const controlCharRun = /[\u0000-\u001f\u007f]/;
  */
 function parseCorrelation(raw: unknown): MessageCorrelation | undefined {
   if (raw === undefined) return undefined;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid correlation');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw badRequest('Invalid correlation');
   const record = raw as Record<string, unknown>;
   const parsed: Record<string, string> = {};
   for (const key of Object.keys(record)) {
-    if (!(CORRELATION_KEYS as readonly string[]).includes(key)) throw new Error(`Unknown correlation field: ${key}`);
+    if (!(CORRELATION_KEYS as readonly string[]).includes(key)) throw badRequest(`Unknown correlation field: ${key}`);
     const value = record[key];
-    if (typeof value !== 'string') throw new Error(`Invalid correlation.${key}`);
+    if (typeof value !== 'string') throw badRequest(`Invalid correlation.${key}`);
     const trimmed = value.trim();
-    if (!trimmed || trimmed.length > MAX_CORRELATION_VALUE || controlCharRun.test(trimmed)) throw new Error(`Invalid correlation.${key}`);
+    if (!trimmed || trimmed.length > MAX_CORRELATION_VALUE || controlCharRun.test(trimmed)) throw badRequest(`Invalid correlation.${key}`);
     parsed[key] = trimmed;
   }
   return Object.keys(parsed).length ? parsed as MessageCorrelation : undefined;
@@ -155,7 +180,7 @@ function replacePendingQueueTail(inbox: unknown, input: SessionNoticeInput): boo
 }
 
 function parseInput(raw: unknown): { rpcId: string; request: SessionNoticeInput } {
-  if (!raw || typeof raw !== 'object') throw new Error('Invalid request payload');
+  if (!raw || typeof raw !== 'object') throw badRequest('Invalid request payload');
   const envelope = raw as {
     type?: unknown;
     rpcId?: unknown;
@@ -163,11 +188,11 @@ function parseInput(raw: unknown): { rpcId: string; request: SessionNoticeInput 
     payload?: { args?: { request?: unknown } };
   };
   if (envelope.type !== 'client-request' || envelope.method !== '1agents-acp/session/deliver') {
-    throw new Error('Unsupported session delivery RPC envelope');
+    throw badRequest('Unsupported session delivery RPC envelope');
   }
   const rpcId = typeof envelope.rpcId === 'string' ? envelope.rpcId.trim() : '';
   const req = envelope.payload?.args?.request as Record<string, unknown> | undefined;
-  if (!rpcId || rpcId.length > 512 || !req || typeof req !== 'object') throw new Error('Missing delivery request fields');
+  if (!rpcId || rpcId.length > 512 || !req || typeof req !== 'object') throw badRequest('Missing delivery request fields');
   const requestId = typeof req.requestId === 'string' ? req.requestId.trim() : '';
   const sessionId = typeof req.sessionId === 'string' ? req.sessionId.trim() : '';
   const text = typeof req.text === 'string' ? req.text : '';
@@ -176,12 +201,12 @@ function parseInput(raw: unknown): { rpcId: string; request: SessionNoticeInput 
   const summary = typeof req.summary === 'string' ? boundNoticeSummary(req.summary) : undefined;
   const fromSessionId = typeof req.fromSessionId === 'string' ? req.fromSessionId.trim() : undefined;
   const correlation = parseCorrelation(req.correlation);
-  if (!requestId || requestId.length > 512 || requestId !== rpcId) throw new Error('Invalid requestId');
-  if (!sessionId || sessionId.length > 256) throw new Error('Invalid sessionId');
-  if (!text.trim() || text.includes('\0') || Buffer.byteLength(text, 'utf8') > MAX_TEXT_BYTES) throw new Error('Invalid text');
-  if (!mode || !form) throw new Error('Invalid delivery mode or form');
-  if (form === 'notice' && !summary) throw new Error('Notice delivery requires a non-empty summary');
-  if (fromSessionId !== undefined && (!fromSessionId || fromSessionId.length > 512)) throw new Error('Invalid fromSessionId');
+  if (!requestId || requestId.length > 512 || requestId !== rpcId) throw badRequest('Invalid requestId');
+  if (!sessionId || sessionId.length > 256) throw badRequest('Invalid sessionId');
+  if (!text.trim() || text.includes('\0') || Buffer.byteLength(text, 'utf8') > MAX_TEXT_BYTES) throw badRequest('Invalid text');
+  if (!mode || !form) throw badRequest('Invalid delivery mode or form');
+  if (form === 'notice' && !summary) throw badRequest('Notice delivery requires a non-empty summary');
+  if (fromSessionId !== undefined && (!fromSessionId || fromSessionId.length > 512)) throw badRequest('Invalid fromSessionId');
   return { rpcId, request: {
     requestId, sessionId, mode, text, form,
     ...(summary ? { summary } : {}),
@@ -202,11 +227,15 @@ export async function deliverSessionNotice(
     throw error;
   }
   const agent = resolved.agent;
-  const pending = [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])];
-  const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : [];
-  const alreadyPresent = pending.some((msg: UserMessage) => sameDelivery(msg, input.requestId))
-    || events.some(event => event.type === 'user/message' && sameDelivery((event as { data?: UserMessage }).data, input.requestId));
-  if (alreadyPresent) return { accepted: true, deduplicated: true };
+  // Re-snapshot both the pending queue and the persisted events: the host may inject the message into
+  // either place before a subsequent throw, so this probe is also used to prove delivery after an error.
+  const isDelivered = (): boolean => {
+    const pending = [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])];
+    if (pending.some((msg: UserMessage) => sameDelivery(msg, input.requestId))) return true;
+    const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : [];
+    return events.some(event => event.type === 'user/message' && sameDelivery((event as { data?: UserMessage }).data, input.requestId));
+  };
+  if (isDelivered()) return { accepted: true, deduplicated: true };
 
   // `rpcIds` is only added once a queue message is merged, so an unmerged source keeps its old shape.
   const source = {
@@ -223,9 +252,26 @@ export async function deliverSessionNotice(
     content: [{ type: 'text', text: input.text }],
     source: source as unknown as UserMessage['source'],
   };
-  if (input.mode === 'steer') agent.steer(message);
-  else if (!replacePendingQueueTail(agent.inbox, input)) agent.followup(message);
-  await ctx.sessionPersistence?.flush?.();
+  // Admission is the delivery boundary: once `steer`/`followup`/queue-merge has put the message into the
+  // live agent inbox, it is delivered even if the host throws afterwards. Re-probe to distinguish a
+  // post-admission throw (report success) from a pre-admission failure (a real 500).
+  try {
+    if (input.mode === 'steer') agent.steer(message);
+    else if (!replacePendingQueueTail(agent.inbox, input)) agent.followup(message);
+  } catch (enqueueError) {
+    if (isDelivered()) {
+      console.warn(`[1agents-acp] session delivery ${input.requestId} to ${input.sessionId} threw after admission; treating as delivered (${errorName(enqueueError)})`);
+      return { accepted: true };
+    }
+    throw enqueueError;
+  }
+  // The message is already in the live inbox, so a persistence flush failure must never turn a delivered
+  // message into a client-visible rejection: warn and still report acceptance.
+  try {
+    await ctx.sessionPersistence?.flush?.();
+  } catch (flushError) {
+    console.warn(`[1agents-acp] session delivery ${input.requestId} to ${input.sessionId} admitted but persistence flush failed; treating as delivered (${errorName(flushError)})`);
+  }
   return { accepted: true };
 }
 
@@ -253,15 +299,22 @@ export function createSessionDeliverHandler(ctx: Context): (req: IncomingMessage
         }
         chunks.push(buf);
       }
-      const parsed = parseInput(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      const parsed = parseInput(parseJsonBody(Buffer.concat(chunks).toString('utf8')));
       rpcId = parsed.rpcId;
       await deliverSessionNotice(ctx, parsed.request);
       res.statusCode = 200;
       res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: { accepted: true } } }));
     } catch (error) {
-      const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 400;
+      // Prefer an explicit status (a validation `400`, a missing-session `404`); any unknown internal
+      // failure is a server-side `500`, never a client-side rejection the gateway would treat as final.
+      const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : 500;
       res.statusCode = status;
-      const message = status === 404 ? 'Session not found' : (error instanceof Error ? error.message : 'Invalid session delivery request');
+      // Never echo an internal error's own text on a 5xx; keep the fixed client-facing strings only.
+      const message = status === 404
+        ? 'Session not found'
+        : status >= 500
+          ? 'Internal session delivery error'
+          : (error instanceof Error ? error.message : 'Invalid session delivery request');
       res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { message } } }));
     }
   };

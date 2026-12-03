@@ -351,3 +351,26 @@ test('DSH 404 whose body is not a reply envelope still falls back to /api/sessio
   assert.deepEqual(receipt, { hostReceiptId: input.messageId });
   assert.deepEqual(legacy.requests.map(r => r.url), ['/api/1agents-acp/session/deliver', '/api/session/prompt']);
 });
+
+test('DSH 5xx server failures are an unknown outcome, never a definitive rejection', async t => {
+  // A crash after the host may have admitted the message must record `unknown`, so the gateway keeps the
+  // ledger row instead of discarding it (which would double-deliver on resend). Exercises the structured
+  // `ok: false` path with a hostile error body that must never leak.
+  for (const status of [500, 502, 504] as const) {
+    await t.test(`structured ${status}`, async t => {
+      const f = await fixtureDsh(t, (req, res) => {
+        res.statusCode = status;
+        reply(res, req, { ok: false, error: { message: 'secret boom' } });
+      });
+      const error = await deliveryError(
+        deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: f.url }), input), false, true,
+      );
+      assert.equal(error.outcomeUnknown, true, 'a 5xx outcome is unknown');
+      assert.equal(error.retryable, false, 'an unknown outcome is not automatically retried');
+      assert.equal(error.httpStatus, status);
+      assert.doesNotMatch(error.message, /secret boom|secret/, 'the host error text must not leak');
+      assert.match(error.message, new RegExp(`DSH delivery could not be confirmed \\(${status}\\)`));
+      assert.equal(f.requests.length, 1, 'a 5xx is not retried in this process');
+    });
+  }
+});

@@ -4,6 +4,7 @@ import { acpCaseService, acpTaskService, AcpTaskApiError } from './api';
 import { approvalsEmptyText, filterApprovalQueue } from './approvals-queue';
 import { buildResetSessionRequest, canResetBlockedSession } from './step-actions';
 import { approvalKey, readSeen, rememberSeen } from './approvals-sync';
+import { hasPreviewableArtifact } from './step-viz';
 import { ProcessRequestPanel } from './ProcessRequests';
 import { LazyArtifactDrawer } from './lazy-panels';
 import { safeArtifactUrl } from './model';
@@ -88,7 +89,7 @@ export function ApprovalsModule({
     const [busy, setBusy] = useState(false);
     const [detail, setDetail] = useState<AcpTaskDetail | null>(null);
     const [note, setNote] = useState('');
-    const [artifact, setArtifact] = useState<ArtifactRef | undefined>();
+    const [artifact, setArtifact] = useState<{ itemId: string; ref: ArtifactRef } | undefined>();
     const [confirmCancel, setConfirmCancel] = useState(false);
     const [shown, setShown] = useState(20);
     const [showDetail, setShowDetail] = useState(false);
@@ -107,9 +108,11 @@ export function ApprovalsModule({
         setShown(20);
     }, [kind, channel]);
 
-    // Selecting a different approval leaves any half-armed "abort whole job" confirmation behind.
+    // Selecting a different approval leaves any half-armed "abort whole job" confirmation behind, and must
+    // also drop a preview drawer opened for the PREVIOUS item so A's material never lingers over B.
     useEffect(() => {
         setConfirmCancel(false);
+        setArtifact(undefined);
     }, [selected?.id]);
 
     useEffect(() => {
@@ -129,6 +132,9 @@ export function ApprovalsModule({
         setNotice('');
         setNote('');
         setConfirmCancel(false);
+        // Frame-level isolation: clear any preview drawer synchronously in the switch itself, so the A→B
+        // frame can never pair A's artifact with B's jobId (the effect alone clears one render too late).
+        setArtifact(undefined);
         rememberSeen(approvalKey(item));
         onViewed();
     };
@@ -384,13 +390,13 @@ export function ApprovalsModule({
                                     <p class="acp-muted">
                                         {text('第', 'Step')} {selected.stepGate.stepIndex}/{selected.stepGate.totalSteps} · {selected.stepGate.stepTitle}
                                     </p>
-                                    {selected.stepGate.mode === 'awaiting_approval' && !selected.stepGate.frozenArtifacts?.length && (
+                                    {selected.stepGate.mode === 'awaiting_approval' && !hasPreviewableArtifact(selected.stepGate.frozenArtifacts) && (
                                         <p class="acp-step-missing-material" role="status">
                                             {text('该步骤尚未提交可预览的审核产物或链接，建议先退修补充审核材料后再放行。',
                                                 'This step has no previewable review artifact or link yet; request changes to add review material before approving.')}
                                         </p>
                                     )}
-                                    <ApprovalArtifacts artifacts={selected.stepGate.frozenArtifacts} onPreview={setArtifact} />
+                                    <ApprovalArtifacts artifacts={selected.stepGate.frozenArtifacts} onPreview={ref => setArtifact({ itemId: selected.id, ref })} />
                                     <div class="acp-gate-summary">
                                         <span>{gateStageLabel('script', language)}：{selected.stepGate.gateReceipts.script?.outcome ?? 'skipped'}</span>
                                         <span>{gateStageLabel('checklist', language)}：{selected.stepGate.gateReceipts.checklist?.outcome ?? 'skipped'}</span>
@@ -454,8 +460,8 @@ export function ApprovalsModule({
                     )}
                 </div>
             )}
-            {artifact && selected && (
-                <LazyArtifactDrawer jobId={selected.jobId} artifact={artifact} onClose={() => setArtifact(undefined)} />
+            {artifact && selected && artifact.itemId === selected.id && (
+                <LazyArtifactDrawer key={selected.id} jobId={selected.jobId} artifact={artifact.ref} onClose={() => setArtifact(undefined)} />
             )}
         </div>
     );
