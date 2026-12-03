@@ -45,6 +45,15 @@ export interface PathFenceState {
   extraRoots: FenceRoot[];
   allowedExtraRoots: string[];
   protectedProjectRoots: string[];
+  /**
+   * Per-session isolated temp directory (`read-only` confinement only).
+   *
+   * A read-only session cannot write the workspace, `.git` or the shared temp
+   * root, so the A2A host pre-creates one private `<tmpdir>/oneagents-ro-tmp-*`
+   * directory and records it here. It is the ONLY writable root of a read-only
+   * sandbox and is cleaned up when the session closes.
+   */
+  isolatedTempDir?: string;
 }
 
 /** Session event payloads the plugin appends to a Session log. */
@@ -62,6 +71,8 @@ export interface PathBoundaryEvent {
   allowedExtraRoots?: string[];
   protectedProjectRoots?: string[];
   source?: BoundarySource;
+  /** Per-session isolated temp directory for `read-only` confinement (validated before it is logged). */
+  isolatedTempDir?: string;
 }
 
 /**
@@ -94,6 +105,14 @@ export interface PathFencePolicy {
   sessionId?: string;
   /** Override the platform temp roots (tests use this). */
   tempRoots?: string[];
+  /**
+   * Per-session isolated temp directory for `read-only` confinement.
+   *
+   * When set, `read-only` becomes the ONLY writable root (plus `/dev/null`), the
+   * workspace / `.git` / shared temp root stay unwritable, and `TMPDIR` is pointed
+   * at it. Validated with `assertSafeIsolatedTempDir` on every derivation.
+   */
+  isolatedTempDir?: string;
 }
 
 /** Structured error raised by the fence helpers. */
