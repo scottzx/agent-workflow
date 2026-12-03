@@ -129,7 +129,18 @@ function createFakeDom() {
     head: makeEl('head'),
     body: makeEl('body'),
     createElement: tag => makeEl(tag),
-    getElementById: () => null,
+    getElementById: id => {
+      const find = node => {
+        if (!node) return null;
+        if (node.id === id || node.getAttribute?.('id') === id) return node;
+        for (const child of node.children ?? []) {
+          const found = find(child);
+          if (found) return found;
+        }
+        return null;
+      };
+      return find(doc.head) ?? find(doc.body);
+    },
     addEventListener(type, fn) {
       let set = docListeners.get(type);
       if (!set) docListeners.set(type, set = new Set());
@@ -665,14 +676,35 @@ test('bundled client renders authentic agent brand icons with bottom-right statu
   assert.doesNotMatch(injectedStyles, /:not\(\[data-oneagents-acp-icon\]\)/);
   assert.match(injectedStyles, /\.oacp-row-status-dot\[data-acp-status-dot="warning"\]/);
   assert.match(injectedStyles, /\.oacp-row-status-dot\[data-acp-status-dot="completed"\]/);
+  // Spinner角标样式与 DSH 原生 `StateDot` ongoing 一致，且主图标选择器收紧为子选择器避免撑大 spinner SVG。
+  assert.match(injectedStyles, /\.oacp-row-icon > svg/);
+  assert.match(injectedStyles, /\.oacp-row-status-spinner/);
+  assert.match(injectedStyles, /\.oacp-spinner-motion/);
+  assert.match(injectedStyles, /\.oacp-spinner-track/);
+  assert.match(injectedStyles, /\.oacp-spinner-arc/);
+  assert.match(injectedStyles, /oacp-spinner-spin/);
+  assert.match(injectedStyles, /oacp-spinner-dash/);
+  assert.match(injectedStyles, /prefers-reduced-motion:\s*reduce/);
+  // 旧的蓝色呼吸灯关键帧与 children_running/running 纯色圆点规则必须彻底移除。
+  assert.doesNotMatch(injectedStyles, /oacp-dot-pulse/);
 
-  // 1. Leading slot renders authentic Claude brand SVG (#D97757) + bottom-right blue corner dot when A2A child runs.
+  // 1. Leading slot renders authentic Claude brand SVG (#D97757) + DSH-style loading spinner when A2A child runs.
   let leadTree = hooks.render(Leading, { sessionId: 's-claude' }, 'lead');
   const leadBadge = findNodes(leadTree, n => n.props?.['data-oneagents-acp-icon'] !== undefined)[0];
   assert.equal(leadBadge.props['data-acp-engine'], 'claude');
   assert.equal(leadBadge.props['data-acp-state'], 'children_running');
   assert.equal(findNodes(leadBadge, n => n.type === 'path' && n.props?.fill === '#D97757').length, 1);
   assert.equal(findNodes(leadBadge, n => n.props?.['data-acp-status-dot'] === 'children_running').length, 1);
+  assert.equal(findNodes(leadBadge, n => n.props?.['data-acp-status-spinner'] === 'children_running').length, 1);
+  assert.equal(findNodes(leadBadge, n => n.props?.className === 'oacp-row-status-spinner').length, 1);
+  assert.equal(findNodes(leadBadge, n => n.props?.className === 'oacp-spinner-motion').length, 1);
+  assert.equal(findNodes(leadBadge, n => n.props?.className === 'oacp-spinner-track').length, 1);
+  assert.equal(findNodes(leadBadge, n => n.props?.className === 'oacp-spinner-arc').length, 1);
+  const leadSpinnerSvg = findNodes(leadBadge, n => n.type === 'svg' && n.props?.width === 9)[0];
+  assert.ok(leadSpinnerSvg, 'spinner renders a dedicated 9x9 svg');
+  assert.equal(leadSpinnerSvg.props.viewBox, '0 0 24 24');
+  assert.equal(leadSpinnerSvg.props['aria-hidden'], true);
+  assert.equal(findNodes(leadBadge, n => n.props?.className === 'oacp-row-status-dot').length, 0, 'children_running no longer renders the pulsing dot');
 
   // Re-rendering Leading keeps the exact same `subscribe` function identity for useSyncExternalStore.
   subscribeRefs.length = 0;
@@ -681,14 +713,16 @@ test('bundled client renders authentic agent brand icons with bottom-right statu
   assert.equal(subscribeRefs.length, 2);
   assert.strictEqual(subscribeRefs[0], subscribeRefs[1], 'useSyncExternalStore subscribe reference stays stable');
 
-  // Idle rows render their authentic brand SVG with NO bottom-right status dot!
+  // Idle rows render their authentic brand SVG with NO bottom-right status indicator at all!
   const dsTree = hooks.render(Leading, { sessionId: 's-deepseek' }, 'lead-ds');
   assert.equal(findNodes(dsTree, n => n.type === 'path' && n.props?.fill === '#4D6BFE').length, 1);
   assert.equal(findNodes(dsTree, n => n.props?.['data-acp-status-dot'] !== undefined).length, 0, 'idle session shows clean icon without corner dot');
+  assert.equal(findNodes(dsTree, n => n.props?.['data-acp-status-spinner'] !== undefined).length, 0, 'idle session shows no spinner');
 
   const codexTree = hooks.render(Leading, { sessionId: 's-codex' }, 'lead-codex');
   assert.equal(findNodes(codexTree, n => n.type === 'path' && n.props?.fill === 'currentColor').length, 1);
   assert.equal(findNodes(codexTree, n => n.props?.['data-acp-status-dot'] !== undefined).length, 0);
+  assert.equal(findNodes(codexTree, n => n.props?.['data-acp-status-spinner'] !== undefined).length, 0);
 
   // Multiple Antigravity rows allocate distinct gradient IDs so hiding one row never breaks another's SVG fill.
   const agyTree1 = hooks.render(Leading, { sessionId: 's-agy' }, 'lead-agy-1');
@@ -702,6 +736,8 @@ test('bundled client renders authentic agent brand icons with bottom-right statu
   assert.equal(hooks.render(Hover, { sessionId: 's-archived' }, 'hover-archived'), null);
   const hoverClaude = hooks.render(Hover, { sessionId: 's-claude' }, 'hover-claude');
   assert.equal(findNodes(hoverClaude, n => n.props?.['data-acp-status-dot'] === 'children_running').length, 1);
+  assert.equal(findNodes(hoverClaude, n => n.props?.['data-acp-status-spinner'] === 'children_running').length, 1);
+  assert.equal(findNodes(hoverClaude, n => n.props?.className === 'oacp-spinner-arc').length, 1);
 
   // 2. Build a real DSH row DOM (`[role="treeitem"] > .slot + .trailing`) where DSH put premature `done` dot
   //    while A2A child is still running -> Bridge overrides `.slot` and portals Claude brand icon + BLUE corner dot!
@@ -730,6 +766,8 @@ test('bundled client renders authentic agent brand icons with bottom-right statu
   assert.strictEqual(portals[0].container, slotEl);
   assert.equal(findNodes(portals[0], n => n.props?.['data-acp-state'] === 'children_running').length, 1);
   assert.equal(findNodes(portals[0], n => n.props?.['data-acp-status-dot'] === 'children_running').length, 1);
+  assert.equal(findNodes(portals[0], n => n.props?.['data-acp-status-spinner'] === 'children_running').length, 1);
+  assert.equal(findNodes(portals[0], n => n.props?.className === 'oacp-row-status-spinner').length, 1);
 
   // 3. When main session starts running (`running: true`, no warning) -> Bridge drops override so DSH native loading spinner shows!
   sessionList.set({
@@ -743,6 +781,12 @@ test('bundled client renders authentic agent brand icons with bottom-right statu
   assert.equal(slotEl.getAttribute('data-oneagents-acp-override'), null, 'main running preserves DSH native loading spinner');
   assert.equal(findNodes(bridgeTree, n => n.__portal === true).length, 0);
 
+  // 3b. Hover card for a *running* main session uses the same DSH-style spinner (not a plain dot).
+  const hoverRunning = hooks.render(Hover, { sessionId: 's-claude' }, 'hover-running');
+  assert.equal(findNodes(hoverRunning, n => n.props?.['data-acp-status-spinner'] === 'running').length, 1);
+  assert.equal(findNodes(hoverRunning, n => n.props?.['data-acp-status-dot'] === 'running').length, 1);
+  assert.equal(findNodes(hoverRunning, n => n.props?.className === 'oacp-row-status-dot').length, 0, 'running hover uses spinner, not the pulsing dot');
+
   // 4. Native warning (`data-state="warning"`) arrives while main is running -> MutationObserver fires -> Bridge overrides with Claude brand icon + ORANGE corner dot!
   doneDot.setAttribute('data-state', 'warning');
   bridgeTree = hooks.render(Bridge, { sessionId: 's-claude' }, 'bridge');
@@ -751,6 +795,8 @@ test('bundled client renders authentic agent brand icons with bottom-right statu
   assert.equal(portals.length, 1);
   assert.equal(findNodes(portals[0], n => n.props?.['data-acp-state'] === 'warning').length, 1);
   assert.equal(findNodes(portals[0], n => n.props?.['data-acp-status-dot'] === 'warning').length, 1);
+  assert.equal(findNodes(portals[0], n => n.props?.className === 'oacp-row-status-dot').length, 1, 'warning keeps the plain orange dot');
+  assert.equal(findNodes(portals[0], n => n.props?.['data-acp-status-spinner'] !== undefined).length, 0, 'warning never uses the spinner');
 
   // 5. Archived row (empty `.slot` with neither native dot nor leading icon) -> Bridge stays completely dormant!
   const archRow = fakeDom.makeEl('div');
@@ -767,6 +813,30 @@ test('bundled client renders authentic agent brand icons with bottom-right statu
   assert.equal(archSlot.getAttribute('data-oneagents-acp-override'), null, 'archived row remains blank');
   assert.equal(findNodes(archTree, n => n.__portal === true).length, 0);
 
+  // 5b. Main stopped + all children done: a native `done` dot (non-running session) -> Bridge overrides with a GREEN completed dot (not a spinner).
+  const doneRow = fakeDom.makeEl('div');
+  doneRow.setAttribute('role', 'treeitem');
+  const doneSlot = fakeDom.makeEl('span');
+  const doneNativeDot = fakeDom.makeEl('span');
+  doneNativeDot.setAttribute('data-state', 'done');
+  doneSlot.append(doneNativeDot);
+  const doneTrailing = fakeDom.makeEl('span');
+  const doneAnchor = fakeDom.makeEl('span');
+  doneTrailing.append(doneAnchor);
+  doneRow.append(doneSlot, doneTrailing);
+  // s-codex has no A2A children and is not running -> native `done` resolves to `completed`.
+  let doneTree = hooks.render(Bridge, { sessionId: 's-codex' }, 'bridge-done');
+  findNodes(doneTree, n => n.props?.['data-oneagents-acp-bridge'] !== undefined)[0].props.ref(doneAnchor);
+  doneTree = hooks.render(Bridge, { sessionId: 's-codex' }, 'bridge-done');
+  doneTree = hooks.render(Bridge, { sessionId: 's-codex' }, 'bridge-done');
+  assert.equal(doneSlot.getAttribute('data-oneagents-acp-override'), '', 'completed outranks idle');
+  const donePortals = findNodes(doneTree, n => n.__portal === true);
+  assert.equal(donePortals.length, 1);
+  assert.equal(findNodes(donePortals[0], n => n.props?.['data-acp-state'] === 'completed').length, 1);
+  assert.equal(findNodes(donePortals[0], n => n.props?.['data-acp-status-dot'] === 'completed').length, 1);
+  assert.equal(findNodes(donePortals[0], n => n.props?.className === 'oacp-row-status-dot').length, 1, 'completed keeps the plain green dot');
+  assert.equal(findNodes(donePortals[0], n => n.props?.['data-acp-status-spinner'] !== undefined).length, 0, 'completed never uses the spinner');
+
   // 6. Clean teardown removes slots, override attributes, and observers.
   hooks.unmount();
   assert.equal(slotEl.getAttribute('data-oneagents-acp-override'), null);
@@ -774,4 +844,132 @@ test('bundled client renders authentic agent brand icons with bottom-right statu
   assert.equal(slots.has(`sidebar.session.row.leading:${ACP_ROW_LEADING_ID}`), false);
   assert.equal(slots.has(`sidebar.session.row.trailing:${ACP_ROW_BRIDGE_ID}`), false);
   assert.equal(slots.has(`sidebar.session.row.hover:${ACP_ROW_HOVER_ID}`), false);
+});
+
+test('ensureStyles refreshes a pre-existing <style> in place on HMR mount and dispose removes it idempotently', async () => {
+  // Simulates DSH plugin hot-reload: an OLD `<style id="oneagents-acp-sidebar-status-style">` (pre-upgrade,
+  // without the loading spinner) is already in <head> before the freshly built client applies.
+  const STYLE_ID = 'oneagents-acp-sidebar-status-style';
+  const bundlePath = new URL(process.env.ACP_CLIENT_BUNDLE ?? '../dist/client.js', import.meta.url);
+  const hooks = hookRenderer();
+  const fakeDom = createFakeDom();
+
+  const oldStyle = fakeDom.makeEl('style');
+  oldStyle.id = STYLE_ID;
+  oldStyle.textContent = '/* pre-upgrade styles: no spinner */ .oacp-row-icon svg { width: 14px; height: 14px; }';
+  fakeDom.document.head.append(oldStyle);
+  assert.equal(fakeDom.document.getElementById(STYLE_ID), oldStyle, 'old style is seeded into the fake head');
+
+  const cleanups = [];
+  const workspaceCleanups = [];
+  let capturingWorkspace = false;
+  const slots = new Map();
+  let client;
+  const sandbox = {
+    console,
+    URL,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    AbortController,
+    document: fakeDom.document,
+    MutationObserver: fakeDom.MutationObserver,
+    window: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      innerWidth: 1280,
+      innerHeight: 800,
+      __ModuleLoader__: {
+        load(mod) {
+          client = mod.factory(id => {
+            if (id === 'react') {
+              return {
+                createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+                useState: hooks.hooks.useState,
+                useEffect: hooks.hooks.useEffect,
+                useLayoutEffect: hooks.hooks.useLayoutEffect,
+                useRef: hooks.hooks.useRef,
+                useSyncExternalStore: (sub, snap) => hooks.hooks.useSyncExternalStore(sub, snap),
+              };
+            }
+            if (id === 'react-dom') {
+              return { createPortal: (node, container) => ({ __portal: true, node, container }) };
+            }
+            throw new Error(`Unexpected require: ${id}`);
+          });
+        },
+      },
+    },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    fetch: async url => {
+      const path = String(url);
+      if (path === '/workbench/ui/api/session') return { ok: true, status: 200, json: async () => ({ authenticated: true }) };
+      if (path === '/workbench/ui/api/approvals') return { ok: true, status: 200, json: async () => ({ counts: { total: 0 } }) };
+      if (path === '/workbench/ui/api/dsh/sessions') return { ok: true, status: 200, json: async () => ({ available: false, reason: 'headless_runtime', sessionIds: [], runningSessionIds: [] }) };
+      if (path.startsWith('/workbench/ui/api/tasks')) return { ok: true, status: 200, json: async () => ({ total: 0, items: [] }) };
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  };
+  runInNewContext(readFileSync(bundlePath, 'utf8'), sandbox, { filename: 'dist/client.js' });
+
+  const sessionList = createSnapshotStore({ ids: [], byId: {}, projectionsBySession: {} });
+  const ctx = {
+    effect: fn => {
+      const dispose = fn();
+      if (typeof dispose === 'function') {
+        cleanups.push(dispose);
+        if (capturingWorkspace) workspaceCleanups.push(dispose);
+      }
+    },
+    on: () => () => {},
+    inject: (_deps, fn) => {
+      capturingWorkspace = true;
+      try { return fn(ctx); } finally { capturingWorkspace = false; }
+    },
+    locale: { register: () => () => {}, bind: () => key => key },
+    slots: {
+      entries: name => (name === 'conversation.chat.node'
+        ? [{ options: { key: 'assistant-step', priority: 0 }, locale: 'conversation', inject: () => ({ hooks: { presentation: {} } }), component: () => null }]
+        : []),
+      inject: (_key, setup) => { const c = setup(); if (typeof c === 'function') cleanups.push(c); return c ?? (() => {}); },
+      register: (options, component) => {
+        const key = options.key ?? options.id ?? options.name;
+        slots.set(`${options.name}:${key}`, { options, component });
+        return () => slots.delete(`${options.name}:${key}`);
+      },
+    },
+    conversation: { blocks: { set: () => {} } },
+    sessions: { list: sessionList, binding: () => undefined, subagentAddress: () => undefined },
+    remote: { $on: () => () => {}, session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }), selectModel: async () => ({ ok: true }) } },
+    commandUi: { register: () => () => {} },
+    uiWorkspace: { openSession: () => {} },
+    layout: { selectPanel: () => {} },
+  };
+
+  client.apply(ctx);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  // The pre-existing <style> node must be refreshed IN PLACE, never duplicated, and must now carry the
+  // new loading-spinner rules so HMR applies the upgrade immediately without a manual page reload.
+  const statusStyles = fakeDom.document.head.children.filter(el => el.id === STYLE_ID || el.getAttribute?.('id') === STYLE_ID);
+  assert.equal(statusStyles.length, 1, 'reuses the existing style node instead of appending a duplicate');
+  assert.strictEqual(statusStyles[0], oldStyle, 'updates the exact pre-existing <style> node');
+  assert.match(oldStyle.textContent, /\.oacp-row-status-spinner/);
+  assert.match(oldStyle.textContent, /oacp-spinner-spin/);
+  assert.match(oldStyle.textContent, /oacp-spinner-dash/);
+  assert.match(oldStyle.textContent, /prefers-reduced-motion:\s*reduce/);
+  assert.doesNotMatch(oldStyle.textContent, /pre-upgrade/, 'stale pre-upgrade CSS is fully replaced');
+
+  // `mountAcpSidebarStatus` registers its disposer via `ctx.effect(() => disposeSidebarStatus)` inside
+  // `ctx.inject(...)`; it is the last workspace-scoped effect, so we can drive it directly here.
+  const disposeSidebarStatus = workspaceCleanups[workspaceCleanups.length - 1];
+  assert.equal(typeof disposeSidebarStatus, 'function', 'sidebar status disposer was registered');
+
+  disposeSidebarStatus();
+  assert.equal(fakeDom.document.getElementById(STYLE_ID), null, 'style removed once the last mount is disposed');
+  // Idempotent: a duplicate dispose() must be a safe no-op (no throw, no style resurrection).
+  disposeSidebarStatus();
+  assert.equal(fakeDom.document.getElementById(STYLE_ID), null, 'duplicate dispose stays a no-op');
 });
