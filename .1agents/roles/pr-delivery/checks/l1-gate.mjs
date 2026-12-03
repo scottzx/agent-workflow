@@ -655,6 +655,13 @@ async function checkRoleSource(dir) {
   }
   const skills = Array.isArray(profile.skills) ? profile.skills : [];
   const failures = [];
+  // Workflows are first-class assets under `.1agents/workflows/<workflowId>.json`. A residual
+  // `<roleDir>/workflow.json` (file or symlink) is refused instead of being read, so a half-migrated
+  // role package can never pass L1 while the runtime silently ignores its workflow.
+  const legacyWorkflow = await lstat(join(dir, 'workflow.json')).catch(() => undefined);
+  if (legacyWorkflow) {
+    failures.push(`workflow.json must not exist in a role directory; move it to .1agents/workflows/<workflowId>.json (the per-role path is no longer read)`);
+  }
   for (const skill of skills) {
     const name = skill?.name;
     if (typeof name !== 'string') {

@@ -190,20 +190,20 @@ test('GET /workbench/roles/:roleId/rsi reads the role directory and rejects path
   const role = join(f.project, '.1agents', 'roles', 'demo-role');
   await mkdir(join(role, 'cases'), { recursive: true });
   await mkdir(join(f.project, '.1agents', 'runtime', 'demo-role'), { recursive: true });
-  await writeFile(join(role, 'profile.json'), JSON.stringify({ id: 'demo-role' }));
+  await writeFile(join(role, 'profile.json'), JSON.stringify({ id: 'demo-role', defaultWorkflowId: 'demo-workflow' }));
   await writeFile(join(role, 'checklist.json'), JSON.stringify({ items: [{ id: 'S1', kind: 'self', locked: true, severity: 'must', rule: '核对标题' }] }));
-  await writeFile(join(role, 'workflow.json'), JSON.stringify({ nodes: [{ id: 'produce', type: 'executor_turn' }], policies: { trial: { maxProgramBounces: 1 }, formal: { maxProgramBounces: 2 } } }));
   await writeFile(join(f.project, '.1agents', 'runtime', 'demo-role', 'calibration.json'), JSON.stringify({
     schemaVersion: 1, roleId: 'demo-role', role: { dirty: true }, checksDigest: digest, calibratedAt: '2026-11-25T00:00:00.000Z',
     positiveSamples: 1, negativeSamples: 0, falsePositives: [], caughtHistoricalIssues: [], passed: true,
   }));
   const ok = await f.request('/workbench/roles/demo-role/rsi');
   assert.equal(ok.status, 200);
-  const body = await ok.json() as { roleId: string; checklist: { items: { id: string; locked: boolean }[] }; workflow: { nodes: { id: string }[] }; calibration: { passed: boolean; calibratedAt: string } | null; version: { dirty: boolean }; gate: { ready?: boolean; error?: string } };
+  const body = await ok.json() as { roleId: string; checklist: { items: { id: string; locked: boolean }[] }; defaultWorkflowId: string | null; calibration: { passed: boolean; calibratedAt: string } | null; version: { dirty: boolean }; gate: { ready?: boolean; error?: string } };
   assert.equal(body.roleId, 'demo-role');
   assert.equal(body.checklist.items[0]?.id, 'S1');
   assert.equal(body.checklist.items[0]?.locked, true);
-  assert.equal(body.workflow.nodes[0]?.id, 'produce');
+  assert.equal(body.defaultWorkflowId, 'demo-workflow');
+  assert.equal('workflow' in body, false, 'the role projection no longer carries a workflow');
   assert.equal(body.calibration?.passed, true);
   assert.equal(body.calibration?.calibratedAt, '2026-11-25T00:00:00.000Z');
   assert.equal(body.version.dirty, true);

@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 2,
+  "id": "pr-delivery",
+  "version": "1.0.0",
+  "name": "PR 三绿交付",
+  "description": "在隔离 worktree 内实现并跑通 L1 机检，再开 Draft PR 交异模型只读 CR，最后由人做合并验收。前三道门禁依次是 L1 机检、异模型 CR 与人工合并验收；Worker 不 push、不开 PR、不改授权范围外的文件。",
+  "sessions": {
+    "executor": {
+      "roleId": "pr-delivery",
+      "routingProfile": "worker"
+    },
+    "checker": {
+      "roleId": "pr-delivery",
+      "routingProfile": "reviewer",
+      "blind": true
+    }
+  },
+  "steps": [
+    {
+      "id": "implement_and_l1",
+      "title": "隔离实现并跑通 L1 机检",
+      "submitMode": "ticket_submit",
+      "gates": {
+        "script": { "checks": ["l1_deterministic"], "maxBounces": 2 },
+        "checklist": { "checklistRefs": ["l1_deterministic", "aoci_block_immutable", "evals_immutable"], "maxRevisions": 2 },
+        "humanGate": false
+      }
+    },
+    {
+      "id": "draft_pr_and_cr",
+      "title": "开 Draft PR 并交异模型只读 CR",
+      "dependsOn": ["implement_and_l1"],
+      "submitMode": "turn_end",
+      "injectArtifactsFrom": ["implement_and_l1"],
+      "gates": {
+        "checklist": { "checklistRefs": ["cross_model_cr", "ci_status"], "maxRevisions": 2 },
+        "rubric": { "dimensions": ["correctness", "scope_discipline", "test_evidence"], "enforcement": "block", "threshold": 0.8, "maxBounces": 2 },
+        "humanGate": false
+      }
+    },
+    {
+      "id": "human_merge",
+      "title": "人工合并验收",
+      "dependsOn": ["draft_pr_and_cr"],
+      "submitMode": "turn_end",
+      "injectArtifactsFrom": ["draft_pr_and_cr"],
+      "gates": {
+        "humanGate": true
+      }
+    }
+  ]
+}

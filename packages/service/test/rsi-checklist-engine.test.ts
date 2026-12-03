@@ -7,7 +7,7 @@ import { markSelfCheck, openTicket, submitTicket } from '../src/execution/ticket
 import {
   effectiveEnforcement, loadChecklist, parseChecklist, renderExecutorChecklistPrompt, renderQaChecklistPrompt, toTicketSelfChecks,
 } from '../src/rsi/checklist.js';
-import { expandCheckRefs, firstRoundSubmitGate, loadWorkflow, runRoundDag, workflowSchema, type WorkflowNode } from '../src/rsi/engine.js';
+import { defaultOutlineWorkflow, expandCheckRefs, firstRoundSubmitGate, runRoundDag, workflowSchema, type WorkflowNode } from '../src/rsi/engine.js';
 import { worktreeConfigSchema } from '../src/rsi/worktree.js';
 
 const ROLE = resolve(import.meta.dirname, '../../../.1agents/roles/product-intro-outline');
@@ -58,7 +58,8 @@ test('v1 checklists normalize into the v2 model and v2 files parse as themselves
   assert.equal(current.items.find(item => item.id === 'A1')?.kind, 'self_and_qa');
   assert.equal(current.items.find(item => item.id === 'P1')?.kind, 'program');
   assert.ok(current.items.find(item => item.id === 'P9')?.nonGoals?.length);
-  const loaded = await loadWorkflow(ROLE);
+  // A role no longer carries a workflow: the outline run drives the built-in check graph.
+  const loaded = defaultOutlineWorkflow();
   assert.equal(loaded.nodes.find(node => node.id === 'produce')?.requireTicketSubmit, false);
   assert.deepEqual(loaded.nodes.map(node => node.id), ['produce', 'check_schema', 'check_rules', 'check_digest', 'l1_crosscheck', 'qa_review', 'l2_crosscheck']);
   assert.deepEqual(expandCheckRefs(['P1', 'P2..P15'], current.items.map(item => item.id)), ['P1', ...Array.from({ length: 14 }, (_, index) => `P${index + 2}`)]);

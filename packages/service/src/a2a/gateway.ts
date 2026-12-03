@@ -56,6 +56,9 @@ import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWor
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
+import {
+  discoverWorkflowRoots, listWorkflows, readWorkflow, readWorkflowSource, WorkflowError, WorkflowVersionStore, inlineWorkflowDigest,
+} from '../execution/workflows.js';
 import { AgentRegistry, AgentRegistryError, readDevelopment, type DevelopmentAdmission } from '../execution/agent-registry.js';
 import { agentNamePattern, listAgentFiles } from '../execution/agent-files.js';
 import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverable, advancePptDelivery, pptDeliveryInputSchema, pptDeliveryPolicySchema, pptDeliveryRecoveryInputSchema,
@@ -217,6 +220,12 @@ const sessionMessageSendSchema = z.object({
   /** Optional L0 `MessageCorrelation` tags carried to the DSH host envelope; unknown keys are rejected. */
   correlation: messageCorrelationSchema.optional(),
 }).strict();
+const workflowListSchema = z.object({ originSessionId: string.optional(), projectRoot: string.optional() }).strict();
+const workflowGetSchema = z.object({ originSessionId: string.optional(), projectRoot: string.optional(), workflowId: string }).strict();
+/** Promote needs only the evidence line: the workflow bytes are read from disk and anchored by digest. */
+const workflowPromoteSchema = z.object({ evidence: z.string().trim().max(2000).optional() }).strict();
+/** Rollback moves the formal pointer to a stored snapshot; the reason is mandatory audit text. */
+const workflowRollbackSchema = z.object({ targetDigest: z.string().regex(/^[a-f0-9]{64}$/), reason: z.string().trim().min(1).max(2000) }).strict();
 const executionSubmitSchema = z.object({ ...originFields, targetId: string, input: z.record(z.string(), z.unknown()),
   clientRequestId: string.optional(), title: string.optional(), parentJobRef: z.object({ sourceId: string, jobId: string }).strict().optional(),
   parentAttemptId: string.optional(), purpose: string.optional(), resultRevision: string.optional(), caseId: string.optional(),
@@ -331,6 +340,23 @@ function takeStepWorkflowInput(input: Record<string, unknown>): {
   return { rest, workflow: stepWorkflow, ...(runtime ? { runtime } : {}) };
 }
 
+/**
+ * Split a first-class workflow reference (`workflowId`, optional `workflowDigest`) out of `input.input`.
+ * Like the step workflow, it is a gateway-side instruction: the resolved workflow body is frozen into
+ * the ledger and never forwarded to the remote executor.
+ */
+function takeWorkflowIdInput(input: Record<string, unknown>): { rest: Record<string, unknown>; workflowId?: string; workflowDigest?: string } {
+  const workflowId = input.workflowId;
+  const workflowDigest = input.workflowDigest;
+  if (workflowId === undefined && workflowDigest === undefined) return { rest: input };
+  if (workflowId !== undefined && (typeof workflowId !== 'string' || !workflowId.trim())) throw new Error('input.workflowId must be a nonempty string');
+  if (workflowDigest !== undefined && (typeof workflowDigest !== 'string' || !/^[a-f0-9]{64}$/.test(workflowDigest))) {
+    throw new Error('input.workflowDigest must be a SHA-256 hex digest');
+  }
+  const { workflowId: _id, workflowDigest: _digest, ...rest } = input;
+  return { rest, ...(typeof workflowId === 'string' ? { workflowId } : {}), ...(typeof workflowDigest === 'string' ? { workflowDigest } : {}) };
+}
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -341,6 +367,10 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
   execution_list: { description: '按来源范围、目标与状态分页列出统一任务。', parameters: z.toJSONSchema(executionListSchema) },
   execution_events: { description: '读取本来源范围内持久任务事件，不派单。', parameters: z.toJSONSchema(executionEventsSchema) },
+  workflow_list: { description: '列出一等资产工作流（.1agents/workflows/<workflowId>.json）：摘要、关键控制节点统计、版本生命周期状态与关联任务数。只读，不派单、不改文件。', parameters: z.toJSONSchema(workflowListSchema),
+    returns: { type: 'object', additionalProperties: true, properties: {}, description: 'workflows / errors / roots' } },
+  workflow_get: { description: '按 workflowId 读取单个一等工作流的完整定义、摘要、版本历史与关联的近期任务。只读；不存在返回 404。', parameters: z.toJSONSchema(workflowGetSchema),
+    returns: { type: 'object', additionalProperties: true, properties: {}, description: 'workflow / relatedJobs' } },
   step_decide: { description: '多步任务：对处于 awaiting_approval 的步骤做人工裁决（approve 批准并推进 / request_changes 退修并局部打回 / cancel 中止）。RPC 不可自称 person：人必须在工作台页面（decideWorkbenchStep）裁决；教练经 /invoke 只能以 coach 身份记录。持久决策返回前落盘。', parameters: z.toJSONSchema(stepDecideSchema), returns: STEP_RETURNS.step_decide },
   step_recover: { description: '多步任务：对 blocked 步骤做三种恢复动作之一（retry 原会话重试 / reset_session 仅重置断连的那条伴生会话 / takeover_pass 人工接管放行）。RPC 不可自称 person；人经工作台页面（recoverWorkbenchStep）执行。', parameters: z.toJSONSchema(stepRecoverSchema, { io: 'input' }), returns: STEP_RETURNS.step_recover },
   step_rollback: { description: '多步任务：回退到指定步骤并重锁后续步骤。回退仅限认证工作台页面（rollbackWorkbenchStep）以 person 身份执行；/invoke 一律 fail-closed 拒绝。', parameters: z.toJSONSchema(stepRollbackSchema), returns: STEP_RETURNS.step_rollback },
@@ -523,6 +553,8 @@ export class RemoteAgentGateway {
   private closeFailures = 0;
   private reconciling?: Promise<void>;
   private workbenchQueue: Promise<void> = Promise.resolve();
+  /** Immutable, digest-anchored workflow version history; the formal pointer is a person's decision only. */
+  private readonly workflowVersions: WorkflowVersionStore;
   private readonly timer: NodeJS.Timeout;
   private closed = false;
   /** Coalesced-write bookkeeping: `dirty` means an atomic write is pending; the timer batches saves. */
@@ -545,6 +577,7 @@ export class RemoteAgentGateway {
     this.archiveFile = path.join(this.config.stateDirectory, 'gateway-archive.json');
     this.archivedRequestsFile = path.join(this.config.stateDirectory, 'gateway-archived-requests.json');
     this.snapshots = new SnapshotStore(path.join(this.config.stateDirectory, 'handoff-snapshots'));
+    this.workflowVersions = WorkflowVersionStore.forStateDirectory(this.config.stateDirectory);
     // Resolve the effective backend: an explicit config value wins; otherwise an A2A_GATEWAY_STORAGE
     // environment override may select 'json' | 'sqlite'. The default (no explicit value, no env) is 'sqlite'.
     const explicitBackend = (input as { storageBackend?: unknown }).storageBackend;
@@ -1064,8 +1097,18 @@ export class RemoteAgentGateway {
     const lifecycleInput = takeLifecycleModeInput(input.input);
     input = { ...input, input: lifecycleInput.rest };
     // Pull a v2 step workflow out of the forwarded input: only its Step-1 prompt is ever dispatched.
-    const stepExtract = takeStepWorkflowInput(input.input);
+    let stepExtract = takeStepWorkflowInput(input.input);
     input = { ...input, input: stepExtract.rest };
+    // A first-class workflow reference is a third, mutually exclusive way to seed the step list.
+    // Reject the conflicting shapes BEFORE `ledger.prepare` so a bad request leaves zero orphan attempts.
+    const workflowInput = takeWorkflowIdInput(input.input);
+    input = { ...input, input: workflowInput.rest };
+    if (workflowInput.workflowId !== undefined && options.jobId) {
+      throw new Error('input.workflowId is only accepted on execution_submit, not on execution_continue');
+    }
+    if (workflowInput.workflowId !== undefined && stepExtract.workflow !== undefined) {
+      throw new Error('input.workflowId and input.stepWorkflow are mutually exclusive; pass exactly one');
+    }
     if (input.handoffId) {
       const handoff = this.ledger.findHandoff(input.originSessionId, input.handoffId);
       if (!handoff || handoff.status === 'rejected' || handoff.status === 'proposed') throw new Error('Handoff must be accepted before it opens a job');
@@ -1097,10 +1140,13 @@ export class RemoteAgentGateway {
     // The lifecycle mode AND the step workflow/runtime are part of what the caller asked for, even though
     // they are never dispatched: two requests that differ only by tier — or by stepWorkflow — must not look
     // like one idempotent request. Re-add the stripped fields so replay/prepare see a digest over them.
-    const hadStepInput = stepExtract.workflow !== undefined || stepExtract.runtime !== undefined;
+    const hadStepInput = stepExtract.workflow !== undefined || stepExtract.runtime !== undefined
+      || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined;
     const stepDigestFields = {
       ...(stepExtract.workflow !== undefined ? { stepWorkflow: stepExtract.workflow } : {}),
       ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
+      ...(workflowInput.workflowId !== undefined ? { workflowId: workflowInput.workflowId } : {}),
+      ...(workflowInput.workflowDigest !== undefined ? { workflowDigest: workflowInput.workflowDigest } : {}),
     };
     const requestDigestInput = options.requestDigestInput
       ?? (hadStepInput
@@ -1116,6 +1162,19 @@ export class RemoteAgentGateway {
     // Validate + build the Step-1 progressive-disclosure prompt BEFORE `ledger.prepare`, so an invalid
     // workflow (cycle / fan-out / `..` promptTemplate escape / missing template) fails closed with 0 orphans.
     let stepPlan: ReturnType<typeof prepareStepWorkflow> | undefined;
+    let workflowRef: { workflowId?: string; version?: string; digest: string; source: 'file' | 'inline' } | undefined;
+    if (workflowInput.workflowId !== undefined && !options.jobId) {
+      // Resolve the asset from the caller's working directory first, then the configured project, so a
+      // worktree task reads the workflow of the repository it is actually running in.
+      const roots = this.workflowRoots([resolved.cwd]);
+      const record = await readWorkflow(roots, workflowInput.workflowId, this.workflowVersions);
+      if (workflowInput.workflowDigest !== undefined && workflowInput.workflowDigest !== record.digest) {
+        throw new Error(`input.workflowDigest does not match ${record.relativePath} (expected ${record.digest}, got ${workflowInput.workflowDigest})`);
+      }
+      // The parsed snapshot is what the job freezes; later edits to the file cannot reach this job.
+      stepExtract = { ...stepExtract, workflow: record.workflow };
+      workflowRef = { workflowId: record.workflowId, ...(record.version ? { version: record.version } : {}), digest: record.digest, source: 'file' };
+    }
     if (stepExtract.workflow !== undefined && !options.jobId) {
       const explicitRoleId = typeof input.input.roleId === 'string' ? input.input.roleId : undefined;
       const roleId = resolved.target.binding.roleId ?? explicitRoleId;
@@ -1128,6 +1187,17 @@ export class RemoteAgentGateway {
         basePrompt: stepExtract.runtime?.basePrompt ?? (typeof input.input.prompt === 'string' ? input.input.prompt : ''),
         ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
       });
+      // An inline workflow still gets a frozen provenance digest over its canonical JSON, so a task can
+      // always be traced back to the exact declaration it ran — file or inline.
+      if (!workflowRef) {
+        const declared = stepPlan.workflow;
+        workflowRef = {
+          ...(declared.id ? { workflowId: declared.id } : {}),
+          ...(declared.version ? { version: declared.version } : {}),
+          digest: inlineWorkflowDigest(declared),
+          source: 'inline',
+        };
+      }
       // Only the Step-1 prompt reaches the remote executor; the workflow body / later steps stay here.
       resolved.input.prompt = stepPlan.step1Prompt;
     } else if (stepExtract.workflow !== undefined && options.jobId) {
@@ -1296,7 +1366,7 @@ export class RemoteAgentGateway {
     }
     const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
     const prepared = this.ledger.prepare({ ...input, ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
-      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1 } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
+      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: prepared.job.jobId, caseId: prepared.job.caseId ?? input.caseId });
@@ -3112,6 +3182,14 @@ export class RemoteAgentGateway {
       return this.targets.invoke(method, params);
     }
     if (method === 'execution_submit') return this.submitExecution(executionSubmitSchema.parse(params));
+    if (method === 'workflow_list') {
+      const parsed = workflowListSchema.parse(params);
+      return this.workbenchWorkflowList([parsed.projectRoot]);
+    }
+    if (method === 'workflow_get') {
+      const parsed = workflowGetSchema.parse(params);
+      return this.workbenchWorkflow(parsed.workflowId, [parsed.projectRoot]);
+    }
     if (method === 'case_open') {
       const { notifySessions, ...input } = caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict().parse(params);
       // This channel is an agent's. It may not write that a person opened the case.
@@ -3129,6 +3207,10 @@ export class RemoteAgentGateway {
     }
     if (method === 'execution_continue') {
       const input = executionContinueSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
+      // A workflow is frozen when a job is created; a continue round can never re-seed it.
+      if (input.input.workflowId !== undefined || input.input.workflowDigest !== undefined) {
+        throw new Error('input.workflowId is only accepted on execution_submit, not on execution_continue');
+      }
       const continueInput = { ...input.input, ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}) };
       const replay = this.ledger.replay({ originSessionId: input.originSessionId, jobId: job.jobId,
         operation: 'continue', title: job.title, targetSnapshot: { targetId: job.targetId },
@@ -3731,7 +3813,71 @@ export class RemoteAgentGateway {
   }
   /** The four gates a person still has to clear. `summary` drops the rows and keeps the counts. */
   workbenchApprovals() { return projectApprovals(this.workbenchSource()); }
-  /** Checklist, workflow, gate and calibration for one role directory. The role id cannot leave `.1agents/roles`. */
+  /**
+   * Project roots that may hold `.1agents/workflows`. The caller's own working directory wins (a task in
+   * an isolated worktree reads that worktree's workflow), then the configured project root, and the
+   * remaining roots are discovered by walking up from the state directory and the process cwd.
+   */
+  private workflowRoots(extra: (string | undefined)[] = []): string[] {
+    const explicit = [...extra, this.config.workbench?.projectRoot]
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    const seeds = [...explicit, this.config.stateDirectory, process.cwd()];
+    // A project may hold `.1agents/workflows` without `.1agents/roles`, so both discovery rules run.
+    const discovered = [...discoverProjectRoots(seeds), ...discoverWorkflowRoots(seeds)];
+    return [...new Set([...explicit, ...discovered])];
+  }
+  /** Jobs seeded from a workflow (all of them when no id is named), newest first. */
+  private workflowJobs(workflowId?: string) {
+    const jobs = Object.values(this.ledger.readonlyState().jobs)
+      .filter(job => job.workflowRef && (workflowId === undefined || job.workflowRef.workflowId === workflowId));
+    return jobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+  private static workflowJobView(job: LedgerJob) {
+    return { jobId: job.jobId, title: job.title ?? null, executionStatus: job.executionStatus, updatedAt: job.updatedAt,
+      workflowRef: job.workflowRef ?? null, currentStepId: job.currentStepId ?? null };
+  }
+  /** All discovered first-class workflows with their summary, lifecycle and job count. Read-only. */
+  async workbenchWorkflowList(seeds: (string | undefined)[] = []) {
+    const roots = this.workflowRoots(seeds);
+    const { workflows, errors } = await listWorkflows(roots, this.workflowVersions);
+    return {
+      roots,
+      workflows: workflows.map(record => ({ ...record, jobCount: this.workflowJobs(record.workflowId).length })),
+      errors,
+    };
+  }
+  /** One first-class workflow: full definition, lifecycle history and its most recent jobs. Read-only. */
+  async workbenchWorkflow(workflowId: string, seeds: (string | undefined)[] = []) {
+    const roots = this.workflowRoots(seeds);
+    const record = await readWorkflow(roots, workflowId, this.workflowVersions);
+    const jobs = this.workflowJobs(workflowId);
+    return { workflow: { ...record, jobCount: jobs.length }, relatedJobs: jobs.slice(0, 20).map(job => RemoteAgentGateway.workflowJobView(job)) };
+  }
+  /**
+   * A person publishes the current file bytes as `formal`. The store refuses every non-person actor,
+   * and the gateway only calls it from the page/relay channels — never from `/invoke`.
+   */
+  async promoteWorkbenchWorkflow(workflowId: string, input: unknown, via: 'page' | 'relay') {
+    const parsed = workflowPromoteSchema.parse(input);
+    const roots = this.workflowRoots();
+    const source = await readWorkflowSource(roots, workflowId, this.workflowVersions);
+    await this.workflowVersions.promoteFormal(source, {
+      decidedBy: { kind: 'person', id: this.config.workbench!.reviewerId, via },
+      ...(parsed.evidence ? { evidence: parsed.evidence } : {}),
+    });
+    return this.workbenchWorkflow(workflowId);
+  }
+  /** A person rolls the formal pointer back to an already-stored snapshot; disk bytes stay untouched. */
+  async rollbackWorkbenchWorkflow(workflowId: string, input: unknown, via: 'page' | 'relay') {
+    const parsed = workflowRollbackSchema.parse(input);
+    await this.workflowVersions.rollbackFormal(workflowId, {
+      targetDigest: parsed.targetDigest,
+      decidedBy: { kind: 'person', id: this.config.workbench!.reviewerId, via },
+      reason: parsed.reason,
+    });
+    return this.workbenchWorkflow(workflowId);
+  }
+  /** Checklist, default workflow hint, gate and calibration for one role directory. The role id cannot leave `.1agents/roles`. */
   workbenchRoleRsi(roleId: string) {
     const root = this.config.workbench?.projectRoot;
     const roots = root ? [root] : discoverProjectRoots([this.config.stateDirectory, process.cwd()]);
@@ -4433,7 +4579,14 @@ function authenticated(req: IncomingMessage, token: string): boolean {
 /** Publishing, review decisions and handoff decisions are a person's acts, made on the workbench page. */
 const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench\/tasks\/[^/]+\/reviews\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/continue$/, /^\/workbench\/tasks\/[^/]+\/acceptance$/,
   /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
-  /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/];
+  /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/,
+  /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/];
+/** A workflow read/decision failure keeps its status (400/403/404/409); anything else stays a 500. */
+function workflowErrorReply(res: ServerResponse, error: unknown): void {
+  if (error instanceof WorkflowError) return void json(res, error.status, { error: 'workflow_error', message: error.message });
+  if (error instanceof z.ZodError) return void json(res, 400, { error: 'Invalid workbench parameters' });
+  throw error;
+}
 function relayedFromPage(req: IncomingMessage, secret: string | undefined): boolean {
   if (!secret) return false;
   const expected = Buffer.from(secret), supplied = Buffer.from(String(req.headers['x-workbench-page-relay'] ?? ''));
@@ -4628,6 +4781,30 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             if (error instanceof RoleRsiError) return json(res, error.status, { error: error.status === 400 ? 'invalid_role' : 'not_found', message: error.message });
             throw error;
           }
+        }
+        if (pathname === '/workbench/workflows') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+          try { return reply(200, await gateway.workbenchWorkflowList()); }
+          catch (error) { return workflowErrorReply(res, error); }
+        }
+        const workflowRoute = /^\/workbench\/workflows\/([^/]+)(.*)$/.exec(pathname);
+        if (workflowRoute) {
+          let workflowId: string;
+          try { workflowId = decodeURIComponent(workflowRoute[1]!); }
+          catch { return json(res, 400, { error: 'invalid_workflow_id' }); }
+          const rest = workflowRoute[2] ?? '';
+          try {
+            if (rest === '' && req.method === 'GET') {
+              if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+              return reply(200, await gateway.workbenchWorkflow(workflowId));
+            }
+            // PAGE_ONLY_ROUTES has already admitted only the page or a relayed page request here.
+            const writer = page ? 'page' as const : 'relay' as const;
+            if (rest === '/versions/promote' && req.method === 'POST') return reply(200, await gateway.promoteWorkbenchWorkflow(workflowId, await body(req), writer));
+            if (rest === '/versions/rollback' && req.method === 'POST') return reply(200, await gateway.rollbackWorkbenchWorkflow(workflowId, await body(req), writer));
+            return json(res, 404, { error: 'No workbench route' });
+          } catch (error) { return workflowErrorReply(res, error); }
         }
         if (pathname === '/workbench/cases') {
           if (req.method === 'GET') {

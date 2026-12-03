@@ -17,7 +17,8 @@ import {
 } from '../src/execution/step-orchestration.js';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import { projectDelegationMirror } from '../src/execution/delegation-mirror.js';
-import { anyWorkflowSchema, loadAnyWorkflow, loadWorkflow, stepWorkflowSchema } from '../src/rsi/engine.js';
+import { anyWorkflowSchema, stepWorkflowSchema } from '../src/rsi/engine.js';
+import { readWorkflow } from '../src/execution/workflows.js';
 import {
   applyChecks,
   applyReview,
@@ -431,17 +432,15 @@ test('workflow v2 rejects an unknown dependency, non-linear chain, cycle, fan-ou
   ])), /Duplicate step id: a/);
 });
 
-test('the real pr-delivery workflow.json stays a valid v1 workflow through both loaders', async () => {
-  const v1 = await loadWorkflow(roleDir);
-  assert.equal(v1.schemaVersion, 1);
-  assert.deepEqual(v1.nodes.map(node => node.id), ['learnings_lookup', 'implement', 'l1_gate', 'draft_pr', 'cross_model_cr', 'rubric_observe', 'ready_for_human']);
-
-  const anyLoaded = await loadAnyWorkflow(roleDir);
-  assert.equal(anyLoaded.schemaVersion, 1);
-  assert.ok('nodes' in anyLoaded);
-
-  const raw = JSON.parse(await readFile(join(roleDir, 'workflow.json'), 'utf8'));
-  assert.equal(anyWorkflowSchema.parse(raw).schemaVersion, 1);
+test('the real pr-delivery workflow is a first-class v2 asset and no role carries workflow.json', async () => {
+  const record = await readWorkflow([resolve(import.meta.dirname, '../../..')], 'pr-delivery');
+  assert.equal(record.relativePath, '.1agents/workflows/pr-delivery.json');
+  assert.equal(record.workflow.schemaVersion, 2);
+  // `stepWorkflowSchema` (not the v1 branch of the union) is the only accepted first-class shape.
+  assert.equal(stepWorkflowSchema.parse(record.workflow).schemaVersion, 2);
+  assert.throws(() => anyWorkflowSchema.parse({ schemaVersion: 1, entry: 'produce', nodes: [] }), /./,
+    'a v1 micro-DAG is not a first-class workflow asset');
+  await assert.rejects(readFile(join(roleDir, 'workflow.json'), 'utf8'), /ENOENT/);
 });
 
 // ---------------------------------------------------------------------------------------------

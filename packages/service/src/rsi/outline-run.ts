@@ -17,7 +17,7 @@ import { z } from 'zod';
 import { checkResultSchema, pendingItems, qualityReviewSchema, type QualityReview, type CheckResult, type Ticket, unsettledMust } from '../execution/ticket.js';
 import { computeChecksDigest, computeRoleDigest, loadCalibration } from './calibrate.js';
 import { effectiveEnforcement, loadChecklist, renderExecutorChecklistPrompt, renderQaChecklistPrompt, toTicketSelfChecks } from './checklist.js';
-import { firstRoundSubmitGate, loadWorkflow, runRoundDag } from './engine.js';
+import { defaultOutlineWorkflow, firstRoundSubmitGate, runRoundDag } from './engine.js';
 
 const caseSchema = z.object({
   schemaVersion: z.literal(1), id: z.string().min(1), kind: z.enum(['original', 'variant']), locked: z.boolean(),
@@ -345,7 +345,10 @@ export async function runOutlineCase(options: OutlineRunOptions): Promise<Outlin
   if (phase === 'test' && role.dirty) throw new Error('A test run needs the role directory committed with no local changes');
   if (phase === 'test' && !options.qa) throw new Error('A test run needs the QA review');
   const checklist = await loadChecklist(roleDirectory);
-  const workflow = await loadWorkflow(roleDirectory);
+  // The outline run always drives the built-in check graph. A role directory no longer carries a
+  // workflow: first-class workflows live in `.1agents/workflows/<workflowId>.json` and are dispatched
+  // through `execution_submit` with `input.workflowId`.
+  const workflow = defaultOutlineWorkflow();
   const mode = options.mode ?? (phase === 'test' ? 'formal' : 'trial');
   const policy = workflow.policies[mode];
   const maxBounces = options.maxBounces ?? policy.maxProgramBounces;
@@ -365,9 +368,6 @@ export async function runOutlineCase(options: OutlineRunOptions): Promise<Outlin
   if (!prior) {
     await exportProject(path.resolve(options.projectPath), kase.input.commit, path.join(work, 'project'), kase.input.exclude);
     await cp(path.join(roleDirectory, 'checklist.json'), path.join(work, 'checklist.json'));
-    await cp(path.join(roleDirectory, 'workflow.json'), path.join(work, 'workflow.json')).catch(error => {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    });
     await cp(path.join(roleDirectory, 'rubric.json'), path.join(work, 'rubric.json')).catch(error => {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     });

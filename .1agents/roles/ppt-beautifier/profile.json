@@ -2,6 +2,7 @@
   "id": "ppt-beautifier",
   "version": "0.4.0",
   "instructionsPath": "ROLE.md",
+  "defaultWorkflowId": "ppt-beautifier",
   "entrySkill": "ppt-report-design",
   "skills": [
     {

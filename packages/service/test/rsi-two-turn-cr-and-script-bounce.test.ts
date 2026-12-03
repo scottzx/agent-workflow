@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   buildRubricObserveFollowUpPrompt,
@@ -9,10 +9,7 @@ import {
   sanitizeBounceLog,
   validateCrStage1Gate,
 } from '../src/rsi/cr-two-turn.js';
-import { loadWorkflow, runRoundDag, workflowSchema, type WorkflowNode } from '../src/rsi/engine.js';
-
-const repoRoot = resolve(import.meta.dirname, '../../..');
-const roleDir = join(repoRoot, '.1agents/roles/pr-delivery');
+import { runRoundDag, workflowSchema, type WorkflowNode } from '../src/rsi/engine.js';
 
 function graph(nodes: WorkflowNode[], entry = nodes[0]!.id) {
   return workflowSchema.parse({
@@ -202,19 +199,38 @@ test('runRoundDag gates qa_rubric_observe on cr_passed and records cr_stage1_not
   assert.equal(failRun.blocked, false);
 });
 
-test('the tracked pr-delivery workflow loads rubric_observe as observe-only and never blocks the human gate', async t => {
-  const raw = JSON.parse(await readFile(join(roleDir, 'workflow.json'), 'utf8')) as {
-    nodes: { id: string; type?: string; dependsOn?: string[]; when?: string; continueSessionFrom?: string }[];
-  };
-  assert.deepEqual(raw.nodes.map(node => node.id), ['learnings_lookup', 'implement', 'l1_gate', 'draft_pr', 'cross_model_cr', 'rubric_observe', 'ready_for_human']);
-  const observe = raw.nodes.find(node => node.id === 'rubric_observe');
+test('a pr-delivery-shaped check graph loads rubric_observe as observe-only and never blocks the human gate', async t => {
+  // The role package no longer carries a workflow; this is the same v1 check graph as an in-memory
+  // primitive, so the observe-only semantics stay testable without a role-local workflow.json.
+  const prDeliveryGraph = workflowSchema.parse({
+    schemaVersion: 1,
+    entry: 'implement',
+    nodes: [
+      { id: 'learnings_lookup', type: 'learnings_lookup', checks: ['learnings_lookup'] },
+      { id: 'implement', type: 'executor_turn', dependsOn: ['learnings_lookup'], requireTicketSubmit: false },
+      { id: 'l1_gate', type: 'program_check', checks: ['l1_deterministic'], dependsOn: ['implement'] },
+      { id: 'draft_pr', type: 'executor_turn', dependsOn: ['l1_gate'], when: 'checks_passed' },
+      { id: 'cross_model_cr', type: 'qa_session_review', dependsOn: ['draft_pr'], when: 'checks_passed' },
+      { id: 'rubric_observe', type: 'qa_rubric_observe', dependsOn: ['cross_model_cr'], when: 'cr_passed', continueSessionFrom: 'cross_model_cr' },
+      { id: 'ready_for_human', type: 'ticket_apply_review', dependsOn: ['cross_model_cr'] },
+    ],
+    cycles: {
+      programBounce: { from: 'l1_gate', to: 'implement', when: 'block_failed' },
+      qaRevise: { from: 'cross_model_cr', to: 'implement', when: 'verdict_revise' },
+    },
+    policies: {
+      trial: { maxProgramBounces: 1, maxQaRevisions: 2, enforceObserveAsBlock: false, requireQa: true, collectProposals: true, allowExternalHandoff: false },
+      formal: { maxProgramBounces: 2, maxQaRevisions: 5, enforceObserveAsBlock: true, requireQa: true, collectProposals: false, allowExternalHandoff: true },
+    },
+  });
+  const observe = prDeliveryGraph.nodes.find(node => node.id === 'rubric_observe');
   assert.equal(observe?.type, 'qa_rubric_observe');
   assert.deepEqual(observe?.dependsOn, ['cross_model_cr']);
   assert.equal(observe?.when, 'cr_passed');
   assert.equal(observe?.continueSessionFrom, 'cross_model_cr');
-  assert.deepEqual(raw.nodes.find(node => node.id === 'ready_for_human')?.dependsOn, ['cross_model_cr']);
+  assert.deepEqual(prDeliveryGraph.nodes.find(node => node.id === 'ready_for_human')?.dependsOn, ['cross_model_cr']);
 
-  const loaded = await loadWorkflow(roleDir);
+  const loaded = prDeliveryGraph;
   assert.equal(loaded.nodes.find(node => node.id === 'rubric_observe')?.type, 'qa_rubric_observe');
 
   // Stage-1 not passed: rubric_observe is skipped, but the human gate still runs and the round is not blocked.
