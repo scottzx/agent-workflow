@@ -220,8 +220,11 @@ const sessionMessageSendSchema = z.object({
   /** Optional L0 `MessageCorrelation` tags carried to the DSH host envelope; unknown keys are rejected. */
   correlation: messageCorrelationSchema.optional(),
 }).strict();
-const workflowListSchema = z.object({ originSessionId: string.optional(), projectRoot: string.optional() }).strict();
-const workflowGetSchema = z.object({ originSessionId: string.optional(), projectRoot: string.optional(), workflowId: string }).strict();
+// `projectRoot` is an explicit scope, so an empty string must be refused rather than silently
+// degrading to the gateway's multi-root discovery (see `workflowRoots`'s isolated branch).
+const workflowProjectRoot = z.string().trim().min(1).optional();
+const workflowListSchema = z.object({ originSessionId: string.optional(), projectRoot: workflowProjectRoot }).strict();
+const workflowGetSchema = z.object({ originSessionId: string.optional(), projectRoot: workflowProjectRoot, workflowId: string }).strict();
 /** Promote needs only the evidence line: the workflow bytes are read from disk and anchored by digest. */
 const workflowPromoteSchema = z.object({ evidence: z.string().trim().max(2000).optional() }).strict();
 /** Rollback moves the formal pointer to a stored snapshot; the reason is mandatory audit text. */
@@ -3192,7 +3195,7 @@ export class RemoteAgentGateway {
     }
     if (method === 'workflow_get') {
       const parsed = workflowGetSchema.parse(params);
-      return this.workbenchWorkflow(parsed.workflowId, [parsed.projectRoot]);
+      return this.workbenchWorkflow(parsed.workflowId, [parsed.projectRoot], { isolated: parsed.projectRoot !== undefined });
     }
     if (method === 'case_open') {
       const { notifySessions, ...input } = caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict().parse(params);
@@ -3824,6 +3827,9 @@ export class RemoteAgentGateway {
    */
   private workflowRoots(extra: (string | undefined)[] = [], options: { isolated?: boolean } = {}): string[] {
     const explicit = extra.filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    // An isolated read with nothing to isolate is a scope that matches nothing, never "the whole machine".
+    // The schemas already refuse an empty `projectRoot`; this is the second gate for every other caller.
+    if (options.isolated && explicit.length === 0) return [];
     // An explicit projectRoot is a scope, not a hint: the caller asked for THAT project's workflows only,
     // so the gateway's own discovery (other repos, the process cwd) must not leak into the answer.
     if (options.isolated && explicit.length > 0) {
@@ -3858,8 +3864,8 @@ export class RemoteAgentGateway {
     };
   }
   /** One first-class workflow: full definition, lifecycle history and its most recent jobs. Read-only. */
-  async workbenchWorkflow(workflowId: string, seeds: (string | undefined)[] = []) {
-    const roots = this.workflowRoots(seeds);
+  async workbenchWorkflow(workflowId: string, seeds: (string | undefined)[] = [], options: { isolated?: boolean } = {}) {
+    const roots = this.workflowRoots(seeds, options);
     const record = await readWorkflow(roots, workflowId, this.workflowVersions);
     const jobs = this.workflowJobs(workflowId);
     return { workflow: { ...record, jobCount: jobs.length }, relatedJobs: jobs.slice(0, 20).map(job => RemoteAgentGateway.workflowJobView(job)) };

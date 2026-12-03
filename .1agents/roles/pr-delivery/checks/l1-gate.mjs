@@ -32,6 +32,8 @@ const AOCI_BEGIN = '<!-- aoci:begin -->';
 const AOCI_END = '<!-- aoci:end -->';
 const CONFIG_EXAMPLE = /^\.1agents\/config\/[^/]+\.example\.(?:json|yml)$/;
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/** One path segment, safe as a file name: the same shape `WORKFLOW_ID` enforces in the runtime. */
+const WORKFLOW_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const EVALS_PATH = /^\.1agents\/roles\/[^/]+\/evals(?:\/|$)/;
 const PROJECTION_PATHS = ['AGENTS.local.md', 'CLAUDE.local.md'];
 
@@ -128,6 +130,7 @@ checks.push(await checkAociBlockImmutable(root, baseline));
 checks.push(await checkEvalsImmutable(root, baseline, allowEvalChange));
 if (whitelist) checks.push(await checkAllowedPaths(root, baseline, whitelist.patterns));
 if (roleDir) checks.push(await checkRoleSource(resolve(roleDir)));
+checks.push(await checkWorkflowSource(root, roleDir ? resolve(roleDir) : undefined));
 
 await finish({ ok: checks.every(item => item.ok), worktree: root, checks });
 
@@ -728,6 +731,119 @@ function isStatusLeak(xy, path) {
   if (xy === '??') return true;
   const index = xy[0];
   return index === 'A' || index === 'C' || index === 'R';
+}
+
+/**
+ * First-class workflows are `.1agents/workflows/<workflowId>.json` (one path segment, `schemaVersion: 2`,
+ * non-empty `steps`, and a declared `id` equal to the file name). Nothing here reads a body into the
+ * runtime, so this is a shape gate, not a validator substitute: a symlink is refused because the runtime
+ * refuses it too, and a broken file fails the gate instead of being discovered at dispatch time.
+ *
+ * When the role package names a `defaultWorkflowId`, that recommendation must point at a real asset in
+ * THIS worktree — a dangling suggestion is a migration that only half landed.
+ */
+async function checkWorkflowSource(worktreeDir, roleDirPath) {
+  const id = 'workflow-source';
+  const directory = join(worktreeDir, '.1agents', 'workflows');
+  const failures = [];
+  let checked = 0;
+  let present = false;
+  let directoryOk = false;
+
+  let info;
+  try {
+    info = await lstat(directory);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return { id, ok: false, detail: errorMessage(error) };
+  }
+  if (info) {
+    present = true;
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      return { id, ok: false, present, detail: '.1agents/workflows must be a directory, not a symlink or file' };
+    }
+    directoryOk = true;
+    let names;
+    try {
+      names = (await readdir(directory)).sort();
+    } catch (error) {
+      return { id, ok: false, present, detail: errorMessage(error) };
+    }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      const file = join(directory, name);
+      const stem = name.slice(0, -'.json'.length);
+      if (!WORKFLOW_ID.test(stem)) {
+        failures.push(`${name}: file name must be one safe workflow id segment (${WORKFLOW_ID})`);
+        continue;
+      }
+      let fileInfo;
+      try {
+        fileInfo = await lstat(file);
+      } catch (error) {
+        failures.push(`${name}: ${errorMessage(error)}`);
+        continue;
+      }
+      if (fileInfo.isSymbolicLink()) {
+        failures.push(`${name}: symlink refused; store the workflow as a regular file`);
+        continue;
+      }
+      if (!fileInfo.isFile()) {
+        failures.push(`${name}: not a regular file`);
+        continue;
+      }
+      let body;
+      try {
+        body = JSON.parse(await readFile(file, 'utf8'));
+      } catch (error) {
+        failures.push(`${name}: not valid JSON (${errorMessage(error)})`);
+        continue;
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        failures.push(`${name}: body must be a JSON object`);
+        continue;
+      }
+      if (body.schemaVersion !== 2) {
+        failures.push(`${name}: schemaVersion must be 2 (found ${JSON.stringify(body.schemaVersion ?? null)})`);
+        continue;
+      }
+      if (!Array.isArray(body.steps) || body.steps.length === 0) {
+        failures.push(`${name}: steps must be a non-empty array`);
+        continue;
+      }
+      if (body.id !== undefined && body.id !== stem) {
+        failures.push(`${name}: declared id ${JSON.stringify(body.id)} must equal the file name "${stem}"`);
+        continue;
+      }
+      checked += 1;
+    }
+  }
+
+  if (roleDirPath) {
+    let profile = null;
+    try {
+      profile = JSON.parse(await readFile(join(roleDirPath, 'profile.json'), 'utf8'));
+    } catch (error) {
+      if (error?.code !== 'ENOENT') failures.push(`profile.json: ${errorMessage(error)}`);
+    }
+    const declared = profile && typeof profile === 'object' ? profile.defaultWorkflowId : undefined;
+    if (declared !== undefined && declared !== null) {
+      if (typeof declared !== 'string' || !WORKFLOW_ID.test(declared)) {
+        failures.push(`profile.json: defaultWorkflowId ${JSON.stringify(declared)} is not a safe workflow id`);
+      } else if (!directoryOk) {
+        failures.push(`profile.json: defaultWorkflowId "${declared}" has no .1agents/workflows directory in this worktree`);
+      } else {
+        const target = join(directory, `${declared}.json`);
+        const targetInfo = await lstat(target).catch(() => undefined);
+        if (!targetInfo) failures.push(`profile.json: defaultWorkflowId "${declared}" has no .1agents/workflows/${declared}.json`);
+        else if (targetInfo.isSymbolicLink()) failures.push(`profile.json: defaultWorkflowId "${declared}" resolves to a symlink; store the workflow as a regular file`);
+        else if (!targetInfo.isFile()) failures.push(`profile.json: defaultWorkflowId "${declared}" is not a regular file`);
+      }
+    }
+  }
+
+  return failures.length
+    ? { id, ok: false, present, checked, detail: failures.join('; ') }
+    : { id, ok: true, present, checked };
 }
 
 function validateSkillFrontmatter(text, expectedName) {

@@ -357,11 +357,12 @@ function assertPerson(actor: WorkflowVersionActor, action: string): WorkflowVers
  * hashes to its recorded digest has been tampered with, so the store refuses to be used at all rather
  * than letting a promote/rollback point at content nobody can verify.
  */
-function assertSnapshotIntegrity(state: StoreFile): void {
+function assertSnapshotIntegrity(state: StoreFile, file: string): void {
   for (const [workflowId, entry] of Object.entries(state.workflows)) {
     for (const version of entry.versions ?? []) {
       if (typeof version.content !== 'string' || workflowDigest(version.content) !== version.digest) {
-        throw new WorkflowError(`Workflow "${workflowId}" snapshot ${version.versionId ?? '(unknown)'} content does not match its digest; refusing a corrupted version store`, 409);
+        // Name the ledger file: "corrupted version store" alone leaves a person no way to repair it.
+        throw new WorkflowError(`Workflow "${workflowId}" snapshot ${version.versionId ?? '(unknown)'} content does not match its digest in ${file}; repair or restore the version store file before retrying`, 409);
       }
     }
   }
@@ -398,7 +399,7 @@ export class WorkflowVersionStore {
     if (!store || store.schemaVersion !== 1 || !store.workflows || typeof store.workflows !== 'object' || Array.isArray(store.workflows)) {
       throw new WorkflowError(`Workflow version store is unreadable: ${this.file}`, 409);
     }
-    assertSnapshotIntegrity(store);
+    assertSnapshotIntegrity(store, this.file);
     return store;
   }
 

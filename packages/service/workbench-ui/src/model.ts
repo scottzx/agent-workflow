@@ -1,4 +1,11 @@
-import type { AcpExecution, AcpReview, AcpTaskSummary } from './types';
+import type { AcpExecution, AcpReview, AcpTaskSummary } from './types.js';
+
+/**
+ * The page's own URL, reached through `globalThis` so this module stays importable by the Node test
+ * program (the service tsconfig has no DOM lib). Nothing is read at import time; the properties are
+ * only touched inside the two functions that genuinely need a browser.
+ */
+const pageLocation = globalThis as unknown as { location: { hash: string; origin: string } };
 
 /** Connection aliases describe routing configuration, not the service that executed an attempt. */
 export function executionServiceLabels(execution: AcpExecution | undefined, language = 'zh-CN') {
@@ -122,12 +129,40 @@ export function acpCaseHash(route: AcpCaseRoute): string {
 
 /** Opens a case, or the case list when no id is given. Kept here so the shell does not import the case chunk. */
 export function navigateCase(caseId?: string, originSessionId?: string) {
-    location.hash = acpCaseHash({ caseId, originSessionId });
+    pageLocation.location.hash = acpCaseHash({ caseId, originSessionId });
+}
+
+/** A workflow is an asset with its own top-level module, so its hash carries the workflowId and nothing else. */
+export interface AcpWorkflowRoute {
+    workflowId?: string;
+}
+
+/** `#acp/workflows` lists them; `#acp/workflows/<workflowId>` opens one. Anything else is not a workflow hash. */
+export function parseAcpWorkflowHash(hash: string): AcpWorkflowRoute | null {
+    const match = /^#acp\/workflows(?:\/([^?]+))?$/.exec(hash);
+    if (!match) return null;
+    try {
+        const workflowId = match[1] ? decodeURIComponent(match[1]) : undefined;
+        // A workflowId is one path segment: no control characters, no separator, and not unbounded.
+        if (workflowId && (workflowId.length > 128 || /[\u0000-\u001f/\\]/.test(workflowId))) return null;
+        return { workflowId };
+    } catch {
+        return null;
+    }
+}
+
+export function acpWorkflowHash(route: AcpWorkflowRoute): string {
+    return route.workflowId ? `#acp/workflows/${encodeURIComponent(route.workflowId)}` : '#acp/workflows';
+}
+
+/** Opens a workflow, or the workflow list when no id is given. */
+export function navigateWorkflow(workflowId?: string) {
+    pageLocation.location.hash = acpWorkflowHash({ workflowId });
 }
 
 /** The frozen bytes of an accepted handoff. The gateway re-checks the digest on every read. */
 export function snapshotUrl(caseId: string, handoffId: string, digest: string): string {
-    return new URL(`/workbench/ui/api/cases/${encodeURIComponent(caseId)}/handoffs/${encodeURIComponent(handoffId)}/artifacts/${digest}`, location.origin).href;
+    return new URL(`/workbench/ui/api/cases/${encodeURIComponent(caseId)}/handoffs/${encodeURIComponent(handoffId)}/artifacts/${digest}`, pageLocation.location.origin).href;
 }
 
 export function latestReview(reviews: AcpReview[]): AcpReview | undefined {

@@ -5,7 +5,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { approvalsEmptyText, filterApprovalQueue, sortApprovalQueue, type ApprovalQueueEntry } from '../workbench-ui/src/approvals-queue.js';
+import { acpWorkflowHash, parseAcpWorkflowHash } from '../workbench-ui/src/model.js';
 import { hashForModule, moduleFromHash, modules } from '../workbench-ui/src/routing.js';
+import { filterWorkflows, summarizeWorkflowVersions, workflowErrorMessage } from '../workbench-ui/src/workflows-model.js';
 import { roleRsiNotice } from '../workbench-ui/src/rsi-notice.js';
 import { ticketLights } from '../workbench-ui/src/ticket-lights.js';
 
@@ -117,4 +119,156 @@ test('ticket lights show a placeholder for counts the ledger never recorded', ()
     assert.equal(running.programState, 'bad');
     assert.equal(running.qaState, 'warn');
     assert.equal(ticketLights({ round: 1, selfCheckDone: 2, selfCheckTotal: 2 }).selfState, 'ok');
+});
+
+// ---------------------------------------------------------------------------------------------
+// The workflow module: hash routing, filtering, lifecycle projection and friendly failures.
+// ---------------------------------------------------------------------------------------------
+
+type WorkflowRecord = import('../workbench-ui/src/types.js').AcpWorkflowRecord;
+
+const digestOf = (seed: string) => seed.repeat(64).slice(0, 64);
+
+function workflowRecord(overrides: Partial<WorkflowRecord> & { workflowId: string }): WorkflowRecord {
+    const digest = overrides.digest ?? digestOf('a');
+    return {
+        name: `Workflow ${overrides.workflowId}`,
+        description: '',
+        version: '1.0.0',
+        digest,
+        relativePath: `.1agents/workflows/${overrides.workflowId}.json`,
+        gitVersion: { dirty: false },
+        summary: { totalSteps: 3, humanGateCount: 1, autoPassCount: 2, sessions: [] },
+        lifecycle: { currentLifecycle: 'trial', versions: [], formalDigest: null },
+        workflow: { schemaVersion: 2, steps: [{ id: 's', title: 'S' }] },
+        jobCount: 0,
+        ...overrides,
+    };
+}
+
+test('workflows is a top-level module with its own hash, including a deep link to one workflow', () => {
+    assert.ok(modules.includes('workflows'));
+    assert.deepEqual([...modules], ['approvals', 'cases', 'tasks', 'workflows', 'agents']);
+    assert.equal(moduleFromHash('#acp/workflows'), 'workflows');
+    assert.equal(moduleFromHash('#acp/workflows/pr-delivery'), 'workflows');
+    // The workflow tab is a sibling of the others, not a detail of the task list.
+    assert.equal(moduleFromHash('#acp/workflow'), undefined);
+    assert.equal(moduleFromHash('#acp/workflows-old'), undefined);
+    assert.equal(moduleFromHash('#other/workflows'), undefined);
+});
+
+test('a workflow hash round-trips and refuses traversal, separators and control characters', () => {
+    assert.deepEqual(parseAcpWorkflowHash('#acp/workflows'), { workflowId: undefined });
+    assert.deepEqual(parseAcpWorkflowHash('#acp/workflows/pr-delivery'), { workflowId: 'pr-delivery' });
+    assert.equal(acpWorkflowHash({}), '#acp/workflows');
+    assert.equal(acpWorkflowHash({ workflowId: 'pr-delivery' }), '#acp/workflows/pr-delivery');
+    for (const route of [{}, { workflowId: 'pr-delivery' }, { workflowId: 'ppt-beautifier.v2' }]) {
+        const hash = acpWorkflowHash(route);
+        const parsed = parseAcpWorkflowHash(hash);
+        assert.ok(parsed, `expected ${hash} to parse`);
+        assert.equal(parsed!.workflowId, route.workflowId);
+    }
+
+    // Traversal, encoded separators, control characters, query strings and an over-long id all fail closed.
+    for (const hash of [
+        '#acp/workflows/../etc',
+        '#acp/workflows/a%2Fb',
+        '#acp/workflows/a%5Cb',
+        '#acp/workflows/a%00b',
+        '#acp/workflows/a%0Ab',
+        '#acp/workflows/x?y=1',
+        '#acp/workflows/',
+        `#acp/workflows/${'a'.repeat(129)}`,
+        '#acp/tasks/job-1',
+        '',
+    ]) {
+        assert.equal(parseAcpWorkflowHash(hash), null, `expected ${hash} to be rejected`);
+    }
+});
+
+test('the workflow list filters by stage and keyword without reordering the gateway answer', () => {
+    const trialWhitespace = workflowRecord({ workflowId: 'b-workflow', name: 'Whitespace Drafting', description: 'outline generation' });
+    const formal = workflowRecord({
+        workflowId: 'a-workflow',
+        name: 'Delivery',
+        description: 'isolated implementation',
+        lifecycle: { currentLifecycle: 'formal', versions: [], formalDigest: digestOf('a') },
+    });
+    const rows = [formal, trialWhitespace];
+
+    // Order is the gateway's (already sorted by workflowId); filtering never reshuffles it.
+    assert.deepEqual(filterWorkflows(rows, { stage: 'all', query: '' }).map(row => row.workflowId), ['a-workflow', 'b-workflow']);
+    assert.deepEqual(filterWorkflows(rows, { stage: 'formal', query: '' }).map(row => row.workflowId), ['a-workflow']);
+    assert.deepEqual(filterWorkflows(rows, { stage: 'trial', query: '' }).map(row => row.workflowId), ['b-workflow']);
+    assert.deepEqual(filterWorkflows(rows, { stage: 'all', query: 'OUTLINE' }).map(row => row.workflowId), ['b-workflow']);
+    assert.deepEqual(filterWorkflows(rows, { stage: 'all', query: ' a-workflow ' }).map(row => row.workflowId), ['a-workflow']);
+    assert.deepEqual(filterWorkflows(rows, { stage: 'all', query: 'nothing-matches' }), []);
+    // The keyword also reads the description, and a whitespace-only query is "no filter".
+    assert.deepEqual(filterWorkflows(rows, { stage: 'all', query: 'isolated' }).map(row => row.workflowId), ['a-workflow']);
+    assert.deepEqual(filterWorkflows(rows, { stage: 'all', query: '   ' }).length, 2);
+});
+
+test('the version summary names the formal pointer, divergence and real rollback candidates', () => {
+    const disk = digestOf('b');
+    const olderFormal = digestOf('c');
+    const newestFormal = digestOf('d');
+    const formalOnlyOnDisk = workflowRecord({
+        workflowId: 'formal',
+        digest: disk,
+        lifecycle: {
+            currentLifecycle: 'formal',
+            formalDigest: disk,
+            versions: [{ versionId: 'formal-b', digest: disk, lifecycle: 'formal', createdAt: '2026-12-03T10:00:00.000Z', createdBy: { kind: 'person' }, content: '{}' }],
+        },
+    });
+    const diskFormal = summarizeWorkflowVersions(formalOnlyOnDisk);
+    assert.equal(diskFormal.isDiskFormal, true);
+    assert.equal(diskFormal.hasDivergedFormal, false);
+    assert.deepEqual(diskFormal.rollbackCandidates, []);
+
+    // Disk bytes were edited after the last promote: trial by projection, but a formal snapshot exists.
+    const diverged = workflowRecord({
+        workflowId: 'diverged',
+        digest: disk,
+        lifecycle: {
+            currentLifecycle: 'trial',
+            formalDigest: newestFormal,
+            versions: [
+                { versionId: 'formal-older', digest: olderFormal, lifecycle: 'formal', createdAt: '2026-12-01T10:00:00.000Z', createdBy: { kind: 'person' }, content: '{}' },
+                { versionId: 'trial-b', digest: disk, lifecycle: 'trial', createdAt: '2026-12-03T10:00:00.000Z', createdBy: { kind: 'coach' }, content: '{}' },
+                { versionId: 'formal-newest', digest: newestFormal, lifecycle: 'formal', createdAt: '2026-12-02T10:00:00.000Z', createdBy: { kind: 'person' }, content: '{}' },
+                // A digest promoted twice is still one version.
+                { versionId: 'formal-newest-again', digest: newestFormal, lifecycle: 'formal', createdAt: '2026-12-02T11:00:00.000Z', createdBy: { kind: 'person' }, content: '{}' },
+            ],
+        },
+    });
+    const summary = summarizeWorkflowVersions(diverged);
+    assert.equal(summary.isDiskFormal, false);
+    assert.equal(summary.hasDivergedFormal, true);
+    // Only formal snapshots the pointer does not currently name, deduplicated and newest first.
+    assert.deepEqual(summary.rollbackCandidates.map(item => item.digest), [olderFormal]);
+
+    const none = summarizeWorkflowVersions(workflowRecord({ workflowId: 'fresh' }));
+    assert.deepEqual(none, { isDiskFormal: false, hasDivergedFormal: false, rollbackCandidates: [] });
+});
+
+test('workflow failures explain the three real cases instead of echoing a raw status code', () => {
+    const page = workflowErrorMessage({ status: 403, code: 'page_action_required' }, 'zh-CN');
+    assert.match(page, /人在工作台页面/);
+    assert.doesNotMatch(page, /403/);
+
+    const missing = workflowErrorMessage({ status: 404, code: 'not_found', message: 'Workflow "ghost" not found' }, 'en');
+    assert.match(missing, /not found/);
+    assert.doesNotMatch(missing, /404/);
+
+    const corrupt = workflowErrorMessage({ status: 409, message: 'snapshot content does not match its digest in /tmp/state/workflow-versions.json' }, 'zh-CN');
+    assert.match(corrupt, /workflow-versions\.json/);
+    assert.match(corrupt, /损坏/);
+    assert.doesNotMatch(corrupt, /409/);
+
+    // A generic failure keeps the detail but never lets a leading HTTP status become the answer.
+    const generic = workflowErrorMessage(new Error('409 Workflow version store is unreadable'), 'en');
+    assert.match(generic, /Workflow version store is unreadable/);
+    assert.doesNotMatch(generic, /409/);
+    assert.match(workflowErrorMessage(undefined, 'en'), /failed/);
 });
