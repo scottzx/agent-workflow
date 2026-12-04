@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { acpCaseService } from './api';
 import { navigateCase, parseAcpCaseHash, snapshotUrl } from './model';
 import type { AcpCaseDetail, AcpCaseDagNode, AcpCaseEdge, AcpCaseGraph, AcpCaseRouteProposal, AcpCaseSummary, AcpCaseWorkflowExport, AcpInboxItem, AcpTaskSummary } from './types';
-import { layoutCaseDag, routeProposalReasonLabel } from './case-dag-model';
+import { layoutCaseDag, routeProposalReasonLabel, selectActiveCaseData } from './case-dag-model';
 import { Skeleton } from './LazyView';
 import { LazyArtifactDrawer, LazyArtifactItem } from './lazy-panels';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
@@ -356,8 +356,7 @@ function RouteProposalCard({ proposal, busy, onDecide }: {
     );
 }
 
-function RuntimeDagPanel({ graph, onChanged }: { graph: AcpCaseGraph; onChanged: () => void }) {
-    const layout = layoutCaseDag(graph);
+function RuntimeDagPanel({ graph, graphError, onChanged }: { graph: AcpCaseGraph | null; graphError: string; onChanged: () => void }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [message, setMessage] = useState('');
@@ -365,7 +364,38 @@ function RuntimeDagPanel({ graph, onChanged }: { graph: AcpCaseGraph; onChanged:
     const [exportError, setExportError] = useState('');
     const [exported, setExported] = useState<AcpCaseWorkflowExport | null>(null);
     const [copied, setCopied] = useState(false);
-    if (!graph.nodes.length && !graph.proposals.length) return null;
+    if (graphError) {
+        return (
+            <section class="acp-detail-section acp-case-dag-panel">
+                <h3>{text('运行图', 'Runtime DAG')}</h3>
+                <p class="acp-decision-error" role="alert">{graphError}</p>
+            </section>
+        );
+    }
+    if (!graph) {
+        return (
+            <section class="acp-detail-section acp-case-dag-panel">
+                <h3>{text('运行图', 'Runtime DAG')}</h3>
+                <p class="acp-muted">{text('正在读取运行图…', 'Loading runtime DAG…')}</p>
+            </section>
+        );
+    }
+    let layout: ReturnType<typeof layoutCaseDag> | null = null;
+    let layoutError = '';
+    try {
+        layout = layoutCaseDag(graph);
+    } catch (err) {
+        layoutError = text('运行图无法显示：', 'The runtime DAG could not be displayed: ') + errorText(err);
+    }
+    if (layoutError) {
+        return (
+            <section class="acp-detail-section acp-case-dag-panel">
+                <h3>{text('运行图', 'Runtime DAG')}</h3>
+                <p class="acp-decision-error" role="alert">{layoutError}</p>
+            </section>
+        );
+    }
+    if (!layout || (!graph.nodes.length && !graph.proposals.length)) return null;
 
     const decide = async (proposal: AcpCaseRouteProposal, decision: 'approve' | 'reject', note?: string, briefOverride?: string) => {
         setBusy(true);
@@ -459,7 +489,7 @@ function RuntimeDagPanel({ graph, onChanged }: { graph: AcpCaseGraph; onChanged:
     );
 }
 
-function CaseDetail({ detail, graph, onChanged }: { detail: AcpCaseDetail; graph: AcpCaseGraph | null; onChanged: () => void }) {
+function CaseDetail({ detail, graph, graphError, onChanged }: { detail: AcpCaseDetail; graph: AcpCaseGraph | null; graphError: string; onChanged: () => void }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [message, setMessage] = useState('');
@@ -517,7 +547,7 @@ function CaseDetail({ detail, graph, onChanged }: { detail: AcpCaseDetail; graph
             <div class="acp-detail-content">
                 {error && <p class="acp-decision-error">{error}</p>}
                 {message && <p class="acp-decision-message">{message}</p>}
-                {graph && <RuntimeDagPanel graph={graph} onChanged={onChanged} />}
+                <RuntimeDagPanel graph={graph} graphError={graphError} onChanged={onChanged} />
                 <CaseDag detail={detail} onOpenTask={jobId => navigateAcpTask({ jobId, full: false })} onOpenEdge={setFocusHandoff} />
 
                 <section class="acp-detail-section">
@@ -708,6 +738,9 @@ export function CaseModule({ refreshKey }: { refreshKey: number }) {
     const [creating, setCreating] = useState(false);
     const [formError, setFormError] = useState('');
     const [detailError, setDetailError] = useState('');
+    const [graphError, setGraphError] = useState('');
+    const [errorCaseId, setErrorCaseId] = useState<string | undefined>();
+    const requestCaseId = useRef(0);
     const originRef = useRef('');
     originRef.current = origin;
     const list = useChunkedList<AcpCaseSummary>({
@@ -726,27 +759,39 @@ export function CaseModule({ refreshKey }: { refreshKey: number }) {
     const sentinel = useLoadMoreSentinel(list.items.length < list.total, list.items.length, list.loadMore);
 
     useEffect(() => {
-        if (!route.caseId) {
-            setDetail(null);
-            setGraph(null);
-            return;
-        }
-        let live = true;
-        void Promise.all([
-            acpCaseService.get(route.caseId),
-            acpCaseService.graph(route.caseId),
-        ])
-            .then(([next, nextGraph]) => {
-                if (!live) return;
-                setDetail(next);
-                setGraph(nextGraph);
-                setDetailError('');
+        const requestedCaseId = route.caseId;
+        const request = ++requestCaseId.current;
+        let cancelled = false;
+        const isCurrent = () => !cancelled && requestCaseId.current === request;
+        setDetail(null);
+        setGraph(null);
+        setDetailError('');
+        setGraphError('');
+        setErrorCaseId(requestedCaseId);
+        if (!requestedCaseId) return () => { cancelled = true; };
+
+        void acpCaseService.get(requestedCaseId)
+            .then(next => {
+                if (isCurrent()) setDetail(next);
             })
-            .catch(err => live && setDetailError(errorText(err)));
+            .catch(err => {
+                if (isCurrent()) setDetailError(errorText(err));
+            });
+        void acpCaseService.graph(requestedCaseId)
+            .then(nextGraph => {
+                if (isCurrent()) setGraph(nextGraph);
+            })
+            .catch(err => {
+                if (isCurrent()) setGraphError(errorText(err));
+            });
         return () => {
-            live = false;
+            cancelled = true;
         };
     }, [route.caseId, refreshKey, detailRevision]);
+
+    const { detail: activeDetail, graph: activeGraph } = selectActiveCaseData(route.caseId, detail, graph);
+    const activeDetailError = errorCaseId === route.caseId ? detailError : '';
+    const activeGraphError = errorCaseId === route.caseId ? graphError : '';
 
     const open = async () => {
         if (!goal.trim() || !origin) return;
@@ -876,11 +921,11 @@ export function CaseModule({ refreshKey }: { refreshKey: number }) {
             </div>
             {route.caseId && (
                 <div class="acp-case-panel">
-                    {detailError && <ErrorState title={text('事情读取失败', 'Could not load cases')} message={detailError} />}
-                    {detail ? (
-                        <CaseDetail detail={detail} graph={graph} onChanged={() => { list.reload(); setDetailRevision(value => value + 1); }} />
+                    {activeDetailError && <ErrorState title={text('事情读取失败', 'Could not load case')} message={activeDetailError} />}
+                    {activeDetail ? (
+                        <CaseDetail key={activeDetail.caseId} detail={activeDetail} graph={activeGraph} graphError={activeGraphError} onChanged={() => { list.reload(); setDetailRevision(value => value + 1); }} />
                     ) : (
-                        !detailError && <EmptyState title={text('读取这件事', 'Reading the case')} />
+                        !activeDetailError && <EmptyState title={text('读取这件事', 'Reading the case')} />
                     )}
                 </div>
             )}

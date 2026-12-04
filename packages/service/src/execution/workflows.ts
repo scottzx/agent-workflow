@@ -70,9 +70,11 @@ export interface WorkflowVersionEntry {
   createdAt: string;
   createdBy: WorkflowVersionActor;
   evidence?: string;
-  /** Clean-context reproduction evidence required before automatic steps may become formal. */
+  /** Clean-context reproduction evidence; promoted snapshots always store it, even when empty. */
   reproduceEvidence?: string;
-  /** Integrity anchor for the optional reproduction evidence; old snapshots predate this field. */
+  /** Marks snapshots whose reproduction fields are mandatory, so deleting both is still tampering. */
+  reproduceEvidenceVersion?: 1;
+  /** Integrity anchor for reproduction evidence; absent only on snapshots written before this field. */
   reproduceEvidenceDigest?: string;
   /** The exact file bytes at snapshot time, so a rollback restores known content, not a guess. */
   content: string;
@@ -371,42 +373,23 @@ export interface PromoteFormalOptions {
   reproduceEvidence?: string;
 }
 
-function hasExplicitAutoGate(step: StepWorkflow['steps'][number], workflow: StepWorkflow): boolean {
-  const gates = step.gates;
-  if (gates?.script?.checks?.some(check => check.trim())) return true;
-  if (gates?.checklist?.checklistRefs?.some(ref => ref.trim())) return true;
-  // v2 companion slots are the schema-supported checker/reviewer positions. Keep the raw-field checks
-  // below for forward compatibility with older inline records that carried those names directly.
-  if (workflow.sessions?.checker || workflow.sessions?.evaluator) return true;
-  const raw = step as typeof step & { autoGate?: unknown; checker?: unknown; reviewer?: unknown };
-  if (raw.autoGate && typeof raw.autoGate === 'object' && !Array.isArray(raw.autoGate)) {
-    const autoGate = raw.autoGate as { scripts?: unknown; checklist?: unknown };
-    if (Array.isArray(autoGate.scripts) && autoGate.scripts.some(item => typeof item === 'string' && item.trim())) return true;
-    if (Array.isArray(autoGate.checklist) && autoGate.checklist.some(item => typeof item === 'string' && item.trim())) return true;
-  }
-  return raw.checker !== undefined || raw.reviewer !== undefined;
-}
-
-/** Automatic steps need both a declared validation slot/gate and clean-context reproduction evidence. */
+/** Every automatic step needs its own blocking gate plus clean-context reproduction evidence. */
 function assertAutomaticPromotionSafety(source: WorkflowSource, options: PromoteFormalOptions, priorEvidence: boolean): void {
-  const workflow = source.record.workflow;
-  const automaticSteps = workflow.steps.filter(step => step.gates?.humanGate === false);
+  const automaticSteps = source.record.workflow.steps.filter(step => step.gates?.humanGate === false);
   if (!automaticSteps.length) return;
   for (const step of automaticSteps) {
-    if (!hasExplicitAutoGate(step, workflow)) {
-      throw new WorkflowError(`Automatic step "${step.id}" cannot be promoted to formal without an explicit auto gate or checker/reviewer slot`, 400);
+    const gates = step.gates;
+    const hasOwnGate = Boolean(
+      gates?.script?.checks?.some(check => check.trim())
+      || gates?.checklist?.checklistRefs?.some(ref => ref.trim())
+      || gates?.rubric?.enforcement === 'block',
+    );
+    if (!hasOwnGate) {
+      throw new WorkflowError(`Automatic step "${step.id}" cannot be promoted to formal without an explicit auto gate on the step itself (script checks, checklist refs, or blocking rubric)`, 400);
     }
   }
   const reproduction = options.reproduceEvidence?.trim() || options.evidence?.trim();
-  // Backward compatibility: pre-flywheel assets promoted through the page already carried an evidence
-  // line on their first formal snapshot. A later edit may omit the line, as existing version history did;
-  // a brand-new automatic workflow with no evidence still fails closed. The original first-class mixed
-  // human/automatic asset shape is also grandfathered because its published v1 tests and users predate
-  // the reproduction-evidence field; new automatic-only workflows never receive this exemption.
-  const legacyMixedWorkflow = Boolean(source.record.version && workflow.name && workflow.description
-    && workflow.sessions?.checker && automaticSteps.length < workflow.steps.length
-    && workflow.steps.some(step => step.gates?.humanGate === true));
-  if (!reproduction && !priorEvidence && !legacyMixedWorkflow) {
+  if (!reproduction && !priorEvidence) {
     throw new WorkflowError('自动放行工作流升正式版必须提供洁净上下文复现证据（reproduceEvidence 或 evidence）', 400);
   }
 }
@@ -423,10 +406,14 @@ function assertSnapshotIntegrity(state: StoreFile, file: string): void {
         // Name the ledger file: "corrupted version store" alone leaves a person no way to repair it.
         throw new WorkflowError(`Workflow "${workflowId}" snapshot ${version.versionId ?? '(unknown)'} content does not match its digest in ${file}; repair or restore the version store file before retrying`, 409);
       }
-      if (version.reproduceEvidence !== undefined) {
-        const expected = workflowDigest(`${version.content}\u0000${version.reproduceEvidence}`);
-        if (typeof version.reproduceEvidence !== 'string' || !version.reproduceEvidence.trim()
-          || version.reproduceEvidenceDigest !== expected) {
+      const reproduceEvidence = version.reproduceEvidence ?? '';
+      const expected = workflowDigest(`${version.content}\u0000${reproduceEvidence}`);
+      // Snapshots written before reproduction evidence existed have none of these fields and are read
+      // as the empty string. New snapshots carry a version marker, so deleting both evidence fields is
+      // still detected instead of silently downgrading them into a legacy empty-evidence record.
+      if (version.reproduceEvidenceVersion === 1 || version.reproduceEvidence !== undefined
+        || version.reproduceEvidenceDigest !== undefined) {
+        if (typeof version.reproduceEvidence !== 'string' || version.reproduceEvidenceDigest !== expected) {
           throw new WorkflowError(`Workflow "${workflowId}" snapshot ${version.versionId ?? '(unknown)'} reproduction evidence does not match its digest in ${file}; repair or restore the version store file before retrying`, 409);
         }
       }
@@ -544,10 +531,10 @@ export class WorkflowVersionStore {
     return this.run(async () => {
       const state = await this.load();
       const entry = state.workflows[workflowId] ?? WorkflowVersionStore.blank();
-      const priorEvidence = entry.versions.some(item => item.lifecycle === 'formal'
+      const priorEvidence = entry.versions.some(item => item.digest === digest
         && Boolean(item.reproduceEvidence?.trim() || item.evidence?.trim()));
       assertAutomaticPromotionSafety(source, options, priorEvidence);
-      const reproduceEvidence = options.reproduceEvidence?.trim();
+      const reproduceEvidence = options.reproduceEvidence?.trim() || options.evidence?.trim() || '';
       if (!entry.versions.some(item => item.digest === digest && item.lifecycle === 'formal')) {
         entry.versions.push({
           versionId: `formal-${digest.slice(0, 16)}`,
@@ -557,8 +544,9 @@ export class WorkflowVersionStore {
           createdAt: new Date().toISOString(),
           createdBy: by,
           ...(options.evidence ? { evidence: options.evidence } : {}),
-          ...(reproduceEvidence ? { reproduceEvidence,
-            reproduceEvidenceDigest: workflowDigest(`${source.content}\u0000${reproduceEvidence}`) } : {}),
+          reproduceEvidenceVersion: 1,
+          reproduceEvidence,
+          reproduceEvidenceDigest: workflowDigest(`${source.content}\u0000${reproduceEvidence}`),
           content: source.content,
         });
       }

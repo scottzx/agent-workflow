@@ -27,7 +27,7 @@ import { RemoteAgentGateway, serveA2AGateway, type A2AGatewayConfig } from '../s
 import { readRoleRules } from '../src/roles/index.js';
 import { stepWorkflowSchema } from '../src/rsi/engine.js';
 import {
-  WorkflowError, WorkflowVersionStore, discoverWorkflowRoots, listWorkflows, readWorkflow, readWorkflowSource,
+  WorkflowError, WorkflowVersionStore, discoverWorkflowRoots, listWorkflows, readWorkflow, readWorkflowSource, workflowDigest,
 } from '../src/execution/workflows.js';
 
 const exec = promisify(execFile);
@@ -430,6 +430,9 @@ test('promote and rollback are page/relay-only and the formal pointer round-trip
   assert.equal(promotedBody.workflow.lifecycle.versions.filter(item => item.lifecycle === 'formal').length, 1);
   assert.equal(promotedBody.workflow.lifecycle.versions.find(item => item.lifecycle === 'formal')?.lifecycle, 'formal');
   assert.equal(promotedBody.workflow.lifecycle.versions.find(item => item.lifecycle === 'formal')?.createdBy.kind, 'person');
+  const firstFormal = (await store.read('demo')).versions.find(item => item.digest === first.digest && item.lifecycle === 'formal');
+  assert.equal(firstFormal?.reproduceEvidence, 'first release');
+  assert.equal(firstFormal?.reproduceEvidenceDigest, workflowDigest(`${source.content}\u0000first release`));
 
   // (c) Editing the file produces a new digest; the current bytes read as trial until promoted again.
   const second = workflowBody('demo');
@@ -439,7 +442,7 @@ test('promote and rollback are page/relay-only and the formal pointer round-trip
   const secondRecord = await readWorkflow([root], 'demo', store);
   assert.notEqual(secondRecord.digest, first.digest);
   assert.equal(secondRecord.lifecycle.currentLifecycle, 'trial');
-  const secondPromote = await f.request('/workbench/workflows/demo/versions/promote', { ...post({}), headers: { 'Content-Type': 'application/json', 'X-Workbench-Page-Relay': RELAY } });
+  const secondPromote = await f.request('/workbench/workflows/demo/versions/promote', { ...post({ evidence: 'second release' }), headers: { 'Content-Type': 'application/json', 'X-Workbench-Page-Relay': RELAY } });
   assert.equal(secondPromote.status, 200);
   const secondBody = await secondPromote.json() as { workflow: { lifecycle: { formalDigest: string | null; versions: { lifecycle: string }[] } } };
   assert.equal(secondBody.workflow.lifecycle.formalDigest, secondRecord.digest);
@@ -473,7 +476,7 @@ test('a tampered version snapshot is refused instead of being rolled back onto',
   const store = WorkflowVersionStore.forStateDirectory(state);
   const source = await readWorkflowSource([root], 'demo', store);
   await store.recordTrial(source, { kind: 'coach', id: 'coach-1' });
-  const formal = await store.promoteFormal(source, { decidedBy: { kind: 'person', id: 'local-owner', via: 'page' } });
+  const formal = await store.promoteFormal(source, { decidedBy: { kind: 'person', id: 'local-owner', via: 'page' }, evidence: 'tamper fixture' });
   assert.equal(formal.formalDigest, source.record.digest);
 
   // Tamper with the stored snapshot content while leaving its recorded digest untouched.
@@ -494,6 +497,145 @@ test('a tampered version snapshot is refused instead of being rolled back onto',
       && /repair or restore the version store file before retrying/.test(error.message),
   );
   await assert.rejects(reopened.read('demo'), /workflow-versions\.json/);
+});
+
+test('automatic promotion requires a blocking gate on every automatic step itself', async t => {
+  const root = await projectWithWorkflows(['demo']);
+  const state = await mkdtemp(join(tmpdir(), 'workflow-auto-gates-'));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); await rm(state, { recursive: true, force: true }); });
+  const store = WorkflowVersionStore.forStateDirectory(state);
+  const sourceWithGates = async (gates: Record<string, unknown>) => {
+    const body = workflowBody('demo');
+    body.steps[0] = { id: 'draft', title: 'Draft', gates } as typeof body.steps[number];
+    await writeFile(join(root, '.1agents', 'workflows', 'demo.json'), JSON.stringify(body, null, 2));
+    return readWorkflowSource([root], 'demo', store);
+  };
+  const decide = { decidedBy: { kind: 'person' as const, id: 'local-owner', via: 'page' } };
+
+  // Workflow-level checker/evaluator sessions and the legacy mixed shape are not substitutes for a
+  // gate owned by the automatic step. Blank checks/refs and observe-only rubrics are not blocking.
+  for (const gates of [
+    { humanGate: false },
+    { script: { checks: ['   '] }, humanGate: false },
+    { checklist: { checklistRefs: ['   '] }, humanGate: false },
+    { rubric: { dimensions: ['quality'], enforcement: 'observe' }, humanGate: false },
+  ]) {
+    const source = await sourceWithGates(gates);
+    await assert.rejects(store.promoteFormal(source, { ...decide, evidence: 'clean run' }),
+      (error: unknown) => error instanceof WorkflowError && error.status === 400 && error.message.includes('"draft"'));
+  }
+
+  // Each supported own gate is sufficient, but none removes the independent evidence requirement.
+  for (const gates of [
+    { script: { checks: ['  lint  '] }, humanGate: false },
+    { checklist: { checklistRefs: ['  checklist-item  '] }, humanGate: false },
+    { rubric: { dimensions: ['quality'], enforcement: 'block' }, humanGate: false },
+  ]) {
+    const source = await sourceWithGates(gates);
+    await assert.rejects(store.promoteFormal(source, decide), /复现证据/);
+    const lifecycle = await store.promoteFormal(source, { ...decide, reproduceEvidence: '  clean run  ' });
+    const formal = lifecycle.versions.find(item => item.digest === source.record.digest && item.lifecycle === 'formal');
+    assert.equal(formal?.reproduceEvidence, 'clean run');
+    assert.equal(formal?.reproduceEvidenceDigest, workflowDigest(`${source.content}\u0000clean run`));
+  }
+});
+
+test('promotion evidence is current-byte scoped and every new formal snapshot stores its digest', async t => {
+  const root = await projectWithWorkflows(['demo']);
+  const state = await mkdtemp(join(tmpdir(), 'workflow-evidence-scope-'));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); await rm(state, { recursive: true, force: true }); });
+  const store = WorkflowVersionStore.forStateDirectory(state);
+  const decide = { decidedBy: { kind: 'person' as const, id: 'local-owner', via: 'page' } };
+  const first = await readWorkflowSource([root], 'demo', store);
+  await store.promoteFormal(first, { ...decide, reproduceEvidence: 'same-digest reproduction' });
+
+  // Re-promoting exactly the evidenced bytes may reuse that evidence without creating another snapshot.
+  const repeated = await store.promoteFormal(first, decide);
+  assert.equal(repeated.versions.filter(item => item.lifecycle === 'formal').length, 1);
+
+  // Evidence from different bytes cannot authorise a new digest, even in the same workflow history.
+  const secondBody = workflowBody('demo');
+  secondBody.steps[0]!.title = 'Changed bytes';
+  await writeFile(join(root, '.1agents', 'workflows', 'demo.json'), JSON.stringify(secondBody, null, 2));
+  const second = await readWorkflowSource([root], 'demo', store);
+  assert.notEqual(second.record.digest, first.record.digest);
+  await assert.rejects(store.promoteFormal(second, decide), /复现证据/);
+
+  // Current-round evidence is sufficient, is trimmed, and falls back from blank reproduction evidence.
+  const promoted = await store.promoteFormal(second, { ...decide, evidence: '  second release  ', reproduceEvidence: '   ' });
+  const formal = promoted.versions.find(item => item.digest === second.record.digest && item.lifecycle === 'formal');
+  assert.equal(formal?.evidence, '  second release  ');
+  assert.equal(formal?.reproduceEvidence, 'second release');
+  assert.equal(formal?.reproduceEvidenceDigest, workflowDigest(`${second.content}\u0000second release`));
+
+  // A workflow with no automatic steps may be promoted without evidence, but still gets explicit
+  // empty reproduction fields so a later deletion is detectable by snapshot integrity validation.
+  const humanBody = workflowBody('demo');
+  humanBody.steps = [{ id: 'accept', title: 'Accept', gates: { humanGate: true } }] as typeof humanBody.steps;
+  await writeFile(join(root, '.1agents', 'workflows', 'demo.json'), JSON.stringify(humanBody, null, 2));
+  const human = await readWorkflowSource([root], 'demo', store);
+  const humanLifecycle = await store.promoteFormal(human, decide);
+  const humanFormal = humanLifecycle.versions.find(item => item.digest === human.record.digest && item.lifecycle === 'formal');
+  assert.equal(humanFormal?.reproduceEvidence, '');
+  assert.equal(humanFormal?.reproduceEvidenceDigest, workflowDigest(`${human.content}\u0000`));
+});
+
+test('snapshot integrity binds reproduction evidence and remains compatible with old empty snapshots', async t => {
+  const root = await projectWithWorkflows(['demo']);
+  const state = await mkdtemp(join(tmpdir(), 'workflow-evidence-integrity-'));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); await rm(state, { recursive: true, force: true }); });
+  const store = WorkflowVersionStore.forStateDirectory(state);
+  const source = await readWorkflowSource([root], 'demo', store);
+  await store.recordTrial(source, { kind: 'coach', id: 'coach-1' });
+  await store.promoteFormal(source, { decidedBy: { kind: 'person', id: 'local-owner', via: 'page' }, evidence: 'integrity fixture' });
+  const storeFile = join(state, 'workflow-versions.json');
+  const parsed = JSON.parse(await readFile(storeFile, 'utf8')) as {
+    workflows: Record<string, { versions: { lifecycle: string; reproduceEvidence?: string; reproduceEvidenceVersion?: 1; reproduceEvidenceDigest?: string }[] }>;
+  };
+  const formal = parsed.workflows.demo!.versions.find(item => item.lifecycle === 'formal')!;
+  const originalEvidence = formal.reproduceEvidence;
+  const originalDigest = formal.reproduceEvidenceDigest;
+  const reopened = () => WorkflowVersionStore.forStateDirectory(state);
+  const write = () => writeFile(storeFile, JSON.stringify(parsed, null, 2));
+
+  formal.reproduceEvidence = 'changed without updating digest';
+  await write();
+  await assert.rejects(reopened().read('demo'), (error: unknown) => error instanceof WorkflowError
+    && error.status === 409 && /reproduction evidence does not match its digest/.test(error.message));
+
+  formal.reproduceEvidence = originalEvidence;
+  delete formal.reproduceEvidence;
+  await write();
+  await assert.rejects(reopened().read('demo'), /reproduction evidence does not match its digest/);
+
+  formal.reproduceEvidence = originalEvidence;
+  delete formal.reproduceEvidenceDigest;
+  await write();
+  await assert.rejects(reopened().read('demo'), /reproduction evidence does not match its digest/);
+
+  // The snapshot version marker prevents deleting both fields from masquerading as an old snapshot.
+  formal.reproduceEvidence = originalEvidence;
+  formal.reproduceEvidenceDigest = originalDigest;
+  delete formal.reproduceEvidence;
+  delete formal.reproduceEvidenceDigest;
+  await write();
+  await assert.rejects(reopened().read('demo'), /reproduction evidence does not match its digest/);
+
+  // Truly pre-field snapshots have no marker either, are interpreted as empty reproduction evidence,
+  // and remain readable.
+  for (const version of parsed.workflows.demo!.versions) {
+    delete version.reproduceEvidence;
+    delete version.reproduceEvidenceDigest;
+    delete version.reproduceEvidenceVersion;
+  }
+  await write();
+  assert.equal((await reopened().read('demo')).versions.length, 2);
+
+  // Explicit empty evidence is also valid when its digest covers the empty string.
+  formal.reproduceEvidence = '';
+  formal.reproduceEvidenceDigest = workflowDigest(`${source.content}\u0000`);
+  await write();
+  assert.equal((await reopened().read('demo')).versions.find(item => item.lifecycle === 'formal')?.reproduceEvidence, '');
 });
 
 test('discoverWorkflowRoots deduplicates the ancestors that hold .1agents/workflows', async t => {
@@ -568,7 +710,7 @@ test('the workbench page reads workflows and promotes/rolls back through its own
   const promoted = await pageFetch('/workflows/demo/versions/promote', pagePost({ evidence: 'page release' }, cookie));
   assert.equal(promoted.status, 200);
   const promotedBody = await promoted.json() as {
-    workflow: { digest: string; lifecycle: { currentLifecycle: string; formalDigest: string | null; versions: { lifecycle: string; createdBy: { kind: string; via?: string }; evidence?: string }[] } };
+    workflow: { digest: string; lifecycle: { currentLifecycle: string; formalDigest: string | null; versions: { lifecycle: string; createdBy: { kind: string; via?: string }; evidence?: string; reproduceEvidence?: string; reproduceEvidenceDigest?: string }[] } };
   };
   assert.equal(promotedBody.workflow.lifecycle.currentLifecycle, 'formal');
   assert.equal(promotedBody.workflow.lifecycle.formalDigest, first.digest);
@@ -576,6 +718,7 @@ test('the workbench page reads workflows and promotes/rolls back through its own
   assert.equal(formalEntry?.createdBy.kind, 'person');
   assert.equal(formalEntry?.createdBy.via, 'page');
   assert.equal(formalEntry?.evidence, 'page release');
+  assert.equal(formalEntry?.reproduceEvidence, 'page release');
 
   // A changed file becomes a new trial; promoting it again keeps both formal snapshots.
   const second = workflowBody('demo');
@@ -583,7 +726,7 @@ test('the workbench page reads workflows and promotes/rolls back through its own
   second.steps[0]!.title = 'Draft v2';
   await writeFile(join(root, '.1agents', 'workflows', 'demo.json'), JSON.stringify(second, null, 2));
   const secondDigest = (await readWorkflow([root], 'demo')).digest;
-  const secondPromote = await pageFetch('/workflows/demo/versions/promote', pagePost({}, cookie));
+  const secondPromote = await pageFetch('/workflows/demo/versions/promote', pagePost({ evidence: 'page second release' }, cookie));
   assert.equal(secondPromote.status, 200);
 
   // Rollback through the page moves the pointer back; the disk bytes are untouched.

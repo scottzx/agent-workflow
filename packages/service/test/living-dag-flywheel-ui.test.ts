@@ -10,11 +10,42 @@ import { createCaseGraph } from '../src/execution/case-dag.js';
 import type { CaseRecord } from '../src/execution/cases.js';
 import { exportCaseGraphToTrialWorkflow } from '../src/execution/case-workflow-export.js';
 import { readWorkflowSource, WorkflowError, WorkflowVersionStore } from '../src/execution/workflows.js';
+import { prepareStepWorkflow } from '../src/execution/step-driver.js';
 import { stepWorkflowSchema } from '../src/rsi/engine.js';
-import { layoutCaseDag, routeProposalReasonLabel } from '../workbench-ui/src/case-dag-model.js';
-import type { AcpCaseGraph, AcpCaseRouteProposal } from '../workbench-ui/src/types.js';
+import { layoutCaseDag, routeProposalReasonLabel, selectActiveCaseData } from '../workbench-ui/src/case-dag-model.js';
+import type { AcpCaseDetail, AcpCaseGraph, AcpCaseRouteProposal } from '../workbench-ui/src/types.js';
 
 const NOW = '2026-12-04T12:00:00.000Z';
+
+/** Runtime validator for the published Draft 2020-12 subset (no $ref expansion or coercion). */
+function validateReturns(schema: Record<string, unknown>, value: unknown, path = '$'): string[] {
+    const errors: string[] = [];
+    if (schema.type !== undefined) {
+        const actual = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+        const allowed = (Array.isArray(schema.type) ? schema.type : [schema.type]).map(String);
+        if (!allowed.some(type => type === actual || (type === 'integer' && actual === 'number' && Number.isInteger(value)))) {
+            return [`${path}: expected ${allowed.join(' | ')}, got ${actual}`];
+        }
+    }
+    if (Array.isArray(schema.enum) && !schema.enum.some(item => JSON.stringify(item) === JSON.stringify(value))) errors.push(`${path}: enum mismatch`);
+    if (typeof value === 'number' && typeof schema.minimum === 'number' && value < schema.minimum) errors.push(`${path}: below minimum`);
+    if (Array.isArray(schema.anyOf) && !schema.anyOf.some(branch => validateReturns(branch as Record<string, unknown>, value, path).length === 0)) errors.push(`${path}: anyOf mismatch`);
+    if (Array.isArray(value) && schema.items && typeof schema.items === 'object') {
+        value.forEach((item, index) => errors.push(...validateReturns(schema.items as Record<string, unknown>, item, `${path}[${index}]`)));
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const record = value as Record<string, unknown>;
+        const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+        for (const name of (schema.required ?? []) as string[]) if (!Object.hasOwn(record, name) || record[name] === undefined) errors.push(`${path}.${name}: required`);
+        for (const [name, child] of Object.entries(properties)) {
+            if (Object.hasOwn(record, name) && record[name] !== undefined) errors.push(...validateReturns(child, record[name], `${path}.${name}`));
+        }
+        if (schema.additionalProperties === false) {
+            for (const name of Object.keys(record)) if (!Object.hasOwn(properties, name)) errors.push(`${path}.${name}: not allowed`);
+        }
+    }
+    return errors;
+}
 
 function dagNode(nodeId: string, status: CaseDagNode['status'], dependsOn: string[] = [], extra: Partial<CaseDagNode> = {}): CaseDagNode {
     return {
@@ -70,10 +101,12 @@ test('case export produces a valid schemaVersion:2 trial workflow with human gat
     assert.equal(exported.summary.allHumanGated, true);
     assert.equal(exported.summary.linearizedFromBranching, false);
     assert.ok(parsed.steps.every(step => step.gates?.humanGate === true));
+    assert.ok(parsed.steps.every(step => step.promptTemplate === undefined));
     assert.deepEqual(parsed.steps[1]!.dependsOn, ['draft']);
     assert.deepEqual(parsed.steps[1]!.injectArtifactsFrom, ['draft']);
-    assert.match(parsed.steps[1]!.promptTemplate ?? '', /reviewer-role/);
-    assert.match(parsed.steps[1]!.promptTemplate ?? '', /reviewer-target/);
+    assert.equal(parsed.steps[1]!.title, 'Brief for review');
+    assert.match(parsed.description ?? '', /reviewer-role/);
+    assert.match(parsed.description ?? '', /reviewer-target/);
     assert.equal(parsed.sessions?.executor?.roleId, 'executor-role');
     assert.equal(parsed.sessions?.checker?.roleId, 'reviewer-role');
     assert.deepEqual(JSON.parse(exported.json), exported.workflow);
@@ -105,8 +138,43 @@ test('case export deterministically linearizes a branching passed trajectory and
     assert.equal(first.summary.downgradedEdgeCount, 1);
     assert.deepEqual(first.workflow.steps.map(step => step.id), ['root-a', 'root-b', 'join']);
     assert.deepEqual(first.workflow.steps.map(step => step.dependsOn), [undefined, ['root-a'], ['root-b']]);
-    assert.deepEqual(first.workflow.steps[2]!.injectArtifactsFrom, ['root-a', 'root-b']);
+    assert.deepEqual(first.workflow.steps.map(step => step.injectArtifactsFrom), [undefined, undefined, ['root-b']]);
+    assert.deepEqual(first.summary.droppedInjections, [{ stepId: 'join', nodeIds: ['root-a'] }]);
     assert.doesNotThrow(() => stepWorkflowSchema.parse(first.workflow));
+});
+
+test('case export omits promptTemplate and is accepted by the real step workflow preparer', async t => {
+    const cwd = await mkdtemp(join(tmpdir(), 'living-dag-prepare-'));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const exported = exportCaseGraphToTrialWorkflow({ caseRecord: caseRecord([
+        dagNode('draft', 'passed'), dagNode('review', 'passed', ['draft']),
+    ]), workflowId: 'prepare-trial' });
+    const prepared = prepareStepWorkflow({ stepWorkflow: exported.workflow, cwd, basePrompt: 'run' });
+    assert.ok(prepared.workflow.steps.every(step => step.promptTemplate === undefined));
+    assert.match(prepared.step1Prompt, /run/);
+});
+
+test('case export normalizes unsafe node ids deterministically without collisions and reports skipped passed nodes', () => {
+    const record = caseRecord([
+        dagNode('Bad/Node', 'passed'),
+        dagNode('bad\nnode', 'passed', ['Bad/Node']),
+        dagNode('../escape', 'passed', ['bad\nnode']),
+        dagNode('not-in-order', 'passed'),
+    ]);
+    record.graph!.nodeOrder = ['Bad/Node', 'bad\nnode', '../escape'];
+    const first = exportCaseGraphToTrialWorkflow({ caseRecord: record, workflowId: 'safe-node-ids' });
+    const second = exportCaseGraphToTrialWorkflow({ caseRecord: record, workflowId: 'safe-node-ids' });
+    assert.deepEqual(first, second);
+    const ids = first.workflow.steps.map(step => step.id);
+    assert.equal(new Set(ids).size, ids.length);
+    assert.ok(ids.every(id => /^[a-z0-9][a-z0-9._-]{0,127}$/i.test(id)));
+    assert.ok(first.workflow.steps.every(step => !step.id.includes('Bad/Node')));
+    assert.deepEqual(first.summary.skippedNodeIds, ['not-in-order']);
+    assert.deepEqual(first.workflow.steps[2]!.injectArtifactsFrom, [first.workflow.steps[1]!.id]);
+    const titleRecord = caseRecord([dagNode('titled', 'passed', [], { title: 'hello\nworld\u0000' + 'x'.repeat(300) })]);
+    const title = exportCaseGraphToTrialWorkflow({ caseRecord: titleRecord, workflowId: 'safe-title' }).workflow.steps[0]!.title;
+    assert.ok(!/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(title));
+    assert.ok(Array.from(title).length <= 160);
 });
 
 async function workflowFixture(t: { after: (fn: () => unknown) => void }, workflow: unknown) {
@@ -154,6 +222,56 @@ test('formal promotion persists reproduction evidence, integrity-checks it, and 
     assert.equal(humanPromoted.currentLifecycle, 'formal');
 });
 
+test('formal promotion refuses mixed human/automatic workflows without evidence despite a workflow checker slot (M2)', async t => {
+    const fixture = await workflowFixture(t, {
+        schemaVersion: 2, id: 'demo', name: 'Mixed', description: 'Mixed human and automatic work',
+        sessions: { checker: { roleId: 'checker-role' } },
+        steps: [
+            { id: 'auto', title: 'Automatic', gates: { humanGate: false, script: { checks: ['verify'] } } },
+            { id: 'human', title: 'Human', dependsOn: ['auto'], gates: { humanGate: true } },
+        ],
+    });
+    await assert.rejects(fixture.store.promoteFormal(fixture.source, { decidedBy: { kind: 'person', id: 'owner' } }),
+        (error: unknown) => error instanceof WorkflowError && error.status === 400 && /洁净上下文复现证据/.test(error.message));
+});
+
+test('formal promotion never inherits reproduction evidence across different content digests (M3)', async t => {
+    const fixture = await workflowFixture(t, { schemaVersion: 2, id: 'demo', steps: [{ id: 'human', title: 'Human', gates: { humanGate: true } }] });
+    await fixture.store.promoteFormal(fixture.source, { decidedBy: { kind: 'person', id: 'owner' }, evidence: 'reproduced in clean context' });
+    const changed = { schemaVersion: 2, id: 'demo', steps: [
+        { id: 'human', title: 'Human', gates: { humanGate: true } },
+        { id: 'auto', title: 'Automatic', dependsOn: ['human'], gates: { humanGate: false, rubric: { enforcement: 'block' } } },
+    ] };
+    await writeFile(join(fixture.root, '.1agents', 'workflows', 'demo.json'), `${JSON.stringify(changed, null, 2)}\n`);
+    const next = await readWorkflowSource([fixture.root], 'demo', fixture.store);
+    assert.notEqual(next.record.digest, fixture.source.record.digest);
+    await assert.rejects(fixture.store.promoteFormal(next, { decidedBy: { kind: 'person', id: 'owner' } }),
+        (error: unknown) => error instanceof WorkflowError && error.status === 400 && /洁净上下文复现证据/.test(error.message));
+});
+
+test('formal promotion requires every automatic step to declare its own blocking gate (M4)', async t => {
+    for (const gates of [{}, { rubric: { enforcement: 'observe' } }, { script: { checks: ['  '] } }]) {
+        const fixture = await workflowFixture(t, {
+            schemaVersion: 2, id: 'demo', sessions: { checker: { roleId: 'checker-role' } },
+            steps: [{ id: 'auto', title: 'Automatic', gates: { humanGate: false, ...gates } }],
+        });
+        await assert.rejects(fixture.store.promoteFormal(fixture.source, { decidedBy: { kind: 'person', id: 'owner' }, reproduceEvidence: 'clean context reproduced' }),
+            (error: unknown) => error instanceof WorkflowError && error.status === 400 && /auto/.test(error.message) && /gate/.test(error.message));
+    }
+});
+
+test('deleting persisted reproduction evidence and its digest is detected as snapshot tampering (S1)', async t => {
+    const fixture = await workflowFixture(t, automaticWorkflow({ rubric: { enforcement: 'block' } }));
+    await fixture.store.promoteFormal(fixture.source, { decidedBy: { kind: 'person', id: 'owner' }, reproduceEvidence: 'clean context reproduced' });
+    const storeFile = join(fixture.state, 'workflow-versions.json');
+    const stored = JSON.parse(await readFile(storeFile, 'utf8')) as { workflows: { demo: { versions: Record<string, unknown>[] } } };
+    const formal = stored.workflows.demo.versions.find(version => version.lifecycle === 'formal')!;
+    delete formal.reproduceEvidence;
+    delete formal.reproduceEvidenceDigest;
+    await writeFile(storeFile, JSON.stringify(stored));
+    await assert.rejects(fixture.store.read('demo'), (error: unknown) => error instanceof WorkflowError && error.status === 409 && /reproduction evidence/.test(error.message));
+});
+
 test('case_graph_export_workflow is read-only and isolates identical case ids by origin', async () => {
     const { RemoteAgentGateway } = await import('../src/a2a/gateway.js');
     const state = await mkdtemp(join(tmpdir(), 'living-dag-rpc-'));
@@ -166,6 +284,9 @@ test('case_graph_export_workflow is read-only and isolates identical case ids by
         }
         const a = await gateway.invoke('case_graph_export_workflow', { originSessionId: 'origin-a', caseId: 'shared', workflowId: 'a-trial' }) as any;
         const b = await gateway.invoke('case_graph_export_workflow', { originSessionId: 'origin-b', caseId: 'shared', workflowId: 'b-trial' }) as any;
+        assert.deepEqual(validateReturns(CASE_RETURNS.case_graph_export_workflow!, a), []);
+        assert.deepEqual(validateReturns(CASE_RETURNS.case_graph_export_workflow!, b), []);
+        assert.match(validateReturns(CASE_RETURNS.case_graph_export_workflow!, { ...a, digest: 42 })[0] ?? '', /digest/);
         assert.deepEqual(a.summary.exportedNodeIds, ['a-passed']);
         assert.deepEqual(b.summary.exportedNodeIds, ['b-passed']);
         assert.equal(a.lifecycle, 'trial');
@@ -254,6 +375,15 @@ test('case DAG layout layers dependencies, counts slots/cycles and sorts pending
     assert.equal(layout.canExportWorkflow, true);
     assert.equal(routeProposalReasonLabel(graph.proposals[3]!, 'zh-CN'), '目标不在授权范围');
     assert.equal(routeProposalReasonLabel(graph.proposals[3]!, 'en'), 'Target is outside the authorized scope');
+});
+
+test('active case selector never exposes the previous case detail or graph while another case loads or fails (M5)', () => {
+    const detail = { caseId: 'case-a', goal: 'A', edges: [], inbox: [] } as unknown as AcpCaseDetail;
+    const graph = { caseId: 'case-a', goal: 'A', nodes: [], proposals: [{ proposalId: 'old-proposal' }] } as unknown as AcpCaseGraph;
+    assert.deepEqual(selectActiveCaseData('case-a', detail, graph), { detail, graph });
+    assert.deepEqual(selectActiveCaseData('case-b', detail, graph), { detail: null, graph: null });
+    assert.deepEqual(selectActiveCaseData('case-b', detail, null), { detail: null, graph: null });
+    assert.deepEqual(selectActiveCaseData(undefined, detail, graph), { detail: null, graph: null });
 });
 
 test('new case RPC publishes an open Draft 2020-12 return and keeps the Round 3 manifest budget', () => {

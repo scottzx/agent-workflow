@@ -1,5 +1,5 @@
 /** Pure runtime-DAG layout and bilingual route copy. No DOM, fetch or gateway imports. */
-import type { AcpCaseDagNode, AcpCaseGraph, AcpCaseRouteProposal } from './types.js';
+import type { AcpCaseDagNode, AcpCaseDetail, AcpCaseGraph, AcpCaseRouteProposal } from './types.js';
 
 export interface CaseDagLayer {
     layer: number;
@@ -18,6 +18,18 @@ export interface CaseDagLayout {
     cycleUsage: Record<string, CaseDagCycleUsage>;
     pendingProposals: AcpCaseRouteProposal[];
     canExportWorkflow: boolean;
+}
+
+/** Select detail and graph independently so a late response can never paint another case. */
+export function selectActiveCaseData(
+    selectedCaseId: string | undefined,
+    detail: AcpCaseDetail | null | undefined,
+    graph: AcpCaseGraph | null | undefined,
+): { detail: AcpCaseDetail | null; graph: AcpCaseGraph | null } {
+    return {
+        detail: selectedCaseId && detail?.caseId === selectedCaseId ? detail : null,
+        graph: selectedCaseId && graph?.caseId === selectedCaseId ? graph : null,
+    };
 }
 
 function proposalPriority(proposal: AcpCaseRouteProposal, graph: AcpCaseGraph): number {

@@ -695,6 +695,8 @@ export interface AcpCaseWorkflowExport {
         downgradedEdgeCount: number;
         allHumanGated: true;
         linearizedFromBranching: boolean;
+        droppedInjections: { stepId: string; nodeIds: string[] }[];
+        skippedNodeIds: string[];
     };
 }
 
