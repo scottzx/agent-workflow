@@ -40,7 +40,7 @@ import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '.
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
 import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, type JobLookupContext } from '../execution/exemplar.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
-import { JobLedger, latestTimestampMs, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
+import { JobLedger, latestTimestampMs, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import {
   causedByInputSchema, makeEdgeId, projectTraceTopology as projectTraceTopologyView, RoutingReturnTracker,
@@ -3606,9 +3606,24 @@ export class RemoteAgentGateway {
   private resultObservation(task: Task): LedgerObservation {
     const metadata = task.metadata?.['1agents']?.result as A2AResultMetadata | undefined;
     const failure = failureOf(task);
+    // PR-T2: the execution host's authoritative usage travels in the result metadata. Map it onto the
+    // ledger's attempt metrics verbatim — the gateway associates and projects, it never estimates. An
+    // absent sample stays absent, so `executedTokens` is 0 only when the host really reported nothing.
+    const usage = metadata?.usage;
+    const metrics: AttemptMetrics | undefined = usage
+      ? {
+        ...(usage.tokens !== undefined ? { tokens: usage.tokens } : {}),
+        ...(usage.cachedTokens !== undefined ? { cachedTokens: usage.cachedTokens } : {}),
+        ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
+        ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {}),
+        ...(usage.maxConcurrency !== undefined ? { maxConcurrency: usage.maxConcurrency } : {}),
+        ...(usage.sampledAt !== undefined ? { sampledAt: usage.sampledAt } : {}),
+      }
+      : undefined;
     return { executionStatus: this.standardState(wire(task).status?.state), providerState: wire(task).status?.state,
       resultSummary: resultText(task), artifactLinks: artifactLinks(task),
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
+      ...(metrics && Object.keys(metrics).length > 0 ? { metrics } : {}),
       ...(failure ? { error: failure } : {}) };
   }
   private accept(task: Task, fields: Omit<Job, 'task' | 'taskId' | 'contextId' | 'checkedAt'>): Job {

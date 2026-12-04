@@ -8,7 +8,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
-import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
 import { modelSelectionOf } from './preset-route.js';
@@ -526,6 +526,66 @@ export function resultOf(reason: TurnEndReason, text: string, finalAnswerExpecte
     // DSH's turn reasons are merge-extensible; an unknown ending cannot report success.
     default: return { outcome: 'failed', text, failureReason: 'unsupported-ending', detail: 'DSH returned an unsupported turn ending' };
   }
+}
+
+/**
+ * Sum the provider usage DSH itself recorded for one turn (PR-T2).
+ *
+ * DSH stamps `usage` on the committed `assistant/message` of a completed attempt, and only there: the
+ * live `assistant/attempt` frames carry no usage, and a retried step commits another billed attempt.
+ * So this folds every `assistant/message` of the turn, which is exactly the set of model calls the
+ * provider billed for it — no heuristic, no estimate, no second tokenizer.
+ *
+ * `tokens` is the prompt side (uncached input + cache read + cache write) and `cachedTokens` its cache
+ * read subset; `outputTokens` is the response side. A bucket is only summed when every contributing
+ * attempt reported it, so a partial sample never masquerades as a complete one. An unusable sample
+ * contributes nothing at all rather than a zero.
+ *
+ * @param events The session's committed events, read at the turn's own end.
+ * @param turn The turn this A2A request owns.
+ * @returns The authoritative usage, or `undefined` when the host recorded none.
+ */
+export function hostUsageOf(events: readonly unknown[], turn: number | undefined): A2AHostUsage | undefined {
+  if (turn === undefined) return undefined;
+  interface Sample { tokens: number; cachedTokens?: number; outputTokens: number }
+  const samples: Sample[] = [];
+  let concurrency = 0, openSteps = 0;
+  const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  for (const raw of events) {
+    const event = raw as { type?: unknown; data?: Record<string, unknown> } | undefined;
+    const data = event?.data;
+    if (!data || data.turn !== turn) continue;
+    // Peak in-flight model calls: DSH enters one step per call and closes it with `step/end`.
+    if (event?.type === 'step/start') { openSteps += 1; concurrency = Math.max(concurrency, openSteps); continue; }
+    if (event?.type === 'step/end') { openSteps = Math.max(0, openSteps - 1); continue; }
+    if (event?.type !== 'assistant/message') continue;
+    const usage = data.usage as Record<string, unknown> | undefined;
+    if (!usage || typeof usage !== 'object') continue;
+    const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = usage as {
+      inputTokens?: unknown; outputTokens?: unknown; cacheReadTokens?: unknown; cacheWriteTokens?: unknown;
+    };
+    // DSH's own rule: an attempt whose input or output count is unusable cannot be summed exactly.
+    if (!isCount(inputTokens) || !isCount(outputTokens)) continue;
+    if (cacheReadTokens !== undefined && !isCount(cacheReadTokens)) continue;
+    if (cacheWriteTokens !== undefined && !isCount(cacheWriteTokens)) continue;
+    const cacheRead = cacheReadTokens as number | undefined, cacheWrite = cacheWriteTokens as number | undefined;
+    const prompt = inputTokens + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    if (!Number.isSafeInteger(prompt)) continue;
+    samples.push({ tokens: prompt, outputTokens, ...(cacheRead === undefined ? {} : { cachedTokens: cacheRead }) });
+  }
+  if (samples.length === 0) return undefined;
+  let tokens = 0, outputTokens = 0, cachedTokens = 0, allCached = true;
+  for (const sample of samples) {
+    tokens += sample.tokens; outputTokens += sample.outputTokens;
+    if (sample.cachedTokens === undefined) allCached = false; else cachedTokens += sample.cachedTokens;
+    if (!Number.isSafeInteger(tokens) || !Number.isSafeInteger(outputTokens)) return undefined;
+  }
+  return {
+    tokens, outputTokens,
+    ...(allCached && Number.isSafeInteger(cachedTokens) ? { cachedTokens } : {}),
+    ...(concurrency > 1 ? { maxConcurrency: concurrency } : {}),
+    sampledAt: new Date().toISOString(),
+  };
 }
 
 /** Read durable ACP metadata, leaving ordinary DSH messages compatible. */
@@ -1169,6 +1229,11 @@ export class DshA2ABackend implements A2ABackend {
       let diagnostic;
       try { diagnostic = this.diagnostics?.find(agent.id, options.requestId, turn, start?.seq); }
       catch { /* A stopping storage provider cannot supply durable diagnostics. */ }
+      // PR-T2: hand the host's own usage for this turn to the result-metadata builder, keyed by the
+      // request it belongs to. Sampling is fail-open by construction: a host without the events, a
+      // throwing snapshot or an unusable sample records nothing and the task still settles.
+      try { recordHostUsage(options.requestId, hostUsageOf(agent.session.snapshotEvents(), turn)); }
+      catch { /* telemetry must never block the business result */ }
       settle(resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure));
     };
     const cancel = (): void => {

@@ -17,6 +17,8 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createA2AServer } from '../src/a2a/server.js';
 import { buildGatewayServiceManifest, RemoteAgentGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { recordHostUsage } from '../src/a2a/result-metadata.js';
+import type { A2AHostUsage } from '../src/a2a/result-metadata.js';
 import { openGatewaySqlite } from '../src/a2a/sqlite-db.js';
 import { applyGatewaySqliteSchema, getMeta, SQLITE_SCHEMA_VERSION } from '../src/a2a/sqlite-schema.js';
 import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
@@ -31,16 +33,33 @@ import { testCapacity } from './capacity-fixture.js';
 // Fixtures
 // -------------------------------------------------------------------------------------------------
 
+/**
+ * A run result plus the usage a real DSH host reports for the turn.
+ *
+ * The host hands its authoritative sample to `recordHostUsage` under the request identity, so the
+ * wire contract between host and gateway is the hand-off slot — `A2ARunResult` itself stays untouched
+ * (PR-T2 does not widen the backend contract). This fixture type therefore extends it locally, which
+ * keeps the production type honest instead of adding a test-only field to it.
+ */
+type HostReportedRunResult = A2ARunResult & { usage?: A2AHostUsage };
+
 class Backend implements A2ABackend {
-  readonly runs: Array<{ target: A2ATarget; prompt: string; signal: AbortSignal; finish: (result: A2ARunResult) => void }> = [];
+  readonly runs: Array<{ target: A2ATarget; prompt: string; signal: AbortSignal; finish: (result: HostReportedRunResult) => void }> = [];
   async prepare(input: A2APrepareInput): Promise<A2ATarget> {
     return { sessionId: input.sessionId ?? `remote-session-${this.runs.length + 1}`, cwd: input.cwd!, agentPreset: input.agentPreset };
   }
-  async run(target: A2ATarget, prompt: string, options: { signal: AbortSignal }): Promise<A2ARunResult> {
+  async run(target: A2ATarget, prompt: string, options: { signal: AbortSignal; requestId?: string }): Promise<A2ARunResult> {
     return new Promise((resolve, reject) => {
       const abort = () => reject(options.signal.reason);
       options.signal.addEventListener('abort', abort, { once: true });
-      this.runs.push({ target, prompt, signal: options.signal, finish: result => { options.signal.removeEventListener('abort', abort); resolve(result); } });
+      this.runs.push({ target, prompt, signal: options.signal, finish: result => {
+        options.signal.removeEventListener('abort', abort);
+        // Mirror the real DSH host: the turn's authoritative usage is handed over under the exact
+        // request identity the executor started, so the result-metadata builder can consume it.
+        if (result.usage && options.requestId) recordHostUsage(options.requestId, result.usage);
+        const { usage: _usage, ...run } = result;
+        resolve(run);
+      } });
       if (options.signal.aborted) abort();
     });
   }
@@ -902,4 +921,156 @@ test('S4 R2: another origin cannot splice its task into a trace it does not own'
   const afterLegitimate = gateway.projectTraceTopology(ownedByA.jobId);
   assert.ok(afterLegitimate.edges.some(edge => edge.kind === 'reroute' && edge.fromJobId === ownedByA.jobId
     && edge.toJobId === legitimate.jobId), 'the owner may still declare its own cause');
+});
+
+// -------------------------------------------------------------------------------------------------
+// T6 — PR-T2: authoritative host cost & concurrency
+//
+// The defect these lock down is concrete: before PR-T2 `attempt.metrics` was never written, so
+// `executedTokens` projected as 0 and no cost口径 existed at all. Every assertion below is on an
+// observable output (a projected number or a stored ledger record), not on "a function was called".
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T2: host usage becomes attempt.metrics, and executedTokens stops being 0', () => {
+  const { ledger } = ledgerFixture();
+  const prepared = ledger.prepare({ originSessionId: 'origin', targetSnapshot: { targetId: 'target' }, input: { prompt: 'x' } });
+  const attemptId = prepared.attempt.attemptId;
+  ledger.markDispatching(attemptId);
+  ledger.accept(attemptId, { provider: 'a2a', taskId: 'task-1', sessionId: 'origin' }, { executionStatus: 'working' });
+  assert.equal(ledger.getAttempt(attemptId).metrics, undefined, 'a round with no host sample has no metrics');
+
+  ledger.observe(attemptId, { executionStatus: 'completed', resultSummary: 'done', metrics: {
+    tokens: 1234, cachedTokens: 400, outputTokens: 210, costUsd: 0.0042, maxConcurrency: 2,
+    sampledAt: '2026-12-04T10:00:05.000Z',
+  } });
+  const attempt = ledger.getAttempt(attemptId);
+  assert.deepEqual(attempt.metrics, { tokens: 1234, cachedTokens: 400, outputTokens: 210, costUsd: 0.0042,
+    maxConcurrency: 2, sampledAt: '2026-12-04T10:00:05.000Z' });
+
+  const job = ledger.get('origin', prepared.job.jobId);
+  assert.ok(prepared.job.traceId, 'a prepared job always carries its trace');
+  const projection = projectTraceTopology({ traceId: prepared.job.traceId, jobs: [job], attempts: job.attempts, edges: [] });
+  const profile = projection.sessionProfiles.find(item => item.sessionId === 'origin')!;
+  assert.equal(profile.executedTokens, 1234, 'executedTokens must carry the host value, not 0');
+  assert.equal(profile.executedCostUsd, 0.0042);
+  assert.equal(projection.totalTokens, 1234);
+  assert.equal(projection.totalCostUsd, 0.0042);
+  const node = projection.nodes[0]!.attempts[0]!;
+  assert.ok(node.metrics, 'the attempt node exposes the authoritative metrics');
+  assert.equal(node.metrics.tokens, 1234, 'the attempt node exposes the authoritative metrics');
+});
+
+test('PR-T2: a repeated or degraded observation can never shrink or erase recorded usage', () => {
+  const { ledger } = ledgerFixture();
+  const prepared = ledger.prepare({ originSessionId: 'origin', targetSnapshot: { targetId: 'target' }, input: { prompt: 'x' } });
+  const attemptId = prepared.attempt.attemptId;
+  ledger.markDispatching(attemptId);
+  ledger.accept(attemptId, { provider: 'a2a', taskId: 'task-1' }, { executionStatus: 'working' });
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { tokens: 500, costUsd: 0.002, sampledAt: '2026-12-04T10:00:00.000Z' } });
+  // A later poll that lost the metrics must not delete them.
+  ledger.observe(attemptId, { executionStatus: 'completed', resultSummary: 'again' });
+  const afterPoll = ledger.getAttempt(attemptId).metrics;
+  assert.ok(afterPoll, 'a poll without metrics cannot erase a recorded sample');
+  assert.equal(afterPoll.tokens, 500, 'a poll without metrics cannot erase a recorded sample');
+  // A smaller/partial sample must not downgrade a recorded fact either.
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { tokens: 10, costUsd: 0.0001 } });
+  const metrics = ledger.getAttempt(attemptId).metrics!;
+  assert.equal(metrics.tokens, 500);
+  assert.equal(metrics.costUsd, 0.002);
+  assert.equal(metrics.sampledAt, '2026-12-04T10:00:00.000Z', 'the first sample time is kept');
+  // Nonsense is dropped rather than persisted.
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { tokens: -1, costUsd: Number.NaN,
+    maxConcurrency: 1.5, sampledAt: 'not-a-date' } });
+  assert.deepEqual(ledger.getAttempt(attemptId).metrics, metrics, 'unusable values leave the record byte-identical');
+});
+
+test('PR-T2: costSpeedup uses the cost口径 while parallelSpeedup keeps the time口径', () => {
+  const base = Date.parse('2026-12-04T10:00:00.000Z');
+  const root = fakeJob({ jobId: 'job-root', traceId: 'trace-cost', originSessionId: 'S_router', createdAtMs: base });
+  const childA = fakeJob({ jobId: 'job-a', traceId: 'trace-cost', originSessionId: 'S_router', parentJobId: 'job-root', createdAtMs: base + 1000 });
+  const childB = fakeJob({ jobId: 'job-b', traceId: 'trace-cost', originSessionId: 'S_router', parentJobId: 'job-root', createdAtMs: base + 1000 });
+  const attemptA = fakeAttempt({ jobId: 'job-a', sessionId: 'S_a', startedMs: base + 1000, endedMs: base + 11_000 });
+  const attemptB = fakeAttempt({ jobId: 'job-b', sessionId: 'S_b', startedMs: base + 1000, endedMs: base + 21_000 });
+  attemptA.metrics = { tokens: 900, outputTokens: 100, costUsd: 0.003, sampledAt: '2026-12-04T10:00:11.000Z' };
+  attemptB.metrics = { tokens: 600, outputTokens: 50, costUsd: 0.001, sampledAt: '2026-12-04T10:00:21.000Z' };
+  const rootAttempt = fakeAttempt({ jobId: 'job-root', sessionId: 'S_router', startedMs: base, endedMs: base + 25_000 });
+  rootAttempt.metrics = { tokens: 100, outputTokens: 10, costUsd: 0.0005, sampledAt: '2026-12-04T10:00:25.000Z' };
+  const jobs = [root, childA, childB];
+  const attempts = [rootAttempt, attemptA, attemptB];
+  const projection = projectTraceTopology({ traceId: 'trace-cost', jobs, attempts, edges: [] });
+
+  // parallelSpeedup: children execution ms / trace wall ms (10s + 20s) / 25s.
+  assert.equal(projection.parallelSpeedup, 30_000 / 25_000);
+  // costSpeedup: children authoritative spend / the same wall clock.
+  assert.equal(projection.costSpeedup, (0.003 + 0.001) / 25_000,
+    'the cost口径 divides children money by the trace wall clock');
+  assert.equal(projection.totalCostUsd, 0.003 + 0.001 + 0.0005, 'whole-trace spend adds every priced attempt');
+  assert.equal(projection.totalTokens, 900 + 600 + 100);
+
+  // A child that reported no price makes the money total a lie, so it is withheld — not zeroed.
+  const unpriced = fakeAttempt({ jobId: 'job-b', sessionId: 'S_b', startedMs: base + 1000, endedMs: base + 21_000 });
+  const partial = projectTraceTopology({ traceId: 'trace-cost', jobs, attempts: [rootAttempt, attemptA, unpriced], edges: [] });
+  assert.equal('costSpeedup' in partial, false, 'a partial cost sample must not be reported as a speedup');
+  assert.equal('totalCostUsd' in partial, false, 'a partial cost sample must not be reported as a total');
+  assert.equal(partial.totalTokens, 900 + 100, 'tokens still add up: a missing price does not hide a known count');
+});
+
+test('PR-T2: host usage reaches the ledger through the gateway result metadata', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const submitted = await gateway.invoke('execution_submit', submitOf('router', { title: 'metered' })) as any;
+  assert.equal(submitted.error, undefined, submitted.error);
+  await until(() => f.backend.runs.length, count => count >= 1);
+  // The host finishes the turn and reports its own authoritative usage on the result metadata.
+  const measured: HostReportedRunResult = { outcome: 'completed', text: 'measured result',
+    usage: { tokens: 4321, cachedTokens: 1200, outputTokens: 321, costUsd: 0.0075, maxConcurrency: 2,
+      sampledAt: '2026-12-04T10:00:09.000Z' } };
+  f.backend.runs[0]!.finish(measured);
+  await untilReconciled(gateway, () => gateway.projectTraceTopology(submitted.jobId),
+    projection => projection.nodes.flatMap(node => node.attempts).some(attempt => attempt.metrics?.tokens === 4321));
+
+  const projection = gateway.projectTraceTopology(submitted.jobId);
+  const attempt = projection.nodes.flatMap(node => node.attempts)[0]!;
+  assert.ok(attempt.metrics, 'the host sample must reach the attempt');
+  assert.equal(attempt.metrics.tokens, 4321);
+  assert.equal(attempt.metrics.costUsd, 0.0075);
+  assert.equal(projection.totalTokens, 4321);
+  const profile = projection.sessionProfiles.find(item => item.executedAttempts > 0)!;
+  assert.equal(profile.executedTokens, 4321, 'executedTokens is the real value, no longer 0');
+});
+
+test('PR-T2: a host that reports nothing leaves metrics absent and never fabricates a zero', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const submitted = await gateway.invoke('execution_submit', submitOf('router', { title: 'unmetered' })) as any;
+  await until(() => f.backend.runs.length, count => count >= 1);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'no measurement' });
+  await untilReconciled(gateway, () => gateway.projectTraceTopology(submitted.jobId),
+    projection => projection.nodes.flatMap(node => node.attempts).some(attempt => attempt.executionStatus === 'completed'));
+  const projection = gateway.projectTraceTopology(submitted.jobId);
+  const attempt = projection.nodes.flatMap(node => node.attempts)[0]!;
+  assert.equal('metrics' in attempt, false, 'an unmeasured round has no metrics field at all');
+  assert.equal(projection.totalTokens, 0);
+  assert.equal('totalCostUsd' in projection, false);
+  assert.equal('costSpeedup' in projection, false);
+});
+
+test('PR-T2: result metadata rebuilds host usage from a whitelist and drops everything else', async () => {
+  const { createA2AResultMetadata, sanitizeHostUsage } = await import('../src/a2a/result-metadata.js');
+  // A hostile sample: extra keys must not survive into the persisted metadata.
+  const sanitized = sanitizeHostUsage({ tokens: 10, outputTokens: 2, costUsd: 0.5,
+    prompt: 'SYNTHETIC_PROMPT_SECRET', toolArguments: { path: '/etc/passwd' }, cookie: 'SYNTHETIC_COOKIE',
+    env: 'SYNTHETIC_ENV_VALUE', authorization: 'Bearer SYNTHETIC_TOKEN' });
+  assert.deepEqual(sanitized, { tokens: 10, outputTokens: 2, costUsd: 0.5 });
+  assert.equal(JSON.stringify(sanitized).includes('SYNTHETIC'), false, 'no smuggled value may reach the record');
+  // Nothing usable means no field at all, never a zero placeholder.
+  assert.equal(sanitizeHostUsage({ prompt: 'x' }), undefined);
+  assert.equal(sanitizeHostUsage(undefined), undefined);
+
+  const metadata = await createA2AResultMetadata({ taskId: 't', contextId: 'c', requestId: 'r',
+    startedAt: '2026-12-04T10:00:00.000Z', outcome: 'completed', usage: { tokens: 7, outputTokens: 1 } });
+  assert.deepEqual(metadata.usage, { tokens: 7, outputTokens: 1 });
+  const without = await createA2AResultMetadata({ taskId: 't2', contextId: 'c', requestId: 'r2',
+    startedAt: '2026-12-04T10:00:00.000Z', outcome: 'completed' });
+  assert.equal('usage' in without, false, 'a host with no sample adds no usage field');
 });
