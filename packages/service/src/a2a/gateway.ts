@@ -120,6 +120,15 @@ const configSchema = z.object({
   pollIntervalMs: z.number().int().min(50).max(60_000).default(3000),
   /** Upper bound for the in-memory exponential backoff applied to a stuck or failing non-terminal job. */
   refreshMaxBackoffMs: z.number().int().min(50).max(24 * 60 * 60_000).default(5 * 60_000),
+  /**
+   * Safety window after which a `submission_unknown` attempt that never obtained ANY remote task reference
+   * (no `taskId`/`flowRunId`/`runId`) and has no local wrapper/PPT/report run is converged to a deterministic
+   * terminal `known_not_submitted` + `failed`, so a zombie unknown can leave the active view and be archived.
+   * Default 24h. Only positive integers are accepted; tests may inject a small value to exercise the window.
+   * A dispatch-time ambiguity (`markUnknown`) is still fail-closed: it is never downgraded before this window,
+   * and an attempt carrying a remote reference is never converged at all.
+   */
+  unknownConvergenceTimeoutMs: z.number().int().positive().default(24 * 60 * 60 * 1000),
   pptDelivery: pptDeliveryPolicySchema.optional(),
   reportReview: reportReviewPolicySchema.optional(),
   /**
@@ -490,6 +499,47 @@ function failureOf(task: Task): SafeErrorSummary | undefined {
     .map(part => part.content!.value).join(' '));
   if (!text) return undefined;
   return { category: 'unknown', message: text, retryable: false };
+}
+
+/**
+ * The ONLY diagnostics that may converge a zombie `submission_unknown` immediately: the structured,
+ * self-certifying prefix `dispatch()` writes when NO hop was ever in doubt. The prefix names the routing
+ * code, so the claim is falsifiable from the stored record itself.
+ *
+ * Pre-PR code also wrote the bare text "All routing primary and fallback candidates have been exhausted"
+ * after a real transport ambiguity (the trailing failure message of the last hop, with no prefix at all),
+ * so that text proves nothing about the earlier hops. Such records are NOT matched here and must wait out
+ * `unknownConvergenceTimeoutMs` like every other unprovable record; see `convergeZombieUnknownAttempts()`.
+ */
+const DETERMINISTIC_ROUTING_EXHAUSTION_PATTERNS = [
+  /^Routing candidates exhausted \((?:NO_ELIGIBLE_FALLBACK|SAME_MODEL_FAMILY)\):/,
+] as const;
+/**
+ * Transport/network signatures that mean a request MAY have reached the remote: never converge on these.
+ * Fail-closed by design: waiting out `unknownConvergenceTimeoutMs` is always safe, while treating a
+ * potentially accepted send as never sent would release it for a duplicate re-send.
+ */
+const AMBIGUOUS_TRANSPORT_SIGNATURE = [
+  /Ambiguous dispatch outcome/i,
+  /\btimeout\b/i, /\btimed out\b/i, /\bETIMEDOUT\b/, /\bECONNRESET\b/, /\bECONNREFUSED\b/,
+  /\bsocket hang up\b/i, /\bnetwork\b/i, /\bfetch failed\b/i, /\bHTTP[ _-]?5\d\d\b/i, /\bhttp_5xx\b/i,
+  /\bdisconnect(?:ed|ion)?\b/i, /\boutcome unknown\b/i, /\baborted due to timeout\b/i,
+] as const;
+
+/**
+ * Whether a stored diagnostic is a SELF-CERTIFIED deterministic routing exhaustion (not a transport
+ * ambiguity). Only the structured `Routing candidates exhausted (<CODE>):` prefix counts; bare historical
+ * texts such as "All routing primary and fallback candidates have been exhausted" do not, because the
+ * pre-PR writer could produce them after an ambiguous hop and they therefore cannot exclude a re-send.
+ * The exhaustion match is taken from the failure message (before our appended `Fallback trail:`), while
+ * the ambiguity signature is checked across the WHOLE diagnostic: a trail hop labelled `timeout`/`http_5xx`
+ * may have reached the remote, so it must fall back to the time window instead of immediate convergence.
+ */
+function isDeterministicRoutingExhaustion(diagnostic: string | undefined): boolean {
+  if (!diagnostic) return false;
+  const failure = diagnostic.split(' Fallback trail:')[0]!;
+  if (!DETERMINISTIC_ROUTING_EXHAUSTION_PATTERNS.some(pattern => pattern.test(failure))) return false;
+  return !AMBIGUOUS_TRANSPORT_SIGNATURE.some(pattern => pattern.test(diagnostic));
 }
 
 function atomicJson(file: string, value: unknown): void {
@@ -1382,8 +1432,18 @@ export class RemoteAgentGateway {
     const { job, attempt } = prepared;
     this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: job.jobId, caseId: job.caseId ?? input.caseId });
     if (input.handoffId) this.noteHandoffTaken(input.originSessionId, input.handoffId, job.jobId);
-    let sent = false;
-    let allRejectedPreTask = false;
+    // The last hop's failure, kept at function scope so the outer failure path can report it even when the
+    // final control-flow throw is a routing/candidate exhaustion instead of the hop error itself.
+    let lastError: unknown;
+    // Fail-closed dispatch accounting: only a real transport ambiguity may become `submission_unknown`.
+    // A clean pre-Task rejection or an explicit terminal failure receipt proves the remote never accepted work.
+    let hadAmbiguousDispatch = false;
+    let sawTerminalCandidateFailure = false;
+    // A remote Task was definitely allocated: if persisting/returning it then fails, the outcome is still
+    // fail-closed `unknown` (the remote may hold work), never `known_not_submitted`.
+    let remoteTaskAccepted = false;
+    // Recorded here (not inside the try) so the failure path can attach the full fallback trail to the diagnostic.
+    const fallbackEvents: { from: string; to: string; trigger: FallbackTriggerKind; elapsedMs: number }[] = [];
     try {
       if (reportRequest !== undefined) {
         const { reportReview: _review, ...authorInput } = resolved.input;
@@ -1514,7 +1574,7 @@ export class RemoteAgentGateway {
       let hasTicket = false;
       try { this.ledger.ticket(input.originSessionId, job.jobId); hasTicket = true; }
       catch (error) { if (!(error instanceof TicketError)) throw error; }
-      this.ledger.markDispatching(attempt.attemptId); sent = true;
+      this.ledger.markDispatching(attempt.attemptId);
       // The dispatch decision must be durable before we contact the provider, so a crash mid-send can never
       // silently re-send a task whose acceptance is unknown (recoverAfterRestart marks it submission_unknown).
       this.flush();
@@ -1548,16 +1608,27 @@ export class RemoteAgentGateway {
       let task: Task;
       let selectedRoute: RoutingEndpoint | undefined;
       let selectedHop: typeof dispatchHop | undefined;
-      const fallbackEvents: { from: string; to: string; trigger: FallbackTriggerKind; elapsedMs: number }[] = [];
 
       if (preRoutingPolicy) {
         const attemptedKeys = new Set<string>();
         const maxDurationMs = preRoutingPolicy.slot.maxFallbackDurationMs ?? DEFAULT_MAX_FALLBACK_DURATION_MS;
         const allowedTriggers = preRoutingPolicy.slot.fallbackOn ?? [...FALLBACK_TRIGGER_KINDS];
-        let lastError: unknown;
         let acceptedTask: Task | undefined;
-        let sawPreTaskRejection = false;
-        let hadAmbiguousDispatch = false;
+        // Records the hop that is about to run. A RoutingInvariantError here (candidates exhausted) is a
+        // deterministic routing outcome, never a transport ambiguity: it is thrown outside the send try/catch.
+        const recordFallbackHop = (from: RoutingEndpoint, trigger: FallbackTriggerKind, elapsedMs: number): void => {
+          const peek = selectDispatchCandidate({
+            slot: preRoutingPolicy.slot,
+            attemptedKeys,
+            ...(preRoutingPolicy.peerActualEndpoint ? { peerActualEndpoint: preRoutingPolicy.peerActualEndpoint } : {}),
+          });
+          fallbackEvents.push({
+            from: `${from.provider}/${from.model}`,
+            to: `${peek.endpoint.provider}/${peek.endpoint.model}`,
+            trigger,
+            elapsedMs,
+          });
+        };
 
         for (;;) {
           const picked = selectDispatchCandidate({
@@ -1572,9 +1643,19 @@ export class RemoteAgentGateway {
           const candidateHop = hopContexts.get(candidateMode) ?? hopContextFor(candidateMode);
           attemptedKeys.add(endpointKey(candidate));
           const msgId = attemptedKeys.size === 1 ? attempt.attemptId : `${attempt.attemptId}-fb${attemptedKeys.size - 1}`;
+          // Only `sendWithRoute` may be judged as a transport outcome. Control-flow throws below (duration
+          // budget, candidate exhaustion) must never be mistaken for an uncertain send.
+          let candidateTask: Task | undefined;
+          let dispatchError: unknown;
+          let dispatched = false;
           try {
-            const candidateTask = await sendWithRoute(candidate.provider, candidate.model, msgId, candidateHop, candidate.readOnly);
-            const dispatchFailure = failureOf(candidateTask);
+            candidateTask = await sendWithRoute(candidate.provider, candidate.model, msgId, candidateHop, candidate.readOnly);
+            dispatched = true;
+          } catch (error) {
+            dispatchError = error;
+          }
+          if (dispatched) {
+            const dispatchFailure = failureOf(candidateTask!);
             const trigger = dispatchFailure ? classifyFallbackTrigger(dispatchFailure, allowedTriggers) : undefined;
             if (!trigger) {
               acceptedTask = candidateTask;
@@ -1582,53 +1663,38 @@ export class RemoteAgentGateway {
               selectedHop = candidateHop;
               break;
             }
-            hadAmbiguousDispatch = true;
-            lastError = new Error(`Dispatch failed on ${candidate.provider}/${candidate.model} (${trigger}): ${dispatchFailure?.message ?? 'rejected'}`);
+            // The remote answered with an explicit terminal failure receipt: the Task was allocated and ran,
+            // so this hop is a known failure, never an "unknown whether it was accepted" ambiguity.
+            sawTerminalCandidateFailure = true;
+            // Keep the allocated Task id in the audit text: it distinguishes a remote Task that actually ran
+            // and failed from a pre-Task rejection, which never owns an id.
+            const failedTaskId = typeof candidateTask?.id === 'string' && candidateTask.id.trim() ? ` taskId=${candidateTask.id.trim()}` : '';
+            lastError = new Error(`Dispatch failed on ${candidate.provider}/${candidate.model} (${trigger})${failedTaskId}: ${dispatchFailure?.message ?? 'rejected'}`);
             const elapsedMs = this.now() - dispatchStartedAt;
             if (elapsedMs > maxDurationMs) throw lastError;
-            const peek = selectDispatchCandidate({
-              slot: preRoutingPolicy.slot,
-              attemptedKeys,
-              ...(preRoutingPolicy.peerActualEndpoint ? { peerActualEndpoint: preRoutingPolicy.peerActualEndpoint } : {}),
-            });
-            fallbackEvents.push({
-              from: `${candidate.provider}/${candidate.model}`,
-              to: `${peek.endpoint.provider}/${peek.endpoint.model}`,
-              trigger,
-              elapsedMs,
-            });
-          } catch (dispatchError) {
-            if (dispatchError instanceof A2ADispatchRejectedError) {
-              sawPreTaskRejection = true;
-            } else {
-              hadAmbiguousDispatch = true;
-            }
-            allRejectedPreTask = sawPreTaskRejection && !hadAmbiguousDispatch;
+            recordFallbackHop(candidate, trigger, elapsedMs);
+          } else {
+            // A pre-Task rejection is a deterministic "not submitted"; every other throw (socket hang up,
+            // HTTP 5xx without an explicit rejection receipt, timeout, ...) leaves acceptance genuinely unknown.
+            if (!(dispatchError instanceof A2ADispatchRejectedError)) hadAmbiguousDispatch = true;
             const trigger = classifyFallbackTrigger(dispatchError, allowedTriggers);
             if (!trigger) throw dispatchError;
             lastError = dispatchError;
             const elapsedMs = this.now() - dispatchStartedAt;
             if (elapsedMs > maxDurationMs) throw dispatchError;
-            const peek = selectDispatchCandidate({
-              slot: preRoutingPolicy.slot,
-              attemptedKeys,
-              ...(preRoutingPolicy.peerActualEndpoint ? { peerActualEndpoint: preRoutingPolicy.peerActualEndpoint } : {}),
-            });
-            fallbackEvents.push({
-              from: `${candidate.provider}/${candidate.model}`,
-              to: `${peek.endpoint.provider}/${peek.endpoint.model}`,
-              trigger,
-              elapsedMs,
-            });
+            recordFallbackHop(candidate, trigger, elapsedMs);
           }
         }
         if (!acceptedTask) throw lastError ?? new Error('Routing fallback failed without accepted task');
         task = acceptedTask;
+        remoteTaskAccepted = true;
       } else {
         try {
           task = await sendWithRoute(provider, model, attempt.attemptId, dispatchHop);
+          remoteTaskAccepted = true;
         } catch (error) {
-          if (error instanceof A2ADispatchRejectedError) allRejectedPreTask = true;
+          // Same rule as the fallback loop: only a non-rejection throw is an uncertain transport outcome.
+          if (!(error instanceof A2ADispatchRejectedError)) hadAmbiguousDispatch = true;
           throw error;
         }
       }
@@ -1646,11 +1712,32 @@ export class RemoteAgentGateway {
         ...(routingRecord ? { routing: routingRecord } : {}) });
       return this.ledgerView(input.originSessionId, job.jobId);
     } catch (error) {
-      const diagnostic = error instanceof Error ? error.message : 'Execution dispatch failed';
-      if (sent && !allRejectedPreTask) this.ledger.markUnknown(attempt.attemptId, diagnostic);
+      const message = error instanceof Error ? error.message : 'Execution dispatch failed';
+      // When the final throw is a candidate/duration exhaustion, keep the last hop's own failure in the audit
+      // text; otherwise the diagnostic would only say "no candidate left" and lose what actually failed.
+      const lastHop = lastError instanceof Error ? lastError.message : undefined;
+      const explanation = lastHop && !message.includes(lastHop) ? `${message} Last failed hop: ${lastHop}` : message;
+      // Keep the full fallback trail in the diagnostic: it is the audit evidence for why the job is terminal.
+      const trace = fallbackEvents.length
+        ? ` Fallback trail: ${fallbackEvents.map(event => `${event.from} -> ${event.to} [${event.trigger} @${event.elapsedMs}ms]`).join('; ')}`
+        : '';
+      const routingCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+        ? (error as { code: string }).code : undefined;
+      // Name a deterministic routing exhaustion explicitly, so a historic `submission_unknown` carrying this
+      // exact diagnostic can be converged later without guessing (see convergeZombieUnknownAttempts()).
+      const exhausted = !hadAmbiguousDispatch && (routingCode === 'NO_ELIGIBLE_FALLBACK' || routingCode === 'SAME_MODEL_FAMILY');
+      // An uncertain transport outcome is labelled explicitly: convergence must never mistake this record's
+      // routing-exhaustion text for a deterministic failure (it stays fail-closed).
+      const diagnostic = `${hadAmbiguousDispatch ? 'Ambiguous dispatch outcome (remote acceptance unknown): '
+        : remoteTaskAccepted ? 'Remote task accepted but local acceptance was not persisted (outcome unknown): '
+        : exhausted ? `Routing candidates exhausted (${routingCode!}): ` : ''}${explanation}${trace}`;
+      if (hadAmbiguousDispatch || remoteTaskAccepted) this.ledger.markUnknown(attempt.attemptId, diagnostic);
       else if (this.ledger.getAttempt(attempt.attemptId).submissionStatus !== 'known_not_submitted')
-        this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: 'rejected', diagnostic });
-      return { ...this.ledgerView(input.originSessionId, job.jobId), error: diagnostic };
+        // No hop was ever in doubt: a terminal failure receipt proves the remote ran and failed; otherwise the
+        // request was refused before a Task existed. Neither outcome may be reported as `submission_unknown`.
+        this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: sawTerminalCandidateFailure ? 'failed' : 'rejected', diagnostic });
+      // The caller-facing error stays the raw failure message; the audit labels live on the ledger diagnostic.
+      return { ...this.ledgerView(input.originSessionId, job.jobId), error: message };
     }
   }
   private resolvePeerActualEndpoint(originSessionId: string, peerJobId: string, required: boolean): RoutingEndpoint | undefined {
@@ -2789,6 +2876,75 @@ export class RemoteAgentGateway {
     const live = new Set(this.state.jobs.map(job => this.jobRefreshKey(job)));
     for (const key of [...this.refreshBackoff.keys()]) if (!live.has(key)) this.refreshBackoff.delete(key);
   }
+  /**
+   * Converge zombie `submission_unknown` attempts to a deterministic terminal state.
+   *
+   * A dispatch that genuinely timed out is fail-closed and stays `submission_unknown` (it must never be
+   * re-sent). But a `submission_unknown` that provably never reached a remote Task has no remote work to
+   * reconcile: leaving it unresolved forever keeps the job in the active view and blocks the SQLite
+   * session-archive scan. This sweep therefore only touches an attempt when ALL of the following hold:
+   *   1. it carries NO remote identity at all (`taskId` / `flowRunId` / `runId` are absent);
+   *   2. no local wrapper job (`state.jobs`) exists for it;
+   *   3. it is not a live local PPT-delivery / report-review run;
+   *   4. either its diagnostic carries the self-certifying `Routing candidates exhausted (<CODE>):` prefix,
+   *      or it has exceeded `unknownConvergenceTimeoutMs` (an unparsable timestamp fails closed). Historical
+   *      bare exhaustion texts take the timeout branch too: they cannot exclude an earlier ambiguity.
+   *
+   * The ledger rows (job/attempt/request) are kept, so `clientRequestId` idempotency is preserved; the
+   * attempt becomes `known_not_submitted`/`failed`, an auditable `attempt.submission_failed` event is
+   * written, and `job.unresolvedAttemptIds` is cleared. Idempotent: a second call converges nothing.
+   */
+  convergeZombieUnknownAttempts(): { converged: number; attemptIds: string[] } {
+    const state = this.ledger.readonlyState();
+    // Fast path: `reconcile()` runs this sweep on every tick (~3s). With no hot job holding an unresolved
+    // attempt there is nothing to converge, so skip building the wrapper/run index and scanning every attempt.
+    let hasUnresolved = false;
+    for (const jobId in state.jobs) {
+      if ((state.jobs[jobId]?.unresolvedAttemptIds?.length ?? 0) > 0) { hasUnresolved = true; break; }
+    }
+    if (!hasUnresolved) return { converged: 0, attemptIds: [] };
+    const timeoutMs = this.config.unknownConvergenceTimeoutMs;
+    const now = this.now();
+    const wrapperAttemptIds = new Set(this.state.jobs.map(job => job.attemptId).filter((id): id is string => typeof id === 'string'));
+    const localRunActive = (attemptId: string): boolean => {
+      const delivery = this.state.pptDeliveries?.runs?.[attemptId] as PptDeliveryRun | undefined;
+      if (delivery && !ledgerTerminalStatuses.has(delivery.executionStatus as ExecutionStatus)) return true;
+      const report = this.state.reportReviews?.[attemptId];
+      if (report && !ledgerTerminalStatuses.has(report.executionStatus as ExecutionStatus)) return true;
+      return false;
+    };
+    const converged: string[] = [];
+    for (const attempt of Object.values(state.attempts)) {
+      if (attempt.submissionStatus !== 'submission_unknown') continue;
+      // Safety 1: any remote identity means a real remote task may exist and must be reconciled instead.
+      const ref = attempt.backendRunRef;
+      if (ref && [ref.taskId, ref.flowRunId, ref.runId].some(value => typeof value === 'string' && value.trim())) continue;
+      // Safety 2/3: a wrapper or a live local run still owns the attempt.
+      if (wrapperAttemptIds.has(attempt.attemptId) || localRunActive(attempt.attemptId)) continue;
+      const deterministic = isDeterministicRoutingExhaustion(attempt.diagnostic);
+      let reason: string | undefined = deterministic ? 'routing-exhausted' : undefined;
+      if (!reason) {
+        const stamp = Date.parse(attempt.updatedAt || attempt.createdAt || '');
+        // An invalid timestamp fails closed: never converge on a record whose age cannot be proven.
+        if (!Number.isFinite(stamp) || now - stamp < timeoutMs) continue;
+        reason = 'timeout-no-remote-ref';
+      }
+      const previous = attempt.diagnostic?.trim();
+      const diagnostic = `${previous ? `${previous} ` : ''}[converged: ${reason}${reason === 'timeout-no-remote-ref' ? ` after ${Math.max(0, now - Date.parse(attempt.updatedAt || attempt.createdAt || '0'))}ms` : ''}]`;
+      try {
+        this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: 'failed', diagnostic });
+        converged.push(attempt.attemptId);
+      } catch {
+        // A concurrent transition (accept/cancel/reconcile) won the race; it is no longer a zombie. Never
+        // let one attempt abort the whole sweep (or `reconcile()`).
+      }
+    }
+    if (converged.length) {
+      try { this.flush(); } catch { /* storage unavailable: the ledger write is durable, retry on the next tick */ }
+    }
+    return { converged: converged.length, attemptIds: converged };
+  }
+
   async reconcile(): Promise<void> {
     if (this.closed) return;
     if (this.reconciling) return this.reconciling;
@@ -2797,6 +2953,9 @@ export class RemoteAgentGateway {
         .map(target => this.probeTarget(target.targetId)));
       await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
       this.pruneRefreshBackoff();
+      // Converge zombie `submission_unknown` attempts that provably never reached a remote Task before any
+      // consumer drives the job again, so the active view and the later session-archive scan see a terminal job.
+      if (this.storage.healthy) this.convergeZombieUnknownAttempts();
       // Resume the step funnel for every active multi-step job whose current executor turn has finished.
       // The ledger is the only state: a restart simply re-runs this loop from `job.steps[]`.
       for (const row of this.ledger.listActiveStepJobs()) {
