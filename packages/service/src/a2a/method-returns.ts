@@ -376,58 +376,22 @@ const exemplarSummary = object({
 }, ['exemplarId', 'schemaVersion', 'capturedAt', 'lifecycle', 'sourceKind',
   'signalArtifactCount', 'discardedNoiseCount', 'digest', 'whyWorthDistilling']);
 
-const caseExternalRef = object({ ticketId: str, mandateId: str, delegatorId: str });
-const caseMandateEnvelope = object({
-  allowedTargets: array(str),
-  writeScope: object({ ownedPaths: array(str), forbiddenPaths: array(str) }),
-  maxCycles: { type: 'integer', minimum: 0 }, allowAutoHandoff: bool,
-  maxRisk: { type: 'string', enum: ['low', 'medium', 'high'] },
-});
-const caseDagNode = object({
-  nodeId: str, title: str, brief: str, dependsOn: array(str), action: { type: 'string', enum: ['continue', 'handoff'] },
-  sessionSlot: str, targetId: str, roleId: str, jobId: str, replacesJobId: str,
-  autonomy: { type: 'string', enum: ['manual', 'propose', 'auto'] }, hasAutoGate: bool,
-  riskLevel: { type: 'string', enum: ['low', 'medium', 'high'] }, returnToSlot: str, cycleKey: str,
-  status: { type: 'string', enum: ['pending', 'running', 'awaiting_route', 'passed', 'blocked', 'canceled'] },
-  frozenArtifacts: array(opaque), gateSummary: str, createdAt: str, updatedAt: str,
-  executionStatus, reviewStatus, pendingApprovalId: nullableStr,
-}, ['nodeId', 'brief', 'dependsOn', 'action', 'sessionSlot', 'autonomy', 'status', 'createdAt', 'updatedAt',
-  'executionStatus', 'reviewStatus', 'pendingApprovalId']);
-const caseDagEdge = object({ edgeId: str, fromNodeId: str, toNodeId: str,
-  action: { type: 'string', enum: ['continue', 'handoff'] }, autonomy: { type: 'string', enum: ['manual', 'propose', 'auto'] },
-  returnToSlot: str, createdAt: str }, ['edgeId', 'fromNodeId', 'toNodeId', 'action', 'autonomy', 'createdAt']);
-const caseRouteProposal = object({
-  proposalId: str, fromNodeId: str, action: { type: 'string', enum: ['continue', 'handoff'] }, targetId: str, roleId: str,
-  sessionSlot: str, returnToSlot: str, brief: str, title: str,
-  requestedAutonomy: { type: 'string', enum: ['manual', 'propose', 'auto'] },
-  effectiveAutonomy: { type: 'string', enum: ['propose', 'manual'] }, downgradeReason: str,
-  riskLevel: { type: 'string', enum: ['low', 'medium', 'high'] }, status: { type: 'string', enum: ['pending', 'approved', 'rejected'] },
-  createdNodeId: str, decidedBy: ledgerActor, decisionNote: str, createdAt: str, updatedAt: str,
-}, ['proposalId', 'fromNodeId', 'action', 'sessionSlot', 'brief', 'requestedAutonomy', 'effectiveAutonomy', 'status', 'createdAt', 'updatedAt']);
-const caseGraph = object({
-  caseId: str, goal: str, title: str, graphVersion: num, lastEventSeq: num, activeNodeIds: array(str),
-  pendingRouteProposalCount: { type: 'integer', minimum: 0 }, externalRef: caseExternalRef,
-  mandateEnvelope: caseMandateEnvelope, maxCycles: num, cycleCounts: object({}),
-  sessionSlots: object({}), edges: array(caseDagEdge), proposals: array(caseRouteProposal), nodes: array(caseDagNode),
-}, ['caseId', 'goal', 'graphVersion', 'lastEventSeq', 'activeNodeIds', 'pendingRouteProposalCount', 'maxCycles',
-  'cycleCounts', 'sessionSlots', 'edges', 'proposals', 'nodes']);
-// The full graph shape is published once on case_graph_get. Mutation responses embed the same open
-// projection; repeating its large node/proposal vocabulary in four descriptors would exceed the node's
-// 256 KiB manifest safety budget without adding a new constraint for consumers.
-const caseGraphProjection: JsonSchema = { type: 'object', additionalProperties: true };
-const caseRecord = object({
-  caseId: str, originSessionId: str, goal: str, title: str, createdAt: str, createdBy: ledgerActor, updatedAt: str,
-  legacy: bool, externalRef: caseExternalRef, mandateEnvelope: caseMandateEnvelope, graph: caseGraphProjection,
-}, ['caseId', 'originSessionId', 'goal', 'createdAt', 'updatedAt']);
+// Case records evolve with the runtime DAG. Publish one compact, open contract per response family instead of
+// repeating the large node/proposal vocabulary in every descriptor; the top-level object stays explicitly open.
+const caseGraphProjection: JsonSchema = { type: 'object', additionalProperties: true,
+  description: 'Case runtime graph: caseId, goal, graphVersion, lastEventSeq, activeNodeIds, pendingRouteProposalCount, mandateEnvelope, maxCycles, cycleCounts, sessionSlots, edges, proposals, nodes.' };
+const caseMutationResult: JsonSchema = { type: 'object', additionalProperties: true,
+  description: 'Case mutation result: graph plus optional node, proposal, autoEligible and dispatch error.', properties: { graph: caseGraphProjection }, required: ['graph'] };
+const caseRecordProjection: JsonSchema = { type: 'object', additionalProperties: true,
+  description: 'Case record: caseId, originSessionId, goal, timestamps, optional title/createdBy/legacy/externalRef/mandateEnvelope/graph.' };
 
 /** Case runtime RPCs are attached directly, like STEP_RETURNS, to keep the core job manifest compact. */
 const CASE_METHOD_RETURNS: Record<string, JsonSchema> = {
-  case_open: caseRecord,
-  case_get: caseRecord,
-  case_graph_get: caseGraph,
-  case_node_append: object({ node: caseDagNode, proposal: caseRouteProposal, graph: caseGraphProjection }, ['graph']),
-  case_route_propose: object({ proposal: caseRouteProposal, autoEligible: bool, graph: caseGraphProjection }, ['proposal', 'autoEligible', 'graph']),
-  case_route_decide: object({ proposal: caseRouteProposal, node: caseDagNode, graph: caseGraphProjection }, ['proposal', 'graph']),
+  case_open: caseRecordProjection,
+  case_graph_get: caseGraphProjection,
+  case_node_append: caseMutationResult,
+  case_route_propose: caseMutationResult,
+  case_route_decide: caseMutationResult,
 };
 export const CASE_RETURNS: Record<string, JsonSchema> = Object.fromEntries(
   Object.entries(CASE_METHOD_RETURNS).map(([name, schema]) => [name, openTopLevel(schema)]));

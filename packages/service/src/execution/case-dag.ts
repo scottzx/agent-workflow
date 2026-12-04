@@ -23,6 +23,7 @@ export const caseRiskLevelSchema = z.enum(['low', 'medium', 'high']);
 export const caseExternalRefSchema = z.object({ ticketId: id.optional(), mandateId: id.optional(), delegatorId: id.optional() }).strict();
 export const caseMandateEnvelopeSchema = z.object({
   allowedTargets: z.array(id).max(200).optional(),
+  /** Declaration/audit scope only; runtime path enforcement is wired by the later dsh-path-fence integration. */
   writeScope: z.object({ ownedPaths: z.array(safePath).max(500).optional(), forbiddenPaths: z.array(safePath).max(500).optional() }).strict().optional(),
   maxCycles: z.number().int().min(0).max(10_000).optional(),
   allowAutoHandoff: z.boolean().optional(),
@@ -66,6 +67,8 @@ export interface CaseRouteProposal {
   proposalId: string; fromNodeId: string; action: CaseRouteAction; targetId?: string; roleId?: string;
   sessionSlot: string; returnToSlot?: string; brief: string; title?: string;
   requestedAutonomy: CaseAutonomyMode; effectiveAutonomy: 'propose' | 'manual'; downgradeReason?: string;
+  /** Persisted so a later decision cannot forget the mandate/risk evaluation made at proposal creation. */
+  requiresPerson?: boolean;
   riskLevel?: CaseRiskLevel; status: 'pending' | 'approved' | 'rejected'; createdNodeId?: string;
   decidedBy?: LedgerActor; decisionNote?: string; createdAt: string; updatedAt: string;
 }
@@ -114,21 +117,45 @@ export function caseGraphFor(record: { graph?: CaseGraphState; mandateEnvelope?:
   return record.graph ? structuredClone(record.graph) : createCaseGraph(new Date().toISOString(), record.mandateEnvelope?.maxCycles ?? DEFAULT_MAX_CYCLES);
 }
 
-/** The single cycle identity: explicit cycleKey wins, otherwise only return routes share a budget. */
+/** Compatibility helper: caller-supplied cycleKey never controls the budget identity. */
 export function routeCycleKey(from: Pick<CaseDagNode, 'sessionSlot'>, to: Pick<CaseDagNode, 'sessionSlot' | 'returnToSlot' | 'cycleKey'>): string | undefined {
-  if (to.cycleKey) return to.cycleKey;
-  if (to.returnToSlot) return `${from.sessionSlot}->${to.sessionSlot}`;
-  return undefined;
+  return to.returnToSlot ? `${from.sessionSlot}->${to.sessionSlot}` : undefined;
 }
-/** A repeated directed slot pair is a return circuit even when the caller omitted returnToSlot. */
+/** Read only own, validated counters; prototype names such as toString must never become numeric state. */
+function cycleCount(counts: Record<string, number>, key: string): number {
+  if (!Object.hasOwn(counts, key)) return 0;
+  const value = counts[key];
+  if (!Number.isSafeInteger(value) || value < 0) throw new CaseDagError('invalid', `Invalid cycle counter for ${key}`);
+  return value;
+}
+/** True when the target slot already occurs on the source node's ancestor path. */
+function slotReachesAncestor(graph: CaseGraphState, from: CaseDagNode, targetSlot: string): boolean {
+  const seen = new Set<string>();
+  const visit = (nodeId: string): boolean => {
+    for (const edge of graph.edges) {
+      if (edge.toNodeId !== nodeId || seen.has(edge.fromNodeId)) continue;
+      seen.add(edge.fromNodeId);
+      const ancestor = Object.hasOwn(graph.nodes, edge.fromNodeId) ? graph.nodes[edge.fromNodeId] : undefined;
+      if (!ancestor) continue;
+      if (ancestor.sessionSlot === targetSlot || visit(ancestor.nodeId)) return true;
+    }
+    return false;
+  };
+  return visit(from.nodeId);
+}
+/**
+ * A repeated directed slot pair or a return to an ancestor slot is a circuit even when the caller omitted
+ * returnToSlot. The deterministic pair is the only budget key; arbitrary cycleKey values are audit metadata.
+ */
 export function caseRouteCycleKey(graph: CaseGraphState, from: CaseDagNode, to: Pick<CaseDagNode, 'sessionSlot' | 'returnToSlot' | 'cycleKey'>): string | undefined {
-  const explicit = routeCycleKey(from, to);
-  if (explicit) return explicit;
+  const key = `${from.sessionSlot}->${to.sessionSlot}`;
   const repeated = graph.edges.some(edge => {
-    const priorFrom = graph.nodes[edge.fromNodeId], priorTo = graph.nodes[edge.toNodeId];
+    const priorFrom = Object.hasOwn(graph.nodes, edge.fromNodeId) ? graph.nodes[edge.fromNodeId] : undefined;
+    const priorTo = Object.hasOwn(graph.nodes, edge.toNodeId) ? graph.nodes[edge.toNodeId] : undefined;
     return priorFrom?.sessionSlot === from.sessionSlot && priorTo?.sessionSlot === to.sessionSlot;
   });
-  return repeated ? `${from.sessionSlot}->${to.sessionSlot}` : undefined;
+  return Boolean(to.returnToSlot) || repeated || from.sessionSlot === to.sessionSlot || slotReachesAncestor(graph, from, to.sessionSlot)
+    ? key : undefined;
 }
 
 export function assertNoCaseGraphCycle(graph: CaseGraphState): void {
@@ -171,7 +198,7 @@ export function assertPassedCaseNodesUnchanged(before: CaseGraphState, after: Ca
 
 export function appendCaseNode(graph: CaseGraphState, input: AppendCaseNodeInput, now = new Date().toISOString()): CaseGraphState {
   if (!input.nodeId.trim() || !input.brief.trim() || !input.sessionSlot.trim()) throw new CaseDagError('invalid', 'nodeId, brief and sessionSlot are required');
-  for (const [name, value] of [['nodeId', input.nodeId], ['sessionSlot', input.sessionSlot], ['cycleKey', input.cycleKey]] as const) {
+  for (const [name, value] of [['nodeId', input.nodeId], ['sessionSlot', input.sessionSlot]] as const) {
     if (value && ['__proto__', 'prototype', 'constructor'].includes(value)) throw new CaseDagError('invalid', `${name} uses a reserved object key`);
   }
   if (owns(graph.nodes, input.nodeId)) throw new CaseDagError('conflict', `Node ${input.nodeId} already exists`);
@@ -192,7 +219,7 @@ export function appendCaseNode(graph: CaseGraphState, input: AppendCaseNodeInput
   if (input.fromNodeId) {
     const from = next.nodes[input.fromNodeId]!;
     const key = caseRouteCycleKey(graph, from, node);
-    const count = key ? (next.cycleCounts[key] ?? 0) + 1 : 0;
+    const count = key ? cycleCount(next.cycleCounts, key) + 1 : 0;
     if (key && count > next.maxCycles) {
       node.status = 'blocked'; node.gateSummary = 'cycle_limit_exceeded';
       next.updatedAt = now; next.graphVersion++;
@@ -221,20 +248,29 @@ export function evaluateAutoRouteEligibility(input: {
   mandateEnvelope?: CaseMandateEnvelope; graph: CaseGraphState; sessionSlot?: string; returnToSlot?: string; cycleKey?: string;
 }): AutoRouteEligibility {
   const { sourceNode, graph, mandateEnvelope: mandate } = input;
+  const riskLevel = input.riskLevel ?? 'medium';
   let downgradeReason: string | undefined;
   if (!sourceNode || sourceNode.hasAutoGate !== true) downgradeReason = 'missing_auto_gate';
   else if (input.action === 'handoff' && mandate?.allowAutoHandoff !== true) downgradeReason = 'auto_handoff_not_allowed';
   else if (!mandate || !Array.isArray(mandate.allowedTargets)) downgradeReason = 'auto_targets_not_configured';
   else if (!input.targetId || !mandate.allowedTargets.includes(input.targetId)) downgradeReason = 'target_not_allowed';
-  else if (input.riskLevel === 'high') downgradeReason = 'high_risk_requires_review';
-  else if (input.riskLevel && mandate.maxRisk && riskRank[input.riskLevel] > riskRank[mandate.maxRisk]) downgradeReason = 'risk_exceeds_mandate';
+  else if (riskLevel === 'high') downgradeReason = 'high_risk_requires_review';
+  else if (mandate.maxRisk && riskRank[riskLevel] > riskRank[mandate.maxRisk]) downgradeReason = 'risk_exceeds_mandate';
   else if (sourceNode) {
     const candidate = { sessionSlot: input.sessionSlot ?? sourceNode.sessionSlot, returnToSlot: input.returnToSlot, cycleKey: input.cycleKey };
     const key = caseRouteCycleKey(graph, sourceNode, candidate);
-    if (key && (graph.cycleCounts[key] ?? 0) >= graph.maxCycles) downgradeReason = 'cycle_limit_exceeded';
+    if (key && cycleCount(graph.cycleCounts, key) >= graph.maxCycles) downgradeReason = 'cycle_limit_exceeded';
   }
   return downgradeReason ? { eligible: false, effectiveAutonomy: 'propose', downgradeReason }
     : { eligible: true, effectiveAutonomy: 'auto' };
+}
+
+function routeSafetyDowngrade(input: { targetId?: string; riskLevel?: CaseRiskLevel }, mandateEnvelope?: CaseMandateEnvelope): string | undefined {
+  const riskLevel = input.riskLevel ?? 'medium';
+  if (riskLevel === 'high') return 'high_risk_requires_review';
+  if (mandateEnvelope?.maxRisk && riskRank[riskLevel] > riskRank[mandateEnvelope.maxRisk]) return 'risk_exceeds_mandate';
+  if (input.targetId !== undefined && mandateEnvelope?.allowedTargets && !mandateEnvelope.allowedTargets.includes(input.targetId)) return 'target_not_allowed';
+  return undefined;
 }
 
 export function createCaseRouteProposal(graph: CaseGraphState, input: CreateCaseProposalInput,
@@ -242,38 +278,41 @@ export function createCaseRouteProposal(graph: CaseGraphState, input: CreateCase
   const source = graph.nodes[input.fromNodeId];
   if (!source) throw new CaseDagError('not_found', `Unknown source node: ${input.fromNodeId}`);
   const requestedAutonomy = input.requestedAutonomy ?? 'manual';
+  const safetyDowngrade = routeSafetyDowngrade(input, mandateEnvelope);
   const eligibility = requestedAutonomy === 'auto' ? evaluateAutoRouteEligibility({ sourceNode: source, graph,
     action: input.action, targetId: input.targetId, riskLevel: input.riskLevel, mandateEnvelope,
-    sessionSlot: input.sessionSlot, returnToSlot: input.returnToSlot }) : { eligible: false, effectiveAutonomy: requestedAutonomy };
-  const effectiveAutonomy = requestedAutonomy === 'auto' ? eligibility.effectiveAutonomy : requestedAutonomy;
+    sessionSlot: input.sessionSlot, returnToSlot: input.returnToSlot })
+    : { eligible: false, effectiveAutonomy: requestedAutonomy, ...(safetyDowngrade ? { downgradeReason: safetyDowngrade } : {}) };
+  const downgradeReason = eligibility.downgradeReason ?? safetyDowngrade;
+  const effectiveAutonomy = requestedAutonomy === 'auto' ? eligibility.effectiveAutonomy
+    : downgradeReason ? 'propose' : requestedAutonomy;
   const proposal: CaseRouteProposal = { proposalId: input.proposalId, fromNodeId: input.fromNodeId, action: input.action,
     sessionSlot: input.sessionSlot, ...(input.returnToSlot ? { returnToSlot: input.returnToSlot } : {}),
     ...(input.targetId ? { targetId: input.targetId } : {}), ...(input.roleId ? { roleId: input.roleId } : {}),
     brief: input.brief, ...(input.title ? { title: input.title } : {}), requestedAutonomy,
     effectiveAutonomy: effectiveAutonomy === 'auto' ? 'propose' : effectiveAutonomy,
-    ...(eligibility.downgradeReason ? { downgradeReason: eligibility.downgradeReason } : {}),
+    ...(downgradeReason ? { downgradeReason } : {}), ...(downgradeReason ? { requiresPerson: true } : {}),
     ...(input.riskLevel ? { riskLevel: input.riskLevel } : {}), status: 'pending', createdAt: now, updatedAt: now };
   const next = structuredClone(graph);
   next.proposals.push(proposal); next.updatedAt = now; next.graphVersion++;
   return { graph: next, proposal, autoEligible: eligibility.eligible };
 }
 
-export function proposalRequiresPerson(proposal: CaseRouteProposal): boolean {
-  return proposal.riskLevel === 'high' || Boolean(proposal.downgradeReason && [
-    'target_not_allowed', 'auto_targets_not_configured', 'high_risk_requires_review', 'risk_exceeds_mandate', 'auto_handoff_not_allowed',
-  ].includes(proposal.downgradeReason));
+export function proposalRequiresPerson(proposal: CaseRouteProposal, mandateEnvelope?: CaseMandateEnvelope): boolean {
+  return proposal.requiresPerson === true || Boolean(proposal.downgradeReason)
+    || routeSafetyDowngrade(proposal, mandateEnvelope) !== undefined;
 }
 
 export function decideCaseRouteProposal(graph: CaseGraphState, input: {
   proposalId: string; decision: 'approve' | 'reject'; decidedBy: LedgerActor; note?: string;
-  briefOverride?: string; nodeId?: string; hasAutoGate?: boolean;
+  briefOverride?: string; nodeId?: string; hasAutoGate?: boolean; mandateEnvelope?: CaseMandateEnvelope;
 }, now = new Date().toISOString()): { graph: CaseGraphState; proposal: CaseRouteProposal; node?: CaseDagNode } {
   const next = structuredClone(graph);
   const proposal = next.proposals.find(item => item.proposalId === input.proposalId);
   if (!proposal) throw new CaseDagError('not_found', `Unknown route proposal: ${input.proposalId}`);
   if (proposal.status !== 'pending') throw new CaseDagError('conflict', `Route proposal is already ${proposal.status}`);
   if (input.decidedBy.kind !== 'person' && input.decidedBy.kind !== 'coach') throw new CaseDagError('forbidden', 'Only person or coach may decide a route');
-  if (proposalRequiresPerson(proposal) && input.decidedBy.kind !== 'person') throw new CaseDagError('forbidden', 'High-risk or mandate-downgraded proposals require a person');
+  if (proposalRequiresPerson(proposal, input.mandateEnvelope) && input.decidedBy.kind !== 'person') throw new CaseDagError('forbidden', 'High-risk or mandate-downgraded proposals require a person');
   proposal.status = input.decision === 'approve' ? 'approved' : 'rejected';
   proposal.decidedBy = structuredClone(input.decidedBy);
   if (input.note) proposal.decisionNote = input.note;

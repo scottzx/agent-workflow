@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { JobLedger, LedgerActor, LedgerJob } from './ledger.js';
-import { caseExternalRefSchema, caseMandateEnvelopeSchema, createCaseGraph, type CaseExternalRef, type CaseGraphState, type CaseMandateEnvelope } from './case-dag.js';
+import { caseExternalRefSchema, caseMandateEnvelopeSchema, createCaseGraph, DEFAULT_MAX_CYCLES, type CaseExternalRef, type CaseGraphState, type CaseMandateEnvelope } from './case-dag.js';
 
 export interface CaseRecord {
   caseId: string;
@@ -67,7 +67,7 @@ export function openCase(ledger: JobLedger, raw: unknown): CaseRecord {
     ...(input.title ? { title: input.title } : {}), createdAt: now, updatedAt: now,
     ...(input.externalRef ? { externalRef: input.externalRef } : {}),
     ...(input.mandateEnvelope ? { mandateEnvelope: input.mandateEnvelope } : {}),
-    graph: createCaseGraph(now, input.mandateEnvelope?.maxCycles ?? 5),
+    graph: createCaseGraph(now, input.mandateEnvelope?.maxCycles ?? DEFAULT_MAX_CYCLES),
     ...(input.createdBy ? { createdBy: input.createdBy } : {}) });
 }
 

@@ -1380,7 +1380,7 @@ export class JobLedger {
       const version = record.graph?.graphVersion ?? 0;
       state.events.push({ eventId: randomUUID(), sourceId: state.sourceId, sequence: state.nextSequence++,
         jobId: `case:${caseId}`, jobVersion: version, type: options.eventType ?? 'case.updated', observedAt: timestamp,
-        data: clone({ caseId, graphVersion: version, ...(options.data && typeof options.data === 'object' ? options.data as Record<string, unknown> : {}) }) });
+        data: clone({ caseId, originSessionId, graphVersion: version, ...(options.data && typeof options.data === 'object' ? options.data as Record<string, unknown> : {}) }) });
       return record;
     });
   }

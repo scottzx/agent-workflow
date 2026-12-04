@@ -48,7 +48,7 @@ import { rolePublicationDirectory } from '../execution/spaces.js';
 import { caseOpenSchema, CaseError, openCase, projectCase, requireCase, type CaseRecord } from '../execution/cases.js';
 import {
   appendCaseNode, caseAutonomyModeSchema, caseGraphFor, caseRiskLevelSchema, caseRouteActionSchema,
-  createCaseRouteProposal, decideCaseRouteProposal, evaluateAutoRouteEligibility, CaseDagError,
+  createCaseRouteProposal, decideCaseRouteProposal, CaseDagError,
   type CaseDagNode, type CaseGraphState, type CaseRouteProposal,
 } from '../execution/case-dag.js';
 import { factRecordSchema, factSatisfied, receiptRecordSchema, recordFact, recordReceipt } from '../execution/externals.js';
@@ -335,6 +335,12 @@ const caseRouteDecideSchema = z.object({
   note: z.string().trim().max(4000).optional(), briefOverride: z.string().trim().min(1).max(4000).optional(),
   dispatch: z.boolean().optional(), input: z.record(z.string(), z.unknown()).optional(), clientRequestId: string.optional(),
 }).strict();
+/** Page/relay decisions never accept an actor claim; the gateway injects the configured reviewer. */
+const workbenchCaseRouteDecideSchema = z.object({
+  decision: z.enum(['approve', 'reject']), note: z.string().trim().max(4000).optional(),
+  briefOverride: z.string().trim().min(1).max(4000).optional(), dispatch: z.boolean().optional(),
+  input: z.record(z.string(), z.unknown()).optional(), clientRequestId: string.optional(),
+}).strict();
 /** The coach answers an executor's process request: the same answer as the workbench page, naming who decided and why. */
 const processAnswerSchema = executionJobSchema.extend({ requestId: string, clientRequestId: string,
   outcome: z.enum(['accepted', 'cancelled', 'approved', 'rejected', 'abandoned']), answers: processRequestAnswerSchema.shape.answers, note: string.optional(), stopTask: z.literal(true).optional(),
@@ -424,12 +430,12 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_pending_approvals: { description: '跨任务汇总当前待审批的 A2A 过程请求（工具权限/计划/提问）、待裁决的任务单改进提议与活跃任务单；支持按 originSessionId 或 jobId 过滤。', parameters: z.toJSONSchema(executionPendingApprovalsSchema) },
   execution_inbox: { description: '读取领域交付任务的完成/需决策通知；旧A2A收件箱保持原合同。', parameters: z.toJSONSchema(inboxSchema) },
   execution_ack: { description: '确认已处理领域交付通知，不修改业务验收或执行状态。', parameters: z.toJSONSchema(ackSchema) },
-  case_open: { description: 'Open a case with optional externalRef, mandateEnvelope and subscriptions; idempotent reopen cannot replace its mandate.', parameters: z.toJSONSchema(caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict()), returns: CASE_RETURNS.case_open },
-  case_get: { description: '读取一件事：目标、共享产物空间、其下的任务、交接、约定和待确认。不派单，不决定。', parameters: z.toJSONSchema(caseGetSchema) },
-  case_graph_get: { description: 'Get the Case Runtime DAG with live job state.', parameters: z.toJSONSchema(caseGraphGetSchema), returns: CASE_RETURNS.case_graph_get },
-  case_node_append: { description: 'Append an immutable DAG node; enforce cycles, downgrade unsafe auto routes, optionally dispatch.', parameters: z.toJSONSchema(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
-  case_route_propose: { description: 'Propose a route and report auto eligibility or an explicit downgrade reason.', parameters: z.toJSONSchema(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
-  case_route_decide: { description: 'Approve or reject a route; approval appends a node atomically and may dispatch.', parameters: z.toJSONSchema(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
+  case_open: { description: 'Open or idempotently reopen a case with optional externalRef and mandateEnvelope.', parameters: z.toJSONSchema(caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict()), returns: CASE_RETURNS.case_open },
+  case_get: { description: 'Read one case, its shared space, tasks, handoffs and pending decisions.', parameters: z.toJSONSchema(caseGetSchema) },
+  case_graph_get: { description: 'Read the case runtime DAG with live execution state.', parameters: z.toJSONSchema(caseGraphGetSchema), returns: CASE_RETURNS.case_graph_get },
+  case_node_append: { description: 'Append an immutable DAG node or create a safety-gated route proposal; optionally dispatch.', parameters: z.toJSONSchema(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
+  case_route_propose: { description: 'Propose a case route and report auto eligibility or downgrade.', parameters: z.toJSONSchema(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
+  case_route_decide: { description: 'Coach-only RPC decision; person approvals must use the workbench route.', parameters: z.toJSONSchema(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
   ...TICKET_METHODS,
   ...HANDOFF_METHODS,
 });
@@ -1006,10 +1012,12 @@ export class RemoteAgentGateway {
         ...(job ? { job } : {}) };
     }).map(({ job: _job, ...node }) => node);
     const events = this.ledger.readonlyState().events;
-    let lastEventSeq = events.at(-1)?.sequence ?? 0;
+    let lastEventSeq = 0;
     for (const event of events) {
-      if ((jobs.has(event.jobId) || (event.data && typeof event.data === 'object'
-        && (event.data as { caseId?: unknown }).caseId === record.caseId)) && event.sequence > lastEventSeq) lastEventSeq = event.sequence;
+      const data = event.data && typeof event.data === 'object' ? event.data as { caseId?: unknown; originSessionId?: unknown } : undefined;
+      const sameOriginCaseEvent = data?.originSessionId === record.originSessionId
+        && (data.caseId === record.caseId || event.jobId === 'case:' + record.caseId);
+      if ((jobs.has(event.jobId) || sameOriginCaseEvent) && event.sequence > lastEventSeq) lastEventSeq = event.sequence;
     }
     return {
       caseId: record.caseId, goal: record.goal, title: record.title, graphVersion: graph.graphVersion,
@@ -1045,8 +1053,48 @@ export class RemoteAgentGateway {
       ? await this.invoke('execution_continue', { originSessionId, jobId: node.jobId, input, clientRequestId, initiatedBy })
       : await this.submitExecution({ originSessionId, caseId, targetId: node.targetId!, title: node.title ?? node.brief,
         input, clientRequestId, initiatedBy });
-    const view = submitted as { jobId: string; sessionId?: string };
-    return { jobId: view.jobId, sessionId: view.sessionId };
+    const view = submitted as { jobId?: string; sessionId?: string; error?: unknown; executionStatus?: string };
+    const terminalFailure = view.executionStatus && ['rejected', 'failed', 'canceled', 'unknown'].includes(view.executionStatus)
+      ? view.executionStatus : undefined;
+    const error = view.error !== undefined
+      ? typeof view.error === 'string' ? view.error : view.error && typeof view.error === 'object'
+        && typeof (view.error as { message?: unknown }).message === 'string' ? (view.error as { message: string }).message
+        : JSON.stringify(view.error)
+      : terminalFailure;
+    return { ...(view.jobId ? { jobId: view.jobId } : {}), ...(view.sessionId ? { sessionId: view.sessionId } : {}),
+      ...(error !== undefined ? { error } : {}) };
+  }
+  /** Bind only an accepted dispatch. Rejections, failures and exceptions leave a blocked diagnostic node. */
+  private async dispatchAndBindCaseNode(originSessionId: string, caseId: string, node: CaseDagNode,
+    input: Record<string, unknown>, clientRequestId?: string, initiatedBy?: z.output<typeof actorSchema>): Promise<{ record: CaseRecord; error?: string }> {
+    let dispatched: Awaited<ReturnType<RemoteAgentGateway['dispatchCaseNode']>>;
+    try { dispatched = await this.dispatchCaseNode(originSessionId, caseId, node, input, clientRequestId, initiatedBy); }
+    catch (error) {
+      return this.blockCaseNodeAfterDispatch(originSessionId, caseId, node.nodeId, node.sessionSlot,
+        error instanceof Error ? error.message : 'Case dispatch failed');
+    }
+    if (dispatched.error !== undefined || !dispatched.jobId) {
+      return this.blockCaseNodeAfterDispatch(originSessionId, caseId, node.nodeId, node.sessionSlot,
+        dispatched.error ?? 'Case dispatch returned no jobId', dispatched.jobId);
+    }
+    const updated = this.ledger.updateCase(originSessionId, caseId, next => {
+      const current = next.graph!.nodes[node.nodeId]!;
+      current.jobId = dispatched.jobId; current.status = 'running'; current.updatedAt = new Date().toISOString();
+      next.graph!.sessionSlots[node.sessionSlot] = { ...next.graph!.sessionSlots[node.sessionSlot], jobId: dispatched.jobId,
+        ...(dispatched.sessionId ? { sessionId: dispatched.sessionId } : {}), updatedAt: current.updatedAt };
+    }, { eventType: 'case.node_dispatched', data: { nodeId: node.nodeId, jobId: dispatched.jobId } });
+    return { record: updated };
+  }
+  private blockCaseNodeAfterDispatch(originSessionId: string, caseId: string, nodeId: string, sessionSlot: string, error: string, failedJobId?: string) {
+    const updated = this.ledger.updateCase(originSessionId, caseId, next => {
+      const node = next.graph!.nodes[nodeId]!;
+      node.status = 'blocked'; node.gateSummary = error; node.updatedAt = new Date().toISOString();
+      // A failed job id is diagnostic-only in the ledger; never bind it to the node or reusable slot.
+      if (failedJobId && node.jobId === failedJobId) delete node.jobId;
+      const binding = next.graph!.sessionSlots[sessionSlot];
+      if (!binding?.jobId || binding.jobId === failedJobId) delete next.graph!.sessionSlots[sessionSlot];
+    }, { eventType: 'case.node_dispatch_blocked', data: { nodeId, error } });
+    return { record: updated, error };
   }
   /**
    * The read-only L0 `DelegationMirror` of one job. Purely derived: it reads the ledger, the job's ticket
@@ -3501,42 +3549,61 @@ export class RemoteAgentGateway {
       const record = requireCase(this.ledger, input.originSessionId, input.caseId);
       const graph = caseGraphFor(record);
       const fromNodeId = input.fromNodeId;
-      if (input.autonomy === 'auto' && !fromNodeId) throw new CaseDagError('invalid', 'auto routing requires a source node with a proven auto gate');
-      if (fromNodeId && !graph.nodes[fromNodeId]) throw new CaseDagError('not_found', `Unknown source node: ${fromNodeId}`);
+      const requestedAutonomy = input.autonomy ?? 'manual';
+      if (requestedAutonomy !== 'manual' && !fromNodeId) throw new CaseDagError('invalid', `${requestedAutonomy} routing requires a source node`);
+      if (fromNodeId && !Object.hasOwn(graph.nodes, fromNodeId)) throw new CaseDagError('not_found', `Unknown source node: ${fromNodeId}`);
       const source = fromNodeId ? graph.nodes[fromNodeId] : undefined;
       const sessionSlot = input.sessionSlot ?? source?.sessionSlot ?? 'executor';
-      const nodeId = input.nodeId ?? `node-${randomUUID()}`;
-      if (graph.nodes[nodeId]) throw new CaseDagError('conflict', `Node ${nodeId} already exists`);
+      const requestKey = input.clientRequestId && !input.nodeId
+        ? createHash('sha256').update(`case-node:${input.originSessionId}:${input.caseId}:${input.clientRequestId}`).digest('hex').slice(0, 32)
+        : undefined;
+      const nodeId = input.nodeId ?? (requestKey ? `node-${requestKey}` : `node-${randomUUID()}`);
+      const proposalId = requestKey ? `proposal-${requestKey}` : `proposal-${randomUUID()}`;
+      if (requestKey) {
+        const existingNode = Object.hasOwn(graph.nodes, nodeId) ? graph.nodes[nodeId] : undefined;
+        if (existingNode) {
+          const view = this.caseGraphView(record);
+          return { node: view.nodes.find(node => node.nodeId === nodeId), graph: view };
+        }
+        const existingProposal = graph.proposals.find(proposal => proposal.proposalId === proposalId);
+        if (existingProposal) return { proposal: structuredClone(existingProposal), graph: this.caseGraphView(record) };
+      }
+      if (Object.hasOwn(graph.nodes, nodeId)) throw new CaseDagError('conflict', `Node ${nodeId} already exists`);
       const boundJob = input.jobId ? this.ledger.get(input.originSessionId, input.jobId) : undefined;
       if (boundJob && boundJob.caseId !== input.caseId) throw new CaseDagError('invalid', 'Job does not belong to this case');
+      const rootRisk = input.riskLevel ?? 'medium';
+      const riskRank = { low: 0, medium: 1, high: 2 };
+      if (!fromNodeId && input.targetId !== undefined && (rootRisk === 'high'
+        || (record.mandateEnvelope?.maxRisk && riskRank[rootRisk] > riskRank[record.mandateEnvelope.maxRisk])
+        || (record.mandateEnvelope?.allowedTargets && !record.mandateEnvelope.allowedTargets.includes(input.targetId)))) {
+        throw new CaseDagError('forbidden', 'Unsafe root nodes require a person-approved route proposal');
+      }
       const candidate: CaseDagNode = { nodeId, brief: input.brief, dependsOn: [], action: input.action, sessionSlot,
         targetId: input.targetId, jobId: input.jobId, returnToSlot: input.returnToSlot, cycleKey: input.cycleKey,
-        autonomy: input.autonomy ?? 'manual', hasAutoGate: input.hasAutoGate, riskLevel: input.riskLevel,
+        autonomy: requestedAutonomy, hasAutoGate: input.hasAutoGate, riskLevel: input.riskLevel,
         status: 'pending', createdAt: '', updatedAt: '' };
-      const eligibility = input.autonomy === 'auto' ? evaluateAutoRouteEligibility({ sourceNode: source, graph,
-        action: input.action, targetId: input.targetId, riskLevel: input.riskLevel, mandateEnvelope: record.mandateEnvelope,
-        sessionSlot, returnToSlot: input.returnToSlot, cycleKey: input.cycleKey }) : undefined;
+      const preview = fromNodeId ? createCaseRouteProposal(graph, { proposalId, fromNodeId, action: input.action,
+        sessionSlot, returnToSlot: input.returnToSlot, targetId: input.targetId, roleId: input.roleId,
+        title: input.title, brief: input.brief, requestedAutonomy, riskLevel: input.riskLevel }, record.mandateEnvelope) : undefined;
+      const proposalRequired = requestedAutonomy === 'propose' || Boolean(preview?.proposal.requiresPerson)
+        || (requestedAutonomy === 'auto' && !preview?.autoEligible);
+      if (!fromNodeId && proposalRequired) throw new CaseDagError('forbidden', 'Unsafe root nodes require a person-approved route proposal');
       // A request that will become a proposal must not be rejected merely because it carried dispatch fields.
-      if (input.dispatch && eligibility?.eligible !== false) this.validateCaseDispatch(input.originSessionId, record, graph, candidate, input.input);
+      if (input.dispatch && !proposalRequired) this.validateCaseDispatch(input.originSessionId, record, graph, candidate, input.input);
       let appended: CaseDagNode | undefined;
       let proposal: CaseRouteProposal | undefined;
       let updated = this.ledger.updateCase(input.originSessionId, input.caseId, next => {
         let current = caseGraphFor(next);
         if (!next.graph) next.graph = current;
-        if (input.autonomy === 'auto') {
-          const check = evaluateAutoRouteEligibility({ sourceNode: fromNodeId ? current.nodes[fromNodeId] : undefined, graph: current,
-            action: input.action, targetId: input.targetId, riskLevel: input.riskLevel, mandateEnvelope: next.mandateEnvelope,
-            sessionSlot, returnToSlot: input.returnToSlot, cycleKey: input.cycleKey });
-          if (!check.eligible) {
-            const created = createCaseRouteProposal(current, { proposalId: `proposal-${randomUUID()}`, fromNodeId: fromNodeId!,
-              action: input.action, sessionSlot, returnToSlot: input.returnToSlot, targetId: input.targetId, roleId: input.roleId,
-              title: input.title, brief: input.brief, requestedAutonomy: 'auto', riskLevel: input.riskLevel }, next.mandateEnvelope);
-            current = created.graph; proposal = created.proposal; next.graph = current; return;
-          }
+        if (proposalRequired) {
+          const created = createCaseRouteProposal(current, { proposalId, fromNodeId: fromNodeId!, action: input.action,
+            sessionSlot, returnToSlot: input.returnToSlot, targetId: input.targetId, roleId: input.roleId,
+            title: input.title, brief: input.brief, requestedAutonomy, riskLevel: input.riskLevel }, next.mandateEnvelope);
+          current = created.graph; proposal = created.proposal; next.graph = current; return;
         }
         current = appendCaseNode(current, { ...candidate, nodeId, fromNodeId, title: input.title, brief: input.brief,
           dependsOn: [...new Set([...(fromNodeId ? [fromNodeId] : []), ...(input.dependsOn ?? [])])],
-          roleId: input.roleId, replacesJobId: input.replacesJobId, autonomy: input.autonomy ?? 'manual',
+          roleId: input.roleId, replacesJobId: input.replacesJobId, autonomy: requestedAutonomy,
           hasAutoGate: input.hasAutoGate, riskLevel: input.riskLevel, returnToSlot: input.returnToSlot, cycleKey: input.cycleKey });
         if (boundJob) {
           const sessionId = boundJob.attempts.find(item => item.attemptId === boundJob.currentAttemptId)?.backendRunRef?.sessionId;
@@ -3544,19 +3611,17 @@ export class RemoteAgentGateway {
             ...(sessionId ? { sessionId } : {}), updatedAt: new Date().toISOString() };
         }
         next.graph = current; appended = current.nodes[nodeId];
-      }, { eventType: eligibility?.eligible === false ? 'case.route_downgraded' : 'case.node_appended' });
+      }, { eventType: proposalRequired ? 'case.route_downgraded' : 'case.node_appended' });
+      let dispatchError: string | undefined;
       if (input.dispatch && appended && appended.status !== 'blocked') {
         const dispatchNode = { ...appended, jobId: appended.jobId ?? updated.graph?.sessionSlots[sessionSlot]?.jobId };
-        const dispatched = await this.dispatchCaseNode(input.originSessionId, input.caseId, dispatchNode, input.input!, input.clientRequestId, input.initiatedBy);
-        updated = this.ledger.updateCase(input.originSessionId, input.caseId, next => {
-          const node = next.graph!.nodes[nodeId];
-          node.jobId = dispatched.jobId; node.status = 'running'; node.updatedAt = new Date().toISOString();
-          next.graph!.sessionSlots[sessionSlot] = { ...next.graph!.sessionSlots[sessionSlot], jobId: dispatched.jobId,
-            ...(dispatched.sessionId ? { sessionId: dispatched.sessionId } : {}), updatedAt: node.updatedAt };
-        }, { eventType: 'case.node_dispatched', data: { nodeId, jobId: dispatched.jobId } });
+        const outcome = await this.dispatchAndBindCaseNode(input.originSessionId, input.caseId, dispatchNode,
+          input.input!, input.clientRequestId, input.initiatedBy);
+        updated = outcome.record; dispatchError = outcome.error;
       }
       return { ...(appended ? { node: this.caseGraphView(updated).nodes.find(node => node.nodeId === nodeId) } : {}),
-        ...(proposal ? { proposal: structuredClone(proposal) } : {}), graph: this.caseGraphView(updated) };
+        ...(proposal ? { proposal: structuredClone(proposal) } : {}), ...(dispatchError ? { error: dispatchError } : {}),
+        graph: this.caseGraphView(updated) };
     }
     if (method === 'case_route_propose') {
       const input = caseRouteProposeSchema.parse(params);
@@ -3575,39 +3640,10 @@ export class RemoteAgentGateway {
     }
     if (method === 'case_route_decide') {
       const input = caseRouteDecideSchema.parse(params);
-      const record = requireCase(this.ledger, input.originSessionId, input.caseId);
-      const graph = caseGraphFor(record);
-      const pending = graph.proposals.find(proposal => proposal.proposalId === input.proposalId);
-      if (!pending) throw new CaseDagError('not_found', `Unknown route proposal: ${input.proposalId}`);
-      if (input.dispatch && input.decision === 'reject') throw new CaseDagError('invalid', 'reject cannot dispatch');
-      if (input.dispatch) {
-        const source = graph.nodes[pending.fromNodeId];
-        const candidate: CaseDagNode = { nodeId: `node-${pending.proposalId}`, brief: input.briefOverride ?? pending.brief,
-          dependsOn: [pending.fromNodeId], action: pending.action, sessionSlot: pending.sessionSlot, targetId: pending.targetId,
-          riskLevel: pending.riskLevel, autonomy: pending.effectiveAutonomy, status: 'pending', createdAt: '', updatedAt: '' };
-        this.validateCaseDispatch(input.originSessionId, record, graph, { ...candidate, hasAutoGate: source?.hasAutoGate }, input.input);
-      }
-      let decided: ReturnType<typeof decideCaseRouteProposal> | undefined;
-      const updated = this.ledger.updateCase(input.originSessionId, input.caseId, next => {
-        next.graph ??= caseGraphFor(next);
-        decided = decideCaseRouteProposal(next.graph, { proposalId: input.proposalId, decision: input.decision,
-          decidedBy: input.decidedBy, note: input.note, briefOverride: input.briefOverride });
-        next.graph = decided.graph;
-      }, { eventType: `case.route_${input.decision === 'approve' ? 'approved' : 'rejected'}` });
-      if (input.dispatch && decided?.node && decided.node.status !== 'blocked') {
-        const node = { ...decided.node, jobId: decided.node.jobId ?? updated.graph?.sessionSlots[decided.node.sessionSlot]?.jobId };
-        const dispatched = await this.dispatchCaseNode(input.originSessionId, input.caseId, node, input.input!, input.clientRequestId);
-        const bound = this.ledger.updateCase(input.originSessionId, input.caseId, next => {
-          next.graph!.nodes[node.nodeId]!.jobId = dispatched.jobId;
-          next.graph!.nodes[node.nodeId]!.status = 'running';
-          next.graph!.nodes[node.nodeId]!.updatedAt = new Date().toISOString();
-          next.graph!.sessionSlots[node.sessionSlot] = { ...next.graph!.sessionSlots[node.sessionSlot], jobId: dispatched.jobId,
-            ...(dispatched.sessionId ? { sessionId: dispatched.sessionId } : {}), updatedAt: new Date().toISOString() };
-        }, { eventType: 'case.node_dispatched', data: { nodeId: node.nodeId, jobId: dispatched.jobId } });
-        return { proposal: structuredClone(decided.proposal), node: this.caseGraphView(bound).nodes.find(item => item.nodeId === node.nodeId), graph: this.caseGraphView(bound) };
-      }
-      const graphView = this.caseGraphView(updated);
-      return { proposal: structuredClone(decided!.proposal), ...(decided!.node ? { node: graphView.nodes.find(item => item.nodeId === decided!.node!.nodeId) } : {}), graph: graphView };
+      // /invoke is an agent channel: it may act as coach, never as a person or claim page/relay provenance.
+      if (input.decidedBy.kind === 'person') throw new CaseDagError('forbidden', 'case_route_decide cannot claim decidedBy.kind="person" over RPC; use the workbench case route decision page');
+      if (input.decidedBy.via !== undefined) throw new CaseDagError('forbidden', 'case_route_decide cannot claim decidedBy.via over RPC; only the workbench page records via="page"|"relay"');
+      return this.decideCaseRoute(input);
     }
     if (method === 'execution_continue') {
       const input = executionContinueSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
@@ -3937,6 +3973,39 @@ export class RemoteAgentGateway {
     }
     throw new Error(`Unknown method: ${method}`);
   }
+  /** Shared route decision state machine for the coach RPC and the person-only workbench page. */
+  private async decideCaseRoute(input: z.output<typeof caseRouteDecideSchema>) {
+    const record = requireCase(this.ledger, input.originSessionId, input.caseId);
+    const graph = caseGraphFor(record);
+    const pending = graph.proposals.find(proposal => proposal.proposalId === input.proposalId);
+    if (!pending) throw new CaseDagError('not_found', `Unknown route proposal: ${input.proposalId}`);
+    if (input.dispatch && input.decision === 'reject') throw new CaseDagError('invalid', 'reject cannot dispatch');
+    if (input.dispatch) {
+      const source = graph.nodes[pending.fromNodeId];
+      const candidate: CaseDagNode = { nodeId: `node-${pending.proposalId}`, brief: input.briefOverride ?? pending.brief,
+        dependsOn: [pending.fromNodeId], action: pending.action, sessionSlot: pending.sessionSlot, targetId: pending.targetId,
+        riskLevel: pending.riskLevel, autonomy: pending.effectiveAutonomy, status: 'pending', createdAt: '', updatedAt: '' };
+      this.validateCaseDispatch(input.originSessionId, record, graph, { ...candidate, hasAutoGate: source?.hasAutoGate }, input.input);
+    }
+    let decided: ReturnType<typeof decideCaseRouteProposal> | undefined;
+    let updated = this.ledger.updateCase(input.originSessionId, input.caseId, next => {
+      next.graph ??= caseGraphFor(next);
+      decided = decideCaseRouteProposal(next.graph, { proposalId: input.proposalId, decision: input.decision,
+        decidedBy: input.decidedBy, note: input.note, briefOverride: input.briefOverride,
+        mandateEnvelope: record.mandateEnvelope });
+      next.graph = decided.graph;
+    }, { eventType: `case.route_${input.decision === 'approve' ? 'approved' : 'rejected'}` });
+    let dispatchError: string | undefined;
+    if (input.dispatch && decided?.node && decided.node.status !== 'blocked') {
+      const node = { ...decided.node, jobId: decided.node.jobId ?? updated.graph?.sessionSlots[decided.node.sessionSlot]?.jobId };
+      const outcome = await this.dispatchAndBindCaseNode(input.originSessionId, input.caseId, node, input.input!, input.clientRequestId);
+      updated = outcome.record; dispatchError = outcome.error;
+    }
+    const graphView = this.caseGraphView(updated);
+    return { proposal: structuredClone(decided!.proposal),
+      ...(decided!.node ? { node: graphView.nodes.find(item => item.nodeId === decided!.node!.nodeId) } : {}),
+      ...(dispatchError ? { error: dispatchError } : {}), graph: graphView };
+  }
   /** Push events are hints. GetTask remains authoritative, including after missed callbacks. */
   async receivePush(event: unknown): Promise<void> {
     const value = z.object({ task: z.object({ id: string }).passthrough().optional(), statusUpdate: z.object({ taskId: string }).passthrough().optional(),
@@ -4108,6 +4177,21 @@ export class RemoteAgentGateway {
         `${decision.decision === 'accept' ? '已接受' : '已拒绝'}交给 ${handoff.toTargetId}（${via === 'page' ? '网关页面' : '宿主转发'}）`,
         handoff.artifactRevision, handoff.artifactDigest);
       return { handoff: decided, case: this.workbenchCase(caseId) };
+    });
+  }
+  /**
+   * Approve or reject a case route as the configured person. The body cannot claim an actor or provenance;
+   * both are injected here after the page/relay gate and reviewer ownership checks.
+   */
+  async decideWorkbenchCaseRoute(caseId: string, proposalId: string, input: unknown, via: 'page' | 'relay' = 'page') {
+    return this.workbench(async () => {
+      const config = this.config.workbench!;
+      const scope = this.workbenchCase(caseId);
+      const reviewer = this.gateReviewer('handoff');
+      if (reviewer !== config.reviewerId) throw new Error(`这道路线关口的负责人是 ${reviewer}。`);
+      const parsed = workbenchCaseRouteDecideSchema.parse(input);
+      return this.decideCaseRoute({ originSessionId: scope.originSessionId, caseId, proposalId, ...parsed,
+        decidedBy: { kind: 'person', id: reviewer, via } });
     });
   }
   /** Record that these bytes went out through a channel. Only a caller holding a credential may write this. */
@@ -5118,7 +5202,8 @@ function authenticated(req: IncomingMessage, token: string): boolean {
 }
 /** Publishing, review decisions and handoff decisions are a person's acts, made on the workbench page. */
 const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench\/tasks\/[^/]+\/reviews\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/continue$/, /^\/workbench\/tasks\/[^/]+\/acceptance$/,
-  /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
+  /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/cases\/[^/]+\/routes\/[^/]+\/decisions$/,
+  /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
   /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/,
   /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/];
 /** A workflow read/decision failure keeps its status (400/403/404/409); anything else stays a 500. */
@@ -5366,6 +5451,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (caseRoute) {
           const caseId = decodeURIComponent(caseRoute[1]!), rest = caseRoute[2] ?? '';
           const handoffDecision = /^\/handoffs\/([^/]+)\/decisions$/.exec(rest);
+          const routeDecision = /^\/routes\/([^/]+)\/decisions$/.exec(rest);
           const handoffArtifact = /^\/handoffs\/([^/]+)\/artifacts\/([a-f0-9]{64})$/.exec(rest);
           try {
             if (rest === '' && req.method === 'GET') return reply(200, gateway.workbenchCase(caseId));
@@ -5380,6 +5466,10 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
               if (!page && !relayedFromPage(req, gateway.config.workbench.pageRelaySecret)) return json(res, 403, { error: 'page_action_required', message: '交接的接受和拒绝只能由人在工作台页面发起。' });
               return reply(200, await gateway.decideWorkbenchHandoff(caseId, decodeURIComponent(handoffDecision[1]!), await body(req), page ? 'page' : 'relay'));
             }
+            if (routeDecision && req.method === 'POST') {
+              // PAGE_ONLY_ROUTES admitted only the authenticated page or a verified page relay.
+              return reply(200, await gateway.decideWorkbenchCaseRoute(caseId, decodeURIComponent(routeDecision[1]!), await body(req), page ? 'page' : 'relay'));
+            }
             if (handoffArtifact && req.method === 'GET') {
               if (url.search) return json(res, 404, { error: 'No workbench route' });
               const file = await gateway.workbenchCaseArtifact(caseId, decodeURIComponent(handoffArtifact[1]!), handoffArtifact[2]!);
@@ -5393,6 +5483,8 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           } catch (error) {
             if (error instanceof WorkbenchArtifactError) return json(res, error.status, { error: error.code });
             if (error instanceof CaseError) return json(res, error.code === 'conflict' ? 409 : error.code === 'not_found' ? 404 : 400, { error: error.code, message: error.message });
+            if (error instanceof CaseDagError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'forbidden' ? 403 : 400,
+              { error: error.code, message: error.message });
             if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
             if (error instanceof SnapshotError) return json(res, error.code === 'changed' ? 409 : 404, { error: error.code, message: error.message });
             return json(res, 404, { error: error instanceof Error ? error.message : 'Case not found' });
