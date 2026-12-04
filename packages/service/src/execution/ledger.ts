@@ -4,6 +4,7 @@ import type { Handoff, HandoffConvention } from './handoff.js';
 import type { ArtifactSpace } from './spaces.js';
 import type { CaseRecord } from './cases.js';
 import { caseKey, caseOpenSchema } from './cases.js';
+import { assertPassedCaseNodesUnchanged, CaseDagError } from './case-dag.js';
 import type { CaseFact, CaseReceipt } from './externals.js';
 import { TicketError, type Ticket, type TicketChange } from './ticket.js';
 import type { SafeErrorSummary } from '../safe-error-summary.js';
@@ -1350,6 +1351,36 @@ export class JobLedger {
       const prior = list[key];
       if (prior) return clone(prior);
       list[key] = clone(record);
+      return record;
+    });
+  }
+  /**
+   * Atomically update one case in its origin scope. Graph changes are versioned and audited in the same
+   * JSON/SQLite transaction as the case row; no sqlite schema migration is needed because cases already
+   * persist as JSON records. A failed updater (including a passed-node rewrite) leaves no event or row.
+   */
+  updateCase(originSessionId: string, caseId: string, updater: (record: CaseRecord) => void,
+    options: { eventType?: string; data?: unknown } = {}): CaseRecord {
+    return this.mutate(state => {
+      const key = caseKey(originSessionId, caseId);
+      const record = state.cases?.[key];
+      if (!record || record.originSessionId !== originSessionId) throw new CaseDagError('not_found', 'No such case in origin scope');
+      const priorGraph = record.graph ? clone(record.graph) : undefined;
+      updater(record);
+      if (record.originSessionId !== originSessionId || record.caseId !== caseId) throw new CaseDagError('invalid', 'Case identity is immutable');
+      const timestamp = now();
+      const graphChanged = JSON.stringify(priorGraph) !== JSON.stringify(record.graph);
+      if (graphChanged && priorGraph && !record.graph) throw new CaseDagError('conflict', 'Case graph cannot be removed');
+      if (graphChanged && record.graph) {
+        if (priorGraph) assertPassedCaseNodesUnchanged(priorGraph, record.graph);
+        record.graph.graphVersion = (priorGraph?.graphVersion ?? -1) + 1;
+        record.graph.updatedAt = timestamp;
+      }
+      record.updatedAt = timestamp;
+      const version = record.graph?.graphVersion ?? 0;
+      state.events.push({ eventId: randomUUID(), sourceId: state.sourceId, sequence: state.nextSequence++,
+        jobId: `case:${caseId}`, jobVersion: version, type: options.eventType ?? 'case.updated', observedAt: timestamp,
+        data: clone({ caseId, originSessionId, graphVersion: version, ...(options.data && typeof options.data === 'object' ? options.data as Record<string, unknown> : {}) }) });
       return record;
     });
   }

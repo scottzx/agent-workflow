@@ -33,13 +33,15 @@ const bool: JsonSchema = { type: 'boolean' };
 /** A fact L0 renders as `null` rather than omitting the key. */
 const nullableStr: JsonSchema = { type: ['string', 'null'] };
 const array = (items: JsonSchema): JsonSchema => ({ type: 'array', items });
+// Nested objects omit additionalProperties: JSON Schema's default is already true. Writing it on every
+// nested node added tens of KiB to the published manifest without changing validation. Top-level domain
+// objects are made explicitly open by openTopLevel below (protocol rule 3).
 const object = (properties: Record<string, JsonSchema>, required?: readonly string[]): JsonSchema => ({
   type: 'object',
   properties,
   ...(required?.length ? { required: [...required] } : {}),
-  // Rule 3: a top-level domain object never rejects a field this release did not know.
-  additionalProperties: true,
 });
+const openTopLevel = (schema: JsonSchema): JsonSchema => ({ ...schema, additionalProperties: true });
 
 /**
  * A fact the gateway copies through without interpreting it (a structured result reference, a
@@ -374,13 +376,30 @@ const exemplarSummary = object({
 }, ['exemplarId', 'schemaVersion', 'capturedAt', 'lifecycle', 'sourceKind',
   'signalArtifactCount', 'discardedNoiseCount', 'digest', 'whyWorthDistilling']);
 
+// Case records evolve with the runtime DAG. Publish compact, explicitly open Draft 2020-12 objects;
+// required fields stay explicit, while the large node/proposal vocabulary remains in the runtime values.
+const caseGraphProjection: JsonSchema = { type: 'object', additionalProperties: true };
+const caseMutationResult: JsonSchema = { type: 'object', additionalProperties: true, required: ['graph'] };
+const caseRecordProjection: JsonSchema = { type: 'object', additionalProperties: true };
+
+/** Case runtime RPCs are attached directly, like STEP_RETURNS, to keep the core job manifest compact. */
+const CASE_METHOD_RETURNS: Record<string, JsonSchema> = {
+  case_open: caseRecordProjection,
+  case_graph_get: caseGraphProjection,
+  case_node_append: caseMutationResult,
+  case_route_propose: caseMutationResult,
+  case_route_decide: caseMutationResult,
+};
+export const CASE_RETURNS: Record<string, JsonSchema> = Object.fromEntries(
+  Object.entries(CASE_METHOD_RETURNS).map(([name, schema]) => [name, openTopLevel(schema)]));
+
 /**
  * The `returns` contract of every core cross-repository RPC: 22 execution (14 job/approval + 3
  * target directory + 2 project discovery + 3 exemplar capture/read), 6 session and 13 ticket methods.
  * The gateway attaches these to `REMOTE_AGENT_METHODS` (and `TICKET_METHODS`) so both `GET /manifest`
  * and the DreamMate node registration describe what a call actually returns.
  */
-export const METHOD_RETURNS: Record<string, JsonSchema> = {
+const CORE_METHOD_RETURNS: Record<string, JsonSchema> = {
   // Execution — every ledger read returns the flat ledger view, never an RPC envelope.
   execution_submit: ledgerView,
   execution_continue: ledgerView,
@@ -454,12 +473,14 @@ export const METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_close: ticket,
   ticket_reopen: ticket,
 };
+export const METHOD_RETURNS: Record<string, JsonSchema> = Object.fromEntries(
+  Object.entries(CORE_METHOD_RETURNS).map(([name, schema]) => [name, openTopLevel(schema)]));
 
 /** The 41 core cross-repository methods, in the order the three families are documented. */
 export const CORE_RETURNS_METHODS = Object.keys(METHOD_RETURNS);
 
 /** The ticket-family subset, so `TICKET_METHODS` can attach its own returns without importing names. */
-export const TICKET_RETURNS: Record<string, JsonSchema> = {
+const TICKET_METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_get: ticket,
   ticket_open: ticket,
   ticket_checks: ticket,
@@ -474,6 +495,8 @@ export const TICKET_RETURNS: Record<string, JsonSchema> = {
   ticket_close: ticket,
   ticket_reopen: ticket,
 };
+export const TICKET_RETURNS: Record<string, JsonSchema> = Object.fromEntries(
+  Object.entries(TICKET_METHOD_RETURNS).map(([name, schema]) => [name, openTopLevel(schema)]));
 
 /**
  * The three step-gate RPCs return a ledger job view (folded from `job.steps[]`). Declared compactly so
@@ -482,11 +505,13 @@ export const TICKET_RETURNS: Record<string, JsonSchema> = {
  * are deliberately NOT part of `CORE_RETURNS_METHODS` — `step_rollback` only ever returns a fail-closed
  * `forbidden`, so it has no success value to reconcile against.
  */
-export const STEP_RETURNS: Record<string, JsonSchema> = {
+const STEP_METHOD_RETURNS: Record<string, JsonSchema> = {
   step_decide: object({ jobId: str, executionStatus, currentStepId: nullableStr }, ['jobId', 'executionStatus']),
   step_recover: object({ jobId: str, executionStatus, currentStepId: nullableStr }, ['jobId', 'executionStatus']),
   step_rollback: object({ jobId: str, executionStatus, currentStepId: nullableStr }, ['jobId', 'executionStatus']),
 };
+export const STEP_RETURNS: Record<string, JsonSchema> = Object.fromEntries(
+  Object.entries(STEP_METHOD_RETURNS).map(([name, schema]) => [name, openTopLevel(schema)]));
 
 /**
  * Attach the declared returns to a method table without rewriting its entries. A method with no
@@ -496,7 +521,12 @@ export function attachMethodReturns<T extends Record<string, { description: stri
   const attached: Record<string, unknown> = {};
   for (const [name, method] of Object.entries(methods)) {
     const returns = METHOD_RETURNS[name];
-    attached[name] = returns ? { ...method, returns } : method;
+    const descriptor = method as typeof method & { parameters?: Record<string, unknown> };
+    // `$schema` is inherited from the enclosing manifest; repeating the same dialect declaration in every
+    // embedded parameters schema is semantically redundant and needlessly consumes the node size budget.
+    const parameters = descriptor.parameters && typeof descriptor.parameters === 'object'
+      ? Object.fromEntries(Object.entries(descriptor.parameters).filter(([key]) => key !== '$schema')) : descriptor.parameters;
+    attached[name] = { ...method, ...(parameters ? { parameters } : {}), ...(returns ? { returns } : {}) };
   }
   return attached as T;
 }
