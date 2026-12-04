@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { REMOTE_AGENT_METHODS, buildGatewayServiceManifest, serveA2AGateway } from '../src/a2a/gateway.js';
+import { REMOTE_AGENT_METHODS, RemoteAgentGateway, buildGatewayServiceManifest, serveA2AGateway } from '../src/a2a/gateway.js';
+import { createA2AServer } from '../src/a2a/server.js';
+import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 import { CASE_RETURNS } from '../src/a2a/method-returns.js';
 import type { CaseDagNode, CaseGraphState } from '../src/execution/case-dag.js';
 import { createCaseGraph } from '../src/execution/case-dag.js';
@@ -11,9 +14,10 @@ import type { CaseRecord } from '../src/execution/cases.js';
 import { exportCaseGraphToTrialWorkflow } from '../src/execution/case-workflow-export.js';
 import { readWorkflowSource, WorkflowError, WorkflowVersionStore } from '../src/execution/workflows.js';
 import { prepareStepWorkflow } from '../src/execution/step-driver.js';
-import { stepWorkflowSchema } from '../src/rsi/engine.js';
+import { stepWorkflowSchema, WORKFLOW_ID } from '../src/rsi/engine.js';
 import { layoutCaseDag, routeProposalReasonLabel, selectActiveCaseData } from '../workbench-ui/src/case-dag-model.js';
 import type { AcpCaseDetail, AcpCaseGraph, AcpCaseRouteProposal } from '../workbench-ui/src/types.js';
+import { testCapacity } from './capacity-fixture.js';
 
 const NOW = '2026-12-04T12:00:00.000Z';
 
@@ -401,4 +405,122 @@ test('new case RPC publishes an open Draft 2020-12 return and keeps the Round 3 
     const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
     assert.ok(bytes <= 249_500, `manifest must keep the Round 3 budget, got ${bytes}`);
     assert.ok(bytes <= 251_904, `manifest must retain 10 KiB headroom, got ${bytes}`);
+});
+
+test('exportCaseGraphToTrialWorkflow terminates on adversarial colliding node ids (CR R2 M1)', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'living-dag-r3-m1-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const graph = createCaseGraph(NOW, 3);
+    const ids = ['x', 'x/4', 'x-4 ', 'X'];
+    for (const id of ids) {
+        graph.nodeOrder.push(id);
+        graph.nodes[id] = {
+            nodeId: id, sessionSlot: 'executor', action: 'continue', brief: `Node ${id}`,
+            dependsOn: [], autonomy: 'manual', status: 'passed', createdAt: NOW, updatedAt: NOW,
+        };
+    }
+    const exported = exportCaseGraphToTrialWorkflow({
+        caseRecord: { caseId: 'case-collide', originSessionId: 'origin', goal: 'collision test', createdAt: NOW, updatedAt: NOW, graph },
+        workflowId: 'collision-safe',
+    });
+    const stepIds = exported.workflow.steps.map(step => step.id);
+    assert.equal(stepIds.length, 4);
+    assert.equal(new Set(stepIds).size, 4);
+    for (const id of stepIds) assert.match(id, WORKFLOW_ID);
+    const prepared = prepareStepWorkflow({ stepWorkflow: exported.workflow, cwd: dir, basePrompt: 'run' });
+    assert.equal(prepared.workflow.steps.length, 4);
+});
+
+test('dispatched case nodes transition to passed/blocked on terminal job reconciliation without test backdoors (CR R2 M2)', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'living-dag-r3-m2-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    let nextOutcome: 'completed' | 'failed' = 'completed';
+    const backend: A2ABackend = {
+        async prepare(input: A2APrepareInput): Promise<A2ATarget> {
+            return { sessionId: input.sessionId ?? 'prod-session', cwd: input.cwd! };
+        },
+        async run(_target: A2ATarget, prompt: string): Promise<A2ARunResult> {
+            if (nextOutcome === 'failed') return { outcome: 'failed', text: `failed: ${prompt}` };
+            return { outcome: 'completed', text: `ok: ${prompt}` };
+        },
+    };
+    let host: Awaited<ReturnType<typeof createA2AServer>>;
+    const server: Server = createServer((req, res) => {
+        if (req.url === '/.well-known/agent-card.json') host.cardHandler(req, res);
+        else void host.handler(req, res);
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const url = `http://127.0.0.1:${address.port}`;
+    host = await createA2AServer({ backend, capacity: testCapacity(dir), publicUrl: url, stateDirectory: join(dir, 'host'), token: 'host-token' });
+    const gw = new RemoteAgentGateway({
+        stateDirectory: join(dir, 'client'),
+        remotes: { local: { url, token: 'host-token' } },
+        storageBackend: 'sqlite',
+        pollIntervalMs: 60_000,
+        capacityDirectory: join(dir, 'capacity'),
+    });
+    try {
+        const origin = 'prod-origin';
+        const opened = await gw.invoke('case_open', {
+            originSessionId: origin, caseId: 'case-prod-export', goal: 'real production lifecycle',
+            mandateEnvelope: { allowedTargets: ['legacy:local'] },
+        }) as { caseId: string };
+        const dispatched = await gw.invoke('case_node_append', {
+            originSessionId: origin, caseId: opened.caseId, nodeId: 'draft', sessionSlot: 'executor',
+            action: 'handoff', targetId: 'legacy:local', brief: 'Implement feature', dispatch: true,
+            input: { prompt: 'implement feature', cwd: dir },
+        }) as { node: { status: string; jobId?: string } };
+        assert.equal(dispatched.node.status, 'running');
+        assert.ok(dispatched.node.jobId);
+
+        // Production reconciliation promotes completed job's running node to passed without any ledger backdoor.
+        await gw.reconcile();
+        const afterPass = await gw.invoke('case_graph_get', { originSessionId: origin, caseId: opened.caseId }) as AcpCaseGraph;
+        assert.equal(afterPass.nodes.find(n => n.nodeId === 'draft')?.status, 'passed');
+        assert.equal(layoutCaseDag(afterPass).canExportWorkflow, true);
+
+        const exported = await gw.invoke('case_graph_export_workflow', {
+            originSessionId: origin, caseId: opened.caseId, workflowId: 'prod-exported',
+        }) as { lifecycle: string; workflow: { steps: { id: string; gates?: { humanGate?: boolean } }[] }; summary: { exportedNodeIds: string[] } };
+        assert.equal(exported.lifecycle, 'trial');
+        assert.deepEqual(exported.summary.exportedNodeIds, ['draft']);
+        assert.equal(exported.workflow.steps[0]?.gates?.humanGate, true);
+
+        // A failing downstream node transitions to blocked while the already-passed node remains frozen.
+        nextOutcome = 'failed';
+        await gw.invoke('case_node_append', {
+            originSessionId: origin, caseId: opened.caseId, nodeId: 'verify', fromNodeId: 'draft', sessionSlot: 'checker',
+            action: 'handoff', targetId: 'legacy:local', brief: 'Verify build', dispatch: true,
+            input: { prompt: 'verify build', cwd: dir },
+        });
+        await gw.reconcile();
+        const afterFail = await gw.invoke('case_graph_get', { originSessionId: origin, caseId: opened.caseId }) as AcpCaseGraph;
+        assert.equal(afterFail.nodes.find(n => n.nodeId === 'draft')?.status, 'passed');
+        assert.equal(afterFail.nodes.find(n => n.nodeId === 'verify')?.status, 'blocked');
+    } finally {
+        await gw.close();
+        await host.close();
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+});
+
+test('re-promoting the same digest with new reproduceEvidence refreshes the formal snapshot (CR R2 SHOULD #2)', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'living-dag-r3-s2-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const wfDir = join(dir, '.1agents', 'workflows');
+    await mkdir(wfDir, { recursive: true });
+    await writeFile(join(wfDir, 'refresh-ev.json'), JSON.stringify({
+        schemaVersion: 2, id: 'refresh-ev', version: '1.0.0', name: 'Refresh',
+        steps: [{ id: 's1', title: 'S1', gates: { script: { checks: ['l1'] }, humanGate: false } }],
+    }, null, 2));
+    const store = new WorkflowVersionStore(join(dir, 'state'));
+    const source = await readWorkflowSource([dir], 'refresh-ev');
+    await store.promoteFormal(source, { decidedBy: { kind: 'person', id: 'owner', via: 'page' }, reproduceEvidence: 'first run ok' });
+    await store.promoteFormal(source, { decidedBy: { kind: 'person', id: 'owner', via: 'page' }, reproduceEvidence: 'second run verified' });
+    const lifecycle = await store.read('refresh-ev', source.record.digest);
+    const formal = lifecycle.versions.find(v => v.digest === source.record.digest && v.lifecycle === 'formal');
+    assert.equal(formal?.reproduceEvidence, 'second run verified');
 });

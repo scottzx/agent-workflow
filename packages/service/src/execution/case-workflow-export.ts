@@ -53,17 +53,30 @@ function safeNodeTitle(node: CaseDagNode): string {
     return singleLine(node.title?.trim() || node.brief.trim() || node.nodeId, 160) || 'Untitled step';
 }
 
-/** Normalize untrusted node ids without ever allowing them to become paths or duplicate step ids. */
+/** Normalize untrusted node ids without ever allowing them to become paths, duplicates, or non-terminating loops. */
 function safeStepIds(nodeIds: readonly string[]): Map<string, string> {
     const used = new Set<string>();
     const ids = new Map<string, string>();
     for (const [index, nodeId] of nodeIds.entries()) {
         const base = nodeId.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 128).replace(/[._-]+$/, '') || 'step';
-        let candidate = base;
-        if (used.has(candidate)) candidate = `${base.slice(0, 121)}-${index + 1}`;
-        while (used.has(candidate)) candidate = `${base.slice(0, 121)}-${index + 1}-${used.size}`;
-        // The suffix above always leaves room for the bounded numeric suffix.
-        if (!WORKFLOW_ID.test(candidate)) candidate = `step-${index + 1}`;
+        let candidate = WORKFLOW_ID.test(base) ? base : `step-${index + 1}`;
+        if (used.has(candidate)) {
+            const prefix = base.slice(0, 108);
+            candidate = `${prefix}-${index + 1}`;
+            let collision = 2;
+            while (used.has(candidate)) {
+                candidate = `${prefix}-${index + 1}-${collision}`;
+                collision += 1;
+            }
+        }
+        if (!WORKFLOW_ID.test(candidate)) {
+            let fallback = 1;
+            candidate = `step-${index + 1}`;
+            while (used.has(candidate)) {
+                candidate = `step-${index + 1}-${fallback}`;
+                fallback += 1;
+            }
+        }
         used.add(candidate);
         ids.set(nodeId, candidate);
     }
@@ -89,8 +102,12 @@ export function exportCaseGraphToTrialWorkflow(input: CaseWorkflowExportInput): 
     for (const nodeId of passedIds) {
         const node = graph.nodes[nodeId]!;
         const deps = [...new Set(node.dependsOn)];
-        if (deps.some(dependency => !passed.has(dependency))) {
-            throw new WorkflowError(`Passed node "${nodeId}" depends on a node that has not passed`);
+        const missingDependency = deps.find(dependency => !passed.has(dependency));
+        if (missingDependency !== undefined) {
+            const detail = skippedNodeIds.includes(missingDependency)
+                ? `Passed node "${nodeId}" depends on "${missingDependency}", which passed but is missing from nodeOrder`
+                : `Passed node "${nodeId}" depends on a node that has not passed`;
+            throw new WorkflowError(detail);
         }
         dependencies.set(nodeId, deps);
     }
@@ -158,11 +175,9 @@ export function exportCaseGraphToTrialWorkflow(input: CaseWorkflowExportInput): 
     for (const nodeId of ordered) {
         const node = graph.nodes[nodeId]!;
         if (!isSessionSlot(node.sessionSlot)) continue;
-        const declared = (node as CaseDagNode & { sessions?: Partial<Record<SessionSlot, Record<string, unknown>>> }).sessions?.[node.sessionSlot];
-        const roleId = node.roleId ?? (typeof declared?.roleId === 'string' ? declared.roleId : undefined);
         sessions[node.sessionSlot] = {
-            ...(declared ?? {}),
-            ...(roleId ? { roleId } : {}),
+            ...sessions[node.sessionSlot],
+            ...(node.roleId ? { roleId: node.roleId } : {}),
         };
     }
 

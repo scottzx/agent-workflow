@@ -1191,6 +1191,61 @@ export class RemoteAgentGateway {
     return { record: updated, error };
   }
   /**
+   * Reconcile Case DAG nodes bound to a job once that job reaches a terminal state. Passed nodes are
+   * immutable once frozen; only currently `running` nodes transition to `passed` or `blocked`.
+   */
+  private reconcileCaseNodeForJob(originSessionId: string, jobId: string): void {
+    let view: ReturnType<JobLedger['get']>;
+    try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
+    if (!view.caseId) return;
+    let record: CaseRecord;
+    try { record = requireCase(this.ledger, originSessionId, view.caseId); } catch { return; }
+    if (!record.graph) return;
+    const runningNodeIds = record.graph.nodeOrder.filter(nodeId => {
+      const node = record.graph!.nodes[nodeId];
+      return node?.jobId === jobId && node.status === 'running';
+    });
+    if (!runningNodeIds.length) return;
+    let targetStatus: 'passed' | 'blocked' | undefined;
+    if (view.executionStatus === 'completed') {
+      if (view.steps?.length && view.steps.some(step => step.status !== 'passed')) return;
+      const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+      if (attempt && this.activePendingProcessRequests(view.jobId, attempt.attemptId, attempt.executionStatus).length > 0) return;
+      if (view.businessAcceptance?.reviewStatus === 'changes_requested') return;
+      targetStatus = 'passed';
+    } else if (view.executionStatus === 'failed' || view.executionStatus === 'canceled' || view.executionStatus === 'rejected') {
+      targetStatus = 'blocked';
+    } else return;
+    const now = new Date().toISOString();
+    this.ledger.updateCase(originSessionId, view.caseId, next => {
+      for (const nodeId of runningNodeIds) {
+        const node = next.graph?.nodes[nodeId];
+        if (!node || node.status !== 'running' || node.jobId !== jobId) continue;
+        node.status = targetStatus;
+        if (targetStatus === 'blocked' && !node.gateSummary) node.gateSummary = view.executionStatus;
+        node.updatedAt = now;
+      }
+    }, {
+      eventType: targetStatus === 'passed' ? 'case.node_passed' : 'case.node_blocked',
+      data: { nodeIds: runningNodeIds, jobId, executionStatus: view.executionStatus },
+    });
+  }
+  /** Catch up any running Case DAG node whose bound job has already reached a terminal ledger state. */
+  private reconcileCaseNodesForTerminalJobs(): void {
+    const cases = Object.values(this.ledger.readonlyState().cases ?? {});
+    for (const record of cases) {
+      if (!record.graph) continue;
+      const seenJobs = new Set<string>();
+      for (const nodeId of record.graph.nodeOrder) {
+        const node = record.graph.nodes[nodeId];
+        if (node?.status === 'running' && node.jobId && !seenJobs.has(node.jobId)) {
+          seenJobs.add(node.jobId);
+          this.reconcileCaseNodeForJob(record.originSessionId, node.jobId);
+        }
+      }
+    }
+  }
+  /**
    * The read-only L0 `DelegationMirror` of one job. Purely derived: it reads the ledger, the job's ticket
    * and its pending process request, and never writes an execution fact back.
    */
@@ -3079,6 +3134,7 @@ export class RemoteAgentGateway {
       if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
         { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed);
       else this.ledger.observe(job.attemptId, observed);
+      if (job.ledgerJobId) this.reconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
     }
     // Persist the wrapper job row whenever it changed. Two independent gaps make an unconditional save necessary:
     // the task snapshot can change without any core attempt fact changing (so `observe` skipped its write), and in
@@ -3144,6 +3200,7 @@ export class RemoteAgentGateway {
       this.fanoutSubscribers({ originSessionId, jobId, ...(view.caseId ? { caseId: view.caseId } : {}), ...(view.purpose ? { purpose: view.purpose } : {}),
         targetId: view.targetId, event: 'terminal', eventKey: `step-terminal:${jobId}:${status}`, status, ...(view.title ? { title: view.title } : {}), summary: result });
     } catch { /* subscriber fan-out must never break the terminal emission */ }
+    this.reconcileCaseNodeForJob(originSessionId, jobId);
     this.flush();
   }
   /**
@@ -3340,6 +3397,7 @@ export class RemoteAgentGateway {
         if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
         this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
       }
+      this.reconcileCaseNodesForTerminalJobs();
       for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
         if (cancellation.status !== 'completed') await this.reconcileCancellation(cancellation);
       }

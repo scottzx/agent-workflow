@@ -535,7 +535,8 @@ export class WorkflowVersionStore {
         && Boolean(item.reproduceEvidence?.trim() || item.evidence?.trim()));
       assertAutomaticPromotionSafety(source, options, priorEvidence);
       const reproduceEvidence = options.reproduceEvidence?.trim() || options.evidence?.trim() || '';
-      if (!entry.versions.some(item => item.digest === digest && item.lifecycle === 'formal')) {
+      const existingFormal = entry.versions.find(item => item.digest === digest && item.lifecycle === 'formal');
+      if (!existingFormal) {
         entry.versions.push({
           versionId: `formal-${digest.slice(0, 16)}`,
           digest,
@@ -549,6 +550,11 @@ export class WorkflowVersionStore {
           reproduceEvidenceDigest: workflowDigest(`${source.content}\u0000${reproduceEvidence}`),
           content: source.content,
         });
+      } else if (reproduceEvidence) {
+        if (options.evidence) existingFormal.evidence = options.evidence;
+        existingFormal.reproduceEvidenceVersion = 1;
+        existingFormal.reproduceEvidence = reproduceEvidence;
+        existingFormal.reproduceEvidenceDigest = workflowDigest(`${existingFormal.content}\u0000${reproduceEvidence}`);
       }
       entry.formalDigest = digest;
       entry.currentLifecycle = 'formal';

@@ -741,6 +741,7 @@ export function CaseModule({ refreshKey }: { refreshKey: number }) {
     const [graphError, setGraphError] = useState('');
     const [errorCaseId, setErrorCaseId] = useState<string | undefined>();
     const requestCaseId = useRef(0);
+    const loadedCaseIdRef = useRef<string | undefined>(undefined);
     const originRef = useRef('');
     originRef.current = origin;
     const list = useChunkedList<AcpCaseSummary>({
@@ -760,26 +761,36 @@ export function CaseModule({ refreshKey }: { refreshKey: number }) {
 
     useEffect(() => {
         const requestedCaseId = route.caseId;
+        const caseChanged = loadedCaseIdRef.current !== requestedCaseId;
+        loadedCaseIdRef.current = requestedCaseId;
         const request = ++requestCaseId.current;
         let cancelled = false;
         const isCurrent = () => !cancelled && requestCaseId.current === request;
-        setDetail(null);
-        setGraph(null);
-        setDetailError('');
-        setGraphError('');
+        if (caseChanged || !requestedCaseId) {
+            setDetail(null);
+            setGraph(null);
+            setDetailError('');
+            setGraphError('');
+        }
         setErrorCaseId(requestedCaseId);
         if (!requestedCaseId) return () => { cancelled = true; };
 
         void acpCaseService.get(requestedCaseId)
             .then(next => {
-                if (isCurrent()) setDetail(next);
+                if (isCurrent()) {
+                    setDetailError('');
+                    setDetail(next);
+                }
             })
             .catch(err => {
                 if (isCurrent()) setDetailError(errorText(err));
             });
         void acpCaseService.graph(requestedCaseId)
             .then(nextGraph => {
-                if (isCurrent()) setGraph(nextGraph);
+                if (isCurrent()) {
+                    setGraphError('');
+                    setGraph(nextGraph);
+                }
             })
             .catch(err => {
                 if (isCurrent()) setGraphError(errorText(err));
