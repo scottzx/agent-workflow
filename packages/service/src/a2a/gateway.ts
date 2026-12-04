@@ -1237,9 +1237,11 @@ export class RemoteAgentGateway {
     let workflowRef: { workflowId?: string; version?: string; digest: string; source: 'file' | 'inline' } | undefined;
     let trustedFileRoleId: string | undefined;
     if (workflowInput.workflowId !== undefined && !options.jobId) {
-      // Resolve the asset from the caller's working directory first, then the configured project, so a
-      // worktree task reads the workflow of the repository it is actually running in.
-      const roots = this.workflowRoots([resolved.cwd]);
+      // Workflow assets may authorize a checklist role only when they come from a host-trusted root.
+      // The caller's cwd is an untrusted worktree and must never contribute a workflow or role source.
+      const trustedRoots = [resolved.target.binding.cwd, this.config.workbench?.projectRoot]
+        .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+      const roots = trustedRoots.length ? this.workflowRoots(trustedRoots, { isolated: true }) : [];
       const record = await readWorkflow(roots, workflowInput.workflowId, this.workflowVersions);
       if (workflowInput.workflowDigest !== undefined && workflowInput.workflowDigest !== record.digest) {
         throw new Error(`input.workflowDigest does not match ${record.relativePath} (expected ${record.digest}, got ${workflowInput.workflowDigest})`);
@@ -1251,14 +1253,15 @@ export class RemoteAgentGateway {
     }
     if (stepExtract.workflow !== undefined && !options.jobId) {
       // Checklist sources are host-trusted role packages, never caller-selected directories. Inline
-      // workflows may name roles for routing, but only a target binding or a disk workflow asset can
+      // workflows may name roles for routing, but only a target binding or a host-root workflow asset can
       // authorize the executor's checklist role.
       const trustedRoleId = resolved.target.binding.roleId ?? trustedFileRoleId;
       if (trustedRoleId) assertSafeRoleId(trustedRoleId);
-      const derivedRoleDir = trustedRoleId && resolved.cwd
-        ? path.join(resolved.cwd, '.1agents', 'roles', trustedRoleId) : undefined;
+      const trustedRoleRoot = resolved.target.binding.cwd ?? this.config.workbench?.projectRoot;
+      const derivedRoleDir = trustedRoleId && trustedRoleRoot
+        ? path.join(trustedRoleRoot, '.1agents', 'roles', trustedRoleId) : undefined;
       const suppliedRoleDir = stepExtract.runtime?.roleDir;
-      if (suppliedRoleDir && (!derivedRoleDir || path.resolve(resolved.cwd!, suppliedRoleDir) !== path.resolve(derivedRoleDir))) {
+      if (suppliedRoleDir && (!derivedRoleDir || path.resolve(trustedRoleRoot!, suppliedRoleDir) !== path.resolve(derivedRoleDir))) {
         throw new Error('input.stepRuntime.roleDir must resolve to the trusted executor role directory');
       }
       stepPlan = prepareStepWorkflow({
@@ -4133,6 +4136,13 @@ export class RemoteAgentGateway {
       return { ticket, task: this.workbenchTask(jobId) };
     });
   }
+  /** Host-owned checklist roots; the task's caller-supplied cwd is deliberately absent. */
+  private trustedChecklistRoots(jobId: string): string[] {
+    const job = this.ledger.readonlyState().jobs[jobId];
+    const target = job ? this.targets.getTarget(job.targetId) : undefined;
+    return [...new Set([target?.binding?.cwd, this.config.workbench?.projectRoot]
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0))];
+  }
   /**
    * The gateway's real step adapter. Companion-session turns dispatch over the same A2A transport the job
    * itself uses; deterministic script gates run against the local filesystem. `flush` lands every durable
@@ -4141,7 +4151,8 @@ export class RemoteAgentGateway {
   private stepAdapter(): StepDriverAdapter {
     return {
       runRoleTurn: (input) => this.dispatchStepCompanionTurn(input),
-      runScriptGate: (input) => runDefaultScriptGate({ ...input, runner: this.config.stepScriptRunner ?? createChecklistScriptRunner() }),
+      runScriptGate: (input) => runDefaultScriptGate({ ...input,
+        runner: this.config.stepScriptRunner ?? createChecklistScriptRunner({ trustedRoots: (gateInput) => this.trustedChecklistRoots(gateInput.jobId) }) }),
       flush: () => { this.flush(); },
     };
   }
@@ -4239,20 +4250,36 @@ export class RemoteAgentGateway {
           try {
             peerActualEndpoint = { provider: actual.provider, model: actual.model, deliveryMode: deliveryModeSchema.parse(actual.deliveryMode ?? 'workspace_git'),
               ...(actual.readOnly !== undefined ? { readOnly: actual.readOnly } : {}), ...(actual.family ? { family: actual.family } : {}) };
-          } catch { return { status: 'failed', error: 'Executor attempt has an invalid recorded deliveryMode' }; }
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            return { status: 'failed', error: `Executor attempt has an invalid recorded deliveryMode: ${detail}` };
+          }
         } else if (workerInput && typeof workerInput.provider === 'string' && typeof workerInput.model === 'string') {
           try {
             peerActualEndpoint = { provider: workerInput.provider, model: workerInput.model, deliveryMode: deliveryModeSchema.parse(workerInput.deliveryMode ?? 'workspace_git') };
-          } catch { return { status: 'failed', error: 'Executor attempt has an invalid recorded deliveryMode' }; }
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            return { status: 'failed', error: `Executor attempt has an invalid recorded deliveryMode: ${detail}` };
+          }
         }
         if (!peerActualEndpoint) return { status: 'failed', error: 'routingProfile reviewer requires a recorded actual executor route' };
         try { selectDispatchCandidate({ slot: slotRouting, attemptedKeys: new Set(), peerActualEndpoint }); }
         catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
       }
     }
-    // Final bound pair: the slot pair, else field-by-field `baseInput ?? target.binding` merged into a pair.
+    // Resolve the first profile candidate before prepare so the attempt's declared route matches the route
+    // actually sent. Fallback hops are additionally frozen in routing.selected after a Task is accepted.
+    let initialProfileRoute: RoutingEndpoint | undefined;
+    if (slotRouting) {
+      try { initialProfileRoute = selectDispatchCandidate({ slot: slotRouting, attemptedKeys: new Set(),
+        ...(peerActualEndpoint ? { peerActualEndpoint } : {}) }).endpoint; }
+      catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+    }
+    // Final bound pair: the slot pair, else the selected profile candidate, else field-by-field base/binding.
     // With no routingProfile this is exactly the legacy slotRoute ?? baseRoute behavior.
-    const route = slotRoute ?? pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model);
+    const route = slotRoute ?? (initialProfileRoute
+      ? pairedRoute(initialProfileRoute.provider, initialProfileRoute.model)
+      : pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model));
     const readOnly = slotRoutingProfile === 'reviewer' || Boolean(slotRouting && ([slotRouting.primary, ...slotRouting.fallbacks].some(candidate => candidate.readOnly === true)
       || (input.role === 'checker' && (slotConfig?.blind ?? true))));
     const dispatchPrompt = readOnly ? input.prompt + '\n\n[Routing constraint: this turn must run read-only; do not modify repository files, commit, or push.]' : input.prompt;

@@ -20,22 +20,49 @@ const escapes = (root: string, target: string): boolean => {
   return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
 };
 
-/** Only the canonical role-package layout is eligible; caller-selected directories never are. */
-async function safeRoleDirectory(cwd: string, roleDir: string): Promise<string> {
-  const lexicalCwd = path.resolve(cwd);
-  const candidate = path.resolve(lexicalCwd, roleDir);
-  const raw = path.relative(lexicalCwd, candidate);
-  const match = ROLE_PREFIX.exec(raw);
-  if (!match || !SAFE_ROLE_ID.test(match[1]!)) throw new Error('roleDir must be <cwd>/.1agents/roles/<safeRoleId>');
-  let current = lexicalCwd;
-  for (const part of raw.split('/').filter(Boolean)) {
-    current = path.join(current, part);
-    if ((await lstat(current)).isSymbolicLink()) throw new Error('roleDir must not contain symbolic links');
+interface TrustedRoleDirectory {
+  /** The host-provided root, retained so absolute script paths can be mapped through /var-style aliases. */
+  trustedRoot: string;
+  /** Canonical host root and canonical <root>/.1agents/roles/<roleId>. */
+  root: string;
+  roleDirectory: string;
+}
+
+/** Only canonical role packages below host-provided roots are eligible; caller cwd is never a trust root. */
+async function safeRoleDirectory(
+  roleDir: string,
+  trustedRoots: readonly string[] | ((input: StepScriptGateInput) => readonly string[]),
+  input: StepScriptGateInput,
+): Promise<TrustedRoleDirectory> {
+  const roots = typeof trustedRoots === 'function' ? trustedRoots(input) : trustedRoots;
+  if (!roots.length) throw new Error('checklist script execution requires host-provided trustedRoots');
+  for (const trustedRoot of roots) {
+    if (typeof trustedRoot !== 'string' || !trustedRoot.trim()) continue;
+    const lexicalRoot = path.resolve(trustedRoot);
+    const candidate = path.isAbsolute(roleDir) ? path.resolve(roleDir) : path.resolve(lexicalRoot, roleDir);
+    const raw = path.relative(lexicalRoot, candidate);
+    const parts = raw.split(/[\\/]/).filter(Boolean);
+    const match = ROLE_PREFIX.exec(raw);
+    if (!match || !SAFE_ROLE_ID.test(match[1]!)) continue;
+    try {
+      let current = lexicalRoot;
+      for (const part of parts) {
+        current = path.join(current, part);
+        const info = await lstat(current);
+        if (info.isSymbolicLink()) throw new Error('roleDir must not contain symbolic links');
+        if (!info.isDirectory()) throw new Error('roleDir must contain only directories');
+      }
+      const root = await realpath(lexicalRoot);
+      const real = await realpath(candidate);
+      if (real !== path.join(root, ...parts) || escapes(root, real)) {
+        throw new Error('roleDir realpath escapes the canonical role directory');
+      }
+      return { trustedRoot: lexicalRoot, root, roleDirectory: real };
+    } catch {
+      // Another host root may legitimately contain the same relative role id.
+    }
   }
-  const root = await realpath(lexicalCwd);
-  const real = await realpath(candidate);
-  if (real !== path.join(root, raw) || escapes(root, real)) throw new Error('roleDir realpath escapes the canonical role directory');
-  return real;
+  throw new Error('roleDir must resolve to a non-symlink <trustedRoot>/.1agents/roles/<safeRoleId>');
 }
 
 async function readChecklist(roleDirectory: string): Promise<string> {
@@ -52,29 +79,33 @@ function truncated(value: string | Buffer | undefined): string | undefined {
   return text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n[output truncated]` : text;
 }
 
-async function safeScript(cwd: string, roleDirectory: string, script: string): Promise<string> {
+async function safeScript(trusted: TrustedRoleDirectory, script: string): Promise<string> {
   if (!SAFE_RELATIVE_SCRIPT.test(script) || script.split(/[\\/]/).includes('..')) {
     throw new Error(`unsafe executable script path: ${script}`);
   }
-  // Workspace-relative paths name the canonical role explicitly; short paths such as checks/foo.mjs
-  // are relative to the role. Compare realpaths so /var -> /private/var aliases cannot cause false escapes.
-  const candidate = path.isAbsolute(script) ? path.normalize(script)
-    : script.replaceAll('\\', '/').startsWith('.1agents/roles/') ? path.resolve(cwd, script)
-      : path.resolve(roleDirectory, script);
-  const checksDirectory = path.join(roleDirectory, 'checks');
+  const canonicalRelative = script.replaceAll('\\', '/').startsWith('.1agents/roles/');
+  let candidate: string;
+  if (path.isAbsolute(script)) {
+    const relativeToRoot = path.relative(trusted.trustedRoot, script);
+    candidate = !escapes(trusted.trustedRoot, script)
+      ? path.resolve(trusted.root, relativeToRoot) : path.normalize(script);
+  } else {
+    // Canonical workspace-relative paths are anchored at the trusted root, never the task worktree.
+    candidate = canonicalRelative ? path.resolve(trusted.root, script) : path.resolve(trusted.roleDirectory, script);
+  }
+  const checksDirectory = path.join(trusted.roleDirectory, 'checks');
   const checksInfo = await lstat(checksDirectory);
   if (!checksInfo.isDirectory() || checksInfo.isSymbolicLink()) throw new Error('role checks must be a regular directory');
-  const lexicalChecks = path.isAbsolute(script) || script.replaceAll('\\', '/').startsWith('.1agents/roles/')
-    ? path.resolve(cwd, '.1agents', 'roles', path.basename(roleDirectory), 'checks') : checksDirectory;
   const realChecks = await realpath(checksDirectory);
-  const real = await realpath(candidate);
-  if (escapes(realChecks, real) || escapes(lexicalChecks, candidate)) throw new Error(`script escapes <roleDir>/checks: ${script}`);
-  let current = lexicalChecks;
-  for (const part of path.relative(lexicalChecks, candidate).split('/').filter(Boolean)) {
+  if (realChecks !== checksDirectory) throw new Error('role checks realpath escapes the trusted role directory');
+  if (escapes(checksDirectory, candidate)) throw new Error(`script escapes <roleDir>/checks: ${script}`);
+  let current = checksDirectory;
+  for (const part of path.relative(checksDirectory, candidate).split(/[\\/]/).filter(Boolean)) {
     current = path.join(current, part);
     if ((await lstat(current)).isSymbolicLink()) throw new Error(`script must not contain symbolic links: ${script}`);
   }
-  if (escapes(realChecks, real)) throw new Error(`script realpath escapes <roleDir>/checks: ${script}`);
+  const real = await realpath(candidate);
+  if (real !== candidate || escapes(realChecks, real)) throw new Error(`script realpath escapes <roleDir>/checks: ${script}`);
   if (!(await lstat(real)).isFile()) throw new Error(`script is not a regular file: ${script}`);
   return real;
 }
@@ -83,7 +114,10 @@ async function safeScript(cwd: string, roleDirectory: string, script: string): P
  * Execute each declared non-built-in check through its checklist runner. No roleDir/checklist means no
  * program declarations can be executed: named checks fail closed, while built-in artifact-only gates pass.
  */
-export function createChecklistScriptRunner(): (checks: string[], input: StepScriptGateInput) => Promise<ScriptCheckRunnerResult> {
+export function createChecklistScriptRunner(options?: {
+  trustedRoots?: readonly string[] | ((input: StepScriptGateInput) => readonly string[]);
+}): (checks: string[], input: StepScriptGateInput) => Promise<ScriptCheckRunnerResult> {
+  const trustedRoots = options?.trustedRoots ?? [];
   return async (checks, input) => {
     const declared = checks.filter(check => !BUILTIN_CHECKS.has(check));
     const stdout: string[] = [], stderr: string[] = [];
@@ -96,7 +130,8 @@ export function createChecklistScriptRunner(): (checks: string[], input: StepScr
     if (!input.roleDir) return fail('script_runner_missing', 'checklist checks require roleDir');
     let runningCheck = declared[0]!;
     try {
-      const roleDirectory = await safeRoleDirectory(cwd, input.roleDir);
+      const role = await safeRoleDirectory(input.roleDir, trustedRoots, input);
+      const roleDirectory = role.roleDirectory;
       // Bound the raw bytes as well as lstat: a file must not grow into an unbounded read.
       const text = await readChecklist(roleDirectory);
       if (Buffer.byteLength(text) > MAX_CHECKLIST_BYTES) throw new Error('checklist.json exceeds the 1 MiB limit');
@@ -112,16 +147,16 @@ export function createChecklistScriptRunner(): (checks: string[], input: StepScr
           const script = args[0];
           if (!script) return fail(check, `program check "${check}" requires a script argument`);
           executable = exe === 'node' ? process.execPath : exe;
-          safeArgs = [await safeScript(cwd, roleDirectory, script), ...args.slice(1)];
+          safeArgs = [await safeScript(role, script), ...args.slice(1)];
         } else if (SAFE_RELATIVE_SCRIPT.test(exe) && !exe.split(/[\\/]/).includes('..')) {
-          executable = await safeScript(cwd, roleDirectory, exe);
+          executable = await safeScript(role, exe);
         } else {
           return fail(check, `program check "${check}" uses an executable outside the allowlist: ${exe}`);
         }
         // Only the known L1 gate receives these flags; arbitrary no-argument check scripts stay untouched.
-        if (safeArgs[0] && L1_GATE_SCRIPT.test(safeArgs[0])) {
-          if (!safeArgs.some(arg => arg === '--worktree' || arg.startsWith('--worktree='))) safeArgs.push('--worktree', cwd);
-          if (!safeArgs.some(arg => arg === '--role-dir' || arg.startsWith('--role-dir='))) safeArgs.push('--role-dir', roleDirectory);
+        if (L1_GATE_SCRIPT.test(executable) || (safeArgs[0] && L1_GATE_SCRIPT.test(safeArgs[0]))) {
+          if (!safeArgs.some(arg => arg === '--worktree')) safeArgs.push('--worktree', cwd);
+          if (!safeArgs.some(arg => arg === '--role-dir')) safeArgs.push('--role-dir', roleDirectory);
         }
         const result = await execFileAsync(executable, safeArgs, {
           cwd, timeout: item.runner.timeoutMs ?? 60_000, maxBuffer: MAX_OUTPUT_CHARS * 2, encoding: 'utf8',

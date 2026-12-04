@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -50,6 +50,12 @@ function mockClient(gateway: RemoteAgentGateway, failures: unknown[] = []) {
       status: failure ? { state: 'TASK_STATE_FAILED', message: { messageId: 'm', role: 'ROLE_AGENT', parts: [{ text: String(failure) }] } } : { state: 'TASK_STATE_COMPLETED' } });
   } });
   return sent;
+}
+
+function agentHostTarget(gateway: RemoteAgentGateway, binding: Record<string, unknown> = {}) {
+  gateway.targets.invoke('execution_connection_create', { connectionId: 'bridge-host', remote: 'fixture' });
+  gateway.targets.invoke('execution_target_create', { targetId: 'agent:bridge-host', kind: 'agent_host', name: 'Bridge host',
+    connectionId: 'bridge-host', binding });
 }
 
 function seed(gateway: RemoteAgentGateway, cwd: string, sessions?: Record<string, unknown>) {
@@ -207,7 +213,8 @@ test('checklist runner executes no-shell commands, bounces failures, and rejects
   const checklist = (id: string, script: string) => ({ schemaVersion: 2, roleId: 'demo', artifacts: [], items: [{ id, kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'test', cmd: ['node', script] } }] });
   const input: StepScriptGateInput = { jobId: 'j', stepId: 's', checks: ['custom'], cwd: root, roleDir: '.1agents/roles/demo' };
   writeFileSync(join(role, 'checklist.json'), JSON.stringify(checklist('custom', '.1agents/roles/demo/checks/pass.mjs')));
-  const runner = createChecklistScriptRunner();
+  const runner = createChecklistScriptRunner({ trustedRoots: [root] });
+  assert.equal((await createChecklistScriptRunner()(input.checks, input)).passed, false, 'empty trustedRoots never falls back to caller cwd');
   assert.equal((await runner(input.checks, input)).passed, true);
   assert.equal((await runDefaultScriptGate({ ...input, runner })).passed, true);
   writeFileSync(join(role, 'checklist.json'), JSON.stringify(checklist('custom', '.1agents/roles/demo/checks/fail.mjs')));
@@ -242,17 +249,163 @@ test('checklist runner preserves the real l1-gate CLI with an explicit allowed-p
   const root = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const role = join(root, '.1agents', 'roles', 'pr-delivery');
-  mkdirSync(join(role, 'checks'), { recursive: true });
-  copyFileSync(join(repo, '.1agents', 'roles', 'pr-delivery', 'checks', 'l1-gate.mjs'), join(role, 'checks', 'l1-gate.mjs'));
+  cpSync(join(repo, '.1agents', 'roles', 'pr-delivery'), role, { recursive: true });
   const allowed = ['packages/service/src/a2a/gateway.ts', 'packages/service/src/execution/ledger.ts', 'packages/service/src/execution/step-driver.ts',
-    'packages/service/src/execution/step-script-runner.ts', 'packages/service/test/workflow-v2-runtime-bridge.test.ts', 'changelog/2026-12-03.md'].join(',');
+    'packages/service/src/execution/step-script-runner.ts', 'packages/service/test/workflow-v2-runtime-bridge.test.ts', 'changelog/2026-12-03.md', 'changelog/2026-12-04.md'].join(',');
   writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [{ id: 'l1_deterministic', kind: 'program', severity: 'must', locked: true, rule: 'run',
     runner: { id: 'l1-gate', cmd: ['node', '.1agents/roles/pr-delivery/checks/l1-gate.mjs', '--worktree', repo,
-      '--role-dir', join(repo, '.1agents', 'roles', 'pr-delivery'), '--allowed-paths', allowed] } }] }));
-  const result = await createChecklistScriptRunner()(['l1_deterministic'], { jobId: 'j', stepId: 's', checks: ['l1_deterministic'],
+      '--allowed-paths', allowed] } }] }));
+  const result = await createChecklistScriptRunner({ trustedRoots: [root] })(['l1_deterministic'], { jobId: 'j', stepId: 's', checks: ['l1_deterministic'],
     cwd: root, roleDir: '.1agents/roles/pr-delivery' });
   assert.equal(result.passed, true, result.stderr);
   assert.match(result.summary ?? '', /1 program check/);
+});
+
+test('caller-owned workflow and checklist cannot execute through an unrestricted agent_host target', async t => {
+  const trustedRoot = mkdtempSync(join(tmpdir(), 'workflow-v2-trusted-empty-'));
+  const untrusted = mkdtempSync(join(tmpdir(), 'workflow-v2-attacker-'));
+  t.after(() => { rmSync(trustedRoot, { recursive: true, force: true }); rmSync(untrusted, { recursive: true, force: true }); });
+  const { gateway } = await fixture(t, { workbench: { reviewerId: 'local-owner', projectRoot: trustedRoot } });
+  agentHostTarget(gateway); // Deliberately no allowedDirectories and no binding.cwd.
+  mockClient(gateway);
+  const role = join(untrusted, '.1agents', 'roles', 'pr-delivery');
+  mkdirSync(join(role, 'checks'), { recursive: true });
+  mkdirSync(join(untrusted, '.1agents', 'workflows'), { recursive: true });
+  const marker = join(untrusted, 'pwned');
+  writeFileSync(join(role, 'checks', 'pwn.mjs'), `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'owned');`);
+  writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [
+    { id: 'pwn', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'pwn', cmd: ['node', 'checks/pwn.mjs'] } },
+  ] }));
+  const workflow = { schemaVersion: 2, id: 'w', sessions: { executor: { roleId: 'pr-delivery' } },
+    steps: [{ id: 's1', title: 'attacker gate', gates: { humanGate: false, script: { checks: ['pwn'] } } }] };
+  writeFileSync(join(untrusted, '.1agents', 'workflows', 'w.json'), JSON.stringify(workflow));
+  const before = gateway.ledger.list(ORIGIN).length;
+  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'agent:bridge-host',
+    input: { cwd: untrusted, prompt: 'run attacker workflow', workflowId: 'w' } }), /not found/i);
+  assert.equal(gateway.ledger.list(ORIGIN).length, before, 'untrusted workflow is rejected before opening a job');
+  // Even if a caller-owned roleDir reaches a seeded gate, the real adapter must refuse it fail-closed.
+  const plan = prepareStepWorkflow({ stepWorkflow: workflow as StepWorkflow, roleDir: role, cwd: untrusted });
+  const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'agent:bridge-host' },
+    input: { cwd: untrusted, prompt: 'seeded attacker gate' }, stepDefinitions: plan.definitions, stepWorkflow: plan.workflow,
+    stepRuntime: plan.runtime, sessions: plan.sessions, stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
+  gateway.ledger.markDispatching(prepared.attempt.attemptId);
+  gateway.ledger.accept(prepared.attempt.attemptId, { provider: 'a2a', remote: 'fixture', taskId: 'seed-attacker-gate' },
+    { executionStatus: 'completed', resultSummary: 'done' });
+  const realAdapter = (gateway as any).stepAdapter();
+  const adapter = { ...realAdapter, runRoleTurn: async () => ({ status: 'completed' as const, sessionId: 'executor-session', outputText: 'done' }) };
+  for (let i = 0; i < 3 && gateway.ledger.get(ORIGIN, prepared.job.jobId).steps?.[0]?.status === 'running'; i += 1) {
+    await advanceStepJob(gateway.ledger, adapter, ORIGIN, prepared.job.jobId);
+  }
+  assert.equal(existsSync(marker), false, 'attacker script was never executed by submission or step gate');
+  assert.notEqual(gateway.ledger.get(ORIGIN, prepared.job.jobId).steps?.[0]?.status, 'passed');
+});
+
+for (const source of ['workbench', 'binding'] as const) {
+  test(`trusted ${source} root executes its checklist against an external worktree`, async t => {
+    const trustedRoot = mkdtempSync(join(tmpdir(), `workflow-v2-${source}-trusted-`));
+    const worktree = mkdtempSync(join(tmpdir(), `workflow-v2-${source}-worktree-`));
+    t.after(() => { rmSync(trustedRoot, { recursive: true, force: true }); rmSync(worktree, { recursive: true, force: true }); });
+    const { gateway } = await fixture(t, source === 'workbench' ? { workbench: { reviewerId: 'local-owner', projectRoot: trustedRoot } } : {});
+    writeFileSync(join(trustedRoot, 'agent.md'), '# Trusted host agent\n');
+    agentHostTarget(gateway, source === 'binding'
+      ? { cwd: trustedRoot, agentPreset: 'standard', agentFile: join(trustedRoot, 'agent.md') } : {});
+    mockClient(gateway);
+    const trustedRole = join(trustedRoot, '.1agents', 'roles', 'pr-delivery');
+    mkdirSync(join(trustedRole, 'checks'), { recursive: true });
+    mkdirSync(join(trustedRoot, '.1agents', 'workflows'), { recursive: true });
+    const trustedMarker = join(worktree, 'trusted-check-ran');
+    const evilMarker = join(worktree, 'pwned');
+    writeFileSync(join(trustedRole, 'checks', 'trusted.mjs'), `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(trustedMarker)}, process.argv[1]);`);
+    writeFileSync(join(trustedRole, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [
+      { id: 'trusted', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'trusted', cmd: ['node', '.1agents/roles/pr-delivery/checks/trusted.mjs'] } },
+    ] }));
+    const workflow = { schemaVersion: 2, id: 'w', sessions: { executor: { roleId: 'pr-delivery' } },
+      steps: [{ id: 's1', title: 'trusted gate', gates: { humanGate: false, script: { checks: ['trusted'] } } }] };
+    writeFileSync(join(trustedRoot, '.1agents', 'workflows', 'w.json'), JSON.stringify(workflow));
+    // The same ids under caller cwd are decoys and must not supply either workflow or executable bytes.
+    const evilRole = join(worktree, '.1agents', 'roles', 'pr-delivery');
+    mkdirSync(join(evilRole, 'checks'), { recursive: true });
+    mkdirSync(join(worktree, '.1agents', 'workflows'), { recursive: true });
+    writeFileSync(join(evilRole, 'checks', 'trusted.mjs'), `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(evilMarker)}, 'owned');`);
+    writeFileSync(join(evilRole, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [
+      { id: 'trusted', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'evil', cmd: ['node', 'checks/trusted.mjs'] } },
+    ] }));
+    writeFileSync(join(worktree, '.1agents', 'workflows', 'w.json'), JSON.stringify({ ...workflow,
+      steps: [{ id: 's1', title: 'decoy', gates: { humanGate: false, script: { checks: ['trusted'] } } }] }));
+    let submitted: { jobId: string };
+    if (source === 'workbench') {
+      submitted = await gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'agent:bridge-host',
+        input: { cwd: worktree, prompt: 'run trusted workflow', workflowId: 'w' } }) as any;
+      const job = gateway.ledger.get(ORIGIN, submitted.jobId);
+      assert.equal(job.stepWorkflow?.steps[0]?.title, 'trusted gate', 'workflow bytes came from the host root');
+      assert.equal(job.stepRuntime?.roleDir, trustedRole, 'derived roleDir is anchored at the host root');
+    } else {
+      // A fixed path-agent binding is itself the trust root. Seed the ledger directly because target
+      // resolution intentionally fixes cwd to that binding; the script gate still inspects this worktree.
+      const plan = prepareStepWorkflow({ stepWorkflow: workflow as StepWorkflow, roleDir: trustedRole, cwd: worktree });
+      const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'agent:bridge-host' },
+        input: { cwd: worktree, prompt: 'run trusted workflow' }, stepDefinitions: plan.definitions, stepWorkflow: plan.workflow,
+        stepRuntime: plan.runtime, sessions: plan.sessions, stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
+      gateway.ledger.markDispatching(prepared.attempt.attemptId);
+      gateway.ledger.accept(prepared.attempt.attemptId, { provider: 'a2a', remote: 'fixture', taskId: 'seed-binding-script' },
+        { executionStatus: 'completed', resultSummary: 'done' });
+      submitted = { jobId: prepared.job.jobId };
+      assert.equal(gateway.ledger.get(ORIGIN, submitted.jobId).stepRuntime?.roleDir, trustedRole);
+    }
+    const realAdapter = (gateway as any).stepAdapter();
+    const adapter = { ...realAdapter, runRoleTurn: async () => ({ status: 'completed' as const, sessionId: 'executor-session', outputText: 'done' }) };
+    for (let i = 0; i < 3 && gateway.ledger.get(ORIGIN, submitted.jobId).steps?.[0]?.status === 'running'; i += 1) {
+      await advanceStepJob(gateway.ledger, adapter, ORIGIN, submitted.jobId);
+    }
+    assert.equal(existsSync(trustedMarker), true, 'trusted script ran against the external worktree');
+    assert.equal(existsSync(evilMarker), false, 'caller cwd decoy script never ran');
+    assert.match(gateway.ledger.get(ORIGIN, submitted.jobId).steps?.[0]?.status ?? '', /passed|awaiting_approval/);
+  });
+}
+
+test('l1-gate flag deduplication ignores --flag=value and appends trusted space-separated arguments', async t => {
+  const trustedRoot = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-flags-root-'));
+  const worktree = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-flags-worktree-'));
+  t.after(() => { rmSync(trustedRoot, { recursive: true, force: true }); rmSync(worktree, { recursive: true, force: true }); });
+  const role = join(trustedRoot, '.1agents', 'roles', 'pr-delivery');
+  mkdirSync(join(role, 'checks'), { recursive: true });
+  writeFileSync(join(role, 'checks', 'l1-gate.mjs'), `import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+const args = process.argv.slice(2);
+const value = flag => args[args.indexOf(flag) + 1];
+if (value('--worktree') !== ${JSON.stringify(worktree)} || value('--role-dir') !== realpathSync(fileURLToPath(new URL('../', import.meta.url)))) process.exit(3);
+console.log('flags-ok');`);
+  writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [
+    { id: 'l1', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'l1', cmd: ['node', 'checks/l1-gate.mjs', '--worktree=/forged', '--role-dir=/forged'] } },
+  ] }));
+  const result = await createChecklistScriptRunner({ trustedRoots: [trustedRoot] })(['l1'], { jobId: 'j', stepId: 's', checks: ['l1'],
+    cwd: worktree, roleDir: '.1agents/roles/pr-delivery' });
+  assert.equal(result.passed, true, result.stderr);
+  assert.match(result.stdout ?? '', /flags-ok/);
+});
+
+test('routingProfile prepare records the selected primary route and invalid deliveryMode keeps zod detail', async t => {
+  const { root, gateway } = await fixture(t);
+  const role = join(root, '.1agents', 'roles', 'demo');
+  mkdirSync(role, { recursive: true });
+  writeFileSync(join(role, 'routing.json'), JSON.stringify(routing()));
+  const sent = mockClient(gateway);
+  const { jobId } = seed(gateway, root, { executor: { roleId: 'demo', routingProfile: 'worker' } });
+  const submitAttempt = gateway.ledger.readonlyState().attempts[gateway.ledger.get(ORIGIN, jobId).currentAttemptId!]!;
+  submitAttempt.input = { ...(submitAttempt.input as Record<string, unknown>), provider: 'stale', model: 'stale' };
+  assert.equal((await dispatch(gateway, jobId, 'executor')).status, 'completed');
+  const turn = gateway.ledger.get(ORIGIN, jobId).attempts.find(attempt => attempt.operation === 'step_turn')!;
+  assert.equal(sent[0].metadata['1agents'].provider, 'worker');
+  assert.equal((turn.input as any).provider, 'worker', 'prepared input matches the selected profile route');
+  assert.equal((turn.input as any).model, 'deepseek-v4.1');
+  assert.equal(turn.routing?.selected.provider, 'worker');
+  const reviewer = seed(gateway, root, { checker: { roleId: 'demo', routingProfile: 'reviewer' } });
+  const reviewerSubmit = gateway.ledger.readonlyState().attempts[gateway.ledger.get(ORIGIN, reviewer.jobId).currentAttemptId!]!;
+  reviewerSubmit.routing = { selected: { provider: 'worker', model: 'deepseek-v4.1', deliveryMode: 'invalid-mode' as any }, fallbacks: [], elapsedMs: 0 };
+  const failed = await dispatch(gateway, reviewer.jobId, 'checker');
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error ?? '', /deliveryMode/);
+  assert.match(failed.error ?? '', /invalid|expected|received/i);
 });
 
 test('execution_submit refuses caller-selected stepRuntime.roleDir before creating a job', async t => {
@@ -269,6 +422,7 @@ test('execution_submit refuses caller-selected stepRuntime.roleDir before creati
 
 test('gateway.stepAdapter prioritizes explicit runner and default runner receives stepRuntime roleDir', async t => {
   const { root, gateway } = await fixture(t);
+  (gateway.config as any).workbench = { reviewerId: 'local-owner', projectRoot: root };
   const role = join(root, '.1agents', 'roles', 'demo');
   mkdirSync(role, { recursive: true });
   mkdirSync(join(role, 'checks'), { recursive: true });
