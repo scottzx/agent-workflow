@@ -773,3 +773,95 @@ export interface AcpChatPage {
     nextCursor?: string;
     total: number;
 }
+
+/**
+ * First-class workflow projection (`gateway.workbenchWorkflowList` / `workbenchWorkflow`).
+ *
+ * These mirror `packages/service/src/execution/workflows.ts` one-for-one: the page never re-derives
+ * a digest, a lifecycle or a summary — it renders the gateway's answer.
+ */
+export interface AcpWorkflowGitVersion {
+    commit?: string;
+    dirty: boolean;
+}
+
+export interface AcpWorkflowSummary {
+    totalSteps: number;
+    humanGateCount: number;
+    autoPassCount: number;
+    /** Declared companion-session slots, in executor / checker / evaluator order. */
+    sessions: string[];
+}
+
+export type AcpWorkflowVersionLifecycle = 'trial' | 'formal';
+
+/** Who registered, promoted or rolled back a snapshot. Only a person may do the last two. */
+export interface AcpWorkflowVersionActor {
+    kind: 'person' | 'coach' | 'agent' | 'application';
+    id?: string;
+    via?: string;
+}
+
+export interface AcpWorkflowVersionEntry {
+    versionId: string;
+    digest: string;
+    version?: string;
+    lifecycle: AcpWorkflowVersionLifecycle;
+    createdAt: string;
+    createdBy: AcpWorkflowVersionActor;
+    evidence?: string;
+    /** The exact file bytes at snapshot time; the version store re-checks its digest on every load. */
+    content: string;
+}
+
+export interface AcpWorkflowLifecycle {
+    /** `formal` only when the current file bytes are exactly the digest the formal pointer names. */
+    currentLifecycle: AcpWorkflowVersionLifecycle;
+    versions: AcpWorkflowVersionEntry[];
+    formalDigest: string | null;
+}
+
+export interface AcpWorkflowRecord {
+    workflowId: string;
+    name: string;
+    description: string;
+    version: string | null;
+    /** SHA-256 of the UTF-8 file bytes. */
+    digest: string;
+    relativePath: string;
+    gitVersion: AcpWorkflowGitVersion;
+    summary: AcpWorkflowSummary;
+    lifecycle: AcpWorkflowLifecycle;
+    /** The parsed `schemaVersion: 2` body; `parseWorkflowBlueprint` narrows it for display. */
+    workflow: unknown;
+    /** Jobs created from this workflow (all time, newest first is not implied). */
+    jobCount: number;
+}
+
+/** A file under `.1agents/workflows` that could not be read: reported, never silently hidden. */
+export interface AcpWorkflowListError {
+    projectRoot: string;
+    workflowId?: string;
+    message: string;
+}
+
+export interface AcpWorkflowList {
+    roots: string[];
+    workflows: AcpWorkflowRecord[];
+    errors: AcpWorkflowListError[];
+}
+
+/** One job frozen against a workflow version; `workflowRef.digest` is the bytes it ran with. */
+export interface AcpWorkflowRelatedJob {
+    jobId: string;
+    title: string | null;
+    executionStatus: string;
+    updatedAt: string;
+    workflowRef: { workflowId?: string; version?: string; digest: string; source: 'file' | 'inline' } | null;
+    currentStepId: string | null;
+}
+
+export interface AcpWorkflowDetail {
+    workflow: AcpWorkflowRecord;
+    relatedJobs: AcpWorkflowRelatedJob[];
+}

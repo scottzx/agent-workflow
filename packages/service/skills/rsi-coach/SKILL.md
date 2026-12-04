@@ -21,14 +21,15 @@ description: 作为教练智能体训练一个领域角色（执行者 + 质检�
 
 ```
 .1agents/roles/<role-id>/
-├── profile.json        # 角色 id
+├── profile.json        # 角色 id、技能清单，以及推荐的一等工作流 defaultWorkflowId
 ├── ROLE.md             # 执行者的做法（可训练）
 ├── QA.md               # 质检的评分标准和复审规则（可训练）
 ├── checklist.json      # 单一清单：program / self / self_and_qa；locked: true 的项你不能改
-├── workflow.json       # 角色内检查与审稿的 Micro-DAG，以及 trial / formal 策略
 ├── checks/             # 程序检查，例如 check_outline.py（锁定）
 └── cases/<case-id>/    # 用例：固定提交的仓库、受众、功能清单（人维护）；kind 为 original（原题）或 variant（变体题）
 ```
+
+工作流不在角色目录里。一等工作流是它自己的资产：`.1agents/workflows/<workflowId>.json`（`schemaVersion: 2` 的线性步骤链，带伴生会话槽位、脚本关口、交叉复审与评分评价）。角色只能通过 `profile.json` 的 `defaultWorkflowId` 推荐其中一份，这是只读提示，不绑死任何任务，也不再从角色目录读取 `workflow.json`。`rsi run` 与 `rsi calibrate` 跑的是内置检查图（`engine.ts` 的 `defaultOutlineWorkflow()`），不是上面这份可交付步骤链。
 
 ## 跑一轮
 
@@ -151,7 +152,7 @@ acp-service rsi calibrate --role .1agents/roles/<role-id> --workspace .1agents/r
 
 ## 工作目录隔离
 
-试跑不要在主工作区里改被测仓库。`workflow.json` 的 `workspace.strategy` 为 `git_worktree` 时，任务在独立 worktree 和分支上做；`trial` 保持隔离，不合并；`formal` 只在验收通过后快进或合并。合并完成，或试跑丢弃之后，再 `git worktree remove` 并清理分支。失败的试跑样本可以按保留策略晚一点回收，留给 L3 回放。
+试跑不要在主工作区里改被测仓库。隔离 worktree 由跑这一轮的调用方决定（例如 PR 交付流程在 `.1agents/worktrees/<name>` 里改代码），不写在一等工作流的文件里：`schemaVersion: 2` 的工作流只描述步骤与关口，不携带 `workspace` 配置；旧 v1 检查图的 `workspace` 字段只对经过 `workflowSchema` 的检查图生效。试跑保持隔离、不合并；正式只在验收通过后快进或合并。合并完成，或试跑丢弃之后，再 `git worktree remove` 并清理分支。失败的试跑样本可以按保留策略晚一点回收，留给 L3 回放。
 
 ## 什么时候停下交给人
 

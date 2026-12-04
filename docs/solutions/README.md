@@ -81,4 +81,4 @@ acp-service rsi backlog done --id BL-005 --pr 43 --commit <sha> --note "三绿�
 acp-service rsi lookup --paths packages/service/src/rsi/outline-run.ts,packages/service/src/execution/ticket.ts --json
 ```
 
-在工作流引擎（`workflow.json`）中，前置节点 `learnings_lookup`（`type: "learnings_lookup"`）位于 `implement` 之前，召回结果上限固定为 3 条，避免向执行者注入长篇噪声。
+`learnings_lookup`（`type: "learnings_lookup"`）是 v1「一轮检查图」的检索节点类型，召回结果上限固定为 3 条（`packages/service/src/rsi/learnings-lookup.ts` 的 `MAX_LEARNINGS_RECALL = 3`），避免向执行者注入长篇噪声。`rsi run` / `rsi calibrate` 使用的内置检查图是 `packages/service/src/rsi/engine.ts` 的 `defaultOutlineWorkflow()`，其真实节点链为 `produce → check_schema → check_rules / check_digest → l1_crosscheck → qa_review → l2_crosscheck`，并带 `programBounce`（`l1_crosscheck → produce`）与 `qaRevise`（`l2_crosscheck → produce`）两条回边；该内置图中没有 `learnings_lookup` 节点。内置检查图是「一轮检查图」，不是 `.1agents/workflows/<workflowId>.json` 下的一等可交付工作流——后者由步骤链、伴生会话槽位与关口声明组成。

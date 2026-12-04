@@ -15,6 +15,8 @@ import type {
     AcpTaskDetail,
     AcpTaskFilter,
     AcpTaskList,
+    AcpWorkflowDetail,
+    AcpWorkflowList,
 } from './types.js';
 
 /** The page talks only to its own gateway. The login cookie never leaves this origin. */
@@ -158,6 +160,18 @@ export const acpCaseService = {
     /** Records one measured number. */
     recordFact: (caseId: string, input: { metric: string; value: number; unit?: string; source: string }): Promise<unknown> =>
         post(`/cases/${encodeURIComponent(caseId)}/facts`, input),
+};
+
+/** First-class workflows: read-only listing/detail, plus the two person-only version decisions. */
+export const acpWorkflowService = {
+    list: (): Promise<AcpWorkflowList> => call('/workflows'),
+    get: (workflowId: string): Promise<AcpWorkflowDetail> => call(`/workflows/${encodeURIComponent(workflowId)}`),
+    /** Publishes the current file bytes as the formal version. The page is the person doing it. */
+    promote: (workflowId: string, input: { evidence?: string } = {}): Promise<AcpWorkflowDetail> =>
+        post(`/workflows/${encodeURIComponent(workflowId)}/versions/promote`, input),
+    /** Moves the formal pointer back to a stored formal snapshot; disk bytes are never rewritten. */
+    rollback: (workflowId: string, input: { targetDigest: string; reason: string }): Promise<AcpWorkflowDetail> =>
+        post(`/workflows/${encodeURIComponent(workflowId)}/versions/rollback`, input),
 };
 
 export const acpTaskService = {

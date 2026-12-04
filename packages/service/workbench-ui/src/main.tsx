@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { acpTaskService, loginRequired, session } from './api';
 import { countUnread, postApprovalsState } from './approvals-sync';
 import { LazyView, preloadProps, Skeleton } from './LazyView';
-import { executionLabels, navigateCase, taskDepth } from './model';
+import { executionLabels, navigateCase, navigateWorkflow, taskDepth } from './model';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
 import { hashForModule, moduleFromHash, type AcpModule } from './routing';
 import { TicketLights } from './TicketLights';
@@ -32,14 +32,16 @@ const emptyCounts = { all: 0, pending: 0, working: 0, failed: 0 };
 const PAGE_SIZE = 20;
 const loadApprovals = () => import('./ApprovalsModule');
 const loadCases = () => import('./CaseModule');
+const loadWorkflows = () => import('./WorkflowsModule');
 const loadAgents = () => import('./AgentModule');
 const loadTaskDetail = () => import('./TaskDetail');
 
-function TabIcon({ name }: { name: 'approvals' | 'cases' | 'tasks' | 'agents' }) {
+function TabIcon({ name }: { name: 'approvals' | 'cases' | 'tasks' | 'workflows' | 'agents' }) {
     const paths = {
         approvals: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
         cases: 'M3 7h5l2 2h11v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
         tasks: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01',
+        workflows: 'M5 5h5v5H5zM14 14h5v5h-5zM10 7.5h2a2 2 0 0 1 2 2v4.5',
         agents: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8',
     };
     return (
@@ -220,6 +222,15 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                         </button>
                         <button
                             type="button"
+                            aria-pressed={module === 'workflows'}
+                            {...preloadProps('module:workflows', loadWorkflows)}
+                            onClick={() => openModule('workflows')}
+                        >
+                            <TabIcon name="workflows" />
+                            <span>{text('工作流', 'Workflows')}</span>
+                        </button>
+                        <button
+                            type="button"
                             aria-pressed={module === 'agents'}
                             {...preloadProps('module:agents', loadAgents)}
                             onClick={() => openModule('agents')}
@@ -272,6 +283,19 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                         />
                     )}
                 </LazyView>
+            ) : module === 'workflows' ? (
+                <LazyView cacheKey="module:workflows" load={loadWorkflows} lines={8}>
+                    {mod => (
+                        <mod.WorkflowsModule
+                            refreshKey={refreshKey}
+                            onOpenTask={jobId => {
+                                landed.current = true;
+                                setModule('tasks');
+                                navigateAcpTask({ jobId, full: false });
+                            }}
+                        />
+                    )}
+                </LazyView>
             ) : module === 'agents' ? (
                 <LazyView cacheKey="module:agents" load={loadAgents} lines={8}>
                     {mod => (
@@ -280,6 +304,11 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                             onOpenTask={jobId => {
                                 setModule('tasks');
                                 navigateAcpTask({ jobId, full: false });
+                            }}
+                            onOpenWorkflow={workflowId => {
+                                landed.current = true;
+                                setModule('workflows');
+                                navigateWorkflow(workflowId);
                             }}
                         />
                     )}
