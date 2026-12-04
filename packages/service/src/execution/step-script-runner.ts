@@ -36,12 +36,16 @@ export function safeGitEnvironment(worktree?: string): NodeJS.ProcessEnv {
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_SYSTEM: '/dev/null',
-    GIT_CONFIG_COUNT: '5',
+    GIT_CONFIG_COUNT: '9',
     GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
     GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
     GIT_CONFIG_KEY_2: 'core.sshCommand', GIT_CONFIG_VALUE_2: 'false',
     GIT_CONFIG_KEY_3: 'core.pager', GIT_CONFIG_VALUE_3: 'cat',
     GIT_CONFIG_KEY_4: 'diff.external', GIT_CONFIG_VALUE_4: '',
+    GIT_CONFIG_KEY_5: 'gpg.program', GIT_CONFIG_VALUE_5: 'false',
+    GIT_CONFIG_KEY_6: 'log.showSignature', GIT_CONFIG_VALUE_6: 'false',
+    GIT_CONFIG_KEY_7: 'core.askPass', GIT_CONFIG_VALUE_7: 'false',
+    GIT_CONFIG_KEY_8: 'core.gitProxy', GIT_CONFIG_VALUE_8: 'none',
   };
 }
 

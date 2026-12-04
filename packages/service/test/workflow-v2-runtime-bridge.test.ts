@@ -338,8 +338,15 @@ test('checklist runner preserves the real l1-gate CLI with an explicit allowed-p
 
   const negative = await run('other.txt');
   assert.equal(negative.passed, false, 'the real changed file must fall outside the explicit allowlist');
-  assert.match(negative.stdout ?? '', /"id": "allowed_paths"/);
-  assert.match(negative.stdout ?? '', /notes\.txt/);
+  const negativeOutput = negative.stdout ?? '';
+  const jsonStart = negativeOutput.indexOf('{');
+  assert.notEqual(jsonStart, -1, 'the real L1 CLI must emit its JSON summary');
+  const negativeBody = JSON.parse(negativeOutput.slice(jsonStart)) as {
+    checks: { id: string; ok: boolean; violations?: string[] }[];
+  };
+  const allowedPaths = negativeBody.checks.find(check => check.id === 'allowed_paths');
+  assert.equal(allowedPaths?.ok, false, 'allowed_paths must reject notes.txt outside the explicit allowlist');
+  assert.ok(allowedPaths?.violations?.includes('notes.txt'), 'allowed_paths must name notes.txt as a violation');
 });
 
 test('caller-owned workflow and checklist cannot execute through an unrestricted agent_host target', async t => {
@@ -471,7 +478,9 @@ test('gateway default checklist runner neutralizes malicious git config and uses
 
   const observedKeys = ['ACP_CHECK_WORKTREE', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT',
     'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_1', 'GIT_CONFIG_KEY_2', 'GIT_CONFIG_VALUE_2',
-    'GIT_CONFIG_KEY_3', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_KEY_4', 'GIT_CONFIG_VALUE_4', 'GIT_CONFIG_PARAMETERS', 'GIT_SSH_COMMAND'];
+    'GIT_CONFIG_KEY_3', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_KEY_4', 'GIT_CONFIG_VALUE_4', 'GIT_CONFIG_KEY_5', 'GIT_CONFIG_VALUE_5',
+    'GIT_CONFIG_KEY_6', 'GIT_CONFIG_VALUE_6', 'GIT_CONFIG_KEY_7', 'GIT_CONFIG_VALUE_7', 'GIT_CONFIG_KEY_8', 'GIT_CONFIG_VALUE_8',
+    'GIT_CONFIG_PARAMETERS', 'GIT_SSH_COMMAND'];
   writeFileSync(join(role, 'checks', 'git-status.mjs'), `import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 const worktree = process.env.ACP_CHECK_WORKTREE;
@@ -512,9 +521,11 @@ writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ cwd: process.cwd(), w
   assert.equal(observed.worktree, realpathSync(worktree), 'the task directory is passed as canonical data');
   assert.deepEqual(observed.env, {
     ACP_CHECK_WORKTREE: realpathSync(worktree), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
-    GIT_CONFIG_COUNT: '5', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
+    GIT_CONFIG_COUNT: '9', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
     GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null', GIT_CONFIG_KEY_2: 'core.sshCommand', GIT_CONFIG_VALUE_2: 'false',
     GIT_CONFIG_KEY_3: 'core.pager', GIT_CONFIG_VALUE_3: 'cat', GIT_CONFIG_KEY_4: 'diff.external', GIT_CONFIG_VALUE_4: '',
+    GIT_CONFIG_KEY_5: 'gpg.program', GIT_CONFIG_VALUE_5: 'false', GIT_CONFIG_KEY_6: 'log.showSignature', GIT_CONFIG_VALUE_6: 'false',
+    GIT_CONFIG_KEY_7: 'core.askPass', GIT_CONFIG_VALUE_7: 'false', GIT_CONFIG_KEY_8: 'core.gitProxy', GIT_CONFIG_VALUE_8: 'none',
   });
   assert.equal('GIT_CONFIG_PARAMETERS' in observed.env, false, 'all inherited GIT_CONFIG_* variables are removed');
   assert.equal('GIT_SSH_COMMAND' in observed.env, false, 'caller SSH commands are removed');

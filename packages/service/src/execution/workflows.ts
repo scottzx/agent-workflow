@@ -242,11 +242,12 @@ async function gitVersionOf(projectRoot: string, file: string): Promise<Workflow
   try {
     const options = { encoding: 'utf8' as const, env: safeGitEnvironment(), timeout: 10_000 };
     const { stdout } = await execFileAsync('git', [
+      '-c', 'gpg.program=false', '-c', 'log.showSignature=false', '-c', 'core.askPass=false',
       '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', projectRoot,
-      'log', '-1', '--format=%H', '--', rel,
+      'log', '-1', '--no-show-signature', '--format=%H', '--', rel,
     ], options);
     const status = await execFileAsync('git', [
-      '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', projectRoot,
+      '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.askPass=false', '-C', projectRoot,
       'status', '--porcelain', '--untracked-files=all', '--', rel,
     ], options);
     const commit = stdout.trim();

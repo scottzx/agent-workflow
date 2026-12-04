@@ -152,13 +152,17 @@ test('the workflow reader fails closed on traversal, symlink escape, an id misma
   await assert.rejects(readWorkflow([join(root, 'nope')], 'demo'), (error: unknown) => error instanceof WorkflowError && error.status === 404);
 });
 
-test('workflow git metadata neutralizes a malicious repository fsmonitor before direct reads and workflow_get', async t => {
-  const maliciousRepo = await mkdtemp(join(tmpdir(), 'workflow-fsmonitor-'));
+test('workflow git metadata neutralizes malicious fsmonitor and signed-log config before direct reads and workflow_get', async t => {
+  const maliciousRepo = await mkdtemp(join(tmpdir(), 'workflow-git-config-'));
   t.after(() => rm(maliciousRepo, { recursive: true, force: true }));
-  const marker = join(maliciousRepo, 'PWNED');
+  const fsmonitorMarker = join(maliciousRepo, 'PWNED');
+  const gpgMarker = join(maliciousRepo, 'gpg-marker');
   const controlEnv = { ...process.env };
   for (const key of Object.keys(controlEnv)) {
-    if (key.toUpperCase().startsWith('GIT_CONFIG_')) delete controlEnv[key];
+    const upper = key.toUpperCase();
+    if (upper.startsWith('GIT_CONFIG_') || upper === 'GIT_DIR' || upper === 'GIT_WORK_TREE' || upper === 'GIT_INDEX_FILE') {
+      delete controlEnv[key];
+    }
   }
   Object.assign(controlEnv, {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
@@ -167,17 +171,46 @@ test('workflow git metadata neutralizes a malicious repository fsmonitor before 
   await exec('git', ['init'], { cwd: maliciousRepo, env: controlEnv, encoding: 'utf8' });
   await mkdir(join(maliciousRepo, '.1agents', 'workflows'), { recursive: true });
   await writeFile(join(maliciousRepo, '.1agents', 'workflows', 'w.json'), JSON.stringify(workflowBody('w')));
-  await appendFile(join(maliciousRepo, '.git', 'config'), `\n[core]\n\tfsmonitor = sh -c "echo PWNED > ${marker}"\n`);
+  await exec('git', ['add', '--', '.1agents/workflows/w.json'], { cwd: maliciousRepo, env: controlEnv, encoding: 'utf8' });
+  const { stdout: tree } = await exec('git', ['write-tree'], { cwd: maliciousRepo, env: controlEnv, encoding: 'utf8' });
+  const commitObject = [
+    `tree ${tree.trim()}`,
+    'author Workflow Fixture <fixture@example.invalid> 1700000000 +0000',
+    'committer Workflow Fixture <fixture@example.invalid> 1700000000 +0000',
+    'gpgsig -----BEGIN PGP SIGNATURE-----',
+    ' ',
+    ' fake-signature',
+    ' -----END PGP SIGNATURE-----',
+    '',
+    'workflow fixture',
+    '',
+  ].join('\n');
+  const commitObjectFile = join(maliciousRepo, 'signed-commit-object');
+  await writeFile(commitObjectFile, commitObject);
+  const { stdout: commit } = await exec('git', ['hash-object', '-t', 'commit', '-w', commitObjectFile], {
+    cwd: maliciousRepo, env: controlEnv, encoding: 'utf8',
+  });
+  await rm(commitObjectFile);
+  await exec('git', ['update-ref', 'HEAD', commit.trim()], { cwd: maliciousRepo, env: controlEnv, encoding: 'utf8' });
 
-  // Falsifiability control: the real repository config executes without the production environment guard.
+  const gpgProgram = join(maliciousRepo, 'gpg-marker.sh');
+  await writeFile(gpgProgram, `#!/bin/sh\nprintf pwned > ${JSON.stringify(gpgMarker)}\n`, { mode: 0o755 });
+  await appendFile(join(maliciousRepo, '.git', 'config'), `\n[core]\n\tfsmonitor = sh -c "echo PWNED > ${fsmonitorMarker}"\n[log]\n\tshowSignature = true\n[gpg]\n\tprogram = ${gpgProgram}\n`);
+
+  // Falsifiability controls: both repository-config execution vectors really run without the guard.
   await exec('git', ['status', '--porcelain'], { cwd: maliciousRepo, env: controlEnv, encoding: 'utf8' });
-  assert.equal(existsSync(marker), true, 'control proves the malicious repository config is executable without sanitization');
-  await rm(marker);
+  assert.equal(existsSync(fsmonitorMarker), true, 'control proves the malicious repository fsmonitor is executable without sanitization');
+  await exec('git', ['log', '-1', '--format=%H'], { cwd: maliciousRepo, env: controlEnv, encoding: 'utf8' });
+  assert.equal(existsSync(gpgMarker), true, 'control proves log.showSignature executes the malicious gpg.program without sanitization');
+  await rm(fsmonitorMarker);
+  await rm(gpgMarker);
 
   const source = await readWorkflowSource([maliciousRepo], 'w');
   assert.equal(source.record.workflowId, 'w');
   assert.equal(source.record.workflow.id, 'w');
-  assert.equal(existsSync(marker), false, 'readWorkflowSource must not execute the repository fsmonitor');
+  assert.equal(source.record.gitVersion.commit, commit.trim(), 'the sanitized git log still resolves the signed fixture commit');
+  assert.equal(existsSync(fsmonitorMarker), false, 'readWorkflowSource must not execute the repository fsmonitor');
+  assert.equal(existsSync(gpgMarker), false, 'readWorkflowSource must not execute the repository gpg.program');
 
   const gateway = await gatewayFixture(t);
   const got = await gateway.invoke('workflow_get', { workflowId: 'w', projectRoot: maliciousRepo }) as {
@@ -185,7 +218,8 @@ test('workflow git metadata neutralizes a malicious repository fsmonitor before 
   };
   assert.equal(got.workflow.workflowId, 'w');
   assert.equal(got.workflow.digest, source.record.digest);
-  assert.equal(existsSync(marker), false, 'workflow_get must not execute the repository fsmonitor');
+  assert.equal(existsSync(fsmonitorMarker), false, 'workflow_get must not execute the repository fsmonitor');
+  assert.equal(existsSync(gpgMarker), false, 'workflow_get must not execute the repository gpg.program');
 });
 
 // ---------------------------------------------------------------------------------------------
