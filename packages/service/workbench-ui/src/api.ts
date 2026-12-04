@@ -3,7 +3,11 @@ import type {
     AcpAgentDraftInput,
     AcpAgentPathInput,
     AcpCaseDetail,
+    AcpCaseGraph,
     AcpCaseList,
+    AcpCaseRouteDecisionInput,
+    AcpCaseWorkflowExport,
+    AcpCaseWorkflowExportInput,
     AcpChatPage,
     AcpConventionInput,
     AcpDecisionInput,
@@ -145,6 +149,14 @@ export const acpCaseService = {
         return call(`/cases?${params}`);
     },
     get: (caseId: string): Promise<AcpCaseDetail> => call(`/cases/${encodeURIComponent(caseId)}`),
+    /** Complete runtime DAG, including pending route proposals. Read-only. */
+    graph: (caseId: string): Promise<AcpCaseGraph> => call(`/cases/${encodeURIComponent(caseId)}/graph`),
+    /** Approve or reject a route as the person on this page. */
+    decideRoute: (caseId: string, proposalId: string, input: AcpCaseRouteDecisionInput): Promise<unknown> =>
+        post(`/cases/${encodeURIComponent(caseId)}/routes/${encodeURIComponent(proposalId)}/decisions`, input),
+    /** Read-only trial-workflow preview; this never writes a workflow asset. */
+    exportWorkflow: (caseId: string, input: AcpCaseWorkflowExportInput): Promise<AcpCaseWorkflowExport> =>
+        post(`/cases/${encodeURIComponent(caseId)}/export-workflow`, input),
     /** Opens a thing. The page's reviewer is its creator. */
     open: (input: { originSessionId: string; goal: string; title?: string; caseId?: string }): Promise<unknown> =>
         post('/cases', input),
@@ -167,7 +179,7 @@ export const acpWorkflowService = {
     list: (): Promise<AcpWorkflowList> => call('/workflows'),
     get: (workflowId: string): Promise<AcpWorkflowDetail> => call(`/workflows/${encodeURIComponent(workflowId)}`),
     /** Publishes the current file bytes as the formal version. The page is the person doing it. */
-    promote: (workflowId: string, input: { evidence?: string } = {}): Promise<AcpWorkflowDetail> =>
+    promote: (workflowId: string, input: { evidence?: string; reproduceEvidence?: string } = {}): Promise<AcpWorkflowDetail> =>
         post(`/workflows/${encodeURIComponent(workflowId)}/versions/promote`, input),
     /** Moves the formal pointer back to a stored formal snapshot; disk bytes are never rewritten. */
     rollback: (workflowId: string, input: { targetDigest: string; reason: string }): Promise<AcpWorkflowDetail> =>

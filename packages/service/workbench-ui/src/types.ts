@@ -579,6 +579,139 @@ export interface AcpCaseDetail extends AcpCaseSummary {
     inbox: AcpInboxItem[];
 }
 
+/** One immutable runtime-DAG node, enriched by the gateway with live execution/review facts. */
+export interface AcpCaseDagNode {
+    nodeId: string;
+    title?: string;
+    brief: string;
+    dependsOn: string[];
+    action: 'continue' | 'handoff';
+    sessionSlot: string;
+    targetId?: string;
+    roleId?: string;
+    jobId?: string;
+    replacesJobId?: string;
+    autonomy: 'manual' | 'propose' | 'auto';
+    hasAutoGate?: boolean;
+    riskLevel?: 'low' | 'medium' | 'high';
+    returnToSlot?: string;
+    cycleKey?: string;
+    status: 'pending' | 'running' | 'awaiting_route' | 'passed' | 'blocked' | 'canceled';
+    frozenArtifacts?: unknown[];
+    gateSummary?: string;
+    createdAt: string;
+    updatedAt: string;
+    executionStatus?: string;
+    reviewStatus?: 'pending' | 'accepted' | 'changes_requested' | string;
+    pendingApprovalId?: string | null;
+}
+
+export interface AcpCaseDagEdge {
+    edgeId: string;
+    fromNodeId: string;
+    toNodeId: string;
+    action: 'continue' | 'handoff';
+    autonomy: 'manual' | 'propose' | 'auto';
+    returnToSlot?: string;
+    createdAt: string;
+}
+
+export interface AcpCaseRouteProposal {
+    proposalId: string;
+    fromNodeId: string;
+    action: 'continue' | 'handoff';
+    targetId?: string;
+    roleId?: string;
+    sessionSlot: string;
+    returnToSlot?: string;
+    brief: string;
+    title?: string;
+    requestedAutonomy: 'manual' | 'propose' | 'auto';
+    effectiveAutonomy: 'propose' | 'manual';
+    downgradeReason?: string;
+    requiresPerson?: boolean;
+    riskLevel?: 'low' | 'medium' | 'high';
+    status: 'pending' | 'approved' | 'rejected';
+    createdNodeId?: string;
+    decidedBy?: AcpCaseActor;
+    decisionNote?: string;
+    createdAt: string;
+    updatedAt: string;
+}
+
+export interface AcpCaseGraph {
+    caseId: string;
+    goal: string;
+    title?: string;
+    graphVersion: number;
+    lastEventSeq: number;
+    activeNodeIds: string[];
+    pendingRouteProposalCount: number;
+    externalRef?: { ticketId?: string; mandateId?: string; delegatorId?: string };
+    mandateEnvelope?: {
+        allowedTargets?: string[];
+        writeScope?: { ownedPaths?: string[]; forbiddenPaths?: string[] };
+        maxCycles?: number;
+        allowAutoHandoff?: boolean;
+        maxRisk?: 'low' | 'medium' | 'high';
+    };
+    maxCycles: number;
+    cycleCounts: Record<string, number>;
+    sessionSlots: Record<string, { jobId?: string; sessionId?: string; targetId?: string; updatedAt: string }>;
+    edges: AcpCaseDagEdge[];
+    proposals: AcpCaseRouteProposal[];
+    nodes: AcpCaseDagNode[];
+}
+
+export interface AcpCaseWorkflowDefinition {
+    schemaVersion: 2;
+    id?: string;
+    version?: string;
+    name?: string;
+    description?: string;
+    sessions?: Partial<Record<AcpCompanionRole, { roleId?: string; routingProfile?: string; blind?: boolean; rubricPath?: string; provider?: string; model?: string }>>;
+    steps: Array<{
+        id: string;
+        title: string;
+        dependsOn?: string[];
+        submitMode?: 'turn_end' | 'ticket_submit';
+        promptTemplate?: string;
+        injectArtifactsFrom?: string[];
+        requiredArtifacts?: string[];
+        gates?: AcpStepGates;
+    }>;
+}
+
+export interface AcpCaseWorkflowExport {
+    workflow: AcpCaseWorkflowDefinition;
+    json: string;
+    digest: string;
+    lifecycle: 'trial';
+    suggestedPath: string;
+    summary: {
+        exportedFromCaseId: string;
+        sourceGraphVersion: number;
+        exportedNodeIds: string[];
+        downgradedEdgeCount: number;
+        allHumanGated: true;
+        linearizedFromBranching: boolean;
+        droppedInjections: { stepId: string; nodeIds: string[] }[];
+        skippedNodeIds: string[];
+    };
+}
+
+export interface AcpCaseRouteDecisionInput {
+    decision: 'approve' | 'reject';
+    note?: string;
+    briefOverride?: string;
+}
+
+export interface AcpCaseWorkflowExportInput {
+    workflowId: string;
+    name?: string;
+    description?: string;
+}
+
 export interface AcpCaseList {
     items: AcpCaseSummary[];
     total: number;
@@ -810,6 +943,8 @@ export interface AcpWorkflowVersionEntry {
     createdAt: string;
     createdBy: AcpWorkflowVersionActor;
     evidence?: string;
+    reproduceEvidence?: string;
+    reproduceEvidenceDigest?: string;
     /** The exact file bytes at snapshot time; the version store re-checks its digest on every load. */
     content: string;
 }

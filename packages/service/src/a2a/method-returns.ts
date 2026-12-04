@@ -381,11 +381,20 @@ const exemplarSummary = object({
 const caseGraphProjection: JsonSchema = { type: 'object', additionalProperties: true };
 const caseMutationResult: JsonSchema = { type: 'object', additionalProperties: true, required: ['graph'] };
 const caseRecordProjection: JsonSchema = { type: 'object', additionalProperties: true };
+const caseWorkflowExportResult = object({
+  workflow: object({}),
+  json: str,
+  digest: str,
+  lifecycle: { type: 'string', enum: ['trial'] },
+  suggestedPath: str,
+  summary: object({}),
+}, ['workflow', 'json', 'digest', 'lifecycle', 'suggestedPath', 'summary']);
 
 /** Case runtime RPCs are attached directly, like STEP_RETURNS, to keep the core job manifest compact. */
 const CASE_METHOD_RETURNS: Record<string, JsonSchema> = {
   case_open: caseRecordProjection,
   case_graph_get: caseGraphProjection,
+  case_graph_export_workflow: caseWorkflowExportResult,
   case_node_append: caseMutationResult,
   case_route_propose: caseMutationResult,
   case_route_decide: caseMutationResult,

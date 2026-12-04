@@ -46,6 +46,7 @@ import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
 import { caseOpenSchema, CaseError, openCase, projectCase, requireCase, type CaseRecord } from '../execution/cases.js';
+import { exportCaseGraphToTrialWorkflow } from '../execution/case-workflow-export.js';
 import {
   appendCaseNode, caseAutonomyModeSchema, caseGraphFor, caseRiskLevelSchema, caseRouteActionSchema,
   createCaseRouteProposal, decideCaseRouteProposal, CaseDagError,
@@ -241,8 +242,9 @@ const sessionMessageSendSchema = z.object({
 const workflowProjectRoot = z.string().trim().min(1).optional();
 const workflowListSchema = z.object({ originSessionId: string.optional(), projectRoot: workflowProjectRoot }).strict();
 const workflowGetSchema = z.object({ originSessionId: string.optional(), projectRoot: workflowProjectRoot, workflowId: string }).strict();
-/** Promote needs only the evidence line: the workflow bytes are read from disk and anchored by digest. */
-const workflowPromoteSchema = z.object({ evidence: z.string().trim().max(2000).optional() }).strict();
+/** Promote accepts the legacy evidence line and the flywheel's clean-context reproduction evidence. */
+const workflowPromoteSchema = z.object({ evidence: z.string().trim().max(2000).optional(),
+  reproduceEvidence: z.string().trim().max(4000).optional() }).strict();
 /** Rollback moves the formal pointer to a stored snapshot; the reason is mandatory audit text. */
 const workflowRollbackSchema = z.object({ targetDigest: z.string().regex(/^[a-f0-9]{64}$/), reason: z.string().trim().min(1).max(2000) }).strict();
 const executionSubmitSchema = z.object({ ...originFields, targetId: string, input: z.record(z.string(), z.unknown()),
@@ -316,6 +318,9 @@ const workbenchAcceptSchema = z.object({ note: string.optional() }).strict();
 const executionUnwatchSchema = executionJobSchema.extend({ reason: string }).strict();
 const caseGetSchema = z.object({ originSessionId: string, caseId: string }).strict();
 const caseGraphGetSchema = caseGetSchema;
+const caseWorkflowExportSchema = z.object({ workflowId: z.string(),
+  name: z.string().trim().min(1).max(200).optional(), description: z.string().max(2000).optional() }).strict();
+const caseGraphExportWorkflowSchema = caseGetSchema.extend(caseWorkflowExportSchema.shape).strict();
 const caseNodeAppendSchema = z.object({
   ...originFields, caseId: string, nodeId: string.optional(), fromNodeId: string.optional(),
   dependsOn: z.array(string).max(200).optional(), action: caseRouteActionSchema,
@@ -518,12 +523,13 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_pending_approvals: { description: '跨任务汇总当前待审批的 A2A 过程请求（工具权限/计划/提问）、待裁决的任务单改进提议与活跃任务单；支持按 originSessionId 或 jobId 过滤。', parameters: z.toJSONSchema(executionPendingApprovalsSchema) },
   execution_inbox: { description: '读取领域交付任务的完成/需决策通知；旧A2A收件箱保持原合同。', parameters: z.toJSONSchema(inboxSchema) },
   execution_ack: { description: '确认已处理领域交付通知，不修改业务验收或执行状态。', parameters: z.toJSONSchema(ackSchema) },
-  case_open: { description: 'Open or idempotently reopen a case with optional externalRef and mandateEnvelope.', parameters: z.toJSONSchema(caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict()), returns: CASE_RETURNS.case_open },
-  case_get: { description: 'Read one case, its shared space, tasks, handoffs and pending decisions.', parameters: z.toJSONSchema(caseGetSchema) },
-  case_graph_get: { description: 'Read DAG.', parameters: caseMethodParameters(caseGraphGetSchema), returns: CASE_RETURNS.case_graph_get },
-  case_node_append: { description: 'Append node/proposal; dispatch.', parameters: caseMethodParameters(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
-  case_route_propose: { description: 'Propose route; auto check.', parameters: caseMethodParameters(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
-  case_route_decide: { description: 'Coach only; person uses workbench.', parameters: caseMethodParameters(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
+  case_open: { description: 'Open or reopen a case.', parameters: caseMethodParameters(caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict()), returns: CASE_RETURNS.case_open },
+  case_get: { description: 'Read one case.', parameters: caseMethodParameters(caseGetSchema) },
+  case_graph_get: { description: 'Read runtime DAG.', parameters: caseMethodParameters(caseGraphGetSchema), returns: CASE_RETURNS.case_graph_get },
+  case_graph_export_workflow: { description: 'Preview a human-gated trial workflow from passed nodes; read-only.', parameters: caseMethodParameters(caseGraphExportWorkflowSchema), returns: CASE_RETURNS.case_graph_export_workflow },
+  case_node_append: { description: 'Append node or route proposal.', parameters: caseMethodParameters(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
+  case_route_propose: { description: 'Propose a route.', parameters: caseMethodParameters(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
+  case_route_decide: { description: 'Coach route decision; people use the workbench.', parameters: caseMethodParameters(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
   ...TICKET_METHODS,
   ...HANDOFF_METHODS,
 });
@@ -1183,6 +1189,61 @@ export class RemoteAgentGateway {
       if (!binding?.jobId || binding.jobId === failedJobId) delete next.graph!.sessionSlots[sessionSlot];
     }, { eventType: 'case.node_dispatch_blocked', data: { nodeId, error } });
     return { record: updated, error };
+  }
+  /**
+   * Reconcile Case DAG nodes bound to a job once that job reaches a terminal state. Passed nodes are
+   * immutable once frozen; only currently `running` nodes transition to `passed` or `blocked`.
+   */
+  private reconcileCaseNodeForJob(originSessionId: string, jobId: string): void {
+    let view: ReturnType<JobLedger['get']>;
+    try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
+    if (!view.caseId) return;
+    let record: CaseRecord;
+    try { record = requireCase(this.ledger, originSessionId, view.caseId); } catch { return; }
+    if (!record.graph) return;
+    const runningNodeIds = record.graph.nodeOrder.filter(nodeId => {
+      const node = record.graph!.nodes[nodeId];
+      return node?.jobId === jobId && node.status === 'running';
+    });
+    if (!runningNodeIds.length) return;
+    let targetStatus: 'passed' | 'blocked' | undefined;
+    if (view.executionStatus === 'completed') {
+      if (view.steps?.length && view.steps.some(step => step.status !== 'passed')) return;
+      const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+      if (attempt && this.activePendingProcessRequests(view.jobId, attempt.attemptId, attempt.executionStatus).length > 0) return;
+      if (view.businessAcceptance?.reviewStatus === 'changes_requested') return;
+      targetStatus = 'passed';
+    } else if (view.executionStatus === 'failed' || view.executionStatus === 'canceled' || view.executionStatus === 'rejected') {
+      targetStatus = 'blocked';
+    } else return;
+    const now = new Date().toISOString();
+    this.ledger.updateCase(originSessionId, view.caseId, next => {
+      for (const nodeId of runningNodeIds) {
+        const node = next.graph?.nodes[nodeId];
+        if (!node || node.status !== 'running' || node.jobId !== jobId) continue;
+        node.status = targetStatus;
+        if (targetStatus === 'blocked' && !node.gateSummary) node.gateSummary = view.executionStatus;
+        node.updatedAt = now;
+      }
+    }, {
+      eventType: targetStatus === 'passed' ? 'case.node_passed' : 'case.node_blocked',
+      data: { nodeIds: runningNodeIds, jobId, executionStatus: view.executionStatus },
+    });
+  }
+  /** Catch up any running Case DAG node whose bound job has already reached a terminal ledger state. */
+  private reconcileCaseNodesForTerminalJobs(): void {
+    const cases = Object.values(this.ledger.readonlyState().cases ?? {});
+    for (const record of cases) {
+      if (!record.graph) continue;
+      const seenJobs = new Set<string>();
+      for (const nodeId of record.graph.nodeOrder) {
+        const node = record.graph.nodes[nodeId];
+        if (node?.status === 'running' && node.jobId && !seenJobs.has(node.jobId)) {
+          seenJobs.add(node.jobId);
+          this.reconcileCaseNodeForJob(record.originSessionId, node.jobId);
+        }
+      }
+    }
   }
   /**
    * The read-only L0 `DelegationMirror` of one job. Purely derived: it reads the ledger, the job's ticket
@@ -3073,6 +3134,7 @@ export class RemoteAgentGateway {
       if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
         { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed);
       else this.ledger.observe(job.attemptId, observed);
+      if (job.ledgerJobId) this.reconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
     }
     // Persist the wrapper job row whenever it changed. Two independent gaps make an unconditional save necessary:
     // the task snapshot can change without any core attempt fact changing (so `observe` skipped its write), and in
@@ -3138,6 +3200,7 @@ export class RemoteAgentGateway {
       this.fanoutSubscribers({ originSessionId, jobId, ...(view.caseId ? { caseId: view.caseId } : {}), ...(view.purpose ? { purpose: view.purpose } : {}),
         targetId: view.targetId, event: 'terminal', eventKey: `step-terminal:${jobId}:${status}`, status, ...(view.title ? { title: view.title } : {}), summary: result });
     } catch { /* subscriber fan-out must never break the terminal emission */ }
+    this.reconcileCaseNodeForJob(originSessionId, jobId);
     this.flush();
   }
   /**
@@ -3334,6 +3397,7 @@ export class RemoteAgentGateway {
         if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
         this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
       }
+      this.reconcileCaseNodesForTerminalJobs();
       for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
         if (cancellation.status !== 'completed') await this.reconcileCancellation(cancellation);
       }
@@ -3725,6 +3789,12 @@ export class RemoteAgentGateway {
     if (method === 'case_graph_get') {
       const input = caseGraphGetSchema.parse(params);
       return this.caseGraphView(requireCase(this.ledger, input.originSessionId, input.caseId));
+    }
+    if (method === 'case_graph_export_workflow') {
+      const input = caseGraphExportWorkflowSchema.parse(params);
+      const record = requireCase(this.ledger, input.originSessionId, input.caseId);
+      return exportCaseGraphToTrialWorkflow({ caseRecord: record, workflowId: input.workflowId,
+        ...(input.name ? { name: input.name } : {}), ...(input.description ? { description: input.description } : {}) });
     }
     if (method === 'case_node_append') {
       const input = caseNodeAppendSchema.parse(params);
@@ -4315,6 +4385,19 @@ export class RemoteAgentGateway {
     const found = projectWorkbenchCase(this.workbenchSource(), caseId, originSessionId);
     return { ...structuredClone(found), reviewers: this.gateReviewers() };
   }
+  /** Complete runtime DAG for the same authorized case scope as the detail page. Read-only. */
+  workbenchCaseGraph(caseId: string) {
+    const scope = this.workbenchCase(caseId);
+    return this.caseGraphView(requireCase(this.ledger, scope.originSessionId, caseId));
+  }
+  /** Preview a safe trial workflow without writing a workflow asset or changing the case. */
+  exportWorkbenchCaseWorkflow(caseId: string, input: unknown) {
+    const scope = this.workbenchCase(caseId);
+    const parsed = caseWorkflowExportSchema.parse(input);
+    const record = requireCase(this.ledger, scope.originSessionId, caseId);
+    return exportCaseGraphToTrialWorkflow({ caseRecord: record, workflowId: parsed.workflowId,
+      ...(parsed.name ? { name: parsed.name } : {}), ...(parsed.description ? { description: parsed.description } : {}) });
+  }
   /** Open a thing from the page. The page's reviewer is its creator. */
   openWorkbenchCase(input: unknown) {
     return this.workbench(async () => {
@@ -4544,6 +4627,7 @@ export class RemoteAgentGateway {
     await this.workflowVersions.promoteFormal(source, {
       decidedBy: { kind: 'person', id: this.config.workbench!.reviewerId, via },
       ...(parsed.evidence ? { evidence: parsed.evidence } : {}),
+      ...(parsed.reproduceEvidence ? { reproduceEvidence: parsed.reproduceEvidence } : {}),
     });
     return this.workbenchWorkflow(workflowId);
   }
@@ -5637,6 +5721,14 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           const handoffArtifact = /^\/handoffs\/([^/]+)\/artifacts\/([a-f0-9]{64})$/.exec(rest);
           try {
             if (rest === '' && req.method === 'GET') return reply(200, gateway.workbenchCase(caseId));
+            if (rest === '/graph' && req.method === 'GET') {
+              if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+              return reply(200, gateway.workbenchCaseGraph(caseId));
+            }
+            if (rest === '/export-workflow' && req.method === 'POST') {
+              if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+              return reply(200, gateway.exportWorkbenchCaseWorkflow(caseId, await body(req)));
+            }
             if (rest === '/conventions' && req.method === 'POST') return reply(200, await gateway.registerWorkbenchConvention(caseId, await body(req)));
             // A page writes as the person on it; a bearer call is the application holding the workbench credential.
             const writer = page ? { kind: 'person' as const, id: gateway.config.workbench!.reviewerId }
@@ -5664,6 +5756,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             return json(res, 404, { error: 'No workbench route' });
           } catch (error) {
             if (error instanceof WorkbenchArtifactError) return json(res, error.status, { error: error.code });
+            if (error instanceof WorkflowError) return json(res, error.status, { error: 'workflow_error', message: error.message });
             if (error instanceof CaseError) return json(res, error.code === 'conflict' ? 409 : error.code === 'not_found' ? 404 : 400, { error: error.code, message: error.message });
             if (error instanceof CaseDagError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'forbidden' ? 403 : 400,
               { error: error.code, message: error.message });

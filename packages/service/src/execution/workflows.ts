@@ -70,6 +70,12 @@ export interface WorkflowVersionEntry {
   createdAt: string;
   createdBy: WorkflowVersionActor;
   evidence?: string;
+  /** Clean-context reproduction evidence; promoted snapshots always store it, even when empty. */
+  reproduceEvidence?: string;
+  /** Marks snapshots whose reproduction fields are mandatory, so deleting both is still tampering. */
+  reproduceEvidenceVersion?: 1;
+  /** Integrity anchor for reproduction evidence; absent only on snapshots written before this field. */
+  reproduceEvidenceDigest?: string;
   /** The exact file bytes at snapshot time, so a rollback restores known content, not a guess. */
   content: string;
 }
@@ -361,6 +367,33 @@ function assertPerson(actor: WorkflowVersionActor, action: string): WorkflowVers
   return checked;
 }
 
+export interface PromoteFormalOptions {
+  decidedBy: WorkflowVersionActor;
+  evidence?: string;
+  reproduceEvidence?: string;
+}
+
+/** Every automatic step needs its own blocking gate plus clean-context reproduction evidence. */
+function assertAutomaticPromotionSafety(source: WorkflowSource, options: PromoteFormalOptions, priorEvidence: boolean): void {
+  const automaticSteps = source.record.workflow.steps.filter(step => step.gates?.humanGate === false);
+  if (!automaticSteps.length) return;
+  for (const step of automaticSteps) {
+    const gates = step.gates;
+    const hasOwnGate = Boolean(
+      gates?.script?.checks?.some(check => check.trim())
+      || gates?.checklist?.checklistRefs?.some(ref => ref.trim())
+      || gates?.rubric?.enforcement === 'block',
+    );
+    if (!hasOwnGate) {
+      throw new WorkflowError(`Automatic step "${step.id}" cannot be promoted to formal without an explicit auto gate on the step itself (script checks, checklist refs, or blocking rubric)`, 400);
+    }
+  }
+  const reproduction = options.reproduceEvidence?.trim() || options.evidence?.trim();
+  if (!reproduction && !priorEvidence) {
+    throw new WorkflowError('自动放行工作流升正式版必须提供洁净上下文复现证据（reproduceEvidence 或 evidence）', 400);
+  }
+}
+
 /**
  * Every stored snapshot is anchored by the digest of its own bytes. A snapshot whose content no longer
  * hashes to its recorded digest has been tampered with, so the store refuses to be used at all rather
@@ -372,6 +405,17 @@ function assertSnapshotIntegrity(state: StoreFile, file: string): void {
       if (typeof version.content !== 'string' || workflowDigest(version.content) !== version.digest) {
         // Name the ledger file: "corrupted version store" alone leaves a person no way to repair it.
         throw new WorkflowError(`Workflow "${workflowId}" snapshot ${version.versionId ?? '(unknown)'} content does not match its digest in ${file}; repair or restore the version store file before retrying`, 409);
+      }
+      const reproduceEvidence = version.reproduceEvidence ?? '';
+      const expected = workflowDigest(`${version.content}\u0000${reproduceEvidence}`);
+      // Snapshots written before reproduction evidence existed have none of these fields and are read
+      // as the empty string. New snapshots carry a version marker, so deleting both evidence fields is
+      // still detected instead of silently downgrading them into a legacy empty-evidence record.
+      if (version.reproduceEvidenceVersion === 1 || version.reproduceEvidence !== undefined
+        || version.reproduceEvidenceDigest !== undefined) {
+        if (typeof version.reproduceEvidence !== 'string' || version.reproduceEvidenceDigest !== expected) {
+          throw new WorkflowError(`Workflow "${workflowId}" snapshot ${version.versionId ?? '(unknown)'} reproduction evidence does not match its digest in ${file}; repair or restore the version store file before retrying`, 409);
+        }
       }
     }
   }
@@ -480,14 +524,19 @@ export class WorkflowVersionStore {
   }
 
   /** Promote exactly these bytes to `formal`. A person's act only. */
-  async promoteFormal(source: WorkflowSource, options: { decidedBy: WorkflowVersionActor; evidence?: string }): Promise<WorkflowLifecycle> {
+  async promoteFormal(source: WorkflowSource, options: PromoteFormalOptions): Promise<WorkflowLifecycle> {
     const by = assertPerson(options.decidedBy, 'promote');
     const { workflowId, digest, version } = source.record;
     assertSafeWorkflowId(workflowId);
     return this.run(async () => {
       const state = await this.load();
       const entry = state.workflows[workflowId] ?? WorkflowVersionStore.blank();
-      if (!entry.versions.some(item => item.digest === digest && item.lifecycle === 'formal')) {
+      const priorEvidence = entry.versions.some(item => item.digest === digest
+        && Boolean(item.reproduceEvidence?.trim() || item.evidence?.trim()));
+      assertAutomaticPromotionSafety(source, options, priorEvidence);
+      const reproduceEvidence = options.reproduceEvidence?.trim() || options.evidence?.trim() || '';
+      const existingFormal = entry.versions.find(item => item.digest === digest && item.lifecycle === 'formal');
+      if (!existingFormal) {
         entry.versions.push({
           versionId: `formal-${digest.slice(0, 16)}`,
           digest,
@@ -496,12 +545,21 @@ export class WorkflowVersionStore {
           createdAt: new Date().toISOString(),
           createdBy: by,
           ...(options.evidence ? { evidence: options.evidence } : {}),
+          reproduceEvidenceVersion: 1,
+          reproduceEvidence,
+          reproduceEvidenceDigest: workflowDigest(`${source.content}\u0000${reproduceEvidence}`),
           content: source.content,
         });
+      } else if (reproduceEvidence) {
+        if (options.evidence) existingFormal.evidence = options.evidence;
+        existingFormal.reproduceEvidenceVersion = 1;
+        existingFormal.reproduceEvidence = reproduceEvidence;
+        existingFormal.reproduceEvidenceDigest = workflowDigest(`${existingFormal.content}\u0000${reproduceEvidence}`);
       }
       entry.formalDigest = digest;
       entry.currentLifecycle = 'formal';
-      entry.events.push({ at: new Date().toISOString(), action: 'promote_formal', by, digest, ...(options.evidence ? { note: options.evidence } : {}) });
+      entry.events.push({ at: new Date().toISOString(), action: 'promote_formal', by, digest,
+        ...(options.evidence ? { note: options.evidence } : reproduceEvidence ? { note: reproduceEvidence } : {}) });
       state.workflows[workflowId] = entry;
       await this.save(state);
       return WorkflowVersionStore.project(entry, digest);
