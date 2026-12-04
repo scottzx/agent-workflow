@@ -15,6 +15,7 @@ import {
 } from './step-orchestration.js';
 import type { StepWorkflow } from '../rsi/engine.js';
 import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
+import { hostCostUsd } from '../a2a/result-metadata.js';
 import type { AcceptanceLock, MountedSkill } from '../roles/skill-pack.js';
 
 export type ExecutionStatus = 'not_started' | 'submitted' | 'working' | 'input_required' | 'auth_required' | 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown';
@@ -103,7 +104,11 @@ export interface AttemptMetrics {
   outputTokens?: number;
   /** Authoritative spend in USD, when the host knows a price for the route it billed. */
   costUsd?: number;
-  /** Peak number of model calls this round had in flight at once, when the host counted them. */
+  /**
+   * RESERVED, not sampled by this PR: peak model calls the round had in flight at once. DSH runs a
+   * turn's steps one after another, so its host sample never carries one. Trace-level concurrency is
+   * projected from attempt intervals instead.
+   */
   maxConcurrency?: number;
   /** When the host sampled these facts (the round's own end), never a gateway poll time. */
   sampledAt?: string;
@@ -303,10 +308,10 @@ function stampAttemptTiming(attempt: LedgerAttempt, patch: Partial<AttemptTiming
 /**
  * Merge authoritative host usage (PR-T2) without ever downgrading a recorded fact. The host's sample is
  * final for the round it describes, so a repeated reconcile, a replay or a later poll that lost the
- * metrics cannot replace a number with `undefined` or shrink it. Only finite non-negative integers are
- * accepted for counts, only finite non-negative numbers for money, and an unparseable `sampledAt` is
- * dropped rather than persisted. Returns whether anything actually changed, so an unchanged poll never
- * clones the ledger.
+ * metrics cannot replace a number with `undefined` or shrink it. Every field is monotonic (a recorded
+ * value only ever grows), unusable values are dropped rather than persisted, and the money path reuses
+ * the same range/overflow guard the transport boundary applies — a telemetry sample must never be able
+ * to fail a ledger write. Returns whether anything actually changed, so an unchanged poll never clones.
  */
 function mergeAttemptMetrics(attempt: LedgerAttempt, patch: AttemptMetrics): boolean {
   const previous = attempt.metrics;
@@ -314,21 +319,21 @@ function mergeAttemptMetrics(attempt: LedgerAttempt, patch: AttemptMetrics): boo
   let changed = previous === undefined;
   const count = (value: unknown): number | undefined =>
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-  for (const key of ['tokens', 'cachedTokens', 'outputTokens'] as const) {
-    const value = count(patch[key]);
-    if (value === undefined) continue;
+  const monotonic = (key: 'tokens' | 'cachedTokens' | 'outputTokens' | 'costUsd' | 'maxConcurrency', value: number | undefined): void => {
+    if (value === undefined) return;
     const before = next[key];
-    // A larger exact count is strictly more informative than a smaller one; never shrink a recorded fact.
     if (before === undefined || value > before) { next[key] = value; changed = true; }
-  }
-  const concurrency = count(patch.maxConcurrency);
-  if (concurrency !== undefined && concurrency !== next.maxConcurrency) {
-    next.maxConcurrency = concurrency; changed = true;
-  }
-  if (typeof patch.costUsd === 'number' && Number.isFinite(patch.costUsd) && patch.costUsd >= 0) {
-    const cost = Math.round(patch.costUsd * 1e9) / 1e9;
-    if (next.costUsd === undefined || cost > next.costUsd) { next.costUsd = cost; changed = true; }
-  }
+  };
+  monotonic('tokens', count(patch.tokens));
+  monotonic('outputTokens', count(patch.outputTokens));
+  monotonic('maxConcurrency', count(patch.maxConcurrency));
+  // S1: the cache bucket obeys the same consistency rule as the transport boundary. It can only be
+  // accepted once the prompt total is known, and never when it exceeds that total.
+  const cachedTokens = count(patch.cachedTokens);
+  const promptTotal = next.tokens;
+  if (cachedTokens !== undefined && promptTotal !== undefined && cachedTokens <= promptTotal) monotonic('cachedTokens', cachedTokens);
+  const cost = hostCostUsd(patch.costUsd);
+  if (cost !== undefined) monotonic('costUsd', cost);
   if (typeof patch.sampledAt === 'string' && Number.isFinite(Date.parse(patch.sampledAt))) {
     if (next.sampledAt === undefined) { next.sampledAt = patch.sampledAt; changed = true; }
   }

@@ -8,7 +8,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
-import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
 import { modelSelectionOf } from './preset-route.js';
@@ -541,6 +541,12 @@ export function resultOf(reason: TurnEndReason, text: string, finalAnswerExpecte
  * attempt reported it, so a partial sample never masquerades as a complete one. An unusable sample
  * contributes nothing at all rather than a zero.
  *
+ * Concurrency is deliberately NOT sampled here. A DSH turn runs its steps one after another — a step
+ * starts only after the previous one closed — so "peak open steps" can only ever be 1 and would be a
+ * constant dressed up as a measurement. `A2AHostUsage.maxConcurrency` / `AttemptMetrics.maxConcurrency`
+ * stay as optional reserved fields for a host that genuinely runs overlapping calls; the trace-level
+ * concurrency the workbench shows comes from PR-T1's attempt-interval projection, which is unaffected.
+ *
  * @param events The session's committed events, read at the turn's own end.
  * @param turn The turn this A2A request owns.
  * @returns The authoritative usage, or `undefined` when the host recorded none.
@@ -549,15 +555,11 @@ export function hostUsageOf(events: readonly unknown[], turn: number | undefined
   if (turn === undefined) return undefined;
   interface Sample { tokens: number; cachedTokens?: number; outputTokens: number }
   const samples: Sample[] = [];
-  let concurrency = 0, openSteps = 0;
   const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
   for (const raw of events) {
     const event = raw as { type?: unknown; data?: Record<string, unknown> } | undefined;
     const data = event?.data;
     if (!data || data.turn !== turn) continue;
-    // Peak in-flight model calls: DSH enters one step per call and closes it with `step/end`.
-    if (event?.type === 'step/start') { openSteps += 1; concurrency = Math.max(concurrency, openSteps); continue; }
-    if (event?.type === 'step/end') { openSteps = Math.max(0, openSteps - 1); continue; }
     if (event?.type !== 'assistant/message') continue;
     const usage = data.usage as Record<string, unknown> | undefined;
     if (!usage || typeof usage !== 'object') continue;
@@ -583,7 +585,6 @@ export function hostUsageOf(events: readonly unknown[], turn: number | undefined
   return {
     tokens, outputTokens,
     ...(allCached && Number.isSafeInteger(cachedTokens) ? { cachedTokens } : {}),
-    ...(concurrency > 1 ? { maxConcurrency: concurrency } : {}),
     sampledAt: new Date().toISOString(),
   };
 }
@@ -1181,6 +1182,9 @@ export class DshA2ABackend implements A2ABackend {
    */
   async run(target: A2ATarget, prompt: string, options: { requestId: string; signal: AbortSignal; beforeStart?: (signal?: AbortSignal) => Promise<void>; onCapacity?: (pending: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number } | undefined) => void; execution?: A2AExecutionRef }): Promise<A2ARunResult> {
     options.signal.throwIfAborted();
+    // S2: a request identity may be retried after a canceled or failed turn that had already recorded
+    // a sample. Drop any leftover first, so this turn can never be credited with another turn's usage.
+    clearHostUsage(options.requestId);
     const queuedAbort = Promise.withResolvers<A2ARunResult>();
     const abort = (): void => { queuedAbort.reject(options.signal.reason); };
     options.signal.addEventListener('abort', abort, { once: true });

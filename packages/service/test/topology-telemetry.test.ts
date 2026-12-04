@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createA2AServer } from '../src/a2a/server.js';
 import { buildGatewayServiceManifest, RemoteAgentGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
-import { recordHostUsage } from '../src/a2a/result-metadata.js';
+import { createA2AResultMetadata, hostCostUsd, MAX_HOST_COST_USD, recordHostUsage, sanitizeHostUsage, takeHostUsage } from '../src/a2a/result-metadata.js';
 import type { A2AHostUsage } from '../src/a2a/result-metadata.js';
 import { openGatewaySqlite } from '../src/a2a/sqlite-db.js';
 import { applyGatewaySqliteSchema, getMeta, SQLITE_SCHEMA_VERSION } from '../src/a2a/sqlite-schema.js';
@@ -1073,4 +1073,114 @@ test('PR-T2: result metadata rebuilds host usage from a whitelist and drops ever
   const without = await createA2AResultMetadata({ taskId: 't2', contextId: 'c', requestId: 'r2',
     startedAt: '2026-12-04T10:00:00.000Z', outcome: 'completed' });
   assert.equal('usage' in without, false, 'a host with no sample adds no usage field');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T2 Round 2 (CR): money bounds, monotonic concurrency, slot hygiene
+//
+// Each test below fails on the reviewed implementation:
+//   M1 — `Math.round(1e300 * 1e9)` overflowed to Infinity, JSON-serialised to null, and the ledger's
+//        JSON-value guard threw out of `observe`, breaking the fail-open contract.
+//   M2 — `maxConcurrency` used `!==`, so a later smaller sample downgraded 3 to 1.
+//   S1 — the cache bucket skipped the `cachedTokens <= tokens` rule at the ledger boundary.
+//   S3 — an explicit usage sample left the recorded slot behind for a later task to inherit.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T2 M1: an absurd or overflowing cost is dropped instead of throwing out of ledger.observe', () => {
+  const { ledger } = ledgerFixture();
+  const prepared = ledger.prepare({ originSessionId: 'origin', targetSnapshot: { targetId: 'target' }, input: { prompt: 'x' } });
+  const attemptId = prepared.attempt.attemptId;
+  ledger.markDispatching(attemptId);
+  ledger.accept(attemptId, { provider: 'a2a', taskId: 'task-1' }, { executionStatus: 'working' });
+  // Every one of these used to reach the ledger and make the JSON-value guard throw.
+  for (const costUsd of [1e300, Number.POSITIVE_INFINITY, Number.NaN, 1e9, -1, MAX_HOST_COST_USD + 1]) {
+    assert.doesNotThrow(() => ledger.observe(attemptId, { executionStatus: 'completed', metrics: { costUsd, tokens: 10 } }),
+      `costUsd ${costUsd} must not fail a ledger write`);
+    const metrics = ledger.getAttempt(attemptId).metrics!;
+    assert.equal('costUsd' in metrics, false, `costUsd ${costUsd} must be dropped, not stored`);
+    assert.ok(Object.values(metrics).every(value => typeof value !== 'number' || Number.isFinite(value)),
+      'no non-finite number may ever reach a ledger record');
+  }
+  // A legitimate price still lands, rounded to nanodollars.
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { costUsd: 0.0001234567 } });
+  assert.equal(ledger.getAttempt(attemptId).metrics!.costUsd, 0.000123457);
+});
+
+test('PR-T2 M1: sanitizeHostUsage rejects out-of-range money and re-checks the rounded result', () => {
+  assert.equal(sanitizeHostUsage({ costUsd: 1e300 }), undefined, 'a 1e300 bill is corrupt, not a real price');
+  assert.equal(sanitizeHostUsage({ costUsd: Number.POSITIVE_INFINITY }), undefined);
+  assert.equal(sanitizeHostUsage({ costUsd: Number.NaN }), undefined);
+  assert.equal(sanitizeHostUsage({ costUsd: -0.01 }), undefined);
+  assert.equal(hostCostUsd(MAX_HOST_COST_USD + 1), undefined, 'above the ceiling is rejected');
+  assert.equal(hostCostUsd(MAX_HOST_COST_USD), MAX_HOST_COST_USD, 'the ceiling itself is valid');
+  assert.equal(hostCostUsd(1e300), undefined, 'the rounded result is re-checked, not just the input');
+  // A real price survives with nanodollar precision.
+  assert.deepEqual(sanitizeHostUsage({ costUsd: 0.0075 }), { costUsd: 0.0075 });
+});
+
+test('PR-T2 M2: maxConcurrency is monotonic — a later smaller sample never downgrades it', () => {
+  const { ledger } = ledgerFixture();
+  const prepared = ledger.prepare({ originSessionId: 'origin', targetSnapshot: { targetId: 'target' }, input: { prompt: 'x' } });
+  const attemptId = prepared.attempt.attemptId;
+  ledger.markDispatching(attemptId);
+  ledger.accept(attemptId, { provider: 'a2a', taskId: 'task-1' }, { executionStatus: 'working' });
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { maxConcurrency: 3 } });
+  assert.equal(ledger.getAttempt(attemptId).metrics!.maxConcurrency, 3);
+  // The old `!==` comparison replaced 3 with 1 here.
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { maxConcurrency: 1 } });
+  assert.equal(ledger.getAttempt(attemptId).metrics!.maxConcurrency, 3, 'a smaller peak must not downgrade the record');
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { maxConcurrency: 5 } });
+  assert.equal(ledger.getAttempt(attemptId).metrics!.maxConcurrency, 5, 'a genuinely larger peak is accepted');
+});
+
+test('PR-T2 S1: the ledger applies the same cachedTokens <= tokens rule as the transport boundary', () => {
+  const { ledger } = ledgerFixture();
+  const prepared = ledger.prepare({ originSessionId: 'origin', targetSnapshot: { targetId: 'target' }, input: { prompt: 'x' } });
+  const attemptId = prepared.attempt.attemptId;
+  ledger.markDispatching(attemptId);
+  ledger.accept(attemptId, { provider: 'a2a', taskId: 'task-1' }, { executionStatus: 'working' });
+  // Cache bucket with no prompt total to compare against: cannot be validated, so it is not stored.
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { cachedTokens: 5 } });
+  const unvalidated = ledger.getAttempt(attemptId).metrics;
+  assert.equal(unvalidated, undefined, 'an unvalidatable bucket leaves no metrics at all, not a placeholder');
+  // A cache bucket larger than the prompt total contradicts the sample.
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { tokens: 10, cachedTokens: 50 } });
+  assert.equal('cachedTokens' in ledger.getAttempt(attemptId).metrics!, false, 'an impossible bucket is dropped');
+  // A consistent bucket is stored.
+  ledger.observe(attemptId, { executionStatus: 'completed', metrics: { tokens: 10, cachedTokens: 4 } });
+  assert.equal(ledger.getAttempt(attemptId).metrics!.cachedTokens, 4);
+});
+
+test('PR-T2 S3: an explicit usage sample still consumes the recorded slot', () => {
+  recordHostUsage('request-explicit', { tokens: 999, outputTokens: 9 });
+  const explicit = { tokens: 1, outputTokens: 1 };
+  return createA2AResultMetadata({ taskId: 't', contextId: 'c', requestId: 'request-explicit',
+    startedAt: '2026-12-04T10:00:00.000Z', outcome: 'completed', usage: explicit }).then(async metadata => {
+    assert.deepEqual(metadata.usage, explicit, 'the explicit sample wins');
+    assert.equal(takeHostUsage('request-explicit'), undefined, 'the recorded slot is consumed even when overridden');
+    // And a second build for the same request must not resurrect it.
+    const again = await createA2AResultMetadata({ taskId: 't2', contextId: 'c', requestId: 'request-explicit',
+      startedAt: '2026-12-04T10:00:00.000Z', outcome: 'completed' });
+    assert.equal('usage' in again, false, 'a consumed slot never leaks into a later task');
+  });
+});
+
+test('PR-T2 S7: one unpriced attempt withholds the session cost while tokens still add up', () => {
+  const base = Date.parse('2026-12-04T10:00:00.000Z');
+  const job = fakeJob({ jobId: 'job-1', traceId: 'job-1', originSessionId: 'S_router', createdAtMs: base });
+  const first = fakeAttempt({ jobId: 'job-1', sessionId: 'S_exec', startedMs: base, endedMs: base + 5000 });
+  first.metrics = { tokens: 100, outputTokens: 10, costUsd: 0.002, sampledAt: '2026-12-04T10:00:05.000Z' };
+  const priced = projectTraceTopology({ traceId: 'job-1', jobs: [job], attempts: [first], edges: [] });
+  assert.equal(priced.sessionProfiles.find(item => item.sessionId === 'S_exec')!.executedCostUsd, 0.002);
+
+  // The same session now has a second round that reported tokens but no price.
+  const second = fakeAttempt({ jobId: 'job-1', sessionId: 'S_exec', startedMs: base + 6000, endedMs: base + 9000 });
+  second.attemptId = 'att-job-1-round-2';
+  second.previousAttemptId = first.attemptId;
+  second.metrics = { tokens: 200, outputTokens: 20, sampledAt: '2026-12-04T10:00:09.000Z' };
+  const partial = projectTraceTopology({ traceId: 'job-1', jobs: [job], attempts: [first, second], edges: [] });
+  const profile = partial.sessionProfiles.find(item => item.sessionId === 'S_exec')!;
+  assert.equal('executedCostUsd' in profile, false, 'a partially priced session must not report a cost');
+  assert.equal(profile.executedTokens, 300, 'prompt-side tokens still add up across both rounds');
+  assert.equal('totalCostUsd' in partial, false, 'the trace total is withheld for the same reason');
 });

@@ -37,10 +37,14 @@ test('PR-T2: hostUsageOf folds the provider usage DSH recorded for exactly one t
   assert.equal(usage.outputTokens, 50);
   assert.equal(usage.cachedTokens, 100, 'cache reads add up across the turn');
   assert.ok(Number.isFinite(Date.parse(usage.sampledAt)), 'the sample is timestamped at the turn end');
-  assert.equal('maxConcurrency' in usage, false, 'sequential steps are not reported as concurrency');
+  assert.equal('maxConcurrency' in usage, false,
+    'a DSH turn runs its steps one at a time, so the host never reports overlapping calls');
 });
 
-test('PR-T2: hostUsageOf reports peak in-flight model calls as real concurrency', () => {
+test('PR-T2: overlapping step events still yield no host concurrency — the field is not inferred', () => {
+  // M3: a DSH turn cannot run two steps at once, so "peak open steps" would be a constant dressed up
+  // as a measurement. Even a synthetic overlap must not be turned into a reported concurrency number:
+  // the reserved field is only ever filled by a host that genuinely samples it.
   const events = [
     { type: 'step/start', data: { turn: 1, step: 1 } },
     { type: 'step/start', data: { turn: 1, step: 2 } },
@@ -49,7 +53,9 @@ test('PR-T2: hostUsageOf reports peak in-flight model calls as real concurrency'
     { type: 'step/end', data: { turn: 1, step: 1 } },
     { type: 'step/end', data: { turn: 1, step: 2 } },
   ];
-  assert.equal(hostUsageOf(events, 1).maxConcurrency, 2, 'two open steps is a real peak of two');
+  const usage = hostUsageOf(events, 1);
+  assert.equal(usage.tokens, 20, 'the token fold is unaffected by the removal');
+  assert.equal('maxConcurrency' in usage, false, 'host-side concurrency is not sampled by this PR');
 });
 
 test('PR-T2: hostUsageOf is fail-open — a missing, partial or unusable sample yields undefined, never zero', () => {

@@ -491,7 +491,12 @@ export interface SessionRoleProfile {
   sessionId: string;
   executedAttempts: number;
   executedMs: number;
-  /** Provider-reported prompt tokens its own attempts consumed (PR-T2). 0 when no host reported any. */
+  /**
+   * Provider-reported prompt-side tokens its own attempts consumed (PR-T2): uncached input plus cache
+   * reads and writes. Output tokens are billed separately and are NOT included, so this is a
+   * prompt-cost figure, not a combined total — compare it against `outputTokens` per attempt when both
+   * sides matter. 0 when no host reported any.
+   */
   executedTokens: number;
   /** Authoritative spend of its own attempts in USD, when every contributing attempt reported one. */
   executedCostUsd?: number;
@@ -529,7 +534,7 @@ export interface TraceTopologyProjection {
   costSpeedup?: number;
   /** Authoritative spend of the whole trace in USD, when every attempt reported a cost. */
   totalCostUsd?: number;
-  /** Provider-reported prompt tokens of the whole trace, when at least one attempt reported them. */
+  /** Provider-reported prompt-side tokens of the whole trace (input + cache), when any attempt reported them. */
   totalTokens: number;
   timingSummary: TraceTimingSummary;
   sessionProfiles: SessionRoleProfile[];

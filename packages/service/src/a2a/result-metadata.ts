@@ -66,7 +66,12 @@ export interface A2AHostUsage {
   outputTokens?: number;
   /** Authoritative spend in USD, when the host knows the price of the route it billed. */
   costUsd?: number;
-  /** Peak model calls this turn had in flight at once, when the host counted them. */
+  /**
+   * RESERVED, not sampled by this PR: peak model calls this turn had in flight at once. DSH runs a
+   * turn's steps strictly one after another, so it never reports an overlapping call and this stays
+   * absent. It exists for a host that genuinely runs concurrent calls; the trace-level concurrency the
+   * workbench shows is projected from attempt intervals, independently of this field.
+   */
   maxConcurrency?: number;
   /** When the host sampled the numbers: the turn's own end, not a later gateway poll. */
   sampledAt?: string;
@@ -267,11 +272,36 @@ async function verifiedArtifacts(root: string, extraRoots: string[], manifestPat
 }
 
 /**
+ * Upper bound for one turn's authoritative spend. A single agent turn cannot legitimately cost more
+ * than this, so a larger number is a corrupt or hostile sample rather than a real bill. The bound
+ * exists because rounding is not injective at the top of the double range: `1e300 * 1e9` overflows to
+ * `Infinity`, which JSON-serialises to `null` and then fails the ledger's JSON-value guard — a
+ * telemetry sample must never be able to fail a business transition.
+ */
+export const MAX_HOST_COST_USD = 1_000_000;
+
+/**
+ * Normalise one authoritative spend figure to nanodollar precision, or reject it.
+ *
+ * Returns `undefined` for anything that is not a real, in-range, non-negative number. The rounded
+ * result is re-checked with `Number.isFinite`: the multiplication by `1e9` can overflow to `Infinity`
+ * even when the input is finite, so checking the input alone is not enough.
+ */
+export function hostCostUsd(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_HOST_COST_USD) return undefined;
+  // Nanodollar precision: exact for provider prices without float noise in the stored record.
+  const rounded = Math.round(value * 1e9) / 1e9;
+  if (!Number.isFinite(rounded) || rounded < 0 || rounded > MAX_HOST_COST_USD) return undefined;
+  return rounded;
+}
+
+/**
  * Rebuild host usage from an explicit whitelist (PR-T2 privacy contract). The host hands this object
  * over at the transport boundary, so an unexpected key — a prompt excerpt, a tool argument, a
  * credential — must be dropped rather than persisted into the job's result metadata. Counts must be
- * finite non-negative integers and money a finite non-negative number; anything else is "unknown" and
- * omitted. Returns `undefined` when nothing survives, so a host that reported nothing adds no field.
+ * finite non-negative safe integers and money a finite non-negative number within
+ * {@link MAX_HOST_COST_USD}; anything else is "unknown" and omitted. Returns `undefined` when nothing
+ * survives, so a host that reported nothing adds no field.
  */
 export function sanitizeHostUsage(input: unknown): A2AHostUsage | undefined {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
@@ -286,10 +316,8 @@ export function sanitizeHostUsage(input: unknown): A2AHostUsage | undefined {
   if (cachedTokens !== undefined && (tokens === undefined || cachedTokens <= tokens)) output.cachedTokens = cachedTokens;
   const outputTokens = count(source.outputTokens);
   if (outputTokens !== undefined) output.outputTokens = outputTokens;
-  if (typeof source.costUsd === 'number' && Number.isFinite(source.costUsd) && source.costUsd >= 0) {
-    // Nanodollar precision: exact for provider prices without float noise in the stored record.
-    output.costUsd = Math.round(source.costUsd * 1e9) / 1e9;
-  }
+  const costUsd = hostCostUsd(source.costUsd);
+  if (costUsd !== undefined) output.costUsd = costUsd;
   const maxConcurrency = count(source.maxConcurrency);
   if (maxConcurrency !== undefined && maxConcurrency > 0) output.maxConcurrency = maxConcurrency;
   if (typeof source.sampledAt === 'string' && Number.isFinite(Date.parse(source.sampledAt))) output.sampledAt = source.sampledAt;
@@ -355,9 +383,12 @@ export async function createA2AResultMetadata(input: {
   validationCode?: string; preflight?: A2APreflightReport; usage?: A2AHostUsage;
 }): Promise<A2AResultMetadata> {
   const { target, contract } = input;
-  // An explicit sample wins; otherwise consume the one the execution host recorded for this request.
-  // A host that measured nothing leaves the field absent — the metadata never invents a zero.
-  const usage = sanitizeHostUsage(input.usage) ?? takeHostUsage(input.requestId);
+  // An explicit sample wins; otherwise use the one the execution host recorded for this request.
+  // The slot is consumed either way (S3): leaving it behind would let a later task with the same
+  // request identity inherit this turn's usage. A host that measured nothing leaves the field absent —
+  // the metadata never invents a zero.
+  const recorded = takeHostUsage(input.requestId);
+  const usage = sanitizeHostUsage(input.usage) ?? recorded;
   const metadata: A2AResultMetadata = {
     version: 1, producer: '1agents/a2a-host', taskId: input.taskId, contextId: input.contextId,
     requestId: input.requestId, ...(target ? { sessionId: target.sessionId, cwd: target.cwd,

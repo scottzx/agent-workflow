@@ -14,7 +14,7 @@ export type { A2AExecutionOptions } from './executor.js';
 export { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, A2APreflightError, runA2APreflight } from './preflight.js';
 export { a2aModelCatalogSchema } from './model-catalog.js';
 export type { A2AModelCatalog } from './model-catalog.js';
-export { a2aResultContractSchema, A2AResultValidationError, clearHostUsage, createA2AResultMetadata, recordHostUsage, saveA2AResultMetadata, takeHostUsage } from './result-metadata.js';
+export { a2aResultContractSchema, A2AResultValidationError, clearHostUsage, createA2AResultMetadata, hostCostUsd, MAX_HOST_COST_USD, recordHostUsage, sanitizeHostUsage, saveA2AResultMetadata, takeHostUsage } from './result-metadata.js';
 export type { A2AHostUsage, A2AResultContract, A2AVerifiedArtifact, A2AResultMetadata, A2AGitDelivery } from './result-metadata.js';
 export { RemoteAgentGateway, serveA2AGateway, REMOTE_AGENT_METHODS, buildGatewayServiceManifest, methodContractViolations } from './gateway.js';
 export type { A2AGatewayConfig, GatewayServiceManifest, RemoteAgentNotice } from './gateway.js';
