@@ -1,7 +1,7 @@
 /** Main-agent tools backed by standard A2A, with a durable completion inbox. */
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -467,14 +467,30 @@ function isPathInside(root: string, candidate: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
+/** Realpath admission must precede every projection write, not just the later host preflight. */
+async function admittedCwd(cwd: string, allowedDirectories?: readonly string[]): Promise<string> {
+  const cwdReal = await realpath(path.resolve(cwd));
+  if (!(await stat(cwdReal)).isDirectory()) throw new Error('Execution cwd must point to a directory');
+  if (!allowedDirectories?.length) return cwdReal;
+  const allowedReal: string[] = [];
+  for (const directory of allowedDirectories) {
+    const real = await realpath(path.resolve(directory));
+    if (!(await stat(real)).isDirectory()) throw new Error(`Allowed directory must be a directory: ${directory}`);
+    allowedReal.push(real);
+  }
+  if (!allowedReal.some(root => isPathInside(root, cwdReal))) {
+    throw new Error('Execution cwd is outside allowedDirectories after realpath resolution (including symlink escapes)');
+  }
+  return cwdReal;
+}
+
+function sameAcceptanceRefs(left: AcceptanceLock, right: Pick<AcceptanceLock, 'checklistRef' | 'rubricRef'>): boolean {
+  return left.checklistRef === right.checklistRef && left.rubricRef === right.rubricRef;
+}
+
 function sameAcceptanceLock(left: AcceptanceLock, right: AcceptanceLock): boolean {
   return left.checklistRef === right.checklistRef && left.checklistDigest === right.checklistDigest
     && left.rubricRef === right.rubricRef && left.rubricDigest === right.rubricDigest;
-}
-
-function sameMountedSkills(left: Record<string, MountedSkill> | undefined, right: Record<string, MountedSkill>): boolean {
-  if (!left || Object.keys(left).length !== Object.keys(right).length) return false;
-  return Object.entries(right).every(([name, skill]) => left[name]?.kind === skill.kind && left[name]?.revision === skill.revision);
 }
 
 const EXECUTION_METHODS = attachMethodReturns({
@@ -1483,22 +1499,31 @@ export class RemoteAgentGateway {
     this.assertDispatchOpen(input.originSessionId, options.jobId ?? input.parentJobRef?.jobId);
     const resolved = this.targets.resolve(input.targetId, input.input);
     const continuingJob = options.jobId ? this.ledger.get(input.originSessionId, options.jobId) : undefined;
+    // Admit the canonical cwd before source roots, acceptance reads, skill materialization or ledger.prepare.
+    // targets.ts only performs lexical admission, so a symlink must be resolved here as well. Generic A2A
+    // dispatches without a projection contract keep their existing host-preflight path.
+    const projectionCwd = resolved.cwd && (skillPackInput.skillPack !== undefined || acceptanceInput.acceptance !== undefined)
+      ? await admittedCwd(resolved.cwd, resolved.target.binding.allowedDirectories)
+      : undefined;
     // All source-bound projection checks happen before ledger.prepare. A bad skill graph, unsafe source
     // root, invalid acceptance file or continue acceptance conflict therefore leaves zero orphan attempts.
     let skillGraph: SkillPackGraph | undefined;
     if (skillPackInput.skillPack !== undefined) {
-      if (!resolved.cwd) throw new Error('input.skillPack requires an execution cwd');
-      const sourceRoots = await this.skillPackSourceRoots(resolved.cwd, skillPackInput.skillPack.sourceDirs);
+      if (!projectionCwd) throw new Error('input.skillPack requires an execution cwd');
+      const sourceRoots = await this.skillPackSourceRoots(projectionCwd, skillPackInput.skillPack.sourceDirs);
       skillGraph = await resolveSkillPackGraph({ skillNames: skillPackInput.skillPack.skills, sourceRoots });
     }
     let acceptanceLock: AcceptanceLock | undefined;
     const acceptanceSupplied = options.acceptanceSupplied ?? acceptanceInput.acceptance !== undefined;
     if (acceptanceInput.acceptance !== undefined && (!options.jobId || acceptanceSupplied)) {
-      if (!resolved.cwd) throw new Error('input.acceptance requires an execution cwd');
-      const computed = await computeAcceptanceLock({ cwd: resolved.cwd, ...acceptanceInput.acceptance });
+      if (!projectionCwd) throw new Error('input.acceptance requires an execution cwd');
+      if (continuingJob?.acceptanceLock && !sameAcceptanceRefs(continuingJob.acceptanceLock, acceptanceInput.acceptance)) {
+        throw new Error('input.acceptance conflicts with the job acceptanceLock; acceptance is frozen on execution_submit');
+      }
+      const computed = await computeAcceptanceLock({ cwd: projectionCwd, ...acceptanceInput.acceptance });
       if (continuingJob?.acceptanceLock) {
         if (!sameAcceptanceLock(continuingJob.acceptanceLock, computed)) {
-          throw new Error('input.acceptance conflicts with the job acceptanceLock; acceptance is frozen on execution_submit');
+          throw new Error('Frozen acceptance file changed on disk since execution_submit');
         }
         acceptanceLock = continuingJob.acceptanceLock;
       } else acceptanceLock = computed;
@@ -1724,13 +1749,15 @@ export class RemoteAgentGateway {
     let mountedSkills: Record<string, MountedSkill> | undefined;
     let skillPointerHeader = '';
     if (skillGraph) {
-      const materialized = await materializeSkillPack({ cwd: resolved.cwd!, graph: skillGraph, requireGitAnchor: true });
+      if (!projectionCwd) throw new Error('input.skillPack requires an execution cwd');
+      const materialized = await materializeSkillPack({ cwd: projectionCwd, graph: skillGraph, requireGitAnchor: true });
       mountedSkills = materialized.mountedSkills;
-      if (!options.jobId) skillPointerHeader = formatSkillPointerHeader({ mode: 'initial', skills: skillGraph.skills });
+      if (!continuingJob?.mountedSkills) skillPointerHeader = formatSkillPointerHeader({ mode: 'initial', skills: skillGraph.skills });
       else {
-        const changed = !sameMountedSkills(continuingJob?.mountedSkills, mountedSkills);
         const deltaSkills = [...materialized.mounted, ...materialized.updated];
-        if (changed) skillPointerHeader = formatSkillPointerHeader({ mode: 'delta', skills: deltaSkills, mountedSkills: continuingJob?.mountedSkills });
+        skillPointerHeader = formatSkillPointerHeader({
+          mode: 'delta', skills: deltaSkills, mountedSkills: continuingJob.mountedSkills, removed: materialized.removed,
+        });
       }
       if (typeof resolved.input.prompt !== 'string' || Buffer.byteLength(skillPointerHeader + resolved.input.prompt, 'utf8') > 256 * 1024) {
         throw new Error('Skill pointer header would exceed the 256 KiB prompt limit');

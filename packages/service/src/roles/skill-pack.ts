@@ -12,6 +12,8 @@ import { validateSkillFrontmatter } from './worktree-projection.js';
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const MANIFEST_LIMIT = 256 * 1024;
 const ACCEPTANCE_LIMIT = 1024 * 1024;
+const SKILL_FILE_LIMIT = 1024 * 1024;
+const SKILL_TREE_LIMIT = 8 * 1024 * 1024;
 const sha256 = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const MANIFEST_FILE = '.manifest.json';
 
@@ -34,6 +36,8 @@ export interface AcceptanceLock {
 }
 export interface SkillPackMaterializeResult {
   mounted: SkillPackGraphSkill[]; updated: SkillPackGraphSkill[]; unchanged: SkillPackGraphSkill[];
+  /** Manifest skills removed in this materialization, in stable name order. */
+  removed: string[];
   mountedSkills: Record<string, MountedSkill>;
 }
 
@@ -87,6 +91,7 @@ async function treeFiles(directory: string, root: string): Promise<Array<{ path:
   const info = await lstat(directory);
   if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`Skill directory must be a real directory: ${directory}`);
   const files: Array<{ path: string; bytes: Buffer }> = [];
+  let totalBytes = 0;
   const visit = async (dir: string): Promise<void> => {
     const entries = await readdir(dir, { withFileTypes: true });
     entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -94,8 +99,13 @@ async function treeFiles(directory: string, root: string): Promise<Array<{ path:
       const full = join(dir, entry.name);
       if (entry.isSymbolicLink()) throw new Error(`Skill tree contains a symlink: ${full}`);
       if (entry.isDirectory()) await visit(full);
-      else if (entry.isFile()) files.push({ path: relative(root, full).split(sep).join('/'), bytes: await readFile(full) });
-      else throw new Error(`Skill tree contains a special file: ${full}`);
+      else if (entry.isFile()) {
+        const stat = await lstat(full);
+        if (stat.size > SKILL_FILE_LIMIT) throw new Error(`Skill file must not exceed ${SKILL_FILE_LIMIT} bytes: ${full}`);
+        totalBytes += stat.size;
+        if (totalBytes > SKILL_TREE_LIMIT) throw new Error(`Skill tree must not exceed ${SKILL_TREE_LIMIT} bytes: ${directory}`);
+        files.push({ path: relative(root, full).split(sep).join('/'), bytes: await readFile(full) });
+      } else throw new Error(`Skill tree contains a special file: ${full}`);
     }
   };
   await visit(directory);
@@ -184,9 +194,20 @@ export async function materializeSkillPack(input: {
     catch (error) { throw new Error(`Invalid skill projection manifest: ${(error as Error).message}`); }
   }
   const byName = new Map(previous.skills.map(skill => [skill.name, skill]));
+  const graphNames = new Set(input.graph.skills.map(skill => skill.name));
+  const removed = previous.skills.map(skill => skill.name).filter(name => !graphNames.has(name))
+    .sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   const mounted: SkillPackGraphSkill[] = [], updated: SkillPackGraphSkill[] = [], unchanged: SkillPackGraphSkill[] = [];
   const changed: SkillPackGraphSkill[] = [];
-  // Validate ALL destinations and sources before the first staging directory or link is created.
+  const changedNames = new Set<string>();
+  // Validate ALL destinations, sources and removal targets before the first staging directory or link is created.
+  for (const name of removed) {
+    assertName(name);
+    const destination = join(target, name);
+    await assertSafePath(target, destination);
+    const info = await optionalLstat(destination);
+    if (info && !info.isDirectory()) throw new Error(`Removed skill path must be a real directory: ${destination}`);
+  }
   for (const skill of input.graph.skills) {
     assertName(skill.name);
     await assertSafePath(target, join(target, skill.name));
@@ -202,17 +223,18 @@ export async function materializeSkillPack(input: {
       complete = true;
     }
     if (old?.revision === skill.revision && old.kind === skill.kind && complete) unchanged.push(skill);
-    else { changed.push(skill); (old ? updated : mounted).push(skill); }
+    else { changed.push(skill); changedNames.add(skill.name); (old ? updated : mounted).push(skill); }
   }
   let manifestBytes: string | undefined;
-  if (changed.length) {
+  if (changed.length || removed.length) {
     const timestamp = input.now ?? new Date().toISOString();
-    const skills = [...byName.values()];
-    for (const skill of changed) {
-      const entry = { name: skill.name, kind: skill.kind, revision: skill.revision, updatedAt: timestamp };
-      const index = skills.findIndex(item => item.name === skill.name);
-      if (index < 0) skills.push(entry); else skills[index] = entry;
-    }
+    // Rebuild exclusively from the new graph: removed manifest entries can never survive this write.
+    const skills = input.graph.skills.map(skill => {
+      const old = byName.get(skill.name);
+      return changedNames.has(skill.name)
+        ? { name: skill.name, kind: skill.kind, revision: skill.revision, updatedAt: timestamp }
+        : old!;
+    });
     skills.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     manifestBytes = `${JSON.stringify({ schemaVersion: 1, skills }, null, 2)}\n`;
     if (Buffer.byteLength(manifestBytes, 'utf8') > MANIFEST_LIMIT) throw new Error(`Skill projection manifest must not exceed ${MANIFEST_LIMIT} bytes`);
@@ -231,13 +253,13 @@ export async function materializeSkillPack(input: {
     }
   }
   for (const skill of changed) {
-    const destination = join(target, skill.name), staging = join(target, `.sync-${randomUUID()}`);
-    const backup = join(target, `.sync-backup-${randomUUID()}`);
+    const destination = join(target, skill.name), staging = join(cwd, '.agents', `.skill-pack-staging-${randomUUID()}`);
+    const backup = join(cwd, '.agents', `.skill-pack-backup-${randomUUID()}`);
     let movedOld = false, installed = false;
     try {
       await cp(skill.directory, staging, { recursive: true, dereference: false, errorOnExist: true, force: false });
       if (await treeRevision(staging) !== skill.revision) throw new Error(`Skill changed while copying: ${skill.name}`);
-      await assertSafePath(target, staging);
+      await assertSafePath(cwd, staging);
       if (await optionalLstat(destination)) { await rename(destination, backup); movedOld = true; }
       await rename(staging, destination); installed = true;
       if (movedOld) await rm(backup, { recursive: true, force: true });
@@ -247,27 +269,30 @@ export async function materializeSkillPack(input: {
       throw error;
     } finally { await rm(staging, { recursive: true, force: true }); }
   }
+  for (const name of removed) await rm(join(target, name), { recursive: true, force: true });
   await linkClaudeSkills(cwd, input.graph.skills.map(skill => skill.name));
   if (manifestBytes !== undefined) {
     const temporary = join(target, `.manifest-${randomUUID()}.tmp`);
     try { await writeFile(temporary, manifestBytes, { flag: 'wx' }); await rename(temporary, manifestPath); }
     finally { await rm(temporary, { force: true }); }
   }
-  return { mounted, updated, unchanged, mountedSkills: Object.fromEntries(input.graph.skills.map(skill => [skill.name, { kind: skill.kind, revision: skill.revision }])) };
+  return { mounted, updated, unchanged, removed, mountedSkills: Object.fromEntries(input.graph.skills.map(skill => [skill.name, { kind: skill.kind, revision: skill.revision }])) };
 }
 
 /** Compact dispatch pointer head; an unchanged delta is exactly the empty string (zero token overhead). */
 export function formatSkillPointerHeader(input: {
-  mode: 'initial' | 'delta'; skills: SkillPackGraphSkill[]; mountedSkills?: Record<string, MountedSkill>;
+  mode: 'initial' | 'delta'; skills: SkillPackGraphSkill[]; mountedSkills?: Record<string, MountedSkill>; removed?: readonly string[];
 }): string {
-  if (!input.skills.length) return '';
+  const removed = [...(input.removed ?? [])].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
   const selected = input.mode === 'initial' ? input.skills : input.skills.filter(skill => {
     const old = input.mountedSkills?.[skill.name];
     return !old || old.revision !== skill.revision || old.kind !== skill.kind;
   });
-  if (!selected.length) return '';
+  if (!selected.length && !removed.length) return '';
   const title = input.mode === 'initial' ? 'Mounted Skills' : 'Updated Skills';
-  return `[${title}]\n${selected.map(skill => `- ${skill.name} (${skill.kind}, rev=${skill.revision.slice(0, 12)}): ${SKILLS_DIRECTORY}/${skill.name}/SKILL.md`).join('\n')}\n`;
+  const lines = selected.map(skill => `- ${skill.name} (${skill.kind}, rev=${skill.revision.slice(0, 12)}): ${SKILLS_DIRECTORY}/${skill.name}/SKILL.md`);
+  if (input.mode === 'delta') lines.push(...removed.map(name => `- ${name} (removed)`));
+  return `[${title}]\n${lines.join('\n')}\n`;
 }
 
 function safeAcceptanceRef(cwd: string, ref: string): string {

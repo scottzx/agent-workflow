@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -96,6 +96,7 @@ test('materializeSkillPack incrementally updates .manifest.json and maintains th
   assert.deepEqual(first.mounted.map(skill => skill.name), ['alpha']);
   assert.deepEqual(first.updated, []);
   assert.deepEqual(first.unchanged, []);
+  assert.deepEqual(first.removed, []);
 
   const manifestPath = join(cwd, '.agents', 'skills', '.manifest.json');
   const firstManifest = await readFile(manifestPath, 'utf8');
@@ -107,6 +108,7 @@ test('materializeSkillPack incrementally updates .manifest.json and maintains th
   assert.deepEqual(unchanged.mounted, []);
   assert.deepEqual(unchanged.updated, []);
   assert.deepEqual(unchanged.unchanged.map(skill => skill.name), ['alpha']);
+  assert.deepEqual(unchanged.removed, []);
   assert.equal(await readFile(manifestPath, 'utf8'), firstManifest, 'unchanged retry must not rewrite the manifest');
 
   await writeFile(join(source, 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: alpha description\n---\n\n# Alpha v2\n');
@@ -138,6 +140,55 @@ test('formatSkillPointerHeader emits initial pointers and a changed-only delta',
   assert.match(delta, /^\[Updated Skills\]/);
   assert.match(delta, /beta/);
   assert.doesNotMatch(delta, /alpha/);
+
+  const removedOnly = formatSkillPointerHeader({ mode: 'delta', skills: [], removed: ['zeta', 'beta'] });
+  assert.equal(removedOnly, '[Updated Skills]\n- beta (removed)\n- zeta (removed)\n');
+  assert.equal(formatSkillPointerHeader({ mode: 'delta', skills: [], removed: [] }), '');
+});
+
+test('materializeSkillPack removes stale manifest skills and rejects unsafe removal targets before writing', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'skill-pack-remove-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'worktree'), source = join(root, 'source');
+  await mkdir(join(cwd, '.git'), { recursive: true });
+  await makeSkill(source, 'alpha');
+  await makeSkill(source, 'beta');
+  const both = await resolveSkillPackGraph({ skillNames: ['alpha', 'beta'], sourceRoots: [source] });
+  await materializeSkillPack({ cwd, graph: both, requireGitAnchor: true });
+  const manifestPath = join(cwd, '.agents', 'skills', '.manifest.json');
+  const before = await readFile(manifestPath, 'utf8');
+
+  await rm(join(cwd, '.agents', 'skills', 'beta'), { recursive: true });
+  const outside = join(root, 'outside');
+  await mkdir(outside);
+  await writeFile(join(outside, 'keep'), 'keep');
+  await symlink(outside, join(cwd, '.agents', 'skills', 'beta'), 'dir');
+  const onlyAlpha = await resolveSkillPackGraph({ skillNames: ['alpha'], sourceRoots: [source] });
+  await assert.rejects(materializeSkillPack({ cwd, graph: onlyAlpha, requireGitAnchor: true }), /Symlink is not allowed/);
+  assert.equal(await readFile(manifestPath, 'utf8'), before);
+  assert.equal(await readFile(join(outside, 'keep'), 'utf8'), 'keep');
+
+  await rm(join(cwd, '.agents', 'skills', 'beta'));
+  const removed = await materializeSkillPack({ cwd, graph: onlyAlpha, requireGitAnchor: true });
+  assert.deepEqual(removed.removed, ['beta']);
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { skills: Array<{ name: string }> };
+  assert.deepEqual(manifest.skills.map(skill => skill.name), ['alpha']);
+  assert.deepEqual((await readdir(join(cwd, '.agents', 'skills'))).sort(), ['.manifest.json', 'alpha']);
+});
+
+test('skill trees fail closed on per-file and aggregate byte limits', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'skill-pack-limits-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'worktree'), source = join(root, 'source');
+  await mkdir(join(cwd, '.git'), { recursive: true });
+  const oversizedFile = await makeSkill(source, 'oversized-file');
+  await writeFile(join(oversizedFile, 'large.bin'), Buffer.alloc(1024 * 1024 + 1));
+  await assert.rejects(resolveSkillPackGraph({ skillNames: ['oversized-file'], sourceRoots: [source] }), /file must not exceed/);
+
+  const oversizedTree = await makeSkill(source, 'oversized-tree');
+  for (let index = 0; index < 9; index++) await writeFile(join(oversizedTree, `${index}.bin`), Buffer.alloc(1024 * 1024));
+  await assert.rejects(resolveSkillPackGraph({ skillNames: ['oversized-tree'], sourceRoots: [source] }), /tree must not exceed/);
+  await assert.rejects(stat(join(cwd, '.agents', 'skills')), /ENOENT/);
 });
 
 class Backend implements A2ABackend {
@@ -168,7 +219,7 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${address.port}`;
 }
 
-async function gatewayFixture(t: TestContext) {
+async function gatewayFixture(t: TestContext, overrides: Partial<A2AGatewayConfig> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'skill-pack-gateway-'));
   const backend = new Backend();
   let host: Awaited<ReturnType<typeof createA2AServer>>;
@@ -182,6 +233,7 @@ async function gatewayFixture(t: TestContext) {
     stateDirectory: join(root, 'client'), port: 0, storageBackend: 'json',
     remotes: { local: { url, token: 'fixture-host-token' } },
     workbench: { reviewerId: 'reviewer', projectRoot: root }, pollIntervalMs: 60_000,
+    ...overrides,
   };
   const gateways = new Set<RemoteAgentGateway>();
   t.after(async () => {
@@ -269,4 +321,163 @@ test('gateway submit/continue hot-updates inherited skills, freezes acceptanceLo
   assert.equal(final.attempts.length, 2);
   assert.equal(f.backend.runs.length, 2);
   assert.equal((await gateway.invoke('execution_list', { originSessionId: 'root' }) as { jobs: unknown[] }).jobs.length, 1);
+});
+
+test('gateway continue uses the initial header when the job had no prior skill mount', async t => {
+  const f = await gatewayFixture(t);
+  const cwd = join(f.root, 'worktree'), source = join(f.root, 'source');
+  await mkdir(join(cwd, '.git'), { recursive: true });
+  await makeSkill(source, 'alpha');
+  const gateway = f.gateway();
+  const first = await gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'without-skills',
+    input: { cwd, prompt: 'initial', agentPreset: 'standard' },
+  }) as any;
+  await until(async () => f.backend.runs.length, count => count === 1);
+  assert.equal(first.mountedSkills, undefined);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'done' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as Promise<any>, item => item.executionStatus === 'completed');
+
+  await gateway.invoke('execution_continue', {
+    originSessionId: 'root', jobId: first.jobId, clientRequestId: 'first-mount',
+    input: { prompt: 'continue', skillPack: { skills: ['alpha'], sourceDirs: [source] } },
+  });
+  await until(async () => f.backend.runs.length, count => count === 2);
+  assert.match(f.backend.runs[1]!.prompt, /^\[Mounted Skills\]/);
+  assert.doesNotMatch(f.backend.runs[1]!.prompt, /\[Updated Skills\]/);
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: 'done' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as Promise<any>, item => item.executionStatus === 'completed');
+});
+
+test('gateway continue removes stale skills from disk, manifest and delta prompt', async t => {
+  const f = await gatewayFixture(t);
+  const cwd = join(f.root, 'worktree'), source = join(f.root, 'source');
+  await mkdir(join(cwd, '.git'), { recursive: true });
+  await makeSkill(source, 'alpha');
+  await makeSkill(source, 'beta');
+  const gateway = f.gateway();
+  const first = await gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'mount-both',
+    input: { cwd, prompt: 'initial', agentPreset: 'standard', skillPack: { skills: ['alpha', 'beta'], sourceDirs: [source] } },
+  }) as any;
+  await until(async () => f.backend.runs.length, count => count === 1);
+  assert.deepEqual(Object.keys(first.mountedSkills), ['alpha', 'beta']);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'first done' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as Promise<any>, item => item.executionStatus === 'completed');
+
+  const second = await gateway.invoke('execution_continue', {
+    originSessionId: 'root', jobId: first.jobId, clientRequestId: 'remove-beta',
+    input: { prompt: 'continue', skillPack: { skills: ['alpha'], sourceDirs: [source] } },
+  }) as any;
+  await until(async () => f.backend.runs.length, count => count === 2);
+  assert.deepEqual(Object.keys(second.mountedSkills), ['alpha']);
+  await assert.rejects(lstat(join(cwd, '.agents', 'skills', 'beta')), /ENOENT/);
+  const manifest = JSON.parse(await readFile(join(cwd, '.agents', 'skills', '.manifest.json'), 'utf8')) as { skills: Array<{ name: string }> };
+  assert.deepEqual(manifest.skills.map(skill => skill.name), ['alpha']);
+  assert.match(f.backend.runs[1]!.prompt, /^\[Updated Skills\]/);
+  assert.match(f.backend.runs[1]!.prompt, /- beta \(removed\)/);
+  assert.doesNotMatch(f.backend.runs[1]!.prompt, /\[Mounted Skills\]/);
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: 'second done' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as Promise<any>, item => item.executionStatus === 'completed');
+});
+
+test('gateway rejects a symlinked cwd outside allowedDirectories before prepare or projection writes', async t => {
+  const f = await gatewayFixture(t);
+  const allowed = join(f.root, 'allowed'), outside = join(f.root, 'outside-worktree');
+  await mkdir(allowed, { recursive: true });
+  await mkdir(join(outside, '.git'), { recursive: true });
+  const link = join(allowed, 'link');
+  await symlink(outside, link, 'dir');
+  await makeSkill(outside, 'alpha');
+  const gateway = f.gateway();
+  await gateway.invoke('execution_target_create', {
+    targetId: 'restricted', kind: 'resident_agent', name: 'Restricted', connectionId: 'remote:local',
+    binding: { cwd: link, agentPreset: 'standard', roleId: 'reviewer', allowedDirectories: [allowed] },
+  });
+
+  await assert.rejects(gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'restricted', clientRequestId: 'escape',
+    input: { prompt: 'must not run', skillPack: { skills: ['alpha'], sourceDirs: [outside] } },
+  }), /outside allowedDirectories after realpath resolution/);
+  assert.equal(f.backend.prepares.length, 0);
+  assert.equal(f.backend.runs.length, 0);
+  assert.deepEqual((await gateway.invoke('execution_list', { originSessionId: 'root' }) as { jobs: unknown[] }).jobs, []);
+  await assert.rejects(lstat(join(outside, '.agents', 'skills')), /ENOENT/);
+  await assert.rejects(lstat(join(outside, '.claude', 'skills')), /ENOENT/);
+});
+
+test('SQLite restart preserves mountedSkills and the complete acceptanceLock', async t => {
+  const f = await gatewayFixture(t, { storageBackend: 'sqlite' });
+  const cwd = join(f.root, 'worktree'), source = join(f.root, 'source');
+  await mkdir(join(cwd, '.git'), { recursive: true });
+  await makeSkill(source, 'alpha');
+  await writeFile(join(cwd, 'CHECKLIST.md'), '# Checklist\n');
+  const gateway = f.gateway();
+  const first = await gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'sqlite-submit',
+    input: { cwd, prompt: 'initial', agentPreset: 'standard', skillPack: { skills: ['alpha'], sourceDirs: [source] },
+      acceptance: { checklistRef: 'CHECKLIST.md' } },
+  }) as any;
+  await until(async () => f.backend.runs.length, count => count === 1);
+  const mountedSkills = structuredClone(first.mountedSkills), acceptanceLock = structuredClone(first.acceptanceLock);
+  assert.equal(typeof acceptanceLock.lockedAt, 'string');
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'done' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as Promise<any>, item => item.executionStatus === 'completed');
+  await gateway.close();
+
+  const reopened = f.gateway();
+  const restored = await reopened.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as any;
+  assert.deepEqual(restored.mountedSkills, mountedSkills);
+  assert.deepEqual(restored.acceptanceLock, acceptanceLock);
+});
+
+test('idempotent submit replay performs no manifest write and frozen acceptance distinguishes ref conflicts from disk drift', async t => {
+  const f = await gatewayFixture(t);
+  const cwd = join(f.root, 'worktree'), source = join(f.root, 'source');
+  await mkdir(join(cwd, '.git'), { recursive: true });
+  await makeSkill(source, 'alpha');
+  await writeFile(join(cwd, 'CHECKLIST.md'), '# Checklist\n');
+  await writeFile(join(cwd, 'OTHER.md'), '# Other\n');
+  const gateway = f.gateway();
+  const submit = () => gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'replay-submit',
+    input: { cwd, prompt: 'initial', agentPreset: 'standard', skillPack: { skills: ['alpha'], sourceDirs: [source] },
+      acceptance: { checklistRef: 'CHECKLIST.md' } },
+  }) as Promise<any>;
+  const first = await submit();
+  await until(async () => f.backend.runs.length, count => count === 1);
+  const manifestPath = join(cwd, '.agents', 'skills', '.manifest.json');
+  const manifestBytes = await readFile(manifestPath, 'utf8');
+  const oldTime = new Date('2001-01-01T00:00:00.000Z');
+  await utimes(manifestPath, oldTime, oldTime);
+  const mtime = (await stat(manifestPath)).mtimeMs;
+  const replay = await submit();
+  assert.equal(replay.jobId, first.jobId);
+  assert.equal(await readFile(manifestPath, 'utf8'), manifestBytes);
+  assert.equal((await stat(manifestPath)).mtimeMs, mtime);
+  assert.equal(f.backend.runs.length, 1);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'first done' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as Promise<any>, item => item.executionStatus === 'completed');
+
+  const second = await gateway.invoke('execution_continue', {
+    originSessionId: 'root', jobId: first.jobId, clientRequestId: 'same-acceptance',
+    input: { prompt: 'continue', acceptance: { checklistRef: 'CHECKLIST.md' } },
+  }) as any;
+  await until(async () => f.backend.runs.length, count => count === 2);
+  assert.deepEqual(second.acceptanceLock, first.acceptanceLock);
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: 'second done' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as Promise<any>, item => item.executionStatus === 'completed');
+
+  await assert.rejects(gateway.invoke('execution_continue', {
+    originSessionId: 'root', jobId: first.jobId, clientRequestId: 'different-ref',
+    input: { prompt: 'bad', acceptance: { checklistRef: 'OTHER.md' } },
+  }), /input\.acceptance conflicts with the job acceptanceLock/);
+  await writeFile(join(cwd, 'CHECKLIST.md'), '# Changed on disk\n');
+  await assert.rejects(gateway.invoke('execution_continue', {
+    originSessionId: 'root', jobId: first.jobId, clientRequestId: 'changed-file',
+    input: { prompt: 'bad', acceptance: { checklistRef: 'CHECKLIST.md' } },
+  }), /Frozen acceptance file changed on disk since execution_submit/);
+  const final = await gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as any;
+  assert.equal(final.attempts.length, 2);
+  assert.equal(f.backend.runs.length, 2);
 });
