@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { acpTaskService, AcpTaskApiError } from './api';
+import { navigateWorkflow } from './model';
 import { roleRsiNotice } from './rsi-notice';
 import type { AcpAgentCatalog, AcpAgentOption, AcpAgentRow, AcpRoleRsi, AcpTaskSummary } from './types';
 import { EmptyState, ErrorState, language, text } from './ui';
@@ -51,7 +52,16 @@ function rowsOf(catalog: AcpAgentCatalog, phase: 'developing' | 'published'): Ac
 }
 
 /** Developing drafts and published names. A passed review does not publish a draft. */
-export function AgentModule({ refreshKey, onOpenTask }: { refreshKey: number; onOpenTask: (jobId: string) => void }) {
+export function AgentModule({
+    refreshKey,
+    onOpenTask,
+    onOpenWorkflow,
+}: {
+    refreshKey: number;
+    onOpenTask: (jobId: string) => void;
+    /** Opens the workflow module on a recommended workflow; absent when the shell cannot route there. */
+    onOpenWorkflow?: (workflowId: string) => void;
+}) {
     const [reload, setReload] = useState(0);
     const [phase, setPhase] = useState<'developing' | 'published'>('developing');
     const [catalog, setCatalog] = useState<AcpAgentCatalog>(emptyCatalog);
@@ -322,7 +332,7 @@ export function AgentModule({ refreshKey, onOpenTask }: { refreshKey: number; on
                                       ? text('这是已发布的名字。之后再改 ACP 设置，只改开发中的草稿。', 'This is a published name. Later ACP setting edits update the developing draft.')
                                       : text('这是开发草稿。试跑任务会挂在这里。审核通过不会自动上线。', 'This is a developing draft. Trial tasks attach here. A passed review does not publish it.')}
                             </p>
-                            {selected.roleId && <RoleRsi roleId={selected.roleId} showPublishHint={selected.origin === 'draft'} />}
+                            {selected.roleId && <RoleRsi roleId={selected.roleId} showPublishHint={selected.origin === 'draft'} onOpenWorkflow={onOpenWorkflow} />}
                             {selected.counterpartId && (
                                 <button type="button" class="acp-link" onClick={() => {
                                     const other = [...catalog.developing, ...catalog.published].find(row => row.agentId === selected.counterpartId);
@@ -432,7 +442,15 @@ export function AgentModule({ refreshKey, onOpenTask }: { refreshKey: number; on
     );
 }
 
-function RoleRsi({ roleId, showPublishHint }: { roleId: string; showPublishHint: boolean }) {
+function RoleRsi({
+    roleId,
+    showPublishHint,
+    onOpenWorkflow,
+}: {
+    roleId: string;
+    showPublishHint: boolean;
+    onOpenWorkflow?: (workflowId: string) => void;
+}) {
     const [rsi, setRsi] = useState<AcpRoleRsi | null>(null);
     const [failure, setFailure] = useState<{ status?: number; code?: string } | null>(null);
     const [attempt, setAttempt] = useState(0);
@@ -474,10 +492,18 @@ function RoleRsi({ roleId, showPublishHint }: { roleId: string; showPublishHint:
                     </p>
                     {rsi.defaultWorkflowId && (
                         <p class="acp-muted">
-                            {text(
-                                `推荐工作流：${rsi.defaultWorkflowId}（.1agents/workflows/${rsi.defaultWorkflowId}.json）`,
-                                `Recommended workflow: ${rsi.defaultWorkflowId} (.1agents/workflows/${rsi.defaultWorkflowId}.json)`,
-                            )}
+                            {text('推荐工作流：', 'Recommended workflow: ')}
+                            <button
+                                type="button"
+                                class="acp-link"
+                                title={`.1agents/workflows/${rsi.defaultWorkflowId}.json`}
+                                onClick={() => {
+                                    if (onOpenWorkflow) onOpenWorkflow(rsi.defaultWorkflowId!);
+                                    else navigateWorkflow(rsi.defaultWorkflowId!);
+                                }}
+                            >
+                                {rsi.defaultWorkflowId}
+                            </button>
                         </p>
                     )}
                     {checklist?.items?.length ? (

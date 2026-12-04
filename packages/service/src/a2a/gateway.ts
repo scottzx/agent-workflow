@@ -229,8 +229,11 @@ const sessionMessageSendSchema = z.object({
   /** Optional L0 `MessageCorrelation` tags carried to the DSH host envelope; unknown keys are rejected. */
   correlation: messageCorrelationSchema.optional(),
 }).strict();
-const workflowListSchema = z.object({ originSessionId: string.optional(), projectRoot: string.optional() }).strict();
-const workflowGetSchema = z.object({ originSessionId: string.optional(), projectRoot: string.optional(), workflowId: string }).strict();
+// `projectRoot` is an explicit scope, so an empty string must be refused rather than silently
+// degrading to the gateway's multi-root discovery (see `workflowRoots`'s isolated branch).
+const workflowProjectRoot = z.string().trim().min(1).optional();
+const workflowListSchema = z.object({ originSessionId: string.optional(), projectRoot: workflowProjectRoot }).strict();
+const workflowGetSchema = z.object({ originSessionId: string.optional(), projectRoot: workflowProjectRoot, workflowId: string }).strict();
 /** Promote needs only the evidence line: the workflow bytes are read from disk and anchored by digest. */
 const workflowPromoteSchema = z.object({ evidence: z.string().trim().max(2000).optional() }).strict();
 /** Rollback moves the formal pointer to a stored snapshot; the reason is mandatory audit text. */
@@ -379,9 +382,9 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
   execution_list: { description: '按来源范围、目标与状态分页列出统一任务。', parameters: z.toJSONSchema(executionListSchema) },
   execution_events: { description: '读取本来源范围内持久任务事件，不派单。', parameters: z.toJSONSchema(executionEventsSchema) },
-  workflow_list: { description: '列出一等资产工作流（.1agents/workflows/<workflowId>.json）：摘要、关键控制节点统计、版本生命周期状态与关联任务数。只读，不派单、不改文件。', parameters: z.toJSONSchema(workflowListSchema),
+  workflow_list: { description: '列出一等资产工作流（.1agents/workflows/<workflowId>.json）：摘要、关键控制节点统计、版本生命周期状态与关联任务数。只读，不派单、不改文件。可选 projectRoot 是精确的项目根作用域（必须是非空字符串）：只扫描 `<projectRoot>/.1agents/workflows`，不向上遍历祖先目录，也不混入网关自己的多根发现；省略时才做默认多根发现。空串或纯空白会被拒绝（400）。', parameters: z.toJSONSchema(workflowListSchema),
     returns: { type: 'object', additionalProperties: true, properties: {}, description: 'workflows / errors / roots' } },
-  workflow_get: { description: '按 workflowId 读取单个一等工作流的完整定义、摘要、版本历史与关联的近期任务。只读；不存在返回 404。', parameters: z.toJSONSchema(workflowGetSchema),
+  workflow_get: { description: '按 workflowId 读取单个一等工作流的完整定义、摘要、版本历史与关联的近期任务。只读；不存在返回 404。可选 projectRoot 与 workflow_list 同口径：非空字符串表示精确项目根作用域，只在 `<projectRoot>/.1agents/workflows` 内查找、不向上遍历祖先目录；传了但该根下没有这个 workflowId 时返回 404。', parameters: z.toJSONSchema(workflowGetSchema),
     returns: { type: 'object', additionalProperties: true, properties: {}, description: 'workflow / relatedJobs' } },
   step_decide: { description: '多步任务：对处于 awaiting_approval 的步骤做人工裁决（approve 批准并推进 / request_changes 退修并局部打回 / cancel 中止）。RPC 不可自称 person：人必须在工作台页面（decideWorkbenchStep）裁决；教练经 /invoke 只能以 coach 身份记录。持久决策返回前落盘。', parameters: z.toJSONSchema(stepDecideSchema), returns: STEP_RETURNS.step_decide },
   step_recover: { description: '多步任务：对 blocked 步骤做三种恢复动作之一（retry 原会话重试 / reset_session 仅重置断连的那条伴生会话 / takeover_pass 人工接管放行）。RPC 不可自称 person；人经工作台页面（recoverWorkbenchStep）执行。', parameters: z.toJSONSchema(stepRecoverSchema, { io: 'input' }), returns: STEP_RETURNS.step_recover },
@@ -3351,7 +3354,7 @@ export class RemoteAgentGateway {
     }
     if (method === 'workflow_get') {
       const parsed = workflowGetSchema.parse(params);
-      return this.workbenchWorkflow(parsed.workflowId, [parsed.projectRoot]);
+      return this.workbenchWorkflow(parsed.workflowId, [parsed.projectRoot], { isolated: parsed.projectRoot !== undefined });
     }
     if (method === 'case_open') {
       const { notifySessions, ...input } = caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict().parse(params);
@@ -3983,6 +3986,9 @@ export class RemoteAgentGateway {
    */
   private workflowRoots(extra: (string | undefined)[] = [], options: { isolated?: boolean } = {}): string[] {
     const explicit = extra.filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+    // An isolated read with nothing to isolate is a scope that matches nothing, never "the whole machine".
+    // The schemas already refuse an empty `projectRoot`; this is the second gate for every other caller.
+    if (options.isolated && explicit.length === 0) return [];
     // An explicit projectRoot is a scope, not a hint: the caller asked for THAT project's workflows only,
     // so the gateway's own discovery (other repos, the process cwd) must not leak into the answer.
     if (options.isolated && explicit.length > 0) {
@@ -4017,8 +4023,8 @@ export class RemoteAgentGateway {
     };
   }
   /** One first-class workflow: full definition, lifecycle history and its most recent jobs. Read-only. */
-  async workbenchWorkflow(workflowId: string, seeds: (string | undefined)[] = []) {
-    const roots = this.workflowRoots(seeds);
+  async workbenchWorkflow(workflowId: string, seeds: (string | undefined)[] = [], options: { isolated?: boolean } = {}) {
+    const roots = this.workflowRoots(seeds, options);
     const record = await readWorkflow(roots, workflowId, this.workflowVersions);
     const jobs = this.workflowJobs(workflowId);
     return { workflow: { ...record, jobCount: jobs.length }, relatedJobs: jobs.slice(0, 20).map(job => RemoteAgentGateway.workflowJobView(job)) };

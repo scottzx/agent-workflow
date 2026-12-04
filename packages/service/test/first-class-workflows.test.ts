@@ -311,6 +311,17 @@ test('workflow_list / workflow_get and the workbench HTTP routes return one cons
   assert.ok(unscoped.roots.length > 1, 'without projectRoot the default multi-root discovery stays in effect');
   assert.ok(unscoped.workflows.some(item => item.workflowId === 'demo'));
 
+  // S1: `workflow_get` scopes exactly like `workflow_list`. A projectRoot that does not hold the id
+  // answers 404 even though the gateway's own discovery could still find it — and an empty string is
+  // refused instead of silently widening to the multi-root answer.
+  await assert.rejects(f.gateway.invoke('workflow_get', { workflowId: 'demo', projectRoot: otherRoot }), /not found/);
+  const scopedGet = await f.gateway.invoke('workflow_get', { workflowId: 'other', projectRoot: otherRoot }) as { workflow: { workflowId: string; digest: string } };
+  assert.equal(scopedGet.workflow.workflowId, 'other');
+  assert.equal(scopedGet.workflow.digest, (await readWorkflow([otherRoot], 'other')).digest);
+  await assert.rejects(f.gateway.invoke('workflow_get', { workflowId: 'demo', projectRoot: '' }));
+  await assert.rejects(f.gateway.invoke('workflow_get', { workflowId: 'demo', projectRoot: '   ' }));
+  await assert.rejects(f.gateway.invoke('workflow_list', { projectRoot: '' }));
+
   // Unknown ids answer 404 and traversal is a 400, never a bare 500.
   assert.equal((await f.request('/workbench/workflows/ghost')).status, 404);
   assert.equal((await f.request('/workbench/workflows/..%2Fescape')).status, 400);
@@ -406,9 +417,12 @@ test('a tampered version snapshot is refused instead of being rolled back onto',
   const reopened = WorkflowVersionStore.forStateDirectory(state);
   await assert.rejects(
     reopened.rollbackFormal('demo', { targetDigest: source.record.digest, decidedBy: { kind: 'person', id: 'local-owner', via: 'page' }, reason: 'tamper test' }),
-    (error: unknown) => error instanceof WorkflowError && error.status === 409 && /does not match its digest/.test(error.message),
+    (error: unknown) => error instanceof WorkflowError && error.status === 409
+      && /does not match its digest/.test(error.message)
+      && error.message.includes(join('workflow-versions.json'))
+      && /repair or restore the version store file before retrying/.test(error.message),
   );
-  await assert.rejects(reopened.read('demo'), /does not match its digest/);
+  await assert.rejects(reopened.read('demo'), /workflow-versions\.json/);
 });
 
 test('discoverWorkflowRoots deduplicates the ancestors that hold .1agents/workflows', async t => {
@@ -418,4 +432,110 @@ test('discoverWorkflowRoots deduplicates the ancestors that hold .1agents/workfl
   await mkdir(nested, { recursive: true });
   const roots = discoverWorkflowRoots([nested, root]);
   assert.deepEqual(roots, [await realpath(root)]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 7. The workbench page's own route chain: cookie session, list/detail reads, person-only writes.
+// ---------------------------------------------------------------------------------------------
+
+test('the workbench page reads workflows and promotes/rolls back through its own cookie session', async t => {
+  const root = await projectWithWorkflows(['demo']);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const f = await httpFixture(t, root);
+  const first = await readWorkflow([root], 'demo');
+  const api = `${f.base}/workbench/ui/api`;
+  const pageFetch = (path: string, init: RequestInit = {}, cookie?: string) => fetch(`${api}${path}`, {
+    ...init,
+    headers: {
+      Origin: f.base,
+      'Sec-Fetch-Site': 'same-origin',
+      ...(cookie ? { Cookie: cookie } : {}),
+      ...(init.headers ?? {}),
+    },
+  });
+  const pagePost = (body: unknown, cookie?: string): RequestInit => ({
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+    body: JSON.stringify(body),
+  });
+
+  // Before login the page API answers 401, and an agent-shaped caller never reaches it at all.
+  const anonymous = await pageFetch('/workflows');
+  assert.equal(anonymous.status, 401);
+  assert.equal((await anonymous.json() as { error: string }).error, 'login_required');
+  const agent = await fetch(`${api}/workflows`, { headers: { 'x-oneagents-origin': 'cli' } });
+  assert.equal(agent.status, 403);
+  assert.equal((await agent.json() as { error: string }).error, 'browser_action_required');
+
+  // The page logs in with the workbench token and keeps its own HTTP-only cookie.
+  const login = await pageFetch('/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: TOKEN }) });
+  assert.equal(login.status, 200);
+  const cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]!;
+  assert.match(cookie, /^acp_workbench=.+/);
+
+  // Reads are the same projection the RPC returns.
+  const listed = await pageFetch('/workflows', {}, cookie);
+  assert.equal(listed.status, 200);
+  // The page reads the same multi-root answer the RPC does: the fixture workflow is there with the
+  // digest `readWorkflow` computed, and no file failed to parse.
+  const listBody = await listed.json() as { workflows: { workflowId: string; digest: string; summary: { totalSteps: number } }[]; errors: unknown[] };
+  const demoRow = listBody.workflows.find(item => item.workflowId === 'demo');
+  assert.ok(demoRow, 'the fixture workflow is listed');
+  assert.equal(demoRow!.digest, first.digest);
+  assert.equal(demoRow!.summary.totalSteps, 3);
+  assert.deepEqual(listBody.errors, []);
+
+  const gotResponse = await pageFetch('/workflows/demo', {}, cookie);
+  assert.equal(gotResponse.status, 200);
+  const got = await gotResponse.json() as { workflow: { digest: string; lifecycle: { currentLifecycle: string } }; relatedJobs: unknown[] };
+  assert.equal(got.workflow.digest, first.digest);
+  assert.equal(got.workflow.lifecycle.currentLifecycle, 'trial');
+  assert.deepEqual(got.relatedJobs, []);
+  assert.equal((await pageFetch('/workflows/ghost', {}, cookie)).status, 404);
+
+  // Promote: the gateway records the page as the person (`via: 'page'`), not as a relayed request.
+  const promoted = await pageFetch('/workflows/demo/versions/promote', pagePost({ evidence: 'page release' }, cookie));
+  assert.equal(promoted.status, 200);
+  const promotedBody = await promoted.json() as {
+    workflow: { digest: string; lifecycle: { currentLifecycle: string; formalDigest: string | null; versions: { lifecycle: string; createdBy: { kind: string; via?: string }; evidence?: string }[] } };
+  };
+  assert.equal(promotedBody.workflow.lifecycle.currentLifecycle, 'formal');
+  assert.equal(promotedBody.workflow.lifecycle.formalDigest, first.digest);
+  const formalEntry = promotedBody.workflow.lifecycle.versions.find(item => item.lifecycle === 'formal');
+  assert.equal(formalEntry?.createdBy.kind, 'person');
+  assert.equal(formalEntry?.createdBy.via, 'page');
+  assert.equal(formalEntry?.evidence, 'page release');
+
+  // A changed file becomes a new trial; promoting it again keeps both formal snapshots.
+  const second = workflowBody('demo');
+  second.version = '1.1.0';
+  second.steps[0]!.title = 'Draft v2';
+  await writeFile(join(root, '.1agents', 'workflows', 'demo.json'), JSON.stringify(second, null, 2));
+  const secondDigest = (await readWorkflow([root], 'demo')).digest;
+  const secondPromote = await pageFetch('/workflows/demo/versions/promote', pagePost({}, cookie));
+  assert.equal(secondPromote.status, 200);
+
+  // Rollback through the page moves the pointer back; the disk bytes are untouched.
+  const rolled = await pageFetch('/workflows/demo/versions/rollback', pagePost({ targetDigest: first.digest, reason: 'page regression' }, cookie));
+  assert.equal(rolled.status, 200);
+  const rolledBody = await rolled.json() as { workflow: { digest: string; lifecycle: { formalDigest: string | null; versions: { digest: string; lifecycle: string }[] } } };
+  assert.equal(rolledBody.workflow.lifecycle.formalDigest, first.digest);
+  assert.equal(rolledBody.workflow.digest, secondDigest, 'rollback only moves the formal pointer');
+  assert.deepEqual(rolledBody.workflow.lifecycle.versions.filter(item => item.lifecycle === 'formal').map(item => item.digest), [first.digest, secondDigest]);
+
+  // Version decisions without a page session are refused: no cookie, a cross-site Origin, and the bearer API.
+  const noCookie = await pageFetch('/workflows/demo/versions/promote', pagePost({}));
+  assert.equal(noCookie.status, 401);
+  const crossSite = await pageFetch('/workflows/demo/versions/promote', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example', Cookie: cookie },
+    body: JSON.stringify({}),
+  });
+  assert.equal(crossSite.status, 403);
+  assert.equal((await crossSite.json() as { error: string }).error, 'browser_action_required');
+  const bearerPromote = await f.request('/workbench/workflows/demo/versions/promote', post({ evidence: 'bearer' }));
+  assert.equal(bearerPromote.status, 403);
+  assert.equal((await bearerPromote.json() as { error: string }).error, 'page_action_required');
+  const bearerRollback = await f.request('/workbench/workflows/demo/versions/rollback', post({ targetDigest: first.digest, reason: 'bearer' }));
+  assert.equal(bearerRollback.status, 403);
 });

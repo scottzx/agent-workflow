@@ -372,6 +372,8 @@ tbody tr:last-child td { border-bottom: 0; }
 
 .acp-agent-note { margin: 0 0 12px; color: var(--text-secondary); }
 .acp-agent-layout { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: 16px; margin-top: 12px; }
+/* Declared here, before the mobile breakpoint: the single-column override below must win by order. */
+.acp-workflow-layout { display: grid; grid-template-columns: minmax(240px, 330px) minmax(0, 1fr); gap: 16px; margin-top: 12px; }
 .acp-agent-list {
   display: grid;
   gap: 0;
@@ -421,7 +423,7 @@ tbody tr:last-child td { border-bottom: 0; }
 
 @media (max-width: 768px) {
   .acp-workbench { padding: 16px; }
-  .has-detail .acp-workbench-body, .acp-agent-layout { grid-template-columns: minmax(0, 1fr); }
+  .has-detail .acp-workbench-body, .acp-agent-layout, .acp-workflow-layout { grid-template-columns: minmax(0, 1fr); }
   .has-detail .acp-workbench-table { display: none; }
 }
 .acp-status-tool_blocked { background: var(--danger-bg); color: var(--danger); }
@@ -439,22 +441,30 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-workbench:not(.is-full-detail) { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
 .acp-workbench:not(.is-full-detail) > * { flex-shrink: 0; }
 .acp-workbench:not(.is-full-detail) > .acp-approvals,
-.acp-workbench:not(.is-full-detail) > .acp-agent-module { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.acp-workbench:not(.is-full-detail) > .acp-agent-module,
+.acp-workbench:not(.is-full-detail) > .acp-workflow-module { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .acp-workbench:not(.is-full-detail) > .acp-approvals > *,
-.acp-workbench:not(.is-full-detail) > .acp-agent-module > * { flex-shrink: 0; }
+.acp-workbench:not(.is-full-detail) > .acp-agent-module > *,
+.acp-workbench:not(.is-full-detail) > .acp-workflow-module > * { flex-shrink: 0; }
 .acp-workbench:not(.is-full-detail) .acp-workbench-body,
 .acp-workbench:not(.is-full-detail) .acp-approvals-split,
-.acp-workbench:not(.is-full-detail) .acp-agent-layout { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
-.acp-workbench:not(.is-full-detail) .acp-agent-layout { margin-top: 0; }
+.acp-workbench:not(.is-full-detail) .acp-agent-layout,
+.acp-workbench:not(.is-full-detail) .acp-workflow-layout { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
+.acp-workbench:not(.is-full-detail) .acp-agent-layout,
+.acp-workbench:not(.is-full-detail) .acp-workflow-layout { margin-top: 0; }
 .acp-workbench:not(.is-full-detail) .acp-workbench-table,
 .acp-workbench:not(.is-full-detail) .acp-detail,
 .acp-workbench:not(.is-full-detail) .acp-approval-queue,
 .acp-workbench:not(.is-full-detail) .acp-approval-detail,
 .acp-workbench:not(.is-full-detail) .acp-agent-list,
-.acp-workbench:not(.is-full-detail) .acp-agent-detail { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
-.acp-workbench:not(.is-full-detail) .acp-agent-detail { grid-column: 2; }
+.acp-workbench:not(.is-full-detail) .acp-agent-detail,
+.acp-workbench:not(.is-full-detail) .acp-workflow-list,
+.acp-workbench:not(.is-full-detail) .acp-workflow-detail { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+.acp-workbench:not(.is-full-detail) .acp-agent-detail,
+.acp-workbench:not(.is-full-detail) .acp-workflow-detail { grid-column: 2; }
 .acp-workbench:not(.is-full-detail) .acp-approval-queue,
-.acp-workbench:not(.is-full-detail) .acp-agent-list { overflow-x: hidden; }
+.acp-workbench:not(.is-full-detail) .acp-agent-list,
+.acp-workbench:not(.is-full-detail) .acp-workflow-list { overflow-x: hidden; }
 /* Agent markdown sits on the section's text edge. The file-preview CSS is appended after this file, so the
    doubled class is what wins over its .fp-md padding and margins rather than source order. */
 .fp-md.acp-md { padding: 0; }
@@ -1064,22 +1074,30 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-approval-detail-head h2 { font-size: 16px; }
   .acp-agent-layout:not(.is-showing-detail) .acp-agent-detail { display: none; }
   .acp-agent-layout.is-showing-detail .acp-agent-list { display: none; }
+  .acp-workflow-layout:not(.is-showing-detail) .acp-workflow-detail { display: none; }
+  .acp-workflow-layout.is-showing-detail .acp-workflow-list { display: none; }
   .acp-sticky-actions { bottom: calc(64px + env(safe-area-inset-bottom)); }
   .acp-workbench:not(.is-full-detail) { height: auto; display: block; overflow: visible; }
   .acp-workbench:not(.is-full-detail) > .acp-approvals,
-  .acp-workbench:not(.is-full-detail) > .acp-agent-module { display: block; flex: none; }
+  .acp-workbench:not(.is-full-detail) > .acp-agent-module,
+  .acp-workbench:not(.is-full-detail) > .acp-workflow-module { display: block; flex: none; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-body,
   .acp-workbench:not(.is-full-detail) .acp-approvals-split,
-  .acp-workbench:not(.is-full-detail) .acp-agent-layout { flex: none; grid-template-rows: auto; align-items: start; }
-  .acp-workbench:not(.is-full-detail) .acp-agent-layout { margin-top: 12px; }
+  .acp-workbench:not(.is-full-detail) .acp-agent-layout,
+  .acp-workbench:not(.is-full-detail) .acp-workflow-layout { flex: none; grid-template-rows: auto; align-items: start; }
+  .acp-workbench:not(.is-full-detail) .acp-agent-layout,
+  .acp-workbench:not(.is-full-detail) .acp-workflow-layout { margin-top: 12px; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-table,
   .acp-workbench:not(.is-full-detail) .acp-detail,
   .acp-workbench:not(.is-full-detail) .acp-approval-detail,
-  .acp-workbench:not(.is-full-detail) .acp-agent-detail { overflow-y: visible; overscroll-behavior: auto; max-height: none; }
-  .acp-workbench:not(.is-full-detail) .acp-agent-detail { grid-column: auto; }
+  .acp-workbench:not(.is-full-detail) .acp-agent-detail,
+  .acp-workbench:not(.is-full-detail) .acp-workflow-detail { overflow-y: visible; overscroll-behavior: auto; max-height: none; }
+  .acp-workbench:not(.is-full-detail) .acp-agent-detail,
+  .acp-workbench:not(.is-full-detail) .acp-workflow-detail { grid-column: auto; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-table { overflow-x: visible; }
   .acp-workbench:not(.is-full-detail) .acp-approval-queue,
-  .acp-workbench:not(.is-full-detail) .acp-agent-list { overflow: hidden; overscroll-behavior: auto; }
+  .acp-workbench:not(.is-full-detail) .acp-agent-list,
+  .acp-workbench:not(.is-full-detail) .acp-workflow-list { overflow: hidden; overscroll-behavior: auto; }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -1090,4 +1108,121 @@ tbody tr:last-child td { border-bottom: 0; }
     background-size: 400% 100%;
   }
   .acp-sticky-actions, .acp-backbar, .acp-module-switch { background: var(--bg-card); }
+}
+
+/* ---- Workflows: its own top-level module. List on the left, one workflow's definition and version ledger on the right. ---- */
+.acp-workflow-list {
+  display: grid;
+  gap: 0;
+  align-content: start;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+}
+.acp-workflow-search { display: grid; gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--divider); font-size: 12px; color: var(--text-muted); }
+.acp-workflow-search input, .acp-workflow-promote input, .acp-workflow-rollback input {
+  padding: 6px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-control);
+  background: var(--bg-panel);
+  color: var(--text-main);
+  font: inherit;
+}
+.acp-workflow-warnings { display: grid; gap: 6px; padding: 10px 12px; background: var(--warning-bg); color: var(--warning); border-bottom: 1px solid var(--border-color); }
+.acp-workflow-warnings ul { margin: 0; padding-left: 16px; display: grid; gap: 4px; }
+.acp-workflow-warnings li { display: grid; gap: 2px; }
+.acp-workflow-warnings small { color: var(--text-secondary); overflow-wrap: anywhere; }
+.acp-workflow-row {
+  display: grid;
+  gap: 3px;
+  padding: 11px 14px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--text-main);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.acp-workflow-row + .acp-workflow-row { border-top: 1px solid var(--divider); }
+.acp-workflow-row:hover { background: var(--bg-panel); }
+.acp-workflow-row.is-selected { background: var(--accent-bg); box-shadow: inset 3px 0 0 var(--accent); }
+.acp-workflow-row small { color: var(--text-muted); }
+.acp-workflow-row-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.acp-workflow-row-meta { overflow-wrap: anywhere; }
+.acp-workflow-row-digest { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; }
+.acp-workflow-stage {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+}
+.acp-workflow-stage.is-formal { background: var(--success-bg); color: var(--success); }
+.acp-workflow-stage.is-trial { background: var(--warning-bg); color: var(--warning); }
+.acp-workflow-detail {
+  min-width: 0;
+  padding: 18px 20px;
+  display: grid;
+  gap: 12px;
+  align-content: start;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-1);
+}
+.acp-workflow-detail:empty { display: none; }
+.acp-workflow-detail > p { margin: 0; }
+.acp-workflow-detail-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.acp-workflow-detail-head h3 { margin: 0; font-size: 18px; }
+.acp-workflow-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px 16px; margin: 0; }
+.acp-workflow-facts div { display: grid; gap: 2px; min-width: 0; }
+.acp-workflow-facts dt { font-size: 12px; color: var(--text-muted); }
+.acp-workflow-facts dd { margin: 0; overflow-wrap: anywhere; }
+.acp-workflow-facts code { font-family: var(--font-mono); font-size: 12px; }
+.acp-workflow-diverged { padding: 8px 12px; border-radius: var(--radius-control); background: var(--warning-bg); color: var(--warning); }
+.acp-workflow-blueprint, .acp-workflow-related, .acp-workflow-version-panel { display: grid; gap: 8px; }
+.acp-workflow-blueprint h4, .acp-workflow-related h4, .acp-workflow-version-panel h4 { margin: 0; }
+.acp-workflow-version-panel h5 { margin: 6px 0 0; font-size: 13px; color: var(--text-secondary); }
+.acp-workflow-blueprint-summary { margin: 0; color: var(--text-secondary); }
+.acp-workflow-sessions, .acp-workflow-steps, .acp-workflow-versions, .acp-workflow-rollbacks, .acp-workflow-jobs { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.acp-workflow-session { display: grid; gap: 2px; padding: 8px 12px; border: 1px solid var(--border-color); border-radius: var(--radius-control); background: var(--bg-panel); }
+.acp-workflow-session small { color: var(--text-muted); overflow-wrap: anywhere; }
+.acp-workflow-step { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border-color); border-left: 3px solid var(--accent); border-radius: var(--radius-control); background: var(--bg-card); }
+.acp-workflow-step.is-human-gate { border-left-color: var(--warning); }
+.acp-workflow-step.is-auto-pass { border-left-color: var(--success); }
+.acp-workflow-step header { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.acp-workflow-step header strong { flex: 1 1 160px; }
+.acp-workflow-step code { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+.acp-workflow-step-index { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 11px; }
+.acp-workflow-step-kind { font-size: 11px; color: var(--text-secondary); }
+.acp-workflow-step-facts { display: grid; gap: 3px; margin: 0; }
+.acp-workflow-step-facts div { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px; font-size: 12px; }
+.acp-workflow-step-facts dt { color: var(--text-muted); }
+.acp-workflow-step-facts dd { margin: 0; overflow-wrap: anywhere; }
+.acp-workflow-promote { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border-color); border-radius: var(--radius-control); background: var(--bg-panel); }
+.acp-workflow-promote label { display: grid; gap: 4px; font-size: 12px; color: var(--text-muted); }
+.acp-workflow-versions, .acp-workflow-rollbacks { gap: 6px; }
+.acp-workflow-version { display: grid; gap: 3px; padding: 8px 10px; border: 1px solid var(--border-color); border-radius: var(--radius-control); }
+.acp-workflow-version-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.acp-workflow-version-head strong { font-family: var(--font-mono); font-size: 12px; }
+.acp-workflow-version-head code { font-family: var(--font-mono); font-size: 12px; color: var(--text-muted); }
+.acp-workflow-version-mark { font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--accent-bg); color: var(--accent); }
+.acp-workflow-rollback { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--border-color); border-radius: var(--radius-control); }
+.acp-workflow-rollback form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.acp-workflow-rollback input { flex: 1 1 200px; }
+.acp-workflow-job { display: grid; grid-template-columns: minmax(0, 1fr) repeat(4, max-content); gap: 4px 12px; align-items: center; padding: 8px 10px; border: 1px solid var(--border-color); border-radius: var(--radius-control); }
+.acp-workflow-job > small { color: var(--text-muted); }
+.acp-workflow-job-digest { font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary); display: inline-flex; gap: 6px; align-items: center; }
+.acp-workflow-job-historic { font-family: inherit; font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--warning-bg); color: var(--warning); }
+
+@media (max-width: 768px) {
+  .acp-workflow-detail { padding: 8px 12px 16px; }
+  .acp-workflow-job { grid-template-columns: minmax(0, 1fr); }
+  .acp-workflow-job > * { overflow-wrap: anywhere; }
 }

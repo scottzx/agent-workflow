@@ -127,17 +127,43 @@ test('the workbench entry is code-split and only hashed chunks are immutable', a
   assert.match(cssText, /\.acp-workbench-views button[^}]*flex: 0 0 auto/);
   assert.match(cssText, /\.acp-workbench-views button[^}]*white-space: nowrap/);
   assert.match(cssText, /\.acp-header-actions[^}]*flex: 0 0 auto/);
-  // All four desktop split-pane tabs (approvals, cases, tasks, agents) lock to viewport height with independent pane scrolling.
+  // All five desktop split-pane tabs (approvals, cases, tasks, workflows, agents) lock to viewport height
+  // with independent pane scrolling. Each module is checked in its own selector so the rule can grow.
   assert.match(cssText, /\.acp-workbench:not\(\.is-full-detail\)\s*\{[^}]*height:\s*100dvh;[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*overflow:\s*hidden;/);
-  assert.match(cssText, /\.acp-workbench:not\(\.is-full-detail\)\s*>\s*\.acp-approvals,\s*\.acp-workbench:not\(\.is-full-detail\)\s*>\s*\.acp-agent-module\s*\{[^}]*flex:\s*1;[^}]*min-height:\s*0;[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/);
-  assert.match(cssText, /\.acp-workbench:not\(\.is-full-detail\)\s+\.acp-workbench-body,\s*\.acp-workbench:not\(\.is-full-detail\)\s+\.acp-approvals-split,\s*\.acp-workbench:not\(\.is-full-detail\)\s+\.acp-agent-layout\s*\{[^}]*flex:\s*1;[^}]*min-height:\s*0;[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\);/);
-  for (const pane of ['.acp-workbench-table', '.acp-detail', '.acp-approval-queue', '.acp-approval-detail', '.acp-agent-list', '.acp-agent-detail']) {
+  for (const modulePane of ['.acp-approvals', '.acp-agent-module', '.acp-workflow-module']) {
+    assert.match(cssText, new RegExp(`\\.acp-workbench:not\\(\\.is-full-detail\\)\\s*>\\s*\\${modulePane}[^{]*\\{[^}]*flex:\\s*1;[^}]*min-height:\\s*0;[^}]*display:\\s*flex;[^}]*flex-direction:\\s*column;`));
+  }
+  for (const layout of ['.acp-workbench-body', '.acp-approvals-split', '.acp-agent-layout', '.acp-workflow-layout']) {
+    assert.match(cssText, new RegExp(`\\.acp-workbench:not\\(\\.is-full-detail\\)\\s+\\${layout}[^{]*\\{[^}]*flex:\\s*1;[^}]*min-height:\\s*0;[^}]*grid-template-rows:\\s*minmax\\(0,\\s*1fr\\);`));
+  }
+  // Cascade regression (PR #101 CR M1): the workflow module's desktop two-column rule must be
+  // declared BEFORE the `@media (max-width: 768px)` single-column override. Equal specificity means
+  // source order decides, so a later base rule would silently keep two columns on a phone.
+  const workflowColumnRules = [...cssText.matchAll(/\.acp-workflow-layout[^{}]*\{[^}]*\}/g)]
+    .filter(match => (match[0] ?? '').includes('grid-template-columns'));
+  assert.equal(workflowColumnRules.length, 2, 'only the desktop rule and the mobile override set columns');
+  assert.match(workflowColumnRules[0]![0], /grid-template-columns:\s*minmax\(240px,\s*330px\)\s*minmax\(0,\s*1fr\)/);
+  assert.match(workflowColumnRules[1]![0], /grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  const firstMobileBreakpoint = cssText.indexOf('@media (max-width: 768px)');
+  assert.ok(firstMobileBreakpoint > 0, 'the mobile breakpoint must exist');
+  assert.ok(workflowColumnRules[0]!.index! < firstMobileBreakpoint, 'the desktop rule must precede the mobile breakpoint');
+  assert.ok(workflowColumnRules[1]!.index! > firstMobileBreakpoint, 'the single-column override must sit inside a mobile breakpoint');
+  for (const pane of ['.acp-workbench-table', '.acp-detail', '.acp-approval-queue', '.acp-approval-detail', '.acp-agent-list', '.acp-agent-detail', '.acp-workflow-list', '.acp-workflow-detail']) {
     assert.match(cssText, new RegExp(`\\.acp-workbench:not\\(\\.is-full-detail\\)\\s+\\${pane}[^{]*\\{[^}]*min-height:\\s*0;[^}]*overflow-y:\\s*auto;[^}]*overscroll-behavior:\\s*contain;`));
   }
-  // Keeping agent detail pinned to column 2 prevents empty-list hiding from squeezing the detail pane into the narrow list track on desktop, while mobile resets it to auto.
-  assert.match(cssText, /\.acp-workbench:not\(\.is-full-detail\)\s+\.acp-agent-detail\s*\{[^}]*grid-column:\s*2;/);
+  // Keeping the detail pane pinned to column 2 prevents empty-list hiding from squeezing it into the
+  // narrow list track on desktop, while mobile resets it to auto.
+  for (const detail of ['.acp-agent-detail', '.acp-workflow-detail']) {
+    assert.match(cssText, new RegExp(`\\.acp-workbench:not\\(\\.is-full-detail\\)\\s+\\${detail}[^{]*\\{[^}]*grid-column:\\s*2;`));
+  }
   assert.match(cssText, /\.acp-case-panel\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/);
-  assert.match(cssText, /@media \(max-width: 768px\)\s*\{[\s\S]*\.acp-workbench:not\(\.is-full-detail\)\s*\{[^}]*height:\s*auto;[^}]*display:\s*block;[^}]*overflow:\s*visible;[\s\S]*\.acp-workbench:not\(\.is-full-detail\)\s+\.acp-agent-detail\s*\{[^}]*grid-column:\s*auto;/);
+  assert.match(cssText, /@media \(max-width: 768px\)\s*\{[\s\S]*\.acp-workbench:not\(\.is-full-detail\)\s*\{[^}]*height:\s*auto;[^}]*display:\s*block;[^}]*overflow:\s*visible;/);
+  for (const detail of ['.acp-agent-detail', '.acp-workflow-detail']) {
+    assert.match(cssText, new RegExp(`@media \\(max-width: 768px\\)\\s*\\{[\\s\\S]*\\.acp-workbench:not\\(\\.is-full-detail\\)\\s+\\${detail}[^{]*\\{[^}]*grid-column:\\s*auto;`));
+  }
+  // The workflow module keeps its master-detail switch on a phone: list and detail never share the screen.
+  assert.match(cssText, /\.acp-workflow-layout:not\(\.is-showing-detail\)\s+\.acp-workflow-detail\s*\{\s*display:\s*none;/);
+  assert.match(cssText, /\.acp-workflow-layout\.is-showing-detail\s+\.acp-workflow-list\s*\{\s*display:\s*none;/);
   const session = await fetch(`${base}/workbench/ui/api/session`);
   assert.equal(session.headers.get('cache-control'), 'no-store');
 
