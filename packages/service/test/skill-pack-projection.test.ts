@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -146,6 +146,23 @@ test('formatSkillPointerHeader emits initial pointers and a changed-only delta',
   assert.equal(formatSkillPointerHeader({ mode: 'delta', skills: [], removed: [] }), '');
 });
 
+async function projectionSnapshot(cwd: string): Promise<Record<string, unknown>> {
+  const snapshot: Record<string, unknown> = {};
+  const visit = async (directory: string): Promise<void> => {
+    for (const name of (await readdir(directory)).sort()) {
+      const file = join(directory, name), info = await lstat(file);
+      const key = file.slice(cwd.length + 1);
+      snapshot[key] = info.isSymbolicLink() ? { link: await readlink(file) }
+        : info.isDirectory() ? { directory: true }
+          : { bytes: await readFile(file).then(bytes => bytes.toString('base64')) };
+      if (info.isDirectory() && !info.isSymbolicLink()) await visit(file);
+    }
+  };
+  await visit(join(cwd, '.agents', 'skills'));
+  await visit(join(cwd, '.claude', 'skills'));
+  return snapshot;
+}
+
 test('materializeSkillPack removes stale manifest skills and rejects unsafe removal targets before writing', async t => {
   const root = await mkdtemp(join(tmpdir(), 'skill-pack-remove-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -174,6 +191,51 @@ test('materializeSkillPack removes stale manifest skills and rejects unsafe remo
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { skills: Array<{ name: string }> };
   assert.deepEqual(manifest.skills.map(skill => skill.name), ['alpha']);
   assert.deepEqual((await readdir(join(cwd, '.agents', 'skills'))).sort(), ['.manifest.json', 'alpha']);
+});
+
+test('materializeSkillPack removes stale Claude links from a real directory and rejects foreign removal entries without writes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'skill-pack-claude-remove-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'worktree'), source = join(root, 'source');
+  await mkdir(join(cwd, '.git'), { recursive: true });
+  await makeSkill(source, 'alpha');
+  await makeSkill(source, 'beta');
+  const both = await resolveSkillPackGraph({ skillNames: ['alpha', 'beta'], sourceRoots: [source] });
+  await materializeSkillPack({ cwd, graph: both, requireGitAnchor: true });
+  const target = join(cwd, '.agents', 'skills'), claude = join(cwd, '.claude', 'skills');
+  await rm(claude, { recursive: true });
+  await mkdir(claude, { recursive: true });
+  for (const name of ['alpha', 'beta']) await symlink(`../../.agents/skills/${name}`, join(claude, name), 'dir');
+
+  const onlyAlpha = await resolveSkillPackGraph({ skillNames: ['alpha'], sourceRoots: [source] });
+  const removed = await materializeSkillPack({ cwd, graph: onlyAlpha, requireGitAnchor: true });
+  assert.deepEqual(removed.removed, ['beta']);
+  await assert.rejects(lstat(join(target, 'beta')), /ENOENT/);
+  await assert.rejects(lstat(join(claude, 'beta')), /ENOENT/);
+  assert.equal(await realpath(join(claude, 'alpha')), await realpath(join(target, 'alpha')));
+  const manifest = JSON.parse(await readFile(join(target, '.manifest.json'), 'utf8')) as { skills: Array<{ name: string }> };
+  assert.deepEqual(manifest.skills.map(skill => skill.name), ['alpha']);
+
+  // Recreate the valid state, then prove a foreign file, directory or link cannot be deleted even partially.
+  await materializeSkillPack({ cwd, graph: both, requireGitAnchor: true });
+  const betaLink = join(claude, 'beta');
+  const outside = join(root, 'outside-beta');
+  await mkdir(outside);
+  await writeFile(join(outside, 'keep'), 'keep');
+  const foreign: Array<{ create: () => Promise<void>; error: RegExp }> = [
+    { create: () => rm(betaLink).then(() => writeFile(betaLink, 'foreign')), error: /Removed Claude skill path must be a symlink/ },
+    { create: () => rm(betaLink).then(() => mkdir(betaLink)), error: /Removed Claude skill path must be a symlink/ },
+    { create: () => rm(betaLink).then(() => symlink(outside, betaLink, 'dir')), error: /Unsafe Claude skill link/ },
+  ];
+  for (const entry of foreign) {
+    await entry.create();
+    const before = await projectionSnapshot(cwd);
+    await assert.rejects(materializeSkillPack({ cwd, graph: onlyAlpha, requireGitAnchor: true }), entry.error);
+    assert.deepEqual(await projectionSnapshot(cwd), before, 'rejected removal must leave the whole projection byte-identical');
+    assert.equal(await readFile(join(outside, 'keep'), 'utf8'), 'keep');
+    await rm(betaLink, { recursive: true });
+    await symlink('../../.agents/skills/beta', betaLink, 'dir');
+  }
 });
 
 test('skill trees fail closed on per-file and aggregate byte limits', async t => {
@@ -404,6 +466,40 @@ test('gateway rejects a symlinked cwd outside allowedDirectories before prepare 
   assert.deepEqual((await gateway.invoke('execution_list', { originSessionId: 'root' }) as { jobs: unknown[] }).jobs, []);
   await assert.rejects(lstat(join(outside, '.agents', 'skills')), /ENOENT/);
   await assert.rejects(lstat(join(outside, '.claude', 'skills')), /ENOENT/);
+});
+
+test('gateway request preflight.allowedDirectories blocks a symlinked cwd before prepare or projection writes', async t => {
+  const f = await gatewayFixture(t);
+  const allowed = join(f.root, 'request-allowed'), outside = join(f.root, 'request-outside');
+  await mkdir(allowed, { recursive: true });
+  await mkdir(join(outside, '.git'), { recursive: true });
+  const link = join(allowed, 'link');
+  await symlink(outside, link, 'dir');
+  await makeSkill(outside, 'alpha');
+  const gateway = f.gateway();
+  await gateway.invoke('execution_target_create', {
+    targetId: 'request-scoped', kind: 'agent_host', name: 'Request scoped host', connectionId: 'remote:local', binding: {},
+  });
+
+  await assert.rejects(gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'request-scoped', clientRequestId: 'request-escape',
+    input: { cwd: link, prompt: 'must not run', preflight: { allowedDirectories: [allowed] },
+      skillPack: { skills: ['alpha'], sourceDirs: [outside] } },
+  }), /outside allowedDirectories after realpath resolution/);
+  assert.equal(f.backend.prepares.length, 0);
+  assert.equal(f.backend.runs.length, 0);
+  assert.deepEqual((await gateway.invoke('execution_list', { originSessionId: 'root' }) as { jobs: unknown[] }).jobs, []);
+  await assert.rejects(lstat(join(outside, '.agents', 'skills')), /ENOENT/);
+  await assert.rejects(lstat(join(outside, '.claude', 'skills')), /ENOENT/);
+
+  await assert.rejects(gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'request-scoped', clientRequestId: 'missing-root',
+    input: { cwd: outside, prompt: 'must not run', preflight: { allowedDirectories: [join(f.root, 'missing')] },
+      skillPack: { skills: ['alpha'], sourceDirs: [outside] } },
+  }), /Allowed root must already exist and be a directory:/);
+  assert.equal(f.backend.prepares.length, 0);
+  assert.deepEqual((await gateway.invoke('execution_list', { originSessionId: 'root' }) as { jobs: unknown[] }).jobs, []);
+  await assert.rejects(lstat(join(outside, '.agents', 'skills')), /ENOENT/);
 });
 
 test('SQLite restart preserves mountedSkills and the complete acceptanceLock', async t => {

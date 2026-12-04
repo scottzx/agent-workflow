@@ -3,8 +3,8 @@
  * DSH skill discovery still depends exclusively on the unchanged `SKILL.md` frontmatter contract.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { CLAUDE_SKILLS_DIRECTORY, linkClaudeSkills, SKILLS_DIRECTORY } from './skills.js';
 import { validateSkillFrontmatter } from './worktree-projection.js';
@@ -72,6 +72,20 @@ async function assertClaudeSkillsPath(cwd: string, target: string): Promise<bool
   if (!info.isDirectory()) throw new Error(`${CLAUDE_SKILLS_DIRECTORY} must be a directory or a symlink to ${SKILLS_DIRECTORY}`);
   await assertSafePath(cwd, claude);
   return false;
+}
+
+/** A real Claude skills directory only exposes links owned by this exact projection target. */
+async function assertOwnedClaudeSkillLink(claude: string, target: string, name: string): Promise<void> {
+  const link = join(claude, name), expected = resolve(target, name);
+  const info = await optionalLstat(link);
+  if (!info) return;
+  if (!info.isSymbolicLink()) throw new Error(`Removed Claude skill path must be a symlink: ${link}`);
+  const linked = resolve(dirname(link), await readlink(link));
+  if (linked !== expected || !inside(target, linked)) throw new Error(`Unsafe Claude skill link: ${link}`);
+  if (await optionalLstat(expected)) {
+    const actual = await realpath(link);
+    if (!inside(target, actual) || actual !== await realpath(expected)) throw new Error(`Unsafe Claude skill link: ${link}`);
+  }
 }
 
 /** Reject links in every existing path segment, including the final component, within root. */
@@ -185,7 +199,8 @@ export async function materializeSkillPack(input: {
   const cwd = await realpath(resolve(input.cwd));
   if (input.requireGitAnchor && !await optionalLstat(join(cwd, '.git'))) throw new Error(`Missing .git anchor in ${cwd}`);
   const target = join(cwd, SKILLS_DIRECTORY), claude = join(cwd, CLAUDE_SKILLS_DIRECTORY);
-  await assertSafePath(cwd, target); await assertClaudeSkillsPath(cwd, target);
+  await assertSafePath(cwd, target);
+  const claudeIsLink = await assertClaudeSkillsPath(cwd, target);
   const manifestPath = join(target, MANIFEST_FILE);
   let previous: z.output<typeof projectionManifestSchema> = { schemaVersion: 1, skills: [] };
   if (await optionalLstat(manifestPath)) {
@@ -200,6 +215,7 @@ export async function materializeSkillPack(input: {
   const mounted: SkillPackGraphSkill[] = [], updated: SkillPackGraphSkill[] = [], unchanged: SkillPackGraphSkill[] = [];
   const changed: SkillPackGraphSkill[] = [];
   const changedNames = new Set<string>();
+  const claudeRemovals: string[] = [];
   // Validate ALL destinations, sources and removal targets before the first staging directory or link is created.
   for (const name of removed) {
     assertName(name);
@@ -207,6 +223,11 @@ export async function materializeSkillPack(input: {
     await assertSafePath(target, destination);
     const info = await optionalLstat(destination);
     if (info && !info.isDirectory()) throw new Error(`Removed skill path must be a real directory: ${destination}`);
+    if (!claudeIsLink && await optionalLstat(claude)) {
+      const link = join(claude, name);
+      await assertOwnedClaudeSkillLink(claude, target, name);
+      if (await optionalLstat(link)) claudeRemovals.push(link);
+    }
   }
   for (const skill of input.graph.skills) {
     assertName(skill.name);
@@ -225,6 +246,15 @@ export async function materializeSkillPack(input: {
     if (old?.revision === skill.revision && old.kind === skill.kind && complete) unchanged.push(skill);
     else { changed.push(skill); changedNames.add(skill.name); (old ? updated : mounted).push(skill); }
   }
+  if (!claudeIsLink && await optionalLstat(claude)) {
+    for (const name of [...input.graph.skills.map(skill => skill.name)]) {
+      const link = join(claude, name), info = await optionalLstat(link);
+      if (info?.isSymbolicLink()) {
+        const expected = join(target, name);
+        if (await realpath(link).catch(() => '') !== await realpath(expected).catch(() => '')) throw new Error(`Unsafe Claude skill link: ${name}`);
+      } else if (info) throw new Error(`Claude skill path must be a symlink: ${name}`);
+    }
+  }
   let manifestBytes: string | undefined;
   if (changed.length || removed.length) {
     const timestamp = input.now ?? new Date().toISOString();
@@ -242,16 +272,7 @@ export async function materializeSkillPack(input: {
   await mkdir(target, { recursive: true });
   // Re-check after mkdir: no write through a pre-existing link is permitted.
   await assertSafePath(cwd, target);
-  const claudeIsLink = await assertClaudeSkillsPath(cwd, target);
-  if (!claudeIsLink && await optionalLstat(claude)) {
-    for (const name of [...input.graph.skills.map(skill => skill.name)]) {
-      const link = join(claude, name), info = await optionalLstat(link);
-      if (info?.isSymbolicLink()) {
-        const expected = join(target, name);
-        if (await realpath(link).catch(() => '') !== await realpath(expected).catch(() => '')) throw new Error(`Unsafe Claude skill link: ${name}`);
-      } else if (info) throw new Error(`Claude skill path must be a symlink: ${name}`);
-    }
-  }
+  await assertClaudeSkillsPath(cwd, target);
   for (const skill of changed) {
     const destination = join(target, skill.name), staging = join(cwd, '.agents', `.skill-pack-staging-${randomUUID()}`);
     const backup = join(cwd, '.agents', `.skill-pack-backup-${randomUUID()}`);
@@ -270,6 +291,7 @@ export async function materializeSkillPack(input: {
     } finally { await rm(staging, { recursive: true, force: true }); }
   }
   for (const name of removed) await rm(join(target, name), { recursive: true, force: true });
+  for (const link of claudeRemovals) await rm(link, { force: true });
   await linkClaudeSkills(cwd, input.graph.skills.map(skill => skill.name));
   if (manifestBytes !== undefined) {
     const temporary = join(target, `.manifest-${randomUUID()}.tmp`);

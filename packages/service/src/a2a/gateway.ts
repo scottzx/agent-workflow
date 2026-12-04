@@ -474,8 +474,8 @@ async function admittedCwd(cwd: string, allowedDirectories?: readonly string[]):
   if (!allowedDirectories?.length) return cwdReal;
   const allowedReal: string[] = [];
   for (const directory of allowedDirectories) {
-    const real = await realpath(path.resolve(directory));
-    if (!(await stat(real)).isDirectory()) throw new Error(`Allowed directory must be a directory: ${directory}`);
+    const real = await realpath(path.resolve(directory)).catch(() => { throw new Error(`Allowed root must already exist and be a directory: ${directory}`); });
+    if (!await stat(real).then(info => info.isDirectory()).catch(() => false)) throw new Error(`Allowed root must already exist and be a directory: ${directory}`);
     allowedReal.push(real);
   }
   if (!allowedReal.some(root => isPathInside(root, cwdReal))) {
@@ -1502,8 +1502,11 @@ export class RemoteAgentGateway {
     // Admit the canonical cwd before source roots, acceptance reads, skill materialization or ledger.prepare.
     // targets.ts only performs lexical admission, so a symlink must be resolved here as well. Generic A2A
     // dispatches without a projection contract keep their existing host-preflight path.
+    const requestPreflight = resolved.input.preflight === undefined
+      ? undefined : a2aPreflightRequirementsSchema.parse(resolved.input.preflight);
+    const admittedDirectories = resolved.target.binding.allowedDirectories ?? requestPreflight?.allowedDirectories;
     const projectionCwd = resolved.cwd && (skillPackInput.skillPack !== undefined || acceptanceInput.acceptance !== undefined)
-      ? await admittedCwd(resolved.cwd, resolved.target.binding.allowedDirectories)
+      ? await admittedCwd(resolved.cwd, admittedDirectories)
       : undefined;
     // All source-bound projection checks happen before ledger.prepare. A bad skill graph, unsafe source
     // root, invalid acceptance file or continue acceptance conflict therefore leaves zero orphan attempts.
