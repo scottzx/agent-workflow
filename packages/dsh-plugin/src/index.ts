@@ -48,8 +48,15 @@ export const name = 'oneagents-acp';
 export const inject = ['llm', 'agents', 'approval', 'userQuestions', 'commands', 'sessionProjections', 'webServer', 'sessionController', 'agentPresets', 'sessions', 'sessionPersistence', 'workspaceRegistry', 'tools', 'connection'];
 
 type Stop = () => void | Promise<void>;
+type DshPluginInput = Partial<Config & ServiceOptions> & {
+  a2a?: Omit<DshA2AOptions, 'workbench'> & {
+    workbench?: DshA2AOptions['workbench'] & { defaultHost?: string };
+  };
+  diagnosticsDirectory?: string;
+  prCoachPreset?: boolean;
+};
 
-export async function apply(ctx: Context, input: Partial<Config & ServiceOptions> & { a2a?: DshA2AOptions; diagnosticsDirectory?: string; prCoachPreset?: boolean } = {}): Promise<void> {
+export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<void> {
   registerRowConfigRpc(ctx);
   // One plugin install updates the global acp-service CLI. A failure must not stop DSH.
   try {
@@ -119,7 +126,14 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
     if (bypassApprovalMode !== undefined && bypassApprovalMode !== 'workbench' && bypassApprovalMode !== 'native') {
       throw new Error('a2a.bypassApprovalMode must be "workbench" or "native"');
     }
-    const workbench = a2aEnabled ? await resolveA2AWorkbench(input.a2a?.workbench, input.a2a?.workbenchConfigFile) : undefined;
+    // Conversation tools only need a gateway workbench; they must remain available on hosts that
+    // deliberately disable inbound A2A (for example to avoid competing for the A2A listener port).
+    const workbenchConfig = input.a2a?.workbench as (DshA2AOptions['workbench'] & { defaultHost?: string }) | undefined;
+    const hasWorkbenchConfig = Boolean(workbenchConfig?.url?.trim() || input.a2a?.workbenchConfigFile?.trim());
+    const workbench = hasWorkbenchConfig
+      ? await resolveA2AWorkbench(input.a2a?.workbench, input.a2a?.workbenchConfigFile)
+      : undefined;
+    const defaultHost = workbenchConfig?.defaultHost?.trim() || process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
     const processRequests = workbench ? createWorkbenchProcessClient(workbench) : undefined;
     const adapter = new AcpAdapter(ctx, config, diagnostics, processRequests);
     disposeAdapter = async () => { await adapter.dispose(); };
@@ -150,8 +164,8 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
       timer.unref?.();
       stops.push(() => clearInterval(timer));
     }
-    if (processRequests) track(registerNativeApprovals(ctx, processRequests, { bypassApprovalMode: input.a2a?.bypassApprovalMode }));
-    if (processRequests) track(registerNativeUserQuestions(ctx, processRequests));
+    if (a2aEnabled && processRequests) track(registerNativeApprovals(ctx, processRequests, { bypassApprovalMode: input.a2a?.bypassApprovalMode }));
+    if (a2aEnabled && processRequests) track(registerNativeUserQuestions(ctx, processRequests));
     const nativeSessions = new NativeSessions(ctx, adapter, config);
     disposeNativeSessions = async () => { await nativeSessions.dispose(); };
     ctx.provide('oneagentsAcpSessions', nativeSessions);
@@ -204,30 +218,42 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
     if (input.a2a) {
       a2aHost = {};
       ctx.provide('oneagentsA2aHost', a2aHost);
+    }
+    const webServer = ctx.webServer as typeof ctx.webServer | undefined;
+    if (webServer && typeof webServer.register === 'function') {
       const reviewServer = await ReviewHandBack.open(join(home, 'plugins', '1agents-acp', 'review.secret'), workbench);
       review = reviewServer;
-      const origin = `${(ctx.webServer as { protocol?: string }).protocol ?? 'http:'}//127.0.0.1:${ctx.webServer.port}`;
-      const defaultHost = process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
+      const protocol = (webServer as { protocol?: string }).protocol ?? 'http:';
+      const port = (webServer as { port?: number }).port;
+      const origin = typeof port === 'number' && Number.isSafeInteger(port) && port > 0
+        ? `${protocol}//127.0.0.1:${port}`
+        : 'http://127.0.0.1';
       const runRoleRules = (sessionId: string, args: { roleId: string; phase?: RoleRulesPhaseName }) => readSessionRoleRules({
         sessionId,
         roleId: args.roleId,
         ...(args.phase ? { phase: args.phase } : {}),
         resolveAgent: id => ctx.sessionController.resolveAgent(id as SessionId),
       });
-      track(ctx.webServer.register({ kind: 'exact', path: REVIEW_SUBMIT_PATH, handler: reviewServer.handler }));
-      track(ctx.webServer.register({ kind: 'exact', path: ROLE_RULES_PATH, handler: reviewServer.roleRulesHandler(runRoleRules) }));
-      track(ctx.tools.register(defineTool({
-        name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
-        parameters: { summary: { type: 'string', required: true, description: SUMMARY_DESCRIPTION } },
-        output: { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
-          // defineTool comes from the lazily loaded host module, so it carries no
-          // contextual type for these callbacks. Spell the parameters out.
-          render: (_args: unknown, value: { message: string }) => [{ type: 'text', text: value.message }] },
-        async execute(args: { summary: string }, exec: { agent?: { id: string } }) {
-          if (!exec.agent) throw new Error(`${SUBMIT_TOOL} requires an owning agent session`);
-          return { message: await reviewServer.submit(exec.agent.id, args.summary) };
-        },
-      })));
+      const tools = ctx.tools as { register?: (tool: unknown) => (() => void) } | undefined;
+      const registerTool = (tool: unknown) => {
+        if (typeof tools?.register === 'function') track(tools.register(tool));
+      };
+      track(webServer.register({ kind: 'exact', path: ROLE_RULES_PATH, handler: reviewServer.roleRulesHandler(runRoleRules) }));
+      if (a2aEnabled) {
+        track(webServer.register({ kind: 'exact', path: REVIEW_SUBMIT_PATH, handler: reviewServer.handler }));
+        registerTool(defineTool({
+          name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
+          parameters: { summary: { type: 'string', required: true, description: SUMMARY_DESCRIPTION } },
+          output: { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
+            // defineTool comes from the lazily loaded host module, so it carries no
+            // contextual type for these callbacks. Spell the parameters out.
+            render: (_args: unknown, value: { message: string }) => [{ type: 'text', text: value.message }] },
+          async execute(args: { summary: string }, exec: { agent?: { id: string } }) {
+            if (!exec.agent) throw new Error(`${SUBMIT_TOOL} requires an owning agent session`);
+            return { message: await reviewServer.submit(exec.agent.id, args.summary) };
+          },
+        }));
+      }
       // The stdio callbacks and the in-process HTTP endpoint run the same ticket/handoff/conversation logic; only
       // the workbench exposes them, so they stay undefined otherwise (the tools are still listed, calls report unavailable).
       let runTicket: ((sessionId: string, tool: TicketTool, args: Record<string, unknown>) => Promise<string>) | undefined;
@@ -250,10 +276,16 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
           host: args.host?.trim() || defaultHost,
           sessionId,
         }));
-        for (const tool of ticketTools(gateway, defineTool)) track(ctx.tools.register(tool));
-        for (const tool of handoffTools(gateway, defineTool)) track(ctx.tools.register(tool));
+        if (a2aEnabled) {
+          for (const tool of ticketTools(gateway, defineTool)) registerTool(tool);
+          for (const tool of handoffTools(gateway, defineTool)) registerTool(tool);
+          runTicket = (sessionId, tool, args) => runTicketTool(gateway, sessionId, tool, args as ExecutorTicketArgs, 'mcp');
+          runHandoff = (sessionId, tool, args) => runHandoffTool(gateway, sessionId, tool, args, 'mcp');
+          track(webServer.register({ kind: 'exact', path: TICKET_PATH, handler: reviewServer.ticketHandler(runTicket) }));
+          track(webServer.register({ kind: 'exact', path: HANDOFF_PATH, handler: reviewServer.handoffHandler(runHandoff) }));
+        }
         // Native `standard` DSH sessions get the same identity-anchor tools, bound from `exec.agent.id`.
-        track(ctx.tools.register(defineTool({
+        registerTool(defineTool({
           name: CONVERSATION_SEND_TOOL,
           description: '跨对话留言：把一句话送到另一个会话。发件方身份由当前会话自动锁定，不接受调用方传 fromSessionId。',
           parameters: {
@@ -271,8 +303,8 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
             // The sender is always the owning session; a caller-supplied sender id is never accepted.
             return { message: await runConversationSend!(exec.agent.id, args) };
           },
-        })));
-        track(ctx.tools.register(defineTool({
+        }));
+        registerTool(defineTool({
           name: SESSION_BIND_TOOL,
           description: '一键把当前会话绑定到宿主，以便自动接收 A2A 完成通知与跨会话留言。originSessionId 与 sessionId 均由当前会话自动锁定。',
           parameters: { host: { type: 'string', description: '可选：目标宿主名，省略用默认宿主。' } },
@@ -282,27 +314,27 @@ export async function apply(ctx: Context, input: Partial<Config & ServiceOptions
             if (!exec.agent) throw new Error(`${SESSION_BIND_TOOL} requires an owning agent session`);
             return { message: await runSessionBind!(exec.agent.id, { ...(args.host ? { host: args.host } : {}) }) };
           },
-        })));
-        runTicket = (sessionId, tool, args) => runTicketTool(gateway, sessionId, tool, args as ExecutorTicketArgs, 'mcp');
-        runHandoff = (sessionId, tool, args) => runHandoffTool(gateway, sessionId, tool, args, 'mcp');
-        track(ctx.webServer.register({ kind: 'exact', path: TICKET_PATH, handler: reviewServer.ticketHandler(runTicket) }));
-        track(ctx.webServer.register({ kind: 'exact', path: HANDOFF_PATH, handler: reviewServer.handoffHandler(runHandoff) }));
-        track(ctx.webServer.register({ kind: 'exact', path: CONVERSATION_SEND_PATH, handler: reviewServer.conversationSendHandler(runConversationSend) }));
-        track(ctx.webServer.register({ kind: 'exact', path: SESSION_BIND_PATH, handler: reviewServer.sessionBindHandler(runSessionBind) }));
+        }));
+        track(webServer.register({ kind: 'exact', path: CONVERSATION_SEND_PATH, handler: reviewServer.conversationSendHandler(runConversationSend) }));
+        track(webServer.register({ kind: 'exact', path: SESSION_BIND_PATH, handler: reviewServer.sessionBindHandler(runSessionBind) }));
       }
       // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
-      track(ctx.webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH,
+      track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH,
         handler: reviewServer.mcpHttpHandler({
           origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runSessionBind,
-          hasA2AExecution: id => Boolean(currentA2AExecution(id)),
+          allowSubmit: a2aEnabled,
+          hasA2AExecution: id => a2aEnabled && Boolean(currentA2AExecution(id)),
         }) }));
       const mountedReview = reviewServer;
-      const mountedHost = a2aHost;
       track(mcpRegistry.registerInternal({
         id: CONVERSATION_MCP_SERVER_NAME,
         order: 0,
-        resolve: ({ sessionId, agent, mcpCapabilities }) => (mountedReview.host ? [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities })] : []),
+        resolve: ({ sessionId, agent, mcpCapabilities }) => [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost })],
       }));
+    }
+    if (a2aEnabled && input.a2a && review) {
+      const mountedReview = review;
+      const mountedHost = a2aHost!;
       // bindEffect false: this fiber's single disposer below owns A2A close. A second
       // ctx.effect would race it, because Cordis unloads sibling effects concurrently.
       closeA2A = await mountDshA2A(ctx, input.a2a, join(home, 'plugins', '1agents-acp', 'a2a'), diagnostics, {

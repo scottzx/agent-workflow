@@ -194,10 +194,9 @@ try {
       cwd: root,
       lifecycle: 'new',
     });
-    assert.equal(resolved1.length, 1);
+    assert.deepEqual(resolved1.map(server => server.name), ['oneagents-conversation', 'dreammate-node']);
     assert.equal('type' in resolved1[0], false);
-    assert.equal(resolved1[0].name, 'dreammate-node');
-    assert.deepEqual(resolved1[0].env, [
+    assert.deepEqual(resolved1[1].env, [
       { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
       { name: 'TEST_AGENT', value: 'agy2' },
     ]);
@@ -215,8 +214,7 @@ try {
       cwd: root,
       lifecycle: 'restore',
     });
-    assert.equal(resolvedReload.length, 1);
-    assert.equal(resolvedReload[0].name, 'dreammate-node');
+    assert.deepEqual(resolvedReload.map(server => server.name), ['oneagents-conversation', 'dreammate-node']);
     await host1.disposePlugin();
     assert.equal(disposals, 2);
 
@@ -253,7 +251,7 @@ try {
     assert.deepEqual(resolvedWithA2A.map(server => server.name), ['oneagents-conversation', 'dreammate-node']);
     await host2.disposePlugin();
 
-    console.log(JSON.stringify({ ok: true, scenario, registrations, disposals, withA2A: resolvedWithA2A.map(s => s.name) }));
+    console.log(JSON.stringify({ ok: true, scenario, registrations, disposals, withoutA2A: resolved1.map(server => server.name), withA2A: resolvedWithA2A.map(server => server.name) }));
   } else if (scenario === 'adapter-wire') {
     const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
     await new Promise(resolve => wss.once('listening', resolve));

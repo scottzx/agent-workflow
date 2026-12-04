@@ -286,6 +286,8 @@ export interface ReviewMcpHttpHandlers {
   runSessionBind?: (sessionId: string, args: SessionBindArgs) => Promise<string>;
   /** Whether the session is running an A2A execution task; `false` hides the ticket/handoff tools. */
   hasA2AExecution?: (sessionId: string) => boolean;
+  /** False on hosts with inbound A2A disabled; hides and rejects the A2A-only submit tool. */
+  allowSubmit?: boolean;
 }
 
 async function hostSecret(file: string): Promise<Buffer> {
@@ -341,6 +343,7 @@ export class ReviewHandBack {
     agent?: string;
     transport?: ReviewMcpTransport;
     mcpCapabilities?: { readonly http?: boolean; readonly sse?: boolean };
+    defaultHost?: string;
   } = {}): McpServer {
     const transport = options.transport ?? normalizeTransport(process.env.ONEAGENTS_REVIEW_MCP_TRANSPORT);
     const http = transport === 'http' || (transport === 'auto' && autoUsesHttp(options));
@@ -352,19 +355,21 @@ export class ReviewHandBack {
         ] };
     }
     const node = resolveLightNode();
+    const a2aEnabled = Boolean(this.host);
+    const sessionHost = options.defaultHost?.trim() || process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
     // The caps keep even a fallback process small; ELECTRON_RUN_AS_NODE only matters for the Electron shell.
     return { name: CONVERSATION_MCP_SERVER_NAME, command: node.command,
       args: ['--max-semi-space-size=4', '--max-old-space-size=64', MCP_SCRIPT], env: [
         ...(node.electron ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
-        { name: 'ONEAGENTS_REVIEW_URL', value: new URL(REVIEW_SUBMIT_PATH, origin).href },
-        { name: 'ONEAGENTS_TICKET_URL', value: new URL(TICKET_PATH, origin).href },
-        { name: 'ONEAGENTS_HANDOFF_URL', value: new URL(HANDOFF_PATH, origin).href },
+        ...(a2aEnabled ? [{ name: 'ONEAGENTS_REVIEW_URL', value: new URL(REVIEW_SUBMIT_PATH, origin).href }] : []),
+        ...(a2aEnabled ? [{ name: 'ONEAGENTS_TICKET_URL', value: new URL(TICKET_PATH, origin).href }] : []),
+        ...(a2aEnabled ? [{ name: 'ONEAGENTS_HANDOFF_URL', value: new URL(HANDOFF_PATH, origin).href }] : []),
         { name: 'ONEAGENTS_ROLE_RULES_URL', value: new URL(ROLE_RULES_PATH, origin).href },
         { name: 'ONEAGENTS_CONVERSATION_SEND_URL', value: new URL(CONVERSATION_SEND_PATH, origin).href },
         { name: 'ONEAGENTS_SESSION_BIND_URL', value: new URL(SESSION_BIND_PATH, origin).href },
         { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
         { name: 'ONEAGENTS_REVIEW_TOKEN', value: this.token(sessionId) },
-        { name: 'ONEAGENTS_SESSION_HOST', value: process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local' },
+        { name: 'ONEAGENTS_SESSION_HOST', value: sessionHost },
         { name: 'ONEAGENTS_DSH_ORIGIN', value: origin },
       ] };
   }
@@ -499,7 +504,10 @@ export class ReviewHandBack {
         // appear only while the session is running an A2A execution task. When the host cannot
         // tell (no callback), the full 10-tool catalogue is returned for compatibility.
         const a2aToolsVisible = !handlers.hasA2AExecution || handlers.hasA2AExecution(sessionId) !== false;
-        return send({ tools: a2aToolsVisible ? REVIEW_MCP_TOOLS : CORE_MCP_TOOLS });
+        const coreTools = handlers.allowSubmit === false
+          ? CORE_MCP_TOOLS.filter(tool => tool.name !== SUBMIT_TOOL)
+          : CORE_MCP_TOOLS;
+        return send({ tools: a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools });
       }
       if (method === 'tools/call') {
         const name = params.name;
@@ -541,6 +549,7 @@ export class ReviewHandBack {
     if (name === SUBMIT_TOOL) {
       const summary = (rawArgs as { summary?: unknown } | undefined)?.summary;
       if (typeof summary !== 'string' || !summary.trim()) return failure('summary is required');
+      if (handlers.allowSubmit === false) return failure('A2A is not enabled on this DSH host');
       try { return text(await this.submit(sessionId, summary)); }
       catch (error) { return failure(message(error)); }
     }

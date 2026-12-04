@@ -203,11 +203,12 @@ test('AcpMcpServerRegistry disposers are idempotent, safe across overlapping re-
   assert.deepEqual(await registry.resolveAll({ sessionId: 's', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' }), []);
 });
 
-test('apply(ctx) provides oneagentsAcpMcp without input.a2a, independent of load order, across hot reload, and with A2A', () => {
+test('apply(ctx) provides oneagentsAcpMcp and built-in conversation MCP without input.a2a, independent of load order, across hot reload, and with A2A', () => {
   const report = runIntegration('cordis-lifecycle');
   assert.equal(report.ok, true);
   assert.equal(report.registrations, 2);
   assert.equal(report.disposals, 2);
+  assert.deepEqual(report.withoutA2A, ['oneagents-conversation', 'dreammate-node']);
   assert.deepEqual(report.withA2A, ['oneagents-conversation', 'dreammate-node']);
 });
 
