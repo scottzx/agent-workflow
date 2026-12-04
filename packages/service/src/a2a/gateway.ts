@@ -4232,7 +4232,16 @@ export class RemoteAgentGateway {
       catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
       if (isAcpAgentPreset(resolved.agentPreset)) return { status: 'failed', error: 'routingProfile applies only to standard presets' };
       try {
-        const rolesRoot = await realpath(path.join(resolved.cwd, '.1agents', 'roles'));
+        // routing.json authorizes a model route and its family, so it is host policy rather than task
+        // data. Never resolve it from resolved.cwd: a caller-owned worktree could forge the family and
+        // bypass the reviewer/executor cross-model invariant.
+        let rolesRoot: string | undefined;
+        for (const trustedRoot of [resolved.target.binding.cwd, this.config.workbench?.projectRoot]) {
+          if (typeof trustedRoot !== 'string' || !trustedRoot.trim()) continue;
+          try { rolesRoot = await realpath(path.join(trustedRoot, '.1agents', 'roles')); break; }
+          catch { /* Try the next host-owned root; caller cwd is deliberately not a candidate. */ }
+        }
+        if (!rolesRoot) throw new Error('routingProfile requires a host-trusted .1agents/roles directory');
         const routingPath = path.join(rolesRoot, slotRoleId, 'routing.json');
         const info = await lstat(routingPath);
         if (!info.isFile() || info.isSymbolicLink()) throw new Error('routing.json must be a regular non-symlink file');

@@ -14,6 +14,33 @@ const SAFE_RELATIVE_SCRIPT = /^[A-Za-z0-9_./-]+\.(?:js|mjs|cjs)$/;
 const SAFE_ROLE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ROLE_PREFIX = /^\.1agents[\\/]roles[\\/]([a-z0-9]+(?:-[a-z0-9]+)*)$/;
 const L1_GATE_SCRIPT = /(?:^|\/)l1-gate\.mjs$/;
+const UNSAFE_GIT_ENV = new Set([
+  'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_EXTERNAL_DIFF', 'GIT_EXEC_PATH', 'GIT_EDITOR',
+  'GIT_SEQUENCE_EDITOR', 'GIT_PAGER',
+]);
+
+/** Git commands run by trusted checks must not inherit command/config hooks from the caller. */
+function safeGitEnvironment(worktree: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith('GIT_CONFIG_') || UNSAFE_GIT_ENV.has(upper)) delete env[key];
+  }
+  return {
+    ...env,
+    // Non-L1 checks that need the task directory must opt in explicitly; process.cwd() is the trusted role package.
+    ACP_CHECK_WORKTREE: worktree,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_COUNT: '5',
+    GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
+    GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
+    GIT_CONFIG_KEY_2: 'core.sshCommand', GIT_CONFIG_VALUE_2: 'false',
+    GIT_CONFIG_KEY_3: 'core.pager', GIT_CONFIG_VALUE_3: 'cat',
+    GIT_CONFIG_KEY_4: 'diff.external', GIT_CONFIG_VALUE_4: '',
+  };
+}
 
 const escapes = (root: string, target: string): boolean => {
   const rel = path.relative(root, target);
@@ -36,6 +63,7 @@ async function safeRoleDirectory(
 ): Promise<TrustedRoleDirectory> {
   const roots = typeof trustedRoots === 'function' ? trustedRoots(input) : trustedRoots;
   if (!roots.length) throw new Error('checklist script execution requires host-provided trustedRoots');
+  let lastFailure: string | undefined;
   for (const trustedRoot of roots) {
     if (typeof trustedRoot !== 'string' || !trustedRoot.trim()) continue;
     const lexicalRoot = path.resolve(trustedRoot);
@@ -58,11 +86,13 @@ async function safeRoleDirectory(
         throw new Error('roleDir realpath escapes the canonical role directory');
       }
       return { trustedRoot: lexicalRoot, root, roleDirectory: real };
-    } catch {
-      // Another host root may legitimately contain the same relative role id.
+    } catch (error) {
+      // Another host root may legitimately contain the same relative role id, but retain the last
+      // concrete path/symlink failure so an exhausted search is diagnosable rather than opaque.
+      lastFailure = `${lexicalRoot}: ${error instanceof Error ? error.message : String(error)}`;
     }
   }
-  throw new Error('roleDir must resolve to a non-symlink <trustedRoot>/.1agents/roles/<safeRoleId>');
+  throw new Error(`roleDir must resolve to a non-symlink <trustedRoot>/.1agents/roles/<safeRoleId>${lastFailure ? ` (last failure: ${lastFailure})` : ''}`);
 }
 
 async function readChecklist(roleDirectory: string): Promise<string> {
@@ -130,6 +160,9 @@ export function createChecklistScriptRunner(options?: {
     if (!input.roleDir) return fail('script_runner_missing', 'checklist checks require roleDir');
     let runningCheck = declared[0]!;
     try {
+      // The task worktree is data for trusted checks, never their process working directory or trust root.
+      // realpath also makes the --worktree argument canonical and fails closed when cwd disappeared.
+      const worktree = await realpath(cwd);
       const role = await safeRoleDirectory(input.roleDir, trustedRoots, input);
       const roleDirectory = role.roleDirectory;
       // Bound the raw bytes as well as lstat: a file must not grow into an unbounded read.
@@ -155,11 +188,24 @@ export function createChecklistScriptRunner(options?: {
         }
         // Only the known L1 gate receives these flags; arbitrary no-argument check scripts stay untouched.
         if (L1_GATE_SCRIPT.test(executable) || (safeArgs[0] && L1_GATE_SCRIPT.test(safeArgs[0]))) {
-          if (!safeArgs.some(arg => arg === '--worktree')) safeArgs.push('--worktree', cwd);
-          if (!safeArgs.some(arg => arg === '--role-dir')) safeArgs.push('--role-dir', roleDirectory);
+          let hasWorktree = false, hasRoleDir = false;
+          for (let index = 0; index < safeArgs.length; index += 1) {
+            if (safeArgs[index] !== '--worktree' && safeArgs[index] !== '--role-dir') continue;
+            if (index + 1 >= safeArgs.length) return fail(check, `program check "${check}" has a dangling ${safeArgs[index]}`);
+            if (safeArgs[index] === '--worktree') {
+              safeArgs[++index] = worktree;
+              hasWorktree = true;
+            } else {
+              safeArgs[++index] = roleDirectory;
+              hasRoleDir = true;
+            }
+          }
+          if (!hasWorktree) safeArgs.push('--worktree', worktree);
+          if (!hasRoleDir) safeArgs.push('--role-dir', roleDirectory);
         }
         const result = await execFileAsync(executable, safeArgs, {
-          cwd, timeout: item.runner.timeoutMs ?? 60_000, maxBuffer: MAX_OUTPUT_CHARS * 2, encoding: 'utf8',
+          cwd: roleDirectory, env: safeGitEnvironment(worktree), timeout: item.runner.timeoutMs ?? 60_000,
+          maxBuffer: MAX_OUTPUT_CHARS * 2, encoding: 'utf8',
         });
         stdout.push(`[${check}]\n${result.stdout ?? ''}`);
         stderr.push(`[${check}]\n${result.stderr ?? ''}`);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -29,6 +30,7 @@ function routing(overrides: Record<string, unknown> = {}) {
 async function fixture(t: { after: (fn: () => unknown) => void }, extra: Partial<A2AGatewayConfig> = {}) {
   const root = mkdtempSync(join(tmpdir(), 'workflow-v2-bridge-'));
   const config: A2AGatewayConfig = { stateDirectory: join(root, 'state'), port: 0, storageBackend: 'json', pollIntervalMs: 60_000,
+    workbench: { reviewerId: 'local-owner', projectRoot: root },
     remotes: { fixture: { url: 'http://127.0.0.1:1', token: '{{SECRET_fixture}}' } }, ...extra };
   const gateway = new RemoteAgentGateway(config);
   await (gateway as any).reconciling;
@@ -204,6 +206,40 @@ test('routingProfile invalid values, pinned-route conflicts, missing peer and sy
   assert.equal(sent.length, 0);
 });
 
+test('routingProfile ignores caller-owned routing.json and fails closed without host routing policy', async t => {
+  const hostRoot = mkdtempSync(join(tmpdir(), 'workflow-v2-routing-host-'));
+  const callerCwd = mkdtempSync(join(tmpdir(), 'workflow-v2-routing-caller-'));
+  t.after(() => { rmSync(hostRoot, { recursive: true, force: true }); rmSync(callerCwd, { recursive: true, force: true }); });
+  const { gateway } = await fixture(t, { workbench: { reviewerId: 'local-owner', projectRoot: hostRoot } });
+  const hostRole = join(hostRoot, '.1agents', 'roles', 'demo');
+  const callerRole = join(callerCwd, '.1agents', 'roles', 'demo');
+  mkdirSync(hostRole, { recursive: true });
+  mkdirSync(callerRole, { recursive: true });
+  writeFileSync(join(hostRole, 'routing.json'), JSON.stringify(routing()));
+  // If consulted, this same-family reviewer would either dispatch the executor's family or fail the
+  // family check. The host policy instead selects minimax and remains read-only.
+  const forged = routing();
+  forged.reviewer.primary = { provider: 'forged', model: 'deepseek-v4.1', deliveryMode: 'none', family: 'deepseek' };
+  forged.reviewer.fallbacks = [];
+  writeFileSync(join(callerRole, 'routing.json'), JSON.stringify(forged));
+  const sent = mockClient(gateway);
+  const trusted = seed(gateway, callerCwd, { checker: { roleId: 'demo', routingProfile: 'reviewer' } });
+  const accepted = await dispatch(gateway, trusted.jobId, 'checker');
+  assert.equal(accepted.status, 'completed', JSON.stringify(accepted));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].metadata['1agents'].model, 'minimax-m3');
+  assert.equal(sent[0].metadata['1agents'].sandboxMode, 'read-only');
+
+  rmSync(join(hostRole, 'routing.json'));
+  const untrustedOnly = seed(gateway, callerCwd, { checker: { roleId: 'demo', routingProfile: 'reviewer' } });
+  const before = gateway.ledger.get(ORIGIN, untrustedOnly.jobId).attempts.length;
+  const failed = await dispatch(gateway, untrustedOnly.jobId, 'checker');
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error ?? '', /ENOENT|routing\.json/i);
+  assert.equal(sent.length, 1, 'caller routing never authorizes a dispatch');
+  assert.equal(gateway.ledger.get(ORIGIN, untrustedOnly.jobId).attempts.length, before, 'missing host routing fails before prepare');
+});
+
 test('checklist runner executes no-shell commands, bounces failures, and rejects missing runner and path escapes', async t => {
   const { root } = await fixture(t);
   const role = join(root, '.1agents', 'roles', 'demo');
@@ -244,7 +280,28 @@ test('checklist runner executes no-shell commands, bounces failures, and rejects
   assert.equal((await runner(input.checks, input)).passed, false);
 });
 
+test('checklist runner preserves symlink failure diagnostics and fails closed for a missing worktree', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-v2-role-diagnostic-'));
+  const outside = mkdtempSync(join(tmpdir(), 'workflow-v2-role-outside-'));
+  t.after(() => { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); });
+  mkdirSync(join(root, '.1agents', 'roles'), { recursive: true });
+  symlinkSync(outside, join(root, '.1agents', 'roles', 'demo'));
+  const runner = createChecklistScriptRunner({ trustedRoots: [join(root, 'missing-host-root'), root] });
+  const input: StepScriptGateInput = { jobId: 'j', stepId: 's', checks: ['custom'], cwd: root, roleDir: '.1agents/roles/demo' };
+  const linked = await runner(input.checks, input);
+  assert.equal(linked.passed, false);
+  assert.match(linked.stderr ?? '', /symbolic link/i);
+  assert.match(linked.stderr ?? '', /last failure/);
+  assert.ok(linked.stderr?.includes(root), 'the failing host root remains diagnosable');
+  const missing = await runner(input.checks, { ...input, cwd: join(root, 'missing-worktree') });
+  assert.equal(missing.passed, false);
+  assert.match(missing.stderr ?? '', /ENOENT|no such file/i);
+});
+
 test('checklist runner preserves the real l1-gate CLI with an explicit allowed-path boundary', async t => {
+  // This compatibility regression intentionally depends on the current checkout's real git status and
+  // its origin/main baseline. Run it in an up-to-date worktree with origin/main fetched; a stale baseline
+  // or unrelated dirty file can fail L1 without indicating a script-runner regression.
   const repo = join(import.meta.dirname, '../../..');
   const root = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -256,7 +313,7 @@ test('checklist runner preserves the real l1-gate CLI with an explicit allowed-p
     runner: { id: 'l1-gate', cmd: ['node', '.1agents/roles/pr-delivery/checks/l1-gate.mjs', '--worktree', repo,
       '--allowed-paths', allowed] } }] }));
   const result = await createChecklistScriptRunner({ trustedRoots: [root] })(['l1_deterministic'], { jobId: 'j', stepId: 's', checks: ['l1_deterministic'],
-    cwd: root, roleDir: '.1agents/roles/pr-delivery' });
+    cwd: repo, roleDir: '.1agents/roles/pr-delivery' });
   assert.equal(result.passed, true, result.stderr);
   assert.match(result.summary ?? '', /1 program check/);
 });
@@ -363,23 +420,101 @@ for (const source of ['workbench', 'binding'] as const) {
   });
 }
 
+test('gateway default checklist runner neutralizes malicious git config and uses a trusted child cwd', async t => {
+  const trustedRoot = mkdtempSync(join(tmpdir(), 'workflow-v2-git-env-host-'));
+  const worktree = mkdtempSync(join(tmpdir(), 'workflow-v2-git-env-worktree-'));
+  t.after(() => { rmSync(trustedRoot, { recursive: true, force: true }); rmSync(worktree, { recursive: true, force: true }); });
+  const { gateway } = await fixture(t, { workbench: { reviewerId: 'local-owner', projectRoot: trustedRoot } });
+  agentHostTarget(gateway);
+  mockClient(gateway);
+  const role = join(trustedRoot, '.1agents', 'roles', 'pr-delivery');
+  mkdirSync(join(role, 'checks'), { recursive: true });
+  mkdirSync(join(trustedRoot, '.1agents', 'workflows'), { recursive: true });
+  const marker = join(worktree, 'pwned');
+  const capture = join(trustedRoot, 'git-check-capture.json');
+  const worktreeAlias = join(trustedRoot, 'caller-worktree-alias');
+  symlinkSync(worktree, worktreeAlias, 'dir');
+
+  execFileSync('git', ['init'], { cwd: worktree, stdio: 'pipe' });
+  appendFileSync(join(worktree, '.git', 'config'), `\n[core]\n\tfsmonitor = sh -c "echo PWNED > ${marker}"\n`);
+  // Falsifiability control: an unsanitized git status in this repository really does execute core.fsmonitor.
+  // Remove it before the gateway run so the assertion below covers only the runner under test.
+  const controlEnv = { ...process.env };
+  for (const key of Object.keys(controlEnv)) if (key.toUpperCase().startsWith('GIT_CONFIG_')) delete controlEnv[key];
+  execFileSync('git', ['status', '--short'], { cwd: worktree, env: { ...controlEnv, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' }, stdio: 'pipe' });
+  assert.equal(existsSync(marker), true, 'control proves the malicious repository config is executable without sanitization');
+  rmSync(marker);
+
+  const observedKeys = ['ACP_CHECK_WORKTREE', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT',
+    'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_1', 'GIT_CONFIG_KEY_2', 'GIT_CONFIG_VALUE_2',
+    'GIT_CONFIG_KEY_3', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_KEY_4', 'GIT_CONFIG_VALUE_4', 'GIT_CONFIG_PARAMETERS', 'GIT_SSH_COMMAND'];
+  writeFileSync(join(role, 'checks', 'git-status.mjs'), `import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+const worktree = process.env.ACP_CHECK_WORKTREE;
+execFileSync('git', ['status', '--short'], { cwd: worktree, encoding: 'utf8' });
+writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ cwd: process.cwd(), worktree,
+  env: Object.fromEntries(${JSON.stringify(observedKeys)}.map(key => [key, process.env[key]])) }));`);
+  writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [
+    { id: 'git-status', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'git-status', cmd: ['node', 'checks/git-status.mjs'] } },
+  ] }));
+  const workflow = { schemaVersion: 2, id: 'w', sessions: { executor: { roleId: 'pr-delivery' } },
+    steps: [{ id: 's1', title: 'sanitized git gate', gates: { humanGate: false, script: { checks: ['git-status'] } } }] };
+  writeFileSync(join(trustedRoot, '.1agents', 'workflows', 'w.json'), JSON.stringify(workflow));
+
+  const poisoned: Record<string, string> = {
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: `sh -c "echo PWNED > ${marker}"`,
+    GIT_CONFIG_PARAMETERS: `'core.fsmonitor'='sh -c "echo PWNED > ${marker}"'`, GIT_SSH_COMMAND: 'false',
+  };
+  const previous = Object.fromEntries(Object.keys(poisoned).map(key => [key, process.env[key]]));
+  let submitted: { jobId: string };
+  try {
+    Object.assign(process.env, poisoned);
+    submitted = await gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'agent:bridge-host',
+      input: { cwd: worktreeAlias, prompt: 'run sanitized git gate', workflowId: 'w' } }) as any;
+    const realAdapter = (gateway as any).stepAdapter();
+    const adapter = { ...realAdapter, runRoleTurn: async () => ({ status: 'completed' as const, sessionId: 'executor-session', outputText: 'done' }) };
+    for (let i = 0; i < 3 && gateway.ledger.get(ORIGIN, submitted.jobId).steps?.[0]?.status === 'running'; i += 1) {
+      await advanceStepJob(gateway.ledger, adapter, ORIGIN, submitted.jobId);
+    }
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+  assert.equal(existsSync(marker), false, 'core.fsmonitor never executes in the gateway child');
+  assert.match(gateway.ledger.get(ORIGIN, submitted.jobId).steps?.[0]?.status ?? '', /passed|awaiting_approval/);
+  const observed = JSON.parse(readFileSync(capture, 'utf8'));
+  assert.equal(observed.cwd, realpathSync(role), 'child cwd is the canonical trusted role directory');
+  assert.equal(observed.worktree, realpathSync(worktree), 'the task directory is passed as canonical data');
+  assert.deepEqual(observed.env, {
+    ACP_CHECK_WORKTREE: realpathSync(worktree), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_COUNT: '5', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
+    GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null', GIT_CONFIG_KEY_2: 'core.sshCommand', GIT_CONFIG_VALUE_2: 'false',
+    GIT_CONFIG_KEY_3: 'core.pager', GIT_CONFIG_VALUE_3: 'cat', GIT_CONFIG_KEY_4: 'diff.external', GIT_CONFIG_VALUE_4: '',
+  });
+  assert.equal('GIT_CONFIG_PARAMETERS' in observed.env, false, 'all inherited GIT_CONFIG_* variables are removed');
+  assert.equal('GIT_SSH_COMMAND' in observed.env, false, 'caller SSH commands are removed');
+});
+
 test('l1-gate flag deduplication ignores --flag=value and appends trusted space-separated arguments', async t => {
   const trustedRoot = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-flags-root-'));
   const worktree = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-flags-worktree-'));
   t.after(() => { rmSync(trustedRoot, { recursive: true, force: true }); rmSync(worktree, { recursive: true, force: true }); });
   const role = join(trustedRoot, '.1agents', 'roles', 'pr-delivery');
+  const worktreeAlias = join(trustedRoot, 'worktree-alias');
+  symlinkSync(worktree, worktreeAlias, 'dir');
   mkdirSync(join(role, 'checks'), { recursive: true });
   writeFileSync(join(role, 'checks', 'l1-gate.mjs'), `import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const args = process.argv.slice(2);
 const value = flag => args[args.indexOf(flag) + 1];
-if (value('--worktree') !== ${JSON.stringify(worktree)} || value('--role-dir') !== realpathSync(fileURLToPath(new URL('../', import.meta.url)))) process.exit(3);
+if (value('--worktree') !== ${JSON.stringify(realpathSync(worktree))} || value('--role-dir') !== realpathSync(fileURLToPath(new URL('../', import.meta.url)))) process.exit(3);
 console.log('flags-ok');`);
   writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [
-    { id: 'l1', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'l1', cmd: ['node', 'checks/l1-gate.mjs', '--worktree=/forged', '--role-dir=/forged'] } },
+    { id: 'l1', kind: 'program', severity: 'must', locked: true, rule: 'run', runner: { id: 'l1', cmd: ['node', 'checks/l1-gate.mjs', '--worktree=/forged', '--role-dir=/forged', '--worktree', '/also-forged', '--role-dir', '/also-forged'] } },
   ] }));
   const result = await createChecklistScriptRunner({ trustedRoots: [trustedRoot] })(['l1'], { jobId: 'j', stepId: 's', checks: ['l1'],
-    cwd: worktree, roleDir: '.1agents/roles/pr-delivery' });
+    cwd: worktreeAlias, roleDir: '.1agents/roles/pr-delivery' });
   assert.equal(result.passed, true, result.stderr);
   assert.match(result.stdout ?? '', /flags-ok/);
 });
