@@ -14,8 +14,9 @@
  */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -149,6 +150,42 @@ test('the workflow reader fails closed on traversal, symlink escape, an id misma
 
   // A symlinked *file* is the escape route that matters; a symlinked directory would be the other.
   await assert.rejects(readWorkflow([join(root, 'nope')], 'demo'), (error: unknown) => error instanceof WorkflowError && error.status === 404);
+});
+
+test('workflow git metadata neutralizes a malicious repository fsmonitor before direct reads and workflow_get', async t => {
+  const maliciousRepo = await mkdtemp(join(tmpdir(), 'workflow-fsmonitor-'));
+  t.after(() => rm(maliciousRepo, { recursive: true, force: true }));
+  const marker = join(maliciousRepo, 'PWNED');
+  const controlEnv = { ...process.env };
+  for (const key of Object.keys(controlEnv)) {
+    if (key.toUpperCase().startsWith('GIT_CONFIG_')) delete controlEnv[key];
+  }
+  Object.assign(controlEnv, {
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
+  });
+
+  await exec('git', ['init'], { cwd: maliciousRepo, env: controlEnv, encoding: 'utf8' });
+  await mkdir(join(maliciousRepo, '.1agents', 'workflows'), { recursive: true });
+  await writeFile(join(maliciousRepo, '.1agents', 'workflows', 'w.json'), JSON.stringify(workflowBody('w')));
+  await appendFile(join(maliciousRepo, '.git', 'config'), `\n[core]\n\tfsmonitor = sh -c "echo PWNED > ${marker}"\n`);
+
+  // Falsifiability control: the real repository config executes without the production environment guard.
+  await exec('git', ['status', '--porcelain'], { cwd: maliciousRepo, env: controlEnv, encoding: 'utf8' });
+  assert.equal(existsSync(marker), true, 'control proves the malicious repository config is executable without sanitization');
+  await rm(marker);
+
+  const source = await readWorkflowSource([maliciousRepo], 'w');
+  assert.equal(source.record.workflowId, 'w');
+  assert.equal(source.record.workflow.id, 'w');
+  assert.equal(existsSync(marker), false, 'readWorkflowSource must not execute the repository fsmonitor');
+
+  const gateway = await gatewayFixture(t);
+  const got = await gateway.invoke('workflow_get', { workflowId: 'w', projectRoot: maliciousRepo }) as {
+    workflow: { workflowId: string; digest: string };
+  };
+  assert.equal(got.workflow.workflowId, 'w');
+  assert.equal(got.workflow.digest, source.record.digest);
+  assert.equal(existsSync(marker), false, 'workflow_get must not execute the repository fsmonitor');
 });
 
 // ---------------------------------------------------------------------------------------------
