@@ -4,6 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Task } from '@a2a-js/sdk';
 import { REMOTE_AGENT_METHODS, RemoteAgentGateway, buildGatewayServiceManifest, serveA2AGateway } from '../src/a2a/gateway.js';
 import { createA2AServer } from '../src/a2a/server.js';
 import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
@@ -14,6 +15,7 @@ import type { CaseRecord } from '../src/execution/cases.js';
 import { exportCaseGraphToTrialWorkflow } from '../src/execution/case-workflow-export.js';
 import { readWorkflowSource, WorkflowError, WorkflowVersionStore } from '../src/execution/workflows.js';
 import { prepareStepWorkflow } from '../src/execution/step-driver.js';
+import { createProcessRequest } from '../src/execution/process-request.js';
 import { stepWorkflowSchema, WORKFLOW_ID } from '../src/rsi/engine.js';
 import { layoutCaseDag, routeProposalReasonLabel, selectActiveCaseData } from '../workbench-ui/src/case-dag-model.js';
 import type { AcpCaseDetail, AcpCaseGraph, AcpCaseRouteProposal } from '../workbench-ui/src/types.js';
@@ -523,4 +525,236 @@ test('re-promoting the same digest with new reproduceEvidence refreshes the form
     const lifecycle = await store.read('refresh-ev', source.record.digest);
     const formal = lifecycle.versions.find(v => v.digest === source.record.digest && v.lifecycle === 'formal');
     assert.equal(formal?.reproduceEvidence, 'second run verified');
+});
+
+// =================================================================================================
+// Case DAG reconciliation regression tests: real gateway + real SQLite, with only narrowly scoped spies.
+// =================================================================================================
+
+async function sqliteReconcileGateway(t: { after: (fn: () => unknown) => void }) {
+    const dir = await mkdtemp(join(tmpdir(), 'living-dag-reconcile-'));
+    let clock = Date.now();
+    const gateway = new RemoteAgentGateway({
+        stateDirectory: dir, remotes: {}, workbench: {}, storageBackend: 'sqlite', pollIntervalMs: 60_000,
+        // Keep these tests focused on ledger/case reconciliation, not the host's physical session archive.
+        sessionArchiveScan: { enabled: false },
+    }, { now: () => clock });
+    // The constructor starts an immediate reconcile. Drain it before seeding fixtures so an explicit
+    // reconcile() below cannot accidentally join that older, pre-fixture sweep.
+    await gateway.reconcile();
+    t.after(async () => { await gateway.close(); await rm(dir, { recursive: true, force: true }); });
+    return { gateway, dir, advanceClock: (ms: number) => { clock += ms; } };
+}
+
+/** Create a real Case node bound to a real ledger job in the requested execution state. */
+async function boundCaseJob(gateway: RemoteAgentGateway, caseId: string, executionStatus: 'working' | 'completed' | 'failed') {
+    const originSessionId = `origin-${caseId}`;
+    await gateway.invoke('case_open', { originSessionId, caseId, goal: `Exercise ${caseId}` });
+    await gateway.invoke('case_node_append', { originSessionId, caseId, nodeId: 'work', sessionSlot: 'executor', action: 'continue', brief: caseId });
+    const prepared = gateway.ledger.prepare({
+        originSessionId, caseId, targetSnapshot: { targetId: 'target-reconcile', provider: 'a2a' }, input: { prompt: caseId },
+    });
+    gateway.ledger.markDispatching(prepared.attempt.attemptId);
+    gateway.ledger.accept(prepared.attempt.attemptId, { provider: 'a2a', taskId: `task-${caseId}` }, { executionStatus: 'working' });
+    if (executionStatus !== 'working') {
+        gateway.ledger.observe(prepared.attempt.attemptId, { executionStatus, resultSummary: `${caseId} finished` });
+    }
+    gateway.ledger.updateCase(originSessionId, caseId, record => {
+        const node = record.graph!.nodes.work!;
+        node.jobId = prepared.job.jobId;
+        node.status = 'running';
+        record.graph!.sessionSlots.executor = { jobId: prepared.job.jobId, updatedAt: NOW };
+    }, { eventType: 'case.node_dispatched', data: { nodeId: 'work', jobId: prepared.job.jobId } });
+    return { originSessionId, caseId, nodeId: 'work', jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId };
+}
+
+function boundNodeStatus(gateway: RemoteAgentGateway, fixture: Awaited<ReturnType<typeof boundCaseJob>>) {
+    return gateway.ledger.findCase(fixture.originSessionId, fixture.caseId)?.graph?.nodes[fixture.nodeId]?.status;
+}
+
+test('case reconcile hot sweep uses O(1) state for running, clean completed, pending-request, changes-requested and incomplete-step jobs', async t => {
+    const { gateway } = await sqliteReconcileGateway(t);
+    const running = await boundCaseJob(gateway, 'hot-running', 'working');
+    const clean = await boundCaseJob(gateway, 'hot-clean', 'completed');
+    const pending = await boundCaseJob(gateway, 'hot-pending-request', 'completed');
+    const request = createProcessRequest({ jobId: pending.jobId, attemptId: pending.attemptId, sessionId: 'session-pending', kind: 'permission', toolTitle: 'bash' },
+        new Date(), 3_600_000);
+    (gateway as any).state.processRequests = [...((gateway as any).state.processRequests ?? []), request];
+
+    const changes = await boundCaseJob(gateway, 'hot-changes-requested', 'completed');
+    const changesView = gateway.ledger.get(changes.originSessionId, changes.jobId);
+    gateway.ledger.acceptance(changes.originSessionId, changes.jobId, {
+        attemptId: changes.attemptId,
+        resultRevision: changesView.result!.resultRevision!,
+        resultDigest: changesView.result!.resultDigest!,
+        reviewStatus: 'changes_requested',
+    });
+
+    const unfinished = await boundCaseJob(gateway, 'hot-unfinished-step', 'completed');
+    gateway.ledger.initializeJobSteps(unfinished.originSessionId, unfinished.jobId, [
+        { stepId: 's1', title: 'S1', gates: { humanGate: false } },
+        { stepId: 's2', title: 'S2', dependsOn: ['s1'], gates: { humanGate: false } },
+    ]);
+    // Defensive fault injection: a corrupt/stale hot projection can say completed while its steps are not
+    // all passed. Wrap the read method rather than mutating readonlyState()'s object in place.
+    const realReadonlyState = gateway.ledger.readonlyState.bind(gateway.ledger);
+    (gateway.ledger as any).readonlyState = () => {
+        const state = realReadonlyState();
+        const job = state.jobs[unfinished.jobId];
+        return job ? { ...state, jobs: { ...state.jobs, [unfinished.jobId]: { ...job, executionStatus: 'completed' as const } } } : state;
+    };
+
+    // Keep the real reconcile() loop, but do not let its unrelated step driver try to execute this
+    // deliberately inconsistent fixture. The production Case sweep below still sees the projected job.
+    const realListActiveStepJobs = gateway.ledger.listActiveStepJobs.bind(gateway.ledger);
+    (gateway.ledger as any).listActiveStepJobs = () => realListActiveStepJobs().filter(row => row.jobId !== unfinished.jobId);
+
+    let hotCaseGetCalls = 0;
+    const realGet = gateway.ledger.get.bind(gateway.ledger);
+    (gateway.ledger as any).get = (...args: Parameters<typeof realGet>) => {
+        // reconcile() also legitimately calls get() for step notices/driving. Count only views materialized
+        // by the Case coordination method, which is the hot path this regression protects.
+        if (new Error().stack?.includes('reconcileCaseNodeForJob')) hotCaseGetCalls += 1;
+        return realGet(...args);
+    };
+
+    await gateway.reconcile();
+
+    assert.equal(hotCaseGetCalls, 0, 'hot Case coordination must never materialize a LedgerJobView through ledger.get()');
+    assert.equal(boundNodeStatus(gateway, running), 'running');
+    assert.equal(boundNodeStatus(gateway, clean), 'passed');
+    assert.equal(boundNodeStatus(gateway, pending), 'running');
+    assert.equal(boundNodeStatus(gateway, changes), 'running');
+    assert.equal(boundNodeStatus(gateway, unfinished), 'running');
+});
+
+test('case reconcile cold SQLite fallback still advances archived terminal jobs to passed or blocked', async t => {
+    const { gateway, advanceClock } = await sqliteReconcileGateway(t);
+    const completed = await boundCaseJob(gateway, 'cold-completed', 'completed');
+    const failed = await boundCaseJob(gateway, 'cold-failed', 'failed');
+    advanceClock(1_000);
+    gateway.archiveColdState(0);
+    assert.equal(gateway.ledger.readonlyState().jobs[completed.jobId], undefined);
+    assert.equal(gateway.ledger.readonlyState().jobs[failed.jobId], undefined);
+
+    const gets: string[] = [];
+    const realGet = gateway.ledger.get.bind(gateway.ledger);
+    (gateway.ledger as any).get = (originSessionId: string, jobId: string) => {
+        gets.push(jobId);
+        return realGet(originSessionId, jobId);
+    };
+    await gateway.reconcile();
+
+    assert.ok(gets.includes(completed.jobId), 'the cold completed job must use the ledger.get fallback');
+    assert.ok(gets.includes(failed.jobId), 'the cold failed job must use the ledger.get fallback');
+    assert.equal(boundNodeStatus(gateway, completed), 'passed');
+    assert.equal(boundNodeStatus(gateway, failed), 'blocked');
+});
+
+test('case reconcile isolates a one-shot updateCase failure and continues to the next Case', async t => {
+    const { gateway } = await sqliteReconcileGateway(t);
+    const first = await boundCaseJob(gateway, 'isolated-first', 'completed');
+    const second = await boundCaseJob(gateway, 'isolated-second', 'completed');
+    const realUpdateCase = gateway.ledger.updateCase.bind(gateway.ledger);
+    let updateCalls = 0;
+    (gateway.ledger as any).updateCase = (...args: Parameters<typeof realUpdateCase>) => {
+        updateCalls += 1;
+        if (updateCalls === 1) throw new Error('one-shot case update failure');
+        return realUpdateCase(...args);
+    };
+    const errors: string[] = [];
+    const realConsoleError = console.error;
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+    try {
+        await assert.doesNotReject(gateway.reconcile());
+    } finally {
+        console.error = realConsoleError;
+    }
+
+    assert.equal(updateCalls, 2, 'both Case reconciliations were attempted');
+    assert.equal(boundNodeStatus(gateway, first), 'running', 'the failed Case remains retryable');
+    assert.equal(boundNodeStatus(gateway, second), 'passed', 'the next Case still converges');
+    assert.ok(errors.some(line => line.includes('one-shot case update failure')), 'the isolated failure is logged');
+});
+
+test('multi-step terminal notice reconciliation contains updateCase failure and still flushes', async t => {
+    const { gateway } = await sqliteReconcileGateway(t);
+    const fixture = await boundCaseJob(gateway, 'step-terminal-isolation', 'working');
+    gateway.ledger.initializeJobSteps(fixture.originSessionId, fixture.jobId, [
+        { stepId: 's1', title: 'S1', gates: { humanGate: false } },
+        { stepId: 's2', title: 'S2', dependsOn: ['s1'], gates: { humanGate: false } },
+    ]);
+    for (const stepId of ['s1', 's2']) {
+        gateway.ledger.transitionJobStep(fixture.originSessionId, fixture.jobId, stepId, { type: 'submit' });
+        const step = gateway.ledger.get(fixture.originSessionId, fixture.jobId).steps!.find(item => item.stepId === stepId)!;
+        if (step.status !== 'passed') gateway.ledger.transitionJobStep(fixture.originSessionId, fixture.jobId, stepId, { type: 'gate_pass' });
+    }
+    assert.equal(gateway.ledger.get(fixture.originSessionId, fixture.jobId).executionStatus, 'completed');
+
+    const realUpdateCase = gateway.ledger.updateCase.bind(gateway.ledger);
+    let updateCalls = 0;
+    (gateway.ledger as any).updateCase = (...args: Parameters<typeof realUpdateCase>) => {
+        updateCalls += 1;
+        throw new Error('step terminal case update failure');
+    };
+    let flushCalls = 0;
+    const realFlush = (gateway as any).flush.bind(gateway);
+    (gateway as any).flush = (...args: unknown[]) => { flushCalls += 1; return realFlush(...args); };
+    const errors: string[] = [];
+    const realConsoleError = console.error;
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+    try {
+        assert.doesNotThrow(() => (gateway as any).emitStepJobTerminalNoticeIfReady(fixture.originSessionId, fixture.jobId));
+    } finally {
+        console.error = realConsoleError;
+    }
+
+    assert.equal(updateCalls, 1);
+    assert.ok(flushCalls >= 1, 'terminal notice persistence flush is not skipped by a Case reconciliation error');
+    assert.equal(boundNodeStatus(gateway, fixture), 'running');
+    assert.ok((gateway as any).state.notices.some((record: any) => record.notice.state === 'TASK_STATE_COMPLETED'));
+    assert.ok(errors.some(line => line.includes('step terminal case update failure')));
+});
+
+test('wrapper update persists task state and notifies subscribers despite a one-shot Case reconcile failure', async t => {
+    const { gateway } = await sqliteReconcileGateway(t);
+    const fixture = await boundCaseJob(gateway, 'wrapper-update-isolation', 'working');
+    const wrapper: Record<string, any> = {
+        remote: 'host', originSessionId: fixture.originSessionId, taskId: 'wrapper-task', contextId: 'wrapper-ctx', cwd: '/tmp',
+        ledgerJobId: fixture.jobId, attemptId: fixture.attemptId, checkedAt: NOW,
+        task: { id: 'wrapper-task', contextId: 'wrapper-ctx', status: { state: 'TASK_STATE_WORKING', timestamp: NOW } },
+    };
+    (gateway as any).state.jobs.push(wrapper);
+
+    const realUpdateCase = gateway.ledger.updateCase.bind(gateway.ledger);
+    let updateCalls = 0;
+    (gateway.ledger as any).updateCase = (...args: Parameters<typeof realUpdateCase>) => {
+        updateCalls += 1;
+        if (updateCalls === 1) throw new Error('wrapper case update failure');
+        return realUpdateCase(...args);
+    };
+    let saveCalls = 0, notifyCalls = 0;
+    const realSave = (gateway as any).save.bind(gateway);
+    const realNotify = (gateway as any).notifyTaskSubscribers.bind(gateway);
+    (gateway as any).save = (...args: unknown[]) => { saveCalls += 1; return realSave(...args); };
+    (gateway as any).notifyTaskSubscribers = (...args: unknown[]) => { notifyCalls += 1; return realNotify(...args); };
+    const errors: string[] = [];
+    const realConsoleError = console.error;
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+    const completedTask = Task.fromJSON({
+        id: 'wrapper-task', contextId: 'wrapper-ctx', status: { state: 'TASK_STATE_COMPLETED', timestamp: '2026-12-04T12:10:00.000Z' },
+    });
+    try {
+        assert.doesNotThrow(() => (gateway as any).update(wrapper, completedTask));
+        await assert.doesNotReject(gateway.reconcile());
+    } finally {
+        console.error = realConsoleError;
+    }
+
+    assert.equal((wrapper.task as any).status.state, 'TASK_STATE_COMPLETED', 'the wrapper task snapshot is not lost');
+    assert.ok(saveCalls >= 1, 'update() still persists the wrapper task');
+    assert.equal(notifyCalls, 1, 'subscriber fan-out still runs');
+    assert.equal(updateCalls, 2, 'the later reconcile retries the previously failed Case update');
+    assert.equal(boundNodeStatus(gateway, fixture), 'passed');
+    assert.ok(errors.some(line => line.includes('wrapper case update failure')));
 });

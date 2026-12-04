@@ -40,7 +40,7 @@ import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '.
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
 import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, type JobLookupContext } from '../execution/exemplar.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
-import { JobLedger, latestTimestampMs, type AttemptRoutingRecord, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
+import { JobLedger, latestTimestampMs, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
@@ -1051,9 +1051,9 @@ export class RemoteAgentGateway {
       roleId: resolved.target.binding.roleId, binding: resolved.target.binding, remote: resolved.remote, endpoint: resolved.endpoint, cwd: resolved.cwd,
       agentPreset: resolved.agentPreset, capabilities: resolved.target.capabilities };
   }
-  /** Active, unexpired process requests waiting on the current round (empty once the round is terminal). */
-  private activePendingProcessRequests(jobId: string, attemptId: string, executionStatus: string, now = Date.now()): ProcessRequest[] {
-    if (['completed', 'failed', 'canceled', 'rejected'].includes(executionStatus)) return [];
+  /** Active, unexpired process requests waiting on the current round (empty once the round is terminal by default). */
+  private activePendingProcessRequests(jobId: string, attemptId: string, executionStatus: string, now = Date.now(), respectTerminalStatus = true): ProcessRequest[] {
+    if (respectTerminalStatus && ledgerTerminalStatuses.has(executionStatus as ExecutionStatus)) return [];
     return (this.state.processRequests ?? [])
       .filter(item => item.jobId === jobId && item.attemptId === attemptId)
       .map(item => projectProcessRequest(item, now))
@@ -1184,6 +1184,8 @@ export class RemoteAgentGateway {
       const node = next.graph!.nodes[nodeId]!;
       node.status = 'blocked'; node.gateSummary = error; node.updatedAt = new Date().toISOString();
       // A failed job id is diagnostic-only in the ledger; never bind it to the node or reusable slot.
+      // Dispatch never established a remote execution binding: keep the node/slot free of a jobId so a
+      // retry cannot inherit a failed execution or pollute the reusable session slot.
       if (failedJobId && node.jobId === failedJobId) delete node.jobId;
       const binding = next.graph!.sessionSlots[sessionSlot];
       if (!binding?.jobId || binding.jobId === failedJobId) delete next.graph!.sessionSlots[sessionSlot];
@@ -1195,11 +1197,52 @@ export class RemoteAgentGateway {
    * immutable once frozen; only currently `running` nodes transition to `passed` or `blocked`.
    */
   private reconcileCaseNodeForJob(originSessionId: string, jobId: string): void {
-    let view: ReturnType<JobLedger['get']>;
-    try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
-    if (!view.caseId) return;
+    const state = this.ledger.readonlyState();
+    const hotJob = Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
+    let executionStatus: ExecutionStatus, caseId: string, steps: LedgerJob['steps'];
+    let hasPendingProcessRequest = false, reviewStatus: BusinessAcceptance['reviewStatus'] | undefined;
+    if (hotJob) {
+      // O(1) hot-state fast path: no ledger.get(), attempt/children scan or structuredClone on the
+      // reconcile() tick. Non-terminal jobs are the common case and must not allocate a Job view.
+      if (hotJob.originSessionId !== originSessionId || !hotJob.caseId) return;
+      if (!ledgerTerminalStatuses.has(hotJob.executionStatus)) return;
+      executionStatus = hotJob.executionStatus;
+      caseId = hotJob.caseId;
+      steps = hotJob.steps;
+      if (executionStatus === 'completed') {
+        if (steps?.length && steps.some(step => step.status !== 'passed')) return;
+        const attempt = Object.hasOwn(state.attempts, hotJob.currentAttemptId) ? state.attempts[hotJob.currentAttemptId] : undefined;
+        // A durable pending request still gates DAG convergence even if the attempt row has since folded.
+        if (attempt && this.activePendingProcessRequests(jobId, attempt.attemptId, attempt.executionStatus, Date.now(), false).length > 0) return;
+        // Match ledger.get()'s current-round acceptance projection without cloning the history.
+        const history = Object.hasOwn(state.acceptances, jobId) ? state.acceptances[jobId]! : [];
+        let acceptance: BusinessAcceptance | undefined;
+        if (attempt?.executionStatus === 'completed' && attempt.result?.resultAvailable) {
+          for (let index = history.length - 1; index >= 0; index -= 1) {
+            const item = history[index]!;
+            if (item.attemptId === attempt.attemptId && item.resultRevision === attempt.result.resultRevision
+              && item.resultDigest === attempt.result.resultDigest) { acceptance = item; break; }
+          }
+        }
+        if (acceptance?.reviewStatus === 'changes_requested') return;
+        reviewStatus = acceptance?.reviewStatus;
+      }
+    } else {
+      // Historical terminal jobs may live only in the cold SQLite partition/JSON archive. Keep the
+      // original safe fallback so their bound Case nodes can still converge after restart/archive.
+      let view: ReturnType<JobLedger['get']>;
+      try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
+      if (!view.caseId) return;
+      executionStatus = view.executionStatus;
+      caseId = view.caseId;
+      steps = view.steps;
+      const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+      hasPendingProcessRequest = Boolean(attempt && this.activePendingProcessRequests(jobId, attempt.attemptId, attempt.executionStatus, Date.now(), false).length > 0);
+      reviewStatus = view.businessAcceptance?.reviewStatus;
+    }
+    if (executionStatus === 'completed' && (hasPendingProcessRequest || reviewStatus === 'changes_requested')) return;
     let record: CaseRecord;
-    try { record = requireCase(this.ledger, originSessionId, view.caseId); } catch { return; }
+    try { record = requireCase(this.ledger, originSessionId, caseId); } catch { return; }
     if (!record.graph) return;
     const runningNodeIds = record.graph.nodeOrder.filter(nodeId => {
       const node = record.graph!.nodes[nodeId];
@@ -1207,32 +1250,39 @@ export class RemoteAgentGateway {
     });
     if (!runningNodeIds.length) return;
     let targetStatus: 'passed' | 'blocked' | undefined;
-    if (view.executionStatus === 'completed') {
-      if (view.steps?.length && view.steps.some(step => step.status !== 'passed')) return;
-      const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
-      if (attempt && this.activePendingProcessRequests(view.jobId, attempt.attemptId, attempt.executionStatus).length > 0) return;
-      if (view.businessAcceptance?.reviewStatus === 'changes_requested') return;
+    if (executionStatus === 'completed') {
+      if (steps?.length && steps.some(step => step.status !== 'passed')) return;
       targetStatus = 'passed';
-    } else if (view.executionStatus === 'failed' || view.executionStatus === 'canceled' || view.executionStatus === 'rejected') {
+    } else if (executionStatus === 'failed' || executionStatus === 'canceled' || executionStatus === 'rejected') {
       targetStatus = 'blocked';
     } else return;
     const now = new Date().toISOString();
-    this.ledger.updateCase(originSessionId, view.caseId, next => {
+    this.ledger.updateCase(originSessionId, caseId, next => {
       for (const nodeId of runningNodeIds) {
         const node = next.graph?.nodes[nodeId];
         if (!node || node.status !== 'running' || node.jobId !== jobId) continue;
+        // Unlike blockCaseNodeAfterDispatch(), this is a post-dispatch execution failure/cancel/rejection:
+        // the job really entered the ledger. Keep its jobId on the node for audit, Workbench links and
+        // deliberate manual re-dispatch; only a never-bound dispatch failure clears the node/slot jobId.
         node.status = targetStatus;
-        if (targetStatus === 'blocked' && !node.gateSummary) node.gateSummary = view.executionStatus;
+        if (targetStatus === 'blocked' && !node.gateSummary) node.gateSummary = executionStatus;
         node.updatedAt = now;
       }
     }, {
       eventType: targetStatus === 'passed' ? 'case.node_passed' : 'case.node_blocked',
-      data: { nodeIds: runningNodeIds, jobId, executionStatus: view.executionStatus },
+      data: { nodeIds: runningNodeIds, jobId, executionStatus },
     });
+  }
+  /** One Case node's reconciliation failure must never abort the owner update or the rest of a tick. */
+  private safeReconcileCaseNodeForJob(originSessionId: string, jobId: string): void {
+    try { this.reconcileCaseNodeForJob(originSessionId, jobId); }
+    catch (error) { console.error(`[a2a-gateway] case node reconcile failed for job ${jobId}: ${error instanceof Error ? error.message : String(error)}`); }
   }
   /** Catch up any running Case DAG node whose bound job has already reached a terminal ledger state. */
   private reconcileCaseNodesForTerminalJobs(): void {
-    const cases = Object.values(this.ledger.readonlyState().cases ?? {});
+    if (!this.storage.healthy) return;
+    const state = this.ledger.readonlyState();
+    const cases = Object.values(state.cases ?? {});
     for (const record of cases) {
       if (!record.graph) continue;
       const seenJobs = new Set<string>();
@@ -1240,7 +1290,9 @@ export class RemoteAgentGateway {
         const node = record.graph.nodes[nodeId];
         if (node?.status === 'running' && node.jobId && !seenJobs.has(node.jobId)) {
           seenJobs.add(node.jobId);
-          this.reconcileCaseNodeForJob(record.originSessionId, node.jobId);
+          const hotJob = Object.hasOwn(state.jobs, node.jobId) ? state.jobs[node.jobId] : undefined;
+          if (hotJob && !ledgerTerminalStatuses.has(hotJob.executionStatus)) continue;
+          this.safeReconcileCaseNodeForJob(record.originSessionId, node.jobId);
         }
       }
     }
@@ -3134,7 +3186,7 @@ export class RemoteAgentGateway {
       if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
         { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed);
       else this.ledger.observe(job.attemptId, observed);
-      if (job.ledgerJobId) this.reconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
+      if (job.ledgerJobId) this.safeReconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
     }
     // Persist the wrapper job row whenever it changed. Two independent gaps make an unconditional save necessary:
     // the task snapshot can change without any core attempt fact changing (so `observe` skipped its write), and in
@@ -3200,7 +3252,7 @@ export class RemoteAgentGateway {
       this.fanoutSubscribers({ originSessionId, jobId, ...(view.caseId ? { caseId: view.caseId } : {}), ...(view.purpose ? { purpose: view.purpose } : {}),
         targetId: view.targetId, event: 'terminal', eventKey: `step-terminal:${jobId}:${status}`, status, ...(view.title ? { title: view.title } : {}), summary: result });
     } catch { /* subscriber fan-out must never break the terminal emission */ }
-    this.reconcileCaseNodeForJob(originSessionId, jobId);
+    this.safeReconcileCaseNodeForJob(originSessionId, jobId);
     this.flush();
   }
   /**
