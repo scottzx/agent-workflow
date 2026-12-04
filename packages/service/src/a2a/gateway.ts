@@ -405,6 +405,27 @@ function takeWorkflowIdInput(input: Record<string, unknown>): { rest: Record<str
   return { rest, ...(typeof workflowId === 'string' ? { workflowId } : {}), ...(typeof workflowDigest === 'string' ? { workflowDigest } : {}) };
 }
 
+/**
+ * Publish the Case RPC shape without repeating size-only Zod annotations for every string/array field.
+ * The original strict schemas still enforce all lengths and record-key rules at the invoke boundary.
+ */
+function caseMethodParameters(schema: z.ZodType): Record<string, unknown> {
+  const compact = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    const record = value as Record<string, unknown>;
+    for (const key of ['minLength', 'maxLength', 'maxItems', 'propertyNames']) delete record[key];
+    if (Array.isArray(record.enum)) delete record.type;
+    if (record.additionalProperties && typeof record.additionalProperties === 'object'
+      && !Array.isArray(record.additionalProperties) && Object.keys(record.additionalProperties).length === 0) {
+      delete record.additionalProperties;
+    }
+    for (const child of Object.values(record)) compact(child);
+  };
+  const parameters = z.toJSONSchema(schema) as Record<string, unknown>;
+  compact(parameters);
+  return parameters;
+}
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -432,10 +453,10 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_ack: { description: '确认已处理领域交付通知，不修改业务验收或执行状态。', parameters: z.toJSONSchema(ackSchema) },
   case_open: { description: 'Open or idempotently reopen a case with optional externalRef and mandateEnvelope.', parameters: z.toJSONSchema(caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict()), returns: CASE_RETURNS.case_open },
   case_get: { description: 'Read one case, its shared space, tasks, handoffs and pending decisions.', parameters: z.toJSONSchema(caseGetSchema) },
-  case_graph_get: { description: 'Read the case runtime DAG with live execution state.', parameters: z.toJSONSchema(caseGraphGetSchema), returns: CASE_RETURNS.case_graph_get },
-  case_node_append: { description: 'Append an immutable DAG node or create a safety-gated route proposal; optionally dispatch.', parameters: z.toJSONSchema(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
-  case_route_propose: { description: 'Propose a case route and report auto eligibility or downgrade.', parameters: z.toJSONSchema(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
-  case_route_decide: { description: 'Coach-only RPC decision; person approvals must use the workbench route.', parameters: z.toJSONSchema(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
+  case_graph_get: { description: 'Read DAG.', parameters: caseMethodParameters(caseGraphGetSchema), returns: CASE_RETURNS.case_graph_get },
+  case_node_append: { description: 'Append node/proposal; dispatch.', parameters: caseMethodParameters(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
+  case_route_propose: { description: 'Propose route; auto check.', parameters: caseMethodParameters(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
+  case_route_decide: { description: 'Coach only; person uses workbench.', parameters: caseMethodParameters(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
   ...TICKET_METHODS,
   ...HANDOFF_METHODS,
 });

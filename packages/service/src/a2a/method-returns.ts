@@ -376,14 +376,11 @@ const exemplarSummary = object({
 }, ['exemplarId', 'schemaVersion', 'capturedAt', 'lifecycle', 'sourceKind',
   'signalArtifactCount', 'discardedNoiseCount', 'digest', 'whyWorthDistilling']);
 
-// Case records evolve with the runtime DAG. Publish one compact, open contract per response family instead of
-// repeating the large node/proposal vocabulary in every descriptor; the top-level object stays explicitly open.
-const caseGraphProjection: JsonSchema = { type: 'object', additionalProperties: true,
-  description: 'Case runtime graph: caseId, goal, graphVersion, lastEventSeq, activeNodeIds, pendingRouteProposalCount, mandateEnvelope, maxCycles, cycleCounts, sessionSlots, edges, proposals, nodes.' };
-const caseMutationResult: JsonSchema = { type: 'object', additionalProperties: true,
-  description: 'Case mutation result: graph plus optional node, proposal, autoEligible and dispatch error.', properties: { graph: caseGraphProjection }, required: ['graph'] };
-const caseRecordProjection: JsonSchema = { type: 'object', additionalProperties: true,
-  description: 'Case record: caseId, originSessionId, goal, timestamps, optional title/createdBy/legacy/externalRef/mandateEnvelope/graph.' };
+// Case records evolve with the runtime DAG. Publish compact, explicitly open Draft 2020-12 objects;
+// required fields stay explicit, while the large node/proposal vocabulary remains in the runtime values.
+const caseGraphProjection: JsonSchema = { type: 'object', additionalProperties: true };
+const caseMutationResult: JsonSchema = { type: 'object', additionalProperties: true, required: ['graph'] };
+const caseRecordProjection: JsonSchema = { type: 'object', additionalProperties: true };
 
 /** Case runtime RPCs are attached directly, like STEP_RETURNS, to keep the core job manifest compact. */
 const CASE_METHOD_RETURNS: Record<string, JsonSchema> = {

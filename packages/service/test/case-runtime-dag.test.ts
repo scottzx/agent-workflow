@@ -73,24 +73,24 @@ test('self/missing dependencies fail closed and maxCycles blocks the attempted r
   let next = appendCaseNode(graph, { nodeId: 'n1', brief: 'one', action: 'continue', sessionSlot: 'A' }, now);
   next = appendCaseNode(next, { nodeId: 'n2', brief: 'two', action: 'handoff', sessionSlot: 'B', fromNodeId: 'n1' }, now);
   next = appendCaseNode(next, { nodeId: 'n3', brief: 'return', action: 'handoff', sessionSlot: 'A', fromNodeId: 'n2', returnToSlot: 'A' }, now);
-  assert.equal(next.cycleCounts['B->A'], 1);
+  assert.equal(next.cycleCounts['return:A'], 1);
   next = appendCaseNode(next, { nodeId: 'n4', brief: 'again', action: 'handoff', sessionSlot: 'B', fromNodeId: 'n3', returnToSlot: 'A' }, now);
   next = appendCaseNode(next, { nodeId: 'n5', brief: 'over budget', action: 'handoff', sessionSlot: 'A', fromNodeId: 'n4', returnToSlot: 'A' }, now);
   assert.equal(next.nodes.n5!.status, 'blocked');
   assert.equal(next.nodes.n5!.gateSummary, 'cycle_limit_exceeded');
   assert.equal(next.edges.length, 3, 'a blocked route adds no edge');
-  assert.equal(next.cycleCounts['B->A'], 1, 'a blocked attempt consumes no budget');
+  assert.equal(next.cycleCounts['return:A'], 1, 'a blocked attempt consumes no budget');
   let repeated = createCaseGraph(now, 1);
   repeated = appendCaseNode(repeated, { nodeId: 'a1', brief: 'a', action: 'continue', sessionSlot: 'A' }, now);
   repeated = appendCaseNode(repeated, { nodeId: 'b1', brief: 'b', action: 'handoff', sessionSlot: 'B', fromNodeId: 'a1' }, now);
   repeated = appendCaseNode(repeated, { nodeId: 'a2', brief: 'a', action: 'handoff', sessionSlot: 'A', fromNodeId: 'b1' }, now);
   repeated = appendCaseNode(repeated, { nodeId: 'b2', brief: 'b', action: 'handoff', sessionSlot: 'B', fromNodeId: 'a2' }, now);
-  assert.equal(repeated.cycleCounts['A->B'], 1, 'the repeated directed slot pair is a circuit even without returnToSlot');
+  assert.equal(repeated.cycleCounts['return:B'], 1, 'the repeated directed slot pair is a circuit even without returnToSlot');
   repeated = appendCaseNode(repeated, { nodeId: 'b3', brief: 'over', action: 'handoff', sessionSlot: 'B', fromNodeId: 'a2' }, now);
   assert.equal(repeated.nodes.b3!.status, 'blocked');
 });
 
-test('caller cycleKey cannot reset the deterministic slot-pair budget or pollute prototype counters', () => {
+test('caller cycleKey cannot reset the deterministic target-slot budget or pollute prototype counters', () => {
   let graph = createCaseGraph(now, 1);
   graph = appendCaseNode(graph, { nodeId: 'a1', brief: 'a', action: 'continue', sessionSlot: 'A' }, now);
   graph = appendCaseNode(graph, { nodeId: 'b1', brief: 'b', action: 'handoff', sessionSlot: 'B', fromNodeId: 'a1' }, now);
@@ -102,14 +102,62 @@ test('caller cycleKey cannot reset the deterministic slot-pair budget or pollute
     returnToSlot: 'A', cycleKey: 'toString' }, now);
   assert.equal(graph.nodes.a3!.status, 'blocked');
   assert.equal(graph.nodes.a3!.gateSummary, 'cycle_limit_exceeded');
-  assert.equal(graph.cycleCounts['B->A'], 1);
+  assert.equal(graph.cycleCounts['return:A'], 1);
   assert.equal(Object.hasOwn(graph.cycleCounts, 'toString'), false);
   assert.equal(Object.hasOwn(graph.cycleCounts, 'attacker-one'), false);
   assert.equal(Object.hasOwn(graph.cycleCounts, 'attacker-two'), false);
   const corrupted = structuredClone(graph);
-  (corrupted.cycleCounts as Record<string, unknown>)['B->A'] = '1';
+  (corrupted.cycleCounts as Record<string, unknown>)['return:A'] = '1';
   assert.throws(() => appendCaseNode(corrupted, { nodeId: 'a4', brief: 'bad counter', action: 'handoff', sessionSlot: 'A',
     fromNodeId: 'b2', returnToSlot: 'A' }, now), /Invalid cycle counter/);
+});
+
+test('cycle budget follows the returned target slot across fresh intermediate slots', () => {
+  let graph = createCaseGraph(now, 1);
+  graph = appendCaseNode(graph, { nodeId: 'a1', brief: 'start', action: 'continue', sessionSlot: 'A' }, now);
+  graph = appendCaseNode(graph, { nodeId: 'b1', brief: 'branch', action: 'handoff', sessionSlot: 'B', fromNodeId: 'a1' }, now);
+  graph = appendCaseNode(graph, { nodeId: 'a2', brief: 'first return', action: 'handoff', sessionSlot: 'A', fromNodeId: 'b1' }, now);
+  assert.equal(graph.nodes.a2!.status, 'pending');
+  assert.equal(graph.cycleCounts['return:A'], 1, 'the ancestor target consumes the shared return budget');
+
+  for (const slot of ['C', 'D']) {
+    const before = structuredClone(graph);
+    const branchId = `branch-${slot}`;
+    graph = appendCaseNode(graph, { nodeId: branchId, brief: 'fresh branch', action: 'handoff', sessionSlot: slot, fromNodeId: 'a2' }, now);
+    const withBranch = structuredClone(graph);
+    graph = appendCaseNode(graph, { nodeId: `return-${slot}`, brief: 'over budget', action: 'handoff', sessionSlot: 'A',
+      fromNodeId: branchId, returnToSlot: 'A', cycleKey: `attacker-${slot}` }, now);
+    assert.equal(graph.nodes[`return-${slot}`]!.status, 'blocked', `${slot} -> A must not reset return:A`);
+    assert.equal(graph.nodes[`return-${slot}`]!.gateSummary, 'cycle_limit_exceeded');
+    assert.deepEqual(graph.cycleCounts, { 'return:A': 1 }, 'a blocked attempt consumes no additional budget');
+    assert.equal(graph.edges.length, withBranch.edges.length, 'a blocked attempt adds no edge');
+    assert.equal(graph.graphVersion, withBranch.graphVersion + 1, 'only the blocked node changes graphVersion');
+    assert.deepEqual(graph.nodes.a2, before.nodes.a2, 'the successful return remains unchanged');
+    graph = withBranch;
+  }
+});
+
+test('same-slot continue/handoff and prototype-named targets use safe return counters', () => {
+  for (const action of ['continue', 'handoff'] as const) {
+    let graph = createCaseGraph(now, 1);
+    graph = appendCaseNode(graph, { nodeId: 'a1', brief: 'start', action: 'continue', sessionSlot: 'A' }, now);
+    graph = appendCaseNode(graph, { nodeId: 'a2', brief: 'same slot', action, sessionSlot: 'A', fromNodeId: 'a1' }, now);
+    assert.equal(graph.cycleCounts['return:A'], 1);
+    graph = appendCaseNode(graph, { nodeId: 'a3', brief: 'over', action, sessionSlot: 'A', fromNodeId: 'a2' }, now);
+    assert.equal(graph.nodes.a3!.status, 'blocked');
+    assert.equal(graph.nodes.a3!.gateSummary, 'cycle_limit_exceeded');
+    assert.equal(graph.cycleCounts['return:A'], 1);
+  }
+  let graph = createCaseGraph(now, 1);
+  graph = appendCaseNode(graph, { nodeId: 'root', brief: 'start', action: 'continue', sessionSlot: 'root' }, now);
+  graph = appendCaseNode(graph, { nodeId: 'named', brief: 'named target', action: 'continue', sessionSlot: 'toString',
+    fromNodeId: 'root', returnToSlot: 'toString' }, now);
+  assert.equal(Object.hasOwn(graph.cycleCounts, 'return:toString'), true);
+  assert.equal(graph.cycleCounts['return:toString'], 1);
+  const corrupted = structuredClone(graph);
+  (corrupted.cycleCounts as Record<string, unknown>)['return:toString'] = Number.MAX_SAFE_INTEGER + 1;
+  assert.throws(() => appendCaseNode(corrupted, { nodeId: 'over', brief: 'bad counter', action: 'continue', sessionSlot: 'toString',
+    fromNodeId: 'named' }, now), /Invalid cycle counter/);
 });
 
 test('mandate paths and every auto-route safety downgrade are explicit; a fully proven route is eligible', () => {
@@ -132,7 +180,7 @@ test('mandate paths and every auto-route safety downgrade are explicit; a fully 
   graph = appendCaseNode(graph, { nodeId: 'n3', brief: 'revise', action: 'continue', sessionSlot: 'A', fromNodeId: 'n2', returnToSlot: 'A' }, now);
   const limited = createCaseGraph(now, 1);
   const source = { ...graph.nodes.n1!, hasAutoGate: true };
-  assert.equal(evaluateAutoRouteEligibility({ ...base, sourceNode: source, graph: { ...limited, cycleCounts: { 'A->B': 1 } } }).downgradeReason, 'cycle_limit_exceeded');
+  assert.equal(evaluateAutoRouteEligibility({ ...base, sourceNode: source, graph: { ...limited, cycleCounts: { 'return:B': 1 } } }).downgradeReason, 'cycle_limit_exceeded');
   const proposed = createCaseRouteProposal(graph, { proposalId: 'p1', fromNodeId: 'n1', action: 'handoff', sessionSlot: 'B', brief: 'review',
     requestedAutonomy: 'auto', targetId: 'reviewer', riskLevel: 'high' }, mandate, now);
   assert.equal(proposed.proposal.effectiveAutonomy, 'propose');
@@ -247,7 +295,7 @@ test('clientRequestId derives stable node/proposal ids and replay does not consu
     assert.match(first.node.nodeId, /^node-[a-f0-9]{32}$/);
     assert.equal(second.node.nodeId, first.node.nodeId);
     assert.equal(second.graph.graphVersion, first.graph.graphVersion);
-    assert.equal(second.graph.cycleCounts['B->A'], 1);
+    assert.equal(second.graph.cycleCounts['return:A'], 1);
     assert.equal(second.graph.nodes.find((node: any) => node.nodeId === first.node.nodeId).status, 'pending');
     const proposalRequest = { fromNodeId: 'a', action: 'handoff', sessionSlot: 'R', targetId: 'reviewer',
       autonomy: 'propose', clientRequestId: 'stable-proposal' };
@@ -468,5 +516,6 @@ test('four new RPCs and case_open publish open Draft 2020-12 returns without ref
   }
   assert.equal(CASE_RETURNS.case_get, undefined, 'dead case_get return schema stays removed');
   const manifestBytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)));
+  assert.ok(manifestBytes <= 249_500, `manifest must retain the Round 3 budget, got ${manifestBytes} bytes`);
   assert.ok(manifestBytes <= 256 * 1024 - 10 * 1024, `manifest must retain at least 10 KiB headroom, got ${manifestBytes} bytes`);
 });

@@ -117,10 +117,6 @@ export function caseGraphFor(record: { graph?: CaseGraphState; mandateEnvelope?:
   return record.graph ? structuredClone(record.graph) : createCaseGraph(new Date().toISOString(), record.mandateEnvelope?.maxCycles ?? DEFAULT_MAX_CYCLES);
 }
 
-/** Compatibility helper: caller-supplied cycleKey never controls the budget identity. */
-export function routeCycleKey(from: Pick<CaseDagNode, 'sessionSlot'>, to: Pick<CaseDagNode, 'sessionSlot' | 'returnToSlot' | 'cycleKey'>): string | undefined {
-  return to.returnToSlot ? `${from.sessionSlot}->${to.sessionSlot}` : undefined;
-}
 /** Read only own, validated counters; prototype names such as toString must never become numeric state. */
 function cycleCount(counts: Record<string, number>, key: string): number {
   if (!Object.hasOwn(counts, key)) return 0;
@@ -145,17 +141,17 @@ function slotReachesAncestor(graph: CaseGraphState, from: CaseDagNode, targetSlo
 }
 /**
  * A repeated directed slot pair or a return to an ancestor slot is a circuit even when the caller omitted
- * returnToSlot. The deterministic pair is the only budget key; arbitrary cycleKey values are audit metadata.
+ * returnToSlot. Every circuit charges the returned target slot, so changing an intermediate slot cannot
+ * reset the budget. Caller-supplied cycleKey values remain audit metadata only.
  */
 export function caseRouteCycleKey(graph: CaseGraphState, from: CaseDagNode, to: Pick<CaseDagNode, 'sessionSlot' | 'returnToSlot' | 'cycleKey'>): string | undefined {
-  const key = `${from.sessionSlot}->${to.sessionSlot}`;
   const repeated = graph.edges.some(edge => {
     const priorFrom = Object.hasOwn(graph.nodes, edge.fromNodeId) ? graph.nodes[edge.fromNodeId] : undefined;
     const priorTo = Object.hasOwn(graph.nodes, edge.toNodeId) ? graph.nodes[edge.toNodeId] : undefined;
     return priorFrom?.sessionSlot === from.sessionSlot && priorTo?.sessionSlot === to.sessionSlot;
   });
   return Boolean(to.returnToSlot) || repeated || from.sessionSlot === to.sessionSlot || slotReachesAncestor(graph, from, to.sessionSlot)
-    ? key : undefined;
+    ? `return:${to.sessionSlot}` : undefined;
 }
 
 export function assertNoCaseGraphCycle(graph: CaseGraphState): void {
