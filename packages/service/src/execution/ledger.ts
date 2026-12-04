@@ -71,6 +71,22 @@ export interface AttemptRoutingRecord {
   fallbacks: { from: string; to: string; trigger: string; elapsedMs: number }[];
   elapsedMs: number;
 }
+/**
+ * The immutable six-segment clock of one round (PR-T1). Every timestamp is written at most once, at
+ * the moment the corresponding fact first became true, and no later reconcile/observe/update may
+ * overwrite it — otherwise the latency story would drift with every poll. `humanWaitMs` is the one
+ * additive field: it accumulates the time the round spent blocked on a person and is subtracted from
+ * `executionMs` by `computeAttemptDurations`.
+ */
+export interface AttemptTiming {
+  preparedAt: string;
+  dispatchedAt?: string;
+  workingStartedAt?: string;
+  terminalAt?: string;
+  noticeDeliveredAt?: string;
+  noticeAckedAt?: string;
+  humanWaitMs?: number;
+}
 export interface LedgerAttempt {
   attemptId: string; jobId: string; operation: string; clientRequestId?: string; requestDigest: string;
   targetId: string; targetConfigVersion?: number; connectionId?: string; connectionVersion?: number;
@@ -90,6 +106,8 @@ export interface LedgerAttempt {
   stepId?: string;
   stepAttemptIndex?: number;
   sessionRole?: CompanionSessionRole;
+  /** Write-once timing anchors for this round (PR-T1). Absent on records written before it existed. */
+  timing?: AttemptTiming;
 }
 /**
  * Which workflow a job was seeded from, frozen at prepare time. `source: 'file'` names a first-class
@@ -138,6 +156,11 @@ export interface LedgerJob {
    */
   sessionArchivedAt?: string;
   archiveReason?: 'session_physically_archived';
+  /**
+   * The causal trace this job belongs to (PR-T1). A root task's trace is its own `jobId`; a delegated,
+   * re-routed or continued task inherits its upstream trace. A continue never rewrites it.
+   */
+  traceId?: string;
 }
 export interface LedgerEvent {
   eventId: string; sourceId: string; sequence: number; jobId: string; attemptId?: string;
@@ -186,6 +209,12 @@ export interface LedgerPrepareInput {
   mountedSkills?: Record<string, MountedSkill>;
   /** Frozen acceptance references/digests. Once set on a job this value is immutable across continues. */
   acceptanceLock?: AcceptanceLock;
+  /**
+   * The causal trace this job belongs to (PR-T1). Honoured only when a NEW job is created; a continue
+   * keeps the job's existing `traceId` (which may be absent on jobs written before PR-T1 — those fall
+   * back to their own `jobId` at read time).
+   */
+  traceId?: string;
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
@@ -219,9 +248,30 @@ export interface ArchivedLedgerRecords {
 /** A lightweight identity-only projection for hot read paths that must not clone the whole ledger. */
 export interface LedgerJobSummary {
   jobId: string; originSessionId: string; currentAttemptId: string; executionStatus: ExecutionStatus; targetId: string; title?: string; updatedAt: string;
+  /** The causal trace this job belongs to (PR-T1); callers fall back to `jobId` when absent. */
+  traceId?: string;
 }
 
 const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
+/**
+ * Write-once timing anchors (PR-T1). Every provided anchor is applied with `??=` so the FIRST
+ * observation wins: a repeated reconcile, a late duplicate callback or a replay can never move a
+ * timestamp that was already recorded. `preparedAt` is the only anchor allowed to be back-filled when
+ * an older record has no timing object at all.
+ */
+function stampAttemptTiming(attempt: LedgerAttempt, patch: Partial<AttemptTiming> & { addHumanWaitMs?: number }): void {
+  const timing = attempt.timing ??= { preparedAt: patch.preparedAt ?? attempt.createdAt ?? now() };
+  timing.preparedAt ??= patch.preparedAt ?? attempt.createdAt ?? now();
+  if (patch.dispatchedAt !== undefined) timing.dispatchedAt ??= patch.dispatchedAt;
+  if (patch.workingStartedAt !== undefined) timing.workingStartedAt ??= patch.workingStartedAt;
+  if (patch.terminalAt !== undefined) timing.terminalAt ??= patch.terminalAt;
+  if (patch.noticeDeliveredAt !== undefined) timing.noticeDeliveredAt ??= patch.noticeDeliveredAt;
+  if (patch.noticeAckedAt !== undefined) timing.noticeAckedAt ??= patch.noticeAckedAt;
+  const wait = patch.addHumanWaitMs ?? patch.humanWaitMs;
+  if (wait !== undefined && Number.isFinite(wait) && wait > 0) {
+    timing.humanWaitMs = Math.round((timing.humanWaitMs ?? 0) + wait);
+  }
+}
 /** The statuses that may carry failure facts. */
 const failedExecutionStatuses = new Set<ExecutionStatus>(['failed', 'canceled', 'rejected']);
 const statuses = new Set<ExecutionStatus>(['not_started', 'submitted', 'working', 'input_required', 'auth_required', 'completed', 'failed', 'canceled', 'rejected', 'unknown']);
@@ -737,7 +787,8 @@ export class JobLedger {
     const job = this.hotJob(jobId) ?? this.externalJob(jobId);
     if (!job) return undefined;
     return { jobId: job.jobId, originSessionId: job.originSessionId, currentAttemptId: job.currentAttemptId,
-      executionStatus: job.executionStatus, targetId: job.targetId, ...(job.title ? { title: job.title } : {}), updatedAt: job.updatedAt };
+      executionStatus: job.executionStatus, targetId: job.targetId, ...(job.title ? { title: job.title } : {}), updatedAt: job.updatedAt,
+      ...(job.traceId ? { traceId: job.traceId } : {}) };
   }
   /** Trusted adapter use only; public reads must call scoped get/list. */
   getAttempt(attemptId: string): LedgerAttempt {
@@ -1051,6 +1102,9 @@ export class JobLedger {
           ...(input.sessions ? { sessions: clone(input.sessions) } : {}),
           ...(mountedSkills ? { mountedSkills: clone(mountedSkills) } : {}),
           ...(acceptanceLock ? { acceptanceLock: clone(acceptanceLock) } : {}) };
+        // A brand-new job roots its own trace unless the caller resolved an upstream one. A continue
+        // (the branch above) never reaches here, so an existing traceId is never overwritten.
+        job.traceId = input.traceId ?? job.jobId;
         state.jobs[job.jobId] = job;
       }
       const attempt: LedgerAttempt = { attemptId: randomUUID(), jobId: job.jobId, operation, requestDigest: digest,
@@ -1063,7 +1117,10 @@ export class JobLedger {
         ...(input.initiatedBy ? { initiatedBy: clone(input.initiatedBy) } : {}),
         ...(input.stepId ? { stepId: input.stepId } : {}),
         ...(input.stepAttemptIndex !== undefined ? { stepAttemptIndex: input.stepAttemptIndex } : {}),
-        ...(input.sessionRole ? { sessionRole: input.sessionRole } : {}) };
+        ...(input.sessionRole ? { sessionRole: input.sessionRole } : {}),
+        // PR-T1: the first anchor of the immutable six-segment clock. Later transitions only fill in
+        // the segments they actually observe (write-once `??=`), never rewrite this one.
+        timing: { preparedAt: timestamp } };
       state.attempts[attempt.attemptId] = attempt; job.currentAttemptId = attempt.attemptId;
       if (requestKey) state.requests[requestKey] = { digest, jobId: job.jobId, attemptId: attempt.attemptId };
       this.event(state, job, attempt.attemptId, input.jobId ? 'attempt.prepared' : 'job.created', { operation, ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) });
@@ -1077,6 +1134,9 @@ export class JobLedger {
       const attempt = this.attempt(state, attemptId);
       if (attempt.submissionStatus !== 'prepared') throw new Error('Only a prepared attempt may begin dispatch');
       attempt.submissionStatus = 'dispatching'; attempt.updatedAt = now();
+      // An attempt written before PR-T1 has no timing yet; back-fill its prepared anchor from `createdAt`
+      // so the dispatch segment is measurable without inventing a timestamp.
+      stampAttemptTiming(attempt, { preparedAt: attempt.createdAt ?? now(), dispatchedAt: attempt.updatedAt });
       this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.dispatching'); return attempt;
     });
   }
@@ -1103,6 +1163,8 @@ export class JobLedger {
       if (!['prepared', 'dispatching', 'submission_unknown'].includes(attempt.submissionStatus)) throw new Error('An accepted attempt cannot become not submitted');
       attempt.submissionStatus = 'known_not_submitted'; attempt.executionStatus = input.executionStatus;
       attempt.diagnostic = input.diagnostic; attempt.updatedAt = now();
+      // A clean pre-dispatch rejection is terminal for this round: stamp the end of the clock once.
+      stampAttemptTiming(attempt, { terminalAt: attempt.updatedAt });
       this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.submission_failed', input); return attempt;
     });
   }
@@ -1133,6 +1195,12 @@ export class JobLedger {
     // A non-conflicting transition into a non-failed status carries no failure facts.
     if (!conflict && input.executionStatus !== undefined && !failedExecutionStatuses.has(input.executionStatus)) delete attempt.error;
     attempt.stale = input.stale ?? false; attempt.checkedAt = timestamp; attempt.updatedAt = timestamp;
+    // PR-T1: fill the write-once timing anchors the new status implies. A conflicting observation is
+    // ignored (it does not move the round forward), and `??=` keeps a repeated poll from rewriting them.
+    if (!conflict) {
+      if (attempt.executionStatus === 'working') stampAttemptTiming(attempt, { workingStartedAt: timestamp });
+      if (terminal.has(attempt.executionStatus)) stampAttemptTiming(attempt, { terminalAt: timestamp });
+    }
     if (!conflict && (input.resultSummary !== undefined || input.structuredResultRef !== undefined || input.resultDigest !== undefined
       || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined)) {
       const previous = attempt.result;
@@ -1170,7 +1238,8 @@ export class JobLedger {
   /** The core facts an observation can change; `checkedAt`/`observedAt` are deliberately excluded. */
   private observationFacts(item: LedgerAttempt) {
     return { status: item.executionStatus, providerState: item.providerState, phase: item.phase, stale: item.stale,
-      diagnostic: item.diagnostic, error: item.error, result: item.result ? { ...item.result, observedAt: undefined } : undefined };
+      diagnostic: item.diagnostic, error: item.error, timing: item.timing,
+      result: item.result ? { ...item.result, observedAt: undefined } : undefined };
   }
   observe(attemptId: string, input: LedgerObservation): { attempt: LedgerAttempt; persisted: boolean } {
     const existing = this.hotAttempt(attemptId);
@@ -1200,6 +1269,36 @@ export class JobLedger {
       return live;
     });
     return { attempt, persisted: true };
+  }
+  /**
+   * Fill in timing anchors the execution driver observed out of band (notice delivery/ack, human wait).
+   * Every timestamp is write-once (`??=`); `addHumanWaitMs` accumulates instead. An unknown attempt id or
+   * a patch that changes nothing is a silent no-op — telemetry must never fail a business transition and
+   * must never trigger a pointless ledger write.
+   */
+  recordAttemptTiming(attemptId: string, patch: { workingStartedAt?: string; terminalAt?: string;
+    noticeDeliveredAt?: string; noticeAckedAt?: string; addHumanWaitMs?: number }): LedgerAttempt | undefined {
+    const existing = this.hotAttempt(attemptId);
+    if (!existing) return undefined;
+    const wait = patch.addHumanWaitMs;
+    const nextWait = Number.isFinite(wait) && wait! > 0 ? Math.round((existing.timing?.humanWaitMs ?? 0) + wait!) : existing.timing?.humanWaitMs;
+    const unchanged = (patch.workingStartedAt === undefined || existing.timing?.workingStartedAt !== undefined)
+      && (patch.terminalAt === undefined || existing.timing?.terminalAt !== undefined)
+      && (patch.noticeDeliveredAt === undefined || existing.timing?.noticeDeliveredAt !== undefined)
+      && (patch.noticeAckedAt === undefined || existing.timing?.noticeAckedAt !== undefined)
+      && nextWait === existing.timing?.humanWaitMs;
+    if (unchanged) return undefined;
+    return this.mutate(state => {
+      const attempt = this.attempt(state, attemptId);
+      stampAttemptTiming(attempt, patch);
+      this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.timing_recorded',
+        { ...(patch.workingStartedAt ? { workingStartedAt: patch.workingStartedAt } : {}),
+          ...(patch.terminalAt ? { terminalAt: patch.terminalAt } : {}),
+          ...(patch.noticeDeliveredAt ? { noticeDeliveredAt: patch.noticeDeliveredAt } : {}),
+          ...(patch.noticeAckedAt ? { noticeAckedAt: patch.noticeAckedAt } : {}),
+          ...(patch.addHumanWaitMs ? { addHumanWaitMs: patch.addHumanWaitMs } : {}) });
+      return attempt;
+    });
   }
   requestCancellation(attemptId: string): LedgerAttempt {
     const existing = this.hotAttempt(attemptId);

@@ -446,6 +446,33 @@ export function applyGatewaySqliteSchema(db: GatewaySqliteDatabase): void {
     db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_attempts_job ON ledger_attempts (job_id, partition)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_events_job ON ledger_events (job_id, partition, ord)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_jobs_origin ON ledger_jobs (origin_session_id, partition)');
+    // PR-T1: the task-topology telemetry edges. Purely additive and deliberately NOT part of
+    // `GATEWAY_TABLES`: that array drives the offline migrate/verify/export row mapping and its row
+    // counts, and the telemetry table is an independent append-only sink with no JSON counterpart to
+    // import or export. Keeping it out preserves `SQLITE_SCHEMA_VERSION = 1` and every existing
+    // migration/verification assertion, while still letting the live writer persist edges in the
+    // same database file.
+    db.exec(`CREATE TABLE IF NOT EXISTS telemetry_edges (
+  edge_id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  from_session_id TEXT,
+  from_job_id TEXT,
+  from_attempt_id TEXT,
+  to_session_id TEXT,
+  to_job_id TEXT,
+  to_attempt_id TEXT,
+  notice_id TEXT,
+  message_id TEXT,
+  handoff_id TEXT,
+  latency_ms INTEGER,
+  recorded_at TEXT NOT NULL
+) STRICT`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_telemetry_edges_trace ON telemetry_edges (trace_id, recorded_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_telemetry_edges_recorded ON telemetry_edges (recorded_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_telemetry_edges_from_job ON telemetry_edges (from_job_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_telemetry_edges_to_job ON telemetry_edges (to_job_id)');
     const current = getMeta(db, 'schema_version');
     if (current !== undefined && current !== String(SQLITE_SCHEMA_VERSION)) {
       throw new Error(`Unsupported gateway SQLite schema version: found ${current}, expected ${SQLITE_SCHEMA_VERSION}`);
