@@ -421,10 +421,54 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-agent-facts { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
 .acp-agent-facts div { display: grid; }
 
+/* Living runtime DAG and route-review cards. Desktop base rules intentionally precede the first
+   mobile breakpoint so the single-column phone layout below wins by source order. */
+.acp-case-dag-panel { display: grid; gap: 14px; }
+.acp-case-dag-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.acp-case-dag-heading h3, .acp-case-dag-layer h4, .acp-route-proposal-list h4 { margin: 0; }
+.acp-case-dag-heading small { display: block; margin-top: 4px; }
+.acp-case-dag-layers { display: grid; gap: 14px; }
+.acp-case-dag-layer { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-panel); }
+.acp-case-dag-layer h4 { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.acp-case-dag-nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.acp-case-dag-node-card { display: grid; gap: 5px; min-width: 0; padding: 10px 11px; border: 1px solid var(--border-color); border-left: 3px solid var(--text-muted); border-radius: var(--radius-control); background: var(--bg-card); }
+.acp-case-dag-node-card.is-passed { border-left-color: var(--success); }
+.acp-case-dag-node-card.is-running { border-left-color: var(--accent); }
+.acp-case-dag-node-card.is-awaiting_route { border-left-color: var(--warning); }
+.acp-case-dag-node-card.is-blocked { border-left-color: var(--danger); }
+.acp-case-dag-node-card header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.acp-case-dag-node-card code { overflow-wrap: anywhere; }
+.acp-case-dag-node-card small { color: var(--text-secondary); line-height: 1.45; }
+.acp-case-dag-status { flex: none; padding: 0 6px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 10.5px; }
+.acp-case-dag-status.is-passed { background: var(--success-bg); color: var(--success); }
+.acp-case-dag-status.is-running { background: var(--accent-bg); color: var(--accent); }
+.acp-case-dag-status.is-awaiting_route { background: var(--warning-bg); color: var(--warning); }
+.acp-case-dag-status.is-blocked { background: var(--danger-bg); color: var(--danger); }
+.acp-case-dag-cycle { justify-self: start; padding: 0 7px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.acp-case-dag-cycle.is-exhausted { background: var(--danger-bg); color: var(--danger); }
+.acp-route-proposal-list { display: grid; gap: 10px; }
+.acp-route-proposal-card { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-card); }
+.acp-route-proposal-card.is-attention { border-color: var(--warning); box-shadow: inset 3px 0 0 var(--warning); }
+.acp-route-proposal-card header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.acp-route-proposal-card p { margin: 0; color: var(--text-secondary); line-height: 1.55; }
+.acp-route-proposal-card label { display: grid; gap: 4px; color: var(--text-secondary); font-size: 12px; }
+.acp-route-proposal-card textarea { min-height: 54px; resize: vertical; }
+.acp-route-proposal-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.acp-route-proposal-badges .is-danger { background: var(--danger-bg); color: var(--danger); }
+.acp-route-proposal-badges .is-warning { background: var(--warning-bg); color: var(--warning); }
+.acp-case-workflow-export { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-panel); }
+.acp-case-workflow-notice { margin: 0; color: var(--warning); font-weight: 500; }
+.acp-case-workflow-export small { overflow-wrap: anywhere; }
+.acp-case-workflow-export .acp-button { justify-self: start; }
+.acp-case-workflow-json { max-height: 360px; margin: 0; padding: 10px; overflow: auto; border-radius: var(--radius-control); background: var(--bg-card); color: var(--text-main); font-size: 11px; line-height: 1.5; white-space: pre; }
+
 @media (max-width: 768px) {
   .acp-workbench { padding: 16px; }
   .has-detail .acp-workbench-body, .acp-agent-layout, .acp-workflow-layout { grid-template-columns: minmax(0, 1fr); }
   .has-detail .acp-workbench-table { display: none; }
+  .acp-case-dag-heading { flex-direction: column; }
+  .acp-case-dag-nodes { grid-template-columns: minmax(0, 1fr); }
+  .acp-route-proposal-card header { flex-direction: column; }
 }
 .acp-status-tool_blocked { background: var(--danger-bg); color: var(--danger); }
 /* Accepted is completed plus the origin session's sign-off: same colour, an ink hairline marks the difference. */
