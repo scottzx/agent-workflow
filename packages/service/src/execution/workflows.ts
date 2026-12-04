@@ -23,6 +23,7 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, writeFile } from 'no
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { stepWorkflowSchema, WORKFLOW_ID, type StepWorkflow } from '../rsi/engine.js';
+import { safeGitEnvironment } from './step-script-runner.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -239,8 +240,16 @@ async function gitVersionOf(projectRoot: string, file: string): Promise<Workflow
   const rel = relative(projectRoot, file).split(sep).join('/');
   if (!rel || rel.startsWith('../')) return { dirty: true };
   try {
-    const { stdout } = await execFileAsync('git', ['-C', projectRoot, 'log', '-1', '--format=%H', '--', rel], { encoding: 'utf8' });
-    const status = await execFileAsync('git', ['-C', projectRoot, 'status', '--porcelain', '--untracked-files=all', '--', rel], { encoding: 'utf8' });
+    const options = { encoding: 'utf8' as const, env: safeGitEnvironment(), timeout: 10_000 };
+    const { stdout } = await execFileAsync('git', [
+      '-c', 'gpg.program=false', '-c', 'log.showSignature=false', '-c', 'core.askPass=false',
+      '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', projectRoot,
+      'log', '-1', '--no-show-signature', '--format=%H', '--', rel,
+    ], options);
+    const status = await execFileAsync('git', [
+      '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.askPass=false', '-C', projectRoot,
+      'status', '--porcelain', '--untracked-files=all', '--', rel,
+    ], options);
     const commit = stdout.trim();
     return { ...(commit ? { commit } : {}), dirty: status.stdout.trim() !== '' };
   } catch {

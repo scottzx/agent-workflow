@@ -7,7 +7,8 @@ import test from 'node:test';
 import { Task } from '@a2a-js/sdk';
 import { RemoteAgentGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { advanceStepJob, prepareStepWorkflow, runDefaultScriptGate, type StepScriptGateInput } from '../src/execution/step-driver.js';
-import { createChecklistScriptRunner } from '../src/execution/step-script-runner.js';
+import { createChecklistScriptRunner, safeGitEnvironment } from '../src/execution/step-script-runner.js';
+import { projectRoleToWorktree } from '../src/roles/index.js';
 import type { StepWorkflow } from '../src/rsi/engine.js';
 
 const ORIGIN = 'root';
@@ -298,24 +299,54 @@ test('checklist runner preserves symlink failure diagnostics and fails closed fo
   assert.match(missing.stderr ?? '', /ENOENT|no such file/i);
 });
 
-test('checklist runner preserves the real l1-gate CLI with an explicit allowed-path boundary', async t => {
-  // This compatibility regression intentionally depends on the current checkout's real git status and
-  // its origin/main baseline. Run it in an up-to-date worktree with origin/main fetched; a stale baseline
-  // or unrelated dirty file can fail L1 without indicating a script-runner regression.
-  const repo = join(import.meta.dirname, '../../..');
-  const root = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const role = join(root, '.1agents', 'roles', 'pr-delivery');
-  cpSync(join(repo, '.1agents', 'roles', 'pr-delivery'), role, { recursive: true });
-  const allowed = ['packages/service/src/a2a/gateway.ts', 'packages/service/src/execution/ledger.ts', 'packages/service/src/execution/step-driver.ts',
-    'packages/service/src/execution/step-script-runner.ts', 'packages/service/test/workflow-v2-runtime-bridge.test.ts', 'changelog/2026-12-03.md', 'changelog/2026-12-04.md'].join(',');
-  writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [{ id: 'l1_deterministic', kind: 'program', severity: 'must', locked: true, rule: 'run',
-    runner: { id: 'l1-gate', cmd: ['node', '.1agents/roles/pr-delivery/checks/l1-gate.mjs', '--worktree', repo,
-      '--allowed-paths', allowed] } }] }));
-  const result = await createChecklistScriptRunner({ trustedRoots: [root] })(['l1_deterministic'], { jobId: 'j', stepId: 's', checks: ['l1_deterministic'],
-    cwd: repo, roleDir: '.1agents/roles/pr-delivery' });
-  assert.equal(result.passed, true, result.stderr);
-  assert.match(result.summary ?? '', /1 program check/);
+test('checklist runner preserves the real l1-gate CLI with an explicit allowed-path boundary in an isolated repository', async t => {
+  const sourceRepo = join(import.meta.dirname, '../../..');
+  const trustedRoot = mkdtempSync(join(tmpdir(), 'workflow-v2-l1-'));
+  t.after(() => rmSync(trustedRoot, { recursive: true, force: true }));
+  const role = join(trustedRoot, '.1agents', 'roles', 'pr-delivery');
+  const workflows = join(trustedRoot, '.1agents', 'workflows');
+  cpSync(join(sourceRepo, '.1agents', 'roles', 'pr-delivery'), role, { recursive: true });
+  mkdirSync(workflows, { recursive: true });
+  cpSync(join(sourceRepo, '.1agents', 'workflows', 'pr-delivery.json'), join(workflows, 'pr-delivery.json'));
+  writeFileSync(join(trustedRoot, 'AGENTS.md'), '# Isolated L1 fixture\n\n<!-- aoci:begin -->\nFixture AOCI block.\n<!-- aoci:end -->\n');
+  // The harness rewrites only --allowed-paths between cases; keep that input out of L1's changed-path set.
+  writeFileSync(join(trustedRoot, '.gitignore'), 'AGENTS.local.md\nCLAUDE.local.md\n.agents/\n.claude/\n.1agents/roles/pr-delivery/checklist.json\n');
+
+  const git = (...args: string[]) => execFileSync('git', args, {
+    cwd: trustedRoot, env: safeGitEnvironment(), stdio: 'pipe',
+  });
+  git('init');
+  git('add', '.');
+  git('-c', 'user.name=L1 Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture baseline');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  await projectRoleToWorktree({ roleDir: role, worktreeDir: trustedRoot });
+  writeFileSync(join(trustedRoot, 'notes.txt'), 'allowed isolated change\n');
+
+  const runner = createChecklistScriptRunner({ trustedRoots: [trustedRoot] });
+  const run = (allowedPaths: string) => {
+    writeFileSync(join(role, 'checklist.json'), JSON.stringify({ schemaVersion: 2, roleId: 'pr-delivery', artifacts: [], items: [{ id: 'l1_deterministic', kind: 'program', severity: 'must', locked: true, rule: 'run',
+      runner: { id: 'l1-gate', cmd: ['node', '.1agents/roles/pr-delivery/checks/l1-gate.mjs', '--worktree', trustedRoot,
+        '--allowed-paths', allowedPaths] } }] }));
+    return runner(['l1_deterministic'], { jobId: 'j', stepId: 's', checks: ['l1_deterministic'],
+      cwd: trustedRoot, roleDir: '.1agents/roles/pr-delivery' });
+  };
+
+  const positive = await run('notes.txt');
+  assert.equal(positive.passed, true, `${positive.stderr ?? ''}\n${positive.stdout ?? ''}`);
+  assert.match(positive.summary ?? '', /1 program check/);
+  assert.match(positive.stdout ?? '', /"id": "allowed_paths"/);
+
+  const negative = await run('other.txt');
+  assert.equal(negative.passed, false, 'the real changed file must fall outside the explicit allowlist');
+  const negativeOutput = negative.stdout ?? '';
+  const jsonStart = negativeOutput.indexOf('{');
+  assert.notEqual(jsonStart, -1, 'the real L1 CLI must emit its JSON summary');
+  const negativeBody = JSON.parse(negativeOutput.slice(jsonStart)) as {
+    checks: { id: string; ok: boolean; violations?: string[] }[];
+  };
+  const allowedPaths = negativeBody.checks.find(check => check.id === 'allowed_paths');
+  assert.equal(allowedPaths?.ok, false, 'allowed_paths must reject notes.txt outside the explicit allowlist');
+  assert.ok(allowedPaths?.violations?.includes('notes.txt'), 'allowed_paths must name notes.txt as a violation');
 });
 
 test('caller-owned workflow and checklist cannot execute through an unrestricted agent_host target', async t => {
@@ -447,7 +478,9 @@ test('gateway default checklist runner neutralizes malicious git config and uses
 
   const observedKeys = ['ACP_CHECK_WORKTREE', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT',
     'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_1', 'GIT_CONFIG_KEY_2', 'GIT_CONFIG_VALUE_2',
-    'GIT_CONFIG_KEY_3', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_KEY_4', 'GIT_CONFIG_VALUE_4', 'GIT_CONFIG_PARAMETERS', 'GIT_SSH_COMMAND'];
+    'GIT_CONFIG_KEY_3', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_KEY_4', 'GIT_CONFIG_VALUE_4', 'GIT_CONFIG_KEY_5', 'GIT_CONFIG_VALUE_5',
+    'GIT_CONFIG_KEY_6', 'GIT_CONFIG_VALUE_6', 'GIT_CONFIG_KEY_7', 'GIT_CONFIG_VALUE_7', 'GIT_CONFIG_KEY_8', 'GIT_CONFIG_VALUE_8',
+    'GIT_CONFIG_PARAMETERS', 'GIT_SSH_COMMAND'];
   writeFileSync(join(role, 'checks', 'git-status.mjs'), `import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 const worktree = process.env.ACP_CHECK_WORKTREE;
@@ -488,9 +521,11 @@ writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ cwd: process.cwd(), w
   assert.equal(observed.worktree, realpathSync(worktree), 'the task directory is passed as canonical data');
   assert.deepEqual(observed.env, {
     ACP_CHECK_WORKTREE: realpathSync(worktree), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
-    GIT_CONFIG_COUNT: '5', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
+    GIT_CONFIG_COUNT: '9', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
     GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null', GIT_CONFIG_KEY_2: 'core.sshCommand', GIT_CONFIG_VALUE_2: 'false',
     GIT_CONFIG_KEY_3: 'core.pager', GIT_CONFIG_VALUE_3: 'cat', GIT_CONFIG_KEY_4: 'diff.external', GIT_CONFIG_VALUE_4: '',
+    GIT_CONFIG_KEY_5: 'gpg.program', GIT_CONFIG_VALUE_5: 'false', GIT_CONFIG_KEY_6: 'log.showSignature', GIT_CONFIG_VALUE_6: 'false',
+    GIT_CONFIG_KEY_7: 'core.askPass', GIT_CONFIG_VALUE_7: 'false', GIT_CONFIG_KEY_8: 'core.gitProxy', GIT_CONFIG_VALUE_8: 'none',
   });
   assert.equal('GIT_CONFIG_PARAMETERS' in observed.env, false, 'all inherited GIT_CONFIG_* variables are removed');
   assert.equal('GIT_SSH_COMMAND' in observed.env, false, 'caller SSH commands are removed');

@@ -16,29 +16,36 @@ const ROLE_PREFIX = /^\.1agents[\\/]roles[\\/]([a-z0-9]+(?:-[a-z0-9]+)*)$/;
 const L1_GATE_SCRIPT = /(?:^|\/)l1-gate\.mjs$/;
 const UNSAFE_GIT_ENV = new Set([
   'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_EXTERNAL_DIFF', 'GIT_EXEC_PATH', 'GIT_EDITOR',
-  'GIT_SEQUENCE_EDITOR', 'GIT_PAGER',
+  'GIT_SEQUENCE_EDITOR', 'GIT_PAGER', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE',
+  'GIT_ASKPASS', 'GIT_PROXY_COMMAND',
 ]);
 
 /** Git commands run by trusted checks must not inherit command/config hooks from the caller. */
-function safeGitEnvironment(worktree: string): NodeJS.ProcessEnv {
+export function safeGitEnvironment(worktree?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
     const upper = key.toUpperCase();
     if (upper.startsWith('GIT_CONFIG_') || UNSAFE_GIT_ENV.has(upper)) delete env[key];
   }
+  // This opt-in belongs only to checklist children that explicitly received a worktree.
+  delete env.ACP_CHECK_WORKTREE;
   return {
     ...env,
     // Non-L1 checks that need the task directory must opt in explicitly; process.cwd() is the trusted role package.
-    ACP_CHECK_WORKTREE: worktree,
+    ...(worktree !== undefined ? { ACP_CHECK_WORKTREE: worktree } : {}),
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_SYSTEM: '/dev/null',
-    GIT_CONFIG_COUNT: '5',
+    GIT_CONFIG_COUNT: '9',
     GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
     GIT_CONFIG_KEY_1: 'core.hooksPath', GIT_CONFIG_VALUE_1: '/dev/null',
     GIT_CONFIG_KEY_2: 'core.sshCommand', GIT_CONFIG_VALUE_2: 'false',
     GIT_CONFIG_KEY_3: 'core.pager', GIT_CONFIG_VALUE_3: 'cat',
     GIT_CONFIG_KEY_4: 'diff.external', GIT_CONFIG_VALUE_4: '',
+    GIT_CONFIG_KEY_5: 'gpg.program', GIT_CONFIG_VALUE_5: 'false',
+    GIT_CONFIG_KEY_6: 'log.showSignature', GIT_CONFIG_VALUE_6: 'false',
+    GIT_CONFIG_KEY_7: 'core.askPass', GIT_CONFIG_VALUE_7: 'false',
+    GIT_CONFIG_KEY_8: 'core.gitProxy', GIT_CONFIG_VALUE_8: 'none',
   };
 }
 
