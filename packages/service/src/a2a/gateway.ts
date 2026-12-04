@@ -1,7 +1,7 @@
 /** Main-agent tools backed by standard A2A, with a durable completion inbox. */
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -76,7 +76,9 @@ import {
 import { StepOrchestrationError, type FrozenStepArtifact, type StepDecider } from '../execution/step-orchestration.js';
 import { createChecklistScriptRunner } from '../execution/step-script-runner.js';
 
-import { assertSafeRoleId, assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/index.js';
+import { assertSafeRoleId, assetLifecycleSchema, computeAcceptanceLock, formatSkillPointerHeader, materializeSkillPack,
+  resolveSkillPackGraph, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle, type AcceptanceLock, type MountedSkill,
+  type SkillPackGraph } from '../roles/index.js';
 import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
 import {
   assertCrossModelFamily,
@@ -424,6 +426,71 @@ function caseMethodParameters(schema: z.ZodType): Record<string, unknown> {
   const parameters = z.toJSONSchema(schema) as Record<string, unknown>;
   compact(parameters);
   return parameters;
+}
+
+const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const PROJECTION_INPUT_LIMIT = 256 * 1024;
+const skillPackInputSchema = z.object({
+  skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).min(1).max(1000),
+  sourceDirs: z.array(z.string().trim().min(1).max(4096).refine(value => !value.includes('\0'), 'sourceDirs cannot contain NUL')).min(1).max(32).optional(),
+}).strict();
+const acceptanceInputSchema = z.object({
+  checklistRef: z.string().trim().min(1).max(4096).optional(),
+  rubricRef: z.string().trim().min(1).max(4096).optional(),
+}).strict();
+
+function assertProjectionInputBytes(value: unknown, label: string): void {
+  if (Buffer.byteLength(JSON.stringify(value), 'utf8') > PROJECTION_INPUT_LIMIT) {
+    throw new Error(`${label} must not exceed ${PROJECTION_INPUT_LIMIT} bytes`);
+  }
+}
+
+/** Gateway-only projection inputs: validate and strip them before target/host dispatch. */
+function takeSkillPackInput(input: Record<string, unknown>): { rest: Record<string, unknown>; skillPack?: z.output<typeof skillPackInputSchema> } {
+  if (input.skillPack === undefined) return { rest: input };
+  const skillPack = skillPackInputSchema.parse(input.skillPack);
+  assertProjectionInputBytes(skillPack, 'input.skillPack');
+  const { skillPack: _notForwarded, ...rest } = input;
+  return { rest, skillPack };
+}
+
+function takeAcceptanceInput(input: Record<string, unknown>): { rest: Record<string, unknown>; acceptance?: z.output<typeof acceptanceInputSchema> } {
+  if (input.acceptance === undefined) return { rest: input };
+  const acceptance = acceptanceInputSchema.parse(input.acceptance);
+  assertProjectionInputBytes(acceptance, 'input.acceptance');
+  const { acceptance: _notForwarded, ...rest } = input;
+  return { rest, acceptance };
+}
+
+function isPathInside(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/** Realpath admission must precede every projection write, not just the later host preflight. */
+async function admittedCwd(cwd: string, allowedDirectories?: readonly string[]): Promise<string> {
+  const cwdReal = await realpath(path.resolve(cwd));
+  if (!(await stat(cwdReal)).isDirectory()) throw new Error('Execution cwd must point to a directory');
+  if (!allowedDirectories?.length) return cwdReal;
+  const allowedReal: string[] = [];
+  for (const directory of allowedDirectories) {
+    const real = await realpath(path.resolve(directory)).catch(() => { throw new Error(`Allowed root must already exist and be a directory: ${directory}`); });
+    if (!await stat(real).then(info => info.isDirectory()).catch(() => false)) throw new Error(`Allowed root must already exist and be a directory: ${directory}`);
+    allowedReal.push(real);
+  }
+  if (!allowedReal.some(root => isPathInside(root, cwdReal))) {
+    throw new Error('Execution cwd is outside allowedDirectories after realpath resolution (including symlink escapes)');
+  }
+  return cwdReal;
+}
+
+function sameAcceptanceRefs(left: AcceptanceLock, right: Pick<AcceptanceLock, 'checklistRef' | 'rubricRef'>): boolean {
+  return left.checklistRef === right.checklistRef && left.rubricRef === right.rubricRef;
+}
+
+function sameAcceptanceLock(left: AcceptanceLock, right: AcceptanceLock): boolean {
+  return left.checklistRef === right.checklistRef && left.checklistDigest === right.checklistDigest
+    && left.rubricRef === right.rubricRef && left.rubricDigest === right.rubricDigest;
 }
 
 const EXECUTION_METHODS = attachMethodReturns({
@@ -1306,11 +1373,50 @@ export class RemoteAgentGateway {
     if (actionable.has(state)) this.fanoutSubscribers({ ...base, event: 'terminal', eventKey: `terminal:${attemptId}:${status}`, status,
       ...(failure ? { error: noticeErrorSummary(failure) } : {}) });
   }
-  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown } = {}) {
+  /** Resolve skill sources only inside the task cwd or the host-configured project root, including realpath checks. */
+  private async skillPackSourceRoots(cwd: string, sourceDirs?: string[]): Promise<string[]> {
+    const cwdReal = await realpath(path.resolve(cwd));
+    const allowed = [cwdReal];
+    const allowedLexical = [path.resolve(cwd)];
+    const configuredRoot = this.config.workbench?.projectRoot;
+    if (configuredRoot) {
+      allowedLexical.push(path.resolve(configuredRoot));
+      const projectReal = await realpath(path.resolve(configuredRoot)).catch(() => undefined);
+      if (projectReal && !allowed.includes(projectReal)) allowed.push(projectReal);
+    }
+    const roots: string[] = [];
+    for (const sourceDir of sourceDirs ?? [cwdReal]) {
+      const lexical = path.isAbsolute(sourceDir) ? path.resolve(sourceDir) : path.resolve(cwdReal, sourceDir);
+      if (!allowedLexical.some(root => isPathInside(root, lexical)) && !allowed.some(root => isPathInside(root, lexical))) {
+        throw new Error(`Skill source directory escapes the allowed project roots: ${sourceDir}`);
+      }
+      let real: string;
+      try { real = await realpath(lexical); }
+      catch { throw new Error(`Skill source directory does not exist: ${sourceDir}`); }
+      if (!allowed.some(root => isPathInside(root, real))) throw new Error(`Skill source directory escapes through a symlink: ${sourceDir}`);
+      const info = await lstat(real);
+      if (!info.isDirectory()) throw new Error(`Skill source root is not a directory: ${sourceDir}`);
+      if (!roots.includes(real)) roots.push(real);
+    }
+    return roots;
+  }
+
+  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean } = {}) {
     // Read `input.lifecycleMode` once and drop it from the forwarded input: it is a governance gate,
     // not a dispatch parameter, and an older host would reject the unknown metadata key.
     const lifecycleInput = takeLifecycleModeInput(input.input);
     input = { ...input, input: lifecycleInput.rest };
+    // Skill projection and acceptance are gateway-side contracts. They stay in the ledger input for
+    // continue inheritance/idempotency, but are stripped from the host-facing input below.
+    const skillPackInput = takeSkillPackInput(input.input);
+    input = { ...input, input: skillPackInput.rest };
+    const acceptanceInput = takeAcceptanceInput(input.input);
+    input = { ...input, input: acceptanceInput.rest };
+    const projectionDigestFields = {
+      ...(skillPackInput.skillPack !== undefined ? { skillPack: skillPackInput.skillPack } : {}),
+      ...(acceptanceInput.acceptance !== undefined ? { acceptance: acceptanceInput.acceptance } : {}),
+    };
+    assertProjectionInputBytes(projectionDigestFields, 'input.skillPack/input.acceptance');
     // Pull a v2 step workflow out of the forwarded input: only its Step-1 prompt is ever dispatched.
     let stepExtract = takeStepWorkflowInput(input.input);
     input = { ...input, input: stepExtract.rest };
@@ -1365,16 +1471,19 @@ export class RemoteAgentGateway {
       scope: 'job', jobId: options.jobId, caseId: input.caseId, pendingJob: !options.jobId,
       pendingCase: input.caseGoal !== undefined,
     });
-    // The lifecycle mode AND the step workflow/runtime are part of what the caller asked for, even though
-    // they are never dispatched: two requests that differ only by tier — or by stepWorkflow — must not look
-    // like one idempotent request. Re-add the stripped fields so replay/prepare see a digest over them.
+    // The lifecycle mode, projection/acceptance contracts AND the step workflow/runtime are part of what
+    // the caller asked for, even though they are never dispatched: two requests that differ only by one of
+    // these fields must not look like one idempotent request. Re-add the stripped fields so replay/prepare
+    // see a digest over them.
     const hadStepInput = stepExtract.workflow !== undefined || stepExtract.runtime !== undefined
-      || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined;
+      || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined
+      || Object.keys(projectionDigestFields).length > 0;
     const stepDigestFields = {
       ...(stepExtract.workflow !== undefined ? { stepWorkflow: stepExtract.workflow } : {}),
       ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
       ...(workflowInput.workflowId !== undefined ? { workflowId: workflowInput.workflowId } : {}),
       ...(workflowInput.workflowDigest !== undefined ? { workflowDigest: workflowInput.workflowDigest } : {}),
+      ...projectionDigestFields,
     };
     const requestDigestInput = options.requestDigestInput
       ?? (hadStepInput
@@ -1389,6 +1498,39 @@ export class RemoteAgentGateway {
     }
     this.assertDispatchOpen(input.originSessionId, options.jobId ?? input.parentJobRef?.jobId);
     const resolved = this.targets.resolve(input.targetId, input.input);
+    const continuingJob = options.jobId ? this.ledger.get(input.originSessionId, options.jobId) : undefined;
+    // Admit the canonical cwd before source roots, acceptance reads, skill materialization or ledger.prepare.
+    // targets.ts only performs lexical admission, so a symlink must be resolved here as well. Generic A2A
+    // dispatches without a projection contract keep their existing host-preflight path.
+    const requestPreflight = resolved.input.preflight === undefined
+      ? undefined : a2aPreflightRequirementsSchema.parse(resolved.input.preflight);
+    const admittedDirectories = resolved.target.binding.allowedDirectories ?? requestPreflight?.allowedDirectories;
+    const projectionCwd = resolved.cwd && (skillPackInput.skillPack !== undefined || acceptanceInput.acceptance !== undefined)
+      ? await admittedCwd(resolved.cwd, admittedDirectories)
+      : undefined;
+    // All source-bound projection checks happen before ledger.prepare. A bad skill graph, unsafe source
+    // root, invalid acceptance file or continue acceptance conflict therefore leaves zero orphan attempts.
+    let skillGraph: SkillPackGraph | undefined;
+    if (skillPackInput.skillPack !== undefined) {
+      if (!projectionCwd) throw new Error('input.skillPack requires an execution cwd');
+      const sourceRoots = await this.skillPackSourceRoots(projectionCwd, skillPackInput.skillPack.sourceDirs);
+      skillGraph = await resolveSkillPackGraph({ skillNames: skillPackInput.skillPack.skills, sourceRoots });
+    }
+    let acceptanceLock: AcceptanceLock | undefined;
+    const acceptanceSupplied = options.acceptanceSupplied ?? acceptanceInput.acceptance !== undefined;
+    if (acceptanceInput.acceptance !== undefined && (!options.jobId || acceptanceSupplied)) {
+      if (!projectionCwd) throw new Error('input.acceptance requires an execution cwd');
+      if (continuingJob?.acceptanceLock && !sameAcceptanceRefs(continuingJob.acceptanceLock, acceptanceInput.acceptance)) {
+        throw new Error('input.acceptance conflicts with the job acceptanceLock; acceptance is frozen on execution_submit');
+      }
+      const computed = await computeAcceptanceLock({ cwd: projectionCwd, ...acceptanceInput.acceptance });
+      if (continuingJob?.acceptanceLock) {
+        if (!sameAcceptanceLock(continuingJob.acceptanceLock, computed)) {
+          throw new Error('Frozen acceptance file changed on disk since execution_submit');
+        }
+        acceptanceLock = continuingJob.acceptanceLock;
+      } else acceptanceLock = computed;
+    } else if (continuingJob?.acceptanceLock) acceptanceLock = continuingJob.acceptanceLock;
     // Validate + build the Step-1 progressive-disclosure prompt BEFORE `ledger.prepare`, so an invalid
     // workflow (cycle / fan-out / `..` promptTemplate escape / missing template) fails closed with 0 orphans.
     let stepPlan: ReturnType<typeof prepareStepWorkflow> | undefined;
@@ -1607,12 +1749,31 @@ export class RemoteAgentGateway {
       await this.assertFormalLifecycleAdmissible({ resolved, ...(development ? { development } : {}), declared: resolved.input });
     }
     const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
+    let mountedSkills: Record<string, MountedSkill> | undefined;
+    let skillPointerHeader = '';
+    if (skillGraph) {
+      if (!projectionCwd) throw new Error('input.skillPack requires an execution cwd');
+      const materialized = await materializeSkillPack({ cwd: projectionCwd, graph: skillGraph, requireGitAnchor: true });
+      mountedSkills = materialized.mountedSkills;
+      if (!continuingJob?.mountedSkills) skillPointerHeader = formatSkillPointerHeader({ mode: 'initial', skills: skillGraph.skills });
+      else {
+        const deltaSkills = [...materialized.mounted, ...materialized.updated];
+        skillPointerHeader = formatSkillPointerHeader({
+          mode: 'delta', skills: deltaSkills, mountedSkills: continuingJob.mountedSkills, removed: materialized.removed,
+        });
+      }
+      if (typeof resolved.input.prompt !== 'string' || Buffer.byteLength(skillPointerHeader + resolved.input.prompt, 'utf8') > 256 * 1024) {
+        throw new Error('Skill pointer header would exceed the 256 KiB prompt limit');
+      }
+    }
     // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
     // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.
-    const prepared = this.ledger.prepare({ ...input,
+    const prepared = this.ledger.prepare({ ...input, input: { ...input.input, ...projectionDigestFields },
       ...(input.caseGoal !== undefined ? { autoCase: { goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}) } } : {}),
       ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
-      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
+      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}),
+      ...(mountedSkills ? { mountedSkills } : {}), ...(acceptanceLock ? { acceptanceLock } : {}),
+      requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: prepared.job.jobId, caseId: prepared.job.caseId ?? input.caseId });
@@ -1772,7 +1933,7 @@ export class RemoteAgentGateway {
 
       const sendWithRoute = async (routeProvider: string | undefined, routeModel: string | undefined, messageId: string, hop: typeof dispatchHop, readOnly?: boolean) => {
         const res = await client.sendMessage(SendMessageRequest.fromJSON({ message: { messageId, role: 'ROLE_USER',
-          ...(options.previous ? { contextId: options.previous.contextId } : {}), parts: [{ text: prompt.parse(fields.prompt)
+          ...(options.previous ? { contextId: options.previous.contextId } : {}), parts: [{ text: skillPointerHeader + (skillPointerHeader ? '\n' : '') + prompt.parse(fields.prompt)
             + deliveryInstructions(hop.mode, hop.artifacts?.directory, hop.artifacts?.manifest ?? hop.resultContract?.artifactManifestPath)
             + spaceInstructions({ originSessionId: input.originSessionId, jobId: job.jobId, attemptId: attempt.attemptId, caseId: job.caseId,
               artifactSpace: hop.requirements?.artifactSpace, rolePublication: hop.requirements?.rolePublication, deliveryMode: hop.mode, hasTicket })
@@ -3704,7 +3865,7 @@ export class RemoteAgentGateway {
             || current.target.binding.driver !== 'ppt_delivery') throw new Error('PPT checkpoint recovery cannot change its host or role');
         return this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
           input: attempt.input as Record<string, unknown>, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
-          { jobId: job.jobId, deliveryRecovery: delivery, deliveryRecoveryInput: recoveryInput, requestDigestInput: input.input });
+          { jobId: job.jobId, deliveryRecovery: delivery, deliveryRecoveryInput: recoveryInput, requestDigestInput: input.input, acceptanceSupplied: false });
       }
       const previous = this.state.jobs.find(item => item.attemptId === attempt.attemptId)
         ?? [...job.attempts].reverse().map(a => this.state.jobs.find(item => item.attemptId === a.attemptId)).find(Boolean);
@@ -3717,7 +3878,7 @@ export class RemoteAgentGateway {
       if (current.attempts.some(item => current.inFlightAttemptIds.includes(item.attemptId) && item.executionStatus !== 'input_required'))
         throw new Error('Job still has a running round; wait for it to end or cancel it before continuing');
       const submitted = await this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
-        input: { ...(attempt.input as Record<string, unknown>), ...continueInput }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy }, { jobId: job.jobId, ...(previous ? { previous } : {}), requestDigestInput: continueInput });
+        input: { ...(attempt.input as Record<string, unknown>), ...continueInput }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy }, { jobId: job.jobId, ...(previous ? { previous } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined });
       reopenForContinue(this.ledger, input.originSessionId, job.jobId);
       return submitted;
     }

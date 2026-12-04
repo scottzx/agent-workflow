@@ -15,6 +15,7 @@ import {
 } from './step-orchestration.js';
 import type { StepWorkflow } from '../rsi/engine.js';
 import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
+import type { AcceptanceLock, MountedSkill } from '../roles/skill-pack.js';
 
 export type ExecutionStatus = 'not_started' | 'submitted' | 'working' | 'input_required' | 'auth_required' | 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown';
 export type SubmissionStatus = 'prepared' | 'dispatching' | 'accepted' | 'known_not_submitted' | 'submission_unknown';
@@ -126,6 +127,10 @@ export interface LedgerJob {
   workflowRef?: WorkflowRef;
   /** Prompt-loading runtime for the step workflow (`roleDir` / `cwd` / `basePrompt`). Absent on legacy jobs. */
   stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
+  /** Latest source-bound skill projection. A continue may replace this map without changing the frozen acceptance contract. */
+  mountedSkills?: Record<string, MountedSkill>;
+  /** Acceptance bytes frozen when the job was prepared; later continues may verify but never overwrite this lock. */
+  acceptanceLock?: AcceptanceLock;
   /**
    * Read-only provenance left on a job that the physical DSH session-archive scanner moved to the cold
    * partition: when it was hidden, and why. Cleared automatically when the job is restored to hot. Kept
@@ -177,6 +182,10 @@ export interface LedgerPrepareInput {
   stepWorkflow?: StepWorkflow; stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
   /** The frozen workflow provenance: a first-class file reference (id/version/digest) or an inline digest. */
   workflowRef?: WorkflowRef;
+  /** Source-bound skills projected for this attempt; continues may update the job's mounted map. */
+  mountedSkills?: Record<string, MountedSkill>;
+  /** Frozen acceptance references/digests. Once set on a job this value is immutable across continues. */
+  acceptanceLock?: AcceptanceLock;
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
@@ -249,6 +258,39 @@ function validatedWorkflowRef(ref: WorkflowRef): WorkflowRef {
   if (ref.workflowId !== undefined && (typeof ref.workflowId !== 'string' || !ref.workflowId.trim())) throw new Error('workflowRef.workflowId must be a nonempty string');
   if (ref.version !== undefined && (typeof ref.version !== 'string' || !ref.version.trim())) throw new Error('workflowRef.version must be a nonempty string');
   return { ...(ref.workflowId ? { workflowId: ref.workflowId } : {}), ...(ref.version ? { version: ref.version } : {}), digest: ref.digest, source: ref.source };
+}
+
+function validatedMountedSkills(skills: Record<string, MountedSkill>): Record<string, MountedSkill> {
+  if (!skills || typeof skills !== 'object' || Array.isArray(skills)) throw new Error('mountedSkills must be an object');
+  const entries = Object.entries(skills);
+  if (entries.length > 1000) throw new Error('mountedSkills may contain at most 1000 skills');
+  const output: Record<string, MountedSkill> = {};
+  for (const [name, skill] of entries) {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw new Error(`Unsafe mounted skill name: ${JSON.stringify(name)}`);
+    if (!skill || typeof skill !== 'object' || Array.isArray(skill) || Object.keys(skill).some(key => key !== 'kind' && key !== 'revision')) {
+      throw new Error(`Invalid mounted skill record: ${name}`);
+    }
+    if (skill.kind !== 'atomic' && skill.kind !== 'composite') throw new Error(`Invalid mounted skill kind: ${name}`);
+    if (typeof skill.revision !== 'string' || !/^[a-f0-9]{64}$/.test(skill.revision)) throw new Error(`Invalid mounted skill revision: ${name}`);
+    output[name] = { kind: skill.kind, revision: skill.revision };
+  }
+  canonical(output);
+  return output;
+}
+
+function validatedAcceptanceLock(lock: AcceptanceLock): AcceptanceLock {
+  if (!lock || typeof lock !== 'object' || Array.isArray(lock)) throw new Error('acceptanceLock must be an object');
+  const allowed = new Set(['checklistRef', 'checklistDigest', 'rubricRef', 'rubricDigest', 'lockedAt']);
+  if (Object.keys(lock).some(key => !allowed.has(key))) throw new Error('acceptanceLock contains an unknown field');
+  if (typeof lock.lockedAt !== 'string' || !Number.isFinite(Date.parse(lock.lockedAt))) throw new Error('acceptanceLock.lockedAt must be an ISO timestamp');
+  for (const prefix of ['checklist', 'rubric'] as const) {
+    const ref = lock[`${prefix}Ref`], digest = lock[`${prefix}Digest`];
+    if (ref === undefined && digest === undefined) continue;
+    if (typeof ref !== 'string' || !ref.trim()) throw new Error(`acceptanceLock.${prefix}Ref must be a nonempty string`);
+    if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw new Error(`acceptanceLock.${prefix}Digest must be a SHA-256 hex digest`);
+  }
+  return { ...(lock.checklistRef !== undefined ? { checklistRef: lock.checklistRef, checklistDigest: lock.checklistDigest } : {}),
+    ...(lock.rubricRef !== undefined ? { rubricRef: lock.rubricRef, rubricDigest: lock.rubricDigest } : {}), lockedAt: lock.lockedAt };
 }
 
 function safeSnapshot(value: LedgerTargetSnapshot): void {
@@ -949,6 +991,8 @@ export class JobLedger {
         ...(parsed.createdBy ? { createdBy: parsed.createdBy } : {}), createdAt: now(), updatedAt: now() };
       input = { ...input, caseId: input.caseId ?? autoCase.caseId };
     }
+    const mountedSkills = input.mountedSkills === undefined ? undefined : validatedMountedSkills(input.mountedSkills);
+    const acceptanceLock = input.acceptanceLock === undefined ? undefined : validatedAcceptanceLock(input.acceptanceLock);
     const replay = this.replay(input);
     if (replay) return replay;
     const { operation, digest, requestKey } = this.requestIdentity(input);
@@ -961,6 +1005,10 @@ export class JobLedger {
         this.rehydrateInto(state, input.jobId);
         job = this.job(state, input.originSessionId, input.jobId);
         if (job.targetId !== input.targetSnapshot.targetId) throw new Error('Continue must preserve the original target');
+        if (job.acceptanceLock) {
+          if (acceptanceLock && !sameJson(job.acceptanceLock, acceptanceLock)) throw new Error('acceptanceLock is immutable after execution_submit');
+        } else if (acceptanceLock) job.acceptanceLock = clone(acceptanceLock);
+        if (mountedSkills) job.mountedSkills = clone(mountedSkills);
         if (this.attemptsOf(state, job.jobId).some(attempt => attempt.submissionStatus === 'submission_unknown')) {
           throw new Error('Job has submission_unknown; reconcile before dispatching another attempt');
         }
@@ -1000,7 +1048,9 @@ export class JobLedger {
           ...(input.stepWorkflow ? { stepWorkflow: clone(input.stepWorkflow) } : {}),
           ...(input.workflowRef ? { workflowRef: validatedWorkflowRef(input.workflowRef) } : {}),
           ...(input.stepRuntime ? { stepRuntime: clone(input.stepRuntime) } : {}),
-          ...(input.sessions ? { sessions: clone(input.sessions) } : {}) };
+          ...(input.sessions ? { sessions: clone(input.sessions) } : {}),
+          ...(mountedSkills ? { mountedSkills: clone(mountedSkills) } : {}),
+          ...(acceptanceLock ? { acceptanceLock: clone(acceptanceLock) } : {}) };
         state.jobs[job.jobId] = job;
       }
       const attempt: LedgerAttempt = { attemptId: randomUUID(), jobId: job.jobId, operation, requestDigest: digest,
