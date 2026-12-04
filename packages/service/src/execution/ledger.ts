@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Handoff, HandoffConvention } from './handoff.js';
 import type { ArtifactSpace } from './spaces.js';
 import type { CaseRecord } from './cases.js';
-import { caseKey } from './cases.js';
+import { caseKey, caseOpenSchema } from './cases.js';
 import type { CaseFact, CaseReceipt } from './externals.js';
 import { TicketError, type Ticket, type TicketChange } from './ticket.js';
 import type { SafeErrorSummary } from '../safe-error-summary.js';
@@ -161,6 +161,8 @@ export interface LedgerPrepareInput {
   requestDigestInput?: unknown;
   jobId?: string; parentJobRef?: JobRef; parentAttemptId?: string; purpose?: string; title?: string; caseId?: string;
   operation?: string; resultRevision?: string; replacesJobRef?: JobRef; initiatedBy?: LedgerActor;
+  /** Open/reuse a Case atomically with this prepare; any validation failure rolls the whole mutation back. */
+  autoCase?: { caseId?: string; goal: string; title?: string; createdBy?: LedgerActor };
   /**
    * Optional step orchestration: a fresh linear step list is validated with `initializeSteps` before it is
    * persisted (there is no raw `StepRecord[]` passthrough), and the attempt may be tagged with its step/session.
@@ -938,6 +940,14 @@ export class JobLedger {
   }
   prepare(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: boolean } {
     safeSnapshot(input.targetSnapshot);
+    let autoCase: CaseRecord | undefined;
+    if (input.autoCase) {
+      const parsed = caseOpenSchema.parse({ originSessionId: input.originSessionId, ...input.autoCase });
+      autoCase = { caseId: parsed.caseId ?? `case-${randomUUID()}`, originSessionId: parsed.originSessionId,
+        goal: parsed.goal, ...(parsed.title ? { title: parsed.title } : {}),
+        ...(parsed.createdBy ? { createdBy: parsed.createdBy } : {}), createdAt: now(), updatedAt: now() };
+      input = { ...input, caseId: input.caseId ?? autoCase.caseId };
+    }
     const replay = this.replay(input);
     if (replay) return replay;
     const { operation, digest, requestKey } = this.requestIdentity(input);
@@ -968,6 +978,13 @@ export class JobLedger {
         if (input.replacesJobRef) { this.rehydrateInto(state, input.replacesJobRef.jobId); this.checkRef(state, input.originSessionId, input.replacesJobRef, 'replacesJobRef'); }
         // Validate any seeded step list up front; a raw StepRecord[] cannot be injected past validation.
         seededSteps = input.stepDefinitions ? initializeSteps(input.stepDefinitions, timestamp) : undefined;
+        if (autoCase) {
+          const list = state.cases ??= {};
+          const key = caseKey(autoCase.originSessionId, autoCase.caseId);
+          const prior = list[key];
+          if (prior && prior.goal !== autoCase.goal) throw new Error('This case already exists with another goal');
+          if (!prior) list[key] = { ...autoCase, createdAt: timestamp, updatedAt: timestamp };
+        }
         job = { sourceId: state.sourceId, jobId: randomUUID(), originSessionId: input.originSessionId, accessScopeRef: input.originSessionId,
           originKind: 'session', originRef: input.originSessionId, targetId: input.targetSnapshot.targetId, currentAttemptId: '',
           executionStatus: 'not_started', inFlightAttemptIds: [], unresolvedAttemptIds: [], jobVersion: 0, createdAt: timestamp,

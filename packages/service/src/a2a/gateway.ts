@@ -1,7 +1,7 @@
 /** Main-agent tools backed by standard A2A, with a durable completion inbox. */
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -70,6 +70,7 @@ import {
   type ScriptCheckRunnerResult, type StepDecision, type StepRecovery,
 } from '../execution/step-driver.js';
 import { StepOrchestrationError, type FrozenStepArtifact, type StepDecider } from '../execution/step-orchestration.js';
+import { createChecklistScriptRunner } from '../execution/step-script-runner.js';
 
 import { assertSafeRoleId, assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/index.js';
 import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
@@ -241,7 +242,7 @@ const workflowRollbackSchema = z.object({ targetDigest: z.string().regex(/^[a-f0
 const executionSubmitSchema = z.object({ ...originFields, targetId: string, input: z.record(z.string(), z.unknown()),
   clientRequestId: string.optional(), title: string.optional(), parentJobRef: z.object({ sourceId: string, jobId: string }).strict().optional(),
   parentAttemptId: string.optional(), purpose: string.optional(), resultRevision: string.optional(), caseId: string.optional(),
-  handoffId: string.optional(),
+  caseGoal: z.string().trim().min(1).max(4000).optional(), handoffId: string.optional(),
   replacesJobRef: z.object({ sourceId: string, jobId: string }).strict().optional(), initiatedBy: actorSchema.optional(),
   notifySessions: notifySessionsSchema }).strict();
 const executionJobSchema = z.object({ ...originFields, jobId: string }).strict();
@@ -376,7 +377,7 @@ const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
   ...EXEMPLAR_METHODS,
-  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
+  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 caseGoal 在全部预检通过后幂等开户并自动绑定 caseId（与显式 caseId 的 goal 冲突会 fail-closed）。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
   execution_continue: { description: '同任务显式继续或返工，新建执行轮次；旧终态不重新打开，受理未知/关闭时禁止新派发。沿用既有 lifecycleMode，传入不同档位会被拒绝（跨档位须用 replacesJobRef 开新任务）。PPT仅重试验收用input:{recoveryMode:"review_only",reviewTargetId,sourceSnapshotDirectory?}，复用冻结成稿，不派制作。', parameters: z.toJSONSchema(executionContinueSchema) },
   execution_cancel: { description: '持久关闭任务并取消执行；PPT交付默认级联全部子任务，通用任务可显式cascade=true。未知受理或失联保留未决状态，确认全部停止后才完成关闭。', parameters: z.toJSONSchema(executionCancelSchema) },
   execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
@@ -1187,11 +1188,24 @@ export class RemoteAgentGateway {
         parentJobRef: { sourceId: this.ledger.sourceId, jobId: handoff.fromJobId }, parentAttemptId: handoff.fromAttemptId,
         ...(frozen.length ? { input: { ...input.input, handoffSnapshot: snapshot } } : {}) };
     }
-    // A task may only join a thing that exists; it never creates one by naming it.
-    if (input.caseId) requireCase(this.ledger, input.originSessionId, input.caseId);
+    // A goal-only submission has a stable identity, so retries reach the same replay key and Case even
+    // before the first Case has been opened. Existing explicitly opened cases with that goal are reused.
+    if (input.caseGoal !== undefined && !input.caseId) {
+      const existing = this.ledger.casesFor(input.originSessionId).find(record => record.goal === input.caseGoal);
+      const generated = `case-${createHash('sha256').update(`${input.originSessionId}\u0000${input.caseGoal}`).digest('hex')}`;
+      input = { ...input, caseId: existing?.caseId ?? generated };
+    }
+    // Without a goal, naming a case still only joins an existing one. With a goal, verify conflicts now
+    // but defer the actual openCase write until every dispatch/lifecycle/routing precondition has passed.
+    if (input.caseId && input.caseGoal === undefined) requireCase(this.ledger, input.originSessionId, input.caseId);
+    if (input.caseId && input.caseGoal !== undefined) {
+      const existing = this.ledger.findCase(input.originSessionId, input.caseId);
+      if (existing && existing.goal !== input.caseGoal) throw new CaseError('conflict', 'This case already exists with another goal');
+    }
     // Reject the whole notifySessions batch before prepare, so a bad subscriber cannot persist an orphan request id.
     this.validateSubscriptions(input.originSessionId, input.notifySessions, {
       scope: 'job', jobId: options.jobId, caseId: input.caseId, pendingJob: !options.jobId,
+      pendingCase: input.caseGoal !== undefined,
     });
     // The lifecycle mode AND the step workflow/runtime are part of what the caller asked for, even though
     // they are never dispatched: two requests that differ only by tier — or by stepWorkflow — must not look
@@ -1206,8 +1220,10 @@ export class RemoteAgentGateway {
     };
     const requestDigestInput = options.requestDigestInput
       ?? (hadStepInput
-        ? { ...input.input, ...stepDigestFields, ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
-        : (lifecycleInput.mode !== undefined ? { ...lifecycleInput.rest, lifecycleMode: lifecycleInput.mode } : undefined));
+        ? { ...input.input, ...stepDigestFields, ...(input.caseGoal !== undefined ? { caseGoal: input.caseGoal } : {}), ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
+        : (lifecycleInput.mode !== undefined || input.caseGoal !== undefined
+          ? { ...lifecycleInput.rest, ...(input.caseGoal !== undefined ? { caseGoal: input.caseGoal } : {}), ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
+          : undefined));
     const replay = this.ledger.replay({ ...input, requestDigestInput, jobId: options.jobId, operation: options.jobId ? 'continue' : 'submit', targetSnapshot: { targetId: input.targetId } });
     if (replay) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: replay.job.jobId, caseId: replay.job.caseId ?? input.caseId });
@@ -1219,23 +1235,35 @@ export class RemoteAgentGateway {
     // workflow (cycle / fan-out / `..` promptTemplate escape / missing template) fails closed with 0 orphans.
     let stepPlan: ReturnType<typeof prepareStepWorkflow> | undefined;
     let workflowRef: { workflowId?: string; version?: string; digest: string; source: 'file' | 'inline' } | undefined;
+    let trustedFileRoleId: string | undefined;
     if (workflowInput.workflowId !== undefined && !options.jobId) {
-      // Resolve the asset from the caller's working directory first, then the configured project, so a
-      // worktree task reads the workflow of the repository it is actually running in.
-      const roots = this.workflowRoots([resolved.cwd]);
+      // Workflow assets may authorize a checklist role only when they come from a host-trusted root.
+      // The caller's cwd is an untrusted worktree and must never contribute a workflow or role source.
+      const trustedRoots = [resolved.target.binding.cwd, this.config.workbench?.projectRoot]
+        .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+      const roots = trustedRoots.length ? this.workflowRoots(trustedRoots, { isolated: true }) : [];
       const record = await readWorkflow(roots, workflowInput.workflowId, this.workflowVersions);
       if (workflowInput.workflowDigest !== undefined && workflowInput.workflowDigest !== record.digest) {
         throw new Error(`input.workflowDigest does not match ${record.relativePath} (expected ${record.digest}, got ${workflowInput.workflowDigest})`);
       }
       // The parsed snapshot is what the job freezes; later edits to the file cannot reach this job.
       stepExtract = { ...stepExtract, workflow: record.workflow };
+      trustedFileRoleId = record.workflow.sessions?.executor?.roleId;
       workflowRef = { workflowId: record.workflowId, ...(record.version ? { version: record.version } : {}), digest: record.digest, source: 'file' };
     }
     if (stepExtract.workflow !== undefined && !options.jobId) {
-      const explicitRoleId = typeof input.input.roleId === 'string' ? input.input.roleId : undefined;
-      const roleId = resolved.target.binding.roleId ?? explicitRoleId;
-      const derivedRoleDir = stepExtract.runtime?.roleDir
-        ?? (roleId && resolved.cwd ? path.join(resolved.cwd, '.1agents', 'roles', roleId) : undefined);
+      // Checklist sources are host-trusted role packages, never caller-selected directories. Inline
+      // workflows may name roles for routing, but only a target binding or a host-root workflow asset can
+      // authorize the executor's checklist role.
+      const trustedRoleId = resolved.target.binding.roleId ?? trustedFileRoleId;
+      if (trustedRoleId) assertSafeRoleId(trustedRoleId);
+      const trustedRoleRoot = resolved.target.binding.cwd ?? this.config.workbench?.projectRoot;
+      const derivedRoleDir = trustedRoleId && trustedRoleRoot
+        ? path.join(trustedRoleRoot, '.1agents', 'roles', trustedRoleId) : undefined;
+      const suppliedRoleDir = stepExtract.runtime?.roleDir;
+      if (suppliedRoleDir && (!derivedRoleDir || path.resolve(trustedRoleRoot!, suppliedRoleDir) !== path.resolve(derivedRoleDir))) {
+        throw new Error('input.stepRuntime.roleDir must resolve to the trusted executor role directory');
+      }
       stepPlan = prepareStepWorkflow({
         stepWorkflow: stepExtract.workflow,
         ...(derivedRoleDir ? { roleDir: derivedRoleDir } : {}),
@@ -1421,7 +1449,11 @@ export class RemoteAgentGateway {
       await this.assertFormalLifecycleAdmissible({ resolved, ...(development ? { development } : {}), declared: resolved.input });
     }
     const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
-    const prepared = this.ledger.prepare({ ...input, ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
+    // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
+    // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.
+    const prepared = this.ledger.prepare({ ...input,
+      ...(input.caseGoal !== undefined ? { autoCase: { goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}) } } : {}),
+      ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
       stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
@@ -4104,6 +4136,13 @@ export class RemoteAgentGateway {
       return { ticket, task: this.workbenchTask(jobId) };
     });
   }
+  /** Host-owned checklist roots; the task's caller-supplied cwd is deliberately absent. */
+  private trustedChecklistRoots(jobId: string): string[] {
+    const job = this.ledger.readonlyState().jobs[jobId];
+    const target = job ? this.targets.getTarget(job.targetId) : undefined;
+    return [...new Set([target?.binding?.cwd, this.config.workbench?.projectRoot]
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0))];
+  }
   /**
    * The gateway's real step adapter. Companion-session turns dispatch over the same A2A transport the job
    * itself uses; deterministic script gates run against the local filesystem. `flush` lands every durable
@@ -4112,7 +4151,8 @@ export class RemoteAgentGateway {
   private stepAdapter(): StepDriverAdapter {
     return {
       runRoleTurn: (input) => this.dispatchStepCompanionTurn(input),
-      runScriptGate: (input) => runDefaultScriptGate({ ...input, ...(this.config.stepScriptRunner ? { runner: this.config.stepScriptRunner } : {}) }),
+      runScriptGate: (input) => runDefaultScriptGate({ ...input,
+        runner: this.config.stepScriptRunner ?? createChecklistScriptRunner({ trustedRoots: (gateInput) => this.trustedChecklistRoots(gateInput.jobId) }) }),
       flush: () => { this.flush(); },
     };
   }
@@ -4153,6 +4193,14 @@ export class RemoteAgentGateway {
       return { status: 'failed', error: `companion slot '${input.role}' must declare provider and model together (got ${slotProvider === undefined ? 'model only' : 'provider only'})` };
     }
     const slotRoleId = typeof slotConfig?.roleId === 'string' && slotConfig.roleId.trim() ? slotConfig.roleId : undefined;
+    const rawRoutingProfile = slotConfig?.routingProfile;
+    if (rawRoutingProfile !== undefined && rawRoutingProfile !== 'worker' && rawRoutingProfile !== 'reviewer') {
+      return { status: 'failed', error: `companion slot '${input.role}' has invalid routingProfile` };
+    }
+    const slotRoutingProfile = rawRoutingProfile as 'worker' | 'reviewer' | undefined;
+    if (slotRoutingProfile && (slotProvider !== undefined || slotModel !== undefined)) {
+      return { status: 'failed', error: `companion slot '${input.role}' routingProfile conflicts with provider/model` };
+    }
     const pairedRoute = (provider: unknown, model: unknown): { provider: string; model: string } | undefined =>
       typeof provider === 'string' && provider.trim() && typeof model === 'string' && model.trim() ? { provider, model } : undefined;
     const slotRoute = slotProvider && slotModel ? { provider: slotProvider, model: slotModel } : undefined;
@@ -4175,14 +4223,81 @@ export class RemoteAgentGateway {
     } catch (error) {
       return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
     }
-    // Final bound pair: the slot pair, else field-by-field `baseInput ?? target.binding` merged into a pair.
-    const route = slotRoute ?? pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model);
+    // A profile slot is resolved from the frozen role package, never from an arbitrary caller path.
+    let slotRouting: RoutingSlotV2 | undefined;
+    let peerActualEndpoint: RoutingEndpoint | undefined;
+    if (slotRoutingProfile) {
+      if (!slotRoleId || !resolved.cwd) return { status: 'failed', error: 'routingProfile requires a slot roleId and cwd' };
+      try { assertSafeRoleId(slotRoleId); }
+      catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+      if (isAcpAgentPreset(resolved.agentPreset)) return { status: 'failed', error: 'routingProfile applies only to standard presets' };
+      try {
+        // routing.json authorizes a model route and its family, so it is host policy rather than task
+        // data. Never resolve it from resolved.cwd: a caller-owned worktree could forge the family and
+        // bypass the reviewer/executor cross-model invariant.
+        let rolesRoot: string | undefined;
+        for (const trustedRoot of [resolved.target.binding.cwd, this.config.workbench?.projectRoot]) {
+          if (typeof trustedRoot !== 'string' || !trustedRoot.trim()) continue;
+          try { rolesRoot = await realpath(path.join(trustedRoot, '.1agents', 'roles')); break; }
+          catch { /* Try the next host-owned root; caller cwd is deliberately not a candidate. */ }
+        }
+        if (!rolesRoot) throw new Error('routingProfile requires a host-trusted .1agents/roles directory');
+        const routingPath = path.join(rolesRoot, slotRoleId, 'routing.json');
+        const info = await lstat(routingPath);
+        if (!info.isFile() || info.isSymbolicLink()) throw new Error('routing.json must be a regular non-symlink file');
+        const realRoutingPath = await realpath(routingPath);
+        const rel = path.relative(path.join(rolesRoot, slotRoleId), realRoutingPath);
+        if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error('routing.json escapes its role directory');
+        slotRouting = normalizeRoleRouting(JSON.parse(await readFile(realRoutingPath, 'utf8')))[slotRoutingProfile];
+      } catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+      const candidates = [slotRouting.primary, ...slotRouting.fallbacks];
+      if (slotRoutingProfile === 'reviewer' || candidates.some(candidate => candidate.readOnly === true)) {
+        const workerAttempt = [...job.attempts].reverse().find(attempt => attempt.operation === 'submit' || attempt.sessionRole === 'executor');
+        const actual = workerAttempt?.routing?.selected;
+        const workerInput = workerAttempt?.input as Record<string, unknown> | undefined;
+        if (actual) {
+          try {
+            peerActualEndpoint = { provider: actual.provider, model: actual.model, deliveryMode: deliveryModeSchema.parse(actual.deliveryMode ?? 'workspace_git'),
+              ...(actual.readOnly !== undefined ? { readOnly: actual.readOnly } : {}), ...(actual.family ? { family: actual.family } : {}) };
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            return { status: 'failed', error: `Executor attempt has an invalid recorded deliveryMode: ${detail}` };
+          }
+        } else if (workerInput && typeof workerInput.provider === 'string' && typeof workerInput.model === 'string') {
+          try {
+            peerActualEndpoint = { provider: workerInput.provider, model: workerInput.model, deliveryMode: deliveryModeSchema.parse(workerInput.deliveryMode ?? 'workspace_git') };
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            return { status: 'failed', error: `Executor attempt has an invalid recorded deliveryMode: ${detail}` };
+          }
+        }
+        if (!peerActualEndpoint) return { status: 'failed', error: 'routingProfile reviewer requires a recorded actual executor route' };
+        try { selectDispatchCandidate({ slot: slotRouting, attemptedKeys: new Set(), peerActualEndpoint }); }
+        catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+      }
+    }
+    // Resolve the first profile candidate before prepare so the attempt's declared route matches the route
+    // actually sent. Fallback hops are additionally frozen in routing.selected after a Task is accepted.
+    let initialProfileRoute: RoutingEndpoint | undefined;
+    if (slotRouting) {
+      try { initialProfileRoute = selectDispatchCandidate({ slot: slotRouting, attemptedKeys: new Set(),
+        ...(peerActualEndpoint ? { peerActualEndpoint } : {}) }).endpoint; }
+      catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+    }
+    // Final bound pair: the slot pair, else the selected profile candidate, else field-by-field base/binding.
+    // With no routingProfile this is exactly the legacy slotRoute ?? baseRoute behavior.
+    const route = slotRoute ?? (initialProfileRoute
+      ? pairedRoute(initialProfileRoute.provider, initialProfileRoute.model)
+      : pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model));
+    const readOnly = slotRoutingProfile === 'reviewer' || Boolean(slotRouting && ([slotRouting.primary, ...slotRouting.fallbacks].some(candidate => candidate.readOnly === true)
+      || (input.role === 'checker' && (slotConfig?.blind ?? true))));
+    const dispatchPrompt = readOnly ? input.prompt + '\n\n[Routing constraint: this turn must run read-only; do not modify repository files, commit, or push.]' : input.prompt;
     let prepared;
     try {
       prepared = this.ledger.prepare({
         originSessionId: input.originSessionId, jobId: input.jobId, targetSnapshot: this.targetSnapshot(resolved), operation: 'step_turn',
         input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
-          ...(route ? { provider: route.provider, model: route.model } : {}), prompt: input.prompt },
+          ...(route ? { provider: route.provider, model: route.model } : {}), prompt: dispatchPrompt },
         stepId: input.stepId, sessionRole: input.role, stepAttemptIndex: step?.attemptCount ?? 1,
       });
     } catch (error) {
@@ -4193,25 +4308,68 @@ export class RemoteAgentGateway {
     const contextId = input.resetSession ? undefined : (input.role === 'executor'
       ? (job.sessions?.executor?.backendRunRef?.contextId as string | undefined) ?? (currentAttempt?.backendRunRef?.contextId as string | undefined)
       : (job.sessions?.[input.role]?.backendRunRef?.contextId as string | undefined));
-    const routingRecord: AttemptRoutingRecord | undefined = route
+    let routingRecord: AttemptRoutingRecord | undefined = route
       ? { selected: { provider: route.provider, model: route.model }, fallbacks: [], elapsedMs: 0 }
       : undefined;
     try {
       const client = await this.client(resolved.remote, resolved.endpoint);
       this.ledger.markDispatching(prepared.attempt.attemptId);
       this.flush();
-      const task = await client.sendMessage(SendMessageRequest.fromJSON({
-        message: { messageId: randomUUID(), role: 'ROLE_USER', ...(contextId ? { contextId } : {}), parts: [{ text: input.prompt }] },
-        metadata: { '1agents': { ...(contextId ? {} : { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
-          ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) }),
-          // Only an explicitly configured slot `roleId` is a host role; the companion slot name is not.
-          ...(slotRoleId ? { roleId: slotRoleId } : {}),
-          ...(route ? { provider: route.provider, model: route.model } : {}),
-          // A blind cross-review never needs write access; tell the host to sandbox it read-only.
-          ...(input.role === 'checker' && (slotConfig?.blind ?? true) ? { sandboxMode: 'read-only' as const } : {}),
-          execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
-        configuration: { returnImmediately: true },
-      }), this.auth(resolved.remote));
+      const dispatchStartedAt = this.now();
+      const attemptedKeys = new Set<string>();
+      const fallbackEvents: NonNullable<AttemptRoutingRecord['fallbacks']> = [];
+      let task: Task | undefined;
+      let selectedRoute: RoutingEndpoint | undefined;
+      let lastError: unknown;
+      for (;;) {
+        const routingSlot = slotRouting;
+        let candidateProvider = route?.provider, candidateModel = route?.model;
+        if (routingSlot) {
+          let picked: ReturnType<typeof selectDispatchCandidate>;
+          try { picked = selectDispatchCandidate({ slot: routingSlot, attemptedKeys, ...(peerActualEndpoint ? { peerActualEndpoint } : {}) }); }
+          catch (error) { lastError = error; break; }
+          const candidate = picked.endpoint;
+          candidateProvider = candidate.provider; candidateModel = candidate.model;
+          attemptedKeys.add(endpointKey(candidate));
+          selectedRoute = candidate;
+        }
+        try {
+          const candidateTask = await client.sendMessage(SendMessageRequest.fromJSON({
+            message: { messageId: randomUUID(), role: 'ROLE_USER', ...(contextId ? { contextId } : {}), parts: [{ text: dispatchPrompt }] },
+            metadata: { '1agents': { ...(contextId ? {} : { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
+              ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) }),
+              ...(slotRoleId ? { roleId: slotRoleId } : {}),
+              ...(candidateProvider && candidateModel ? { provider: candidateProvider, model: candidateModel } : {}),
+              // Preserve the legacy blind-checker sandbox even when no routingProfile is declared.
+              ...(readOnly || (input.role === 'checker' && (slotConfig?.blind ?? true)) ? { sandboxMode: 'read-only' as const } : {}),
+              execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
+            configuration: { returnImmediately: true },
+          }), this.auth(resolved.remote));
+          if (!('id' in candidateTask)) throw new Error('Remote did not return an A2A Task');
+          const dispatchFailure = failureOf(candidateTask);
+          const trigger = routingSlot && dispatchFailure ? classifyFallbackTrigger(dispatchFailure, routingSlot.fallbackOn) : undefined;
+          if (!trigger) { task = candidateTask; break; }
+          lastError = new Error(`Dispatch failed on ${candidateProvider}/${candidateModel} (${trigger}): ${dispatchFailure?.message ?? 'rejected'}`);
+          const elapsedMs = this.now() - dispatchStartedAt;
+          if (!routingSlot || elapsedMs > routingSlot.maxFallbackDurationMs) throw lastError;
+          try {
+            const next = selectDispatchCandidate({ slot: routingSlot, attemptedKeys, ...(peerActualEndpoint ? { peerActualEndpoint } : {}) });
+            fallbackEvents.push({ from: `${candidateProvider}/${candidateModel}`, to: `${next.endpoint.provider}/${next.endpoint.model}`, trigger, elapsedMs });
+          } catch (error) { lastError = error; break; }
+        } catch (error) {
+          const trigger = routingSlot ? classifyFallbackTrigger(error, routingSlot.fallbackOn) : undefined;
+          if (!trigger || !routingSlot) throw error;
+          lastError = error;
+          const elapsedMs = this.now() - dispatchStartedAt;
+          if (elapsedMs > routingSlot.maxFallbackDurationMs) throw error;
+          try {
+            const next = selectDispatchCandidate({ slot: routingSlot, attemptedKeys, ...(peerActualEndpoint ? { peerActualEndpoint } : {}) });
+            fallbackEvents.push({ from: `${candidateProvider}/${candidateModel}`, to: `${next.endpoint.provider}/${next.endpoint.model}`, trigger, elapsedMs });
+          } catch (nextError) { lastError = nextError; break; }
+        }
+      }
+      if (!task) throw lastError ?? new Error('Routing fallback failed without accepted task');
+      if (slotRouting && selectedRoute) routingRecord = { selected: { ...selectedRoute, deliveryMode: selectedRoute.deliveryMode }, fallbacks: fallbackEvents, elapsedMs: this.now() - dispatchStartedAt };
       if (!('id' in task)) throw new Error('Remote did not return an A2A Task');
       const meta = (task.metadata?.['1agents'] ?? {}) as { sessionId?: string };
       const backendRunRef = { provider: 'a2a', remote: resolved.remote, taskId: task.id,
