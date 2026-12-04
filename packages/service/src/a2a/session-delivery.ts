@@ -431,6 +431,20 @@ export interface SessionDeliveryOptions {
   dbPath?: string;
 }
 
+/**
+ * One entry of a batch the host just accepted. `updatedAt` is the exact moment the batch was durably
+ * marked `accepted`, which is what telemetry records as `noticeDeliveredAt` — not a later poll.
+ */
+export interface AcceptedDeliveryEntry {
+  originSessionId: string;
+  messageId: string;
+  updatedAt: string;
+  fromSessionId?: string;
+  correlation?: MessageCorrelation;
+}
+/** Best-effort observer of an admitted batch. It must never throw into the delivery pump. */
+export type OnEntriesAccepted = (entries: readonly AcceptedDeliveryEntry[]) => void;
+
 const requireFromHere = createRequire(import.meta.url);
 type SqliteSessionDeliveryModule = typeof import('./session-delivery-sqlite.js');
 let cachedSqliteModule: SqliteSessionDeliveryModule | undefined;
@@ -451,6 +465,8 @@ export class SessionDelivery {
   private pumping?: Promise<void>;
   private repump = false;
   private closed = false;
+  /** Optional post-admission observer (telemetry). Registered after construction; never required. */
+  private onEntriesAccepted?: OnEntriesAccepted;
 
   constructor(directory: string, private readonly hosts: Record<string, SessionHost>, options: SessionDeliveryOptions = {}) {
     if ((options.storageBackend ?? 'json') === 'sqlite') {
@@ -460,6 +476,9 @@ export class SessionDelivery {
       this.store = new JsonSessionDeliveryStore(directory);
     }
   }
+
+  /** Register the post-admission observer. Optional and idempotent; a later call replaces the callback. */
+  setOnEntriesAccepted(callback: OnEntriesAccepted | undefined): void { this.onEntriesAccepted = callback; }
 
   get healthy(): boolean { return this.store.healthy; }
   private requireWritable(): void {
@@ -838,6 +857,26 @@ export class SessionDelivery {
         if (entry.text) { entry.textSha256 = textDigest(entry.text); entry.text = ''; }
       }
     });
+    // Only AFTER the batch is durably `accepted` may telemetry learn the delivery moment. A callback that
+    // throws must not undo an admission the host already granted, so it is isolated here.
+    this.notifyAccepted(batch, kind, updatedAt);
+  }
+  /** Fan the accepted batch out to the optional observer, isolated from the delivery pump. */
+  private notifyAccepted(batch: readonly (Delivery | TargetDelivery)[], kind: 'owner' | 'target', updatedAt: string): void {
+    const callback = this.onEntriesAccepted;
+    // Owner FIFOs are the only ones that carry an origin session; a subscriber target has no origin.
+    if (!callback || kind !== 'owner') return;
+    try {
+      callback(batch.map(entry => ({
+        originSessionId: (entry as Delivery).originSessionId,
+        messageId: entry.messageId,
+        updatedAt,
+        ...(entry.fromSessionId ? { fromSessionId: entry.fromSessionId } : {}),
+        ...(entry.correlation ? { correlation: entry.correlation } : {}),
+      })));
+    } catch (error) {
+      console.warn(`[session-delivery] accepted-entry observer failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   async reconcile(): Promise<void> {
     if (this.closed || !this.store.healthy) return;

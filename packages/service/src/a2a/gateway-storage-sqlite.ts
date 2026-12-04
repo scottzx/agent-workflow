@@ -36,6 +36,7 @@ import type { ArtifactSpace } from '../execution/spaces.js';
 import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
+import { sanitizeTopologyEdge, type TelemetryEdgeFilter, type TopologyEdge } from '../execution/topology-telemetry.js';
 import type {
   ColdArchiveBatch, ColdLedgerJobInfo, GatewayStorage, GatewayWrapperState, HideArchivedSessionsResult, LedgerBackend, LedgerDelta,
   RestoredLedgerJob, RestoreColdJobsResult,
@@ -839,6 +840,60 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const column = spec.columns.find(candidate => candidate.name === spec.mapKeyColumn);
     // External map-key columns are stored JSON-encoded; field-backed ones are stored raw.
     return column?.external ? encodeKey(key) : key;
+  }
+
+  /**
+   * PR-T1: persist one topology edge. Deliberately NOT wrapped in `runStorage()`: telemetry is a
+   * best-effort side sink, so a failure here must neither tag a storage error nor set `storageFailed`
+   * (that would flip the whole gateway to `/health` 503 over a lost diagnostic edge). Every failure is
+   * logged once, sanitized, and swallowed.
+   */
+  appendTelemetryEdge(edge: TopologyEdge): void {
+    if (this.closed) return;
+    try {
+      const clean = sanitizeTopologyEdge(edge as unknown as Record<string, unknown>);
+      this.db.run(`INSERT OR IGNORE INTO telemetry_edges (edge_id, trace_id, kind, confidence, from_session_id,
+        from_job_id, from_attempt_id, to_session_id, to_job_id, to_attempt_id, notice_id, message_id, handoff_id,
+        latency_ms, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      clean.edgeId, clean.traceId, clean.kind, clean.confidence, clean.fromSessionId ?? null,
+      clean.fromJobId ?? null, clean.fromAttemptId ?? null, clean.toSessionId ?? null, clean.toJobId ?? null,
+      clean.toAttemptId ?? null, clean.noticeId ?? null, clean.messageId ?? null, clean.handoffId ?? null,
+      clean.latencyMs ?? null, clean.recordedAt);
+    } catch (error) {
+      console.warn(`[a2a-gateway] telemetry edge not persisted: ${(error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, ' ').slice(0, 200)}`);
+    }
+  }
+
+  /** PR-T1: read topology edges, oldest first. A read failure yields `[]` rather than throwing. */
+  queryTelemetryEdges(filter: TelemetryEdgeFilter = {}): TopologyEdge[] {
+    if (this.closed) return [];
+    try {
+      const where: string[] = [];
+      const values: SqlValue[] = [];
+      if (filter.traceId !== undefined) { where.push('trace_id = ?'); values.push(filter.traceId); }
+      if (filter.jobId !== undefined) { where.push('(from_job_id = ? OR to_job_id = ?)'); values.push(filter.jobId, filter.jobId); }
+      const limit = filter.limit !== undefined && Number.isFinite(filter.limit) ? Math.max(0, Math.floor(filter.limit)) : undefined;
+      const rows = this.db.all(`SELECT * FROM telemetry_edges${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY recorded_at ASC, rowid ASC${limit === undefined ? '' : ' LIMIT ?'}`,
+        ...values, ...(limit === undefined ? [] : [limit]));
+      return rows.map(row => sanitizeTopologyEdge({
+        edgeId: String(row.edge_id), traceId: String(row.trace_id), kind: row.kind as TopologyEdge['kind'],
+        confidence: row.confidence as TopologyEdge['confidence'],
+        ...(asString(row.from_session_id) ? { fromSessionId: asString(row.from_session_id) } : {}),
+        ...(asString(row.from_job_id) ? { fromJobId: asString(row.from_job_id) } : {}),
+        ...(asString(row.from_attempt_id) ? { fromAttemptId: asString(row.from_attempt_id) } : {}),
+        ...(asString(row.to_session_id) ? { toSessionId: asString(row.to_session_id) } : {}),
+        ...(asString(row.to_job_id) ? { toJobId: asString(row.to_job_id) } : {}),
+        ...(asString(row.to_attempt_id) ? { toAttemptId: asString(row.to_attempt_id) } : {}),
+        ...(asString(row.notice_id) ? { noticeId: asString(row.notice_id) } : {}),
+        ...(asString(row.message_id) ? { messageId: asString(row.message_id) } : {}),
+        ...(asString(row.handoff_id) ? { handoffId: asString(row.handoff_id) } : {}),
+        ...(row.latency_ms === null || row.latency_ms === undefined ? {} : { latencyMs: Number(row.latency_ms) }),
+        recordedAt: String(row.recorded_at),
+      } as unknown as Record<string, unknown>));
+    } catch (error) {
+      console.warn(`[a2a-gateway] telemetry edges not readable: ${(error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, ' ').slice(0, 200)}`);
+      return [];
+    }
   }
 
   close(): void {

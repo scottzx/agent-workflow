@@ -42,6 +42,11 @@ import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, type JobLookupCo
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
 import { JobLedger, latestTimestampMs, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
+import {
+  causedByInputSchema, makeEdgeId, projectTraceTopology as projectTraceTopologyView, RoutingReturnTracker,
+  sanitizeTopologyEdge, TelemetryEdgeStore, telemetryTraceIdSchema,
+  type CausedByInput, type TelemetryEdgeFilter, type TopologyEdge, type TopologyEdgeKind, type TraceTopologyProjection,
+} from '../execution/topology-telemetry.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
@@ -236,6 +241,12 @@ const sessionMessageSendSchema = z.object({
   summary: z.string().trim().min(1).max(240).optional(),
   /** Optional L0 `MessageCorrelation` tags carried to the DSH host envelope; unknown keys are rejected. */
   correlation: messageCorrelationSchema.optional(),
+  /**
+   * PR-T1 gateway-side causal tags. They are parsed and STRIPPED at the gateway boundary — they never
+   * reach `session-delivery` or the L0 host envelope, and `messageCorrelationSchema` stays untouched.
+   */
+  traceId: telemetryTraceIdSchema.optional(),
+  causedBy: causedByInputSchema.optional(),
 }).strict();
 // `projectRoot` is an explicit scope, so an empty string must be refused rather than silently
 // degrading to the gateway's multi-root discovery (see `workflowRoots`'s isolated branch).
@@ -467,6 +478,20 @@ function takeAcceptanceInput(input: Record<string, unknown>): { rest: Record<str
   return { rest, acceptance };
 }
 
+/**
+ * PR-T1: split the gateway-private causal tags out of `input.input` before ANY other validation, so a
+ * malformed `traceId`/`causedBy` fails closed BEFORE `ledger.prepare` (zero orphan jobs) and the tags
+ * are never forwarded to the remote host or persisted into the attempt's forwarded input.
+ */
+function takeTelemetryInput(input: Record<string, unknown>): { rest: Record<string, unknown>; traceId?: string; causedBy?: CausedByInput } {
+  if (input.traceId === undefined && input.causedBy === undefined) return { rest: input };
+  const { traceId, causedBy, ...rest } = input;
+  const parsedTrace = traceId === undefined ? undefined : telemetryTraceIdSchema.parse(traceId);
+  const parsedCausedBy = causedBy === undefined ? undefined : causedByInputSchema.parse(causedBy);
+  return { rest, ...(parsedTrace !== undefined ? { traceId: parsedTrace } : {}),
+    ...(parsedCausedBy !== undefined ? { causedBy: parsedCausedBy } : {}) };
+}
+
 function isPathInside(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -549,7 +574,10 @@ export const REMOTE_AGENT_METHODS = attachMethodReturns({
   remote_agent_ack: { description: '确认主会话已处理指定通知。noticeId 稳定，重复确认安全。', parameters: z.toJSONSchema(ackSchema) },
   session_bind: { description: '将主会话绑定到配置的 Codex 或 DSH 宿主及其已有会话 ID。同一归属不可静默换目标；在派任务前绑定可自动接收其完成通知。', parameters: z.toJSONSchema(sessionBindSchema) },
   session_send: { description: '向已绑定的主会话可靠投递消息。messageId 是稳定幂等键；立即返回持久投递回执，通过 session_delivery_get 查询。accepted 仅表示宿主已接收入队。', parameters: z.toJSONSchema(sessionSendSchema) },
-  session_message_send: { description: '跨会话留言：fromSessionId 必填，正文自动带 msg_from_session_id 让接收方看见发件方。目标已绑定时入该归属队列，与 A2A 任务通知在同一 FIFO 内自动合并为一次宿主投递；未绑定时直接入目标队列，无需接收方先 bind。messageId 是稳定幂等键，a2a-notice:/execution-notice:/process-request: 前缀保留给任务通知。', parameters: z.toJSONSchema(sessionMessageSendSchema) },
+  // PR-T1: published through the compact projector so the two optional causal tags cost zero manifest
+  // growth. `sessionMessageSendSchema.parse(params)` at the invoke boundary still enforces every
+  // minLength/maxLength/strict rule verbatim; only the published JSON-Schema annotation is trimmed.
+  session_message_send: { description: '跨会话留言：fromSessionId 必填，正文自动带 msg_from_session_id 让接收方看见发件方。目标已绑定时入该归属队列，与 A2A 任务通知在同一 FIFO 内自动合并为一次宿主投递；未绑定时直接入目标队列，无需接收方先 bind。messageId 是稳定幂等键，a2a-notice:/execution-notice:/process-request: 前缀保留给任务通知。', parameters: caseMethodParameters(sessionMessageSendSchema) },
   session_delivery_get: { description: '查询本主会话的消息投递状态。unknown 必须先核实宿主是否已接收，不能盲目重发。', parameters: z.toJSONSchema(sessionMessageSchema) },
   session_delivery_resolve: { description: '核实 unknown 或处理 rejected 投递并记录依据。accepted=true 表示已确认入队；false 仅用于已证实未入队且已处理阻碍后释放重试。note 必填，不等于任务业务处理确认。', parameters: z.toJSONSchema(sessionResolveSchema) },
   session_binding_get: { description: '只读查询主会话是否已绑定宿主，以及该归属的投递计数和是否阻塞。不返回宿主凭据、hostFingerprint 或消息正文。unknown 或 rejected 大于 0 时 blocked 为 true。', parameters: z.toJSONSchema(sessionOriginSchema) },
@@ -751,6 +779,10 @@ export class RemoteAgentGateway {
   private readonly storage: GatewayStorage;
   /** In SQLite mode the ledger's hot state loaded from `gateway.sqlite`; unused for JSON. */
   private readonly initialLedgerState?: LedgerState;
+  /** PR-T1: append-only topology edge sink (JSONL by default, the SQLite table when that backend is on). */
+  private readonly telemetry: TelemetryEdgeStore;
+  /** PR-T1: bounded "notice came back, not yet re-dispatched" window that makes the router loop visible. */
+  private readonly routingReturns = new RoutingReturnTracker();
 
   constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
     this.config = configSchema.parse(input);
@@ -792,6 +824,18 @@ export class RemoteAgentGateway {
       this.targets.ensureLegacyRemotes();
       this.agents = new AgentRegistry(this.config.stateDirectory);
       this.exemplars = new ExemplarStore({ stateDirectory: this.config.stateDirectory, config: this.config.exemplar });
+      // PR-T1: telemetry shares the unified database when SQLite is the backend; otherwise it is a
+      // separate append-only JSONL file. Either way it never participates in `storage.healthy`.
+      this.telemetry = new TelemetryEdgeStore({
+        stateDirectory: this.config.stateDirectory,
+        ...(this.storage.kind === 'sqlite' && this.storage.appendTelemetryEdge && this.storage.queryTelemetryEdges
+          ? { sqliteStore: { appendEdge: (edge: TopologyEdge) => this.storage.appendTelemetryEdge!(edge),
+            queryEdges: (filter?: TelemetryEdgeFilter) => this.storage.queryTelemetryEdges!(filter) } }
+          : {}),
+      });
+      // The delivery pump reports the exact instant a batch became `accepted`, which is the only honest
+      // source for `noticeDeliveredAt` (a later poll would measure the poll, not the delivery).
+      this.sessions.setOnEntriesAccepted(entries => this.recordNoticeDeliveries(entries));
       const ledgerBackend = this.storage.ledgerBackend;
       this.ledger = new JobLedger(this.storage.kind === 'sqlite' ? this.initialLedgerState : this.state.ledger, next => {
         // JSON mode: route ledger mutations through the same coalesced writer as the rest of gateway.json.
@@ -935,6 +979,361 @@ export class RemoteAgentGateway {
   }
   /** Fail-closed storage health for `/health`; false once an outermost SQL transaction failed. */
   get storageHealthy(): boolean { return this.storage.healthy; }
+
+  // -----------------------------------------------------------------------------------------------
+  // PR-T1: task topology & routing telemetry.
+  //
+  // Every helper below is fail-open by construction: telemetry records what already happened, so a
+  // write failure must never abort a dispatch, a notice delivery or a review decision. Edges are built
+  // from identifiers and clocks only — never from prompt text, tool arguments or credentials.
+  // -----------------------------------------------------------------------------------------------
+
+  /** Append one edge, isolated: a telemetry fault never propagates into the business path. */
+  private recordEdge(edge: Parameters<TelemetryEdgeStore['append']>[0]): void {
+    try { this.telemetry.append(edge); } catch { /* TelemetryEdgeStore already swallows; belt and braces. */ }
+  }
+
+  /**
+   * Build one sanitized edge. The identity parts make the `edgeId` deterministic, so recording the same
+   * hop twice (a retried delivery, a repeated ack) yields one stored edge. Returns `undefined` instead of
+   * throwing when the input cannot form a valid edge.
+   */
+  private edgeOf(kind: TopologyEdgeKind, confidence: 'explicit' | 'inferred', input: {
+    traceId: string;
+    fromSessionId?: string; fromJobId?: string; fromAttemptId?: string;
+    toSessionId?: string; toJobId?: string; toAttemptId?: string;
+    noticeId?: string; messageId?: string; handoffId?: string;
+    latencyMs?: number; recordedAt?: string;
+    identity?: Array<string | number | undefined | null>;
+  }): TopologyEdge | undefined {
+    try {
+      const { identity, recordedAt, ...fields } = input;
+      const edgeId = makeEdgeId(kind, confidence, input.traceId, ...(identity ?? [input.fromJobId, input.fromAttemptId,
+        input.toJobId, input.toAttemptId, input.noticeId, input.messageId, input.handoffId]));
+      return sanitizeTopologyEdge({ ...fields, kind, confidence, edgeId, recordedAt: recordedAt ?? new Date(this.now()).toISOString() });
+    } catch { return undefined; }
+  }
+
+  /** The trace a job belongs to; jobs written before PR-T1 root their own trace. */
+  private traceOfJob(jobId: string): string | undefined {
+    try {
+      const summary = this.ledger.getJobSummary(jobId);
+      return summary ? summary.traceId ?? summary.jobId : undefined;
+    } catch { return undefined; }
+  }
+
+  /** Session ids that actually executed one job (executor backend session first). */
+  private executorSessionsOf(jobId: string): string[] {
+    const sessions = new Set<string>();
+    try {
+      const job = this.ledger.readonlyState().jobs[jobId];
+      const attempts = this.ledger.readonlyState().attempts;
+      for (const attempt of Object.values(attempts)) {
+        if (attempt.jobId !== jobId) continue;
+        const session = attempt.backendRunRef?.sessionId ?? job?.sessions?.[attempt.sessionRole ?? 'executor']?.sessionId
+          ?? job?.sessions?.executor?.sessionId;
+        if (session) sessions.add(session);
+      }
+      if (job?.sessions?.executor?.sessionId) sessions.add(job.sessions.executor.sessionId);
+    } catch { /* a read failure just means "no known executor session". */ }
+    return [...sessions];
+  }
+
+  /**
+   * Resolve a notice id to the task facts behind it, across both notice families. Used by the explicit
+   * `causedBy.noticeIds` path and by delivery/ack telemetry.
+   */
+  private noticeFactsOf(noticeId: string): { jobId: string; attemptId: string; originSessionId: string;
+    fromSessionId?: string; createdAt: string } | undefined {
+    const execution = this.state.executionNotices?.find(notice => notice.noticeId === noticeId);
+    if (execution) {
+      // The executor session is what makes a `return_to_router` hop directional: without it the
+      // `from` side of an execution-notice return would be unknown and the edge could not be built.
+      const fromSessionId = this.ledger.findAttemptReadonly(execution.attemptId)?.backendRunRef?.sessionId
+        ?? this.executorSessionsOf(execution.jobId)[0];
+      return { jobId: execution.jobId, attemptId: execution.attemptId, originSessionId: execution.originSessionId,
+        ...(fromSessionId ? { fromSessionId } : {}), createdAt: execution.createdAt };
+    }
+    const record = this.state.notices.find(item => item.notice.noticeId === noticeId);
+    if (!record) return undefined;
+    const wrapper = this.state.jobs.find(job => job.originSessionId === record.notice.originSessionId && job.taskId === record.notice.taskId);
+    const attemptId = wrapper?.attemptId;
+    const jobId = wrapper?.ledgerJobId;
+    if (!attemptId || !jobId) return undefined;
+    const attempt = this.ledger.findAttemptReadonly(attemptId);
+    return { jobId, attemptId, originSessionId: record.notice.originSessionId,
+      ...(attempt?.backendRunRef?.sessionId ? { fromSessionId: attempt.backendRunRef.sessionId } : {}),
+      createdAt: record.notice.createdAt };
+  }
+
+  /**
+   * A message was durably admitted to a host queue. Only the reserved task-notice namespaces matter
+   * here: they are the return hop of a task back to its router.
+   */
+  private recordNoticeDeliveries(entries: readonly { originSessionId: string; messageId: string; updatedAt: string; fromSessionId?: string }[]): void {
+    try {
+      for (const entry of entries) {
+        const noticeId = entry.messageId.startsWith('a2a-notice:') ? entry.messageId.slice('a2a-notice:'.length)
+          : entry.messageId.startsWith('execution-notice:') ? entry.messageId.slice('execution-notice:'.length) : undefined;
+        if (!noticeId) continue;
+        const facts = this.noticeFactsOf(noticeId);
+        if (!facts) continue;
+        this.ledger.recordAttemptTiming(facts.attemptId, { noticeDeliveredAt: entry.updatedAt });
+        const traceId = this.traceOfJob(facts.jobId) ?? facts.jobId;
+        const createdMs = Date.parse(facts.createdAt), deliveredMs = Date.parse(entry.updatedAt);
+        const edge = this.edgeOf('return_to_router', 'explicit', {
+          traceId, fromJobId: facts.jobId, fromAttemptId: facts.attemptId,
+          ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}),
+          toSessionId: entry.originSessionId, noticeId,
+          ...(Number.isFinite(createdMs) && Number.isFinite(deliveredMs) ? { latencyMs: Math.max(0, deliveredMs - createdMs) } : {}),
+          identity: ['delivered', noticeId],
+        });
+        if (edge) this.recordEdge(edge);
+        this.routingReturns.recordReturn({ originSessionId: entry.originSessionId, traceId, jobId: facts.jobId,
+          attemptId: facts.attemptId, noticeId, ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}),
+          deliveredAt: entry.updatedAt });
+      }
+    } catch { /* notice telemetry is best-effort; the durable notice itself is unaffected. */ }
+  }
+
+  /**
+   * Record the acknowledgement half of a return hop: the trace clock gets `noticeAckedAt` once, the
+   * return window re-anchors on the ack, and — if no delivery ever produced a `return_to_router` edge
+   * (an inbox poll without a bound session) — that edge is back-filled. The deterministic `edgeId`
+   * makes the back-fill a no-op when the delivery path already wrote it.
+   */
+  private recordNoticeAck(originSessionId: string, noticeId: string, ackedAt: string): void {
+    try {
+      const facts = this.noticeFactsOf(noticeId);
+      if (!facts) return;
+      this.ledger.recordAttemptTiming(facts.attemptId, { noticeAckedAt: ackedAt });
+      const traceId = this.traceOfJob(facts.jobId) ?? facts.jobId;
+      const createdMs = Date.parse(facts.createdAt), ackedMs = Date.parse(ackedAt);
+      const edge = this.edgeOf('return_to_router', 'explicit', { traceId, fromJobId: facts.jobId, fromAttemptId: facts.attemptId,
+        ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}), toSessionId: originSessionId, noticeId,
+        ...(Number.isFinite(createdMs) && Number.isFinite(ackedMs) ? { latencyMs: Math.max(0, ackedMs - createdMs) } : {}),
+        identity: ['delivered', noticeId] });
+      if (edge) this.recordEdge(edge);
+      const existing = this.routingReturns.peekNotice(originSessionId, noticeId);
+      this.routingReturns.recordReturn({ originSessionId, traceId, jobId: facts.jobId, attemptId: facts.attemptId, noticeId,
+        ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}),
+        ...(existing?.deliveredAt ? { deliveredAt: existing.deliveredAt } : {}), ackedAt });
+    } catch { /* ack telemetry is best-effort; the durable ack above already landed. */ }
+  }
+
+  /**
+   * May `sessionId` name `jobId` as a causal upstream? Only the job's own origin session or a session
+   * that actually executed one of its attempts may. Without this check any caller could forge a
+   * `causedBy.jobId` and splice its task into — or pollute — another tenant's trace.
+   */
+  private canReferenceJob(sessionId: string, jobId: string): boolean {
+    try {
+      const summary = this.ledger.getJobSummary(jobId);
+      if (!summary) return false;
+      if (summary.originSessionId === sessionId) return true;
+      return this.executorSessionsOf(jobId).includes(sessionId);
+    } catch { return false; }
+  }
+
+  /**
+   * The explicit half of the two-track attribution: turn `input.traceId` / `input.causedBy` plus the
+   * caller-declared structural references into the edges a new attempt should carry. Purely read-only:
+   * nothing is consumed here, so a later validation failure leaves the return window untouched.
+   *
+   * DIRECTION RULE (dispatch-side edges): every edge produced here describes "the submitting session
+   * routed work out", so `fromSessionId` is the submitting session and `toSessionId` is deliberately
+   * OMITTED. The destination session is resolved at projection time from the attempt that ends up
+   * running the work (`attemptOwner.get(toAttemptId)`); writing `toSessionId = originSessionId` here
+   * would wrongly claim the dispatcher is also the executor.
+   */
+  private resolveExplicitCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
+    parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
+  }): { traceId?: string; edges: TopologyEdge[]; noticeIds: string[]; anchors: Array<{ jobId: string; attemptId?: string;
+    fromSessionId?: string; noticeId?: string; anchorMs?: number; traceId?: string }> } {
+    const edges: TopologyEdge[] = [];
+    const noticeIds: string[] = [];
+    const anchors: Array<{ jobId: string; attemptId?: string; fromSessionId?: string; noticeId?: string; anchorMs?: number; traceId?: string }> = [];
+    let traceId = input.traceId;
+    const nowMs = this.now();
+    const dispatcher = input.originSessionId;
+
+    // 1) `causedBy.jobIds` / `causedBy.noticeIds`: the caller names its upstream task(s) explicitly.
+    for (const jobId of input.causedBy?.jobIds ?? []) {
+      // An id the caller may not reference (another tenant's job, or a job that does not exist) simply
+      // resolves to nothing: it never fabricates an edge and never splices traces across origins.
+      if (!this.canReferenceJob(dispatcher, jobId)) continue;
+      const upstream = this.ledger.getJobSummary(jobId);
+      if (!upstream) continue;
+      const upstreamTrace = upstream.traceId ?? upstream.jobId;
+      traceId ??= upstreamTrace;
+      anchors.push({ jobId, attemptId: upstream.currentAttemptId, traceId: upstreamTrace });
+      const edge = this.edgeOf('reroute', 'explicit', { traceId: upstreamTrace, fromJobId: jobId,
+        fromAttemptId: upstream.currentAttemptId, fromSessionId: dispatcher,
+        identity: ['causedBy-job', jobId] });
+      if (edge) edges.push(edge);
+    }
+    for (const noticeId of input.causedBy?.noticeIds ?? []) {
+      // The return tracker is already scoped by origin, so a hit there is inherently this tenant's.
+      const known = this.routingReturns.peekNotice(dispatcher, noticeId);
+      const facts = known ? undefined : this.noticeFactsOf(noticeId);
+      // A raw notice lookup is global: refuse one that belongs to another origin's task.
+      if (!known && facts && facts.originSessionId !== dispatcher) continue;
+      const upstreamJobId = known?.jobId ?? facts?.jobId;
+      const upstreamAttemptId = known?.attemptId ?? facts?.attemptId;
+      if (!upstreamJobId || !upstreamAttemptId) continue;
+      const upstreamTrace = known?.traceId ?? this.traceOfJob(upstreamJobId) ?? upstreamJobId;
+      traceId ??= upstreamTrace;
+      const anchorMs = known?.anchorMs ?? (facts ? Date.parse(facts.createdAt) : undefined);
+      const upstreamSession = known?.fromSessionId ?? facts?.fromSessionId;
+      noticeIds.push(noticeId);
+      anchors.push({ jobId: upstreamJobId, attemptId: upstreamAttemptId, ...(upstreamSession ? { fromSessionId: upstreamSession } : {}),
+        noticeId, ...(anchorMs !== undefined && Number.isFinite(anchorMs) ? { anchorMs } : {}), traceId: upstreamTrace });
+      const edge = this.edgeOf('reroute', 'explicit', { traceId: upstreamTrace, fromJobId: upstreamJobId,
+        fromAttemptId: upstreamAttemptId, fromSessionId: dispatcher, noticeId,
+        ...(anchorMs !== undefined && Number.isFinite(anchorMs) ? { latencyMs: Math.max(0, nowMs - anchorMs) } : {}),
+        identity: ['causedBy-notice', noticeId] });
+      if (edge) edges.push(edge);
+    }
+
+    // 2) `parentJobRef`: a decomposition hop from the parent task into this new child.
+    if (input.parentJobRef) {
+      const parent = this.ledger.getJobSummary(input.parentJobRef.jobId);
+      const parentTrace = parent?.traceId ?? input.parentJobRef.jobId;
+      traceId ??= parentTrace;
+      anchors.push({ jobId: input.parentJobRef.jobId, ...(input.parentAttemptId ? { attemptId: input.parentAttemptId } : {}), traceId: parentTrace });
+      const edge = this.edgeOf('decompose', 'explicit', { traceId: parentTrace, fromJobId: input.parentJobRef.jobId,
+        ...(input.parentAttemptId ? { fromAttemptId: input.parentAttemptId } : {}), fromSessionId: dispatcher,
+        identity: ['parent', input.parentJobRef.jobId] });
+      if (edge) edges.push(edge);
+    }
+
+    // 3) `peerJobId`: a review of another task's output.
+    if (input.peerJobId && this.canReferenceJob(dispatcher, input.peerJobId)) {
+      const peer = this.ledger.getJobSummary(input.peerJobId);
+      if (peer && peer.originSessionId === dispatcher) {
+        const peerTrace = peer.traceId ?? peer.jobId;
+        traceId ??= peerTrace;
+        anchors.push({ jobId: peer.jobId, attemptId: peer.currentAttemptId, traceId: peerTrace });
+        const edge = this.edgeOf('review_of', 'explicit', { traceId: peerTrace, fromJobId: peer.jobId,
+          fromAttemptId: peer.currentAttemptId, fromSessionId: dispatcher,
+          identity: ['peer', peer.jobId] });
+        if (edge) edges.push(edge);
+      }
+    }
+
+    // 4) `handoffId`: an explicit baton pass. It is its own kind, so a handoff that also carries a
+    //    parent ref keeps both meanings instead of silently collapsing one into the other.
+    if (input.handoffId) {
+      const handoff = (() => { try { return this.ledger.findHandoff(dispatcher, input.handoffId!); } catch { return undefined; } })();
+      if (handoff) {
+        const handoffTrace = this.traceOfJob(handoff.fromJobId) ?? handoff.fromJobId;
+        traceId ??= handoffTrace;
+        anchors.push({ jobId: handoff.fromJobId, attemptId: handoff.fromAttemptId, traceId: handoffTrace });
+        const edge = this.edgeOf('handoff', 'explicit', { traceId: handoffTrace, fromJobId: handoff.fromJobId,
+          fromAttemptId: handoff.fromAttemptId, fromSessionId: dispatcher, handoffId: input.handoffId,
+          identity: ['handoff', input.handoffId] });
+        if (edge) edges.push(edge);
+      }
+    }
+    return { ...(traceId ? { traceId } : {}), edges, noticeIds, anchors };
+  }
+
+  /**
+   * The inferred half: which task in this ledger most recently ran *as* `originSessionId`? A child
+   * submitted by a session that a parent task dispatched to is a decomposition hop, derived from the
+   * ledger alone — no extra caller input required.
+   */
+  private deriveSessionCausality(originSessionId: string, excludeJobId?: string): { jobId: string; attemptId: string;
+    traceId: string; createdAt: string } | undefined {
+    let best: { jobId: string; attemptId: string; traceId: string; createdAt: string } | undefined;
+    try {
+      const state = this.ledger.readonlyState();
+      for (const attempt of Object.values(state.attempts)) {
+        if (attempt.jobId === excludeJobId) continue;
+        const job = state.jobs[attempt.jobId];
+        if (!job) continue;
+        const session = attempt.backendRunRef?.sessionId ?? job.sessions?.[attempt.sessionRole ?? 'executor']?.sessionId
+          ?? job.sessions?.executor?.sessionId;
+        if (session !== originSessionId) continue;
+        const createdAt = attempt.createdAt ?? job.createdAt ?? job.updatedAt;
+        if (!best || String(createdAt) > best.createdAt) {
+          best = { jobId: job.jobId, attemptId: attempt.attemptId, traceId: job.traceId ?? job.jobId, createdAt: String(createdAt) };
+        }
+      }
+    } catch { return undefined; }
+    return best;
+  }
+
+  /** Build the `reroute` edges for a batch of consumed return-window entries (fan-in aware). */
+  private rerouteEdgesFor(returns: readonly { traceId: string; jobId: string; attemptId: string; noticeId: string;
+    fromSessionId?: string; anchorMs: number }[], to: { originSessionId: string }, nowMs: number): TopologyEdge[] {
+    const edges: TopologyEdge[] = [];
+    for (const entry of returns) {
+      // Dispatch-side direction: the waking router session is the `from` (it decided to route again);
+      // the executor is resolved later from the target attempt, so `toSessionId` stays absent.
+      const edge = this.edgeOf('reroute', 'inferred', { traceId: entry.traceId, fromJobId: entry.jobId,
+        fromAttemptId: entry.attemptId, fromSessionId: to.originSessionId, noticeId: entry.noticeId,
+        latencyMs: Math.max(0, nowMs - entry.anchorMs), identity: ['return', entry.noticeId] });
+      if (edge) edges.push(edge);
+    }
+    return edges;
+  }
+
+  /**
+   * Plan the causal identity and edges of a NEW task without mutating anything. Order matters:
+   *   1. explicit `causedBy` / `traceId` (the caller knows best),
+   *   2. explicit structural refs (`parentJobRef`, `peerJobId`, `handoffId`),
+   *   3. session-derived decomposition (a task that ran as this origin session),
+   *   4. the inferred return window (the router woke up because a notice came back),
+   *   5. otherwise this job roots a brand-new trace.
+   * Nothing is consumed or written here: the caller commits only after `ledger.prepare` succeeded, so a
+   * failed dispatch leaves the window intact and produces no dangling edge.
+   */
+  private planDispatchCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
+    parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
+    excludeJobId?: string; jobId?: string }): { traceId?: string; edges: TopologyEdge[]; consumeNoticeIds: string[] } {
+    const explicit = this.resolveExplicitCausality(input);
+    const edges = [...explicit.edges];
+    const consumeNoticeIds = [...explicit.noticeIds];
+    let traceId = explicit.traceId;
+    // Explicit causality wins outright: only when NOTHING was named do we look for inferred parents.
+    const explicitHit = explicit.edges.length > 0 || Boolean(input.traceId);
+    if (!explicitHit) {
+      const derived = this.deriveSessionCausality(input.originSessionId, input.excludeJobId ?? input.jobId);
+      if (derived) {
+        traceId ??= derived.traceId;
+        // The submitting session routed the child out; the executor is resolved at projection time.
+        const edge = this.edgeOf('decompose', 'explicit', { traceId: derived.traceId, fromJobId: derived.jobId,
+          fromAttemptId: derived.attemptId, fromSessionId: input.originSessionId,
+          identity: ['session', derived.attemptId] });
+        if (edge) edges.push(edge);
+      } else {
+        const returns = this.routingReturns.peekForDispatch(input.originSessionId, this.now());
+        if (returns.length) {
+          traceId ??= returns.find(entry => entry.traceId)?.traceId;
+          edges.push(...this.rerouteEdgesFor(returns, { originSessionId: input.originSessionId }, this.now()));
+          consumeNoticeIds.push(...returns.map(entry => entry.noticeId));
+        }
+      }
+    }
+    return { ...(traceId ? { traceId } : {}), edges, consumeNoticeIds };
+  }
+
+  /** Record the planned edges and consume the return window — ONLY after a durable `ledger.prepare`. */
+  private commitDispatchCausality(originSessionId: string, plan: { traceId?: string; edges: TopologyEdge[]; consumeNoticeIds: string[] },
+    target: { jobId: string; attemptId: string }): void {
+    try {
+      for (const edge of plan.edges) {
+        const bound = edge.toJobId === undefined && edge.toAttemptId === undefined
+          ? { ...edge, toJobId: target.jobId, toAttemptId: target.attemptId } : edge;
+        // The bound edge gets a fresh identity including the new task, so two children of one return
+        // notice are two edges (a fan-out), not one de-duplicated hop.
+        this.recordEdge(sanitizeTopologyEdge({ ...bound, edgeId: makeEdgeId(bound.edgeId, 'bound', target.jobId, target.attemptId) }));
+      }
+      if (plan.consumeNoticeIds.length) this.routingReturns.markConsumed(originSessionId, plan.consumeNoticeIds, this.now());
+    } catch { /* telemetry must never fail a prepared dispatch. */ }
+  }
+
   /** Read the cold archive through an mtime+size cache so misses never re-parse the whole multi-MB file. */
   private readArchive(): any | undefined {
     try {
@@ -1525,6 +1924,10 @@ export class RemoteAgentGateway {
     input = { ...input, input: skillPackInput.rest };
     const acceptanceInput = takeAcceptanceInput(input.input);
     input = { ...input, input: acceptanceInput.rest };
+    // PR-T1: the gateway-private causal tags are parsed and stripped BEFORE any other validation, so a
+    // malformed traceId/causedBy fails closed with zero orphan attempts and never reaches the host.
+    const telemetryInput = takeTelemetryInput(input.input);
+    input = { ...input, input: telemetryInput.rest };
     const projectionDigestFields = {
       ...(skillPackInput.skillPack !== undefined ? { skillPack: skillPackInput.skillPack } : {}),
       ...(acceptanceInput.acceptance !== undefined ? { acceptance: acceptanceInput.acceptance } : {}),
@@ -1598,9 +2001,14 @@ export class RemoteAgentGateway {
       ...(workflowInput.workflowDigest !== undefined ? { workflowDigest: workflowInput.workflowDigest } : {}),
       ...projectionDigestFields,
     };
+    const telemetryDigestFields = {
+      ...(telemetryInput.traceId !== undefined ? { traceId: telemetryInput.traceId } : {}),
+      ...(telemetryInput.causedBy !== undefined ? { causedBy: telemetryInput.causedBy } : {}),
+    };
+    const hadTelemetryInput = Object.keys(telemetryDigestFields).length > 0;
     const requestDigestInput = options.requestDigestInput
-      ?? (hadStepInput
-        ? { ...input.input, ...stepDigestFields, ...(input.caseGoal !== undefined ? { caseGoal: input.caseGoal } : {}), ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
+      ?? (hadStepInput || hadTelemetryInput
+        ? { ...input.input, ...stepDigestFields, ...telemetryDigestFields, ...(input.caseGoal !== undefined ? { caseGoal: input.caseGoal } : {}), ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
         : (lifecycleInput.mode !== undefined || input.caseGoal !== undefined
           ? { ...lifecycleInput.rest, ...(input.caseGoal !== undefined ? { caseGoal: input.caseGoal } : {}), ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
           : undefined));
@@ -1714,6 +2122,9 @@ export class RemoteAgentGateway {
       ? z.enum(['worker', 'reviewer']).parse(preFields.routingSlot)
       : undefined;
     const preExplicitPeerJobId = preFields.peerJobId !== undefined ? string.parse(preFields.peerJobId) : undefined;
+    // The peer this dispatch declares, whichever shape declared it. `routingFallback.peerJobId` is an
+    // equally authoritative peer declaration and must reach causal attribution as a `review_of` edge.
+    let resolvedPeerJobId: string | undefined = preExplicitPeerJobId;
     const preExplicitRoutingRole = preFields.routingRoleId !== undefined ? string.parse(preFields.routingRoleId) : undefined;
     // A pinned provider/model route and a routing slot are two different routing decisions: honouring one
     // and silently dropping the other would report a route that never ran. Conflicts fail closed here,
@@ -1766,6 +2177,7 @@ export class RemoteAgentGateway {
       const declaresReadOnly = fallbackCandidates.some(candidate => candidate.readOnly === true);
       const peerJobLookupId = parsedFallback.peerJobId ?? preExplicitPeerJobId
         ?? (declaresReadOnly ? input.parentJobRef?.jobId : undefined);
+      if (parsedFallback.peerJobId !== undefined) resolvedPeerJobId = parsedFallback.peerJobId;
       if (peerJobLookupId) {
         const recordedPeer = this.resolvePeerActualEndpoint(input.originSessionId, peerJobLookupId, true)!;
         // The ledger record is the authority. A caller-declared peerActualEndpoint must not hide a
@@ -1879,6 +2291,42 @@ export class RemoteAgentGateway {
         throw new Error('Skill pointer header would exceed the 256 KiB prompt limit');
       }
     }
+    // PR-T1: resolve the causal identity BEFORE `ledger.prepare` (pure reads only). The return window is
+    // consumed and the edges are written only after the prepare is durably committed, so a dispatch that
+    // fails validation leaves the window intact and never records an edge pointing at a job that never existed.
+    const causalityPlan = options.jobId
+      ? (() => {
+        const continuingTrace = continuingJob ? continuingJob.traceId ?? continuingJob.jobId : undefined;
+        const explicit = this.resolveExplicitCausality({ originSessionId: input.originSessionId,
+          ...(telemetryInput.traceId ? { traceId: telemetryInput.traceId } : {}),
+          ...(telemetryInput.causedBy ? { causedBy: telemetryInput.causedBy } : {}) });
+        if (explicit.edges.length) {
+          // A continue belongs to ITS job's trace: force every explicit edge onto that trace so a
+          // `causedBy` naming another trace cannot drag this round out of its own history.
+          const edges = continuingTrace
+            ? explicit.edges.map(edge => (edge.traceId === continuingTrace ? edge
+              : sanitizeTopologyEdge({ ...edge, traceId: continuingTrace, edgeId: makeEdgeId(edge.edgeId, 'continue-trace', continuingTrace) })))
+            : explicit.edges;
+          return { traceId: continuingTrace, edges, consumeNoticeIds: explicit.noticeIds };
+        }
+        // A continue with no explicit cause may still be the router waking up on a returned notice — but
+        // ONLY a notice from this job's own trace. Another parallel trace's return must not be swallowed
+        // by this continue (it still belongs to whichever dispatch that trace makes next).
+        const returns = this.routingReturns.peekForDispatch(input.originSessionId, this.now())
+          .filter(entry => continuingTrace === undefined || entry.traceId === continuingTrace);
+        return { traceId: continuingTrace,
+          edges: this.rerouteEdgesFor(returns, { originSessionId: input.originSessionId }, this.now()),
+          consumeNoticeIds: returns.map(entry => entry.noticeId) };
+      })()
+      : this.planDispatchCausality({ originSessionId: input.originSessionId,
+        ...(telemetryInput.traceId ? { traceId: telemetryInput.traceId } : {}),
+        ...(telemetryInput.causedBy ? { causedBy: telemetryInput.causedBy } : {}),
+        ...(input.parentJobRef ? { parentJobRef: input.parentJobRef } : {}),
+        ...(input.parentAttemptId ? { parentAttemptId: input.parentAttemptId } : {}),
+        // `routingFallback.peerJobId` is a peer declaration too: it must produce the same `review_of`
+        // edge a bare `peerJobId` would, otherwise the declared review relationship vanishes.
+        ...(resolvedPeerJobId ? { peerJobId: resolvedPeerJobId } : {}),
+        ...(input.handoffId ? { handoffId: input.handoffId } : {}) });
     // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
     // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.
     const prepared = this.ledger.prepare({ ...input, input: { ...input.input, ...projectionDigestFields },
@@ -1886,6 +2334,8 @@ export class RemoteAgentGateway {
       ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
       stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}),
       ...(mountedSkills ? { mountedSkills } : {}), ...(acceptanceLock ? { acceptanceLock } : {}),
+      // A NEW job freezes the resolved trace; a continue keeps whatever the job already has.
+      ...(!options.jobId && causalityPlan.traceId ? { traceId: causalityPlan.traceId } : {}),
       requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
@@ -1894,6 +2344,25 @@ export class RemoteAgentGateway {
       return this.ledgerView(input.originSessionId, prepared.job.jobId);
     }
     const { job, attempt } = prepared;
+    // Durable prepare succeeded: now the causal edges are true and the return window may be consumed.
+    this.commitDispatchCausality(input.originSessionId, causalityPlan, { jobId: job.jobId, attemptId: attempt.attemptId });
+    if (options.jobId) {
+      // Same-task rework loop: even a plain `previousAttemptId` continue is a hop from the prior round to
+      // this one, and the trace shape must be able to see the loop rather than a flat sequence. When the
+      // return window already produced that hop (the router woke on this job's own notice), those edges ARE
+      // the loop — adding a second, notice-less twin would double-count one rework round.
+      const alreadyRecorded = causalityPlan.edges.some(edge => edge.kind === 'reroute'
+        && (edge.fromJobId ?? job.jobId) === job.jobId);
+      if (!alreadyRecorded) {
+        const reworkTrace = job.traceId ?? job.jobId;
+        const rework = this.edgeOf('reroute', 'explicit', { traceId: reworkTrace, fromJobId: job.jobId,
+          ...(attempt.previousAttemptId ? { fromAttemptId: attempt.previousAttemptId } : {}),
+          toJobId: job.jobId, toAttemptId: attempt.attemptId,
+          fromSessionId: input.originSessionId,
+          identity: ['continue', attempt.attemptId] });
+        if (rework) this.recordEdge(rework);
+      }
+    }
     this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: job.jobId, caseId: job.caseId ?? input.caseId });
     if (input.handoffId) this.noteHandoffTaken(input.originSessionId, input.handoffId, job.jobId);
     // The last hop's failure, kept at function scope so the outer failure path can report it even when the
@@ -3713,6 +4182,10 @@ export class RemoteAgentGateway {
    * instead of leaving a `pending`/`rejected` record that blocks `/health`.
    */
   private async sessionMessageSend(input: z.output<typeof sessionMessageSendSchema>) {
+    // PR-T1: the causal tags are gateway-private. They are consumed here and NEVER forwarded into the
+    // delivery queue or the L0 host envelope (`messageCorrelationSchema` stays frozen).
+    const { traceId: inputTraceId, causedBy: inputCausedBy, ...deliveryInput } = input;
+    input = deliveryInput as z.output<typeof sessionMessageSendSchema>;
     const { fromSessionId, toSessionId } = input;
     const messageId = input.messageId ?? `session-msg:${randomUUID()}`;
     if (isReservedMessageId(messageId)) {
@@ -3784,8 +4257,75 @@ export class RemoteAgentGateway {
         throw new Error(`Cannot deliver cross-session message to ${toHost}/${toSessionId}: ${blocked.error ?? 'DSH rejected the session message.'}`);
       }
     }
+    // PR-T1: only a message the host did not refuse becomes a causal hop. A pure chat message with no
+    // resolvable task context is left out of the graph instead of being forced into a fake trace.
+    this.recordCrossSessionMessage({ fromSessionId, toSessionId, messageId,
+      ...(inputTraceId ? { traceId: inputTraceId } : {}), ...(inputCausedBy ? { causedBy: inputCausedBy } : {}),
+      ...(correlation?.job_id ? { correlationJobId: correlation.job_id } : {}) });
     return { messageId, fromSessionId, toHost, toSessionId, mode, status: latest.status, queuedOn: kind,
       ...(correlation ? { correlation } : {}), receipt: latest };
+  }
+  /**
+   * Record a `cross_session_msg` edge when — and only when — the message has a resolvable causal
+   * context: an explicit trace, explicit `causedBy`, a correlation job, a recent return, or a task this
+   * sender is currently executing. Unrelated chat stays out of the topology graph.
+   */
+  private recordCrossSessionMessage(input: { fromSessionId: string; toSessionId: string; messageId: string;
+    traceId?: string; causedBy?: CausedByInput; correlationJobId?: string }): void {
+    try {
+      const explicit = this.resolveExplicitCausality({ originSessionId: input.fromSessionId,
+        ...(input.traceId ? { traceId: input.traceId } : {}), ...(input.causedBy ? { causedBy: input.causedBy } : {}) });
+      let traceId = explicit.traceId;
+      let fromJobId: string | undefined;
+      let fromAttemptId: string | undefined;
+      let confidence: 'explicit' | 'inferred' = explicit.edges.length || input.traceId ? 'explicit' : 'inferred';
+      let noticeId: string | undefined;
+      let latencyMs: number | undefined;
+      const nowMs = this.now();
+      // Carry the resolved upstream anchor onto the message edge: an explicit `causedBy` already found
+      // the task behind this message, and re-deriving it would lose that precise attribution.
+      const anchor = explicit.anchors[0];
+      if (anchor) {
+        fromJobId ??= anchor.jobId;
+        fromAttemptId ??= anchor.attemptId;
+        noticeId ??= anchor.noticeId;
+        if (anchor.anchorMs !== undefined && Number.isFinite(anchor.anchorMs)) latencyMs ??= Math.max(0, nowMs - anchor.anchorMs);
+      }
+      if (input.correlationJobId && this.canReferenceJob(input.fromSessionId, input.correlationJobId)) {
+        const job = this.ledger.getJobSummary(input.correlationJobId);
+        if (job) {
+          traceId ??= job.traceId ?? job.jobId;
+          fromJobId ??= job.jobId;
+          fromAttemptId ??= job.currentAttemptId;
+          // A correlation tag the sender is genuinely entitled to is an explicit claim, not a guess.
+          if (!explicit.edges.length && !input.traceId) confidence = 'explicit';
+        }
+      }
+      if (!traceId) {
+        const returns = this.routingReturns.peekForDispatch(input.fromSessionId, nowMs);
+        if (returns.length) {
+          const entry = returns[0]!;
+          traceId = entry.traceId;
+          fromJobId = entry.jobId;
+          fromAttemptId = entry.attemptId;
+          noticeId = entry.noticeId;
+          latencyMs = Math.max(0, nowMs - entry.anchorMs);
+          confidence = 'inferred';
+        }
+      }
+      if (!traceId) {
+        const executing = this.deriveSessionCausality(input.fromSessionId);
+        if (executing) { traceId = executing.traceId; fromJobId = executing.jobId; fromAttemptId = executing.attemptId; confidence = 'inferred'; }
+      }
+      // No task context at all: a pure message is not a topology hop.
+      if (!traceId) return;
+      const edge = this.edgeOf('cross_session_msg', confidence, { traceId, fromSessionId: input.fromSessionId,
+        toSessionId: input.toSessionId, messageId: input.messageId,
+        ...(fromJobId ? { fromJobId } : {}), ...(fromAttemptId ? { fromAttemptId } : {}),
+        ...(noticeId ? { noticeId } : {}), ...(latencyMs !== undefined ? { latencyMs } : {}),
+        identity: ['message', input.messageId] });
+      if (edge) this.recordEdge(edge);
+    } catch { /* message telemetry is best-effort; the delivery already succeeded. */ }
   }
   async invoke(method: string, params: unknown): Promise<unknown> {
     if (this.closed) throw new Error('Gateway is closed');
@@ -4138,6 +4678,9 @@ export class RemoteAgentGateway {
       if (!notice) throw new Error('Execution notice not found in origin scope');
       notice.processedAt ??= new Date().toISOString(); this.save();
       this.sessions.acknowledgeMessage(input.originSessionId, notice.messageId);
+      // PR-T1: an ack is the second half of the return hop. The trace clock records it once, and the
+      // return window re-anchors on it so a router that wakes on the ack inherits the same trace.
+      this.recordNoticeAck(notice.originSessionId, notice.noticeId, notice.processedAt);
       // An ack is a durable fact: land it before the caller sees success.
       this.flush();
       return { acknowledged: true, noticeId: notice.noticeId, processedAt: notice.processedAt };
@@ -4157,6 +4700,11 @@ export class RemoteAgentGateway {
         throw new Error(`The ${RESERVED_MESSAGE_ID_PREFIXES.join(', ')} message ID namespaces are reserved for task notifications`);
       }
       const result = this.sessions.enqueue(input);
+      // PR-T1: a sender-named, non-reserved message is a cross-session hop when it has task context.
+      if (input.fromSessionId) {
+        this.recordCrossSessionMessage({ fromSessionId: input.fromSessionId, toSessionId: input.originSessionId,
+          messageId: input.messageId, ...(input.correlation?.job_id ? { correlationJobId: input.correlation.job_id } : {}) });
+      }
       void this.reconcile().catch(() => {});
       return result;
     }
@@ -4258,6 +4806,8 @@ export class RemoteAgentGateway {
       if (!notice) throw new Error('Notice not found for this origin session');
       notice.acknowledged = true; this.save();
       this.sessions.acknowledgeNotice(input.originSessionId, input.noticeId);
+      // PR-T1: mirror the execution-notice ack into the trace clock + return window.
+      this.recordNoticeAck(input.originSessionId, input.noticeId, new Date(this.now()).toISOString());
       const acked = this.state.jobs.find(item => item.originSessionId === input.originSessionId && item.taskId === notice.notice.taskId);
       if (acked && oneShotShouldClose(acked.lifecycle, notice.notice.state, true)) this.releaseOneShot(acked);
       // An ack is a durable fact: land it before the caller sees success.
@@ -5051,16 +5601,34 @@ export class RemoteAgentGateway {
       const scope = this.workbenchTask(jobId);
       const parsed = workbenchStepDecideSchema.parse(input);
       const reviewer = this.config.workbench!.reviewerId;
+      // PR-T1: how long this step sat in `awaiting_approval` before a person decided it. Read BEFORE the
+      // decision mutates the step, so the wait is measured against the real waiting start.
+      // `startedAt` is when the step began RUNNING, not when it started waiting for a person. The
+      // human-wait interval only exists while the step is actually `awaiting_approval`, so its anchor
+      // is the step's `updatedAt` (the transition into that status), and it is undefined otherwise.
+      const awaitingStep = scope.stepOrchestration?.steps.find(step => step.stepId === stepId);
+      const awaitingSince = awaitingStep?.status === 'awaiting_approval' ? awaitingStep.updatedAt : undefined;
       await decideStepApproval(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, {
         action: parsed.decision, decidedBy: { kind: 'person', id: reviewer, via },
         ...(parsed.resultRevision ? { resultRevision: parsed.resultRevision } : {}),
         ...(parsed.resultDigest ? { resultDigest: parsed.resultDigest } : {}),
         ...(parsed.note ? { note: parsed.note } : {}) });
+      this.recordHumanWait(scope.currentAttemptId, awaitingSince);
       this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
       this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
       this.flush();
       return this.workbenchTask(jobId);
     });
+  }
+  /** Accumulate a person-blocked interval onto one attempt, ignoring anything that is not a real wait. */
+  private recordHumanWait(attemptId: string | undefined, since: string | undefined): void {
+    if (!attemptId || !since) return;
+    try {
+      const waitedMs = this.now() - Date.parse(since);
+      if (Number.isFinite(waitedMs) && waitedMs > 0) {
+        this.ledger.recordAttemptTiming(attemptId, { addHumanWaitMs: Math.max(0, Math.round(waitedMs)) });
+      }
+    } catch { /* human-wait telemetry is best-effort. */ }
   }
   /** Workbench page: one of the three blocked-step recovery actions as a person. */
   async recoverWorkbenchStep(jobId: string, stepId: string, input: unknown, via: 'page' | 'relay') {
@@ -5095,6 +5663,46 @@ export class RemoteAgentGateway {
     });
   }
   workbenchTask(jobId: string) { return projectWorkbenchTask(this.workbenchSource(), jobId); }
+  /**
+   * PR-T1: the read-only topology projection of one trace — jobs, attempts, their immutable timing, the
+   * recorded edges, the concurrency groups, the shape and each session's role profile.
+   *
+   * This is a pure read: it never mutates the ledger, never writes telemetry and never touches storage
+   * health. PR-T3's `/workbench/telemetry/*` HTTP routes reuse exactly this method, so the numbers the
+   * UI shows and the numbers the tests assert come from one implementation.
+   */
+  projectTraceTopology(traceId: string): TraceTopologyProjection {
+    const state = this.ledger.readonlyState();
+    // One edge read serves both the cold-job discovery and the final projection: a second query could
+    // observe a different edge set if a concurrent dispatch appended in between.
+    const edges = this.telemetry.query({ traceId });
+    const jobs: LedgerJob[] = [];
+    const attempts: LedgerAttempt[] = [];
+    for (const job of Object.values(state.jobs)) {
+      if ((job.traceId ?? job.jobId) !== traceId) continue;
+      jobs.push(job);
+      for (const attempt of Object.values(state.attempts)) if (attempt.jobId === job.jobId) attempts.push(attempt);
+    }
+    // A cold job can still belong to the trace: the archive/backend is the read-only fallback.
+    const coldJobIds = new Set<string>();
+    for (const edge of edges) {
+      for (const jobId of [edge.fromJobId, edge.toJobId]) if (jobId && !state.jobs[jobId]) coldJobIds.add(jobId);
+    }
+    for (const jobId of coldJobIds) {
+      let summary: ReturnType<JobLedger['getJobSummary']>;
+      try { summary = this.ledger.getJobSummary(jobId); } catch { summary = undefined; }
+      if (!summary || (summary.traceId ?? summary.jobId) !== traceId) continue;
+      jobs.push({ sourceId: this.ledger.sourceId, jobId: summary.jobId, originSessionId: summary.originSessionId,
+        accessScopeRef: summary.originSessionId, originKind: 'session', originRef: summary.originSessionId,
+        targetId: summary.targetId, currentAttemptId: summary.currentAttemptId, executionStatus: summary.executionStatus,
+        inFlightAttemptIds: [], unresolvedAttemptIds: [], jobVersion: 0, createdAt: null, updatedAt: summary.updatedAt,
+        provenance: 'native', ...(summary.title ? { title: summary.title } : {}),
+        ...(summary.traceId ? { traceId: summary.traceId } : {}) } satisfies LedgerJob);
+      const archived = this.ledger.findAttemptReadonly(summary.currentAttemptId);
+      if (archived && archived.jobId === summary.jobId) attempts.push(archived);
+    }
+    return projectTraceTopologyView({ traceId, jobs, attempts, edges });
+  }
   /** Read-only transcript from the stored A2A history of the job's attempts; the same scope check as the task detail. */
   workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {
     this.workbenchTask(jobId);
@@ -5253,6 +5861,12 @@ export class RemoteAgentGateway {
       if (!result.idempotent) {
         this.writeProcessRequest(result.request);
         if (this.sessions.healthy) try { this.sessions.acknowledgeProcessRequest(scope.originSessionId, requestId); } catch {}
+        // PR-T1: the round was blocked on a person from `createdAt` until now. That wait is not execution
+        // time, so it is accumulated and later subtracted from `executionMs`.
+        const waitedMs = Date.parse(result.request.answer?.at ?? '') - Date.parse(stored.createdAt);
+        if (Number.isFinite(waitedMs) && waitedMs > 0) {
+          this.ledger.recordAttemptTiming(stored.attemptId, { addHumanWaitMs: Math.max(0, Math.round(waitedMs)) });
+        }
       }
       const view = this.workbenchTask(jobId);
       if (parsed.stopTask && !result.idempotent) stop = { origin: view.originSessionId,

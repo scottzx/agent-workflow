@@ -22,6 +22,7 @@ import type { ArtifactSpace } from '../execution/spaces.js';
 import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
+import type { TelemetryEdgeFilter, TopologyEdge } from '../execution/topology-telemetry.js';
 
 export type GatewayStorageKind = 'json' | 'sqlite';
 
@@ -196,6 +197,14 @@ export interface GatewayStorage {
    * leaves a stale `session_present='1'` marker behind. No-op for the JSON backend.
    */
   markSessionUnified?(): void;
+  /**
+   * PR-T1: append one topology edge. Optional so the JSON backend simply leaves telemetry to the
+   * `TelemetryEdgeStore` JSONL sink. An implementation MUST fail open: a telemetry write never flips
+   * {@link healthy} and never throws into the caller's dispatch path.
+   */
+  appendTelemetryEdge?(edge: TopologyEdge): void;
+  /** PR-T1: read topology edges (trace or job scoped), oldest first. Read failures yield `[]`. */
+  queryTelemetryEdges?(filter?: TelemetryEdgeFilter): TopologyEdge[];
   close(): void;
 }
 
