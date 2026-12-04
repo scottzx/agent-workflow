@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import { register } from 'node:module';
+import { createServer } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { CONVERSATION_MCP_SERVER_NAME } from '../dist/mcp-registry.js';
+import { REVIEW_MCP_HTTP_PATH } from '../dist/review.js';
+import { ROLE_RULES_PATH } from '../dist/role-rules-spec.js';
+
+// Exercise the real plugin entry without requiring a linked DSH installation. The hook only
+// substitutes host primitives; apply(), the MCP registry, review HTTP handler and HTTP servers are real.
+register(new URL('./helpers/hot-reload-host-hooks.mjs', import.meta.url));
+const { apply } = await import(new URL('../dist/index.js', import.meta.url).href);
+
+const repoRoot = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../..');
+const previousArchiveSweep = process.env.DSH_ACP_ARCHIVE_SWEEP_MS;
+const previousSkipSync = process.env.ACP_SERVICE_SKIP_GLOBAL_SYNC;
+const previousSessionHost = process.env.ONEAGENTS_SESSION_HOST;
+process.env.DSH_ACP_ARCHIVE_SWEEP_MS = '0';
+process.env.ACP_SERVICE_SKIP_GLOBAL_SYNC = '1';
+delete process.env.ONEAGENTS_SESSION_HOST;
+test.after(() => {
+  if (previousArchiveSweep === undefined) delete process.env.DSH_ACP_ARCHIVE_SWEEP_MS;
+  else process.env.DSH_ACP_ARCHIVE_SWEEP_MS = previousArchiveSweep;
+  if (previousSkipSync === undefined) delete process.env.ACP_SERVICE_SKIP_GLOBAL_SYNC;
+  else process.env.ACP_SERVICE_SKIP_GLOBAL_SYNC = previousSkipSync;
+  if (previousSessionHost === undefined) delete process.env.ONEAGENTS_SESSION_HOST;
+  else process.env.ONEAGENTS_SESSION_HOST = previousSessionHost;
+});
+
+async function listen(server) {
+  await new Promise((resolveListen, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolveListen);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function close(server) {
+  await new Promise(resolveClose => server.close(resolveClose));
+}
+
+async function readJson(req) {
+  let body = '';
+  for await (const chunk of req) body += String(chunk);
+  return JSON.parse(body || '{}');
+}
+
+async function fixture(t, mode) {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-conversation-decouple-'));
+  const gatewayCalls = [];
+  const gateway = createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.url !== '/invoke') {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not found' }));
+      return;
+    }
+    const body = await readJson(req);
+    gatewayCalls.push({ body, authorization: req.headers.authorization });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, ...body.params }));
+  });
+  const gatewayOrigin = await listen(gateway);
+
+  const routes = [];
+  const dsh = createServer((req, res) => {
+    void (async () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const route = routes.find(entry => entry.kind === 'exact' && entry.path === url.pathname)
+        ?? routes.find(entry => entry.kind === 'prefix' && url.pathname.startsWith(entry.path));
+      if (!route) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'not found' }));
+        return;
+      }
+      await route.handler(req, res);
+    })().catch(error => {
+      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
+    });
+  });
+  const origin = await listen(dsh);
+
+  const effects = [];
+  const tools = new Map();
+  const listeners = new Map();
+  let adapter;
+  const ctx = {
+    provide(key, value) { ctx[key] = value; return () => { delete ctx[key]; }; },
+    get(key) { return key === 'dshHomePath' ? (...parts) => join(root, 'dsh-home', ...parts) : undefined; },
+    llm: { registerAdapter(_names, value) { adapter = value; return () => {}; } },
+    webServer: {
+      port: Number(new URL(origin).port),
+      protocol: 'http:',
+      register(route) {
+        const key = `${route.kind}:${route.path}`;
+        assert.equal(routes.some(entry => `${entry.kind}:${entry.path}` === key), false, `duplicate route ${key}`);
+        routes.push(route);
+        return () => {
+          const index = routes.indexOf(route);
+          if (index >= 0) routes.splice(index, 1);
+        };
+      },
+    },
+    tools: {
+      register(tool) {
+        assert.equal(tools.has(tool.name), false, `duplicate tool ${tool.name}`);
+        tools.set(tool.name, tool);
+        return () => tools.delete(tool.name);
+      },
+    },
+    agentPresets: { async register() { return () => {}; } },
+    sessionController: {
+      async resolveAgent(sessionId) {
+        return { agent: { id: sessionId, session: { header: { cwd: repoRoot } } } };
+      },
+    },
+    on(name, listener) {
+      const entries = listeners.get(name) ?? [];
+      entries.push(listener);
+      listeners.set(name, entries);
+      return () => {
+        const index = entries.indexOf(listener);
+        if (index >= 0) entries.splice(index, 1);
+      };
+    },
+    effect(setup) {
+      const result = setup();
+      if (result && typeof result.then === 'function') {
+        effects.push(async () => { const dispose = await result; await dispose?.(); });
+      } else if (typeof result === 'function') effects.push(result);
+    },
+  };
+
+  const workbench = { url: `${gatewayOrigin}/workbench`, token: 'workbench-test-token', defaultHost: 'superagent-3082' };
+  const input = {
+    agents: ['agy2'],
+    serviceMode: 'external',
+    serviceUrl: 'http://127.0.0.1:9',
+    stateDirectory: join(root, 'sessions'),
+    diagnosticsDirectory: join(root, 'diagnostics'),
+    ...(mode === 'none' ? {} : {
+      a2a: mode === 'enabled'
+        ? { token: 'a2a-test-token', stateDirectory: join(root, 'a2a'), publicUrl: origin, workbench }
+        : { enabled: false, workbench },
+    }),
+  };
+
+  await apply(ctx, input);
+  assert.ok(adapter, 'apply must register the ACP adapter');
+  t.after(async () => {
+    for (const dispose of [...effects].reverse()) await dispose();
+    await close(dsh);
+    await close(gateway);
+    await rm(root, { recursive: true, force: true });
+  });
+  return { ctx, adapter, routes, tools, listeners, gatewayCalls, origin };
+}
+
+async function conversationServer(fixtureValue, sessionId = 'agy2-session') {
+  const servers = await fixtureValue.adapter.mcpServersFor({
+    sessionId,
+    agent: 'agy2',
+    cwd: repoRoot,
+    lifecycle: 'new',
+    mcpCapabilities: { http: true },
+  });
+  assert.equal(servers.length, 1);
+  assert.equal(servers[0].name, CONVERSATION_MCP_SERVER_NAME);
+  assert.equal(servers[0].type, 'http');
+  assert.equal(servers[0].url, `${fixtureValue.origin}${REVIEW_MCP_HTTP_PATH}`);
+  return servers[0];
+}
+
+async function rpc(server, method, params = {}) {
+  const response = await fetch(server.url, {
+    method: 'POST',
+    headers: Object.fromEntries(server.headers.map(header => [header.name, header.value])),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  assert.equal(response.status, 200);
+  return response.json();
+}
+
+async function call(server, name, args = {}) {
+  const response = await rpc(server, 'tools/call', { name, arguments: args });
+  assert.equal(response.error, undefined, `${name} must be a recognized tool`);
+  return response.result;
+}
+
+function text(result) {
+  assert.equal(result.isError, undefined, result.content?.[0]?.text);
+  return result.content[0].text;
+}
+
+test('a2a.disabled keeps conversation MCP and gateway tools without mounting inbound A2A', async t => {
+  const f = await fixture(t, 'disabled');
+  const paths = f.routes.map(route => route.path);
+  for (const path of [REVIEW_MCP_HTTP_PATH, ROLE_RULES_PATH, '/1agents-acp/conversation/send', '/1agents-acp/conversation/bind']) {
+    assert.ok(paths.includes(path), `missing conversation route ${path}`);
+  }
+  for (const path of ['/.well-known/agent-card.json', '/a2a', '/1agents-acp/review-submit', '/1agents-acp/ticket', '/1agents-acp/handoff']) {
+    assert.equal(paths.includes(path), false, `inbound A2A route must not be mounted: ${path}`);
+  }
+  assert.equal(f.ctx.oneagentsA2aHost?.current, undefined);
+  assert.equal((f.listeners.get('approval/request') ?? []).length, 0);
+  assert.equal((f.listeners.get('user-questions/request') ?? []).length, 0);
+  assert.deepEqual([...f.tools.keys()].sort(), ['conversation_send', 'session_bind']);
+
+  const server = await conversationServer(f);
+  const initialized = await rpc(server, 'initialize', { protocolVersion: '2025-06-18' });
+  assert.equal(initialized.result.serverInfo.name, CONVERSATION_MCP_SERVER_NAME);
+  const listed = await rpc(server, 'tools/list');
+  assert.deepEqual(listed.result.tools.map(tool => tool.name), [
+    'session_identity', 'session_bind', 'conversation_send', 'role_rules_get',
+  ]);
+
+  const identity = await call(server, 'session_identity');
+  assert.deepEqual(JSON.parse(text(identity)), {
+    sessionId: 'agy2-session', defaultHost: 'superagent-3082', origin: f.origin,
+  });
+
+  const bound = await call(server, 'session_bind', {});
+  assert.deepEqual(JSON.parse(text(bound)), {
+    ok: true, originSessionId: 'agy2-session', host: 'superagent-3082', sessionId: 'agy2-session',
+  });
+  const sent = await call(server, 'conversation_send', { toSessionId: 'target-session', text: 'hello', mode: 'queue' });
+  assert.deepEqual(JSON.parse(text(sent)), {
+    ok: true, fromSessionId: 'agy2-session', toSessionId: 'target-session', text: 'hello', mode: 'queue',
+  });
+  const forged = await call(server, 'conversation_send', { toSessionId: 'target-session', text: 'forged', fromSessionId: 'victim' });
+  assert.equal(forged.isError, true);
+  assert.match(forged.content[0].text, /fromSessionId is not accepted/);
+  assert.equal(f.gatewayCalls.length, 2, 'forged sender must not reach the gateway');
+  assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_bind', 'session_message_send']);
+  assert.ok(f.gatewayCalls.every(entry => typeof entry.authorization === 'string' && entry.authorization.startsWith('Bearer ')));
+
+  for (const [name, args] of [
+    ['submit_to_review', { summary: 'not allowed' }],
+    ['ticket_show', {}],
+    ['handoff_propose', { toTargetId: 'legacy:dsh-host', purpose: 'make', reason: 'not allowed' }],
+  ]) {
+    const rejected = await call(server, name, args);
+    assert.equal(rejected.isError, true, `${name} must be rejected when A2A is disabled`);
+  }
+  assert.equal(f.gatewayCalls.length, 2, 'A2A-only tools must never reach the gateway');
+});
+
+test('without a2a config ACP sessions keep identity and role rules, while gateway tools fail gracefully', async t => {
+  const f = await fixture(t, 'none');
+  const paths = f.routes.map(route => route.path);
+  assert.ok(paths.includes(REVIEW_MCP_HTTP_PATH));
+  assert.ok(paths.includes(ROLE_RULES_PATH));
+  assert.equal(paths.includes('/1agents-acp/conversation/send'), false);
+  assert.equal(paths.includes('/1agents-acp/conversation/bind'), false);
+  assert.equal(paths.includes('/.well-known/agent-card.json'), false);
+  assert.deepEqual([...f.tools.keys()], []);
+
+  const server = await conversationServer(f, 'plain-session');
+  const listed = await rpc(server, 'tools/list');
+  assert.deepEqual(listed.result.tools.map(tool => tool.name), [
+    'session_identity', 'session_bind', 'conversation_send', 'role_rules_get',
+  ]);
+  assert.deepEqual(JSON.parse(text(await call(server, 'session_identity'))), {
+    sessionId: 'plain-session', defaultHost: 'dsh-local', origin: f.origin,
+  });
+  const rules = JSON.parse(text(await call(server, 'role_rules_get', { roleId: 'pr-delivery', phase: 'gate' })));
+  assert.equal(rules.roleId, 'pr-delivery');
+  assert.equal(rules.phase, 'gate');
+  for (const [name, args] of [['session_bind', {}], ['conversation_send', { toSessionId: 'target', text: 'hello' }]]) {
+    const unavailable = await call(server, name, args);
+    assert.equal(unavailable.isError, true);
+    assert.match(unavailable.content[0].text, /without its DSH session binding/);
+  }
+  assert.equal(f.gatewayCalls.length, 0);
+});
+
+test('enabled A2A retains inbound routes and native A2A tools alongside conversation MCP', async t => {
+  const f = await fixture(t, 'enabled');
+  const paths = f.routes.map(route => route.path);
+  assert.ok(paths.includes('/.well-known/agent-card.json'));
+  assert.ok(paths.includes('/a2a'));
+  assert.ok(paths.includes('/1agents-acp/review-submit'));
+  for (const name of ['submit_to_review', 'ticket_show', 'handoff_propose', 'conversation_send', 'session_bind']) {
+    assert.ok(f.tools.has(name), `missing native tool ${name}`);
+  }
+  assert.ok(f.ctx.oneagentsA2aHost?.current);
+  const server = await conversationServer(f, 'full-mode-session');
+  const listed = await rpc(server, 'tools/list');
+  assert.ok(listed.result.tools.some(tool => tool.name === 'submit_to_review'));
+  assert.ok(listed.result.tools.some(tool => tool.name === 'session_identity'));
+});
