@@ -329,16 +329,51 @@ export function sanitizeHostUsage(input: unknown): A2AHostUsage | undefined {
  *
  * The DSH backend owns the session events, so it is the only place that can see the authoritative
  * provider usage of the turn it just ran. The A2A executor then builds the result metadata from the
- * request it started, without a channel back into the host. This module-level slot closes that gap
- * without changing the `A2ABackend`/`A2ARunResult` contract or the manifest: the host records under
- * the exact `requestId` it was given, and `createA2AResultMetadata` reads and consumes the same key.
+ * request it started, without a channel back into the host. This slot closes that gap: the host records
+ * under the exact `requestId` it was given, and `createA2AResultMetadata` reads and consumes the same key.
+ *
+ * PR-T4 makes it a SECOND line of defence and moves the map onto `globalThis`:
+ *
+ *   - The primary channel is now `A2ARunResult.usage`, which the backend returns directly. A direct
+ *     field cannot be split by module identity.
+ *   - The slot itself used to be a module-level `Map`. A DSH process that hot-reloads its plugin can
+ *     hold TWO module instances at once: `a2a-executor.js` writes into instance A's map while
+ *     `executor.js` reads instance B's, so a turn with a complete `assistant/message.usage` event still
+ *     produced `resultMetadata.usage === undefined` (tokens displayed as 0). Keying the map off
+ *     `Symbol.for(...)` on `globalThis` makes every instance in the process share one map, so the
+ *     side channel survives ESM duplication and hot reload.
  *
  * It is deliberately small and bounded: one entry per in-flight request, removed on read, so a
  * long-lived host cannot accumulate samples. A sample for a request nobody reads is evicted by the
  * bounded insertion order below. It carries usage facts only — never text, arguments or credentials.
  */
 const HOST_USAGE_SLOTS = 256;
-const hostUsageByRequest = new Map<string, A2AHostUsage>();
+/** Process-wide key. `Symbol.for` is registry-interned, so two module instances resolve the same symbol. */
+const HOST_USAGE_SLOT_KEY = Symbol.for('1agents.acp.a2a.hostUsageSlots');
+
+/**
+ * The shared slot map.
+ *
+ * Resolved lazily and defensively: a frozen or exotic global, a non-Map value parked on the symbol by
+ * some other actor, or a throwing property access all degrade to a private per-instance map rather than
+ * breaking telemetry. Fail-open is the contract — a usage sample must never fail a business transition.
+ */
+function hostUsageSlots(): Map<string, A2AHostUsage> {
+  try {
+    const global = globalThis as unknown as Record<symbol, unknown>;
+    const existing = global[HOST_USAGE_SLOT_KEY];
+    if (existing instanceof Map) return existing as Map<string, A2AHostUsage>;
+    const created = new Map<string, A2AHostUsage>();
+    global[HOST_USAGE_SLOT_KEY] = created;
+    return created;
+  } catch {
+    // A hostile/frozen global still gets correct, if instance-local, behaviour.
+    return fallbackHostUsageSlots;
+  }
+}
+
+/** Only used when `globalThis` refuses the symbol: the pre-PR-T4 behaviour, never worse than it was. */
+const fallbackHostUsageSlots = new Map<string, A2AHostUsage>();
 
 /**
  * Record the authoritative usage the host measured for one turn. An unknown or empty sample is a
@@ -350,13 +385,14 @@ export function recordHostUsage(requestId: string, usage: unknown): void {
     if (typeof requestId !== 'string' || !requestId) return;
     const sanitized = sanitizeHostUsage(usage);
     if (!sanitized) return;
+    const slots = hostUsageSlots();
     // Re-insert so the newest sample is last: the oldest key is the one evicted under pressure.
-    hostUsageByRequest.delete(requestId);
-    hostUsageByRequest.set(requestId, sanitized);
-    while (hostUsageByRequest.size > HOST_USAGE_SLOTS) {
-      const oldest = hostUsageByRequest.keys().next();
+    slots.delete(requestId);
+    slots.set(requestId, sanitized);
+    while (slots.size > HOST_USAGE_SLOTS) {
+      const oldest = slots.keys().next();
       if (oldest.done) break;
-      hostUsageByRequest.delete(oldest.value);
+      slots.delete(oldest.value);
     }
   } catch { /* host usage is best-effort telemetry; it must never fail a task. */ }
 }
@@ -364,16 +400,17 @@ export function recordHostUsage(requestId: string, usage: unknown): void {
 /** Take (and consume) the usage sample recorded for one request, if the host measured one. */
 export function takeHostUsage(requestId: string): A2AHostUsage | undefined {
   try {
-    const value = hostUsageByRequest.get(requestId);
+    const slots = hostUsageSlots();
+    const value = slots.get(requestId);
     if (value === undefined) return undefined;
-    hostUsageByRequest.delete(requestId);
+    slots.delete(requestId);
     return value;
   } catch { return undefined; }
 }
 
 /** Drop any unconsumed sample for one request (a canceled turn must not leak into a later one). */
 export function clearHostUsage(requestId: string): void {
-  try { hostUsageByRequest.delete(requestId); } catch { /* nothing to release */ }
+  try { hostUsageSlots().delete(requestId); } catch { /* nothing to release */ }
 }
 
 /** Produce identities even for an admission failure; artifact checks only run after completed execution. */

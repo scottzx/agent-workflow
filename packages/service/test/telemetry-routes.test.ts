@@ -18,7 +18,7 @@ import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import {
   aggregateSessionSpectrum, compareTraceSummaryRecency, projectTraceTopology, sanitizeTopologyEdge,
   summarizeSessionSpectrum, summarizeTraceTopology,
-  type SessionRoleProfile, type TraceSummary,
+  type SessionRoleProfile, type SessionSpectrum, type TraceSummary,
 } from '../src/execution/topology-telemetry.js';
 import type { LedgerAttempt, LedgerJob } from '../src/execution/ledger.js';
 
@@ -529,6 +529,47 @@ test('PR-T3 S2: a session that executed nothing keeps executedCostUsd ABSENT, ne
   const totals = summarizeSessionSpectrum(spectrum);
   assert.equal(totals.executedCostUsd, 0.006, 'only the priced, non-empty side contributes');
   assert.equal(totals.delegatedCostUsd, 0.004);
+});
+
+test('PR-T3 CR R1 (PR-T4): a side that priced NOTHING keeps its total cost absent, never 0', () => {
+  // The defect: `executedPriced`/`delegatedPriced` started `true` and were only cleared by a row that
+  // did work without a price. So a window where NOBODY executed (or a spectrum of all-zero rows)
+  // reported `executedCostUsd: 0` — the exact S6 false claim ("measured to be free") this module refuses
+  // everywhere else. "No price was ever reported" and "the price was zero" are different statements.
+  const empty: SessionSpectrum = { sessions: [], traces: 0, traceIds: [] };
+  const emptyTotals = summarizeSessionSpectrum(empty);
+  assert.equal('executedCostUsd' in emptyTotals, false, 'an empty spectrum priced nothing on the executed side');
+  assert.equal('delegatedCostUsd' in emptyTotals, false, 'and nothing on the delegated side either');
+
+  // A window with only a pure coordinator: it executed nothing, so the executed side has no price.
+  const coordinatorOnly = aggregateSessionSpectrum([traceInput('trace-coord', [
+    profile({ sessionId: 'S_coord', executedAttempts: 0, executedMs: 0, routedOutCount: 2,
+      delegatedMs: 4_000, delegatedCostUsd: 0.004 })])]);
+  const coordinatorTotals = summarizeSessionSpectrum(coordinatorOnly);
+  assert.equal('executedCostUsd' in coordinatorTotals, false,
+    'a window that executed nothing must not report a zero executed cost');
+  assert.equal(coordinatorTotals.delegatedCostUsd, 0.004, 'the side that WAS priced is still reported');
+
+  // The mirror image: a window with only a leaf executor prices nothing on the delegated side.
+  const leafOnly = aggregateSessionSpectrum([traceInput('trace-leaf', [
+    profile({ sessionId: 'S_leaf', executedAttempts: 2, executedMs: 6_000, executedCostUsd: 0.006 })])]);
+  const leafTotals = summarizeSessionSpectrum(leafOnly);
+  assert.equal(leafTotals.executedCostUsd, 0.006, 'the executed side really was priced');
+  assert.equal('delegatedCostUsd' in leafTotals, false, 'nothing was routed out, so there is no delegated price');
+
+  // A withheld side still withholds the total, and one withheld row is enough — no partial sum.
+  const partial = aggregateSessionSpectrum([traceInput('trace-partial', [
+    profile({ sessionId: 'S_a', executedAttempts: 1, executedMs: 1_000, executedCostUsd: 0.002 }),
+    profile({ sessionId: 'S_b', executedAttempts: 1, executedMs: 1_000 })])]);
+  assert.equal('executedCostUsd' in summarizeSessionSpectrum(partial), false,
+    'one unpriced row withholds the whole side, exactly as before');
+
+  // And a fully priced window keeps reporting the real sum: the fix must not become "never report cost".
+  const priced = summarizeSessionSpectrum(aggregateSessionSpectrum([traceInput('trace-priced', [
+    profile({ sessionId: 'S_a', executedAttempts: 1, executedMs: 1_000, executedCostUsd: 0.002,
+      routedOutCount: 1, delegatedMs: 500, delegatedCostUsd: 0.001 })])]));
+  assert.equal(priced.executedCostUsd, 0.002);
+  assert.equal(priced.delegatedCostUsd, 0.001);
 });
 
 test('PR-T3: the spectrum orders coordinators first and reports how many traces it covered', () => {

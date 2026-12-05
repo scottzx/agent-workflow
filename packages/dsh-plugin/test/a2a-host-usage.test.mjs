@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { clearHostUsage, recordHostUsage, takeHostUsage } from '@1agents/acp-service/a2a';
-import { hostUsageOf } from '../dist/a2a-executor.js';
+import { hostUsageOf, resultOf } from '../dist/a2a-executor.js';
 
 /** One committed assistant message carrying DSH's own provider usage for a turn. */
 const usageEvent = (turn, step, usage) => ({ type: 'assistant/message', data: {
@@ -105,4 +105,47 @@ test('PR-T2: a cached-token bucket larger than the prompt total is rejected as c
   const sample = takeHostUsage('request-e');
   assert.equal(sample.tokens, 5);
   assert.equal('cachedTokens' in sample, false, 'the host contradicted itself; the impossible bucket is dropped');
+});
+
+/**
+ * PR-T4: the DIRECT channel and the shared slot.
+ *
+ * The live-network defect: a hot-reloaded DSH process can hold two module instances of the plugin's
+ * `a2a-executor.js`. The instance that ran the turn wrote the usage sample into its own module-private
+ * map, while `executor.js` read from a different instance and found nothing — a turn with a complete
+ * `assistant/message.usage` event still reported `resultMetadata.usage === undefined`, so the workbench
+ * showed 0 tokens. Two independent fixes are pinned here:
+ *
+ *   a) `finishTurn` puts the sample on the returned `A2ARunResult.usage` (direct), so no slot is needed;
+ *   b) the slot map is keyed on `globalThis[Symbol.for(...)]`, so even the side channel is shared.
+ */
+test('PR-T4: the slot map is process-wide, not module-private', () => {
+  const key = Symbol.for('1agents.acp.a2a.hostUsageSlots');
+  const registry = globalThis[key];
+  assert.ok(registry instanceof Map, 'the hand-off slot must live on globalThis under the interned symbol');
+
+  // Write through the API, read through the raw registry — this is what a second module instance sees.
+  recordHostUsage('t4-split-a', { tokens: 42, outputTokens: 4 });
+  assert.equal(registry.get('t4-split-a')?.tokens, 42, 'a sample is visible to every module instance');
+
+  // Write through the raw registry, read through the API — the other direction of the same split.
+  registry.set('t4-split-b', { tokens: 24, outputTokens: 2 });
+  assert.equal(takeHostUsage('t4-split-b')?.tokens, 24, 'a sample written by another instance is readable here');
+  assert.equal(registry.has('t4-split-b'), false, 'reading still consumes the sample');
+
+  // `clearHostUsage` must reach the same shared map, or a canceled turn would leak across instances.
+  recordHostUsage('t4-split-c', { tokens: 9, outputTokens: 1 });
+  clearHostUsage('t4-split-c');
+  assert.equal(registry.has('t4-split-c'), false, 'clearing through the API clears the shared map');
+});
+
+test('PR-T4: resultOf carries no usage on its own, so the sample is attached exactly where it was measured', () => {
+  // `resultOf` is a pure projection of the turn ending; it must not invent usage. The backend attaches
+  // the sampled value at `finishTurn`, which is the only place that can see the turn's own events.
+  const completed = resultOf({ kind: 'completed' }, 'the answer', true, 'request-t4');
+  assert.equal('usage' in completed, false, 'resultOf never fabricates a usage field');
+  // And the direct field, when present, survives the spread the backend performs in `finishTurn`.
+  const withUsage = { ...completed, usage: { tokens: 10, outputTokens: 1 } };
+  assert.equal(withUsage.usage.tokens, 10, 'the direct channel is a plain field on the result');
+  assert.equal(withUsage.outcome, 'completed', 'and attaching it changes nothing else about the result');
 });

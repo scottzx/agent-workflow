@@ -8,6 +8,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { acpTelemetryService } from './api';
 import {
+    buildTraceDagLayout,
     confidenceLabel,
     edgeKindLabel,
     filterTraces,
@@ -134,11 +135,13 @@ function TraceRow({ trace, selected, onOpen }: { trace: AcpTraceSummary; selecte
 }
 
 /** One job node: its attempts, their clock, their authoritative usage. */
-function JobNode({ job }: { job: AcpTraceTopology['nodes'][number] }) {
+function JobNode({ job, selected, onSelect }: { job: AcpTraceTopology['nodes'][number]; selected: boolean; onSelect: () => void }) {
     return (
-        <li class="acp-telemetry-node">
+        <li class={`acp-telemetry-node${selected ? ' is-selected' : ''}`} id={`acp-telemetry-node-${job.jobId}`}>
             <header>
-                <strong>{job.title || job.jobId}</strong>
+                <button type="button" class="acp-telemetry-node-select" onClick={onSelect} aria-pressed={selected}>
+                    <strong>{job.title || job.jobId}</strong>
+                </button>
                 <Status value={job.executionStatus} />
                 {job.parentJobId && <small class="acp-muted">{text('父任务', 'Parent')} {job.parentJobId}</small>}
             </header>
@@ -227,17 +230,120 @@ function TraceSessions({ profiles }: { profiles: AcpSessionRoleProfile[] }) {
     );
 }
 
+/**
+ * The read-only 2D DAG of one trace (PR-T4).
+ *
+ * Every coordinate comes from `buildTraceDagLayout`, so this component only paints. It is a plain
+ * `<svg>` with no chart library: the whole point is that the picture is the projection, not a second
+ * model of it. Selecting a box highlights it and scrolls its detail card into view.
+ *
+ * XSS: all user-controllable text (`title`, ids) goes through JSX text nodes or `<title>` children, never
+ * through `dangerouslySetInnerHTML` and never into an attribute that a browser would execute. An id that
+ * happens to look like markup is simply a string.
+ */
+function TraceDag({ topology, selected, onSelect }: { topology: AcpTraceTopology; selected?: string; onSelect: (jobId: string) => void }) {
+    const layout = useMemo(() => buildTraceDagLayout(topology), [topology]);
+    if (layout.empty) return <p class="acp-muted">{text('这条因果链没有任务节点。', 'This trace has no job node.')}</p>;
+    return (
+        <section class="acp-telemetry-dag-section">
+            <h4>{text('拓扑连线图', 'Topology graph')}</h4>
+            <div class="acp-telemetry-dag-scroll">
+                <svg
+                    class="acp-telemetry-dag"
+                    viewBox={`0 0 ${layout.width} ${layout.height}`}
+                    width={layout.width}
+                    height={layout.height}
+                    role="img"
+                    aria-label={text('任务因果连线图', 'Task causality graph')}
+                    preserveAspectRatio="xMidYMin meet"
+                >
+                    <defs>
+                        <marker id="acp-telemetry-dag-arrow" markerWidth="9" markerHeight="9" refX="8" refY="3" orient="auto">
+                            <path d="M0,0 L8,3 L0,6 Z" class="acp-telemetry-dag-arrowhead" />
+                        </marker>
+                    </defs>
+                    {layout.bands.map(band => (
+                        <g key={band.key}>
+                            <rect x={band.x} y={band.y} width={band.width} height={band.height} rx={12} class="acp-telemetry-dag-band" />
+                            <text x={band.x + 6} y={band.y + 13} class="acp-telemetry-dag-band-label">
+                                {band.scope === 'parent' ? text('同父并发', 'Parallel under one parent') : text('同源并发', 'Parallel from one origin')}
+                                {' · '}{band.maxConcurrency}
+                            </text>
+                        </g>
+                    ))}
+                    {layout.edges.map(edge => (
+                        <g key={edge.edgeId} class={`acp-telemetry-dag-edge is-${edge.tone}${edge.dashed ? ' is-inferred' : ''}`}>
+                            <path d={edge.path} class="acp-telemetry-dag-link" marker-end="url(#acp-telemetry-dag-arrow)" />
+                            <title>{`${edgeKindLabel(edge.kind, language)} · ${confidenceLabel(edge.confidence, language)}${edge.latencyMs === undefined ? '' : ` · ${formatMs(edge.latencyMs, language)}`}`}</title>
+                            {edge.latencyMs !== undefined && (
+                                <text x={edge.labelX} y={edge.labelY} class="acp-telemetry-dag-edge-label acp-nums">
+                                    {formatMs(edge.latencyMs, language)}
+                                </text>
+                            )}
+                        </g>
+                    ))}
+                    {layout.nodes.map(node => (
+                        <g
+                            key={node.jobId}
+                            class={`acp-telemetry-dag-node is-${node.status}${selected === node.jobId ? ' is-selected' : ''}`}
+                            onClick={() => onSelect(node.jobId)}
+                            role="button"
+                            tabindex={0}
+                            aria-pressed={selected === node.jobId}
+                            onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(node.jobId); } }}
+                        >
+                            <title>{`${node.label} · ${node.jobId} · ${node.status}`}</title>
+                            <rect x={node.x} y={node.y} width={node.width} height={node.height} rx={9} class="acp-telemetry-dag-box" />
+                            <text x={node.x + 10} y={node.y + 20} class="acp-telemetry-dag-node-label">{node.label}</text>
+                            <text x={node.x + 10} y={node.y + 37} class="acp-telemetry-dag-node-sub">
+                                {text('轮次', 'Rounds')} {node.attempts} · {node.status}
+                            </text>
+                            <text x={node.x + 10} y={node.y + 52} class="acp-telemetry-dag-node-sub">
+                                {node.groups.length > 0
+                                    ? text(`并发组 ${node.groups.length}`, `In ${node.groups.length} group(s)`)
+                                    : text('独立', 'Standalone')}
+                            </text>
+                        </g>
+                    ))}
+                </svg>
+            </div>
+            <ul class="acp-dag-legend acp-telemetry-dag-legend">
+                <li><span class="acp-telemetry-dag-swatch is-decompose" />{edgeKindLabel('decompose', language)}</li>
+                <li><span class="acp-telemetry-dag-swatch is-review" />{edgeKindLabel('review_of', language)}</li>
+                <li><span class="acp-telemetry-dag-swatch is-reroute" />{edgeKindLabel('reroute', language)}</li>
+                <li><span class="acp-telemetry-dag-swatch is-handoff" />{edgeKindLabel('handoff', language)}</li>
+                <li><span class="acp-telemetry-dag-swatch is-return" />{edgeKindLabel('return_to_router', language)}</li>
+                <li><span class="acp-telemetry-dag-swatch is-message" />{edgeKindLabel('cross_session_msg', language)}</li>
+                <li><span class="acp-telemetry-dag-swatch is-inferred" />{text('虚线：推导', 'Dashed: inferred')}</li>
+            </ul>
+            {layout.droppedEdges > 0 && (
+                <p class="acp-muted">
+                    {text(
+                        `${layout.droppedEdges} 条边指向本链之外的任务或会话，未画入图中。`,
+                        `${layout.droppedEdges} edge(s) point outside this trace (a session, or a task not in it) and are not drawn.`
+                    )}
+                </p>
+            )}
+        </section>
+    );
+}
+
 function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void }) {
     const [topology, setTopology] = useState<AcpTraceTopology | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [reload, setReload] = useState(0);
+    /** Which task box is highlighted. Selection is view-only: it writes nothing and fetches nothing. */
+    const [selectedJob, setSelectedJob] = useState<string | undefined>(undefined);
 
     useEffect(() => {
         let disposed = false;
         setLoading(true);
         // Never keep the previous trace on screen while a different one loads.
         setTopology(null);
+        // A selection belongs to the trace it was made in: carrying it across would highlight a task
+        // that is not even in the new graph.
+        setSelectedJob(undefined);
         void (async () => {
             try {
                 const next = await acpTelemetryService.trace(traceId);
@@ -273,6 +379,11 @@ function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void 
                         <h3 title={active.traceId}>{active.traceId}</h3>
                         <span class={`acp-telemetry-shape is-${active.shape}`}>{shapeLabel(active.shape, language)}</span>
                     </header>
+                    <TraceDag topology={active} selected={selectedJob} onSelect={jobId => {
+                        setSelectedJob(current => current === jobId ? undefined : jobId);
+                        // Keep the picture and the card list in step: clicking a box scrolls its card into view.
+                        document.getElementById(`acp-telemetry-node-${jobId}`)?.scrollIntoView({ block: 'nearest' });
+                    }} />
                     <dl class="acp-telemetry-metrics">
                         <Metric label={text('任务', 'Jobs')} value={String(active.timingSummary.jobs)} />
                         <Metric label={text('轮次', 'Rounds')} value={String(active.timingSummary.attempts)} />
@@ -309,7 +420,8 @@ function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void 
                         <h4>{text('任务与执行轮次', 'Jobs and rounds')}</h4>
                         <ul class="acp-telemetry-node-list">
                             {active.nodes.map(job => (
-                                <JobNode key={job.jobId} job={job} />
+                                <JobNode key={job.jobId} job={job} selected={selectedJob === job.jobId}
+                                    onSelect={() => setSelectedJob(current => current === job.jobId ? undefined : job.jobId)} />
                             ))}
                         </ul>
                         {active.nodes.length === 0 && <p class="acp-muted">{text('这条因果链没有任务节点。', 'This trace has no job node.')}</p>}

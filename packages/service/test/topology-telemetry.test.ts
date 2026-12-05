@@ -1184,3 +1184,99 @@ test('PR-T2 S7: one unpriced attempt withholds the session cost while tokens sti
   assert.equal(profile.executedTokens, 300, 'prompt-side tokens still add up across both rounds');
   assert.equal('totalCostUsd' in partial, false, 'the trace total is withheld for the same reason');
 });
+
+// -------------------------------------------------------------------------------------------------
+// T7 — PR-T4: an explicit `caseId` is a causal boundary
+//
+// The defect this locks down was found on the live network: right after an unrelated case-less task
+// finished, the router's return window still held that task's notice. A brand-new `caseId` dispatched
+// inside that window inherited the *previous* task's traceId and gained a cross-Case
+// `reroute(inferred)` edge — two unrelated Cases spliced into one causal story, with the new Case's
+// `traceId` pointing at a job it never touched. Every assertion below fails on that implementation.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T4: a brand-new caseId dispatched inside the return window roots its own trace and writes no cross-Case reroute', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const internals = gateway as any;
+
+  // 1) One ordinary case-less task runs to completion, so its notice is genuinely delivered+acked and
+  //    the router's return window really holds an actionable entry.
+  const prior = await gateway.invoke('execution_submit', submitOf('router', { title: 'unrelated task' })) as any;
+  assert.equal(prior.error, undefined, prior.error);
+  await until(() => f.backend.runs.length, count => count >= 1);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'unrelated done' });
+  const inbox = await untilReconciled(gateway, () => gateway.invoke('remote_agent_inbox', { originSessionId: 'router' }) as Promise<any>,
+    value => value.notices.length > 0);
+  await gateway.invoke('remote_agent_ack', { originSessionId: 'router', noticeId: inbox.notices[0].noticeId as string });
+  assert.equal(internals.routingReturns.peekForDispatch('router').length, 1,
+    'the fixture must really hold a pending return, or this test proves nothing');
+
+  // 2) A brand-new Case is opened, and its first task is dispatched INSIDE that window.
+  const opened = await gateway.invoke('case_open', { originSessionId: 'router', goal: 'a brand-new case' }) as any;
+  const first = await gateway.invoke('execution_submit', submitOf('router', { title: 'case first hop', caseId: opened.caseId })) as any;
+  assert.equal(first.error, undefined, first.error);
+
+  // The new Case must NOT inherit the previous task's trace: it roots `traceId = jobId`.
+  const firstSummary = internals.ledger.getJobSummary(first.jobId);
+  assert.equal(firstSummary.traceId, first.jobId, 'a new Case must root a fresh trace, never inherit the return window');
+  assert.notEqual(firstSummary.traceId, prior.jobId);
+
+  // Zero cross-Case reroute edges — in BOTH directions. This is the assertion that fails on the bug.
+  const newCaseProjection = gateway.projectTraceTopology(first.jobId);
+  assert.deepEqual(newCaseProjection.edges.filter(edge => edge.kind === 'reroute'), [],
+    'a new Case must not gain a reroute edge from an unrelated task');
+  assert.deepEqual(newCaseProjection.edges.filter(edge => edge.traceId !== first.jobId), [],
+    'every edge of the new Case stays inside its own trace');
+  assert.deepEqual(newCaseProjection.nodes.filter(node => node.jobId === prior.jobId), [],
+    'the previous task must not appear in the new Case');
+  assert.deepEqual(gateway.projectTraceTopology(prior.jobId).edges.filter(edge => edge.toJobId === first.jobId), [],
+    'the previous task\'s trace must not gain an edge into the new Case');
+
+  // The unrelated return is untouched: it still belongs to whoever dispatches next in its own trace.
+  assert.equal(internals.routingReturns.peekForDispatch('router').length, 1,
+    'a Case-boundary dispatch must not consume a return it does not own');
+
+  // 3) The SECOND hop of the SAME Case shares that Case's trace.
+  await until(() => f.backend.runs.length, count => count >= 2);
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: 'case first done' });
+  const second = await gateway.invoke('execution_submit', submitOf('router', { title: 'case second hop', caseId: opened.caseId })) as any;
+  assert.equal(second.error, undefined, second.error);
+  assert.notEqual(second.jobId, first.jobId);
+  assert.equal(internals.ledger.getJobSummary(second.jobId).traceId, first.jobId,
+    'every task of one Case shares the Case trace anchored on its first root task');
+  // Both hops now project as one trace, and it is still free of the unrelated task.
+  const shared = gateway.projectTraceTopology(first.jobId);
+  assert.deepEqual(shared.nodes.map(node => node.jobId).sort(), [first.jobId, second.jobId].sort());
+  assert.ok(shared.edges.every(edge => edge.traceId === first.jobId));
+  assert.deepEqual(shared.edges.filter(edge => edge.kind === 'reroute'), [],
+    'sharing a Case trace must still not invent a reroute hop');
+});
+
+test('PR-T4: a Case only consumes returns from its own Case/trace, and its anchor is the FIRST root task', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const internals = gateway as any;
+
+  const opened = await gateway.invoke('case_open', { originSessionId: 'router', goal: 'anchored case' }) as any;
+  const first = await gateway.invoke('execution_submit', submitOf('router', { title: 'case root', caseId: opened.caseId })) as any;
+  assert.equal(first.error, undefined, first.error);
+  assert.equal(internals.ledger.getJobSummary(first.jobId).traceId, first.jobId);
+
+  // A return that belongs to a DIFFERENT trace is pending in the same router window.
+  const nowIso = new Date().toISOString();
+  internals.routingReturns.recordReturn({ originSessionId: 'router', traceId: 'trace-someone-else', jobId: 'job-else',
+    attemptId: 'att-else', noticeId: 'notice-else', deliveredAt: nowIso, ackedAt: nowIso });
+
+  const second = await gateway.invoke('execution_submit', submitOf('router', { title: 'case follow-up', caseId: opened.caseId })) as any;
+  assert.equal(second.error, undefined, second.error);
+  assert.equal(internals.ledger.getJobSummary(second.jobId).traceId, first.jobId,
+    'the Case anchor is its first root task, not the newest return');
+  // The foreign return was neither consumed nor turned into an edge inside the Case.
+  const pending = internals.routingReturns.peekForDispatch('router').filter((entry: any) => entry.noticeId === 'notice-else');
+  assert.equal(pending.length, 1, 'a foreign return must stay available to its own trace');
+  const projection = gateway.projectTraceTopology(first.jobId);
+  assert.deepEqual(projection.edges.filter(edge => edge.noticeId === 'notice-else'), [],
+    'a foreign notice must never become an edge inside the Case');
+  assert.ok(projection.edges.every(edge => edge.traceId === first.jobId));
+});

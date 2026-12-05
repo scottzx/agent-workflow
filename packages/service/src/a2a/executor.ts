@@ -381,7 +381,11 @@ export class A2ASessionExecutor implements AgentExecutor {
           parts: [{ content: { $case: 'text', value: result.text }, mediaType: 'text/plain', filename: '', metadata: undefined }], metadata: undefined, extensions: [] },
         append: false, lastChunk: true, metadata: undefined }));
       resultMetadata = await createA2AResultMetadata({ taskId: context.taskId, contextId: context.contextId,
-        requestId, startedAt, outcome: result.outcome, target, contract: resultContract });
+        requestId, startedAt, outcome: result.outcome, target, contract: resultContract,
+        // PR-T4: the DIRECT channel. A backend that measured its own turn returns the sample on the
+        // result, so this build does not depend on the process-global hand-off slot at all — which is
+        // what makes it survive a hot-reloaded host holding two module instances.
+        ...(result.usage ? { usage: result.usage } : {}) });
       // The builder CONSUMES the host usage slot for this request. Keep the value it resolved so the
       // catch branch below can hand it back instead of losing a measurement the host already reported.
       hostUsage = resultMetadata.usage;

@@ -1409,8 +1409,81 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-telemetry-session.is-pure { border-color: color-mix(in srgb, var(--accent) 40%, var(--border-color)); }
 .acp-telemetry-nodes h4, .acp-telemetry-edges-section h4, .acp-telemetry-sessions-section h4, .acp-telemetry-groups h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text-main); }
 
+/* PR-T4: the read-only 2D DAG of one trace. Every coordinate is computed in telemetry-model.ts; this
+   block only decides colour, weight and scroll behaviour, so the picture and the geometry cannot drift. */
+.acp-telemetry-dag-section h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text-main); }
+.acp-telemetry-dag-scroll {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  padding: 4px;
+}
+.acp-telemetry-dag { display: block; max-width: none; height: auto; font-family: inherit; }
+.acp-telemetry-dag-arrowhead { fill: var(--text-muted); }
+.acp-telemetry-dag-band {
+  fill: color-mix(in srgb, var(--accent) 9%, transparent);
+  stroke: color-mix(in srgb, var(--accent) 32%, transparent);
+  stroke-dasharray: 4 3;
+}
+.acp-telemetry-dag-band-label { fill: var(--text-muted); font-size: 10px; }
+.acp-telemetry-dag-link { fill: none; stroke-width: 1.6; }
+.acp-telemetry-dag-edge.is-inferred .acp-telemetry-dag-link { stroke-dasharray: 5 4; }
+.acp-telemetry-dag-edge.is-decompose .acp-telemetry-dag-link { stroke: var(--accent); }
+.acp-telemetry-dag-edge.is-review .acp-telemetry-dag-link { stroke: var(--success); }
+.acp-telemetry-dag-edge.is-reroute .acp-telemetry-dag-link { stroke: var(--warning); }
+.acp-telemetry-dag-edge.is-handoff .acp-telemetry-dag-link { stroke: color-mix(in srgb, var(--accent) 60%, var(--success)); }
+.acp-telemetry-dag-edge.is-return .acp-telemetry-dag-link { stroke: var(--text-muted); }
+.acp-telemetry-dag-edge.is-message .acp-telemetry-dag-link { stroke: var(--text-secondary); }
+/* A backward hop's latency label sits on its own curve. The halo (paint-order + a panel-coloured stroke
+   painted UNDER the glyphs) keeps it readable over the line in both themes, without a background rect. */
+.acp-telemetry-dag-edge-label {
+  fill: var(--text-muted);
+  font-size: 10px;
+  text-anchor: middle;
+  paint-order: stroke;
+  stroke: var(--bg-panel);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.acp-telemetry-dag-node { cursor: pointer; }
+.acp-telemetry-dag-box {
+  fill: var(--bg-card);
+  stroke: var(--border-color);
+  stroke-width: 1.2;
+  transition: stroke 120ms ease, fill 120ms ease;
+}
+.acp-telemetry-dag-node:hover .acp-telemetry-dag-box { stroke: var(--accent); }
+.acp-telemetry-dag-node.is-selected .acp-telemetry-dag-box {
+  stroke: var(--accent);
+  stroke-width: 2.2;
+  fill: var(--accent-bg);
+}
+.acp-telemetry-dag-node:focus-visible { outline: none; }
+.acp-telemetry-dag-node:focus-visible .acp-telemetry-dag-box { stroke: var(--accent); stroke-dasharray: 4 2; }
+.acp-telemetry-dag-node.is-failed .acp-telemetry-dag-box { stroke: color-mix(in srgb, var(--danger, #d33) 55%, var(--border-color)); }
+.acp-telemetry-dag-node.is-working .acp-telemetry-dag-box { stroke: color-mix(in srgb, var(--accent) 55%, var(--border-color)); }
+.acp-telemetry-dag-node-label { fill: var(--text-main); font-size: 12px; font-weight: 600; }
+.acp-telemetry-dag-node-sub { fill: var(--text-muted); font-size: 10.5px; }
+.acp-telemetry-dag-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; padding: 0; list-style: none; color: var(--text-muted); font-size: 11px; }
+.acp-telemetry-dag-legend li { display: flex; align-items: center; gap: 5px; }
+.acp-telemetry-dag-swatch { width: 14px; height: 0; border-top: 2px solid var(--text-muted); }
+.acp-telemetry-dag-swatch.is-decompose { border-color: var(--accent); }
+.acp-telemetry-dag-swatch.is-review { border-color: var(--success); }
+.acp-telemetry-dag-swatch.is-reroute { border-color: var(--warning); }
+.acp-telemetry-dag-swatch.is-handoff { border-color: color-mix(in srgb, var(--accent) 60%, var(--success)); }
+.acp-telemetry-dag-swatch.is-return { border-color: var(--text-muted); }
+.acp-telemetry-dag-swatch.is-message { border-color: var(--text-secondary); }
+.acp-telemetry-dag-swatch.is-inferred { border-top-style: dashed; }
+.acp-telemetry-node-select { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.acp-telemetry-node-select:hover strong { color: var(--accent); }
+.acp-telemetry-node.is-selected { border-color: var(--accent); background: var(--accent-bg); }
+
 @media (max-width: 768px) {
   .acp-telemetry-layout { grid-template-columns: minmax(0, 1fr); }
   .acp-telemetry-edge { grid-template-columns: minmax(0, 1fr); }
   .acp-telemetry-groups li { grid-template-columns: minmax(0, 1fr); }
+  /* On a narrow screen the graph stays scrollable rather than shrinking its text into illegibility. */
+  .acp-telemetry-dag-scroll { padding: 2px; }
 }
