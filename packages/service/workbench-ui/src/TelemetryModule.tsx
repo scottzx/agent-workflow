@@ -22,7 +22,6 @@ import {
     sessionSplit,
     shapeCounts,
     shapeLabel,
-    sortTraceSummaries,
     spectrumEntryKind,
     timingSegmentLabel,
     timingSegments,
@@ -40,6 +39,9 @@ import { date, EmptyState, ErrorState, language, Status, text } from './ui';
 
 const SHAPES: AcpTraceShape[] = ['single_hop', 'sequential', 'parallel_fanout', 'rework_loop', 'hybrid_dag'];
 const SHAPE_FILTERS: Array<AcpTraceShape | 'all'> = ['all', ...SHAPES];
+
+/** One failed read, as the sentence the panel shows. Never a stack trace. */
+const failureText = (reason: unknown): string => (reason instanceof Error ? reason.message : String(reason));
 
 /** One labelled number. `undefined` renders as an em dash — the "not measured" mark, never a zero. */
 function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
@@ -392,7 +394,9 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
     const [list, setList] = useState<AcpTraceList | null>(null);
     const [spectrum, setSpectrum] = useState<AcpSessionSpectrum | null>(null);
     const [loading, setLoading] = useState(true);
-    const [error, setError] = useState('');
+    /** Per-panel failures: a broken spectrum must not hide the trace list, and vice versa. */
+    const [listError, setListError] = useState('');
+    const [spectrumError, setSpectrumError] = useState('');
     const [reload, setReload] = useState(0);
     const [selected, setSelected] = useState<string | undefined>(undefined);
     const [shape, setShape] = useState<AcpTraceShape | 'all'>('all');
@@ -404,25 +408,26 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
         let disposed = false;
         setLoading(true);
         void (async () => {
-            try {
-                // Both reads are independent GETs; the spectrum is what the second tab shows.
-                const [nextList, nextSpectrum] = await Promise.all([acpTelemetryService.traces(), acpTelemetryService.sessions()]);
-                if (disposed) return;
-                setList(nextList);
-                setSpectrum(nextSpectrum);
-                setError('');
-            } catch (failure) {
-                if (!disposed) setError(failure instanceof Error ? failure.message : String(failure));
-            } finally {
-                if (!disposed) setLoading(false);
-            }
+            // Two INDEPENDENT reads: one failing must not blank the other panel. `Promise.all` would
+            // reject on the first failure and hide the traces because the spectrum 500'd (or vice versa).
+            const [tracesResult, sessionsResult] = await Promise.allSettled([acpTelemetryService.traces(), acpTelemetryService.sessions()]);
+            if (disposed) return;
+            // Each panel keeps its own error so the retry button can say which read failed.
+            setListError(tracesResult.status === 'rejected' ? failureText(tracesResult.reason) : '');
+            setSpectrumError(sessionsResult.status === 'rejected' ? failureText(sessionsResult.reason) : '');
+            if (tracesResult.status === 'fulfilled') setList(tracesResult.value);
+            if (sessionsResult.status === 'fulfilled') setSpectrum(sessionsResult.value);
+            setLoading(false);
         })();
         return () => {
             disposed = true;
         };
     }, [refreshKey, reload]);
 
-    const rows = useMemo(() => sortTraceSummaries(filterTraces(list?.traces ?? [], { shape, query, openOnly })), [list, shape, query, openOnly]);
+    // The gateway already returns the traces newest-first (its `compareTraceSummaryRecency`), and
+    // `filterTraces` is a stable predicate, so filtering preserves that order. Re-sorting here would be a
+    // second implementation of the recency口径 that could silently drift from the backend's.
+    const rows = useMemo(() => filterTraces(list?.traces ?? [], { shape, query, openOnly }), [list, shape, query, openOnly]);
     const counts = useMemo(() => shapeCounts(list?.traces ?? []), [list]);
     const truncated = list !== null && list.total > list.traces.length;
 
@@ -444,10 +449,15 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                     <span class="acp-nums">{spectrum?.sessions.length ?? 0}</span>
                 </button>
             </nav>
-            {loading && !list && <p class="acp-muted">{text('正在读取遥测…', 'Loading telemetry…')}</p>}
-            {error && <ErrorState title={text('遥测读取失败', 'Could not load telemetry')} message={error} onRetry={() => setReload(value => value + 1)} />}
-            {tab === 'spectrum' && !error && spectrum && <SessionSpectrumPanel spectrum={spectrum} />}
-            {tab === 'topology' && !error && (
+            {loading && !list && !spectrum && <p class="acp-muted">{text('正在读取遥测…', 'Loading telemetry…')}</p>}
+            {tab === 'spectrum' && spectrumError && (
+                <ErrorState title={text('角色光谱读取失败', 'Could not load the role spectrum')} message={spectrumError} onRetry={() => setReload(value => value + 1)} />
+            )}
+            {tab === 'spectrum' && !spectrumError && spectrum && <SessionSpectrumPanel spectrum={spectrum} />}
+            {tab === 'topology' && listError && (
+                <ErrorState title={text('因果链列表读取失败', 'Could not load the trace list')} message={listError} onRetry={() => setReload(value => value + 1)} />
+            )}
+            {tab === 'topology' && !listError && (
                 <div class={`acp-telemetry-layout${selected ? ' is-showing-detail' : ''}`}>
                     <div class="acp-telemetry-list">
                         <label class="acp-workflow-search">
@@ -465,7 +475,7 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                                 {text('仅进行中', 'Open only')}
                             </button>
                         </nav>
-                        {list && rows.length === 0 && !error && (
+                        {list && rows.length === 0 && (
                             <EmptyState
                                 title={(list.traces.length ?? 0) === 0 ? text('还没有遥测因果链', 'No telemetry trace yet') : text('当前筛选没有匹配的因果链', 'No trace matches this filter')}
                                 description={text('派发任务后，这里会列出它的因果链、并发与成本。', 'Once a task is dispatched, its trace, concurrency and cost appear here.')}

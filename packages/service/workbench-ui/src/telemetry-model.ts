@@ -17,9 +17,11 @@ import type {
 /**
  * The five-segment timing breakdown of one attempt, in display order.
  *
- * PR-T1's clock has six segments; `queue` and `execution` are the two that describe the executor's own
- * turn, and `humanWait` is *inside* the working window (it is subtracted from `executionMs`, so it is
- * shown beside it rather than as a sixth bar). `notice` covers delivery and ack of the return hop.
+ * `computeAttemptDurations` returns six fields; `totalMs` is the whole span, not a segment, so it is
+ * deliberately not one of these five. `queue` and `execution` describe the executor's own turn,
+ * `humanWait` is *inside* the working window (it is already subtracted from `executionMs`, so it is
+ * shown beside that segment as an annotation, not stacked into the same bar), and the return hop has
+ * TWO separate segments: `noticeDelivery` (terminal → delivered) and `noticeAck` (delivered → acked).
  */
 export type TimingSegmentKey = 'queue' | 'execution' | 'humanWait' | 'noticeDelivery' | 'noticeAck';
 
@@ -254,17 +256,3 @@ export function spectrumEntryKind(entry: Pick<AcpSessionSpectrumEntry, 'executed
     return text('协调 + 执行', 'Coordinator and executor');
 }
 
-/**
- * Trace rows are already newest-first from the gateway; this re-sort exists for the filtered view so a
- * shape filter cannot silently reorder them by array index.
- */
-export function sortTraceSummaries(traces: readonly AcpTraceSummary[]): AcpTraceSummary[] {
-    const at = (trace: AcpTraceSummary): number => {
-        for (const value of [trace.endedAt, trace.lastEdgeAt, trace.startedAt]) {
-            const parsed = value === undefined ? Number.NaN : Date.parse(value);
-            if (Number.isFinite(parsed)) return parsed;
-        }
-        return Number.NEGATIVE_INFINITY;
-    };
-    return [...traces].sort((a, b) => at(b) - at(a) || a.traceId.localeCompare(b.traceId));
-}

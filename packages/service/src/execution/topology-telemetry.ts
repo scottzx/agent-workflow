@@ -602,10 +602,9 @@ export interface TraceSummary {
 export function summarizeTraceTopology(projection: TraceTopologyProjection): TraceSummary {
   const { timingSummary } = projection;
   const startedAt = timingSummary.earliestPreparedAt, endedAt = timingSummary.latestTerminalAt;
-  const startedMs = startedAt === undefined ? undefined : Date.parse(startedAt);
-  const endedMs = endedAt === undefined ? undefined : Date.parse(endedAt);
-  const traceWallMs = startedMs !== undefined && endedMs !== undefined && Number.isFinite(startedMs) && Number.isFinite(endedMs)
-    ? Math.max(0, endedMs - startedMs) : undefined;
+  // `projectTraceTopology` already computed the wall clock (earliest start → latest end) from the same
+  // two anchors, so reuse it instead of re-deriving a second, potentially divergent value.
+  const traceWallMs = timingSummary.traceWallMs;
   const lastEdge = projection.edges.reduce<number | undefined>((latest, edge) => {
     const at = Date.parse(edge.recordedAt);
     if (!Number.isFinite(at)) return latest;
@@ -656,12 +655,16 @@ export interface SessionSpectrumEntry {
   executedAttempts: number;
   executedMs: number;
   executedTokens: number;
-  /** Only reported when EVERY contributing trace priced this session's own work. */
+  /**
+   * Only reported when this session executed at least one attempt AND every contributing trace priced
+   * that work. A session that executed nothing keeps the field ABSENT (not `0`), exactly like the
+   * per-trace {@link SessionRoleProfile} and PR-T2's S6 rule: "no work" is not "measured to be free".
+   */
   executedCostUsd?: number;
   /** Distinct attempts it caused to run elsewhere (or handed over), summed over those traces. */
   routedOutCount: number;
   delegatedMs: number;
-  /** Only reported when every contributing trace priced the routed-out set. */
+  /** Same rule as {@link executedCostUsd}: absent when nothing was routed out, or when any hop was unpriced. */
   delegatedCostUsd?: number;
   /**
    * Coordination share in [0, 1] for the aggregated window.
@@ -720,24 +723,25 @@ export function aggregateSessionSpectrum(inputs: readonly SessionSpectrumInput[]
       entry.executedTokens += Math.max(0, profile.executedTokens);
       entry.routedOutCount += profile.routedOutCount;
       entry.delegatedMs += Math.max(0, profile.delegatedMs);
+      // Only a side that actually did work can be "unpriced". A profile with no attempt of its own
+      // (or no routed-out hop) reports no cost for that side at all, which is the single-trace
+      // `SessionRoleProfile` contract — so it must not poison the aggregate with a false "unknown".
       if (profile.executedCostUsd === undefined) {
-        // A session that executed nothing has no executed spend to price: that is 0, not unknown.
         if (profile.executedAttempts > 0) unpricedExecuted.add(profile.sessionId);
       } else entry.executedCostUsd = (entry.executedCostUsd ?? 0) + profile.executedCostUsd;
       if (profile.delegatedCostUsd === undefined) {
-        // Likewise a session that routed nothing out has no delegated spend, not an unknown one.
         if (profile.routedOutCount > 0) unpricedDelegated.add(profile.sessionId);
       } else entry.delegatedCostUsd = (entry.delegatedCostUsd ?? 0) + profile.delegatedCostUsd;
       if (lastSeenAt !== undefined && (entry.lastSeenAt === undefined || lastSeenAt > entry.lastSeenAt)) entry.lastSeenAt = lastSeenAt;
     }
   }
   for (const entry of byId.values()) {
-    // Same rule as the per-trace profile: money is only reported when the whole set priced. A session
-    // that executed nothing (or routed nothing out) has a real zero on that side, not an unknown one.
-    if (entry.executedAttempts === 0) entry.executedCostUsd = 0;
-    else if (unpricedExecuted.has(entry.sessionId)) delete entry.executedCostUsd;
-    if (entry.routedOutCount === 0) entry.delegatedCostUsd = 0;
-    else if (unpricedDelegated.has(entry.sessionId)) delete entry.delegatedCostUsd;
+    // Same rule as the per-trace `SessionRoleProfile` (PR-T2 S6/S7): money is reported ONLY when the
+    // side actually ran and every contributing attempt priced it. A session that executed nothing has
+    // no executed cost — never a written `0`, which would claim "measured to be free" — and a value a
+    // contributing profile really reported is never overwritten by such a placeholder.
+    if (unpricedExecuted.has(entry.sessionId)) delete entry.executedCostUsd;
+    if (unpricedDelegated.has(entry.sessionId)) delete entry.delegatedCostUsd;
     if (entry.routedOutCount === 0) { entry.routerRatio = 0; continue; }
     const denominator = entry.executedMs + entry.delegatedMs;
     const ratio = denominator > 0
@@ -770,7 +774,8 @@ export interface SessionSpectrumTotals {
 export function summarizeSessionSpectrum(spectrum: SessionSpectrum): SessionSpectrumTotals {
   let executedAttempts = 0, executedMs = 0, executedTokens = 0, routedOutCount = 0, delegatedMs = 0;
   let executedCostSum = 0, delegatedCostSum = 0;
-  // One session without a price withholds the whole total: a partial sum is not the window's spend.
+  // A session that did no work on a side contributes a real 0 there; only a session that DID work and
+  // still has no price withholds the total. That is the same rule the rows and the per-trace profile use.
   let executedPriced = true, delegatedPriced = true;
   for (const entry of spectrum.sessions) {
     executedAttempts += entry.executedAttempts;
@@ -778,8 +783,12 @@ export function summarizeSessionSpectrum(spectrum: SessionSpectrum): SessionSpec
     executedTokens += entry.executedTokens;
     routedOutCount += entry.routedOutCount;
     delegatedMs += entry.delegatedMs;
-    if (entry.executedCostUsd === undefined) executedPriced = false; else executedCostSum += entry.executedCostUsd;
-    if (entry.delegatedCostUsd === undefined) delegatedPriced = false; else delegatedCostSum += entry.delegatedCostUsd;
+    if (entry.executedCostUsd === undefined) {
+      if (entry.executedAttempts > 0) executedPriced = false;
+    } else executedCostSum += entry.executedCostUsd;
+    if (entry.delegatedCostUsd === undefined) {
+      if (entry.routedOutCount > 0) delegatedPriced = false;
+    } else delegatedCostSum += entry.delegatedCostUsd;
   }
   const denominator = executedMs + delegatedMs;
   const routerRatio = routedOutCount === 0 ? 0 : Math.min(1, Math.max(0, denominator > 0

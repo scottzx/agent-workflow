@@ -248,7 +248,8 @@ PR-T1 **不开**任何 HTTP 路由。PR-T3 只新增 `/workbench/telemetry/*` �
 | `/workbench/telemetry/sessions` | GET | 跨近期 trace 聚合会话级角色光谱，附 `totals` 汇总行。`routerRatio` 按**求和后的耗时**重算（无耗时时退回计数），不是对各 trace 比值取平均。 |
 
 - 三条路由全部非 GET 返回 405，鉴权与只读口径与既有 `/workbench/*` 一致（bearer token 或已登录同源页面；带 `Origin` 的 bearer 请求 403；未配置 workbench 时 503）。
-- 只读：不写账本、不追加遥测边、不 `flush`、不改存储健康。
+- 只读：**路由自身不触发任何写入** —— 不写账本、不追加遥测边、不改存储健康。HTTP 处理器在 `finally` 中对该请求统一执行一次 best-effort `gateway.flush()`，这是既有请求边界行为；遥测路由不产生待写状态，因此不会借这次 flush 落任何字节（测试以 ledger 快照与 `telemetry-edges.jsonl` 逐字节前后比对证明）。
+- 输出字段口径：`nodes[].title` 是 `execution_submit` 时**调用方自填**的任务标题，属调用方可控文本（非网关推断事实），展示端须按不可信文本渲染。除标识符、数值、时间戳、边类型与置信度外，路由不输出 prompt 正文、工具入参、cookie、token 或 `.env` 内容。
 - 聚合复用 `topology-telemetry.ts` 新增的纯函数 `summarizeTraceTopology` / `compareTraceSummaryRecency` / `aggregateSessionSpectrum` / `summarizeSessionSpectrum`；**不重复实现**拓扑或指标计算。
 - 成本口径沿用 PR-T2「绝不猜测为 0」：空 trace（0 attempts）的 `totalCostUsd` 为 `undefined`；会话或整窗任一侧未定价时，对应成本字段保持缺省而非部分求和。
 - `costSpeedup` 的单位是 **USD/ms**（`childrenCostUsdSum / traceWallMs`），是 `parallelSpeedup` 的金额口径而非无量纲倍率；字段名保持不变以不破坏 PR-T2 契约。

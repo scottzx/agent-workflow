@@ -5689,10 +5689,18 @@ export class RemoteAgentGateway {
    * UI shows and the numbers the tests assert come from one implementation.
    */
   projectTraceTopology(traceId: string): TraceTopologyProjection {
+    return this.projectTraceTopologyWithEdges(traceId, this.telemetry.query({ traceId }));
+  }
+  /**
+   * The projection body, with the trace's edges supplied by the caller.
+   *
+   * Splitting this out is what lets the list/spectrum routes read the edge store ONCE for the whole
+   * request and hand each trace its own slice, instead of issuing one filtered query per trace
+   * (O(limit × total edges) reads). A single-trace caller passes exactly what the filtered query
+   * returned, so both paths project the same input.
+   */
+  private projectTraceTopologyWithEdges(traceId: string, edges: readonly TopologyEdge[]): TraceTopologyProjection {
     const state = this.ledger.readonlyState();
-    // One edge read serves both the cold-job discovery and the final projection: a second query could
-    // observe a different edge set if a concurrent dispatch appended in between.
-    const edges = this.telemetry.query({ traceId });
     const jobs: LedgerJob[] = [];
     const attempts: LedgerAttempt[] = [];
     for (const job of Object.values(state.jobs)) {
@@ -5718,7 +5726,7 @@ export class RemoteAgentGateway {
       const archived = this.ledger.findAttemptReadonly(summary.currentAttemptId);
       if (archived && archived.jobId === summary.jobId) attempts.push(archived);
     }
-    return projectTraceTopologyView({ traceId, jobs, attempts, edges });
+    return projectTraceTopologyView({ traceId, jobs, attempts, edges: [...edges] });
   }
   /**
    * PR-T3: every trace the gateway currently knows about, newest activity first, as list rows.
@@ -5746,12 +5754,16 @@ export class RemoteAgentGateway {
    */
   private telemetryProjectionPage(query: { limit?: number }) {
     const limit = Math.min(TELEMETRY_TRACE_LIST_MAX, Math.max(1, Math.trunc(query.limit ?? TELEMETRY_TRACE_LIST_DEFAULT)));
-    const activity = this.telemetryTraceActivity();
+    // ONE edge read for the whole request. A filtered `query({ traceId })` per listed trace would rescan
+    // the store (a JSONL read, or a SQL scan) once per row — O(limit × total edges) — so the page reads
+    // every edge once, groups by traceId, and hands each projection its own slice.
+    const edgesByTrace = groupEdgesByTrace(this.telemetry.query({}));
+    const activity = this.telemetryTraceActivity(edgesByTrace);
     const total = activity.size;
     const ranked = [...activity.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, limit);
-    const projected = ranked.map(([traceId]) => this.projectTraceTopology(traceId));
+    const projected = ranked.map(([traceId]) => this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? []));
     const summaries = projected.map(summarizeTraceTopology).sort(compareTraceSummaryRecency);
     return { summaries, projections: projected, total, limit };
   }
@@ -5764,8 +5776,10 @@ export class RemoteAgentGateway {
    */
   workbenchTelemetryTrace(traceId: string): TraceTopologyProjection | undefined {
     const id = telemetryTraceIdSchema.parse(traceId);
-    if (!this.telemetryTraceActivity().has(id)) return undefined;
-    return this.projectTraceTopology(id);
+    // The detail route projects exactly one trace, so its own filtered edge read IS the one read.
+    const edges = this.telemetry.query({ traceId: id });
+    if (!this.telemetryTraceActivity(groupEdgesByTrace(edges)).has(id)) return undefined;
+    return this.projectTraceTopologyWithEdges(id, edges);
   }
   /**
    * PR-T3: the cross-trace session role spectrum over the recent traces the list route would show.
@@ -5794,7 +5808,7 @@ export class RemoteAgentGateway {
    * failing the request. Identifiers and timestamps only — nothing here can carry prompt text, tool
    * arguments or a credential.
    */
-  private telemetryTraceActivity(): Map<string, number> {
+  private telemetryTraceActivity(edgesByTrace: ReadonlyMap<string, readonly TopologyEdge[]>): Map<string, number> {
     const activity = new Map<string, number>();
     const note = (traceId: string, at: number): void => {
       if (!Number.isFinite(at)) return;
@@ -5807,15 +5821,16 @@ export class RemoteAgentGateway {
       if (!activity.has(traceId)) activity.set(traceId, Number.NEGATIVE_INFINITY);
       note(traceId, Date.parse(job.updatedAt));
     }
-    // One edge read for the whole gateway: an edge-only trace (its jobs archived) still belongs here.
-    for (const edge of this.telemetry.query({})) {
-      if (!activity.has(edge.traceId)) activity.set(edge.traceId, Number.NEGATIVE_INFINITY);
-      note(edge.traceId, Date.parse(edge.recordedAt));
+    // An edge-only trace (its jobs archived) still belongs here; the edges are already in memory.
+    for (const [traceId, edges] of edgesByTrace) {
+      if (!activity.has(traceId)) activity.set(traceId, Number.NEGATIVE_INFINITY);
+      for (const edge of edges) note(traceId, Date.parse(edge.recordedAt));
     }
     return activity;
   }
   /** Read-only transcript from the stored A2A history of the job's attempts; the same scope check as the task detail. */
-  workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {    this.workbenchTask(jobId);
+  workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {
+    this.workbenchTask(jobId);
     return pageChat(chatItems(this.state.jobs.filter(job => job.ledgerJobId === jobId)), query);
   }
   /** Only the dedicated HTTP workbench calls this; it is deliberately absent from the agent tool catalogue. */
@@ -6258,6 +6273,22 @@ const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench
  */
 const TELEMETRY_TRACE_LIST_MAX = 200;
 const TELEMETRY_TRACE_LIST_DEFAULT = 50;
+
+/**
+ * Bucket an already-read edge list by `traceId`, preserving the store's own order inside each bucket.
+ *
+ * The telemetry store returns edges oldest-first, and `projectTraceTopology` sorts by `recordedAt`
+ * anyway, so grouping must not reorder: this is a pure partition, not a second sort. One read feeds
+ * every trace in the request, which is what removes the per-trace store scan.
+ */
+function groupEdgesByTrace(edges: readonly TopologyEdge[]): Map<string, TopologyEdge[]> {
+  const byTrace = new Map<string, TopologyEdge[]>();
+  for (const edge of edges) {
+    const bucket = byTrace.get(edge.traceId);
+    if (bucket) bucket.push(edge); else byTrace.set(edge.traceId, [edge]);
+  }
+  return byTrace;
+}
 /** A workflow read/decision failure keeps its status (400/403/404/409); anything else stays a 500. */
 function workflowErrorReply(res: ServerResponse, error: unknown): void {
   if (error instanceof WorkflowError) return void json(res, error.status, { error: 'workflow_error', message: error.message });

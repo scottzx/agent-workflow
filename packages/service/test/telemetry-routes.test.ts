@@ -209,7 +209,9 @@ test('PR-T3: GET /workbench/telemetry/sessions aggregates the cross-trace role s
   assert.equal(coord.routedOutCount, 3, 'it routed the parent round and both children out');
   assert.equal(coord.delegatedMs, 28_000);
   assert.equal(coord.routerRatio, 1, 'F5: a pure routing coordinator is 1');
-  assert.equal(coord.executedCostUsd, 0, 'it executed nothing, so its own spend is a real zero');
+  // S2: a session that executed nothing has NO executed cost. Writing `0` here would claim the
+  // gateway measured its own work to be free, which is the same mistake S6 removed from the trace total.
+  assert.equal('executedCostUsd' in coord, false, 'S2: a zero-execution session keeps executedCostUsd absent');
   assertUsd(coord.delegatedCostUsd, 0.006, 'the delegated spend is summed');
 
   const worker = body.sessions.find((session: any) => session.sessionId === 'S_worker_1');
@@ -405,6 +407,29 @@ test('PR-T3: summarizeTraceTopology keeps every unmeasured value absent and sort
   assert.deepEqual(tied.map(item => item.traceId), ['trace-closed', 'trace-open']);
 });
 
+test('PR-T3 NIT: the summary reuses the projection wall clock instead of re-deriving it', () => {
+  // `projectTraceTopology` already computed `timingSummary.traceWallMs` from the same two anchors. The
+  // summary must COPY that field: re-deriving it would be a second formula that can silently diverge
+  // (e.g. if the projection later clamps or rounds the span). Hand it a deliberately inconsistent
+  // projection: the anchors say 60s, the pre-computed span says 10s.
+  const base = Date.parse('2026-12-05T12:00:00.000Z');
+  const job = fakeJob({ jobId: 'job-wall', traceId: 'trace-wall', originSessionId: 'S0', createdAtMs: base });
+  const attempt = fakeAttempt({ jobId: 'job-wall', sessionId: 'S_exec', startedMs: base, endedMs: base + 60_000 });
+  const real = projectTraceTopology({ traceId: 'trace-wall', jobs: [job], attempts: [attempt], edges: [] });
+  assert.equal(real.timingSummary.traceWallMs, 60_000, 'the real projection derives a 60s span');
+  assert.equal(summarizeTraceTopology(real).traceWallMs, 60_000, 'and the summary agrees');
+
+  const tampered: typeof real = { ...real, timingSummary: { ...real.timingSummary, traceWallMs: 10_000 } };
+  assert.equal(summarizeTraceTopology(tampered).traceWallMs, 10_000,
+    'the summary copies timingSummary.traceWallMs rather than recomputing from the anchors');
+
+  // A projection with no wall clock keeps it absent; the summary must not synthesize one from anchors.
+  const { traceWallMs: _drop, ...openSummary } = real.timingSummary;
+  const withoutWall: typeof real = { ...real, timingSummary: openSummary };
+  assert.equal('traceWallMs' in summarizeTraceTopology(withoutWall), false,
+    'an absent wall clock stays absent in the summary');
+});
+
 test('PR-T3: the cross-trace spectrum recomputes routerRatio from summed durations, never averaging ratios', () => {
   // Two traces of very different length: averaging the two per-trace ratios would give 0.5, which is
   // wrong — the long trace must dominate. The summed-duration ratio is 0.9.
@@ -473,6 +498,39 @@ test('PR-T3: aggregated cost stays absent unless every contributing trace priced
   assert.equal(summarizeSessionSpectrum(full).executedCostUsd, 0.002);
 });
 
+test('PR-T3 S2: a session that executed nothing keeps executedCostUsd ABSENT, never 0', () => {
+  // The coordinator profile carries no executed cost because it ran no attempt of its own. Writing `0`
+  // would be the same false claim S6 removed from the trace total: "not measured" is not "measured free".
+  const coord = profile({ sessionId: 'S_coord', executedAttempts: 0, executedMs: 0, routedOutCount: 2,
+    delegatedMs: 4_000, delegatedCostUsd: 0.004 });
+  const leaf = profile({ sessionId: 'S_leaf', executedAttempts: 2, executedMs: 6_000, executedTokens: 50,
+    executedCostUsd: 0.006 });
+  const spectrum = aggregateSessionSpectrum([traceInput('trace-s2', [coord, leaf])]);
+
+  const coordEntry = spectrum.sessions.find(entry => entry.sessionId === 'S_coord')!;
+  assert.equal('executedCostUsd' in coordEntry, false, 'S2: zero-execution session has no executed cost');
+  assert.equal(coordEntry.delegatedCostUsd, 0.004, 'its delegated side WAS priced and is reported');
+
+  const leafEntry = spectrum.sessions.find(entry => entry.sessionId === 'S_leaf')!;
+  assert.equal(leafEntry.executedCostUsd, 0.006, 'a real price is never overwritten by a placeholder');
+  // The leaf routed nothing out, so its delegated side has no cost either — same rule, other side.
+  assert.equal('delegatedCostUsd' in leafEntry, false, 'S2: a session that routed nothing out has no delegated cost');
+
+  // Across traces the rule holds even when another trace priced the same session's own work: the
+  // placeholder path must not clobber a value that a contributing profile really reported.
+  const mixed = aggregateSessionSpectrum([
+    traceInput('trace-s2-a', [profile({ sessionId: 'S_x', executedAttempts: 0, routedOutCount: 1, delegatedMs: 100 })]),
+    traceInput('trace-s2-b', [profile({ sessionId: 'S_x', executedAttempts: 1, executedMs: 500, executedCostUsd: 0.002 })]),
+  ]);
+  const mixedEntry = mixed.sessions.find(entry => entry.sessionId === 'S_x')!;
+  assert.equal(mixedEntry.executedCostUsd, 0.002, 'a priced trace keeps its value');
+
+  // The totals follow the same rule: a zero-work session contributes 0, it does not withhold the sum.
+  const totals = summarizeSessionSpectrum(spectrum);
+  assert.equal(totals.executedCostUsd, 0.006, 'only the priced, non-empty side contributes');
+  assert.equal(totals.delegatedCostUsd, 0.004);
+});
+
 test('PR-T3: the spectrum orders coordinators first and reports how many traces it covered', () => {
   const spectrum = aggregateSessionSpectrum([
     traceInput('trace-a', [
@@ -506,7 +564,44 @@ test('PR-T3: a read-only projection changes neither the ledger nor the edge sink
   assert.equal(gateway.storageHealthy, true);
 });
 
-test('PR-T3: the list and the spectrum share one projection pass per trace', { timeout: 30_000 }, async t => {
+test('PR-T3 S1: a multi-trace list request reads the edge store exactly ONCE', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const base = Date.now();
+  // Three traces, each with a real edge, so a per-trace scan would be observable.
+  for (let index = 0; index < 3; index++) {
+    const seeded = seedAttempt(gateway, { originSessionId: 'S_router', title: `shared-${index}`,
+      executorSession: `S_exec_${index}`, startMs: base + index * 1_000, endMs: base + index * 1_000 + 400,
+      tokens: 10, costUsd: 0.0001 });
+    (gateway as any).telemetry.append(sanitizeTopologyEdge({ edgeId: `edge-shared-${index}`, traceId: seeded.jobId,
+      kind: 'cross_session_msg', confidence: 'explicit', fromSessionId: 'S_router', toSessionId: 'S_deploy',
+      messageId: `msg-shared-${index}`, recordedAt: new Date(base + index * 1_000 + 100).toISOString() }));
+  }
+  // Count the real edge-store reads the routes make.
+  const internals = gateway as any;
+  const original = internals.telemetry.query.bind(internals.telemetry);
+  const reads: Array<{ traceId?: string }> = [];
+  internals.telemetry.query = (filter: { traceId?: string } = {}) => { reads.push({ ...filter }); return original(filter); };
+
+  assert.equal((await f.request('/workbench/telemetry/traces')).status, 200);
+  assert.equal(reads.length, 1, `the list must read the edge store once, not once per trace (got ${reads.length})`);
+  assert.equal(reads[0]!.traceId, undefined, 'that single read is the unfiltered one');
+
+  reads.length = 0;
+  assert.equal((await f.request('/workbench/telemetry/sessions')).status, 200);
+  assert.equal(reads.length, 1, 'the spectrum reuses the same single read');
+
+  // The detail route projects one trace, so its own filtered read IS the one read.
+  reads.length = 0;
+  const detail = await f.request('/workbench/telemetry/traces/' + encodeURIComponent(gateway.ledger.readonlyState().jobs
+    ? Object.keys(gateway.ledger.readonlyState().jobs)[0]! : 'none'));
+  assert.equal(detail.status, 200);
+  assert.equal(reads.length, 1, 'the detail route reads exactly its own trace');
+
+  internals.telemetry.query = original;
+});
+
+test('PR-T3: the list and the spectrum agree because they share one projection pass', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const gateway = f.gateway();
   const base = Date.now();
@@ -514,19 +609,17 @@ test('PR-T3: the list and the spectrum share one projection pass per trace', { t
     seedAttempt(gateway, { originSessionId: 'S_router', title: `shared-${index}`, executorSession: `S_exec_${index}`,
       startMs: base + index * 1_000, endMs: base + index * 1_000 + 400, tokens: 10, costUsd: 0.0001 });
   }
-  // Count the real projection calls the two routes make.
   const internals = gateway as any;
-  const original = internals.projectTraceTopology.bind(internals);
+  const original = internals.projectTraceTopologyWithEdges.bind(internals);
   let calls = 0;
-  internals.projectTraceTopology = (traceId: string) => { calls++; return original(traceId); };
+  internals.projectTraceTopologyWithEdges = (traceId: string, edges: any) => { calls++; return original(traceId, edges); };
 
   assert.equal((await f.request('/workbench/telemetry/traces')).status, 200);
-  const listCalls = calls;
-  assert.equal(listCalls, 3, 'the list projects each shown trace exactly once');
-
+  assert.equal(calls, 3, 'the list projects each shown trace exactly once');
   calls = 0;
   assert.equal((await f.request('/workbench/telemetry/sessions')).status, 200);
   assert.equal(calls, 3, 'the spectrum reuses the same pass instead of projecting every trace again');
+  internals.projectTraceTopologyWithEdges = original;
 });
 
 test('PR-T3: the trace list bounds its own work and reports the total it did not show', { timeout: 30_000 }, async t => {
@@ -548,6 +641,57 @@ test('PR-T3: the trace list bounds its own work and reports the total it did not
   assert.equal((await f.request('/workbench/telemetry/traces?limit=0')).status, 400);
   assert.equal((await f.request('/workbench/telemetry/traces?limit=201')).status, 400);
   assert.equal((await f.request('/workbench/telemetry/traces?unknown=1')).status, 400);
+});
+
+test('PR-T3 S4: a non-numeric or empty limit is a 400 on both list routes, never a silent default', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  seedAttempt(f.gateway(), { originSessionId: 'S_router', title: 'limit', executorSession: 'S_exec',
+    startMs: Date.now(), endMs: Date.now() + 1_000 });
+  // `z.coerce.number()` turns '' into 0 and 'abc' into NaN. Both must be rejected, not quietly replaced
+  // by the default: a caller that sent a broken page size must learn about it.
+  for (const route of ['/workbench/telemetry/traces', '/workbench/telemetry/sessions']) {
+    for (const limit of ['abc', '', 'NaN', 'Infinity', '1.5', '-1', 'null']) {
+      const response = await f.request(`${route}?limit=${encodeURIComponent(limit)}`);
+      assert.equal(response.status, 400, `${route}?limit=${limit} must be a 400, got ${response.status}`);
+      // The sibling `/workbench/tasks?limit=0` route answers with this same text (its zod failure is
+      // caught at the request boundary), so the telemetry routes stay byte-compatible with it.
+      assert.equal((await response.json() as any).error, 'Invalid method parameters');
+    }
+    // A well-formed limit still works, so the validation did not simply close the route.
+    assert.equal((await f.request(`${route}?limit=5`)).status, 200);
+  }
+});
+
+test('PR-T3 S4: an unusable traceId is a 400, and a well-formed but unknown one is a 404', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  seedAttempt(f.gateway(), { originSessionId: 'S_router', title: 'trace-id', executorSession: 'S_exec',
+    startMs: Date.now(), endMs: Date.now() + 1_000 });
+
+  // Control characters in the id: `telemetryTraceIdSchema` refuses anything non-printable, and the
+  // route must answer 400 rather than pretending the trace does not exist.
+  for (const raw of ['trace%00id', 'trace%0Aid', 'trace%1Fid', 'trace%7Fid']) {
+    const response = await f.request(`/workbench/telemetry/traces/${raw}`);
+    assert.equal(response.status, 400, `control character in ${raw} must be a 400, got ${response.status}`);
+    assert.equal((await response.json() as any).error, 'invalid_trace_id');
+  }
+  // Over the 512-character bound is also a bad request, not a 404.
+  const tooLong = 'x'.repeat(513);
+  const longResponse = await f.request(`/workbench/telemetry/traces/${tooLong}`);
+  assert.equal(longResponse.status, 400, 'a traceId over 512 characters must be a 400');
+  assert.equal((await longResponse.json() as any).error, 'invalid_trace_id');
+  // The bound itself is accepted (and 404s, because no such trace exists) — the limit is not off by one.
+  assert.equal((await f.request(`/workbench/telemetry/traces/${'x'.repeat(512)}`)).status, 404);
+
+  // Broken percent-encoding is a 400 too.
+  const broken = await f.request('/workbench/telemetry/traces/%E0%A4%A');
+  assert.equal(broken.status, 400);
+  assert.equal((await broken.json() as any).error, 'invalid_trace_id');
+
+  // A well-formed identifier the gateway never saw stays a 404, so "bad input" and "no such trace" are
+  // distinguishable by the caller.
+  const unknown = await f.request('/workbench/telemetry/traces/well-formed-but-unknown');
+  assert.equal(unknown.status, 404);
+  assert.equal((await unknown.json() as any).error, 'trace_not_found');
 });
 
 // -------------------------------------------------------------------------------------------------

@@ -24,7 +24,6 @@ import {
     sessionSplit,
     shapeCounts,
     shapeLabel,
-    sortTraceSummaries,
     spectrumEntryKind,
     timingSegmentLabel,
     timingSegments,
@@ -213,18 +212,43 @@ test('the shape filter bar counts every shape, including the ones with no rows',
     assert.equal(counts.rework_loop, 0);
 });
 
-test('rows sort by the newest fact a trace carries, with a stable tie-break', () => {
-    const byEnd = summary('trace-end', { endedAt: '2026-12-05T05:00:00.000Z', lastEdgeAt: undefined });
-    const byEdge = summary('trace-edge', { endedAt: undefined, lastEdgeAt: '2026-12-05T06:00:00.000Z' });
-    const byStart = summary('trace-start', { endedAt: undefined, lastEdgeAt: undefined, startedAt: '2026-12-05T07:00:00.000Z' });
-    assert.deepEqual(sortTraceSummaries([byEnd, byEdge, byStart]).map(item => item.traceId),
-        ['trace-start', 'trace-edge', 'trace-end'], 'the newest usable fact wins, in end → edge → start order');
-    // Two traces with the same activity sort by id, so a refresh never reshuffles them.
-    const left = summary('trace-a', { endedAt: '2026-12-05T08:00:00.000Z' });
-    const right = summary('trace-b', { endedAt: '2026-12-05T08:00:00.000Z' });
-    assert.deepEqual(sortTraceSummaries([right, left]).map(item => item.traceId), ['trace-a', 'trace-b']);
-    // The input array is not mutated: the caller's state stays as the gateway sent it.
-    const input = [byEnd, byEdge];
-    sortTraceSummaries(input);
-    assert.deepEqual(input.map(item => item.traceId), ['trace-end', 'trace-edge']);
+test('the page model exports no recency comparator: that口径 belongs to the gateway alone', async () => {
+    // S3: the frontend used to carry its own `sortTraceSummaries` implementing the backend's
+    // end → lastEdge → start rule. Two implementations of one ordering口径 can drift silently, so the
+    // export is gone. This asserts its absence, which fails if someone re-adds it.
+    const model = await import('../workbench-ui/src/telemetry-model.js');
+    assert.equal('sortTraceSummaries' in model, false, 'the page must not re-implement the gateway ordering');
+    assert.equal('compareTraceSummaryRecency' in model, false, 'and must not import the backend comparator either');
+});
+
+test('the page keeps the gateway order instead of re-deriving the recency rule', () => {
+    // The backend sorts by `compareTraceSummaryRecency` (end → last edge → start, then traceId). The page
+    // must not implement that口径 a second time: `filterTraces` is a stable predicate, so whatever order
+    // the gateway sent survives filtering verbatim.
+    const gatewayOrder = [
+        summary('trace-newest', { endedAt: '2026-12-05T09:00:00.000Z' }),
+        summary('trace-middle', { endedAt: '2026-12-05T08:00:00.000Z' }),
+        summary('trace-oldest', { endedAt: '2026-12-05T07:00:00.000Z' }),
+    ];
+    assert.deepEqual(filterTraces(gatewayOrder, {}).map(item => item.traceId),
+        ['trace-newest', 'trace-middle', 'trace-oldest'], 'no filter means no reorder');
+
+    // Deliberately hand it a list that is NOT in recency order: the page must preserve that order too,
+    // because deciding otherwise would be the duplicated rule this change removes.
+    const arbitrary = [summary('trace-b', { endedAt: '2026-12-05T07:00:00.000Z' }),
+        summary('trace-a', { endedAt: '2026-12-05T09:00:00.000Z' })];
+    assert.deepEqual(filterTraces(arbitrary, {}).map(item => item.traceId), ['trace-b', 'trace-a'],
+        'the page does not re-sort: ordering is the gateway contract');
+
+    // A shape filter narrows without reshuffling the survivors.
+    const mixed = [
+        summary('trace-1', { shape: 'single_hop' }),
+        summary('trace-2', { shape: 'rework_loop' }),
+        summary('trace-3', { shape: 'single_hop' }),
+    ];
+    assert.deepEqual(filterTraces(mixed, { shape: 'single_hop' }).map(item => item.traceId), ['trace-1', 'trace-3']);
+    // And the caller's array is never mutated.
+    const input = [summary('x'), summary('y')];
+    filterTraces(input, { query: 'x' });
+    assert.deepEqual(input.map(item => item.traceId), ['x', 'y']);
 });
