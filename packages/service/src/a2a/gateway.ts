@@ -43,9 +43,11 @@ import { deliveryProgress, deliveryException } from '../execution/delivery-progr
 import { JobLedger, latestTimestampMs, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import {
-  causedByInputSchema, makeEdgeId, projectTraceTopology as projectTraceTopologyView, RoutingReturnTracker,
-  sanitizeTopologyEdge, TelemetryEdgeStore, telemetryTraceIdSchema,
-  type CausedByInput, type TelemetryEdgeFilter, type TopologyEdge, type TopologyEdgeKind, type TraceTopologyProjection,
+  aggregateSessionSpectrum, causedByInputSchema, compareTraceSummaryRecency, makeEdgeId,
+  projectTraceTopology as projectTraceTopologyView, RoutingReturnTracker,
+  sanitizeTopologyEdge, summarizeSessionSpectrum, summarizeTraceTopology, TelemetryEdgeStore, telemetryTraceIdSchema,
+  type CausedByInput, type SessionSpectrumInput, type TelemetryEdgeFilter, type TopologyEdge, type TopologyEdgeKind,
+  type TraceSummary, type TraceTopologyProjection,
 } from '../execution/topology-telemetry.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
@@ -5718,9 +5720,102 @@ export class RemoteAgentGateway {
     }
     return projectTraceTopologyView({ traceId, jobs, attempts, edges });
   }
+  /**
+   * PR-T3: every trace the gateway currently knows about, newest activity first, as list rows.
+   *
+   * "Knows about" is the union of two read-only sources: the ledger's live jobs and the telemetry
+   * edges, because an edge-only trace (all of whose jobs were archived) still has a topology worth
+   * opening. The trace identity of a job is `traceId ?? jobId`, exactly the rule
+   * {@link projectTraceTopology} uses, so the list can never name a trace the detail route 404s on.
+   *
+   * Each row is a {@link summarizeTraceTopology} of the same projection the detail route returns: no
+   * number here is computed a second way. The limit bounds how many traces are PROJECTED (each one
+   * reads its own edges), so a large ledger cannot turn one list request into unbounded work.
+   */
+  workbenchTelemetryTraces(query: { limit?: number } = {}) {
+    const page = this.telemetryProjectionPage(query);
+    return { traces: page.summaries, total: page.total, limit: page.limit };
+  }
+  /**
+   * The one projection pass the list and the spectrum share.
+   *
+   * Recency must be known before the projection budget can be spent, so this ranks the ids first with a
+   * cheap read (ledger job timestamps + edge timestamps) and only projects the newest `limit`. Both
+   * callers then read the SAME projections, so the sessions route never projects a trace a second time
+   * and the list row and the spectrum row can never disagree.
+   */
+  private telemetryProjectionPage(query: { limit?: number }) {
+    const limit = Math.min(TELEMETRY_TRACE_LIST_MAX, Math.max(1, Math.trunc(query.limit ?? TELEMETRY_TRACE_LIST_DEFAULT)));
+    const activity = this.telemetryTraceActivity();
+    const total = activity.size;
+    const ranked = [...activity.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, limit);
+    const projected = ranked.map(([traceId]) => this.projectTraceTopology(traceId));
+    const summaries = projected.map(summarizeTraceTopology).sort(compareTraceSummaryRecency);
+    return { summaries, projections: projected, total, limit };
+  }
+  /**
+   * PR-T3: one trace's full topology, or `undefined` when this gateway has never seen the id.
+   *
+   * Reuses {@link projectTraceTopology} verbatim, so the HTTP answer and the in-process projection are
+   * the same object shape. `undefined` (not an empty projection) is what makes the route's 404 honest:
+   * an unknown trace and a trace whose jobs all vanished are different answers.
+   */
+  workbenchTelemetryTrace(traceId: string): TraceTopologyProjection | undefined {
+    const id = telemetryTraceIdSchema.parse(traceId);
+    if (!this.telemetryTraceActivity().has(id)) return undefined;
+    return this.projectTraceTopology(id);
+  }
+  /**
+   * PR-T3: the cross-trace session role spectrum over the recent traces the list route would show.
+   *
+   * Folds each trace's `sessionProfiles` with {@link aggregateSessionSpectrum}, so a session's numbers
+   * are sums of the per-trace projections and `routerRatio` is recomputed from the summed durations
+   * rather than averaged over traces. Read-only like the rest of the family.
+   */
+  workbenchTelemetrySessions(query: { limit?: number } = {}) {
+    const page = this.telemetryProjectionPage(query);
+    const summaryById = new Map(page.summaries.map(summary => [summary.traceId, summary] as const));
+    const inputs: SessionSpectrumInput[] = page.projections.map(projection => ({
+      traceId: projection.traceId,
+      // Every projection has a summary: they came from the same page.
+      summary: summaryById.get(projection.traceId)!,
+      sessionProfiles: projection.sessionProfiles,
+    }));
+    const spectrum = aggregateSessionSpectrum(inputs);
+    return { ...spectrum, totals: summarizeSessionSpectrum(spectrum), limit: page.limit, availableTraces: page.total };
+  }
+  /**
+   * Every trace id this gateway can currently answer for, mapped to its newest known activity in ms.
+   *
+   * Both sources are already fail-open: `ledger.readonlyState()` is in-memory and `telemetry.query()`
+   * degrades to `[]` on a read failure, so an unavailable telemetry sink narrows the list instead of
+   * failing the request. Identifiers and timestamps only — nothing here can carry prompt text, tool
+   * arguments or a credential.
+   */
+  private telemetryTraceActivity(): Map<string, number> {
+    const activity = new Map<string, number>();
+    const note = (traceId: string, at: number): void => {
+      if (!Number.isFinite(at)) return;
+      const current = activity.get(traceId);
+      if (current === undefined || at > current) activity.set(traceId, at);
+    };
+    // Every live job counts even when it has no timestamp: the trace exists, so it must be listable.
+    for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+      const traceId = job.traceId ?? job.jobId;
+      if (!activity.has(traceId)) activity.set(traceId, Number.NEGATIVE_INFINITY);
+      note(traceId, Date.parse(job.updatedAt));
+    }
+    // One edge read for the whole gateway: an edge-only trace (its jobs archived) still belongs here.
+    for (const edge of this.telemetry.query({})) {
+      if (!activity.has(edge.traceId)) activity.set(edge.traceId, Number.NEGATIVE_INFINITY);
+      note(edge.traceId, Date.parse(edge.recordedAt));
+    }
+    return activity;
+  }
   /** Read-only transcript from the stored A2A history of the job's attempts; the same scope check as the task detail. */
-  workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {
-    this.workbenchTask(jobId);
+  workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {    this.workbenchTask(jobId);
     return pageChat(chatItems(this.state.jobs.filter(job => job.ledgerJobId === jobId)), query);
   }
   /** Only the dedicated HTTP workbench calls this; it is deliberately absent from the agent tool catalogue. */
@@ -6153,6 +6248,16 @@ const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench
   /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
   /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/,
   /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/];
+
+/**
+ * PR-T3 read-only telemetry routes: how many traces one request may project, and the default.
+ *
+ * Each listed trace is projected on its own (its edges are read per trace), so this is the request's
+ * work bound, not just a page size. The cap keeps a 20k-job ledger from turning one GET into 20k
+ * projections; the total count is still reported so the page can say what it did not show.
+ */
+const TELEMETRY_TRACE_LIST_MAX = 200;
+const TELEMETRY_TRACE_LIST_DEFAULT = 50;
 /** A workflow read/decision failure keeps its status (400/403/404/409); anything else stays a 500. */
 function workflowErrorReply(res: ServerResponse, error: unknown): void {
   if (error instanceof WorkflowError) return void json(res, error.status, { error: 'workflow_error', message: error.message });
@@ -6335,6 +6440,34 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           const query = z.object({ filter: z.enum(['all', 'pending', 'working', 'failed']).optional(),
             limit: z.coerce.number().int().min(1).max(200).optional(), offset: z.coerce.number().int().min(0).optional() }).strict().parse(Object.fromEntries(url.searchParams));
           return reply(200, gateway.workbenchList(query));
+        }
+        // ---------------------------------------------------------------------------------------
+        // PR-T3 read-only telemetry. Every route below is a GET, authenticated exactly like the rest
+        // of /workbench/* (bearer token, or the logged-in same-origin page), and it only READS: no
+        // ledger write, no telemetry append, no flush and no storage-health change. The projection is
+        // `projectTraceTopology`, the same function the in-process API returns.
+        // ---------------------------------------------------------------------------------------
+        if (pathname === '/workbench/telemetry/traces' || pathname.startsWith('/workbench/telemetry/traces/')
+          || pathname === '/workbench/telemetry/sessions') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const query = z.object({ limit: z.coerce.number().int().min(1).max(TELEMETRY_TRACE_LIST_MAX).optional() })
+            .strict().parse(Object.fromEntries(url.searchParams));
+          if (pathname === '/workbench/telemetry/traces') return reply(200, gateway.workbenchTelemetryTraces(query));
+          if (pathname === '/workbench/telemetry/sessions') return reply(200, gateway.workbenchTelemetrySessions(query));
+          const raw = pathname.slice('/workbench/telemetry/traces/'.length);
+          // One path segment only: a slash inside the id is not a trace route at all.
+          if (!raw || raw.includes('/')) return json(res, 404, { error: 'No workbench route' });
+          let traceId: string;
+          try { traceId = decodeURIComponent(raw); }
+          catch { return json(res, 400, { error: 'invalid_trace_id', message: 'traceId is not valid percent-encoding' }); }
+          let projection: TraceTopologyProjection | undefined;
+          try { projection = gateway.workbenchTelemetryTrace(traceId); }
+          catch (error) {
+            if (error instanceof z.ZodError) return json(res, 400, { error: 'invalid_trace_id', message: 'traceId must be a printable identifier' });
+            throw error;
+          }
+          if (!projection) return json(res, 404, { error: 'trace_not_found', message: 'No telemetry trace with this id' });
+          return reply(200, projection);
         }
         if (pathname === '/workbench/approvals') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });

@@ -527,9 +527,17 @@ export interface TraceTopologyProjection {
   /**
    * The same fan-out measured in money instead of wall clock (PR-T2):
    * `childrenCostUsdSum / traceWallMs`, i.e. authoritative spend per wall-clock millisecond of the
-   * trace. It answers "how much did running the children in parallel cost per unit of elapsed time",
-   * so a wide, expensive fan-out ranks above a cheap one at the same speedup. Absent when no child
-   * reported a cost, or when the trace has no positive wall clock — never a guessed zero.
+   * trace.
+   *
+   * Unit: **USD per millisecond** (USD/ms), NOT a dimensionless ratio — it is the money counterpart of
+   * `parallelSpeedup`, whose unit is ms/ms. Both use the same denominator (`traceWallMs`), so the two
+   * readings stay comparable side by side: one answers "how much child work per elapsed ms", the other
+   * "how much money per elapsed ms". Read it as money density, never as a multiplier: a value of
+   * `0.0004` means 0.4 USD per second of trace wall clock.
+   *
+   * The field name keeps PR-T2's published contract; only this comment documents the dimension.
+   * Absent when no child reported a cost, or when the trace has no positive wall clock — never a
+   * guessed zero.
    */
   costSpeedup?: number;
   /** Authoritative spend of the whole trace in USD, when every attempt reported a cost. */
@@ -545,6 +553,248 @@ export interface ProjectTraceInput {
   jobs: readonly LedgerJob[];
   attempts: readonly LedgerAttempt[];
   edges: readonly TopologyEdge[];
+}
+
+// -------------------------------------------------------------------------------------------------
+// Read-only aggregation for the HTTP/UI layer (PR-T3)
+//
+// These functions add NO new measurement: every number below is either read straight off a
+// {@link TraceTopologyProjection} or summed from one. PR-T3's routes and the workbench panels call
+// them so the list, the detail and the session spectrum can never disagree with `projectTraceTopology`.
+// They are pure: no I/O, no clock, no ledger access, and they never invent a zero for an unknown.
+// -------------------------------------------------------------------------------------------------
+
+/** One trace as the list route and the list panel show it: identifiers, counts, money and the shape. */
+export interface TraceSummary {
+  traceId: string;
+  /** Earliest attempt start of the trace; absent when no attempt has a start anchor yet. */
+  startedAt?: string;
+  /** Latest attempt end of the trace; absent while a round is still open. */
+  endedAt?: string;
+  /** Whole-trace wall clock in ms (earliest start → latest end), when both ends exist. */
+  traceWallMs?: number;
+  jobs: number;
+  attempts: number;
+  maxConcurrency: number;
+  shape: TraceShape;
+  /** Child execution ms per wall-clock ms; the time口径, absent when it cannot be measured. */
+  parallelSpeedup?: number;
+  /** Child spend per wall-clock ms in **USD/ms**; absent when nothing priced. */
+  costSpeedup?: number;
+  /** Prompt-side tokens (input + cache) of the whole trace. */
+  totalTokens: number;
+  /** Authoritative spend of the whole trace, only when every attempt priced itself. */
+  totalCostUsd?: number;
+  /** Distinct sessions that took part in the trace. */
+  sessions: number;
+  /** How many attempts still have no terminal timestamp. */
+  openAttempts: number;
+  /** Newest recorded edge timestamp of the trace, when it has edges. */
+  lastEdgeAt?: string;
+}
+
+/**
+ * Project one already-computed topology into the list shape.
+ *
+ * A trace with zero attempts (a job that never ran, or an edge-only trace) still reports its identity,
+ * shape and session count, but every measured value stays absent instead of becoming a measured zero.
+ */
+export function summarizeTraceTopology(projection: TraceTopologyProjection): TraceSummary {
+  const { timingSummary } = projection;
+  const startedAt = timingSummary.earliestPreparedAt, endedAt = timingSummary.latestTerminalAt;
+  const startedMs = startedAt === undefined ? undefined : Date.parse(startedAt);
+  const endedMs = endedAt === undefined ? undefined : Date.parse(endedAt);
+  const traceWallMs = startedMs !== undefined && endedMs !== undefined && Number.isFinite(startedMs) && Number.isFinite(endedMs)
+    ? Math.max(0, endedMs - startedMs) : undefined;
+  const lastEdge = projection.edges.reduce<number | undefined>((latest, edge) => {
+    const at = Date.parse(edge.recordedAt);
+    if (!Number.isFinite(at)) return latest;
+    return latest === undefined ? at : Math.max(latest, at);
+  }, undefined);
+  return {
+    traceId: projection.traceId,
+    ...(startedAt === undefined ? {} : { startedAt }),
+    ...(endedAt === undefined ? {} : { endedAt }),
+    ...(traceWallMs === undefined ? {} : { traceWallMs }),
+    jobs: timingSummary.jobs,
+    attempts: timingSummary.attempts,
+    maxConcurrency: projection.maxConcurrency,
+    shape: projection.shape,
+    ...(projection.parallelSpeedup === undefined ? {} : { parallelSpeedup: projection.parallelSpeedup }),
+    ...(projection.costSpeedup === undefined ? {} : { costSpeedup: projection.costSpeedup }),
+    totalTokens: projection.totalTokens,
+    ...(projection.totalCostUsd === undefined ? {} : { totalCostUsd: projection.totalCostUsd }),
+    sessions: projection.sessionProfiles.length,
+    openAttempts: timingSummary.openAttempts,
+    ...(lastEdge === undefined ? {} : { lastEdgeAt: new Date(lastEdge).toISOString() }),
+  };
+}
+
+/**
+ * Newest-first ordering for the trace list: last activity, then trace id.
+ *
+ * "Last activity" is the newest fact the trace itself carries — the latest terminal timestamp, the
+ * newest edge, or (for a trace that has not ended) its start — never the wall clock at request time.
+ */
+export function compareTraceSummaryRecency(a: TraceSummary, b: TraceSummary): number {
+  const at = (summary: TraceSummary): number => {
+    for (const value of [summary.endedAt, summary.lastEdgeAt, summary.startedAt]) {
+      const parsed = value === undefined ? Number.NaN : Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return Number.NEGATIVE_INFINITY;
+  };
+  return at(b) - at(a) || a.traceId.localeCompare(b.traceId);
+}
+
+/** One session's row in the cross-trace spectrum. Sums only; no ratio is recomputed from raw attempts. */
+export interface SessionSpectrumEntry {
+  sessionId: string;
+  /** How many traces this session appears in. */
+  traces: number;
+  /** Attempts the session executed itself, summed over those traces. */
+  executedAttempts: number;
+  executedMs: number;
+  executedTokens: number;
+  /** Only reported when EVERY contributing trace priced this session's own work. */
+  executedCostUsd?: number;
+  /** Distinct attempts it caused to run elsewhere (or handed over), summed over those traces. */
+  routedOutCount: number;
+  delegatedMs: number;
+  /** Only reported when every contributing trace priced the routed-out set. */
+  delegatedCostUsd?: number;
+  /**
+   * Coordination share in [0, 1] for the aggregated window.
+   *
+   * Recomputed from the summed milliseconds (or the summed counts when no duration exists), NOT averaged
+   * over the per-trace ratios: a long trace must weigh more than a short one. A session that routed
+   * nothing out is 0 even when it appears in many traces, which keeps F5's single-hop boundary intact.
+   */
+  routerRatio: number;
+  /** Newest trace activity this session took part in, for stable ordering. */
+  lastSeenAt?: string;
+}
+
+/** What one trace contributes to the spectrum: its identity, its recency and its own per-session rows. */
+export interface SessionSpectrumInput {
+  traceId: string;
+  summary: TraceSummary;
+  sessionProfiles: readonly SessionRoleProfile[];
+}
+
+export interface SessionSpectrum {
+  sessions: SessionSpectrumEntry[];
+  /** How many traces the aggregation actually covered. */
+  traces: number;
+  /** The traces behind the numbers, newest first; the UI links straight to the detail route. */
+  traceIds: string[];
+}
+
+/**
+ * Fold per-trace session profiles into one cross-trace spectrum.
+ *
+ * Cost stays `undefined` unless every contributing trace reported it: summing a partial set would
+ * understate the spend, exactly as `projectTraceTopology` refuses a partial trace total. Token counts
+ * add up whenever any host reported them, because a token sum is a lower bound, not a price.
+ */
+export function aggregateSessionSpectrum(inputs: readonly SessionSpectrumInput[]): SessionSpectrum {
+  const ordered = [...inputs].sort((a, b) => compareTraceSummaryRecency(a.summary, b.summary) || a.traceId.localeCompare(b.traceId));
+  const byId = new Map<string, SessionSpectrumEntry>();
+  /** Cost is withheld for a session when any contributing trace could not price its side. */
+  const unpricedExecuted = new Set<string>(), unpricedDelegated = new Set<string>();
+  const seenTraces = new Map<string, number>();
+  for (const input of ordered) {
+    const lastSeenAt = input.summary.endedAt ?? input.summary.lastEdgeAt ?? input.summary.startedAt;
+    for (const profile of input.sessionProfiles) {
+      let entry = byId.get(profile.sessionId);
+      if (!entry) {
+        entry = { sessionId: profile.sessionId, traces: 0, executedAttempts: 0, executedMs: 0, executedTokens: 0,
+          routedOutCount: 0, delegatedMs: 0, routerRatio: 0 };
+        byId.set(profile.sessionId, entry);
+      }
+      const traces = (seenTraces.get(profile.sessionId) ?? 0) + 1;
+      seenTraces.set(profile.sessionId, traces);
+      entry.traces = traces;
+      entry.executedAttempts += profile.executedAttempts;
+      entry.executedMs += Math.max(0, profile.executedMs);
+      entry.executedTokens += Math.max(0, profile.executedTokens);
+      entry.routedOutCount += profile.routedOutCount;
+      entry.delegatedMs += Math.max(0, profile.delegatedMs);
+      if (profile.executedCostUsd === undefined) {
+        // A session that executed nothing has no executed spend to price: that is 0, not unknown.
+        if (profile.executedAttempts > 0) unpricedExecuted.add(profile.sessionId);
+      } else entry.executedCostUsd = (entry.executedCostUsd ?? 0) + profile.executedCostUsd;
+      if (profile.delegatedCostUsd === undefined) {
+        // Likewise a session that routed nothing out has no delegated spend, not an unknown one.
+        if (profile.routedOutCount > 0) unpricedDelegated.add(profile.sessionId);
+      } else entry.delegatedCostUsd = (entry.delegatedCostUsd ?? 0) + profile.delegatedCostUsd;
+      if (lastSeenAt !== undefined && (entry.lastSeenAt === undefined || lastSeenAt > entry.lastSeenAt)) entry.lastSeenAt = lastSeenAt;
+    }
+  }
+  for (const entry of byId.values()) {
+    // Same rule as the per-trace profile: money is only reported when the whole set priced. A session
+    // that executed nothing (or routed nothing out) has a real zero on that side, not an unknown one.
+    if (entry.executedAttempts === 0) entry.executedCostUsd = 0;
+    else if (unpricedExecuted.has(entry.sessionId)) delete entry.executedCostUsd;
+    if (entry.routedOutCount === 0) entry.delegatedCostUsd = 0;
+    else if (unpricedDelegated.has(entry.sessionId)) delete entry.delegatedCostUsd;
+    if (entry.routedOutCount === 0) { entry.routerRatio = 0; continue; }
+    const denominator = entry.executedMs + entry.delegatedMs;
+    const ratio = denominator > 0
+      ? entry.delegatedMs / denominator
+      : entry.routedOutCount / (entry.executedAttempts + entry.routedOutCount);
+    entry.routerRatio = Math.min(1, Math.max(0, ratio));
+  }
+  // Most-coordinating first, then the busiest, then a stable id order.
+  const sessions = [...byId.values()].sort((a, b) => b.routerRatio - a.routerRatio
+    || (b.executedAttempts + b.routedOutCount) - (a.executedAttempts + a.routedOutCount)
+    || a.sessionId.localeCompare(b.sessionId));
+  return { sessions, traces: ordered.length, traceIds: ordered.map(input => input.traceId) };
+}
+
+/** Whole-spectrum totals the panel shows above the per-session rows. */
+export interface SessionSpectrumTotals {
+  sessions: number;
+  executedAttempts: number;
+  executedMs: number;
+  executedTokens: number;
+  executedCostUsd?: number;
+  routedOutCount: number;
+  delegatedMs: number;
+  delegatedCostUsd?: number;
+  /** Coordination share of the whole window; 0 when nothing was routed. */
+  routerRatio: number;
+}
+
+/** Roll a spectrum up into one line of totals, keeping the same "unknown is not zero" cost rule. */
+export function summarizeSessionSpectrum(spectrum: SessionSpectrum): SessionSpectrumTotals {
+  let executedAttempts = 0, executedMs = 0, executedTokens = 0, routedOutCount = 0, delegatedMs = 0;
+  let executedCostSum = 0, delegatedCostSum = 0;
+  // One session without a price withholds the whole total: a partial sum is not the window's spend.
+  let executedPriced = true, delegatedPriced = true;
+  for (const entry of spectrum.sessions) {
+    executedAttempts += entry.executedAttempts;
+    executedMs += entry.executedMs;
+    executedTokens += entry.executedTokens;
+    routedOutCount += entry.routedOutCount;
+    delegatedMs += entry.delegatedMs;
+    if (entry.executedCostUsd === undefined) executedPriced = false; else executedCostSum += entry.executedCostUsd;
+    if (entry.delegatedCostUsd === undefined) delegatedPriced = false; else delegatedCostSum += entry.delegatedCostUsd;
+  }
+  const denominator = executedMs + delegatedMs;
+  const routerRatio = routedOutCount === 0 ? 0 : Math.min(1, Math.max(0, denominator > 0
+    ? delegatedMs / denominator : routedOutCount / (executedAttempts + routedOutCount)));
+  return {
+    sessions: spectrum.sessions.length,
+    executedAttempts,
+    executedMs,
+    executedTokens,
+    ...(executedPriced ? { executedCostUsd: executedCostSum } : {}),
+    routedOutCount,
+    delegatedMs,
+    ...(delegatedPriced ? { delegatedCostUsd: delegatedCostSum } : {}),
+    routerRatio,
+  };
 }
 
 interface Interval { jobId: string; startMs: number; endMs: number }
@@ -752,7 +1002,10 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
   const costSpeedup = !childrenCostIncomplete && childrenCostUsdSum > 0 && traceWallMs !== undefined && traceWallMs > 0
     ? childrenCostUsdSum / traceWallMs : undefined;
   // Whole-trace spend is only reported when EVERY attempt priced itself; a partial sum is a lie.
-  const totalCostUsd = totalCostIncomplete ? undefined : totalCostUsdSum;
+  // An EMPTY trace (0 attempts) is not a priced trace either: `totalCostIncomplete` stays false there,
+  // so without this guard the accumulator's initial 0 would be published as a measured "free" trace.
+  // "No attempt reported a price" and "the trace spent nothing" are different facts (PR-T2 S6).
+  const totalCostUsd = totalCostIncomplete || attemptCount === 0 ? undefined : totalCostUsdSum;
 
   // ----- per-session role profiles ----------------------------------------------------------------
   const profiles = new Map<string, SessionRoleProfile>();

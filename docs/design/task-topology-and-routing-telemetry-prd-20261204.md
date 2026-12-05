@@ -239,6 +239,20 @@ export interface AttemptTiming {
 
 PR-T1 **不开**任何 HTTP 路由。PR-T3 只新增 `/workbench/telemetry/*` 只读路由，复用 PR-T1 已导出的纯函数 `projectTraceTopology` 与 `RemoteAgentGateway.projectTraceTopology(traceId)`。
 
+**PR-T3 实现口径**（已落地）：
+
+| 路由 | 方法 | 语义 |
+| --- | --- | --- |
+| `/workbench/telemetry/traces` | GET | 近期 trace 摘要列表。`limit` 上限 200、默认 50，**限制本次请求实际投影多少条 trace**；同时回传 `total`，页面据此说明截断。排序按「该 trace 自身携带的最新事实」（`endedAt` → `lastEdgeAt` → `startedAt`），不用请求时刻的墙钟。 |
+| `/workbench/telemetry/traces/:traceId` | GET | 复用 `projectTraceTopology(traceId)`，返回与进程内投影**逐字段相同**的对象。未知 trace → `404 trace_not_found`；非法 `traceId` → `400 invalid_trace_id`。 |
+| `/workbench/telemetry/sessions` | GET | 跨近期 trace 聚合会话级角色光谱，附 `totals` 汇总行。`routerRatio` 按**求和后的耗时**重算（无耗时时退回计数），不是对各 trace 比值取平均。 |
+
+- 三条路由全部非 GET 返回 405，鉴权与只读口径与既有 `/workbench/*` 一致（bearer token 或已登录同源页面；带 `Origin` 的 bearer 请求 403；未配置 workbench 时 503）。
+- 只读：不写账本、不追加遥测边、不 `flush`、不改存储健康。
+- 聚合复用 `topology-telemetry.ts` 新增的纯函数 `summarizeTraceTopology` / `compareTraceSummaryRecency` / `aggregateSessionSpectrum` / `summarizeSessionSpectrum`；**不重复实现**拓扑或指标计算。
+- 成本口径沿用 PR-T2「绝不猜测为 0」：空 trace（0 attempts）的 `totalCostUsd` 为 `undefined`；会话或整窗任一侧未定价时，对应成本字段保持缺省而非部分求和。
+- `costSpeedup` 的单位是 **USD/ms**（`childrenCostUsdSum / traceWallMs`），是 `parallelSpeedup` 的金额口径而非无量纲倍率；字段名保持不变以不破坏 PR-T2 契约。
+
 ### 5.5 SQLite 迁移兼容性
 
 - `SQLITE_SCHEMA_VERSION` 保持 `1`。
@@ -287,6 +301,21 @@ changelog/2026-12-04.md
 **范围**：新增 `/workbench/telemetry/traces`、`/workbench/telemetry/traces/:traceId`、`/workbench/telemetry/sessions` 只读路由；工作台新增「拓扑 / 角色光谱」面板。
 
 **约束**：只读；不新增 MCP 工具；`/manifest` 体积不受影响；复用 PR-T1 纯函数，不重复实现计算逻辑。
+
+**实际落地**：三条路由均为 GET，非 GET 返回 405，鉴权与既有 `/workbench/*` 一致；`/manifest` 仍为 249,240 bytes，方法集合无新增项。工作台新增 `#acp/telemetry` 顶层模块（懒加载 chunk），展示 Trace 列表与详情（节点、拓扑边、耗时五段拆解、并行加速比、token 与成本）以及跨 trace 的会话角色光谱。PR-T2 CR 遗留的 S4（重建 metadata 保留已消费 usage）与 S6（空 trace `totalCostUsd` 为 `undefined`）同轮收口，详见 `changelog/2026-12-05.md`。
+
+**授权路径**：
+
+```
+packages/service/src/a2a/gateway.ts
+packages/service/src/a2a/executor.ts
+packages/service/src/a2a/workbench-ui.ts
+packages/service/src/execution/topology-telemetry.ts
+packages/service/workbench-ui/**
+packages/service/test/**
+docs/design/task-topology-and-routing-telemetry-prd-20261204.md
+changelog/2026-12-05.md
+```
 
 ---
 
