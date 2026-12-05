@@ -15,7 +15,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { z } from 'zod';
-import type { AttemptTiming, LedgerAttempt, LedgerJob } from './ledger.js';
+import type { AttemptMetrics, AttemptTiming, LedgerAttempt, LedgerJob } from './ledger.js';
 
 // -------------------------------------------------------------------------------------------------
 // Core model
@@ -444,6 +444,8 @@ export interface TraceAttemptNode {
   previousAttemptId?: string;
   timing?: AttemptTiming;
   durations: AttemptDurations;
+  /** Authoritative host usage for this round (PR-T2). Absent when the host reported nothing. */
+  metrics?: AttemptMetrics;
 }
 
 export interface TraceJobNode {
@@ -489,11 +491,21 @@ export interface SessionRoleProfile {
   sessionId: string;
   executedAttempts: number;
   executedMs: number;
+  /**
+   * Provider-reported prompt-side tokens its own attempts consumed (PR-T2): uncached input plus cache
+   * reads and writes. Output tokens are billed separately and are NOT included, so this is a
+   * prompt-cost figure, not a combined total — compare it against `outputTokens` per attempt when both
+   * sides matter. 0 when no host reported any.
+   */
   executedTokens: number;
+  /** Authoritative spend of its own attempts in USD, when every contributing attempt reported one. */
+  executedCostUsd?: number;
   /** Distinct attempts this session caused to run somewhere else (or handed to another session). */
   routedOutCount: number;
   /** Execution milliseconds of the attempts it routed out, when they have a duration. */
   delegatedMs: number;
+  /** Authoritative spend of the attempts it routed out, when every contributing attempt reported one. */
+  delegatedCostUsd?: number;
   /**
    * Coordination share in [0, 1]:
    *   - 0 when it routed nothing out (a single-hop task is NOT a router, even when it dispatched itself);
@@ -512,6 +524,18 @@ export interface TraceTopologyProjection {
   maxConcurrency: number;
   shape: TraceShape;
   parallelSpeedup?: number;
+  /**
+   * The same fan-out measured in money instead of wall clock (PR-T2):
+   * `childrenCostUsdSum / traceWallMs`, i.e. authoritative spend per wall-clock millisecond of the
+   * trace. It answers "how much did running the children in parallel cost per unit of elapsed time",
+   * so a wide, expensive fan-out ranks above a cheap one at the same speedup. Absent when no child
+   * reported a cost, or when the trace has no positive wall clock — never a guessed zero.
+   */
+  costSpeedup?: number;
+  /** Authoritative spend of the whole trace in USD, when every attempt reported a cost. */
+  totalCostUsd?: number;
+  /** Provider-reported prompt-side tokens of the whole trace (input + cache), when any attempt reported them. */
+  totalTokens: number;
   timingSummary: TraceTimingSummary;
   sessionProfiles: SessionRoleProfile[];
 }
@@ -616,6 +640,7 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
           ...(attempt.previousAttemptId ? { previousAttemptId: attempt.previousAttemptId } : {}),
           ...(attempt.timing ? { timing: clone(attempt.timing) } : {}),
           durations: computeAttemptDurations(attempt.timing),
+          ...(attempt.metrics ? { metrics: clone(attempt.metrics) } : {}),
         })),
     }))
     .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId));
@@ -657,6 +682,9 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
   let earliest: number | undefined, latest: number | undefined, openAttempts = 0;
   let queueMs = 0, executionMs = 0, humanWaitMs = 0, noticeDeliveryMs = 0, noticeAckMs = 0;
   let attemptCount = 0;
+  // Whole-trace usage accumulators (PR-T2). Tokens add up whenever any host reported them; money is
+  // only reported when every attempt priced itself, because a partial sum would understate the spend.
+  let totalCostUsdSum = 0, totalCostIncomplete = false, totalTokens = 0;
   for (const job of jobs) {
     for (const attempt of attemptsByJob.get(job.jobId) ?? []) {
       attemptCount++;
@@ -670,6 +698,13 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
       if (start !== undefined) earliest = earliest === undefined ? start : Math.min(earliest, start);
       if (end !== undefined) latest = latest === undefined ? end : Math.max(latest, end);
       if (end === undefined) openAttempts++;
+      // Whole-trace usage (PR-T2): tokens add up whenever any host reported them; money only when
+      // every attempt priced itself, because a partial sum would understate the real spend.
+      const tokens = attempt.metrics?.tokens;
+      if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) totalTokens += tokens;
+      const cost = attempt.metrics?.costUsd;
+      if (typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) totalCostUsdSum += cost;
+      else totalCostIncomplete = true;
     }
   }
   const traceWallMs = earliest !== undefined && latest !== undefined ? Math.max(0, latest - earliest) : undefined;
@@ -696,13 +731,28 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
   // ----- parallel speedup -------------------------------------------------------------------------
   const rootJob = [...jobs].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId))
     .find(job => !job.parentJobRef) ?? [...jobs].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId))[0];
-  let childrenExecMsSum = 0;
+  let childrenExecMsSum = 0, childrenCostUsdSum = 0;
+  let childrenCostIncomplete = false;
   for (const job of jobs) {
     if (rootJob && job.jobId === rootJob.jobId) continue;
-    for (const attempt of attemptsByJob.get(job.jobId) ?? []) childrenExecMsSum += computeAttemptDurations(attempt.timing).executionMs ?? 0;
+    for (const attempt of attemptsByJob.get(job.jobId) ?? []) {
+      childrenExecMsSum += computeAttemptDurations(attempt.timing).executionMs ?? 0;
+      const cost = attempt.metrics?.costUsd;
+      // A child that reported no price cannot contribute to a money total: summing a partial set
+      // would understate the cost of the fan-out and silently rank it as cheap.
+      if (typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) childrenCostUsdSum += cost;
+      else childrenCostIncomplete = true;
+    }
   }
   const parallelSpeedup = childrenExecMsSum > 0 && traceWallMs !== undefined && traceWallMs > 0
     ? childrenExecMsSum / traceWallMs : undefined;
+  // Cost口径 (PR-T2): authoritative spend of the children per wall-clock ms of the trace. The wall clock
+  // is the same denominator as `parallelSpeedup`, so the two readings stay comparable; only the
+  // numerator changes from milliseconds to money. Absent — never zero — when nothing priced.
+  const costSpeedup = !childrenCostIncomplete && childrenCostUsdSum > 0 && traceWallMs !== undefined && traceWallMs > 0
+    ? childrenCostUsdSum / traceWallMs : undefined;
+  // Whole-trace spend is only reported when EVERY attempt priced itself; a partial sum is a lie.
+  const totalCostUsd = totalCostIncomplete ? undefined : totalCostUsdSum;
 
   // ----- per-session role profiles ----------------------------------------------------------------
   const profiles = new Map<string, SessionRoleProfile>();
@@ -715,6 +765,9 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
     return profile;
   };
   const attemptOwner = new Map<string, string>();  // attemptId -> executing session
+  /** A session's cost is only meaningful when every one of its attempts priced itself. */
+  const unpricedSessions = new Set<string>();
+  const attemptCost = new Map<string, number>();   // attemptId -> authoritative spend
   for (const job of jobs) {
     for (const attempt of attemptsByJob.get(job.jobId) ?? []) {
       const sessionId = executorSessionOf(job, attempt);
@@ -723,8 +776,13 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
       const profile = profileOf(sessionId);
       profile.executedAttempts++;
       profile.executedMs += computeAttemptDurations(attempt.timing).executionMs ?? 0;
-      const tokens = Number((attempt as unknown as { metrics?: { tokens?: unknown } }).metrics?.tokens);
-      if (Number.isFinite(tokens) && tokens > 0) profile.executedTokens += Math.round(tokens);
+      const tokens = attempt.metrics?.tokens;
+      if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) profile.executedTokens += tokens;
+      const cost = attempt.metrics?.costUsd;
+      if (typeof cost === 'number' && Number.isFinite(cost) && cost >= 0) {
+        profile.executedCostUsd = (profile.executedCostUsd ?? 0) + cost;
+        attemptCost.set(attempt.attemptId, cost);
+      } else unpricedSessions.add(sessionId);
     }
     if (!profiles.has(job.originSessionId)) profileOf(job.originSessionId);
   }
@@ -740,12 +798,17 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
   /** Distinct attempts each session caused to run elsewhere; a `Set` makes re-recording one hop count once. */
   const routedOut = new Map<string, Set<string>>();
   const routedOutMs = new Map<string, number>();
-  const countRouted = (sessionId: string, key: string, ms: number): void => {
+  /** Delegated money is only reported when every distinct routed-out attempt priced itself. */
+  const routedOutCost = new Map<string, number>();
+  const routedOutUnpriced = new Map<string, boolean>();
+  const countRouted = (sessionId: string, key: string, ms: number, cost?: number): void => {
     const set = routedOut.get(sessionId) ?? new Set<string>();
     routedOut.set(sessionId, set);
     if (set.has(key)) return;
     set.add(key);
     routedOutMs.set(sessionId, (routedOutMs.get(sessionId) ?? 0) + Math.max(0, ms));
+    if (cost === undefined) routedOutUnpriced.set(sessionId, true);
+    else routedOutCost.set(sessionId, (routedOutCost.get(sessionId) ?? 0) + cost);
   };
   if (!singleHop) {
     // Every attempt of every job, not just the current one: a coordinator that re-dispatched the same
@@ -754,7 +817,8 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
       for (const attempt of attemptsByJob.get(job.jobId) ?? []) {
         const targetSession = attemptOwner.get(attempt.attemptId);
         if (!targetSession || targetSession === job.originSessionId) continue;
-        countRouted(job.originSessionId, `attempt:${attempt.attemptId}`, computeAttemptDurations(attempt.timing).executionMs ?? 0);
+        countRouted(job.originSessionId, `attempt:${attempt.attemptId}`, computeAttemptDurations(attempt.timing).executionMs ?? 0,
+          attemptCost.get(attempt.attemptId));
       }
     }
     for (const edge of input.edges) {
@@ -772,13 +836,18 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
       const key = targetAttemptId ? `attempt:${targetAttemptId}`
         : edge.toJobId ? `job:${edge.toJobId}` : `notice:${edge.noticeId ?? edge.edgeId}`;
       const attempt = targetAttemptId ? input.attempts.find(item => item.attemptId === targetAttemptId) : undefined;
-      countRouted(edge.fromSessionId, key, computeAttemptDurations(attempt?.timing).executionMs ?? 0);
+      countRouted(edge.fromSessionId, key, computeAttemptDurations(attempt?.timing).executionMs ?? 0,
+        targetAttemptId === undefined ? undefined : attemptCost.get(targetAttemptId));
     }
   }
   for (const profile of profiles.values()) {
     const routed = routedOut.get(profile.sessionId);
     profile.routedOutCount = routed ? routed.size : 0;
     profile.delegatedMs = routedOutMs.get(profile.sessionId) ?? 0;
+    // Cost口径 delegation mirrors the millisecond one: report money only when the whole set priced.
+    const delegatedCost = routedOutCost.get(profile.sessionId);
+    if (delegatedCost !== undefined && !routedOutUnpriced.get(profile.sessionId)) profile.delegatedCostUsd = delegatedCost;
+    if (unpricedSessions.has(profile.sessionId)) delete profile.executedCostUsd;
     if (profile.routedOutCount === 0) { profile.routerRatio = 0; continue; }
     const denominator = profile.executedMs + profile.delegatedMs;
     const ratio = denominator > 0
@@ -795,6 +864,9 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
     maxConcurrency,
     shape,
     ...(parallelSpeedup === undefined ? {} : { parallelSpeedup }),
+    ...(costSpeedup === undefined ? {} : { costSpeedup }),
+    ...(totalCostUsd === undefined ? {} : { totalCostUsd }),
+    totalTokens,
     timingSummary,
     sessionProfiles: [...profiles.values()].sort((a, b) => a.sessionId.localeCompare(b.sessionId)),
   };

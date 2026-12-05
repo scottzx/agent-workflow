@@ -52,6 +52,31 @@ export interface A2AGitDelivery {
   diffStat?: string;
 }
 
+/**
+ * The execution host's authoritative usage for one turn (PR-T2). The host samples it from its own
+ * session record — never from the caller, never estimated by the gateway. Every field is optional
+ * because a host may not know a fact; an absent field means "unknown", never zero.
+ */
+export interface A2AHostUsage {
+  /** Provider-reported prompt tokens billed for this turn, cache reads and writes included. */
+  tokens?: number;
+  /** Subset of `tokens` the provider served from its prompt cache. */
+  cachedTokens?: number;
+  /** Provider-reported output tokens for this turn. */
+  outputTokens?: number;
+  /** Authoritative spend in USD, when the host knows the price of the route it billed. */
+  costUsd?: number;
+  /**
+   * RESERVED, not sampled by this PR: peak model calls this turn had in flight at once. DSH runs a
+   * turn's steps strictly one after another, so it never reports an overlapping call and this stays
+   * absent. It exists for a host that genuinely runs concurrent calls; the trace-level concurrency the
+   * workbench shows is projected from attempt intervals, independently of this field.
+   */
+  maxConcurrency?: number;
+  /** When the host sampled the numbers: the turn's own end, not a later gateway poll. */
+  sampledAt?: string;
+}
+
 export interface A2AResultMetadata {
   version: 1;
   producer: '1agents/a2a-host';
@@ -78,6 +103,12 @@ export interface A2AResultMetadata {
   artifacts: A2AVerifiedArtifact[];
   /** Set for a completed workspace_git task when the cwd is a readable git checkout. */
   gitDelivery?: A2AGitDelivery;
+  /**
+   * Authoritative usage the execution host measured for this turn (PR-T2). Identifiers, counts, money
+   * and one timestamp only — never prompt text, tool arguments, credentials or `.env` values. Absent
+   * when the host reported nothing, which is a missing fact rather than a measured zero.
+   */
+  usage?: A2AHostUsage;
   validation: { status: 'not-requested' | 'passed' | 'failed'; code?: string };
   recordPath?: string;
 }
@@ -240,13 +271,124 @@ async function verifiedArtifacts(root: string, extraRoots: string[], manifestPat
   return output;
 }
 
+/**
+ * Upper bound for one turn's authoritative spend. A single agent turn cannot legitimately cost more
+ * than this, so a larger number is a corrupt or hostile sample rather than a real bill. The bound
+ * exists because rounding is not injective at the top of the double range: `1e300 * 1e9` overflows to
+ * `Infinity`, which JSON-serialises to `null` and then fails the ledger's JSON-value guard — a
+ * telemetry sample must never be able to fail a business transition.
+ */
+export const MAX_HOST_COST_USD = 1_000_000;
+
+/**
+ * Normalise one authoritative spend figure to nanodollar precision, or reject it.
+ *
+ * Returns `undefined` for anything that is not a real, in-range, non-negative number. The rounded
+ * result is re-checked with `Number.isFinite`: the multiplication by `1e9` can overflow to `Infinity`
+ * even when the input is finite, so checking the input alone is not enough.
+ */
+export function hostCostUsd(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > MAX_HOST_COST_USD) return undefined;
+  // Nanodollar precision: exact for provider prices without float noise in the stored record.
+  const rounded = Math.round(value * 1e9) / 1e9;
+  if (!Number.isFinite(rounded) || rounded < 0 || rounded > MAX_HOST_COST_USD) return undefined;
+  return rounded;
+}
+
+/**
+ * Rebuild host usage from an explicit whitelist (PR-T2 privacy contract). The host hands this object
+ * over at the transport boundary, so an unexpected key — a prompt excerpt, a tool argument, a
+ * credential — must be dropped rather than persisted into the job's result metadata. Counts must be
+ * finite non-negative safe integers and money a finite non-negative number within
+ * {@link MAX_HOST_COST_USD}; anything else is "unknown" and omitted. Returns `undefined` when nothing
+ * survives, so a host that reported nothing adds no field.
+ */
+export function sanitizeHostUsage(input: unknown): A2AHostUsage | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const source = input as Record<string, unknown>;
+  const output: A2AHostUsage = {};
+  const count = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const tokens = count(source.tokens);
+  if (tokens !== undefined) output.tokens = tokens;
+  const cachedTokens = count(source.cachedTokens);
+  // A cache bucket larger than the prompt total contradicts the host's own sample; drop it.
+  if (cachedTokens !== undefined && (tokens === undefined || cachedTokens <= tokens)) output.cachedTokens = cachedTokens;
+  const outputTokens = count(source.outputTokens);
+  if (outputTokens !== undefined) output.outputTokens = outputTokens;
+  const costUsd = hostCostUsd(source.costUsd);
+  if (costUsd !== undefined) output.costUsd = costUsd;
+  const maxConcurrency = count(source.maxConcurrency);
+  if (maxConcurrency !== undefined && maxConcurrency > 0) output.maxConcurrency = maxConcurrency;
+  if (typeof source.sampledAt === 'string' && Number.isFinite(Date.parse(source.sampledAt))) output.sampledAt = source.sampledAt;
+  return Object.keys(output).length > 0 ? output : undefined;
+}
+
+/**
+ * Hand-off slot for the one usage sample an execution host measured for its own turn (PR-T2).
+ *
+ * The DSH backend owns the session events, so it is the only place that can see the authoritative
+ * provider usage of the turn it just ran. The A2A executor then builds the result metadata from the
+ * request it started, without a channel back into the host. This module-level slot closes that gap
+ * without changing the `A2ABackend`/`A2ARunResult` contract or the manifest: the host records under
+ * the exact `requestId` it was given, and `createA2AResultMetadata` reads and consumes the same key.
+ *
+ * It is deliberately small and bounded: one entry per in-flight request, removed on read, so a
+ * long-lived host cannot accumulate samples. A sample for a request nobody reads is evicted by the
+ * bounded insertion order below. It carries usage facts only — never text, arguments or credentials.
+ */
+const HOST_USAGE_SLOTS = 256;
+const hostUsageByRequest = new Map<string, A2AHostUsage>();
+
+/**
+ * Record the authoritative usage the host measured for one turn. An unknown or empty sample is a
+ * no-op, so a host that cannot measure never writes a placeholder zero. Never throws: telemetry must
+ * not fail a business transition.
+ */
+export function recordHostUsage(requestId: string, usage: unknown): void {
+  try {
+    if (typeof requestId !== 'string' || !requestId) return;
+    const sanitized = sanitizeHostUsage(usage);
+    if (!sanitized) return;
+    // Re-insert so the newest sample is last: the oldest key is the one evicted under pressure.
+    hostUsageByRequest.delete(requestId);
+    hostUsageByRequest.set(requestId, sanitized);
+    while (hostUsageByRequest.size > HOST_USAGE_SLOTS) {
+      const oldest = hostUsageByRequest.keys().next();
+      if (oldest.done) break;
+      hostUsageByRequest.delete(oldest.value);
+    }
+  } catch { /* host usage is best-effort telemetry; it must never fail a task. */ }
+}
+
+/** Take (and consume) the usage sample recorded for one request, if the host measured one. */
+export function takeHostUsage(requestId: string): A2AHostUsage | undefined {
+  try {
+    const value = hostUsageByRequest.get(requestId);
+    if (value === undefined) return undefined;
+    hostUsageByRequest.delete(requestId);
+    return value;
+  } catch { return undefined; }
+}
+
+/** Drop any unconsumed sample for one request (a canceled turn must not leak into a later one). */
+export function clearHostUsage(requestId: string): void {
+  try { hostUsageByRequest.delete(requestId); } catch { /* nothing to release */ }
+}
+
 /** Produce identities even for an admission failure; artifact checks only run after completed execution. */
 export async function createA2AResultMetadata(input: {
   taskId: string; contextId: string; requestId: string; startedAt: string;
   outcome: A2AResultMetadata['outcome']; target?: A2ATarget; contract?: A2AResultContract;
-  validationCode?: string; preflight?: A2APreflightReport;
+  validationCode?: string; preflight?: A2APreflightReport; usage?: A2AHostUsage;
 }): Promise<A2AResultMetadata> {
   const { target, contract } = input;
+  // An explicit sample wins; otherwise use the one the execution host recorded for this request.
+  // The slot is consumed either way (S3): leaving it behind would let a later task with the same
+  // request identity inherit this turn's usage. A host that measured nothing leaves the field absent —
+  // the metadata never invents a zero.
+  const recorded = takeHostUsage(input.requestId);
+  const usage = sanitizeHostUsage(input.usage) ?? recorded;
   const metadata: A2AResultMetadata = {
     version: 1, producer: '1agents/a2a-host', taskId: input.taskId, contextId: input.contextId,
     requestId: input.requestId, ...(target ? { sessionId: target.sessionId, cwd: target.cwd,
@@ -257,6 +399,7 @@ export async function createA2AResultMetadata(input: {
     startedAt: input.startedAt, finishedAt: new Date().toISOString(), outcome: input.outcome,
     ...(contract ? { lineage: { ...contract, source: 'caller-declared' } } : {}),
     ...(target?.preflight || input.preflight ? { preflight: target?.preflight ?? input.preflight } : {}), artifacts: [],
+    ...(usage ? { usage } : {}),
     validation: input.validationCode ? { status: 'failed', code: input.validationCode } : { status: 'not-requested' },
   };
   if (contract?.deliveryMode === 'workspace_git' && input.outcome === 'completed' && target?.cwd) {

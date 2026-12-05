@@ -15,6 +15,7 @@ import {
 } from './step-orchestration.js';
 import type { StepWorkflow } from '../rsi/engine.js';
 import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
+import { hostCostUsd } from '../a2a/result-metadata.js';
 import type { AcceptanceLock, MountedSkill } from '../roles/skill-pack.js';
 
 export type ExecutionStatus = 'not_started' | 'submitted' | 'working' | 'input_required' | 'auth_required' | 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown';
@@ -87,6 +88,31 @@ export interface AttemptTiming {
   noticeAckedAt?: string;
   humanWaitMs?: number;
 }
+/**
+ * The execution host's authoritative usage facts for one round (PR-T2). Every field is a number the
+ * host itself reported; the gateway only associates and projects, and never estimates on its own.
+ * `undefined` means the host had no fact — it never means zero, so a missing sample must not be
+ * written as a measured zero. Identifiers, counts, money and durations only: no prompt text, tool
+ * arguments, credentials or `.env` values can reach here.
+ */
+export interface AttemptMetrics {
+  /** Provider-reported prompt tokens billed for this round, cache reads/writes included. */
+  tokens?: number;
+  /** Subset of `tokens` that were prompt input read from the provider's cache. */
+  cachedTokens?: number;
+  /** Provider-reported output tokens for this round. */
+  outputTokens?: number;
+  /** Authoritative spend in USD, when the host knows a price for the route it billed. */
+  costUsd?: number;
+  /**
+   * RESERVED, not sampled by this PR: peak model calls the round had in flight at once. DSH runs a
+   * turn's steps one after another, so its host sample never carries one. Trace-level concurrency is
+   * projected from attempt intervals instead.
+   */
+  maxConcurrency?: number;
+  /** When the host sampled these facts (the round's own end), never a gateway poll time. */
+  sampledAt?: string;
+}
 export interface LedgerAttempt {
   attemptId: string; jobId: string; operation: string; clientRequestId?: string; requestDigest: string;
   targetId: string; targetConfigVersion?: number; connectionId?: string; connectionVersion?: number;
@@ -108,6 +134,11 @@ export interface LedgerAttempt {
   sessionRole?: CompanionSessionRole;
   /** Write-once timing anchors for this round (PR-T1). Absent on records written before it existed. */
   timing?: AttemptTiming;
+  /**
+   * Authoritative usage the execution host reported for this round (PR-T2). Absent on records written
+   * before it existed, and on rounds whose host reported nothing — never a fabricated zero.
+   */
+  metrics?: AttemptMetrics;
 }
 /**
  * Which workflow a job was seeded from, frozen at prepare time. `source: 'file'` names a first-class
@@ -224,6 +255,8 @@ export interface LedgerObservation {
   routing?: AttemptRoutingRecord;
   /** The whitelisted failure facts of a failed round. */
   error?: SafeErrorSummary;
+  /** Authoritative host usage for this round (PR-T2). Merged field-by-field, never downgraded. */
+  metrics?: AttemptMetrics;
 }
 export interface LegacyLedgerRecord {
   originSessionId: string; remote: string; taskId: string; contextId?: string; sessionId?: string;
@@ -271,6 +304,44 @@ function stampAttemptTiming(attempt: LedgerAttempt, patch: Partial<AttemptTiming
   if (wait !== undefined && Number.isFinite(wait) && wait > 0) {
     timing.humanWaitMs = Math.round((timing.humanWaitMs ?? 0) + wait);
   }
+}
+/**
+ * Merge authoritative host usage (PR-T2) without ever downgrading a recorded fact. The host's sample is
+ * final for the round it describes, so a repeated reconcile, a replay or a later poll that lost the
+ * metrics cannot replace a number with `undefined` or shrink it. Every field is monotonic (a recorded
+ * value only ever grows), unusable values are dropped rather than persisted, and the money path reuses
+ * the same range/overflow guard the transport boundary applies — a telemetry sample must never be able
+ * to fail a ledger write. Returns whether anything actually changed, so an unchanged poll never clones.
+ */
+function mergeAttemptMetrics(attempt: LedgerAttempt, patch: AttemptMetrics): boolean {
+  const previous = attempt.metrics;
+  const next: AttemptMetrics = { ...previous };
+  let changed = previous === undefined;
+  const count = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const monotonic = (key: 'tokens' | 'cachedTokens' | 'outputTokens' | 'costUsd' | 'maxConcurrency', value: number | undefined): void => {
+    if (value === undefined) return;
+    const before = next[key];
+    if (before === undefined || value > before) { next[key] = value; changed = true; }
+  };
+  monotonic('tokens', count(patch.tokens));
+  monotonic('outputTokens', count(patch.outputTokens));
+  monotonic('maxConcurrency', count(patch.maxConcurrency));
+  // S1: the cache bucket obeys the same consistency rule as the transport boundary. It can only be
+  // accepted once the prompt total is known, and never when it exceeds that total.
+  const cachedTokens = count(patch.cachedTokens);
+  const promptTotal = next.tokens;
+  if (cachedTokens !== undefined && promptTotal !== undefined && cachedTokens <= promptTotal) monotonic('cachedTokens', cachedTokens);
+  const cost = hostCostUsd(patch.costUsd);
+  if (cost !== undefined) monotonic('costUsd', cost);
+  if (typeof patch.sampledAt === 'string' && Number.isFinite(Date.parse(patch.sampledAt))) {
+    if (next.sampledAt === undefined) { next.sampledAt = patch.sampledAt; changed = true; }
+  }
+  if (!changed) return false;
+  // An empty metrics object carries no fact: keep the field absent instead of writing a placeholder.
+  if (Object.keys(next).length === 0) return false;
+  attempt.metrics = next;
+  return true;
 }
 /** The statuses that may carry failure facts. */
 const failedExecutionStatuses = new Set<ExecutionStatus>(['failed', 'canceled', 'rejected']);
@@ -1192,6 +1263,9 @@ export class JobLedger {
     if (input.diagnostic !== undefined && !conflict) attempt.diagnostic = input.diagnostic;
     if (input.routing !== undefined && !conflict) attempt.routing = clone(input.routing);
     if (input.error !== undefined && !conflict) attempt.error = clone(input.error);
+    // PR-T2: host usage is a measurement of the round, not a status transition. A conflicting status
+    // observation must not erase it, and `mergeAttemptMetrics` keeps every recorded field.
+    if (input.metrics !== undefined) mergeAttemptMetrics(attempt, input.metrics);
     // A non-conflicting transition into a non-failed status carries no failure facts.
     if (!conflict && input.executionStatus !== undefined && !failedExecutionStatuses.has(input.executionStatus)) delete attempt.error;
     attempt.stale = input.stale ?? false; attempt.checkedAt = timestamp; attempt.updatedAt = timestamp;
@@ -1238,7 +1312,7 @@ export class JobLedger {
   /** The core facts an observation can change; `checkedAt`/`observedAt` are deliberately excluded. */
   private observationFacts(item: LedgerAttempt) {
     return { status: item.executionStatus, providerState: item.providerState, phase: item.phase, stale: item.stale,
-      diagnostic: item.diagnostic, error: item.error, timing: item.timing,
+      diagnostic: item.diagnostic, error: item.error, timing: item.timing, metrics: item.metrics,
       result: item.result ? { ...item.result, observedAt: undefined } : undefined };
   }
   observe(attemptId: string, input: LedgerObservation): { attempt: LedgerAttempt; persisted: boolean } {
