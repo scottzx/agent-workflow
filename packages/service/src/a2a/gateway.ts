@@ -1152,10 +1152,20 @@ export class RemoteAgentGateway {
    */
   private resolveExplicitCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
     parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
-  }): { traceId?: string; edges: TopologyEdge[]; noticeIds: string[]; anchors: Array<{ jobId: string; attemptId?: string;
+    replacesJobRef?: { sourceId: string; jobId: string };
+  }): { traceId?: string; edges: TopologyEdge[]; noticeIds: string[]; replacesHit: boolean;
+    anchors: Array<{ jobId: string; attemptId?: string;
     fromSessionId?: string; noticeId?: string; anchorMs?: number; traceId?: string }> } {
     const edges: TopologyEdge[] = [];
     const noticeIds: string[] = [];
+    /**
+     * Whether `replacesJobRef` actually resolved to a task this session may reference. The caller needs
+     * that distinction: a ref that resolved is an explicit cause and wins outright, while a ref that did
+     * not (another tenant's task, or a task that does not exist) must NOT suppress the ordinary Case /
+     * session / return-window plan — that fallback is what keeps a `caseId + replacesJobRef` dispatch
+     * inside its own Case instead of silently rooting an unrelated new trace with zero edges.
+     */
+    let replacesHit = false;
     const anchors: Array<{ jobId: string; attemptId?: string; fromSessionId?: string; noticeId?: string; anchorMs?: number; traceId?: string }> = [];
     let traceId = input.traceId;
     const nowMs = this.now();
@@ -1239,7 +1249,33 @@ export class RemoteAgentGateway {
         if (edge) edges.push(edge);
       }
     }
-    return { ...(traceId ? { traceId } : {}), edges, noticeIds, anchors };
+    // 5) `replacesJobRef`: a cross-tier rework. The new task REPLACES an existing one, which is the
+    //    strongest structural statement a caller can make about its upstream: the replaced task is
+    //    literally what this one exists instead of. It therefore inherits that task's trace and records
+    //    its own explicit hop, exactly like `parentJobRef` does for a decomposition.
+    //
+    //    Without this step the gateway treated the ref as an explicit cause for the "no inference"
+    //    guard while resolving nothing from it, so a cross-tier rework arrived with `traceId` absent and
+    //    zero in-edges: the replaced task and its replacement were two unrelated stories.
+    if (input.replacesJobRef) {
+      // Tenant isolation is the same rule as `causedBy.jobIds`: only the replaced task's own origin or a
+      // session that really executed it may splice into its trace. The ledger itself is stricter still
+      // (it re-checks the sourceId and origin scope in `prepare`), so this only decides telemetry.
+      if (this.canReferenceJob(dispatcher, input.replacesJobRef.jobId)) {
+        const replaced = this.ledger.getJobSummary(input.replacesJobRef.jobId);
+        if (replaced) {
+          const replacedTrace = replaced.traceId ?? replaced.jobId;
+          traceId ??= replacedTrace;
+          replacesHit = true;
+          anchors.push({ jobId: replaced.jobId, attemptId: replaced.currentAttemptId, traceId: replacedTrace });
+          const edge = this.edgeOf('reroute', 'explicit', { traceId: replacedTrace, fromJobId: replaced.jobId,
+            fromAttemptId: replaced.currentAttemptId, fromSessionId: dispatcher,
+            identity: ['replaces-job', replaced.jobId] });
+          if (edge) edges.push(edge);
+        }
+      }
+    }
+    return { ...(traceId ? { traceId } : {}), edges, noticeIds, replacesHit, anchors };
   }
 
   /**
@@ -1323,13 +1359,16 @@ export class RemoteAgentGateway {
    */
   private planDispatchCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
     parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
-    caseId?: string; replacesJobRef?: unknown; excludeJobId?: string; jobId?: string }): { traceId?: string; edges: TopologyEdge[]; consumeNoticeIds: string[] } {
+    caseId?: string; replacesJobRef?: { sourceId: string; jobId: string }; excludeJobId?: string; jobId?: string }): { traceId?: string; edges: TopologyEdge[]; consumeNoticeIds: string[] } {
     const explicit = this.resolveExplicitCausality(input);
     const edges = [...explicit.edges];
     const consumeNoticeIds = [...explicit.noticeIds];
     let traceId = explicit.traceId;
     // Explicit causality wins outright: only when NOTHING was named do we look for inferred parents.
-    const explicitHit = explicit.edges.length > 0 || Boolean(input.traceId) || input.replacesJobRef !== undefined;
+    // `replacesJobRef` only counts when it RESOLVED: an unresolvable ref (another tenant's task, or one
+    // that does not exist) names nothing, so the Case / session / return-window plan must still run —
+    // otherwise `caseId + replacesJobRef` would lose the Case trace AND write zero in-edges.
+    const explicitHit = explicit.edges.length > 0 || Boolean(input.traceId) || explicit.replacesHit;
     if (!explicitHit) {
       const caseTrace = input.caseId === undefined ? undefined : this.caseTraceAnchor(input.originSessionId, input.caseId);
       if (input.caseId !== undefined && caseTrace === undefined) {

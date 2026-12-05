@@ -228,11 +228,18 @@ export class A2ASessionExecutor implements AgentExecutor {
     let resultContract: A2AResultContract | undefined;
     let resultMetadata: A2AResultMetadata | undefined;
     /**
-     * The host's authoritative usage for this turn, once resolved (PR-T2 S4).
+     * The host's authoritative usage for this turn, once resolved (PR-T2 S4, hardened in PR-T4 M2).
      *
-     * `createA2AResultMetadata` takes and consumes the recorded slot, so after the first build the value
-     * lives only here. Any rebuild — the failure path below, or a retry — must pass it back explicitly,
-     * or a measurement the host really reported would be silently lost.
+     * It is assigned the instant `backend.run` returns, from the DIRECT `A2ARunResult.usage` field, and
+     * then refreshed from whatever the first metadata build resolved. Both steps matter:
+     *
+     *   - `createA2AResultMetadata` takes and CONSUMES the recorded hand-off slot, so after the first
+     *     build the value lives only here;
+     *   - the build can also throw by itself (an `A2AResultValidationError` from artifact or preflight
+     *     checks). Assigning before the build is what keeps the sample alive through that failure.
+     *
+     * Any rebuild — the catch branch below, or a retry — must pass it back explicitly, or a measurement
+     * the host really reported would be silently lost.
      */
     let hostUsage: A2AHostUsage | undefined;
     let capacityLease: CapacityLease | undefined;
@@ -370,6 +377,14 @@ export class A2ASessionExecutor implements AgentExecutor {
       };
       const result = await this.backend.run(target, promptPrefix + prompt, { requestId, signal: controller.signal, beforeStart, onCapacity,
         ...(parsed.execution ? { execution: parsed.execution } : {}) });
+      // M2: take the DIRECT sample the moment the turn returns, BEFORE the first metadata build.
+      //
+      // The build below can throw on its own (artifact validation, a preflight directory that moved),
+      // and by then it has already consumed the hand-off slot. Reading `result.usage` only after the
+      // build succeeded meant that a turn which really reported usage entered the catch branch with
+      // `hostUsage` still undefined, so the rebuild published a metadata record with no measurement at
+      // all. Assigning here makes the value survive any failure of the build itself.
+      hostUsage = result.usage;
       returnedError = result.outcome === 'failed' && result.error !== undefined
         ? toSafeError(result.error, { origin: 'a2a', operationId: requestId }) : undefined;
       returnedFailureMessage = result.outcome === 'failed' && typeof result.failureReason === 'string' && Object.hasOwn(FAILURE_MESSAGES, result.failureReason)
@@ -388,7 +403,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         ...(result.usage ? { usage: result.usage } : {}) });
       // The builder CONSUMES the host usage slot for this request. Keep the value it resolved so the
       // catch branch below can hand it back instead of losing a measurement the host already reported.
-      hostUsage = resultMetadata.usage;
+      hostUsage = resultMetadata.usage ?? hostUsage;
       await saveA2AResultMetadata(resultMetadata, target);
       if (resultMetadata.artifacts.some(artifact => artifact.url)) {
         bus.publish(AgentEvent.artifactUpdate({ taskId: context.taskId, contextId: context.contextId,

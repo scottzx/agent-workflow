@@ -307,13 +307,18 @@ function TraceDag({ topology, selected, onSelect }: { topology: AcpTraceTopology
                     ))}
                 </svg>
             </div>
+            {/*
+              The legend lists only the hops this graph can actually draw. `cross_session_msg` is a real
+              edge kind, but it points at a SESSION (`toSessionId`), never at a job, so `buildTraceDagLayout`
+              drops it and counts it in `droppedEdges`. Advertising a swatch for it here would promise a
+              line the picture can never contain.
+            */}
             <ul class="acp-dag-legend acp-telemetry-dag-legend">
                 <li><span class="acp-telemetry-dag-swatch is-decompose" />{edgeKindLabel('decompose', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-review" />{edgeKindLabel('review_of', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-reroute" />{edgeKindLabel('reroute', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-handoff" />{edgeKindLabel('handoff', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-return" />{edgeKindLabel('return_to_router', language)}</li>
-                <li><span class="acp-telemetry-dag-swatch is-message" />{edgeKindLabel('cross_session_msg', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-inferred" />{text('虚线：推导', 'Dashed: inferred')}</li>
             </ul>
             {layout.droppedEdges > 0 && (

@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { clearHostUsage, recordHostUsage, takeHostUsage } from '@1agents/acp-service/a2a';
-import { hostUsageOf, resultOf } from '../dist/a2a-executor.js';
+import { DshA2ABackend, hostUsageOf, resultOf } from '../dist/a2a-executor.js';
 
 /** One committed assistant message carrying DSH's own provider usage for a turn. */
 const usageEvent = (turn, step, usage) => ({ type: 'assistant/message', data: {
@@ -148,4 +148,97 @@ test('PR-T4: resultOf carries no usage on its own, so the sample is attached exa
   const withUsage = { ...completed, usage: { tokens: 10, outputTokens: 1 } };
   assert.equal(withUsage.usage.tokens, 10, 'the direct channel is a plain field on the result');
   assert.equal(withUsage.outcome, 'completed', 'and attaching it changes nothing else about the result');
+});
+
+/**
+ * PR-T4 S4: the DIRECT channel, asserted through the REAL backend instead of a hand-built result.
+ *
+ * The two tests above pin the sampler (`hostUsageOf`) and the slot separately, and the third only spreads
+ * a usage field onto an object it built itself. None of them would notice if `finishTurn` stopped
+ * attaching the sample to the result: `resultOf` never fabricates usage, so deleting the
+ * `...(usage ? { usage } : {})` spread in `finishTurn` left every earlier assertion green while the live
+ * network kept reporting 0 tokens.
+ *
+ * This test therefore drives `DshA2ABackend.run` end to end with a minimal host stand-in (a session
+ * controller, an inbox and the four `agent/*` + `session/event` hooks the backend subscribes to). No
+ * `@deepseek-ai/*` package is loaded at runtime, so it runs in a checkout that has not linked DSH.
+ */
+const fakeHost = () => {
+  const listeners = new Map();
+  const emit = (type, ...args) => { for (const handler of [...(listeners.get(type) ?? [])]) handler(...args); };
+  const events = [];
+  const agent = {
+    id: 'usage-session',
+    activeTurn: undefined,
+    startedTurn: false,
+    session: {
+      id: 'usage-session',
+      header: { id: 'usage-session', cwd: '/synthetic/usage', agentPreset: 'standard' },
+      // The committed event log: exactly what `finishTurn` reads its sample from.
+      snapshotEvents: () => [...events],
+    },
+    ctx: { on: (type, handler) => {
+      listeners.set(type, [...(listeners.get(type) ?? []), handler]);
+      return () => listeners.set(type, (listeners.get(type) ?? []).filter(item => item !== handler));
+    } },
+    inbox: { remove: () => false },
+    whenIdle: async () => {},
+    cancel: () => {},
+  };
+  const prompts = [];
+  const ctx = {
+    sessionController: {
+      resolveAgent: async id => (id === agent.id ? { agent } : { error: new Error('DSH Agent is unavailable') }),
+      prompt: async request => {
+        prompts.push(request);
+        const message = { id: `${request.requestId}-message`, role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: [{ type: 'text', text: 'work' }] };
+        emit('agent/inbox/inserted', { agent, message });
+        agent.activeTurn = 1;
+        agent.startedTurn = true;
+        emit('agent/inbox/claimed', { agent, message, turn: 1 });
+        // The turn's own committed events, in the order a real DSH session records them.
+        const committed = { type: 'assistant/message', data: { turn: 1, step: 1,
+          message: { content: [{ type: 'text', text: 'the answer' }] },
+          usage: { inputTokens: 700, outputTokens: 70, cacheReadTokens: 200, cacheWriteTokens: 30 } } };
+        events.push(committed);
+        emit('session/event', agent.session, committed);
+        emit('session/event', agent.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+        return { accepted: true };
+      },
+    },
+  };
+  return { backend: new DshA2ABackend(ctx), agent, prompts, emit };
+};
+
+test('PR-T4 S4: finishTurn really puts the sampled usage on the returned A2ARunResult', async () => {
+  const host = fakeHost();
+  const target = { sessionId: 'usage-session', cwd: '/synthetic/usage', agentPreset: 'standard' };
+  const result = await host.backend.run(target, 'work', { requestId: 'request-s4-direct', signal: new AbortController().signal });
+  assert.equal(result.outcome, 'completed');
+  assert.equal(result.text, 'the answer');
+  // The assertion that fails the moment `finishTurn` stops attaching the sample: `resultOf` alone never
+  // carries a `usage` field, so there is no other source for this value.
+  assert.ok(result.usage, 'the backend must return the turn usage on the result itself (direct channel)');
+  // tokens = prompt side (input + cache read + cache write); the cache read is the cached subset.
+  assert.equal(result.usage.tokens, 700 + 200 + 30);
+  assert.equal(result.usage.cachedTokens, 200);
+  assert.equal(result.usage.outputTokens, 70);
+  assert.ok(Number.isFinite(Date.parse(result.usage.sampledAt)), 'the sample is timestamped at the turn end');
+  assert.equal(host.prompts.length, 1, 'exactly one turn ran');
+  // The side channel is written too, under the same request identity — but the direct field is what
+  // makes the sample survive a split module instance, so it must not be the only source.
+  assert.equal(takeHostUsage('request-s4-direct')?.tokens, 700 + 200 + 30,
+    'the slot is still recorded for older executors that only know the side channel');
+});
+
+test('PR-T4 S4: a turn with no provider usage returns no usage field at all, never a fabricated zero', async () => {
+  const host = fakeHost();
+  // Same host, but the committed message carries no usage bucket: the provider reported nothing.
+  host.agent.session.snapshotEvents = () => [{ type: 'assistant/message', data: { turn: 1, step: 1,
+    message: { content: [{ type: 'text', text: 'the answer' }] } } }];
+  const target = { sessionId: 'usage-session', cwd: '/synthetic/usage', agentPreset: 'standard' };
+  const result = await host.backend.run(target, 'work', { requestId: 'request-s4-empty', signal: new AbortController().signal });
+  assert.equal(result.outcome, 'completed');
+  assert.equal('usage' in result, false, 'an unmeasured turn must leave the field absent, not zero');
+  assert.equal(takeHostUsage('request-s4-empty'), undefined, 'and nothing is recorded in the slot either');
 });

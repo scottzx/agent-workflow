@@ -9,8 +9,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    DAG_NODE_LABEL_FONT_PX,
+    DAG_NODE_LABEL_MAX_EM,
+    DAG_NODE_LABEL_WIDTH,
+    DAG_NODE_WIDTH,
     DAG_PADDING,
     ROUTER_HEAVY_THRESHOLD,
+    displayWidthEm,
     buildTraceDagLayout,
     confidenceLabel,
     dagEdgeTone,
@@ -410,4 +415,84 @@ test('PR-T4: a cyclic trace terminates and still places every node', () => {
     assert.equal(layout.nodes.length, 2);
     assert.equal(layout.edges.length, 2);
     assert.ok(layout.layers >= 2, 'the forward hop still created a second column');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T4 S3/S5: the label must FIT the box, and the layout order must not depend on a locale
+//
+// S3 — the defect: `dagLabel` clipped at 22 CODE POINTS. That is only correct for Latin text: 22 CJK
+// ideographs are ~22em wide against a ~13em budget, so a Chinese title ran straight through the box's
+// rounded rect and collided with the next column. Clipping on ESTIMATED WIDTH keeps every script inside.
+//
+// S5 — the defect: every layout sort used `localeCompare`, which is locale- and ICU-version-dependent.
+// The same trace could then order two nodes differently on two machines, so a screenshot of a bug could
+// not be compared with a later one. Code-point comparison makes the layout byte-identical everywhere.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T4 S3: a long CJK title is clipped to the box budget instead of overflowing it', () => {
+    // 22 code points: exactly what the old rule would have kept whole.
+    const cjk = '中文标题测试一二三四五六七八九十甲乙丙丁戊己庚辛壬癸';
+    assert.ok(Array.from(cjk).length > 22, 'the fixture is longer than the old 22-code-point limit');
+    const layout = buildTraceDagLayout(trace([dagNode('job-cjk', { title: cjk })]));
+    const label = layout.nodes[0]!.label;
+    assert.ok(label.endsWith('…'), 'an over-budget title is marked as clipped');
+    assert.ok(label.length < cjk.length, 'something was actually removed');
+    // The real assertion: the ESTIMATED display width fits the box's usable width, in em and in px.
+    const em = displayWidthEm(label);
+    assert.ok(em <= DAG_NODE_LABEL_MAX_EM, `label occupies ${em.toFixed(2)}em, budget is ${DAG_NODE_LABEL_MAX_EM.toFixed(2)}em`);
+    assert.ok(em * DAG_NODE_LABEL_FONT_PX <= DAG_NODE_LABEL_WIDTH,
+        `label occupies ${(em * DAG_NODE_LABEL_FONT_PX).toFixed(1)}px, the box offers ${DAG_NODE_LABEL_WIDTH}px`);
+    // And it is not needlessly short: the budget is really used, so a CJK title still says something.
+    assert.ok(em >= DAG_NODE_LABEL_MAX_EM - 1.1, `label uses only ${em.toFixed(2)}em of a ${DAG_NODE_LABEL_MAX_EM.toFixed(2)}em budget`);
+    // The old rule would have produced 23 characters here — provably wider than the box.
+    assert.ok(displayWidthEm(Array.from(cjk).slice(0, 21).join('') + '…') > DAG_NODE_LABEL_MAX_EM,
+        'the pre-fix 22-code-point clip really does overflow, so this test is falsifiable');
+});
+
+test('PR-T4 S3: an ASCII title keeps its old behaviour, and a short title is never touched', () => {
+    // Half-width text is charged 0.55em, so 22 characters still fit comfortably and stay whole.
+    const ascii = 'deploy the release';
+    assert.equal(buildTraceDagLayout(trace([dagNode('job-a', { title: ascii })])).nodes[0]!.label, ascii);
+    const longAscii = 'a very long ascii title that used to be clipped at twenty-two code points';
+    const clipped = buildTraceDagLayout(trace([dagNode('job-b', { title: longAscii })])).nodes[0]!.label;
+    assert.ok(clipped.endsWith('…'));
+    assert.ok(displayWidthEm(clipped) <= DAG_NODE_LABEL_MAX_EM);
+    // A short CJK title is not clipped at all: 6 ideographs are 6em, well inside the budget.
+    assert.equal(buildTraceDagLayout(trace([dagNode('job-c', { title: '中文标题测试' })])).nodes[0]!.label, '中文标题测试');
+    // No title at all falls back to the job id, and that is clipped on width too.
+    const fallback = buildTraceDagLayout(trace([dagNode('a-very-long-job-identifier-with-no-title-at-all')])).nodes[0]!.label;
+    assert.ok(displayWidthEm(fallback) <= DAG_NODE_LABEL_MAX_EM);
+    // The geometry the budget is derived from is the geometry the layout actually uses.
+    assert.equal(DAG_NODE_LABEL_WIDTH, DAG_NODE_WIDTH - 20);
+});
+
+test('PR-T4 S5: layout order is code-point order, independent of the host locale', () => {
+    // The comparator the layout must use is `a < b ? -1 : a > b ? 1 : 0`. Two independent checks:
+    //   1. it agrees with the raw code-unit comparison, and
+    //   2. it DISAGREES with `localeCompare` on ids a case-insensitive collation reorders — so the
+    //      assertion below really fails if the implementation goes back to `localeCompare`.
+    const ids = ['job-b', 'Job-B', 'job-a', 'Job-A', 'job-C'];
+    const codePoints = [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    // 'J' (0x4A) sorts before 'j' (0x6A), so the two 'Job-*' ids come first; the trailing letter then
+    // decides inside each group.
+    assert.deepEqual(codePoints, ['Job-A', 'Job-B', 'job-C', 'job-a', 'job-b'],
+        'code points put every uppercase initial before every lowercase one');
+    assert.notDeepEqual([...ids].sort((a, b) => a.localeCompare(b)), codePoints,
+        'a locale collation really does order these ids differently, so the check is falsifiable');
+
+    const layout = buildTraceDagLayout(trace(ids.map(id => dagNode(id))));
+    const rowOrder = [...layout.nodes].sort((a, b) => a.row - b.row).map(node => node.jobId);
+    assert.deepEqual(rowOrder, codePoints, 'one layer is ordered by code point, not by locale collation');
+
+    // The layout is a pure function of its input: no locale, no clock, no randomness. Rendering the same
+    // trace twice (and from a shuffled input) must be byte-identical.
+    const build = () => JSON.stringify(buildTraceDagLayout(trace(
+        ids.map(id => dagNode(id)),
+        [dagEdge('e1', 'decompose', 'Job-A', 'job-a'), dagEdge('e2', 'decompose', 'job-b', 'job-C')],
+        [{ key: 'origin:router', scope: 'origin', jobIds: ['job-b', 'Job-B'], startMs: 0, endMs: 10, maxConcurrency: 2 }],
+    )));
+    assert.equal(build(), build(), 'two renders of one trace are byte-identical');
+    assert.equal(buildTraceDagLayout(trace([...ids].reverse().map(id => dagNode(id)))).nodes
+        .sort((a, b) => a.row - b.row).map(node => node.jobId).join(','), codePoints.join(','),
+        'input order must not move a box');
 });

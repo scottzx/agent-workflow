@@ -1280,3 +1280,88 @@ test('PR-T4: a Case only consumes returns from its own Case/trace, and its ancho
     'a foreign notice must never become an edge inside the Case');
   assert.ok(projection.edges.every(edge => edge.traceId === first.jobId));
 });
+
+// -------------------------------------------------------------------------------------------------
+// T8 — PR-T4 M1: `replacesJobRef` is a real causal cause, not just a flag that silences inference
+//
+// The defect this locks down: `planDispatchCausality` counted `input.replacesJobRef !== undefined` as an
+// explicit hit, but `resolveExplicitCausality` never looked at the ref. A cross-tier rework therefore
+// arrived with `traceId` undefined (so it rooted a brand-new trace) and ZERO in-edges — the replaced task
+// and its replacement were two unrelated causal stories, and the rework hop was invisible in the DAG.
+// Every assertion below fails on that implementation.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T4 M1: a replacesJobRef dispatch inherits the replaced task trace and records an explicit reroute hop', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const internals = gateway as any;
+
+  const replaced = await gateway.invoke('execution_submit', submitOf('router', { title: 'trial tier round' })) as any;
+  assert.equal(replaced.error, undefined, replaced.error);
+  await until(() => f.backend.runs.length, count => count >= 1);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'trial done' });
+  const replacedTrace = internals.ledger.getJobSummary(replaced.jobId).traceId;
+  assert.equal(replacedTrace, replaced.jobId, 'the replaced task roots its own trace');
+
+  // The cross-tier rework: a NEW task that exists instead of the finished one.
+  const rework = await gateway.invoke('execution_submit', submitOf('router', { title: 'formal tier round',
+    replacesJobRef: { sourceId: internals.ledger.sourceId, jobId: replaced.jobId } })) as any;
+  assert.equal(rework.error, undefined, rework.error);
+  assert.notEqual(rework.jobId, replaced.jobId);
+
+  // 1) The replacement joins the replaced task's trace instead of rooting a new one.
+  assert.equal(internals.ledger.getJobSummary(rework.jobId).traceId, replaced.jobId,
+    'a replacing task must inherit the trace of the task it replaces');
+
+  // 2) It has a real in-edge: `reroute(explicit)` from the replaced task.
+  const projection = gateway.projectTraceTopology(replaced.jobId);
+  const hops = projection.edges.filter(edge => edge.kind === 'reroute');
+  assert.equal(hops.length, 1, 'exactly one explicit reroute hop is recorded for the replacement');
+  assert.equal(hops[0]!.fromJobId, replaced.jobId);
+  assert.equal(hops[0]!.toJobId, rework.jobId);
+  assert.equal(hops[0]!.confidence, 'explicit', 'a caller-declared replacement is declared, not inferred');
+  assert.equal(hops[0]!.fromSessionId, 'router', 'dispatch-side direction: the submitting session routed it out');
+  assert.equal(hops[0]!.toSessionId, undefined, 'the executor is projected from the attempt, never stored');
+  assert.deepEqual(projection.nodes.map(node => node.jobId).sort(), [replaced.jobId, rework.jobId].sort(),
+    'both rounds project as one trace');
+  await until(() => f.backend.runs.length, count => count >= 2);
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: 'formal done' });
+});
+
+test('PR-T4 M1: caseId + replacesJobRef keeps the Case trace, and an unresolvable ref still falls back to the Case anchor', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const internals = gateway as any;
+
+  const opened = await gateway.invoke('case_open', { originSessionId: 'router', goal: 'cross-tier rework case' }) as any;
+  const first = await gateway.invoke('execution_submit', submitOf('router', { title: 'case round one', caseId: opened.caseId })) as any;
+  assert.equal(first.error, undefined, first.error);
+  assert.equal(internals.ledger.getJobSummary(first.jobId).traceId, first.jobId);
+  await until(() => f.backend.runs.length, count => count >= 1);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'round one done' });
+
+  // A cross-tier rework that ALSO names its Case: both statements must hold at once — the Case owns the
+  // trace, and the replaced task is still the explicit upstream.
+  const second = await gateway.invoke('execution_submit', submitOf('router', { title: 'case round two',
+    caseId: opened.caseId, replacesJobRef: { sourceId: internals.ledger.sourceId, jobId: first.jobId } })) as any;
+  assert.equal(second.error, undefined, second.error);
+  assert.equal(internals.ledger.getJobSummary(second.jobId).traceId, first.jobId,
+    'caseId + replacesJobRef keeps the SAME Case trace (the replaced task is the Case root here)');
+  const hops = gateway.projectTraceTopology(first.jobId).edges.filter(edge => edge.kind === 'reroute');
+  assert.equal(hops.length, 1, 'the replacement is still an explicit hop inside the Case');
+  assert.equal(hops[0]!.fromJobId, first.jobId);
+  assert.equal(hops[0]!.toJobId, second.jobId);
+  assert.ok(gateway.projectTraceTopology(first.jobId).edges.every(edge => edge.traceId === first.jobId),
+    'every edge of the Case stays inside its own trace');
+
+  // 3) An unresolvable `replacesJobRef` names nothing, so it must NOT suppress the Case plan: the Case
+  //    anchor still wins and no edge is fabricated from a task that does not exist. The ledger refuses
+  //    such a dispatch outright, so the guard is asserted on the planner itself.
+  const planned = internals.planDispatchCausality({ originSessionId: 'router', caseId: opened.caseId,
+    replacesJobRef: { sourceId: internals.ledger.sourceId, jobId: 'job-that-does-not-exist' } });
+  assert.equal(planned.traceId, first.jobId, 'an unresolvable replacesJobRef falls back to the Case root trace');
+  assert.deepEqual(planned.edges.filter((edge: any) => edge.fromJobId === 'job-that-does-not-exist'), [],
+    'an unresolvable ref never fabricates an edge');
+  await until(() => f.backend.runs.length, count => count >= 2);
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: 'round two done' });
+});

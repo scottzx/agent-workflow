@@ -340,12 +340,35 @@ export interface TraceDagLayout {
     empty: boolean;
 }
 
+/**
+ * A code-point comparison: `a < b ? -1 : a > b ? 1 : 0`.
+ *
+ * `String.prototype.localeCompare` is the wrong tool for a LAYOUT sort. It is locale- and
+ * ICU-version-dependent, so the same trace could order two nodes differently on two machines (or after a
+ * Node upgrade with a different default collation) and the picture would silently change shape. Every
+ * sort in this module only needs a TOTAL, stable order on ids — not a human-collation order — so the raw
+ * code-point comparison is what makes the layout byte-identical everywhere.
+ */
+function compareCodePoints(a: string, b: string): number {
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** Fixed box metrics. Named constants so the CSS and the layout cannot drift apart silently. */
 export const DAG_NODE_WIDTH = 176;
 export const DAG_NODE_HEIGHT = 62;
 export const DAG_GAP_X = 72;
 export const DAG_GAP_Y = 20;
 export const DAG_PADDING = 26;
+/**
+ * Horizontal room a node's label may use, in CSS pixels: the box width minus the 10px inset on both
+ * sides. The label is drawn at `x + 10` with no wrapping, so anything wider than this overflows the
+ * rounded rect and collides with the next column.
+ */
+export const DAG_NODE_LABEL_WIDTH = DAG_NODE_WIDTH - 20;
+/** The label's font size in `app.css` (`.acp-telemetry-dag-node-label`). Widths are expressed in em. */
+export const DAG_NODE_LABEL_FONT_PX = 12;
+/** Same, expressed in em: the budget a label may occupy at `DAG_NODE_LABEL_FONT_PX`. */
+export const DAG_NODE_LABEL_MAX_EM = DAG_NODE_LABEL_WIDTH / DAG_NODE_LABEL_FONT_PX;
 /** Extra room above the first row for self-loop arcs, which are drawn outside their box. */
 const DAG_LOOP_LIFT = 22;
 const DAG_BAND_PAD = 9;
@@ -388,13 +411,13 @@ const dagEdgePriority = (kind: AcpTopologyEdgeKind): number =>
     DAG_FORWARD_KINDS.has(kind) ? 0 : kind === 'reroute' ? 1 : 2;
 
 function dagDepths(jobIds: readonly string[], edges: readonly { from?: string; to?: string; kind: AcpTopologyEdgeKind; edgeId: string }[]): Map<string, number> {
-    const order = [...jobIds].sort((a, b) => a.localeCompare(b));
+    const order = [...jobIds].sort(compareCodePoints);
     const known = new Set(order);
     const candidates = edges
         .filter(edge => edge.from !== undefined && edge.to !== undefined && edge.from !== edge.to
             && known.has(edge.from) && known.has(edge.to))
         .sort((a, b) => dagEdgePriority(a.kind) - dagEdgePriority(b.kind)
-            || a.from!.localeCompare(b.from!) || a.to!.localeCompare(b.to!) || a.edgeId.localeCompare(b.edgeId));
+            || compareCodePoints(a.from!, b.from!) || compareCodePoints(a.to!, b.to!) || compareCodePoints(a.edgeId, b.edgeId));
 
     // Union-find over the job ids: an edge whose endpoints are already connected would close a cycle.
     const parent = new Map<string, string>(order.map(jobId => [jobId, jobId]));
@@ -416,7 +439,7 @@ function dagDepths(jobIds: readonly string[], edges: readonly { from?: string; t
 
     const out = new Map<string, string[]>(order.map(jobId => [jobId, []]));
     for (const edge of kept) out.get(edge.from)!.push(edge.to);
-    for (const targets of out.values()) targets.sort((a, b) => a.localeCompare(b));
+    for (const targets of out.values()) targets.sort(compareCodePoints);
     const depth = new Map<string, number>(order.map(jobId => [jobId, 0]));
     // Relaxation over an acyclic set always converges; `order.length` passes is a safe, finite bound.
     for (let pass = 0; pass < order.length; pass += 1) {
@@ -432,11 +455,65 @@ function dagDepths(jobIds: readonly string[], edges: readonly { from?: string; t
     return depth;
 }
 
-/** A short display label. The full id stays on the node and is used as the SVG `<title>`. */
+/**
+ * Approximate display width of one code point, in em of the label's font.
+ *
+ * A real measurement needs a DOM and a font, and neither exists in the Node test program that checks this
+ * layout. So the layout uses a deliberately PESSIMISTIC estimate: a CJK / full-width glyph is charged a
+ * full em (its actual advance is ~1em in every UI font), and ASCII / half-width text is charged 0.55em,
+ * which is wider than a proportional UI font renders lowercase but narrower than the widest capitals.
+ * Over-estimating is the safe direction: the label ends up slightly short of the box edge, never past it.
+ */
+function glyphEm(codePoint: number): number {
+    // CJK ideographs, kana, Hangul, full-width forms, CJK punctuation and the wide emoji blocks.
+    const wide = (codePoint >= 0x1100 && codePoint <= 0x115F)   // Hangul Jamo
+        || (codePoint >= 0x2E80 && codePoint <= 0x303E)         // CJK radicals, punctuation
+        || (codePoint >= 0x3041 && codePoint <= 0x33FF)         // kana, CJK compatibility
+        || (codePoint >= 0x3400 && codePoint <= 0x4DBF)         // CJK extension A
+        || (codePoint >= 0x4E00 && codePoint <= 0x9FFF)         // CJK unified ideographs
+        || (codePoint >= 0xA000 && codePoint <= 0xA4CF)         // Yi
+        || (codePoint >= 0xAC00 && codePoint <= 0xD7A3)         // Hangul syllables
+        || (codePoint >= 0xF900 && codePoint <= 0xFAFF)         // CJK compatibility ideographs
+        || (codePoint >= 0xFE30 && codePoint <= 0xFE4F)         // CJK compatibility forms
+        || (codePoint >= 0xFF00 && codePoint <= 0xFF60)         // full-width forms
+        || (codePoint >= 0xFFE0 && codePoint <= 0xFFE6)         // full-width signs
+        || (codePoint >= 0x1F300 && codePoint <= 0x1FAFF)       // emoji
+        || (codePoint >= 0x20000 && codePoint <= 0x3FFFD);      // CJK extension B+
+    return wide ? 1 : 0.55;
+}
+
+/** Total estimated display width of a string, in em. */
+export function displayWidthEm(text: string): number {
+    let total = 0;
+    for (const character of text) total += glyphEm(character.codePointAt(0) ?? 0);
+    return total;
+}
+
+/**
+ * A short display label that FITS the node box. The full id stays on the node and is used as the SVG
+ * `<title>`.
+ *
+ * The previous rule clipped at 22 code points, which is only correct for Latin text: 22 CJK ideographs
+ * are ~22em wide against a ~13em budget, so a Chinese title ran straight through the box's rounded rect
+ * and into the next column. Clipping on ESTIMATED WIDTH instead keeps every script inside the box, and
+ * the ellipsis is charged for too, so the result never overflows even by the ellipsis' own width.
+ */
 function dagLabel(title: string | undefined, jobId: string): string {
     const source = (title ?? '').trim() || jobId;
-    const chars = Array.from(source);
-    return chars.length > 22 ? `${chars.slice(0, 21).join('')}…` : source;
+    if (displayWidthEm(source) <= DAG_NODE_LABEL_MAX_EM) return source;
+    const ellipsis = '…';
+    // Reserve the ellipsis' own advance; a label that is exactly the budget plus "…" still overflows.
+    const budget = DAG_NODE_LABEL_MAX_EM - displayWidthEm(ellipsis);
+    let kept = '';
+    let width = 0;
+    for (const character of source) {
+        const next = glyphEm(character.codePointAt(0) ?? 0);
+        if (width + next > budget) break;
+        kept += character;
+        width += next;
+    }
+    // A single glyph wider than the whole budget (an em-box on a tiny box) still needs a label.
+    return kept ? `${kept}${ellipsis}` : ellipsis;
 }
 
 /**
@@ -454,11 +531,11 @@ export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edg
     // Stable group order first: everything below sorts on it.
     const groups = [...trace.concurrencyGroups]
         .filter(group => group.jobIds.some(jobId => known.has(jobId)))
-        .sort((a, b) => a.key.localeCompare(b.key));
+        .sort((a, b) => compareCodePoints(a.key, b.key));
     const groupRank = new Map<string, number>();
     const groupsOf = new Map<string, string[]>();
     groups.forEach((group, index) => {
-        for (const jobId of [...group.jobIds].sort((a, b) => a.localeCompare(b))) {
+        for (const jobId of [...group.jobIds].sort(compareCodePoints)) {
             if (!known.has(jobId)) continue;
             if (!groupRank.has(jobId)) groupRank.set(jobId, index);
             groupsOf.set(jobId, [...(groupsOf.get(jobId) ?? []), group.key]);
@@ -484,7 +561,7 @@ export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edg
     for (const layer of layerKeys) {
         const rows = [...layers.get(layer)!].sort((a, b) =>
             (groupRank.get(a) ?? Number.MAX_SAFE_INTEGER) - (groupRank.get(b) ?? Number.MAX_SAFE_INTEGER)
-            || a.localeCompare(b));
+            || compareCodePoints(a, b));
         widest = Math.max(widest, rows.length);
         rows.forEach((jobId, row) => {
             const node = byId.get(jobId)!;
@@ -520,7 +597,7 @@ export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edg
         const maxY = Math.max(...members.map(node => node.y + node.height)) + DAG_BAND_PAD;
         // Members are ordered by their PLACED position, not by the order the group listed them: the
         // layout must not depend on how the projection happened to order its ids.
-        const ordered = [...members].sort((a, b) => a.layer - b.layer || a.row - b.row || a.jobId.localeCompare(b.jobId));
+        const ordered = [...members].sort((a, b) => a.layer - b.layer || a.row - b.row || compareCodePoints(a.jobId, b.jobId));
         bands.push({ key: group.key, scope: group.scope, jobIds: ordered.map(node => node.jobId),
             x: minX, y: minY, width: maxX - minX, height: maxY - minY, maxConcurrency: group.maxConcurrency });
     }
@@ -570,7 +647,7 @@ export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edg
     }
 
     // Deterministic draw order: kinds first, then ids, so the same trace always paints identically.
-    edges.sort((a, b) => a.tone.localeCompare(b.tone) || a.edgeId.localeCompare(b.edgeId));
+    edges.sort((a, b) => compareCodePoints(a.tone, b.tone) || compareCodePoints(a.edgeId, b.edgeId));
     // A backward hop curves BELOW the rows; the viewBox has to include those curves and their labels.
     const lowest = edges.reduce((bottom, edge) => edge.backward ? Math.max(bottom, edge.labelY + 10) : bottom, height);
     return { width, height: Math.max(height, lowest), nodes: placed, edges, bands, layers: layerKeys.length, droppedEdges, empty: false };

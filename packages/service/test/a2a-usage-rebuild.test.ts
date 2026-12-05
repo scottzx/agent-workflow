@@ -180,3 +180,79 @@ test('PR-T4: the hand-off slot is shared process-wide through globalThis[Symbol.
     global[key] = registry;
   }
 });
+
+/**
+ * PR-T4 M2: the FIRST metadata build can throw BY ITSELF, and that must not lose the usage sample.
+ *
+ * The defect: `hostUsage` was only assigned from `resultMetadata.usage` — i.e. AFTER
+ * `createA2AResultMetadata` returned. But the builder consumes the hand-off slot before it validates
+ * anything, so a build that throws on its own (here: an artifact manifest outside the admitted job
+ * directory, an `A2AResultValidationError`) leaves the slot empty AND `hostUsage` undefined. The catch
+ * branch then rebuilt the metadata from nothing and published a record with no measurement at all,
+ * even though the backend had returned a complete `result.usage` for a turn that really ran.
+ *
+ * The test uses the DIRECT channel only (no `recordHostUsage`), so the only way usage can survive is the
+ * executor reading `result.usage` before the build. On the pre-M2 executor the assertion fails.
+ */
+test('PR-T4 M2: a first metadata build that throws on its own still keeps the direct result.usage in the rebuild', { timeout: 20_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'a2a-usage-throw-')));
+  const state = await realpath(await mkdtemp(join(tmpdir(), 'a2a-usage-throw-state-')));
+  t.after(async () => { await rm(root, { recursive: true, force: true }); await rm(state, { recursive: true, force: true }); });
+  const jobDirectory = join(root, 'job');
+  const outsideDirectory = join(root, 'elsewhere');
+  const outsideManifest = join(outsideDirectory, 'manifest.json');
+  const requestIds: string[] = [];
+  const backend: A2ABackend = {
+    async prepare(input: A2APrepareInput): Promise<A2ATarget> {
+      const preflight = await runA2APreflight({ cwd: input.cwd!, ...input.preflight });
+      return { sessionId: 'usage-throw-session', cwd: preflight.cwd, preflight };
+    },
+    async run(_target: A2ATarget, _prompt: string, runOptions: { signal: AbortSignal; requestId?: string }): Promise<A2ARunResult> {
+      if (runOptions.requestId) requestIds.push(runOptions.requestId);
+      // No recordHostUsage at all: the sample exists only on the result.
+      return { outcome: 'completed', text: 'turn finished with usage', usage };
+    },
+  };
+  let host: Awaited<ReturnType<typeof createA2AServer>>;
+  const server = createServer((req, res) => {
+    const handler = req.url === '/.well-known/agent-card.json' ? host.cardHandler : host.handler;
+    void handler(req, res).catch(error => res.destroy(error));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  host = await createA2AServer({ backend, capacity: testCapacity(root), stateDirectory: state, publicUrl: origin,
+    token: '{{SECRET_t4m2host}}', defaultCwd: root });
+  t.after(async () => {
+    await host.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  // The admitted job directory exists; the manifest deliberately lives OUTSIDE it, which makes the FIRST
+  // `createA2AResultMetadata` throw an `A2AResultValidationError` — after it consumed the usage slot.
+  await (await import('node:fs/promises')).mkdir(jobDirectory, { recursive: true });
+  await (await import('node:fs/promises')).mkdir(outsideDirectory, { recursive: true });
+  await (await import('node:fs/promises')).writeFile(outsideManifest, JSON.stringify({ artifacts: [] }));
+  const client = await new ClientFactory().createFromUrl(origin);
+  const auth = { serviceParameters: { Authorization: 'Bearer {{SECRET_t4m2host}}' } };
+  const sent = await client.sendMessage(SendMessageRequest.fromJSON({
+    message: { messageId: 'msg-t4-m2', role: 'ROLE_USER', parts: [{ text: 'run the turn' }] },
+    metadata: { '1agents': { preflight: { jobDirectory },
+      resultContract: { jobId: 'usage-throw', artifactManifestPath: outsideManifest } } },
+    configuration: { returnImmediately: false },
+  }), auth);
+  assert.ok('id' in sent);
+  const task = await client.getTask(GetTaskRequest.fromJSON({ id: sent.id }), auth);
+  const metadata = (task.metadata?.['1agents'] as { result: A2AResultMetadata } | undefined)?.result;
+  assert.ok(metadata, 'the task publishes system metadata');
+  // The turn completed but the FIRST build refused the manifest, so the catch branch rebuilt the record.
+  assert.equal(metadata.outcome, 'failed', 'a rejected manifest is reported as a failed round');
+  assert.equal(metadata.validation.code, 'artifact-outside-job-directory',
+    'the rebuild must name the validation failure the first build raised');
+  // M2: the rebuild must still carry the sample the backend returned on the result.
+  assert.ok(metadata.usage, 'a build that throws on its own must not drop the direct result.usage');
+  assert.deepEqual(metadata.usage, usage, 'every host-reported field survives the rebuild verbatim');
+  assert.equal(requestIds.length, 1, 'exactly one turn ran');
+  assert.equal(takeHostUsage(requestIds[0]!), undefined, 'and nothing was left behind in the side channel');
+});
