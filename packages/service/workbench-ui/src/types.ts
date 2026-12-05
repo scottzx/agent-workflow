@@ -1000,3 +1000,203 @@ export interface AcpWorkflowDetail {
     workflow: AcpWorkflowRecord;
     relatedJobs: AcpWorkflowRelatedJob[];
 }
+
+// -------------------------------------------------------------------------------------------------
+// PR-T3 read-only telemetry (the /workbench/telemetry/* routes)
+//
+// These mirror `TraceSummary` / `TraceTopologyProjection` / `SessionSpectrum` from
+// `src/execution/topology-telemetry.ts`. The page never recomputes a number: it renders what the
+// gateway projected. Every optional field means "the host did not report it" — never zero.
+// -------------------------------------------------------------------------------------------------
+
+export type AcpTraceShape = 'single_hop' | 'sequential' | 'parallel_fanout' | 'rework_loop' | 'hybrid_dag';
+export type AcpTopologyEdgeKind = 'decompose' | 'return_to_router' | 'reroute' | 'handoff' | 'cross_session_msg' | 'review_of';
+export type AcpTopologyConfidence = 'explicit' | 'inferred';
+
+/** One row of `GET /workbench/telemetry/traces`. */
+export interface AcpTraceSummary {
+    traceId: string;
+    startedAt?: string;
+    endedAt?: string;
+    traceWallMs?: number;
+    jobs: number;
+    attempts: number;
+    maxConcurrency: number;
+    shape: AcpTraceShape;
+    /** Child execution ms per wall-clock ms. */
+    parallelSpeedup?: number;
+    /** Child spend per wall-clock ms, in USD/ms. */
+    costSpeedup?: number;
+    totalTokens: number;
+    totalCostUsd?: number;
+    sessions: number;
+    openAttempts: number;
+    lastEdgeAt?: string;
+}
+
+export interface AcpTraceList {
+    traces: AcpTraceSummary[];
+    /** How many traces the gateway knows about, including the ones beyond `limit`. */
+    total: number;
+    limit: number;
+}
+
+/** The six-segment clock of one attempt, in ms. Absent means "no anchor", never zero. */
+export interface AcpAttemptDurations {
+    queueMs?: number;
+    executionMs?: number;
+    humanWaitMs: number;
+    noticeDeliveryMs?: number;
+    noticeAckMs?: number;
+    totalMs?: number;
+}
+
+export interface AcpAttemptTiming {
+    preparedAt: string;
+    dispatchedAt?: string;
+    workingStartedAt?: string;
+    terminalAt?: string;
+    noticeDeliveredAt?: string;
+    noticeAckedAt?: string;
+    humanWaitMs?: number;
+}
+
+/** Authoritative host usage for one round (PR-T2). Absent when the host measured nothing. */
+export interface AcpAttemptMetrics {
+    tokens?: number;
+    cachedTokens?: number;
+    outputTokens?: number;
+    costUsd?: number;
+    maxConcurrency?: number;
+    sampledAt?: string;
+}
+
+export interface AcpTraceAttemptNode {
+    attemptId: string;
+    executionStatus: string;
+    submissionStatus: string;
+    sessionId?: string;
+    previousAttemptId?: string;
+    timing?: AcpAttemptTiming;
+    durations: AcpAttemptDurations;
+    metrics?: AcpAttemptMetrics;
+}
+
+export interface AcpTraceJobNode {
+    jobId: string;
+    traceId: string;
+    originSessionId: string;
+    executionStatus: string;
+    targetId: string;
+    title?: string;
+    parentJobId?: string;
+    createdAt?: string;
+    updatedAt: string;
+    attempts: AcpTraceAttemptNode[];
+}
+
+export interface AcpTopologyEdge {
+    edgeId: string;
+    traceId: string;
+    kind: AcpTopologyEdgeKind;
+    confidence: AcpTopologyConfidence;
+    fromSessionId?: string;
+    fromJobId?: string;
+    fromAttemptId?: string;
+    toSessionId?: string;
+    toJobId?: string;
+    toAttemptId?: string;
+    noticeId?: string;
+    messageId?: string;
+    handoffId?: string;
+    latencyMs?: number;
+    recordedAt: string;
+}
+
+export interface AcpConcurrencyGroup {
+    key: string;
+    scope: 'origin' | 'parent';
+    jobIds: string[];
+    startMs: number;
+    endMs: number;
+    maxConcurrency: number;
+}
+
+export interface AcpTraceTimingSummary {
+    jobs: number;
+    attempts: number;
+    earliestPreparedAt?: string;
+    latestTerminalAt?: string;
+    traceWallMs?: number;
+    queueMs: number;
+    executionMs: number;
+    humanWaitMs: number;
+    noticeDeliveryMs: number;
+    noticeAckMs: number;
+    openAttempts: number;
+}
+
+export interface AcpSessionRoleProfile {
+    sessionId: string;
+    executedAttempts: number;
+    executedMs: number;
+    executedTokens: number;
+    executedCostUsd?: number;
+    routedOutCount: number;
+    delegatedMs: number;
+    delegatedCostUsd?: number;
+    routerRatio: number;
+}
+
+/** `GET /workbench/telemetry/traces/:traceId` — the same projection the in-process API returns. */
+export interface AcpTraceTopology {
+    traceId: string;
+    nodes: AcpTraceJobNode[];
+    edges: AcpTopologyEdge[];
+    concurrencyGroups: AcpConcurrencyGroup[];
+    maxConcurrency: number;
+    shape: AcpTraceShape;
+    parallelSpeedup?: number;
+    costSpeedup?: number;
+    totalCostUsd?: number;
+    totalTokens: number;
+    timingSummary: AcpTraceTimingSummary;
+    sessionProfiles: AcpSessionRoleProfile[];
+}
+
+/** One session in the cross-trace spectrum. */
+export interface AcpSessionSpectrumEntry {
+    sessionId: string;
+    traces: number;
+    executedAttempts: number;
+    executedMs: number;
+    executedTokens: number;
+    executedCostUsd?: number;
+    routedOutCount: number;
+    delegatedMs: number;
+    delegatedCostUsd?: number;
+    routerRatio: number;
+    lastSeenAt?: string;
+}
+
+export interface AcpSessionSpectrumTotals {
+    sessions: number;
+    executedAttempts: number;
+    executedMs: number;
+    executedTokens: number;
+    executedCostUsd?: number;
+    routedOutCount: number;
+    delegatedMs: number;
+    delegatedCostUsd?: number;
+    routerRatio: number;
+}
+
+/** `GET /workbench/telemetry/sessions`. */
+export interface AcpSessionSpectrum {
+    sessions: AcpSessionSpectrumEntry[];
+    totals: AcpSessionSpectrumTotals;
+    traces: number;
+    traceIds: string[];
+    limit: number;
+    availableTraces: number;
+}

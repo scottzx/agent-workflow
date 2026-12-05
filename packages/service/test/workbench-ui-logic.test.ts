@@ -148,7 +148,8 @@ function workflowRecord(overrides: Partial<WorkflowRecord> & { workflowId: strin
 
 test('workflows is a top-level module with its own hash, including a deep link to one workflow', () => {
     assert.ok(modules.includes('workflows'));
-    assert.deepEqual([...modules], ['approvals', 'cases', 'tasks', 'workflows', 'agents']);
+    // PR-T3 adds `telemetry` as a sibling top-level module; the order is the tab order.
+    assert.deepEqual([...modules], ['approvals', 'cases', 'tasks', 'workflows', 'agents', 'telemetry']);
     assert.equal(moduleFromHash('#acp/workflows'), 'workflows');
     assert.equal(moduleFromHash('#acp/workflows/pr-delivery'), 'workflows');
     // The workflow tab is a sibling of the others, not a detail of the task list.

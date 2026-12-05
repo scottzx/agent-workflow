@@ -486,16 +486,20 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-workbench:not(.is-full-detail) > * { flex-shrink: 0; }
 .acp-workbench:not(.is-full-detail) > .acp-approvals,
 .acp-workbench:not(.is-full-detail) > .acp-agent-module,
-.acp-workbench:not(.is-full-detail) > .acp-workflow-module { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.acp-workbench:not(.is-full-detail) > .acp-workflow-module,
+.acp-workbench:not(.is-full-detail) > .acp-telemetry-module { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .acp-workbench:not(.is-full-detail) > .acp-approvals > *,
 .acp-workbench:not(.is-full-detail) > .acp-agent-module > *,
-.acp-workbench:not(.is-full-detail) > .acp-workflow-module > * { flex-shrink: 0; }
+.acp-workbench:not(.is-full-detail) > .acp-workflow-module > *,
+.acp-workbench:not(.is-full-detail) > .acp-telemetry-module > * { flex-shrink: 0; }
 .acp-workbench:not(.is-full-detail) .acp-workbench-body,
 .acp-workbench:not(.is-full-detail) .acp-approvals-split,
 .acp-workbench:not(.is-full-detail) .acp-agent-layout,
-.acp-workbench:not(.is-full-detail) .acp-workflow-layout { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-layout,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-layout { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
 .acp-workbench:not(.is-full-detail) .acp-agent-layout,
-.acp-workbench:not(.is-full-detail) .acp-workflow-layout { margin-top: 0; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-layout,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-layout { margin-top: 0; }
 .acp-workbench:not(.is-full-detail) .acp-workbench-table,
 .acp-workbench:not(.is-full-detail) .acp-detail,
 .acp-workbench:not(.is-full-detail) .acp-approval-queue,
@@ -503,12 +507,17 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-workbench:not(.is-full-detail) .acp-agent-list,
 .acp-workbench:not(.is-full-detail) .acp-agent-detail,
 .acp-workbench:not(.is-full-detail) .acp-workflow-list,
-.acp-workbench:not(.is-full-detail) .acp-workflow-detail { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-detail,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-list,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-spectrum { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
 .acp-workbench:not(.is-full-detail) .acp-agent-detail,
-.acp-workbench:not(.is-full-detail) .acp-workflow-detail { grid-column: 2; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-detail,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane { grid-column: 2; }
 .acp-workbench:not(.is-full-detail) .acp-approval-queue,
 .acp-workbench:not(.is-full-detail) .acp-agent-list,
-.acp-workbench:not(.is-full-detail) .acp-workflow-list { overflow-x: hidden; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-list,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-list { overflow-x: hidden; }
 /* Agent markdown sits on the section's text edge. The file-preview CSS is appended after this file, so the
    doubled class is what wins over its .fp-md padding and margins rather than source order. */
 .fp-md.acp-md { padding: 0; }
@@ -1120,28 +1129,38 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-agent-layout.is-showing-detail .acp-agent-list { display: none; }
   .acp-workflow-layout:not(.is-showing-detail) .acp-workflow-detail { display: none; }
   .acp-workflow-layout.is-showing-detail .acp-workflow-list { display: none; }
+  .acp-telemetry-layout:not(.is-showing-detail) .acp-telemetry-detail-pane { display: none; }
+  .acp-telemetry-layout.is-showing-detail .acp-telemetry-list { display: none; }
   .acp-sticky-actions { bottom: calc(64px + env(safe-area-inset-bottom)); }
   .acp-workbench:not(.is-full-detail) { height: auto; display: block; overflow: visible; }
   .acp-workbench:not(.is-full-detail) > .acp-approvals,
   .acp-workbench:not(.is-full-detail) > .acp-agent-module,
-  .acp-workbench:not(.is-full-detail) > .acp-workflow-module { display: block; flex: none; }
+  .acp-workbench:not(.is-full-detail) > .acp-workflow-module,
+  .acp-workbench:not(.is-full-detail) > .acp-telemetry-module { display: block; flex: none; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-body,
   .acp-workbench:not(.is-full-detail) .acp-approvals-split,
   .acp-workbench:not(.is-full-detail) .acp-agent-layout,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-layout { flex: none; grid-template-rows: auto; align-items: start; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-layout,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-layout { flex: none; grid-template-rows: auto; align-items: start; }
   .acp-workbench:not(.is-full-detail) .acp-agent-layout,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-layout { margin-top: 12px; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-layout,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-layout { margin-top: 12px; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-table,
   .acp-workbench:not(.is-full-detail) .acp-detail,
   .acp-workbench:not(.is-full-detail) .acp-approval-detail,
   .acp-workbench:not(.is-full-detail) .acp-agent-detail,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-detail { overflow-y: visible; overscroll-behavior: auto; max-height: none; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-detail,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-list,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-spectrum { overflow-y: visible; overscroll-behavior: auto; max-height: none; }
   .acp-workbench:not(.is-full-detail) .acp-agent-detail,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-detail { grid-column: auto; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-detail,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane { grid-column: auto; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-table { overflow-x: visible; }
   .acp-workbench:not(.is-full-detail) .acp-approval-queue,
   .acp-workbench:not(.is-full-detail) .acp-agent-list,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-list { overflow: hidden; overscroll-behavior: auto; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-list,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-list { overflow: hidden; overscroll-behavior: auto; }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -1269,4 +1288,129 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-workflow-detail { padding: 8px 12px 16px; }
   .acp-workflow-job { grid-template-columns: minmax(0, 1fr); }
   .acp-workflow-job > * { overflow-wrap: anywhere; }
+}
+
+/* ---- PR-T3 telemetry: read-only topology and role spectrum. Same surfaces as workflows, one extra bar primitive. ---- */
+.acp-telemetry-module { display: grid; gap: 0; align-content: start; }
+.acp-telemetry-layout { display: grid; grid-template-columns: minmax(260px, 360px) minmax(0, 1fr); gap: 16px; margin-top: 12px; }
+.acp-telemetry-list {
+  display: grid;
+  gap: 0;
+  align-content: start;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+}
+.acp-telemetry-shape-filter { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--divider); }
+.acp-telemetry-shape-filter button {
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.acp-telemetry-shape-filter button[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+.acp-telemetry-shape-filter button span { margin-left: 5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.acp-telemetry-trace {
+  display: grid;
+  gap: 4px;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--divider);
+  background: none;
+  color: var(--text-main);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.acp-telemetry-trace:last-child { border-bottom: 0; }
+.acp-telemetry-trace:hover { background: var(--bg-panel); }
+.acp-telemetry-trace.is-selected { background: var(--accent-bg); }
+.acp-telemetry-trace-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.acp-telemetry-trace-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.acp-telemetry-trace-meta { color: var(--text-muted); font-size: 11.5px; }
+.acp-telemetry-trace-facts { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--text-secondary); font-size: 11.5px; }
+.acp-telemetry-shape { flex: 0 0 auto; padding: 0 7px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 11px; white-space: nowrap; }
+.acp-telemetry-shape.is-parallel_fanout { background: var(--accent-bg); color: var(--accent); }
+.acp-telemetry-shape.is-rework_loop { background: var(--warning-bg); color: var(--warning); }
+.acp-telemetry-shape.is-hybrid_dag { background: var(--success-bg); color: var(--success); }
+.acp-telemetry-open { color: var(--accent); font-size: 11px; white-space: nowrap; }
+.acp-telemetry-detail-pane { min-width: 0; }
+.acp-telemetry-detail, .acp-telemetry-spectrum { display: grid; gap: 14px; align-content: start; min-width: 0; }
+.acp-telemetry-detail-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.acp-telemetry-detail-head h3 { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.acp-telemetry-metrics, .acp-telemetry-node-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px 16px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.acp-telemetry-node-facts { padding: 8px 0 0; border: 0; border-radius: 0; background: none; }
+.acp-telemetry-metric { display: grid; gap: 1px; min-width: 0; }
+.acp-telemetry-metric dt { color: var(--text-muted); font-size: 11px; }
+.acp-telemetry-metric dd { margin: 0; font-size: 12.5px; color: var(--text-main); overflow-wrap: anywhere; }
+.acp-telemetry-bar { display: flex; height: 8px; overflow: hidden; border-radius: 999px; background: var(--bg-panel); }
+.acp-telemetry-bar-seg { min-width: 1px; }
+.acp-telemetry-bar-seg.is-queue { background: var(--text-muted); }
+.acp-telemetry-bar-seg.is-execution { background: var(--accent); }
+.acp-telemetry-bar-seg.is-humanWait { background: var(--warning); }
+.acp-telemetry-bar-seg.is-noticeDelivery { background: var(--success); }
+.acp-telemetry-bar-seg.is-noticeAck { background: color-mix(in srgb, var(--success) 55%, var(--bg-panel)); }
+.acp-telemetry-segments { display: grid; gap: 2px; margin: 6px 0 0; padding: 0; list-style: none; }
+.acp-telemetry-segments li { display: flex; justify-content: space-between; gap: 12px; color: var(--text-secondary); font-size: 11.5px; }
+.acp-telemetry-segments li.is-absent { color: var(--text-muted); }
+.acp-telemetry-split { display: flex; height: 7px; overflow: hidden; border-radius: 999px; background: var(--bg-panel); }
+.acp-telemetry-split .is-self { background: var(--accent); }
+.acp-telemetry-split .is-routed { background: var(--warning); }
+.acp-telemetry-split-legend { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; color: var(--text-muted); font-size: 11px; }
+.acp-telemetry-split-legend .is-self { color: var(--accent); }
+.acp-telemetry-split-legend .is-routed { color: var(--warning); }
+.acp-telemetry-node-list, .acp-telemetry-sessions, .acp-telemetry-edges, .acp-telemetry-groups ul { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.acp-telemetry-node, .acp-telemetry-session, .acp-telemetry-edge, .acp-telemetry-groups li {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.acp-telemetry-node > header, .acp-telemetry-session > header, .acp-telemetry-attempt > header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.acp-telemetry-node > header strong, .acp-telemetry-session > header strong { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.acp-telemetry-attempts { display: grid; gap: 10px; margin: 0; padding: 0 0 0 12px; list-style: none; border-left: 1px solid var(--divider); }
+.acp-telemetry-attempt { display: grid; gap: 6px; min-width: 0; }
+.acp-telemetry-attempt code, .acp-telemetry-edge code { color: var(--text-secondary); font-family: var(--font-mono); font-size: 11.5px; overflow-wrap: anywhere; }
+.acp-telemetry-edge { grid-template-columns: max-content max-content minmax(0, 1fr) max-content max-content; align-items: baseline; gap: 4px 10px; }
+.acp-telemetry-edge.is-inferred { border-style: dashed; }
+.acp-telemetry-edge-kind { font-size: 12.5px; color: var(--text-main); font-weight: 500; white-space: nowrap; }
+.acp-telemetry-edge-confidence { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.acp-telemetry-edge-ends { display: flex; align-items: baseline; gap: 6px; min-width: 0; color: var(--text-muted); }
+.acp-telemetry-edge-latency { color: var(--text-secondary); font-size: 11.5px; white-space: nowrap; }
+.acp-telemetry-groups li { grid-template-columns: max-content minmax(0, 1fr) max-content; align-items: baseline; gap: 10px; }
+.acp-telemetry-groups code { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.acp-telemetry-ratio { margin-left: auto; padding: 0 8px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.acp-telemetry-ratio.is-heavy { background: var(--warning-bg); color: var(--warning); }
+.acp-telemetry-ratio.is-pure { background: var(--accent-bg); color: var(--accent); }
+.acp-telemetry-session.is-heavy { border-color: color-mix(in srgb, var(--warning) 40%, var(--border-color)); }
+.acp-telemetry-session.is-pure { border-color: color-mix(in srgb, var(--accent) 40%, var(--border-color)); }
+.acp-telemetry-nodes h4, .acp-telemetry-edges-section h4, .acp-telemetry-sessions-section h4, .acp-telemetry-groups h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text-main); }
+
+@media (max-width: 768px) {
+  .acp-telemetry-layout { grid-template-columns: minmax(0, 1fr); }
+  .acp-telemetry-edge { grid-template-columns: minmax(0, 1fr); }
+  .acp-telemetry-groups li { grid-template-columns: minmax(0, 1fr); }
 }

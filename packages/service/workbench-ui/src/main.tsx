@@ -34,15 +34,18 @@ const loadApprovals = () => import('./ApprovalsModule');
 const loadCases = () => import('./CaseModule');
 const loadWorkflows = () => import('./WorkflowsModule');
 const loadAgents = () => import('./AgentModule');
+const loadTelemetry = () => import('./TelemetryModule');
 const loadTaskDetail = () => import('./TaskDetail');
 
-function TabIcon({ name }: { name: 'approvals' | 'cases' | 'tasks' | 'workflows' | 'agents' }) {
+function TabIcon({ name }: { name: 'approvals' | 'cases' | 'tasks' | 'workflows' | 'agents' | 'telemetry' }) {
     const paths = {
         approvals: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
         cases: 'M3 7h5l2 2h11v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
         tasks: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01',
         workflows: 'M5 5h5v5H5zM14 14h5v5h-5zM10 7.5h2a2 2 0 0 1 2 2v4.5',
         agents: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8',
+        // A fan-out: one origin on the left, two children on the right, joined by two hops.
+        telemetry: 'M4 12h4M8 12l6-5M8 12l6 5M14 7h6M14 17h6M14 7h.01M14 17h.01',
     };
     return (
         <svg class="acp-tab-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -238,6 +241,15 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                             <TabIcon name="agents" />
                             <span>{text('智能体', 'Agents')}</span>
                         </button>
+                        <button
+                            type="button"
+                            aria-pressed={module === 'telemetry'}
+                            {...preloadProps('module:telemetry', loadTelemetry)}
+                            onClick={() => openModule('telemetry')}
+                        >
+                            <TabIcon name="telemetry" />
+                            <span>{text('遥测', 'Telemetry')}</span>
+                        </button>
                     </nav>
                 </div>
                 <div class="acp-header-actions">
@@ -312,6 +324,10 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                             }}
                         />
                     )}
+                </LazyView>
+            ) : module === 'telemetry' ? (
+                <LazyView cacheKey="module:telemetry" load={loadTelemetry} lines={8}>
+                    {mod => <mod.TelemetryModule refreshKey={refreshKey} />}
                 </LazyView>
             ) : module === 'cases' ? (
                 <LazyView cacheKey="module:cases" load={loadCases} lines={8}>

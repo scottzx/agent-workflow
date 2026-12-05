@@ -1,0 +1,507 @@
+/**
+ * Read-only topology and role-spectrum panel (PR-T3).
+ *
+ * The gateway projects every number here; this module renders them. It has no form that writes, no
+ * mutation call and no local re-derivation of a metric — the only client it touches is
+ * `acpTelemetryService`, whose three methods are all GETs.
+ */
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { acpTelemetryService } from './api';
+import {
+    confidenceLabel,
+    edgeKindLabel,
+    filterTraces,
+    formatCostSpeedup,
+    formatMs,
+    formatRatio,
+    formatTokens,
+    formatUsd,
+    routerRatioLabel,
+    routerSplit,
+    routerTone,
+    sessionSplit,
+    shapeCounts,
+    shapeLabel,
+    spectrumEntryKind,
+    timingSegmentLabel,
+    timingSegments,
+    timingShares,
+} from './telemetry-model';
+import type {
+    AcpSessionRoleProfile,
+    AcpSessionSpectrum,
+    AcpTraceList,
+    AcpTraceShape,
+    AcpTraceSummary,
+    AcpTraceTopology,
+} from './types';
+import { date, EmptyState, ErrorState, language, Status, text } from './ui';
+
+const SHAPES: AcpTraceShape[] = ['single_hop', 'sequential', 'parallel_fanout', 'rework_loop', 'hybrid_dag'];
+const SHAPE_FILTERS: Array<AcpTraceShape | 'all'> = ['all', ...SHAPES];
+
+/** One failed read, as the sentence the panel shows. Never a stack trace. */
+const failureText = (reason: unknown): string => (reason instanceof Error ? reason.message : String(reason));
+
+/** One labelled number. `undefined` renders as an em dash — the "not measured" mark, never a zero. */
+function Metric({ label, value, hint }: { label: string; value: string; hint?: string }) {
+    return (
+        <div class="acp-telemetry-metric" title={hint}>
+            <dt>{label}</dt>
+            <dd class="acp-nums">{value}</dd>
+        </div>
+    );
+}
+
+/** The proportional bar of the measured timing segments. Unmeasured segments are simply absent. */
+function TimingBar({ segments }: { segments: ReturnType<typeof timingSegments> }) {
+    const shares = timingShares(segments);
+    const measured = segments.filter(segment => segment.ms !== undefined);
+    if (measured.length === 0) {
+        return <p class="acp-muted">{text('这一轮还没有可测量的时间锚点。', 'This round has no measurable time anchor yet.')}</p>;
+    }
+    return (
+        <>
+            <div class="acp-telemetry-bar" role="img" aria-label={text('耗时构成', 'Timing breakdown')}>
+                {shares
+                    .filter((share, index) => segments[index]!.ms !== undefined && share.share > 0)
+                    .map(share => (
+                        <span
+                            key={share.key}
+                            class={`acp-telemetry-bar-seg is-${share.key}`}
+                            style={{ flexGrow: share.share }}
+                            title={`${timingSegmentLabel(share.key, language)} · ${formatMs(segments.find(segment => segment.key === share.key)!.ms, language)}`}
+                        />
+                    ))}
+            </div>
+            <ul class="acp-telemetry-segments">
+                {segments.map(segment => (
+                    <li key={segment.key} class={segment.ms === undefined ? 'is-absent' : undefined}>
+                        <span>{timingSegmentLabel(segment.key, language)}</span>
+                        <span class="acp-nums">{formatMs(segment.ms, language)}</span>
+                    </li>
+                ))}
+            </ul>
+        </>
+    );
+}
+
+/** Self-work vs routed-out share of one session, as a two-tone bar plus its numbers. */
+function RouterSplitBar({ profile }: { profile: Pick<AcpSessionRoleProfile, 'executedMs' | 'delegatedMs' | 'executedAttempts' | 'routedOutCount' | 'routerRatio'> }) {
+    const split = sessionSplit(profile);
+    const { routerRatio, selfShare } = routerSplit(profile);
+    return (
+        <>
+            <div class="acp-telemetry-split" role="img" aria-label={text('自干与路由占比', 'Own work vs routed out')}>
+                <span class="is-self" style={{ flexGrow: selfShare }} title={`${text('自干', 'Own work')} ${formatMs(split.executedMs, language)}`} />
+                <span class="is-routed" style={{ flexGrow: routerRatio }} title={`${text('路由出去', 'Routed out')} ${formatMs(split.delegatedMs, language)}`} />
+            </div>
+            <small class="acp-telemetry-split-legend">
+                <span class="is-self">{text('自干', 'Own work')} {formatMs(split.executedMs, language)} · {split.executedAttempts} {text('次', 'rounds')}</span>
+                <span class="is-routed">{text('路由出去', 'Routed out')} {formatMs(split.delegatedMs, language)} · {split.routedOutCount} {text('次', 'hops')}</span>
+            </small>
+        </>
+    );
+}
+
+function TraceRow({ trace, selected, onOpen }: { trace: AcpTraceSummary; selected: boolean; onOpen: () => void }) {
+    return (
+        <button type="button" class={`acp-telemetry-trace${selected ? ' is-selected' : ''}`} onClick={onOpen}>
+            <span class="acp-telemetry-trace-head">
+                <strong title={trace.traceId}>{trace.traceId.length > 28 ? `${trace.traceId.slice(0, 26)}…` : trace.traceId}</strong>
+                <span class={`acp-telemetry-shape is-${trace.shape}`}>{shapeLabel(trace.shape, language)}</span>
+                {trace.openAttempts > 0 && <span class="acp-telemetry-open">{text(`${trace.openAttempts} 轮进行中`, `${trace.openAttempts} open`)}</span>}
+            </span>
+            <span class="acp-telemetry-trace-meta acp-nums">
+                {date(trace.startedAt)} → {date(trace.endedAt)}
+            </span>
+            <span class="acp-telemetry-trace-facts acp-nums">
+                <span>{text('任务', 'Jobs')} {trace.jobs}</span>
+                <span>{text('轮次', 'Rounds')} {trace.attempts}</span>
+                <span>{text('并发', 'Concurrency')} {trace.maxConcurrency}</span>
+                <span>{text('会话', 'Sessions')} {trace.sessions}</span>
+            </span>
+            <span class="acp-telemetry-trace-facts acp-nums">
+                <span>{text('并行加速', 'Speedup')} {formatRatio(trace.parallelSpeedup)}</span>
+                <span title={text('每个实际耗时毫秒花掉的钱（USD/ms）', 'Money per elapsed millisecond (USD/ms)')}>
+                    {text('成本密度', 'Cost density')} {formatCostSpeedup(trace.costSpeedup)}
+                </span>
+                <span>{text('token', 'Tokens')} {formatTokens(trace.totalTokens)}</span>
+                <span>{text('成本', 'Cost')} {formatUsd(trace.totalCostUsd)}</span>
+            </span>
+        </button>
+    );
+}
+
+/** One job node: its attempts, their clock, their authoritative usage. */
+function JobNode({ job }: { job: AcpTraceTopology['nodes'][number] }) {
+    return (
+        <li class="acp-telemetry-node">
+            <header>
+                <strong>{job.title || job.jobId}</strong>
+                <Status value={job.executionStatus} />
+                {job.parentJobId && <small class="acp-muted">{text('父任务', 'Parent')} {job.parentJobId}</small>}
+            </header>
+            <dl class="acp-telemetry-node-facts">
+                <Metric label="jobId" value={job.jobId} />
+                <Metric label={text('发起会话', 'Origin session')} value={job.originSessionId} />
+                <Metric label={text('更新', 'Updated')} value={date(job.updatedAt)} />
+            </dl>
+            <ol class="acp-telemetry-attempts">
+                {job.attempts.map(attempt => (
+                    <li key={attempt.attemptId} class="acp-telemetry-attempt">
+                        <header>
+                            <code>{attempt.attemptId}</code>
+                            <Status value={attempt.executionStatus} />
+                            {attempt.previousAttemptId && <small class="acp-muted">{text('上一轮', 'Previous')} {attempt.previousAttemptId}</small>}
+                        </header>
+                        <TimingBar segments={timingSegments(attempt.durations)} />
+                        <dl class="acp-telemetry-node-facts">
+                            <Metric label={text('执行会话', 'Executor session')} value={attempt.sessionId ?? '—'} />
+                            <Metric label={text('prompt token', 'Prompt tokens')} value={formatTokens(attempt.metrics?.tokens)} />
+                            <Metric label={text('输出 token', 'Output tokens')} value={formatTokens(attempt.metrics?.outputTokens)} />
+                            <Metric label={text('成本', 'Cost')} value={formatUsd(attempt.metrics?.costUsd)} />
+                        </dl>
+                    </li>
+                ))}
+                {job.attempts.length === 0 && <li class="acp-muted">{text('这个任务还没有执行轮次。', 'This job has no execution round yet.')}</li>}
+            </ol>
+        </li>
+    );
+}
+
+function EdgeList({ edges }: { edges: AcpTraceTopology['edges'] }) {
+    if (edges.length === 0) {
+        return <p class="acp-muted">{text('这条因果链还没有记录任何拓扑边。', 'This trace has no recorded topology edge yet.')}</p>;
+    }
+    return (
+        <ul class="acp-telemetry-edges">
+            {edges.map(edge => (
+                <li key={edge.edgeId} class={`acp-telemetry-edge is-${edge.confidence}`}>
+                    <span class="acp-telemetry-edge-kind">{edgeKindLabel(edge.kind, language)}</span>
+                    <span class="acp-telemetry-edge-confidence">{confidenceLabel(edge.confidence, language)}</span>
+                    <span class="acp-telemetry-edge-ends">
+                        <code title={edge.fromSessionId ?? edge.fromJobId ?? edge.fromAttemptId ?? '—'}>
+                            {edge.fromSessionId ?? edge.fromJobId ?? edge.fromAttemptId ?? '—'}
+                        </code>
+                        <span aria-hidden="true">→</span>
+                        <code title={edge.toSessionId ?? edge.toJobId ?? edge.toAttemptId ?? '—'}>
+                            {edge.toSessionId ?? edge.toJobId ?? edge.toAttemptId ?? '—'}
+                        </code>
+                    </span>
+                    <span class="acp-telemetry-edge-latency acp-nums">
+                        {edge.latencyMs === undefined ? '—' : formatMs(edge.latencyMs, language)}
+                    </span>
+                    <time class="acp-muted acp-nums">{date(edge.recordedAt)}</time>
+                </li>
+            ))}
+        </ul>
+    );
+}
+
+/** The per-trace session spectrum: the same `sessionProfiles` the cross-trace panel folds. */
+function TraceSessions({ profiles }: { profiles: AcpSessionRoleProfile[] }) {
+    if (profiles.length === 0) return <p class="acp-muted">{text('这条因果链没有会话。', 'This trace has no session.')}</p>;
+    return (
+        <ul class="acp-telemetry-sessions">
+            {profiles.map(profile => (
+                <li key={profile.sessionId} class={`acp-telemetry-session is-${routerTone(profile.routerRatio)}`}>
+                    <header>
+                        <strong title={profile.sessionId}>{profile.sessionId}</strong>
+                        <span class={`acp-telemetry-ratio is-${routerTone(profile.routerRatio)}`} title={routerRatioLabel(profile.routerRatio, language)}>
+                            {text('路由占比', 'Router share')} {formatRatio(profile.routerRatio)}
+                        </span>
+                    </header>
+                    <RouterSplitBar profile={profile} />
+                    <dl class="acp-telemetry-node-facts">
+                        <Metric label={text('自干轮次', 'Own rounds')} value={String(profile.executedAttempts)} />
+                        <Metric label={text('自干耗时', 'Own time')} value={formatMs(profile.executedMs, language)} />
+                        <Metric label={text('自干 token', 'Own tokens')} value={formatTokens(profile.executedTokens)} />
+                        <Metric label={text('自干成本', 'Own cost')} value={formatUsd(profile.executedCostUsd)} />
+                        <Metric label={text('路由次数', 'Routed hops')} value={String(profile.routedOutCount)} />
+                        <Metric label={text('路由成本', 'Routed cost')} value={formatUsd(profile.delegatedCostUsd)} />
+                    </dl>
+                </li>
+            ))}
+        </ul>
+    );
+}
+
+function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void }) {
+    const [topology, setTopology] = useState<AcpTraceTopology | null>(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
+    const [reload, setReload] = useState(0);
+
+    useEffect(() => {
+        let disposed = false;
+        setLoading(true);
+        // Never keep the previous trace on screen while a different one loads.
+        setTopology(null);
+        void (async () => {
+            try {
+                const next = await acpTelemetryService.trace(traceId);
+                if (disposed) return;
+                setTopology(next);
+                setError('');
+            } catch (failure) {
+                if (!disposed) setError(failure instanceof Error ? failure.message : String(failure));
+            } finally {
+                if (!disposed) setLoading(false);
+            }
+        })();
+        return () => {
+            disposed = true;
+        };
+    }, [traceId, reload]);
+
+    // A late answer for another id must never render under this one.
+    const active = topology && topology.traceId === traceId ? topology : null;
+
+    return (
+        <section class="acp-telemetry-detail">
+            <div class="acp-backbar">
+                <button type="button" class="acp-button" onClick={onBack}>
+                    {text('← 返回因果链列表', '← Back to traces')}
+                </button>
+            </div>
+            {loading && !active && <p class="acp-muted">{text('正在读取因果链…', 'Loading the trace…')}</p>}
+            {error && <ErrorState title={text('因果链读取失败', 'Could not load the trace')} message={error} onRetry={() => setReload(value => value + 1)} />}
+            {active && !error && (
+                <>
+                    <header class="acp-telemetry-detail-head">
+                        <h3 title={active.traceId}>{active.traceId}</h3>
+                        <span class={`acp-telemetry-shape is-${active.shape}`}>{shapeLabel(active.shape, language)}</span>
+                    </header>
+                    <dl class="acp-telemetry-metrics">
+                        <Metric label={text('任务', 'Jobs')} value={String(active.timingSummary.jobs)} />
+                        <Metric label={text('轮次', 'Rounds')} value={String(active.timingSummary.attempts)} />
+                        <Metric label={text('最大并发', 'Max concurrency')} value={String(active.maxConcurrency)} />
+                        <Metric label={text('整链耗时', 'Trace wall clock')} value={formatMs(active.timingSummary.traceWallMs, language)} />
+                        <Metric label={text('并行加速比', 'Parallel speedup')} value={formatRatio(active.parallelSpeedup)}
+                            hint={text('子任务执行毫秒之和 ÷ 整链实际耗时毫秒', 'Sum of child execution ms ÷ trace wall clock ms')} />
+                        <Metric label={text('成本密度', 'Cost density')} value={formatCostSpeedup(active.costSpeedup)}
+                            hint={text('子任务花费 ÷ 整链实际耗时毫秒（USD/ms）', 'Child spend ÷ trace wall clock ms (USD/ms)')} />
+                        <Metric label={text('token 合计', 'Total tokens')} value={formatTokens(active.totalTokens)} />
+                        <Metric label={text('成本合计', 'Total cost')} value={formatUsd(active.totalCostUsd)} />
+                        <Metric label={text('排队', 'Queued')} value={formatMs(active.timingSummary.queueMs, language)} />
+                        <Metric label={text('执行', 'Executing')} value={formatMs(active.timingSummary.executionMs, language)} />
+                        <Metric label={text('等人', 'Human wait')} value={formatMs(active.timingSummary.humanWaitMs, language)} />
+                        <Metric label={text('回执送达', 'Notice delivered')} value={formatMs(active.timingSummary.noticeDeliveryMs, language)} />
+                        <Metric label={text('回执确认', 'Notice acked')} value={formatMs(active.timingSummary.noticeAckMs, language)} />
+                        <Metric label={text('未结束轮次', 'Open rounds')} value={String(active.timingSummary.openAttempts)} />
+                    </dl>
+                    {active.concurrencyGroups.length > 0 && (
+                        <section class="acp-telemetry-groups">
+                            <h4>{text('并发分组', 'Concurrency groups')}</h4>
+                            <ul>
+                                {active.concurrencyGroups.map(group => (
+                                    <li key={`${group.key}-${group.jobIds.join('-')}`}>
+                                        <span class="acp-mode-label">{group.scope === 'parent' ? text('同父任务', 'Same parent') : text('同发起会话', 'Same origin')}</span>
+                                        <code>{group.jobIds.join(' · ')}</code>
+                                        <span class="acp-nums">{text('并发', 'Concurrency')} {group.maxConcurrency}</span>
+                                    </li>
+                                ))}
+                            </ul>
+                        </section>
+                    )}
+                    <section class="acp-telemetry-nodes">
+                        <h4>{text('任务与执行轮次', 'Jobs and rounds')}</h4>
+                        <ul class="acp-telemetry-node-list">
+                            {active.nodes.map(job => (
+                                <JobNode key={job.jobId} job={job} />
+                            ))}
+                        </ul>
+                        {active.nodes.length === 0 && <p class="acp-muted">{text('这条因果链没有任务节点。', 'This trace has no job node.')}</p>}
+                    </section>
+                    <section class="acp-telemetry-edges-section">
+                        <h4>{text('拓扑边', 'Topology edges')}</h4>
+                        <EdgeList edges={active.edges} />
+                    </section>
+                    <section class="acp-telemetry-sessions-section">
+                        <h4>{text('会话角色光谱（本链）', 'Session spectrum (this trace)')}</h4>
+                        <TraceSessions profiles={active.sessionProfiles} />
+                    </section>
+                </>
+            )}
+        </section>
+    );
+}
+
+/** The cross-trace spectrum: who executed, who coordinated, and how much of each. */
+function SessionSpectrumPanel({ spectrum }: { spectrum: AcpSessionSpectrum }) {
+    if (spectrum.sessions.length === 0) {
+        return <EmptyState title={text('近期没有会话遥测', 'No session telemetry yet')} description={text('派发任务后，这里会按会话汇总自干与路由的占比。', 'Once tasks are dispatched, this panel sums own work and routing per session.')} />;
+    }
+    const totals = spectrum.totals;
+    return (
+        <section class="acp-telemetry-spectrum">
+            <p class="acp-agent-note">
+                {text(
+                    `汇总最近 ${spectrum.traces} 条因果链（共 ${spectrum.availableTraces} 条可用）。路由占比按耗时加权重算，不是各链比值的平均。`,
+                    `Aggregated over the ${spectrum.traces} most recent traces (${spectrum.availableTraces} available). The router share is recomputed from summed durations, not averaged per trace.`
+                )}
+            </p>
+            <dl class="acp-telemetry-metrics">
+                <Metric label={text('会话', 'Sessions')} value={String(totals.sessions)} />
+                <Metric label={text('自干轮次', 'Own rounds')} value={String(totals.executedAttempts)} />
+                <Metric label={text('自干耗时', 'Own time')} value={formatMs(totals.executedMs, language)} />
+                <Metric label={text('自干 token', 'Own tokens')} value={formatTokens(totals.executedTokens)} />
+                <Metric label={text('自干成本', 'Own cost')} value={formatUsd(totals.executedCostUsd)} />
+                <Metric label={text('路由次数', 'Routed hops')} value={String(totals.routedOutCount)} />
+                <Metric label={text('路由耗时', 'Routed time')} value={formatMs(totals.delegatedMs, language)} />
+                <Metric label={text('路由成本', 'Routed cost')} value={formatUsd(totals.delegatedCostUsd)} />
+                <Metric label={text('整体路由占比', 'Overall router share')} value={formatRatio(totals.routerRatio)} hint={routerRatioLabel(totals.routerRatio, language)} />
+            </dl>
+            <ul class="acp-telemetry-sessions">
+                {spectrum.sessions.map(entry => (
+                    <li key={entry.sessionId} class={`acp-telemetry-session is-${routerTone(entry.routerRatio)}`}>
+                        <header>
+                            <strong title={entry.sessionId}>{entry.sessionId}</strong>
+                            <span class={`acp-telemetry-ratio is-${routerTone(entry.routerRatio)}`} title={routerRatioLabel(entry.routerRatio, language)}>
+                                {text('路由占比', 'Router share')} {formatRatio(entry.routerRatio)}
+                            </span>
+                        </header>
+                        <small class="acp-muted">
+                            {spectrumEntryKind(entry, language)} · {text('出现于', 'In')} {entry.traces} {text('条链', 'traces')}
+                            {entry.lastSeenAt ? ` · ${date(entry.lastSeenAt)}` : ''}
+                        </small>
+                        <RouterSplitBar profile={entry} />
+                        <dl class="acp-telemetry-node-facts">
+                            <Metric label={text('自干轮次', 'Own rounds')} value={String(entry.executedAttempts)} />
+                            <Metric label={text('自干耗时', 'Own time')} value={formatMs(entry.executedMs, language)} />
+                            <Metric label={text('自干 token', 'Own tokens')} value={formatTokens(entry.executedTokens)} />
+                            <Metric label={text('自干成本', 'Own cost')} value={formatUsd(entry.executedCostUsd)} />
+                            <Metric label={text('路由次数', 'Routed hops')} value={String(entry.routedOutCount)} />
+                            <Metric label={text('路由耗时', 'Routed time')} value={formatMs(entry.delegatedMs, language)} />
+                            <Metric label={text('路由成本', 'Routed cost')} value={formatUsd(entry.delegatedCostUsd)} />
+                        </dl>
+                    </li>
+                ))}
+            </ul>
+        </section>
+    );
+}
+
+/**
+ * The module shell: a trace list on the left, the selected trace or the spectrum on the right.
+ *
+ * Selection lives in the module's own state (not the hash) because the telemetry panel is a diagnostic
+ * view, not a shareable target; a hash change to another module unmounts it and the gateway reloads
+ * the list on the next visit.
+ */
+export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
+    const [list, setList] = useState<AcpTraceList | null>(null);
+    const [spectrum, setSpectrum] = useState<AcpSessionSpectrum | null>(null);
+    const [loading, setLoading] = useState(true);
+    /** Per-panel failures: a broken spectrum must not hide the trace list, and vice versa. */
+    const [listError, setListError] = useState('');
+    const [spectrumError, setSpectrumError] = useState('');
+    const [reload, setReload] = useState(0);
+    const [selected, setSelected] = useState<string | undefined>(undefined);
+    const [shape, setShape] = useState<AcpTraceShape | 'all'>('all');
+    const [query, setQuery] = useState('');
+    const [openOnly, setOpenOnly] = useState(false);
+    const [tab, setTab] = useState<'topology' | 'spectrum'>('topology');
+
+    useEffect(() => {
+        let disposed = false;
+        setLoading(true);
+        void (async () => {
+            // Two INDEPENDENT reads: one failing must not blank the other panel. `Promise.all` would
+            // reject on the first failure and hide the traces because the spectrum 500'd (or vice versa).
+            const [tracesResult, sessionsResult] = await Promise.allSettled([acpTelemetryService.traces(), acpTelemetryService.sessions()]);
+            if (disposed) return;
+            // Each panel keeps its own error so the retry button can say which read failed.
+            setListError(tracesResult.status === 'rejected' ? failureText(tracesResult.reason) : '');
+            setSpectrumError(sessionsResult.status === 'rejected' ? failureText(sessionsResult.reason) : '');
+            if (tracesResult.status === 'fulfilled') setList(tracesResult.value);
+            if (sessionsResult.status === 'fulfilled') setSpectrum(sessionsResult.value);
+            setLoading(false);
+        })();
+        return () => {
+            disposed = true;
+        };
+    }, [refreshKey, reload]);
+
+    // The gateway already returns the traces newest-first (its `compareTraceSummaryRecency`), and
+    // `filterTraces` is a stable predicate, so filtering preserves that order. Re-sorting here would be a
+    // second implementation of the recency口径 that could silently drift from the backend's.
+    const rows = useMemo(() => filterTraces(list?.traces ?? [], { shape, query, openOnly }), [list, shape, query, openOnly]);
+    const counts = useMemo(() => shapeCounts(list?.traces ?? []), [list]);
+    const truncated = list !== null && list.total > list.traces.length;
+
+    return (
+        <div class="acp-telemetry-module">
+            <p class="acp-agent-note">
+                {text(
+                    '这里只读：路由只做 GET，不写账本、不追加遥测边、不改存储健康。所有数字都来自网关的拓扑投影，页面不重算。',
+                    'Read-only: these routes are GETs that write no ledger, append no telemetry edge and never change storage health. Every number comes from the gateway projection; the page recomputes nothing.'
+                )}
+            </p>
+            <nav class="acp-workbench-views" aria-label={text('遥测视图', 'Telemetry views')}>
+                <button type="button" aria-pressed={tab === 'topology'} onClick={() => setTab('topology')}>
+                    {text('拓扑', 'Topology')}
+                    <span class="acp-nums">{list?.total ?? 0}</span>
+                </button>
+                <button type="button" aria-pressed={tab === 'spectrum'} onClick={() => setTab('spectrum')}>
+                    {text('角色光谱', 'Role spectrum')}
+                    <span class="acp-nums">{spectrum?.sessions.length ?? 0}</span>
+                </button>
+            </nav>
+            {loading && !list && !spectrum && <p class="acp-muted">{text('正在读取遥测…', 'Loading telemetry…')}</p>}
+            {tab === 'spectrum' && spectrumError && (
+                <ErrorState title={text('角色光谱读取失败', 'Could not load the role spectrum')} message={spectrumError} onRetry={() => setReload(value => value + 1)} />
+            )}
+            {tab === 'spectrum' && !spectrumError && spectrum && <SessionSpectrumPanel spectrum={spectrum} />}
+            {tab === 'topology' && listError && (
+                <ErrorState title={text('因果链列表读取失败', 'Could not load the trace list')} message={listError} onRetry={() => setReload(value => value + 1)} />
+            )}
+            {tab === 'topology' && !listError && (
+                <div class={`acp-telemetry-layout${selected ? ' is-showing-detail' : ''}`}>
+                    <div class="acp-telemetry-list">
+                        <label class="acp-workflow-search">
+                            <span>{text('搜索', 'Search')}</span>
+                            <input value={query} placeholder={text('按 traceId 筛选', 'Filter by traceId')} onInput={event => setQuery(event.currentTarget.value)} />
+                        </label>
+                        <nav class="acp-telemetry-shape-filter" aria-label={text('拓扑形状', 'Trace shape')}>
+                            {SHAPE_FILTERS.map(value => (
+                                <button key={value} type="button" aria-pressed={shape === value} onClick={() => setShape(value)}>
+                                    {value === 'all' ? text('全部', 'All') : shapeLabel(value, language)}
+                                    <span class="acp-nums">{value === 'all' ? (list?.traces.length ?? 0) : counts[value]}</span>
+                                </button>
+                            ))}
+                            <button type="button" aria-pressed={openOnly} onClick={() => setOpenOnly(value => !value)}>
+                                {text('仅进行中', 'Open only')}
+                            </button>
+                        </nav>
+                        {list && rows.length === 0 && (
+                            <EmptyState
+                                title={(list.traces.length ?? 0) === 0 ? text('还没有遥测因果链', 'No telemetry trace yet') : text('当前筛选没有匹配的因果链', 'No trace matches this filter')}
+                                description={text('派发任务后，这里会列出它的因果链、并发与成本。', 'Once a task is dispatched, its trace, concurrency and cost appear here.')}
+                            />
+                        )}
+                        {truncated && (
+                            <p class="acp-muted">
+                                {text(`共 ${list!.total} 条因果链，当前展示最近 ${list!.traces.length} 条。`, `${list!.total} traces exist; showing the ${list!.traces.length} most recent.`)}
+                            </p>
+                        )}
+                        {rows.map(trace => (
+                            <TraceRow key={trace.traceId} trace={trace} selected={selected === trace.traceId} onOpen={() => setSelected(trace.traceId)} />
+                        ))}
+                    </div>
+                    <div class="acp-telemetry-detail-pane">
+                        {selected ? (
+                            <TraceDetail traceId={selected} onBack={() => setSelected(undefined)} />
+                        ) : (
+                            <EmptyState
+                                title={text('选择一条因果链', 'Pick a trace')}
+                                description={text('左侧列出最近的任务因果链。选中后会显示节点、拓扑边、耗时拆解、并行加速比与成本。', 'The left pane lists recent traces. Selecting one shows its nodes, edges, timing breakdown, speedup and cost.')}
+                            />
+                        )}
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}

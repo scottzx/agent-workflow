@@ -21,6 +21,9 @@ import type {
     AcpTaskList,
     AcpWorkflowDetail,
     AcpWorkflowList,
+    AcpTraceList,
+    AcpTraceTopology,
+    AcpSessionSpectrum,
 } from './types.js';
 
 /** The page talks only to its own gateway. The login cookie never leaves this origin. */
@@ -184,6 +187,18 @@ export const acpWorkflowService = {
     /** Moves the formal pointer back to a stored formal snapshot; disk bytes are never rewritten. */
     rollback: (workflowId: string, input: { targetDigest: string; reason: string }): Promise<AcpWorkflowDetail> =>
         post(`/workflows/${encodeURIComponent(workflowId)}/versions/rollback`, input),
+};
+
+/**
+ * PR-T3 read-only telemetry. Three GETs and nothing else: no write path exists here, so the panel
+ * cannot mutate a ledger, append a telemetry edge or change storage health even by accident.
+ */
+export const acpTelemetryService = {
+    traces: (limit?: number): Promise<AcpTraceList> =>
+        call(`/telemetry/traces${limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`}`),
+    trace: (traceId: string): Promise<AcpTraceTopology> => call(`/telemetry/traces/${encodeURIComponent(traceId)}`),
+    sessions: (limit?: number): Promise<AcpSessionSpectrum> =>
+        call(`/telemetry/sessions${limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`}`),
 };
 
 export const acpTaskService = {
