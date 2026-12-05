@@ -9,8 +9,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    DAG_NODE_LABEL_FONT_PX,
+    DAG_NODE_LABEL_MAX_EM,
+    DAG_NODE_LABEL_WIDTH,
+    DAG_NODE_WIDTH,
+    DAG_PADDING,
     ROUTER_HEAVY_THRESHOLD,
+    displayWidthEm,
+    buildTraceDagLayout,
     confidenceLabel,
+    dagEdgeTone,
     edgeKindLabel,
     filterTraces,
     formatCostSpeedup,
@@ -30,7 +38,9 @@ import {
     timingShares,
 } from '../workbench-ui/src/telemetry-model.js';
 import { hashForModule, moduleFromHash, modules } from '../workbench-ui/src/routing.js';
-import type { AcpTraceSummary } from '../workbench-ui/src/types.js';
+import type {
+    AcpConcurrencyGroup, AcpTopologyEdge, AcpTopologyEdgeKind, AcpTraceJobNode, AcpTraceSummary,
+} from '../workbench-ui/src/types.js';
 
 const summary = (traceId: string, overrides: Partial<AcpTraceSummary> = {}): AcpTraceSummary => ({
     traceId, jobs: 1, attempts: 1, maxConcurrency: 1, shape: 'single_hop', totalTokens: 0, sessions: 2,
@@ -251,4 +261,238 @@ test('the page keeps the gateway order instead of re-deriving the recency rule',
     const input = [summary('x'), summary('y')];
     filterTraces(input, { query: 'x' });
     assert.deepEqual(input.map(item => item.traceId), ['x', 'y']);
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T4: the 2D DAG layout
+//
+// The panel used to draw a trace as two flat lists (job cards, then edges), so "which task caused
+// which" had to be reconstructed by hand from ids. `buildTraceDagLayout` turns the same projection into
+// geometry. The risks worth testing are (a) a picture that changes between two renders of one trace,
+// (b) a node drawn at a made-up position, and (c) a self-loop or a return hop silently disappearing.
+// -------------------------------------------------------------------------------------------------
+
+const dagNode = (jobId: string, overrides: Partial<AcpTraceJobNode> = {}): AcpTraceJobNode => ({
+    jobId, traceId: 'trace-root', originSessionId: 'router', executionStatus: 'completed', targetId: 'legacy:local',
+    updatedAt: '2026-12-05T01:00:10.000Z', attempts: [], ...overrides,
+});
+const dagEdge = (edgeId: string, kind: AcpTopologyEdgeKind, fromJobId: string | undefined, toJobId: string | undefined,
+    overrides: Partial<AcpTopologyEdge> = {}): AcpTopologyEdge => ({
+    edgeId, traceId: 'trace-root', kind, confidence: 'explicit', ...(fromJobId ? { fromJobId } : {}),
+    ...(toJobId ? { toJobId } : {}), recordedAt: '2026-12-05T01:00:05.000Z', ...overrides,
+});
+const trace = (nodes: AcpTraceJobNode[], edges: AcpTopologyEdge[] = [], concurrencyGroups: AcpConcurrencyGroup[] = []) =>
+    ({ nodes, edges, concurrencyGroups });
+
+test('PR-T4: a single-hop trace is one box in one layer, with no invented edge', () => {
+    const layout = buildTraceDagLayout(trace([dagNode('job-1', { title: 'solo task' })]));
+    assert.equal(layout.empty, false);
+    assert.equal(layout.layers, 1);
+    assert.equal(layout.nodes.length, 1);
+    assert.deepEqual(layout.edges, []);
+    assert.equal(layout.droppedEdges, 0);
+    const [node] = layout.nodes;
+    assert.equal(node!.label, 'solo task');
+    assert.equal(node!.layer, 0);
+    assert.equal(node!.row, 0);
+    assert.equal(node!.x, DAG_PADDING);
+    assert.ok(layout.width > 0 && layout.height > 0, 'the viewBox must have a real size');
+});
+
+test('PR-T4: a parallel fan-out stacks siblings vertically in one layer and draws one band behind them', () => {
+    const layout = buildTraceDagLayout(trace(
+        [dagNode('root', { title: 'router' }), dagNode('a', { title: 'worker A' }), dagNode('b', { title: 'worker B' })],
+        [dagEdge('e1', 'decompose', 'root', 'a'), dagEdge('e2', 'decompose', 'root', 'b')],
+        [{ key: 'origin:router', scope: 'origin', jobIds: ['a', 'b'], startMs: 0, endMs: 1_000, maxConcurrency: 2 }],
+    ));
+    assert.equal(layout.layers, 2, 'root in layer 0, both children in layer 1');
+    const byId = new Map(layout.nodes.map(node => [node.jobId, node]));
+    assert.equal(byId.get('root')!.layer, 0);
+    assert.equal(byId.get('a')!.layer, 1);
+    assert.equal(byId.get('b')!.layer, 1);
+    assert.equal(byId.get('a')!.x, byId.get('b')!.x, 'same layer means same column');
+    assert.notEqual(byId.get('a')!.y, byId.get('b')!.y, 'siblings must never overlap on one row');
+    assert.ok(byId.get('a')!.x > byId.get('root')!.x, 'depth goes left to right');
+    // One band, behind exactly the two concurrent tasks.
+    assert.equal(layout.bands.length, 1);
+    const [band] = layout.bands;
+    assert.deepEqual(band!.jobIds.sort(), ['a', 'b']);
+    assert.equal(band!.maxConcurrency, 2);
+    assert.ok(band!.x <= byId.get('a')!.x && band!.width > 0 && band!.height > 0, 'the band wraps its members');
+    // The band must sit behind the boxes it describes, not run off the viewBox.
+    assert.ok(band!.x >= 0 && band!.y >= 0);
+    assert.ok(band!.x + band!.width <= layout.width && band!.y + band!.height <= layout.height);
+    // Two real hops, both forward, both tone-coded as decomposition.
+    assert.equal(layout.edges.length, 2);
+    assert.ok(layout.edges.every(edge => edge.kind === 'decompose' && edge.tone === 'decompose'));
+    assert.ok(layout.edges.every(edge => !edge.backward && !edge.selfLoop));
+});
+
+test('PR-T4: a rework_loop self-loop is drawn as an arc above its own box, never as a straight line', () => {
+    const layout = buildTraceDagLayout(trace([dagNode('job-1')],
+        [dagEdge('e-loop', 'reroute', 'job-1', 'job-1', { latencyMs: 1_500 })]));
+    assert.equal(layout.edges.length, 1);
+    const [loop] = layout.edges;
+    assert.equal(loop!.selfLoop, true);
+    assert.equal(loop!.backward, false, 'a self-loop is its own case, not a backward hop');
+    assert.equal(loop!.tone, 'reroute');
+    assert.equal(loop!.latencyMs, 1_500);
+    // The arc leaves and returns to the TOP edge, so it can never be read as a chain hop.
+    const node = layout.nodes[0]!;
+    assert.match(loop!.path, /^M /);
+    assert.ok(loop!.labelY < node.y, 'the latency label sits above the box');
+    assert.ok(layout.height > node.y + node.height, 'the viewBox must include the arc headroom');
+});
+
+test('PR-T4: a handoff and a return hop keep their own tone, and a backward hop curves below the rows', () => {
+    const layout = buildTraceDagLayout(trace(
+        [dagNode('a'), dagNode('b'), dagNode('c')],
+        [dagEdge('e-fwd', 'handoff', 'a', 'b', { latencyMs: 42 }),
+         dagEdge('e-back', 'return_to_router', 'b', 'a', { latencyMs: 7 }),
+         dagEdge('e-inferred', 'review_of', 'b', 'c', { confidence: 'inferred' })],
+    ));
+    const byId = new Map(layout.edges.map(edge => [edge.edgeId, edge]));
+    assert.equal(byId.get('e-fwd')!.tone, 'handoff');
+    assert.equal(byId.get('e-fwd')!.backward, false);
+    assert.equal(byId.get('e-fwd')!.latencyMs, 42);
+    assert.equal(byId.get('e-back')!.tone, 'return');
+    assert.equal(byId.get('e-back')!.backward, true, 'a return to an earlier column is a backward hop');
+    assert.equal(byId.get('e-inferred')!.tone, 'review');
+    assert.equal(byId.get('e-inferred')!.dashed, true, 'an inferred hop is dashed; a declared one is solid');
+    assert.equal(byId.get('e-fwd')!.dashed, false);
+    // A backward hop's label must clear its own curve: the cubic's apex sits at ~0.75·drop, so the label
+    // is placed below it. Two backward hops get separate lanes, so neither curve nor label can collide.
+    const lanes = layout.edges.filter(edge => edge.backward).map(edge => edge.labelY);
+    assert.equal(new Set(lanes).size, lanes.length, 'each backward hop owns its own lane');
+    for (const edge of layout.edges.filter(item => item.backward)) {
+        assert.ok(edge.labelY <= layout.height - 4, 'the label must fit inside the viewBox');
+    }
+    // Every kind maps to its own class suffix, so the palette stays data-driven.
+    assert.equal(dagEdgeTone('decompose'), 'decompose');
+    assert.equal(dagEdgeTone('reroute'), 'reroute');
+    assert.equal(dagEdgeTone('cross_session_msg'), 'message');
+    assert.notEqual(dagEdgeTone('decompose'), dagEdgeTone('handoff'));
+});
+
+test('PR-T4: an empty trace yields an empty layout, and an edge with no box is dropped and counted', () => {
+    const empty = buildTraceDagLayout(trace([]));
+    assert.equal(empty.empty, true);
+    assert.deepEqual([empty.width, empty.height, empty.nodes.length, empty.edges.length, empty.bands.length], [0, 0, 0, 0, 0]);
+
+    // A hop whose endpoint is a session (not a job in this trace) has no box: it must not be drawn at a
+    // guessed position, and the count tells the panel to say so instead of pretending the graph is complete.
+    const partial = buildTraceDagLayout(trace([dagNode('a'), dagNode('b')],
+        [dagEdge('e-real', 'decompose', 'a', 'b'),
+         dagEdge('e-ghost', 'cross_session_msg', 'a', undefined, { toSessionId: 'some-session' }),
+         dagEdge('e-unknown', 'decompose', 'a', 'job-not-in-trace')]));
+    assert.equal(partial.edges.length, 1);
+    assert.equal(partial.droppedEdges, 2);
+    assert.deepEqual(partial.edges.map(edge => edge.edgeId), ['e-real']);
+});
+
+test('PR-T4: the layout is deterministic — two renders of one trace are byte-identical', () => {
+    const build = () => buildTraceDagLayout(trace(
+        [dagNode('b'), dagNode('a'), dagNode('root'), dagNode('c')],
+        [dagEdge('e3', 'reroute', 'a', 'a'), dagEdge('e1', 'decompose', 'root', 'a'),
+         dagEdge('e2', 'decompose', 'root', 'b'), dagEdge('e4', 'handoff', 'b', 'c')],
+        [{ key: 'parent:root', scope: 'parent', jobIds: ['b', 'a'], startMs: 0, endMs: 10, maxConcurrency: 2 }],
+    ));
+    // Deliberately hand the nodes in a different order: the picture must not depend on input order.
+    assert.equal(JSON.stringify(build()), JSON.stringify(build()));
+    const shuffled = buildTraceDagLayout(trace(
+        [dagNode('c'), dagNode('root'), dagNode('b'), dagNode('a')],
+        [dagEdge('e4', 'handoff', 'b', 'c'), dagEdge('e2', 'decompose', 'root', 'b'),
+         dagEdge('e1', 'decompose', 'root', 'a'), dagEdge('e3', 'reroute', 'a', 'a')],
+        [{ key: 'parent:root', scope: 'parent', jobIds: ['a', 'b'], startMs: 0, endMs: 10, maxConcurrency: 2 }],
+    ));
+    assert.equal(JSON.stringify(shuffled), JSON.stringify(build()), 'input order must not move a box');
+});
+
+test('PR-T4: a cyclic trace terminates and still places every node', () => {
+    // A reroute back into the root is a legal ledger shape; relaxation must stop instead of hanging.
+    const layout = buildTraceDagLayout(trace([dagNode('a'), dagNode('b')],
+        [dagEdge('e1', 'decompose', 'a', 'b'), dagEdge('e2', 'reroute', 'b', 'a')]));
+    assert.equal(layout.nodes.length, 2);
+    assert.equal(layout.edges.length, 2);
+    assert.ok(layout.layers >= 2, 'the forward hop still created a second column');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T4 S3/S5: the label must FIT the box, and the layout order must not depend on a locale
+//
+// S3 — the defect: `dagLabel` clipped at 22 CODE POINTS. That is only correct for Latin text: 22 CJK
+// ideographs are ~22em wide against a ~13em budget, so a Chinese title ran straight through the box's
+// rounded rect and collided with the next column. Clipping on ESTIMATED WIDTH keeps every script inside.
+//
+// S5 — the defect: every layout sort used `localeCompare`, which is locale- and ICU-version-dependent.
+// The same trace could then order two nodes differently on two machines, so a screenshot of a bug could
+// not be compared with a later one. Code-point comparison makes the layout byte-identical everywhere.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T4 S3: a long CJK title is clipped to the box budget instead of overflowing it', () => {
+    // 22 code points: exactly what the old rule would have kept whole.
+    const cjk = '中文标题测试一二三四五六七八九十甲乙丙丁戊己庚辛壬癸';
+    assert.ok(Array.from(cjk).length > 22, 'the fixture is longer than the old 22-code-point limit');
+    const layout = buildTraceDagLayout(trace([dagNode('job-cjk', { title: cjk })]));
+    const label = layout.nodes[0]!.label;
+    assert.ok(label.endsWith('…'), 'an over-budget title is marked as clipped');
+    assert.ok(label.length < cjk.length, 'something was actually removed');
+    // The real assertion: the ESTIMATED display width fits the box's usable width, in em and in px.
+    const em = displayWidthEm(label);
+    assert.ok(em <= DAG_NODE_LABEL_MAX_EM, `label occupies ${em.toFixed(2)}em, budget is ${DAG_NODE_LABEL_MAX_EM.toFixed(2)}em`);
+    assert.ok(em * DAG_NODE_LABEL_FONT_PX <= DAG_NODE_LABEL_WIDTH,
+        `label occupies ${(em * DAG_NODE_LABEL_FONT_PX).toFixed(1)}px, the box offers ${DAG_NODE_LABEL_WIDTH}px`);
+    // And it is not needlessly short: the budget is really used, so a CJK title still says something.
+    assert.ok(em >= DAG_NODE_LABEL_MAX_EM - 1.1, `label uses only ${em.toFixed(2)}em of a ${DAG_NODE_LABEL_MAX_EM.toFixed(2)}em budget`);
+    // The old rule would have produced 23 characters here — provably wider than the box.
+    assert.ok(displayWidthEm(Array.from(cjk).slice(0, 21).join('') + '…') > DAG_NODE_LABEL_MAX_EM,
+        'the pre-fix 22-code-point clip really does overflow, so this test is falsifiable');
+});
+
+test('PR-T4 S3: an ASCII title keeps its old behaviour, and a short title is never touched', () => {
+    // Half-width text is charged 0.55em, so 22 characters still fit comfortably and stay whole.
+    const ascii = 'deploy the release';
+    assert.equal(buildTraceDagLayout(trace([dagNode('job-a', { title: ascii })])).nodes[0]!.label, ascii);
+    const longAscii = 'a very long ascii title that used to be clipped at twenty-two code points';
+    const clipped = buildTraceDagLayout(trace([dagNode('job-b', { title: longAscii })])).nodes[0]!.label;
+    assert.ok(clipped.endsWith('…'));
+    assert.ok(displayWidthEm(clipped) <= DAG_NODE_LABEL_MAX_EM);
+    // A short CJK title is not clipped at all: 6 ideographs are 6em, well inside the budget.
+    assert.equal(buildTraceDagLayout(trace([dagNode('job-c', { title: '中文标题测试' })])).nodes[0]!.label, '中文标题测试');
+    // No title at all falls back to the job id, and that is clipped on width too.
+    const fallback = buildTraceDagLayout(trace([dagNode('a-very-long-job-identifier-with-no-title-at-all')])).nodes[0]!.label;
+    assert.ok(displayWidthEm(fallback) <= DAG_NODE_LABEL_MAX_EM);
+    // The geometry the budget is derived from is the geometry the layout actually uses.
+    assert.equal(DAG_NODE_LABEL_WIDTH, DAG_NODE_WIDTH - 20);
+});
+
+test('PR-T4 S5: layout order is code-point order, independent of the host locale', () => {
+    // The comparator the layout must use is `a < b ? -1 : a > b ? 1 : 0`. Two independent checks:
+    //   1. it agrees with the raw code-unit comparison, and
+    //   2. it DISAGREES with `localeCompare` on ids a case-insensitive collation reorders — so the
+    //      assertion below really fails if the implementation goes back to `localeCompare`.
+    const ids = ['job-b', 'Job-B', 'job-a', 'Job-A', 'job-C'];
+    const codePoints = [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    // 'J' (0x4A) sorts before 'j' (0x6A), so the two 'Job-*' ids come first; the trailing letter then
+    // decides inside each group.
+    assert.deepEqual(codePoints, ['Job-A', 'Job-B', 'job-C', 'job-a', 'job-b'],
+        'code points put every uppercase initial before every lowercase one');
+    assert.notDeepEqual([...ids].sort((a, b) => a.localeCompare(b)), codePoints,
+        'a locale collation really does order these ids differently, so the check is falsifiable');
+
+    const layout = buildTraceDagLayout(trace(ids.map(id => dagNode(id))));
+    const rowOrder = [...layout.nodes].sort((a, b) => a.row - b.row).map(node => node.jobId);
+    assert.deepEqual(rowOrder, codePoints, 'one layer is ordered by code point, not by locale collation');
+
+    // The layout is a pure function of its input: no locale, no clock, no randomness. Rendering the same
+    // trace twice (and from a shuffled input) must be byte-identical.
+    const build = () => JSON.stringify(buildTraceDagLayout(trace(
+        ids.map(id => dagNode(id)),
+        [dagEdge('e1', 'decompose', 'Job-A', 'job-a'), dagEdge('e2', 'decompose', 'job-b', 'job-C')],
+        [{ key: 'origin:router', scope: 'origin', jobIds: ['job-b', 'Job-B'], startMs: 0, endMs: 10, maxConcurrency: 2 }],
+    )));
+    assert.equal(build(), build(), 'two renders of one trace are byte-identical');
+    assert.equal(buildTraceDagLayout(trace([...ids].reverse().map(id => dagNode(id)))).nodes
+        .sort((a, b) => a.row - b.row).map(node => node.jobId).join(','), codePoints.join(','),
+        'input order must not move a box');
 });

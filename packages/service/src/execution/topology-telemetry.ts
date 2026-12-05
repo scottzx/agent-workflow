@@ -194,6 +194,15 @@ export interface RoutingReturnInput {
   fromSessionId?: string;
   deliveredAt?: string;
   ackedAt?: string;
+  /**
+   * The Case the returning task belonged to, when it had one (PR-T4).
+   *
+   * A Case owns exactly one trace, so this is normally redundant with `traceId`. It is carried anyway
+   * because it is the fact the dispatch-side filter is *allowed* to match on: a Case must only ever
+   * inherit returns from its own Case, and comparing the Case identity is a stricter statement than
+   * comparing a trace id that another Case could in principle have produced.
+   */
+  caseId?: string;
 }
 
 export interface RoutingReturnEntry {
@@ -203,6 +212,8 @@ export interface RoutingReturnEntry {
   attemptId: string;
   noticeId: string;
   fromSessionId?: string;
+  /** The Case of the returning task, when it had one (PR-T4). */
+  caseId?: string;
   deliveredAt?: string;
   ackedAt?: string;
   /** When the tracker first saw this notice (the fallback anchor before any delivery fact). */
@@ -247,6 +258,7 @@ export class RoutingReturnTracker {
       if (input.deliveredAt && !entry.deliveredAt) entry.deliveredAt = input.deliveredAt;
       if (input.ackedAt) entry.ackedAt = input.ackedAt;
       if (input.traceId) entry.traceId = input.traceId;
+      if (input.caseId && !entry.caseId) entry.caseId = input.caseId;
       if (input.fromSessionId && !entry.fromSessionId) entry.fromSessionId = input.fromSessionId;
       return clone(entry);
     }
@@ -254,6 +266,7 @@ export class RoutingReturnTracker {
       originSessionId: input.originSessionId, traceId: input.traceId, jobId: input.jobId, attemptId: input.attemptId,
       noticeId: input.noticeId, recordedAt: new Date().toISOString(),
       ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+      ...(input.caseId ? { caseId: input.caseId } : {}),
       ...(input.deliveredAt ? { deliveredAt: input.deliveredAt } : {}),
       ...(input.ackedAt ? { ackedAt: input.ackedAt } : {}),
     };
@@ -774,9 +787,14 @@ export interface SessionSpectrumTotals {
 export function summarizeSessionSpectrum(spectrum: SessionSpectrum): SessionSpectrumTotals {
   let executedAttempts = 0, executedMs = 0, executedTokens = 0, routedOutCount = 0, delegatedMs = 0;
   let executedCostSum = 0, delegatedCostSum = 0;
-  // A session that did no work on a side contributes a real 0 there; only a session that DID work and
-  // still has no price withholds the total. That is the same rule the rows and the per-trace profile use.
-  let executedPriced = true, delegatedPriced = true;
+  // PR-T4 (CR R1): "priced" has to mean "at least one row really reported a price", not "no row
+  // contradicted one". The old flags started at `true` and were only cleared by a row that DID work and
+  // had no price, so an all-zero window — no execution at all, or a spectrum whose rows were all
+  // placeholders — reported a fabricated `0` for the side nobody measured. That is exactly the S6 claim
+  // ("measured to be free") this module refuses everywhere else. Each side now tracks whether it saw a
+  // real price AND whether it saw a side that owed one but withheld it.
+  let executedPriced = false, delegatedPriced = false;
+  let executedUnpriced = false, delegatedUnpriced = false;
   for (const entry of spectrum.sessions) {
     executedAttempts += entry.executedAttempts;
     executedMs += entry.executedMs;
@@ -784,11 +802,12 @@ export function summarizeSessionSpectrum(spectrum: SessionSpectrum): SessionSpec
     routedOutCount += entry.routedOutCount;
     delegatedMs += entry.delegatedMs;
     if (entry.executedCostUsd === undefined) {
-      if (entry.executedAttempts > 0) executedPriced = false;
-    } else executedCostSum += entry.executedCostUsd;
+      // A session that did no work on this side owes no price, so it neither prices nor withholds it.
+      if (entry.executedAttempts > 0) executedUnpriced = true;
+    } else { executedCostSum += entry.executedCostUsd; executedPriced = true; }
     if (entry.delegatedCostUsd === undefined) {
-      if (entry.routedOutCount > 0) delegatedPriced = false;
-    } else delegatedCostSum += entry.delegatedCostUsd;
+      if (entry.routedOutCount > 0) delegatedUnpriced = true;
+    } else { delegatedCostSum += entry.delegatedCostUsd; delegatedPriced = true; }
   }
   const denominator = executedMs + delegatedMs;
   const routerRatio = routedOutCount === 0 ? 0 : Math.min(1, Math.max(0, denominator > 0
@@ -798,10 +817,11 @@ export function summarizeSessionSpectrum(spectrum: SessionSpectrum): SessionSpec
     executedAttempts,
     executedMs,
     executedTokens,
-    ...(executedPriced ? { executedCostUsd: executedCostSum } : {}),
+    // Reported only when the side really priced something and nothing on it was withheld.
+    ...(executedPriced && !executedUnpriced ? { executedCostUsd: executedCostSum } : {}),
     routedOutCount,
     delegatedMs,
-    ...(delegatedPriced ? { delegatedCostUsd: delegatedCostSum } : {}),
+    ...(delegatedPriced && !delegatedUnpriced ? { delegatedCostUsd: delegatedCostSum } : {}),
     routerRatio,
   };
 }

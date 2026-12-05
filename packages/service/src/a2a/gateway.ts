@@ -1091,9 +1091,10 @@ export class RemoteAgentGateway {
           identity: ['delivered', noticeId],
         });
         if (edge) this.recordEdge(edge);
+        const caseId = this.caseOfJob(facts.jobId);
         this.routingReturns.recordReturn({ originSessionId: entry.originSessionId, traceId, jobId: facts.jobId,
           attemptId: facts.attemptId, noticeId, ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}),
-          deliveredAt: entry.updatedAt });
+          ...(caseId ? { caseId } : {}), deliveredAt: entry.updatedAt });
       }
     } catch { /* notice telemetry is best-effort; the durable notice itself is unaffected. */ }
   }
@@ -1117,8 +1118,9 @@ export class RemoteAgentGateway {
         identity: ['delivered', noticeId] });
       if (edge) this.recordEdge(edge);
       const existing = this.routingReturns.peekNotice(originSessionId, noticeId);
+      const caseId = this.caseOfJob(facts.jobId);
       this.routingReturns.recordReturn({ originSessionId, traceId, jobId: facts.jobId, attemptId: facts.attemptId, noticeId,
-        ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}),
+        ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}), ...(caseId ? { caseId } : {}),
         ...(existing?.deliveredAt ? { deliveredAt: existing.deliveredAt } : {}), ackedAt });
     } catch { /* ack telemetry is best-effort; the durable ack above already landed. */ }
   }
@@ -1150,10 +1152,20 @@ export class RemoteAgentGateway {
    */
   private resolveExplicitCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
     parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
-  }): { traceId?: string; edges: TopologyEdge[]; noticeIds: string[]; anchors: Array<{ jobId: string; attemptId?: string;
+    replacesJobRef?: { sourceId: string; jobId: string };
+  }): { traceId?: string; edges: TopologyEdge[]; noticeIds: string[]; replacesHit: boolean;
+    anchors: Array<{ jobId: string; attemptId?: string;
     fromSessionId?: string; noticeId?: string; anchorMs?: number; traceId?: string }> } {
     const edges: TopologyEdge[] = [];
     const noticeIds: string[] = [];
+    /**
+     * Whether `replacesJobRef` actually resolved to a task this session may reference. The caller needs
+     * that distinction: a ref that resolved is an explicit cause and wins outright, while a ref that did
+     * not (another tenant's task, or a task that does not exist) must NOT suppress the ordinary Case /
+     * session / return-window plan — that fallback is what keeps a `caseId + replacesJobRef` dispatch
+     * inside its own Case instead of silently rooting an unrelated new trace with zero edges.
+     */
+    let replacesHit = false;
     const anchors: Array<{ jobId: string; attemptId?: string; fromSessionId?: string; noticeId?: string; anchorMs?: number; traceId?: string }> = [];
     let traceId = input.traceId;
     const nowMs = this.now();
@@ -1237,7 +1249,33 @@ export class RemoteAgentGateway {
         if (edge) edges.push(edge);
       }
     }
-    return { ...(traceId ? { traceId } : {}), edges, noticeIds, anchors };
+    // 5) `replacesJobRef`: a cross-tier rework. The new task REPLACES an existing one, which is the
+    //    strongest structural statement a caller can make about its upstream: the replaced task is
+    //    literally what this one exists instead of. It therefore inherits that task's trace and records
+    //    its own explicit hop, exactly like `parentJobRef` does for a decomposition.
+    //
+    //    Without this step the gateway treated the ref as an explicit cause for the "no inference"
+    //    guard while resolving nothing from it, so a cross-tier rework arrived with `traceId` absent and
+    //    zero in-edges: the replaced task and its replacement were two unrelated stories.
+    if (input.replacesJobRef) {
+      // Tenant isolation is the same rule as `causedBy.jobIds`: only the replaced task's own origin or a
+      // session that really executed it may splice into its trace. The ledger itself is stricter still
+      // (it re-checks the sourceId and origin scope in `prepare`), so this only decides telemetry.
+      if (this.canReferenceJob(dispatcher, input.replacesJobRef.jobId)) {
+        const replaced = this.ledger.getJobSummary(input.replacesJobRef.jobId);
+        if (replaced) {
+          const replacedTrace = replaced.traceId ?? replaced.jobId;
+          traceId ??= replacedTrace;
+          replacesHit = true;
+          anchors.push({ jobId: replaced.jobId, attemptId: replaced.currentAttemptId, traceId: replacedTrace });
+          const edge = this.edgeOf('reroute', 'explicit', { traceId: replacedTrace, fromJobId: replaced.jobId,
+            fromAttemptId: replaced.currentAttemptId, fromSessionId: dispatcher,
+            identity: ['replaces-job', replaced.jobId] });
+          if (edge) edges.push(edge);
+        }
+      }
+    }
+    return { ...(traceId ? { traceId } : {}), edges, noticeIds, replacesHit, anchors };
   }
 
   /**
@@ -1282,25 +1320,86 @@ export class RemoteAgentGateway {
   }
 
   /**
+   * The trace an explicit Case already owns: the trace of its FIRST root task, in creation order.
+   *
+   * A Case is one causal story, so every later task in it joins that story instead of inheriting
+   * whatever the router happened to be doing a moment ago. A root task (no `parentJobRef`) wins over an
+   * earlier-delegated one, because the root is what opened the Case. Returns `undefined` when the Case
+   * has no job yet — the signal that this dispatch OPENS the Case and must therefore root a new trace.
+   */
+  private caseTraceAnchor(originSessionId: string, caseId: string): string | undefined {
+    try {
+      let root: LedgerJob | undefined, earliest: LedgerJob | undefined;
+      for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+        if (job.originSessionId !== originSessionId || job.caseId !== caseId) continue;
+        if (!earliest || String(job.createdAt ?? '') < String(earliest.createdAt ?? '')) earliest = job;
+        if (job.parentJobRef) continue;
+        if (!root || String(job.createdAt ?? '') < String(root.createdAt ?? '')) root = job;
+      }
+      const anchor = root ?? earliest;
+      return anchor ? anchor.traceId ?? anchor.jobId : undefined;
+    } catch { return undefined; }
+  }
+
+  /** The Case a job belongs to, read straight off the hot ledger without cloning it. */
+  private caseOfJob(jobId: string): string | undefined {
+    try { return this.ledger.readonlyState().jobs[jobId]?.caseId; } catch { return undefined; }
+  }
+
+  /**
    * Plan the causal identity and edges of a NEW task without mutating anything. Order matters:
    *   1. explicit `causedBy` / `traceId` (the caller knows best),
    *   2. explicit structural refs (`parentJobRef`, `peerJobId`, `handoffId`),
-   *   3. session-derived decomposition (a task that ran as this origin session),
-   *   4. the inferred return window (the router woke up because a notice came back),
-   *   5. otherwise this job roots a brand-new trace.
+   *   3. an explicit `caseId` (PR-T4): the Case owns one trace,
+   *   4. session-derived decomposition (a task that ran as this origin session),
+   *   5. the inferred return window (the router woke up because a notice came back),
+   *   6. otherwise this job roots a brand-new trace.
    * Nothing is consumed or written here: the caller commits only after `ledger.prepare` succeeded, so a
    * failed dispatch leaves the window intact and produces no dangling edge.
    */
   private planDispatchCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
     parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
-    excludeJobId?: string; jobId?: string }): { traceId?: string; edges: TopologyEdge[]; consumeNoticeIds: string[] } {
+    caseId?: string; replacesJobRef?: { sourceId: string; jobId: string }; excludeJobId?: string; jobId?: string }): { traceId?: string; edges: TopologyEdge[]; consumeNoticeIds: string[] } {
     const explicit = this.resolveExplicitCausality(input);
     const edges = [...explicit.edges];
     const consumeNoticeIds = [...explicit.noticeIds];
     let traceId = explicit.traceId;
     // Explicit causality wins outright: only when NOTHING was named do we look for inferred parents.
-    const explicitHit = explicit.edges.length > 0 || Boolean(input.traceId);
+    // `replacesJobRef` only counts when it RESOLVED: an unresolvable ref (another tenant's task, or one
+    // that does not exist) names nothing, so the Case / session / return-window plan must still run —
+    // otherwise `caseId + replacesJobRef` would lose the Case trace AND write zero in-edges.
+    const explicitHit = explicit.edges.length > 0 || Boolean(input.traceId) || explicit.replacesHit;
     if (!explicitHit) {
+      const caseTrace = input.caseId === undefined ? undefined : this.caseTraceAnchor(input.originSessionId, input.caseId);
+      if (input.caseId !== undefined && caseTrace === undefined) {
+        // PR-T4: a Case with no job yet is a NEW causal story. It must root `traceId = jobId`; inheriting
+        // the router's return window here is exactly the cross-Case leak (and the cross-Case
+        // `reroute(inferred)` edge) this guard exists to prevent. The window is left untouched for the
+        // task that actually owns it.
+        return { edges, consumeNoticeIds };
+      }
+      if (caseTrace !== undefined) {
+        // An existing Case anchors its own trace. Only returns from THIS Case (or this exact trace) may
+        // re-route into it: a notice from an unrelated trace must never become an edge inside the Case.
+        traceId ??= caseTrace;
+        const derived = this.deriveSessionCausality(input.originSessionId, input.excludeJobId ?? input.jobId);
+        // A task dispatched BY a session that was executing a task of this same Case is still a real
+        // decomposition hop, so keep that edge. A session running some OTHER trace's task is a different
+        // story: anchoring on the Case wins, and no cross-Case edge is written.
+        if (derived && derived.traceId === caseTrace) {
+          const edge = this.edgeOf('decompose', 'explicit', { traceId: derived.traceId, fromJobId: derived.jobId,
+            fromAttemptId: derived.attemptId, fromSessionId: input.originSessionId,
+            identity: ['session', derived.attemptId] });
+          if (edge) edges.push(edge);
+        }
+        const returns = this.routingReturns.peekForDispatch(input.originSessionId, this.now())
+          .filter(entry => entry.traceId === caseTrace || (entry.caseId !== undefined && entry.caseId === input.caseId));
+        if (returns.length) {
+          edges.push(...this.rerouteEdgesFor(returns, { originSessionId: input.originSessionId }, this.now()));
+          consumeNoticeIds.push(...returns.map(entry => entry.noticeId));
+        }
+        return { ...(traceId ? { traceId } : {}), edges, consumeNoticeIds };
+      }
       const derived = this.deriveSessionCausality(input.originSessionId, input.excludeJobId ?? input.jobId);
       if (derived) {
         traceId ??= derived.traceId;
@@ -2328,6 +2427,8 @@ export class RemoteAgentGateway {
         // `routingFallback.peerJobId` is a peer declaration too: it must produce the same `review_of`
         // edge a bare `peerJobId` would, otherwise the declared review relationship vanishes.
         ...(resolvedPeerJobId ? { peerJobId: resolvedPeerJobId } : {}),
+        ...(input.caseId ? { caseId: input.caseId } : {}),
+        ...(input.replacesJobRef ? { replacesJobRef: input.replacesJobRef } : {}),
         ...(input.handoffId ? { handoffId: input.handoffId } : {}) });
     // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
     // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.

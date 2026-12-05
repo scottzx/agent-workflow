@@ -1233,12 +1233,24 @@ export class DshA2ABackend implements A2ABackend {
       let diagnostic;
       try { diagnostic = this.diagnostics?.find(agent.id, options.requestId, turn, start?.seq); }
       catch { /* A stopping storage provider cannot supply durable diagnostics. */ }
-      // PR-T2: hand the host's own usage for this turn to the result-metadata builder, keyed by the
-      // request it belongs to. Sampling is fail-open by construction: a host without the events, a
-      // throwing snapshot or an unusable sample records nothing and the task still settles.
-      try { recordHostUsage(options.requestId, hostUsageOf(agent.session.snapshotEvents(), turn)); }
+      // PR-T2/PR-T4: the host's own usage for this turn reaches the result-metadata builder by TWO
+      // independent paths.
+      //
+      //   a) DIRECT — attached to the returned `A2ARunResult.usage`. This is the primary channel: it
+      //      cannot be split by module identity, so it still works when a hot-reloaded DSH process
+      //      holds two instances of the plugin while `executor.js` reads a third.
+      //   b) SIDE CHANNEL — `recordHostUsage`, kept for older executors that only know the slot. The
+      //      slot now lives on `globalThis[Symbol.for(...)]`, so even that path is shared process-wide.
+      //
+      // Sampling stays fail-open: a host without the events, a throwing snapshot or an unusable sample
+      // records nothing and the task still settles with `usage` absent — never a fabricated zero.
+      let usage: A2AHostUsage | undefined;
+      try { usage = hostUsageOf(agent.session.snapshotEvents(), turn); }
+      catch { usage = undefined; }
+      try { recordHostUsage(options.requestId, usage); }
       catch { /* telemetry must never block the business result */ }
-      settle(resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure));
+      settle({ ...resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure),
+        ...(usage ? { usage } : {}) });
     };
     const cancel = (): void => {
       if (settled) return;

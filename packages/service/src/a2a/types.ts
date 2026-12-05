@@ -4,6 +4,7 @@ import type { A2AModelCatalog } from './model-catalog.js';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import type { A2AExecutionRef } from './execution-binding.js';
+import type { A2AHostUsage } from './result-metadata.js';
 
 const roleText = z.string().min(1).max(4096).refine(value => !value.includes('\0'));
 const rolePath = roleText.refine(isAbsolute, 'Expected an absolute role path');
@@ -107,6 +108,19 @@ export interface A2ARunResult {
   /** Known host endings select a fixed explanation without forwarding raw detail. */
   failureReason?: 'missing-final-answer' | 'max-tokens' | 'forked' | 'unsupported-ending'
     | 'discarded' | 'disposed' | 'aborted' | 'interrupted';
+  /**
+   * The host's authoritative usage for the turn it just ran (PR-T4).
+   *
+   * This is the DIRECT channel: a backend that measured its own turn hands the sample back on the
+   * result itself, so the result-metadata builder never depends on a process-global hand-off slot. The
+   * slot still exists for backends that only know how to `recordHostUsage`, but it is a second line of
+   * defence, not the primary one — a hot-reloaded host can end up with two module instances of the
+   * registry, and a direct field survives that.
+   *
+   * Absent means "the host measured nothing", never zero. The gateway sanitises whatever arrives
+   * through the same whitelist as the slot, so an unexpected key can never reach result metadata.
+   */
+  usage?: A2AHostUsage;
 }
 
 /** Dispatch-boundary rejection raised before a session/task is allocated (e.g. account quota / HTTP 429 / 503). */
