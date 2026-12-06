@@ -106,6 +106,7 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   let standbyTimer;
   let standbyListening = false;
   let lastWakeProbeAt = 0;
+  let approvalsUnsupported = false;
   let pollTimer;
   let pollController;
   let listening = false;
@@ -126,7 +127,8 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     const now = Date.now();
     if (now - lastWakeProbeAt < 1000) return;
     lastWakeProbeAt = now;
-    probe(0);
+    // Standby wake performs a single probe without re-arming the startup retry ladder.
+    probe(retryDelays.length);
   };
 
   const stopStandby = () => {
@@ -148,13 +150,14 @@ export function registerWorkbenchPanel(ctx, options = {}) {
       standbyTimer = setInterval(() => {
         if (disposed || disposers.length > 0) return;
         if (typeof document !== 'undefined' && document.hidden) return;
-        probe(0);
+        // Single low-frequency probe while unmounted; do not re-enter the startup retry ladder.
+        probe(retryDelays.length);
       }, standbyProbeMs);
     }
   };
 
   const pollApprovals = () => {
-    if (disposed) return;
+    if (disposed || approvalsUnsupported) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     pollController?.abort();
     const current = new AbortController();
@@ -162,8 +165,9 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     void fetch('/workbench/ui/api/approvals?summary=1', { credentials: 'same-origin', signal: current.signal }).then(response => {
       if (disposed || current.signal.aborted) return null;
       if (response.status === 404) {
-        // The `oneagents-dsh-a2a` row may have been hot-disabled; re-probe session to unmount cleanly.
-        probe(0);
+        // Distinguish hot-disabled workbench (session also 404 → unmount) from an older host lacking
+        // the /approvals summary endpoint (session still alive → stop re-probing approvals until reset).
+        probe(retryDelays.length, { onAlreadyMounted: () => { approvalsUnsupported = true; } });
         return null;
       }
       if (!response.ok) return null;
@@ -200,12 +204,14 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   };
 
   const unmount = () => {
+    approvalsUnsupported = false;
     stopApprovals();
     for (const dispose of disposers.splice(0).reverse()) dispose?.();
   };
 
   const mount = () => {
     if (disposed || disposers.length > 0) return;
+    approvalsUnsupported = false;
     stopStandby();
     visibility.start();
     startApprovals();
@@ -235,7 +241,7 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     startStandby();
   };
 
-  const probe = (attempt = 0) => {
+  const probe = (attempt = 0, probeOptions = {}) => {
     if (disposed) return;
     clearRetry();
     controller?.abort();
@@ -246,7 +252,8 @@ export function registerWorkbenchPanel(ctx, options = {}) {
       // Host workbench answers 200 (logged-in owner), 401 (login required), or 403 (non-owner);
       // 404 means the `oneagents-dsh-a2a` row is disabled or did not mount hostWorkbench.
       if (response.status !== 404) {
-        mount();
+        if (disposers.length > 0) probeOptions.onAlreadyMounted?.();
+        else mount();
         return;
       }
       unmount();
@@ -258,7 +265,10 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     });
   };
 
-  ctx.on?.('connection/reset', () => probe(0));
+  ctx.on?.('connection/reset', () => {
+    approvalsUnsupported = false;
+    probe(0);
+  });
   ctx.effect(() => () => {
     disposed = true;
     clearRetry();

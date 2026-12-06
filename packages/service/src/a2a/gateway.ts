@@ -2815,8 +2815,8 @@ export class RemoteAgentGateway {
         // No hop was ever in doubt: a terminal failure receipt proves the remote ran and failed; otherwise the
         // request was refused before a Task existed. Neither outcome may be reported as `submission_unknown`.
         this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: sawTerminalCandidateFailure ? 'failed' : 'rejected', diagnostic });
-      // After an ambiguous transport failure (e.g. host restarted or plugin unloaded → 404/405), kick a
-      // live read-only re-probe so stale "ready" health flips to unavailable before the next dispatch.
+      // After an ambiguous transport failure (e.g. host restarted or plugin unloaded → 404/405), kick an
+      // async forced read-only re-probe so stale "ready" health flips to unavailable once the probe settles.
       if (hadAmbiguousDispatch && !this.closed) {
         void this.probeTarget(resolved.target.targetId, { force: true }).catch(() => {});
       }

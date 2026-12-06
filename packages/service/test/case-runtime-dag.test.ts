@@ -430,6 +430,11 @@ test('rejected or thrown case dispatches block the node without binding a dead j
     const dir = root();
     const gw = new RemoteAgentGateway({ stateDirectory: dir, remotes: { local: { url: 'http://127.0.0.1:1', token: 'x'.repeat(32) } },
       storageBackend: 'sqlite', pollIntervalMs: 60_000, capacityDirectory: join(dir, 'capacity') });
+    await (gw as any).reconciling;
+    (gw as any).reconcile = async () => {};
+    (gw as any).probeTarget = async () => {};
+    (gw.targets as any).health.clear();
+    (gw.targets as any).recordProbe = () => false;
     try {
       const caseId = await opened(gw, { mandateEnvelope: { allowedTargets: ['legacy:local'] } });
       await append(gw, caseId, { nodeId: 'n1', sessionSlot: 'executor' });

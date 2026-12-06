@@ -174,8 +174,10 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
   let hidden = false;
   let sessionStatus = 404;
   let approvalsStatus = 404;
+  let sessionFetches = 0;
   let now = 10_000;
   const cleanups = [];
+  const connectionResetListeners = [];
   const bundle = readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8');
   let client;
   const addMapListener = (map, type, fn) => {
@@ -218,6 +220,7 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
           json: async () => ({ totalPending: 0, counts: {} }),
         };
       }
+      sessionFetches += 1;
       return {
         status: sessionStatus,
         ok: sessionStatus >= 200 && sessionStatus < 300,
@@ -231,7 +234,7 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
       if (typeof dispose === 'function') cleanups.push(dispose);
       return dispose;
     },
-    on: () => {},
+    on: (event, fn) => { if (event === 'connection/reset') connectionResetListeners.push(fn); },
     inject: (_deps, fn) => fn(ctx),
     locale: { register: () => {}, bind: () => key => key },
     slots: {
@@ -275,6 +278,13 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
   const [standbyId, standbyTimer] = standbyEntries[0];
   assert.equal(windowListeners.get('focus')?.size ?? 0, 1, 'focus wake listener armed while unmounted');
 
+  // Standby tick while still 404 performs a single probe and must NOT re-arm the startup retry ladder (S4).
+  const fetchesBeforeStandbyMiss = sessionFetches;
+  standbyTimer.fn();
+  await flush();
+  assert.equal(sessionFetches, fetchesBeforeStandbyMiss + 1, 'standby tick issues a single probe');
+  assert.equal(timeouts.size, 0, 'standby miss does not re-arm startup retry ladder');
+
   // Hot-enable oneagents-dsh-a2a in Plugin Manager; next standby tick mounts the sidebar entry.
   sessionStatus = 200;
   approvalsStatus = 200;
@@ -284,22 +294,32 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
   assert.equal(intervals.has(standbyId), false, 'standby timer cleared once mounted');
   assert.equal(windowListeners.get('focus')?.size ?? 0, 0, 'focus wake listener removed once mounted');
 
-  // Hot-disable oneagents-dsh-a2a; 404 on approvals summary poll triggers re-probe and clean unmount.
-  sessionStatus = 404;
+  // Older host without /approvals (404) while /session is still 200 stays mounted and stops spamming /session (S5).
   approvalsStatus = 404;
   const approvalsPoller = [...intervals.values()].find(entry => entry.ms === 10_000);
   assert.ok(approvalsPoller, 'approvals poller active while mounted');
+  const fetchesBeforeApprovals404 = sessionFetches;
+  approvalsPoller.fn();
+  await flush();
+  assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), true, 'stays mounted when /session is still 200');
+  assert.equal(sessionFetches, fetchesBeforeApprovals404 + 1, 'checks /session once on first /approvals 404');
+  approvalsPoller.fn();
+  await flush();
+  assert.equal(sessionFetches, fetchesBeforeApprovals404 + 1, 'stops re-probing /session on subsequent /approvals 404');
+
+  // Connection reset re-enables approvals polling; hot-disable (both 404) unmounts cleanly and enters standby directly.
+  sessionStatus = 200;
+  approvalsStatus = 200;
+  for (const fn of connectionResetListeners) fn();
+  await flush();
+  sessionStatus = 404;
+  approvalsStatus = 404;
   approvalsPoller.fn();
   await flush();
   assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), false, 'hot-disabled workbench unmounts cleanly');
+  assert.equal(timeouts.size, 0, 'hot-disable transitions directly into standby without startup retry burst');
 
-  // Exhaust fast retries again, then wake via window focus after re-enabling.
-  for (let i = 0; i < 2; i += 1) {
-    const [[id, { fn }]] = [...timeouts.entries()];
-    timeouts.delete(id);
-    fn();
-    await flush();
-  }
+  // Wake via window focus after re-enabling.
   sessionStatus = 200;
   approvalsStatus = 200;
   now += 2000;

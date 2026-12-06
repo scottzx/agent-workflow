@@ -396,6 +396,11 @@ function gatewayFixture(t: { after: (fn: () => unknown) => void }): { gateway: R
 
 test('execution_submit rejects a cyclic / traversal stepWorkflow before ledger.prepare (zero orphans)', async (t) => {
   const { gateway, dir } = gatewayFixture(t);
+  await (gateway as any).reconciling;
+  (gateway as any).reconcile = async () => {};
+  (gateway as any).probeTarget = async () => {};
+  (gateway.targets as any).health.clear();
+  (gateway.targets as any).recordProbe = () => false;
   const base = { originSessionId: ORIGIN, targetId: 'legacy:host' };
 
   // A cycle: the first step declares a dependency (rejected by the linear-chain validation).
