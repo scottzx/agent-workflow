@@ -77,6 +77,7 @@ function WorkbenchIcon({ size }) {
 
 export function registerWorkbenchPanel(ctx, options = {}) {
   const retryDelays = options.retryDelays ?? [1000, 3000];
+  const standbyProbeMs = options.standbyProbeMs ?? 15_000;
   ctx.effect(() => ctx.locale.register('oneagentsA2A', dictionaries));
   const t = ctx.locale.bind('oneagentsA2A');
 
@@ -102,6 +103,9 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   let disposed = false;
   let controller;
   let retryTimer;
+  let standbyTimer;
+  let standbyListening = false;
+  let lastWakeProbeAt = 0;
   let pollTimer;
   let pollController;
   let listening = false;
@@ -116,6 +120,38 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     publishApprovals({ pendingCount: data.pendingCount, unreadCount: data.unreadCount, byKind: data.byKind });
   };
   const onVisible = () => { if (typeof document === 'undefined' || !document.hidden) pollApprovals(); };
+  const onStandbyWake = () => {
+    if (disposed || disposers.length > 0) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const now = Date.now();
+    if (now - lastWakeProbeAt < 1000) return;
+    lastWakeProbeAt = now;
+    probe(0);
+  };
+
+  const stopStandby = () => {
+    if (standbyTimer !== undefined) clearInterval(standbyTimer);
+    standbyTimer = undefined;
+    if (standbyListening) {
+      window.removeEventListener?.('focus', onStandbyWake);
+      document.removeEventListener?.('visibilitychange', onStandbyWake);
+      standbyListening = false;
+    }
+  };
+
+  const startStandby = () => {
+    if (disposed || disposers.length > 0 || standbyListening) return;
+    standbyListening = true;
+    window.addEventListener?.('focus', onStandbyWake);
+    document.addEventListener?.('visibilitychange', onStandbyWake);
+    if (standbyProbeMs > 0) {
+      standbyTimer = setInterval(() => {
+        if (disposed || disposers.length > 0) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        probe(0);
+      }, standbyProbeMs);
+    }
+  };
 
   const pollApprovals = () => {
     if (disposed) return;
@@ -124,6 +160,12 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     const current = new AbortController();
     pollController = current;
     void fetch('/workbench/ui/api/approvals?summary=1', { credentials: 'same-origin', signal: current.signal }).then(response => {
+      if (disposed || current.signal.aborted) return null;
+      if (response.status === 404) {
+        // The `oneagents-dsh-a2a` row may have been hot-disabled; re-probe session to unmount cleanly.
+        probe(0);
+        return null;
+      }
       if (!response.ok) return null;
       return response.json();
     }).then(body => {
@@ -164,6 +206,7 @@ export function registerWorkbenchPanel(ctx, options = {}) {
 
   const mount = () => {
     if (disposed || disposers.length > 0) return;
+    stopStandby();
     visibility.start();
     startApprovals();
     const disposeMain = ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: WORKBENCH_PANEL }, WorkbenchPanel));
@@ -182,6 +225,16 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     }
   };
 
+  const scheduleAfterMiss = attempt => {
+    if (attempt < retryDelays.length) {
+      retryTimer = setTimeout(() => probe(attempt + 1), retryDelays[attempt]);
+      return;
+    }
+    // Keep a lightweight visible-only standby watcher so hot-enabling `oneagents-dsh-a2a`
+    // in Plugin Manager mounts the sidebar entry without restarting DSH.
+    startStandby();
+  };
+
   const probe = (attempt = 0) => {
     if (disposed) return;
     clearRetry();
@@ -197,12 +250,11 @@ export function registerWorkbenchPanel(ctx, options = {}) {
         return;
       }
       unmount();
-      if (attempt < retryDelays.length) {
-        retryTimer = setTimeout(() => probe(attempt + 1), retryDelays[attempt]);
-      }
+      scheduleAfterMiss(attempt);
     }, () => {
       if (disposed || current.signal.aborted) return;
       unmount();
+      scheduleAfterMiss(attempt);
     });
   };
 
@@ -210,6 +262,7 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   ctx.effect(() => () => {
     disposed = true;
     clearRetry();
+    stopStandby();
     controller?.abort();
     unmount();
     if (ownedVisibility) visibility.dispose();

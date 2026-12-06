@@ -2749,7 +2749,10 @@ export class RemoteAgentGateway {
           } else {
             // A pre-Task rejection is a deterministic "not submitted"; every other throw (socket hang up,
             // HTTP 5xx without an explicit rejection receipt, timeout, ...) leaves acceptance genuinely unknown.
-            if (!(dispatchError instanceof A2ADispatchRejectedError)) hadAmbiguousDispatch = true;
+            if (!(dispatchError instanceof A2ADispatchRejectedError)) {
+              hadAmbiguousDispatch = true;
+              this.invalidateTargetTransport(resolved.remote, resolved.endpoint, resolved.connection.connectionId, resolved.connectionVersion);
+            }
             const trigger = classifyFallbackTrigger(dispatchError, allowedTriggers);
             if (!trigger) throw dispatchError;
             lastError = dispatchError;
@@ -2767,7 +2770,10 @@ export class RemoteAgentGateway {
           remoteTaskAccepted = true;
         } catch (error) {
           // Same rule as the fallback loop: only a non-rejection throw is an uncertain transport outcome.
-          if (!(error instanceof A2ADispatchRejectedError)) hadAmbiguousDispatch = true;
+          if (!(error instanceof A2ADispatchRejectedError)) {
+            hadAmbiguousDispatch = true;
+            this.invalidateTargetTransport(resolved.remote, resolved.endpoint, resolved.connection.connectionId, resolved.connectionVersion);
+          }
           throw error;
         }
       }
@@ -2809,6 +2815,11 @@ export class RemoteAgentGateway {
         // No hop was ever in doubt: a terminal failure receipt proves the remote ran and failed; otherwise the
         // request was refused before a Task existed. Neither outcome may be reported as `submission_unknown`.
         this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: sawTerminalCandidateFailure ? 'failed' : 'rejected', diagnostic });
+      // After an ambiguous transport failure (e.g. host restarted or plugin unloaded → 404/405), kick a
+      // live read-only re-probe so stale "ready" health flips to unavailable before the next dispatch.
+      if (hadAmbiguousDispatch && !this.closed) {
+        void this.probeTarget(resolved.target.targetId, { force: true }).catch(() => {});
+      }
       // The caller-facing error stays the raw failure message; the audit labels live on the ledger diagnostic.
       return { ...this.ledgerView(input.originSessionId, job.jobId), error: message };
     }
@@ -3449,18 +3460,61 @@ export class RemoteAgentGateway {
     return archivedCount;
   }
 
-  private async probeTarget(targetId: string) {
+  private invalidateTargetTransport(remote: string, endpoint: string | undefined, connectionId: string, connectionVersion: number): void {
+    const configured = this.config.remotes[remote];
+    const resolvedUrl = endpoint ?? configured?.url;
+    if (resolvedUrl) this.clients.delete(`${remote}:${resolvedUrl}`);
+    this.probeCards.delete(`${connectionId}:${connectionVersion}`);
+  }
+
+  /**
+   * Perform a real HTTP Agent Card resolution against the remote origin.
+   * `@a2a-js/sdk`'s `client.getAgentCard()` returns its in-memory `this.agentCard` without touching the
+   * network when `extendedAgentCard` is unset, so reusing `this.clients` would mask a downed host forever.
+   */
+  private async fetchLiveAgentCard(remote: string, pinnedEndpoint?: string, timeoutMs = 5_000) {
+    const configured = this.config.remotes[remote];
+    if (!configured) throw new Error(`Unknown remote: ${remote}`);
+    const config = { ...configured, url: pinnedEndpoint ?? configured.url };
+    const clientKey = `${remote}:${config.url}`;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (this.closed) throw new Error('Gateway is closed');
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin !== new URL(config.url).origin) throw new Error('Agent Card endpoint must use the configured remote origin');
+      const controller = new AbortController();
+      this.controllers.add(controller);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(init?.signal ? [init.signal] : [])]);
+      try {
+        return await fetch(input, { ...init, signal, redirect: 'error' });
+      } finally {
+        this.controllers.delete(controller);
+      }
+    };
+    try {
+      return await new DefaultAgentCardResolver({ fetchImpl }).resolve(config.url);
+    } catch (error) {
+      this.clients.delete(clientKey);
+      throw error;
+    }
+  }
+
+  private async probeTarget(targetId: string, options: { force?: boolean } = {}) {
     const target = this.targets.getTarget(targetId), connection = this.targets.getConnection(target.connectionId);
     if (!target.enabled || !connection.enabled || target.kind === 'workflow') return this.targets.invoke('execution_target_probe', { targetId });
     const checkedAt = new Date().toISOString(), baseTtl = connection.probePolicy?.ttlMs ?? 60_000;
+    const timeoutMs = connection.probePolicy?.timeoutMs ?? 5_000;
     const checkedScope = ['agent_card']; let connectionStatus: 'reachable' | 'unreachable' = 'reachable';
     let targetStatus: 'ready' | 'misconfigured' | 'unavailable' = 'ready'; let reasonCode: string | undefined;
     try {
       const key = `${connection.connectionId}:${connection.connectionVersion}`;
-      let probe = this.probeCards.get(key);
+      let probe = options.force ? undefined : this.probeCards.get(key);
       if (!probe || probe.until <= Date.now()) {
-        const result = this.client(connection.remote, connection.endpoint).then(client => client.getAgentCard(this.auth(connection.remote)));
-        probe = { until: Date.now() + baseTtl, result }; this.probeCards.set(key, probe);
+        const result = this.fetchLiveAgentCard(connection.remote, connection.endpoint, timeoutMs);
+        probe = { until: Date.now() + baseTtl, result };
+        this.probeCards.set(key, probe);
+        // Never pin a rejected probe for `baseTtl`; explicit re-probes must observe recovery immediately,
+        // while automatic `reconcile()` backoff is governed by `health.validUntil` below.
+        void result.catch(() => { if (this.probeCards.get(key) === probe) this.probeCards.delete(key); });
       }
       await probe.result;
       if (target.binding.cwd) {
@@ -4599,7 +4653,7 @@ export class RemoteAgentGateway {
       return this.exemplars.capture(params, (originSessionId, jobId) => this.lookupJobForExemplar(originSessionId, jobId));
     }
     if (Object.hasOwn(TARGET_METHODS, method)) {
-      if (method === 'execution_target_probe') return this.probeTarget(z.object({ targetId: string }).strict().parse(params).targetId);
+      if (method === 'execution_target_probe') return this.probeTarget(z.object({ targetId: string }).strict().parse(params).targetId, { force: true });
       return this.targets.invoke(method, params);
     }
     if (method === 'execution_submit') return this.submitExecution(executionSubmitSchema.parse(params));

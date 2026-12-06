@@ -162,3 +162,152 @@ test('workbench icon badge follows the approvals summary poll and a same-origin 
   assert.equal(findBadge(tree), undefined);
   assert.equal(tree.props.title, undefined);
 });
+
+test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmounts when hot-disabled', async () => {
+  const hooks = hookRenderer();
+  const slots = new Map();
+  const windowListeners = new Map();
+  const docListeners = new Map();
+  const intervals = new Map();
+  const timeouts = new Map();
+  let nextTimerId = 1;
+  let hidden = false;
+  let sessionStatus = 404;
+  let approvalsStatus = 404;
+  let now = 10_000;
+  const cleanups = [];
+  const bundle = readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8');
+  let client;
+  const addMapListener = (map, type, fn) => {
+    let set = map.get(type);
+    if (!set) map.set(type, set = new Set());
+    set.add(fn);
+  };
+  const removeMapListener = (map, type, fn) => map.get(type)?.delete(fn);
+  const RealDate = Date;
+  class MockDate extends RealDate {
+    static now() { return now; }
+  }
+  runInNewContext(bundle, {
+    AbortController,
+    Date: MockDate,
+    setInterval: (fn, ms) => { const id = nextTimerId++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval: id => { intervals.delete(id); },
+    setTimeout: (fn, ms) => { const id = nextTimerId++; timeouts.set(id, { fn, ms }); return id; },
+    clearTimeout: id => { timeouts.delete(id); },
+    location: { origin: 'http://127.0.0.1:3466' },
+    window: {
+      __ModuleLoader__: { load: mod => { client = mod.factory(() => ({ createElement: (type, props, ...children) => ({ type, props, children }), ...hooks.hooks })); } },
+      addEventListener: (type, fn) => addMapListener(windowListeners, type, fn),
+      removeEventListener: (type, fn) => removeMapListener(windowListeners, type, fn),
+    },
+    document: {
+      get hidden() { return hidden; },
+      addEventListener: (type, fn) => addMapListener(docListeners, type, fn),
+      removeEventListener: (type, fn) => removeMapListener(docListeners, type, fn),
+      createElement: () => ({ remove() {} }),
+      head: { append() {} },
+      getElementById: () => null,
+    },
+    fetch: async url => {
+      const path = String(url);
+      if (path.includes('/approvals')) {
+        return {
+          status: approvalsStatus,
+          ok: approvalsStatus >= 200 && approvalsStatus < 300,
+          json: async () => ({ totalPending: 0, counts: {} }),
+        };
+      }
+      return {
+        status: sessionStatus,
+        ok: sessionStatus >= 200 && sessionStatus < 300,
+        json: async () => ({ authenticated: true }),
+      };
+    },
+  });
+  const ctx = {
+    effect: setup => {
+      const dispose = setup();
+      if (typeof dispose === 'function') cleanups.push(dispose);
+      return dispose;
+    },
+    on: () => {},
+    inject: (_deps, fn) => fn(ctx),
+    locale: { register: () => {}, bind: () => key => key },
+    slots: {
+      entries: key => key === 'conversation.chat.node' ? [{ options: { key: 'assistant-step', priority: 0 }, locale: 'conversation', inject: () => ({ hooks: { presentation: {} } }), component: () => null }] : [],
+      inject: (_key, setup) => setup(),
+      register: (options, component) => {
+        const key = `${options.name}:${options.key ?? options.id}`;
+        slots.set(key, { options, component });
+        return () => { slots.delete(key); };
+      },
+    },
+    conversation: { blocks: { set: () => {} } },
+    sessions: { binding: () => ({ session: { projections: { faceOf: () => ({ subscribe: () => () => {}, getSnapshot: () => 'standard' }) } } }), subagentAddress: () => undefined },
+    remote: { $on: () => {}, session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }), selectModel: async () => ({ ok: true }) } },
+    commandUi: { register: () => {} },
+    uiWorkspace: { openSession: () => {} },
+  };
+  const flush = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+
+  client.apply(ctx);
+  await flush();
+  assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), false, '404 at boot keeps sidebar unmounted');
+
+  // Exhaust the two initial fast retries ([1000, 3000]) while oneagents-dsh-a2a is still disabled.
+  for (let i = 0; i < 2; i += 1) {
+    const pending = [...timeouts.entries()];
+    assert.equal(pending.length, 1, `retry ${i + 1} scheduled`);
+    const [id, { fn }] = pending[0];
+    timeouts.delete(id);
+    fn();
+    await flush();
+  }
+  assert.equal(timeouts.size, 0, 'initial fast retries exhausted');
+  assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), false);
+  // Standby watcher must now be active (interval + focus/visibility listeners).
+  const standbyEntries = [...intervals.entries()].filter(([, entry]) => entry.ms === 15_000);
+  assert.equal(standbyEntries.length, 1, 'standby probe timer armed after initial retries exhaust');
+  const [standbyId, standbyTimer] = standbyEntries[0];
+  assert.equal(windowListeners.get('focus')?.size ?? 0, 1, 'focus wake listener armed while unmounted');
+
+  // Hot-enable oneagents-dsh-a2a in Plugin Manager; next standby tick mounts the sidebar entry.
+  sessionStatus = 200;
+  approvalsStatus = 200;
+  standbyTimer.fn();
+  await flush();
+  assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), true, 'hot-enabled workbench mounts automatically');
+  assert.equal(intervals.has(standbyId), false, 'standby timer cleared once mounted');
+  assert.equal(windowListeners.get('focus')?.size ?? 0, 0, 'focus wake listener removed once mounted');
+
+  // Hot-disable oneagents-dsh-a2a; 404 on approvals summary poll triggers re-probe and clean unmount.
+  sessionStatus = 404;
+  approvalsStatus = 404;
+  const approvalsPoller = [...intervals.values()].find(entry => entry.ms === 10_000);
+  assert.ok(approvalsPoller, 'approvals poller active while mounted');
+  approvalsPoller.fn();
+  await flush();
+  assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), false, 'hot-disabled workbench unmounts cleanly');
+
+  // Exhaust fast retries again, then wake via window focus after re-enabling.
+  for (let i = 0; i < 2; i += 1) {
+    const [[id, { fn }]] = [...timeouts.entries()];
+    timeouts.delete(id);
+    fn();
+    await flush();
+  }
+  sessionStatus = 200;
+  approvalsStatus = 200;
+  now += 2000;
+  for (const fn of [...(windowListeners.get('focus') ?? [])]) fn();
+  await flush();
+  assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), true, 'focus wake re-mounts workbench after re-enable');
+
+  for (const dispose of cleanups.reverse()) dispose();
+  assert.equal(intervals.size, 0, 'all intervals cleared on dispose');
+  assert.equal(timeouts.size, 0, 'all timeouts cleared on dispose');
+});
