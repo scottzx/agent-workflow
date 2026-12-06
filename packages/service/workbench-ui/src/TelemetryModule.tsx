@@ -290,11 +290,31 @@ function SessionTimelinePanel({ sessionId, onOpenTrace }: { sessionId: string | 
                                         ))}
                                     </span>
                                 ) : (
-                                    <small class="acp-muted">{text('本地探索，未派发 A2A 任务', 'Local exploration, no A2A dispatch')}</small>
+                                    <small class="acp-muted">{text('本轮未锚定到 A2A 派发', 'No A2A dispatch anchored to this turn')}</small>
                                 )}
                             </li>
                         ))}
                     </ol>
+                    {view.unmatchedJobs.length > 0 && (
+                        <div class="acp-timeline-unmatched">
+                            <h5>{text('未锚定到具体轮次的派发', 'Dispatches not anchored to a turn')}（{view.unmatchedJobs.length}）</h5>
+                            <p class="acp-muted">
+                                {text('这些派发发生在首轮之前、末轮之后，或没有时间戳，无法诚实地归到某一轮。',
+                                    'These dispatches happened before the first turn, after the last one, or carry no timestamp, so no turn can honestly own them.')}
+                            </p>
+                            <ul>
+                                {view.unmatchedJobs.map(job => (
+                                    <li key={job.jobId}>
+                                        <button type="button" class="acp-timeline-job" title={`${job.jobId} · ${job.status}`}
+                                            onClick={() => onOpenTrace(job.traceId)}>
+                                            {job.label}
+                                        </button>
+                                        <small class="acp-muted">{job.status}</small>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
                 </>
             )}
         </section>

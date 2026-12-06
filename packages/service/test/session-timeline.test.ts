@@ -13,10 +13,11 @@
  *      400 from the route — before any filesystem access happens.
  *
  * Falsifiability: the `.zstd` cases use a MULTI-FRAME journal, because DSH appends one zstd frame per
- * flush. A single `zstdDecompressSync` call decodes only the first frame (the `session` header), which is
- * exactly the bug this test would catch if the walk were dropped.
+ * flush. A per-platform `zstdDecompressSync` (macOS: first frame only; newer libzstd: `offset..EOF`) is
+ * exactly what the walk must normalise, so the tests assert the WALK's output, never one bare decode.
  */
 import assert from 'node:assert/strict';
+import { chmodSync, symlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,7 +27,7 @@ import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import {
   buildSessionTimeline, decompressZstdFrames, isValidSessionId, locateSessionJournals,
   mergeSessionTimelineWithJobs, parseSessionJournal, readSessionJournal, SESSION_TIMELINE_MAX_BYTES,
-  type SessionTimelineTurn,
+  type SessionTimelineTurn, type ZstdFrameDecoder,
 } from '../src/execution/session-timeline.js';
 
 const token = '{{SECRET_t5wbtok}}';
@@ -173,7 +174,7 @@ test('PR-T5: a plain .jsonl journal parses into per-turn metadata with no transc
   assert.equal(one!.todoUpdates, 2, 'the todo/write carried two items');
   assert.equal(one!.inputTokens, 100 + 900 + 50 + 100, 'input + cacheRead + cacheWrite, summed');
   assert.equal(one!.outputTokens, 30);
-  assert.equal(one!.cachedTokens, 900 + 100);
+  assert.equal(one!.cachedTokens, 900, 'cached = cache READ only; a cache WRITE is stored, not a hit');
   assert.equal(one!.reason, 'completed');
   assert.ok(one!.durationMs === 60_000, `turn 1 lasted 60s, got ${one!.durationMs}`);
   assert.deepEqual(one!.dispatchedJobs, [], 'parsing anchors no jobs; merging does');
@@ -216,26 +217,126 @@ test('PR-T5: a corrupt line is skipped instead of failing the whole journal', ()
 });
 
 // -------------------------------------------------------------------------------------------------
+// S1 / S5 / S6 / S8: identifier whitelist, unversioned journals, path-free reasons, ISO timestamps
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T5 S1: a turn reason kind that is not an identifier is dropped, never echoed', () => {
+  const text = [
+    line('turn/start', { turn: 1 }, 1_000, 1),
+    // A journal (or an attacker with write access to it) cannot smuggle prose, a path or a secret into
+    // the API through `reason.kind`.
+    line('turn/end', { turn: 1, reason: { kind: '../../etc/passwd is my prompt' } }, 2_000, 2),
+    line('turn/start', { turn: 2 }, 3_000, 3),
+    line('turn/end', { turn: 2, reason: { kind: 'canceled' } }, 4_000, 4),
+    line('turn/start', { turn: 3 }, 5_000, 5),
+    line('turn/end', { turn: 3, reason: { kind: 'x'.repeat(40) } }, 6_000, 6),
+  ].join('');
+  const turns = parseSessionJournal(text);
+  assert.equal(turns[0]!.reason, undefined, 'free text is not a reason identifier');
+  assert.equal(turns[1]!.reason, 'canceled', 'a real identifier still survives');
+  assert.equal(turns[2]!.reason, undefined, 'an over-long kind is refused too');
+  assert.equal(JSON.stringify(turns).includes('etc/passwd'), false);
+});
+
+test('PR-T5 S8: a journal that timestamps records as ISO strings still produces durations', () => {
+  const text = [
+    `${JSON.stringify({ type: 'turn/start', time: '2026-12-06T01:00:00.000Z', data: { turn: 1 } })}\n`,
+    `${JSON.stringify({ type: 'turn/end', time: '2026-12-06T01:00:02.500Z', data: { turn: 1 } })}\n`,
+  ].join('');
+  const turns = parseSessionJournal(text);
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0]!.durationMs, 2_500);
+});
+
+test('PR-T5 S5: an unversioned session.jsonl / session.jsonl.zstd is located and parsed', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, journalText(), 'session.jsonl');
+  const plain = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(plain.available, true);
+  assert.equal(plain.turns.length, 4);
+  assert.match(plain.reason ?? '', /^journal: session\.jsonl$/);
+
+  const g = await fixture(t);
+  await g.writeJournal(SESSION_ID, multiFrameZstd(journalText()), 'session.jsonl.zstd');
+  const compressed = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: g.sessionsDirectory });
+  assert.equal(compressed.available, true);
+  assert.equal(compressed.turns.length, 4, 'a versionless compressed journal decompresses frame by frame');
+});
+
+test('PR-T5 S4: a symlinked session directory is refused, so the walk cannot escape the archive', async t => {
+  const f = await fixture(t);
+  // A real session tree OUTSIDE the sessions root, then a symlink pointing at it from inside.
+  const outside = join(f.root, 'outside', 'session-evil');
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(outside, 'session.v4.jsonl'), journalText());
+  const workspace = join(f.sessionsDirectory, WORKSPACE);
+  await mkdir(workspace, { recursive: true });
+  symlinkSync(outside, join(workspace, 'session-evil'), 'dir');
+
+  assert.deepEqual(locateSessionJournals(f.sessionsDirectory, 'session-evil'), [],
+    'a symlinked session directory must not be read');
+  const timeline = buildSessionTimeline({ sessionId: 'session-evil', sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.available, false);
+  assert.equal(timeline.reason, 'session_not_found');
+});
+
+test('PR-T5 S6: an unreadable journal reports a code, never a machine-local absolute path', async t => {
+  const f = await fixture(t);
+  const file = await f.writeJournal(SESSION_ID, journalText());
+  chmodSync(file, 0o000);
+  // Restore before the fixture's rm removes the tree; a failure here must not mask the assertions.
+  t.after(() => { try { chmodSync(file, 0o600); } catch { /* already gone */ } });
+  const timeline = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.available, false);
+  const reason = timeline.reason ?? '';
+  assert.match(reason, /^session_unreadable: [A-Z0-9_]+$/,
+    `the reason must be a code, got ${reason}`);
+  assert.equal(reason.includes(f.root), false, 'the temp root must not leak');
+  assert.equal(reason.includes(f.sessionsDirectory), false, 'no absolute path may leak');
+});
+
+// -------------------------------------------------------------------------------------------------
 // Real decompression: multi-frame zstd, the way DSH writes it
 // -------------------------------------------------------------------------------------------------
 
-test('PR-T5: a multi-frame .jsonl.zstd journal is fully decompressed, not just its first frame', () => {
+test('PR-T5: a multi-frame .jsonl.zstd journal is decompressed exactly once per frame', () => {
   const text = journalText();
   const compressed = multiFrameZstd(text, 8);
-  // Falsifiability: one plain `zstdDecompressSync` sees only the first frame, which is the `session`
-  // header — so the naive implementation would parse ZERO turns.
-  const singleDecode = zstdDecompressSync(compressed).toString('utf8');
-  const firstFrameOnly = JSON.parse(singleDecode.trim().split('\n')[0]!) as { type: string };
-  assert.equal(firstFrameOnly.type, 'session', 'a single decode really does stop at the session header');
-  const naiveTurns = parseSessionJournal(singleDecode).length;
-  assert.ok(naiveTurns < 4, `the naive single-frame read loses turns: it found ${naiveTurns} of 4`);
-  assert.equal(singleDecode.includes('turn/end'), false, 'and it never reaches the first turn/end');
-
+  // Platform-independence (CI Linux vs dev macOS): do NOT assert what a single bare
+  // `zstdDecompressSync(compressed)` returns. macOS decodes only the first frame, while newer libzstd on
+  // Linux decodes `offset..EOF` in one call — asserting the first-frame behaviour is what made the old
+  // test pass locally and fail on CI. Assert the WALK's result instead.
   const decoded = decompressZstdFrames(compressed).toString('utf8');
   // Frame boundaries do not fall on line boundaries, so compare the LINE CONTENT, not the raw bytes.
   assert.deepEqual(decoded.split('\n').filter(Boolean), text.split('\n').filter(Boolean),
-    'the frame walk reassembles every journal line, in order');
-  assert.equal(parseSessionJournal(decoded).length, 4);
+    'the frame walk reassembles every journal line, in order, exactly once');
+  const turns = parseSessionJournal(decoded);
+  assert.equal(turns.length, 4);
+  // Falsifiability for the duplication bug: the total steps are the journal's own 2+1+3+0, NOT a
+  // multiple of it. A walk that decodes a frame more than once reports 12/18/24 here.
+  assert.equal(turns.reduce((sum, turn) => sum + turn.steps, 0), 6);
+});
+
+test('PR-T5: a false zstd magic inside a frame is skipped, never used to truncate the walk', () => {
+  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+  // A raw-block frame that LITERALLY contains the magic bytes at a non-zero offset: a real frame, not a
+  // corrupted one. `zstdCompressSync` stores this small payload uncompressed, so the magic survives.
+  const payload = Buffer.concat([Buffer.from('line before\n'), magic, Buffer.from('\nline after\n')]);
+  const frame = zstdCompressSync(payload);
+  const offsets: number[] = [];
+  for (let at = frame.indexOf(magic); at >= 0; at = frame.indexOf(magic, at + 1)) offsets.push(at);
+  assert.ok(offsets.length >= 2, `fixture must embed a false magic inside the frame, saw ${offsets.length}`);
+  // The walk must return the WHOLE payload once, not stop at the internal magic (S3) and not repeat it.
+  const decoded = decompressZstdFrames(Buffer.concat([frame, zstdCompressSync(Buffer.from('tail\n'))]));
+  assert.equal(decoded.toString('latin1'), `${payload.toString('latin1')}tail\n`);
+});
+
+test('PR-T5: a decompression bomb is refused by the per-frame output ceiling (S2)', () => {
+  const frame = zstdCompressSync(Buffer.from('x'.repeat(4_096)));
+  assert.throws(() => decompressZstdFrames(frame, 32), /exceeds 32 bytes when decompressed/,
+    'a single frame larger than the budget must throw, not fill memory');
+  // The guard is a CEILING, not a fixed size: the same frame decodes fine under a generous budget.
+  assert.equal(decompressZstdFrames(frame, 4_096).length, 4_096);
 });
 
 test('PR-T5: a .zstd journal on disk parses exactly like the same .jsonl', async t => {
@@ -520,4 +621,39 @@ test('PR-T5: an unusable sessionId is a 400 before any filesystem access; an unk
 
   // A query string is refused: this route takes no parameters, so accepting one would be a silent typo.
   assert.equal((await route.request(`/workbench/telemetry/sessions/${SESSION_ID}/timeline?limit=5`)).status, 400);
+});
+
+test('PR-T5: the walk is platform-independent — an all-frames codec yields the same bytes as a first-frame one', () => {
+  const text = journalText();
+  const compressed = multiFrameZstd(text, 6);
+  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+  // Emulate newer libzstd (the Linux CI codec): one decode of a slice returns EVERY frame it contains,
+  // whereas the native macOS codec here returns only the first. This is the exact divergence that made
+  // the old walk decode the tail three times and report 18 steps instead of 6.
+  const allFrames: ZstdFrameDecoder = (slice, options) => {
+    const starts: number[] = [];
+    for (let at = slice.indexOf(magic); at >= 0; at = slice.indexOf(magic, at + 1)) starts.push(at);
+    if (starts.length === 0) return Buffer.alloc(0);
+    const parts: Buffer[] = [];
+    let total = 0;
+    for (let index = 0; index < starts.length; index += 1) {
+      const end = index + 1 < starts.length ? starts[index + 1]! : slice.length;
+      const out = zstdDecompressSync(slice.subarray(starts[index]!, end), options);
+      total += out.length;
+      if (total > options.maxOutputLength) {
+        const error = new Error('Cannot create a Buffer larger than maxOutputLength');
+        (error as { code?: string }).code = 'ERR_BUFFER_TOO_LARGE';
+        throw error;
+      }
+      parts.push(out);
+    }
+    return Buffer.concat(parts, total);
+  };
+  const firstFrameOnly = decompressZstdFrames(compressed);
+  const decodedAll = decompressZstdFrames(compressed, SESSION_TIMELINE_MAX_BYTES, allFrames);
+  assert.equal(decodedAll.toString('utf8'), firstFrameOnly.toString('utf8'),
+    'both codec behaviours must reconstruct byte-identical journals');
+  assert.deepEqual(decodedAll.toString('utf8').split('\n').filter(Boolean), text.split('\n').filter(Boolean));
+  // The duplication regression, asserted directly: an all-frames codec must not triple the step count.
+  assert.equal(parseSessionJournal(decodedAll.toString('utf8')).reduce((sum, turn) => sum + turn.steps, 0), 6);
 });

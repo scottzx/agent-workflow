@@ -1541,6 +1541,12 @@ tbody tr:last-child td { border-bottom: 0; }
   cursor: pointer;
 }
 .acp-timeline-job:hover { border-color: var(--accent); color: var(--accent); }
+.acp-timeline-unmatched { display: grid; gap: 4px; margin-top: 4px; padding: 8px 10px;
+  border: 1px dashed var(--border-color); border-radius: var(--radius-sm); }
+.acp-timeline-unmatched h5 { margin: 0; font-size: 12px; }
+.acp-timeline-unmatched p { margin: 0; font-size: 11.5px; }
+.acp-timeline-unmatched ul { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.acp-timeline-unmatched li { display: flex; align-items: center; gap: 5px; }
 .acp-telemetry-session-select { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }
 .acp-telemetry-session-select:hover strong { color: var(--accent); }
 .acp-telemetry-session.is-selected { border-color: var(--accent); background: var(--accent-bg); }

@@ -850,6 +850,20 @@ export interface TimelineView {
     /** One line per turn, already formatted for display. */
     rows: TimelineTurnRow[];
     summary: TimelineSummaryRow[];
+    /**
+     * Dispatches the gateway could not anchor to any turn (before the first turn, after the last, or
+     * with no timestamp). They are surfaced as their own list — dropping them would silently claim the
+     * session dispatched less work than it did (M1).
+     */
+    unmatchedJobs: TimelineUnmatchedJob[];
+}
+
+/** One un-anchored dispatch, formatted for the list. */
+export interface TimelineUnmatchedJob {
+    jobId: string;
+    traceId: string;
+    label: string;
+    status: string;
 }
 
 /** One turn as the list renders it. All values are display strings so the view holds no logic. */
@@ -881,15 +895,16 @@ export interface TimelineSummaryRow {
  * that really has zero turns is `empty` (a different sentence, and a real measurement).
  */
 export function timelineView(
-    timeline: { available: boolean; reason?: string; turns: readonly TimelineTurnRowSource[]; summary: TimelineSummarySource } | undefined,
+    timeline: { available: boolean; reason?: string; turns: readonly TimelineTurnRowSource[]; summary: TimelineSummarySource;
+        unmatchedJobs?: readonly TimelineJobRowSource[] } | undefined,
     options: { loading?: boolean; language?: string } = {},
 ): TimelineView {
     const language = options.language ?? 'zh-CN';
     const text = (zh: string, en: string) => (language === 'zh-CN' ? zh : en);
     if (options.loading) {
-        return { state: 'loading', notice: text('正在读取主管会话轮次…', 'Loading the coordinator turns…'), rows: [], summary: [] };
+        return { state: 'loading', notice: text('正在读取主管会话轮次…', 'Loading the coordinator turns…'), rows: [], summary: [], unmatchedJobs: [] };
     }
-    if (!timeline) return { state: 'empty', rows: [], summary: [] };
+    if (!timeline) return { state: 'empty', rows: [], summary: [], unmatchedJobs: [] };
     if (!timeline.available) {
         // The reason is a short machine token from the gateway (`session_not_found`, `session_unreadable:
         // ...`), never journal content, so echoing it is safe and tells the operator which case it was.
@@ -901,6 +916,7 @@ export function timelineView(
             ),
             rows: [],
             summary: [],
+            unmatchedJobs: [],
         };
     }
     const rows = timeline.turns.map(turn => ({
@@ -920,14 +936,32 @@ export function timelineView(
         })),
         ...(turn.reason === undefined ? {} : { reason: turn.reason }),
     }));
+    // M1: the un-anchored dispatches are part of the answer, not noise. They are projected exactly like
+    // an anchored job so the panel can render them as clickable trace buttons.
+    const unmatchedJobs: TimelineUnmatchedJob[] = (timeline.unmatchedJobs ?? []).map(job => ({
+        jobId: job.jobId,
+        traceId: job.traceId ?? job.jobId,
+        label: clipText((job.title ?? '').trim() || job.jobId, 40),
+        status: job.executionStatus,
+    }));
     const summary: TimelineSummaryRow[] = [
         { key: 'turns', label: text('总轮次', 'Turns'), value: String(timeline.summary.totalTurns) },
-        { key: 'localOnly', label: text('本地探索轮次', 'Local-only turns'), value: String(timeline.summary.localOnlyTurns) },
+        { key: 'localOnly', label: text('未锚定派发轮次', 'Unanchored-dispatch turns'), value: String(timeline.summary.localOnlyTurns) },
         { key: 'a2a', label: text('A2A 派发轮次', 'A2A turns'), value: String(timeline.summary.a2aTurns) },
         { key: 'duration', label: text('总耗时', 'Total duration'), value: formatMs(timeline.summary.totalDurationMs, language) },
         { key: 'tokens', label: text('总 Token', 'Total tokens'), value: formatTokens(timeline.summary.totalTokens) },
     ];
-    return { state: rows.length === 0 ? 'empty' : 'list', rows, summary };
+    // A session with no turn but with un-anchored dispatches is NOT "empty": there is real work to show.
+    const state: TimelineViewState = rows.length === 0 && unmatchedJobs.length === 0 ? 'empty' : 'list';
+    return { state, rows, summary, unmatchedJobs };
+}
+
+/** The un-anchored job fields the view model reads. Structural so a test can pass a plain object. */
+export interface TimelineJobRowSource {
+    jobId: string;
+    traceId?: string;
+    title?: string;
+    executionStatus: string;
 }
 
 /** The turn fields the view model reads. Structural so a test can pass a plain object. */

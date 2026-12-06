@@ -715,3 +715,28 @@ test('PR-T5: the primary coordinator is the session that dispatched the most wor
     // No profiles but an origin on the nodes falls back to that origin.
     assert.equal(primaryCoordinatorSession({ sessionProfiles: [], nodes: [{ originSessionId: 'session-pm' }] }), 'session-pm');
 });
+
+test('PR-T5 M1: un-anchored dispatches are surfaced, never dropped, and keep the panel out of "empty"', () => {
+    const view = timelineView({ available: true, turns: [], unmatchedJobs: [
+        { jobId: 'job-x', traceId: 'trace-x', title: '  孤儿派发  ', executionStatus: 'working' },
+        { jobId: 'job-y', executionStatus: 'completed' }, // no traceId → its own trace
+    ], summary: { totalTurns: 0, localOnlyTurns: 0, a2aTurns: 0, totalTokens: 0 } });
+    assert.equal(view.state, 'list', 'real work exists even when no turn anchors it');
+    assert.deepEqual(view.unmatchedJobs.map(job => [job.jobId, job.traceId, job.label, job.status]), [
+        ['job-x', 'trace-x', '孤儿派发', 'working'],
+        ['job-y', 'job-y', 'job-y', 'completed'],
+    ]);
+    // The summary label no longer claims "local exploration": a turn with no anchored dispatch is
+    // described as exactly that (M1 wording).
+    const localOnly = view.summary.find(row => row.key === 'localOnly')!;
+    assert.equal(localOnly.label, '未锚定派发轮次');
+    assert.equal(localOnly.label.includes('本地探索'), false);
+
+    // Without un-anchored jobs an empty session is still honestly empty.
+    assert.equal(timelineView({ available: true, turns: [], unmatchedJobs: [],
+        summary: { totalTurns: 0, localOnlyTurns: 0, a2aTurns: 0, totalTokens: 0 } }).state, 'empty');
+    // Loading and unavailable carry an empty list, never a phantom one.
+    assert.deepEqual(timelineView(undefined, { loading: true }).unmatchedJobs, []);
+    assert.deepEqual(timelineView({ available: false, turns: [],
+        summary: { totalTurns: 0, localOnlyTurns: 0, a2aTurns: 0, totalTokens: 0 } }).unmatchedJobs, []);
+});

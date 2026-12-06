@@ -11,18 +11,19 @@
  *
  *   The DSH journal is a full transcript. It contains `user/message` bodies, assistant text, tool
  *   arguments and tool results — which routinely carry prompts, credentials, cookies and `.env`
- *   values. NOTHING from those fields is read into memory here, let alone returned: every parser below
- *   matches a structured metadata shape (turn number, step number, usage counters, todo count) and
- *   DROPS the payload. A record that does not match is skipped, not passed through. There is no
- *   "return the raw event for debugging" path, by construction.
+ *   values. NOTHING from those fields is read into the timeline model: every parser below matches a
+ *   structured metadata shape (turn number, step number, usage counters, todo count) and DROPS the
+ *   payload. A record that does not match is skipped, not passed through. There is no "return the raw
+ *   event for debugging" path, by construction. Journal content is never returned, never written to
+ *   disk and never entered into the ledger.
  *
  * Everything else is fail-open: a missing, unreadable, oversized or corrupt session file yields an
  * `available: false` answer with a reason, never a thrown error, because a diagnostic panel must not be
  * able to fail a request.
  */
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 
 // -------------------------------------------------------------------------------------------------
@@ -48,9 +49,13 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
  * The DSH journal naming convention: `session.v<version>.jsonl`, optionally zstd-compressed.
  *
  * The literal `v` is part of the real name (`session.v4.jsonl.zstd`), so it must be in the pattern:
- * matching on digits alone would find no journal at all and report every session as missing.
+ * matching on digits alone would find no journal at all and report every session as missing. A journal
+ * WITHOUT a schema version (`session.jsonl`, `session.jsonl.zstd`) is also accepted, because older or
+ * tool-written journals do not carry one; it sorts as version 0, behind any versioned sibling.
  */
-const JOURNAL_FILE = /^session\.v(\d+)\.jsonl(\.zstd)?$/;
+const JOURNAL_FILE = /^session(?:\.v(\d+))?\.jsonl(\.zstd)?$/;
+/** `turn/end` reason kinds are identifiers, not prose: a whitelist keeps arbitrary text out of the API. */
+const REASON_KIND = /^[a-z0-9_-]{1,32}$/i;
 
 /**
  * Whether `sessionId` may be used as one path segment.
@@ -156,29 +161,71 @@ export function defaultSessionsDirectory(env: NodeJS.ProcessEnv = process.env): 
  * directory is not known in advance: it is discovered by listing the session root. The listing is a
  * directory walk, never a glob built from the caller's string, and `sessionId` has already been
  * validated, so no entry can escape the root.
+ *
+ * S4: a symlinked workspace or session directory is refused, and every directory is resolved with
+ * `realpathSync` and checked to stay under the resolved session root — the same boundary discipline as
+ * `exemplar.ts`. Without this, a symlink inside the archive tree could point the walk at any directory
+ * on the machine and the "read-only diagnostics" module would happily read a journal from there.
  */
 export function locateSessionJournals(sessionsDirectory: string, sessionId: string): string[] {
   if (!isValidSessionId(sessionId)) return [];
+  let root: string;
+  try { root = realpathSync(sessionsDirectory); }
+  catch { return []; }
   const found: Array<{ file: string; version: number; compressed: boolean }> = [];
   let workspaces: string[];
   try {
-    workspaces = requireDirectoryEntries(sessionsDirectory);
+    workspaces = requireDirectoryEntries(root);
   } catch { return []; }
   for (const workspace of workspaces) {
-    const directory = join(sessionsDirectory, workspace, sessionId);
+    const workspaceDirectory = join(root, workspace);
+    if (!isRealDirectory(workspaceDirectory)) continue;
+    const directory = join(workspaceDirectory, sessionId);
+    if (!isRealDirectory(directory)) continue;
+    // Resolve the session directory and refuse anything that escaped the root through a link.
+    let resolved: string;
+    try { resolved = realpathSync(directory); }
+    catch { continue; }
+    if (!staysUnder(root, resolved)) continue;
     let entries: string[];
-    try { entries = requireFileEntries(directory); }
+    try { entries = requireFileEntries(resolved); }
     catch { continue; }
     for (const entry of entries) {
       const match = JOURNAL_FILE.exec(entry);
       if (!match) continue;
-      found.push({ file: join(directory, entry), version: Number(match[1]), compressed: match[2] !== undefined });
+      const file = join(resolved, entry);
+      // A journal is a regular FILE, never a symlink to somewhere else.
+      if (!isRealFile(file)) continue;
+      found.push({ file, version: match[1] === undefined ? 0 : Number(match[1]),
+        compressed: match[2] !== undefined });
     }
   }
   // Newest schema version first; within one version an uncompressed journal wins over the compressed
   // one (it is what a live host appends to), and the name breaks any remaining tie deterministically.
   found.sort((a, b) => b.version - a.version || Number(a.compressed) - Number(b.compressed) || a.file.localeCompare(b.file));
   return found.map(item => item.file);
+}
+
+/** A directory that exists, is not a symlink, and really is a directory. */
+function isRealDirectory(path: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return info.isDirectory() && !info.isSymbolicLink();
+  } catch { return false; }
+}
+
+/** A regular file that exists and is not a symlink. */
+function isRealFile(path: string): boolean {
+  try {
+    const info = lstatSync(path);
+    return info.isFile() && !info.isSymbolicLink();
+  } catch { return false; }
+}
+
+/** Whether `resolved` is `root` itself or a descendant of it, using a separator-aware prefix test. */
+function staysUnder(root: string, resolved: string): boolean {
+  if (resolved === root) return true;
+  return resolved.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
 
 /** `readdirSync` with directory names only, kept in one place so the caller can wrap every failure. */
@@ -195,35 +242,89 @@ function requireFileEntries(directory: string): string[] {
 // Journal reading (bounded, fail-open, metadata-only)
 // -------------------------------------------------------------------------------------------------
 
+/** The zstd decode primitive, injectable so a test can emulate the other platform's codec. */
+export type ZstdFrameDecoder = (slice: Buffer, options: { maxOutputLength: number }) => Buffer;
+
 /**
  * Decompress a zstd journal that may consist of MANY concatenated frames.
  *
- * DSH flushes one frame per append, so a real journal is thousands of frames, and
- * `zstdDecompressSync` decodes only the first one (the `session` header, ~239 bytes). Every frame is
- * therefore walked explicitly. The output is capped at {@link SESSION_TIMELINE_MAX_BYTES}: a
- * decompression bomb stops the walk instead of filling memory.
+ * DSH flushes one frame per append, so a real journal is thousands of frames. `zstdDecompressSync` is
+ * NOT a reliable multi-frame reader across platforms: on macOS it returns only the FIRST frame, while
+ * on newer libzstd (Linux) it decodes `offset..EOF` in one call. Walking by magic offset and calling it
+ * once per candidate would therefore decode the tail again on Linux — the exact 3x duplication this
+ * rewrite removes.
+ *
+ * The walk passes each real frame to the codec EXACTLY ONCE. It collects every magic offset (a possible
+ * frame start) plus EOF as candidate ENDS, and decodes `subarray(offset)` once to get `whole` — the bytes
+ * this frame contributes (one frame on macOS, every remaining frame on Linux). The frame END is the
+ * SMALLEST candidate whose exact slice `subarray(offset, end)` decodes to those same bytes. A false magic
+ * inside the stream cannot be that end: cutting there yields a strict prefix (or nothing), never
+ * `whole`, so the walk skips past it instead of truncating (S3). Every decode is bounded by
+ * `maxOutputLength`, so a single frame cannot be a decompression bomb (S2).
  */
-export function decompressZstdFrames(buffer: Buffer, maxBytes = SESSION_TIMELINE_MAX_BYTES): Buffer {
+export function decompressZstdFrames(buffer: Buffer, maxBytes = SESSION_TIMELINE_MAX_BYTES,
+  decode: ZstdFrameDecoder = zstdDecompressSync): Buffer {
   const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+  // Candidate frame starts: every magic byte sequence, in order. EOF is a candidate END, not a start.
+  const starts: number[] = [];
+  for (let at = buffer.indexOf(magic); at >= 0; at = buffer.indexOf(magic, at + magic.length)) {
+    if (starts.length >= SESSION_TIMELINE_MAX_FRAMES) {
+      throw new Error(`session journal has more than ${SESSION_TIMELINE_MAX_FRAMES} zstd frames`);
+    }
+    starts.push(at);
+  }
+  if (starts.length === 0) return Buffer.alloc(0);
+  const boundaries = [...starts, buffer.length];
   const chunks: Buffer[] = [];
   let total = 0;
-  let offset = 0;
-  let frames = 0;
-  for (;;) {
-    const start = buffer.indexOf(magic, offset);
-    if (start < 0) break;
-    if (++frames > SESSION_TIMELINE_MAX_FRAMES) break;
-    let decoded: Buffer;
-    try { decoded = zstdDecompressSync(buffer.subarray(start)); }
-    catch { break; }
-    total += decoded.length;
+  let offset = starts[0]!;
+  let cursor = 0; // index of the first boundary strictly after `offset`
+  while (offset < buffer.length) {
+    while (cursor < boundaries.length && boundaries[cursor]! <= offset) cursor += 1;
+    if (cursor >= boundaries.length) break;
+    const budget = (): number => Math.max(1, maxBytes - total);
+    // What a decode from `offset` yields when it runs to EOF. The codec is NOT consistent across
+    // platforms: macOS returns only the frame that starts at `offset`, newer libzstd on Linux returns
+    // every remaining frame. Whatever it is, this is the output this frame contributes.
+    let whole: Buffer;
+    try { whole = decode(buffer.subarray(offset), { maxOutputLength: budget() }); }
+    catch (error) {
+      if (isOutputLimitError(error)) throw new Error(`session journal exceeds ${maxBytes} bytes when decompressed`);
+      break; // a corrupt tail: keep what was already decoded
+    }
+    // The frame END is the SMALLEST candidate whose exact slice decodes to the same bytes as `whole`.
+    // A false magic inside the frame cannot pass this: a slice cut there decodes to a strict prefix
+    // (or nothing), never to the whole frame, so the walk advances past it instead of truncating (S3).
+    let acceptedEnd = -1;
+    for (let index = cursor; index < boundaries.length; index += 1) {
+      const end = boundaries[index]!;
+      if (end <= offset) continue;
+      let decoded: Buffer;
+      try { decoded = decode(buffer.subarray(offset, end), { maxOutputLength: budget() }); }
+      catch (error) {
+        if (isOutputLimitError(error)) throw new Error(`session journal exceeds ${maxBytes} bytes when decompressed`);
+        continue;
+      }
+      if (decoded.equals(whole)) { acceptedEnd = end; break; }
+    }
+    if (acceptedEnd < 0) break; // no boundary reproduces this frame: stop on corrupt data
+    total += whole.length;
     if (total > maxBytes) throw new Error(`session journal exceeds ${maxBytes} bytes when decompressed`);
-    chunks.push(decoded);
-    const next = buffer.indexOf(magic, start + magic.length);
-    if (next < 0) break;
-    offset = next;
+    if (whole.length > 0) chunks.push(whole);
+    // On a first-frame-only codec this advances one frame; on an all-frames codec `whole` already
+    // spans every remaining frame and `acceptedEnd` is EOF, so the file is decoded in a single pass.
+    offset = acceptedEnd;
   }
   return Buffer.concat(chunks, total);
+}
+
+/** Whether a zstd failure is the `maxOutputLength` ceiling (a decompression bomb), not corrupt data. */
+function isOutputLimitError(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code) : '';
+  if (code === 'ERR_BUFFER_TOO_LARGE') return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /larger than|maxOutputLength|too large/i.test(message);
 }
 
 /** Read one journal file as text, or throw with a reason the caller turns into `available: false`. */
@@ -247,15 +348,29 @@ const asCount = (value: unknown): number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const asTurnNumber = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+/**
+ * A record timestamp as ISO text, or undefined.
+ *
+ * DSH writes epoch milliseconds, but journals written by other tools (or hand-migrated ones) can carry
+ * an ISO-8601 string. Both are accepted; neither is echoed beyond `toISOString()` (S8).
+ */
+const timeOf = (value: unknown): string | undefined => {
+  const ms = typeof value === 'number' && Number.isFinite(value) ? value
+    : typeof value === 'string' ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined;
+};
 
 /** The `usage` block of one assistant message, reduced to three integer counters. */
 function usageOf(usage: unknown): { input: number; output: number; cached: number } | undefined {
   if (!isRecord(usage)) return undefined;
-  // DSH reports `cacheReadTokens` / `cacheWriteTokens`; some hosts use `cachedTokens`. All are prompt
-  // side and additive with `inputTokens`, so they are summed rather than picked.
+  // DSH reports `cacheReadTokens` / `cacheWriteTokens`; some hosts use `cachedTokens` as an alias for
+  // the READ side only. `input` is the billed prompt side and is additive; `cached` is the cache-READ
+  // portion alone, matching `a2a-executor.ts` (`cachedTokens = cacheRead`, never cacheWrite — a cache
+  // write is uncached prompt that is merely stored, not a hit). An alias is used only when the read
+  // counter is absent, so the two names can never double-count.
   const input = asCount(usage.inputTokens) + asCount(usage.cacheReadTokens) + asCount(usage.cacheWriteTokens);
   const output = asCount(usage.outputTokens);
-  const cached = asCount(usage.cacheReadTokens) + asCount(usage.cacheWriteTokens) + asCount(usage.cachedTokens);
+  const cached = usage.cacheReadTokens !== undefined ? asCount(usage.cacheReadTokens) : asCount(usage.cachedTokens);
   if (input === 0 && output === 0 && cached === 0) return undefined;
   return { input, output, cached };
 }
@@ -309,7 +424,7 @@ export function parseSessionJournal(text: string): SessionTimelineTurn[] {
     if (!isRecord(record) || typeof record.type !== 'string') continue;
     const data = isRecord(record.data) ? record.data : undefined;
     if (!data) continue;
-    const at = typeof record.time === 'number' && Number.isFinite(record.time) ? new Date(record.time).toISOString() : undefined;
+    const at = timeOf(record.time);
     switch (record.type) {
       case 'turn/start': {
         const turn = asTurnNumber(data.turn);
@@ -324,7 +439,10 @@ export function parseSessionJournal(text: string): SessionTimelineTurn[] {
         if (turn === undefined) break;
         const entry = turnOf(turn);
         if (at !== undefined) entry.endedAt = at;
-        const reason = isRecord(data.reason) && typeof data.reason.kind === 'string' ? data.reason.kind : undefined;
+        // `reason.kind` is echoed through the API, so it is constrained to an identifier: a journal
+        // cannot smuggle arbitrary free text (a prompt fragment, a path, a secret) into the response.
+        const kind = isRecord(data.reason) && typeof data.reason.kind === 'string' ? data.reason.kind : undefined;
+        const reason = kind !== undefined && REASON_KIND.test(kind) ? kind : undefined;
         if (reason !== undefined) entry.reason = reason;
         if (openTurn === turn) openTurn = undefined;
         break;
@@ -543,15 +661,22 @@ export function buildSessionTimeline(input: {
   return emptySessionTimeline(sessionId, lastError);
 }
 
-/** One sanitized line: never echoes a value, only the error's message head. */
+/**
+ * One sanitized reason token: never echoes a value or a machine-local path.
+ *
+ * A Node filesystem error carries a `.code` (`ENOENT`, `EACCES`, ...) and a `.path`; only the code is
+ * stable and path-free, so it is preferred. When there is no code the message is stripped of absolute
+ * path fragments (POSIX and Windows) and reduced to a bounded single line (S6).
+ */
 function messageOf(error: unknown): string {
+  if (isRecord(error) && typeof error.code === 'string' && error.code.length > 0
+    && /^[A-Za-z0-9_]+$/.test(error.code)) {
+    return error.code.slice(0, 64);
+  }
   const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/[\r\n]+/g, ' ').slice(0, 200);
-}
-
-/** Test/ops helper: whether a session journal exists at all, without reading it. */
-export function hasSessionJournal(sessionsDirectory: string, sessionId: string): boolean {
-  if (!isValidSessionId(sessionId)) return false;
-  try { return locateSessionJournals(sessionsDirectory, sessionId).some(file => existsSync(file)); }
-  catch { return false; }
+  return message
+    // POSIX absolute paths (`/Users/x/...`, `/home/...`) and bare `.../file` fragments.
+    .replace(/(?:[A-Za-z]:)?(?:[\\/][^\s'"`]+)+/g, '<path>')
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 200);
 }
