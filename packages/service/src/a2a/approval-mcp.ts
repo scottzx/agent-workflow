@@ -15,6 +15,7 @@ import { processRequestAnswerSchema } from '../execution/process-request.js';
 import { deliveryModeSchema } from './job-directory.js';
 import { notifySubscriptionInputSchema, notifyTargetSchema, subscriptionEventSchema, subscriptionModeSchema, subscriptionRoleSchema } from './notifications.js';
 import { sessionLifecycleSchema } from './session-lifecycle.js';
+import { telemetryTraceIdSchema } from '../execution/topology-telemetry.js';
 import { assertAllowedRoleProjectPath, readRoleRules, resolveProjectRootFromCwd, type RoleRulesPhase } from '../roles/role-rules.js';
 
 export const A2A_APPROVAL_MCP_SERVER_NAME = 'a2a-approval';
@@ -44,14 +45,23 @@ const sessionBindingGetArgsSchema = z.object({
 
 /** Sender identity is never a caller argument: the MCP process's bound session owns it. */
 const sessionDeliveryModeSchema = z.enum(['queue', 'steer']);
+/**
+ * The unified conversation entry (PR-T6). `toSessionId` names a new target; `replyToMessageId`
+ * instead replies on an existing thread and derives the target from that message. Exactly one is
+ * required, and the handler routes to `session_message_send` / `session_message_reply` accordingly —
+ * both gateway methods are unchanged, so older callers keep working.
+ */
 const sessionMessageSendArgsSchema = z.object({
-  toSessionId: id,
+  toSessionId: id.optional(),
+  replyToMessageId: id.optional(),
   text: promptText,
   toHost: id.optional(),
   mode: sessionDeliveryModeSchema.optional(),
   summary: z.string().trim().min(1).max(240).optional(),
   messageId: id.optional(),
   expectsReply: z.boolean().optional(),
+  /** PR-T1 causal tag, only meaningful when starting a new message (the reply path derives its thread). */
+  traceId: telemetryTraceIdSchema.optional(),
 }).strict();
 const sessionMessageReplyArgsSchema = z.object({
   replyToMessageId: id,
@@ -70,6 +80,8 @@ const sessionMessageInboxArgsSchema = z.object({
 
 const taskDispatchArgsSchema = z.object({
   originSessionId: id.optional(),
+  /** PR-T6: when present, this is a continue/rework of an existing job, not a new dispatch. */
+  jobId: id.optional(),
   targetId: id.optional(),
   remote: id.optional(),
   cwd: id.optional(),
@@ -234,12 +246,12 @@ export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'a2a_session_message_send',
-    description: '跨会话留言：发件方身份由本 MCP 进程已绑定的当前会话自动决定（A2A_DEFAULT_HOST_SESSION_ID，回退 A2A_DEFAULT_ORIGIN_SESSION_ID），不接受调用方传 fromSessionId/fromHost，未配置默认会话身份时直接失败。转发网关 session_message_send；接收方正文可见 msg_id、msg_thread_id、msg_from_session_id 与 msg_expects_reply，且该留言会与目标会话的 A2A 通知在同一队列内自动合并。messageId 可省略，网关生成 session-msg:<uuid>。',
+    description: '跨会话对话统一入口：发件方身份由本 MCP 进程已绑定的当前会话自动决定（A2A_DEFAULT_HOST_SESSION_ID，回退 A2A_DEFAULT_ORIGIN_SESSION_ID），不接受调用方传 fromSessionId/fromHost，未配置默认会话身份时直接失败。传 toSessionId 时转发网关 session_message_send（可带 expectsReply 与 traceId，后者进入遥测 DAG 做跨会话因果归因）；传 replyToMessageId 时自动路由到 session_message_reply，由网关校验接收方并解析原发件人、宿主与 threadId，无需再传 toSessionId。messageId 可省略，网关生成 session-msg:<uuid>。',
     inputSchema: z.toJSONSchema(sessionMessageSendArgsSchema) as Record<string, unknown>,
   },
   {
     name: 'a2a_session_message_reply',
-    description: '按公开消息 ID 回复：只需 replyToMessageId 和正文，发件方身份由 MCP 默认会话注入；网关校验当前会话确是接收方并自动解析原发件人、宿主与 threadId。不接受 toSessionId/toHost/fromSessionId。',
+    description: '按公开消息 ID 回复（向后兼容别名，已并入 a2a_session_message_send({ replyToMessageId })）：只需 replyToMessageId 和正文，发件方身份由 MCP 默认会话注入；网关校验当前会话确是接收方并自动解析原发件人、宿主与 threadId。不接受 toSessionId/toHost/fromSessionId。',
     inputSchema: z.toJSONSchema(sessionMessageReplyArgsSchema) as Record<string, unknown>,
   },
   {
@@ -249,7 +261,7 @@ export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'a2a_task_dispatch',
-    description: '通过 MCP 发起 A2A 子任务（无需直连 HTTP 端口）：支持两种模式——① 传 targetId + (prompt 或 input) 向已登记目标/固定角色提交（execution_submit）；② 传 remote + cwd + prompt 直接向远端宿主派发（remote_agent_spawn）。自动补齐幂等 clientRequestId 并强制记录 initiatedBy 为 coach。派单后立即返回 taskId/jobId，不阻塞等待完成。',
+    description: '通过 MCP 发起或继续 A2A 子任务（无需直连 HTTP 端口）：① 传 targetId + (prompt 或 input) 向已登记目标/固定角色提交（execution_submit）；② 传 remote + cwd + prompt 直接向远端宿主派发（remote_agent_spawn）；③ 传 jobId + (prompt 或 input) 对已有任务继续做/打回返工（execution_continue，即原 a2a_task_continue）。自动补齐幂等 clientRequestId 并强制记录 initiatedBy 为 coach。派单后立即返回 taskId/jobId，不阻塞等待完成。',
     inputSchema: z.toJSONSchema(taskDispatchArgsSchema) as Record<string, unknown>,
   },
   {
@@ -264,7 +276,7 @@ export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'a2a_task_continue',
-    description: '对已有 A2A 任务显式继续或返工（新建执行轮次），传 prompt 或 input；自动补齐 clientRequestId 并记录 initiatedBy 为 coach。',
+    description: '对已有 A2A 任务显式继续或返工（向后兼容别名，已并入 a2a_task_dispatch({ jobId })）：新建执行轮次，传 prompt 或 input；自动补齐 clientRequestId 并记录 initiatedBy 为 coach。',
     inputSchema: z.toJSONSchema(taskContinueArgsSchema) as Record<string, unknown>,
   },
   {
@@ -508,7 +520,45 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           if (!fromSessionId) {
             throw new Error('a2a_session_message_send requires a bound session identity: set A2A_DEFAULT_HOST_SESSION_ID (or A2A_DEFAULT_ORIGIN_SESSION_ID)');
           }
-          data = await invokeGateway('session_message_send', { fromSessionId, ...(defaultSessionHost ? { fromHost: defaultSessionHost } : {}), ...input });
+          // PR-T6: one entry, two gateway methods. The reply path derives its target from the referenced
+          // message, so `toSessionId`/`toHost`/`traceId` are refused instead of being silently ignored.
+          if (input.replyToMessageId !== undefined) {
+            if (input.toSessionId !== undefined || input.toHost !== undefined) {
+              throw new Error('Provide either toSessionId or replyToMessageId, not both');
+            }
+            if (input.traceId !== undefined) {
+              throw new Error('traceId is only accepted when sending a new message, not when replying');
+            }
+            if (!defaultSessionHost) {
+              throw new Error('a2a_session_message_send with replyToMessageId requires a bound session host: set A2A_DEFAULT_SESSION_HOST');
+            }
+            data = await invokeGateway('session_message_reply', {
+              fromSessionId,
+              fromHost: defaultSessionHost,
+              replyToMessageId: input.replyToMessageId,
+              text: input.text,
+              ...(input.mode !== undefined ? { mode: input.mode } : {}),
+              ...(input.summary !== undefined ? { summary: input.summary } : {}),
+              ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
+              ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
+            });
+            break;
+          }
+          if (input.toSessionId === undefined) {
+            throw new Error('toSessionId or replyToMessageId is required');
+          }
+          data = await invokeGateway('session_message_send', {
+            fromSessionId,
+            ...(defaultSessionHost ? { fromHost: defaultSessionHost } : {}),
+            toSessionId: input.toSessionId,
+            text: input.text,
+            ...(input.toHost !== undefined ? { toHost: input.toHost } : {}),
+            ...(input.mode !== undefined ? { mode: input.mode } : {}),
+            ...(input.summary !== undefined ? { summary: input.summary } : {}),
+            ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
+            ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
+            ...(input.traceId !== undefined ? { traceId: input.traceId } : {}),
+          });
           break;
         }
         case 'a2a_session_message_reply': {
@@ -534,6 +584,38 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         }
         case 'a2a_task_dispatch': {
           const input = taskDispatchArgsSchema.parse(args);
+          // PR-T6: `jobId` turns the dispatch entry into the continue/rework entry. The mode is chosen
+          // by the presence of jobId, never by a caller-supplied "action" flag, and the two new-work
+          // modes are refused alongside it so a typo cannot silently continue the wrong task.
+          if (input.jobId !== undefined) {
+            if (input.targetId !== undefined || input.remote !== undefined) {
+              throw new Error('jobId continues an existing task; do not pass targetId or remote');
+            }
+            // PR-T6 SHOULD-1: every field that only makes sense for a NEW task is refused explicitly.
+            // Silently dropping it would let a caller believe a title/case/parent was attached to the
+            // new round when the ledger never saw it.
+            const newTaskOnly = ['title', 'caseId', 'handoffId', 'purpose', 'resultRevision', 'notifySessions',
+              'agentPreset', 'roleId', 'provider', 'model', 'lifecycle', 'notificationTarget', 'cwd',
+              'parentJobRef', 'parentAttemptId', 'replacesJobRef'] as const;
+            const present = newTaskOnly.filter(key => input[key] !== undefined);
+            if (present.length > 0) {
+              throw new Error(`jobId continues an existing task; do not pass new-task-only field(s): ${present.join(', ')}`);
+            }
+            const { originSessionId } = resolveOrigin(input.originSessionId);
+            const taskInput: Record<string, unknown> = { ...(input.input ?? {}) };
+            if (input.prompt !== undefined && taskInput.prompt === undefined) taskInput.prompt = input.prompt;
+            if (input.deliveryMode !== undefined && taskInput.deliveryMode === undefined) taskInput.deliveryMode = input.deliveryMode;
+            if (!Object.keys(taskInput).length) throw new Error('Provide prompt or input when continuing a task');
+            data = await invokeGateway('execution_continue', {
+              originSessionId,
+              jobId: input.jobId,
+              input: taskInput,
+              clientRequestId: input.clientRequestId ?? `mcp:${randomUUID()}`,
+              initiatedBy: coachActor(originSessionId, input.coachAgent, input.coachSessionId),
+              ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
+            });
+            break;
+          }
           const hasTarget = Boolean(input.targetId);
           const hasRemote = Boolean(input.remote);
           if (hasTarget === hasRemote) {

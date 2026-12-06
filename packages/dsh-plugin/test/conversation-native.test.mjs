@@ -20,6 +20,7 @@ test('native conversation tools register routes, inject identity, and call the g
     ok: true,
     scenario: 'conversation-native',
     tools: ['conversation_send', 'conversation_reply', 'conversation_inbox'],
-    requests: ['session_message_send', 'session_message_reply', 'session_message_inbox'],
+    requests: ['session_message_send', 'session_message_reply', 'session_message_inbox',
+      'session_message_reply', 'session_message_send'],
   });
 });

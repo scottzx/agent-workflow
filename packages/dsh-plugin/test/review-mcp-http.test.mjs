@@ -127,7 +127,9 @@ test('review MCP HTTP endpoint speaks JSON-RPC: initialize, notifications, ping,
   const roleSpec = listed.json.result.tools.find(tool => tool.name === 'role_rules_get');
   assert.deepEqual(roleSpec.inputSchema.required, ['roleId']);
   const convSpec = listed.json.result.tools.find(tool => tool.name === 'conversation_send');
-  assert.deepEqual(convSpec.inputSchema.required, ['toSessionId', 'text']);
+  assert.deepEqual(convSpec.inputSchema.required, ['text'], 'toSessionId is optional because replyToMessageId can name the destination');
+  assert.equal('replyToMessageId' in convSpec.inputSchema.properties, true);
+  assert.equal('traceId' in convSpec.inputSchema.properties, true);
   assert.equal('fromSessionId' in convSpec.inputSchema.properties, false);
   assert.equal('fromHost' in convSpec.inputSchema.properties, false);
   assert.deepEqual(convSpec.inputSchema.properties.expectsReply, { type: 'boolean', description: '可选：是否期待对方通过 conversation_reply 回复；默认 false。' });
@@ -201,7 +203,7 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   assert.equal(log.conversation.length, 1, 'a forged sender must not reach the handler');
   const emptyTarget = await call('conversation_send', { toSessionId: '  ', text: 'hi' });
   assert.equal(emptyTarget.json.result.isError, true);
-  assert.match(emptyTarget.json.result.content[0].text, /toSessionId is required/);
+  assert.match(emptyTarget.json.result.content[0].text, /toSessionId or replyToMessageId is required/);
   const badMode = await call('conversation_send', { toSessionId: 't', text: 'hi', mode: 'shout' });
   assert.equal(badMode.json.result.isError, true);
   assert.match(badMode.json.result.content[0].text, /invalid mode/);
@@ -262,6 +264,51 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   const hostRejected = await call('submit_to_review', { summary: 'retry' });
   assert.equal(hostRejected.json.result.isError, true);
   assert.match(hostRejected.json.result.content[0].text, /gateway rejected/);
+});
+
+test('PR-T6: conversation_send({ replyToMessageId }) routes to the reply runner under the authenticated identity', async t => {
+  const { review, token } = await openReview(t);
+  const { handler, log } = makeHandler(review);
+  const call = (name, args) => invoke(handler, { headers: authHeaders(token), body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } });
+
+  // A reply must reach runConversationReply — with the HMAC-authenticated session and the thread id —
+  // and must never be sent through runConversationSend with a missing target.
+  const replied = await call('conversation_send', {
+    replyToMessageId: 'msg-77', text: '收到，已处理', mode: 'steer', summary: '回复摘要', expectsReply: true,
+  });
+  assert.equal(replied.json.result.isError, undefined, JSON.stringify(replied.json.result));
+  assert.equal(replied.json.result.content[0].text, 'reply:msg-77');
+  assert.equal(log.conversation.length, 0, 'a reply must not go through the send runner');
+  assert.deepEqual(log.reply.at(-1), {
+    sessionId: SESSION,
+    args: { replyToMessageId: 'msg-77', text: '收到，已处理', mode: 'steer', summary: '回复摘要', expectsReply: true },
+  });
+
+  // A new message keeps the send runner and forwards traceId for cross_session_msg attribution.
+  const sent = await call('conversation_send', { toSessionId: 'target-sess', text: '新消息', traceId: 'trace-causal-9' });
+  assert.equal(sent.json.result.isError, undefined);
+  assert.equal(log.reply.length, 1);
+  assert.deepEqual(log.conversation.at(-1), {
+    sessionId: SESSION, args: { toSessionId: 'target-sess', text: '新消息', traceId: 'trace-causal-9' },
+  });
+
+  // Ambiguous routing and a reply carrying send-only causal tags are refused before any handler.
+  const ambiguous = await call('conversation_send', { toSessionId: 'target-sess', replyToMessageId: 'msg-77', text: 'x' });
+  assert.equal(ambiguous.json.result.isError, true);
+  assert.match(ambiguous.json.result.content[0].text, /either toSessionId or replyToMessageId/);
+  const replyWithTrace = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', traceId: 'trace-1' });
+  assert.equal(replyWithTrace.json.result.isError, true);
+  assert.match(replyWithTrace.json.result.content[0].text, /traceId is only accepted/);
+  // A reply derives its host from the referenced message; a caller-supplied toHost must be refused
+  // rather than silently overriding or being ignored.
+  const replyWithHost = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', toHost: 'victim' });
+  assert.equal(replyWithHost.json.result.isError, true);
+  assert.match(replyWithHost.json.result.content[0].text, /toHost is not accepted when replying/);
+  const forged = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', fromSessionId: 'victim' });
+  assert.equal(forged.json.result.isError, true);
+  assert.match(forged.json.result.content[0].text, /fromSessionId is not accepted/);
+  assert.equal(log.conversation.length, 1, 'only the valid new message reached the send runner');
+  assert.equal(log.reply.length, 1, 'only the valid reply reached the reply runner');
 });
 
 test('tools/list hides ticket_* and handoff_propose for a non-A2A session and shows all for an A2A session', async t => {

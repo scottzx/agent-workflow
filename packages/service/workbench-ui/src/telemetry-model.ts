@@ -278,15 +278,22 @@ export function spectrumEntryKind(entry: Pick<AcpSessionSpectrumEntry, 'executed
 export interface TraceDagNode {
     jobId: string;
     /**
-     * What this box is (PR-T5):
+     * What this box is:
      *   - `job` — a real ledger task;
      *   - `coordinator` — the synthetic "总管 PM" root that stands for the coordinating session
      *     itself, so a parallel fan-out reads as "one coordinator dispatched these two" instead of
-     *     two boxes floating with no upstream.
+     *     two boxes floating with no upstream (PR-T5);
+     *   - `peer_session` — a lightweight collaborator session that exchanged a `cross_session_msg`
+     *     with a task or with the coordinator (PR-T6). It is a session, not a ledger job.
      */
-    nodeKind: 'job' | 'coordinator';
+    nodeKind: 'job' | 'coordinator' | 'peer_session';
     /** Display title, already clipped by the caller; the raw id stays available for a tooltip. */
     label: string;
+    /**
+     * The session this synthetic box stands for (`coordinator` / `peer_session`). Absent on job
+     * boxes: a job's session is `originSessionId` on the ledger node, which this layout does not own.
+     */
+    sessionId?: string;
     /** A second, smaller line for the coordinator box (`PM / 协调者`); absent on job boxes. */
     subtitle?: string;
     /** Topological depth, 0 = the root side. Left → right. */
@@ -554,6 +561,16 @@ export function coordinatorNodeId(sessionId: string): string {
     return `coordinator:${sessionId}`;
 }
 
+/** The synthetic node id of a collaborating session: `peer:<sessionId>` (PR-T6). */
+export function peerSessionNodeId(sessionId: string): string {
+    return `peer:${sessionId}`;
+}
+
+/** The role line printed on a collaborator box. Localized, because it is prose, not an identifier. */
+export function peerSessionRoleLabel(language = 'zh-CN'): string {
+    return language === 'zh-CN' ? '协作者会话' : 'Peer session';
+}
+
 /**
  * Which session, if any, should get a synthetic "总管 PM" root box (PR-T5).
  *
@@ -662,6 +679,21 @@ export function buildTraceDagLayout(
     const dispatchIds = coordinatorSessionId === undefined ? []
         : roots.filter(jobId => byId.get(jobId)!.originSessionId === coordinatorSessionId);
 
+    // PR-T6: collaborator sessions named by a `cross_session_msg` hop. They are NOT ledger jobs, so
+    // they are placed in one extra column AFTER every task column instead of taking part in the
+    // depth computation: a message never reorders the work graph, it annotates who talked to whom.
+    // The coordinator session is excluded — its root box already stands for it — and so is the sender
+    // session of an edge whose job endpoint is already in this trace: that endpoint wins below, so a
+    // peer box for it would be an orphan with no line attached.
+    const peerSessions = [...new Set(trace.edges
+        .filter(edge => edge.kind === 'cross_session_msg')
+        .flatMap(edge => [
+            edge.fromJobId !== undefined && known.has(edge.fromJobId) ? undefined : edge.fromSessionId,
+            edge.toJobId !== undefined && known.has(edge.toJobId) ? undefined : edge.toSessionId,
+        ])
+        .filter((sessionId): sessionId is string => sessionId !== undefined && sessionId !== coordinatorSessionId))]
+        .sort(compareCodePoints);
+
     // The coordinator box occupies `jobId = 'coordinator:<sessionId>'`; it takes part in the depth
     // computation like a real node so the roots land in column 1 behind it.
     const coordinatorId = coordinatorSessionId === undefined ? undefined : coordinatorNodeId(coordinatorSessionId);
@@ -696,6 +728,7 @@ export function buildTraceDagLayout(
                 position.set(jobId, {
                     jobId,
                     nodeKind: 'coordinator',
+                    sessionId: coordinatorSessionId!,
                     label: coordinatorLabel(coordinatorSessionId!),
                     subtitle: coordinatorRoleLabel(options.language ?? 'zh-CN'),
                     layer,
@@ -726,6 +759,35 @@ export function buildTraceDagLayout(
         });
     }
 
+    // PR-T6: one lightweight box per collaborator session, in a single column to the right of the
+    // deepest task column. The row order is the code-point order of the session id, so two renders of
+    // one trace stack the same collaborators identically. The label is width-clipped exactly like a
+    // job title, which keeps a long `session-<uuid>` (or a CJK id) inside the box.
+    if (peerSessions.length > 0) {
+        const peerLayer = Math.max(...layerKeys) + 1;
+        widest = Math.max(widest, peerSessions.length);
+        peerSessions.forEach((sessionId, row) => {
+            const x = DAG_PADDING + peerLayer * (DAG_NODE_WIDTH + DAG_GAP_X);
+            const y = DAG_PADDING + DAG_LOOP_LIFT + row * (DAG_NODE_HEIGHT + DAG_GAP_Y);
+            position.set(peerSessionNodeId(sessionId), {
+                jobId: peerSessionNodeId(sessionId),
+                nodeKind: 'peer_session',
+                sessionId,
+                label: dagLabel(sessionId, sessionId),
+                subtitle: peerSessionRoleLabel(options.language ?? 'zh-CN'),
+                layer: peerLayer,
+                row,
+                x, y,
+                width: DAG_NODE_WIDTH,
+                height: DAG_NODE_HEIGHT,
+                status: 'peer',
+                attempts: 0,
+                groups: [],
+            });
+        });
+        layerKeys.push(peerLayer);
+    }
+
     const placed = [...position.values()];
     const width = DAG_PADDING * 2 + (layerKeys.length - 1) * (DAG_NODE_WIDTH + DAG_GAP_X) + DAG_NODE_WIDTH;
     const height = DAG_PADDING * 2 + DAG_LOOP_LIFT + widest * (DAG_NODE_HEIGHT + DAG_GAP_Y) - DAG_GAP_Y;
@@ -751,15 +813,28 @@ export function buildTraceDagLayout(
     let droppedEdges = 0;
     /** Per-backward-hop lane index: keeps return curves from overlapping each other. */
     let backwardLane = 0;
+    /**
+     * Resolve one edge endpoint to a box.
+     *
+     * PR-T5/T6: a hop may name a SESSION instead of a job (`return_to_router`, `cross_session_msg`).
+     * The coordinator session resolves to its synthetic root; a collaborator session resolves to its
+     * lightweight `peer_session` box. A job id always wins when that job is in this trace, so an edge
+     * carrying both keeps pointing at the task it names rather than degrading to a session box.
+     */
+    const resolveEndpoint = (jobId: string | undefined, sessionId: string | undefined): TraceDagNode | undefined => {
+        if (jobId !== undefined) {
+            const job = position.get(jobId);
+            if (job) return job;
+        }
+        if (sessionId === undefined) return undefined;
+        if (coordinatorId !== undefined && sessionId === coordinatorSessionId) return position.get(coordinatorId);
+        return position.get(peerSessionNodeId(sessionId));
+    };
     for (const edge of trace.edges) {
-        const from = edge.fromJobId ? position.get(edge.fromJobId) : undefined;
-        // PR-T5: a `return_to_router` hop names a SESSION, not a job. When that session is the one the
-        // synthetic root stands for, the hop finally has a box to land on — which is exactly the
-        // "回流到总管" line the panel was missing. Every other session-targeted hop still has no box.
-        const toCoordinator = coordinatorId !== undefined && edge.toJobId === undefined
-            && edge.toSessionId !== undefined && edge.toSessionId === coordinatorSessionId;
-        const to = toCoordinator ? position.get(coordinatorId!) : edge.toJobId ? position.get(edge.toJobId) : undefined;
-        // An edge into a session (not a job) has no box to point at; it is not a layout failure.
+        const from = resolveEndpoint(edge.fromJobId, edge.fromSessionId);
+        const to = resolveEndpoint(edge.toJobId, edge.toSessionId);
+        // Only an endpoint that cannot be resolved to ANY box is a layout failure. A message hop to a
+        // collaborator session now HAS a box, so it is drawn (PR-T6) instead of being counted as lost.
         if (!from || !to) { droppedEdges += 1; continue; }
         const selfLoop = from.jobId === to.jobId;
         const backward = !selfLoop && to.layer <= from.layer;
@@ -791,8 +866,7 @@ export function buildTraceDagLayout(
             labelX = (x1 + x2) / 2; labelY = (y1 + y2) / 2 - 5;
         }
         edges.push({ edgeId: edge.edgeId, kind: edge.kind, confidence: edge.confidence,
-            ...(edge.fromJobId ? { fromJobId: edge.fromJobId } : {}),
-            ...(toCoordinator ? { toJobId: coordinatorId } : edge.toJobId ? { toJobId: edge.toJobId } : {}),
+            fromJobId: from.jobId, toJobId: to.jobId,
             path, labelX, labelY, ...(latency === undefined ? {} : { latencyMs: latency }),
             selfLoop, backward, tone: dagEdgeTone(edge.kind), dashed: edge.confidence === 'inferred' });
     }

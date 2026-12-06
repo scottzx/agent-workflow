@@ -282,6 +282,8 @@ try {
       assert.equal('fromSessionId' in send.parameters, false);
       assert.equal('fromHost' in send.parameters, false);
       assert.equal(send.parameters.expectsReply.type, 'boolean');
+      assert.equal('replyToMessageId' in send.parameters, true, 'the unified entry must expose reply routing');
+      assert.equal('traceId' in send.parameters, true, 'the unified entry must expose causal attribution');
       for (const forbidden of ['toSessionId', 'toHost', 'fromSessionId', 'fromHost']) assert.equal(forbidden in reply.parameters, false);
       for (const forbidden of ['sessionId', 'host', 'fromSessionId', 'fromHost']) assert.equal(forbidden in inbox.parameters, false);
       for (const path of ['/1agents-acp/conversation/send', '/1agents-acp/conversation/reply', '/1agents-acp/conversation/inbox']) {
@@ -291,13 +293,23 @@ try {
       await send.execute({ toSessionId: 'target', text: 'hello', expectsReply: true }, exec);
       await reply.execute({ replyToMessageId: 'msg-1', text: 'reply', mode: 'steer', expectsReply: true }, exec);
       await inbox.execute({ direction: 'received', pendingOnly: true, limit: 20, offset: 1 }, exec);
+      // PR-T6 MUST-1: the unified native entry routes a reply to session_message_reply. The exact
+      // payload assertion below is what makes this falsifiable: a regression to the send path would
+      // emit `session_message_send` with a missing/ignored target instead.
+      await send.execute({ replyToMessageId: 'msg-2', text: 'native reply', expectsReply: true }, exec);
+      // PR-T6 MUST-2: traceId is forwarded on a new message so the gateway can attribute the hop.
+      await send.execute({ toSessionId: 'target-2', text: 'traced', traceId: 'trace-native-1' }, exec);
       await assert.rejects(() => reply.execute({ replyToMessageId: 'msg-1', text: 'bad', toHost: 'victim' }, exec), /not accepted/);
       await assert.rejects(() => inbox.execute({ sessionId: 'victim' }, exec), /not accepted/);
       assert.deepEqual(requests.map(request => request.body), [
         { method: 'session_message_send', params: { fromSessionId: 'native-session', fromHost: 'dsh-local', toSessionId: 'target', text: 'hello', expectsReply: true } },
         { method: 'session_message_reply', params: { fromSessionId: 'native-session', fromHost: 'dsh-local', replyToMessageId: 'msg-1', text: 'reply', mode: 'steer', expectsReply: true } },
         { method: 'session_message_inbox', params: { sessionId: 'native-session', host: 'dsh-local', direction: 'received', pendingOnly: true, limit: 20, offset: 1 } },
+        { method: 'session_message_reply', params: { fromSessionId: 'native-session', fromHost: 'dsh-local', replyToMessageId: 'msg-2', text: 'native reply', expectsReply: true } },
+        { method: 'session_message_send', params: { fromSessionId: 'native-session', fromHost: 'dsh-local', toSessionId: 'target-2', text: 'traced', traceId: 'trace-native-1' } },
       ]);
+      // A reply payload must never carry a caller-supplied target.
+      assert.equal('toSessionId' in requests[3].body.params, false);
       console.log(JSON.stringify({ ok: true, scenario, tools: [...host.tools.keys()].filter(name => name.startsWith('conversation_')), requests: requests.map(request => request.body.method) }));
     } finally {
       await host.disposePlugin();

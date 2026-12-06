@@ -42,6 +42,7 @@ import {
   conversationInboxArguments,
   conversationReplyArguments,
   conversationSendArguments,
+  conversationSendRoute,
   type ConversationInboxArgs,
   type ConversationReplyArgs,
   type ConversationSendArgs,
@@ -302,6 +303,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           ...(args.mode ? { mode: args.mode } : {}),
           ...(args.messageId ? { messageId: args.messageId } : {}),
           ...(args.expectsReply !== undefined ? { expectsReply: args.expectsReply } : {}),
+          ...(args.traceId ? { traceId: args.traceId } : {}),
         }));
         runConversationReply = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_reply', {
           fromSessionId: sessionId,
@@ -345,7 +347,13 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
             if (!exec.agent) throw new Error(`${CONVERSATION_SEND_TOOL} requires an owning agent session`);
             const parsed = conversationSendArguments(args);
             if ('error' in parsed) throw new Error(parsed.error);
-            return { message: await runConversationSend!(exec.agent.id, parsed.value) };
+            // PR-T6: the native tool shares the unified route with the MCP surfaces. A reply must hit
+            // `conversation_reply` (deriving its target from the referenced message), never the send
+            // path with a missing `toSessionId`.
+            const route = conversationSendRoute(parsed.value);
+            return { message: route.kind === 'reply'
+              ? await runConversationReply!(exec.agent.id, route.args)
+              : await runConversationSend!(exec.agent.id, route.args) };
           },
         }));
         registerTool(defineTool({

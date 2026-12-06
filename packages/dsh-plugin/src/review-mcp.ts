@@ -16,6 +16,7 @@ import {
   conversationInboxArguments,
   conversationReplyArguments,
   conversationSendArguments,
+  conversationSendRoute,
   negotiateProtocolVersion,
   sessionBindArguments,
 } from './review.js';
@@ -69,8 +70,15 @@ async function call(name: string, args: unknown): Promise<{ content: { type: 'te
   if (name === CONVERSATION_SEND_TOOL) {
     const parsed = conversationSendArguments(args);
     if ('error' in parsed) return { content: [{ type: 'text', text: parsed.error }], isError: true };
+    // PR-T6: the unified entry routes a reply to the reply endpoint (and its own validation), so the
+    // sender identity and threadId are derived exactly as a direct conversation_reply call would.
+    const route = conversationSendRoute(parsed.value);
+    if (route.kind === 'reply') {
+      if (!conversationReplyUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+      return postJson(conversationReplyUrl, { tool: CONVERSATION_REPLY_TOOL, arguments: route.args });
+    }
     if (!conversationSendUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
-    return postJson(conversationSendUrl, { tool: name, arguments: parsed.value });
+    return postJson(conversationSendUrl, { tool: name, arguments: route.args });
   }
   if (name === CONVERSATION_REPLY_TOOL) {
     const parsed = conversationReplyArguments(args);

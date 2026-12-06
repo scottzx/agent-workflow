@@ -18,7 +18,7 @@
  */
 import assert from 'node:assert/strict';
 import { chmodSync, symlinkSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -26,7 +26,8 @@ import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import {
   buildSessionTimeline, decompressZstdFrames, isValidSessionId, locateSessionJournals,
-  mergeSessionTimelineWithJobs, parseSessionJournal, readSessionJournal, SESSION_TIMELINE_MAX_BYTES,
+  mergeSessionTimelineWithJobs, parseSessionJournal, readSessionJournal, resetSessionTimelineCache,
+  sessionTimelineCacheStats, SESSION_TIMELINE_CACHE_LIMIT, SESSION_TIMELINE_MAX_BYTES,
   type SessionTimelineTurn, type ZstdFrameDecoder,
 } from '../src/execution/session-timeline.js';
 
@@ -656,4 +657,141 @@ test('PR-T5: the walk is platform-independent — an all-frames codec yields the
   assert.deepEqual(decodedAll.toString('utf8').split('\n').filter(Boolean), text.split('\n').filter(Boolean));
   // The duplication regression, asserted directly: an all-frames codec must not triple the step count.
   assert.equal(parseSessionJournal(decodedAll.toString('utf8')).reduce((sum, turn) => sum + turn.steps, 0), 6);
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T6 S1: the walk must be linear on an all-frames codec, and the parsed journal must be cached
+//
+// The previous boundary scan decoded `offset..end` for EVERY candidate end. On a first-frame codec that
+// stops at the first real end, but on newer libzstd (Linux) every intermediate slice decodes a prefix,
+// so a 200-frame journal decoded ~N²/2 frame-bodies. The regression is asserted in the only unit that
+// cannot be argued with: cumulative DECODED BYTES, measured by the codec itself.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T6 S1: an all-frames codec decodes a 200-frame journal in ≤3× its output, not O(N²)', () => {
+  // 200 one-line frames, the shape a long coordinator journal actually has.
+  const text = Array.from({ length: 200 }, (_, index) =>
+    `${JSON.stringify({ type: 'step/start', seq: index + 1, data: { turn: index + 1, step: 1 } })}\n`).join('');
+  const compressed = multiFrameZstd(text, 200);
+  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+  let decodedBytes = 0;
+  // Emulate the Linux all-frames codec: one decode of `offset..end` returns EVERY whole frame in that
+  // slice. This is the codec that made the old walk quadratic.
+  const allFrames: ZstdFrameDecoder = (slice, options) => {
+    const starts: number[] = [];
+    for (let at = slice.indexOf(magic); at >= 0; at = slice.indexOf(magic, at + 1)) starts.push(at);
+    if (starts.length === 0) return Buffer.alloc(0);
+    const parts: Buffer[] = [];
+    let total = 0;
+    for (let index = 0; index < starts.length; index += 1) {
+      const end = index + 1 < starts.length ? starts[index + 1]! : slice.length;
+      const out = zstdDecompressSync(slice.subarray(starts[index]!, end), options);
+      decodedBytes += out.length;
+      total += out.length;
+      if (total > options.maxOutputLength) {
+        const error = new Error('Cannot create a Buffer larger than maxOutputLength');
+        (error as { code?: string }).code = 'ERR_BUFFER_TOO_LARGE';
+        throw error;
+      }
+      parts.push(out);
+    }
+    return Buffer.concat(parts, total);
+  };
+  const decoded = decompressZstdFrames(compressed, SESSION_TIMELINE_MAX_BYTES, allFrames);
+  assert.equal(decoded.toString('utf8'), text, 'every frame must still be reassembled in order');
+  const ratio = decodedBytes / decoded.length;
+  // The old scan decoded ~100× the output here; 3× leaves room for the one whole-file probe plus the
+  // one first-frame probe while still failing any return to per-candidate tail decoding.
+  assert.ok(decodedBytes <= decoded.length * 3,
+    `decoded ${decodedBytes} bytes for ${decoded.length} output bytes (${ratio.toFixed(1)}×); the walk is not linear`);
+});
+
+test('PR-T6: a parsed journal is cached by (path, mtime, size, maxBytes) and invalidated by mtime or size', async (t) => {
+  resetSessionTimelineCache();
+  const f = await fixture(t);
+  const text = journalText();
+  const file = await f.writeJournal(SESSION_ID, text); // plain JSONL: the cache is codec-independent
+  const build = (maxBytes?: number) => buildSessionTimeline({
+    sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory, ...(maxBytes === undefined ? {} : { maxBytes }),
+  });
+
+  const first = build();
+  assert.equal(first.available, true, first.reason);
+  assert.equal(first.turns.length, 4);
+  let stats = sessionTimelineCacheStats();
+  assert.deepEqual({ hits: stats.hits, misses: stats.misses, size: stats.size }, { hits: 0, misses: 1, size: 1 });
+
+  // A hit returns a DEFENSIVE COPY: mutating the answer must not poison the cached turns.
+  const second = build();
+  assert.deepEqual(second.turns, first.turns);
+  stats = sessionTimelineCacheStats();
+  assert.deepEqual({ hits: stats.hits, misses: stats.misses }, { hits: 1, misses: 1 });
+  second.turns[0]!.steps = 999;
+  second.turns[0]!.dispatchedJobs.push({ jobId: 'poison', traceId: 'poison', executionStatus: 'completed' });
+  const third = build();
+  assert.equal(third.turns[0]!.steps, first.turns[0]!.steps, 'a caller mutation must not change later reads');
+  assert.deepEqual(third.turns[0]!.dispatchedJobs, []);
+  stats = sessionTimelineCacheStats();
+  assert.equal(stats.hits, 2);
+
+  // mtime changes with the SAME size: different identity, so a miss.
+  const before = await stat(file);
+  await utimes(file, before.atime, new Date(before.mtimeMs + 5_000));
+  build();
+  stats = sessionTimelineCacheStats();
+  assert.equal(stats.misses, 2, 'an mtime change must invalidate the cached parse');
+  const mtimeAfter = (await stat(file)).mtimeMs;
+
+  // size changes while mtime is pinned to the previous value: the key must still differ.
+  await writeFile(file, `${text}\n`); // one extra newline: parse result unchanged, size +1
+  await utimes(file, before.atime, new Date(mtimeAfter));
+  build();
+  stats = sessionTimelineCacheStats();
+  assert.equal(stats.misses, 3, 'a size change must invalidate even when mtime is unchanged');
+
+  // maxBytes is part of the identity: a different budget must not reuse the entry.
+  build(SESSION_TIMELINE_MAX_BYTES - 1_024);
+  stats = sessionTimelineCacheStats();
+  assert.equal(stats.misses, 4, 'a different maxBytes must not hit the previous entry');
+});
+
+test('PR-T6: a custom decoder bypasses the cache so decode-count tests stay honest', async (t) => {
+  resetSessionTimelineCache();
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, multiFrameZstd(journalText(), 4), 'session.v4.jsonl.zstd');
+  let decodeCalls = 0;
+  const counting: ZstdFrameDecoder = (slice, options) => { decodeCalls += 1; return zstdDecompressSync(slice, options); };
+  const build = () => buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory, decode: counting });
+  build();
+  const firstCalls = decodeCalls;
+  assert.ok(firstCalls > 0);
+  build();
+  assert.ok(decodeCalls > firstCalls, 'an injected decoder must run on every call, never a cached answer');
+  const stats = sessionTimelineCacheStats();
+  assert.deepEqual({ hits: stats.hits, misses: stats.misses, size: stats.size }, { hits: 0, misses: 0, size: 0 });
+});
+
+test('PR-T6: the journal cache is LRU-bounded, evicting the oldest entry at 64', async (t) => {
+  resetSessionTimelineCache();
+  const f = await fixture(t);
+  const text = journalText();
+  const ids = Array.from({ length: SESSION_TIMELINE_CACHE_LIMIT + 1 }, (_, index) => `session-cache-${String(index).padStart(2, '0')}`);
+  for (const sessionId of ids) await f.writeJournal(sessionId, text);
+  const build = (sessionId: string) => buildSessionTimeline({ sessionId, sessionsDirectory: f.sessionsDirectory });
+  for (const sessionId of ids) assert.equal(build(sessionId).available, true);
+
+  let stats = sessionTimelineCacheStats();
+  assert.equal(stats.size, SESSION_TIMELINE_CACHE_LIMIT, 'the cache must never exceed its bound');
+  assert.equal(stats.misses, ids.length);
+
+  // The first session was the least-recently-used and must have been evicted: reading it again is a miss.
+  assert.equal(build(ids[0]!).available, true);
+  stats = sessionTimelineCacheStats();
+  assert.equal(stats.misses, ids.length + 1, 'the oldest entry must be evicted, not retained');
+  assert.equal(stats.size, SESSION_TIMELINE_CACHE_LIMIT);
+
+  // The most recent session is still a hit (the just-re-read first entry is now the newest).
+  assert.equal(build(ids.at(-1)!).available, true);
+  stats = sessionTimelineCacheStats();
+  assert.equal(stats.hits, 1);
 });
