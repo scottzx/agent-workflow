@@ -175,6 +175,7 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
   let sessionStatus = 404;
   let approvalsStatus = 404;
   let sessionFetches = 0;
+  let approvalsFetches = 0;
   let now = 10_000;
   const cleanups = [];
   const connectionResetListeners = [];
@@ -214,6 +215,7 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
     fetch: async url => {
       const path = String(url);
       if (path.includes('/approvals')) {
+        approvalsFetches += 1;
         return {
           status: approvalsStatus,
           ok: approvalsStatus >= 200 && approvalsStatus < 300,
@@ -294,17 +296,20 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
   assert.equal(intervals.has(standbyId), false, 'standby timer cleared once mounted');
   assert.equal(windowListeners.get('focus')?.size ?? 0, 0, 'focus wake listener removed once mounted');
 
-  // Older host without /approvals (404) while /session is still 200 stays mounted and stops spamming /session (S5).
+  // Older host without /approvals (404) while /session is still 200 stays mounted and stops spamming /approvals & /session (S5).
   approvalsStatus = 404;
   const approvalsPoller = [...intervals.values()].find(entry => entry.ms === 10_000);
   assert.ok(approvalsPoller, 'approvals poller active while mounted');
   const fetchesBeforeApprovals404 = sessionFetches;
+  const approvalsBefore404 = approvalsFetches;
   approvalsPoller.fn();
   await flush();
   assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), true, 'stays mounted when /session is still 200');
+  assert.equal(approvalsFetches, approvalsBefore404 + 1, 'issues one /approvals poll before marking unsupported');
   assert.equal(sessionFetches, fetchesBeforeApprovals404 + 1, 'checks /session once on first /approvals 404');
   approvalsPoller.fn();
   await flush();
+  assert.equal(approvalsFetches, approvalsBefore404 + 1, 'stops polling /approvals once marked unsupported');
   assert.equal(sessionFetches, fetchesBeforeApprovals404 + 1, 'stops re-probing /session on subsequent /approvals 404');
 
   // Connection reset re-enables approvals polling; hot-disable (both 404) unmounts cleanly and enters standby directly.
@@ -314,8 +319,10 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
   await flush();
   sessionStatus = 404;
   approvalsStatus = 404;
+  const approvalsBeforeHotDisable = approvalsFetches;
   approvalsPoller.fn();
   await flush();
+  assert.equal(approvalsFetches, approvalsBeforeHotDisable + 1, 'connection/reset re-enables /approvals polling');
   assert.equal(slots.has('sidebar.panellist:oneagents-a2a-workbench'), false, 'hot-disabled workbench unmounts cleanly');
   assert.equal(timeouts.size, 0, 'hot-disable transitions directly into standby without startup retry burst');
 
