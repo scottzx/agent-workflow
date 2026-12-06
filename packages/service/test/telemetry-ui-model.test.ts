@@ -380,20 +380,97 @@ test('PR-T4: a handoff and a return hop keep their own tone, and a backward hop 
     assert.notEqual(dagEdgeTone('decompose'), dagEdgeTone('handoff'));
 });
 
-test('PR-T4: an empty trace yields an empty layout, and an edge with no box is dropped and counted', () => {
+test('PR-T4/T6: an empty trace yields an empty layout, and an edge with no resolvable box is dropped and counted', () => {
     const empty = buildTraceDagLayout(trace([]));
     assert.equal(empty.empty, true);
     assert.deepEqual([empty.width, empty.height, empty.nodes.length, empty.edges.length, empty.bands.length], [0, 0, 0, 0, 0]);
 
-    // A hop whose endpoint is a session (not a job in this trace) has no box: it must not be drawn at a
-    // guessed position, and the count tells the panel to say so instead of pretending the graph is complete.
+    // A hop whose endpoint is a SESSION now resolves to a collaborator box (PR-T6), so only the hop
+    // that names a job absent from this trace is a layout failure.
     const partial = buildTraceDagLayout(trace([dagNode('a'), dagNode('b')],
         [dagEdge('e-real', 'decompose', 'a', 'b'),
          dagEdge('e-ghost', 'cross_session_msg', 'a', undefined, { toSessionId: 'some-session' }),
          dagEdge('e-unknown', 'decompose', 'a', 'job-not-in-trace')]));
-    assert.equal(partial.edges.length, 1);
-    assert.equal(partial.droppedEdges, 2);
-    assert.deepEqual(partial.edges.map(edge => edge.edgeId), ['e-real']);
+    assert.equal(partial.droppedEdges, 1);
+    assert.deepEqual(partial.edges.map(edge => edge.edgeId).sort(), ['e-ghost', 'e-real']);
+    assert.equal(partial.nodes.find(node => node.jobId === 'peer:some-session')?.nodeKind, 'peer_session');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T6: `cross_session_msg` gets a real collaborator box
+//
+// The old layout dropped every message hop because it pointed at a session, not a job. The risk now is
+// the opposite: inventing a box that cannot be traced back to a session id, or hiding a dropped edge
+// behind a busy picture. These tests pin both: every drawn message edge lands on a `peer_session` box
+// whose `sessionId` is the click target, and `droppedEdges` only counts hops with no resolvable endpoint.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T6: a cross_session_msg to an external session draws a peer_session box in the rightmost column', () => {
+    const layout = buildTraceDagLayout(trace(
+        [dagNode('job-1', { title: 'worker' })],
+        [dagEdge('e-msg', 'cross_session_msg', 'job-1', undefined, {
+            fromSessionId: 'session-owner', toSessionId: 'session-peer-2', latencyMs: 1_200,
+        })],
+    ));
+    assert.equal(layout.droppedEdges, 0, 'a message whose target session has a box is not a dropped edge');
+    const peers = layout.nodes.filter(node => node.nodeKind === 'peer_session');
+    assert.equal(peers.length, 1, 'the sender session of an in-trace job must not become an orphan peer box');
+    const peer = peers[0]!;
+    assert.equal(peer.jobId, 'peer:session-peer-2');
+    assert.equal(peer.sessionId, 'session-peer-2', 'the click target is the session id, not the synthetic node id');
+    const task = layout.nodes.find(node => node.jobId === 'job-1')!;
+    assert.ok(peer.layer > task.layer, 'the collaborator column sits after every task column');
+    assert.ok(peer.x > task.x, 'rightmost column means a larger x');
+    const message = layout.edges.find(edge => edge.edgeId === 'e-msg')!;
+    assert.equal(message.tone, 'message');
+    assert.equal(message.fromJobId, 'job-1');
+    assert.equal(message.toJobId, peer.jobId);
+    assert.equal(message.latencyMs, 1_200);
+});
+
+test('PR-T6: a reply from a collaborator session back to a task keeps the message tone and draws backward', () => {
+    const layout = buildTraceDagLayout(trace(
+        [dagNode('a'), dagNode('b')],
+        [dagEdge('e-fwd', 'decompose', 'a', 'b'),
+         dagEdge('e-reply', 'cross_session_msg', undefined, 'b', {
+             fromSessionId: 'session-peer-9', latencyMs: 80,
+         })],
+    ));
+    assert.equal(layout.droppedEdges, 0);
+    const peer = layout.nodes.find(node => node.jobId === 'peer:session-peer-9')!;
+    assert.equal(peer.sessionId, 'session-peer-9');
+    const reply = layout.edges.find(edge => edge.edgeId === 'e-reply')!;
+    assert.equal(reply.fromJobId, peer.jobId);
+    assert.equal(reply.toJobId, 'b');
+    assert.equal(reply.tone, 'message');
+    assert.equal(reply.backward, true, 'a peer on the right replying leftwards is a backward hop');
+    assert.equal(reply.latencyMs, 80);
+});
+
+test('PR-T6: peers are ordered by code point, so the picture does not depend on edge order', () => {
+    const build = (edges: AcpTopologyEdge[]) => buildTraceDagLayout(trace([dagNode('job-1')], edges));
+    const a = dagEdge('e1', 'cross_session_msg', 'job-1', undefined, { toSessionId: 'session-z' });
+    const b = dagEdge('e2', 'cross_session_msg', 'job-1', undefined, { toSessionId: 'session-a' });
+    const forward = build([a, b]);
+    const reverse = build([b, a]);
+    assert.deepEqual(forward.nodes.filter(node => node.nodeKind === 'peer_session').map(node => node.sessionId),
+        ['session-a', 'session-z']);
+    assert.equal(JSON.stringify(forward), JSON.stringify(reverse), 'input order must not move a collaborator box');
+});
+
+test('PR-T6: a session already represented by the coordinator root is not duplicated as a peer', () => {
+    // Two dangling roots from one session -> the PR-T5 coordinator root appears. A message hop to that
+    // same session must land on the PM box, not spawn a second `peer:` box for it.
+    const layout = buildTraceDagLayout(trace(
+        [dagNode('root-a', { originSessionId: 'session-router' }), dagNode('root-b', { originSessionId: 'session-router' })],
+        [dagEdge('e-msg', 'cross_session_msg', 'root-a', undefined, { toSessionId: 'session-router' })],
+    ));
+    assert.equal(layout.coordinatorSessionId, 'session-router');
+    assert.equal(layout.droppedEdges, 0);
+    assert.equal(layout.nodes.some(node => node.jobId === 'peer:session-router'), false);
+    const message = layout.edges.find(edge => edge.edgeId === 'e-msg')!;
+    assert.equal(message.toJobId, 'coordinator:session-router');
+    assert.equal(message.tone, 'message');
 });
 
 test('PR-T4: the layout is deterministic — two renders of one trace are byte-identical', () => {

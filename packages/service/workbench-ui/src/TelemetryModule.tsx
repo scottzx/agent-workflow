@@ -360,17 +360,27 @@ function TraceSessions({ profiles }: { profiles: AcpSessionRoleProfile[] }) {
  * through `dangerouslySetInnerHTML` and never into an attribute that a browser would execute. An id that
  * happens to look like markup is simply a string.
  */
-function TraceDag({ topology, selected, onSelect, onSelectCoordinator }: {
+function TraceDag({ topology, selected, onSelect, onSelectSession }: {
     topology: AcpTraceTopology;
     selected?: string;
     onSelect: (jobId: string) => void;
-    /** PR-T5: clicking the synthetic coordinator box opens ITS session's timeline. */
-    onSelectCoordinator: (sessionId: string) => void;
+    /**
+     * PR-T5/T6: the coordinator root and a `peer_session` collaborator are SESSIONS, not jobs.
+     * Clicking either opens that session's turn timeline instead of a job card.
+     */
+    onSelectSession: (sessionId: string) => void;
 }) {
     const layout = useMemo(() => buildTraceDagLayout(topology, { language }), [topology]);
     if (layout.empty) return <p class="acp-muted">{text('这条因果链没有任务节点。', 'This trace has no job node.')}</p>;
-    /** The coordinator box is a synthetic root: its id is `coordinator:<sessionId>`, not a job. */
-    const coordinatorId = layout.coordinatorSessionId === undefined ? undefined : `coordinator:${layout.coordinatorSessionId}`;
+    const hasMessageEdge = layout.edges.some(edge => edge.tone === 'message');
+    const hasPeerNode = layout.nodes.some(node => node.nodeKind === 'peer_session');
+    const openNode = (node: { nodeKind: string; sessionId?: string; jobId: string }) => {
+        if (node.sessionId !== undefined && (node.nodeKind === 'coordinator' || node.nodeKind === 'peer_session')) {
+            onSelectSession(node.sessionId);
+            return;
+        }
+        onSelect(node.jobId);
+    };
     return (
         <section class="acp-telemetry-dag-section">
             <h4>{text('拓扑连线图', 'Topology graph')}</h4>
@@ -411,41 +421,46 @@ function TraceDag({ topology, selected, onSelect, onSelectCoordinator }: {
                     ))}
                     {layout.nodes.map(node => {
                         const isCoordinator = node.nodeKind === 'coordinator';
+                        const isPeer = node.nodeKind === 'peer_session';
+                        const isSession = isCoordinator || isPeer;
                         return (
                             <g
                                 key={node.jobId}
-                                class={`acp-telemetry-dag-node is-${node.status}${isCoordinator ? ' is-coordinator' : ''}${selected === node.jobId ? ' is-selected' : ''}`}
-                                onClick={() => (isCoordinator && layout.coordinatorSessionId ? onSelectCoordinator(layout.coordinatorSessionId) : onSelect(node.jobId))}
+                                class={`acp-telemetry-dag-node is-${node.status}${isCoordinator ? ' is-coordinator' : ''}${isPeer ? ' is-peer' : ''}${selected === node.jobId ? ' is-selected' : ''}`}
+                                onClick={() => openNode(node)}
                                 role="button"
                                 tabindex={0}
                                 aria-pressed={selected === node.jobId}
                                 onKeyDown={event => {
                                     if (event.key !== 'Enter' && event.key !== ' ') return;
                                     event.preventDefault();
-                                    if (isCoordinator && layout.coordinatorSessionId) onSelectCoordinator(layout.coordinatorSessionId);
-                                    else onSelect(node.jobId);
+                                    openNode(node);
                                 }}
                             >
-                                <title>{`${node.label}${node.subtitle ? ` · ${node.subtitle}` : ''} · ${node.jobId}${isCoordinator ? '' : ` · ${node.status}`}`}</title>
+                                <title>{`${node.label}${node.subtitle ? ` · ${node.subtitle}` : ''} · ${node.jobId}${isSession ? '' : ` · ${node.status}`}`}</title>
                                 <rect x={node.x} y={node.y} width={node.width} height={node.height} rx={9} class="acp-telemetry-dag-box" />
-                                {isCoordinator && (
+                                {(isCoordinator || isPeer) && (
                                     // The badge is what tells the reader this box is not a task: a task box
                                     // never carries one, so the two are distinguishable without colour.
                                     <>
                                         <rect x={node.x + node.width - 46} y={node.y + 7} width={38} height={15} rx={7} class="acp-telemetry-dag-badge" />
-                                        <text x={node.x + node.width - 27} y={node.y + 18} text-anchor="middle" class="acp-telemetry-dag-badge-label">PM</text>
+                                        <text x={node.x + node.width - 27} y={node.y + 18} text-anchor="middle" class="acp-telemetry-dag-badge-label">
+                                            {isCoordinator ? 'PM' : 'MSG'}
+                                        </text>
                                     </>
                                 )}
                                 <text x={node.x + 10} y={node.y + 20} class="acp-telemetry-dag-node-label">{node.label}</text>
                                 <text x={node.x + 10} y={node.y + 37} class="acp-telemetry-dag-node-sub">
-                                    {isCoordinator ? node.subtitle ?? coordinatorRoleLabel(language) : `${text('轮次', 'Rounds')} ${node.attempts} · ${node.status}`}
+                                    {isSession ? node.subtitle ?? (isCoordinator ? coordinatorRoleLabel(language) : '') : `${text('轮次', 'Rounds')} ${node.attempts} · ${node.status}`}
                                 </text>
                                 <text x={node.x + 10} y={node.y + 52} class="acp-telemetry-dag-node-sub">
                                     {isCoordinator
                                         ? text(`派出 ${layout.coordinatorDispatchIds.length} 个根任务`, `Dispatched ${layout.coordinatorDispatchIds.length} root task(s)`)
-                                        : node.groups.length > 0
-                                            ? text(`并发组 ${node.groups.length}`, `In ${node.groups.length} group(s)`)
-                                            : text('独立', 'Standalone')}
+                                        : isPeer
+                                            ? text('跨会话协作者', 'Cross-session collaborator')
+                                            : node.groups.length > 0
+                                                ? text(`并发组 ${node.groups.length}`, `In ${node.groups.length} group(s)`)
+                                                : text('独立', 'Standalone')}
                                 </text>
                             </g>
                         );
@@ -453,10 +468,9 @@ function TraceDag({ topology, selected, onSelect, onSelectCoordinator }: {
                 </svg>
             </div>
             {/*
-              The legend lists only the hops this graph can actually draw. `cross_session_msg` is a real
-              edge kind, but it points at a SESSION (`toSessionId`), never at a job, so `buildTraceDagLayout`
-              drops it and counts it in `droppedEdges`. Advertising a swatch for it here would promise a
-              line the picture can never contain.
+              The legend lists only what this graph can actually contain. `cross_session_msg` earns its
+              swatch only when at least one message edge was drawn (PR-T6), and the collaborator entry
+              only when a `peer_session` box exists — an empty-trace legend must not advertise either.
             */}
             <ul class="acp-dag-legend acp-telemetry-dag-legend">
                 <li><span class="acp-telemetry-dag-swatch is-decompose" />{edgeKindLabel('decompose', language)}</li>
@@ -464,9 +478,15 @@ function TraceDag({ topology, selected, onSelect, onSelectCoordinator }: {
                 <li><span class="acp-telemetry-dag-swatch is-reroute" />{edgeKindLabel('reroute', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-handoff" />{edgeKindLabel('handoff', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-return" />{edgeKindLabel('return_to_router', language)}</li>
+                {hasMessageEdge && (
+                    <li><span class="acp-telemetry-dag-swatch is-message" />{text('消息（cross_session_msg）', 'Message (cross_session_msg)')}</li>
+                )}
                 <li><span class="acp-telemetry-dag-swatch is-inferred" />{text('虚线：推导', 'Dashed: inferred')}</li>
-                {coordinatorId !== undefined && (
+                {layout.coordinatorSessionId !== undefined && (
                     <li><span class="acp-telemetry-dag-swatch is-coordinator" />{text('总管 PM 根节点（派发扇出）', 'Coordinator PM root (dispatch fan-out)')}</li>
+                )}
+                {hasPeerNode && (
+                    <li><span class="acp-telemetry-dag-swatch is-peer" />{text('协作者会话节点', 'Collaborator session node')}</li>
                 )}
             </ul>
             {layout.droppedEdges > 0 && (
@@ -541,9 +561,10 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                         setSelectedJob(current => current === jobId ? undefined : jobId);
                         // Keep the picture and the card list in step: clicking a box scrolls its card into view.
                         document.getElementById(`acp-telemetry-node-${jobId}`)?.scrollIntoView({ block: 'nearest' });
-                    }} onSelectCoordinator={sessionId => {
-                        // The coordinator box is not a job: it opens that session's turn timeline below,
-                        // and scrolls the block into view so the effect of the click is visible.
+                    }} onSelectSession={sessionId => {
+                        // A coordinator root or a collaborator session is not a job: it opens that
+                        // session's turn timeline below, and scrolls the block into view so the effect
+                        // of the click is visible.
                         setTimelineSession(sessionId);
                         document.getElementById('acp-telemetry-timeline')?.scrollIntoView({ block: 'nearest' });
                     }} />

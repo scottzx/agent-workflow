@@ -256,11 +256,14 @@ export type ZstdFrameDecoder = (slice: Buffer, options: { maxOutputLength: numbe
  *
  * The walk passes each real frame to the codec EXACTLY ONCE. It collects every magic offset (a possible
  * frame start) plus EOF as candidate ENDS, and decodes `subarray(offset)` once to get `whole` — the bytes
- * this frame contributes (one frame on macOS, every remaining frame on Linux). The frame END is the
- * SMALLEST candidate whose exact slice `subarray(offset, end)` decodes to those same bytes. A false magic
- * inside the stream cannot be that end: cutting there yields a strict prefix (or nothing), never
- * `whole`, so the walk skips past it instead of truncating (S3). Every decode is bounded by
- * `maxOutputLength`, so a single frame cannot be a decompression bomb (S2).
+ * this frame contributes (one frame on macOS, every remaining frame on Linux). It then probes the next
+ * candidate slice: equality with `whole` identifies a first-frame-only codec's real END, while a strict
+ * prefix identifies an all-frames codec, where `whole` already covers the rest of the file (so the walk
+ * accepts EOF and finishes). A false magic inside the stream can be neither — cutting there yields a
+ * truncated decode (or, at worst, a non-prefix) — so the walk skips past it instead of truncating (S3).
+ * Every decode is bounded by `maxOutputLength`, so a single frame cannot be a decompression bomb (S2).
+ * This makes the total decoded bytes ~1× the journal on a first-frame codec and ~2× on an all-frames
+ * codec, instead of the ~N²/2 tail re-decodes of the previous boundary scan (S1).
  */
 export function decompressZstdFrames(buffer: Buffer, maxBytes = SESSION_TIMELINE_MAX_BYTES,
   decode: ZstdFrameDecoder = zstdDecompressSync): Buffer {
@@ -292,9 +295,9 @@ export function decompressZstdFrames(buffer: Buffer, maxBytes = SESSION_TIMELINE
       if (isOutputLimitError(error)) throw new Error(`session journal exceeds ${maxBytes} bytes when decompressed`);
       break; // a corrupt tail: keep what was already decoded
     }
-    // The frame END is the SMALLEST candidate whose exact slice decodes to the same bytes as `whole`.
-    // A false magic inside the frame cannot pass this: a slice cut there decodes to a strict prefix
-    // (or nothing), never to the whole frame, so the walk advances past it instead of truncating (S3).
+    // The frame END is the SMALLEST candidate whose exact slice reproduces `whole`. A false magic
+    // inside the frame cannot pass this: a slice cut there decodes to a strict prefix (or nothing),
+    // never to the whole frame, so the walk advances past it instead of truncating (S3).
     let acceptedEnd = -1;
     for (let index = cursor; index < boundaries.length; index += 1) {
       const end = boundaries[index]!;
@@ -306,6 +309,23 @@ export function decompressZstdFrames(buffer: Buffer, maxBytes = SESSION_TIMELINE
         continue;
       }
       if (decoded.equals(whole)) { acceptedEnd = end; break; }
+      // All-frames codec (newer libzstd on Linux): one decode of a complete slice returns that frame,
+      // which is a STRICT PREFIX of `whole` — proof that the codec reads past `end` and that `whole`
+      // already spans every remaining frame. A truncated decode of a FALSE magic also yields a prefix
+      // on some builds, so the prefix alone is not enough: only an independently decodable tail from
+      // `end` proves that a real frame boundary was cut. Jumping straight to EOF after that check is
+      // what makes the walk amortized O(1) per frame instead of re-decoding every candidate (the S1
+      // O(N²)); the tail probe costs one more pass, keeping total decoded bytes at ~2× the output.
+      if (decoded.length < whole.length && whole.subarray(0, decoded.length).equals(decoded)) {
+        let tailDecodes = false;
+        try {
+          const tail = decode(buffer.subarray(end), { maxOutputLength: budget() });
+          tailDecodes = tail.length > 0;
+        } catch (error) {
+          if (isOutputLimitError(error)) throw new Error(`session journal exceeds ${maxBytes} bytes when decompressed`);
+        }
+        if (tailDecodes) { acceptedEnd = buffer.length; break; }
+      }
     }
     if (acceptedEnd < 0) break; // no boundary reproduces this frame: stop on corrupt data
     total += whole.length;
@@ -328,14 +348,61 @@ function isOutputLimitError(error: unknown): boolean {
 }
 
 /** Read one journal file as text, or throw with a reason the caller turns into `available: false`. */
-export function readSessionJournal(file: string, maxBytes = SESSION_TIMELINE_MAX_BYTES): string {
+export function readSessionJournal(file: string, maxBytes = SESSION_TIMELINE_MAX_BYTES,
+  decode: ZstdFrameDecoder = zstdDecompressSync): string {
   const size = statSync(file).size;
   // A compressed file is bounded by its own size first, so a huge file is refused before it is read.
   if (size > maxBytes) throw new Error(`session journal is ${size} bytes, over the ${maxBytes} byte limit`);
   const raw = readFileSync(file);
-  const text = file.endsWith('.zstd') ? decompressZstdFrames(raw, maxBytes).toString('utf8') : raw.toString('utf8');
+  const text = file.endsWith('.zstd') ? decompressZstdFrames(raw, maxBytes, decode).toString('utf8') : raw.toString('utf8');
   if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error(`session journal exceeds ${maxBytes} bytes`);
   return text;
+}
+
+// -------------------------------------------------------------------------------------------------
+// Bounded in-process journal cache
+//
+// The Workbench re-opens the same coordinator session on every visit and on every timeline click. A
+// long journal is hundreds of zstd frames, so parsing it again on every render is pure repeated work.
+// The cache is keyed by the file identity that matters — resolved path, mtime and size — so an append
+// or rewrite invalidates itself without a watcher, and it is bounded (LRU, 64 entries) so a process
+// that has seen thousands of sessions cannot grow without limit. Only PARSED TURNS are cached, never
+// raw journal text: the privacy contract above stays intact, and the per-request job merge still runs
+// against fresh ledger input.
+// -------------------------------------------------------------------------------------------------
+
+/** How many parsed journals one process remembers. */
+export const SESSION_TIMELINE_CACHE_LIMIT = 64;
+
+interface CachedJournalTurns {
+  /** The exact stat identity the entry was parsed from. */
+  mtimeMs: number;
+  size: number;
+  turns: SessionTimelineTurn[];
+}
+
+const journalTurnsCache = new Map<string, CachedJournalTurns>();
+
+/** Read one cache entry and mark it most-recently-used (Map preserves insertion order). */
+function cachedTurns(file: string, mtimeMs: number, size: number): SessionTimelineTurn[] | undefined {
+  const key = `${file}\u0000${mtimeMs}\u0000${size}`;
+  const entry = journalTurnsCache.get(key);
+  if (!entry) return undefined;
+  journalTurnsCache.delete(key);
+  journalTurnsCache.set(key, entry);
+  return entry.turns;
+}
+
+/** Store one parsed journal, evicting the least-recently-used entry when the bound is exceeded. */
+function rememberTurns(file: string, mtimeMs: number, size: number, turns: SessionTimelineTurn[]): void {
+  const key = `${file}\u0000${mtimeMs}\u0000${size}`;
+  journalTurnsCache.delete(key);
+  journalTurnsCache.set(key, { mtimeMs, size, turns });
+  while (journalTurnsCache.size > SESSION_TIMELINE_CACHE_LIMIT) {
+    const oldest = journalTurnsCache.keys().next();
+    if (oldest.done) break;
+    journalTurnsCache.delete(oldest.value);
+  }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -638,6 +705,8 @@ export function buildSessionTimeline(input: {
   jobs?: readonly TimelineJobInput[];
   sessionsDirectory?: string;
   maxBytes?: number;
+  /** Injectable zstd codec (same seam as {@link decompressZstdFrames}); used by the cache test. */
+  decode?: ZstdFrameDecoder;
 }): SessionTimeline {
   const { sessionId } = input;
   if (!isValidSessionId(sessionId)) return emptySessionTimeline(sessionId, 'invalid_session_id');
@@ -648,10 +717,21 @@ export function buildSessionTimeline(input: {
   if (journals.length === 0) return emptySessionTimeline(sessionId, 'session_not_found');
   let lastError = 'session_not_found';
   for (const journal of journals) {
-    let text: string;
-    try { text = readSessionJournal(journal, input.maxBytes ?? SESSION_TIMELINE_MAX_BYTES); }
+    // Stat BEFORE reading: (path, mtime, size) is the cache identity. A second call on the same
+    // unchanged journal never opens or decompresses it again.
+    let journalStat;
+    try { journalStat = statSync(journal); }
     catch (error) { lastError = `session_unreadable: ${messageOf(error)}`; continue; }
-    const turns = parseSessionJournal(text);
+    let turns = cachedTurns(journal, journalStat.mtimeMs, journalStat.size);
+    if (!turns) {
+      let text: string;
+      try { text = readSessionJournal(journal, input.maxBytes ?? SESSION_TIMELINE_MAX_BYTES, input.decode); }
+      catch (error) { lastError = `session_unreadable: ${messageOf(error)}`; continue; }
+      turns = parseSessionJournal(text);
+      // Cache only a real parse; a zero-turn file is retried on the next call so a half-written
+      // journal that later becomes readable is not remembered as permanently empty.
+      if (turns.length > 0) rememberTurns(journal, journalStat.mtimeMs, journalStat.size, turns);
+    }
     // A journal that parsed to zero turns is not a usable timeline: try the next version rather than
     // reporting a session that "exists but has nothing", which would hide a real parse failure.
     if (turns.length === 0) { lastError = 'session_has_no_turns'; continue; }

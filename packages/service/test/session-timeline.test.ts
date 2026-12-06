@@ -18,7 +18,7 @@
  */
 import assert from 'node:assert/strict';
 import { chmodSync, symlinkSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -656,4 +656,90 @@ test('PR-T5: the walk is platform-independent — an all-frames codec yields the
   assert.deepEqual(decodedAll.toString('utf8').split('\n').filter(Boolean), text.split('\n').filter(Boolean));
   // The duplication regression, asserted directly: an all-frames codec must not triple the step count.
   assert.equal(parseSessionJournal(decodedAll.toString('utf8')).reduce((sum, turn) => sum + turn.steps, 0), 6);
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T6 S1: the walk must be linear on an all-frames codec, and the parsed journal must be cached
+//
+// The previous boundary scan decoded `offset..end` for EVERY candidate end. On a first-frame codec that
+// stops at the first real end, but on newer libzstd (Linux) every intermediate slice decodes a prefix,
+// so a 200-frame journal decoded ~N²/2 frame-bodies. The regression is asserted in the only unit that
+// cannot be argued with: cumulative DECODED BYTES, measured by the codec itself.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T6 S1: an all-frames codec decodes a 200-frame journal in ≤3× its output, not O(N²)', () => {
+  // 200 one-line frames, the shape a long coordinator journal actually has.
+  const text = Array.from({ length: 200 }, (_, index) =>
+    `${JSON.stringify({ type: 'step/start', seq: index + 1, data: { turn: index + 1, step: 1 } })}\n`).join('');
+  const compressed = multiFrameZstd(text, 200);
+  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+  let decodedBytes = 0;
+  // Emulate the Linux all-frames codec: one decode of `offset..end` returns EVERY whole frame in that
+  // slice. This is the codec that made the old walk quadratic.
+  const allFrames: ZstdFrameDecoder = (slice, options) => {
+    const starts: number[] = [];
+    for (let at = slice.indexOf(magic); at >= 0; at = slice.indexOf(magic, at + 1)) starts.push(at);
+    if (starts.length === 0) return Buffer.alloc(0);
+    const parts: Buffer[] = [];
+    let total = 0;
+    for (let index = 0; index < starts.length; index += 1) {
+      const end = index + 1 < starts.length ? starts[index + 1]! : slice.length;
+      const out = zstdDecompressSync(slice.subarray(starts[index]!, end), options);
+      decodedBytes += out.length;
+      total += out.length;
+      if (total > options.maxOutputLength) {
+        const error = new Error('Cannot create a Buffer larger than maxOutputLength');
+        (error as { code?: string }).code = 'ERR_BUFFER_TOO_LARGE';
+        throw error;
+      }
+      parts.push(out);
+    }
+    return Buffer.concat(parts, total);
+  };
+  const decoded = decompressZstdFrames(compressed, SESSION_TIMELINE_MAX_BYTES, allFrames);
+  assert.equal(decoded.toString('utf8'), text, 'every frame must still be reassembled in order');
+  const ratio = decodedBytes / decoded.length;
+  // The old scan decoded ~100× the output here; 3× leaves room for the one whole-file probe plus the
+  // one first-frame probe while still failing any return to per-candidate tail decoding.
+  assert.ok(decodedBytes <= decoded.length * 3,
+    `decoded ${decodedBytes} bytes for ${decoded.length} output bytes (${ratio.toFixed(1)}×); the walk is not linear`);
+});
+
+test('PR-T6: a parsed journal is cached by (path, mtime, size) and a changed mtime invalidates it', async (t) => {
+  const f = await fixture(t);
+  const text = journalText();
+  const file = await f.writeJournal(SESSION_ID, multiFrameZstd(text, 6), 'session.v4.jsonl.zstd');
+  let decodeCalls = 0;
+  let decodedBytes = 0;
+  // Count every codec call: a cache HIT must not open or decompress the journal at all.
+  const counting: ZstdFrameDecoder = (slice, options) => {
+    decodeCalls += 1;
+    const out = zstdDecompressSync(slice, options);
+    decodedBytes += out.length;
+    return out;
+  };
+  const build = () => buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory, decode: counting });
+
+  const first = build();
+  assert.equal(first.available, true, first.reason);
+  assert.equal(first.turns.length, 4);
+  assert.ok(decodeCalls > 0 && decodedBytes > 0, 'the cold call must actually decode');
+  const callsAfterFirst = decodeCalls;
+  const bytesAfterFirst = decodedBytes;
+
+  // Same path, same mtime, same size: no decode at all, identical parsed turns.
+  const second = build();
+  assert.equal(second.available, true, second.reason);
+  assert.deepEqual(second.turns, first.turns);
+  assert.equal(decodeCalls, callsAfterFirst, 'a cache hit must not call the codec');
+  assert.equal(decodedBytes, bytesAfterFirst, 'a cache hit must not decompress one more byte');
+
+  // A changed mtime with the SAME size is a different file identity: the entry must miss and re-parse.
+  const before = await stat(file);
+  await utimes(file, before.atime, new Date(before.mtimeMs + 5_000));
+  const third = build();
+  assert.equal(third.available, true, third.reason);
+  assert.deepEqual(third.turns, first.turns, 'the re-parsed result is still the same journal');
+  assert.ok(decodeCalls > callsAfterFirst, 'an mtime change must invalidate the cached parse');
+  assert.ok(decodedBytes > bytesAfterFirst, 'the invalidated entry must be decoded again');
 });

@@ -1507,6 +1507,26 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-telemetry-dag-swatch.is-coordinator { border-top-style: dashed; border-color: var(--accent); }
 
 /* -----------------------------------------------------------------------------------------------
+   PR-T6: the `peer_session` collaborator box.
+
+   A collaborator session is neither a Worker task (solid card) nor the PM root (accent tint + PM
+   badge). It is deliberately the lightest box in the picture: no fill, a thin secondary-colour
+   dotted stroke and a MSG badge, so it reads as "a session this trace talked to" instead of as work
+   the trace performed. Dotted + MSG also keeps it distinguishable without relying on colour.
+   ----------------------------------------------------------------------------------------------- */
+.acp-telemetry-dag-node.is-peer .acp-telemetry-dag-box {
+  fill: none;
+  stroke: var(--text-secondary);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+.acp-telemetry-dag-node.is-peer .acp-telemetry-dag-node-label { fill: var(--text-secondary); font-weight: 500; }
+.acp-telemetry-dag-node.is-peer .acp-telemetry-dag-node-sub { fill: var(--text-muted); }
+.acp-telemetry-dag-node.is-peer.is-selected .acp-telemetry-dag-box { stroke-width: 2.2; }
+.acp-telemetry-dag-node.is-peer .acp-telemetry-dag-badge { fill: var(--text-secondary); }
+.acp-telemetry-dag-swatch.is-peer { border-top-style: dotted; border-top-width: 2px; border-color: var(--text-secondary); }
+
+/* -----------------------------------------------------------------------------------------------
    PR-T5: the coordinator-session turn timeline block (Trace detail + role spectrum).
    ----------------------------------------------------------------------------------------------- */
 .acp-telemetry-timeline { display: grid; gap: 8px; min-width: 0; }

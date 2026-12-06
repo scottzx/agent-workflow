@@ -355,6 +355,96 @@ test('a2a_task_dispatch, continue, cancel, bind and ack forward coach-stamped pa
   assert.equal(calls[6]?.method, 'execution_ack');
 });
 
+// -------------------------------------------------------------------------------------------------
+// PR-T6: two unified entry points over the same gateway methods
+//
+// The risk is not that a new method appears (the manifest red line forbids that) but that the unified
+// entry silently changes the gateway call: a `jobId` must reach `execution_continue` (never
+// `execution_submit`), and `replyToMessageId` must reach `session_message_reply` (never
+// `session_message_send`). These tests assert the method NAME and the payload, so either regression fails.
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T6: a2a_task_dispatch({ jobId }) routes to execution_continue and keeps the alias working', async () => {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const fakeFetch: typeof globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: Record<string, unknown> };
+    calls.push(body);
+    return new Response(JSON.stringify({ ok: true, jobId: body.params.jobId ?? 'job-new' }), { status: 200 });
+  };
+  const mcp = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:36814', fetch: fakeFetch });
+
+  const continued = await mcp.invokeTool('a2a_task_dispatch', {
+    originSessionId: 'sess-1', jobId: 'job-rework', prompt: 'Fix the review findings', deliveryMode: 'workspace_files',
+  });
+  assert.equal(continued.isError, undefined, continued.content[0]?.text);
+  assert.equal(calls[0]?.method, 'execution_continue', 'jobId must not fall through to execution_submit');
+  assert.equal(calls[0]?.params.jobId, 'job-rework');
+  assert.deepEqual(calls[0]?.params.input, { prompt: 'Fix the review findings', deliveryMode: 'workspace_files' });
+  assert.equal(calls[0]?.params.deliveryMode, 'workspace_files');
+  assert.deepEqual(calls[0]?.params.initiatedBy, { kind: 'coach', agent: 'dreammate-mcp', sessionId: 'sess-1' });
+
+  // The backward-compatible alias still calls exactly the same gateway method and payload shape.
+  const alias = await mcp.invokeTool('a2a_task_continue', { originSessionId: 'sess-1', jobId: 'job-rework', prompt: 'Keep going' });
+  assert.equal(alias.isError, undefined, alias.content[0]?.text);
+  assert.equal(calls[1]?.method, 'execution_continue');
+  assert.equal(calls[1]?.params.jobId, 'job-rework');
+
+  // A jobId is a continue, not a new dispatch: mixing it with targetId/remote is refused.
+  const mixed = await mcp.invokeTool('a2a_task_dispatch', { originSessionId: 'sess-1', jobId: 'job-1', targetId: 'role-a', prompt: 'x' });
+  assert.equal(mixed.isError, true);
+  assert.match(mixed.content[0]?.text ?? '', /do not pass targetId or remote/);
+  assert.equal(calls.length, 2, 'a refused mixed call must not reach the gateway');
+});
+
+test('PR-T6: a2a_session_message_send({ replyToMessageId }) routes to session_message_reply under the bound identity', async () => {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const fakeFetch: typeof globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: Record<string, unknown> };
+    calls.push(body);
+    return new Response(JSON.stringify({ ok: true, echoedMethod: body.method }), { status: 200 });
+  };
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814',
+    defaultHostSessionId: 'bound-sender',
+    defaultSessionHost: 'dsh-local',
+    fetch: fakeFetch,
+  });
+
+  const replied = await mcp.invokeTool('a2a_session_message_send', {
+    replyToMessageId: 'msg-42', text: '收到，已处理', mode: 'queue', summary: '回复摘要', expectsReply: true,
+  });
+  assert.equal(replied.isError, undefined, replied.content[0]?.text);
+  assert.equal(calls[0]?.method, 'session_message_reply', 'replyToMessageId must not call session_message_send');
+  assert.deepEqual(calls[0]?.params, {
+    fromSessionId: 'bound-sender', fromHost: 'dsh-local', replyToMessageId: 'msg-42',
+    text: '收到，已处理', mode: 'queue', summary: '回复摘要', expectsReply: true,
+  });
+
+  // Sending a NEW message keeps session_message_send and forwards traceId for DAG attribution.
+  const sent = await mcp.invokeTool('a2a_session_message_send', {
+    toSessionId: 'target-sess', text: '新消息', expectsReply: false, traceId: 'trace-causal-1',
+  });
+  assert.equal(sent.isError, undefined, sent.content[0]?.text);
+  assert.equal(calls[1]?.method, 'session_message_send');
+  assert.equal(calls[1]?.params.traceId, 'trace-causal-1');
+  assert.equal(calls[1]?.params.replyToMessageId, undefined, 'the send payload must not carry reply routing');
+  assert.equal(calls[1]?.params.toSessionId, 'target-sess');
+  assert.equal(calls[1]?.params.fromSessionId, 'bound-sender');
+
+  // Ambiguous routing is refused before any gateway call.
+  const ambiguous = await mcp.invokeTool('a2a_session_message_send', {
+    toSessionId: 'target-sess', replyToMessageId: 'msg-42', text: 'x',
+  });
+  assert.equal(ambiguous.isError, true);
+  assert.equal(calls.length, 2, 'an ambiguous call must not reach the gateway');
+
+  const replyWithTrace = await mcp.invokeTool('a2a_session_message_send', {
+    replyToMessageId: 'msg-42', text: 'x', traceId: 'trace-1',
+  });
+  assert.equal(replyWithTrace.isError, true);
+  assert.match(replyWithTrace.content[0]?.text ?? '', /traceId is only accepted/);
+});
+
 test('approval MCP fills the default origin, binds it idempotently, and lets an explicit id override it', async () => {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const fakeFetch: typeof globalThis.fetch = async (_url, init) => {

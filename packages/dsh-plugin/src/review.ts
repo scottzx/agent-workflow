@@ -40,8 +40,8 @@ export const CONVERSATION_REPLY_TOOL = 'conversation_reply';
 export const CONVERSATION_INBOX_TOOL = 'conversation_inbox';
 export const SESSION_BIND_TOOL = 'session_bind';
 
-export const CONVERSATION_SEND_DESCRIPTION = '跨对话留言：把一句话送到另一个会话。发件方身份由当前会话自动锁定，不接受调用方传 fromSessionId/fromHost。expectsReply=true 表示希望对方回复。';
-export const CONVERSATION_REPLY_DESCRIPTION = '回复跨会话留言：根据 replyToMessageId 回到原发件会话。目标会话、发件方与宿主均由当前认证会话确定，不接受调用方传身份字段；expectsReply 可标记是否希望继续回复。';
+export const CONVERSATION_SEND_DESCRIPTION = '跨对话统一入口：把一句话送到另一个会话（传 toSessionId），或回复一条已有留言（传 replyToMessageId）。发件方身份由当前会话自动锁定，不接受调用方传 fromSessionId/fromHost。expectsReply=true 表示希望对方回复；traceId 可选，用于网关把本次会话消息归因到跨会话因果链（仅发送新消息时使用）。';
+export const CONVERSATION_REPLY_DESCRIPTION = '回复跨会话留言（向后兼容别名，已并入 conversation_send({ replyToMessageId })）：根据 replyToMessageId 回到原发件会话。目标会话、发件方与宿主均由当前认证会话确定，不接受调用方传身份字段；expectsReply 可标记是否希望继续回复。';
 export const CONVERSATION_INBOX_DESCRIPTION = '读取当前会话的跨会话收件箱，可按方向、待处理状态与分页筛选。sessionId 与 host 由当前认证会话自动注入。';
 
 type ConversationParameter = {
@@ -53,13 +53,15 @@ type ConversationParameter = {
 
 /** The native DSH parameter form, shared by native registration and MCP schema generation. */
 export const CONVERSATION_SEND_PARAMETERS = {
-  toSessionId: { type: 'string', required: true, description: '接收消息的会话 ID。' },
+  toSessionId: { type: 'string', description: '接收消息的会话 ID。传 replyToMessageId 时可省略。' },
+  replyToMessageId: { type: 'string', description: '可选：要回复的跨会话留言 ID；传入时自动路由到回复路径，目标由原留言确定。' },
   text: { type: 'string', required: true, description: '留言正文。' },
   toHost: { type: 'string', description: '可选：目标会话所在宿主。' },
   summary: { type: 'string', description: '可选：给接收方看的摘要。' },
   mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' },
   messageId: { type: 'string', description: '可选：稳定幂等键。' },
   expectsReply: { type: 'boolean', description: '可选：是否期待对方通过 conversation_reply 回复；默认 false。' },
+  traceId: { type: 'string', description: '可选：网关跨会话因果归因 traceId；仅发送新消息时使用。' },
 } as const satisfies Record<string, ConversationParameter>;
 
 export const CONVERSATION_REPLY_PARAMETERS = {
@@ -90,13 +92,18 @@ function conversationInputSchema(parameters: Record<string, ConversationParamete
 
 /** Cross-session message sent by `conversation_send`; the sender is always the authenticated session. */
 export interface ConversationSendArgs {
-  toSessionId: string;
+  /** Present for a new message; omitted when `replyToMessageId` routes to the reply path. */
+  toSessionId?: string;
+  /** PR-T6: reply to this message instead of starting a new thread. */
+  replyToMessageId?: string;
   text: string;
   toHost?: string;
   summary?: string;
   mode?: 'queue' | 'steer';
   messageId?: string;
   expectsReply?: boolean;
+  /** PR-T1 causal tag forwarded to the gateway for `cross_session_msg` attribution. */
+  traceId?: string;
 }
 
 /** Reply routed from the referenced message; all routing and sender fields come from authentication. */
@@ -125,34 +132,68 @@ export interface SessionBindArgs {
 /**
  * Strict validator for `conversation_send`. Rejects any attempt to self-assert the sender identity
  * (`fromSessionId`) or carry unknown fields, matching the tool schema's `additionalProperties: false`.
+ *
+ * PR-T6: the entry is unified, not duplicated. Exactly one destination is required — `toSessionId` for
+ * a new message, `replyToMessageId` for a reply — and a reply cannot smuggle in a target override or a
+ * `traceId` (the gateway derives both from the referenced message).
  */
 export function conversationSendArguments(args: unknown): { ok: true; value: ConversationSendArgs } | { ok: false; error: string } {
-  if (args === undefined || args === null) return { ok: false, error: 'toSessionId and text are required' };
+  if (args === undefined || args === null) return { ok: false, error: 'toSessionId or replyToMessageId, and text, are required' };
   if (typeof args !== 'object' || Array.isArray(args)) return { ok: false, error: 'arguments must be an object' };
   const record = args as Record<string, unknown>;
   if ('fromSessionId' in record) return { ok: false, error: 'fromSessionId is not accepted; the sender identity is bound to the authenticated session' };
   if ('fromHost' in record) return { ok: false, error: 'fromHost is not accepted; the sender host is bound to the authenticated session' };
-  const allowed = ['toSessionId', 'text', 'toHost', 'summary', 'mode', 'messageId', 'expectsReply'];
+  const allowed = ['toSessionId', 'replyToMessageId', 'text', 'toHost', 'summary', 'mode', 'messageId', 'expectsReply', 'traceId'];
   const extra = Object.keys(record).filter(key => !allowed.includes(key));
   if (extra.length) return { ok: false, error: `unexpected argument: ${extra.join(', ')}` };
   const toSessionId = typeof record.toSessionId === 'string' ? record.toSessionId.trim() : '';
-  if (!toSessionId) return { ok: false, error: 'toSessionId is required' };
+  const replyToMessageId = typeof record.replyToMessageId === 'string' ? record.replyToMessageId.trim() : '';
+  if (!toSessionId && !replyToMessageId) return { ok: false, error: 'toSessionId or replyToMessageId is required' };
+  if (toSessionId && replyToMessageId) return { ok: false, error: 'Provide either toSessionId or replyToMessageId, not both' };
   const text = typeof record.text === 'string' ? record.text : '';
   if (!text.trim()) return { ok: false, error: 'text is required' };
   if (record.mode !== undefined && record.mode !== 'queue' && record.mode !== 'steer') return { ok: false, error: 'invalid mode' };
-  for (const key of ['toHost', 'summary', 'messageId'] as const) {
+  for (const key of ['toHost', 'summary', 'messageId', 'traceId'] as const) {
     if (record[key] !== undefined && typeof record[key] !== 'string') return { ok: false, error: `${key} must be a string` };
   }
   if (record.expectsReply !== undefined && typeof record.expectsReply !== 'boolean') return { ok: false, error: 'expectsReply must be a boolean' };
+  if (replyToMessageId) {
+    if (record.toHost !== undefined) return { ok: false, error: 'toHost is not accepted when replying; the target host comes from the referenced message' };
+    if (record.traceId !== undefined) return { ok: false, error: 'traceId is only accepted when sending a new message, not when replying' };
+  }
   return { ok: true, value: {
-    toSessionId,
+    ...(toSessionId ? { toSessionId } : {}),
+    ...(replyToMessageId ? { replyToMessageId } : {}),
     text,
     ...(typeof record.toHost === 'string' && record.toHost.trim() ? { toHost: record.toHost.trim() } : {}),
     ...(typeof record.summary === 'string' && record.summary.trim() ? { summary: record.summary } : {}),
     ...(record.mode === 'queue' || record.mode === 'steer' ? { mode: record.mode } : {}),
     ...(typeof record.messageId === 'string' && record.messageId.trim() ? { messageId: record.messageId } : {}),
     ...(typeof record.expectsReply === 'boolean' ? { expectsReply: record.expectsReply } : {}),
+    ...(typeof record.traceId === 'string' && record.traceId.trim() ? { traceId: record.traceId } : {}),
   } };
+}
+
+/**
+ * Route one validated `conversation_send` call (PR-T6).
+ *
+ * The tool surface has one entry, but the gateway keeps two methods: a new message goes to
+ * `session_message_send`, a reply to `session_message_reply`. Keeping the decision in one exported
+ * function means the HTTP endpoint and the stdio MCP process cannot disagree about it.
+ */
+export function conversationSendRoute(value: ConversationSendArgs):
+  { kind: 'send'; args: ConversationSendArgs } | { kind: 'reply'; args: ConversationReplyArgs } {
+  if (value.replyToMessageId !== undefined) {
+    return { kind: 'reply', args: {
+      replyToMessageId: value.replyToMessageId,
+      text: value.text,
+      ...(value.messageId !== undefined ? { messageId: value.messageId } : {}),
+      ...(value.mode !== undefined ? { mode: value.mode } : {}),
+      ...(value.summary !== undefined ? { summary: value.summary } : {}),
+      ...(value.expectsReply !== undefined ? { expectsReply: value.expectsReply } : {}),
+    } };
+  }
+  return { kind: 'send', args: value };
 }
 
 /** Strict validator for `conversation_reply`; it never accepts target, sender, or host overrides. */
@@ -589,6 +630,11 @@ export class ReviewHandBack {
       if (call.body.tool !== CONVERSATION_SEND_TOOL) return reply(400, { error: 'Unknown conversation tool or invalid arguments' });
       const parsed = conversationSendArguments(call.body.arguments ?? {});
       if ('error' in parsed) return reply(400, { error: parsed.error });
+      // This loopback endpoint only owns the SEND runner. A reply is routed by the MCP client to the
+      // reply endpoint (same validation), so accepting one here would drop its target on the floor.
+      if (conversationSendRoute(parsed.value).kind === 'reply') {
+        return reply(400, { error: 'replyToMessageId must be sent to the conversation reply endpoint' });
+      }
       try { reply(200, { text: await run(call.sessionId, parsed.value) }); }
       catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
     };
@@ -698,8 +744,16 @@ export class ReviewHandBack {
     if (name === CONVERSATION_SEND_TOOL) {
       const parsed = conversationSendArguments(rawArgs);
       if ('error' in parsed) return failure(parsed.error);
+      // PR-T6: one tool name, two gateway paths. A reply must reach the reply runner (and its
+      // authenticated `fromSessionId + fromHost`), never the send runner with a missing target.
+      const route = conversationSendRoute(parsed.value);
+      if (route.kind === 'reply') {
+        if (!handlers.runConversationReply) return failure('This MCP server was started without its DSH session binding');
+        try { return text(await handlers.runConversationReply(sessionId, route.args)); }
+        catch (error) { return failure(message(error)); }
+      }
       if (!handlers.runConversationSend) return failure('This MCP server was started without its DSH session binding');
-      try { return text(await handlers.runConversationSend(sessionId, parsed.value)); }
+      try { return text(await handlers.runConversationSend(sessionId, route.args)); }
       catch (error) { return failure(message(error)); }
     }
     if (name === CONVERSATION_REPLY_TOOL) {
