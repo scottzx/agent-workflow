@@ -1480,6 +1480,72 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-telemetry-node-select:hover strong { color: var(--accent); }
 .acp-telemetry-node.is-selected { border-color: var(--accent); background: var(--accent-bg); }
 
+/* -----------------------------------------------------------------------------------------------
+   PR-T5: the coordinator ("总管 PM") root box and its dispatch fan-out.
+
+   The synthetic root must be distinguishable from a Worker task box WITHOUT relying on colour alone:
+   it is dashed, it carries a PM badge, and its fill is a tint rather than the card background. The
+   dispatch hop is a light dashed line so it reads as "this session started these", not as a recorded
+   ledger edge (those are solid unless they are `inferred`).
+   ----------------------------------------------------------------------------------------------- */
+.acp-telemetry-dag-node.is-coordinator .acp-telemetry-dag-box {
+  fill: var(--accent-bg);
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  stroke-dasharray: 7 4;
+}
+.acp-telemetry-dag-node.is-coordinator .acp-telemetry-dag-node-label { fill: var(--accent); }
+.acp-telemetry-dag-node.is-coordinator.is-selected .acp-telemetry-dag-box { stroke-width: 2.6; }
+.acp-telemetry-dag-badge { fill: var(--accent); stroke: none; }
+.acp-telemetry-dag-badge-label { fill: var(--bg-card); font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; }
+.acp-telemetry-dag-edge.is-dispatch .acp-telemetry-dag-link {
+  stroke: var(--accent);
+  stroke-width: 1.2;
+  stroke-dasharray: 4 4;
+  opacity: 0.7;
+}
+.acp-telemetry-dag-swatch.is-coordinator { border-top-style: dashed; border-color: var(--accent); }
+
+/* -----------------------------------------------------------------------------------------------
+   PR-T5: the coordinator-session turn timeline block (Trace detail + role spectrum).
+   ----------------------------------------------------------------------------------------------- */
+.acp-telemetry-timeline { display: grid; gap: 8px; min-width: 0; }
+.acp-telemetry-timeline h4 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-main); }
+.acp-timeline-session { margin: 0; font-size: 11.5px; overflow-wrap: anywhere; }
+.acp-timeline-session code { font-family: var(--font-mono); }
+.acp-timeline-summary { margin: 0; }
+.acp-timeline-turns { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.acp-timeline-turn {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-card);
+  min-width: 0;
+}
+.acp-timeline-turn.is-a2a { border-left: 3px solid var(--accent); }
+.acp-timeline-turn.is-local { border-left: 3px solid var(--border-color); }
+.acp-timeline-turn > header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.acp-timeline-turn > header strong { font-size: 12.5px; }
+.acp-timeline-turn-facts { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--text-secondary); font-size: 11.5px; }
+.acp-timeline-turn-jobs { display: flex; flex-wrap: wrap; gap: 5px; }
+.acp-timeline-job {
+  padding: 1px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-main);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.acp-timeline-job:hover { border-color: var(--accent); color: var(--accent); }
+.acp-telemetry-session-select { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }
+.acp-telemetry-session-select:hover strong { color: var(--accent); }
+.acp-telemetry-session.is-selected { border-color: var(--accent); background: var(--accent-bg); }
+.acp-agent-note.is-warning { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, var(--border-color)); }
+
 @media (max-width: 768px) {
   .acp-telemetry-layout { grid-template-columns: minmax(0, 1fr); }
   .acp-telemetry-edge { grid-template-columns: minmax(0, 1fr); }

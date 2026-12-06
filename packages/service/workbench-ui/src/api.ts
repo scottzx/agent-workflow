@@ -24,6 +24,7 @@ import type {
     AcpTraceList,
     AcpTraceTopology,
     AcpSessionSpectrum,
+    AcpSessionTimeline,
 } from './types.js';
 
 /** The page talks only to its own gateway. The login cookie never leaves this origin. */
@@ -199,6 +200,13 @@ export const acpTelemetryService = {
     trace: (traceId: string): Promise<AcpTraceTopology> => call(`/telemetry/traces/${encodeURIComponent(traceId)}`),
     sessions: (limit?: number): Promise<AcpSessionSpectrum> =>
         call(`/telemetry/sessions${limit === undefined ? '' : `?${new URLSearchParams({ limit: String(limit) })}`}`),
+    /**
+     * PR-T5: one coordinator session's turn timeline. Fail-open by contract — an unknown or unreadable
+     * session answers 200 with `available: false`, so a rejected promise here means the ROUTE failed,
+     * not that the journal is missing.
+     */
+    sessionTimeline: (sessionId: string): Promise<AcpSessionTimeline> =>
+        call(`/telemetry/sessions/${encodeURIComponent(sessionId)}/timeline`),
 };
 
 export const acpTaskService = {

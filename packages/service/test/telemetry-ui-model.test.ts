@@ -17,7 +17,11 @@ import {
     ROUTER_HEAVY_THRESHOLD,
     displayWidthEm,
     buildTraceDagLayout,
+    clipText,
     confidenceLabel,
+    coordinatorLabel,
+    coordinatorNodeId,
+    coordinatorRoleLabel,
     dagEdgeTone,
     edgeKindLabel,
     filterTraces,
@@ -26,6 +30,7 @@ import {
     formatRatio,
     formatTokens,
     formatUsd,
+    primaryCoordinatorSession,
     routerRatioLabel,
     routerSplit,
     routerTone,
@@ -33,6 +38,7 @@ import {
     shapeCounts,
     shapeLabel,
     spectrumEntryKind,
+    timelineView,
     timingSegmentLabel,
     timingSegments,
     timingShares,
@@ -495,4 +501,217 @@ test('PR-T4 S5: layout order is code-point order, independent of the host locale
     assert.equal(buildTraceDagLayout(trace([...ids].reverse().map(id => dagNode(id)))).nodes
         .sort((a, b) => a.row - b.row).map(node => node.jobId).join(','), codePoints.join(','),
         'input order must not move a box');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T5: the coordinator root and the return-latENCY hop
+//
+// The defect this repairs: a real 总管 PM (coordinator) fans work out over several turns, so a trace
+// frequently has TWO OR MORE root tasks with no shared upstream job. The old layout dropped those
+// roots into column 0 with nothing to their left — they read as two unrelated traces on one canvas and
+// the coordinator that dispatched both was invisible. PR-T5 draws a synthetic `coordinator` box in
+// column 0 and a `dispatch` hop from it to every root it originated, so the fan-out reads as "one
+// coordinator dispatched these two".
+//
+// The risks worth a falsifiable test are (a) a dual-root fan-out that still leaves a floating box with
+// no upstream, (b) a `return_to_router` hop that names the coordinator SESSION and loses its latency
+// on the way to a box it can finally land on, and (c) the empty trace being corrupted by the new
+// `coordinatorDispatchIds` field.
+// -------------------------------------------------------------------------------------------------
+
+const pmNode = (jobId: string, overrides: Partial<AcpTraceJobNode> = {}): AcpTraceJobNode =>
+    dagNode(jobId, { originSessionId: 'session-pm', ...overrides });
+
+test('PR-T5: two roots with no shared upstream job get a single coordinator root that dispatches both', () => {
+    // `root-a` and `root-b` are both dispatched by the PM session and neither is downstream of the
+    // other; only their CHILDREN are linked, so the trace really has two roots.
+    const layout = buildTraceDagLayout(trace(
+        [pmNode('root-a', { title: '独立任务甲' }), pmNode('root-b', { title: '独立任务乙' }),
+         pmNode('child-a', { title: '甲的下游' }), pmNode('child-b', { title: '乙的下游' })],
+        [dagEdge('e1', 'decompose', 'root-a', 'child-a'), dagEdge('e2', 'decompose', 'root-b', 'child-b')],
+    ));
+    const byId = new Map(layout.nodes.map(node => [node.jobId, node]));
+
+    // The coordinator root exists, is a distinct kind, sits in column 0 (before every root) and names
+    // the PM rather than claiming to be a job that ran.
+    assert.equal(layout.coordinatorSessionId, 'session-pm');
+    const root = byId.get(coordinatorNodeId('session-pm'));
+    assert.ok(root, 'the coordinator root box must be drawn');
+    assert.equal(root!.nodeKind, 'coordinator');
+    assert.equal(root!.layer, 0, 'the coordinator is the left-most box');
+    assert.equal(root!.status, 'coordinator');
+    assert.equal(root!.subtitle, coordinatorRoleLabel('zh-CN'));
+    assert.ok(layout.coordinatorDispatchIds.includes('root-a') && layout.coordinatorDispatchIds.includes('root-b'),
+        'the coordinator roots both its dangling tasks');
+    assert.equal(layout.coordinatorDispatchIds.length, 2);
+
+    // Every job box reports itself as a `job`, not a coordinator, and REAL job nodes are never in
+    // column 0: the only column-0 box is the synthetic root.
+    for (const node of layout.nodes.filter(node => node.nodeKind === 'job')) assert.notEqual(node.layer, 0);
+    for (const jobId of ['root-a', 'root-b']) {
+        const node = byId.get(jobId)!;
+        assert.equal(node.nodeKind, 'job');
+        assert.ok(node.x > root!.x, 'every root sits to the right of the coordinator');
+    }
+
+    // No dangling node survives: every job box has at least one hop INTO it from upstream — the
+    // coordinator's dispatch hop when the job is a root, a real decompose otherwise.
+    const upstreamOf = new Map<string, number>();
+    for (const edge of layout.edges) {
+        if (edge.toJobId) upstreamOf.set(edge.toJobId, (upstreamOf.get(edge.toJobId) ?? 0) + 1);
+    }
+    for (const node of layout.nodes) {
+        if (node.nodeKind === 'coordinator') continue;
+        assert.ok((upstreamOf.get(node.jobId) ?? 0) > 0, `node ${node.jobId} must not be dangling`);
+    }
+
+    // Two real dispatch hops carry the coordinator → root story and are tone-coded, never silent.
+    const dispatchEdges = layout.edges.filter(edge => edge.kind === 'decompose'
+        && edge.fromJobId === coordinatorNodeId('session-pm'));
+    assert.equal(dispatchEdges.length, 2);
+    assert.ok(dispatchEdges.every(edge => edge.backward === false && edge.selfLoop === false));
+});
+
+test('PR-T5: a single root trace gets NO coordinator box (no invented supervisor)', () => {
+    // One root, one child: there is no dual fan-out and no homeless return to explain, so inventing a
+    // PM box would be drawing a supervisor that nothing in the trace required.
+    const solo = buildTraceDagLayout(trace(
+        [pmNode('root', { title: '唯一任务' }), pmNode('child', { title: '下游' })],
+        [dagEdge('e1', 'decompose', 'root', 'child')],
+    ));
+    assert.equal(solo.coordinatorSessionId, undefined);
+    assert.equal(solo.coordinatorDispatchIds.length, 0, 'nothing was dispatched by a drawn coordinator');
+    assert.ok(!solo.nodes.some(node => node.nodeKind === 'coordinator'), 'no synthetic box may be drawn');
+    assert.equal(solo.nodes.length, 2, 'exactly the real job boxes, nothing more');
+
+    // A trace with two roots but NO edges at all has no causal story, so it must not invent one either.
+    const edgeless = buildTraceDagLayout(trace([pmNode('a'), pmNode('b')], []));
+    assert.equal(edgeless.coordinatorSessionId, undefined);
+});
+
+test('PR-T5: a return_to_router hop back to the coordinator keeps its latency on the box it lands on', () => {
+    // `return_to_router` names a SESSION, not a job. Before PR-T5 the `child-b → PM` hop had no box to
+    // point at and was dropped; now it lands on the coordinator root and the hop's own latency must
+    // survive the redraw — the "回流到总管用了多久" measurement is exactly what the panel needs.
+    const layout = buildTraceDagLayout(trace(
+        [pmNode('root-a'), pmNode('root-b'), pmNode('child-a'), pmNode('child-b')],
+        [dagEdge('e1', 'decompose', 'root-a', 'child-a'),
+         dagEdge('e2', 'decompose', 'root-b', 'child-b'),
+         dagEdge('e-back', 'return_to_router', 'child-b', undefined,
+             { toSessionId: 'session-pm', latencyMs: 850 })],
+    ));
+    assert.equal(layout.coordinatorSessionId, 'session-pm');
+    const back = layout.edges.find(edge => edge.edgeId === 'e-back');
+    assert.ok(back, 'the return hop must be drawn, not dropped');
+    assert.equal(back!.toJobId, coordinatorNodeId('session-pm'), 'it lands on the coordinator root');
+    assert.equal(back!.backward, true, 'a return to the left-most column is a backward hop');
+    assert.equal(back!.tone, 'return');
+    assert.equal(back!.latencyMs, 850, 'return_latencyMs is preserved through the layout');
+    assert.ok(back!.labelX !== undefined && back!.labelY !== undefined);
+});
+
+test('PR-T5: an empty trace is still an empty graph with no coordinator fields polluting it', () => {
+    const layout = buildTraceDagLayout(trace([]));
+    assert.equal(layout.empty, true);
+    assert.deepEqual([layout.width, layout.height, layout.nodes.length, layout.edges.length, layout.bands.length],
+        [0, 0, 0, 0, 0]);
+    assert.equal(layout.coordinatorDispatchIds.length, 0, 'the new field is present and empty, not undefined');
+    assert.equal(layout.coordinatorSessionId, undefined, 'no session is invented for an empty trace');
+    // A trace that once had edges but whose projection returned no nodes must still surface the drop.
+    assert.equal(buildTraceDagLayout(trace([], [dagEdge('e', 'decompose', undefined, undefined)])).droppedEdges, 1);
+});
+
+test('PR-T5: the PM box label is a short, deterministic id and a localized role line', () => {
+    assert.equal(coordinatorNodeId('session-pm'), 'coordinator:session-pm');
+    assert.equal(coordinatorLabel('session-abc12345'), 'abc12345', 'the distinguishing suffix survives, the prefix does not');
+    assert.equal(coordinatorLabel('session-abc12345').length <= 8, true, 'the label stays inside the box width');
+    assert.ok(coordinatorRoleLabel('zh-CN').includes('PM'), 'the role reads as PM in Chinese');
+    assert.ok(coordinatorRoleLabel('en').includes('Coordinator'), 'and as Coordinator in English');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T5: the coordinator-session turn timeline
+//
+// The gateway projects the timeline; `timelineView` decides how to SHOW it. The four states a panel
+// must tell apart are loading, fail-open unavailable (journal missing/unreadable), a real list, and a
+// genuinely empty session. Turning "unavailable" into an empty list would claim a false thing, so the
+// state machine is the contract worth pinning here.
+// -------------------------------------------------------------------------------------------------
+
+const turn = (overrides: Partial<import('../workbench-ui/src/telemetry-model.js').TimelineTurnRowSource> = {}) => ({
+    turn: 1, steps: 3, toolCalls: 2, todoUpdates: 1, inputTokens: 100, outputTokens: 50, dispatchedJobs: [],
+    ...overrides,
+});
+
+test('PR-T5: the timeline panel has four distinct states and never lies about them', () => {
+    // Loading is its own state, distinct from "no turns yet".
+    assert.deepEqual(timelineView(undefined, { loading: true }).state, 'loading');
+
+    // A fail-open refusal (missing/unreadable journal) is NOT an empty list: it explains itself.
+    const unavailable = timelineView({ available: false, reason: 'session_not_found', turns: [],
+        summary: { totalTurns: 0, localOnlyTurns: 0, a2aTurns: 0, totalTokens: 0 } });
+    assert.equal(unavailable.state, 'unavailable');
+    assert.match(unavailable.notice ?? '', /session_not_found/);
+    assert.deepEqual(unavailable.rows, []);
+
+    // A real session that genuinely had zero turns is a different state, with a real measurement.
+    const empty = timelineView({ available: true, turns: [], summary: { totalTurns: 0, localOnlyTurns: 0,
+        a2aTurns: 0, totalTokens: 0 } });
+    assert.equal(empty.state, 'empty');
+
+    // And no response at all before the promise resolves is not "empty" either.
+    assert.equal(timelineView(undefined).state, 'empty');
+});
+
+test('PR-T5: a turn list renders durations, counters and anchored jobs as display strings', () => {
+    const view = timelineView({ available: true, turns: [
+        turn({ turn: 1, durationMs: 1_250, steps: 3, toolCalls: 2, todoUpdates: 1, inputTokens: 100, outputTokens: 50 }),
+        turn({ turn: 2, steps: 0, dispatchedJobs: [{ jobId: 'job-7', traceId: 'trace-9', title: 'grep the log', executionStatus: 'completed' }] }),
+        turn({ turn: 3, reason: 'canceled' }),
+    ], summary: { totalTurns: 3, localOnlyTurns: 1, a2aTurns: 1, totalDurationMs: 15_000, totalTokens: 600 } });
+
+    assert.equal(view.state, 'list');
+    const [first, jobTurn, canceled] = view.rows;
+    assert.equal(first!.duration, '1.3 s');
+    assert.equal(first!.steps, '3');
+    assert.equal(first!.toolCalls, '2');
+    assert.equal(first!.tokens, '150');
+    // A turn with no anchor renders an em dash for a duration that was never closed.
+    assert.equal(canceled!.duration, '—');
+    assert.equal(canceled!.reason, 'canceled');
+    // Dispatched jobs are projected to ids/traces/labels/status, never to raw blob text.
+    assert.deepEqual(jobTurn!.jobs, [{ jobId: 'job-7', traceId: 'trace-9', label: 'grep the log', status: 'completed' }]);
+    const byKey = new Map(view.summary.map(row => [row.key, row.value]));
+    assert.equal(byKey.get('turns'), '3');
+    assert.equal(byKey.get('a2a'), '1');
+    assert.equal(byKey.get('localOnly'), '1');
+    assert.equal(byKey.get('tokens'), '600');
+    assert.equal(byKey.get('duration'), '15 s');
+});
+
+test('PR-T5: labels are clipped to intact code points, never a lone surrogate', () => {
+    assert.equal(clipText('short', 40), 'short');
+    assert.equal(clipText('a'.repeat(50), 10), 'aaaaaaaaa…');
+    // A job title that is untrusted text is truncated, but a surrogate pair is never split.
+    assert.ok(Array.from(clipText('骨架'.repeat(30), 10)).every(ch => ch !== '\uFFFD'));
+    // Emoji occupy a full code point and are preserved whole when the budget allows.
+    assert.equal(clipText('🚀'.repeat(3), 2), '🚀…');
+});
+
+test('PR-T5: the primary coordinator is the session that dispatched the most work, deterministically', () => {
+    const profile = (sessionId: string, routedOutCount: number, routerRatio: number) =>
+        ({ sessionId, executedAttempts: 0, executedMs: 0, executedTokens: 0, routedOutCount,
+            delegatedMs: 0, routerRatio });
+    // The PM dispatched the most tasks, so it wins even though another session has a higher ratio.
+    assert.equal(primaryCoordinatorSession({ sessionProfiles: [
+        profile('session-worker', 1, 0.1), profile('session-pm', 5, 0.9),
+    ] }), 'session-pm');
+    // Same dispatch count → the coordinatOR (higher routed share) wins.
+    assert.equal(primaryCoordinatorSession({ sessionProfiles: [
+        profile('session-a', 3, 0.5), profile('session-b', 3, 0.8),
+    ] }), 'session-b');
+    // Tie → deterministic code-point order, with no dependence on insertion order.
+    assert.equal(primaryCoordinatorSession({ sessionProfiles: [profile('session-b', 2, 0.5), profile('session-a', 2, 0.5)] }), 'session-a');
+    // No profiles but an origin on the nodes falls back to that origin.
+    assert.equal(primaryCoordinatorSession({ sessionProfiles: [], nodes: [{ originSessionId: 'session-pm' }] }), 'session-pm');
 });
