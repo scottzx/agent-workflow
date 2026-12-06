@@ -77,6 +77,7 @@ function WorkbenchIcon({ size }) {
 
 export function registerWorkbenchPanel(ctx, options = {}) {
   const retryDelays = options.retryDelays ?? [1000, 3000];
+  const standbyProbeMs = options.standbyProbeMs ?? 15_000;
   ctx.effect(() => ctx.locale.register('oneagentsA2A', dictionaries));
   const t = ctx.locale.bind('oneagentsA2A');
 
@@ -102,6 +103,10 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   let disposed = false;
   let controller;
   let retryTimer;
+  let standbyTimer;
+  let standbyListening = false;
+  let lastWakeProbeAt = 0;
+  let approvalsUnsupported = false;
   let pollTimer;
   let pollController;
   let listening = false;
@@ -116,14 +121,55 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     publishApprovals({ pendingCount: data.pendingCount, unreadCount: data.unreadCount, byKind: data.byKind });
   };
   const onVisible = () => { if (typeof document === 'undefined' || !document.hidden) pollApprovals(); };
+  const onStandbyWake = () => {
+    if (disposed || disposers.length > 0) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const now = Date.now();
+    if (now - lastWakeProbeAt < 1000) return;
+    lastWakeProbeAt = now;
+    // Standby wake performs a single probe without re-arming the startup retry ladder.
+    probe(retryDelays.length);
+  };
+
+  const stopStandby = () => {
+    if (standbyTimer !== undefined) clearInterval(standbyTimer);
+    standbyTimer = undefined;
+    if (standbyListening) {
+      window.removeEventListener?.('focus', onStandbyWake);
+      document.removeEventListener?.('visibilitychange', onStandbyWake);
+      standbyListening = false;
+    }
+  };
+
+  const startStandby = () => {
+    if (disposed || disposers.length > 0 || standbyListening) return;
+    standbyListening = true;
+    window.addEventListener?.('focus', onStandbyWake);
+    document.addEventListener?.('visibilitychange', onStandbyWake);
+    if (standbyProbeMs > 0) {
+      standbyTimer = setInterval(() => {
+        if (disposed || disposers.length > 0) return;
+        if (typeof document !== 'undefined' && document.hidden) return;
+        // Single low-frequency probe while unmounted; do not re-enter the startup retry ladder.
+        probe(retryDelays.length);
+      }, standbyProbeMs);
+    }
+  };
 
   const pollApprovals = () => {
-    if (disposed) return;
+    if (disposed || approvalsUnsupported) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     pollController?.abort();
     const current = new AbortController();
     pollController = current;
     void fetch('/workbench/ui/api/approvals?summary=1', { credentials: 'same-origin', signal: current.signal }).then(response => {
+      if (disposed || current.signal.aborted) return null;
+      if (response.status === 404) {
+        // Distinguish hot-disabled workbench (session also 404 → unmount) from an older host lacking
+        // the /approvals summary endpoint (session still alive → stop re-probing approvals until reset).
+        probe(retryDelays.length, { onAlreadyMounted: () => { approvalsUnsupported = true; } });
+        return null;
+      }
       if (!response.ok) return null;
       return response.json();
     }).then(body => {
@@ -158,12 +204,15 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   };
 
   const unmount = () => {
+    approvalsUnsupported = false;
     stopApprovals();
     for (const dispose of disposers.splice(0).reverse()) dispose?.();
   };
 
   const mount = () => {
     if (disposed || disposers.length > 0) return;
+    approvalsUnsupported = false;
+    stopStandby();
     visibility.start();
     startApprovals();
     const disposeMain = ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: WORKBENCH_PANEL }, WorkbenchPanel));
@@ -182,7 +231,17 @@ export function registerWorkbenchPanel(ctx, options = {}) {
     }
   };
 
-  const probe = (attempt = 0) => {
+  const scheduleAfterMiss = attempt => {
+    if (attempt < retryDelays.length) {
+      retryTimer = setTimeout(() => probe(attempt + 1), retryDelays[attempt]);
+      return;
+    }
+    // Keep a lightweight visible-only standby watcher so hot-enabling `oneagents-dsh-a2a`
+    // in Plugin Manager mounts the sidebar entry without restarting DSH.
+    startStandby();
+  };
+
+  const probe = (attempt = 0, probeOptions = {}) => {
     if (disposed) return;
     clearRetry();
     controller?.abort();
@@ -193,23 +252,27 @@ export function registerWorkbenchPanel(ctx, options = {}) {
       // Host workbench answers 200 (logged-in owner), 401 (login required), or 403 (non-owner);
       // 404 means the `oneagents-dsh-a2a` row is disabled or did not mount hostWorkbench.
       if (response.status !== 404) {
-        mount();
+        if (disposers.length > 0) probeOptions.onAlreadyMounted?.();
+        else mount();
         return;
       }
       unmount();
-      if (attempt < retryDelays.length) {
-        retryTimer = setTimeout(() => probe(attempt + 1), retryDelays[attempt]);
-      }
+      scheduleAfterMiss(attempt);
     }, () => {
       if (disposed || current.signal.aborted) return;
       unmount();
+      scheduleAfterMiss(attempt);
     });
   };
 
-  ctx.on?.('connection/reset', () => probe(0));
+  ctx.on?.('connection/reset', () => {
+    approvalsUnsupported = false;
+    probe(0);
+  });
   ctx.effect(() => () => {
     disposed = true;
     clearRetry();
+    stopStandby();
     controller?.abort();
     unmount();
     if (ownedVisibility) visibility.dispose();

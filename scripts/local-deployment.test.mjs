@@ -8,7 +8,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateStage, assertRestartTargetAllowed, assertServiceUptimePreserved, checkGatewayDrain, DEFAULT_ACP_SERVICE_URL, DEFAULT_GATEWAY_URL, fileInventory, inventoryHash, parseCliArgs, PROTECTED_DAEMON_LABELS, resolveReleaseTarball, rollbackActivation, sha256, sourceFiles, stageRelease, syncDesktopProfile, verifyDependencies, verifyInstalledPackage, verifyLiveCssSync, verifyRelease, verifyStage, versionSatisfies } from './local-deployment.mjs';
+import { activateStage, assertRestartTargetAllowed, assertServiceUptimePreserved, checkGatewayDrain, DEFAULT_ACP_SERVICE_URL, DEFAULT_GATEWAY_URL, fileInventory, inventoryHash, parseCliArgs, PROTECTED_DAEMON_LABELS, resolveReleaseTarball, rollbackActivation, sha256, sourceFiles, stageRelease, syncDesktopProfile, verifyDependencies, verifyInstalledPackage, verifyLiveCssSync, verifyRelease, verifyResolvedDependencies, verifyStage, versionSatisfies } from './local-deployment.mjs';
 const sourceManifest = JSON.parse(readFileSync(new URL('../packages/service/package.json', import.meta.url), 'utf8'));
 const save = (path, value) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, value); };
 const saveJSON = (path, value) => save(path, JSON.stringify(value));
@@ -127,10 +127,10 @@ test('copy rollback refuses a modified installation without removing the active 
   assert.equal(readFileSync(join(activation.previous,'old.txt'),'utf8'),'old installation');
 });
 
-function buildTarballFixture(root, version, { packedVersion = version, marker = `version-${version}`, bundleNestedNodeModules = false } = {}) {
+function buildTarballFixture(root, version, { packedVersion = version, marker = `version-${version}`, bundleNestedNodeModules = false, dependencies = { sample: '^1.2.3' } } = {}) {
   const pkgRoot = join(root, `packed-${version}-${packedVersion}-${Math.random().toString(16).slice(2, 8)}`);
   const packageDirectory = join(pkgRoot, 'package');
-  const manifest = { ...sourceManifest, version: packedVersion, dependencies: { sample: '^1.2.3' } };
+  const manifest = { ...sourceManifest, version: packedVersion, dependencies };
   const targets = [
     ...Object.values(manifest.exports).flatMap(value => typeof value === 'string' ? [value] : Object.values(value)),
     ...Object.values(manifest.bin),
@@ -153,7 +153,9 @@ function desktopRepoFixture(t, version = '1.2.3') {
   const root = mkdtempSync(join(tmpdir(), '1acp-desktop-profile-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   saveJSON(join(root, 'packages/service/package.json'), { ...sourceManifest, version });
-  return { root, version, profileDir: join(root, 'desktop-profile') };
+  const profileDir = join(root, 'desktop-profile');
+  saveJSON(join(profileDir, 'node_modules/sample/package.json'), { name: 'sample', version: '1.3.0' });
+  return { root, version, profileDir };
 }
 
 test('resolveReleaseTarball picks exact packages/service/package.json version and ignores older tarballs', t => {
@@ -203,6 +205,7 @@ test('syncDesktopProfile fails closed and rolls back on missing tarball, version
   const existingTarball = join(profileDir, 'local/packages/1agents-acp-service-1.1.1.tgz');
   const seedExisting = () => {
     rmSync(profileDir, { recursive: true, force: true });
+    saveJSON(join(profileDir, 'node_modules/sample/package.json'), { name: 'sample', version: '1.3.0' });
     save(existingTarball, 'original-tgz-bytes');
     save(join(existingPkg, 'package.json'), JSON.stringify({ name: '@1agents/acp-service', version: '1.0.0' }));
     save(join(existingPkg, 'dist/src/a2a/index.js'), 'original-code\n');
@@ -348,6 +351,7 @@ test('syncDesktopProfile fails closed on symlinked package slot or bundled node_
   assert.throws(() => syncDesktopProfile({ root, desktopProfileDir: freshProfile }), /must not bundle nested node_modules/);
 
   // Fresh install mid-swap failure leaves no installed tarball or package dir.
+  saveJSON(join(freshProfile, 'node_modules/sample/package.json'), { name: 'sample', version: '1.3.0' });
   buildTarballFixture(root, version, { marker: 'clean-1.1.1' });
   assert.throws(
     () => syncDesktopProfile({
@@ -359,6 +363,63 @@ test('syncDesktopProfile fails closed on symlinked package slot or bundled node_
   );
   assert.equal(existsSync(join(freshProfile, 'local/packages/1agents-acp-service-1.1.1.tgz')), false);
   assert.equal(existsSync(join(freshProfile, 'node_modules/@1agents/acp-service')), false);
+});
+
+test('syncDesktopProfile fails closed on incompatible hoisted dependency and accepts nested override', t => {
+  const { root, version, profileDir } = desktopRepoFixture(t, '1.1.21');
+  const existingPkg = join(profileDir, 'node_modules/@1agents/acp-service');
+  const existingTarball = join(profileDir, 'local/packages/1agents-acp-service-1.1.21.tgz');
+  const deps = { sample: '^1.2.3', '@1agents/dreammate-network': '^0.10.0' };
+  buildTarballFixture(root, version, { marker: 'fresh-1.1.21', dependencies: deps });
+
+  save(existingTarball, 'old-tgz');
+  saveJSON(join(existingPkg, 'package.json'), { name: '@1agents/acp-service', version: '1.1.16' });
+  save(join(existingPkg, 'dist/src/a2a/index.js'), 'old-code\n');
+
+  // 1) Missing declared dependency fails closed before swap.
+  assert.throws(
+    () => syncDesktopProfile({ root, desktopProfileDir: profileDir }),
+    /Missing declared dependency @1agents\/dreammate-network \(required \^0\.10\.0\)/,
+  );
+  assert.equal(readFileSync(existingTarball, 'utf8'), 'old-tgz');
+  assert.equal(readFileSync(join(existingPkg, 'dist/src/a2a/index.js'), 'utf8'), 'old-code\n');
+
+  // 2) Hoisted incompatible 0.5.0 fails closed before swap (reproduces flat node_modules conflict).
+  saveJSON(join(profileDir, 'node_modules/@1agents/dreammate-network/package.json'), {
+    name: '@1agents/dreammate-network',
+    version: '0.5.0',
+  });
+  assert.throws(
+    () => syncDesktopProfile({ root, desktopProfileDir: profileDir }),
+    /Dependency @1agents\/dreammate-network@0\.5\.0 .* does not satisfy \^0\.10\.0/,
+  );
+  assert.equal(readFileSync(existingTarball, 'utf8'), 'old-tgz');
+  assert.equal(readFileSync(join(existingPkg, 'dist/src/a2a/index.js'), 'utf8'), 'old-code\n');
+
+  // 3) Nested 0.10.0 shadows hoisted 0.5.0 (matching Node resolution) -> sync succeeds and preserves nested dir.
+  saveJSON(join(existingPkg, 'node_modules/@1agents/dreammate-network/package.json'), {
+    name: '@1agents/dreammate-network',
+    version: '0.10.0',
+  });
+  const receipt = syncDesktopProfile({ root, desktopProfileDir: profileDir });
+  assert.equal(receipt.version, '1.1.21');
+  assert.equal(receipt.preservedNestedNodeModules, true);
+  assert.equal(readFileSync(join(existingPkg, 'dist/src/a2a/index.js'), 'utf8'), 'fresh-1.1.21\n');
+  assert.equal(
+    JSON.parse(readFileSync(join(existingPkg, 'node_modules/@1agents/dreammate-network/package.json'), 'utf8')).version,
+    '0.10.0',
+  );
+  const netDep = receipt.resolvedDependencies.find(d => d.name === '@1agents/dreammate-network');
+  assert.equal(netDep?.version, '0.10.0');
+  assert.equal(netDep?.resolvedFrom, join(existingPkg, 'node_modules'));
+
+  // Direct unit check on verifyResolvedDependencies order.
+  const direct = verifyResolvedDependencies(
+    [join(existingPkg, 'node_modules'), join(profileDir, 'node_modules')],
+    { dependencies: deps },
+  );
+  assert.equal(direct.find(d => d.name === 'sample')?.resolvedFrom, join(profileDir, 'node_modules'));
+  assert.equal(direct.find(d => d.name === '@1agents/dreammate-network')?.resolvedFrom, join(existingPkg, 'node_modules'));
 });
 
 test('resolveReleaseTarball validates service-manifest.json commit/checksum provenance when present', t => {
@@ -386,6 +447,7 @@ test('resolveReleaseTarball validates service-manifest.json commit/checksum prov
   const freshTgz = buildTarballFixture(capturedDir, version, { marker: 'captured-from-deploy' });
   const freshSha = sha256(readFileSync(freshTgz));
   const profileDir = join(root, 'deploy-profile');
+  saveJSON(join(profileDir, 'node_modules/sample/package.json'), { name: 'sample', version: '1.3.0' });
   assert.throws(() => syncDesktopProfile({ root, desktopProfileDir: profileDir, archivePath: freshTgz, expectedSha256: '0'.repeat(64) }), /checksum mismatch/);
   const synced = syncDesktopProfile({ root, desktopProfileDir: profileDir, archivePath: freshTgz, expectedSha256: freshSha });
   assert.equal(synced.archiveSha256, freshSha);
