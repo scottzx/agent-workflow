@@ -266,6 +266,16 @@ const targetDeliveryReceipt = object({
   error: str, processedAt: str, resolutionNote: str,
 }, ['targetKey', 'host', 'sessionId', 'messageId', 'status', 'attempts', 'createdAt', 'updatedAt']);
 
+const sessionMessageReceipt = object({ messageId: str, host: str, sessionId: str, status: sessionDeliveryStatus },
+  ['messageId', 'host', 'sessionId', 'status']);
+const sessionMessageThread = object({
+  messageId: str, lastMessageId: str, threadId: str, direction: { type: 'string', enum: ['sent', 'received'] },
+  fromSessionId: str, fromHost: str, toSessionId: str, toHost: str,
+  createdAt: str, updatedAt: str, expectsReply: bool, pending: bool, deliveryStatus: sessionDeliveryStatus,
+  replyState: { type: 'string', enum: ['awaiting_reply', 'replied', 'no_reply_expected', 'replied_unexpectedly'] },
+  replyCount: num, firstReplyAt: str, lastReplyAt: str, closedAt: str, summary: str, preview: str,
+}, ['messageId', 'lastMessageId', 'threadId', 'direction', 'fromSessionId', 'toSessionId', 'toHost', 'createdAt', 'updatedAt', 'expectsReply', 'pending', 'deliveryStatus', 'replyState', 'replyCount']);
+
 const deliveryCounts = object({
   total: num, pending: num, dispatching: num, retrying: num, accepted: num, unknown: num, rejected: num,
 }, ['total', 'pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
@@ -453,11 +463,18 @@ const CORE_METHOD_RETURNS: Record<string, JsonSchema> = {
   session_send: sessionDeliveryReceipt,
   session_message_send: object({
     messageId: str, fromSessionId: str, toHost: str, toSessionId: str, mode: sessionDeliveryMode, status: sessionDeliveryStatus,
+    expectsReply: bool, threadId: str,
     queuedOn: { type: 'string', enum: ['owner', 'target'] },
     correlation: object({ ticket_id: str, team_id: str, job_id: str, a2a_task_id: str, pending_approval_id: str }),
-    receipt: object({ ...sessionDeliveryReceipt.properties as Record<string, JsonSchema>,
-      ...targetDeliveryReceipt.properties as Record<string, JsonSchema> }, ['messageId', 'host', 'sessionId', 'status']),
-  }, ['messageId', 'fromSessionId', 'toHost', 'toSessionId', 'mode', 'status', 'queuedOn', 'receipt']),
+    receipt: sessionMessageReceipt,
+  }, ['messageId', 'fromSessionId', 'toHost', 'toSessionId', 'mode', 'status', 'expectsReply', 'threadId', 'queuedOn', 'receipt']),
+  session_message_reply: object({
+    messageId: str, fromSessionId: str, fromHost: str, toHost: str, toSessionId: str, replyToMessageId: str, threadId: str, expectsReply: bool,
+    mode: sessionDeliveryMode, status: sessionDeliveryStatus, queuedOn: { type: 'string', enum: ['owner', 'target'] },
+    correlation: object({ ticket_id: str, team_id: str, job_id: str, a2a_task_id: str, pending_approval_id: str }),
+    receipt: sessionMessageReceipt,
+  }, ['messageId', 'fromSessionId', 'fromHost', 'toHost', 'toSessionId', 'replyToMessageId', 'threadId', 'expectsReply', 'mode', 'status', 'queuedOn', 'receipt']),
+  session_message_inbox: object({ items: array(sessionMessageThread), total: num, hasMore: bool }, ['items', 'total', 'hasMore']),
   session_delivery_get: sessionDeliveryReceipt,
   session_delivery_resolve: sessionDeliveryReceipt,
   session_binding_get: object({

@@ -18,7 +18,35 @@ import { registerNativeUserQuestions } from './native-user-questions.js';
 import type {} from '@deepseek-ai/dsh-tools';
 import type { ExecutorTicketArgs } from '@1agents/acp-service/a2a';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
-import { CONVERSATION_SEND_PATH, CONVERSATION_SEND_TOOL, REVIEW_MCP_HTTP_PATH, REVIEW_SUBMIT_PATH, ReviewHandBack, SESSION_BIND_PATH, SESSION_BIND_TOOL, SUBMIT_DESCRIPTION, SUBMIT_TOOL, SUMMARY_DESCRIPTION, type ConversationSendArgs, type SessionBindArgs } from './review.js';
+import {
+  CONVERSATION_INBOX_DESCRIPTION,
+  CONVERSATION_INBOX_PARAMETERS,
+  CONVERSATION_INBOX_PATH,
+  CONVERSATION_INBOX_TOOL,
+  CONVERSATION_REPLY_DESCRIPTION,
+  CONVERSATION_REPLY_PARAMETERS,
+  CONVERSATION_REPLY_PATH,
+  CONVERSATION_REPLY_TOOL,
+  CONVERSATION_SEND_DESCRIPTION,
+  CONVERSATION_SEND_PARAMETERS,
+  CONVERSATION_SEND_PATH,
+  CONVERSATION_SEND_TOOL,
+  REVIEW_MCP_HTTP_PATH,
+  REVIEW_SUBMIT_PATH,
+  ReviewHandBack,
+  SESSION_BIND_PATH,
+  SESSION_BIND_TOOL,
+  SUBMIT_DESCRIPTION,
+  SUBMIT_TOOL,
+  SUMMARY_DESCRIPTION,
+  conversationInboxArguments,
+  conversationReplyArguments,
+  conversationSendArguments,
+  type ConversationInboxArgs,
+  type ConversationReplyArgs,
+  type ConversationSendArgs,
+  type SessionBindArgs,
+} from './review.js';
 import { ROLE_RULES_PATH, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
@@ -259,17 +287,39 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       let runTicket: ((sessionId: string, tool: TicketTool, args: Record<string, unknown>) => Promise<string>) | undefined;
       let runHandoff: ((sessionId: string, tool: HandoffTool, args: Record<string, unknown>) => Promise<string>) | undefined;
       let runConversationSend: ((sessionId: string, args: ConversationSendArgs) => Promise<string>) | undefined;
+      let runConversationReply: ((sessionId: string, args: ConversationReplyArgs) => Promise<string>) | undefined;
+      let runConversationInbox: ((sessionId: string, args: ConversationInboxArgs) => Promise<string>) | undefined;
       let runSessionBind: ((sessionId: string, args: SessionBindArgs) => Promise<string>) | undefined;
       if (workbench) {
         const gateway = createTicketGateway(workbench);
         runConversationSend = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_send', {
           fromSessionId: sessionId,
+          fromHost: defaultHost,
           toSessionId: args.toSessionId,
           text: args.text,
           ...(args.toHost ? { toHost: args.toHost } : {}),
           ...(args.summary ? { summary: args.summary } : {}),
           ...(args.mode ? { mode: args.mode } : {}),
           ...(args.messageId ? { messageId: args.messageId } : {}),
+          ...(args.expectsReply !== undefined ? { expectsReply: args.expectsReply } : {}),
+        }));
+        runConversationReply = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_reply', {
+          fromSessionId: sessionId,
+          fromHost: defaultHost,
+          replyToMessageId: args.replyToMessageId,
+          text: args.text,
+          ...(args.messageId ? { messageId: args.messageId } : {}),
+          ...(args.mode ? { mode: args.mode } : {}),
+          ...(args.summary ? { summary: args.summary } : {}),
+          ...(args.expectsReply !== undefined ? { expectsReply: args.expectsReply } : {}),
+        }));
+        runConversationInbox = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_inbox', {
+          sessionId,
+          host: defaultHost,
+          ...(args.direction ? { direction: args.direction } : {}),
+          ...(args.pendingOnly !== undefined ? { pendingOnly: args.pendingOnly } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          ...(args.offset !== undefined ? { offset: args.offset } : {}),
         }));
         runSessionBind = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_bind', {
           originSessionId: sessionId,
@@ -287,21 +337,41 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         // Native `standard` DSH sessions get the same identity-anchor tools, bound from `exec.agent.id`.
         registerTool(defineTool({
           name: CONVERSATION_SEND_TOOL,
-          description: '跨对话留言：把一句话送到另一个会话。发件方身份由当前会话自动锁定，不接受调用方传 fromSessionId。',
-          parameters: {
-            toSessionId: { type: 'string', required: true, description: '接收消息的会话 ID。' },
-            text: { type: 'string', required: true, description: '留言正文。' },
-            toHost: { type: 'string', description: '可选：目标会话所在宿主。' },
-            summary: { type: 'string', description: '可选：给接收方看的摘要。' },
-            mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' },
-            messageId: { type: 'string', description: '可选：稳定幂等键。' },
-          },
+          description: CONVERSATION_SEND_DESCRIPTION,
+          parameters: CONVERSATION_SEND_PARAMETERS,
           output: { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
             render: (_args: unknown, value: { message: string }) => [{ type: 'text', text: value.message }] },
           async execute(args: ConversationSendArgs, exec: { agent?: { id: string } }) {
             if (!exec.agent) throw new Error(`${CONVERSATION_SEND_TOOL} requires an owning agent session`);
-            // The sender is always the owning session; a caller-supplied sender id is never accepted.
-            return { message: await runConversationSend!(exec.agent.id, args) };
+            const parsed = conversationSendArguments(args);
+            if ('error' in parsed) throw new Error(parsed.error);
+            return { message: await runConversationSend!(exec.agent.id, parsed.value) };
+          },
+        }));
+        registerTool(defineTool({
+          name: CONVERSATION_REPLY_TOOL,
+          description: CONVERSATION_REPLY_DESCRIPTION,
+          parameters: CONVERSATION_REPLY_PARAMETERS,
+          output: { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
+            render: (_args: unknown, value: { message: string }) => [{ type: 'text', text: value.message }] },
+          async execute(args: ConversationReplyArgs, exec: { agent?: { id: string } }) {
+            if (!exec.agent) throw new Error(`${CONVERSATION_REPLY_TOOL} requires an owning agent session`);
+            const parsed = conversationReplyArguments(args);
+            if ('error' in parsed) throw new Error(parsed.error);
+            return { message: await runConversationReply!(exec.agent.id, parsed.value) };
+          },
+        }));
+        registerTool(defineTool({
+          name: CONVERSATION_INBOX_TOOL,
+          description: CONVERSATION_INBOX_DESCRIPTION,
+          parameters: CONVERSATION_INBOX_PARAMETERS,
+          output: { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
+            render: (_args: unknown, value: { message: string }) => [{ type: 'text', text: value.message }] },
+          async execute(args: ConversationInboxArgs, exec: { agent?: { id: string } }) {
+            if (!exec.agent) throw new Error(`${CONVERSATION_INBOX_TOOL} requires an owning agent session`);
+            const parsed = conversationInboxArguments(args);
+            if ('error' in parsed) throw new Error(parsed.error);
+            return { message: await runConversationInbox!(exec.agent.id, parsed.value) };
           },
         }));
         registerTool(defineTool({
@@ -316,12 +386,14 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           },
         }));
         track(webServer.register({ kind: 'exact', path: CONVERSATION_SEND_PATH, handler: reviewServer.conversationSendHandler(runConversationSend) }));
+        track(webServer.register({ kind: 'exact', path: CONVERSATION_REPLY_PATH, handler: reviewServer.conversationReplyHandler(runConversationReply) }));
+        track(webServer.register({ kind: 'exact', path: CONVERSATION_INBOX_PATH, handler: reviewServer.conversationInboxHandler(runConversationInbox) }));
         track(webServer.register({ kind: 'exact', path: SESSION_BIND_PATH, handler: reviewServer.sessionBindHandler(runSessionBind) }));
       }
       // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
       track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH,
         handler: reviewServer.mcpHttpHandler({
-          origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runSessionBind,
+          origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runConversationReply, runConversationInbox, runSessionBind,
           allowSubmit: a2aEnabled,
           hasA2AExecution: id => a2aEnabled && Boolean(currentA2AExecution(id)),
         }) }));

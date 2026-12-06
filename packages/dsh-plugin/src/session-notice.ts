@@ -24,6 +24,12 @@ export interface SessionNoticeInput {
   summary?: string;
   /** Sender of a cross-session message; older gateways omit it because the body already names the sender. */
   fromSessionId?: string;
+  fromHost?: string;
+  /** Public cross-session message identity and thread metadata. */
+  logicalMessageId?: string;
+  threadId?: string;
+  expectsReply?: boolean;
+  replyToMessageId?: string;
   /** Which context the message belongs to (L0 `MessageCorrelation`); absent keeps the old source shape. */
   correlation?: MessageCorrelation;
 }
@@ -79,6 +85,14 @@ function parseCorrelation(raw: unknown): MessageCorrelation | undefined {
   return Object.keys(parsed).length ? parsed as MessageCorrelation : undefined;
 }
 
+function parseOptionalMessageId(raw: unknown, field: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') throw badRequest(`Invalid ${field}`);
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || controlCharRun.test(trimmed)) throw badRequest(`Invalid ${field}`);
+  return trimmed;
+}
+
 const MERGE_HEADER = /^\[队列合并 · 共 \d+ 条消息\]\n\n/;
 
 /** Matches `@deepseek-ai/dsh-llm`'s `boundContextSummary` (120 chars, single-line). */
@@ -106,6 +120,18 @@ function messageText(message: UserMessage): string {
     .map((block: unknown) => block && typeof block === 'object' && typeof (block as { text?: unknown }).text === 'string'
       ? (block as { text: string }).text : '')
     .filter(Boolean).join('\n');
+}
+
+function sourceMessageMetadata(input: SessionNoticeInput): Record<string, unknown> | undefined {
+  if (!input.logicalMessageId) return undefined;
+  return {
+    logicalMessageId: input.logicalMessageId,
+    ...(input.threadId ? { threadId: input.threadId } : {}),
+    ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+    ...(input.fromHost ? { fromHost: input.fromHost } : {}),
+    ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
+    ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+  };
 }
 
 /**
@@ -138,7 +164,7 @@ function replacePendingQueueTail(inbox: unknown, input: SessionNoticeInput): boo
   if (!Array.isArray(queue) || queue.length === 0) return false;
   const tail = queue[queue.length - 1] as UserMessage | undefined;
   const source = tail?.source as { kind?: unknown; rpcId?: unknown; rpcIds?: unknown; form?: unknown; summary?: unknown;
-    fromSessionId?: unknown; correlation?: unknown } | undefined;
+    fromSessionId?: unknown; fromHost?: unknown; correlation?: unknown; messages?: unknown } | undefined;
   if (!tail || source?.kind !== NOTICE_SOURCE_KIND) return false;
   if (tail.id === undefined || typeof host.replace !== 'function') return false;
   const previousIds = Array.isArray(source.rpcIds)
@@ -161,10 +187,21 @@ function replacePendingQueueTail(inbox: unknown, input: SessionNoticeInput): boo
   if (summary) mergedSource.summary = summary;
   const fromSessionId = existingFrom ?? input.fromSessionId;
   if (fromSessionId) mergedSource.fromSessionId = fromSessionId;
+  const existingFromHost = typeof source.fromHost === 'string' ? source.fromHost : undefined;
+  const fromHost = existingFromHost ?? input.fromHost;
+  if (fromHost) mergedSource.fromHost = fromHost;
   // A merged tail already belongs to one context; keep it rather than letting a later message retag it.
   const existingCorrelation = source.correlation && typeof source.correlation === 'object' ? source.correlation as MessageCorrelation : undefined;
   const correlation = existingCorrelation ?? input.correlation;
   if (correlation) mergedSource.correlation = correlation;
+  const previousMessages = Array.isArray(source.messages)
+    ? source.messages.filter((value): value is Record<string, unknown> => Boolean(value) && typeof value === 'object')
+    : [];
+  const inputMessage = sourceMessageMetadata(input);
+  const messages = inputMessage
+    ? [...previousMessages, ...(previousMessages.some(value => value.logicalMessageId === inputMessage.logicalMessageId) ? [] : [inputMessage])]
+    : previousMessages;
+  if (messages.length) mergedSource.messages = messages;
   const nextMessage: UserMessage = {
     id: tail.id,
     role: tail.role,
@@ -200,6 +237,12 @@ function parseInput(raw: unknown): { rpcId: string; request: SessionNoticeInput 
   const form = req.form === 'notice' ? 'notice' : req.form === 'relay' ? 'relay' : undefined;
   const summary = typeof req.summary === 'string' ? boundNoticeSummary(req.summary) : undefined;
   const fromSessionId = typeof req.fromSessionId === 'string' ? req.fromSessionId.trim() : undefined;
+  const fromHost = parseOptionalMessageId(req.fromHost, 'fromHost');
+  const logicalMessageId = parseOptionalMessageId(req.logicalMessageId, 'logicalMessageId');
+  const threadId = parseOptionalMessageId(req.threadId, 'threadId');
+  const replyToMessageId = parseOptionalMessageId(req.replyToMessageId, 'replyToMessageId');
+  if (req.expectsReply !== undefined && typeof req.expectsReply !== 'boolean') throw badRequest('Invalid expectsReply');
+  const expectsReply = typeof req.expectsReply === 'boolean' ? req.expectsReply : undefined;
   const correlation = parseCorrelation(req.correlation);
   if (!requestId || requestId.length > 512 || requestId !== rpcId) throw badRequest('Invalid requestId');
   if (!sessionId || sessionId.length > 256) throw badRequest('Invalid sessionId');
@@ -211,6 +254,11 @@ function parseInput(raw: unknown): { rpcId: string; request: SessionNoticeInput 
     requestId, sessionId, mode, text, form,
     ...(summary ? { summary } : {}),
     ...(fromSessionId ? { fromSessionId } : {}),
+    ...(fromHost ? { fromHost } : {}),
+    ...(logicalMessageId ? { logicalMessageId } : {}),
+    ...(threadId ? { threadId } : {}),
+    ...(expectsReply !== undefined ? { expectsReply } : {}),
+    ...(replyToMessageId ? { replyToMessageId } : {}),
     ...(correlation ? { correlation } : {}),
   } };
 }
@@ -244,7 +292,15 @@ export async function deliverSessionNotice(
     rpcId: input.requestId,
     ...(input.form === 'notice' ? { summary: boundNoticeSummary(input.summary ?? '') } : {}),
     ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+    ...(input.fromHost ? { fromHost: input.fromHost } : {}),
     ...(input.correlation ? { correlation: input.correlation } : {}),
+    ...(input.logicalMessageId ? {
+      logicalMessageId: input.logicalMessageId,
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
+      ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+      messages: [sourceMessageMetadata(input)],
+    } : {}),
   };
   const message: UserMessage = {
     id: input.requestId as MessageId,

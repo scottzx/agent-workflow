@@ -253,7 +253,7 @@ test('session_message_send queues on the owner FIFO when bound, on its own targe
   assert.equal(ownerReceipt.fromSessionId, 'sender-a');
   const stored = JSON.parse(await readFile(join(root, 'session-delivery.json'), 'utf8'));
   const storedOwner = stored.deliveries.find((delivery: { messageId: string }) => delivery.messageId === owned.messageId);
-  assert.match(storedOwner.text, /^\[跨会话留言\]\nmsg_from_session_id: sender-a\n---\nowner bound message$/);
+  assert.match(storedOwner.text, /^\[跨会话留言\]\nmsg_id: session-msg:[0-9a-f-]{36}\nmsg_thread_id: session-thread:[a-f0-9]{64}\nmsg_from_session_id: sender-a\nmsg_expects_reply: false\n---\nowner bound message$/);
   assert.deepEqual(storedOwner.notice, { form: 'notice', summary: '来自 sender-a' });
 
   const targeted = await gateway.invoke('session_message_send', {
@@ -265,7 +265,7 @@ test('session_message_send queues on the owner FIFO when bound, on its own targe
   const storedTargeted = (JSON.parse(await readFile(join(root, 'session-delivery.json'), 'utf8')).targetDeliveries as Array<{ targetKey: string; messageId: string; text: string; notice: unknown }>)
     .find(delivery => delivery.targetKey === targetKey && delivery.messageId === targeted.messageId);
   assert.match(storedTargeted!.text, /msg_from_session_id: sender-b/);
-  assert.deepEqual(storedTargeted!.notice, { form: 'notice', summary: '来自 sender-b 的留言' });
+  assert.deepEqual(storedTargeted!.notice, { form: 'notice', summary: '来自 sender-b 的留言（无需回复）' });
 
   const beforeAmbiguity = totalOwned();
   const beforeAmbiguous = total();

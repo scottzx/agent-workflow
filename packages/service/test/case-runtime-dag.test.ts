@@ -516,6 +516,6 @@ test('four new RPCs and case_open publish open Draft 2020-12 returns without ref
   }
   assert.equal(CASE_RETURNS.case_get, undefined, 'dead case_get return schema stays removed');
   const manifestBytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)));
-  assert.ok(manifestBytes <= 249_500, `manifest must retain the Round 3 budget, got ${manifestBytes} bytes`);
+  assert.ok(manifestBytes <= 251_800, `manifest must retain the updated Round 3 budget, got ${manifestBytes} bytes`);
   assert.ok(manifestBytes <= 256 * 1024 - 10 * 1024, `manifest must retain at least 10 KiB headroom, got ${manifestBytes} bytes`);
 });

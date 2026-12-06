@@ -201,7 +201,7 @@ function text(result) {
 test('a2a.disabled keeps conversation MCP and gateway tools without mounting inbound A2A', async t => {
   const f = await fixture(t, 'disabled');
   const paths = f.routes.map(route => route.path);
-  for (const path of [REVIEW_MCP_HTTP_PATH, ROLE_RULES_PATH, '/1agents-acp/conversation/send', '/1agents-acp/conversation/bind']) {
+  for (const path of [REVIEW_MCP_HTTP_PATH, ROLE_RULES_PATH, '/1agents-acp/conversation/send', '/1agents-acp/conversation/reply', '/1agents-acp/conversation/inbox', '/1agents-acp/conversation/bind']) {
     assert.ok(paths.includes(path), `missing conversation route ${path}`);
   }
   for (const path of ['/.well-known/agent-card.json', '/a2a', '/1agents-acp/review-submit', '/1agents-acp/ticket', '/1agents-acp/handoff']) {
@@ -210,14 +210,14 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   assert.equal(f.ctx.oneagentsA2aHost?.current, undefined);
   assert.equal((f.listeners.get('approval/request') ?? []).length, 0);
   assert.equal((f.listeners.get('user-questions/request') ?? []).length, 0);
-  assert.deepEqual([...f.tools.keys()].sort(), ['conversation_send', 'session_bind']);
+  assert.deepEqual([...f.tools.keys()].sort(), ['conversation_inbox', 'conversation_reply', 'conversation_send', 'session_bind']);
 
   const server = await conversationServer(f);
   const initialized = await rpc(server, 'initialize', { protocolVersion: '2025-06-18' });
   assert.equal(initialized.result.serverInfo.name, CONVERSATION_MCP_SERVER_NAME);
   const listed = await rpc(server, 'tools/list');
   assert.deepEqual(listed.result.tools.map(tool => tool.name), [
-    'session_identity', 'session_bind', 'conversation_send', 'role_rules_get',
+    'session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
   ]);
 
   const identity = await call(server, 'session_identity');
@@ -231,7 +231,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   });
   const sent = await call(server, 'conversation_send', { toSessionId: 'target-session', text: 'hello', mode: 'queue' });
   assert.deepEqual(JSON.parse(text(sent)), {
-    ok: true, fromSessionId: 'agy2-session', toSessionId: 'target-session', text: 'hello', mode: 'queue',
+    ok: true, fromSessionId: 'agy2-session', fromHost: 'superagent-3082', toSessionId: 'target-session', text: 'hello', mode: 'queue',
   });
   const forged = await call(server, 'conversation_send', { toSessionId: 'target-session', text: 'forged', fromSessionId: 'victim' });
   assert.equal(forged.isError, true);
@@ -264,7 +264,7 @@ test('without a2a config ACP sessions keep identity and role rules, while gatewa
   const server = await conversationServer(f, 'plain-session');
   const listed = await rpc(server, 'tools/list');
   assert.deepEqual(listed.result.tools.map(tool => tool.name), [
-    'session_identity', 'session_bind', 'conversation_send', 'role_rules_get',
+    'session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
   ]);
   assert.deepEqual(JSON.parse(text(await call(server, 'session_identity'))), {
     sessionId: 'plain-session', defaultHost: 'dsh-local', origin: f.origin,
@@ -272,7 +272,12 @@ test('without a2a config ACP sessions keep identity and role rules, while gatewa
   const rules = JSON.parse(text(await call(server, 'role_rules_get', { roleId: 'pr-delivery', phase: 'gate' })));
   assert.equal(rules.roleId, 'pr-delivery');
   assert.equal(rules.phase, 'gate');
-  for (const [name, args] of [['session_bind', {}], ['conversation_send', { toSessionId: 'target', text: 'hello' }]]) {
+  for (const [name, args] of [
+    ['session_bind', {}],
+    ['conversation_send', { toSessionId: 'target', text: 'hello' }],
+    ['conversation_reply', { replyToMessageId: 'message-1', text: 'hello' }],
+    ['conversation_inbox', {}],
+  ]) {
     const unavailable = await call(server, name, args);
     assert.equal(unavailable.isError, true);
     assert.match(unavailable.content[0].text, /without its DSH session binding/);
@@ -286,7 +291,7 @@ test('enabled A2A retains inbound routes and native A2A tools alongside conversa
   assert.ok(paths.includes('/.well-known/agent-card.json'));
   assert.ok(paths.includes('/a2a'));
   assert.ok(paths.includes('/1agents-acp/review-submit'));
-  for (const name of ['submit_to_review', 'ticket_show', 'handoff_propose', 'conversation_send', 'session_bind']) {
+  for (const name of ['submit_to_review', 'ticket_show', 'handoff_propose', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'session_bind']) {
     assert.ok(f.tools.has(name), `missing native tool ${name}`);
   }
   assert.ok(f.ctx.oneagentsA2aHost?.current);

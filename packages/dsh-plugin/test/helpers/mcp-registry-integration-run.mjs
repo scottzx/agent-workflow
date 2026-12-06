@@ -1,6 +1,7 @@
 /** Runs apply(ctx) and AcpAdapter MCP-registry integration checks under the host shim. */
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { register } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -138,6 +139,8 @@ function createCordisLikeHost() {
   return {
     ctx,
     get adapter() { return registeredAdapter; },
+    get tools() { return tools; },
+    get routes() { return routes; },
     async disposePlugin() {
       for (const stop of [...effects].reverse()) await stop();
       effects.length = 0;
@@ -252,6 +255,54 @@ try {
     await host2.disposePlugin();
 
     console.log(JSON.stringify({ ok: true, scenario, registrations, disposals, withoutA2A: resolved1.map(server => server.name), withA2A: resolvedWithA2A.map(server => server.name) }));
+  } else if (scenario === 'conversation-native') {
+    const requests = [];
+    const gateway = createServer(async (req, res) => {
+      let body = ''; for await (const chunk of req) body += chunk;
+      requests.push({ url: req.url, body: JSON.parse(body) });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
+    const gatewayPort = gateway.address().port;
+    const host = createCordisLikeHost();
+    try {
+      await apply(host.ctx, {
+        serviceMode: 'external', serviceUrl: 'http://127.0.0.1:9/', agents: ['agy2'],
+        stateDirectory: join(root, 'sessions-native'), diagnosticsDirectory: join(root, 'diagnostics-native'),
+        a2a: {
+          token: 'test-placeholder-token', stateDirectory: join(root, 'a2a-native'), publicUrl: 'http://127.0.0.1:9',
+          workbench: { url: `http://127.0.0.1:${gatewayPort}/workbench` },
+        },
+      });
+      const send = host.tools.get('conversation_send');
+      const reply = host.tools.get('conversation_reply');
+      const inbox = host.tools.get('conversation_inbox');
+      assert.ok(send && reply && inbox, 'all three native conversation tools must be registered');
+      assert.equal('fromSessionId' in send.parameters, false);
+      assert.equal('fromHost' in send.parameters, false);
+      assert.equal(send.parameters.expectsReply.type, 'boolean');
+      for (const forbidden of ['toSessionId', 'toHost', 'fromSessionId', 'fromHost']) assert.equal(forbidden in reply.parameters, false);
+      for (const forbidden of ['sessionId', 'host', 'fromSessionId', 'fromHost']) assert.equal(forbidden in inbox.parameters, false);
+      for (const path of ['/1agents-acp/conversation/send', '/1agents-acp/conversation/reply', '/1agents-acp/conversation/inbox']) {
+        assert.equal(host.routes.has(`exact:${path}`), true, `${path} must be registered`);
+      }
+      const exec = { agent: { id: 'native-session' } };
+      await send.execute({ toSessionId: 'target', text: 'hello', expectsReply: true }, exec);
+      await reply.execute({ replyToMessageId: 'msg-1', text: 'reply', mode: 'steer', expectsReply: true }, exec);
+      await inbox.execute({ direction: 'received', pendingOnly: true, limit: 20, offset: 1 }, exec);
+      await assert.rejects(() => reply.execute({ replyToMessageId: 'msg-1', text: 'bad', toHost: 'victim' }, exec), /not accepted/);
+      await assert.rejects(() => inbox.execute({ sessionId: 'victim' }, exec), /not accepted/);
+      assert.deepEqual(requests.map(request => request.body), [
+        { method: 'session_message_send', params: { fromSessionId: 'native-session', fromHost: 'dsh-local', toSessionId: 'target', text: 'hello', expectsReply: true } },
+        { method: 'session_message_reply', params: { fromSessionId: 'native-session', fromHost: 'dsh-local', replyToMessageId: 'msg-1', text: 'reply', mode: 'steer', expectsReply: true } },
+        { method: 'session_message_inbox', params: { sessionId: 'native-session', host: 'dsh-local', direction: 'received', pendingOnly: true, limit: 20, offset: 1 } },
+      ]);
+      console.log(JSON.stringify({ ok: true, scenario, tools: [...host.tools.keys()].filter(name => name.startsWith('conversation_')), requests: requests.map(request => request.body.method) }));
+    } finally {
+      await host.disposePlugin();
+      await new Promise(resolve => gateway.close(resolve));
+    }
   } else if (scenario === 'adapter-wire') {
     const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
     await new Promise(resolve => wss.once('listening', resolve));
