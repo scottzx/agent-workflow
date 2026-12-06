@@ -528,49 +528,95 @@ function TraceDag({ topology, selected, onSelect, onSelectSession }: {
 }
 
 const BRANCH_TREE_LANE_GAP = 22;
-const BRANCH_TREE_ROW_HEIGHT = 46;
 const BRANCH_TREE_DOT_R = 4.5;
 const BRANCH_TREE_GUTTER_PAD = 10;
 
-/** One SVG gutter segment for a single tree row (all primitives the row needs to paint itself). */
-function BranchTreeRowGlyph({ row, index, laneCount }: {
-    row: { kind: 'turn' | 'collapsed'; forks: Array<{ lane: number; tone: string }>; merges: Array<{ lane: number; tone: string }>; passingLanes: Array<{ lane: number; tone: string }> };
-    index: number;
+/**
+ * The y of the trunk dot / arc anchors inside a row gutter, in px from the row top.
+ *
+ * Must equal the vertical CENTRE of the row's title line: `.acp-bt-row-body` gives the head
+ * `min-height: 28px` after a `4px` top pad, so its centre is `4 + 14 = 18px`. Keeping the dot on the
+ * title's centre line is what makes the graph read as "this dot IS this turn".
+ */
+const BRANCH_TREE_DOT_Y = 18;
+
+/**
+ * One row's SVG gutter.
+ *
+ * CRITICAL GEOMETRY CONTRACT (why this is per-row and not one big `<svg>`):
+ * the gutter is the FIRST grid cell of the row's own `<li>`, so it is exactly as tall as the row. The
+ * SVG therefore has NO `viewBox` (a viewBox would scale — and stretch — the dots), only
+ * `width={gutterWidth}` and `height="100%"`. Vertical runs use `y1="0%"`/`y2="100%"` so they always
+ * span the real row height (42px or 150px alike), and the dots/arcs are anchored at the fixed pixel
+ * `dotY` on the title line. Adjacent rows abut with zero gap, so a rail ending at `100%` meets the next
+ * row's rail starting at `0%` with no seam.
+ */
+function BranchTreeRowGutter({ row, isFirst, isLast, laneCount, gutterWidth }: {
+    row: BranchTreeRow;
+    isFirst: boolean;
+    isLast: boolean;
     laneCount: number;
+    gutterWidth: number;
 }) {
-    const width = Math.max(2, laneCount + 1) * BRANCH_TREE_LANE_GAP + BRANCH_TREE_GUTTER_PAD * 2;
-    const top = index * BRANCH_TREE_ROW_HEIGHT;
-    const mid = top + BRANCH_TREE_ROW_HEIGHT / 2;
-    const bottom = top + BRANCH_TREE_ROW_HEIGHT;
     const trunkX = BRANCH_TREE_GUTTER_PAD;
+    const dotY = BRANCH_TREE_DOT_Y;
     const laneX = (lane: number) => trunkX + lane * BRANCH_TREE_LANE_GAP;
-    // The trunk line runs the full height of the gutter; individual rows stamp dots/arcs on top.
-    const dots = [
-        ...row.forks.map(fork => (
-            <circle key={`fd-${fork.lane}`} cx={laneX(fork.lane)} cy={mid} r={BRANCH_TREE_DOT_R} class={`acp-bt-dot is-${fork.tone}`} />
-        )),
-        ...row.merges.map(merge => (
-            <line key={`md-${merge.lane}`} x1={laneX(merge.lane)} y1={mid - BRANCH_TREE_DOT_R} x2={laneX(merge.lane)} y2={bottom + BRANCH_TREE_DOT_R} class={`acp-bt-rail is-${merge.tone}`} strokeWidth={2} strokeLinecap="round" />
-        )),
-        // Trunk dot: an active (fork/merge/message) row is filled, a plain local row is hollow.
-        <circle key="trunk" cx={trunkX} cy={mid} r={BRANCH_TREE_DOT_R} class={`acp-bt-dot is-trunk${row.forks.length > 0 || row.merges.length > 0 ? ' is-active' : ''}`} />,
-    ];
+    // A fork+merge on the same turn is a compact loop, not a full-height rail: exclude it from the
+    // long-running fork/merge drawing so it never reaches the row top or bottom.
+    const sameTurn = new Set(row.sameTurnBranches.map(item => item.branchKey));
+    const longForks = row.forks.filter(fork => !sameTurn.has(fork.branchKey));
+    const longMerges = row.merges.filter(merge => !sameTurn.has(merge.branchKey));
+    // On the LAST row every still-passing lane belongs to a branch that never merged: stop it at the
+    // trunk dot and mark it "running" with a hollow circle instead of running it off the bottom.
+    const throughPassing = isLast ? [] : row.passingLanes;
+    const openPassing = isLast ? row.passingLanes : [];
+    const trunkActive = row.forks.length > 0 || row.merges.length > 0 || row.sameTurnBranches.length > 0;
+    void laneCount;
     return (
-        <g transform="translate(0,0)" data-row={index}>
-            {row.passingLanes.map(pass => (
-                <line key={`p-${pass.lane}`} x1={laneX(pass.lane)} y1={top} x2={laneX(pass.lane)} y2={bottom}
-                    class={`acp-bt-rail is-${pass.tone}`} strokeWidth={2} strokeLinecap="round" />
+        <svg class="acp-bt-row-gutter" width={gutterWidth} height="100%" aria-hidden="true">
+            {/* Continuous trunk: top → dot (except on the first row), dot → bottom (except on the last). */}
+            {!isFirst && <line class="acp-bt-trunk" x1={trunkX} y1="0%" x2={trunkX} y2={dotY} />}
+            {!isLast && <line class="acp-bt-trunk" x1={trunkX} y1={dotY} x2={trunkX} y2="100%" />}
+            {/* Through-rails for branches alive across this whole row: 0% → 100%, never a seam. */}
+            {throughPassing.map(pass => (
+                <line key={`pr-${pass.lane}`} class={`acp-bt-rail is-${pass.tone}`}
+                    x1={laneX(pass.lane)} y1="0%" x2={laneX(pass.lane)} y2="100%" />
             ))}
-            {row.forks.map(fork => (
-                <path key={`f-${fork.lane}`} d={`M ${trunkX + 0.001},${mid} C ${trunkX + BRANCH_TREE_LANE_GAP * 0.5},${mid - BRANCH_TREE_ROW_HEIGHT * 0.3} ${laneX(fork.lane) - BRANCH_TREE_LANE_GAP * 0.4},${mid - BRANCH_TREE_ROW_HEIGHT * 0.1} ${laneX(fork.lane)},${mid}`}
-                    class={`acp-bt-arc is-${fork.tone}`} fill="none" strokeWidth={2} strokeLinecap="round" />
+            {openPassing.map(pass => (
+                <line key={`po-${pass.lane}`} class={`acp-bt-rail is-${pass.tone}`}
+                    x1={laneX(pass.lane)} y1="0%" x2={laneX(pass.lane)} y2={dotY} />
             ))}
-            {row.merges.map(merge => (
-                <path key={`mr-${merge.lane}`} d={`M ${laneX(merge.lane)},${mid} C ${laneX(merge.lane) - BRANCH_TREE_LANE_GAP * 0.4},${mid + BRANCH_TREE_ROW_HEIGHT * 0.1} ${trunkX + BRANCH_TREE_LANE_GAP * 0.5},${mid + BRANCH_TREE_ROW_HEIGHT * 0.3} ${trunkX},${mid + BRANCH_TREE_ROW_HEIGHT * 0.4}`}
-                    class={`acp-bt-arc is-${merge.tone}`} fill="none" strokeWidth={2} strokeLinecap="round" />
+            {openPassing.map(pass => (
+                <circle key={`poc-${pass.lane}`} class={`acp-bt-dot is-open is-${pass.tone}`}
+                    cx={laneX(pass.lane)} cy={dotY} r={BRANCH_TREE_DOT_R} />
             ))}
-            {dots}
-        </g>
+            {/* Fork: smooth arc out of the trunk dot, then a rail that meets the next row's 0%. */}
+            {longForks.map(fork => (
+                <g key={`f-${fork.lane}`}>
+                    <path class={`acp-bt-arc is-${fork.tone}`} fill="none"
+                        d={`M ${trunkX} ${dotY} C ${trunkX} ${dotY + 10}, ${laneX(fork.lane)} ${dotY + 4}, ${laneX(fork.lane)} ${dotY + 16}`} />
+                    {isLast
+                        ? <circle class={`acp-bt-dot is-open is-${fork.tone}`} cx={laneX(fork.lane)} cy={dotY + 16} r={BRANCH_TREE_DOT_R} />
+                        : <line class={`acp-bt-rail is-${fork.tone}`} x1={laneX(fork.lane)} y1={dotY + 16} x2={laneX(fork.lane)} y2="100%" />}
+                    {!isLast && <circle class={`acp-bt-dot is-${fork.tone}`} cx={laneX(fork.lane)} cy={dotY + 16} r={BRANCH_TREE_DOT_R * 0.7} />}
+                </g>
+            ))}
+            {/* Merge: rail down from the row top (seamless with the row above), then an arc into the dot. */}
+            {longMerges.map(merge => (
+                <g key={`m-${merge.lane}`}>
+                    <line class={`acp-bt-rail is-${merge.tone}`}
+                        x1={laneX(merge.lane)} y1="0%" x2={laneX(merge.lane)} y2={Math.max(4, dotY - 14)} />
+                    <path class={`acp-bt-arc is-${merge.tone}`} fill="none"
+                        d={`M ${laneX(merge.lane)} ${dotY - 14} C ${laneX(merge.lane)} ${dotY - 4}, ${trunkX} ${dotY - 10}, ${trunkX} ${dotY}`} />
+                </g>
+            ))}
+            {/* Same-turn round trip: a compact loop hugging the trunk dot, never touching top/bottom. */}
+            {row.sameTurnBranches.map(fork => (
+                <path key={`s-${fork.lane}`} class={`acp-bt-arc is-${fork.tone}`} fill="none"
+                    d={`M ${trunkX} ${dotY - 6} C ${laneX(fork.lane)} ${dotY - 6}, ${laneX(fork.lane)} ${dotY + 6}, ${trunkX} ${dotY + 6}`} />
+            ))}
+            <circle class={`acp-bt-dot is-trunk${trunkActive ? ' is-active' : ''}`} cx={trunkX} cy={dotY} r={BRANCH_TREE_DOT_R} />
+        </svg>
     );
 }
 
@@ -594,6 +640,9 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
         let disposed = false;
         setLoading(true);
         setError('');
+        // S-8: drop the previous session's tree immediately, so a loading frame never flashes the OLD
+        // session's branches under the NEW session's header.
+        setTimeline(null);
         // A new reference frame resets the expand set: a collapsed run belongs to that session's rows.
         setExpandedRuns(new Set());
         void (async () => {
@@ -628,6 +677,9 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
     }
 
     const frameTitle = sessionTitle ?? layout.sessionTitle;
+    const unmatched = timeline?.unmatchedJobs ?? [];
+    // S-1: un-anchored dispatches are real work, so they keep the panel out of the "empty" state.
+    const hasNothing = layout.rows.length === 0 && unmatched.length === 0;
 
     return (
         <section class="acp-telemetry-timeline" id="acp-telemetry-timeline">
@@ -655,11 +707,31 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
                         `No readable turn journal for this session (${timeline.reason ?? 'unavailable'}). Only the timeline is missing; tasks and telemetry are unaffected.`)}
                 </p>
             )}
-            {!error && !loading && timeline?.available && layout.rows.length === 0 && (
+            {!error && !loading && timeline?.available && hasNothing && (
                 <p class="acp-muted">{text('这条会话还没有可展示的轮次。', 'This session has no turn to show yet.')}</p>
             )}
             {!error && !loading && timeline?.available && layout.rows.length > 0 && (
-                <SessionBranchTreeRows layout={layout} laneGap={BRANCH_TREE_LANE_GAP} onDrillDown={onDrillDown} onOpenTrace={onOpenTrace} onToggleExpand={toggleExpand} />
+                <SessionBranchTreeRows layout={layout} onDrillDown={onDrillDown} onOpenTrace={onOpenTrace} onToggleExpand={toggleExpand} />
+            )}
+            {!error && !loading && timeline?.available && unmatched.length > 0 && (
+                <div class="acp-timeline-unmatched">
+                    <h5>{text('未锚定到具体轮次的派发', 'Dispatches not anchored to a turn')}（{unmatched.length}）</h5>
+                    <p class="acp-muted">
+                        {text('这些派发发生在首轮之前、末轮之后，或没有时间戳，无法诚实地归到某一轮。',
+                            'These dispatches happened before the first turn, after the last one, or carry no timestamp, so no turn can honestly own them.')}
+                    </p>
+                    <ul>
+                        {unmatched.map(job => (
+                            <li key={job.jobId}>
+                                <button type="button" class="acp-timeline-job" title={`${job.jobId} · ${job.executionStatus}`}
+                                    onClick={() => onOpenTrace(job.traceId)}>
+                                    {clipText((job.title ?? '').trim() || job.jobId, 40)}
+                                </button>
+                                <small class="acp-muted">{job.executionStatus}</small>
+                            </li>
+                        ))}
+                    </ul>
+                </div>
             )}
         </section>
     );
@@ -671,39 +743,34 @@ function TodoBreakdown({ created, updated, closed }: { created?: number; updated
     return <span class="acp-nums">{text(`新建 ${c} · 更新 ${u} · 关闭 ${cl}`, `Created ${c} · Updated ${u} · Closed ${cl}`)}</span>;
 }
 
-/** Renders the layout rows: SVG gutter on the left, business rows on the right, aligned by ROW_HEIGHT. */
-function SessionBranchTreeRows({ layout, laneGap, onDrillDown, onOpenTrace, onToggleExpand }: {
+/**
+ * The tree rows. Each `<li>` is a 2-column CSS grid — `[gutter | body]` — so the per-row SVG is exactly
+ * the row's height and the trunk/rails can never drift out of alignment with the business content.
+ */
+function SessionBranchTreeRows({ layout, onDrillDown, onOpenTrace, onToggleExpand }: {
     layout: ReturnType<typeof buildBranchTreeLayout>;
-    laneGap: number;
     onDrillDown: (sessionId: string, title?: string) => void;
     onOpenTrace: (traceId: string) => void;
     onToggleExpand: (runKey: string) => void;
 }) {
-    const height = layout.rows.length * BRANCH_TREE_ROW_HEIGHT;
-    const width = Math.max(2, layout.maxLane + 1) * laneGap + BRANCH_TREE_GUTTER_PAD * 2;
-    const laneCount = layout.maxLane;
-    const trunkX = BRANCH_TREE_GUTTER_PAD;
-    const laneX = (lane: number) => trunkX + lane * laneGap;
+    const gutterWidth = BRANCH_TREE_GUTTER_PAD * 2 + layout.maxLane * BRANCH_TREE_LANE_GAP;
     return (
-        <div class="acp-bt-tree">
-            <div class="acp-bt-gutter" aria-hidden="true">
-                <svg width={width} height={height} class="acp-bt-gutter-svg">
-                    {/* trunk line and passing rails are drawn per row for crisp alignment */ }
-                    {layout.rows.map((row, index) => (
-                        <BranchTreeRowGlyph key={`${row.runKey}-${index}`} row={row} index={index} laneCount={laneCount} />
-                    ))}
-                </svg>
-            </div>
-            <ol class="acp-bt-rows" style={{ minHeight: height }}>
-                {layout.rows.map((row, index) => (
-                    <li key={`${row.runKey}-${index}`} class={`acp-bt-row is-${row.kind}`} style={{ minHeight: BRANCH_TREE_ROW_HEIGHT }}>
+        <ol class="acp-bt-rows">
+            {layout.rows.map((row, index) => (
+                <li key={`${row.runKey}-${index}`} class={`acp-bt-row is-${row.kind}`}
+                    style={{ gridTemplateColumns: `${gutterWidth}px minmax(0, 1fr)` }}>
+                    <div class="acp-bt-row-gutter-cell">
+                        <BranchTreeRowGutter row={row} isFirst={index === 0} isLast={index === layout.rows.length - 1}
+                            laneCount={layout.maxLane} gutterWidth={gutterWidth} />
+                    </div>
+                    <div class="acp-bt-row-body">
                         {row.kind === 'collapsed'
                             ? <CollapsedRowRow row={row} onToggleExpand={onToggleExpand} />
                             : <TurnRow row={row} onDrillDown={onDrillDown} onOpenTrace={onOpenTrace} />}
-                    </li>
-                ))}
-            </ol>
-        </div>
+                    </div>
+                </li>
+            ))}
+        </ol>
     );
 }
 

@@ -1396,6 +1396,12 @@ export interface BranchTreeTurnRow extends BranchTreeRowBase {
     messages: BranchTreeMessage[];
     /** Rails for branches alive during this row that neither fork nor merge exactly here. */
     passingLanes: BranchTreePassing[];
+    /**
+     * Branches that fork AND merge on this same turn (a lightweight round-trip). Drawn as a compact
+     * loop anchored at the trunk dot rather than a full-height rail, because the lane is released on
+     * this very row and nothing continues below it.
+     */
+    sameTurnBranches: BranchTreeFork[];
 }
 
 /** A collapsed run of pure-local turns; expandable back into per-turn rows. */
@@ -1406,6 +1412,7 @@ export interface BranchTreeCollapsedRow extends BranchTreeRowBase {
     merges: BranchTreeMerge[];
     messages: BranchTreeMessage[];
     passingLanes: BranchTreePassing[];
+    sameTurnBranches: BranchTreeFork[];
 }
 
 export type BranchTreeRow = BranchTreeTurnRow | BranchTreeCollapsedRow;
@@ -1567,6 +1574,7 @@ export function buildBranchTreeLayout(
             merges: [] as BranchTreeMerge[],
             messages: [] as BranchTreeMessage[],
             passingLanes: [] as BranchTreePassing[],
+            sameTurnBranches: [] as BranchTreeFork[],
         } as BranchTreeRow;
         const totals = metricTotals(groupTurns);
         row.totalSteps = totals.totalSteps;
@@ -1619,6 +1627,12 @@ export function buildBranchTreeLayout(
                 releaseLane(lane);
                 laneOf.delete(job.jobId);
                 activeTone.delete(job.jobId);
+                // A fork and its merge on the SAME turn is a compact round-trip, not a full-height rail:
+                // record it separately so the glyph can draw a small loop at the trunk dot.
+                if (forkTurn === turn.turn) {
+                    const fork = row.forks.find(item => item.branchKey === job.jobId);
+                    if (fork) row.sameTurnBranches.push(fork);
+                }
             }
             // ---- cross-session messages ----
             for (const message of turn.crossSessionMessages ?? []) {

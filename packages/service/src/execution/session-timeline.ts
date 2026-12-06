@@ -806,11 +806,20 @@ const journalTurnsCache = new Map<string, CachedJournalTurns>();
 let cacheHits = 0;
 let cacheMisses = 0;
 
-/** Deep-enough clone for the timeline model: every turn and every anchored job is a fresh object. */
+/**
+ * Deep-enough clone for the timeline model: every turn and every anchored job/message is a fresh object.
+ *
+ * The turn cache hands out copies so a caller can never mutate the cached entry through a nested array.
+ * PR-T9 added two more per-turn arrays (`returnedJobs`, `crossSessionMessages`), so they are cloned too —
+ * `returnedJobs` holds the SAME job objects the merge stamped `returnTurn` onto, and a shared reference
+ * would let one request's mutation leak into the next cache read.
+ */
 function cloneTurns(turns: readonly SessionTimelineTurn[]): SessionTimelineTurn[] {
   return turns.map(turn => ({
     ...turn,
     dispatchedJobs: turn.dispatchedJobs.map(job => ({ ...job })),
+    returnedJobs: (turn.returnedJobs ?? []).map(job => ({ ...job })),
+    crossSessionMessages: (turn.crossSessionMessages ?? []).map(message => ({ ...message })),
   }));
 }
 
@@ -1127,25 +1136,29 @@ const endOf = (turn: SessionTimelineTurn): number | undefined => {
   return Number.isFinite(ended) ? ended : undefined;
 };
 
-/** The trunk turn a sub-task receipt, at `completedMs`, anchored to (`startedAt`-anchored turns only). */
+/**
+ * The trunk turn a sub-task receipt (at `completedMs`) anchors to — mirrors the DISPATCH anchoring rules
+ * above so both directions of one branch read the same way:
+ *
+ *   1. inside a turn's own `[startedAt, endedAt]` window → that turn; an OVERLAP is attributed to the
+ *      LAST matching turn, exactly like {@link mergeSessionTimelineWithJobs} does for dispatches;
+ *   2. in a gap between turns → the immediately FOLLOWING turn (a receipt that arrives after a turn
+ *      ended is handled by the next turn, so it is anchored forward, not back);
+ *   3. after every turn has started → the trunk's last recorded turn (reaching this point implies
+ *      `completedMs >=` every `startedAt`, so there is nothing left to test).
+ */
 function anchorReturnTurn(completedMs: number, anchored: readonly SessionTimelineTurn[]): number | undefined {
   if (anchored.length === 0) return undefined;
-  // 1) falls inside a turn's own `[startedAt, endedAt]` window → that turn (last such turn wins).
+  let owner: number | undefined;
   for (const turn of anchored) {
     const started = anchorOf(turn)!;
     const ended = endOf(turn);
-    if (completedMs >= started && (ended === undefined || completedMs <= ended)) return turn.turn;
+    if (completedMs >= started && (ended === undefined || completedMs <= ended)) owner = turn.turn;
   }
-  // 2) otherwise it falls in a gap BEFORE a turn: a receipt that arrives after a turn ended is handled
-  //    by the NEXT turn, so a gap is anchored to the immediately FOLLOWING turn (forward, not back).
+  if (owner !== undefined) return owner;
   const next = anchored.find(turn => anchorOf(turn)! > completedMs);
   if (next) return next.turn;
-  // 3) after the last turn: no later turn starts after it, so when the last turn is/was the trunk's
-  //    last recorded activity it owns the receipt; otherwise leave it unanchored (`undefined`).
-  const last = anchored[anchored.length - 1]!;
-  const lastEnd = endOf(last);
-  if (lastEnd === undefined || completedMs >= anchorOf(last)!) return last.turn;
-  return undefined;
+  return anchored[anchored.length - 1]!.turn;
 }
 
 /**

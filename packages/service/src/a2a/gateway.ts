@@ -6380,7 +6380,8 @@ export class RemoteAgentGateway {
           ? (attempt.input as { sandboxMode?: unknown }).sandboxMode : undefined;
         if (inputSlot === 'reviewer' || sandboxMode === 'read-only') return 'review';
       }
-      if (job.purpose?.includes('review')) return 'review';
+      // Word-boundary match: `preview`/`reviewer` substrings in an unrelated purpose must not count.
+      if (job.purpose !== undefined && /\breview\b/i.test(job.purpose)) return 'review';
       // rework: more than one attempt, or it literally replaces a prior job.
       if (attemptsForJob.length > 1 || job.replacesJobRef) return 'rework';
       return 'dispatch';
@@ -6428,14 +6429,17 @@ export class RemoteAgentGateway {
       const edges = this.telemetry.query({});
       const related = edges.filter(edge => edge.kind === 'cross_session_msg'
         && (edge.fromSessionId === sessionId || edge.toSessionId === sessionId));
+      // `has()` (not `get() !== undefined`) so a peer with NO title is a NEGATIVE hit: it is remembered
+      // and never re-read, while a title-less result stays distinguishable from "not looked up yet".
       const peerTitleCache = new Map<string, string | undefined>();
       const peerTitle = (id: string | undefined): string | undefined => {
         if (!id) return undefined;
-        const hit = peerTitleCache.get(id);
-        if (hit !== undefined) return hit;
+        if (peerTitleCache.has(id)) return peerTitleCache.get(id);
         let title: string | undefined;
-        if (peerColdBudget > 0) {
-          peerColdBudget -= 1;
+        // A WARM metadata entry costs no cold-read budget; only a genuinely cold journal read is charged.
+        const cached = sessionMetadataIsCached(id, sessionsDir);
+        if (cached || peerColdBudget > 0) {
+          if (!cached) peerColdBudget -= 1;
           title = readDshSessionMetadata(id, { sessionsDirectory: sessionsDir }).title;
         }
         peerTitleCache.set(id, title);
@@ -6443,16 +6447,17 @@ export class RemoteAgentGateway {
       };
       const seen = new Set<string>();
       for (const edge of related) {
+        // A single timeline row must never be able to fan out into an unbounded badge list.
+        if (messages.length >= WORKBENCH_TIMELINE_MAX_MESSAGES) break;
         const outgoing = edge.fromSessionId === sessionId;
         const peerSessionId = outgoing ? edge.toSessionId : edge.fromSessionId;
         if (!peerSessionId) continue;
-        const messageId = edge.messageId ?? edge.edgeId;
-        const key = `${messageId}:${String(edge.recordedAt)}:${peerSessionId}:${outgoing ? 'out' : 'in'}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
         // Only include messages that carry a messageId (a raw edge with none is a topology artifact,
         // not a real cross-session message the panel can route on).
         if (!edge.messageId) continue;
+        const key = `${edge.messageId}:${String(edge.recordedAt)}:${peerSessionId}:${outgoing ? 'out' : 'in'}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
         const peerTitleText = peerTitle(peerSessionId);
         messages.push({
           messageId: edge.messageId,
@@ -6930,6 +6935,15 @@ const TELEMETRY_TRACE_LIST_MAX = 200;
 const TELEMETRY_TRACE_LIST_DEFAULT = 50;
 /** Hard cap on COLD (not-yet-cached) DSH session-metadata reads a list/spectrum request may make. */
 const TELEMETRY_COLD_READ_BUDGET = 24;
+/**
+ * How many cross-session messages ONE session timeline may carry.
+ *
+ * A long-lived coordinator can exchange thousands of messages with its peers; the branch tree only has
+ * room to badge a handful per row, and an unbounded list would both bloat the response and make the
+ * per-request peer-title reads unbounded. The oldest-to-newest store order is preserved, so the cap
+ * keeps the EARLIEST exchanges — the ones that shaped the session — rather than an arbitrary slice.
+ */
+const WORKBENCH_TIMELINE_MAX_MESSAGES = 200;
 
 /**
  * Bucket an already-read edge list by `traceId`, preserving the store's own order inside each bucket.

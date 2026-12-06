@@ -1698,14 +1698,27 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-bt-crumb-sep { color: var(--text-muted); }
 .acp-bt-crumb.is-root .acp-bt-crumb-btn { color: var(--text-main); font-weight: 600; }
 
-/* Tree: gutter svg left, rows right, sharing the same row stride. */
-.acp-bt-tree { display: flex; gap: 10px; min-width: 0; }
-.acp-bt-gutter { flex: none; position: relative; overflow: hidden; }
-.acp-bt-gutter-svg { display: block; overflow: visible; }
-.acp-bt-rows { flex: 1; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; }
-.acp-bt-row { border-bottom: 1px solid var(--divider); }
-.acp-bt-row:last-child { border-bottom: 0; }
+/* Tree: each row is a 2-column grid [gutter | body] so the per-row SVG is exactly the row's height. */
+.acp-bt-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; }
+.acp-bt-row {
+  display: grid;
+  align-items: stretch;
+  gap: 0;
+  margin: 0;
+  /* NO border on the row itself: a 1px rule here would cut a 1px notch into the gutter rail at every
+     row boundary. The divider lives on the body column instead, so the graph stays seam-free. */
+}
+.acp-bt-row-body { min-width: 0; padding: 0 0 var(--space-2) 0; border-bottom: 1px solid var(--divider); }
+.acp-bt-row:last-child .acp-bt-row-body { border-bottom: 0; }
+/* The cell is the positioning context; the SVG is absolutely sized to it, so `height="100%"` is a
+   real length (not the 150px SVG default) and the graph always matches the row's true height. */
+.acp-bt-row-gutter-cell { position: relative; min-width: 0; }
+.acp-bt-row-gutter { display: block; position: absolute; inset: 0; overflow: visible; }
 
+/* Strokes: rails and arcs share the semantic palette. */
+.acp-bt-trunk { stroke: var(--text-main); stroke-width: 2; stroke-linecap: round; }
+.acp-bt-rail { stroke-width: 2; stroke-linecap: round; fill: none; }
+.acp-bt-arc { stroke-width: 2; stroke-linecap: round; }
 .acp-bt-rail.is-dispatch, .acp-bt-arc.is-dispatch { stroke: #2563eb; }
 .acp-bt-rail.is-review, .acp-bt-arc.is-review { stroke: #16a34a; }
 .acp-bt-rail.is-rework, .acp-bt-arc.is-rework { stroke: #ea580c; }
@@ -1714,19 +1727,24 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-bt-dot.is-review { fill: #16a34a; }
 .acp-bt-dot.is-rework { fill: #ea580c; }
 .acp-bt-dot.is-message { fill: #7c3aed; }
+.acp-bt-dot.is-open { fill: var(--bg-card); stroke-width: 2; }
+.acp-bt-dot.is-open.is-dispatch { stroke: #2563eb; }
+.acp-bt-dot.is-open.is-review { stroke: #16a34a; }
+.acp-bt-dot.is-open.is-rework { stroke: #ea580c; }
+.acp-bt-dot.is-open.is-message { stroke: #7c3aed; }
 .acp-bt-dot.is-trunk { fill: var(--bg-card); stroke: var(--text-main); stroke-width: 1.8; }
 .acp-bt-dot.is-trunk.is-active { fill: var(--text-main); stroke: var(--text-main); }
 
 /* A single turn row. */
-.acp-bt-turn { display: flex; flex-direction: column; gap: 3px; padding-top: 6px; }
-.acp-bt-turn-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.acp-bt-turn { display: flex; flex-direction: column; gap: 3px; padding-top: 4px; }
+.acp-bt-turn-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 28px; }
 .acp-bt-turn-no { color: var(--text-main); font-weight: 600; font-size: 12px; }
 .acp-bt-duration { color: var(--text-muted); font-size: 11px; }
 .acp-bt-turn-facts { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); }
 .acp-bt-turn-facts span { white-space: nowrap; }
 
 /* Collapsed local-run row. */
-.acp-bt-turn-collapsed { display: flex; align-items: center; gap: 12px; padding-top: 6px; }
+.acp-bt-turn-collapsed { display: flex; align-items: center; gap: 12px; padding-top: 4px; min-height: 28px; }
 .acp-bt-expand { appearance: none; background: transparent; border: 0; padding: 2px 6px; cursor: pointer;
   display: flex; align-items: center; gap: 6px; color: var(--text-main); font-size: 12px; border-radius: var(--radius-small); }
 .acp-bt-expand:hover { background: var(--bg-panel); }

@@ -668,18 +668,21 @@ test('PR-T9: workbenchSessionTimeline projects childSessionId, returnTurn, branc
   const route = await routeFixture(t, f.sessionsDirectory);
   const gateway = route.gateway();
 
-  // Seed a REVIEW-routed job dispatched inside turn 2 and whose receipt arrives inside turn 3.
+  // Seed a REVIEW-routed job dispatched inside turn 2 and whose receipt arrives inside turn 3. The
+  // input carries every privacy canary, so the later serialization scan is a real leak test.
   const prepared = gateway.ledger.prepare({
     originSessionId: SESSION_ID, title: '官网视觉走查',
     targetSnapshot: { targetId: 'reviewer', provider: 'resident_role', roleId: 'reviewer' },
-    input: { routingSlot: 'reviewer', prompt: 'review the visual spec' },
+    input: { routingSlot: 'reviewer', prompt: PROMPT_TEXT, env: ENV_VALUE, cookie: COOKIE_VALUE,
+      authorization: `Bearer ${SECRET}`, toolResult: TOOL_RESULT, assistant: ASSISTANT_TEXT },
   });
   const job = gateway.ledger.readonlyState().jobs[prepared.job.jobId]!;
   job.createdAt = new Date(base + 61_500).toISOString(); // inside turn 2 [61_000, 121_000]
   // Drive the attempt's PR-T9 facts straight onto the hot ledger (the runtime submission path is not
   // what this test is about): a child session, a reviewer routing slot, and a receipt inside turn 3.
   const attempt = gateway.ledger.readonlyState().attempts[prepared.attempt.attemptId]!;
-  attempt.input = { routingSlot: 'reviewer', prompt: 'review the visual spec' };
+  attempt.input = { routingSlot: 'reviewer', prompt: PROMPT_TEXT, env: ENV_VALUE, cookie: COOKIE_VALUE,
+    authorization: `Bearer ${SECRET}`, toolResult: TOOL_RESULT, assistant: ASSISTANT_TEXT };
   attempt.backendRunRef = {
     remote: 'local', taskId: `task-${prepared.job.jobId}`, sessionId: 'session-child-77777777-0000-0000-0000-000000000001',
   };
@@ -706,6 +709,42 @@ test('PR-T9: workbenchSessionTimeline projects childSessionId, returnTurn, branc
   const turn3 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 3)!;
   assert.equal(turn3.returnedJobs!.length, 1, 'turn 3 merges the sub-task back');
   assert.equal(turn3.returnedJobs![0]!.jobId, prepared.job.jobId);
+
+  // PRIVACY (S-9): the whole PR-T9 answer is serialized and scanned for every canary. The job's
+  // `input` deliberately carried the prompt text, a `.env`-shaped value and a bearer token, so a leak
+  // through the new childSessionId/returnTurn/branchKind/title fields would be caught here.
+  const serialized = JSON.stringify(timeline);
+  for (const canary of CANARIES) assert.equal(serialized.includes(canary), false, `the PR-T9 timeline must not contain ${canary}`);
+});
+
+test('PR-T9: a receipt that arrives after every turn has started anchors to the LAST turn', () => {
+  const turns = [
+    turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z'),
+    turn(2, '2026-12-06T01:02:00.000Z', '2026-12-06T01:03:00.000Z'),
+  ];
+  const merged = mergeSessionTimelineWithJobs(turns, [
+    // dispatched in turn 1, receipt lands well after turn 2 ended → the trunk's last turn owns it.
+    { jobId: 'late', executionStatus: 'completed', createdAt: '2026-12-06T01:00:10.000Z', completedAt: '2026-12-06T09:00:00.000Z' },
+  ]);
+  const job = merged.turns[0]!.dispatchedJobs[0]!;
+  assert.equal(job.returnTurn, 2, 'a receipt after the last turn anchors to the last turn, not dropped');
+  assert.deepEqual(merged.turns[1]!.returnedJobs!.map(item => item.jobId), ['late']);
+});
+
+test('PR-T9: an OVERLAPPING window attributes returnTurn to the LAST matching turn, matching dispatch anchoring', () => {
+  // Two turns overlap in [01:02:00, 01:03:00]; the dispatch rule takes the LAST match, so must the return.
+  const turns = [
+    turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:04:00.000Z'),
+    turn(2, '2026-12-06T01:02:00.000Z', '2026-12-06T01:03:00.000Z'),
+    turn(3, '2026-12-06T01:05:00.000Z', '2026-12-06T01:06:00.000Z'),
+  ];
+  const merged = mergeSessionTimelineWithJobs(turns, [
+    // completedAt 01:02:30 is inside BOTH turn 1 and turn 2 → the LAST matching turn (2) wins.
+    { jobId: 'overlap', executionStatus: 'completed', createdAt: '2026-12-06T01:00:30.000Z', completedAt: '2026-12-06T01:02:30.000Z' },
+  ]);
+  assert.equal(merged.turns[0]!.dispatchedJobs[0]!.returnTurn, 2, 'overlap resolves to the last matching turn');
+  assert.deepEqual(merged.turns[1]!.returnedJobs!.map(item => item.jobId), ['overlap']);
+  assert.deepEqual(merged.turns[0]!.returnedJobs, [], 'the earlier overlapping turn does not also claim it');
 });
 
 test('PR-T5: the timeline route is GET-only, requires the workbench credential and writes nothing', { timeout: 30_000 }, async t => {
