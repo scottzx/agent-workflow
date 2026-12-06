@@ -17,7 +17,7 @@
  * exactly what the walk must normalise, so the tests assert the WALK's output, never one bare decode.
  */
 import assert from 'node:assert/strict';
-import { chmodSync, symlinkSync } from 'node:fs';
+import { chmodSync, realpathSync, symlinkSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,8 +26,10 @@ import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import {
   buildSessionTimeline, decompressZstdFrames, isValidSessionId, locateSessionJournals,
-  mergeSessionTimelineWithJobs, parseSessionJournal, readSessionJournal, resetSessionTimelineCache,
-  sessionTimelineCacheStats, SESSION_TIMELINE_CACHE_LIMIT, SESSION_TIMELINE_MAX_BYTES,
+  mergeSessionTimelineWithJobs, parseSessionJournal, readDshSessionMetadata, readSessionJournal,
+  resetCanonicalWorkspaceCache, resetSessionMetadataCache, resetSessionTimelineCache, resolveCanonicalWorkspace,
+  sessionMetadataCacheStats, sessionTimelineCacheStats,
+  SESSION_TIMELINE_CACHE_LIMIT, SESSION_TIMELINE_MAX_BYTES,
   type SessionTimelineTurn, type ZstdFrameDecoder,
 } from '../src/execution/session-timeline.js';
 
@@ -794,4 +796,132 @@ test('PR-T6: the journal cache is LRU-bounded, evicting the oldest entry at 64',
   assert.equal(build(ids.at(-1)!).available, true);
   stats = sessionTimelineCacheStats();
   assert.equal(stats.hits, 1);
+});
+
+// ---------------------------------------------------------------------------------------------
+// PR-T7: readDshSessionMetadata — only cwd + latest session/title, never transcript content
+// ---------------------------------------------------------------------------------------------
+
+const META_SESSION = 'session-meta-aaaaaaaa-0000-0000-0000-000000000001';
+const META_CWD = '/Users/scott/project/oneacp';
+
+function metadataJournal(opts: { cwd?: string; titles?: string[]; canary?: boolean } = {}): string {
+  const lines: string[] = [];
+  if (opts.cwd !== undefined) {
+    lines.push(JSON.stringify({ type: 'session', version: 4, id: META_SESSION, cwd: opts.cwd, agentPreset: 'standard' }));
+  }
+  for (const title of opts.titles ?? []) {
+    lines.push(JSON.stringify({ type: 'session/title', data: { title } }));
+  }
+  if (opts.canary !== false) {
+    // A full transcript's canaries: none of these may ever appear in the metadata answer.
+    lines.push(JSON.stringify({ type: 'user/message', data: { message: { role: 'user', content: [{ type: 'text', text: PROMPT_TEXT }] } } }));
+    lines.push(JSON.stringify({ type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: ASSISTANT_TEXT }] } } }));
+    lines.push(JSON.stringify({ type: 'tool/result', data: { result: `${TOOL_ARG} ${TOOL_RESULT} ${SECRET}` } }));
+    lines.push(`not json at all\n`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+test('PR-T7: readDshSessionMetadata extracts cwd and the LATEST session/title only', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(META_SESSION, metadataJournal({
+    cwd: META_CWD,
+    titles: ['first title', '中间标题\nwith newline/control\u0007 chars  ', 'final title'],
+  }));
+  resetSessionMetadataCache();
+  const meta = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  assert.equal(meta.cwd, META_CWD);
+  assert.equal(meta.title, 'final title', 'the LAST session/title wins');
+  // Control characters are stripped and the string is trimmed.
+  const dirty = readDshSessionMetadata('session-meta-aaaaaaaa-0000-0000-0000-000000000099', { sessionsDirectory: f.sessionsDirectory });
+  assert.deepEqual(dirty, {}, 'unknown session is fail-open {}');
+});
+
+test('PR-T7: readDshSessionMetadata never leaks user/assistant text or tool results', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(META_SESSION, metadataJournal({ cwd: META_CWD, titles: ['titled'] }));
+  resetSessionMetadataCache();
+  const meta = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  const serialized = JSON.stringify(meta);
+  for (const canary of [PROMPT_TEXT, ASSISTANT_TEXT, TOOL_ARG, TOOL_RESULT, SECRET]) {
+    assert.equal(serialized.includes(canary), false, `metadata must not contain ${canary}`);
+  }
+});
+
+test('PR-T7: metadata reads are cached, and an mtime/size change invalidates the entry', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(META_SESSION, metadataJournal({ cwd: '/first/cwd', titles: ['one'] }));
+  resetSessionMetadataCache();
+  resetSessionTimelineCache();
+
+  assert.equal(sessionMetadataCacheStats().misses, 0);
+  const first = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  assert.equal(first.cwd, '/first/cwd');
+  assert.equal(sessionMetadataCacheStats().misses, 1);
+  assert.equal(sessionMetadataCacheStats().hits, 0);
+
+  // A second read of the identical file is served from the cache.
+  const second = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  assert.deepEqual(second, first);
+  assert.equal(sessionMetadataCacheStats().hits, 1);
+
+  // Rewriting the journal (new size) invalidates the (path, mtime, size) entry.
+  await f.writeJournal(META_SESSION, metadataJournal({ cwd: '/second/cwd', titles: ['two'] }));
+  const third = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  assert.equal(third.cwd, '/second/cwd');
+  assert.equal(sessionMetadataCacheStats().misses, 2, 'a changed journal must be re-read');
+});
+
+// ---------------------------------------------------------------------------------------------
+// PR-T7: resolveCanonicalWorkspace — live git worktree + deleted worktree path fallback
+// ---------------------------------------------------------------------------------------------
+
+test('PR-T7: resolveCanonicalWorkspace folds a live git worktree back into its main workspace', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workspace-live-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // Build the REAL git layout: <root>/.git/worktrees/<name>/commondir -> ../..
+  const gitBase = join(root, '.git');
+  const worktreeGitdir = join(gitBase, 'worktrees', 'tw1');
+  await mkdir(worktreeGitdir, { recursive: true });
+  await writeFile(join(worktreeGitdir, 'commondir'), '../..\n');
+  await writeFile(join(worktreeGitdir, 'gitdir'), `${worktreeGitdir}\n`);
+  // The linked worktree is a separate directory whose `.git` is a FILE pointing at the gitdir.
+  const worktreeDir = join(root, 'linked-worktree');
+  await mkdir(worktreeDir, { recursive: true });
+  await writeFile(join(worktreeDir, '.git'), `gitdir: ${worktreeGitdir}\n`);
+
+  resetCanonicalWorkspaceCache();
+  const ws = resolveCanonicalWorkspace(join(worktreeDir, 'sub/dir'));
+  assert.equal(ws.isWorktree, true, 'a live linked worktree is a worktree');
+  assert.equal(ws.workspacePath, root);
+  assert.equal(ws.workspaceLabel, root.split('/').filter(Boolean).pop());
+});
+
+test('PR-T7: resolveCanonicalWorkspace strips deleted historical worktree paths to the project root', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workspace-deleted-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  resetCanonicalWorkspaceCache();
+  const labels = ['.1agents/worktrees/telemetry-pr-t6', '.1agents/runtime/worktrees/pr-x', '.agents/worktrees/a', '.claude/worktrees/b', '.worktrees/c'];
+  for (const suffix of labels) {
+    const path = join(root, suffix, 'some/deep/file.md');
+    const ws = resolveCanonicalWorkspace(path);
+    assert.equal(ws.isWorktree, true, `${suffix} is a worktree`);
+    assert.equal(ws.workspacePath, root, `${suffix} folds back to the project root`);
+  }
+  // A plain project path is its own workspace, and not a worktree.
+  const plain = resolveCanonicalWorkspace(join(root, 'packages', 'service'));
+  assert.equal(plain.isWorktree, false);
+  assert.equal(plain.workspacePath, join(root, 'packages', 'service'));
+});
+
+test('PR-T7: resolveCanonicalWorkspace normalizes trailing separators', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workspace-slash-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  resetCanonicalWorkspaceCache();
+  // realpath normalizes macOS' `/var` symlink to `/private/var`; the assertion must match the canonical form.
+  const canonical = realpathSync(root);
+  const ws = resolveCanonicalWorkspace(`${root}///`);
+  assert.equal(ws.workspacePath, canonical);
+  assert.equal(ws.isWorktree, false);
 });

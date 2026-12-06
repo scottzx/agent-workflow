@@ -9,12 +9,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+    DAG_NODE_BADGE_EM,
     DAG_NODE_LABEL_FONT_PX,
     DAG_NODE_LABEL_MAX_EM,
     DAG_NODE_LABEL_WIDTH,
     DAG_NODE_WIDTH,
     DAG_PADDING,
     ROUTER_HEAVY_THRESHOLD,
+    UNASSIGNED_WORKSPACE,
     displayWidthEm,
     buildTraceDagLayout,
     clipText,
@@ -30,6 +32,7 @@ import {
     formatRatio,
     formatTokens,
     formatUsd,
+    groupTracesByWorkspace,
     primaryCoordinatorSession,
     routerRatioLabel,
     routerSplit,
@@ -37,11 +40,16 @@ import {
     sessionSplit,
     shapeCounts,
     shapeLabel,
+    shortTraceId,
     spectrumEntryKind,
     timelineView,
     timingSegmentLabel,
     timingSegments,
     timingShares,
+    traceDisplayTitle,
+    traceShortTitle,
+    traceWorkspaceFilterOptions,
+    traceWorkspaceLabel,
 } from '../workbench-ui/src/telemetry-model.js';
 import { hashForModule, moduleFromHash, modules } from '../workbench-ui/src/routing.js';
 import type {
@@ -816,4 +824,115 @@ test('PR-T5 M1: un-anchored dispatches are surfaced, never dropped, and keep the
     assert.deepEqual(timelineView(undefined, { loading: true }).unmatchedJobs, []);
     assert.deepEqual(timelineView({ available: false, turns: [],
         summary: { totalTurns: 0, localOnlyTurns: 0, a2aTurns: 0, totalTokens: 0 } }).unmatchedJobs, []);
+});
+
+// ---------------------------------------------------------------------------------------------
+// PR-T7: workspace grouping / filtering, readable titles, DAG badge width, spanning message arc
+// ---------------------------------------------------------------------------------------------
+
+test('PR-T7: traces group by workspace and fold merged worktrees into the same group', () => {
+    const traces = [
+        summary('trace-a', { workspaceLabel: '1acp', workspacePath: '/Users/x/1acp', endedAt: '2026-12-05T03:00:00.000Z' }),
+        // A merged worktree trace resolves to the SAME workspace as its main repo: it must join that group.
+        summary('trace-b', { workspaceLabel: '1acp', workspacePath: '/Users/x/1acp', endedAt: '2026-12-05T02:00:00.000Z' }),
+        summary('trace-c', { workspaceLabel: 'offical-website', workspacePath: '/Users/x/offical-website', endedAt: '2026-12-05T01:00:00.000Z' }),
+        summary('trace-d', {}, ), // no workspace → 未归属
+    ];
+    const groups = groupTracesByWorkspace(traces);
+    assert.equal(groups.length, 3, 'two 1acp + one offical-website + one 未归属 = three distinct groups');
+    // Groups sort by the most recent trace inside them (newest first).
+    assert.equal(groups[0]!.label, '1acp');
+    assert.deepEqual(groups[0]!.traces.map(item => item.traceId).sort(), ['trace-a', 'trace-b']);
+    const unassigned = groups.find(group => group.label === UNASSIGNED_WORKSPACE)!;
+    assert.deepEqual(unassigned.traces.map(item => item.traceId), ['trace-d']);
+    assert.equal(traceWorkspaceLabel(summary('x')), UNASSIGNED_WORKSPACE);
+});
+
+test('PR-T7: workspace filter capsules count traces and filter the list', () => {
+    const traces = [
+        summary('a', { workspaceLabel: '1acp' }),
+        summary('b', { workspaceLabel: '1acp' }),
+        summary('c', { workspaceLabel: 'offical-website' }),
+        summary('d', {}),
+    ];
+    const options = traceWorkspaceFilterOptions(traces);
+    const oneacp = options.find(option => option.label === '1acp');
+    assert.ok(oneacp && oneacp.count === 2);
+    assert.equal(options.find(option => option.label === UNASSIGNED_WORKSPACE)!.count, 1);
+    // Selecting a workspace shows only that workspace's traces.
+    assert.deepEqual(filterTraces(traces, { workspace: '1acp' }).map(item => item.traceId), ['a', 'b']);
+    assert.deepEqual(filterTraces(traces, { workspace: UNASSIGNED_WORKSPACE }).map(item => item.traceId), ['d']);
+});
+
+test('PR-T7: search matches title, workspace label and coordinator session title', () => {
+    const traces = [
+        summary('trace-1', { title: '网站改版', workspaceLabel: 'offical-website' }),
+        summary('trace-2', { title: '重构数据层', workspaceLabel: '1acp', coordinatorSessionTitle: '主管-重构' }),
+        summary('trace-3', { workspaceLabel: '1acp' }),
+    ];
+    assert.deepEqual(filterTraces(traces, { query: '网站' }).map(item => item.traceId), ['trace-1']);
+    assert.deepEqual(filterTraces(traces, { query: 'offical-website' }).map(item => item.traceId), ['trace-1']);
+    assert.deepEqual(filterTraces(traces, { query: '重构' }).map(item => item.traceId), ['trace-2']);
+    assert.deepEqual(filterTraces(traces, { query: 'trace-3' }).map(item => item.traceId), ['trace-3']);
+});
+
+test('PR-T7: readable titles fall back from title → coordinatorSessionTitle → traceId', () => {
+    assert.equal(traceDisplayTitle(summary('t1', { title: 'T' })), 'T');
+    assert.equal(traceDisplayTitle(summary('t2', { coordinatorSessionTitle: '协' })), '协');
+    assert.equal(traceDisplayTitle(summary('t3')), 't3');
+    assert.equal(traceShortTitle(summary('trace-very-long-id-here')), shortTraceId('trace-very-long-id-here'));
+});
+
+test('PR-T7: DAG coordinator/peer boxes prefer a readable session title and reserve badge width', () => {
+    // Two dangling roots from one origin → a synthetic coordinator ("总管 PM") box is drawn.
+    const longTitle = '一个非常非常非常非常非常非常非常非常非常非常非常非常非常非常长的中文标题';
+    const layout = buildTraceDagLayout(
+        trace(
+            [dagNode('root-1', { originSessionId: 'pm' }), dagNode('root-2', { originSessionId: 'pm' })],
+            [dagEdge('m', 'cross_session_msg', 'root-1', undefined, { toSessionId: 'peer' })],
+        ),
+        { sessionTitles: { pm: longTitle, peer: '协作者标题' }, workspaceLabel: '1acp' },
+    );
+    const coordinator = layout.nodes.find(node => node.nodeKind === 'coordinator');
+    assert.ok(coordinator, 'a coordinator root exists for two dangling roots');
+    // The badge occupies DAG_NODE_BADGE_EM; the label must not spill into it.
+    assert.ok(displayWidthEm(coordinator!.label) <= DAG_NODE_LABEL_MAX_EM - DAG_NODE_BADGE_EM,
+        `the label ${coordinator!.label} must fit beside the PM badge`);
+    const peer = layout.nodes.find(node => node.nodeKind === 'peer_session');
+    assert.ok(peer, 'a collaborator box exists for the message peer');
+    assert.ok(displayWidthEm(peer!.label) <= DAG_NODE_LABEL_MAX_EM - DAG_NODE_BADGE_EM,
+        `the peer label ${peer!.label} must fit beside the MSG badge`);
+    // Without a session title the coordinator falls back to `${workspaceLabel} PM`, then the short id.
+    const fallback = buildTraceDagLayout(
+        trace([dagNode('x-1', { originSessionId: 'pm2' }), dagNode('x-2', { originSessionId: 'pm2' })],
+            [dagEdge('m2', 'cross_session_msg', 'x-1', undefined, { toSessionId: 'peer2' })]),
+        { workspaceLabel: '1acp' },
+    );
+    const fb = fallback.nodes.find(node => node.nodeKind === 'coordinator');
+    assert.equal(fb!.label, '1acp PM');
+});
+
+test('PR-T7: a cross-session message spanning columns arches over the intermediate column', () => {
+    // root(0) → a(1) → b(2); a message from root to b skips column 1.
+    const layout = buildTraceDagLayout(trace(
+        [dagNode('root'), dagNode('a'), dagNode('b')],
+        [dagEdge('d1', 'decompose', 'root', 'a'),
+         dagEdge('d2', 'decompose', 'a', 'b'),
+         dagEdge('msg', 'cross_session_msg', 'root', 'b')],
+    ));
+    const byId = new Map(layout.nodes.map(node => [node.jobId, node]));
+    assert.equal(byId.get('root')!.layer + 2, byId.get('b')!.layer, 'the message spans more than one column');
+    const message = layout.edges.find(edge => edge.edgeId === 'msg');
+    assert.ok(message, 'the spanning message edge is drawn');
+    // Parse `M x0 y0 C x1 y1, x2 y2, x3 y3`: the cubic control points (x1,y1),(x2,y2) must sit ABOVE
+    // the start y0 (= the box's top center y), i.e. a top arch, not a straight line through the gaps.
+    const numbers = message!.path.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? [];
+    assert.ok(numbers.length >= 8, `expected 8+ numbers in the path, got ${message!.path}`);
+    const [startY] = [numbers[1]!];
+    const controlYs = [numbers[3]!, numbers[5]!];
+    const endY = numbers[7]!;
+    for (const controlY of controlYs) {
+        assert.ok(controlY < startY, `control y ${controlY} must be above the start ${startY} (top arch)`);
+    }
+    assert.equal(endY, startY, 'the arc returns to the same vertical level as both box tops');
 });

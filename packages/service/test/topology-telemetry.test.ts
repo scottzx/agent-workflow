@@ -24,8 +24,9 @@ import { applyGatewaySqliteSchema, getMeta, SQLITE_SCHEMA_VERSION } from '../src
 import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 import { JobLedger, type LedgerAttempt, type LedgerJob } from '../src/execution/ledger.js';
 import {
-  computeAttemptDurations, causedByInputSchema, makeEdgeId, projectTraceTopology, RoutingReturnTracker,
-  sanitizeTopologyEdge, TelemetryEdgeStore, type TopologyEdge,
+  aggregateSessionSpectrum, computeAttemptDurations, causedByInputSchema, makeEdgeId, projectTraceTopology, RoutingReturnTracker,
+  sanitizeTopologyEdge, summarizeSessionSpectrum, summarizeTraceTopology, TelemetryEdgeStore, type TopologyEdge,
+  type SessionSpectrumInput, type TraceTopologyProjection,
 } from '../src/execution/topology-telemetry.js';
 import { testCapacity } from './capacity-fixture.js';
 
@@ -1363,4 +1364,75 @@ test('PR-T4 M1: caseId + replacesJobRef keeps the Case trace, and an unresolvabl
     'an unresolvable ref never fabricates an edge');
   await until(() => f.backend.runs.length, count => count >= 2);
   f.backend.runs[1]!.finish({ outcome: 'completed', text: 'round two done' });
+});
+
+// ---------------------------------------------------------------------------------------------
+// PR-T7: workspace-grouping & title enrichment on the projection / summary / spectrum
+// ---------------------------------------------------------------------------------------------
+
+test('PR-T7: summarizeTraceTopology forwards the display-enrichment fields verbatim', () => {
+  const { ledger, state } = ledgerFixture();
+  const prepared = ledger.prepare({ originSessionId: 'origin', targetSnapshot: { targetId: 'target' }, input: { prompt: 'x' }, title: 'root title' });
+  state.value = ledger.snapshot();
+  const projection = projectTraceTopology({
+    traceId: prepared.job.traceId ?? prepared.job.jobId,
+    jobs: [prepared.job], attempts: [], edges: [],
+  });
+  // The gateway mounts the PR-T7 fields onto the projection; the summary must carry them unchanged.
+  const enriched: TraceTopologyProjection = {
+    ...projection,
+    title: 'Case title',
+    workspacePath: '/repo',
+    workspaceLabel: 'repo',
+    mergedWorktreeCount: 2,
+    coordinatorSessionId: 'session-1',
+    coordinatorSessionTitle: '主管会话',
+    sessionTitles: { 'session-1': '主管会话', 'peer-2': '协作者' },
+  };
+  const summary = summarizeTraceTopology(enriched);
+  assert.equal(summary.title, 'Case title');
+  assert.equal(summary.workspacePath, '/repo');
+  assert.equal(summary.workspaceLabel, 'repo');
+  assert.equal(summary.mergedWorktreeCount, 2);
+  assert.equal(summary.coordinatorSessionId, 'session-1');
+  assert.equal(summary.coordinatorSessionTitle, '主管会话');
+  assert.deepEqual(summary.sessionTitles, { 'session-1': '主管会话', 'peer-2': '协作者' });
+
+  // Without enrichment the summary simply omits the optional fields.
+  const plain = summarizeTraceTopology(projection);
+  assert.equal(plain.title, undefined);
+  assert.equal(plain.workspaceLabel, undefined);
+});
+
+test('PR-T7: aggregateSessionSpectrum seeds the row title/workspace from the session profile', () => {
+  const { ledger, state } = ledgerFixture();
+  const prepared = ledger.prepare({ originSessionId: 'origin', targetSnapshot: { targetId: 'target' }, input: { prompt: 'x' } });
+  state.value = ledger.snapshot();
+  const base = projectTraceTopology({ traceId: prepared.job.traceId ?? prepared.job.jobId, jobs: [prepared.job], attempts: [], edges: [] });
+  const projection: TraceTopologyProjection = {
+    ...base,
+    workspacePath: '/repo', workspaceLabel: 'repo', coordinatorSessionId: 'origin', coordinatorSessionTitle: '协调者',
+    sessionProfiles: base.sessionProfiles.map(profile => ({ ...profile, sessionTitle: '协调者', workspacePath: '/repo', workspaceLabel: 'repo' })),
+  };
+  const spectrum = aggregateSessionSpectrum([{ traceId: projection.traceId, summary: summarizeTraceTopology(projection), sessionProfiles: projection.sessionProfiles }]);
+  const row = spectrum.sessions.find(entry => entry.sessionId === 'origin');
+  assert.ok(row, 'the aggregated spectrum contains the origin session');
+  assert.equal(row!.sessionTitle, '协调者');
+  assert.equal(row!.workspaceLabel, 'repo');
+  assert.equal(row!.workspacePath, '/repo');
+});
+
+test('PR-T7: projectTraceTopology derives workspace fields from the job working directory', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  await gateway.invoke('session_bind', { originSessionId: 'router', host: 'dsh', sessionId: 'router-session' });
+  // The job input carries a cwd that is NOT a worktree; the enrichment resolves it as its own workspace.
+  const submitted = await gateway.invoke('execution_submit', submitOf('router', { title: 'has cwd' })) as any;
+  assert.equal(submitted.error, undefined, submitted.error);
+  const projection = gateway.projectTraceTopology(submitted.jobId);
+  assert.equal(projection.title, 'has cwd', 'the root job title is used when there is no Case');
+  assert.equal(projection.workspaceLabel, 'project', 'the cwd basename becomes the workspace label');
+  assert.equal(projection.workspacePath, '/synthetic/project');
+  assert.equal(typeof projection.coordinatorSessionId, 'string', 'a coordinator session is always chosen deterministically');
+  assert.equal(projection.mergedWorktreeCount, undefined, 'a non-worktree cwd contributes no merged count');
 });

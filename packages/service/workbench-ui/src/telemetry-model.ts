@@ -186,20 +186,116 @@ export function formatCostSpeedup(value: number | undefined): string {
  */
 export interface TraceFilter {
     shape?: AcpTraceShape | 'all';
-    /** Matches the traceId, or any job id the caller already knows belongs to it. */
+    /** Matches the trace title, workspace label, coordinator session title or the traceId. */
     query?: string;
     /** Only traces with an open round. */
     openOnly?: boolean;
+    /** Group to show; `UNASSIGNED_WORKSPACE` selects traces with no resolved workspace. */
+    workspace?: string;
+}
+
+/** Group label for traces whose workspace could not be resolved. */
+export const UNASSIGNED_WORKSPACE = '未归属';
+
+/** The display label a trace belongs to: its resolved workspace, or {@link UNASSIGNED_WORKSPACE}. */
+export function traceWorkspaceLabel(trace: Pick<AcpTraceSummary, 'workspaceLabel' | 'workspacePath'>): string {
+    if (trace.workspaceLabel && trace.workspaceLabel.trim().length > 0) return trace.workspaceLabel;
+    return UNASSIGNED_WORKSPACE;
+}
+
+/** A short, readable form of a full `traceId` (used only as a secondary label / fallback title). */
+export function shortTraceId(traceId: string): string {
+    const bare = traceId.startsWith('trace-') ? traceId.slice('trace-'.length) : traceId;
+    return bare.length > 10 ? `${bare.slice(0, 8)}…` : bare;
+}
+
+/** The main display title of a trace: its title, else the coordinator session title, else the traceId. */
+export function traceDisplayTitle(trace: Pick<AcpTraceSummary, 'traceId' | 'title' | 'coordinatorSessionTitle'>): string {
+    return trace.title ?? trace.coordinatorSessionTitle ?? trace.traceId;
+}
+
+/** Like {@link traceDisplayTitle} but the final fallback is a SHORT traceId (for compact cards). */
+export function traceShortTitle(trace: Pick<AcpTraceSummary, 'traceId' | 'title' | 'coordinatorSessionTitle'>): string {
+    return trace.title ?? trace.coordinatorSessionTitle ?? shortTraceId(trace.traceId);
+}
+
+function includesToken(haystack: string | undefined, needle: string): boolean {
+    return typeof haystack === 'string' && haystack.length > 0 && haystack.toLowerCase().includes(needle);
 }
 
 export function filterTraces(traces: readonly AcpTraceSummary[], filter: TraceFilter): AcpTraceSummary[] {
     const needle = (filter.query ?? '').trim().toLowerCase();
+    const workspaceFilter = filter.workspace;
     return traces.filter(trace => {
         if (filter.shape && filter.shape !== 'all' && trace.shape !== filter.shape) return false;
         if (filter.openOnly && trace.openAttempts === 0) return false;
+        if (workspaceFilter !== undefined && workspaceFilter !== '' && traceWorkspaceLabel(trace) !== workspaceFilter) return false;
         if (!needle) return true;
-        return trace.traceId.toLowerCase().includes(needle);
+        return includesToken(trace.traceId, needle)
+            || includesToken(trace.title, needle)
+            || includesToken(trace.workspaceLabel, needle)
+            || includesToken(trace.coordinatorSessionTitle, needle);
     });
+}
+
+/** A group of traces that share one workspace label, for the grouped "全部工作空间" list. */
+export interface WorkspaceGroup {
+    /** The workspace label (`workspaceLabel`, or {@link UNASSIGNED_WORKSPACE}). */
+    label: string;
+    /** The full workspace path, when any trace in the group resolved one. */
+    workspacePath?: string;
+    traces: AcpTraceSummary[];
+}
+
+function traceActivityMs(trace: AcpTraceSummary): number {
+    for (const value of [trace.endedAt, trace.lastEdgeAt, trace.startedAt]) {
+        const parsed = value === undefined ? Number.NaN : Date.parse(value);
+        if (Number.isFinite(parsed)) return parsed;
+    }
+    return Number.NEGATIVE_INFINITY;
+}
+
+function compareTraceDesc(a: AcpTraceSummary, b: AcpTraceSummary): number {
+    const byActivity = traceActivityMs(b) - traceActivityMs(a);
+    return byActivity || (a.traceId < b.traceId ? -1 : a.traceId > b.traceId ? 1 : 0);
+}
+
+/**
+ * Group traces by workspace, newest activity first. Groups sort by the most recent trace inside them, so
+ * the workspace filter capsules read "most recently active first"; within a group traces stay in recency
+ * order too. Workspaces are keyed by label; the group carries the full path of any member.
+ */
+export function groupTracesByWorkspace(traces: readonly AcpTraceSummary[]): WorkspaceGroup[] {
+    const byId: Record<string, AcpTraceSummary[]> = {};
+    for (const trace of traces) {
+        const label = traceWorkspaceLabel(trace);
+        if (!byId[label]) byId[label] = [];
+        byId[label]!.push(trace);
+    }
+    const groups: WorkspaceGroup[] = Object.keys(byId).map(label => ({
+        label,
+        workspacePath: byId[label]!.find(t => t.workspacePath)?.workspacePath,
+        traces: byId[label]!.sort(compareTraceDesc),
+    }));
+    // Newest member first.
+    groups.sort((a, b) => traceActivityMs(b.traces[0]!) - traceActivityMs(a.traces[0]!)
+        || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+    return groups;
+}
+
+/**
+ * The ordered list of workspace "capsules" for the filter bar: each distinct workspace (newest active
+ * first), carrying its label and its trace count. The caller prepends the "全部工作空间" option.
+ */
+export function traceWorkspaceFilterOptions(traces: readonly AcpTraceSummary[]): Array<{ label: string; count: number }> {
+    const counts = new Map<string, number>();
+    for (const trace of traces) {
+        const label = traceWorkspaceLabel(trace);
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+        .map(([label, count]) => ({ label, count }))
+        .sort((a, b) => (b.count - a.count) || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
 }
 
 /** Counts per shape, for the filter bar. Every known shape is present so the bar never jumps. */
@@ -393,6 +489,12 @@ export const DAG_NODE_LABEL_WIDTH = DAG_NODE_WIDTH - 20;
 export const DAG_NODE_LABEL_FONT_PX = 12;
 /** Same, expressed in em: the budget a label may occupy at `DAG_NODE_LABEL_FONT_PX`. */
 export const DAG_NODE_LABEL_MAX_EM = DAG_NODE_LABEL_WIDTH / DAG_NODE_LABEL_FONT_PX;
+/**
+ * Reserved horizontal room (in em of the label font) that a node's RIGHT-side caption badge (`PM` /
+ * `MSG`) occupies. A node that renders such a badge must shrink its label budget by this much, or the
+ * label's ellipsis would run under the pill. Conservative: over-reserving only shortens the label.
+ */
+export const DAG_NODE_BADGE_EM = 4;
 /** Extra room above the first row for self-loop arcs, which are drawn outside their box. */
 const DAG_LOOP_LIFT = 22;
 const DAG_BAND_PAD = 9;
@@ -522,12 +624,15 @@ export function displayWidthEm(text: string): number {
  * and into the next column. Clipping on ESTIMATED WIDTH instead keeps every script inside the box, and
  * the ellipsis is charged for too, so the result never overflows even by the ellipsis' own width.
  */
-function dagLabel(title: string | undefined, jobId: string): string {
+function dagLabel(title: string | undefined, jobId: string, reservedEm = 0): string {
     const source = (title ?? '').trim() || jobId;
-    if (displayWidthEm(source) <= DAG_NODE_LABEL_MAX_EM) return source;
+    // Nodes that carry a RIGHT-side badge (`PM` / `MSG`) reserve {@link DAG_NODE_BADGE_EM} so the
+    // ellipsis never runs under the pill (PR-T7 visual fix).
+    const maxEm = Math.max(0, DAG_NODE_LABEL_MAX_EM - reservedEm);
+    if (displayWidthEm(source) <= maxEm) return source;
     const ellipsis = '…';
     // Reserve the ellipsis' own advance; a label that is exactly the budget plus "…" still overflows.
-    const budget = DAG_NODE_LABEL_MAX_EM - displayWidthEm(ellipsis);
+    const budget = maxEm - displayWidthEm(ellipsis);
     let kept = '';
     let width = 0;
     for (const character of source) {
@@ -642,7 +747,13 @@ function dagCoordinatorSession(
  */
 export function buildTraceDagLayout(
     trace: Pick<AcpTraceTopology, 'nodes' | 'edges' | 'concurrencyGroups'>,
-    options: { language?: string } = {},
+    options: {
+        language?: string;
+        /** Readable titles keyed by sessionId (PR-T7): used for coordinator/peer boxes and edge tooltips. */
+        sessionTitles?: Record<string, string>;
+        /** The trace's resolved workspace label, for the `${label} PM` fallback title (PR-T7). */
+        workspaceLabel?: string;
+    } = {},
 ): TraceDagLayout {
     const jobIds = trace.nodes.map(node => node.jobId);
     const known = new Set(jobIds);
@@ -725,11 +836,16 @@ export function buildTraceDagLayout(
             if (jobId === coordinatorId) {
                 // The synthetic root is not a ledger job: it has no attempts, no status and no group.
                 // Its label is the short session id, its subtitle the role, and it never claims work.
+                // PR-T7: prefer a readable title from `sessionTitles`; fall back to `${workspace} PM`,
+                // then to the short session id. The badge reserves horizontal space beside the label.
+                const coordinatorSessionIdSafe = coordinatorSessionId!;
+                const coordinatorTitle = options.sessionTitles?.[coordinatorSessionIdSafe]
+                    ?? (options.workspaceLabel ? `${options.workspaceLabel} PM` : undefined);
                 position.set(jobId, {
                     jobId,
                     nodeKind: 'coordinator',
-                    sessionId: coordinatorSessionId!,
-                    label: coordinatorLabel(coordinatorSessionId!),
+                    sessionId: coordinatorSessionIdSafe,
+                    label: dagLabel(coordinatorTitle, coordinatorLabel(coordinatorSessionIdSafe), DAG_NODE_BADGE_EM),
                     subtitle: coordinatorRoleLabel(options.language ?? 'zh-CN'),
                     layer,
                     row,
@@ -773,7 +889,8 @@ export function buildTraceDagLayout(
                 jobId: peerSessionNodeId(sessionId),
                 nodeKind: 'peer_session',
                 sessionId,
-                label: dagLabel(sessionId, sessionId),
+                // PR-T7: prefer a readable collaborator title; fall back to the short session id.
+                label: dagLabel(options.sessionTitles?.[sessionId], coordinatorLabel(sessionId), DAG_NODE_BADGE_EM),
                 subtitle: peerSessionRoleLabel(options.language ?? 'zh-CN'),
                 layer: peerLayer,
                 row,
@@ -846,6 +963,16 @@ export function buildTraceDagLayout(
             const cx = from.x + from.width / 2, top = from.y;
             path = `M ${cx - 26} ${top} C ${cx - 26} ${top - 34}, ${cx + 26} ${top - 34}, ${cx + 26} ${top}`;
             labelX = cx; labelY = top - 36;
+        } else if (edge.kind === 'cross_session_msg' && Math.abs(to.layer - from.layer) > 1) {
+            // PR-T7: a message that skips an intermediate column must not be drawn as a straight line
+            // through (and visually behind) the task boxes it passes. Arch it OVER the top edges of both
+            // boxes instead — the mirror image of the bottom `return_to_router` arc — and put its
+            // latency label ABOVE the apex so the curve never runs through the glyphs.
+            const x1 = from.x + from.width / 2, y1 = from.y;
+            const x2 = to.x + to.width / 2, y2 = to.y;
+            const lift = Math.min(52, 26 + Math.abs(to.layer - from.layer) * 6);
+            path = `M ${x1} ${y1} C ${x1} ${y1 - lift}, ${x2} ${y2 - lift}, ${x2} ${y2}`;
+            labelX = (x1 + x2) / 2; labelY = Math.min(y1, y2) - lift * 0.7 - 10;
         } else if (backward) {
             // A return/reroute points left: curve below both rows instead of crossing the boxes. Each
             // backward hop gets its own lane, so two of them never draw the same curve or stack their

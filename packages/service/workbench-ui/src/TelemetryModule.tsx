@@ -19,6 +19,7 @@ import {
     formatRatio,
     formatTokens,
     formatUsd,
+    groupTracesByWorkspace,
     routerRatioLabel,
     routerSplit,
     routerTone,
@@ -26,11 +27,17 @@ import {
     sessionSplit,
     shapeCounts,
     shapeLabel,
+    shortTraceId,
     spectrumEntryKind,
     timelineView,
     timingSegmentLabel,
     timingSegments,
     timingShares,
+    traceDisplayTitle,
+    traceShortTitle,
+    traceWorkspaceFilterOptions,
+    traceWorkspaceLabel,
+    UNASSIGNED_WORKSPACE,
 } from './telemetry-model';
 import type {
     AcpSessionRoleProfile,
@@ -111,16 +118,18 @@ function RouterSplitBar({ profile }: { profile: Pick<AcpSessionRoleProfile, 'exe
 }
 
 function TraceRow({ trace, selected, onOpen }: { trace: AcpTraceSummary; selected: boolean; onOpen: () => void }) {
+    const title = traceShortTitle(trace);
+    const workspace = traceWorkspaceLabel(trace);
+    const tooltip = `${trace.traceId}${trace.title ? `\n${trace.title}` : ''}${trace.workspacePath ? `\n${trace.workspacePath}` : ''}`;
     return (
         <button type="button" class={`acp-telemetry-trace${selected ? ' is-selected' : ''}`} onClick={onOpen}>
-            <span class="acp-telemetry-trace-head">
-                <strong title={trace.traceId}>{trace.traceId.length > 28 ? `${trace.traceId.slice(0, 26)}…` : trace.traceId}</strong>
+            <span class="acp-telemetry-trace-head" title={tooltip}>
+                <strong class="acp-telemetry-trace-title">{title}</strong>
+                <span class="acp-telemetry-workspace-tag">{workspace}</span>
                 <span class={`acp-telemetry-shape is-${trace.shape}`}>{shapeLabel(trace.shape, language)}</span>
                 {trace.openAttempts > 0 && <span class="acp-telemetry-open">{text(`${trace.openAttempts} 轮进行中`, `${trace.openAttempts} open`)}</span>}
             </span>
-            <span class="acp-telemetry-trace-meta acp-nums">
-                {date(trace.startedAt)} → {date(trace.endedAt)}
-            </span>
+            <span class="acp-telemetry-trace-meta acp-nums">{date(trace.startedAt)} → {date(trace.endedAt)}</span>
             <span class="acp-telemetry-trace-facts acp-nums">
                 <span>{text('任务', 'Jobs')} {trace.jobs}</span>
                 <span>{text('轮次', 'Rounds')} {trace.attempts}</span>
@@ -135,6 +144,7 @@ function TraceRow({ trace, selected, onOpen }: { trace: AcpTraceSummary; selecte
                 <span>{text('token', 'Tokens')} {formatTokens(trace.totalTokens)}</span>
                 <span>{text('成本', 'Cost')} {formatUsd(trace.totalCostUsd)}</span>
             </span>
+            <span class="acp-telemetry-trace-id acp-nums" title={trace.traceId}>{shortTraceId(trace.traceId)}</span>
         </button>
     );
 }
@@ -217,7 +227,7 @@ function EdgeList({ edges }: { edges: AcpTraceTopology['edges'] }) {
  * Three states are distinguished on purpose (loading / unavailable / list): collapsing "unavailable"
  * into "no turns" would state that a session did nothing, which is a different and false claim.
  */
-function SessionTimelinePanel({ sessionId, onOpenTrace }: { sessionId: string | undefined; onOpenTrace: (traceId: string) => void }) {
+function SessionTimelinePanel({ sessionId, sessionTitle, onOpenTrace }: { sessionId: string | undefined; sessionTitle?: string; onOpenTrace: (traceId: string) => void }) {
     const [timeline, setTimeline] = useState<AcpSessionTimeline | null>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
@@ -247,7 +257,9 @@ function SessionTimelinePanel({ sessionId, onOpenTrace }: { sessionId: string | 
         <section class="acp-telemetry-timeline" id="acp-telemetry-timeline">
             <h4>{text('主管会话轮次时间线', 'Coordinator session timeline')}</h4>
             {sessionId ? (
-                <p class="acp-muted acp-timeline-session" title={sessionId}>{text('会话', 'Session')} <code>{sessionId}</code></p>
+                <p class="acp-muted acp-timeline-session" title={sessionId}>
+                    {sessionTitle ? <strong>{sessionTitle}</strong> : text('会话', 'Session')} <code>{shortTraceId(sessionId)}</code>
+                </p>
             ) : (
                 <p class="acp-muted">{text('这条因果链没有可定位的主协调会话。', 'This trace names no coordinating session.')}</p>
             )}
@@ -326,25 +338,33 @@ function TraceSessions({ profiles }: { profiles: AcpSessionRoleProfile[] }) {
     if (profiles.length === 0) return <p class="acp-muted">{text('这条因果链没有会话。', 'This trace has no session.')}</p>;
     return (
         <ul class="acp-telemetry-sessions">
-            {profiles.map(profile => (
-                <li key={profile.sessionId} class={`acp-telemetry-session is-${routerTone(profile.routerRatio)}`}>
-                    <header>
-                        <strong title={profile.sessionId}>{profile.sessionId}</strong>
-                        <span class={`acp-telemetry-ratio is-${routerTone(profile.routerRatio)}`} title={routerRatioLabel(profile.routerRatio, language)}>
-                            {text('路由占比', 'Router share')} {formatRatio(profile.routerRatio)}
-                        </span>
-                    </header>
-                    <RouterSplitBar profile={profile} />
-                    <dl class="acp-telemetry-node-facts">
-                        <Metric label={text('自干轮次', 'Own rounds')} value={String(profile.executedAttempts)} />
-                        <Metric label={text('自干耗时', 'Own time')} value={formatMs(profile.executedMs, language)} />
-                        <Metric label={text('自干 token', 'Own tokens')} value={formatTokens(profile.executedTokens)} />
-                        <Metric label={text('自干成本', 'Own cost')} value={formatUsd(profile.executedCostUsd)} />
-                        <Metric label={text('路由次数', 'Routed hops')} value={String(profile.routedOutCount)} />
-                        <Metric label={text('路由成本', 'Routed cost')} value={formatUsd(profile.delegatedCostUsd)} />
-                    </dl>
-                </li>
-            ))}
+            {profiles.map(profile => {
+                const sessionTitle = (profile.sessionTitle ?? '').trim();
+                const workspace = profile.workspaceLabel;
+                return (
+                    <li key={profile.sessionId} class={`acp-telemetry-session is-${routerTone(profile.routerRatio)}`}>
+                        <header>
+                            <strong title={sessionTitle ? `${sessionTitle}\n${profile.sessionId}` : profile.sessionId}>
+                                {sessionTitle || shortTraceId(profile.sessionId)}
+                                <small class="acp-muted acp-nums" title={profile.sessionId}>{profile.sessionId}</small>
+                            </strong>
+                            {workspace && <span class="acp-telemetry-workspace-tag" title={profile.workspacePath ?? workspace}>{workspace}</span>}
+                            <span class={`acp-telemetry-ratio is-${routerTone(profile.routerRatio)}`} title={routerRatioLabel(profile.routerRatio, language)}>
+                                {text('路由占比', 'Router share')} {formatRatio(profile.routerRatio)}
+                            </span>
+                        </header>
+                        <RouterSplitBar profile={profile} />
+                        <dl class="acp-telemetry-node-facts">
+                            <Metric label={text('自干轮次', 'Own rounds')} value={String(profile.executedAttempts)} />
+                            <Metric label={text('自干耗时', 'Own time')} value={formatMs(profile.executedMs, language)} />
+                            <Metric label={text('自干 token', 'Own tokens')} value={formatTokens(profile.executedTokens)} />
+                            <Metric label={text('自干成本', 'Own cost')} value={formatUsd(profile.executedCostUsd)} />
+                            <Metric label={text('路由次数', 'Routed hops')} value={String(profile.routedOutCount)} />
+                            <Metric label={text('路由成本', 'Routed cost')} value={formatUsd(profile.delegatedCostUsd)} />
+                        </dl>
+                    </li>
+                );
+            })}
         </ul>
     );
 }
@@ -370,7 +390,11 @@ function TraceDag({ topology, selected, onSelect, onSelectSession }: {
      */
     onSelectSession: (sessionId: string) => void;
 }) {
-    const layout = useMemo(() => buildTraceDagLayout(topology, { language }), [topology]);
+    const layout = useMemo(() => buildTraceDagLayout(topology, {
+        language,
+        sessionTitles: topology.sessionTitles,
+        workspaceLabel: topology.workspaceLabel,
+    }), [topology]);
     if (layout.empty) return <p class="acp-muted">{text('这条因果链没有任务节点。', 'This trace has no job node.')}</p>;
     const hasMessageEdge = layout.edges.some(edge => edge.tone === 'message');
     const hasPeerNode = layout.nodes.some(node => node.nodeKind === 'peer_session');
@@ -437,7 +461,7 @@ function TraceDag({ topology, selected, onSelect, onSelectSession }: {
                                     openNode(node);
                                 }}
                             >
-                                <title>{`${node.label}${node.subtitle ? ` · ${node.subtitle}` : ''} · ${node.jobId}${isSession ? '' : ` · ${node.status}`}`}</title>
+                                <title>{`${node.label}${node.subtitle ? ` · ${node.subtitle}` : ''} · ${node.sessionId ?? node.jobId}${isSession ? '' : ` · ${node.status}`}`}</title>
                                 <rect x={node.x} y={node.y} width={node.width} height={node.height} rx={9} class="acp-telemetry-dag-box" />
                                 {(isCoordinator || isPeer) && (
                                     // The badge is what tells the reader this box is not a task: a task box
@@ -554,8 +578,18 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
             {active && !error && (
                 <>
                     <header class="acp-telemetry-detail-head">
-                        <h3 title={active.traceId}>{active.traceId}</h3>
-                        <span class={`acp-telemetry-shape is-${active.shape}`}>{shapeLabel(active.shape, language)}</span>
+                        <div class="acp-telemetry-detail-title-row">
+                            <h2 class="acp-telemetry-detail-title" title={traceDisplayTitle(active)}>{traceDisplayTitle(active)}</h2>
+                            {active.workspaceLabel !== undefined && active.workspaceLabel !== UNASSIGNED_WORKSPACE && (
+                                <span class="acp-telemetry-workspace-tag" title={active.workspacePath ?? active.workspaceLabel}>
+                                    {active.workspaceLabel}
+                                </span>
+                            )}
+                            <span class={`acp-telemetry-shape is-${active.shape}`}>{shapeLabel(active.shape, language)}</span>
+                        </div>
+                        <div class="acp-telemetry-detail-sub">
+                            <code class="acp-muted acp-nums" title={active.traceId}>{active.traceId}</code>
+                        </div>
                     </header>
                     <TraceDag topology={active} selected={selectedJob} onSelect={jobId => {
                         setSelectedJob(current => current === jobId ? undefined : jobId);
@@ -624,7 +658,11 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                       row). `timelineSession` starts as the derived default and is only overridden by an
                       explicit click, so a new trace never inherits the previous trace's choice.
                     */}
-                    <SessionTimelinePanel sessionId={timelineSession ?? defaultTimelineSession} onOpenTrace={onOpenTrace} />
+                    <SessionTimelinePanel
+                        sessionId={timelineSession ?? defaultTimelineSession}
+                        sessionTitle={active.sessionTitles?.[timelineSession ?? defaultTimelineSession ?? ''] ?? active.coordinatorSessionTitle}
+                        onOpenTrace={onOpenTrace}
+                    />
                 </>
             )}
         </section>
@@ -671,35 +709,47 @@ function SessionSpectrumPanel({ spectrum }: { spectrum: AcpSessionSpectrum }) {
                 <Metric label={text('整体路由占比', 'Overall router share')} value={formatRatio(totals.routerRatio)} hint={routerRatioLabel(totals.routerRatio, language)} />
             </dl>
             <ul class="acp-telemetry-sessions">
-                {spectrum.sessions.map(entry => (
-                    <li key={entry.sessionId} class={`acp-telemetry-session is-${routerTone(entry.routerRatio)}${timelineSession === entry.sessionId ? ' is-selected' : ''}`}>
-                        <header>
-                            <button type="button" class="acp-telemetry-session-select" aria-pressed={timelineSession === entry.sessionId}
-                                onClick={() => openTimeline(entry.sessionId)}>
-                                <strong title={entry.sessionId}>{entry.sessionId}</strong>
-                            </button>
-                            <span class={`acp-telemetry-ratio is-${routerTone(entry.routerRatio)}`} title={routerRatioLabel(entry.routerRatio, language)}>
-                                {text('路由占比', 'Router share')} {formatRatio(entry.routerRatio)}
-                            </span>
-                        </header>
-                        <small class="acp-muted">
-                            {spectrumEntryKind(entry, language)} · {text('出现于', 'In')} {entry.traces} {text('条链', 'traces')}
-                            {entry.lastSeenAt ? ` · ${date(entry.lastSeenAt)}` : ''}
-                        </small>
-                        <RouterSplitBar profile={entry} />
-                        <dl class="acp-telemetry-node-facts">
-                            <Metric label={text('自干轮次', 'Own rounds')} value={String(entry.executedAttempts)} />
-                            <Metric label={text('自干耗时', 'Own time')} value={formatMs(entry.executedMs, language)} />
-                            <Metric label={text('自干 token', 'Own tokens')} value={formatTokens(entry.executedTokens)} />
-                            <Metric label={text('自干成本', 'Own cost')} value={formatUsd(entry.executedCostUsd)} />
-                            <Metric label={text('路由次数', 'Routed hops')} value={String(entry.routedOutCount)} />
-                            <Metric label={text('路由耗时', 'Routed time')} value={formatMs(entry.delegatedMs, language)} />
-                            <Metric label={text('路由成本', 'Routed cost')} value={formatUsd(entry.delegatedCostUsd)} />
-                        </dl>
-                    </li>
-                ))}
+                {spectrum.sessions.map(entry => {
+                    const sessionTitle = (entry.sessionTitle ?? '').trim();
+                    const workspace = entry.workspaceLabel;
+                    return (
+                        <li key={entry.sessionId} class={`acp-telemetry-session is-${routerTone(entry.routerRatio)}${timelineSession === entry.sessionId ? ' is-selected' : ''}`}>
+                            <header>
+                                <button type="button" class="acp-telemetry-session-select" aria-pressed={timelineSession === entry.sessionId}
+                                    onClick={() => openTimeline(entry.sessionId)}>
+                                    <strong title={sessionTitle ? `${sessionTitle}\n${entry.sessionId}` : entry.sessionId}>
+                                        {sessionTitle || shortTraceId(entry.sessionId)}
+                                    </strong>
+                                    <small class="acp-muted acp-nums" title={entry.sessionId}>{entry.sessionId}</small>
+                                </button>
+                                {workspace && <span class="acp-telemetry-workspace-tag" title={entry.workspacePath ?? workspace}>{workspace}</span>}
+                                <span class={`acp-telemetry-ratio is-${routerTone(entry.routerRatio)}`} title={routerRatioLabel(entry.routerRatio, language)}>
+                                    {text('路由占比', 'Router share')} {formatRatio(entry.routerRatio)}
+                                </span>
+                            </header>
+                            <small class="acp-muted">
+                                {spectrumEntryKind(entry, language)} · {text('出现于', 'In')} {entry.traces} {text('条链', 'traces')}
+                                {entry.lastSeenAt ? ` · ${date(entry.lastSeenAt)}` : ''}
+                            </small>
+                            <RouterSplitBar profile={entry} />
+                            <dl class="acp-telemetry-node-facts">
+                                <Metric label={text('自干轮次', 'Own rounds')} value={String(entry.executedAttempts)} />
+                                <Metric label={text('自干耗时', 'Own time')} value={formatMs(entry.executedMs, language)} />
+                                <Metric label={text('自干 token', 'Own tokens')} value={formatTokens(entry.executedTokens)} />
+                                <Metric label={text('自干成本', 'Own cost')} value={formatUsd(entry.executedCostUsd)} />
+                                <Metric label={text('路由次数', 'Routed hops')} value={String(entry.routedOutCount)} />
+                                <Metric label={text('路由耗时', 'Routed time')} value={formatMs(entry.delegatedMs, language)} />
+                                <Metric label={text('路由成本', 'Routed cost')} value={formatUsd(entry.delegatedCostUsd)} />
+                            </dl>
+                        </li>
+                    );
+                })}
             </ul>
-            <SessionTimelinePanel sessionId={timelineSession} onOpenTrace={() => {}} />
+            <SessionTimelinePanel
+                sessionId={timelineSession}
+                sessionTitle={spectrum.sessions.find(entry => entry.sessionId === timelineSession)?.sessionTitle}
+                onOpenTrace={() => {}}
+            />
         </section>
     );
 }
@@ -723,6 +773,8 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
     const [shape, setShape] = useState<AcpTraceShape | 'all'>('all');
     const [query, setQuery] = useState('');
     const [openOnly, setOpenOnly] = useState(false);
+    /** PR-T7: the selected workspace capsule; `undefined` = 全部工作空间 (grouped). */
+    const [workspace, setWorkspace] = useState<string | undefined>(undefined);
     const [tab, setTab] = useState<'topology' | 'spectrum'>('topology');
 
     useEffect(() => {
@@ -748,8 +800,12 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
     // The gateway already returns the traces newest-first (its `compareTraceSummaryRecency`), and
     // `filterTraces` is a stable predicate, so filtering preserves that order. Re-sorting here would be a
     // second implementation of the recency口径 that could silently drift from the backend's.
-    const rows = useMemo(() => filterTraces(list?.traces ?? [], { shape, query, openOnly }), [list, shape, query, openOnly]);
+    const rows = useMemo(() => filterTraces(list?.traces ?? [], { shape, query, openOnly, workspace }), [list, shape, query, openOnly, workspace]);
     const counts = useMemo(() => shapeCounts(list?.traces ?? []), [list]);
+    // PR-T7: workspace filter capsules (全部 + each distinct workspace, newest active first).
+    const workspaceOptions = useMemo(() => traceWorkspaceFilterOptions(list?.traces ?? []), [list]);
+    // PR-T7: grouped list for the "全部工作空间" view; a single selected workspace shows its rows flat.
+    const groupedRows = useMemo(() => (workspace === undefined ? groupTracesByWorkspace(rows) : []), [rows, workspace]);
     const truncated = list !== null && list.total > list.traces.length;
 
     return (
@@ -783,8 +839,22 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                     <div class="acp-telemetry-list">
                         <label class="acp-workflow-search">
                             <span>{text('搜索', 'Search')}</span>
-                            <input value={query} placeholder={text('按 traceId 筛选', 'Filter by traceId')} onInput={event => setQuery(event.currentTarget.value)} />
+                            <input value={query} placeholder={text('按标题、工作空间或 traceId 筛选', 'Filter by title, workspace or traceId')} onInput={event => setQuery(event.currentTarget.value)} />
                         </label>
+                        <nav class="acp-telemetry-workspace-filter" aria-label={text('工作空间', 'Workspace')}>
+                            <button type="button" class="acp-telemetry-workspace-capsule" aria-pressed={workspace === undefined}
+                                onClick={() => setWorkspace(undefined)}>
+                                {text('全部工作空间', 'All workspaces')}
+                                <span class="acp-nums">{list?.traces.length ?? 0}</span>
+                            </button>
+                            {workspaceOptions.map(option => (
+                                <button key={option.label} type="button" class="acp-telemetry-workspace-capsule"
+                                    aria-pressed={workspace === option.label} onClick={() => setWorkspace(option.label)}>
+                                    <span class="acp-telemetry-workspace-capsule-label">{option.label}</span>
+                                    <span class="acp-nums">{option.count}</span>
+                                </button>
+                            ))}
+                        </nav>
                         <nav class="acp-telemetry-shape-filter" aria-label={text('拓扑形状', 'Trace shape')}>
                             {SHAPE_FILTERS.map(value => (
                                 <button key={value} type="button" aria-pressed={shape === value} onClick={() => setShape(value)}>
@@ -807,9 +877,24 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                                 {text(`共 ${list!.total} 条因果链，当前展示最近 ${list!.traces.length} 条。`, `${list!.total} traces exist; showing the ${list!.traces.length} most recent.`)}
                             </p>
                         )}
-                        {rows.map(trace => (
-                            <TraceRow key={trace.traceId} trace={trace} selected={selected === trace.traceId} onOpen={() => setSelected(trace.traceId)} />
-                        ))}
+                        {workspace === undefined ? (
+                                    groupedRows.map(group => (
+                                        <div key={group.label} class="acp-telemetry-workspace-group">
+                                            <header class="acp-telemetry-workspace-group-head" title={group.workspacePath ?? group.label}>
+                                                {text('工作空间', 'Workspace')} <strong>{group.label}</strong>
+                                                <span class="acp-nums">{group.traces.length}</span>
+                                                {group.workspacePath && <small class="acp-muted acp-nums">{group.workspacePath}</small>}
+                                            </header>
+                                            {group.traces.map(trace => (
+                                                <TraceRow key={trace.traceId} trace={trace} selected={selected === trace.traceId} onOpen={() => setSelected(trace.traceId)} />
+                                            ))}
+                                        </div>
+                                    ))
+                                ) : (
+                                    rows.map(trace => (
+                                        <TraceRow key={trace.traceId} trace={trace} selected={selected === trace.traceId} onOpen={() => setSelected(trace.traceId)} />
+                                    ))
+                                )}
                     </div>
                     <div class="acp-telemetry-detail-pane">
                         {selected ? (

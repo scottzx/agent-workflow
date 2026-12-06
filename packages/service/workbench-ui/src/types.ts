@@ -1032,6 +1032,14 @@ export interface AcpTraceSummary {
     sessions: number;
     openAttempts: number;
     lastEdgeAt?: string;
+    /** Display enrichment (PR-T7). Optional so older gateways / tests without it keep working. */
+    title?: string;
+    workspacePath?: string;
+    workspaceLabel?: string;
+    mergedWorktreeCount?: number;
+    coordinatorSessionId?: string;
+    coordinatorSessionTitle?: string;
+    sessionTitles?: Record<string, string>;
 }
 
 export interface AcpTraceList {
@@ -1146,6 +1154,10 @@ export interface AcpSessionRoleProfile {
     delegatedMs: number;
     delegatedCostUsd?: number;
     routerRatio: number;
+    /** Display enrichment (PR-T7). Optional. */
+    sessionTitle?: string;
+    workspacePath?: string;
+    workspaceLabel?: string;
 }
 
 /** `GET /workbench/telemetry/traces/:traceId` — the same projection the in-process API returns. */
@@ -1162,6 +1174,14 @@ export interface AcpTraceTopology {
     totalTokens: number;
     timingSummary: AcpTraceTimingSummary;
     sessionProfiles: AcpSessionRoleProfile[];
+    /** Display enrichment (PR-T7). Optional. */
+    title?: string;
+    workspacePath?: string;
+    workspaceLabel?: string;
+    mergedWorktreeCount?: number;
+    coordinatorSessionId?: string;
+    coordinatorSessionTitle?: string;
+    sessionTitles?: Record<string, string>;
 }
 
 /** One session in the cross-trace spectrum. */
@@ -1177,6 +1197,10 @@ export interface AcpSessionSpectrumEntry {
     delegatedCostUsd?: number;
     routerRatio: number;
     lastSeenAt?: string;
+    /** Display enrichment (PR-T7). Optional. */
+    sessionTitle?: string;
+    workspacePath?: string;
+    workspaceLabel?: string;
 }
 
 export interface AcpSessionSpectrumTotals {
