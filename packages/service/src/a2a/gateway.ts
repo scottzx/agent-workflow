@@ -50,6 +50,10 @@ import {
   type TraceSummary, type TraceTopologyProjection,
 } from '../execution/topology-telemetry.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
+import {
+  buildSessionTimeline, defaultSessionsDirectory, isValidSessionId,
+  type SessionTimeline, type TimelineJobInput,
+} from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
 import { caseOpenSchema, CaseError, openCase, projectCase, requireCase, type CaseRecord } from '../execution/cases.js';
@@ -184,6 +188,18 @@ const configSchema = z.object({
     sessionsDir: z.string().min(1).refine(value => path.isAbsolute(value) && !value.includes('\0'), 'sessionsDir must be an absolute path').optional(),
     sessionsArchiveDir: z.string().min(1).refine(value => path.isAbsolute(value) && !value.includes('\0'), 'sessionsArchiveDir must be an absolute path').optional(),
     intervalMs: z.number().int().min(1000).max(30 * 24 * 60 * 60 * 1000).default(24 * 60 * 60 * 1000),
+  }).strict().optional(),
+  /**
+   * PR-T5: where the read-only coordinator-session timeline route looks for DSH session journals.
+   *
+   * Omitted, the route uses `join(DSH_HOME ?? join(homedir(), '.dsh'), 'sessions')` — the same tree the
+   * archive scanner reads. An explicit `sessionsDir` (config or a test) wins, so the route can be
+   * exercised against a fixture without ever touching the host's real journals.
+   */
+  sessionTimeline: z.object({
+    sessionsDir: z.string().min(1).refine(value => path.isAbsolute(value) && !value.includes('\0'), 'sessionsDir must be an absolute path').optional(),
+    /** Hard cap on the decompressed journal this route will parse; a larger file is reported, not read. */
+    maxBytes: z.number().int().min(1024).max(256 * 1024 * 1024).default(64 * 1024 * 1024),
   }).strict().optional(),
   sessionLifecycle: z.object({
     persistentIdleTtlSeconds: z.number().int().min(0).max(30 * 24 * 60 * 60).default(600),
@@ -5908,6 +5924,23 @@ export class RemoteAgentGateway {
    * degrades to `[]` on a read failure, so an unavailable telemetry sink narrows the list instead of
    * failing the request. Identifiers and timestamps only — nothing here can carry prompt text, tool
    * arguments or a credential.
+   *
+   * PR-T5: the ranking timestamp is the trace's own BUSINESS activity, never `job.updatedAt`.
+   *
+   * `job.updatedAt` is bumped by every ledger event on the job — including the background reconcile
+   * poll that re-observes a task which has not moved. That made the ranking a function of how often the
+   * gateway happened to poll: an old, still-open `single_hop` job whose `updatedAt` was refreshed a
+   * minute ago outranked a genuinely newer multi-hop trace, so a small `?limit` (e.g. `limit=8`) hid the
+   * newest work. It also contradicted {@link compareTraceSummaryRecency}, which orders on
+   * `endedAt → lastEdgeAt → startedAt` — the same three business anchors used here:
+   *
+   *   - per attempt, `terminalAt ?? dispatchedAt ?? preparedAt` (write-once timing anchors, so a
+   *     reconcile can never move them);
+   *   - the job's `createdAt` when it has no attempt timing at all;
+   *   - plus `edge.recordedAt`, so an edge-only trace (its jobs archived) still ranks by its hops.
+   *
+   * The value is only used to RANK ids before the projection budget is spent; the list is then sorted
+   * by `compareTraceSummaryRecency`, so the two orderings agree on every trace that has a projection.
    */
   private telemetryTraceActivity(edgesByTrace: ReadonlyMap<string, readonly TopologyEdge[]>): Map<string, number> {
     const activity = new Map<string, number>();
@@ -5916,11 +5949,21 @@ export class RemoteAgentGateway {
       const current = activity.get(traceId);
       if (current === undefined || at > current) activity.set(traceId, at);
     };
+    const state = this.ledger.readonlyState();
+    // Newest business timestamp per job, from the attempts' write-once anchors only.
+    const jobActivity = new Map<string, number>();
+    for (const attempt of Object.values(state.attempts)) {
+      const timing = attempt.timing;
+      const at = Date.parse(timing?.terminalAt ?? timing?.dispatchedAt ?? timing?.preparedAt ?? attempt.createdAt ?? '');
+      if (!Number.isFinite(at)) continue;
+      const current = jobActivity.get(attempt.jobId);
+      if (current === undefined || at > current) jobActivity.set(attempt.jobId, at);
+    }
     // Every live job counts even when it has no timestamp: the trace exists, so it must be listable.
-    for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+    for (const job of Object.values(state.jobs)) {
       const traceId = job.traceId ?? job.jobId;
       if (!activity.has(traceId)) activity.set(traceId, Number.NEGATIVE_INFINITY);
-      note(traceId, Date.parse(job.updatedAt));
+      note(traceId, jobActivity.get(job.jobId) ?? Date.parse(job.createdAt ?? ''));
     }
     // An edge-only trace (its jobs archived) still belongs here; the edges are already in memory.
     for (const [traceId, edges] of edgesByTrace) {
@@ -5928,6 +5971,37 @@ export class RemoteAgentGateway {
       for (const edge of edges) note(traceId, Date.parse(edge.recordedAt));
     }
     return activity;
+  }
+  /**
+   * PR-T5: the read-only turn timeline of one coordinator session.
+   *
+   * Reads the DSH session journal for `sessionId`, keeps STRUCTURED METADATA only (turn/step numbers,
+   * usage counters, tool-call counts, todo counts) and anchors the A2A jobs this session dispatched to
+   * the turn that was running at the time. Prompt bodies, assistant text, tool arguments and tool
+   * results are never parsed, never retained and never returned — see `session-timeline.ts`.
+   *
+   * Fail-open by contract: an unknown session, an unreadable or oversized journal, or a decompression
+   * failure answers `available: false` with a reason, never an exception. It writes nothing: no ledger
+   * mutation, no telemetry edge, no flush.
+   */
+  workbenchSessionTimeline(sessionId: string): SessionTimeline {
+    const config = this.config.sessionTimeline;
+    // Only the ledger's own dispatch facts are handed in: the journal never contributes a job identity.
+    const jobs: TimelineJobInput[] = [];
+    try {
+      for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+        if (job.originSessionId !== sessionId) continue;
+        jobs.push({ jobId: job.jobId, ...(job.traceId ? { traceId: job.traceId } : {}),
+          ...(job.title ? { title: job.title } : {}), executionStatus: job.executionStatus,
+          ...(job.createdAt ? { createdAt: job.createdAt } : {}) });
+      }
+    } catch { /* a ledger read failure just means "no dispatch facts"; the journal still renders. */ }
+    return buildSessionTimeline({
+      sessionId,
+      jobs,
+      sessionsDirectory: config?.sessionsDir ?? defaultSessionsDirectory(),
+      ...(config?.maxBytes === undefined ? {} : { maxBytes: config.maxBytes }),
+    });
   }
   /** Read-only transcript from the stored A2A history of the job's attempts; the same scope check as the task detail. */
   workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {
@@ -6600,6 +6674,30 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           }
           if (!projection) return json(res, 404, { error: 'trace_not_found', message: 'No telemetry trace with this id' });
           return reply(200, projection);
+        }
+        // ---------------------------------------------------------------------------------------
+        // PR-T5 read-only coordinator-session timeline. Same credential and same read-only contract as
+        // the routes above: one GET, no ledger write, no telemetry append, no flush. An unusable
+        // sessionId is a 400 (it is a path segment, so it is validated BEFORE any filesystem access);
+        // an unknown or unreadable journal is a 200 with `available: false`, because "this session has
+        // no readable journal" is a normal answer the panel renders, not a failed request.
+        // ---------------------------------------------------------------------------------------
+        if (pathname.startsWith('/workbench/telemetry/sessions/')) {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const raw = pathname.slice('/workbench/telemetry/sessions/'.length);
+          if (!raw.endsWith('/timeline')) return json(res, 404, { error: 'No workbench route' });
+          const encoded = raw.slice(0, -'/timeline'.length);
+          // Exactly one path segment, never empty: `/sessions//timeline` and `/sessions/a/b/timeline`
+          // are not session routes.
+          if (!encoded || encoded.includes('/')) return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be one path segment' });
+          let sessionId: string;
+          try { sessionId = decodeURIComponent(encoded); }
+          catch { return json(res, 400, { error: 'invalid_session_id', message: 'sessionId is not valid percent-encoding' }); }
+          if (!isValidSessionId(sessionId)) {
+            return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be a printable identifier without separators' });
+          }
+          if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+          return reply(200, gateway.workbenchSessionTimeline(sessionId));
         }
         if (pathname === '/workbench/approvals') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });

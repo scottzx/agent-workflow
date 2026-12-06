@@ -277,8 +277,18 @@ export function spectrumEntryKind(entry: Pick<AcpSessionSpectrumEntry, 'executed
 /** Geometry of one task box. All values are CSS pixels inside the returned `viewBox`. */
 export interface TraceDagNode {
     jobId: string;
+    /**
+     * What this box is (PR-T5):
+     *   - `job` — a real ledger task;
+     *   - `coordinator` — the synthetic "总管 PM" root that stands for the coordinating session
+     *     itself, so a parallel fan-out reads as "one coordinator dispatched these two" instead of
+     *     two boxes floating with no upstream.
+     */
+    nodeKind: 'job' | 'coordinator';
     /** Display title, already clipped by the caller; the raw id stays available for a tooltip. */
     label: string;
+    /** A second, smaller line for the coordinator box (`PM / 协调者`); absent on job boxes. */
+    subtitle?: string;
     /** Topological depth, 0 = the root side. Left → right. */
     layer: number;
     /** Row inside the layer. Parallel siblings get consecutive rows, never the same one. */
@@ -338,6 +348,13 @@ export interface TraceDagLayout {
     droppedEdges: number;
     /** True when the trace has no node at all: the caller renders its empty state, not an empty SVG. */
     empty: boolean;
+    /**
+     * The coordinating session whose synthetic root box was added, when one was (PR-T5). Absent when
+     * the trace has no coordinator to draw — a single session that both dispatched and executed.
+     */
+    coordinatorSessionId?: string;
+    /** Job ids the coordinator root dispatched (the formerly dangling roots), in stable order. */
+    coordinatorDispatchIds: string[];
 }
 
 /**
@@ -517,13 +534,99 @@ function dagLabel(title: string | undefined, jobId: string): string {
 }
 
 /**
+ * The short, display-safe form of a coordinating session id (PR-T5).
+ *
+ * The full id is a `session-<uuid>`; a box has room for eight characters of it. The prefix is stripped
+ * so the visible part is the distinguishing one, and the raw id stays on the node for the tooltip.
+ */
+export function coordinatorLabel(sessionId: string): string {
+    const bare = sessionId.startsWith('session-') ? sessionId.slice('session-'.length) : sessionId;
+    return (bare || sessionId).slice(0, 8);
+}
+
+/** The role line printed on the coordinator box. Localized, because it is prose, not an identifier. */
+export function coordinatorRoleLabel(language = 'zh-CN'): string {
+    return language === 'zh-CN' ? 'PM / 协调者' : 'PM / Coordinator';
+}
+
+/** The synthetic node id of the coordinator root: `coordinator:<sessionId>`. */
+export function coordinatorNodeId(sessionId: string): string {
+    return `coordinator:${sessionId}`;
+}
+
+/**
+ * Which session, if any, should get a synthetic "总管 PM" root box (PR-T5).
+ *
+ * The defect this repairs: a real coordinator fans work out over several turns and often dispatches
+ * TWO OR MORE root tasks with no shared upstream job (`ef7af2af` and `98b14f65` in the 官网改造 case).
+ * Those roots have no incoming job edge, so the old layout dropped them into column 0 with nothing to
+ * their left — they looked like two unrelated traces sharing a canvas, and the coordinator that
+ * dispatched both was invisible.
+ *
+ * A coordinator is only drawn when the trace actually shows one, because inventing a box for every
+ * isolated node would be the same lie in the other direction:
+ *
+ *   - the trace must carry at least one edge (there has to be a causal story), AND
+ *   - either two or more dangling root tasks exist, or a `return_to_router` hop points at a session
+ *     with no box to land on.
+ *
+ * The session is chosen deterministically: the one that owns the most dangling roots, then the one the
+ * most return hops come back to, then code-point order of the id. No clock, no map iteration order.
+ */
+function dagCoordinatorSession(
+    trace: Pick<AcpTraceTopology, 'nodes' | 'edges'>,
+    roots: readonly string[],
+): string | undefined {
+    if (trace.edges.length === 0) return undefined;
+    const byId = new Map(trace.nodes.map(node => [node.jobId, node] as const));
+    /** Return hops that currently have no box to point at: the coordinator would give them one. */
+    const homelessReturns = trace.edges.filter(edge =>
+        edge.kind === 'return_to_router' && edge.toSessionId !== undefined && edge.toJobId === undefined);
+    if (roots.length < 2 && homelessReturns.length === 0) return undefined;
+    const rootVotes = new Map<string, number>();
+    for (const jobId of roots) {
+        const sessionId = byId.get(jobId)?.originSessionId;
+        if (!sessionId) continue;
+        rootVotes.set(sessionId, (rootVotes.get(sessionId) ?? 0) + 1);
+    }
+    const returnVotes = new Map<string, number>();
+    for (const edge of homelessReturns) {
+        const sessionId = edge.toSessionId!;
+        returnVotes.set(sessionId, (returnVotes.get(sessionId) ?? 0) + 1);
+    }
+    // Only the sessions that own a dangling root or receive a return hop are candidates: a dispatch
+    // edge's `fromSessionId` alone is not enough, because an unrelated third-party session is not the
+    // coordinator of this trace.
+    const candidates = new Set<string>([...rootVotes.keys(), ...returnVotes.keys()]);
+    const ordered = [...candidates].sort(compareCodePoints);
+    let best: string | undefined;
+    let bestScore: [number, number] = [-1, -1];
+    for (const sessionId of ordered) {
+        const score: [number, number] = [rootVotes.get(sessionId) ?? 0, returnVotes.get(sessionId) ?? 0];
+        if (score[0] > bestScore[0] || (score[0] === bestScore[0] && score[1] > bestScore[1])) {
+            best = sessionId;
+            bestScore = score;
+        }
+    }
+    return best;
+}
+
+/**
  * Build the deterministic 2D layout of one trace.
  *
  * Left → right is topological depth; top → bottom inside a layer is concurrency-group order, then job
  * id. That makes a `parallel_fanout` read as a vertical stack of siblings and a `sequential` chain as a
  * straight line — the two shapes the operator most needs to tell apart at a glance.
+ *
+ * PR-T5 adds the coordinator root: when the trace shows a session dispatching several dangling root
+ * tasks (or receiving return hops), a `coordinator` box is placed in column 0 and a `dispatch` edge is
+ * drawn from it to every root. Nothing else about the geometry changes — a trace with a single root, or
+ * with no edges at all, is laid out exactly as before.
  */
-export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edges' | 'concurrencyGroups'>): TraceDagLayout {
+export function buildTraceDagLayout(
+    trace: Pick<AcpTraceTopology, 'nodes' | 'edges' | 'concurrencyGroups'>,
+    options: { language?: string } = {},
+): TraceDagLayout {
     const jobIds = trace.nodes.map(node => node.jobId);
     const known = new Set(jobIds);
     const byId = new Map(trace.nodes.map(node => [node.jobId, node]));
@@ -543,14 +646,35 @@ export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edg
     });
 
     if (jobIds.length === 0) {
-        return { width: 0, height: 0, nodes: [], edges: [], bands: [], layers: 0, droppedEdges: trace.edges.length, empty: true };
+        return { width: 0, height: 0, nodes: [], edges: [], bands: [], layers: 0, droppedEdges: trace.edges.length,
+            empty: true, coordinatorDispatchIds: [] };
     }
 
-    const depth = dagDepths(jobIds, trace.edges.map(edge => ({ from: edge.fromJobId, to: edge.toJobId, kind: edge.kind, edgeId: edge.edgeId })));
+    // Dangling roots: jobs no other job in this trace dispatches. These are exactly the boxes the old
+    // layout left floating in column 0 when a coordinator fanned out twice.
+    const upstream = new Set<string>();
+    for (const edge of trace.edges) {
+        if (edge.fromJobId && edge.toJobId && edge.fromJobId !== edge.toJobId && known.has(edge.toJobId)) upstream.add(edge.toJobId);
+    }
+    const roots = jobIds.filter(jobId => !upstream.has(jobId)).sort(compareCodePoints);
+    const coordinatorSessionId = dagCoordinatorSession(trace, roots);
+    /** The roots the coordinator root dispatches: every dangling root it originated. */
+    const dispatchIds = coordinatorSessionId === undefined ? []
+        : roots.filter(jobId => byId.get(jobId)!.originSessionId === coordinatorSessionId);
+
+    // The coordinator box occupies `jobId = 'coordinator:<sessionId>'`; it takes part in the depth
+    // computation like a real node so the roots land in column 1 behind it.
+    const coordinatorId = coordinatorSessionId === undefined ? undefined : coordinatorNodeId(coordinatorSessionId);
+    const layoutIds = coordinatorId === undefined ? jobIds : [...jobIds, coordinatorId];
+    const layoutEdges = coordinatorId === undefined ? trace.edges.map(edge => ({ from: edge.fromJobId, to: edge.toJobId, kind: edge.kind, edgeId: edge.edgeId }))
+        : [...trace.edges.map(edge => ({ from: edge.fromJobId, to: edge.toJobId, kind: edge.kind, edgeId: edge.edgeId })),
+            ...dispatchIds.map(jobId => ({ from: coordinatorId, to: jobId, kind: 'decompose' as AcpTopologyEdgeKind,
+                edgeId: `coordinator-dispatch:${jobId}` }))];
+    const depth = dagDepths(layoutIds, layoutEdges);
     // Only forward hops shape the columns; a backward hop is drawn as a curve but must not push a node
     // right of the task it returns to.
     const layers = new Map<number, string[]>();
-    for (const jobId of jobIds) {
+    for (const jobId of layoutIds) {
         const layer = depth.get(jobId) ?? 0;
         layers.set(layer, [...(layers.get(layer) ?? []), jobId]);
     }
@@ -564,14 +688,35 @@ export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edg
             || compareCodePoints(a, b));
         widest = Math.max(widest, rows.length);
         rows.forEach((jobId, row) => {
+            const x = DAG_PADDING + layer * (DAG_NODE_WIDTH + DAG_GAP_X);
+            const y = DAG_PADDING + DAG_LOOP_LIFT + row * (DAG_NODE_HEIGHT + DAG_GAP_Y);
+            if (jobId === coordinatorId) {
+                // The synthetic root is not a ledger job: it has no attempts, no status and no group.
+                // Its label is the short session id, its subtitle the role, and it never claims work.
+                position.set(jobId, {
+                    jobId,
+                    nodeKind: 'coordinator',
+                    label: coordinatorLabel(coordinatorSessionId!),
+                    subtitle: coordinatorRoleLabel(options.language ?? 'zh-CN'),
+                    layer,
+                    row,
+                    x, y,
+                    width: DAG_NODE_WIDTH,
+                    height: DAG_NODE_HEIGHT,
+                    status: 'coordinator',
+                    attempts: 0,
+                    groups: [],
+                });
+                return;
+            }
             const node = byId.get(jobId)!;
             position.set(jobId, {
                 jobId,
+                nodeKind: 'job',
                 label: dagLabel(node.title, jobId),
                 layer,
                 row,
-                x: DAG_PADDING + layer * (DAG_NODE_WIDTH + DAG_GAP_X),
-                y: DAG_PADDING + DAG_LOOP_LIFT + row * (DAG_NODE_HEIGHT + DAG_GAP_Y),
+                x, y,
                 width: DAG_NODE_WIDTH,
                 height: DAG_NODE_HEIGHT,
                 status: node.executionStatus,
@@ -608,7 +753,12 @@ export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edg
     let backwardLane = 0;
     for (const edge of trace.edges) {
         const from = edge.fromJobId ? position.get(edge.fromJobId) : undefined;
-        const to = edge.toJobId ? position.get(edge.toJobId) : undefined;
+        // PR-T5: a `return_to_router` hop names a SESSION, not a job. When that session is the one the
+        // synthetic root stands for, the hop finally has a box to land on — which is exactly the
+        // "回流到总管" line the panel was missing. Every other session-targeted hop still has no box.
+        const toCoordinator = coordinatorId !== undefined && edge.toJobId === undefined
+            && edge.toSessionId !== undefined && edge.toSessionId === coordinatorSessionId;
+        const to = toCoordinator ? position.get(coordinatorId!) : edge.toJobId ? position.get(edge.toJobId) : undefined;
         // An edge into a session (not a job) has no box to point at; it is not a layout failure.
         if (!from || !to) { droppedEdges += 1; continue; }
         const selfLoop = from.jobId === to.jobId;
@@ -641,14 +791,236 @@ export function buildTraceDagLayout(trace: Pick<AcpTraceTopology, 'nodes' | 'edg
             labelX = (x1 + x2) / 2; labelY = (y1 + y2) / 2 - 5;
         }
         edges.push({ edgeId: edge.edgeId, kind: edge.kind, confidence: edge.confidence,
-            ...(edge.fromJobId ? { fromJobId: edge.fromJobId } : {}), ...(edge.toJobId ? { toJobId: edge.toJobId } : {}),
+            ...(edge.fromJobId ? { fromJobId: edge.fromJobId } : {}),
+            ...(toCoordinator ? { toJobId: coordinatorId } : edge.toJobId ? { toJobId: edge.toJobId } : {}),
             path, labelX, labelY, ...(latency === undefined ? {} : { latencyMs: latency }),
             selfLoop, backward, tone: dagEdgeTone(edge.kind), dashed: edge.confidence === 'inferred' });
+    }
+
+    // The coordinator's dispatch fan-out. It is synthesized here (not by the gateway) because it is a
+    // STATEMENT ABOUT THE PICTURE — "this session dispatched these roots" — and it is drawn with the
+    // ordinary decompose tone so the reader needs no new legend entry for the hop itself; the SOURCE box
+    // is what carries the new meaning.
+    if (coordinatorId !== undefined) {
+        const hub = position.get(coordinatorId);
+        if (hub) {
+            for (const jobId of dispatchIds) {
+                const target = position.get(jobId);
+                if (!target) continue;
+                const x1 = hub.x + hub.width, y1 = hub.y + hub.height / 2;
+                const x2 = target.x, y2 = target.y + target.height / 2;
+                const bend = Math.max(24, (x2 - x1) / 2);
+                edges.push({
+                    edgeId: `coordinator-dispatch:${jobId}`, kind: 'decompose', confidence: 'inferred',
+                    fromJobId: coordinatorId, toJobId: jobId,
+                    path: `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`,
+                    labelX: (x1 + x2) / 2, labelY: (y1 + y2) / 2 - 5,
+                    selfLoop: false, backward: false, tone: 'dispatch', dashed: true,
+                });
+            }
+        }
     }
 
     // Deterministic draw order: kinds first, then ids, so the same trace always paints identically.
     edges.sort((a, b) => compareCodePoints(a.tone, b.tone) || compareCodePoints(a.edgeId, b.edgeId));
     // A backward hop curves BELOW the rows; the viewBox has to include those curves and their labels.
     const lowest = edges.reduce((bottom, edge) => edge.backward ? Math.max(bottom, edge.labelY + 10) : bottom, height);
-    return { width, height: Math.max(height, lowest), nodes: placed, edges, bands, layers: layerKeys.length, droppedEdges, empty: false };
+    return { width, height: Math.max(height, lowest), nodes: placed, edges, bands, layers: layerKeys.length, droppedEdges,
+        empty: false,
+        ...(coordinatorSessionId === undefined ? {} : { coordinatorSessionId }),
+        coordinatorDispatchIds: [...dispatchIds] };
+}
+
+// -------------------------------------------------------------------------------------------------
+// PR-T5: the coordinator-session turn timeline
+//
+// The gateway projects the timeline; this section decides how to SHOW it. The three states the panel
+// must distinguish are: still loading, fail-open unavailable (the gateway answered but the journal is
+// missing/unreadable), and a real list. Turning "unavailable" into an empty list would claim "this
+// session had no turns", which is a different and false statement.
+// -------------------------------------------------------------------------------------------------
+
+/** What the timeline block should render, given the fetch state and the gateway answer. */
+export type TimelineViewState = 'loading' | 'unavailable' | 'list' | 'empty';
+
+export interface TimelineView {
+    state: TimelineViewState;
+    /** The sentence shown above the list, or the fail-open explanation. Never contains file content. */
+    notice?: string;
+    /** One line per turn, already formatted for display. */
+    rows: TimelineTurnRow[];
+    summary: TimelineSummaryRow[];
+    /**
+     * Dispatches the gateway could not anchor to any turn (before the first turn, after the last, or
+     * with no timestamp). They are surfaced as their own list — dropping them would silently claim the
+     * session dispatched less work than it did (M1).
+     */
+    unmatchedJobs: TimelineUnmatchedJob[];
+}
+
+/** One un-anchored dispatch, formatted for the list. */
+export interface TimelineUnmatchedJob {
+    jobId: string;
+    traceId: string;
+    label: string;
+    status: string;
+}
+
+/** One turn as the list renders it. All values are display strings so the view holds no logic. */
+export interface TimelineTurnRow {
+    turn: number;
+    /** `12 s` / `1 分 30 秒` / an em dash when the turn never closed. */
+    duration: string;
+    steps: string;
+    toolCalls: string;
+    tokens: string;
+    todoUpdates: string;
+    /** `null` when the turn dispatched nothing: the view prints its own "local only" wording. */
+    jobs: Array<{ jobId: string; traceId: string; label: string; status: string }>;
+    reason?: string;
+}
+
+/** One summary metric, in display order. */
+export interface TimelineSummaryRow {
+    key: 'turns' | 'localOnly' | 'a2a' | 'duration' | 'tokens';
+    label: string;
+    value: string;
+}
+
+/**
+ * Build the timeline view model.
+ *
+ * `timeline === undefined` while `loading` is the loading state; once a response arrives, `available:
+ * false` becomes the fail-open `unavailable` state and is NEVER rendered as an empty list. A session
+ * that really has zero turns is `empty` (a different sentence, and a real measurement).
+ */
+export function timelineView(
+    timeline: { available: boolean; reason?: string; turns: readonly TimelineTurnRowSource[]; summary: TimelineSummarySource;
+        unmatchedJobs?: readonly TimelineJobRowSource[] } | undefined,
+    options: { loading?: boolean; language?: string } = {},
+): TimelineView {
+    const language = options.language ?? 'zh-CN';
+    const text = (zh: string, en: string) => (language === 'zh-CN' ? zh : en);
+    if (options.loading) {
+        return { state: 'loading', notice: text('正在读取主管会话轮次…', 'Loading the coordinator turns…'), rows: [], summary: [], unmatchedJobs: [] };
+    }
+    if (!timeline) return { state: 'empty', rows: [], summary: [], unmatchedJobs: [] };
+    if (!timeline.available) {
+        // The reason is a short machine token from the gateway (`session_not_found`, `session_unreadable:
+        // ...`), never journal content, so echoing it is safe and tells the operator which case it was.
+        return {
+            state: 'unavailable',
+            notice: text(
+                `这条会话没有可读的轮次记录（${timeline.reason ?? 'unavailable'}）。这只是少了时间线，不影响任务与遥测。`,
+                `No readable turn journal for this session (${timeline.reason ?? 'unavailable'}). Only the timeline is missing; tasks and telemetry are unaffected.`,
+            ),
+            rows: [],
+            summary: [],
+            unmatchedJobs: [],
+        };
+    }
+    const rows = timeline.turns.map(turn => ({
+        turn: turn.turn,
+        duration: formatMs(turn.durationMs, language),
+        steps: String(turn.steps),
+        toolCalls: String(turn.toolCalls),
+        tokens: formatTokens(turn.inputTokens + turn.outputTokens),
+        todoUpdates: String(turn.todoUpdates),
+        jobs: turn.dispatchedJobs.map(job => ({
+            jobId: job.jobId,
+            traceId: job.traceId,
+            // The caller-supplied title is untrusted TEXT: it is clipped here and rendered as a JSX text
+            // node, never as markup.
+            label: clipText((job.title ?? '').trim() || job.jobId, 40),
+            status: job.executionStatus,
+        })),
+        ...(turn.reason === undefined ? {} : { reason: turn.reason }),
+    }));
+    // M1: the un-anchored dispatches are part of the answer, not noise. They are projected exactly like
+    // an anchored job so the panel can render them as clickable trace buttons.
+    const unmatchedJobs: TimelineUnmatchedJob[] = (timeline.unmatchedJobs ?? []).map(job => ({
+        jobId: job.jobId,
+        traceId: job.traceId ?? job.jobId,
+        label: clipText((job.title ?? '').trim() || job.jobId, 40),
+        status: job.executionStatus,
+    }));
+    const summary: TimelineSummaryRow[] = [
+        { key: 'turns', label: text('总轮次', 'Turns'), value: String(timeline.summary.totalTurns) },
+        { key: 'localOnly', label: text('未锚定派发轮次', 'Unanchored-dispatch turns'), value: String(timeline.summary.localOnlyTurns) },
+        { key: 'a2a', label: text('A2A 派发轮次', 'A2A turns'), value: String(timeline.summary.a2aTurns) },
+        { key: 'duration', label: text('总耗时', 'Total duration'), value: formatMs(timeline.summary.totalDurationMs, language) },
+        { key: 'tokens', label: text('总 Token', 'Total tokens'), value: formatTokens(timeline.summary.totalTokens) },
+    ];
+    // A session with no turn but with un-anchored dispatches is NOT "empty": there is real work to show.
+    const state: TimelineViewState = rows.length === 0 && unmatchedJobs.length === 0 ? 'empty' : 'list';
+    return { state, rows, summary, unmatchedJobs };
+}
+
+/** The un-anchored job fields the view model reads. Structural so a test can pass a plain object. */
+export interface TimelineJobRowSource {
+    jobId: string;
+    traceId?: string;
+    title?: string;
+    executionStatus: string;
+}
+
+/** The turn fields the view model reads. Structural so a test can pass a plain object. */
+export interface TimelineTurnRowSource {
+    turn: number;
+    durationMs?: number;
+    steps: number;
+    toolCalls: number;
+    todoUpdates: number;
+    inputTokens: number;
+    outputTokens: number;
+    reason?: string;
+    dispatchedJobs: ReadonlyArray<{ jobId: string; traceId: string; title?: string; executionStatus: string }>;
+}
+export interface TimelineSummarySource {
+    totalTurns: number;
+    localOnlyTurns: number;
+    a2aTurns: number;
+    totalDurationMs?: number;
+    totalTokens: number;
+}
+
+/**
+ * Clip a string to `max` CODE POINTS, appending an ellipsis when something was removed.
+ *
+ * Code points, not UTF-16 units: clipping a surrogate pair in half would produce a lone surrogate and
+ * render as a replacement glyph. The width-based clipping used for DAG boxes is a different problem
+ * (it needs to fit a pixel budget); this one only needs a bounded, intact string.
+ */
+export function clipText(text: string, max: number): string {
+    const points = Array.from(text);
+    if (points.length <= max) return text;
+    return `${points.slice(0, Math.max(0, max - 1)).join('')}…`;
+}
+
+/**
+ * Which session the Trace detail should load a timeline for (PR-T5).
+ *
+ * The "main coordinating session" is the one that dispatched the most work in this trace, which is the
+ * same session the DAG's coordinator root stands for. The order of evidence:
+ *
+ *   1. the session with the largest `routedOutCount` (it caused the most tasks to run);
+ *   2. then the one with the highest `routerRatio` (it coordinated rather than executed);
+ *   3. then code-point order of the id, so the choice is deterministic.
+ *
+ * Returns `undefined` when the trace has no session profile at all — the panel then shows its
+ * "no coordinator" state instead of requesting a timeline for a made-up id.
+ */
+export function primaryCoordinatorSession(
+    trace: Pick<AcpTraceTopology, 'sessionProfiles'> & { nodes?: ReadonlyArray<{ originSessionId?: string }> },
+): string | undefined {
+    const profiles = [...trace.sessionProfiles]
+        .filter(profile => typeof profile.sessionId === 'string' && profile.sessionId.length > 0)
+        .sort((a, b) => b.routedOutCount - a.routedOutCount
+            || b.routerRatio - a.routerRatio
+            || compareCodePoints(a.sessionId, b.sessionId));
+    if (profiles.length > 0) return profiles[0]!.sessionId;
+    // A trace with no profiles can still name the origin that dispatched its jobs.
+    const origins = [...new Set((trace.nodes ?? []).map(node => node.originSessionId).filter((id): id is string => typeof id === 'string' && id.length > 0))]
+        .sort(compareCodePoints);
+    return origins[0];
 }

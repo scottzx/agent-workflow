@@ -149,6 +149,74 @@ test('PR-T3: GET /workbench/telemetry/traces lists recent trace summaries, newes
   assert.equal('costSpeedup' in newest, false);
 });
 
+/**
+ * PR-T5 regression: `?limit` must rank by the trace's own business activity, never by `job.updatedAt`.
+ *
+ * The defect: `telemetryTraceActivity` used `job.updatedAt`, which the background reconcile poll bumps
+ * every time it re-observes a task — including a task that has not moved for an hour. An old, still-open
+ * `single_hop` job whose `updatedAt` had just been refreshed therefore outranked a genuinely newer
+ * multi-hop trace, so `?limit=8` (the real workbench page) hid the newest work and the list contradicted
+ * `compareTraceSummaryRecency`, which orders on `endedAt → lastEdgeAt → startedAt`.
+ *
+ * Falsifiability: the old implementation ranks `trace-old` first (its `updatedAt` is the LATEST value in
+ * the ledger) and projects only that one trace, so `?limit=1` returns `trace-old`. This test asserts the
+ * opposite, so it fails on the pre-fix tree and passes only when the ranking reads the write-once attempt
+ * anchors instead.
+ */
+test('PR-T5: a reconcile-polluted job.updatedAt cannot outrank a genuinely newer trace', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const base = Date.now();
+  // An OLD single-hop trace that finished over an hour ago.
+  const stale = seedAttempt(gateway, { originSessionId: 'S_router', title: 'stale-single-hop', executorSession: 'S_exec',
+    startMs: base - 3_600_000, endMs: base - 3_540_000 });
+  // A GENUINELY newer multi-hop trace: a coordinator that fanned out to two workers a minute ago.
+  const parent = seedAttempt(gateway, { originSessionId: 'S_pm', title: 'fresh-parent', executorSession: 'S_pm_exec',
+    startMs: base - 120_000, endMs: base - 90_000 });
+  seedAttempt(gateway, { originSessionId: 'S_pm', title: 'fresh-child-a', executorSession: 'S_worker_a',
+    startMs: base - 100_000, endMs: base - 60_000, traceId: parent.jobId, parentJobId: parent.jobId, parentAttemptId: parent.attemptId });
+  seedAttempt(gateway, { originSessionId: 'S_pm', title: 'fresh-child-b', executorSession: 'S_worker_b',
+    startMs: base - 100_000, endMs: base - 70_000, traceId: parent.jobId, parentJobId: parent.jobId, parentAttemptId: parent.attemptId });
+
+  // The reconcile poll: re-observing the STALE job records an event, which is exactly what bumps
+  // `job.updatedAt` (see `JobLedger.event`). No attempt timing, status or result changes.
+  const staleAttempt = gateway.ledger.getAttempt(stale.attemptId);
+  assert.equal(staleAttempt.executionStatus, 'completed');
+  const updatedBefore = gateway.ledger.readonlyState().jobs[stale.jobId].updatedAt;
+  gateway.ledger.processEvent(stale.jobId, stale.attemptId, 'attempt.reconciled', { observedAt: new Date(base).toISOString() });
+  const updatedAfter = gateway.ledger.readonlyState().jobs[stale.jobId].updatedAt;
+  assert.notEqual(updatedAfter, updatedBefore, 'the reconcile path really does move job.updatedAt');
+  // Pin the pollution deterministically instead of racing the wall clock: the point of the fixture is a
+  // stale job whose `updatedAt` is LATER than the fresh trace's, which is what a long-running open task
+  // looks like after a few reconcile rounds. `readonlyState()` is the live ledger object.
+  gateway.ledger.readonlyState().jobs[stale.jobId]!.updatedAt = new Date(base + 3_600_000).toISOString();
+  const staleUpdatedAt = gateway.ledger.readonlyState().jobs[stale.jobId].updatedAt;
+  const freshUpdatedAt = gateway.ledger.readonlyState().jobs[parent.jobId].updatedAt;
+  assert.ok(Date.parse(staleUpdatedAt) > Date.parse(freshUpdatedAt),
+    'precondition: the stale job is the most recently UPDATED job in the ledger');
+  // And its own business clock is genuinely older: the ranking must read THAT, not `updatedAt`.
+  const staleProjection = summarizeTraceTopology(gateway.projectTraceTopology(stale.jobId));
+  const freshProjection = summarizeTraceTopology(gateway.projectTraceTopology(parent.jobId));
+  assert.ok(Date.parse(staleProjection.endedAt!) < Date.parse(freshProjection.endedAt!),
+    'precondition: the stale trace really did end earlier than the fresh one');
+
+  const response = await f.request('/workbench/telemetry/traces?limit=1');
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.total, 2, 'both traces are still known');
+  assert.deepEqual(body.traces.map((trace: any) => trace.traceId), [parent.jobId],
+    'the newest trace wins the single slot, not the reconcile-refreshed old one');
+  assert.notEqual(body.traces[0].traceId, stale.jobId, 'the stale single_hop must not be the one returned');
+
+  // And the ranking agrees with the projection order: a wider page is sorted by the same口径.
+  const wider = await f.request('/workbench/telemetry/traces?limit=2');
+  const widerBody = await wider.json() as any;
+  assert.deepEqual(widerBody.traces.map((trace: any) => trace.traceId), [parent.jobId, stale.jobId],
+    'the list is newest-activity first, matching compareTraceSummaryRecency');
+  assert.equal(widerBody.traces[1].shape, 'single_hop');
+  assert.notEqual(widerBody.traces[0].shape, 'single_hop', 'the leading row is the multi-hop trace');
+});
+
 test('PR-T3: GET /workbench/telemetry/traces/:traceId returns the full projection and 404s on an unknown id', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const gateway = f.gateway();

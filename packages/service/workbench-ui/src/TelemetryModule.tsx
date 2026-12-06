@@ -9,7 +9,9 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { acpTelemetryService } from './api';
 import {
     buildTraceDagLayout,
+    clipText,
     confidenceLabel,
+    coordinatorRoleLabel,
     edgeKindLabel,
     filterTraces,
     formatCostSpeedup,
@@ -20,10 +22,12 @@ import {
     routerRatioLabel,
     routerSplit,
     routerTone,
+    primaryCoordinatorSession,
     sessionSplit,
     shapeCounts,
     shapeLabel,
     spectrumEntryKind,
+    timelineView,
     timingSegmentLabel,
     timingSegments,
     timingShares,
@@ -31,6 +35,7 @@ import {
 import type {
     AcpSessionRoleProfile,
     AcpSessionSpectrum,
+    AcpSessionTimeline,
     AcpTraceList,
     AcpTraceShape,
     AcpTraceSummary,
@@ -202,6 +207,120 @@ function EdgeList({ edges }: { edges: AcpTraceTopology['edges'] }) {
     );
 }
 
+/**
+ * PR-T5: the read-only "主管会话轮次时间线" block.
+ *
+ * It renders the gateway's timeline verbatim: turn numbers, durations, step/tool/todo counts, tokens and
+ * the A2A tasks each turn dispatched. Nothing here reads a prompt, an assistant message or a tool
+ * argument — those fields do not exist in the response at all.
+ *
+ * Three states are distinguished on purpose (loading / unavailable / list): collapsing "unavailable"
+ * into "no turns" would state that a session did nothing, which is a different and false claim.
+ */
+function SessionTimelinePanel({ sessionId, onOpenTrace }: { sessionId: string | undefined; onOpenTrace: (traceId: string) => void }) {
+    const [timeline, setTimeline] = useState<AcpSessionTimeline | null>(null);
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState('');
+    const [reload, setReload] = useState(0);
+
+    useEffect(() => {
+        if (!sessionId) { setTimeline(null); setError(''); return; }
+        let disposed = false;
+        setLoading(true);
+        setError('');
+        void (async () => {
+            try {
+                const next = await acpTelemetryService.sessionTimeline(sessionId);
+                if (!disposed) setTimeline(next);
+            } catch (failure) {
+                if (!disposed) setError(failure instanceof Error ? failure.message : String(failure));
+            } finally {
+                if (!disposed) setLoading(false);
+            }
+        })();
+        return () => { disposed = true; };
+    }, [sessionId, reload]);
+
+    const view = useMemo(() => timelineView(timeline ?? undefined, { loading }), [timeline, loading]);
+
+    return (
+        <section class="acp-telemetry-timeline" id="acp-telemetry-timeline">
+            <h4>{text('主管会话轮次时间线', 'Coordinator session timeline')}</h4>
+            {sessionId ? (
+                <p class="acp-muted acp-timeline-session" title={sessionId}>{text('会话', 'Session')} <code>{sessionId}</code></p>
+            ) : (
+                <p class="acp-muted">{text('这条因果链没有可定位的主协调会话。', 'This trace names no coordinating session.')}</p>
+            )}
+            {sessionId && error && (
+                <ErrorState title={text('轮次时间线读取失败', 'Could not load the timeline')} message={error} onRetry={() => setReload(value => value + 1)} />
+            )}
+            {sessionId && !error && view.state === 'loading' && <p class="acp-muted">{view.notice}</p>}
+            {sessionId && !error && view.state === 'unavailable' && (
+                <p class="acp-agent-note is-warning">{view.notice}</p>
+            )}
+            {sessionId && !error && view.state === 'empty' && (
+                <p class="acp-muted">{text('这条会话还没有可展示的轮次。', 'This session has no turn to show yet.')}</p>
+            )}
+            {sessionId && !error && view.state === 'list' && (
+                <>
+                    <dl class="acp-telemetry-metrics acp-timeline-summary">
+                        {view.summary.map(row => <Metric key={row.key} label={row.label} value={row.value} />)}
+                    </dl>
+                    <ol class="acp-timeline-turns">
+                        {view.rows.map(row => (
+                            <li key={row.turn} class={`acp-timeline-turn${row.jobs.length > 0 ? ' is-a2a' : ' is-local'}`}>
+                                <header>
+                                    <strong>{text('第', 'Turn ')}{row.turn}{text(' 轮', '')}</strong>
+                                    <span class="acp-nums">{row.duration}</span>
+                                    {row.reason && <small class="acp-muted">{row.reason}</small>}
+                                </header>
+                                <span class="acp-timeline-turn-facts acp-nums">
+                                    <span>{text('步数', 'Steps')} {row.steps}</span>
+                                    <span>{text('工具', 'Tools')} {row.toolCalls}</span>
+                                    <span>{text('Token', 'Tokens')} {row.tokens}</span>
+                                    <span>{text('待办更新', 'Todos')} {row.todoUpdates}</span>
+                                </span>
+                                {row.jobs.length > 0 ? (
+                                    <span class="acp-timeline-turn-jobs">
+                                        {row.jobs.map(job => (
+                                            <button key={job.jobId} type="button" class="acp-timeline-job" title={`${job.jobId} · ${job.status}`}
+                                                onClick={() => onOpenTrace(job.traceId)}>
+                                                {job.label}
+                                            </button>
+                                        ))}
+                                    </span>
+                                ) : (
+                                    <small class="acp-muted">{text('本轮未锚定到 A2A 派发', 'No A2A dispatch anchored to this turn')}</small>
+                                )}
+                            </li>
+                        ))}
+                    </ol>
+                    {view.unmatchedJobs.length > 0 && (
+                        <div class="acp-timeline-unmatched">
+                            <h5>{text('未锚定到具体轮次的派发', 'Dispatches not anchored to a turn')}（{view.unmatchedJobs.length}）</h5>
+                            <p class="acp-muted">
+                                {text('这些派发发生在首轮之前、末轮之后，或没有时间戳，无法诚实地归到某一轮。',
+                                    'These dispatches happened before the first turn, after the last one, or carry no timestamp, so no turn can honestly own them.')}
+                            </p>
+                            <ul>
+                                {view.unmatchedJobs.map(job => (
+                                    <li key={job.jobId}>
+                                        <button type="button" class="acp-timeline-job" title={`${job.jobId} · ${job.status}`}
+                                            onClick={() => onOpenTrace(job.traceId)}>
+                                            {job.label}
+                                        </button>
+                                        <small class="acp-muted">{job.status}</small>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    )}
+                </>
+            )}
+        </section>
+    );
+}
+
 /** The per-trace session spectrum: the same `sessionProfiles` the cross-trace panel folds. */
 function TraceSessions({ profiles }: { profiles: AcpSessionRoleProfile[] }) {
     if (profiles.length === 0) return <p class="acp-muted">{text('这条因果链没有会话。', 'This trace has no session.')}</p>;
@@ -241,9 +360,17 @@ function TraceSessions({ profiles }: { profiles: AcpSessionRoleProfile[] }) {
  * through `dangerouslySetInnerHTML` and never into an attribute that a browser would execute. An id that
  * happens to look like markup is simply a string.
  */
-function TraceDag({ topology, selected, onSelect }: { topology: AcpTraceTopology; selected?: string; onSelect: (jobId: string) => void }) {
-    const layout = useMemo(() => buildTraceDagLayout(topology), [topology]);
+function TraceDag({ topology, selected, onSelect, onSelectCoordinator }: {
+    topology: AcpTraceTopology;
+    selected?: string;
+    onSelect: (jobId: string) => void;
+    /** PR-T5: clicking the synthetic coordinator box opens ITS session's timeline. */
+    onSelectCoordinator: (sessionId: string) => void;
+}) {
+    const layout = useMemo(() => buildTraceDagLayout(topology, { language }), [topology]);
     if (layout.empty) return <p class="acp-muted">{text('这条因果链没有任务节点。', 'This trace has no job node.')}</p>;
+    /** The coordinator box is a synthetic root: its id is `coordinator:<sessionId>`, not a job. */
+    const coordinatorId = layout.coordinatorSessionId === undefined ? undefined : `coordinator:${layout.coordinatorSessionId}`;
     return (
         <section class="acp-telemetry-dag-section">
             <h4>{text('拓扑连线图', 'Topology graph')}</h4>
@@ -282,29 +409,47 @@ function TraceDag({ topology, selected, onSelect }: { topology: AcpTraceTopology
                             )}
                         </g>
                     ))}
-                    {layout.nodes.map(node => (
-                        <g
-                            key={node.jobId}
-                            class={`acp-telemetry-dag-node is-${node.status}${selected === node.jobId ? ' is-selected' : ''}`}
-                            onClick={() => onSelect(node.jobId)}
-                            role="button"
-                            tabindex={0}
-                            aria-pressed={selected === node.jobId}
-                            onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(node.jobId); } }}
-                        >
-                            <title>{`${node.label} · ${node.jobId} · ${node.status}`}</title>
-                            <rect x={node.x} y={node.y} width={node.width} height={node.height} rx={9} class="acp-telemetry-dag-box" />
-                            <text x={node.x + 10} y={node.y + 20} class="acp-telemetry-dag-node-label">{node.label}</text>
-                            <text x={node.x + 10} y={node.y + 37} class="acp-telemetry-dag-node-sub">
-                                {text('轮次', 'Rounds')} {node.attempts} · {node.status}
-                            </text>
-                            <text x={node.x + 10} y={node.y + 52} class="acp-telemetry-dag-node-sub">
-                                {node.groups.length > 0
-                                    ? text(`并发组 ${node.groups.length}`, `In ${node.groups.length} group(s)`)
-                                    : text('独立', 'Standalone')}
-                            </text>
-                        </g>
-                    ))}
+                    {layout.nodes.map(node => {
+                        const isCoordinator = node.nodeKind === 'coordinator';
+                        return (
+                            <g
+                                key={node.jobId}
+                                class={`acp-telemetry-dag-node is-${node.status}${isCoordinator ? ' is-coordinator' : ''}${selected === node.jobId ? ' is-selected' : ''}`}
+                                onClick={() => (isCoordinator && layout.coordinatorSessionId ? onSelectCoordinator(layout.coordinatorSessionId) : onSelect(node.jobId))}
+                                role="button"
+                                tabindex={0}
+                                aria-pressed={selected === node.jobId}
+                                onKeyDown={event => {
+                                    if (event.key !== 'Enter' && event.key !== ' ') return;
+                                    event.preventDefault();
+                                    if (isCoordinator && layout.coordinatorSessionId) onSelectCoordinator(layout.coordinatorSessionId);
+                                    else onSelect(node.jobId);
+                                }}
+                            >
+                                <title>{`${node.label}${node.subtitle ? ` · ${node.subtitle}` : ''} · ${node.jobId}${isCoordinator ? '' : ` · ${node.status}`}`}</title>
+                                <rect x={node.x} y={node.y} width={node.width} height={node.height} rx={9} class="acp-telemetry-dag-box" />
+                                {isCoordinator && (
+                                    // The badge is what tells the reader this box is not a task: a task box
+                                    // never carries one, so the two are distinguishable without colour.
+                                    <>
+                                        <rect x={node.x + node.width - 46} y={node.y + 7} width={38} height={15} rx={7} class="acp-telemetry-dag-badge" />
+                                        <text x={node.x + node.width - 27} y={node.y + 18} text-anchor="middle" class="acp-telemetry-dag-badge-label">PM</text>
+                                    </>
+                                )}
+                                <text x={node.x + 10} y={node.y + 20} class="acp-telemetry-dag-node-label">{node.label}</text>
+                                <text x={node.x + 10} y={node.y + 37} class="acp-telemetry-dag-node-sub">
+                                    {isCoordinator ? node.subtitle ?? coordinatorRoleLabel(language) : `${text('轮次', 'Rounds')} ${node.attempts} · ${node.status}`}
+                                </text>
+                                <text x={node.x + 10} y={node.y + 52} class="acp-telemetry-dag-node-sub">
+                                    {isCoordinator
+                                        ? text(`派出 ${layout.coordinatorDispatchIds.length} 个根任务`, `Dispatched ${layout.coordinatorDispatchIds.length} root task(s)`)
+                                        : node.groups.length > 0
+                                            ? text(`并发组 ${node.groups.length}`, `In ${node.groups.length} group(s)`)
+                                            : text('独立', 'Standalone')}
+                                </text>
+                            </g>
+                        );
+                    })}
                 </svg>
             </div>
             {/*
@@ -320,6 +465,9 @@ function TraceDag({ topology, selected, onSelect }: { topology: AcpTraceTopology
                 <li><span class="acp-telemetry-dag-swatch is-handoff" />{edgeKindLabel('handoff', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-return" />{edgeKindLabel('return_to_router', language)}</li>
                 <li><span class="acp-telemetry-dag-swatch is-inferred" />{text('虚线：推导', 'Dashed: inferred')}</li>
+                {coordinatorId !== undefined && (
+                    <li><span class="acp-telemetry-dag-swatch is-coordinator" />{text('总管 PM 根节点（派发扇出）', 'Coordinator PM root (dispatch fan-out)')}</li>
+                )}
             </ul>
             {layout.droppedEdges > 0 && (
                 <p class="acp-muted">
@@ -333,13 +481,15 @@ function TraceDag({ topology, selected, onSelect }: { topology: AcpTraceTopology
     );
 }
 
-function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void }) {
+function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack: () => void; onOpenTrace: (traceId: string) => void }) {
     const [topology, setTopology] = useState<AcpTraceTopology | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
     const [reload, setReload] = useState(0);
     /** Which task box is highlighted. Selection is view-only: it writes nothing and fetches nothing. */
     const [selectedJob, setSelectedJob] = useState<string | undefined>(undefined);
+    /** PR-T5: an explicitly clicked session overrides the trace's derived main coordinator. */
+    const [timelineSession, setTimelineSession] = useState<string | undefined>(undefined);
 
     useEffect(() => {
         let disposed = false;
@@ -349,6 +499,7 @@ function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void 
         // A selection belongs to the trace it was made in: carrying it across would highlight a task
         // that is not even in the new graph.
         setSelectedJob(undefined);
+        setTimelineSession(undefined);
         void (async () => {
             try {
                 const next = await acpTelemetryService.trace(traceId);
@@ -368,6 +519,8 @@ function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void 
 
     // A late answer for another id must never render under this one.
     const active = topology && topology.traceId === traceId ? topology : null;
+    /** The trace's main coordinating session: the default the timeline block loads. */
+    const defaultTimelineSession = useMemo(() => (active ? primaryCoordinatorSession(active) : undefined), [active]);
 
     return (
         <section class="acp-telemetry-detail">
@@ -388,6 +541,11 @@ function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void 
                         setSelectedJob(current => current === jobId ? undefined : jobId);
                         // Keep the picture and the card list in step: clicking a box scrolls its card into view.
                         document.getElementById(`acp-telemetry-node-${jobId}`)?.scrollIntoView({ block: 'nearest' });
+                    }} onSelectCoordinator={sessionId => {
+                        // The coordinator box is not a job: it opens that session's turn timeline below,
+                        // and scrolls the block into view so the effect of the click is visible.
+                        setTimelineSession(sessionId);
+                        document.getElementById('acp-telemetry-timeline')?.scrollIntoView({ block: 'nearest' });
                     }} />
                     <dl class="acp-telemetry-metrics">
                         <Metric label={text('任务', 'Jobs')} value={String(active.timingSummary.jobs)} />
@@ -439,14 +597,35 @@ function TraceDetail({ traceId, onBack }: { traceId: string; onBack: () => void 
                         <h4>{text('会话角色光谱（本链）', 'Session spectrum (this trace)')}</h4>
                         <TraceSessions profiles={active.sessionProfiles} />
                     </section>
+                    {/*
+                      PR-T5: the timeline loads for the trace's MAIN coordinating session by default, and
+                      for whichever session the reader clicks (the DAG's coordinator box or a spectrum
+                      row). `timelineSession` starts as the derived default and is only overridden by an
+                      explicit click, so a new trace never inherits the previous trace's choice.
+                    */}
+                    <SessionTimelinePanel sessionId={timelineSession ?? defaultTimelineSession} onOpenTrace={onOpenTrace} />
                 </>
             )}
         </section>
     );
 }
 
-/** The cross-trace spectrum: who executed, who coordinated, and how much of each. */
+/**
+ * The cross-trace spectrum: who executed, who coordinated, and how much of each.
+ *
+ * PR-T5: a session row is a button that loads that session's turn timeline underneath, so the spectrum
+ * answers "how much did it route" and "what did its turns actually do" from one place.
+ */
 function SessionSpectrumPanel({ spectrum }: { spectrum: AcpSessionSpectrum }) {
+    const [timelineSession, setTimelineSession] = useState<string | undefined>(undefined);
+    /** A reload of the spectrum invalidates a session that may no longer appear in it. */
+    useEffect(() => {
+        if (timelineSession && !spectrum.sessions.some(entry => entry.sessionId === timelineSession)) setTimelineSession(undefined);
+    }, [spectrum, timelineSession]);
+    const openTimeline = (sessionId: string) => {
+        setTimelineSession(current => current === sessionId ? undefined : sessionId);
+        document.getElementById('acp-telemetry-timeline')?.scrollIntoView({ block: 'nearest' });
+    };
     if (spectrum.sessions.length === 0) {
         return <EmptyState title={text('近期没有会话遥测', 'No session telemetry yet')} description={text('派发任务后，这里会按会话汇总自干与路由的占比。', 'Once tasks are dispatched, this panel sums own work and routing per session.')} />;
     }
@@ -472,9 +651,12 @@ function SessionSpectrumPanel({ spectrum }: { spectrum: AcpSessionSpectrum }) {
             </dl>
             <ul class="acp-telemetry-sessions">
                 {spectrum.sessions.map(entry => (
-                    <li key={entry.sessionId} class={`acp-telemetry-session is-${routerTone(entry.routerRatio)}`}>
+                    <li key={entry.sessionId} class={`acp-telemetry-session is-${routerTone(entry.routerRatio)}${timelineSession === entry.sessionId ? ' is-selected' : ''}`}>
                         <header>
-                            <strong title={entry.sessionId}>{entry.sessionId}</strong>
+                            <button type="button" class="acp-telemetry-session-select" aria-pressed={timelineSession === entry.sessionId}
+                                onClick={() => openTimeline(entry.sessionId)}>
+                                <strong title={entry.sessionId}>{entry.sessionId}</strong>
+                            </button>
                             <span class={`acp-telemetry-ratio is-${routerTone(entry.routerRatio)}`} title={routerRatioLabel(entry.routerRatio, language)}>
                                 {text('路由占比', 'Router share')} {formatRatio(entry.routerRatio)}
                             </span>
@@ -496,6 +678,7 @@ function SessionSpectrumPanel({ spectrum }: { spectrum: AcpSessionSpectrum }) {
                     </li>
                 ))}
             </ul>
+            <SessionTimelinePanel sessionId={timelineSession} onOpenTrace={() => {}} />
         </section>
     );
 }
@@ -609,7 +792,7 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                     </div>
                     <div class="acp-telemetry-detail-pane">
                         {selected ? (
-                            <TraceDetail traceId={selected} onBack={() => setSelected(undefined)} />
+                            <TraceDetail traceId={selected} onBack={() => setSelected(undefined)} onOpenTrace={traceId => setSelected(traceId)} />
                         ) : (
                             <EmptyState
                                 title={text('选择一条因果链', 'Pick a trace')}

@@ -1200,3 +1200,58 @@ export interface AcpSessionSpectrum {
     limit: number;
     availableTraces: number;
 }
+
+// -------------------------------------------------------------------------------------------------
+// PR-T5 read-only coordinator-session timeline (the /workbench/telemetry/sessions/:id/timeline route)
+//
+// Mirrors `SessionTimeline` from `src/execution/session-timeline.ts`. Every counter is a count of
+// STRUCTURED journal events: no prompt body, no assistant text, no tool arguments and no tool result
+// can reach these fields, because the gateway parser never reads them.
+// -------------------------------------------------------------------------------------------------
+
+/** One A2A job a turn dispatched, as the ledger records it. `title` is caller-supplied text. */
+export interface AcpTimelineJob {
+    jobId: string;
+    traceId: string;
+    title?: string;
+    executionStatus: string;
+    createdAt?: string;
+}
+
+/** One coordinator turn: counts and the clock, nothing else. */
+export interface AcpTimelineTurn {
+    turn: number;
+    startedAt?: string;
+    endedAt?: string;
+    durationMs?: number;
+    reason?: string;
+    steps: number;
+    toolCalls: number;
+    todoUpdates: number;
+    /** Prompt-side tokens: input + cache reads + cache writes. */
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+    dispatchedJobs: AcpTimelineJob[];
+}
+
+export interface AcpTimelineSummary {
+    totalTurns: number;
+    a2aTurns: number;
+    localOnlyTurns: number;
+    totalSteps: number;
+    totalToolCalls: number;
+    totalTodoUpdates: number;
+    totalDurationMs?: number;
+    totalTokens: number;
+}
+
+/** `GET /workbench/telemetry/sessions/:sessionId/timeline`. Fail-open: `available: false` is a normal answer. */
+export interface AcpSessionTimeline {
+    sessionId: string;
+    available: boolean;
+    reason?: string;
+    turns: AcpTimelineTurn[];
+    unmatchedJobs: AcpTimelineJob[];
+    summary: AcpTimelineSummary;
+}
