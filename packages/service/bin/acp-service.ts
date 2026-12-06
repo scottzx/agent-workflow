@@ -70,7 +70,9 @@ function printUnifiedHelp(binName: string) {
   a2a invoke <method>                     Invoke local remote-agent tools (JSON params on stdin)
   rsi run --role <dir> --case <id> ...    Run a role case: executor, program checks, send failures back
   rsi eval-cr --role <dir> [--results <file>] [--json]   Score L3 golden CR evals; exit 1 unless promotion-ready
-  session send --to <sessionId> <text...>  Queue one cross-session message (msg_from_session_id) on the target session
+  session send --to <sessionId> <text...>  Queue a cross-session message with an optional reply expectation
+  session reply --reply-to <messageId> <text...>  Reply by message id; destination and thread are resolved automatically
+  session inbox [--pending-only]          List cross-session message threads and reply state
   ticket show|events|proposal --job <id>  Read a job's task ticket and its events, or settle a proposal
   process list|answer --job <id>          Read a job's process requests, or answer one as the coach or a person
   mcp [--url <url>] [--agent <name>]      Start lightweight A2A approval & task-ticket MCP server (stdio)

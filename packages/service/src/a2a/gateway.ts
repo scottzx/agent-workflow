@@ -21,7 +21,7 @@ import { attachMethodReturns, CASE_RETURNS, STEP_RETURNS } from './method-return
 import { A2ADispatchRejectedError } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
-import { isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
+import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
 import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
@@ -249,14 +249,18 @@ const inboxSchema = z.object(originFields).strict();
 const ackSchema = z.object({ ...originFields, noticeId: string }).strict();
 /** Cross-session message: the sender must name itself, and the receiving session sees msg_from_session_id. */
 const sessionDeliveryModeSchema = z.enum(SESSION_DELIVERY_MODES);
+const publicSessionMessageId = z.string().trim().min(1).max(512).refine(value => !/[\u0000-\u001f\u007f]/.test(value), 'message ids must not contain control characters');
 const sessionMessageSendSchema = z.object({
-  fromSessionId: string,
-  toSessionId: string,
-  toHost: string.optional(),
-  messageId: string.optional(),
+  fromSessionId: publicSessionMessageId,
+  fromHost: publicSessionMessageId.optional(),
+  toSessionId: publicSessionMessageId,
+  toHost: publicSessionMessageId.optional(),
+  messageId: publicSessionMessageId.optional(),
   text: z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim()), 'message text must contain text'),
   mode: sessionDeliveryModeSchema.optional(),
   summary: z.string().trim().min(1).max(240).optional(),
+  /** Advisory reply expectation carried to the recipient and inbox statistics. */
+  expectsReply: z.boolean().optional(),
   /** Optional L0 `MessageCorrelation` tags carried to the DSH host envelope; unknown keys are rejected. */
   correlation: messageCorrelationSchema.optional(),
   /**
@@ -265,6 +269,24 @@ const sessionMessageSendSchema = z.object({
    */
   traceId: telemetryTraceIdSchema.optional(),
   causedBy: causedByInputSchema.optional(),
+}).strict();
+const sessionMessageReplySchema = z.object({
+  fromSessionId: publicSessionMessageId,
+  fromHost: publicSessionMessageId.optional(),
+  replyToMessageId: publicSessionMessageId,
+  messageId: publicSessionMessageId.optional(),
+  text: z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim()), 'message text must contain text'),
+  mode: sessionDeliveryModeSchema.optional(),
+  summary: z.string().trim().min(1).max(240).optional(),
+  expectsReply: z.boolean().optional(),
+}).strict();
+const sessionMessageInboxSchema = z.object({
+  sessionId: publicSessionMessageId,
+  host: publicSessionMessageId.optional(),
+  direction: z.enum(['all', 'sent', 'received']).optional(),
+  pendingOnly: z.boolean().optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+  offset: z.number().int().min(0).optional(),
 }).strict();
 // `projectRoot` is an explicit scope, so an empty string must be refused rather than silently
 // degrading to the gateway's multi-root discovery (see `workflowRoots`'s isolated branch).
@@ -592,10 +614,9 @@ export const REMOTE_AGENT_METHODS = attachMethodReturns({
   remote_agent_ack: { description: '确认主会话已处理指定通知。noticeId 稳定，重复确认安全。', parameters: z.toJSONSchema(ackSchema) },
   session_bind: { description: '将主会话绑定到配置的 Codex 或 DSH 宿主及其已有会话 ID。同一归属不可静默换目标；在派任务前绑定可自动接收其完成通知。', parameters: z.toJSONSchema(sessionBindSchema) },
   session_send: { description: '向已绑定的主会话可靠投递消息。messageId 是稳定幂等键；立即返回持久投递回执，通过 session_delivery_get 查询。accepted 仅表示宿主已接收入队。', parameters: z.toJSONSchema(sessionSendSchema) },
-  // PR-T1: published through the compact projector so the two optional causal tags cost zero manifest
-  // growth. `sessionMessageSendSchema.parse(params)` at the invoke boundary still enforces every
-  // minLength/maxLength/strict rule verbatim; only the published JSON-Schema annotation is trimmed.
-  session_message_send: { description: '跨会话留言：fromSessionId 必填，正文自动带 msg_from_session_id 让接收方看见发件方。目标已绑定时入该归属队列，与 A2A 任务通知在同一 FIFO 内自动合并为一次宿主投递；未绑定时直接入目标队列，无需接收方先 bind。messageId 是稳定幂等键，a2a-notice:/execution-notice:/process-request: 前缀保留给任务通知。', parameters: caseMethodParameters(sessionMessageSendSchema) },
+  session_message_send: { description: '留言：携带 msg_id、发件人与回复要求；按绑定入队并幂等。', parameters: caseMethodParameters(sessionMessageSendSchema) },
+  session_message_reply: { description: '按消息 ID 回复：校验接收方，解析发件人/宿主/threadId；拒绝目标参数，支持 expectsReply。', parameters: caseMethodParameters(sessionMessageReplySchema) },
+  session_message_inbox: { description: '查询线程；pendingOnly 仅看需回复且未获回复的消息。', parameters: caseMethodParameters(sessionMessageInboxSchema) },
   session_delivery_get: { description: '查询本主会话的消息投递状态。unknown 必须先核实宿主是否已接收，不能盲目重发。', parameters: z.toJSONSchema(sessionMessageSchema) },
   session_delivery_resolve: { description: '核实 unknown 或处理 rejected 投递并记录依据。accepted=true 表示已确认入队；false 仅用于已证实未入队且已处理阻碍后释放重试。note 必填，不等于任务业务处理确认。', parameters: z.toJSONSchema(sessionResolveSchema) },
   session_binding_get: { description: '只读查询主会话是否已绑定宿主，以及该归属的投递计数和是否阻塞。不返回宿主凭据、hostFingerprint 或消息正文。unknown 或 rejected 大于 0 时 blocked 为 true。', parameters: z.toJSONSchema(sessionOriginSchema) },
@@ -4338,12 +4359,23 @@ export class RemoteAgentGateway {
     // An explicit host must exist and a Codex target must be a thread UUID.
     this.sessions.resolveTarget({ host: toHost, sessionId: toSessionId });
     const mode = input.mode ?? 'queue';
-    const text = `[跨会话留言]\nmsg_from_session_id: ${fromSessionId}\n---\n${input.text}`;
+    const expectsReply = input.expectsReply ?? false;
+    const threadId = `session-thread:${createHash('sha256').update(JSON.stringify([
+      fromSessionId, input.fromHost ?? null, toHost, toSessionId, messageId,
+    ])).digest('hex')}`;
+    const metadata = formatSessionMessageMetadata({
+      messageId,
+      threadId,
+      fromSessionId,
+      ...(input.fromHost ? { fromHost: input.fromHost } : {}),
+      expectsReply,
+    });
+    const text = `[跨会话留言]\n${metadata}\n---\n${input.text}`;
     // The wrapper is part of the delivered body; refuse before enqueue when it no longer fits the host limit.
     if (Buffer.byteLength(text, 'utf8') > 256 * 1024) {
-      throw new Error('Cross-session message exceeds the 256 KiB host delivery limit after adding msg_from_session_id');
+      throw new Error('Cross-session message exceeds the 256 KiB host delivery limit after adding message metadata');
     }
-    const rawSummary = input.summary ?? `来自 ${fromSessionId} 的留言`;
+    const rawSummary = input.summary ?? `来自 ${fromSessionId} 的留言（${expectsReply ? '需要回复' : '无需回复'}）`;
     const summary = rawSummary.length <= 240 ? rawSummary : `${rawSummary.slice(0, 239)}…`;
     const notice = { form: 'notice' as const, summary };
     const owner = this.sessions.originForTarget(toHost, toSessionId);
@@ -4351,6 +4383,7 @@ export class RemoteAgentGateway {
     const kind = owner ? 'owner' as const : 'target' as const;
     const scopeId = owner ?? targetKey;
     const correlation = normalizeCorrelation(input.correlation);
+    const preview = messagePreview(input.text);
     const existed = owner
       ? this.sessions.hasDelivery(owner, messageId)
       : this.sessions.hasTargetDelivery(targetKey, messageId);
@@ -4362,10 +4395,12 @@ export class RemoteAgentGateway {
       }
     }
     if (owner) {
-      this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId, notice,
+      this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId,
+        ...(input.fromHost ? { fromHost: input.fromHost } : {}), expectsReply, threadId, preview, notice,
         ...(correlation ? { correlation } : {}) });
     } else {
-      this.sessions.enqueueTarget({ targetKey, host: toHost, sessionId: toSessionId, messageId, text, mode, fromSessionId, notice,
+      this.sessions.enqueueTarget({ targetKey, host: toHost, sessionId: toSessionId, messageId, text, mode, fromSessionId,
+        ...(input.fromHost ? { fromHost: input.fromHost } : {}), expectsReply, threadId, preview, notice,
         ...(correlation ? { correlation } : {}) });
     }
     // Wait only for `this.sessions.reconcile()` — the serial, shared delivery pump (no duplicate sends) —
@@ -4396,7 +4431,8 @@ export class RemoteAgentGateway {
     this.recordCrossSessionMessage({ fromSessionId, toSessionId, messageId,
       ...(inputTraceId ? { traceId: inputTraceId } : {}), ...(inputCausedBy ? { causedBy: inputCausedBy } : {}),
       ...(correlation?.job_id ? { correlationJobId: correlation.job_id } : {}) });
-    return { messageId, fromSessionId, toHost, toSessionId, mode, status: latest.status, queuedOn: kind,
+    return { messageId, fromSessionId, ...(input.fromHost ? { fromHost: input.fromHost } : {}), toHost, toSessionId, mode,
+      expectsReply, threadId, status: latest.status, queuedOn: kind,
       ...(correlation ? { correlation } : {}), receipt: latest };
   }
   /**
@@ -4460,6 +4496,85 @@ export class RemoteAgentGateway {
         identity: ['message', input.messageId] });
       if (edge) this.recordEdge(edge);
     } catch { /* message telemetry is best-effort; the delivery already succeeded. */ }
+  }
+  /** Reply to a received message by id; the destination and thread are derived, never caller-supplied. */
+  private async sessionMessageReply(input: z.output<typeof sessionMessageReplySchema>) {
+    const { fromSessionId, replyToMessageId } = input;
+    const messageId = input.messageId ?? `session-msg:${randomUUID()}`;
+    if (isReservedMessageId(messageId)) {
+      throw new Error(`The ${RESERVED_MESSAGE_ID_PREFIXES.join(', ')} message ID namespaces are reserved for task notifications`);
+    }
+    const senderHosts = this.sessions.hostsForSession(fromSessionId);
+    const fromHost = input.fromHost ?? (senderHosts.length === 1 ? senderHosts[0] : undefined);
+    if (!fromHost) throw new Error('Cannot resolve a unique sender host for cross-session reply');
+    const resolved = this.sessions.resolveReply({ replyToMessageId, fromSessionId, host: fromHost });
+    const correlation = resolved.parentCorrelation;
+    const mode = input.mode ?? 'queue';
+    const expectsReply = input.expectsReply ?? false;
+    const metadata = formatSessionMessageMetadata({
+      messageId,
+      threadId: resolved.threadId,
+      fromSessionId,
+      fromHost,
+      replyToMessageId,
+      expectsReply,
+    });
+    const originalContext = [
+      `msg_original_expects_reply: ${resolved.parentExpectsReply}`,
+      `msg_original_created_at: ${resolved.parentCreatedAt}`,
+      ...(resolved.parentSummary ? [`msg_original_summary: ${Array.from(resolved.parentSummary.replace(/\s+/g, ' ').trim()).slice(0, 240).join('')}`] : []),
+      ...(resolved.parentPreview ? [`msg_original_preview: ${resolved.parentPreview}`] : []),
+    ].join('\n');
+    const text = `[跨会话回复]\n${metadata}\n${originalContext}\n---\n${input.text}`;
+    if (Buffer.byteLength(text, 'utf8') > 256 * 1024) {
+      throw new Error('Cross-session reply exceeds the 256 KiB host delivery limit after adding reply context');
+    }
+    const rawSummary = input.summary ?? `回复消息 ${replyToMessageId}`;
+    const summary = rawSummary.length <= 240 ? rawSummary : `${rawSummary.slice(0, 239)}…`;
+    const notice = { form: 'notice' as const, summary };
+    const owner = this.sessions.originForTarget(resolved.toHost, resolved.toSessionId);
+    const targetKey = `session-msg:${resolved.toHost}:${resolved.toSessionId}`;
+    const kind = owner ? 'owner' as const : 'target' as const;
+    const scopeId = owner ?? targetKey;
+    const preview = messagePreview(input.text);
+    const existed = owner
+      ? this.sessions.hasDelivery(owner, messageId)
+      : this.sessions.hasTargetDelivery(targetKey, messageId);
+    if (!existed) {
+      const blocked = this.sessions.blockedHeadError(kind, scopeId);
+      if (blocked?.status === 'rejected') {
+        throw new Error(`Cannot deliver cross-session reply to ${resolved.toHost}/${resolved.toSessionId}: target queue is blocked by a rejected delivery (${blocked.error ?? 'rejected'})`);
+      }
+    }
+    if (owner) {
+      this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId, fromHost,
+        expectsReply, replyToMessageId, threadId: resolved.threadId, preview, notice,
+        ...(correlation ? { correlation } : {}) });
+    } else {
+      this.sessions.enqueueTarget({ targetKey, host: resolved.toHost, sessionId: resolved.toSessionId, messageId, text, mode,
+        fromSessionId, fromHost, expectsReply, replyToMessageId, threadId: resolved.threadId, preview, notice,
+        ...(correlation ? { correlation } : {}) });
+    }
+    await this.sessions.reconcile();
+    const latest = owner
+      ? this.sessions.get({ originSessionId: owner, messageId })
+      : this.sessions.getTarget({ targetKey, messageId });
+    if (latest.status === 'rejected') {
+      if (!existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
+      throw new Error(`Cannot deliver cross-session reply to ${resolved.toHost}/${resolved.toSessionId}: ${latest.error ?? 'DSH rejected the session message.'}`);
+    }
+    if (latest.status === 'pending') {
+      const blocked = this.sessions.blockedHeadError(kind, scopeId);
+      if (blocked?.status === 'rejected') {
+        if (!existed) this.sessions.discardPendingDelivery(kind, scopeId, messageId);
+        throw new Error(`Cannot deliver cross-session reply to ${resolved.toHost}/${resolved.toSessionId}: ${blocked.error ?? 'rejected'}`);
+      }
+    }
+    this.recordCrossSessionMessage({ fromSessionId, toSessionId: resolved.toSessionId, messageId,
+      ...(correlation?.job_id ? { correlationJobId: correlation.job_id } : {}) });
+    return { messageId, fromSessionId, fromHost, toHost: resolved.toHost, toSessionId: resolved.toSessionId,
+      replyToMessageId, threadId: resolved.threadId, expectsReply, mode, status: latest.status, queuedOn: kind,
+      ...(correlation ? { correlation } : {}), receipt: latest };
   }
   async invoke(method: string, params: unknown): Promise<unknown> {
     if (this.closed) throw new Error('Gateway is closed');
@@ -4843,6 +4958,8 @@ export class RemoteAgentGateway {
       return result;
     }
     if (method === 'session_message_send') return this.sessionMessageSend(sessionMessageSendSchema.parse(params));
+    if (method === 'session_message_reply') return this.sessionMessageReply(sessionMessageReplySchema.parse(params));
+    if (method === 'session_message_inbox') return this.sessions.inbox(sessionMessageInboxSchema.parse(params));
     if (method === 'session_delivery_get') return this.sessions.get(sessionMessageSchema.parse(params));
     if (method === 'session_delivery_resolve') {
       const result = this.sessions.resolve(sessionResolveSchema.parse(params));

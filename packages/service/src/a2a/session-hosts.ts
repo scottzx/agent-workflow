@@ -101,7 +101,8 @@ export function normalizeCorrelation(correlation: MessageCorrelation | undefined
   return correlation && Object.values(correlation).some(value => value !== undefined) ? correlation : undefined;
 }
 type Message = { sessionId: string; messageId: string; text: string; mode?: SessionDeliveryMode; notice?: SessionNoticeMeta;
-  fromSessionId?: string; correlation?: MessageCorrelation };
+  fromSessionId?: string; fromHost?: string; correlation?: MessageCorrelation;
+  logicalMessageId?: string; threadId?: string; expectsReply?: boolean; replyToMessageId?: string };
 const messageSchema = z.object({
   sessionId: value,
   messageId: value,
@@ -110,8 +111,14 @@ const messageSchema = z.object({
   notice: sessionNoticeSchema.optional(),
   /** Optional sender identity; older DSH hosts ignore it because the body already names the sender. */
   fromSessionId: z.string().trim().min(1).max(512).optional(),
+  fromHost: z.string().trim().min(1).max(512).optional(),
   /** Optional context tags; older DSH hosts ignore the key because it is absent from their schema. */
   correlation: messageCorrelationSchema.optional(),
+  /** Public cross-session message metadata; the transport messageId remains the host deduplication id. */
+  logicalMessageId: z.string().trim().min(1).max(512).optional(),
+  threadId: z.string().trim().min(1).max(512).optional(),
+  expectsReply: z.boolean().optional(),
+  replyToMessageId: z.string().trim().min(1).max(512).optional(),
 });
 const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const uuidPattern = new RegExp(`^${uuid}$`, 'i');
@@ -310,7 +317,12 @@ async function deliverDsh(
           form: input.notice.form,
           ...(input.notice.form === 'notice' ? { summary: input.notice.summary } : {}),
           ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+          ...(input.fromHost ? { fromHost: input.fromHost } : {}),
           ...(correlation ? { correlation } : {}),
+          ...(input.logicalMessageId ? { logicalMessageId: input.logicalMessageId } : {}),
+          ...(input.threadId ? { threadId: input.threadId } : {}),
+          ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
+          ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
         } } },
       },
       input.messageId,

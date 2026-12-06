@@ -51,6 +51,21 @@ const sessionMessageSendArgsSchema = z.object({
   mode: sessionDeliveryModeSchema.optional(),
   summary: z.string().trim().min(1).max(240).optional(),
   messageId: id.optional(),
+  expectsReply: z.boolean().optional(),
+}).strict();
+const sessionMessageReplyArgsSchema = z.object({
+  replyToMessageId: id,
+  text: promptText,
+  mode: sessionDeliveryModeSchema.optional(),
+  summary: z.string().trim().min(1).max(240).optional(),
+  messageId: id.optional(),
+  expectsReply: z.boolean().optional(),
+}).strict();
+const sessionMessageInboxArgsSchema = z.object({
+  direction: z.enum(['all', 'sent', 'received']).optional(),
+  pendingOnly: z.boolean().optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+  offset: z.number().int().min(0).optional(),
 }).strict();
 
 const taskDispatchArgsSchema = z.object({
@@ -219,8 +234,18 @@ export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: 'a2a_session_message_send',
-    description: '跨会话留言：发件方身份由本 MCP 进程已绑定的当前会话自动决定（A2A_DEFAULT_HOST_SESSION_ID，回退 A2A_DEFAULT_ORIGIN_SESSION_ID），不接受调用方传 fromSessionId，未配置默认会话身份时直接失败。转发网关 session_message_send；接收方正文可见 msg_from_session_id，且该留言会与目标会话的 A2A 通知在同一队列内自动合并。messageId 可省略，网关生成 session-msg:<uuid>。',
+    description: '跨会话留言：发件方身份由本 MCP 进程已绑定的当前会话自动决定（A2A_DEFAULT_HOST_SESSION_ID，回退 A2A_DEFAULT_ORIGIN_SESSION_ID），不接受调用方传 fromSessionId/fromHost，未配置默认会话身份时直接失败。转发网关 session_message_send；接收方正文可见 msg_id、msg_thread_id、msg_from_session_id 与 msg_expects_reply，且该留言会与目标会话的 A2A 通知在同一队列内自动合并。messageId 可省略，网关生成 session-msg:<uuid>。',
     inputSchema: z.toJSONSchema(sessionMessageSendArgsSchema) as Record<string, unknown>,
+  },
+  {
+    name: 'a2a_session_message_reply',
+    description: '按公开消息 ID 回复：只需 replyToMessageId 和正文，发件方身份由 MCP 默认会话注入；网关校验当前会话确是接收方并自动解析原发件人、宿主与 threadId。不接受 toSessionId/toHost/fromSessionId。',
+    inputSchema: z.toJSONSchema(sessionMessageReplyArgsSchema) as Record<string, unknown>,
+  },
+  {
+    name: 'a2a_session_message_inbox',
+    description: '查询当前 MCP 会话发出或收到的跨会话消息线程。pendingOnly=true 只返回已投递、expectsReply=true 且尚无已接受回复的线程；回复统计只计 status=accepted 的回复。',
+    inputSchema: z.toJSONSchema(sessionMessageInboxArgsSchema) as Record<string, unknown>,
   },
   {
     name: 'a2a_task_dispatch',
@@ -483,7 +508,28 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           if (!fromSessionId) {
             throw new Error('a2a_session_message_send requires a bound session identity: set A2A_DEFAULT_HOST_SESSION_ID (or A2A_DEFAULT_ORIGIN_SESSION_ID)');
           }
-          data = await invokeGateway('session_message_send', { fromSessionId, ...input });
+          data = await invokeGateway('session_message_send', { fromSessionId, ...(defaultSessionHost ? { fromHost: defaultSessionHost } : {}), ...input });
+          break;
+        }
+        case 'a2a_session_message_reply': {
+          const input = sessionMessageReplyArgsSchema.parse(args);
+          const fromSessionId = defaultHostSessionId;
+          if (!fromSessionId) {
+            throw new Error('a2a_session_message_reply requires a bound session identity: set A2A_DEFAULT_HOST_SESSION_ID (or A2A_DEFAULT_ORIGIN_SESSION_ID)');
+          }
+          if (!defaultSessionHost) {
+            throw new Error('a2a_session_message_reply requires a bound session host: set A2A_DEFAULT_SESSION_HOST');
+          }
+          data = await invokeGateway('session_message_reply', { fromSessionId, fromHost: defaultSessionHost, ...input });
+          break;
+        }
+        case 'a2a_session_message_inbox': {
+          const input = sessionMessageInboxArgsSchema.parse(args);
+          const sessionId = defaultHostSessionId;
+          if (!sessionId) {
+            throw new Error('a2a_session_message_inbox requires a bound session identity: set A2A_DEFAULT_HOST_SESSION_ID (or A2A_DEFAULT_ORIGIN_SESSION_ID)');
+          }
+          data = await invokeGateway('session_message_inbox', { sessionId, ...(defaultSessionHost ? { host: defaultSessionHost } : {}), ...input });
           break;
         }
         case 'a2a_task_dispatch': {

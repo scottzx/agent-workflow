@@ -39,7 +39,7 @@ acp-service a2a gateway --config /absolute/private/gateway.json
 
 Codex 的 `executable` 是运行宿主队列命令的程序；可选 `remote`、`remoteAuthTokenEnv` 指定受支持的远程连接及认证环境变量名称。实际调用原生 `codex queue --thread=<UUID> --message=<原文>`，参数不经 shell。`sessionId` 必须是真实 Codex thread UUID；不能用 A2A task/context ID 或原生 Agent 的其他 ID 代替。
 
-DSH 的 `url` 是宿主 HTTP(S) origin。适配器按 DSH Web Remote envelope 调用 `/api/session/prompt`，使用 `mode: "queue"` 和稳定 requestId；`sessionId` 是已有 DSH 会话的 ID，可指向 UI 创建的会话。该路径使用宿主队列，无需新增 HTTP receiver。
+DSH 的 `url` 是宿主 HTTP(S) origin。适配器优先调用 `/api/1agents-acp/session/deliver` 写入结构化 `ContextFormed` 通知；旧版 DSH 宿主没有该路由时，降级到 `/api/session/prompt`（`mode: "queue"`/`"steer"` 和稳定 requestId）。`sessionId` 是已有 DSH 会话的 ID，可指向 UI 创建的会话。该路径使用宿主队列，无需新增 HTTP receiver。
 
 宿主传输 ID 稳定派生自 `sha256([originSessionId, messageId])`，DSH requestId/rpcId 使用该派生值，避免多个 origin 使用相同 messageId 时发生宿主去重冲突。对外绑定、查询和恢复仍使用原 messageId；`hostReceiptId` 由宿主实际回执决定，不要假定它等于原 messageId。
 
@@ -81,6 +81,85 @@ JSON
 ```
 
 绑定与发送到已有会话不会创建一个新的远端 A2A 工作会话。需要派发新工作时继续使用 `remote_agent_spawn`；需要继续该远端工作会话时使用 `remote_agent_message`。
+
+## 跨会话留言、按 ID 回复与收件箱
+
+跨会话留言使用 `session_message_send`，与面向已绑定主会话的 `session_send` 区分。发送方必须提供 `fromSessionId`；DSH/ACP 工具会从认证会话自动注入，并附带默认 `fromHost`，以便接收方之后只凭消息 ID 就能回复。
+
+```sh
+acp-service a2a invoke session_message_send <<'JSON'
+{
+  "fromSessionId": "session-a",
+  "fromHost": "dsh-local",
+  "toSessionId": "session-b",
+  "messageId": "question-001",
+  "text": "请确认这个结论。",
+  "expectsReply": true
+}
+JSON
+```
+
+`expectsReply` 默认 `false`，表示发送方是否希望接收方回复。它会随消息明确提示接收方“需要回复 / 无需回复”，并用于收件箱统计；它不是投递状态，也不改变 `pending/accepted/unknown` 等状态语义。消息正文包含可解析的公开元数据：
+
+```text
+[跨会话留言]
+msg_id: question-001
+msg_thread_id: session-thread:<稳定哈希>
+msg_from_session_id: session-a
+msg_from_host: dsh-local
+msg_expects_reply: true
+---
+请确认这个结论。
+```
+
+`threadId` 是由发送方、接收方、宿主和 `messageId` 派生的稳定哈希，用于避免自定义消息 ID 在不同 origin 重名时串线程统计；同一发送重试会得到相同 `threadId`。
+
+网关合并批次的正文保留每条逻辑消息 ID；DSH `source.messages` 仅对单条逻辑消息可靠，属于尽力而为的结构化投影。需要计数或解析合并批次时，以正文中的 `msg_id` 或 `source.rpcIds` 为准，不要把 `source.messages.length` 当作逻辑消息总数。
+
+接收方回复时使用 `session_message_reply`，只提供发件方身份/宿主、`replyToMessageId` 和正文，不重复提供目标会话或宿主：
+
+```sh
+acp-service a2a invoke session_message_reply <<'JSON'
+{
+  "fromSessionId": "session-b",
+  "fromHost": "dsh-local",
+  "replyToMessageId": "question-001",
+  "messageId": "answer-001",
+  "text": "确认无误。",
+  "expectsReply": false
+}
+JSON
+```
+
+`session_message_reply` 的 `expectsReply` 默认 `false`；如果这是一条需要对方继续回答的回问，显式传 `true`，接收方才会在 `pendingOnly` 收件箱中看到它。
+
+网关在落盘前校验当前会话确实是原消息接收方、原消息已被宿主接受，并自动解析原发件人和宿主。目标不存在、不是接收方、消息尚未 accepted 或 ID 存在多义时 fail closed，不产生脏记录。回复继承原消息的 `threadId`；回复正文带有原消息时间、摘要/节选和回复要求，便于留痕和审计。旧消息若没有公开 `msg_id` 或无法唯一解析发件人宿主，不能使用新回复工具。
+
+`session_message_inbox` 按当前会话查询发出或收到的线程：
+
+```sh
+acp-service a2a invoke session_message_inbox <<'JSON'
+{
+  "sessionId": "session-a",
+  "host": "dsh-local",
+  "direction": "sent",
+  "pendingOnly": true,
+  "limit": 50,
+  "offset": 0
+}
+JSON
+```
+
+- `direction` 为 `all`、`sent` 或 `received`，按线程中最新一条消息相对当前会话的方向决定。
+- `pendingOnly=true` 只返回最新一条消息发往当前会话、已 accepted、`expectsReply=true` 且尚未被已 accepted 回复的线程；多轮反向消息会替换线程的最新方向，不会丢失。
+- 回复状态为 `awaiting_reply`、`replied`、`no_reply_expected` 或 `replied_unexpectedly`。
+- 只有宿主确认接受且路由方向匹配的回复才计入 `replyCount`；pending、unknown、rejected 或伪造方向的回复不算已回复。
+- `firstReplyAt/lastReplyAt` 记录线程内已接受回复时间；`closedAt` 表示最新消息已被回复，不代表线程不能继续。
+- 收件箱只保留 bounded preview 和摘要，不重新保留已投递消息的完整正文。底层 RPC 信任调用方声明的 `sessionId/host`；DSH/ACP 工具和 MCP 会从认证会话注入，不能由模型伪造。
+
+CLI 对应命令为 `acp-service session send --expects-reply`、`acp-service session reply --reply-to <messageId>` 和 `acp-service session inbox --pending-only`。DSH/ACP 工具对应为 `conversation_send`、`conversation_reply` 和 `conversation_inbox`。
+
+兼容性：新增 delivery 字段均为 optional，新代码可直接读取旧 JSON/SQLite 记录；旧记录按 `expectsReply=false` 且缺少 `fromHost` 时只在未指定宿主或可唯一推断宿主时兼容。此次 JSON 状态升级是单向的：旧网关不能读取含新增字段的 `session-delivery.json`。需要降级时，先导出并剥离 `fromHost/expectsReply/replyToMessageId/threadId/preview`，不要直接让旧网关读取新状态文件。
 
 ## 投递 receipt 与恢复
 

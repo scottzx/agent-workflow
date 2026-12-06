@@ -574,10 +574,9 @@ test('S1: the gateway manifest stays under 256 KiB and adds no new MCP tool', ()
   const manifest = buildGatewayServiceManifest(36814);
   const bytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
   assert.ok(bytes < 256 * 1024, `manifest is ${bytes} bytes, over the 256 KiB red line`);
-  // PR-T1 adds ZERO manifest growth: the two causal tags are published through the compact projector,
-  // so the total stays under the sibling PRs' intermediate budget and under the origin/main baseline.
-  assert.ok(bytes <= 249_500, `PR-T1 must not grow the manifest past the existing budget, got ${bytes}`);
-  assert.ok(bytes <= 249_353, `PR-T1 must not exceed the origin/main baseline, got ${bytes}`);
+  // Cross-session reply/inbox add two public methods; keep the 256 KiB red line and 10 KiB headroom.
+  assert.ok(bytes <= 251_800, `gateway manifest must retain the updated budget, got ${bytes}`);
+  assert.ok(bytes <= 251_904, `gateway manifest must retain 10 KiB headroom after reply/inbox, got ${bytes}`);
   // The causal tags ride existing schemas; no telemetry method was registered.
   const names = Object.keys(manifest.methods ?? {});
   assert.deepEqual(names.filter(name => /telemetry|topology/i.test(name)), [], 'PR-T1 must not register a new tool');

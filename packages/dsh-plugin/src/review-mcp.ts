@@ -6,12 +6,15 @@
  */
 import { createInterface } from 'node:readline';
 import {
-  CONVERSATION_MCP_SERVER_NAME,
+  CONVERSATION_INBOX_TOOL,
+  CONVERSATION_REPLY_TOOL,
   CONVERSATION_SEND_TOOL,
+  CONVERSATION_MCP_SERVER_NAME,
+  CORE_MCP_TOOLS,
   SESSION_BIND_TOOL,
-  SUBMIT_DESCRIPTION,
   SUBMIT_TOOL,
-  SUMMARY_DESCRIPTION,
+  conversationInboxArguments,
+  conversationReplyArguments,
   conversationSendArguments,
   negotiateProtocolVersion,
   sessionBindArguments,
@@ -21,33 +24,31 @@ import { ROLE_RULES_TOOL, roleRulesArguments } from './role-rules-spec.js';
 import { TICKET_TOOLS } from './ticket-spec.js';
 
 const url = process.env.ONEAGENTS_REVIEW_URL, ticketUrl = process.env.ONEAGENTS_TICKET_URL, handoffUrl = process.env.ONEAGENTS_HANDOFF_URL, roleRulesUrl = process.env.ONEAGENTS_ROLE_RULES_URL;
-const conversationSendUrl = process.env.ONEAGENTS_CONVERSATION_SEND_URL, sessionBindUrl = process.env.ONEAGENTS_SESSION_BIND_URL;
+const conversationSendUrl = process.env.ONEAGENTS_CONVERSATION_SEND_URL;
+const conversationReplyUrl = process.env.ONEAGENTS_CONVERSATION_REPLY_URL;
+const conversationInboxUrl = process.env.ONEAGENTS_CONVERSATION_INBOX_URL;
+const sessionBindUrl = process.env.ONEAGENTS_SESSION_BIND_URL;
 const session = process.env.ONEAGENTS_REVIEW_SESSION, token = process.env.ONEAGENTS_REVIEW_TOKEN;
 const defaultHost = process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
 const origin = process.env.ONEAGENTS_DSH_ORIGIN ?? '';
 const identity = { sessionId: session ?? '', defaultHost, origin };
+// Reuse the host catalogue verbatim so native, HTTP MCP and stdio MCP cannot drift.
+const coreTools = CORE_MCP_TOOLS.filter(tool => {
+  if (tool.name === CONVERSATION_SEND_TOOL) return Boolean(conversationSendUrl);
+  if (tool.name === CONVERSATION_REPLY_TOOL) return Boolean(conversationReplyUrl);
+  if (tool.name === CONVERSATION_INBOX_TOOL) return Boolean(conversationInboxUrl);
+  if (tool.name === SESSION_BIND_TOOL) return Boolean(sessionBindUrl);
+  if (tool.name === SUBMIT_TOOL) return Boolean(url);
+  if (tool.name === 'role_rules_get') return Boolean(roleRulesUrl);
+  return true;
+});
 const tools = [
-  { name: 'session_identity', description: '只读返回当前 ACP 会话身份：sessionId、默认宿主 defaultHost、以及 DSH origin。不返回任何凭据。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  { name: SESSION_BIND_TOOL, description: '一键把当前会话绑定到宿主，以便自动接收 A2A 完成通知与跨会话留言。originSessionId 与 sessionId 都由本会话自动锁定，不接受调用方传。host 省略时用默认宿主。',
-    inputSchema: { type: 'object', properties: { host: { type: 'string', description: '可选：目标宿主名，省略用默认宿主。' } }, required: [], additionalProperties: false } },
-  { name: CONVERSATION_SEND_TOOL, description: '跨对话留言：把一句话送到另一个会话。发件方身份由本会话的 HMAC 鉴权自动锁定，不接受调用方传 fromSessionId。',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['toSessionId', 'text'], properties: {
-      toSessionId: { type: 'string', description: '接收消息的会话 ID。' },
-      text: { type: 'string', description: '留言正文。' },
-      toHost: { type: 'string', description: '可选：目标会话所在宿主。' },
-      summary: { type: 'string', description: '可选：给接收方看的摘要。' },
-      mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' },
-      messageId: { type: 'string', description: '可选：稳定幂等键。' },
-    } } },
-  { name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
-  inputSchema: { type: 'object', properties: { summary: { type: 'string', description: SUMMARY_DESCRIPTION } }, required: ['summary'], additionalProperties: false } },
+  ...coreTools,
   ...(ticketUrl ? TICKET_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
   ...(handoffUrl ? HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
-  ...(roleRulesUrl ? [{ name: ROLE_RULES_TOOL.name, description: ROLE_RULES_TOOL.description,
-    inputSchema: { type: 'object', properties: ROLE_RULES_TOOL.parameters, required: [...ROLE_RULES_TOOL.required], additionalProperties: false } }] : [])];
+];
 
 const write = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
@@ -70,6 +71,18 @@ async function call(name: string, args: unknown): Promise<{ content: { type: 'te
     if ('error' in parsed) return { content: [{ type: 'text', text: parsed.error }], isError: true };
     if (!conversationSendUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
     return postJson(conversationSendUrl, { tool: name, arguments: parsed.value });
+  }
+  if (name === CONVERSATION_REPLY_TOOL) {
+    const parsed = conversationReplyArguments(args);
+    if ('error' in parsed) return { content: [{ type: 'text', text: parsed.error }], isError: true };
+    if (!conversationReplyUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+    return postJson(conversationReplyUrl, { tool: name, arguments: parsed.value });
+  }
+  if (name === CONVERSATION_INBOX_TOOL) {
+    const parsed = conversationInboxArguments(args);
+    if ('error' in parsed) return { content: [{ type: 'text', text: parsed.error }], isError: true };
+    if (!conversationInboxUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+    return postJson(conversationInboxUrl, { tool: name, arguments: parsed.value });
   }
   if (name === SESSION_BIND_TOOL) {
     const parsed = sessionBindArguments(args);
