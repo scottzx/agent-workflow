@@ -3,13 +3,79 @@
  * DSH skill discovery still depends exclusively on the unchanged `SKILL.md` frontmatter contract.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, readFile, readdir, readlink, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { CLAUDE_SKILLS_DIRECTORY, linkClaudeSkills, SKILLS_DIRECTORY } from './skills.js';
-import { validateSkillFrontmatter } from './worktree-projection.js';
 
+const SKILLS_DIRECTORY = '.agents/skills';
+const CLAUDE_SKILLS_DIRECTORY = '.claude/skills';
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const LEGACY_INVOCATION_KEYS: Record<string, string> = {
+  disableModelInvocation: 'disable-model-invocation',
+  modelInvocable: 'disable-model-invocation',
+  userInvocable: 'user-invocable',
+};
+
+async function linkClaudeSkills(cwd: string, names: string[]): Promise<void> {
+  const source = join(cwd, SKILLS_DIRECTORY), link = join(cwd, CLAUDE_SKILLS_DIRECTORY);
+  await mkdir(dirname(link), { recursive: true });
+  let info;
+  try { info = await lstat(link); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  if (!info) { await symlink(relative(dirname(link), source), link, 'dir'); return; }
+  if (info.isSymbolicLink()) {
+    if (await realpath(link).catch(() => undefined) !== await realpath(source)) {
+      throw new Error(`${CLAUDE_SKILLS_DIRECTORY} is a link to somewhere other than ${SKILLS_DIRECTORY}`);
+    }
+    return;
+  }
+  if (!info.isDirectory()) throw new Error(`${CLAUDE_SKILLS_DIRECTORY} is not a directory`);
+  for (const name of names) {
+    const entry = join(link, name);
+    const exists = await lstat(entry).catch(() => undefined);
+    if (exists) continue;
+    await symlink(relative(link, join(source, name)), entry, 'dir');
+  }
+}
+
+function validateSkillFrontmatter(text: string, expectedName: string): { name: string; description: string } {
+  if (!SKILL_NAME.test(expectedName)) throw new Error(`Expected skill name "${expectedName}" is not kebab-case`);
+  if (text.charCodeAt(0) === 0xfeff) throw new Error('Skill frontmatter rejects a UTF-8 BOM');
+  const fence = /^(---)\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+  if (!fence) throw new Error('Skill frontmatter requires an opening --- fence');
+  const data: Record<string, { kind: 'string'; value: string } | { kind: 'other' }> = {};
+  for (const rawLine of fence[2]!.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const match = /^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*:\s*(.*)$/.exec(line);
+    if (!match) throw new Error(`Skill frontmatter has an unreadable line: ${line.slice(0, 80)}`);
+    const key = match[1] ?? match[2] ?? match[3];
+    if (!key) throw new Error('Skill frontmatter has an empty key');
+    if (Object.hasOwn(data, key)) throw new Error(`Skill frontmatter has duplicate key "${key}"`);
+    const trimmed = (match[4] ?? '').trim();
+    if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith('\'') && trimmed.endsWith('\''))) {
+      data[key] = { kind: 'string', value: trimmed.slice(1, -1).trim() };
+    } else {
+      const comment = trimmed.indexOf(' #');
+      const bare = (comment === -1 ? trimmed : trimmed.slice(0, comment)).trim();
+      data[key] = /^(?:true|false|null|~|yes|no|on|off)$/i.test(bare) || /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(bare)
+        ? { kind: 'other' }
+        : { kind: 'string', value: bare };
+    }
+  }
+  for (const key of Object.keys(data)) {
+    const canonical = LEGACY_INVOCATION_KEYS[key];
+    if (canonical) throw new Error(`Skill frontmatter rejects legacy key "${key}"; use "${canonical}"`);
+  }
+  const name = data.name;
+  if (!name || name.kind !== 'string' || !SKILL_NAME.test(name.value) || name.value !== expectedName) {
+    throw new Error(`Skill frontmatter name does not match ${expectedName}`);
+  }
+  const description = data.description;
+  if (!description || description.kind !== 'string' || description.value.trim() === '') {
+    throw new Error('Skill frontmatter requires a non-empty description');
+  }
+  return { name: name.value, description: description.value };
+}
 const MANIFEST_LIMIT = 256 * 1024;
 const ACCEPTANCE_LIMIT = 1024 * 1024;
 const SKILL_FILE_LIMIT = 1024 * 1024;

@@ -12,17 +12,28 @@ import { A2ASessionExecutor, parseA2AInput, type A2AExecutionOptions } from '../
 import { FileA2AStore } from '../src/a2a/store.js';
 import type { A2ABackend, A2APrepareInput, A2ATarget } from '../src/a2a/types.js';
 import { createA2AServer } from '../src/a2a/server.js';
+import { MagpieWorkspaceProvisioner } from '../src/execution/workspace-provisioner.js';
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'a2a-role-test-')));
-  const cwd = join(root, 'workspace'), skillDirectory = join(cwd, '.agents/skills/design');
-  await mkdir(skillDirectory, { recursive: true });
-  await writeFile(join(skillDirectory, 'SKILL.md'), '---\nname: design\n---\n# Design version one');
+  const cwd = join(root, 'workspace');
+  const envDir = join(root, '.1agents', 'environments');
+  await mkdir(cwd, { recursive: true });
+  await mkdir(envDir, { recursive: true });
+  await writeFile(join(envDir, 'ppt-env.magpie.json'), JSON.stringify({ kind: 'magpie-project', version: 1, need: { skills: ['design'] } }));
   const profilePath = join(root, 'profile.json');
   await writeFile(join(root, 'ROLE.md'), '# Canonical PPT role');
-  const profile = { id: 'ppt', version: '1', instructionsPath: 'ROLE.md', entrySkill: 'design', skills: [{ key: 'design', name: 'design' }] };
+  const profile = { id: 'ppt', version: '1', instructionsPath: 'ROLE.md', environment: 'ppt-env', entryCommand: '/ppt-design' };
   await writeFile(profilePath, JSON.stringify(profile));
-  const options: A2AExecutionOptions = { capacity: testCapacity(root), defaultCwd: cwd, defaultAgentPreset: 'codex', roleSkills: { profiles: { maker: profilePath, reviewer: profilePath } } };
+  const provisioned: string[] = [];
+  const provisioner = new MagpieWorkspaceProvisioner({
+    magpieBin: 'magpie',
+    exec: async (_file, args) => { provisioned.push(args.join(' ')); return { stdout: 'ok', stderr: '' }; },
+  });
+  const options: A2AExecutionOptions = {
+    capacity: testCapacity(root), defaultCwd: cwd, defaultAgentPreset: 'codex',
+    roleSkills: { profiles: { maker: profilePath, reviewer: profilePath }, projectRoot: root, provisioner },
+  };
   let store = new FileA2AStore(join(root, 'state'));
   const prepares: A2APrepareInput[] = [], runs: { target: A2ATarget; prompt: string }[] = [];
   const backend: A2ABackend = {
@@ -41,20 +52,22 @@ async function fixture(t: TestContext) {
     return { contextId, final: final.data, events };
   }
   t.after(async () => { await executor.close(); store.close(); await rm(root, { recursive: true, force: true }); });
-  return { root, cwd, skillDirectory, profilePath, profile, options, prepares, runs, execute, serverContext, backend,
+  return { root, cwd, provisioned, profilePath, profile, options, prepares, runs, execute, serverContext, backend,
     target: (id: string) => store.loadTarget(id, serverContext) };
 }
 
-test('a role session reads its skills from the working directory, links .claude/skills and publishes host-authored metadata', async t => {
+test('a role session provisions its Magpie environment, prepends entryCommand and publishes host-authored metadata', async t => {
   const f = await fixture(t);
   const run = await f.execute({ roleId: 'maker' });
   assert.equal(run.final.status?.state, TaskState.TASK_STATE_COMPLETED); assert.equal(f.runs.length, 1);
   const target = f.runs[0]!.target;
   assert.equal(target.roleId, 'maker'); assert.equal(target.roleSkills!.roleId, 'ppt');
-  assert.equal(target.roleSkills!.skills[0]!.guidePath, join(f.skillDirectory, 'SKILL.md'));
-  assert.match(f.runs[0]!.prompt, /# Canonical PPT role/); assert.ok(f.runs[0]!.prompt.includes(join(f.skillDirectory, 'SKILL.md')));
+  assert.equal(target.roleSkills!.environmentId, 'ppt-env');
+  assert.match(target.roleSkills!.manifestDigest ?? '', /^[a-f0-9]{64}$/);
+  assert.equal(f.provisioned.length, 1);
+  assert.match(f.runs[0]!.prompt, /^\/ppt-design\n\n/);
+  assert.match(f.runs[0]!.prompt, /# Canonical PPT role/);
   assert.match(f.runs[0]!.prompt, /Inspect existing deck only/);
-  assert.equal((await lstat(join(f.cwd, '.claude/skills'))).isSymbolicLink(), true);
   const metadata = run.final.metadata?.['1agents'] as Record<string, any>;
   assert.equal(metadata.result.roleId, 'maker'); assert.deepEqual(metadata.result.roleSkills, target.roleSkills);
   assert.deepEqual(f.target(run.contextId), target);
@@ -79,20 +92,19 @@ test('a fixed preset binding loads its role while other presets stay ordinary', 
   }
 });
 
-test('a continuation keeps its role and sees the skill files as they are now', async t => {
+test('a continuation keeps its role and instructions', async t => {
   const f = await fixture(t);
   const first = await f.execute({ roleId: 'maker' });
-  await writeFile(join(f.skillDirectory, 'SKILL.md'), '---\nname: design\n---\n# Design version two');
   const next = await f.execute(undefined, first.contextId);
   assert.equal(next.final.status?.state, TaskState.TASK_STATE_COMPLETED);
   assert.equal(f.runs[1]!.target.roleId, 'maker'); assert.match(f.runs[1]!.prompt, /# Canonical PPT role/);
 });
 
-test('an untyped context cannot acquire a role, and a missing skill stops before any session is created', async t => {
+test('an untyped context cannot acquire a role, and a missing environment manifest stops before any session is created', async t => {
   const f = await fixture(t), old = await f.execute();
   const typed = await f.execute({ roleId: 'maker' }, old.contextId);
   assert.equal(typed.final.status?.state, TaskState.TASK_STATE_FAILED); assert.equal(f.runs.length, 1);
-  f.profile.skills[0]!.name = 'unavailable'; await writeFile(f.profilePath, JSON.stringify(f.profile));
+  f.profile.environment = 'unavailable-env'; await writeFile(f.profilePath, JSON.stringify(f.profile));
   const missing = await f.execute({ roleId: 'maker' });
   assert.equal(missing.final.status?.state, TaskState.TASK_STATE_FAILED); assert.equal(f.prepares.length, 1); assert.equal(f.runs.length, 1);
 });

@@ -7,12 +7,13 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { roleSkillProfileSchema } from '../src/roles/skills.js';
 import { deliveryInstructions } from '../src/a2a/job-directory.js';
-import { AGENTS_LOCAL_GENERATED_HEADER, agentsLocalGeneratedHeader, projectRoleToWorktree, readRoleRules, validateSkillFrontmatter } from '../src/roles/index.js';
+import { readRoleRules } from '../src/roles/index.js';
 import { loadChecklist } from '../src/rsi/checklist.js';
 import { runRoundDag, workflowSchema } from '../src/rsi/engine.js';
 import { readWorkflow } from '../src/execution/workflows.js';
 import { createLearningsLookupHandler, type LearningsLookupReport } from '../src/rsi/learnings-lookup.js';
 
+const AGENTS_LOCAL_GENERATED_HEADER = '<!-- AUTO-GENERATED FROM .1agents/roles/pr-delivery — DO NOT EDIT -->';
 const exec = promisify(execFile);
 const repoRoot = resolve(import.meta.dirname, '../../..');
 const roleDir = join(repoRoot, '.1agents/roles/pr-delivery');
@@ -81,8 +82,8 @@ test('the tracked pr-delivery role matches the schema, workflow, checklist and s
   assert.equal(profile.id, 'pr-delivery');
   assert.equal(profile.version, '1.0.0');
   assert.equal(profile.instructionsPath, 'ROLE.md');
-  assert.equal(profile.entrySkill, 'three-green');
-  assert.deepEqual(profile.skills, [{ key: 'three-green', name: 'pr-three-green-delivery' }]);
+  assert.equal(profile.environment, 'pr-worker');
+  assert.deepEqual(profile.skills, []);
 
   // The workflow is a first-class asset now, not a file in the role package.
   assert.equal(profile.defaultWorkflowId, 'pr-delivery');
@@ -145,11 +146,9 @@ test('the tracked pr-delivery role matches the schema, workflow, checklist and s
   assert.ok(Array.isArray(routing.reviewer.fallbacks) && routing.reviewer.fallbacks.length >= 1);
 
   const skill = await readFile(join(roleDir, 'skills/pr-three-green-delivery/SKILL.md'), 'utf8');
-  assert.deepEqual(validateSkillFrontmatter(skill, 'pr-three-green-delivery'), {
-    name: 'pr-three-green-delivery',
-    description: skill.match(/^description:\s*(.+)$/m)?.[1],
-  });
   const frontmatter = skill.split(/^---$/m)[1] ?? '';
+  assert.match(frontmatter, /^name:\s*pr-three-green-delivery$/m);
+  assert.match(frontmatter, /^description:\s*.+$/m);
   assert.match(skill, /^whenToUse: /m);
   assert.doesNotMatch(frontmatter, /^when-to-use\s*:/m);
   assert.match(skill, /^disable-model-invocation: false$/m);
@@ -202,138 +201,9 @@ test('BL-004: every worker route delivers workspace_files and no prompt or rule 
   assert.match(evals?.rule ?? '', /--allow-eval-change/);
 });
 
-test('projectRoleToWorktree fills a real git worktree and leaves status clean', async t => {
-  const repo = await initRepo();
-  t.after(() => rm(repo.parent, { recursive: true, force: true }));
-  assert.equal((await lstat(join(repo.worktree, '.git'))).isFile(), true);
-  const sentinel = await readFile(join(repo.worktree, 'AGENTS.md'), 'utf8');
-
-  const projected = await projectRoleToWorktree({ roleDir, worktreeDir: repo.worktree });
-  assert.equal(projected.roleId, 'pr-delivery');
-  assert.equal(projected.roleVersion, '1.0.0');
-  assert.equal(projected.skills.length, 1);
-  assert.equal(projected.skills[0].name, 'pr-three-green-delivery');
-  const guide = join(repo.worktree, '.agents/skills/pr-three-green-delivery/SKILL.md');
-  assert.match(await readFile(guide, 'utf8'), /name: pr-three-green-delivery/);
-  assert.equal(await readlink(join(repo.worktree, '.claude/skills')), '../.agents/skills');
-  const local = await readFile(projected.instructionsFile!, 'utf8');
-  assert.equal(local.split(/\r?\n/, 1)[0], AGENTS_LOCAL_GENERATED_HEADER);
-  assert.equal(await readFile(join(repo.worktree, 'AGENTS.md'), 'utf8'), sentinel);
-  assert.equal((await git(repo.worktree, ['status', '--porcelain'])).trim(), '');
-
-  const again = await projectRoleToWorktree({ roleDir, worktreeDir: repo.worktree });
-  assert.equal(again.digest, projected.digest);
-  assert.equal((await git(repo.worktree, ['status', '--porcelain'])).trim(), '');
-  await writeFile(join(repo.worktree, '.agents/skills/.AGENTS.local.md.crash.tmp'), 'partial\n');
-  assert.equal((await git(repo.worktree, ['status', '--porcelain'])).trim(), '', 'a temp file under .agents/skills stays ignored');
-  await writeFile(join(repo.worktree, '.agents/.AGENTS.local.md.crash.tmp'), 'partial\n');
-  assert.match(await git(repo.worktree, ['status', '--porcelain']), /\?\? \.agents\//);
-  await rm(join(repo.worktree, '.agents/.AGENTS.local.md.crash.tmp'));
-
-  // The role package recommends a workflow, so this worktree must actually hold that asset:
-  // a dangling `defaultWorkflowId` is a half-finished migration, not a hint to ignore.
-  await mkdir(join(repo.worktree, '.1agents', 'workflows'), { recursive: true });
-  await writeFile(join(repo.worktree, '.1agents', 'workflows', 'pr-delivery.json'),
-    JSON.stringify({ schemaVersion: 2, id: 'pr-delivery', steps: [{ id: 'only', title: 'Only step' }] }));
-  const clean = await runGate(repo.worktree, ['--role-dir', roleDir]);
-  assert.equal(clean.status, 0, JSON.stringify(clean.body));
-  assert.equal(clean.body.ok, true);
-
-  await mkdir(join(repo.worktree, '.agents/skills/evil-skill'), { recursive: true });
-  await writeFile(join(repo.worktree, '.agents/skills/evil-skill/SKILL.md'), '---\nname: evil-skill\ndescription: bad\ndisableModelInvocation: true\n---\n');
-  const dirtySkill = await runGate(repo.worktree);
-  assert.equal(dirtySkill.status, 1);
-  assert.equal(dirtySkill.body.ok, false);
-  assert.equal(dirtySkill.body.checks.find(item => item.id === 'skill-frontmatter')?.ok, false);
-});
-
-test('projectRoleToWorktree refuses a bare directory before copying skills', async t => {
-  const parent = await realpath(await mkdtemp(join(tmpdir(), 'pr-delivery-bare-')));
-  t.after(() => rm(parent, { recursive: true, force: true }));
-  const bare = join(parent, 'bare');
-  await mkdir(bare);
-  await assert.rejects(projectRoleToWorktree({ roleDir, worktreeDir: bare }), /missing \.git anchor/);
-  await assert.rejects(access(join(bare, '.agents')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
-
-  const root = join(parent, 'repo');
-  await mkdir(root);
-  await git(root, ['init', '-b', 'main']);
-  const fakeRole = join(parent, 'role');
-  await mkdir(join(fakeRole, 'skills/ok-skill'), { recursive: true });
-  await mkdir(join(fakeRole, 'skills/bad-skill'), { recursive: true });
-  await writeFile(join(fakeRole, 'ROLE.md'), '# role\n');
-  await writeFile(join(fakeRole, 'profile.json'), JSON.stringify({
-    id: 'pr-delivery', version: '1.0.0', instructionsPath: 'ROLE.md', entrySkill: 'three-green',
-    skills: [{ key: 'three-green', name: 'ok-skill' }, { key: 'bad', name: 'bad-skill' }],
-  }));
-  await writeFile(join(fakeRole, 'skills/ok-skill/SKILL.md'), '---\nname: ok-skill\ndescription: ok\n---\n# ok\n');
-  await writeFile(join(fakeRole, 'skills/bad-skill/SKILL.md'), '---\nname: bad-skill\ndescription: bad\nuserInvocable: false\n---\n# bad\n');
-  await assert.rejects(projectRoleToWorktree({ roleDir: fakeRole, worktreeDir: root }), /legacy key "userInvocable"/);
-  await assert.rejects(access(join(root, '.agents')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
-});
-
-test('validateSkillFrontmatter rejects legacy keys, a missing description and a non-kebab name', () => {
-  const ok = '---\nname: pr-three-green-delivery\ndescription: deliver\ndisable-model-invocation: false\nuser-invocable: true\n---\n# body\n';
-  assert.equal(validateSkillFrontmatter(ok, 'pr-three-green-delivery').description, 'deliver');
-  assert.throws(() => validateSkillFrontmatter('---\nname: pr-three-green-delivery\ndescription: x\ndisableModelInvocation: true\n---\n', 'pr-three-green-delivery'), /disableModelInvocation/);
-  assert.throws(() => validateSkillFrontmatter('---\nname: pr-three-green-delivery\ndescription: x\nmodelInvocable: true\n---\n', 'pr-three-green-delivery'), /modelInvocable/);
-  assert.throws(() => validateSkillFrontmatter('---\nname: pr-three-green-delivery\ndescription: x\nuserInvocable: true\n---\n', 'pr-three-green-delivery'), /userInvocable/);
-  assert.throws(() => validateSkillFrontmatter('---\nname: pr-three-green-delivery\n---\n', 'pr-three-green-delivery'), /non-empty description/);
-  assert.throws(() => validateSkillFrontmatter('---\nname: pr-three-green-delivery\ndescription: "   "\n---\n', 'pr-three-green-delivery'), /non-empty description/);
-  assert.throws(() => validateSkillFrontmatter('---\nname: NotKebab\ndescription: x\n---\n', 'pr-three-green-delivery'), /not kebab-case/);
-  assert.throws(() => validateSkillFrontmatter('---\nname: other-skill\ndescription: x\n---\n', 'pr-three-green-delivery'), /does not match/);
-  assert.throws(() => validateSkillFrontmatter(ok, 'NotKebab'), /not kebab-case/);
-  assert.throws(() => validateSkillFrontmatter(`\uFEFF${ok}`, 'pr-three-green-delivery'), /UTF-8 BOM/);
-  assert.throws(() => validateSkillFrontmatter('---\nname: pr-three-green-delivery\ndescription: 123\n---\n', 'pr-three-green-delivery'), /description must be a string/);
-  assert.throws(() => validateSkillFrontmatter('---\nname: pr-three-green-delivery\ndescription: true\n---\n', 'pr-three-green-delivery'), /description must be a string/);
-  assert.equal(validateSkillFrontmatter('---\nname: pr-three-green-delivery\ndescription: "123"\n---\n', 'pr-three-green-delivery').description, '123');
-});
-
 test('gitignore does not hide any already tracked file', async () => {
   const ignored = (await git(repoRoot, ['ls-files', '--ignored', '--exclude-standard', '--cached'])).trim();
   assert.equal(ignored, '');
-});
-
-test('projectRoleToWorktree refuses a symlink that would write outside the worktree', async t => {
-  const parent = await realpath(await mkdtemp(join(tmpdir(), 'pr-delivery-escape-')));
-  t.after(() => rm(parent, { recursive: true, force: true }));
-  const outside = join(parent, 'outside');
-  const root = join(parent, 'repo');
-  await mkdir(outside);
-  await mkdir(root);
-  await writeFile(join(outside, 'DO-NOT-TOUCH.txt'), 'keep\n');
-  await git(root, ['init', '-b', 'main']);
-  await symlink(outside, join(root, '.agents'));
-  await assert.rejects(projectRoleToWorktree({ roleDir, worktreeDir: root }), /symlink/);
-  assert.equal(await readFile(join(outside, 'DO-NOT-TOUCH.txt'), 'utf8'), 'keep\n');
-  await assert.rejects(access(join(outside, 'skills')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
-});
-
-test('a foreign .claude/skills symlink fails before any skill is copied', async t => {
-  const parent = await realpath(await mkdtemp(join(tmpdir(), 'pr-delivery-claude-')));
-  t.after(() => rm(parent, { recursive: true, force: true }));
-  const elsewhere = join(parent, 'elsewhere');
-  const root = join(parent, 'repo');
-  await mkdir(elsewhere);
-  await mkdir(join(root, '.claude'), { recursive: true });
-  await git(root, ['init', '-b', 'main']);
-  await symlink(elsewhere, join(root, '.claude', 'skills'));
-  await assert.rejects(projectRoleToWorktree({ roleDir, worktreeDir: root }), /points at/);
-  await assert.rejects(access(join(root, '.agents', 'skills')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
-  assert.equal(await readlink(join(root, '.claude', 'skills')), elsewhere);
-});
-
-test('handwritten AGENTS.local.md is left untouched', async t => {
-  const parent = await realpath(await mkdtemp(join(tmpdir(), 'pr-delivery-local-')));
-  t.after(() => rm(parent, { recursive: true, force: true }));
-  const root = join(parent, 'repo');
-  await mkdir(root);
-  await git(root, ['init', '-b', 'main']);
-  const handwritten = 'this file was written by a person\n';
-  await writeFile(join(root, 'AGENTS.local.md'), handwritten);
-  await assert.rejects(projectRoleToWorktree({ roleDir, worktreeDir: root }), /handwritten AGENTS\.local\.md/);
-  assert.equal(await readFile(join(root, 'AGENTS.local.md'), 'utf8'), handwritten);
-  await assert.rejects(access(join(root, '.agents')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
 });
 
 test('l1-gate blocks a forced add and allows a tracked .agents edit', async t => {
@@ -398,19 +268,7 @@ test('l1-gate fails a worktree with no .git and a projection path that git would
   assert.equal(leaked.body.checks.find(item => item.id === 'no-hooks')?.ok, false);
 });
 
-test('projectRoleToWorktree refuses a real .claude/skills directory before copying', async t => {
-  const parent = await realpath(await mkdtemp(join(tmpdir(), 'pr-delivery-claude-dir-')));
-  t.after(() => rm(parent, { recursive: true, force: true }));
-  const root = join(parent, 'repo');
-  await mkdir(join(root, '.claude/skills'), { recursive: true });
-  await git(root, ['init', '-b', 'main']);
-  await assert.rejects(projectRoleToWorktree({ roleDir, worktreeDir: root }), /real directory/);
-  await assert.rejects(access(join(root, '.agents', 'skills')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
-});
-
-test('roles project CLI prints the projection summary', async t => {
-  const repo = await initRepo();
-  t.after(() => rm(repo.parent, { recursive: true, force: true }));
+test('roles env CLI lists and inspects Magpie environment manifests', async () => {
   const cli = join(repoRoot, 'packages/service/bin/acp-service.ts');
   const run = async (args: string[]) => {
     try {
@@ -423,16 +281,18 @@ test('roles project CLI prints the projection summary', async t => {
   };
   const help = await run(['--help']);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /roles project --role-dir DIRECTORY --worktree DIRECTORY \[--skills-source DIRECTORY\]/);
-  const projected = await run(['project', '--role-dir', roleDir, '--worktree', repo.worktree]);
-  assert.equal(projected.status, 0, projected.stderr);
-  const body = JSON.parse(projected.stdout) as { roleId: string; roleVersion: string; worktreeDir: string; skills: { name: string }[]; instructionsFile: string; digest: string };
-  assert.equal(body.roleId, 'pr-delivery');
-  assert.equal(body.roleVersion, '1.0.0');
-  assert.equal(body.skills[0]?.name, 'pr-three-green-delivery');
-  assert.equal(body.instructionsFile.endsWith(`${sep}AGENTS.local.md`) || body.instructionsFile.endsWith('/AGENTS.local.md'), true);
-  assert.match(body.digest, /^[a-f0-9]{64}$/);
-  assert.equal((await git(repo.worktree, ['status', '--porcelain'])).trim(), '');
+  assert.match(help.stdout, /roles env apply --id ENV_ID --cwd DIRECTORY/);
+  const listed = await run(['env', 'list', '--project-root', repoRoot]);
+  assert.equal(listed.status, 0, listed.stderr);
+  const envs = JSON.parse(listed.stdout) as Array<{ environmentId: string; manifestDigest: string }>;
+  assert.ok(envs.some(e => e.environmentId === 'pr-worker'));
+  assert.ok(envs.some(e => e.environmentId === 'pr-reviewer'));
+  const inspected = await run(['env', 'inspect', '--id', 'pr-worker', '--project-root', repoRoot]);
+  assert.equal(inspected.status, 0, inspected.stderr);
+  const body = JSON.parse(inspected.stdout) as { environmentId: string; manifestDigest: string; manifest: { kind: string } };
+  assert.equal(body.environmentId, 'pr-worker');
+  assert.equal(body.manifest.kind, 'magpie-project');
+  assert.match(body.manifestDigest, /^[a-f0-9]{64}$/);
 });
 
 test('l1-gate rejects a .claude symlink that leaves the worktree', async t => {
@@ -453,8 +313,6 @@ test('l1-gate rejects a .claude symlink that leaves the worktree', async t => {
   const link = escaped.body.checks.find(item => item.id === 'claude-skills-link');
   assert.equal(link?.ok, false);
   assert.match(link?.detail ?? '', /outside the worktree/);
-  await assert.rejects(projectRoleToWorktree({ roleDir, worktreeDir: root }), /symlink/);
-  await assert.rejects(access(join(outside, '.agents')), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
 });
 
 test('l1-gate rejects untracked or newly staged .1agents secrets but not a tracked edit', async t => {
@@ -701,50 +559,6 @@ test('pr-delivery workflow runs learnings_lookup strictly before implement with 
   assert.equal(formalFail.blocked, true, 'formal enforceObserveAsBlock must block on learnings_lookup failure');
   assert.equal(formalCalls.includes('implement'), false, 'implement must be skipped when formal learnings_lookup fails');
   assert.equal(formalFail.records.find(r => r.nodeId === 'implement')?.status, 'skipped');
-});
-
-test('projectRoleToWorktree parameterizes AGENTS.local header by roleId for non-pr-delivery roles', async t => {
-  const { parent, worktree } = await initRepo();
-  t.after(() => rm(parent, { recursive: true, force: true }));
-
-  const customRoleDir = join(parent, 'custom-role');
-  const skillDir = join(customRoleDir, 'skills', 'mac-storage-slim');
-  await mkdir(skillDir, { recursive: true });
-  await writeFile(join(customRoleDir, 'profile.json'), JSON.stringify({
-    id: 'mac-storage-slim',
-    version: '0.1.0-trial',
-    instructionsPath: 'ROLE.md',
-    skills: [{ key: 'mac-storage-slim', name: 'mac-storage-slim' }],
-    entrySkill: 'mac-storage-slim',
-  }));
-  await writeFile(join(customRoleDir, 'ROLE.md'), '# Mac Storage Slim\n');
-  await writeFile(join(skillDir, 'SKILL.md'), '---\nname: mac-storage-slim\ndescription: Read-only Mac storage audit.\n---\n# Guide\n');
-
-  // A template carrying pr-delivery's header must be rejected for another roleId.
-  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${AGENTS_LOCAL_GENERATED_HEADER}\n\nwrong header\n`);
-  await assert.rejects(
-    projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree }),
-    /auto-generated header/,
-  );
-
-  // Using agentsLocalGeneratedHeader(roleId) succeeds and allows idempotent re-projection.
-  const expectedHeader = agentsLocalGeneratedHeader('mac-storage-slim');
-  assert.equal(expectedHeader, '<!-- AUTO-GENERATED FROM .1agents/roles/mac-storage-slim — DO NOT EDIT -->');
-  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${expectedHeader}\n\n# Mac Storage Slim Local Rules\n`);
-  const projected = await projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree });
-  assert.equal(projected.roleId, 'mac-storage-slim');
-  assert.equal((await readFile(join(worktree, 'AGENTS.local.md'), 'utf8')).split(/\r?\n/, 1)[0], expectedHeader);
-
-  // Re-projection succeeds while handwritten AGENTS.local.md is still refused.
-  await writeFile(join(customRoleDir, 'AGENTS.local.template.md'), `${expectedHeader}\n\n# Updated\n`);
-  await projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree });
-  assert.match(await readFile(join(worktree, 'AGENTS.local.md'), 'utf8'), /# Updated/);
-
-  await writeFile(join(worktree, 'AGENTS.local.md'), '# Handwritten\n');
-  await assert.rejects(
-    projectRoleToWorktree({ roleDir: customRoleDir, worktreeDir: worktree }),
-    /handwritten AGENTS\.local\.md/,
-  );
 });
 
 test('l1-gate workflow-source validates first-class workflow assets and the role default', async t => {

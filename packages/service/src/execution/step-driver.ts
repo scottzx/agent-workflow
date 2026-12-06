@@ -33,6 +33,11 @@ import type { JobLedger, LedgerJob, LedgerAttempt, LedgerEvent, LedgerJobView } 
 import type { Ticket } from './ticket.js';
 import { TicketError, pendingItems, pendingSelfChecks, unsettledMust } from './ticket.js';
 import { stepWorkflowSchema, type StepWorkflow } from '../rsi/engine.js';
+import {
+  assertDistinctSessionEnvironmentCwds,
+  createWorkspaceProvisioner,
+  type WorkspaceProvisioner,
+} from './workspace-provisioner.js';
 import { formatScriptGateBounceFeedback } from '../rsi/cr-two-turn.js';
 
 // -------------------------------------------------------------------------------------------------
@@ -49,6 +54,10 @@ export interface StepRoleTurnInput {
   cwd?: string;
   targetId: string;
   routingProfile?: string;
+  provider?: string;
+  model?: string;
+  environment?: string;
+  entryCommand?: string;
   blind?: boolean;
   resetSession?: boolean;
 }
@@ -58,6 +67,9 @@ export interface StepRoleTurnResult {
   sessionId?: string;
   backendRunRef?: CompanionSessionRef['backendRunRef'];
   targetSnapshot?: CompanionSessionRef['targetSnapshot'];
+  /** Actual model provider and model name that executed this turn (for telemetry & model-switch tracking). */
+  provider?: string;
+  model?: string;
   summary?: string;
   outputText?: string;
   error?: string;
@@ -101,6 +113,10 @@ export interface StepScriptGateResult {
 export interface StepDriverAdapter {
   runRoleTurn(input: StepRoleTurnInput): Promise<StepRoleTurnResult>;
   runScriptGate(input: StepScriptGateInput): Promise<StepScriptGateResult>;
+  /** Optional workspace environment provisioner (defaults to `MagpieWorkspaceProvisioner`). */
+  provisioner?: WorkspaceProvisioner;
+  /** Project root holding `.1agents/environments/<envId>.magpie.json`. */
+  projectRoot?: string;
   /** Flush durable decisions (approve / recover / rollback) to disk before control returns. */
   flush?(): void | Promise<void>;
 }
@@ -533,14 +549,16 @@ export interface PrepareStepWorkflowInput {
   roleDir?: string;
   cwd?: string;
   basePrompt?: string;
-  stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
+  projectRoot?: string;
+  sessionCwds?: Partial<Record<CompanionSessionRole, string>>;
+  stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string; projectRoot?: string; sessionCwds?: Partial<Record<CompanionSessionRole, string>> };
 }
 
 export interface PreparedStepWorkflow {
   workflow: StepWorkflow;
   definitions: StepDefinition[];
   sessions: NonNullable<LedgerJob['sessions']>;
-  runtime: { roleDir?: string; cwd?: string; basePrompt?: string };
+  runtime: { roleDir?: string; cwd?: string; basePrompt?: string; projectRoot?: string; sessionCwds?: Partial<Record<CompanionSessionRole, string>> };
   step1Prompt: string;
 }
 
@@ -571,7 +589,15 @@ export function prepareStepWorkflow(input: PrepareStepWorkflowInput): PreparedSt
   const roleDir = input.roleDir ?? input.stepRuntime?.roleDir;
   const cwd = input.cwd ?? input.stepRuntime?.cwd;
   const basePrompt = input.basePrompt ?? input.stepRuntime?.basePrompt;
-  const runtime = { ...(roleDir ? { roleDir } : {}), ...(cwd ? { cwd } : {}), ...(basePrompt ? { basePrompt } : {}) };
+  const projectRoot = input.projectRoot ?? input.stepRuntime?.projectRoot;
+  const sessionCwds = input.sessionCwds ?? input.stepRuntime?.sessionCwds;
+  const runtime = {
+    ...(roleDir ? { roleDir } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(basePrompt ? { basePrompt } : {}),
+    ...(projectRoot ? { projectRoot } : {}),
+    ...(sessionCwds ? { sessionCwds } : {}),
+  };
   // Every promptTemplate must resolve safely (a structural chain check already ran inside stepWorkflowSchema).
   for (const step of workflow.steps) {
     if (step.promptTemplate) loadStepPromptText(step.promptTemplate, runtime);
@@ -601,7 +627,94 @@ interface StepContext {
   job: LedgerJobView;
   step: StepRecord;
   workflowStep: StepWorkflow['steps'][number] | undefined;
-  runtime: { roleDir?: string; cwd?: string; basePrompt?: string };
+  runtime: { roleDir?: string; cwd?: string; basePrompt?: string; projectRoot?: string; sessionCwds?: Partial<Record<CompanionSessionRole, string>> };
+}
+
+function resolveSessionCwd(ctx: StepContext, role: CompanionSessionRole): string | undefined {
+  return ctx.job.stepWorkflow?.sessions?.[role]?.cwd
+    ?? ctx.runtime.sessionCwds?.[role]
+    ?? ctx.job.sessions?.[role]?.cwd
+    ?? ctx.runtime.cwd;
+}
+
+function applyEntryCommand(prompt: string, entryCommand: string | undefined, isInitialTurn: boolean): string {
+  if (!isInitialTurn || !entryCommand) return prompt;
+  const trimmed = entryCommand.trim();
+  if (!trimmed || prompt.startsWith(trimmed)) return prompt;
+  return `${trimmed}\n\n${prompt}`;
+}
+
+async function ensureSessionEnvironment(
+  ctx: StepContext,
+  role: CompanionSessionRole,
+  adapter: StepDriverAdapter,
+  ledger: JobLedger,
+  origin: string,
+  jobId: string,
+  resetSession: boolean,
+): Promise<{ cwd?: string; environment?: string; entryCommand?: string }> {
+  const workflowSessions = ctx.job.stepWorkflow?.sessions;
+  const sessionCfg = workflowSessions?.[role];
+  const roleCwd = resolveSessionCwd(ctx, role);
+  const environmentId = sessionCfg?.environment;
+  const entryCommand = sessionCfg?.entryCommand;
+
+  if (workflowSessions) {
+    const bindings = (['executor', 'checker', 'evaluator'] as const).map(slotRole => ({
+      role: slotRole,
+      environmentId: workflowSessions[slotRole]?.environment,
+      cwd: resolveSessionCwd(ctx, slotRole),
+    }));
+    await assertDistinctSessionEnvironmentCwds(bindings);
+  }
+
+  if (!environmentId) {
+    return { ...(roleCwd ? { cwd: roleCwd } : {}), ...(entryCommand ? { entryCommand } : {}) };
+  }
+
+  const existingEnv = ctx.job.sessions?.[role]?.environment;
+  const alreadyProvisioned = !resetSession
+    && existingEnv?.environmentId === environmentId
+    && existingEnv.cwd === roleCwd;
+  if (alreadyProvisioned) {
+    return { cwd: existingEnv.cwd, environment: environmentId, ...(entryCommand ? { entryCommand } : {}) };
+  }
+
+  if (!roleCwd) {
+    throw new Error(`Session '${role}' declares environment '${environmentId}' but has no working directory (cwd)`);
+  }
+  const projectRoot = adapter.projectRoot ?? ctx.runtime.projectRoot ?? ctx.runtime.cwd;
+  if (!projectRoot) {
+    throw new Error(`Session '${role}' declares environment '${environmentId}' but has no projectRoot`);
+  }
+  const provisioner = adapter.provisioner ?? createWorkspaceProvisioner();
+  const receipt = await provisioner.prepare({ projectRoot, cwd: roleCwd, environmentId });
+  ledger.updateCompanionSession(origin, jobId, role, { cwd: receipt.cwd, environment: receipt });
+  return { cwd: receipt.cwd, environment: environmentId, ...(entryCommand ? { entryCommand } : {}) };
+}
+
+function buildSessionModelPatch(
+  current: CompanionSessionRef | undefined,
+  stepId: string,
+  provider: string | undefined,
+  model: string | undefined,
+): Partial<CompanionSessionRef> {
+  if (!model) return provider ? { provider } : {};
+  const prevModel = current?.model;
+  const prevProvider = current?.provider;
+  const switched = Boolean(prevModel && (prevModel !== model || (provider && prevProvider && prevProvider !== provider)));
+  const entry = {
+    stepId,
+    ...(provider ? { provider } : {}),
+    model,
+    ...(switched && prevModel ? { switchedFrom: { ...(prevProvider ? { provider: prevProvider } : {}), model: prevModel } } : {}),
+    at: new Date().toISOString(),
+  };
+  return {
+    ...(provider ? { provider } : {}),
+    model,
+    modelHistory: [...(current?.modelHistory ?? []), entry],
+  };
 }
 
 function resolveStepContext(ledger: JobLedger, origin: string, jobId: string, stepId: string): StepContext {
@@ -901,15 +1014,24 @@ async function driveExecutorTurn(
     turn = turnResultFromAttempt(ctx.job, existing);
   } else {
     const isRework = step.attemptCount > 1 || (step.scriptBounceCount + step.qaRevisionCount + step.rubricBounceCount) > 0;
-    const prompt = isRework
+    const sessionId = ctx.job.sessions?.executor?.sessionId;
+    const env = await ensureSessionEnvironment(ctx, 'executor', adapter, ledger, origin, jobId, resetSession);
+    const rawPrompt = isRework
       ? buildReworkPrompt({ step, title: ctx.workflowStep?.title ?? step.title, feedback: feedback.get(stepId) ?? reworkFeedback(step),
         ...(required ? { requiredArtifacts: required } : {}), ...(injected.length ? { injectedArtifacts: injected } : {}) })
       : buildStepDispatchPrompt({ step, title: ctx.workflowStep?.title ?? step.title,
         targetPrompt: loadStepPromptText(workflowStep?.promptTemplate, runtime) || runtime.basePrompt || '',
         ...(required ? { requiredArtifacts: required } : {}), ...(injected.length ? { injectedArtifacts: injected } : {}) });
-    const sessionId = ctx.job.sessions?.executor?.sessionId;
+    const prompt = applyEntryCommand(rawPrompt, env.entryCommand, !sessionId || resetSession);
+    const executorCfg = ctx.job.stepWorkflow?.sessions?.executor;
     turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'executor', stepId, prompt,
-      ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId, ...(resetSession ? { resetSession: true } : {}) });
+      ...(sessionId ? { sessionId } : {}), ...(env.cwd ? { cwd: env.cwd } : {}), targetId: ctx.job.targetId,
+      ...(executorCfg?.routingProfile ? { routingProfile: executorCfg.routingProfile } : {}),
+      ...(executorCfg?.provider ? { provider: executorCfg.provider } : {}),
+      ...(executorCfg?.model ? { model: executorCfg.model } : {}),
+      ...(env.environment ? { environment: env.environment } : {}),
+      ...(env.entryCommand ? { entryCommand: env.entryCommand } : {}),
+      ...(resetSession ? { resetSession: true } : {}) });
   }
   if (turn.status === 'pending') {
     // An async executor turn is still running: record its session and let `reconcile()` observe the terminal.
@@ -930,10 +1052,18 @@ async function driveExecutorTurn(
     await adapter.flush?.();
     return;
   }
+  const execCfg = ctx.job.stepWorkflow?.sessions?.executor;
+  const execModelPatch = buildSessionModelPatch(
+    ledger.get(origin, jobId).sessions?.executor,
+    stepId,
+    turn.provider ?? execCfg?.provider,
+    turn.model ?? execCfg?.model,
+  );
   ledger.updateCompanionSession(origin, jobId, 'executor', { status: 'active',
     ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
     ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}),
-    ...(turn.usage ? { usage: turn.usage } : {}) });
+    ...(turn.usage ? { usage: turn.usage } : {}),
+    ...execModelPatch });
   // ticket_submit: the executor must have submitted this step's ticket before the gate funnel opens.
   if (step.submitMode === 'ticket_submit') {
     const readiness = ticketReadiness(ledger, origin, jobId, stepId);
@@ -1024,13 +1154,20 @@ async function runGateFunnel(
     if (existing) {
       turn = turnResultFromAttempt(ctx.job, existing);
     } else {
-      const prompt = buildCheckerPrompt({ step, title: workflowStep?.title ?? step.title,
+      const env = await ensureSessionEnvironment(ctx, 'checker', adapter, ledger, origin, jobId, resetSession);
+      const rawPrompt = buildCheckerPrompt({ step, title: workflowStep?.title ?? step.title,
         checklistRefs: step.gates.checklist?.checklistRefs ?? [], artifacts,
         ...(step.resultRevision ? { summary: step.resultRevision } : {}),
         blind, incremental: Boolean(sessionId) });
+      const prompt = applyEntryCommand(rawPrompt, env.entryCommand, !sessionId || resetSession);
       turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'checker', stepId, prompt,
-        ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId,
-        blind, ...(checkerCfg?.routingProfile ? { routingProfile: checkerCfg.routingProfile } : {}), ...(resetSession ? { resetSession: true } : {}) });
+        ...(sessionId ? { sessionId } : {}), ...(env.cwd ? { cwd: env.cwd } : {}), targetId: ctx.job.targetId,
+        blind, ...(checkerCfg?.routingProfile ? { routingProfile: checkerCfg.routingProfile } : {}),
+        ...(checkerCfg?.provider ? { provider: checkerCfg.provider } : {}),
+        ...(checkerCfg?.model ? { model: checkerCfg.model } : {}),
+        ...(env.environment ? { environment: env.environment } : {}),
+        ...(env.entryCommand ? { entryCommand: env.entryCommand } : {}),
+        ...(resetSession ? { resetSession: true } : {}) });
     }
     if (turn.status === 'pending') {
       ledger.updateCompanionSession(origin, jobId, 'checker', { status: 'active',
@@ -1049,9 +1186,15 @@ async function runGateFunnel(
       await adapter.flush?.();
       return;
     }
+    const checkerModelPatch = buildSessionModelPatch(
+      ledger.get(origin, jobId).sessions?.checker,
+      stepId,
+      turn.provider ?? checkerCfg?.provider,
+      turn.model ?? checkerCfg?.model,
+    );
     ledger.updateCompanionSession(origin, jobId, 'checker', { status: 'active',
       ...(turn.sessionId ? { sessionId: turn.sessionId } : {}), ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}),
-      ...(turn.usage ? { usage: turn.usage } : {}) });
+      ...(turn.usage ? { usage: turn.usage } : {}), ...checkerModelPatch });
     const verdict = parseCheckerVerdict(turn.outputText ?? '');
     if (!verdict.ok) {
       ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'checklist', detail: verdict.reason ?? 'checklist 结论无法明确解析' });
@@ -1078,12 +1221,19 @@ async function runGateFunnel(
     if (existing) {
       turn = turnResultFromAttempt(ctx.job, existing);
     } else {
-      const prompt = buildEvaluatorPrompt({ step, title: workflowStep?.title ?? step.title,
+      const env = await ensureSessionEnvironment(ctx, 'evaluator', adapter, ledger, origin, jobId, resetSession);
+      const rawPrompt = buildEvaluatorPrompt({ step, title: workflowStep?.title ?? step.title,
         ...(evaluatorCfg?.rubricPath ? { rubricPath: evaluatorCfg.rubricPath } : {}), dimensions, artifacts,
         ...(step.gates.rubric?.threshold !== undefined ? { threshold: step.gates.rubric.threshold } : {}) });
+      const prompt = applyEntryCommand(rawPrompt, env.entryCommand, !sessionId || resetSession);
       turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'evaluator', stepId, prompt,
-        ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId,
-        ...(evaluatorCfg?.routingProfile ? { routingProfile: evaluatorCfg.routingProfile } : {}), ...(resetSession ? { resetSession: true } : {}) });
+        ...(sessionId ? { sessionId } : {}), ...(env.cwd ? { cwd: env.cwd } : {}), targetId: ctx.job.targetId,
+        ...(evaluatorCfg?.routingProfile ? { routingProfile: evaluatorCfg.routingProfile } : {}),
+        ...(evaluatorCfg?.provider ? { provider: evaluatorCfg.provider } : {}),
+        ...(evaluatorCfg?.model ? { model: evaluatorCfg.model } : {}),
+        ...(env.environment ? { environment: env.environment } : {}),
+        ...(env.entryCommand ? { entryCommand: env.entryCommand } : {}),
+        ...(resetSession ? { resetSession: true } : {}) });
     }
     if (turn.status === 'pending') {
       ledger.updateCompanionSession(origin, jobId, 'evaluator', { status: 'active',
@@ -1103,9 +1253,15 @@ async function runGateFunnel(
       await adapter.flush?.();
       return;
     }
+    const evaluatorModelPatch = buildSessionModelPatch(
+      ledger.get(origin, jobId).sessions?.evaluator,
+      stepId,
+      turn.provider ?? evaluatorCfg?.provider,
+      turn.model ?? evaluatorCfg?.model,
+    );
     ledger.updateCompanionSession(origin, jobId, 'evaluator', { status: 'active',
       ...(turn.sessionId ? { sessionId: turn.sessionId } : {}), ...(turn.backendRunRef ? { backendRunRef: turn.backendRunRef } : {}),
-      ...(turn.usage ? { usage: turn.usage } : {}) });
+      ...(turn.usage ? { usage: turn.usage } : {}), ...evaluatorModelPatch });
     const parsed = parseEvaluatorScore(turn.outputText ?? '');
     if (!parsed.ok) {
       ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'rubric', detail: parsed.reason ?? '无法解析评分结果' });

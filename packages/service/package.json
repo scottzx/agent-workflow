@@ -143,6 +143,20 @@
     "bundle": {
       "patch": "./vendor/dsh/cordis.patch.yml"
     },
+    "optionalTools": [
+      {
+        "id": "magpie",
+        "name": "Magpie CLI (yetone/magpie)",
+        "purpose": "Optional session-level workspace asset provisioning (skills, MCP servers, plugins/slash commands, hooks) via .1agents/environments/*.magpie.json; falls back to noop when absent.",
+        "homepage": "https://usemagpie.ai",
+        "install": {
+          "darwin": "brew tap yetone/magpie-releases https://github.com/yetone/magpie-releases && brew install magpie",
+          "linux": "curl -fsSL https://usemagpie.ai/install.sh | sh",
+          "win32": "scoop bucket add magpie https://github.com/yetone/magpie-releases && scoop install magpie/magpie"
+        },
+        "cliSetup": "acp-service roles env setup"
+      }
+    ],
     "client": {
       "platform": "web",
       "inject": [

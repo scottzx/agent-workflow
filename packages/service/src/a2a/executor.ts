@@ -8,7 +8,7 @@ import { a2aRequestId } from './request-id.js';
 import { toSafeError, type SafeError } from '@1agents/acp-service/runtime';
 import type { FileA2AStore } from './store.js';
 import { type A2ABackend, type A2APrepareInput, type A2ARoleSkills, type A2ARunResult, type A2ATarget } from './types.js';
-import { loadRoleSkills } from '../roles/index.js';
+import { createWorkspaceProvisioner, loadRoleProfile, type WorkspaceProvisioner } from '../roles/index.js';
 import { agentPromptPrefix, readAgentFile } from '../execution/agent-files.js';
 import { A2APreflightError, a2aPreflightRequirementsSchema } from './preflight.js';
 import { a2aResultContractSchema, A2AResultValidationError, createA2AResultMetadata, saveA2AResultMetadata,
@@ -33,10 +33,12 @@ export interface A2AExecutionOptions {
   defaultCwd?: string;
   defaultAgentPreset?: string;
   workspaces?: Record<string, string>;
-  /** Role profiles are controlled by the execution host; the skills themselves are read from the session's `.agents/skills`. */
+  /** Role profiles are controlled by the execution host; workspace assets are provisioned via Magpie Library when `environment` is set. */
   roleSkills?: { profiles: Record<string, string>;
     /** Optional compatibility binding for fresh fixed-preset contexts only. */
-    presetRoles?: Record<string, string> };
+    presetRoles?: Record<string, string>;
+    projectRoot?: string;
+    provisioner?: WorkspaceProvisioner };
 }
 
 /** Validate trusted host configuration before acquiring a state-directory lease. */
@@ -196,15 +198,29 @@ export class A2ASessionExecutor implements AgentExecutor {
     const configuration = this.options.roleSkills;
     if (!configuration || !Object.hasOwn(configuration.profiles, roleId)) throw new Error('The saved role is no longer configured on this host');
     const cwd = input.cwd ?? saved?.cwd ?? this.options.defaultCwd;
-    if (!cwd) throw new Error('A role needs a working directory that holds its skills');
-    // Skills are read from the working directory as they are; a continuation sees the current files, not a pinned copy.
-    const loaded = await loadRoleSkills({ profilePath: configuration.profiles[roleId], cwd });
-    const summary: A2ARoleSkills = { roleId: loaded.roleId, roleVersion: loaded.roleVersion, roleDirectory: loaded.roleDirectory,
-      ...(loaded.entryGuidePath ? { entryGuidePath: loaded.entryGuidePath } : {}),
-      skills: loaded.skills.map(({ key, name, directory, guidePath }) => ({ key, name, directory, guidePath })) };
+    if (!cwd) throw new Error('A role needs a working directory');
+    const loaded = await loadRoleProfile({ profilePath: configuration.profiles[roleId] });
+    let environmentId: string | undefined;
+    let manifestDigest: string | undefined;
+    if (loaded.environment) {
+      const projectRoot = configuration.projectRoot ?? cwd;
+      const provisioner = configuration.provisioner ?? createWorkspaceProvisioner();
+      const receipt = await provisioner.prepare({ projectRoot, cwd, environmentId: loaded.environment });
+      environmentId = receipt.environmentId;
+      manifestDigest = receipt.manifestDigest;
+    }
+    const summary: A2ARoleSkills = {
+      roleId: loaded.roleId,
+      roleVersion: loaded.roleVersion,
+      roleDirectory: loaded.roleDirectory,
+      ...(environmentId ? { environmentId } : {}),
+      ...(manifestDigest ? { manifestDigest } : {}),
+      skills: [],
+    };
     if (Buffer.byteLength(loaded.instructions) > 65536) throw new Error('Role instructions exceed the host prompt budget');
-    const guides = summary.skills.map(skill => `- ${skill.key}: ${skill.guidePath}`).join('\n');
-    return { roleId, summary, promptPrefix: `宿主已加载角色 ${roleId}。本会话工作目录 ${cwd} 的 .agents/skills 提供下列技能，先读取适用指南及其配套资源；不要重新检索或安装技能。\n${guides}\n${loaded.instructions}\n\n上游任务：\n` };
+    const commandPrefix = loaded.entryCommand ? `${loaded.entryCommand}\n\n` : '';
+    const envLine = environmentId ? `已通过 Magpie 装配环境 ${environmentId}（digest: ${manifestDigest}）。` : '';
+    return { roleId, summary, promptPrefix: `${commandPrefix}宿主已加载角色 ${roleId}（工作目录 ${cwd}）。${envLine}\n${loaded.instructions}\n\n上游任务：\n` };
   }
 
   isRunning(taskId: string): boolean { return this.active.has(taskId); }

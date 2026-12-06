@@ -42,6 +42,9 @@ export const workflowSchema = z.object({
   workspace: worktreeConfigSchema.optional(),
 }).strict();
 
+/** A first-class workflow / environment asset id: one path segment, so it can never leave its directory. */
+export const WORKFLOW_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
 /**
  * `schemaVersion: 2` adds same-session step-by-step orchestration (design doc §5.1): a `sessions`
  * block (up to three companion-session slots) and an ordered, linear `steps[]`. A v2 workflow does
@@ -50,6 +53,12 @@ export const workflowSchema = z.object({
 const sessionSlotSchema = z.object({
   roleId: z.string().min(1).optional(),
   routingProfile: z.string().min(1).optional(),
+  /** First-class Magpie project manifest id under `.1agents/environments/<id>.magpie.json`. */
+  environment: z.string().regex(WORKFLOW_ID, 'environment must be a single safe path segment').optional(),
+  /** Optional slash command or entry trigger prepended on the session's initial turn. */
+  entryCommand: z.string().min(1).max(200).optional(),
+  /** Optional per-session working directory override (required when sibling sessions use different environments). */
+  cwd: z.string().min(1).optional(),
   blind: z.boolean().optional(),
   rubricPath: z.string().min(1).optional(),
   provider: z.string().min(1).optional(),
@@ -73,9 +82,6 @@ const stepSchema = z.object({
   requiredArtifacts: z.array(z.string().min(1)).optional(),
   gates: stepGatesSchema.optional(),
 }).strict();
-
-/** A first-class workflow asset id: one path segment, so it can never leave `.1agents/workflows/`. */
-export const WORKFLOW_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
 
 /**
  * `schemaVersion: 2` workflow object shape, before the cross-field linear-chain validation in

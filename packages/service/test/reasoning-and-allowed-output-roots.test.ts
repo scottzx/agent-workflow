@@ -10,7 +10,7 @@ import { parseA2AInput } from '../src/a2a/executor.js';
 import type { A2AExecutionOptions } from '../src/a2a/executor.js';
 import { a2aResultContractSchema, createA2AResultMetadata } from '../src/a2a/result-metadata.js';
 import { runA2APreflight } from '../src/a2a/preflight.js';
-import { projectRoleToWorktree, roleSkillProfileSchema } from '../src/roles/index.js';
+import { loadRoleProfile, readEnvironmentManifest, roleSkillProfileSchema } from '../src/roles/index.js';
 
 const options: A2AExecutionOptions = {};
 
@@ -164,12 +164,11 @@ test('role-distiller declares the profile and business-card hard constraints and
   assert.equal(roleSkillProfileSchema.safeParse({ ...profile, roleId: 'role-distiller' }).success, false, 'roleId must be rejected');
   assert.equal(roleSkillProfileSchema.safeParse({ ...profile, lifecycle: { mode: 'persistent' } }).success, false, 'lifecycle must be rejected');
 
-  const root = await mkdtemp(join(tmpdir(), '1acp-role-distiller-hard-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  execFileSync('git', ['init', '-q'], { cwd: root });
-  const result = await projectRoleToWorktree({ roleDir, worktreeDir: root });
-  assert.equal(result.roleId, 'role-distiller');
-  assert.deepEqual(result.skills.map(entry => entry.name), ['role-distiller']);
+  const loaded = await loadRoleProfile({ profilePath: join(roleDir, 'profile.json') });
+  assert.equal(loaded.roleId, 'role-distiller');
+  assert.equal(loaded.environment, 'role-distiller');
+  const manifest = await readEnvironmentManifest(repoRoot, loaded.environment);
+  assert.equal(manifest.manifest.kind, 'magpie-project');
   const boxed = JSON.parse(checklistText) as { items: { id: string }[] };
   assert.ok(boxed.items.some(item => item.id === 'profile_schema_strict'));
   assert.ok(boxed.items.some(item => item.id === 'business_card_exemplar_digest'));

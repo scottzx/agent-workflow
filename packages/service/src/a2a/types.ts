@@ -8,10 +8,11 @@ import type { A2AHostUsage } from './result-metadata.js';
 
 const roleText = z.string().min(1).max(4096).refine(value => !value.includes('\0'));
 const rolePath = roleText.refine(isAbsolute, 'Expected an absolute role path');
-/** Host-authored summary of the role skills a session was given: each one sits in the session's `.agents/skills`. */
+/** Host-authored summary of the role contract and provisioned environment bound to a session. */
 export const a2aRoleSkillsSchema = z.object({
   roleId: roleText, roleVersion: roleText, roleDirectory: rolePath, entryGuidePath: rolePath.optional(),
-  skills: z.array(z.object({ key: roleText, name: roleText, directory: rolePath, guidePath: rolePath }).strict()).min(1).max(100),
+  environmentId: roleText.optional(), manifestDigest: roleText.optional(),
+  skills: z.array(z.object({ key: roleText, name: roleText, directory: rolePath, guidePath: rolePath }).strict()).max(100).default([]),
 }).strict();
 export type A2ARoleSkills = z.infer<typeof a2aRoleSkillsSchema>;
 

@@ -3,8 +3,5 @@
   "version": "1.0.0",
   "instructionsPath": "ROLE.md",
   "defaultWorkflowId": "pr-delivery",
-  "skills": [
-    { "key": "three-green", "name": "pr-three-green-delivery" }
-  ],
-  "entrySkill": "three-green"
+  "environment": "pr-worker"
 }
