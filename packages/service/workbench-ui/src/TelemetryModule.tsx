@@ -8,6 +8,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { acpTelemetryService } from './api';
 import {
+    buildBranchTreeLayout,
     buildTraceDagLayout,
     clipText,
     confidenceLabel,
@@ -39,6 +40,7 @@ import {
     traceWorkspaceLabel,
     UNASSIGNED_WORKSPACE,
 } from './telemetry-model';
+import type { BranchTreeRow } from './telemetry-model';
 import type {
     AcpSessionRoleProfile,
     AcpSessionSpectrum,
@@ -525,6 +527,287 @@ function TraceDag({ topology, selected, onSelect, onSelectSession }: {
     );
 }
 
+const BRANCH_TREE_LANE_GAP = 22;
+const BRANCH_TREE_ROW_HEIGHT = 46;
+const BRANCH_TREE_DOT_R = 4.5;
+const BRANCH_TREE_GUTTER_PAD = 10;
+
+/** One SVG gutter segment for a single tree row (all primitives the row needs to paint itself). */
+function BranchTreeRowGlyph({ row, index, laneCount }: {
+    row: { kind: 'turn' | 'collapsed'; forks: Array<{ lane: number; tone: string }>; merges: Array<{ lane: number; tone: string }>; passingLanes: Array<{ lane: number; tone: string }> };
+    index: number;
+    laneCount: number;
+}) {
+    const width = Math.max(2, laneCount + 1) * BRANCH_TREE_LANE_GAP + BRANCH_TREE_GUTTER_PAD * 2;
+    const top = index * BRANCH_TREE_ROW_HEIGHT;
+    const mid = top + BRANCH_TREE_ROW_HEIGHT / 2;
+    const bottom = top + BRANCH_TREE_ROW_HEIGHT;
+    const trunkX = BRANCH_TREE_GUTTER_PAD;
+    const laneX = (lane: number) => trunkX + lane * BRANCH_TREE_LANE_GAP;
+    // The trunk line runs the full height of the gutter; individual rows stamp dots/arcs on top.
+    const dots = [
+        ...row.forks.map(fork => (
+            <circle key={`fd-${fork.lane}`} cx={laneX(fork.lane)} cy={mid} r={BRANCH_TREE_DOT_R} class={`acp-bt-dot is-${fork.tone}`} />
+        )),
+        ...row.merges.map(merge => (
+            <line key={`md-${merge.lane}`} x1={laneX(merge.lane)} y1={mid - BRANCH_TREE_DOT_R} x2={laneX(merge.lane)} y2={bottom + BRANCH_TREE_DOT_R} class={`acp-bt-rail is-${merge.tone}`} strokeWidth={2} strokeLinecap="round" />
+        )),
+        // Trunk dot: an active (fork/merge/message) row is filled, a plain local row is hollow.
+        <circle key="trunk" cx={trunkX} cy={mid} r={BRANCH_TREE_DOT_R} class={`acp-bt-dot is-trunk${row.forks.length > 0 || row.merges.length > 0 ? ' is-active' : ''}`} />,
+    ];
+    return (
+        <g transform="translate(0,0)" data-row={index}>
+            {row.passingLanes.map(pass => (
+                <line key={`p-${pass.lane}`} x1={laneX(pass.lane)} y1={top} x2={laneX(pass.lane)} y2={bottom}
+                    class={`acp-bt-rail is-${pass.tone}`} strokeWidth={2} strokeLinecap="round" />
+            ))}
+            {row.forks.map(fork => (
+                <path key={`f-${fork.lane}`} d={`M ${trunkX + 0.001},${mid} C ${trunkX + BRANCH_TREE_LANE_GAP * 0.5},${mid - BRANCH_TREE_ROW_HEIGHT * 0.3} ${laneX(fork.lane) - BRANCH_TREE_LANE_GAP * 0.4},${mid - BRANCH_TREE_ROW_HEIGHT * 0.1} ${laneX(fork.lane)},${mid}`}
+                    class={`acp-bt-arc is-${fork.tone}`} fill="none" strokeWidth={2} strokeLinecap="round" />
+            ))}
+            {row.merges.map(merge => (
+                <path key={`mr-${merge.lane}`} d={`M ${laneX(merge.lane)},${mid} C ${laneX(merge.lane) - BRANCH_TREE_LANE_GAP * 0.4},${mid + BRANCH_TREE_ROW_HEIGHT * 0.1} ${trunkX + BRANCH_TREE_LANE_GAP * 0.5},${mid + BRANCH_TREE_ROW_HEIGHT * 0.3} ${trunkX},${mid + BRANCH_TREE_ROW_HEIGHT * 0.4}`}
+                    class={`acp-bt-arc is-${merge.tone}`} fill="none" strokeWidth={2} strokeLinecap="round" />
+            ))}
+            {dots}
+        </g>
+    );
+}
+
+/** The vertical Git-branch tree for ONE reference-frame session (PR-T9). */
+function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDown, onOpenTrace }: {
+    sessionId: string | undefined;
+    sessionTitle?: string;
+    workspaceLabel?: string;
+    onDrillDown: (sessionId: string, title?: string) => void;
+    onOpenTrace: (traceId: string) => void;
+}) {
+    const [timeline, setTimeline] = useState<AcpSessionTimeline | null>(null);
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState('');
+    const [reload, setReload] = useState(0);
+    const [expandedRuns, setExpandedRuns] = useState<ReadonlySet<string>>(new Set());
+    const layout = useMemo(() => buildBranchTreeLayout(timeline ?? undefined, { expandedRuns }), [timeline, expandedRuns]);
+
+    useEffect(() => {
+        if (!sessionId) { setTimeline(null); setError(''); setExpandedRuns(new Set()); return; }
+        let disposed = false;
+        setLoading(true);
+        setError('');
+        // A new reference frame resets the expand set: a collapsed run belongs to that session's rows.
+        setExpandedRuns(new Set());
+        void (async () => {
+            try {
+                const next = await acpTelemetryService.sessionTimeline(sessionId);
+                if (!disposed) setTimeline(next);
+            } catch (failure) {
+                if (!disposed) setError(failure instanceof Error ? failure.message : String(failure));
+            } finally {
+                if (!disposed) setLoading(false);
+            }
+        })();
+        return () => { disposed = true; };
+    }, [sessionId, reload]);
+
+    const toggleExpand = (runKey: string) => {
+        setExpandedRuns(current => {
+            const next = new Set(current);
+            if (next.has(runKey)) next.delete(runKey);
+            else next.add(runKey);
+            return next;
+        });
+    };
+
+    if (!sessionId) {
+        return (
+            <section class="acp-telemetry-timeline" id="acp-telemetry-timeline">
+                <h4>{text('主管会话轮次时间线', 'Coordinator session timeline')}</h4>
+                <p class="acp-muted">{text('这条因果链没有可定位的主协调会话。', 'This trace names no coordinating session.')}</p>
+            </section>
+        );
+    }
+
+    const frameTitle = sessionTitle ?? layout.sessionTitle;
+
+    return (
+        <section class="acp-telemetry-timeline" id="acp-telemetry-timeline">
+            <header class="acp-bt-head">
+                <div class="acp-bt-title">
+                    <strong>{frameTitle || text('会话', 'Session')}</strong>
+                    <code class="acp-muted acp-nums" title={sessionId}>{shortTraceId(sessionId)}</code>
+                    {(workspaceLabel ?? layout.workspaceLabel) && (
+                        <span class="acp-telemetry-workspace-tag">{(workspaceLabel ?? layout.workspaceLabel)!}</span>
+                    )}
+                </div>
+            </header>
+            <ul class="acp-bt-legend">
+                <li><span class="acp-bt-swatch is-dispatch" />{text('派发', 'Dispatch')}</li>
+                <li><span class="acp-bt-swatch is-review" />{text('审查', 'Review')}</li>
+                <li><span class="acp-bt-swatch is-rework" />{text('返工', 'Rework')}</li>
+                <li><span class="acp-bt-swatch is-message" />{text('跨会话', 'Cross-session')}</li>
+                <li><span class="acp-bt-swatch is-merge" />{text('合入', 'Merge')}</li>
+            </ul>
+            {error && <ErrorState title={text('轮次时间线读取失败', 'Could not load the timeline')} message={error} onRetry={() => setReload(value => value + 1)} />}
+            {!error && loading && <p class="acp-muted">{text('正在读取主管会话轮次…', 'Loading the coordinator turns…')}</p>}
+            {!error && !loading && timeline && !timeline.available && (
+                <p class="acp-agent-note is-warning">
+                    {text(`这条会话没有可读的轮次记录（${timeline.reason ?? 'unavailable'}）。这只是少了时间线，不影响任务与遥测。`,
+                        `No readable turn journal for this session (${timeline.reason ?? 'unavailable'}). Only the timeline is missing; tasks and telemetry are unaffected.`)}
+                </p>
+            )}
+            {!error && !loading && timeline?.available && layout.rows.length === 0 && (
+                <p class="acp-muted">{text('这条会话还没有可展示的轮次。', 'This session has no turn to show yet.')}</p>
+            )}
+            {!error && !loading && timeline?.available && layout.rows.length > 0 && (
+                <SessionBranchTreeRows layout={layout} laneGap={BRANCH_TREE_LANE_GAP} onDrillDown={onDrillDown} onOpenTrace={onOpenTrace} onToggleExpand={toggleExpand} />
+            )}
+        </section>
+    );
+}
+
+function TodoBreakdown({ created, updated, closed }: { created?: number; updated?: number; closed?: number }) {
+    const c = created ?? 0, u = updated ?? 0, cl = closed ?? 0;
+    if (c === 0 && u === 0 && cl === 0) return <>{'0'}</>;
+    return <span class="acp-nums">{text(`新建 ${c} · 更新 ${u} · 关闭 ${cl}`, `Created ${c} · Updated ${u} · Closed ${cl}`)}</span>;
+}
+
+/** Renders the layout rows: SVG gutter on the left, business rows on the right, aligned by ROW_HEIGHT. */
+function SessionBranchTreeRows({ layout, laneGap, onDrillDown, onOpenTrace, onToggleExpand }: {
+    layout: ReturnType<typeof buildBranchTreeLayout>;
+    laneGap: number;
+    onDrillDown: (sessionId: string, title?: string) => void;
+    onOpenTrace: (traceId: string) => void;
+    onToggleExpand: (runKey: string) => void;
+}) {
+    const height = layout.rows.length * BRANCH_TREE_ROW_HEIGHT;
+    const width = Math.max(2, layout.maxLane + 1) * laneGap + BRANCH_TREE_GUTTER_PAD * 2;
+    const laneCount = layout.maxLane;
+    const trunkX = BRANCH_TREE_GUTTER_PAD;
+    const laneX = (lane: number) => trunkX + lane * laneGap;
+    return (
+        <div class="acp-bt-tree">
+            <div class="acp-bt-gutter" aria-hidden="true">
+                <svg width={width} height={height} class="acp-bt-gutter-svg">
+                    {/* trunk line and passing rails are drawn per row for crisp alignment */ }
+                    {layout.rows.map((row, index) => (
+                        <BranchTreeRowGlyph key={`${row.runKey}-${index}`} row={row} index={index} laneCount={laneCount} />
+                    ))}
+                </svg>
+            </div>
+            <ol class="acp-bt-rows" style={{ minHeight: height }}>
+                {layout.rows.map((row, index) => (
+                    <li key={`${row.runKey}-${index}`} class={`acp-bt-row is-${row.kind}`} style={{ minHeight: BRANCH_TREE_ROW_HEIGHT }}>
+                        {row.kind === 'collapsed'
+                            ? <CollapsedRowRow row={row} onToggleExpand={onToggleExpand} />
+                            : <TurnRow row={row} onDrillDown={onDrillDown} onOpenTrace={onOpenTrace} />}
+                    </li>
+                ))}
+            </ol>
+        </div>
+    );
+}
+
+/** A collapsed run of pure-local turns: `T1–T7 · 7 轮本地探索 + 汇总 + 展开`. */
+function CollapsedRowRow({ row, onToggleExpand }: {
+    row: BranchTreeRow & { kind: 'collapsed' };
+    onToggleExpand: (runKey: string) => void;
+}) {
+    const { totalDurationMs, totalSteps, todoCreated, todoUpdated, todoClosed, fromTurn, toTurn, turnCount } = row;
+    return (
+        <div class="acp-bt-turn-collapsed">
+            <button type="button" class="acp-bt-expand" onClick={() => onToggleExpand(row.runKey)} aria-expanded={false}>
+                <span class="acp-bt-expand-toggle" aria-hidden="true">▸</span>
+                <span class="acp-bt-turn-title">
+                    {text(`T${fromTurn}–T${toTurn} · ${turnCount} 轮本地探索`, `T${fromTurn}–T${toTurn} · ${turnCount} local turns`)}
+                </span>
+            </button>
+            <span class="acp-bt-turn-facts acp-nums">
+                {totalDurationMs !== undefined && <span>{formatMs(totalDurationMs, language)}</span>}
+                <span>{text('步数', 'Steps')} {totalSteps}</span>
+                <span>{text('待办', 'Todos')} <TodoBreakdown created={todoCreated} updated={todoUpdated} closed={todoClosed} /></span>
+            </span>
+            <button type="button" class="acp-bt-unfold"
+                onClick={() => onToggleExpand(row.runKey)}>
+                {text('展开', 'Expand')}
+            </button>
+        </div>
+    );
+}
+
+/** A single-turn row: facts + branch capsules / merge badges / cross-session messages. */
+function TurnRow({ row, onDrillDown, onOpenTrace }: {
+    row: BranchTreeRow & { kind: 'turn' };
+    onDrillDown: (sessionId: string, title?: string) => void;
+    onOpenTrace: (traceId: string) => void;
+}) {
+    const turn = row.turns[0]!;
+    return (
+        <div class="acp-bt-turn">
+            <header class="acp-bt-turn-head">
+                <strong class="acp-bt-turn-no">{text('第', 'Turn ')}{turn.turn}{text(' 轮', '')}</strong>
+                {turn.durationMs !== undefined && <span class="acp-nums acp-bt-duration">{formatMs(turn.durationMs, language)}</span>}
+                {turn.reason && <small class="acp-muted">{turn.reason}</small>}
+            </header>
+            <div class="acp-bt-turn-facts acp-nums">
+                <span>{text('步数', 'Steps')} {turn.steps ?? 0}</span>
+                <span>{text('工具', 'Tools')} {turn.toolCalls ?? 0}</span>
+                <span>{text('Token', 'Tokens')} {formatTokens((turn.inputTokens ?? 0) + (turn.outputTokens ?? 0))}</span>
+                <span>{text('待办', 'Todos')} <TodoBreakdown created={turn.todoCreated} updated={turn.todoUpdated} closed={turn.todoClosed} /></span>
+            </div>
+            {row.forks.length > 0 && (
+                <div class="acp-bt-branch-row">
+                    {row.forks.map(fork => (
+                        <button key={fork.branchKey} type="button"
+                            class={`acp-bt-branch is-${fork.tone}`}
+                            title={fork.title}
+                            onClick={() => fork.childSessionId ? onDrillDown(fork.childSessionId, fork.title) : onOpenTrace(fork.job.traceId)}>
+                            <span class={`acp-bt-branch-dot is-${fork.tone}`} aria-hidden="true" />
+                            <span class="acp-bt-branch-title">{clipText(fork.title, 44)}</span>
+                            <span class="acp-bt-branch-turn acp-nums">
+                                {fork.returnTurn !== undefined
+                                    ? `${fork.forkTurn} → ${fork.returnTurn}`
+                                    : text('进行中', 'Running')}
+                            </span>
+                            {fork.durationMs !== undefined && <span class="acp-nums acp-bt-branch-dur">{formatMs(fork.durationMs, language)}</span>}
+                            {fork.childSessionId && <span class="acp-bt-branch-drill">{text('下钻 →', 'Drill →')}</span>}
+                        </button>
+                    ))}
+                </div>
+            )}
+            {row.merges.length > 0 && (
+                <div class="acp-bt-merge-row">
+                    {row.merges.map(merge => (
+                        <button key={merge.branchKey} type="button"
+                            class={`acp-bt-merge is-${merge.tone}`}
+                            title={merge.title}
+                            onClick={() => merge.childSessionId ? onDrillDown(merge.childSessionId, merge.title) : onOpenTrace(merge.job.traceId)}>
+                            <span class="acp-bt-merge-arrow" aria-hidden="true">↙</span>
+                            {text('合入：', 'Merge: ')}{clipText(merge.title, 32)}
+                            <span class="acp-nums">（{text('自 T', 'from T')}{merge.forkTurn}）</span>
+                        </button>
+                    ))}
+                </div>
+            )}
+            {row.messages.length > 0 && (
+                <div class="acp-bt-msg-row">
+                    {row.messages.map(message => (
+                        <button key={message.messageId} type="button"
+                            class="acp-bt-msg"
+                            onClick={() => onDrillDown(message.peerSessionId, message.peerSessionTitle ?? undefined)}>
+                            <span class="acp-bt-msg-arrow" aria-hidden="true">⇄</span>
+                            <span class="acp-bt-msg-text">
+                                {message.direction === 'out'
+                                    ? text('发往 ', 'to ') : text('来自 ', 'from ')}
+                                {message.peerSessionTitle ? clipText(message.peerSessionTitle, 32) : shortTraceId(message.peerSessionId)}
+                            </span>
+                        </button>
+                    ))}
+                </div>
+            )}
+        </div>
+    );
+}
+
 function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack: () => void; onOpenTrace: (traceId: string) => void }) {
     const [topology, setTopology] = useState<AcpTraceTopology | null>(null);
     const [loading, setLoading] = useState(true);
@@ -532,8 +815,8 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
     const [reload, setReload] = useState(0);
     /** Which task box is highlighted. Selection is view-only: it writes nothing and fetches nothing. */
     const [selectedJob, setSelectedJob] = useState<string | undefined>(undefined);
-    /** PR-T5: an explicitly clicked session overrides the trace's derived main coordinator. */
-    const [timelineSession, setTimelineSession] = useState<string | undefined>(undefined);
+    /** PR-T9: the reference-frame stack for the vertical branch tree (rooted at the coordinator). */
+    const [frameStack, setFrameStack] = useState<Array<{ sessionId: string; title?: string }>>([]);
 
     useEffect(() => {
         let disposed = false;
@@ -543,7 +826,7 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
         // A selection belongs to the trace it was made in: carrying it across would highlight a task
         // that is not even in the new graph.
         setSelectedJob(undefined);
-        setTimelineSession(undefined);
+        setFrameStack([]);
         void (async () => {
             try {
                 const next = await acpTelemetryService.trace(traceId);
@@ -565,6 +848,40 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
     const active = topology && topology.traceId === traceId ? topology : null;
     /** The trace's main coordinating session: the default the timeline block loads. */
     const defaultTimelineSession = useMemo(() => (active ? primaryCoordinatorSession(active) : undefined), [active]);
+
+    /** PR-T9: prune any drilled frames that no longer have a session default (e.g. trace switch). */
+    useEffect(() => {
+        if (!active) return;
+        if (frameStack.length === 0 && defaultTimelineSession) setFrameStack([{ sessionId: defaultTimelineSession }]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [active, defaultTimelineSession]);
+
+    /** Push a session onto the reference-frame stack (drill down), or no-op for the same session. */
+    const drillDown = (sessionId: string, title?: string) => {
+        setFrameStack(current => {
+            const copy = current.slice();
+            const last = copy[copy.length - 1];
+            if (last && last.sessionId === sessionId) return current;
+            copy.push({ sessionId, title });
+            return copy;
+        });
+    };
+    /** Pop back up to a given stack index (breadcrumb click). */
+    const popToFrame = (index: number) => {
+        setFrameStack(current => (index >= 0 && index < current.length ? current.slice(0, index + 1) : current));
+    };
+    const currentFrame = frameStack[frameStack.length - 1]
+        ?? { sessionId: defaultTimelineSession, title: undefined };
+    const sessionTitleOf = (sessionId: string | undefined): string | undefined => {
+        if (!sessionId) return undefined;
+        return active?.sessionTitles?.[sessionId]
+            ?? (sessionId === active?.coordinatorSessionId ? active?.coordinatorSessionTitle : undefined);
+    };
+    const frameTitleOf = (sessionId: string | undefined): string | undefined => {
+        if (!sessionId) return undefined;
+        const frame = frameStack.find(entry => entry.sessionId === sessionId);
+        return frame?.title ?? sessionTitleOf(sessionId);
+    };
 
     return (
         <section class="acp-telemetry-detail">
@@ -591,17 +908,27 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                             <code class="acp-muted acp-nums" title={active.traceId}>{active.traceId}</code>
                         </div>
                     </header>
-                    <TraceDag topology={active} selected={selectedJob} onSelect={jobId => {
-                        setSelectedJob(current => current === jobId ? undefined : jobId);
-                        // Keep the picture and the card list in step: clicking a box scrolls its card into view.
-                        document.getElementById(`acp-telemetry-node-${jobId}`)?.scrollIntoView({ block: 'nearest' });
-                    }} onSelectSession={sessionId => {
-                        // A coordinator root or a collaborator session is not a job: it opens that
-                        // session's turn timeline below, and scrolls the block into view so the effect
-                        // of the click is visible.
-                        setTimelineSession(sessionId);
-                        document.getElementById('acp-telemetry-timeline')?.scrollIntoView({ block: 'nearest' });
-                    }} />
+                    <nav class="acp-bt-crumbs" aria-label={text('参考系', 'Reference frame')}>
+                        <span class="acp-bt-crumb is-root" title={active.traceId}>
+                            {traceShortTitle(active)}
+                        </span>
+                        {frameStack.map((frame, index) => (
+                            <span key={`${frame.sessionId}-${index}`} class={`acp-bt-crumb is-${index === frameStack.length - 1 ? 'current' : 'ancestor'}`}>
+                                <span class="acp-bt-crumb-sep" aria-hidden="true">/</span>
+                                <button type="button" class="acp-bt-crumb-btn"
+                                    onClick={() => popToFrame(index)}
+                                    title={frame.sessionId}>
+                                    {frame.title ?? sessionTitleOf(frame.sessionId) ?? shortTraceId(frame.sessionId)}
+                                </button>
+                            </span>
+                        ))}
+                    </nav>
+                    <SessionBranchTree
+                        sessionId={currentFrame.sessionId}
+                        sessionTitle={frameTitleOf(currentFrame.sessionId)}
+                        onDrillDown={drillDown}
+                        onOpenTrace={onOpenTrace}
+                    />
                     <dl class="acp-telemetry-metrics">
                         <Metric label={text('任务', 'Jobs')} value={String(active.timingSummary.jobs)} />
                         <Metric label={text('轮次', 'Rounds')} value={String(active.timingSummary.attempts)} />
@@ -652,22 +979,6 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                         <h4>{text('会话角色光谱（本链）', 'Session spectrum (this trace)')}</h4>
                         <TraceSessions profiles={active.sessionProfiles} />
                     </section>
-                    {/*
-                      PR-T5: the timeline loads for the trace's MAIN coordinating session by default, and
-                      for whichever session the reader clicks (the DAG's coordinator box or a spectrum
-                      row). `timelineSession` starts as the derived default and is only overridden by an
-                      explicit click, so a new trace never inherits the previous trace's choice.
-                    */}
-                    <SessionTimelinePanel
-                        sessionId={timelineSession ?? defaultTimelineSession}
-                        sessionTitle={(() => {
-                            const sid = timelineSession ?? defaultTimelineSession;
-                            if (!sid) return undefined;
-                            return active.sessionTitles?.[sid]
-                                ?? (sid === active.coordinatorSessionId ? active.coordinatorSessionTitle : undefined);
-                        })()}
-                        onOpenTrace={onOpenTrace}
-                    />
                 </>
             )}
         </section>

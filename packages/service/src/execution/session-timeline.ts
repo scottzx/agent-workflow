@@ -328,10 +328,24 @@ function readGitdirTarget(gitFile: string, dir: string): string | undefined {
 // -------------------------------------------------------------------------------------------------
 
 /**
+ * The semantic class of a dispatched sub-task branch, used for coloring the Git-branch tree (PR-T9).
+ *
+ *   - `dispatch` — an ordinary fan-out task;
+ *   - `review` — a reviewer/read-only round that inspects rather than executes;
+ *   - `rework` — a re-run of a task that already had a previous attempt (a rework round).
+ */
+export type TimelineBranchKind = 'dispatch' | 'review' | 'rework';
+
+/**
  * The A2A job a turn dispatched, as the timeline anchors it.
  *
  * Identifiers, a caller-supplied title and a status ONLY: this is the ledger's own vocabulary, not the
  * journal's. A title is caller-controlled text and must be rendered as text, never as markup.
+ *
+ * PR-T9 adds the vertical-branch-tree metadata. `childSessionId` is the session the sub-task ran in
+ * (used to drill down by swapping it to be the new trunk), `returnTurn` is the TRUNK turn the sub-task's
+ * receipt was anchored to (computed from `completedAt`), `durationMs` the sub-task's measured runtime,
+ * and `branchKind` the branch's semantic class.
  */
 export interface SessionTimelineJob {
   jobId: string;
@@ -339,6 +353,33 @@ export interface SessionTimelineJob {
   title?: string;
   executionStatus: string;
   createdAt?: string;
+  /** The sub-task session the job ran in; clicking a branch drills down (swaps the reference frame). */
+  childSessionId?: string;
+  /** The trunk turn this sub-task's receipt was anchored to — `>=` the turn that dispatched it. */
+  returnTurn?: number;
+  /** Measured sub-task runtime in ms. */
+  durationMs?: number;
+  /** Branch semantic class, used for coloring. */
+  branchKind?: TimelineBranchKind;
+}
+
+/**
+ * A cross-session message exchanged with another session that a timeline slot anchors (PR-T9).
+ *
+ * Only identifiers and bounded metadata, plus the peer's display title (caller-controlled text). NO
+ * message content is ever read or returned — the DSH journal's tool arguments / tool results never
+ * leave the recognizer, exactly like every other timeline field.
+ */
+export interface SessionTimelineMessage {
+  messageId: string;
+  /** `out` = this trunk session sent it to `peerSessionId`; `in` = we received it from the peer. */
+  direction: 'out' | 'in';
+  peerSessionId: string;
+  peerSessionTitle?: string;
+  sentAt?: string;
+  latencyMs?: number;
+  /** The trunk turn this message was anchored to. */
+  turn?: number;
 }
 
 /** One coordinator turn. Every counter is a count of structured events, never transcript content. */
@@ -368,6 +409,10 @@ export interface SessionTimelineTurn {
   cachedTokens: number;
   /** The A2A jobs this turn dispatched, in creation order. */
   dispatchedJobs: SessionTimelineJob[];
+  /** PR-T9: the completed sub-tasks whose receipt anchored to THIS turn (a merge back to the trunk). */
+  returnedJobs?: SessionTimelineJob[];
+  /** PR-T9: the cross-session messages this trunk turn anchored. */
+  crossSessionMessages?: SessionTimelineMessage[];
 }
 
 export interface SessionTimelineSummary {
@@ -397,6 +442,10 @@ export interface SessionTimeline {
   /** Jobs whose time window matched no turn (e.g. dispatched before the journal starts). */
   unmatchedJobs: SessionTimelineJob[];
   summary: SessionTimelineSummary;
+  /** PR-T9: a human display title for this session, so drill-down headers never show a bare id. */
+  sessionTitle?: string;
+  /** PR-T9: the display label of the canonical workspace this session ran in. */
+  workspaceLabel?: string;
 }
 
 /** The empty answer every failure path returns: same shape, `available: false`, no throw. */
@@ -935,7 +984,7 @@ export function parseSessionJournal(text: string): SessionTimelineTurn[] {
     let entry = byTurn.get(turn);
     if (!entry) {
       entry = { turn, steps: 0, toolCalls: 0, todoUpdates: 0, todoCreated: 0, todoUpdated: 0, todoClosed: 0,
-        inputTokens: 0, outputTokens: 0, cachedTokens: 0, dispatchedJobs: [] };
+        inputTokens: 0, outputTokens: 0, cachedTokens: 0, dispatchedJobs: [], returnedJobs: [], crossSessionMessages: [] };
       byTurn.set(turn, entry);
     }
     return entry;
@@ -1032,6 +1081,29 @@ export interface TimelineJobInput {
   title?: string;
   executionStatus: string;
   createdAt?: string;
+  /** The sub-task session the job ran in (for branch drill-down). */
+  childSessionId?: string;
+  /** When the sub-task's receipt reached the trunk (or its terminal time). Used to anchor `returnTurn`. */
+  completedAt?: string;
+  /** Measured sub-task runtime in ms. */
+  durationMs?: number;
+  /** Branch semantic class, used for coloring. */
+  branchKind?: TimelineBranchKind;
+}
+
+/**
+ * A cross-session message the gateway observed, still to be anchored to a trunk turn by `sentAt`.
+ *
+ * Only identifiers and bounded metadata; never message content.
+ */
+export interface TimelineMessageInput {
+  messageId: string;
+  direction: 'out' | 'in';
+  peerSessionId: string;
+  peerSessionTitle?: string;
+  sentAt?: string;
+  latencyMs?: number;
+  turn?: number;
 }
 
 const jobCreatedMs = (job: TimelineJobInput): number => {
@@ -1055,6 +1127,27 @@ const endOf = (turn: SessionTimelineTurn): number | undefined => {
   return Number.isFinite(ended) ? ended : undefined;
 };
 
+/** The trunk turn a sub-task receipt, at `completedMs`, anchored to (`startedAt`-anchored turns only). */
+function anchorReturnTurn(completedMs: number, anchored: readonly SessionTimelineTurn[]): number | undefined {
+  if (anchored.length === 0) return undefined;
+  // 1) falls inside a turn's own `[startedAt, endedAt]` window → that turn (last such turn wins).
+  for (const turn of anchored) {
+    const started = anchorOf(turn)!;
+    const ended = endOf(turn);
+    if (completedMs >= started && (ended === undefined || completedMs <= ended)) return turn.turn;
+  }
+  // 2) otherwise it falls in a gap BEFORE a turn: a receipt that arrives after a turn ended is handled
+  //    by the NEXT turn, so a gap is anchored to the immediately FOLLOWING turn (forward, not back).
+  const next = anchored.find(turn => anchorOf(turn)! > completedMs);
+  if (next) return next.turn;
+  // 3) after the last turn: no later turn starts after it, so when the last turn is/was the trunk's
+  //    last recorded activity it owns the receipt; otherwise leave it unanchored (`undefined`).
+  const last = anchored[anchored.length - 1]!;
+  const lastEnd = endOf(last);
+  if (lastEnd === undefined || completedMs >= anchorOf(last)!) return last.turn;
+  return undefined;
+}
+
 /**
  * Attach the A2A jobs a session dispatched to the turn that was running at the time.
  *
@@ -1066,16 +1159,24 @@ const endOf = (turn: SessionTimelineTurn): number | undefined => {
  *      of the earlier one, so it is anchored forward, not dropped.
  *   3. It is before the first turn, after the last one, or has no usable timestamp → `unmatchedJobs`.
  *
- * Turns with no anchor at all cannot own anything: without `startedAt` there is no window to test, so
- * jobs are matched by the nearest preceding anchored turn only.
+ * PR-T9 additionally anchors each sub-task's RETURN: when a job carries a `completedAt`, that time is
+ * anchored to the trunk turn whose `[startedAt, endedAt]` window contains it, to the turn immediately
+ * following a gap (a receipt that arrives between turns is handled by the next turn), or to the last
+ * turn when it is the trunk's latest activity. The resulting `returnTurn` is never allowed to be
+ * earlier than the turn that dispatched the job. Every job whose `returnTurn === turn` is attached to
+ * that turn's `returnedJobs` (so one trunk turn can merge back many parallel sub-tasks at once), and
+ * cross-session messages handed in via `messages` are anchored to their `sentAt` turn's
+ * `crossSessionMessages`.
  */
 export function mergeSessionTimelineWithJobs(
   turns: readonly SessionTimelineTurn[],
   jobs: readonly TimelineJobInput[],
+  messages?: readonly TimelineMessageInput[],
 ): { turns: SessionTimelineTurn[]; unmatchedJobs: SessionTimelineJob[]; summary: SessionTimelineSummary } {
   // Copy so the pure function never mutates its input; keep the caller's turn order stable by number.
   const ordered = [...turns].sort((a, b) => a.turn - b.turn)
-    .map(turn => ({ ...turn, dispatchedJobs: [] as SessionTimelineJob[] }));
+    .map(turn => ({ ...turn, dispatchedJobs: [] as SessionTimelineJob[], returnedJobs: [] as SessionTimelineJob[],
+      crossSessionMessages: [] as SessionTimelineMessage[] }));
   const unmatchedJobs: SessionTimelineJob[] = [];
   const anchored = ordered.filter(turn => anchorOf(turn) !== undefined);
   const project = (job: TimelineJobInput): SessionTimelineJob => ({
@@ -1084,6 +1185,9 @@ export function mergeSessionTimelineWithJobs(
     ...(job.title ? { title: job.title } : {}),
     executionStatus: job.executionStatus,
     ...(job.createdAt ? { createdAt: job.createdAt } : {}),
+    ...(job.childSessionId ? { childSessionId: job.childSessionId } : {}),
+    ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
+    ...(job.branchKind ? { branchKind: job.branchKind } : {}),
   });
   // Jobs are attached in creation order so a turn's dispatch list reads chronologically.
   const orderedJobs = [...jobs].sort((a, b) => {
@@ -1092,6 +1196,7 @@ export function mergeSessionTimelineWithJobs(
     if (Number.isFinite(left) !== Number.isFinite(right)) return Number.isFinite(left) ? -1 : 1;
     return a.jobId < b.jobId ? -1 : a.jobId > b.jobId ? 1 : 0;
   });
+  const forkTurnOf = new Map<string, number>();
   for (const job of orderedJobs) {
     const created = jobCreatedMs(job);
     const entry = project(job);
@@ -1120,8 +1225,54 @@ export function mergeSessionTimelineWithJobs(
         if (precedingEnd === undefined || !isLast || created <= precedingEnd) owner = preceding;
       }
     }
-    if (owner) owner.dispatchedJobs.push(entry);
+    if (owner) {
+      owner.dispatchedJobs.push(entry);
+      forkTurnOf.set(job.jobId, owner.turn);
+    }
     else unmatchedJobs.push(entry);
+  }
+  // ---- PR-T9: anchor each sub-task's RETURN to a trunk turn (may be the same as its forest turn). ----
+  for (const job of orderedJobs) {
+    if (job.completedAt === undefined) continue;
+    const completed = Date.parse(job.completedAt);
+    if (!Number.isFinite(completed)) continue;
+    // Resolve the entry that was anchored (or unanchored) above; only jobs that dispatched matter.
+    const forkTurn = forkTurnOf.get(job.jobId);
+    if (forkTurn === undefined) continue;
+    let returnTurn = anchorReturnTurn(completed, anchored);
+    // A receipt may not land before its own dispatch.
+    if (returnTurn === undefined || returnTurn < forkTurn) returnTurn = forkTurn;
+    // Find the entry to stamp it onto.
+    const stamped = ordered.flatMap(turn => turn.dispatchedJobs).find(item => item.jobId === job.jobId)
+      ?? unmatchedJobs.find(item => item.jobId === job.jobId);
+    if (!stamped) continue;
+    stamped.returnTurn = returnTurn;
+    const owner = ordered.find(turn => turn.turn === returnTurn);
+    if (owner) owner.returnedJobs.push(stamped);
+  }
+  // ---- PR-T9: anchor cross-session messages to the turn that was running when they were sent. ----
+  for (const input of messages ?? []) {
+    if (!input.messageId) continue;
+    const message: SessionTimelineMessage = {
+      messageId: input.messageId, direction: input.direction, peerSessionId: input.peerSessionId,
+      ...(input.peerSessionTitle ? { peerSessionTitle: input.peerSessionTitle } : {}),
+      ...(input.sentAt ? { sentAt: input.sentAt } : {}),
+      ...(input.latencyMs !== undefined ? { latencyMs: input.latencyMs } : {}),
+    };
+    let ownerTurn: number | undefined = input.turn;
+    const sent = input.sentAt === undefined ? Number.NaN : Date.parse(input.sentAt);
+    if (ownerTurn === undefined && Number.isFinite(sent) && anchored.length > 0) {
+      ownerTurn = anchorReturnTurn(sent, anchored);
+    }
+    if (ownerTurn === undefined) {
+      // No anchorable turn — keep the message attached to the message itself only if a turn hint exists;
+      // otherwise drop it silently (mirrors unmatched dispatch handling but does not fail the request).
+      continue;
+    }
+    const owner = ordered.find(turn => turn.turn === ownerTurn);
+    if (!owner) continue;
+    message.turn = ownerTurn;
+    owner.crossSessionMessages.push(message);
   }
   // Summarise from the MERGED turns, so "A2A turns" counts real anchors, not optimistic guesses.
   let a2aTurns = 0, localOnlyTurns = 0, totalSteps = 0, totalToolCalls = 0, totalTodoUpdates = 0;
@@ -1176,6 +1327,8 @@ export function buildSessionTimeline(input: {
   jobs?: readonly TimelineJobInput[];
   sessionsDirectory?: string;
   maxBytes?: number;
+  /** PR-T9: cross-session messages to anchor onto the timeline turns. */
+  messages?: readonly TimelineMessageInput[];
   /** Injectable zstd codec (same seam as {@link decompressZstdFrames}); used by the cache test. */
   decode?: ZstdFrameDecoder;
 }): SessionTimeline {
@@ -1209,7 +1362,7 @@ export function buildSessionTimeline(input: {
     // A journal that parsed to zero turns is not a usable timeline: try the next version rather than
     // reporting a session that "exists but has nothing", which would hide a real parse failure.
     if (turns.length === 0) { lastError = 'session_has_no_turns'; continue; }
-    const merged = mergeSessionTimelineWithJobs(turns, input.jobs ?? []);
+    const merged = mergeSessionTimelineWithJobs(turns, input.jobs ?? [], input.messages);
     return { sessionId, available: true, reason: `journal: ${basename(journal)}`, ...merged };
   }
   return emptySessionTimeline(sessionId, lastError);

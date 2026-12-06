@@ -9,6 +9,9 @@
 import type {
     AcpSessionRoleProfile,
     AcpSessionSpectrumEntry,
+    AcpSessionTimeline,
+    AcpTimelineJob,
+    AcpTimelineTurn,
     AcpTopologyEdgeKind,
     AcpTraceShape,
     AcpTraceSummary,
@@ -1298,4 +1301,351 @@ export function primaryCoordinatorSession(
     const origins = [...new Set((trace.nodes ?? []).map(node => node.originSessionId).filter((id): id is string => typeof id === 'string' && id.length > 0))]
         .sort(compareCodePoints);
     return origins[0];
+}
+
+// -------------------------------------------------------------------------------------------------
+// PR-T9: vertical Git Branch Tree layout
+//
+// Builds the layout for the vertical "Git commit-graph" branch tree that replaces the 2D DAG on the
+// Trace detail. The trunk (lane 0) is the coordinator's own turns top-to-bottom; sub-tasks branch off
+// to the right and merge back. A single, greedy "lane reuse" pass keeps the number of columns equal to
+// the MAXIMUM number of concurrently-running branches (usually 1–3), never growing unbounded to the
+// right: when a branch merges back its lane is immediately freed for a later fork to reuse.
+//
+// This is a PURE function with no DOM and no timers, so the tricky allocation logic is unit-tested
+// directly (see telemetry-ui-model.test.ts).
+// -------------------------------------------------------------------------------------------------
+
+/** A sub-task branch, as the layout awaits/consumes it. `job` carries the drawn-box metadata. */
+export interface BranchTreeFork {
+    branchKey: string;
+    jobId: string;
+    title: string;
+    childSessionId?: string;
+    /** The lane (>= 1) this branch occupies. */
+    lane: number;
+    /** The trunk turn that dispatched it. */
+    forkTurn: number;
+    /** The trunk turn it merged back on; `undefined` while the branch is still running. */
+    returnTurn?: number;
+    durationMs?: number;
+    branchKind?: 'dispatch' | 'review' | 'rework';
+    /** CSS class suffix: `dispatch` / `review` / `rework`. */
+    tone: string;
+    /** True when the branch has not merged yet (still open at the bottom). */
+    open: boolean;
+    job: AcpTimelineJob;
+}
+
+/** One branch merging back into the trunk on a row. */
+export interface BranchTreeMerge {
+    branchKey: string;
+    jobId: string;
+    title: string;
+    childSessionId?: string;
+    /** Which lane it was on before merging. */
+    lane: number;
+    forkTurn: number;
+    returnTurn: number;
+    durationMs?: number;
+    tone: string;
+    job: AcpTimelineJob;
+}
+
+/** A vertical rail drawn through a row for a still-running branch. */
+export interface BranchTreePassing {
+    lane: number;
+    branchKey: string;
+    tone: string;
+}
+
+/** One cross-session message anchored to a row (clicking it switches reference frame). */
+export interface BranchTreeMessage {
+    messageId: string;
+    direction: 'out' | 'in';
+    peerSessionId: string;
+    peerSessionTitle?: string;
+    tone: string;
+}
+
+/** Shared fields every tree row carries. */
+export interface BranchTreeRowBase {
+    /** `T<N>` for a single turn, `T<from>-T<to>` for a collapsed run. Matches `expandedRuns`. */
+    runKey: string;
+    fromTurn: number;
+    toTurn: number;
+    /** How many underlying turns this row spans (1 for `turn` rows, >=2 for `collapsed`). */
+    turnCount: number;
+    // Aggregated business metrics over the row's turns.
+    totalSteps: number;
+    totalToolCalls: number;
+    totalTokens: number;
+    todoCreated: number;
+    todoUpdated: number;
+    todoClosed: number;
+    totalDurationMs?: number;
+    /** The raw turns, in turn order (1 for a `turn` row, N for a collapsed one). */
+    turns: AcpTimelineTurn[];
+}
+
+/** A single coordinator turn row of the branch tree (may dispatch/merge/message). */
+export interface BranchTreeTurnRow extends BranchTreeRowBase {
+    kind: 'turn';
+    forks: BranchTreeFork[];
+    merges: BranchTreeMerge[];
+    messages: BranchTreeMessage[];
+    /** Rails for branches alive during this row that neither fork nor merge exactly here. */
+    passingLanes: BranchTreePassing[];
+}
+
+/** A collapsed run of pure-local turns; expandable back into per-turn rows. */
+export interface BranchTreeCollapsedRow extends BranchTreeRowBase {
+    kind: 'collapsed';
+    expanded?: boolean;
+    forks: BranchTreeFork[];
+    merges: BranchTreeMerge[];
+    messages: BranchTreeMessage[];
+    passingLanes: BranchTreePassing[];
+}
+
+export type BranchTreeRow = BranchTreeTurnRow | BranchTreeCollapsedRow;
+
+export interface BranchTreeLayout {
+    /** The number of columns used, === the maximum number of concurrently-running branches. */
+    maxLane: number;
+    rows: BranchTreeRow[];
+    /** True when there is no turn at all. */
+    empty: boolean;
+    /** The display title / workspace for the trunk (breadcrumb), when the timeline carries them. */
+    sessionTitle?: string;
+    workspaceLabel?: string;
+}
+
+/** A run of silent (no fork/merge/message) pure-local turns collapses when it is at least this long. */
+export const BRANCH_TREE_COLLAPSE_MIN = 2;
+
+/** CSS suffix for a branch semantic kind. */
+export function branchTreeTone(kind: 'dispatch' | 'review' | 'rework' | undefined): string {
+    return kind ?? 'dispatch';
+}
+
+function branchTitle(job: { title?: string; jobId: string }): string {
+    const title = (job.title ?? '').trim();
+    return title || job.jobId;
+}
+
+function turnHasActivity(turn: AcpTimelineTurn): boolean {
+    if ((turn.dispatchedJobs?.length ?? 0) > 0) return true;
+    if ((turn.returnedJobs?.length ?? 0) > 0) return true;
+    if ((turn.crossSessionMessages?.length ?? 0) > 0) return true;
+    return false;
+}
+
+function metricTotals(turns: readonly AcpTimelineTurn[]) {
+    let totalSteps = 0, totalToolCalls = 0, totalTokens = 0;
+    let todoCreated = 0, todoUpdated = 0, todoClosed = 0;
+    let durationMs: number | undefined;
+    for (const turn of turns) {
+        totalSteps += turn.steps ?? 0;
+        totalToolCalls += turn.toolCalls ?? 0;
+        totalTokens += (turn.inputTokens ?? 0) + (turn.outputTokens ?? 0);
+        todoCreated += turn.todoCreated ?? 0;
+        todoUpdated += turn.todoUpdated ?? 0;
+        todoClosed += turn.todoClosed ?? 0;
+        if (typeof turn.durationMs === 'number') durationMs = (durationMs ?? 0) + turn.durationMs;
+    }
+    return { totalSteps, totalToolCalls, totalTokens, todoCreated, todoUpdated, todoClosed, totalDurationMs: durationMs };
+}
+
+/**
+ * A single greedy pass that allocates lanes to branches and frees them the moment they merge.
+ *
+ * `active[key]` holds the lane index of a still-running branch; `null` means the lane is free. Lane 0
+ * is the trunk (never allocated). A fork grabs the SMALLEST free lane >= 1; a merge releases its lane
+ * right on that turn, so a later fork reuses it (and the layout never widens beyond the true current
+ * concurrency).
+ */
+export function buildBranchTreeLayout(
+    timeline: AcpSessionTimeline | undefined,
+    options: { expandedRuns?: ReadonlySet<string> } = {},
+): BranchTreeLayout {
+    const layout: BranchTreeLayout = { maxLane: 0, rows: [], empty: true };
+    if (!timeline) return layout;
+    layout.empty = timeline.turns.length === 0;
+    if (timeline.sessionTitle) layout.sessionTitle = timeline.sessionTitle;
+    if (timeline.workspaceLabel) layout.workspaceLabel = timeline.workspaceLabel;
+
+    const turns = [...timeline.turns].sort((a, b) => a.turn - b.turn);
+    if (turns.length === 0) return layout;
+
+    // ---- 1. Partition turns into render rows (collapsing silent runs). --------------------------
+    // A silent run of `BRANCH_TREE_COLLAPSE_MIN`+ pure-local turns becomes one `collapsed` row, which
+    // expands back into per-turn rows when its runKey is in `expandedRuns`.
+    interface Group { kind: 'turn' | 'collapsed'; turns: AcpTimelineTurn[]; runKey: string; expanded?: boolean }
+    const groups: Group[] = [];
+    let silentRun: AcpTimelineTurn[] = [];
+    const flushSilent = (): void => {
+        if (silentRun.length === 0) return;
+        if (silentRun.length >= BRANCH_TREE_COLLAPSE_MIN) {
+            const fromTurn = silentRun[0]!.turn, toTurn = silentRun[silentRun.length - 1]!.turn;
+            const runKey = `T${fromTurn}-T${toTurn}`;
+            const expanded = Boolean(options.expandedRuns?.has(runKey));
+            if (expanded) {
+                for (const turn of silentRun) groups.push({ kind: 'turn', turns: [turn], runKey: `T${turn.turn}` });
+            } else {
+                groups.push({ kind: 'collapsed', turns: silentRun, runKey, expanded: false });
+            }
+        } else {
+            for (const turn of silentRun) groups.push({ kind: 'turn', turns: [turn], runKey: `T${turn.turn}` });
+        }
+        silentRun = [];
+    };
+    for (const turn of turns) {
+        if (turnHasActivity(turn)) { flushSilent(); groups.push({ kind: 'turn', turns: [turn], runKey: `T${turn.turn}` }); }
+        else silentRun.push(turn);
+    }
+    flushSilent();
+
+    // ---- 2. Assign lanes and build rows in a single forward pass. -------------------------------
+    const maxLaneTracker = { value: 0 };
+    const laneOf = new Map<string, number>(); // branchKey(fork) -> active lane
+    const activeTone = new Map<string, string>(); // branchKey -> tone while active
+    const freeLanes: number[] = []; // sorted ascending free lanes (reuse pool)
+    const occupied = new Set<number>(); // lanes currently in use (>=1)
+    const allocateLane = (): number => {
+        const reused = freeLanes[0];
+        if (reused !== undefined) {
+            freeLanes.shift();
+            occupied.add(reused);
+            return reused;
+        }
+        const lane = maxLaneTracker.value + 1;
+        maxLaneTracker.value = lane;
+        occupied.add(lane);
+        return lane;
+    };
+    const releaseLane = (lane: number): void => {
+        if (lane < 1) return; // never free the trunk
+        occupied.delete(lane);
+        freeLanes.push(lane);
+        freeLanes.sort((a, b) => a - b);
+    };
+    // Collect the fork turn and eventual return of every job so forks can show their merge target.
+    const jobFacts = new Map<string, { forkTurn: number; job: AcpTimelineJob; returnTurn?: number }>();
+    for (const turn of turns) {
+        for (const job of turn.dispatchedJobs ?? []) {
+            const existing = jobFacts.get(job.jobId);
+            if (!existing) jobFacts.set(job.jobId, { forkTurn: turn.turn, job, returnTurn: undefined });
+        }
+        for (const job of turn.returnedJobs ?? []) {
+            if (job.returnTurn === turn.turn) {
+                const existing = jobFacts.get(job.jobId);
+                if (existing) existing.returnTurn = turn.turn;
+            }
+        }
+    }
+
+    for (const group of groups) {
+        // The FIRST turn of the group is what the row is "at" for activity checks; a collapsed row has
+        // no fork/merge by construction, so `fromTurn` is the only anchor it needs.
+        const groupTurns = group.turns;
+        const row: BranchTreeRow = {
+            kind: group.kind,
+            runKey: group.runKey,
+            fromTurn: groupTurns[0]!.turn,
+            toTurn: groupTurns[groupTurns.length - 1]!.turn,
+            turnCount: groupTurns.length,
+            ...(group.expanded !== undefined ? { expanded: group.expanded } : {}),
+            totalSteps: 0,
+            totalToolCalls: 0,
+            totalTokens: 0,
+            todoCreated: 0,
+            todoUpdated: 0,
+            todoClosed: 0,
+            turns: groupTurns,
+            forks: [] as BranchTreeFork[],
+            merges: [] as BranchTreeMerge[],
+            messages: [] as BranchTreeMessage[],
+            passingLanes: [] as BranchTreePassing[],
+        } as BranchTreeRow;
+        const totals = metricTotals(groupTurns);
+        row.totalSteps = totals.totalSteps;
+        row.totalToolCalls = totals.totalToolCalls;
+        row.totalTokens = totals.totalTokens;
+        row.todoCreated = totals.todoCreated;
+        row.todoUpdated = totals.todoUpdated;
+        row.todoClosed = totals.todoClosed;
+        if (totals.totalDurationMs !== undefined) row.totalDurationMs = totals.totalDurationMs;
+        // Collapsed rows have no forks/merges (guaranteed by partitioning) — only rails.
+        if (group.kind === 'turn') {
+            const turn = groupTurns[0]!;
+            // ---- forks on this turn (allocate lanes first so a same-turn self-return still works) ----
+            for (const job of turn.dispatchedJobs ?? []) {
+                const lane = allocateLane();
+                laneOf.set(job.jobId, lane);
+                const tone = branchTreeTone(job.branchKind);
+                activeTone.set(job.jobId, tone);
+                const fact = jobFacts.get(job.jobId);
+                const forkTurn = fact?.forkTurn ?? turn.turn;
+                const returnTurn = fact?.returnTurn;
+                row.forks.push({
+                    branchKey: job.jobId, jobId: job.jobId, title: branchTitle(job), lane,
+                    ...(job.childSessionId ? { childSessionId: job.childSessionId } : {}),
+                    forkTurn,
+                    ...(returnTurn !== undefined ? { returnTurn } : {}),
+                    ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
+                    ...(job.branchKind ? { branchKind: job.branchKind } : {}),
+                    tone,
+                    open: returnTurn === undefined,
+                    job,
+                });
+            }
+            // ---- merges on this turn (after forks, so a same-row merge releases a lane for reuse) ----
+            const returned = (turn.returnedJobs ?? []).filter(job => job.returnTurn === turn.turn);
+            for (const job of returned) {
+                const lane = laneOf.get(job.jobId);
+                if (lane === undefined) continue; // not a tracked fork — skip rail but keep the badge
+                const tone = activeTone.get(job.jobId) ?? branchTreeTone(job.branchKind);
+                const fact = jobFacts.get(job.jobId);
+                const forkTurn = fact?.forkTurn ?? turn.turn;
+                row.merges.push({
+                    branchKey: job.jobId, jobId: job.jobId, title: branchTitle(job),
+                    ...(job.childSessionId ? { childSessionId: job.childSessionId } : {}),
+                    lane, forkTurn, returnTurn: turn.turn,
+                    ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
+                    tone, job,
+                });
+                // Release the lane the moment the branch merges so a later fork reuses it.
+                releaseLane(lane);
+                laneOf.delete(job.jobId);
+                activeTone.delete(job.jobId);
+            }
+            // ---- cross-session messages ----
+            for (const message of turn.crossSessionMessages ?? []) {
+                row.messages.push({
+                    messageId: message.messageId, direction: message.direction,
+                    peerSessionId: message.peerSessionId,
+                    ...(message.peerSessionTitle ? { peerSessionTitle: message.peerSessionTitle } : {}),
+                    tone: 'message',
+                });
+            }
+        }
+        // ---- rails for still-running branches that pass through / continue past this row ----
+        // Every lane still held after the forks/merges above is a through-rail. Branches that fork on
+        // THIS row draw their own arc (no pass-through rail on the same row); everything else — a
+        // branch forked earlier, still open, or one that continues past a collapsed run — is a rail.
+        for (const [branchKey, lane] of laneOf) {
+            const base = jobFacts.get(branchKey);
+            const forkTurn = base?.forkTurn ?? -1;
+            const tone = activeTone.get(branchKey) ?? 'dispatch';
+            // A rail that forks exactly here has no separate vertical segment to draw (the arc covers it).
+            const forkedHere = group.kind === 'turn' && forkTurn === groupTurns[0]!.turn;
+            if (forkedHere) continue;
+            row.passingLanes.push({ lane, branchKey, tone });
+        }
+        layout.rows.push(row);
+    }
+
+    layout.maxLane = maxLaneTracker.value;
+    return layout;
 }

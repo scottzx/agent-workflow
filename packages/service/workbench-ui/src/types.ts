@@ -1240,6 +1240,25 @@ export interface AcpTimelineJob {
     title?: string;
     executionStatus: string;
     createdAt?: string;
+    /** PR-T9: the sub-task session the job ran in (clicking a branch drills down to it). */
+    childSessionId?: string;
+    /** PR-T9: which branch class this sub-task is, for coloring. */
+    branchKind?: 'dispatch' | 'review' | 'rework';
+    /** PR-T9: measured sub-task runtime in ms. */
+    durationMs?: number;
+    /** PR-T9: the trunk turn this sub-task's receipt was anchored to. */
+    returnTurn?: number;
+}
+
+/** One cross-session message anchored to a turn (PR-T9). Never carries message content. */
+export interface AcpTimelineMessage {
+    messageId: string;
+    direction: 'out' | 'in';
+    peerSessionId: string;
+    peerSessionTitle?: string;
+    sentAt?: string;
+    latencyMs?: number;
+    turn?: number;
 }
 
 /** One coordinator turn: counts and the clock, nothing else. */
@@ -1260,6 +1279,10 @@ export interface AcpTimelineTurn {
     outputTokens: number;
     cachedTokens: number;
     dispatchedJobs: AcpTimelineJob[];
+    /** PR-T9: sub-tasks whose receipt merged back to this turn. */
+    returnedJobs?: AcpTimelineJob[];
+    /** PR-T9: cross-session messages this trunk turn anchored. */
+    crossSessionMessages?: AcpTimelineMessage[];
 }
 
 export interface AcpTimelineSummary {
@@ -1284,4 +1307,8 @@ export interface AcpSessionTimeline {
     turns: AcpTimelineTurn[];
     unmatchedJobs: AcpTimelineJob[];
     summary: AcpTimelineSummary;
+    /** PR-T9: a human display title for this session (drill-down breadcrumb). */
+    sessionTitle?: string;
+    /** PR-T9: the canonical workspace label this session ran in. */
+    workspaceLabel?: string;
 }

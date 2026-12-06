@@ -433,6 +433,100 @@ test('PR-T5: with no anchored turn at all, every job is unmatched instead of gue
 });
 
 // -------------------------------------------------------------------------------------------------
+// PR-T9: returnTurn anchoring, returnedJobs, and crossSessionMessages
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T9: returnTurn anchors a completed sub-task to the turn whose window contains its completedAt, merged back in returnedJobs, several per turn', () => {
+  const turns = [
+    // Turn 1 dispatches three tasks; turn 2 is a local turn; turn 3's window receives all three receipts.
+    turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z'),
+    turn(2, '2026-12-06T01:02:00.000Z', '2026-12-06T01:02:30.000Z'),
+    turn(3, '2026-12-06T01:10:00.000Z', '2026-12-06T01:12:00.000Z'),
+  ];
+  const merged = mergeSessionTimelineWithJobs(turns, [
+    // Three tasks all finish inside T3's window → they all merge back into the SAME turn (T3).
+    { jobId: 'a', executionStatus: 'completed', createdAt: '2026-12-06T01:00:30.000Z', completedAt: '2026-12-06T01:11:00.000Z' },
+    { jobId: 'b', executionStatus: 'completed', createdAt: '2026-12-06T01:00:40.000Z', completedAt: '2026-12-06T01:11:30.000Z' },
+    { jobId: 'c', executionStatus: 'completed', createdAt: '2026-12-06T01:00:50.000Z', completedAt: '2026-12-06T01:11:45.000Z' },
+  ]);
+  assert.deepEqual(merged.turns[0]!.dispatchedJobs.map(job => job.jobId), ['a', 'b', 'c']);
+  assert.equal(merged.turns[2]!.returnedJobs!.map(job => job.jobId).sort().join(','), 'a,b,c', 'all three receipts merge into turn 3');
+  for (const job of merged.turns[2]!.returnedJobs!) {
+    assert.equal(job.returnTurn, 3, `${job.jobId} returnTurn is the merge turn`);
+    assert.equal(job.returnTurn! >= 1, true, 'returnTurn is never earlier than the dispatch turn');
+  }
+  assert.equal(merged.turns[0]!.returnedJobs!.length, 0, 'the dispatch turn merges nothing back');
+});
+
+test('PR-T9: a same-turn fork-and-return and a still-open (no completedAt) branch keep their lanes', () => {
+  const turns = [
+    turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z'),
+    turn(2, '2026-12-06T01:02:00.000Z', '2026-12-06T01:02:30.000Z'),
+  ];
+  const merged = mergeSessionTimelineWithJobs(turns, [
+    // `roundtrip`: dispatched AND completed inside turn 1 → returnTurn === forkTurn (1).
+    { jobId: 'roundtrip', executionStatus: 'completed', createdAt: '2026-12-06T01:00:10.000Z', completedAt: '2026-12-06T01:00:50.000Z' },
+    // `open`: dispatched turn 1, no completedAt → still running, so no returnTurn.
+    { jobId: 'open', executionStatus: 'working', createdAt: '2026-12-06T01:00:20.000Z' },
+  ]);
+  const rt = merged.turns[0]!.dispatchedJobs.find(job => job.jobId === 'roundtrip')!;
+  assert.equal(rt.returnTurn, 1, 'a same-turn round-trip returns to its own turn');
+  assert.deepEqual(merged.turns[0]!.returnedJobs!.map(job => job.jobId), ['roundtrip']);
+  const open = merged.turns[0]!.dispatchedJobs.find(job => job.jobId === 'open')!;
+  assert.equal(open.returnTurn, undefined, 'a branch with no completedAt has no returnTurn (still running)');
+  assert.equal(merged.turns[1]!.returnedJobs!.length, 0);
+});
+
+test('PR-T9: completedAt in the gap between two turns anchors to the immediately FOLLOWING turn', () => {
+  const turns = [
+    turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z'),
+    turn(2, '2026-12-06T01:06:00.000Z', '2026-12-06T01:07:00.000Z'),
+    turn(3, '2026-12-06T01:08:00.000Z', '2026-12-06T01:09:00.000Z'),
+  ];
+  const merged = mergeSessionTimelineWithJobs(turns, [
+    // dispatched in turn 1; the receipt arrives in the default gap between turn 1 and turn 2.
+    { jobId: 'g1', executionStatus: 'completed', createdAt: '2026-12-06T01:00:30.000Z', completedAt: '2026-12-06T01:04:00.000Z' },
+    // A receipt that lands before the first dispatch? Impossible by construction; but a gap between
+    // turn 2 and turn 3 anchors to turn 3 (the next turn).
+    { jobId: 'g2', executionStatus: 'completed', createdAt: '2026-12-06T01:06:30.000Z', completedAt: '2026-12-06T01:07:30.000Z' },
+  ]);
+  assert.equal(merged.turns[1]!.returnedJobs!.map(job => job.jobId).join(','), 'g1', 'gap before turn 2 anchors forward to turn 2');
+  assert.equal(merged.turns[1]!.returnedJobs![0]!.returnTurn, 2);
+  assert.ok(merged.turns[1]!.returnedJobs![0]!.returnTurn! >= 1, 'never earlier than the fork turn');
+  // g2's completedAt is inside the gap between turn 2 (ends 01:07:00) and turn 3 (starts 01:08:00).
+  assert.equal(merged.turns[2]!.returnedJobs!.map(job => job.jobId).join(','), 'g2', 'gap before turn 3 anchors forward to turn 3');
+});
+
+test('PR-T9: crossSessionMessages anchor to the turn whose window contains their sentAt', () => {
+  const turns = [
+    turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z'),
+    turn(2, '2026-12-06T01:02:00.000Z', '2026-12-06T01:02:30.000Z'),
+  ];
+  const merged = mergeSessionTimelineWithJobs(turns, [], [
+    { messageId: 'm1', direction: 'out', peerSessionId: 'session-peer-1', sentAt: '2026-12-06T01:00:20.000Z' },
+    // In the gap before turn 2 → forward to turn 2.
+    { messageId: 'm2', direction: 'in', peerSessionId: 'session-peer-2', sentAt: '2026-12-06T01:01:30.000Z' },
+  ]);
+  assert.deepEqual(merged.turns[0]!.crossSessionMessages!.map(message => message.messageId), ['m1']);
+  assert.equal((merged.turns[0]!.crossSessionMessages![0] as { sentAt?: string })?.sentAt, '2026-12-06T01:00:20.000Z');
+  assert.deepEqual(merged.turns[1]!.crossSessionMessages!.map(message => message.messageId), ['m2']);
+  assert.equal(merged.turns[1]!.crossSessionMessages![0]!.turn, 2);
+});
+
+test('PR-T9: branch metadata (childSessionId, durationMs, branchKind) is projected from input to output jobs', () => {
+  const turns = [turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z')];
+  const merged = mergeSessionTimelineWithJobs(turns, [{
+    jobId: 'j1', executionStatus: 'completed', createdAt: '2026-12-06T01:00:30.000Z',
+    childSessionId: 'session-child-1', durationMs: 1234, branchKind: 'review',
+    completedAt: '2026-12-06T01:00:50.000Z',
+  }]);
+  const job = merged.turns[0]!.dispatchedJobs[0]!;
+  assert.equal(job.childSessionId, 'session-child-1');
+  assert.equal(job.durationMs, 1234);
+  assert.equal(job.branchKind, 'review');
+});
+
+// -------------------------------------------------------------------------------------------------
 // Path safety and fail-open
 // -------------------------------------------------------------------------------------------------
 
@@ -563,6 +657,55 @@ test('PR-T5: GET /workbench/telemetry/sessions/:id/timeline returns turns, ancho
   // The PRIVACY assertion: no canary anywhere in the serialized answer.
   const serialized = JSON.stringify(body);
   for (const canary of CANARIES) assert.equal(serialized.includes(canary), false, `the response must not contain ${canary}`);
+});
+
+test('PR-T9: workbenchSessionTimeline projects childSessionId, returnTurn, branchKind and sessionTitle', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const base = 1_796_000_000_000;
+  // A journal with a human title (and the standard 4-turn windows) so the breadcrumb is not a bare id.
+  const titled = `${line('session/title', { title: '一芥智能官网展示' }, base, 0)}${journalText()}`;
+  await f.writeJournal(SESSION_ID, multiFrameZstd(titled), 'session.v4.jsonl.zstd');
+  const route = await routeFixture(t, f.sessionsDirectory);
+  const gateway = route.gateway();
+
+  // Seed a REVIEW-routed job dispatched inside turn 2 and whose receipt arrives inside turn 3.
+  const prepared = gateway.ledger.prepare({
+    originSessionId: SESSION_ID, title: '官网视觉走查',
+    targetSnapshot: { targetId: 'reviewer', provider: 'resident_role', roleId: 'reviewer' },
+    input: { routingSlot: 'reviewer', prompt: 'review the visual spec' },
+  });
+  const job = gateway.ledger.readonlyState().jobs[prepared.job.jobId]!;
+  job.createdAt = new Date(base + 61_500).toISOString(); // inside turn 2 [61_000, 121_000]
+  // Drive the attempt's PR-T9 facts straight onto the hot ledger (the runtime submission path is not
+  // what this test is about): a child session, a reviewer routing slot, and a receipt inside turn 3.
+  const attempt = gateway.ledger.readonlyState().attempts[prepared.attempt.attemptId]!;
+  attempt.input = { routingSlot: 'reviewer', prompt: 'review the visual spec' };
+  attempt.backendRunRef = {
+    remote: 'local', taskId: `task-${prepared.job.jobId}`, sessionId: 'session-child-77777777-0000-0000-0000-000000000001',
+  };
+  attempt.timing = {
+    preparedAt: new Date(base + 61_000).toISOString(),
+    dispatchedAt: new Date(base + 61_200).toISOString(),
+    terminalAt: new Date(base + 150_000).toISOString(),
+    noticeDeliveredAt: new Date(base + 160_000).toISOString(), // inside turn 3 [122_000, 182_000]
+  };
+
+  const timeline = gateway.workbenchSessionTimeline(SESSION_ID);
+  assert.equal(timeline.available, true, 'the seeded session has a readable journal');
+  assert.equal(timeline.sessionTitle, '一芥智能官网展示', 'the timeline carries the session title for the breadcrumb');
+
+  const turn2 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 2)!;
+  assert.equal(turn2.dispatchedJobs.length, 1);
+  const dispatched = turn2.dispatchedJobs[0]!;
+  assert.equal(dispatched.jobId, prepared.job.jobId);
+  assert.equal(dispatched.childSessionId, 'session-child-77777777-0000-0000-0000-000000000001', 'backendRunRef.sessionId becomes childSessionId');
+  assert.equal(dispatched.branchKind, 'review', 'a reviewer-routed attempt is classified review');
+  assert.equal(dispatched.returnTurn, 3, 'the receipt inside turn 3 anchors to turn 3');
+  assert.ok(typeof dispatched.durationMs === 'number' && dispatched.durationMs! >= 0, 'durationMs is a non-negative number');
+
+  const turn3 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 3)!;
+  assert.equal(turn3.returnedJobs!.length, 1, 'turn 3 merges the sub-task back');
+  assert.equal(turn3.returnedJobs![0]!.jobId, prepared.job.jobId);
 });
 
 test('PR-T5: the timeline route is GET-only, requires the workbench credential and writes nothing', { timeout: 30_000 }, async t => {

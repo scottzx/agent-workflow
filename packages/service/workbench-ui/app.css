@@ -1664,3 +1664,116 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-telemetry-session-select strong { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
 .acp-telemetry-session-select small { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
 .acp-telemetry-session > header strong small { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+
+/* -----------------------------------------------------------------------------------------------
+ * PR-T9: vertical Git Branch Tree (the coordinator timeline as a commit graph).
+ * Clean, modern commit-graph styling. Branch tones map to the timeline's semantic classes:
+ * dispatch=blue, review=green, rework=orange, cross-session=purple/gray, merge=trunk dot.
+ * ---------------------------------------------------------------------------------------------- */
+.acp-bt-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.acp-bt-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.acp-bt-title strong { color: var(--text-main); font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.acp-bt-title code { font-family: var(--font-mono); font-size: 10.5px; }
+
+.acp-bt-legend { display: flex; gap: 14px; flex-wrap: wrap; margin: 0; padding: 0; list-style: none; align-items: center; }
+.acp-bt-legend li { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); }
+.acp-bt-swatch { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.acp-bt-swatch.is-dispatch { background: #2563eb; }
+.acp-bt-swatch.is-review { background: #16a34a; }
+.acp-bt-swatch.is-rework { background: #ea580c; }
+.acp-bt-swatch.is-message { background: #7c3aed; }
+.acp-bt-swatch.is-merge { background: var(--text-main); }
+
+/* Breadcrumb reference frame. */
+.acp-bt-crumbs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 8px 10px; margin: 0 0 4px;
+  background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: var(--radius); }
+.acp-bt-crumb { display: flex; align-items: center; gap: 4px; }
+.acp-bt-crumb-btn {
+  appearance: none; background: transparent; border: 0; padding: 1px 4px; cursor: pointer;
+  color: var(--accent); font-size: 11.5px; border-radius: var(--radius-small);
+}
+.acp-bt-crumb-btn:hover { text-decoration: underline; }
+.acp-bt-crumb.is-current .acp-bt-crumb-btn { color: var(--text-main); font-weight: 600; cursor: default; }
+.acp-bt-crumb.is-current .acp-bt-crumb-btn:hover { text-decoration: none; }
+.acp-bt-crumb-sep { color: var(--text-muted); }
+.acp-bt-crumb.is-root .acp-bt-crumb-btn { color: var(--text-main); font-weight: 600; }
+
+/* Tree: gutter svg left, rows right, sharing the same row stride. */
+.acp-bt-tree { display: flex; gap: 10px; min-width: 0; }
+.acp-bt-gutter { flex: none; position: relative; overflow: hidden; }
+.acp-bt-gutter-svg { display: block; overflow: visible; }
+.acp-bt-rows { flex: 1; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; }
+.acp-bt-row { border-bottom: 1px solid var(--divider); }
+.acp-bt-row:last-child { border-bottom: 0; }
+
+.acp-bt-rail.is-dispatch, .acp-bt-arc.is-dispatch { stroke: #2563eb; }
+.acp-bt-rail.is-review, .acp-bt-arc.is-review { stroke: #16a34a; }
+.acp-bt-rail.is-rework, .acp-bt-arc.is-rework { stroke: #ea580c; }
+.acp-bt-rail.is-message, .acp-bt-arc.is-message { stroke: #7c3aed; }
+.acp-bt-dot.is-dispatch { fill: #2563eb; }
+.acp-bt-dot.is-review { fill: #16a34a; }
+.acp-bt-dot.is-rework { fill: #ea580c; }
+.acp-bt-dot.is-message { fill: #7c3aed; }
+.acp-bt-dot.is-trunk { fill: var(--bg-card); stroke: var(--text-main); stroke-width: 1.8; }
+.acp-bt-dot.is-trunk.is-active { fill: var(--text-main); stroke: var(--text-main); }
+
+/* A single turn row. */
+.acp-bt-turn { display: flex; flex-direction: column; gap: 3px; padding-top: 6px; }
+.acp-bt-turn-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.acp-bt-turn-no { color: var(--text-main); font-weight: 600; font-size: 12px; }
+.acp-bt-duration { color: var(--text-muted); font-size: 11px; }
+.acp-bt-turn-facts { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); }
+.acp-bt-turn-facts span { white-space: nowrap; }
+
+/* Collapsed local-run row. */
+.acp-bt-turn-collapsed { display: flex; align-items: center; gap: 12px; padding-top: 6px; }
+.acp-bt-expand { appearance: none; background: transparent; border: 0; padding: 2px 6px; cursor: pointer;
+  display: flex; align-items: center; gap: 6px; color: var(--text-main); font-size: 12px; border-radius: var(--radius-small); }
+.acp-bt-expand:hover { background: var(--bg-panel); }
+.acp-bt-expand-toggle { color: var(--text-muted); font-size: 10px; }
+.acp-bt-unfold { appearance: none; background: var(--accent-bg); border: 1px solid var(--accent); cursor: pointer;
+  color: var(--accent); font-size: 10.5px; padding: 1px 8px; border-radius: var(--radius-control); margin-left: auto; }
+.acp-bt-unfold:hover { opacity: 0.85; }
+
+/* Branch capsule. */
+.acp-bt-branch-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.acp-bt-branch {
+  appearance: none; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-main);
+  padding: 2px 8px; border-radius: 20px; font-size: 11px; max-width: 100%;
+}
+.acp-bt-branch:hover { border-color: var(--accent); }
+.acp-bt-branch-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.acp-bt-branch-dot.is-dispatch { background: #2563eb; }
+.acp-bt-branch-dot.is-review { background: #16a34a; }
+.acp-bt-branch-dot.is-rework { background: #ea580c; }
+.acp-bt-branch-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
+.acp-bt-branch-turn { color: var(--text-muted); font-size: 10.5px; }
+.acp-bt-branch-dur { color: var(--text-muted); font-size: 10.5px; }
+.acp-bt-branch-drill { color: var(--accent); font-size: 10.5px; }
+
+/* Merge badge. */
+.acp-bt-merge-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.acp-bt-merge {
+  appearance: none; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+  border: 1px dashed var(--border-color); background: var(--bg-panel); color: var(--text-secondary);
+  padding: 1px 7px; border-radius: var(--radius-small); font-size: 11px;
+}
+.acp-bt-merge:hover { border-color: var(--accent); color: var(--accent); }
+.acp-bt-merge.is-dispatch { border-color: rgba(37, 99, 235, 0.4); }
+.acp-bt-merge.is-review { border-color: rgba(22, 163, 74, 0.4); }
+.acp-bt-merge.is-rework { border-color: rgba(234, 88, 12, 0.4); }
+.acp-bt-merge-arrow { color: var(--text-muted); }
+
+/* Cross-session message. */
+.acp-bt-msg-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.acp-bt-msg {
+  appearance: none; display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+  border: 1px solid transparent; background: rgba(124, 58, 237, 0.08); color: #6d28d9;
+  padding: 1px 7px; border-radius: var(--radius-small); font-size: 11px;
+}
+.acp-bt-msg:hover { border-color: rgba(124, 58, 237, 0.5); }
+@media (prefers-color-scheme: dark) {
+  .acp-bt-msg { color: #c4b5fd; background: rgba(124, 58, 237, 0.16); }
+  .acp-bt-merge-arrow, .acp-bt-branch-turn, .acp-bt-branch-dur { color: var(--text-muted); }
+}

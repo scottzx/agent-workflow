@@ -53,7 +53,7 @@ import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import {
   buildSessionTimeline, defaultSessionsDirectory, isValidSessionId, readDshSessionMetadata, resolveCanonicalWorkspace,
   sessionMetadataIsCached,
-  type SessionTimeline, type TimelineJobInput,
+  type SessionTimeline, type TimelineBranchKind, type TimelineJobInput, type TimelineMessageInput,
 } from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
@@ -6347,22 +6347,141 @@ export class RemoteAgentGateway {
    */
   workbenchSessionTimeline(sessionId: string): SessionTimeline {
     const config = this.config.sessionTimeline;
-    // Only the ledger's own dispatch facts are handed in: the journal never contributes a job identity.
+    const sessionsDir = config?.sessionsDir ?? defaultSessionsDirectory();
     const jobs: TimelineJobInput[] = [];
+    // Group attempts by jobId in one pass so per-job lookups are O(1) instead of O(jobs × attempts).
+    const attemptsByJob = new Map<string, LedgerAttempt[]>();
     try {
-      for (const job of Object.values(this.ledger.readonlyState().jobs)) {
-        if (job.originSessionId !== sessionId) continue;
-        jobs.push({ jobId: job.jobId, ...(job.traceId ? { traceId: job.traceId } : {}),
-          ...(job.title ? { title: job.title } : {}), executionStatus: job.executionStatus,
-          ...(job.createdAt ? { createdAt: job.createdAt } : {}) });
+      const state = this.ledger.readonlyState();
+      for (const attempt of Object.values(state.attempts)) {
+        const bucket = attemptsByJob.get(attempt.jobId) ?? [];
+        bucket.push(attempt);
+        attemptsByJob.set(attempt.jobId, bucket);
       }
     } catch { /* a ledger read failure just means "no dispatch facts"; the journal still renders. */ }
-    return buildSessionTimeline({
+
+    const TERMINAL: ReadonlySet<string> = new Set(['completed', 'failed', 'canceled', 'rejected']);
+    const latestAttemptOf = (jobId: string, currentAttemptId?: string): LedgerAttempt | undefined => {
+      const bucket = attemptsByJob.get(jobId);
+      if (!bucket || bucket.length === 0) return undefined;
+      if (currentAttemptId) {
+        const current = bucket.find(attempt => attempt.attemptId === currentAttemptId);
+        if (current) return current;
+      }
+      return [...bucket].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || 0)
+        .at(-1);
+    };
+    const classifyBranch = (job: LedgerJob, attemptsForJob: LedgerAttempt[]): TimelineBranchKind => {
+      // review: purpose says so, or the attempt routed to a reviewer slot, or ran read-only.
+      for (const attempt of attemptsForJob) {
+        const inputSlot = attempt?.input && typeof attempt.input === 'object' && attempt.input !== null
+          ? (attempt.input as { routingSlot?: unknown }).routingSlot : undefined;
+        const sandboxMode = attempt?.input && typeof attempt.input === 'object' && attempt.input !== null
+          ? (attempt.input as { sandboxMode?: unknown }).sandboxMode : undefined;
+        if (inputSlot === 'reviewer' || sandboxMode === 'read-only') return 'review';
+      }
+      if (job.purpose?.includes('review')) return 'review';
+      // rework: more than one attempt, or it literally replaces a prior job.
+      if (attemptsForJob.length > 1 || job.replacesJobRef) return 'rework';
+      return 'dispatch';
+    };
+    try {
+      const state = this.ledger.readonlyState();
+      for (const job of Object.values(state.jobs)) {
+        if (job.originSessionId !== sessionId) continue;
+        const attemptBucket = attemptsByJob.get(job.jobId) ?? [];
+        const latest = latestAttemptOf(job.jobId, job.currentAttemptId);
+        const sessionLike = latest as LedgerAttempt & { sessionId?: string };
+        const childSessionId = latest?.backendRunRef?.sessionId ?? sessionLike.sessionId;
+        const terminalAt = latest?.timing?.terminalAt;
+        const noticeDeliveredAt = latest?.timing?.noticeDeliveredAt;
+        const terminal = TERMINAL.has(job.executionStatus);
+        const completedAt = noticeDeliveredAt ?? terminalAt ?? (terminal ? (job.updatedAt ?? undefined) : undefined);
+        let durationMs: number | undefined;
+        if (latest?.timing) {
+          const startText = latest.timing.dispatchedAt ?? latest.timing.preparedAt;
+          const endText = terminalAt ?? noticeDeliveredAt;
+          const startMs = Number.isFinite(Date.parse(startText)) ? Date.parse(startText) : Number.NaN;
+          const endMs = endText === undefined ? Number.NaN
+            : Number.isFinite(Date.parse(endText)) ? Date.parse(endText) : Number.NaN;
+          if (Number.isFinite(startMs) && Number.isFinite(endMs)) durationMs = Math.max(0, endMs - startMs);
+        }
+        const branchKind = classifyBranch(job, attemptBucket);
+        jobs.push({
+          jobId: job.jobId,
+          ...(job.traceId ? { traceId: job.traceId } : {}),
+          ...(job.title ? { title: job.title } : {}),
+          executionStatus: job.executionStatus,
+          ...(job.createdAt ? { createdAt: job.createdAt } : {}),
+          ...(childSessionId ? { childSessionId } : {}),
+          ...(completedAt ? { completedAt } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          branchKind,
+        });
+      }
+    } catch { /* a ledger read failure just means "no dispatch facts"; the journal still renders. */ }
+
+    // ---- PR-T9: cross-session messages this session exchanged, plus peer titles.
+    const messages: TimelineMessageInput[] = [];
+    let peerColdBudget = 16;
+    try {
+      const edges = this.telemetry.query({});
+      const related = edges.filter(edge => edge.kind === 'cross_session_msg'
+        && (edge.fromSessionId === sessionId || edge.toSessionId === sessionId));
+      const peerTitleCache = new Map<string, string | undefined>();
+      const peerTitle = (id: string | undefined): string | undefined => {
+        if (!id) return undefined;
+        const hit = peerTitleCache.get(id);
+        if (hit !== undefined) return hit;
+        let title: string | undefined;
+        if (peerColdBudget > 0) {
+          peerColdBudget -= 1;
+          title = readDshSessionMetadata(id, { sessionsDirectory: sessionsDir }).title;
+        }
+        peerTitleCache.set(id, title);
+        return title;
+      };
+      const seen = new Set<string>();
+      for (const edge of related) {
+        const outgoing = edge.fromSessionId === sessionId;
+        const peerSessionId = outgoing ? edge.toSessionId : edge.fromSessionId;
+        if (!peerSessionId) continue;
+        const messageId = edge.messageId ?? edge.edgeId;
+        const key = `${messageId}:${String(edge.recordedAt)}:${peerSessionId}:${outgoing ? 'out' : 'in'}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        // Only include messages that carry a messageId (a raw edge with none is a topology artifact,
+        // not a real cross-session message the panel can route on).
+        if (!edge.messageId) continue;
+        const peerTitleText = peerTitle(peerSessionId);
+        messages.push({
+          messageId: edge.messageId,
+          direction: outgoing ? 'out' : 'in',
+          peerSessionId,
+          ...(peerTitleText ? { peerSessionTitle: peerTitleText } : {}),
+          ...(edge.recordedAt ? { sentAt: edge.recordedAt } : {}),
+          ...(edge.latencyMs !== undefined ? { latencyMs: edge.latencyMs } : {}),
+        });
+      }
+    } catch { /* telemetry failure means "no cross-session messages", never a failed request. */ }
+
+    const timeline = buildSessionTimeline({
       sessionId,
       jobs,
-      sessionsDirectory: config?.sessionsDir ?? defaultSessionsDirectory(),
+      messages,
+      sessionsDirectory: sessionsDir,
       ...(config?.maxBytes === undefined ? {} : { maxBytes: config.maxBytes }),
     });
+    // ---- PR-T9: attach the session title & workspace label so drill-down breadcrumbs are readable.
+    const meta = readDshSessionMetadata(sessionId, { sessionsDirectory: sessionsDir });
+    if (meta.title) timeline.sessionTitle = meta.title;
+    if (meta.cwd) {
+      try {
+        const workspace = resolveCanonicalWorkspace(meta.cwd);
+        if (workspace.workspaceLabel) timeline.workspaceLabel = workspace.workspaceLabel;
+      } catch { /* not the workspace's job to fail the timeline */ }
+    }
+    return timeline;
   }
   /** Read-only transcript from the stored A2A history of the job's attempts; the same scope check as the task detail. */
   workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {
