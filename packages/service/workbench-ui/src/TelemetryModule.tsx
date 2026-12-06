@@ -660,7 +660,12 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                     */}
                     <SessionTimelinePanel
                         sessionId={timelineSession ?? defaultTimelineSession}
-                        sessionTitle={active.sessionTitles?.[timelineSession ?? defaultTimelineSession ?? ''] ?? active.coordinatorSessionTitle}
+                        sessionTitle={(() => {
+                            const sid = timelineSession ?? defaultTimelineSession;
+                            if (!sid) return undefined;
+                            return active.sessionTitles?.[sid]
+                                ?? (sid === active.coordinatorSessionId ? active.coordinatorSessionTitle : undefined);
+                        })()}
                         onOpenTrace={onOpenTrace}
                     />
                 </>
@@ -848,8 +853,8 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                                 <span class="acp-nums">{list?.traces.length ?? 0}</span>
                             </button>
                             {workspaceOptions.map(option => (
-                                <button key={option.label} type="button" class="acp-telemetry-workspace-capsule"
-                                    aria-pressed={workspace === option.label} onClick={() => setWorkspace(option.label)}>
+                                <button key={option.key} type="button" class="acp-telemetry-workspace-capsule"
+                                    aria-pressed={workspace === option.key} onClick={() => setWorkspace(option.key)}>
                                     <span class="acp-telemetry-workspace-capsule-label">{option.label}</span>
                                     <span class="acp-nums">{option.count}</span>
                                 </button>
@@ -879,7 +884,7 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                         )}
                         {workspace === undefined ? (
                                     groupedRows.map(group => (
-                                        <div key={group.label} class="acp-telemetry-workspace-group">
+                                        <div key={group.key} class="acp-telemetry-workspace-group">
                                             <header class="acp-telemetry-workspace-group-head" title={group.workspacePath ?? group.label}>
                                                 {text('工作空间', 'Workspace')} <strong>{group.label}</strong>
                                                 <span class="acp-nums">{group.traces.length}</span>

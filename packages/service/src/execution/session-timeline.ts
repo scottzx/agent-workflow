@@ -159,9 +159,12 @@ function resolveWorktreeGitdirPath(gitdir: string): string | undefined {
     try {
       const commondirText = readFileSync(join(gitdir, 'commondir'), 'utf8').trim();
       if (commondirText) {
-        const common = normalize(join(gitdir, commondirText));
-        // `common` is `<mainRepo>/.git` (the shared object dir lives under it). Its parent is the main
-        // working tree. Guard: the parent of `common` must itself look like the repo dir.
+        const common = stripTrailingSeparators(normalize(join(gitdir, commondirText)));
+        // S7: `common` MUST be the `.../.git` directory itself (e.g. `../..` from
+        // `<mainRepo>/.git/worktrees/<name>`). Refusing anything that does not end in `.git` stops a
+        // malicious `commondir: ../../..` from walking the resolver out onto an arbitrary system path.
+        if (basename(common) !== '.git') return undefined;
+        // Its parent is the main working tree.
         const main = dirname(common);
         if (isRealDirectory(common) && isRealDirectory(main)) return stripTrailingSeparators(main);
       }
@@ -239,41 +242,85 @@ export function resolveCanonicalWorkspace(cwd: string): CanonicalWorkspace {
   return workspace;
 }
 
+function tryRealpath(candidate: string): string {
+  try { return stripTrailingSeparators(realpathSync(candidate)); }
+  catch { return stripTrailingSeparators(candidate); }
+}
+
 function resolveUncachedWorkspace(resolved: string): CanonicalWorkspace {
-  // 1) Live git worktree — walk up the ancestor chain looking for a `.git` FILE with a `gitdir:` target.
-  const ancestorGit = lookupGitWorktree(resolved);
-  if (ancestorGit) {
-    const main = resolveWorktreeGitdirPath(ancestorGit);
-    if (main) return { workspacePath: main, workspaceLabel: workspaceLabelOf(main), isWorktree: true };
+  // 1) If the directory is LIVE on disk, check live git boundaries first: a `.git` FILE resolves the
+  //    worktree to its main repo (`isWorktree: true`), while a `.git` DIRECTORY stops the walk (so a
+  //    nested independent repo inside a worktree never escapes to the outer repo).
+  if (isRealDirectory(resolved)) {
+    const discovered = discoverGitRoot(resolved);
+    if (discovered) {
+      const canonical = tryRealpath(discovered.workspacePath);
+      return { workspacePath: canonical, workspaceLabel: workspaceLabelOf(canonical), isWorktree: discovered.isWorktree };
+    }
   }
-  // 2) Deleted/path-only worktree — strip the known suffix back to the project root.
-  const root = collapseKnownWorktreePath(resolved);
-  if (root) return { workspacePath: root, workspaceLabel: workspaceLabelOf(root), isWorktree: true };
-  // 3) The path itself is the workspace.
+  // 2) Deleted/historical worktree-directory convention (or live non-git worktree path), stripped back
+  //    to the project root. Running this before `discoverGitRoot` for non-existent paths ensures a
+  //    deleted `<mainRepo>/.1agents/worktrees/x` is still counted as `isWorktree: true` instead of
+  //    walking up into `<mainRepo>/.git` and looking like a plain subdir.
+  const stripped = collapseKnownWorktreePath(resolved);
+  if (stripped) {
+    const canonical = tryRealpath(stripped);
+    return { workspacePath: canonical, workspaceLabel: workspaceLabelOf(canonical), isWorktree: true };
+  }
+  // 3) Fallback git-root walk for non-existent subdirectories of a live repo.
+  const discovered = discoverGitRoot(resolved);
+  if (discovered) {
+    const canonical = tryRealpath(discovered.workspacePath);
+    return { workspacePath: canonical, workspaceLabel: workspaceLabelOf(canonical), isWorktree: discovered.isWorktree };
+  }
+  // 4) The path itself is the workspace.
   return { workspacePath: resolved, workspaceLabel: workspaceLabelOf(resolved), isWorktree: false };
 }
 
-/** The `gitdir:` target of the live git worktree `directory` (or an ancestor) belongs to, or undefined. */
-function lookupGitWorktree(directory: string): string | undefined {
+/**
+ * The first git boundary `directory` (or an ancestor) sits inside, or `undefined` when none.
+ *
+ * Ascends from `directory`. At each level:
+ *  - a `.git` that is a REGULAR FILE pointing at a live linked worktree → the worktree's MAIN workspace,
+ *    `isWorktree: true`;
+ *  - a `.git` that is a DIRECTORY → this level IS a normal repository root, `isWorktree: false`; the
+ *    walk STOPS here so a nested repo never leaks up into (or past) an outer worktree (S6/S10).
+ */
+function discoverGitRoot(directory: string): { workspacePath: string; isWorktree: boolean } | undefined {
   let cursor = directory;
   for (let depth = 0; depth < 64; depth += 1) {
-    const gitFile = join(cursor, '.git');
-    if (isRegularFile(gitFile)) {
-      let contents = '';
-      try { contents = readFileSync(gitFile, 'utf8'); } catch { contents = ''; }
-      const match = /^\s*gitdir:\s*(.+?)\s*($|\r?\n)/.exec(contents);
-      if (match && match[1]) {
-        const gitdir = match[1]!.trim();
-        // Git writes absolute paths, but a relative target resolves against the `.git` file's directory.
-        const target = gitdir.startsWith(sep) ? gitdir : join(cursor, gitdir);
-        if (isRealDirectory(target)) return stripTrailingSeparators(target);
+    const gitEntry = join(cursor, '.git');
+    if (isRegularFile(gitEntry)) {
+      const target = readGitdirTarget(gitEntry, cursor);
+      if (target) {
+        const main = resolveWorktreeGitdirPath(target);
+        if (main) return { workspacePath: main, isWorktree: true };
       }
+    }
+    if (isRealDirectory(gitEntry)) {
+      // A real `.git` directory ends the search: this is the repo root for `cursor`.
+      return { workspacePath: stripTrailingSeparators(cursor), isWorktree: false };
     }
     const parent = dirname(cursor);
     if (parent === cursor) break;
     cursor = parent;
   }
   return undefined;
+}
+
+/**
+ * The `gitdir:` target of a live linked-worktree `.git` file, or `undefined` when it is not one.
+ * `gitFile` is `<dir>/.git`; a relative target resolves against `dir`.
+ */
+function readGitdirTarget(gitFile: string, dir: string): string | undefined {
+  let contents = '';
+  try { contents = readFileSync(gitFile, 'utf8'); } catch { return undefined; }
+  const match = /^\s*gitdir:\s*(.+?)\s*($|\r?\n)/.exec(contents);
+  if (!match || !match[1]) return undefined;
+  const gitdir = match[1]!.trim();
+  // Git writes absolute paths, but a relative target resolves against the `.git` file's directory.
+  const target = gitdir.startsWith(sep) ? gitdir : join(dir, gitdir);
+  return isRealDirectory(target) ? stripTrailingSeparators(target) : undefined;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -373,43 +420,139 @@ export function defaultSessionsDirectory(env: NodeJS.ProcessEnv = process.env): 
  * `exemplar.ts`. Without this, a symlink inside the archive tree could point the walk at any directory
  * on the machine and the "read-only diagnostics" module would happily read a journal from there.
  */
-export function locateSessionJournals(sessionsDirectory: string, sessionId: string): string[] {
-  if (!isValidSessionId(sessionId)) return [];
-  let root: string;
-  try { root = realpathSync(sessionsDirectory); }
-  catch { return []; }
-  const found: Array<{ file: string; version: number; compressed: boolean }> = [];
+/**
+ * How long one sessions-root directory scan stays fresh. The Workbench list / spectrum route projects
+ * MANY traces in a single request, and each trace's metadata lookup would otherwise re-run `readdirSync`
+ * + `lstat` over the whole sessions root. A short TTL lets those cold reads share one scan.
+ */
+const SESSION_JOURNALS_INDEX_TTL_MS = 5_000;
+
+interface JournalsIndexEntry {
+  at: number;
+  mtimeMs: number;
+  size: number;
+  /** Real workspace directories directly under `root` at scan time. */
+  workspaceDirs: string[];
+  /** `sessionId → journal file paths, newest version first`. */
+  bySession: Map<string, string[]>;
+}
+/**
+ * `resolved-sessions-root → { scanned directory index }`. Single-flight for one request: the first
+ * metadata read of a root builds the index and later sessions reuse it until the TTL or the root's own
+ * stat changes. A positive hit is O(1) with zero syscalls; a miss checks only the known workspace dirs
+ * directly for `<ws>/<sessionId>` (no `readdirSync`), so a newly written journal inside an existing
+ * workspace is still seen immediately without rescanning the tree.
+ */
+const journalsIndexCache = new Map<string, JournalsIndexEntry>();
+
+/** Drop the cached sessions-root index. Used by tests and reset flows. */
+export function resetJournalsIndexCache(): void {
+  journalsIndexCache.clear();
+}
+
+/**
+ * Enumerate every workspace/session under a sessions root and build `sessionId → newest-first journals`.
+ *
+ * DSH writes `<root>/<encoded-workspace>/<sessionId>/session.<v>.jsonl[.zstd]`, so the workspace
+ * directory is not known in advance. Bounded by `limit` sessions to keep a pathological root from
+ * making one request unbounded.
+ */
+function buildJournalsIndex(root: string, limit = 5_000): { workspaceDirs: string[]; bySession: Map<string, string[]> } {
+  const workspaceDirs: string[] = [];
+  const bySession = new Map<string, string[]>();
   let workspaces: string[];
-  try {
-    workspaces = requireDirectoryEntries(root);
-  } catch { return []; }
+  try { workspaces = requireDirectoryEntries(root); }
+  catch { return { workspaceDirs, bySession }; }
   for (const workspace of workspaces) {
     const workspaceDirectory = join(root, workspace);
     if (!isRealDirectory(workspaceDirectory)) continue;
-    const directory = join(workspaceDirectory, sessionId);
-    if (!isRealDirectory(directory)) continue;
-    // Resolve the session directory and refuse anything that escaped the root through a link.
-    let resolved: string;
-    try { resolved = realpathSync(directory); }
+    workspaceDirs.push(workspaceDirectory);
+    if (bySession.size >= limit) continue;
+    // A workspace directory's subdirectories ARE the sessions (each `sessionId` is one directory).
+    let sessionEntries: string[];
+    try { sessionEntries = requireDirectoryEntries(workspaceDirectory); }
     catch { continue; }
-    if (!staysUnder(root, resolved)) continue;
-    let entries: string[];
-    try { entries = requireFileEntries(resolved); }
-    catch { continue; }
-    for (const entry of entries) {
-      const match = JOURNAL_FILE.exec(entry);
-      if (!match) continue;
-      const file = join(resolved, entry);
-      // A journal is a regular FILE, never a symlink to somewhere else.
-      if (!isRealFile(file)) continue;
-      found.push({ file, version: match[1] === undefined ? 0 : Number(match[1]),
-        compressed: match[2] !== undefined });
+    for (const sessionId of sessionEntries) {
+      if (bySession.size >= limit) break;
+      if (!isValidSessionId(sessionId)) continue;
+      const journals = scanSessionJournals(root, workspaceDirectory, sessionId);
+      if (journals.length === 0) continue;
+      bySession.set(sessionId, journals);
     }
   }
+  return { workspaceDirs, bySession };
+}
+
+/**
+ * The newest-first journal list for one session under `workspaceDirectory`, or `[]` when none.
+ * `workspaceDirectory` is `<root>/<encoded-workspace>`; the caller guarantees `root` is realpathed.
+ */
+function scanSessionJournals(root: string, workspaceDirectory: string, sessionId: string): string[] {
+  const directory = join(workspaceDirectory, sessionId);
+  if (!isRealDirectory(directory)) return [];
+  // Resolve the session directory and refuse anything that escaped the root through a link.
+  let resolved: string;
+  try { resolved = realpathSync(directory); }
+  catch { return []; }
+  if (!staysUnder(root, resolved)) return [];
+  let entries: string[];
+  try { entries = requireFileEntries(resolved); }
+  catch { return []; }
+  const found: Array<{ file: string; version: number; compressed: boolean }> = [];
+  for (const entry of entries) {
+    const match = JOURNAL_FILE.exec(entry);
+    if (!match) continue;
+    const file = join(resolved, entry);
+    // A journal is a regular FILE, never a symlink to somewhere else.
+    if (!isRealFile(file)) continue;
+    found.push({ file, version: match[1] === undefined ? 0 : Number(match[1]),
+      compressed: match[2] !== undefined });
+  }
   // Newest schema version first; within one version an uncompressed journal wins over the compressed
-  // one (it is what a live host appends to), and the name breaks any remaining tie deterministically.
+  // one, and the name breaks any remaining tie deterministically.
   found.sort((a, b) => b.version - a.version || Number(a.compressed) - Number(b.compressed) || a.file.localeCompare(b.file));
   return found.map(item => item.file);
+}
+
+/**
+ * Every journal file for one session, newest schema version first.
+ *
+ * The scan is cached per sessions-root for a short TTL (see {@link SESSION_JOURNALS_INDEX_TTL_MS}), so a
+ * list/spectrum request that resolves metadata for many sessions does not re-read the whole directory
+ * tree on every call. The cache is keyed by the root's resolved path AND its stat, so an append or
+ * rewrite on the root invalidates itself; a per-session metadata cache on top handles file-content
+ * changes. Fail-open, exactly as before.
+ */
+export function locateSessionJournals(sessionsDirectory: string, sessionId: string): string[] {
+  if (!isValidSessionId(sessionId)) return [];
+  let root: string;
+  let rootStat;
+  try { root = realpathSync(sessionsDirectory); }
+  catch { return []; }
+  try { rootStat = statSync(root); }
+  catch { return []; }
+  const now = Date.now();
+  const memo = journalsIndexCache.get(root);
+  if (memo && now - memo.at < SESSION_JOURNALS_INDEX_TTL_MS
+    && memo.mtimeMs === rootStat.mtimeMs && memo.size === rootStat.size) {
+    const hit = memo.bySession.get(sessionId);
+    if (hit && hit.length > 0) return hit;
+    for (const workspaceDirectory of memo.workspaceDirs) {
+      const found = scanSessionJournals(root, workspaceDirectory, sessionId);
+      if (found.length > 0) {
+        memo.bySession.set(sessionId, found);
+        return found;
+      }
+    }
+    return [];
+  }
+  // Cold build: cache the whole index so the remaining sessions in this request are served from memory.
+  const built = buildJournalsIndex(root);
+  journalsIndexCache.set(root, {
+    at: now, mtimeMs: rootStat.mtimeMs, size: rootStat.size,
+    workspaceDirs: built.workspaceDirs, bySession: built.bySession,
+  });
+  return built.bySession.get(sessionId) ?? [];
 }
 
 /** A directory that exists, is not a symlink, and really is a directory. */
@@ -648,6 +791,7 @@ export function sessionTimelineCacheStats(): SessionTimelineCacheStats {
 /** Drop every cached journal and reset the counters. Used by tests and long-lived admin flows. */
 export function resetSessionTimelineCache(): void {
   journalTurnsCache.clear();
+  journalsIndexCache.clear();
   cacheHits = 0;
   cacheMisses = 0;
 }
@@ -1033,6 +1177,13 @@ function messageOf(error: unknown): string {
 export const DSH_SESSION_METADATA_MAX_TITLE = 160;
 /** How many parsed-metadata answers one process remembers. Independent of the turn cache. */
 export const DSH_SESSION_METADATA_CACHE_LIMIT = 256;
+/**
+ * Independent, SMALLER single-file byte cap for a metadata read. Reading `cwd`/`title` only needs the
+ * head of a huge journal, and the metadata path runs inside a hot list/spectrum request — so it must
+ * never decompress a 64 MiB journal just to learn a session's title. Metadata journals over this are
+ * treated as missing (fail-open).
+ */
+export const SESSION_METADATA_MAX_BYTES = 16 * 1024 * 1024;
 
 /** The only journal facts this module ever extracts. Beyond these two nothing is read. */
 export interface DshSessionMetadata {
@@ -1066,8 +1217,33 @@ export function sessionMetadataCacheStats(): SessionMetadataCacheStats {
 /** Drop every cached metadata result and reset the counters. Used by tests and long-lived admin flows. */
 export function resetSessionMetadataCache(): void {
   sessionMetadataCache.clear();
+  journalsIndexCache.clear();
   metadataCacheHits = 0;
   metadataCacheMisses = 0;
+}
+
+/**
+ * Whether the metadata for `sessionId` is ALREADY in the bounded cache, WITHOUT touching disk content.
+ *
+ * Used by the gateway's cold-read budget: a hot list/spectrum request wants to skip fresh decompression
+ * once a per-request budget of cold reads is spent, while still serving sessions that are already warm.
+ * This only does the (cheap, TTL-cached) journal-index lookups and a `statSync`, then a cache-key probe —
+ * it never reads or decompresses a journal.
+ */
+export function sessionMetadataIsCached(sessionId: string, sessionsDirectory?: string): boolean {
+  if (!isValidSessionId(sessionId)) return false;
+  const directory = sessionsDirectory ?? defaultSessionsDirectory();
+  let journals: string[];
+  try { journals = locateSessionJournals(directory, sessionId); }
+  catch { return false; }
+  for (const journal of journals) {
+    let stat;
+    try { stat = statSync(journal); }
+    catch { continue; }
+    const key = `${journal}\u0000${SESSION_METADATA_MAX_BYTES}\u0000${stat.mtimeMs}\u0000${stat.size}`;
+    if (sessionMetadataCache.has(key)) return true;
+  }
+  return false;
 }
 
 /** Strip control characters, trim, and truncate to {@link DSH_SESSION_METADATA_MAX_TITLE} code points. */
@@ -1124,15 +1300,23 @@ export function readDshSessionMetadata(
   let journals: string[];
   try { journals = locateSessionJournals(directory, sessionId); }
   catch { return {}; }
-  const maxBytes = options.maxBytes ?? SESSION_TIMELINE_MAX_BYTES;
+  const maxBytes = options.maxBytes ?? SESSION_METADATA_MAX_BYTES;
   for (const journal of journals) {
     let stat;
     try { stat = statSync(journal); }
     catch { continue; }
+    // A metadata read never needs a huge journal; skip it rather than decompressing it.
+    if (stat.size > maxBytes) continue;
     // (path, mtime, size) is the cache identity; an append or rewrite invalidates it without a watcher.
     const cacheKey = `${journal}\u0000${maxBytes}\u0000${stat.mtimeMs}\u0000${stat.size}`;
     const cached = sessionMetadataCache.get(cacheKey);
-    if (cached) { metadataCacheHits += 1; return { ...cached.metadata }; }
+    if (cached) {
+      // True LRU: refresh insertion order so a frequently-read session cannot be evicted by a burst.
+      sessionMetadataCache.delete(cacheKey);
+      sessionMetadataCache.set(cacheKey, cached);
+      metadataCacheHits += 1;
+      return { ...cached.metadata };
+    }
     metadataCacheMisses += 1;
     let text: string;
     try { text = readSessionJournal(journal, maxBytes); }

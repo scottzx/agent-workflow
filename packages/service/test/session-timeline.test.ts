@@ -892,22 +892,24 @@ test('PR-T7: resolveCanonicalWorkspace folds a live git worktree back into its m
   await writeFile(join(worktreeDir, '.git'), `gitdir: ${worktreeGitdir}\n`);
 
   resetCanonicalWorkspaceCache();
+  const canonicalRoot = realpathSync(root);
   const ws = resolveCanonicalWorkspace(join(worktreeDir, 'sub/dir'));
   assert.equal(ws.isWorktree, true, 'a live linked worktree is a worktree');
-  assert.equal(ws.workspacePath, root);
-  assert.equal(ws.workspaceLabel, root.split('/').filter(Boolean).pop());
+  assert.equal(ws.workspacePath, canonicalRoot);
+  assert.equal(ws.workspaceLabel, canonicalRoot.split('/').filter(Boolean).pop());
 });
 
 test('PR-T7: resolveCanonicalWorkspace strips deleted historical worktree paths to the project root', async t => {
   const root = await mkdtemp(join(tmpdir(), 'workspace-deleted-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   resetCanonicalWorkspaceCache();
+  const canonicalRoot = realpathSync(root);
   const labels = ['.1agents/worktrees/telemetry-pr-t6', '.1agents/runtime/worktrees/pr-x', '.agents/worktrees/a', '.claude/worktrees/b', '.worktrees/c'];
   for (const suffix of labels) {
     const path = join(root, suffix, 'some/deep/file.md');
     const ws = resolveCanonicalWorkspace(path);
     assert.equal(ws.isWorktree, true, `${suffix} is a worktree`);
-    assert.equal(ws.workspacePath, root, `${suffix} folds back to the project root`);
+    assert.equal(ws.workspacePath, canonicalRoot, `${suffix} folds back to the project root`);
   }
   // A plain project path is its own workspace, and not a worktree.
   const plain = resolveCanonicalWorkspace(join(root, 'packages', 'service'));
@@ -924,4 +926,50 @@ test('PR-T7: resolveCanonicalWorkspace normalizes trailing separators', async t 
   const ws = resolveCanonicalWorkspace(`${root}///`);
   assert.equal(ws.workspacePath, canonical);
   assert.equal(ws.isWorktree, false);
+});
+
+test('PR-T7 (S6/S10): .git directory stops upward walk so subdirs fold to repo root and nested repos stay isolated', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workspace-gitdir-stop-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const canonicalRoot = realpathSync(root);
+  // Outer main repo + live worktree
+  const outerGit = join(root, '.git');
+  const wtGitdir = join(outerGit, 'worktrees', 'wt1');
+  await mkdir(wtGitdir, { recursive: true });
+  await writeFile(join(wtGitdir, 'commondir'), '../..\n');
+  const wtDir = join(root, 'wt1');
+  await mkdir(join(wtDir, 'packages', 'service'), { recursive: true });
+  await writeFile(join(wtDir, '.git'), `gitdir: ${wtGitdir}\n`);
+  // Normal subdirectory inside outer repo collapses to outer repo root (not 'service')
+  const normalSub = join(root, 'packages', 'service');
+  await mkdir(normalSub, { recursive: true });
+  // Independent git repo nested INSIDE the worktree (has its own .git DIRECTORY)
+  const innerRepo = join(wtDir, 'vendor', 'inner-repo');
+  await mkdir(join(innerRepo, '.git'), { recursive: true });
+  await mkdir(join(innerRepo, 'src'), { recursive: true });
+
+  resetCanonicalWorkspaceCache();
+  const fromNormalSub = resolveCanonicalWorkspace(normalSub);
+  assert.equal(fromNormalSub.isWorktree, false);
+  assert.equal(fromNormalSub.workspacePath, canonicalRoot, 'normal repo subdir folds to repo root');
+
+  const fromInner = resolveCanonicalWorkspace(join(innerRepo, 'src'));
+  assert.equal(fromInner.isWorktree, false, 'nested repo with its own .git dir is not a worktree of outer');
+  assert.equal(fromInner.workspacePath, realpathSync(innerRepo), 'nested .git dir stops upward walk');
+});
+
+test('PR-T7 (S7): malicious commondir escaping outside a .git directory is rejected', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workspace-commondir-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const badGitdir = join(root, 'fake-gitdir');
+  await mkdir(badGitdir, { recursive: true });
+  await writeFile(join(badGitdir, 'commondir'), '../../../../..\n');
+  const wtDir = join(root, 'wt-bad');
+  await mkdir(wtDir, { recursive: true });
+  await writeFile(join(wtDir, '.git'), `gitdir: ${badGitdir}\n`);
+
+  resetCanonicalWorkspaceCache();
+  const ws = resolveCanonicalWorkspace(wtDir);
+  assert.equal(ws.isWorktree, false, 'escaping commondir must not fold into arbitrary ancestor');
+  assert.equal(ws.workspacePath, realpathSync(wtDir));
 });

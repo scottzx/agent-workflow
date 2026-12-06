@@ -197,7 +197,17 @@ export interface TraceFilter {
 /** Group label for traces whose workspace could not be resolved. */
 export const UNASSIGNED_WORKSPACE = '未归属';
 
-/** The display label a trace belongs to: its resolved workspace, or {@link UNASSIGNED_WORKSPACE}. */
+/**
+ * The identity a trace's workspace for GROUPING: prefer the concrete `workspacePath` (two directories
+ * named `build` under different roots are DIFFERENT workspaces), then the label, then unassigned.
+ */
+export function workspaceGroupKey(trace: Pick<AcpTraceSummary, 'workspaceLabel' | 'workspacePath'>): string {
+    if (trace.workspacePath && trace.workspacePath.trim().length > 0) return trace.workspacePath;
+    if (trace.workspaceLabel && trace.workspaceLabel.trim().length > 0) return `label:${trace.workspaceLabel}`;
+    return UNASSIGNED_WORKSPACE;
+}
+
+/** The DISPLAY label a trace belongs to: its resolved workspace label, or {@link UNASSIGNED_WORKSPACE}. */
 export function traceWorkspaceLabel(trace: Pick<AcpTraceSummary, 'workspaceLabel' | 'workspacePath'>): string {
     if (trace.workspaceLabel && trace.workspaceLabel.trim().length > 0) return trace.workspaceLabel;
     return UNASSIGNED_WORKSPACE;
@@ -211,12 +221,12 @@ export function shortTraceId(traceId: string): string {
 
 /** The main display title of a trace: its title, else the coordinator session title, else the traceId. */
 export function traceDisplayTitle(trace: Pick<AcpTraceSummary, 'traceId' | 'title' | 'coordinatorSessionTitle'>): string {
-    return trace.title ?? trace.coordinatorSessionTitle ?? trace.traceId;
+    return trace.title || trace.coordinatorSessionTitle || trace.traceId;
 }
 
 /** Like {@link traceDisplayTitle} but the final fallback is a SHORT traceId (for compact cards). */
 export function traceShortTitle(trace: Pick<AcpTraceSummary, 'traceId' | 'title' | 'coordinatorSessionTitle'>): string {
-    return trace.title ?? trace.coordinatorSessionTitle ?? shortTraceId(trace.traceId);
+    return trace.title || trace.coordinatorSessionTitle || shortTraceId(trace.traceId);
 }
 
 function includesToken(haystack: string | undefined, needle: string): boolean {
@@ -229,7 +239,7 @@ export function filterTraces(traces: readonly AcpTraceSummary[], filter: TraceFi
     return traces.filter(trace => {
         if (filter.shape && filter.shape !== 'all' && trace.shape !== filter.shape) return false;
         if (filter.openOnly && trace.openAttempts === 0) return false;
-        if (workspaceFilter !== undefined && workspaceFilter !== '' && traceWorkspaceLabel(trace) !== workspaceFilter) return false;
+        if (workspaceFilter !== undefined && workspaceFilter !== '' && workspaceGroupKey(trace) !== workspaceFilter) return false;
         if (!needle) return true;
         return includesToken(trace.traceId, needle)
             || includesToken(trace.title, needle)
@@ -238,9 +248,11 @@ export function filterTraces(traces: readonly AcpTraceSummary[], filter: TraceFi
     });
 }
 
-/** A group of traces that share one workspace label, for the grouped "全部工作空间" list. */
+/** A group of traces that share one workspace, keyed by its concrete path (S1). */
 export interface WorkspaceGroup {
-    /** The workspace label (`workspaceLabel`, or {@link UNASSIGNED_WORKSPACE}). */
+    /** Stable group key: the workspace path, else `label:<label>`, else {@link UNASSIGNED_WORKSPACE}. */
+    key: string;
+    /** The display label (`workspaceLabel`, or {@link UNASSIGNED_WORKSPACE}). */
     label: string;
     /** The full workspace path, when any trace in the group resolved one. */
     workspacePath?: string;
@@ -263,39 +275,43 @@ function compareTraceDesc(a: AcpTraceSummary, b: AcpTraceSummary): number {
 /**
  * Group traces by workspace, newest activity first. Groups sort by the most recent trace inside them, so
  * the workspace filter capsules read "most recently active first"; within a group traces stay in recency
- * order too. Workspaces are keyed by label; the group carries the full path of any member.
+ * order too. Grouping is by concrete `workspacePath` (S1) so identically-named dirs under different roots
+ * never merge; traces whose workspace could not be resolved fall back to label / unassigned.
  */
 export function groupTracesByWorkspace(traces: readonly AcpTraceSummary[]): WorkspaceGroup[] {
-    const byId: Record<string, AcpTraceSummary[]> = {};
+    const byKey = new Map<string, AcpTraceSummary[]>();
     for (const trace of traces) {
-        const label = traceWorkspaceLabel(trace);
-        if (!byId[label]) byId[label] = [];
-        byId[label]!.push(trace);
+        const key = workspaceGroupKey(trace);
+        const list = byKey.get(key) ?? [];
+        list.push(trace);
+        byKey.set(key, list);
     }
-    const groups: WorkspaceGroup[] = Object.keys(byId).map(label => ({
-        label,
-        workspacePath: byId[label]!.find(t => t.workspacePath)?.workspacePath,
-        traces: byId[label]!.sort(compareTraceDesc),
+    const groups: WorkspaceGroup[] = [...byKey.entries()].map(([key, list]) => ({
+        key,
+        label: traceWorkspaceLabel(list[0]!),
+        workspacePath: list.find(t => t.workspacePath)?.workspacePath,
+        traces: list.sort(compareTraceDesc),
     }));
-    // Newest member first.
+    // Newest member first — the SAME order the capsules are shown in.
     groups.sort((a, b) => traceActivityMs(b.traces[0]!) - traceActivityMs(a.traces[0]!)
         || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
     return groups;
 }
 
+/** One workspace "capsule" in the filter bar. `key` is what a filter matches; `label` is what renders. */
+export interface WorkspaceFilterOption {
+    key: string;
+    label: string;
+    count: number;
+}
+
 /**
  * The ordered list of workspace "capsules" for the filter bar: each distinct workspace (newest active
- * first), carrying its label and its trace count. The caller prepends the "全部工作空间" option.
+ * first), carrying its display label and its trace count. The caller prepends the "全部工作空间" option.
  */
-export function traceWorkspaceFilterOptions(traces: readonly AcpTraceSummary[]): Array<{ label: string; count: number }> {
-    const counts = new Map<string, number>();
-    for (const trace of traces) {
-        const label = traceWorkspaceLabel(trace);
-        counts.set(label, (counts.get(label) ?? 0) + 1);
-    }
-    return [...counts.entries()]
-        .map(([label, count]) => ({ label, count }))
-        .sort((a, b) => (b.count - a.count) || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+export function traceWorkspaceFilterOptions(traces: readonly AcpTraceSummary[]): WorkspaceFilterOption[] {
+    const groups = groupTracesByWorkspace(traces);
+    return groups.map(group => ({ key: group.key, label: group.label, count: group.traces.length }));
 }
 
 /** Counts per shape, for the filter bar. Every known shape is present so the bar never jumps. */
@@ -495,6 +511,8 @@ export const DAG_NODE_LABEL_MAX_EM = DAG_NODE_LABEL_WIDTH / DAG_NODE_LABEL_FONT_
  * label's ellipsis would run under the pill. Conservative: over-reserving only shortens the label.
  */
 export const DAG_NODE_BADGE_EM = 4;
+/** Minimum Y (px) the top of any forward-spanning message arc may reach, incl. its label & stroke. */
+export const TOP_ARC_MIN_Y = 18;
 /** Extra room above the first row for self-loop arcs, which are drawn outside their box. */
 const DAG_LOOP_LIFT = 22;
 const DAG_BAND_PAD = 9;
@@ -907,7 +925,52 @@ export function buildTraceDagLayout(
 
     const placed = [...position.values()];
     const width = DAG_PADDING * 2 + (layerKeys.length - 1) * (DAG_NODE_WIDTH + DAG_GAP_X) + DAG_NODE_WIDTH;
-    const height = DAG_PADDING * 2 + DAG_LOOP_LIFT + widest * (DAG_NODE_HEIGHT + DAG_GAP_Y) - DAG_GAP_Y;
+    let height = DAG_PADDING * 2 + DAG_LOOP_LIFT + widest * (DAG_NODE_HEIGHT + DAG_GAP_Y) - DAG_GAP_Y;
+
+    /**
+     * Resolve one edge endpoint to a box.
+     *
+     * PR-T5/T6: a hop may name a SESSION instead of a job (`return_to_router`, `cross_session_msg`).
+     * The coordinator session resolves to its synthetic root; a collaborator session resolves to its
+     * lightweight `peer_session` box. A job id always wins when that job is in this trace, so an edge
+     * carrying both keeps pointing at the task it names rather than degrading to a session box.
+     */
+    const resolveEndpoint = (jobId: string | undefined, sessionId: string | undefined): TraceDagNode | undefined => {
+        if (jobId !== undefined) {
+            const job = position.get(jobId);
+            if (job) return job;
+        }
+        if (sessionId === undefined) return undefined;
+        if (coordinatorId !== undefined && sessionId === coordinatorSessionId) return position.get(coordinatorId);
+        return position.get(peerSessionNodeId(sessionId));
+    };
+
+    // PR-T7 M2: a FORWARD `cross_session_msg` that skips an intermediate column is drawn as a top arch
+    // over the intermediate boxes. That arch (and its latency label) rises above the boxes, so it can be
+    // clipped by the SVG viewBox's top edge. If ANY such arc would paint above `TOP_ARC_MIN_Y`, shift the
+    // WHOLE layout down by just enough that every arc, every label and the 3px stroke halo stay on screen.
+    let topShift = 0;
+    {
+        let minTopY = Number.POSITIVE_INFINITY;
+        for (const edge of trace.edges) {
+            if (edge.kind !== 'cross_session_msg') continue;
+            const from = resolveEndpoint(edge.fromJobId, edge.fromSessionId);
+            const to = resolveEndpoint(edge.toJobId, edge.toSessionId);
+            // Top arch applies only to FORWARD spanning hops; a backward message stays on the bottom arc.
+            if (!from || !to || !(to.layer > from.layer + 1)) continue;
+            const lift = Math.min(52, 26 + (to.layer - from.layer) * 6);
+            const y = Math.min(from.y, to.y);
+            // Control points sit `lift` above the box top; the label is `0.7·lift + 10px` higher still.
+            minTopY = Math.min(minTopY, y - lift, y - lift * 0.7 - 10);
+        }
+        if (Number.isFinite(minTopY) && minTopY < TOP_ARC_MIN_Y) {
+            topShift = Math.ceil(TOP_ARC_MIN_Y - minTopY);
+        }
+    }
+    if (topShift > 0) {
+        for (const node of position.values()) node.y += topShift;
+        height += topShift;
+    }
 
     // Concurrency bands: one rectangle behind each group's members, in the same stable order.
     const bands: TraceDagBand[] = [];
@@ -930,23 +993,6 @@ export function buildTraceDagLayout(
     let droppedEdges = 0;
     /** Per-backward-hop lane index: keeps return curves from overlapping each other. */
     let backwardLane = 0;
-    /**
-     * Resolve one edge endpoint to a box.
-     *
-     * PR-T5/T6: a hop may name a SESSION instead of a job (`return_to_router`, `cross_session_msg`).
-     * The coordinator session resolves to its synthetic root; a collaborator session resolves to its
-     * lightweight `peer_session` box. A job id always wins when that job is in this trace, so an edge
-     * carrying both keeps pointing at the task it names rather than degrading to a session box.
-     */
-    const resolveEndpoint = (jobId: string | undefined, sessionId: string | undefined): TraceDagNode | undefined => {
-        if (jobId !== undefined) {
-            const job = position.get(jobId);
-            if (job) return job;
-        }
-        if (sessionId === undefined) return undefined;
-        if (coordinatorId !== undefined && sessionId === coordinatorSessionId) return position.get(coordinatorId);
-        return position.get(peerSessionNodeId(sessionId));
-    };
     for (const edge of trace.edges) {
         const from = resolveEndpoint(edge.fromJobId, edge.fromSessionId);
         const to = resolveEndpoint(edge.toJobId, edge.toSessionId);
@@ -963,14 +1009,15 @@ export function buildTraceDagLayout(
             const cx = from.x + from.width / 2, top = from.y;
             path = `M ${cx - 26} ${top} C ${cx - 26} ${top - 34}, ${cx + 26} ${top - 34}, ${cx + 26} ${top}`;
             labelX = cx; labelY = top - 36;
-        } else if (edge.kind === 'cross_session_msg' && Math.abs(to.layer - from.layer) > 1) {
-            // PR-T7: a message that skips an intermediate column must not be drawn as a straight line
-            // through (and visually behind) the task boxes it passes. Arch it OVER the top edges of both
-            // boxes instead — the mirror image of the bottom `return_to_router` arc — and put its
-            // latency label ABOVE the apex so the curve never runs through the glyphs.
+        } else if (edge.kind === 'cross_session_msg' && to.layer > from.layer + 1) {
+            // PR-T7 M2: a FORWARD message that skips an intermediate column must not be drawn as a
+            // straight line through (and visually behind) the task boxes it passes. Arch it OVER the
+            // top edges of both boxes instead — the mirror image of the bottom `return_to_router` arc —
+            // and put its latency label ABOVE the apex so the curve never runs through the glyphs. The
+            // layout pre-shifts everything down (topShift) so no arch clips at the SVG viewBox top.
             const x1 = from.x + from.width / 2, y1 = from.y;
             const x2 = to.x + to.width / 2, y2 = to.y;
-            const lift = Math.min(52, 26 + Math.abs(to.layer - from.layer) * 6);
+            const lift = Math.min(52, 26 + (to.layer - from.layer) * 6);
             path = `M ${x1} ${y1} C ${x1} ${y1 - lift}, ${x2} ${y2 - lift}, ${x2} ${y2}`;
             labelX = (x1 + x2) / 2; labelY = Math.min(y1, y2) - lift * 0.7 - 10;
         } else if (backward) {

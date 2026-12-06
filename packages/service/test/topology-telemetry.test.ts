@@ -10,7 +10,7 @@
  * here re-implements the behaviour it checks.
  */
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1435,4 +1435,67 @@ test('PR-T7: projectTraceTopology derives workspace fields from the job working 
   assert.equal(projection.workspacePath, '/synthetic/project');
   assert.equal(typeof projection.coordinatorSessionId, 'string', 'a coordinator session is always chosen deterministically');
   assert.equal(projection.mergedWorktreeCount, undefined, 'a non-worktree cwd contributes no merged count');
+});
+
+test('PR-T7 (M1/M4): gateway folds main repo + two distinct worktrees into one workspace with mergedWorktreeCount === 2', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const root = await mkdtemp(join(tmpdir(), 'pr-t7-e2e-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const mainRepo = join(root, 'alpha-repo');
+  const wtGitdir = join(mainRepo, '.git', 'worktrees', 'wt-live');
+  await mkdir(wtGitdir, { recursive: true });
+  await writeFile(join(wtGitdir, 'commondir'), '../..\n');
+  const liveWt = join(root, 'alpha-live-wt');
+  await mkdir(liveWt, { recursive: true });
+  await writeFile(join(liveWt, '.git'), `gitdir: ${wtGitdir}\n`);
+  const deletedWt = join(mainRepo, '.1agents', 'worktrees', 'wt-deleted');
+  const canonicalMain = await realpath(mainRepo);
+
+  const gateway = f.gateway();
+  await gateway.invoke('session_bind', { originSessionId: 'router', host: 'dsh', sessionId: 'router-session' });
+
+  // Trace 1: root job in main repo + two child jobs in two DISTINCT worktrees (1 live + 1 deleted).
+  const rootJob = await gateway.invoke('execution_submit', submitOf('router', {
+    title: '主仓根任务', input: { prompt: 'root', cwd: mainRepo },
+  })) as any;
+  assert.equal(rootJob.error, undefined, rootJob.error);
+  const childLive = await gateway.invoke('execution_submit', submitOf('router', {
+    title: '活体 worktree 任务',
+    parentJobRef: { sourceId: rootJob.sourceId, jobId: rootJob.jobId },
+    parentAttemptId: rootJob.attemptId,
+    input: { prompt: 'live', cwd: liveWt },
+  })) as any;
+  assert.equal(childLive.error, undefined, childLive.error);
+  const childDeleted = await gateway.invoke('execution_submit', submitOf('router', {
+    title: '历史已删 worktree 任务',
+    parentJobRef: { sourceId: rootJob.sourceId, jobId: rootJob.jobId },
+    parentAttemptId: rootJob.attemptId,
+    input: { prompt: 'deleted', cwd: deletedWt },
+  })) as any;
+  assert.equal(childDeleted.error, undefined, childDeleted.error);
+
+  // Trace 2: standalone job running ONLY in the live worktree — must resolve to the SAME workspace.
+  const standaloneWt = await gateway.invoke('execution_submit', submitOf('router', {
+    title: '单独 worktree 任务', input: { prompt: 'wt-only', cwd: liveWt },
+  })) as any;
+  assert.equal(standaloneWt.error, undefined, standaloneWt.error);
+
+  const detail1 = gateway.workbenchTelemetryTrace(rootJob.jobId);
+  assert.ok(detail1, 'trace 1 must be projected');
+  assert.equal(detail1!.workspacePath, canonicalMain);
+  assert.equal(detail1!.workspaceLabel, 'alpha-repo');
+  assert.equal(detail1!.mergedWorktreeCount, 2, 'two distinct worktrees must count as 2, not 1');
+
+  const detail2 = gateway.workbenchTelemetryTrace(standaloneWt.jobId);
+  assert.ok(detail2, 'trace 2 must be projected');
+  assert.equal(detail2!.workspacePath, canonicalMain);
+  assert.equal(detail2!.workspaceLabel, 'alpha-repo');
+  assert.equal(detail2!.mergedWorktreeCount, 1);
+
+  const list = gateway.workbenchTelemetryTraces({ limit: 10 });
+  const t1 = list.traces.find(item => item.traceId === rootJob.jobId);
+  const t2 = list.traces.find(item => item.traceId === standaloneWt.jobId);
+  assert.ok(t1 && t2, 'both traces must appear in the list');
+  assert.equal(t1!.workspacePath, t2!.workspacePath, 'main repo trace and worktree trace must share one workspacePath');
+  assert.equal(t1!.mergedWorktreeCount, 2);
 });

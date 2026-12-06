@@ -848,20 +848,35 @@ test('PR-T7: traces group by workspace and fold merged worktrees into the same g
     assert.equal(traceWorkspaceLabel(summary('x')), UNASSIGNED_WORKSPACE);
 });
 
-test('PR-T7: workspace filter capsules count traces and filter the list', () => {
+test('PR-T7: workspace filter capsules count traces, sort by recency and filter by key', () => {
     const traces = [
-        summary('a', { workspaceLabel: '1acp' }),
-        summary('b', { workspaceLabel: '1acp' }),
-        summary('c', { workspaceLabel: 'offical-website' }),
-        summary('d', {}),
+        summary('a', { workspaceLabel: '1acp', workspacePath: '/Users/x/1acp', endedAt: '2026-12-05T01:00:00.000Z' }),
+        summary('b', { workspaceLabel: '1acp', workspacePath: '/Users/x/1acp', endedAt: '2026-12-05T02:00:00.000Z' }),
+        summary('c', { workspaceLabel: 'offical-website', workspacePath: '/Users/x/offical-website', endedAt: '2026-12-05T05:00:00.000Z' }),
+        summary('d', { endedAt: '2026-12-05T00:30:00.000Z' }),
     ];
     const options = traceWorkspaceFilterOptions(traces);
-    const oneacp = options.find(option => option.label === '1acp');
-    assert.ok(oneacp && oneacp.count === 2);
-    assert.equal(options.find(option => option.label === UNASSIGNED_WORKSPACE)!.count, 1);
-    // Selecting a workspace shows only that workspace's traces.
-    assert.deepEqual(filterTraces(traces, { workspace: '1acp' }).map(item => item.traceId), ['a', 'b']);
-    assert.deepEqual(filterTraces(traces, { workspace: UNASSIGNED_WORKSPACE }).map(item => item.traceId), ['d']);
+    // S2: capsules are ordered by most recent activity, NOT count descending (offical-website is newer than 1acp).
+    assert.equal(options[0]!.label, 'offical-website');
+    assert.equal(options[1]!.label, '1acp');
+    const oneacp = options.find(option => option.label === '1acp')!;
+    const unassigned = options.find(option => option.label === UNASSIGNED_WORKSPACE)!;
+    assert.equal(oneacp.count, 2);
+    assert.equal(unassigned.count, 1);
+    // Selecting a workspace by its key shows only that workspace's traces.
+    assert.deepEqual(filterTraces(traces, { workspace: oneacp.key }).map(item => item.traceId), ['a', 'b']);
+    assert.deepEqual(filterTraces(traces, { workspace: unassigned.key }).map(item => item.traceId), ['d']);
+});
+
+test('PR-T7 (S1): distinct workspace paths with the same basename stay in separate groups', () => {
+    const traces = [
+        summary('a', { workspaceLabel: '1acp', workspacePath: '/Users/alice/1acp', endedAt: '2026-12-05T02:00:00.000Z' }),
+        summary('b', { workspaceLabel: '1acp', workspacePath: '/Users/bob/1acp', endedAt: '2026-12-05T01:00:00.000Z' }),
+    ];
+    const groups = groupTracesByWorkspace(traces);
+    assert.equal(groups.length, 2, 'two different roots named 1acp must not merge');
+    assert.deepEqual(groups.map(g => g.workspacePath), ['/Users/alice/1acp', '/Users/bob/1acp']);
+    assert.deepEqual(filterTraces(traces, { workspace: groups[0]!.key }).map(t => t.traceId), ['a']);
 });
 
 test('PR-T7: search matches title, workspace label and coordinator session title', () => {
@@ -935,4 +950,49 @@ test('PR-T7: a cross-session message spanning columns arches over the intermedia
         assert.ok(controlY < startY, `control y ${controlY} must be above the start ${startY} (top arch)`);
     }
     assert.equal(endY, startY, 'the arc returns to the same vertical level as both box tops');
+});
+
+test('PR-T7 (M2): span=3 and span=4 forward cross_session_msg top arches never clip above viewBox, and backward messages use bottom arc', () => {
+    // 4-column chain n0(0)→n1(1)→n2(2)→n3(3) plus peer(4):
+    // - forward msg n1→peer-a has span=3 (layer 1 → layer 4);
+    // - forward msg n0→peer-b has span=4 (layer 0 → layer 4).
+    const forwardLayout = buildTraceDagLayout(trace(
+        [dagNode('n0'), dagNode('n1'), dagNode('n2'), dagNode('n3')],
+        [
+            dagEdge('d1', 'decompose', 'n0', 'n1'),
+            dagEdge('d2', 'decompose', 'n1', 'n2'),
+            dagEdge('d3', 'decompose', 'n2', 'n3'),
+            dagEdge('msg-span3', 'cross_session_msg', 'n1', undefined, { toSessionId: 'peer-a', latencyMs: 1200 }),
+            dagEdge('msg-span4', 'cross_session_msg', 'n0', undefined, { toSessionId: 'peer-b', latencyMs: 482064 }),
+        ],
+    ));
+    for (const id of ['msg-span3', 'msg-span4']) {
+        const edge = forwardLayout.edges.find(e => e.edgeId === id);
+        assert.ok(edge, `${id} must be rendered`);
+        const nums = edge!.path.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? [];
+        assert.ok(nums.length >= 8);
+        const startY = nums[1]!;
+        const ctrlY1 = nums[3]!;
+        const ctrlY2 = nums[5]!;
+        const endY = nums[7]!;
+        assert.ok(ctrlY1 < startY && ctrlY2 < endY, `${id} must arch above startY=${startY}/endY=${endY}`);
+        assert.ok(ctrlY1 >= 8 && ctrlY2 >= 8, `${id} control points (${ctrlY1}, ${ctrlY2}) must stay >= 8 inside viewBox`);
+        assert.ok(edge!.labelY >= 16, `${id} labelY=${edge!.labelY} must stay >= 16 so 10px text + stroke halo never clips`);
+        assert.ok(edge!.labelY <= forwardLayout.height, `${id} labelY must stay within layout.height=${forwardLayout.height}`);
+    }
+    // Backward cross_session_msg (n3→n0) must route via bottom arc (ctrlY > startY), not top arch.
+    const backLayout = buildTraceDagLayout(trace(
+        [dagNode('n0'), dagNode('n1'), dagNode('n2'), dagNode('n3')],
+        [
+            dagEdge('d1', 'decompose', 'n0', 'n1'),
+            dagEdge('d2', 'decompose', 'n1', 'n2'),
+            dagEdge('d3', 'decompose', 'n2', 'n3'),
+            dagEdge('msg-back', 'cross_session_msg', 'n3', 'n0', { latencyMs: 500 }),
+        ],
+    ));
+    const back = backLayout.edges.find(e => e.edgeId === 'msg-back');
+    assert.ok(back, 'backward cross_session_msg must be rendered');
+    const backNums = back!.path.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? [];
+    assert.ok(backNums[3]! > backNums[1]! && backNums[5]! > backNums[1]!,
+        `backward cross_session_msg must route via bottom arc (ctrlY > startY), got ${back!.path}`);
 });
