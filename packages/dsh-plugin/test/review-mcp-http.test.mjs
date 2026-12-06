@@ -299,6 +299,11 @@ test('PR-T6: conversation_send({ replyToMessageId }) routes to the reply runner 
   const replyWithTrace = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', traceId: 'trace-1' });
   assert.equal(replyWithTrace.json.result.isError, true);
   assert.match(replyWithTrace.json.result.content[0].text, /traceId is only accepted/);
+  // A reply derives its host from the referenced message; a caller-supplied toHost must be refused
+  // rather than silently overriding or being ignored.
+  const replyWithHost = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', toHost: 'victim' });
+  assert.equal(replyWithHost.json.result.isError, true);
+  assert.match(replyWithHost.json.result.content[0].text, /toHost is not accepted when replying/);
   const forged = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', fromSessionId: 'victim' });
   assert.equal(forged.json.result.isError, true);
   assert.match(forged.json.result.content[0].text, /fromSessionId is not accepted/);

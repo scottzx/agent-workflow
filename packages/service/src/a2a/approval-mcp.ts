@@ -15,6 +15,7 @@ import { processRequestAnswerSchema } from '../execution/process-request.js';
 import { deliveryModeSchema } from './job-directory.js';
 import { notifySubscriptionInputSchema, notifyTargetSchema, subscriptionEventSchema, subscriptionModeSchema, subscriptionRoleSchema } from './notifications.js';
 import { sessionLifecycleSchema } from './session-lifecycle.js';
+import { telemetryTraceIdSchema } from '../execution/topology-telemetry.js';
 import { assertAllowedRoleProjectPath, readRoleRules, resolveProjectRootFromCwd, type RoleRulesPhase } from '../roles/role-rules.js';
 
 export const A2A_APPROVAL_MCP_SERVER_NAME = 'a2a-approval';
@@ -60,7 +61,7 @@ const sessionMessageSendArgsSchema = z.object({
   messageId: id.optional(),
   expectsReply: z.boolean().optional(),
   /** PR-T1 causal tag, only meaningful when starting a new message (the reply path derives its thread). */
-  traceId: id.optional(),
+  traceId: telemetryTraceIdSchema.optional(),
 }).strict();
 const sessionMessageReplyArgsSchema = z.object({
   replyToMessageId: id,
@@ -589,6 +590,16 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           if (input.jobId !== undefined) {
             if (input.targetId !== undefined || input.remote !== undefined) {
               throw new Error('jobId continues an existing task; do not pass targetId or remote');
+            }
+            // PR-T6 SHOULD-1: every field that only makes sense for a NEW task is refused explicitly.
+            // Silently dropping it would let a caller believe a title/case/parent was attached to the
+            // new round when the ledger never saw it.
+            const newTaskOnly = ['title', 'caseId', 'handoffId', 'purpose', 'resultRevision', 'notifySessions',
+              'agentPreset', 'roleId', 'provider', 'model', 'lifecycle', 'notificationTarget', 'cwd',
+              'parentJobRef', 'parentAttemptId', 'replacesJobRef'] as const;
+            const present = newTaskOnly.filter(key => input[key] !== undefined);
+            if (present.length > 0) {
+              throw new Error(`jobId continues an existing task; do not pass new-task-only field(s): ${present.join(', ')}`);
             }
             const { originSessionId } = resolveOrigin(input.originSessionId);
             const taskInput: Record<string, unknown> = { ...(input.input ?? {}) };

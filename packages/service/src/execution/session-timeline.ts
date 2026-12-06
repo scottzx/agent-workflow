@@ -262,8 +262,9 @@ export type ZstdFrameDecoder = (slice: Buffer, options: { maxOutputLength: numbe
  * accepts EOF and finishes). A false magic inside the stream can be neither — cutting there yields a
  * truncated decode (or, at worst, a non-prefix) — so the walk skips past it instead of truncating (S3).
  * Every decode is bounded by `maxOutputLength`, so a single frame cannot be a decompression bomb (S2).
- * This makes the total decoded bytes ~1× the journal on a first-frame codec and ~2× on an all-frames
- * codec, instead of the ~N²/2 tail re-decodes of the previous boundary scan (S1).
+ * This makes the total decoded bytes ~2× the journal on a first-frame codec (the whole-file probe plus
+ * one exact slice) and ~2× on an all-frames codec, instead of the ~N²/2 tail re-decodes of the previous
+ * boundary scan (S1).
  */
 export function decompressZstdFrames(buffer: Buffer, maxBytes = SESSION_TIMELINE_MAX_BYTES,
   decode: ZstdFrameDecoder = zstdDecompressSync): Buffer {
@@ -310,12 +311,13 @@ export function decompressZstdFrames(buffer: Buffer, maxBytes = SESSION_TIMELINE
       }
       if (decoded.equals(whole)) { acceptedEnd = end; break; }
       // All-frames codec (newer libzstd on Linux): one decode of a complete slice returns that frame,
-      // which is a STRICT PREFIX of `whole` — proof that the codec reads past `end` and that `whole`
-      // already spans every remaining frame. A truncated decode of a FALSE magic also yields a prefix
-      // on some builds, so the prefix alone is not enough: only an independently decodable tail from
-      // `end` proves that a real frame boundary was cut. Jumping straight to EOF after that check is
-      // what makes the walk amortized O(1) per frame instead of re-decoding every candidate (the S1
-      // O(N²)); the tail probe costs one more pass, keeping total decoded bytes at ~2× the output.
+      // which is a STRICT PREFIX of `whole` — evidence that the codec reads past `end` and that
+      // `whole` may already span every remaining frame. A truncated decode of a FALSE magic can also
+      // yield a prefix on some builds, so the prefix alone is not enough: the accepted test is that the
+      // tail from `end` DECODES INDEPENDENTLY (not that the cut is provably a real frame boundary).
+      // Jumping straight to EOF after that test is what makes the walk amortized O(1) per frame
+      // instead of re-decoding every candidate (the S1 O(N²)); the tail probe costs one more pass,
+      // keeping total decoded bytes at ~2× the output.
       if (decoded.length < whole.length && whole.subarray(0, decoded.length).equals(decoded)) {
         let tailDecodes = false;
         try {
@@ -364,15 +366,27 @@ export function readSessionJournal(file: string, maxBytes = SESSION_TIMELINE_MAX
 //
 // The Workbench re-opens the same coordinator session on every visit and on every timeline click. A
 // long journal is hundreds of zstd frames, so parsing it again on every render is pure repeated work.
-// The cache is keyed by the file identity that matters — resolved path, mtime and size — so an append
-// or rewrite invalidates itself without a watcher, and it is bounded (LRU, 64 entries) so a process
-// that has seen thousands of sessions cannot grow without limit. Only PARSED TURNS are cached, never
-// raw journal text: the privacy contract above stays intact, and the per-request job merge still runs
-// against fresh ledger input.
+// The cache is keyed by the file identity that matters — resolved path, mtime, size and the byte
+// budget — so an append, rewrite or a different `maxBytes` invalidates itself without a watcher, and
+// it is bounded (LRU, 64 entries) so a process that has seen thousands of sessions cannot grow without
+// limit. Only PARSED TURNS are cached, never raw journal text: the privacy contract above stays
+// intact, and the per-request job merge still runs against fresh ledger input. Entries are
+// defensively cloned in both directions, so a caller mutating the answer cannot poison later reads.
+//
+// A caller-supplied decoder bypasses the cache entirely: an injected codec is a test seam, and
+// caching its output would make a decode-count regression test pass vacuously on the second call.
 // -------------------------------------------------------------------------------------------------
 
 /** How many parsed journals one process remembers. */
 export const SESSION_TIMELINE_CACHE_LIMIT = 64;
+
+/** Observable cache counters (diagnostics/tests); never contains a path or journal content. */
+export interface SessionTimelineCacheStats {
+  size: number;
+  limit: number;
+  hits: number;
+  misses: number;
+}
 
 interface CachedJournalTurns {
   /** The exact stat identity the entry was parsed from. */
@@ -382,27 +396,54 @@ interface CachedJournalTurns {
 }
 
 const journalTurnsCache = new Map<string, CachedJournalTurns>();
+let cacheHits = 0;
+let cacheMisses = 0;
 
-/** Read one cache entry and mark it most-recently-used (Map preserves insertion order). */
-function cachedTurns(file: string, mtimeMs: number, size: number): SessionTimelineTurn[] | undefined {
-  const key = `${file}\u0000${mtimeMs}\u0000${size}`;
-  const entry = journalTurnsCache.get(key);
-  if (!entry) return undefined;
-  journalTurnsCache.delete(key);
-  journalTurnsCache.set(key, entry);
-  return entry.turns;
+/** Deep-enough clone for the timeline model: every turn and every anchored job is a fresh object. */
+function cloneTurns(turns: readonly SessionTimelineTurn[]): SessionTimelineTurn[] {
+  return turns.map(turn => ({
+    ...turn,
+    dispatchedJobs: turn.dispatchedJobs.map(job => ({ ...job })),
+  }));
 }
 
-/** Store one parsed journal, evicting the least-recently-used entry when the bound is exceeded. */
-function rememberTurns(file: string, mtimeMs: number, size: number, turns: SessionTimelineTurn[]): void {
-  const key = `${file}\u0000${mtimeMs}\u0000${size}`;
+function cacheKey(file: string, maxBytes: number, mtimeMs: number, size: number): string {
+  return `${file}\u0000${maxBytes}\u0000${mtimeMs}\u0000${size}`;
+}
+
+/** Read one cache entry (defensive copy) and mark it most-recently-used. */
+function cachedTurns(file: string, maxBytes: number, mtimeMs: number, size: number): SessionTimelineTurn[] | undefined {
+  const key = cacheKey(file, maxBytes, mtimeMs, size);
+  const entry = journalTurnsCache.get(key);
+  if (!entry) { cacheMisses += 1; return undefined; }
+  cacheHits += 1;
   journalTurnsCache.delete(key);
-  journalTurnsCache.set(key, { mtimeMs, size, turns });
+  journalTurnsCache.set(key, entry);
+  return cloneTurns(entry.turns);
+}
+
+/** Store a defensive copy of one parsed journal, evicting the LRU entry when the bound is exceeded. */
+function rememberTurns(file: string, maxBytes: number, mtimeMs: number, size: number, turns: SessionTimelineTurn[]): void {
+  const key = cacheKey(file, maxBytes, mtimeMs, size);
+  journalTurnsCache.delete(key);
+  journalTurnsCache.set(key, { mtimeMs, size, turns: cloneTurns(turns) });
   while (journalTurnsCache.size > SESSION_TIMELINE_CACHE_LIMIT) {
     const oldest = journalTurnsCache.keys().next();
     if (oldest.done) break;
     journalTurnsCache.delete(oldest.value);
   }
+}
+
+/** Current cache size and hit/miss counters. Read-only diagnostic surface; no paths or content. */
+export function sessionTimelineCacheStats(): SessionTimelineCacheStats {
+  return { size: journalTurnsCache.size, limit: SESSION_TIMELINE_CACHE_LIMIT, hits: cacheHits, misses: cacheMisses };
+}
+
+/** Drop every cached journal and reset the counters. Used by tests and long-lived admin flows. */
+export function resetSessionTimelineCache(): void {
+  journalTurnsCache.clear();
+  cacheHits = 0;
+  cacheMisses = 0;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -722,15 +763,18 @@ export function buildSessionTimeline(input: {
     let journalStat;
     try { journalStat = statSync(journal); }
     catch (error) { lastError = `session_unreadable: ${messageOf(error)}`; continue; }
-    let turns = cachedTurns(journal, journalStat.mtimeMs, journalStat.size);
+    const maxBytes = input.maxBytes ?? SESSION_TIMELINE_MAX_BYTES;
+    // An injected codec is a test seam: skip the cache so every call really exercises that codec.
+    const cacheable = input.decode === undefined;
+    let turns = cacheable ? cachedTurns(journal, maxBytes, journalStat.mtimeMs, journalStat.size) : undefined;
     if (!turns) {
       let text: string;
-      try { text = readSessionJournal(journal, input.maxBytes ?? SESSION_TIMELINE_MAX_BYTES, input.decode); }
+      try { text = readSessionJournal(journal, maxBytes, input.decode); }
       catch (error) { lastError = `session_unreadable: ${messageOf(error)}`; continue; }
       turns = parseSessionJournal(text);
       // Cache only a real parse; a zero-turn file is retried on the next call so a half-written
       // journal that later becomes readable is not remembered as permanently empty.
-      if (turns.length > 0) rememberTurns(journal, journalStat.mtimeMs, journalStat.size, turns);
+      if (cacheable && turns.length > 0) rememberTurns(journal, maxBytes, journalStat.mtimeMs, journalStat.size, turns);
     }
     // A journal that parsed to zero turns is not a usable timeline: try the next version rather than
     // reporting a session that "exists but has nothing", which would hide a real parse failure.

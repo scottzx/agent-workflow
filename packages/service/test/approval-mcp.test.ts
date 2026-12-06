@@ -394,6 +394,24 @@ test('PR-T6: a2a_task_dispatch({ jobId }) routes to execution_continue and keeps
   assert.equal(mixed.isError, true);
   assert.match(mixed.content[0]?.text ?? '', /do not pass targetId or remote/);
   assert.equal(calls.length, 2, 'a refused mixed call must not reach the gateway');
+
+  // PR-T6 SHOULD-1: new-task-only fields are refused, never silently dropped. Continuing job-1 with a
+  // title/case/parent and believing it was attached is exactly the silent loss this guards.
+  const newTaskOnly: Array<[string, unknown]> = [
+    ['title', 'should not attach'], ['caseId', 'case-1'], ['handoffId', 'handoff-1'], ['purpose', 'make'],
+    ['resultRevision', 'rev-1'], ['notifySessions', []], ['agentPreset', 'standard'], ['roleId', 'role-a'],
+    ['provider', 'p'], ['model', 'm'], ['lifecycle', { mode: 'one-shot' }], ['notificationTarget', 'n'], ['cwd', '/tmp/work'],
+    ['parentJobRef', { sourceId: 'src', jobId: 'parent' }], ['parentAttemptId', 'attempt-1'],
+    ['replacesJobRef', { sourceId: 'src', jobId: 'old' }],
+  ];
+  for (const [field, value] of newTaskOnly) {
+    const refused = await mcp.invokeTool('a2a_task_dispatch', {
+      originSessionId: 'sess-1', jobId: 'job-rework', prompt: 'x', [field]: value,
+    });
+    assert.equal(refused.isError, true, `${field} must be refused on a continue`);
+    assert.match(refused.content[0]?.text ?? '', /new-task-only/, `${field} must be named as new-task-only`);
+  }
+  assert.equal(calls.length, 2, 'no refused new-task-only field may reach the gateway');
 });
 
 test('PR-T6: a2a_session_message_send({ replyToMessageId }) routes to session_message_reply under the bound identity', async () => {
@@ -443,6 +461,15 @@ test('PR-T6: a2a_session_message_send({ replyToMessageId }) routes to session_me
   });
   assert.equal(replyWithTrace.isError, true);
   assert.match(replyWithTrace.content[0]?.text ?? '', /traceId is only accepted/);
+
+  // PR-T6 SHOULD-5: traceId uses the gateway's printable-string schema, so a control character is
+  // refused here instead of reaching the gateway and failing after the message was queued.
+  const controlTrace = await mcp.invokeTool('a2a_session_message_send', {
+    toSessionId: 'target-sess', text: 'x', traceId: 'trace\u0000id',
+  });
+  assert.equal(controlTrace.isError, true);
+  assert.match(controlTrace.content[0]?.text ?? '', /traceId/);
+  assert.equal(calls.length, 2, 'a malformed traceId must not reach the gateway');
 });
 
 test('approval MCP fills the default origin, binds it idempotently, and lets an explicit id override it', async () => {
