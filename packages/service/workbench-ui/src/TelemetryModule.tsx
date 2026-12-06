@@ -290,7 +290,7 @@ function SessionTimelinePanel({ sessionId, sessionTitle, onOpenTrace }: { sessio
                                     <span>{text('步数', 'Steps')} {row.steps}</span>
                                     <span>{text('工具', 'Tools')} {row.toolCalls}</span>
                                     <span>{text('Token', 'Tokens')} {row.tokens}</span>
-                                    <span>{text('待办更新', 'Todos')} {row.todoUpdates}</span>
+                                    <span>{text('待办', 'Todos')} {row.todoSummary}</span>
                                 </span>
                                 {row.jobs.length > 0 ? (
                                     <span class="acp-timeline-turn-jobs">

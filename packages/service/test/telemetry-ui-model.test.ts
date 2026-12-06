@@ -996,3 +996,28 @@ test('PR-T7 (M2): span=3 and span=4 forward cross_session_msg top arches never c
     assert.ok(backNums[3]! > backNums[1]! && backNums[5]! > backNums[1]!,
         `backward cross_session_msg must route via bottom arc (ctrlY > startY), got ${back!.path}`);
 });
+
+test('PR-T8: timelineView formats todo created/updated/closed breakdown for turns and summary', () => {
+    const zh = timelineView({
+        available: true,
+        turns: [
+            { turn: 1, durationMs: 2_000, steps: 2, toolCalls: 1, todoUpdates: 10, todoCreated: 5, todoUpdated: 4, todoClosed: 4, inputTokens: 10, outputTokens: 5, dispatchedJobs: [] },
+            { turn: 2, durationMs: 1_000, steps: 1, toolCalls: 0, todoUpdates: 0, todoCreated: 0, todoUpdated: 0, todoClosed: 0, inputTokens: 0, outputTokens: 0, dispatchedJobs: [] },
+        ],
+        summary: { totalTurns: 2, localOnlyTurns: 2, a2aTurns: 0, totalDurationMs: 3_000, totalTokens: 15, totalTodoCreated: 5, totalTodoUpdated: 4, totalTodoClosed: 4 },
+    }, { language: 'zh-CN' });
+    assert.equal(zh.rows[0]!.todoSummary, '新建 5 · 更新 4 · 关闭 4');
+    assert.equal(zh.rows[1]!.todoSummary, '0');
+    const todosMetric = zh.summary.find(m => m.key === 'todos');
+    assert.ok(todosMetric, 'summary includes todos breakdown when non-zero');
+    assert.equal(todosMetric!.value, '5 / 4 / 4');
+
+    // Legacy payload without breakdown fields falls back cleanly to todoUpdates string.
+    const legacy = timelineView({
+        available: true,
+        turns: [{ turn: 1, steps: 1, toolCalls: 0, todoUpdates: 7, inputTokens: 0, outputTokens: 0, dispatchedJobs: [] }],
+        summary: { totalTurns: 1, localOnlyTurns: 1, a2aTurns: 0, totalTokens: 0 },
+    }, { language: 'zh-CN' });
+    assert.equal(legacy.rows[0]!.todoSummary, '7');
+    assert.equal(legacy.summary.find(m => m.key === 'todos'), undefined);
+});

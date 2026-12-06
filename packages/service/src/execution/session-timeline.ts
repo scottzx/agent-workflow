@@ -354,8 +354,14 @@ export interface SessionTimelineTurn {
   steps: number;
   /** How many `tool_use` / `tool-call` blocks the turn's assistant messages contained. */
   toolCalls: number;
-  /** How many `todo/write` events happened inside the turn's window. */
+  /** How many `todo/write` items were listed inside the turn's window (legacy cumulative count). */
   todoUpdates: number;
+  /** Distinct todo items newly introduced by `todo/write` events in this turn. */
+  todoCreated: number;
+  /** Status transitions on existing open todos (e.g. `pending` → `in_progress`) in this turn. */
+  todoUpdated: number;
+  /** Todos entering a closed status (`completed`/`done`/`cancelled`) or removed while open in this turn. */
+  todoClosed: number;
   /** Prompt-side tokens: `inputTokens + cacheReadTokens + cacheWriteTokens`, summed over steps. */
   inputTokens: number;
   outputTokens: number;
@@ -373,6 +379,9 @@ export interface SessionTimelineSummary {
   totalSteps: number;
   totalToolCalls: number;
   totalTodoUpdates: number;
+  totalTodoCreated: number;
+  totalTodoUpdated: number;
+  totalTodoClosed: number;
   /** Sum of the measured turn durations; absent when no turn has both anchors. */
   totalDurationMs?: number;
   /** `inputTokens + outputTokens` of the whole session. */
@@ -394,7 +403,7 @@ export interface SessionTimeline {
 export function emptySessionTimeline(sessionId: string, reason: string): SessionTimeline {
   return { sessionId, available: false, reason, turns: [], unmatchedJobs: [],
     summary: { totalTurns: 0, a2aTurns: 0, localOnlyTurns: 0, totalSteps: 0, totalToolCalls: 0,
-      totalTodoUpdates: 0, totalTokens: 0 } };
+      totalTodoUpdates: 0, totalTodoCreated: 0, totalTodoUpdated: 0, totalTodoClosed: 0, totalTokens: 0 } };
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -861,15 +870,72 @@ function toolCallCountOf(message: Record<string, unknown>): number {
  * A record whose shape does not match is skipped. Nothing is thrown: a corrupt line is a gap in the
  * timeline, not a failed request.
  */
+const CLOSED_TODO_STATUSES = new Set(['completed', 'done', 'cancelled', 'canceled']);
+
+function isClosedTodoStatus(status: string): boolean {
+  return CLOSED_TODO_STATUSES.has(status);
+}
+
+/**
+ * Diff one `todo/write` full-list snapshot against the previous in-memory snapshot for this parse pass.
+ *
+ * Privacy contract: `content` is used ONLY as an ephemeral in-memory map key within `parseSessionJournal`
+ * to identify unchanged items when DSH omits an `id` field; no todo prose is ever stored, logged, or
+ * returned — only the three integer deltas (`created`, `updated`, `closed`).
+ */
+function diffTodoSnapshot(
+  prev: Map<string, string>,
+  todos: readonly unknown[],
+): { created: number; updated: number; closed: number; next: Map<string, string> } {
+  const next = new Map<string, string>();
+  const seenBaseKeys = new Map<string, number>();
+  let created = 0, updated = 0, closed = 0;
+
+  for (let i = 0; i < todos.length; i += 1) {
+    const item = todos[i];
+    if (!isRecord(item)) continue;
+    const rawId = typeof item.id === 'string' ? item.id.trim() : '';
+    const rawContent = typeof item.content === 'string' ? item.content.trim() : '';
+    const baseKey = rawId ? `id:${rawId}` : rawContent ? `c:${rawContent}` : `idx:${i}`;
+    const occ = seenBaseKeys.get(baseKey) ?? 0;
+    seenBaseKeys.set(baseKey, occ + 1);
+    const key = occ === 0 ? baseKey : `${baseKey}#${occ}`;
+    const rawStatus = typeof item.status === 'string' ? item.status.trim().toLowerCase() : 'pending';
+    const status = rawStatus || 'pending';
+    next.set(key, status);
+
+    if (!prev.has(key)) {
+      created += 1;
+      if (isClosedTodoStatus(status)) closed += 1;
+    } else {
+      const oldStatus = prev.get(key)!;
+      if (oldStatus !== status) {
+        if (isClosedTodoStatus(status) && !isClosedTodoStatus(oldStatus)) closed += 1;
+        else updated += 1;
+      }
+    }
+  }
+
+  for (const [key, oldStatus] of prev) {
+    if (!next.has(key) && !isClosedTodoStatus(oldStatus)) {
+      closed += 1;
+    }
+  }
+
+  return { created, updated, closed, next };
+}
+
 export function parseSessionJournal(text: string): SessionTimelineTurn[] {
   const byTurn = new Map<number, SessionTimelineTurn>();
   /** The turn currently open, for records that carry no explicit turn number (`todo/write`). */
   let openTurn: number | undefined;
+  /** Ephemeral in-memory todo snapshot (`key → status`) discarded before returning. */
+  let todoState = new Map<string, string>();
   const turnOf = (turn: number): SessionTimelineTurn => {
     let entry = byTurn.get(turn);
     if (!entry) {
-      entry = { turn, steps: 0, toolCalls: 0, todoUpdates: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0,
-        dispatchedJobs: [] };
+      entry = { turn, steps: 0, toolCalls: 0, todoUpdates: 0, todoCreated: 0, todoUpdated: 0, todoClosed: 0,
+        inputTokens: 0, outputTokens: 0, cachedTokens: 0, dispatchedJobs: [] };
       byTurn.set(turn, entry);
     }
     return entry;
@@ -931,8 +997,15 @@ export function parseSessionJournal(text: string): SessionTimelineTurn[] {
       case 'todo/write': {
         const turn = asTurnNumber(data.turn) ?? openTurn;
         if (turn === undefined) break;
-        // Only the COUNT matters: the todo items themselves are the model's prose.
-        turnOf(turn).todoUpdates += Array.isArray(data.todos) ? data.todos.length : 0;
+        const todos = Array.isArray(data.todos) ? data.todos : [];
+        const entry = turnOf(turn);
+        // Legacy cumulative item count preserved alongside exact lifecycle diffs; no prose leaves this loop.
+        entry.todoUpdates += todos.length;
+        const diff = diffTodoSnapshot(todoState, todos);
+        todoState = diff.next;
+        entry.todoCreated += diff.created;
+        entry.todoUpdated += diff.updated;
+        entry.todoClosed += diff.closed;
         break;
       }
       default:
@@ -1052,12 +1125,16 @@ export function mergeSessionTimelineWithJobs(
   }
   // Summarise from the MERGED turns, so "A2A turns" counts real anchors, not optimistic guesses.
   let a2aTurns = 0, localOnlyTurns = 0, totalSteps = 0, totalToolCalls = 0, totalTodoUpdates = 0;
+  let totalTodoCreated = 0, totalTodoUpdated = 0, totalTodoClosed = 0;
   let durationSum = 0, durationMeasured = false, totalTokens = 0;
   for (const turn of ordered) {
     if (turn.dispatchedJobs.length > 0) a2aTurns += 1; else localOnlyTurns += 1;
     totalSteps += turn.steps;
     totalToolCalls += turn.toolCalls;
     totalTodoUpdates += turn.todoUpdates;
+    totalTodoCreated += turn.todoCreated ?? 0;
+    totalTodoUpdated += turn.todoUpdated ?? 0;
+    totalTodoClosed += turn.todoClosed ?? 0;
     totalTokens += turn.inputTokens + turn.outputTokens;
     // A turn's duration is `endedAt - startedAt`; `durationMs` is the parser's cached form of it. Both
     // are accepted so a caller that built turns by hand (or an older payload) still totals correctly.
@@ -1074,6 +1151,9 @@ export function mergeSessionTimelineWithJobs(
       totalSteps,
       totalToolCalls,
       totalTodoUpdates,
+      totalTodoCreated,
+      totalTodoUpdated,
+      totalTodoClosed,
       ...(durationMeasured ? { totalDurationMs: durationSum } : {}),
       totalTokens,
     },
