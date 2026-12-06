@@ -7,11 +7,13 @@
   "sessions": {
     "executor": {
       "roleId": "pr-delivery",
-      "routingProfile": "worker"
+      "routingProfile": "worker",
+      "environment": "pr-worker"
     },
     "checker": {
       "roleId": "pr-delivery",
       "routingProfile": "reviewer",
+      "environment": "pr-reviewer",
       "blind": true
     }
   },

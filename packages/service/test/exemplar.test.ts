@@ -12,7 +12,7 @@ import {
   type JobLookupContext,
 } from '../src/execution/exemplar.js';
 import type { LedgerJobView } from '../src/execution/ledger.js';
-import { agentsLocalGeneratedHeader, projectRoleToWorktree } from '../src/roles/worktree-projection.js';
+import { loadRoleProfile, readEnvironmentManifest } from '../src/roles/index.js';
 
 const repoRoot = resolve(import.meta.dirname, '../../..');
 
@@ -502,19 +502,12 @@ test('exemplar_get and exemplar_list remain backwards compatible with Phase 0 0.
   assert.equal(emptyList.total, 1);
 });
 
-test('role-distiller role package projects cleanly into an isolated git worktree', async t => {
-  const root = await mkdtemp(join(tmpdir(), '1acp-role-distiller-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  execFileSync('git', ['init', '-q'], { cwd: root });
+test('role-distiller role package loads cleanly and binds its Magpie environment manifest', async () => {
   const roleDir = join(repoRoot, '.1agents', 'roles', 'role-distiller');
-  const result = await projectRoleToWorktree({ roleDir, worktreeDir: root });
-  assert.equal(result.roleId, 'role-distiller');
-  assert.deepEqual(result.skills.map(s => s.name), ['role-distiller']);
-  const agentsLocal = await readFile(join(root, 'AGENTS.local.md'), 'utf8');
-  assert.ok(agentsLocal.startsWith(agentsLocalGeneratedHeader('role-distiller')));
-  const skillText = await readFile(join(root, '.agents', 'skills', 'role-distiller', 'SKILL.md'), 'utf8');
-  assert.ok(skillText.includes('name: role-distiller'));
-  // Ensure parent dir of role-distiller is inside repo
+  const loaded = await loadRoleProfile({ profilePath: join(roleDir, 'profile.json') });
+  assert.equal(loaded.roleId, 'role-distiller');
+  assert.equal(loaded.environment, 'role-distiller');
+  const manifest = await readEnvironmentManifest(repoRoot, loaded.environment);
+  assert.equal(manifest.manifest.kind, 'magpie-project');
   assert.equal(dirname(roleDir), join(repoRoot, '.1agents', 'roles'));
 });

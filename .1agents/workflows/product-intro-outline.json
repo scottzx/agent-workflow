@@ -7,7 +7,8 @@
   "sessions": {
     "executor": {
       "roleId": "product-intro-outline",
-      "routingProfile": "worker"
+      "routingProfile": "worker",
+      "environment": "product-intro-outline"
     },
     "checker": {
       "roleId": "product-intro-outline",

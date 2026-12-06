@@ -2,11 +2,5 @@
   "id": "role-distiller",
   "version": "0.1.0-trial",
   "instructionsPath": "ROLE.md",
-  "skills": [
-    {
-      "key": "role-distiller",
-      "name": "role-distiller"
-    }
-  ],
-  "entrySkill": "role-distiller"
+  "environment": "role-distiller"
 }

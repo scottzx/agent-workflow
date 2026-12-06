@@ -1,30 +1,60 @@
-/** Explicit role administration: copy a role's skills into a working directory, check what is there, project a package onto a worktree, or manage trial/formal asset lifecycles. No model is invoked. */
+/** Explicit role administration: provision Magpie workspace environments or manage trial/formal asset lifecycles. No model is invoked. */
+import { spawn } from 'node:child_process';
+import { access } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
   AssetLifecycleStore,
   assetKindSchema,
-  loadRoleSkills,
-  projectRoleToWorktree,
-  syncRoleSkills,
+  createWorkspaceProvisioner,
+  listEnvironmentManifests,
+  readEnvironmentManifest,
+  resolveMagpieBinary,
+  resolveWorkspaceProvisionerMode,
   type AssetDependency,
 } from '../src/roles/index.js';
 import { settler } from './ticket.js';
 
-const USAGE = `Usage: acp-service roles sync --profile FILE --cwd DIRECTORY --source DIRECTORY
-       acp-service roles check --profile FILE --cwd DIRECTORY
-       acp-service roles project --role-dir DIRECTORY --worktree DIRECTORY [--skills-source DIRECTORY]
+const USAGE = `Usage: acp-service roles env status
+       acp-service roles env setup [--yes]
+       acp-service roles env list [--project-root DIRECTORY]
+       acp-service roles env inspect --id ENV_ID [--project-root DIRECTORY]
+       acp-service roles env apply --id ENV_ID --cwd DIRECTORY [--project-root DIRECTORY] [--require-git] [--mode auto|magpie|noop]
+       acp-service roles env rm --cwd DIRECTORY [--keep-files] [--mode auto|magpie|noop]
        acp-service roles lifecycle save-trial --store DIRECTORY --role-dir DIRECTORY --kind preset|check|rubric|dag --id ID --path RELPATH --version VER [--dep KIND:ID[:DIGEST]]...
        acp-service roles lifecycle promote --store DIRECTORY --kind preset|check|rubric|dag --id ID --evidence TEXT [--digest SHA256]
        acp-service roles lifecycle fork --store DIRECTORY --kind preset|check|rubric|dag --id ID --version VER [--role-dir DIRECTORY]
        acp-service roles lifecycle rollback --store DIRECTORY --kind preset|check|rubric|dag --id ID --reason TEXT [--digest SHA256] [--role-dir DIRECTORY]
        acp-service roles lifecycle inspect --store DIRECTORY
 
-sync copies the skills the profile names from SOURCE/<name> into DIRECTORY/.agents/skills (assets included), then links
-DIRECTORY/.claude/skills to it for Claude Code. check only verifies and links. project validates the role package and
-projects it one way into a git worktree (.agents/skills, the .claude/skills symlink, and AGENTS.local.md), then prints
-JSON { roleId, roleVersion, worktreeDir, skills, instructionsFile, digest }. lifecycle binds trial/formal snapshots to
-real role directory files with SHA-256 verification and person-only formal promotion/rollback.`;
+env manages first-class Magpie environment manifests under .1agents/environments/<id>.magpie.json and delegates
+workspace asset assembly/cleanup to Magpie Library (or falls back to noop when Magpie is not installed).
+lifecycle binds trial/formal snapshots to real role directory files with SHA-256 verification and person-only formal promotion/rollback.`;
+
+const MAGPIE_INSTALL_HINT: Record<string, string> = {
+  darwin: 'curl -fsSL https://usemagpie.ai/install.sh | sh  (or: brew tap yetone/magpie-releases https://github.com/yetone/magpie-releases && brew install magpie)',
+  linux: 'curl -fsSL https://usemagpie.ai/install.sh | sh',
+  win32: 'scoop bucket add magpie https://github.com/yetone/magpie-releases && scoop install magpie/magpie',
+};
+
+async function detectMagpie(): Promise<{ installed: boolean; binary: string }> {
+  const binary = await resolveMagpieBinary();
+  if (binary !== 'magpie') {
+    try {
+      await access(binary);
+      return { installed: true, binary };
+    } catch {
+      return { installed: false, binary };
+    }
+  }
+  const probe = process.platform === 'win32' ? 'where' : 'which';
+  const ok = await new Promise<boolean>(done => {
+    const child = spawn(probe, ['magpie'], { stdio: 'ignore' });
+    child.on('error', () => done(false));
+    child.on('exit', code => done(code === 0));
+  });
+  return { installed: ok, binary };
+}
 
 function parseDepSpecs(specs: string[] | undefined): AssetDependency[] {
   return (specs ?? []).map(spec => {
@@ -119,6 +149,107 @@ async function runLifecycleCli(argv: string[]): Promise<void> {
   console.log(JSON.stringify(rolledBack, null, 2));
 }
 
+async function runEnvCli(argv: string[]): Promise<void> {
+  const action = argv[0];
+  if (!action || !['status', 'setup', 'list', 'inspect', 'apply', 'rm'].includes(action)) {
+    throw new Error('Unknown roles env command; use roles --help');
+  }
+  const { values } = parseArgs({
+    args: argv.slice(1),
+    options: {
+      id: { type: 'string' },
+      cwd: { type: 'string' },
+      'project-root': { type: 'string' },
+      'require-git': { type: 'boolean' },
+      'keep-files': { type: 'boolean' },
+      mode: { type: 'string' },
+      yes: { type: 'boolean' },
+    },
+    strict: true,
+  });
+  if (action === 'status') {
+    const detected = await detectMagpie();
+    const mode = resolveWorkspaceProvisionerMode();
+    console.log(JSON.stringify({
+      provisionerMode: mode,
+      magpieInstalled: detected.installed,
+      magpieBinary: detected.binary,
+      optional: true,
+      installHint: MAGPIE_INSTALL_HINT[process.platform] ?? MAGPIE_INSTALL_HINT.linux,
+    }, null, 2));
+    return;
+  }
+  if (action === 'setup') {
+    const detected = await detectMagpie();
+    if (detected.installed) {
+      console.log(JSON.stringify({ ok: true, alreadyInstalled: true, magpieBinary: detected.binary }, null, 2));
+      return;
+    }
+    const hint = MAGPIE_INSTALL_HINT[process.platform] ?? MAGPIE_INSTALL_HINT.linux;
+    if (!values.yes || process.platform === 'win32') {
+      console.log(JSON.stringify({
+        ok: false,
+        installed: false,
+        optional: true,
+        message: process.platform === 'win32'
+          ? 'Run the Scoop command below to install optional Magpie CLI.'
+          : 'Pass --yes to run the official Magpie installer, or run the command manually.',
+        installCommand: hint,
+      }, null, 2));
+      return;
+    }
+    await new Promise<void>((done, fail) => {
+      const child = spawn('sh', ['-c', 'curl -fsSL https://usemagpie.ai/install.sh | sh'], { stdio: 'inherit' });
+      child.on('error', fail);
+      child.on('exit', code => (code === 0 ? done() : fail(new Error(`Magpie installer exited with code ${code}`))));
+    });
+    const after = await detectMagpie();
+    console.log(JSON.stringify({ ok: after.installed, magpieBinary: after.binary }, null, 2));
+    return;
+  }
+  const projectRoot = resolve(values['project-root'] ?? process.cwd());
+  if (action === 'list') {
+    const records = await listEnvironmentManifests(projectRoot);
+    console.log(JSON.stringify(records.map(r => ({
+      environmentId: r.environmentId,
+      relativePath: r.relativePath,
+      manifestDigest: r.manifestDigest,
+      version: r.manifest.version,
+    })), null, 2));
+    return;
+  }
+  if (action === 'inspect') {
+    if (!values.id) throw new Error('--id is required');
+    const record = await readEnvironmentManifest(projectRoot, values.id);
+    console.log(JSON.stringify({
+      environmentId: record.environmentId,
+      relativePath: record.relativePath,
+      manifestDigest: record.manifestDigest,
+      manifest: record.manifest,
+    }, null, 2));
+    return;
+  }
+  const modeArg = values.mode as 'auto' | 'magpie' | 'noop' | undefined;
+  if (modeArg && !['auto', 'magpie', 'noop'].includes(modeArg)) {
+    throw new Error(`Invalid --mode "${modeArg}"; expected auto, magpie, or noop`);
+  }
+  const provisioner = createWorkspaceProvisioner(modeArg ? { mode: modeArg } : {});
+  if (action === 'apply') {
+    if (!values.id || !values.cwd) throw new Error('--id and --cwd are required');
+    const receipt = await provisioner.prepare({
+      projectRoot,
+      cwd: resolve(values.cwd),
+      environmentId: values.id,
+      ...(values['require-git'] ? { requireGitAnchor: true } : {}),
+    });
+    console.log(JSON.stringify(receipt, null, 2));
+    return;
+  }
+  if (!values.cwd) throw new Error('--cwd is required');
+  await provisioner.cleanup({ cwd: resolve(values.cwd), ...(values['keep-files'] ? { keepFiles: true } : {}) });
+  console.log(JSON.stringify({ ok: true, cwd: resolve(values.cwd) }, null, 2));
+}
+
 export async function runRolesCli(argv: string[]): Promise<void> {
   if (!argv.length || argv.includes('--help') || argv.includes('-h')) {
     console.log(USAGE);
@@ -129,34 +260,9 @@ export async function runRolesCli(argv: string[]): Promise<void> {
     await runLifecycleCli(argv.slice(1));
     return;
   }
-  if (command === 'project') {
-    const { values } = parseArgs({
-      args: argv.slice(1),
-      options: { 'role-dir': { type: 'string' }, worktree: { type: 'string' }, 'skills-source': { type: 'string' } },
-      strict: true,
-    });
-    if (!values['role-dir'] || !values.worktree) throw new Error('--role-dir and --worktree are required');
-    const projected = await projectRoleToWorktree({
-      roleDir: resolve(values['role-dir']),
-      worktreeDir: resolve(values.worktree),
-      ...(values['skills-source'] ? { skillsSourceDir: resolve(values['skills-source']) } : {}),
-    });
-    console.log(JSON.stringify({
-      roleId: projected.roleId,
-      roleVersion: projected.roleVersion,
-      worktreeDir: projected.worktreeDir,
-      skills: projected.skills,
-      ...(projected.instructionsFile ? { instructionsFile: projected.instructionsFile } : {}),
-      digest: projected.digest,
-    }, null, 2));
+  if (command === 'env') {
+    await runEnvCli(argv.slice(1));
     return;
   }
-  if (command !== 'sync' && command !== 'check') throw new Error('Unknown roles command; use roles --help');
-  const { values } = parseArgs({ args: argv.slice(1), options: { profile: { type: 'string' }, cwd: { type: 'string' }, source: { type: 'string' } }, strict: true });
-  if (!values.profile || !values.cwd) throw new Error('--profile and --cwd are required');
-  if (command === 'sync' && !values.source) throw new Error('--source is required');
-  const profilePath = resolve(values.profile), cwd = resolve(values.cwd);
-  const loaded = command === 'sync' ? await syncRoleSkills({ profilePath, cwd, source: resolve(values.source!) }) : await loadRoleSkills({ profilePath, cwd });
-  console.log(JSON.stringify({ roleId: loaded.roleId, roleVersion: loaded.roleVersion, cwd, entryGuidePath: loaded.entryGuidePath,
-    skills: loaded.skills.map(({ key, name, directory }) => ({ key, name, directory })) }, null, 2));
+  throw new Error('Unknown roles command; use roles --help');
 }

@@ -175,7 +175,7 @@ export interface LedgerJob {
   /** Which first-class workflow (or inline workflow) this job was seeded from, frozen for its whole life. */
   workflowRef?: WorkflowRef;
   /** Prompt-loading runtime for the step workflow (`roleDir` / `cwd` / `basePrompt`). Absent on legacy jobs. */
-  stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
+  stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string; projectRoot?: string; sessionCwds?: Partial<Record<CompanionSessionRole, string>> };
   /** Latest source-bound skill projection. A continue may replace this map without changing the frozen acceptance contract. */
   mountedSkills?: Record<string, MountedSkill>;
   /** Acceptance bytes frozen when the job was prepared; later continues may verify but never overwrite this lock. */
@@ -233,7 +233,7 @@ export interface LedgerPrepareInput {
    * whole multi-step state survives a restart from the ledger alone. Ignored for a continue (the job keeps its
    * original workflow). The gateway validates `stepWorkflowSchema` + `initializeSteps` before calling `prepare`.
    */
-  stepWorkflow?: StepWorkflow; stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
+  stepWorkflow?: StepWorkflow; stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string; projectRoot?: string; sessionCwds?: Partial<Record<CompanionSessionRole, string>> };
   /** The frozen workflow provenance: a first-class file reference (id/version/digest) or an inline digest. */
   workflowRef?: WorkflowRef;
   /** Source-bound skills projected for this attempt; continues may update the job's mounted map. */
@@ -933,8 +933,19 @@ export class JobLedger {
       const current: CompanionSessionRef = sessions[role] ?? { status: 'idle', resetCount: 0 };
       const updated: CompanionSessionRef = { ...structuredClone(current), ...structuredClone(patch), updatedAt: timestamp };
       sessions[role] = updated;
+      const lastModelEntry = updated.modelHistory?.at(-1);
       this.event(state, job, undefined, 'session.updated', {
-        role, status: updated.status, resetCount: updated.resetCount, ...(updated.sessionId ? { sessionId: updated.sessionId } : {}),
+        role, status: updated.status, resetCount: updated.resetCount,
+        ...(updated.sessionId ? { sessionId: updated.sessionId } : {}),
+        ...(updated.provider ? { provider: updated.provider } : {}),
+        ...(updated.model ? { model: updated.model } : {}),
+        ...(lastModelEntry?.switchedFrom ? { modelSwitchedFrom: lastModelEntry.switchedFrom } : {}),
+        ...(updated.environment ? {
+          environmentId: updated.environment.environmentId,
+          manifestDigest: updated.environment.manifestDigest,
+          environmentProvider: updated.environment.provider,
+          ...(updated.environment.degradedReason ? { environmentDegradedReason: updated.environment.degradedReason } : {}),
+        } : {}),
       });
       // `this.event` -> `refresh()` already folds the correct (pending-aware) status; no override needed.
       return updated;

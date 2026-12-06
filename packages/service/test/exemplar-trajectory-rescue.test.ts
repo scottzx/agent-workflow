@@ -20,7 +20,7 @@ import {
   exemplarConfigSchema,
 } from '../src/execution/exemplar.js';
 import { loadChecklist } from '../src/rsi/checklist.js';
-import { projectRoleToWorktree, validateSkillFrontmatter } from '../src/roles/worktree-projection.js';
+import { loadRoleProfile, readEnvironmentManifest } from '../src/roles/index.js';
 import type { LedgerJobView } from '../src/execution/ledger.js';
 
 const repoRoot = resolve(import.meta.dirname, '../../..');
@@ -496,33 +496,21 @@ function fakeJob(jobId: string, workerSessionId: string): LedgerJobView {
   };
 }
 
-test('role-distiller package projects cleanly and keeps the five hard checks', async t => {
-  const root = await mkdtemp(join(tmpdir(), '1acp-role-distiller-trajectory-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-
-  execFileSync('git', ['init', '-q'], { cwd: root });
+test('role-distiller package loads cleanly and keeps the five hard checks', async () => {
   const roleDir = join(repoRoot, '.1agents', 'roles', 'role-distiller');
-  const projected = await projectRoleToWorktree({ roleDir, worktreeDir: root });
-  assert.equal(projected.roleId, 'role-distiller');
-  assert.deepEqual(projected.skills.map(skill => skill.name), ['role-distiller']);
+  const loaded = await loadRoleProfile({ profilePath: join(roleDir, 'profile.json') });
+  assert.equal(loaded.roleId, 'role-distiller');
+  assert.equal(loaded.environment, 'role-distiller');
+  const envManifest = await readEnvironmentManifest(repoRoot, loaded.environment);
+  assert.equal(envManifest.manifest.kind, 'magpie-project');
 
-  // SKILL.md frontmatter: no BOM, kebab name, non-empty description (projection already validates).
-  const skillText = await readFile(join(root, '.agents', 'skills', 'role-distiller', 'SKILL.md'), 'utf8');
-  assert.notEqual(skillText.charCodeAt(0), 0xfeff, 'SKILL.md must not start with a BOM');
-  const frontmatter = validateSkillFrontmatter(skillText, 'role-distiller');
-  assert.equal(frontmatter.name, 'role-distiller');
-  assert.ok(frontmatter.description.trim().length > 0, 'SKILL.md description must stay non-empty');
-  assert.ok(skillText.includes('artifacts/trajectory-brief.md'), 'the skill must read the frozen brief directly');
-  assert.ok(skillText.includes('improvement-backlog.md'), 'the skill must emit the improvement backlog');
-
-  // profile.json stays loadable and points at the one skill.
+  // profile.json stays loadable and binds its Magpie environment manifest.
   const profile = JSON.parse(await readFile(join(roleDir, 'profile.json'), 'utf8')) as {
-    id: string; instructionsPath: string; skills: Array<{ key: string; name: string }>; entrySkill: string;
+    id: string; instructionsPath: string; environment: string;
   };
   assert.equal(profile.id, 'role-distiller');
   assert.equal(profile.instructionsPath, 'ROLE.md');
-  assert.deepEqual(profile.skills, [{ key: 'role-distiller', name: 'role-distiller' }]);
-  assert.equal(profile.entrySkill, 'role-distiller');
+  assert.equal(profile.environment, 'role-distiller');
 
   // checklist.json is canonical v2 and keeps the five original hard checks verbatim.
   const checklist = await loadChecklist(roleDir);

@@ -27,25 +27,19 @@ import {
   validateFormalDependencyClosure,
 } from '../src/roles/index.js';
 import { readRoleRules } from '../src/roles/role-rules.js';
-import { validateSkillFrontmatter } from '../src/roles/worktree-projection.js';
+import { readEnvironmentManifest } from '../src/execution/workspace-provisioner.js';
 
 const repoRoot = resolve(import.meta.dirname, '../../..');
 
-test('tracked pr-coach thin preset loads via readRoleRules and passes skill frontmatter validation', async () => {
+test('tracked pr-coach thin preset loads via readRoleRules and binds its Magpie environment manifest', async () => {
   const rules = await readRoleRules({ projectRoot: repoRoot, roleId: 'pr-coach', phase: 'all' });
   assert.equal(rules.roleId, 'pr-coach');
-  assert.equal(rules.profile.entrySkill, 'orchestrate');
-  assert.deepEqual(rules.profile.skills.map(s => s.name), ['pr-orchestrate', 'local-deploy-verify', 'rsi-distill']);
+  assert.equal(rules.profile.environment, 'pr-coach');
   assert.ok(rules.checklist?.items.length === 3);
   assert.match(rules.roleInstructions ?? '', /trial \/ formal/);
 
-  for (const skill of rules.profile.skills) {
-    const skillFile = join(repoRoot, '.1agents/roles/pr-coach/skills', skill.name, 'SKILL.md');
-    const content = await readFile(skillFile, 'utf8');
-    const validated = validateSkillFrontmatter(content, skill.name);
-    assert.equal(validated.name, skill.name);
-    assert.ok(validated.description.length > 0);
-  }
+  const manifest = await readEnvironmentManifest(repoRoot, rules.profile.environment!);
+  assert.equal(manifest.manifest.kind, 'magpie-project');
 });
 
 test('AssetLifecycleStore enforces trial/formal/evals boundaries, unidirectional formal closure, one-click fork and rollback', async t => {

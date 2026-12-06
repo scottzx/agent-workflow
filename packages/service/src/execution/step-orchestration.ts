@@ -33,11 +33,39 @@ export interface CompanionSessionUsage {
   [key: string]: unknown;
 }
 
+/** Provisioned workspace environment receipt recorded per companion session in the ledger. */
+export interface CompanionSessionEnvironment {
+  environmentId: string;
+  manifestPath: string;
+  manifestDigest: string;
+  provider: string;
+  cwd: string;
+  appliedAt: string;
+  /** Set when provisioning gracefully degraded (e.g. `magpie_unavailable` -> `noop`). */
+  degradedReason?: string;
+}
+
+/** One observed model execution (and optional model switch) for a companion session on a step. */
+export interface CompanionSessionModelRecord {
+  stepId: string;
+  provider?: string;
+  model: string;
+  switchedFrom?: { provider?: string; model: string };
+  at: string;
+}
+
 /** One persistent companion-session slot, reused across steps and rework rounds. */
 export interface CompanionSessionRef {
   sessionId?: string;
   backendRunRef?: BackendRunRef;
   targetSnapshot?: LedgerTargetSnapshot;
+  cwd?: string;
+  environment?: CompanionSessionEnvironment;
+  /** Last observed model provider and model name for this session. */
+  provider?: string;
+  model?: string;
+  /** Chronological model execution and switch trail across steps. */
+  modelHistory?: CompanionSessionModelRecord[];
   status: CompanionSessionStatus;
   resetCount: number;
   updatedAt?: string;

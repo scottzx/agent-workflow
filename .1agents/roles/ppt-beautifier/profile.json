@@ -3,23 +3,5 @@
   "version": "0.4.0",
   "instructionsPath": "ROLE.md",
   "defaultWorkflowId": "ppt-beautifier",
-  "entrySkill": "ppt-report-design",
-  "skills": [
-    {
-      "key": "ppt-report-design",
-      "name": "ppt-report-design"
-    },
-    {
-      "key": "artifact-template-ai-value-report",
-      "name": "artifact-template-ai-value-report"
-    },
-    {
-      "key": "presentations",
-      "name": "Presentations"
-    },
-    {
-      "key": "pptx",
-      "name": "pptx"
-    }
-  ]
+  "environment": "ppt-beautifier"
 }
