@@ -13,7 +13,7 @@ export const SESSION_SEND_USAGE = `用法:
   acp-service session inbox [选项]
 
 向另一个会话投递一条跨会话留言，或按收到的消息 ID 回复，或查询消息线程收件箱。
-接收方正文会带上 msg_id、msg_thread_id、msg_from_session_id 与回复要求。
+接收方正文只带 msg_id 和回复要求；发件人、宿主、threadId 与回复关系保存在后台，回复只需 --reply-to <msg_id>。
 
 send 选项:
   --to <sessionId>          接收方会话 ID（必填）

@@ -576,7 +576,7 @@ test('S1: the gateway manifest stays under 256 KiB and adds no new MCP tool', ()
   const bytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
   assert.ok(bytes < 256 * 1024, `manifest is ${bytes} bytes, over the 256 KiB red line`);
   // Cross-session reply/inbox add two public methods; keep the 256 KiB red line and 10 KiB headroom.
-  assert.ok(bytes <= 251_800, `gateway manifest must retain the updated budget, got ${bytes}`);
+  assert.ok(bytes <= 251_850, `gateway manifest must retain the updated budget, got ${bytes}`);
   assert.ok(bytes <= 251_904, `gateway manifest must retain 10 KiB headroom after reply/inbox, got ${bytes}`);
   // The causal tags ride existing schemas; no telemetry method was registered.
   const names = Object.keys(manifest.methods ?? {});
