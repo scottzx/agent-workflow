@@ -1123,6 +1123,8 @@ export interface TimelineTurnRow {
     toolCalls: string;
     tokens: string;
     todoUpdates: string;
+    /** Explicit lifecycle breakdown (`新建 X · 更新 Y · 关闭 Z` / `0`), falling back to `todoUpdates` for older servers. */
+    todoSummary: string;
     /** `null` when the turn dispatched nothing: the view prints its own "local only" wording. */
     jobs: Array<{ jobId: string; traceId: string; label: string; status: string }>;
     reason?: string;
@@ -1130,7 +1132,7 @@ export interface TimelineTurnRow {
 
 /** One summary metric, in display order. */
 export interface TimelineSummaryRow {
-    key: 'turns' | 'localOnly' | 'a2a' | 'duration' | 'tokens';
+    key: 'turns' | 'localOnly' | 'a2a' | 'duration' | 'tokens' | 'todos';
     label: string;
     value: string;
 }
@@ -1167,6 +1169,14 @@ export function timelineView(
             unmatchedJobs: [],
         };
     }
+    const formatTodoBreakdown = (created?: number, updated?: number, closed?: number, fallback?: number): string => {
+        if (created === undefined && updated === undefined && closed === undefined) {
+            return String(fallback ?? 0);
+        }
+        const c = created ?? 0, u = updated ?? 0, cl = closed ?? 0;
+        if (c === 0 && u === 0 && cl === 0) return '0';
+        return text(`新建 ${c} · 更新 ${u} · 关闭 ${cl}`, `Created ${c} · Updated ${u} · Closed ${cl}`);
+    };
     const rows = timeline.turns.map(turn => ({
         turn: turn.turn,
         duration: formatMs(turn.durationMs, language),
@@ -1174,6 +1184,7 @@ export function timelineView(
         toolCalls: String(turn.toolCalls),
         tokens: formatTokens(turn.inputTokens + turn.outputTokens),
         todoUpdates: String(turn.todoUpdates),
+        todoSummary: formatTodoBreakdown(turn.todoCreated, turn.todoUpdated, turn.todoClosed, turn.todoUpdates),
         jobs: turn.dispatchedJobs.map(job => ({
             jobId: job.jobId,
             traceId: job.traceId,
@@ -1199,6 +1210,16 @@ export function timelineView(
         { key: 'duration', label: text('总耗时', 'Total duration'), value: formatMs(timeline.summary.totalDurationMs, language) },
         { key: 'tokens', label: text('总 Token', 'Total tokens'), value: formatTokens(timeline.summary.totalTokens) },
     ];
+    const totalTodoC = timeline.summary.totalTodoCreated ?? 0;
+    const totalTodoU = timeline.summary.totalTodoUpdated ?? 0;
+    const totalTodoCl = timeline.summary.totalTodoClosed ?? 0;
+    if (totalTodoC + totalTodoU + totalTodoCl > 0) {
+        summary.push({
+            key: 'todos',
+            label: text('待办（新建/更新/关闭）', 'Todos (new/upd/closed)'),
+            value: `${totalTodoC} / ${totalTodoU} / ${totalTodoCl}`,
+        });
+    }
     // A session with no turn but with un-anchored dispatches is NOT "empty": there is real work to show.
     const state: TimelineViewState = rows.length === 0 && unmatchedJobs.length === 0 ? 'empty' : 'list';
     return { state, rows, summary, unmatchedJobs };
@@ -1219,6 +1240,9 @@ export interface TimelineTurnRowSource {
     steps: number;
     toolCalls: number;
     todoUpdates: number;
+    todoCreated?: number;
+    todoUpdated?: number;
+    todoClosed?: number;
     inputTokens: number;
     outputTokens: number;
     reason?: string;
@@ -1230,6 +1254,9 @@ export interface TimelineSummarySource {
     a2aTurns: number;
     totalDurationMs?: number;
     totalTokens: number;
+    totalTodoCreated?: number;
+    totalTodoUpdated?: number;
+    totalTodoClosed?: number;
 }
 
 /**

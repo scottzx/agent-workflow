@@ -1252,6 +1252,9 @@ export interface AcpTimelineTurn {
     steps: number;
     toolCalls: number;
     todoUpdates: number;
+    todoCreated?: number;
+    todoUpdated?: number;
+    todoClosed?: number;
     /** Prompt-side tokens: input + cache reads + cache writes. */
     inputTokens: number;
     outputTokens: number;
@@ -1266,6 +1269,9 @@ export interface AcpTimelineSummary {
     totalSteps: number;
     totalToolCalls: number;
     totalTodoUpdates: number;
+    totalTodoCreated?: number;
+    totalTodoUpdated?: number;
+    totalTodoClosed?: number;
     totalDurationMs?: number;
     totalTokens: number;
 }

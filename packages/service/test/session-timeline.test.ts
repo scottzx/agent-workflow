@@ -364,7 +364,8 @@ test('PR-T5: a .zstd journal on disk parses exactly like the same .jsonl', async
 
 const turn = (number: number, startedAt: string, endedAt?: string): SessionTimelineTurn => ({
   turn: number, startedAt, ...(endedAt === undefined ? {} : { endedAt }),
-  steps: 0, toolCalls: 0, todoUpdates: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, dispatchedJobs: [],
+  steps: 0, toolCalls: 0, todoUpdates: 0, todoCreated: 0, todoUpdated: 0, todoClosed: 0,
+  inputTokens: 0, outputTokens: 0, cachedTokens: 0, dispatchedJobs: [],
 });
 
 test('PR-T5: a dispatch inside a turn window anchors to that turn; a gap anchors to the preceding turn', () => {
@@ -414,6 +415,9 @@ test('PR-T5: localOnlyTurns counts the turns that dispatched nothing, and the su
     totalSteps: 7,
     totalToolCalls: 11,
     totalTodoUpdates: 2,
+    totalTodoCreated: 0,
+    totalTodoUpdated: 0,
+    totalTodoClosed: 0,
     // Turn 3 never closed, so it contributes no duration: the total is the two measured turns only.
     totalDurationMs: 10_000 + 30_000,
     totalTokens: (100 + 20) + 0 + (5 + 1),
@@ -453,7 +457,7 @@ test('PR-T5: a missing session, an empty tree and a non-journal file are all fai
   assert.deepEqual(missing.turns, []);
   assert.deepEqual(missing.unmatchedJobs, []);
   assert.deepEqual(missing.summary, { totalTurns: 0, a2aTurns: 0, localOnlyTurns: 0, totalSteps: 0,
-    totalToolCalls: 0, totalTodoUpdates: 0, totalTokens: 0 });
+    totalToolCalls: 0, totalTodoUpdates: 0, totalTodoCreated: 0, totalTodoUpdated: 0, totalTodoClosed: 0, totalTokens: 0 });
 
   // A directory that holds something which is not a journal: still "not found", never a throw.
   await f.writeJournal(SESSION_ID, 'x', 'notes.txt');
@@ -620,7 +624,7 @@ test('PR-T5: an unusable sessionId is a 400 before any filesystem access; an unk
   assert.deepEqual(body.turns, []);
   assert.deepEqual(body.unmatchedJobs, []);
   assert.deepEqual(body.summary, { totalTurns: 0, a2aTurns: 0, localOnlyTurns: 0, totalSteps: 0,
-    totalToolCalls: 0, totalTodoUpdates: 0, totalTokens: 0 });
+    totalToolCalls: 0, totalTodoUpdates: 0, totalTodoCreated: 0, totalTodoUpdated: 0, totalTodoClosed: 0, totalTokens: 0 });
 
   // A query string is refused: this route takes no parameters, so accepting one would be a silent typo.
   assert.equal((await route.request(`/workbench/telemetry/sessions/${SESSION_ID}/timeline?limit=5`)).status, 400);
@@ -972,4 +976,50 @@ test('PR-T7 (S7): malicious commondir escaping outside a .git directory is rejec
   const ws = resolveCanonicalWorkspace(wtDir);
   assert.equal(ws.isWorktree, false, 'escaping commondir must not fold into arbitrary ancestor');
   assert.equal(ws.workspacePath, realpathSync(wtDir));
+});
+
+test('PR-T8: todo/write events compute created, updated and closed deltas without leaking todo prose', () => {
+  const secretTodo = 'SECRET_TODO_PROSE_NEVER_LEAK_98765';
+  const lines = [
+    JSON.stringify({ type: 'turn/start', time: '2026-12-06T01:00:00.000Z', data: { turn: 1 } }),
+    // Write 1: create 3 items (1 in_progress, 2 pending)
+    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:00:05.000Z', data: { todos: [
+      { content: secretTodo, status: 'in_progress' },
+      { content: 'step two', status: 'pending' },
+      { content: 'step three', status: 'pending' },
+    ] } }),
+    // Write 2: close first (in_progress → completed), update second (pending → in_progress), third unchanged
+    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:00:10.000Z', data: { todos: [
+      { content: secretTodo, status: 'completed' },
+      { content: 'step two', status: 'in_progress' },
+      { content: 'step three', status: 'pending' },
+    ] } }),
+    JSON.stringify({ type: 'turn/end', time: '2026-12-06T01:00:20.000Z', data: { turn: 1, reason: { kind: 'completed' } } }),
+    JSON.stringify({ type: 'turn/start', time: '2026-12-06T01:01:00.000Z', data: { turn: 2 } }),
+    // Write 3 (Turn 2): close second via completed, remove open third (counts as closed), add a 4th item already done
+    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:01:05.000Z', data: { todos: [
+      { content: secretTodo, status: 'completed' },
+      { content: 'step two', status: 'completed' },
+      { content: 'step four', status: 'done' },
+    ] } }),
+    JSON.stringify({ type: 'turn/end', time: '2026-12-06T01:01:10.000Z', data: { turn: 2, reason: { kind: 'completed' } } }),
+  ].join('\n');
+
+  const turns = parseSessionJournal(lines);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]!.todoCreated, 3, 'turn 1 created 3 todos');
+  assert.equal(turns[0]!.todoUpdated, 1, 'turn 1 moved step two pending → in_progress');
+  assert.equal(turns[0]!.todoClosed, 1, 'turn 1 completed item 1');
+  assert.equal(turns[0]!.todoUpdates, 6, 'legacy cumulative item count stays intact');
+
+  assert.equal(turns[1]!.todoCreated, 1, 'turn 2 created step four');
+  assert.equal(turns[1]!.todoUpdated, 0, 'turn 2 had no non-closing status update');
+  assert.equal(turns[1]!.todoClosed, 3, 'turn 2 closed step two (completed), step three (removed while open), step four (created done)');
+
+  const merged = mergeSessionTimelineWithJobs(turns, []);
+  assert.equal(merged.summary.totalTodoCreated, 4);
+  assert.equal(merged.summary.totalTodoUpdated, 1);
+  assert.equal(merged.summary.totalTodoClosed, 4);
+  // Privacy canary: todo prose must NEVER appear anywhere in the serialized timeline.
+  assert.equal(JSON.stringify(merged).includes(secretTodo), false);
 });
