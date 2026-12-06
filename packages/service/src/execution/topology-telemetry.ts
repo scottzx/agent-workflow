@@ -527,6 +527,10 @@ export interface SessionRoleProfile {
    *     `routedOutCount / (executedAttempts + routedOutCount)` when no duration is available.
    */
   routerRatio: number;
+  /** Display enrichment (PR-T7): set by the gateway, read by the spectrum and role panels. Optional. */
+  sessionTitle?: string;
+  workspacePath?: string;
+  workspaceLabel?: string;
 }
 
 export interface TraceTopologyProjection {
@@ -559,6 +563,26 @@ export interface TraceTopologyProjection {
   totalTokens: number;
   timingSummary: TraceTimingSummary;
   sessionProfiles: SessionRoleProfile[];
+  /**
+   * Human-readable display enrichment (PR-T7). These are OPTIONAL because the pure projection does not
+   * have a session journal or a case store: they are attached by the gateway after it resolves the
+   * trace's working directory, coordinator session and titles. The list/detail panels fall back to
+   * ids when absent.
+   */
+  /** Preferred display title: the trace's Case title, the root job's title, or the coordinator session title. */
+  title?: string;
+  /** Canonical main-workspace path the trace's coordinator ran in (worktrees folded into their main repo). */
+  workspacePath?: string;
+  /** `basename(workspacePath)`; the label the list groups by. */
+  workspaceLabel?: string;
+  /** How many distinct git worktrees were folded into `workspacePath` (0 or more). */
+  mergedWorktreeCount?: number;
+  /** The session id chosen as this trace's "main coordinator" (the PM). */
+  coordinatorSessionId?: string;
+  /** The coordinator session's title, when the journal has one. */
+  coordinatorSessionTitle?: string;
+  /** Readable titles for the coordinator session and every collaborator/peer session, non-empty only. */
+  sessionTitles?: Record<string, string>;
 }
 
 export interface ProjectTraceInput {
@@ -604,6 +628,14 @@ export interface TraceSummary {
   openAttempts: number;
   /** Newest recorded edge timestamp of the trace, when it has edges. */
   lastEdgeAt?: string;
+  /** Display enrichment (PR-T7): forwarded verbatim from the projection. */
+  title?: string;
+  workspacePath?: string;
+  workspaceLabel?: string;
+  mergedWorktreeCount?: number;
+  coordinatorSessionId?: string;
+  coordinatorSessionTitle?: string;
+  sessionTitles?: Record<string, string>;
 }
 
 /**
@@ -639,6 +671,14 @@ export function summarizeTraceTopology(projection: TraceTopologyProjection): Tra
     sessions: projection.sessionProfiles.length,
     openAttempts: timingSummary.openAttempts,
     ...(lastEdge === undefined ? {} : { lastEdgeAt: new Date(lastEdge).toISOString() }),
+    // PR-T7 display enrichment is copied verbatim so the list row never disagrees with the detail.
+    ...(projection.title === undefined ? {} : { title: projection.title }),
+    ...(projection.workspacePath === undefined ? {} : { workspacePath: projection.workspacePath }),
+    ...(projection.workspaceLabel === undefined ? {} : { workspaceLabel: projection.workspaceLabel }),
+    ...(projection.mergedWorktreeCount === undefined ? {} : { mergedWorktreeCount: projection.mergedWorktreeCount }),
+    ...(projection.coordinatorSessionId === undefined ? {} : { coordinatorSessionId: projection.coordinatorSessionId }),
+    ...(projection.coordinatorSessionTitle === undefined ? {} : { coordinatorSessionTitle: projection.coordinatorSessionTitle }),
+    ...(projection.sessionTitles === undefined ? {} : { sessionTitles: projection.sessionTitles }),
   };
 }
 
@@ -689,6 +729,12 @@ export interface SessionSpectrumEntry {
   routerRatio: number;
   /** Newest trace activity this session took part in, for stable ordering. */
   lastSeenAt?: string;
+  /** A human title for this session from its DSH journal, when one was found (PR-T7). */
+  sessionTitle?: string;
+  /** Canonical workspace this session's coordinator ran in (optional display enrichment). */
+  workspacePath?: string;
+  /** `basename(workspacePath)`; the label the spectrum shows beside a session. */
+  workspaceLabel?: string;
 }
 
 /** What one trace contributes to the spectrum: its identity, its recency and its own per-session rows. */
@@ -724,8 +770,15 @@ export function aggregateSessionSpectrum(inputs: readonly SessionSpectrumInput[]
     for (const profile of input.sessionProfiles) {
       let entry = byId.get(profile.sessionId);
       if (!entry) {
-        entry = { sessionId: profile.sessionId, traces: 0, executedAttempts: 0, executedMs: 0, executedTokens: 0,
-          routedOutCount: 0, delegatedMs: 0, routerRatio: 0 };
+        entry = {
+          sessionId: profile.sessionId, traces: 0, executedAttempts: 0, executedMs: 0, executedTokens: 0,
+          routedOutCount: 0, delegatedMs: 0, routerRatio: 0,
+          // PR-T7 display enrichment: seeded from the FIRST (most recently active) profile that names this
+          // session, so the spectrum row is not a bare `sessionId`.
+          ...(profile.sessionTitle ? { sessionTitle: profile.sessionTitle } : {}),
+          ...(profile.workspacePath ? { workspacePath: profile.workspacePath } : {}),
+          ...(profile.workspaceLabel ? { workspaceLabel: profile.workspaceLabel } : {}),
+        };
         byId.set(profile.sessionId, entry);
       }
       const traces = (seenTraces.get(profile.sessionId) ?? 0) + 1;

@@ -51,7 +51,8 @@ import {
 } from '../execution/topology-telemetry.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import {
-  buildSessionTimeline, defaultSessionsDirectory, isValidSessionId,
+  buildSessionTimeline, defaultSessionsDirectory, isValidSessionId, readDshSessionMetadata, resolveCanonicalWorkspace,
+  sessionMetadataIsCached,
   type SessionTimeline, type TimelineJobInput,
 } from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
@@ -537,6 +538,21 @@ function isPathInside(root: string, candidate: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
+/**
+ * A stable key for a worker-tree SOURCE path, for deduplicating `mergedWorktreeCount`.
+ *
+ * The point is that two distinct worktrees folding into one main workspace must count as TWO, while
+ * two spellings of the SAME worktree (`<root>///x` vs `<root>/x`) must count as ONE. We normalize
+ * trailing separators (keeping the filesystem root `/` intact) and let the OS path normalization handle
+ * `.`/`..`; we do NOT realpath here because a DELETED historical worktree has no target to resolve.
+ */
+function normalizedWorktreeKey(cwd: string): string {
+  if (typeof cwd !== 'string' || cwd.length === 0) return cwd;
+  const normalized = path.normalize(cwd);
+  let value = normalized.length > 1 ? normalized.replace(/[\\/]+$/, '') : normalized;
+  return value;
+}
+
 /** Realpath admission must precede every projection write, not just the later host preflight. */
 async function admittedCwd(cwd: string, allowedDirectories?: readonly string[]): Promise<string> {
   const cwdReal = await realpath(path.resolve(cwd));
@@ -822,6 +838,9 @@ export class RemoteAgentGateway {
   private readonly telemetry: TelemetryEdgeStore;
   /** PR-T1: bounded "notice came back, not yet re-dispatched" window that makes the router loop visible. */
   private readonly routingReturns = new RoutingReturnTracker();
+  /** PR-T7 M3: request-scoped cold DSH metadata-read budget for the list/spectrum page (see {@link telemetryProjectionPage}). */
+  private telemetryColdReadBudgetActive = false;
+  private telemetryColdReadsUsed = 0;
 
   constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
     this.config = configSchema.parse(input);
@@ -6014,7 +6033,164 @@ export class RemoteAgentGateway {
       const archived = this.ledger.findAttemptReadonly(summary.currentAttemptId);
       if (archived && archived.jobId === summary.jobId) attempts.push(archived);
     }
-    return projectTraceTopologyView({ traceId, jobs, attempts, edges: [...edges] });
+    return this.enrichTraceTopology(projectTraceTopologyView({ traceId, jobs, attempts, edges: [...edges] }), jobs, attempts);
+  }
+  /**
+   * PR-T7: attach display enrichment (workspace grouping, titles) to one projection.
+   *
+   * The pure projection has no session journal and no case store, so the workspace/title facts are
+   * resolved here and mounted on the projection as OPTIONAL fields. `summarizeTraceTopology` then copies
+   * them onto the list row, and `aggregateSessionSpectrum` pulls the per-session title/workspace from the
+   * enriched `sessionProfiles`. Every read is fail-open: a missing journal, an unknown session or a
+   * missing job case yields the fallback (ids / no group), never a throw.
+   */
+  private enrichTraceTopology(
+    projection: TraceTopologyProjection,
+    jobs: readonly LedgerJob[],
+    attempts: readonly LedgerAttempt[],
+  ): TraceTopologyProjection {
+    const sessionsDir = this.config.sessionTimeline?.sessionsDir ?? defaultSessionsDirectory();
+    // ---- coordinator session ----------------------------------------------------------------
+    // Same deterministic choice the UI panel makes: most work routed out, then highest coordination
+    // share, then id order. Falls back to the earliest root job's origin when there is no profile.
+    const coordinator = ((): string | undefined => {
+      const profiles = [...projection.sessionProfiles]
+        .sort((a, b) => b.routedOutCount - a.routedOutCount || b.routerRatio - a.routerRatio
+          || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
+      if (profiles.length > 0) return profiles[0]!.sessionId;
+      const rootJob = [...jobs].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId))[0];
+      return rootJob?.originSessionId;
+    })();
+
+    // ---- candidate cwds, in priority order --------------------------------------------------
+    // Read metadata through a request-scoped cold-read gate: the list/spectrum page caps cold (not-yet
+    // cached) session-journal reads, so more than a handshake of DSH journals is never decompressed per
+    // request. Warm (cached) sessions pass through freely; the single-trace detail route does NOT
+    // activate the budget and always reads in full.
+    const readMeta = (sessionId: string): ReturnType<typeof readDshSessionMetadata> => {
+      if (this.telemetryColdReadBudgetActive) {
+        if (!sessionMetadataIsCached(sessionId, sessionsDir)) {
+          if (this.telemetryColdReadsUsed >= TELEMETRY_COLD_READ_BUDGET) return {};
+          this.telemetryColdReadsUsed += 1;
+        }
+      }
+      return readDshSessionMetadata(sessionId, { sessionsDirectory: sessionsDir });
+    };
+    const coordinatorMeta = coordinator === undefined ? {} : readMeta(coordinator);
+    const cwdOfJob = (job: LedgerJob): string | undefined => {
+      const attempt = attempts.find(item => item.jobId === job.jobId);
+      const snap = attempt?.targetSnapshot && typeof attempt.targetSnapshot.cwd === 'string' ? attempt.targetSnapshot.cwd : undefined;
+      const inputCwd = attempt?.input && typeof (attempt.input as { cwd?: unknown } | null)?.cwd === 'string'
+        ? (attempt.input as { cwd: string }).cwd : undefined;
+      return job.stepRuntime?.cwd ?? snap ?? inputCwd;
+    };
+    // Priority 1: the coordinator session's own DSH `cwd`; then each root job's cwd; then the rest.
+    const rootJobs = [...jobs].filter(job => !job.parentJobRef)
+      .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId));
+    const nonRoot = jobs.filter(job => job.parentJobRef !== undefined)
+      .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId));
+    const candidates: string[] = [];
+    if (coordinatorMeta?.cwd) candidates.push(coordinatorMeta.cwd);
+    for (const job of rootJobs) { const cwd = cwdOfJob(job); if (cwd) candidates.push(cwd); }
+    for (const job of nonRoot) { const cwd = cwdOfJob(job); if (cwd) candidates.push(cwd); }
+
+    // ---- workspace resolution ----------------------------------------------------------------
+    // Resolve every candidate cwd; the FIRST resolvable workspace wins as the trace's group. Any
+    // DISTINCT source worktree folded into that chosen workspace counts toward `mergedWorktreeCount`
+    // (deduped by the NORMALIZED SOURCE cwd, so many distinct worktrees never collapse to one).
+    let workspacePath: string | undefined, workspaceLabel: string | undefined;
+    let mergedWorktreeCount = 0;
+    const foldedWorktrees = new Set<string>();
+    for (const cwd of candidates) {
+      const workspace = resolveCanonicalWorkspace(cwd);
+      if (!workspace.workspacePath) continue;
+      if (workspacePath === undefined) {
+        workspacePath = workspace.workspacePath;
+        workspaceLabel = workspace.workspaceLabel ?? workspace.workspacePath;
+      }
+      if (workspace.isWorktree && workspace.workspacePath === workspacePath) {
+        foldedWorktrees.add(normalizedWorktreeKey(cwd));
+      }
+    }
+    mergedWorktreeCount = foldedWorktrees.size;
+
+    // ---- title -------------------------------------------------------------------------------
+    // Priority: (1) the trace's Case title, (2) earliest root job's title, (3) coordinator session title.
+    let title: string | undefined;
+    const caseJob = jobs.find(job => job.caseId !== undefined);
+    if (caseJob?.caseId) {
+      try {
+        const record = projectCase(this.ledger, caseJob.originSessionId, caseJob.caseId);
+        if (record?.title) title = record.title;
+      } catch { /* ignored */ }
+    }
+    if (title === undefined) {
+      const titledRoot = rootJobs.find(job => job.title) ?? [...jobs].find(job => job.title);
+      if (titledRoot?.title) title = titledRoot.title;
+    }
+    if (title === undefined && coordinatorMeta?.title) title = coordinatorMeta.title;
+
+    // ---- session titles ----------------------------------------------------------------------
+    // The coordinator session, every peer/collaborator touched by a `cross_session_msg` edge, and every
+    // job's origin session: keep only the ones with a non-empty title.
+    const sessionsToTitle = new Set<string>();
+    if (coordinator) sessionsToTitle.add(coordinator);
+    for (const edge of projection.edges) {
+      if (edge.kind === 'cross_session_msg') {
+        if (edge.fromSessionId) sessionsToTitle.add(edge.fromSessionId);
+        if (edge.toSessionId) sessionsToTitle.add(edge.toSessionId);
+      }
+    }
+    for (const job of jobs) if (job.originSessionId) sessionsToTitle.add(job.originSessionId);
+    const sessionTitles: Record<string, string> = {};
+    for (const sessionId of sessionsToTitle) {
+      const meta = sessionId === coordinator ? coordinatorMeta : readMeta(sessionId);
+      if (meta.title) sessionTitles[sessionId] = meta.title;
+    }
+
+    // ---- per-session workspace on the profiles (so the spectrum row is not a bare id) ---------
+    // Attribute each candidate cwd to the session that owns the job it came from, FIRST write wins and
+    // empty keys are never stored. A single cwd→session pass (one `cwdOfJob` per job) replaces the
+    // previous per-candidate linear scan of every job.
+    const sessionCwd = new Map<string, string>();
+    for (const job of jobs) {
+      if (!job.originSessionId) continue;
+      const cwd = cwdOfJob(job);
+      if (cwd) sessionCwd.set(job.originSessionId, sessionCwd.get(job.originSessionId) ?? cwd);
+    }
+    if (coordinatorMeta?.cwd && coordinator) sessionCwd.set(coordinator, sessionCwd.get(coordinator) ?? coordinatorMeta.cwd);
+    const workspaceBySession = new Map<string, { workspacePath: string; workspaceLabel: string }>();
+    for (const [sessionId, cwd] of sessionCwd) {
+      if (!sessionId) continue;
+      const workspace = resolveCanonicalWorkspace(cwd);
+      if (!workspace.workspacePath) continue;
+      if (!workspaceBySession.has(sessionId)) {
+        workspaceBySession.set(sessionId, {
+          workspacePath: workspace.workspacePath,
+          workspaceLabel: workspace.workspaceLabel ?? workspace.workspacePath,
+        });
+      }
+    }
+    const sessionProfiles = projection.sessionProfiles.map(profile => {
+      const enriched: (typeof profile) & { sessionTitle?: string; workspacePath?: string; workspaceLabel?: string } = { ...profile };
+      const ws = workspaceBySession.get(profile.sessionId);
+      if (ws) { enriched.workspacePath = ws.workspacePath; enriched.workspaceLabel = ws.workspaceLabel; }
+      const sessionTitle = sessionTitles[profile.sessionId];
+      if (sessionTitle) enriched.sessionTitle = sessionTitle;
+      return enriched;
+    });
+
+    return {
+      ...projection,
+      sessionProfiles,
+      ...(title === undefined ? {} : { title }),
+      ...(workspacePath === undefined ? {} : { workspacePath }),
+      ...(workspaceLabel === undefined ? {} : { workspaceLabel }),
+      ...(mergedWorktreeCount > 0 ? { mergedWorktreeCount } : {}),
+      ...(coordinator === undefined ? {} : { coordinatorSessionId: coordinator }),
+      ...(coordinatorMeta?.title === undefined ? {} : { coordinatorSessionTitle: coordinatorMeta.title }),
+      ...(Object.keys(sessionTitles).length > 0 ? { sessionTitles } : {}),
+    };
   }
   /**
    * PR-T3: every trace the gateway currently knows about, newest activity first, as list rows.
@@ -6051,7 +6227,21 @@ export class RemoteAgentGateway {
     const ranked = [...activity.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, limit);
-    const projected = ranked.map(([traceId]) => this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? []));
+    // PR-T7 M3: activate the request-scoped cold-read budget for the whole page. Each trace's workspace
+    // enrichment reads that coordinator's DSH metadata; capping how many COLD (not yet cached) journals
+    // we decompress keeps a large list from fanning out into unbounded disk reads. Restored afterwards
+    // because these methods are synchronous — nothing interleaves.
+    const previousActive = this.telemetryColdReadBudgetActive;
+    const previousUsed = this.telemetryColdReadsUsed;
+    this.telemetryColdReadBudgetActive = true;
+    this.telemetryColdReadsUsed = 0;
+    let projected: TraceTopologyProjection[];
+    try {
+      projected = ranked.map(([traceId]) => this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? []));
+    } finally {
+      this.telemetryColdReadBudgetActive = previousActive;
+      this.telemetryColdReadsUsed = previousUsed;
+    }
     const summaries = projected.map(summarizeTraceTopology).sort(compareTraceSummaryRecency);
     return { summaries, projections: projected, total, limit };
   }
@@ -6619,6 +6809,8 @@ const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench
  */
 const TELEMETRY_TRACE_LIST_MAX = 200;
 const TELEMETRY_TRACE_LIST_DEFAULT = 50;
+/** Hard cap on COLD (not-yet-cached) DSH session-metadata reads a list/spectrum request may make. */
+const TELEMETRY_COLD_READ_BUDGET = 24;
 
 /**
  * Bucket an already-read edge list by `traceId`, preserving the store's own order inside each bucket.
