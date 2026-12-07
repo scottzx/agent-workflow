@@ -419,7 +419,10 @@ export interface SessionTimelineTurn {
   reason?: string;
   /** How many steps the turn ran. */
   steps: number;
-  /** How many `tool_use` / `tool-call` blocks the turn's assistant messages contained. */
+  /**
+   * Number of tool calls recorded in the turn (provider-specific via `@1agents/session-reader`:
+   * `tool/call` records for DSH journals; tool-call blocks for Claude/Codex hosts).
+   */
   toolCalls: number;
   /** How many `todo/write` items were listed inside the turn's window (legacy cumulative count). */
   todoUpdates: number;

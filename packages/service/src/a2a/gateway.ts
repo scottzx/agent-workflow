@@ -6491,13 +6491,14 @@ export class RemoteAgentGateway {
       ...(config?.maxBytes === undefined ? {} : { maxBytes: config.maxBytes }),
     });
     // ---- PR-T9/T10: attach the session title & workspace label so drill-down breadcrumbs are readable.
-    // The reader already folds a pure-fs worktree `cwd` onto its main workspace, so its `workspaceLabel`
-    // wins; `resolveCanonicalWorkspace` is the 1ACP-side fallback for a host whose log carries only `cwd`.
+    // Prefer 1ACP's `resolveCanonicalWorkspace(meta.cwd)` so deleted historical worktrees collapse to the
+    // exact same `workspaceLabel` as the trace list; fall back to the reader's `workspaceLabel` when `cwd`
+    // is absent.
     const meta = await this.readSessionMetadataGated(sessionId, sessionsDir, inactiveColdReadBudget());
     const title = timeline.sessionTitle ?? meta.title;
     if (title) timeline.sessionTitle = title;
-    const label = meta.workspaceLabel
-      ?? (meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined);
+    const label = (meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined)
+      ?? meta.workspaceLabel;
     if (label) timeline.workspaceLabel = label;
     return timeline;
   }

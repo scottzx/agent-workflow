@@ -338,16 +338,54 @@ test('PR-T10: an explicit sessionsDirectory RESTRICTS the search, and provider p
   assert.equal(dsh.provider, 'dsh');
 });
 
-test('PR-T10: 1ACP never injects a default sessions directory of its own', async t => {
-  const f = await fixture(t);
-  await f.writeJournal(SESSION_ID, journalText());
-  // With no `sessionsDirectory`, the reader performs its ALL-HOST search (DSH hot store, DSH cold archive,
-  // Claude, Codex, Antigravity, Grok). The fixture lives in a temp root that search cannot know about, so a
-  // miss here is the proof that 1ACP did not quietly substitute `defaultSessionsDirectory()` — the exact
-  // bug that would hide every non-DSH host.
+test('PR-T10: 1ACP never injects a default sessions directory of its own (cold archive probe)', async t => {
+  const emptyHome = await mkdtemp(join(tmpdir(), 'session-timeline-empty-home-'));
+  const archiveFixture = await fixture(t);
+  await archiveFixture.writeJournal(SESSION_ID, journalText());
+  const prevHome = process.env.DSH_HOME;
+  const prevSessionsDir = process.env.DSH_SESSIONS_DIR;
+  const prevArchiveDir = process.env.DSH_SESSIONS_ARCHIVE_DIR;
+  t.after(async () => {
+    if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome;
+    if (prevSessionsDir === undefined) delete process.env.DSH_SESSIONS_DIR; else process.env.DSH_SESSIONS_DIR = prevSessionsDir;
+    if (prevArchiveDir === undefined) delete process.env.DSH_SESSIONS_ARCHIVE_DIR; else process.env.DSH_SESSIONS_ARCHIVE_DIR = prevArchiveDir;
+    resetSessionTimelineCache();
+    await rm(emptyHome, { recursive: true, force: true });
+  });
+  // Falsifiable probe: point `DSH_HOME` at an EMPTY root (so `defaultSessionsDirectory()` contains
+  // nothing) and place the fixture in `DSH_SESSIONS_ARCHIVE_DIR` (which `@1agents/session-reader`
+  // searches ONLY when `sessionsDirectory` is omitted). If 1ACP ever quietly substitutes
+  // `defaultSessionsDirectory()`, the reader gets pinned to `$DSH_HOME/sessions`, skips the archive
+  // and every non-DSH host, and this test turns RED.
+  process.env.DSH_HOME = emptyHome;
+  delete process.env.DSH_SESSIONS_DIR;
+  process.env.DSH_SESSIONS_ARCHIVE_DIR = archiveFixture.sessionsDirectory;
+  resetSessionTimelineCache();
+
   const timeline = await buildSessionTimeline({ sessionId: SESSION_ID });
-  assert.equal(timeline.available, false);
-  assert.equal(timeline.reason, 'session_not_found');
+  assert.equal(timeline.available, true, `expected cold-archive hit without sessionsDirectory, got: ${timeline.reason}`);
+  assert.equal(timeline.provider, 'dsh');
+  assert.equal(timeline.turns.length, 4);
+});
+
+test('PR-T10: unversioned session.jsonl and unsupported v3 journals are not located (only v2/v4 supported)', async t => {
+  const unversioned = await fixture(t);
+  await unversioned.writeJournal(SESSION_ID, journalText(), 'session.jsonl');
+  const resUnversioned = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: unversioned.sessionsDirectory });
+  assert.equal(resUnversioned.available, false);
+  assert.equal(resUnversioned.reason, 'session_not_found');
+
+  const v3 = await fixture(t);
+  await v3.writeJournal(SESSION_ID, journalText(), 'session.v3.jsonl');
+  const resV3 = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: v3.sessionsDirectory });
+  assert.equal(resV3.available, false);
+  assert.equal(resV3.reason, 'session_not_found');
+
+  const v2 = await fixture(t);
+  await v2.writeJournal(SESSION_ID, journalText(), 'session.v2.jsonl');
+  const resV2 = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: v2.sessionsDirectory });
+  assert.equal(resV2.available, true, resV2.reason);
+  assert.equal(resV2.provider, 'dsh');
 });
 
 // -------------------------------------------------------------------------------------------------
