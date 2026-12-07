@@ -61,7 +61,7 @@ async function gatewayFixture(t: TestContext, storageBackend: 'json' | 'sqlite' 
   return { gateway, host, root };
 }
 
-test('cross-session send exposes reply metadata and reply-by-id routes back to the sender', async t => {
+test('cross-session send exposes only minimal reply metadata and reply-by-id routes back to the sender', async t => {
   const { gateway, host } = await gatewayFixture(t);
   const sent = await gateway.invoke('session_message_send', {
     fromSessionId: 'session-a', fromHost: 'dsh', toSessionId: 'session-b', messageId: 'root-1',
@@ -69,9 +69,8 @@ test('cross-session send exposes reply metadata and reply-by-id routes back to t
   }) as any;
   assert.match(sent.threadId, /^session-thread:[a-f0-9]{64}$/);
   assert.equal(sent.expectsReply, true);
-  assert.match(host.calls[0]!.text, /msg_id: root-1/);
-  assert.match(host.calls[0]!.text, /msg_thread_id: session-thread:[a-f0-9]{64}/);
-  assert.match(host.calls[0]!.text, /msg_expects_reply: true/);
+  assert.match(host.calls[0]!.text, /^\[跨会话留言\]\nmsg_id: root-1\n请回复。\n---\n请确认这个结论$/);
+  assert.doesNotMatch(host.calls[0]!.text, /msg_thread_id|msg_from_session_id|msg_from_host|msg_expects_reply/);
 
   const replay = await gateway.invoke('session_message_send', {
     fromSessionId: 'session-a', fromHost: 'dsh', toSessionId: 'session-b', messageId: 'root-1',
@@ -90,9 +89,8 @@ test('cross-session send exposes reply metadata and reply-by-id routes back to t
   assert.equal(replied.toSessionId, 'session-a');
   assert.equal(replied.threadId, sent.threadId);
   assert.equal(host.calls.length, 2);
-  assert.match(host.calls[1]!.text, /msg_reply_to_message_id: root-1/);
-  assert.match(host.calls[1]!.text, /msg_original_expects_reply: true/);
-  assert.match(host.calls[1]!.text, /请确认这个结论/);
+  assert.match(host.calls[1]!.text, /^\[跨会话回复\]\nmsg_id: reply-1\n无需回复。\n---\n确认无误$/);
+  assert.doesNotMatch(host.calls[1]!.text, /msg_reply_to_message_id|msg_original_|msg_thread_id|msg_from_session_id|msg_from_host/);
   const replyReplay = await gateway.invoke('session_message_reply', {
     fromSessionId: 'session-b', fromHost: 'dsh', replyToMessageId: 'root-1', messageId: 'reply-1', text: '确认无误',
   }) as any;
@@ -107,6 +105,9 @@ test('cross-session send exposes reply metadata and reply-by-id routes back to t
   assert.ok(all.items[0].firstReplyAt);
   assert.equal(all.items[0].lastReplyAt, all.items[0].firstReplyAt);
   assert.equal(all.items[0].closedAt, all.items[0].firstReplyAt);
+  assert.equal(all.items[0].lastMessageId, 'reply-1');
+  const storedReply = gateway.sessions.get({ originSessionId: 'session-a', messageId: 'reply-1' });
+  assert.equal(storedReply.notice?.form === 'notice' ? storedReply.notice.summary : undefined, '回复消息 root-1');
 });
 
 test('multi-turn threads surface the latest reverse leg in the recipient pending inbox', async t => {
@@ -323,18 +324,39 @@ test('inbox pagination reports total and hasMore across thread pages', async t =
 });
 
 test('merged queue segments keep each public message id and reply expectation', () => {
-  const metadata = formatSessionMessageMetadata({ messageId: 'm-1', threadId: 'm-1', fromSessionId: 'a', expectsReply: true });
+  const metadata = formatSessionMessageMetadata({ messageId: 'm-1', expectsReply: true });
   assert.match(metadata, /msg_id: m-1/);
-  assert.match(metadata, /msg_expects_reply: true/);
+  assert.match(metadata, /请回复。/);
+  assert.doesNotMatch(metadata, /msg_thread_id|msg_from_session_id|msg_from_host|msg_expects_reply/);
   const merged = formatMergedBatchText([
     { messageId: 'm-1', threadId: 'thread-1', fromSessionId: 'a', expectsReply: true, createdAt: '2026-12-06T00:00:00.000Z', text: 'first' },
     { messageId: 'm-2', threadId: 'thread-1', fromSessionId: 'b', replyToMessageId: 'm-1', expectsReply: false, createdAt: '2026-12-06T00:00:01.000Z', text: 'second' },
   ]);
   assert.match(merged, /msg_id: m-1/);
   assert.match(merged, /msg_id: m-2/);
-  assert.match(merged, /msg_reply_to_message_id: m-1/);
-  assert.match(merged, /msg_expects_reply: true/);
-  assert.match(merged, /msg_expects_reply: false/);
+  assert.match(merged, /请回复。/);
+  assert.match(merged, /无需回复。/);
+  assert.doesNotMatch(merged, /msg_reply_to_message_id|msg_thread_id|msg_from_session_id|msg_from_host|msg_expects_reply|时间:/);
+});
+
+test('a message id extracted from a merged batch can be replied to through the gateway', async t => {
+  const { gateway, host } = await gatewayFixture(t);
+  const threadId = `session-thread:${'a'.repeat(64)}`;
+  gateway.sessions.enqueue({ originSessionId: 'session-b', messageId: 'merge-1', fromSessionId: 'session-a', fromHost: 'dsh', text: 'first', expectsReply: true, threadId, notice: { form: 'notice', summary: 'first' } });
+  gateway.sessions.enqueue({ originSessionId: 'session-b', messageId: 'merge-2', fromSessionId: 'session-a', fromHost: 'dsh', text: 'second', expectsReply: false, threadId, notice: { form: 'notice', summary: 'second' } });
+  await gateway.sessions.reconcile();
+  assert.equal(host.calls.length, 1);
+  assert.match(host.calls[0]!.text, /msg_id: merge-1/);
+  assert.match(host.calls[0]!.text, /msg_id: merge-2/);
+  const extracted = /msg_id: (\S+)/.exec(host.calls[0]!.text)?.[1];
+  assert.equal(extracted, 'merge-1');
+  const replied = await gateway.invoke('session_message_reply', {
+    fromSessionId: 'session-b', fromHost: 'dsh', replyToMessageId: extracted!, text: 'merged reply',
+  }) as any;
+  assert.equal(replied.toSessionId, 'session-a');
+  assert.equal(host.calls.length, 2);
+  assert.match(host.calls[1]!.text, /^\[跨会话回复\]\nmsg_id: session-msg:[0-9a-f-]{36}\n无需回复。\n---\nmerged reply$/);
+  assert.doesNotMatch(host.calls[1]!.text, /msg_reply_to_message_id/);
 });
 
 test('approval MCP injects identity for send/reply/inbox and rejects caller-supplied destinations on reply', async t => {

@@ -99,18 +99,17 @@ acp-service a2a invoke session_message_send <<'JSON'
 JSON
 ```
 
-`expectsReply` 默认 `false`，表示发送方是否希望接收方回复。它会随消息明确提示接收方“需要回复 / 无需回复”，并用于收件箱统计；它不是投递状态，也不改变 `pending/accepted/unknown` 等状态语义。消息正文包含可解析的公开元数据：
+`expectsReply` 默认 `false`，表示发送方是否希望接收方回复。它会随消息明确提示接收方“请回复。 / 无需回复。”，并用于收件箱统计；它不是投递状态，也不改变 `pending/accepted/unknown` 等状态语义。消息正文包含可解析的公开元数据：
 
 ```text
 [跨会话留言]
 msg_id: question-001
-msg_thread_id: session-thread:<稳定哈希>
-msg_from_session_id: session-a
-msg_from_host: dsh-local
-msg_expects_reply: true
+请回复。
 ---
 请确认这个结论。
 ```
+
+正文只暴露回复所必需的 `msg_id` 和一句回复要求；`replyToMessageId`、`threadId`、发件人/宿主、时间、correlation、preview 等仍完整保存在后台 delivery 与收件箱记录中，不重复展开给接收方。
 
 `threadId` 是由发送方、接收方、宿主和 `messageId` 派生的稳定哈希，用于避免自定义消息 ID 在不同 origin 重名时串线程统计；同一发送重试会得到相同 `threadId`。
 
@@ -133,7 +132,7 @@ JSON
 
 `session_message_reply` 的 `expectsReply` 默认 `false`；如果这是一条需要对方继续回答的回问，显式传 `true`，接收方才会在 `pendingOnly` 收件箱中看到它。
 
-网关在落盘前校验当前会话确实是原消息接收方、原消息已被宿主接受，并自动解析原发件人和宿主。目标不存在、不是接收方、消息尚未 accepted 或 ID 存在多义时 fail closed，不产生脏记录。回复继承原消息的 `threadId`；回复正文带有原消息时间、摘要/节选和回复要求，便于留痕和审计。旧消息若没有公开 `msg_id` 或无法唯一解析发件人宿主，不能使用新回复工具。
+网关在落盘前校验当前会话确实是原消息接收方、原消息已被宿主接受，并自动解析原发件人和宿主。目标不存在、不是接收方、消息尚未 accepted 或 ID 存在多义时 fail closed，不产生脏记录。回复继承原消息的 `threadId`；正文只保留 `msg_id` 和回复要求，`replyToMessageId`、原消息时间、摘要/节选等上下文留在后台供收件箱与审计使用。接收方可用 `session_message_inbox` 的 `lastMessageId` 将回复正文的 `msg_id` 对回原线程，并用 `replyState/replyCount` 确认关联；未显式传 `summary` 时，单条通知摘要仍保留 `回复消息 <replyToMessageId>` 作为人工线索，合并批次仅保留首条摘要，关联仍以 `session_message_inbox` 为准。旧消息若没有公开 `msg_id` 或无法唯一解析发件人宿主，不能使用新回复工具。
 
 `session_message_inbox` 按当前会话查询发出或收到的线程：
 

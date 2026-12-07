@@ -27,33 +27,31 @@ export interface MergeBatchEntry {
   createdAt: string;
   text: string;
 }
-/** Stable, human-readable metadata that lets a recipient reply by the public message id. */
-export function formatSessionMessageMetadata(message: Pick<MergeBatchEntry, 'messageId' | 'fromSessionId' | 'fromHost' | 'expectsReply' | 'replyToMessageId' | 'threadId'>): string {
-  const lines = [`msg_id: ${message.messageId}`, `msg_thread_id: ${message.threadId ?? message.messageId}`];
-  if (message.fromSessionId) lines.push(`msg_from_session_id: ${message.fromSessionId}`);
-  if (message.fromHost) lines.push(`msg_from_host: ${message.fromHost}`);
-  if (message.replyToMessageId) lines.push(`msg_reply_to_message_id: ${message.replyToMessageId}`);
-  if (message.expectsReply !== undefined) lines.push(`msg_expects_reply: ${message.expectsReply}`);
+/** Minimal recipient-facing metadata: only the public id and a plain reply instruction. */
+export function formatSessionMessageMetadata(message: Pick<MergeBatchEntry, 'messageId' | 'expectsReply'>): string {
+  const lines = [`msg_id: ${message.messageId}`];
+  if (message.expectsReply !== undefined) lines.push(message.expectsReply ? '请回复。' : '无需回复。');
   return lines.join('\n');
 }
-/** Bounded single-line body preview for inbox rows and reply context; full admitted bodies stay dropped. */
+/** Bounded single-line body preview for inbox rows; full admitted bodies stay dropped. */
 export function messagePreview(text: string): string {
   return Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, 240).join('');
 }
 /**
  * Frame a queue batch as numbered Chinese segments. The real UTF-8 size of this output is the only
- * merge budget check: attribution fields (`msg_from_session_id`, message IDs) can be hundreds of
+ * merge budget check: attribution fields (`来自: <sessionId>`, message IDs) can be hundreds of
  * bytes each, so an estimate would let an over-limit body through.
  */
 export function formatMergedBatchText(batch: readonly MergeBatchEntry[]): string {
   const segments = batch.map((entry, index) => {
     const source = entry.fromSessionId
-      ? `msg_from_session_id: ${entry.fromSessionId}${entry.notice ? `（系统通知: ${entry.messageId}）` : ''}`
+      ? `来自: ${entry.fromSessionId}`
       : entry.notice ? `系统通知: ${entry.messageId}` : `系统消息: ${entry.messageId}`;
+    // Reply entries still need their own msg_id even when no reply expectation is set.
     const metadata = entry.fromSessionId || entry.expectsReply !== undefined || entry.replyToMessageId
-      ? formatSessionMessageMetadata(entry).split('\n').filter(line => !line.startsWith('msg_from_session_id:')).join('\n')
+      ? formatSessionMessageMetadata(entry)
       : '';
-    return [`[第 ${index + 1}/${batch.length} 条]`, `来源: ${source}`, ...(metadata ? [metadata] : []), `时间: ${entry.createdAt}`, '', entry.text].join('\n');
+    return [`[第 ${index + 1}/${batch.length} 条]`, source, ...(metadata ? [metadata] : []), '', entry.text].join('\n');
   });
   return [
     `[队列合并 · 共 ${batch.length} 条消息]`,
@@ -294,11 +292,7 @@ export interface ResolvedSessionMessageReply {
   threadId: string;
   toHost: string;
   toSessionId: string;
-  parentCreatedAt: string;
-  parentExpectsReply: boolean;
   parentCorrelation?: MessageCorrelation;
-  parentPreview?: string;
-  parentSummary?: string;
 }
 
 /**
@@ -774,17 +768,12 @@ export class SessionDelivery {
     if (!toHost) throw new Error('Cannot resolve a unique sender host for reply target message');
     const target = this.resolveTarget({ host: toHost, sessionId: parent.fromSessionId });
     const threadId = parent.threadId ?? parent.messageId;
-    const threadRoot = records.find(record => !record.replyToMessageId && (record.threadId ?? record.messageId) === threadId);
     return {
       parentMessageId: parent.messageId,
       threadId,
       toHost: target.host,
       toSessionId: target.sessionId,
-      parentCreatedAt: parent.createdAt,
-      parentExpectsReply: threadRoot?.expectsReply ?? parent.expectsReply ?? false,
       ...(parent.correlation ? { parentCorrelation: parent.correlation } : {}),
-      ...(parent.preview ? { parentPreview: parent.preview } : {}),
-      ...(noticeSummary(parent.notice) ? { parentSummary: noticeSummary(parent.notice) } : {}),
     };
   }
   /** Thread view derived from accepted reply deliveries, so failed admissions never count as replies. */
