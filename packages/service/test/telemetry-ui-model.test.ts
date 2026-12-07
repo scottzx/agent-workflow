@@ -1318,3 +1318,55 @@ test('PR-T16: gateFilter isolates ungated / attention / orphan branches while pr
     assert.deepEqual(orphan.rows.flatMap(r => r.forks.map(f => f.jobId)), ['fail-1']);
     assert.equal(orphan.gateSummary?.orphans, 1);
 });
+
+test('PR-T18: ids and branch titles stay inside a phone-width budget instead of widening the row', () => {
+    // A sessionId / traceId is the widest unbreakable string on the page, so `shortTraceId` must bound
+    // it. CR R1 (S4): the ACTUAL contract is UTF-16 based — it drops the `trace-` prefix, keeps up to
+    // 10 units as-is and otherwise slices to 8 units plus `…`. It is not code-point aware, so an id
+    // whose 8th unit lands inside a surrogate pair is cut there. That is acceptable because ids are
+    // hex/UUID strings (ASCII); the mobile rule is what guarantees no overflow (`overflow-wrap:
+    // anywhere`), not this helper. The assertion below pins the real behaviour rather than a claim.
+    for (const raw of [
+        'trace-0123456789abcdef0123456789abcdef',
+        'session-9f8e7d6c-5b4a-3210-fedc-ba9876543210',
+        '短会话-一二三四五六七八九十',
+    ]) {
+        const short = shortTraceId(raw);
+        assert.ok(short.length <= 9, `${raw} → ${short} must fit 9 UTF-16 units`);
+        assert.ok(!short.includes('trace-'), 'the prefix is dropped, not counted against the budget');
+        assert.equal(short.length, 9, `${raw} is long enough to be truncated`);
+        assert.ok(short.endsWith('…'), 'a truncated id is marked with an ellipsis');
+    }
+    // A short id is returned verbatim: the helper never truncates something that already fits, and
+    // exactly 10 units is still "fits".
+    assert.equal(shortTraceId('abc'), 'abc');
+    assert.equal(shortTraceId('trace-abcdefghij'), 'abcdefghij');
+    assert.equal(shortTraceId('trace-abcdefghijk'), 'abcdefgh…');
+    // Documented limitation of the UTF-16 slice: an emoji spanning the cut leaves a lone surrogate.
+    // Pinned here so a future switch to `Array.from` is a visible, deliberate change.
+    assert.equal(shortTraceId('a😀😀😀😀😀'), 'a😀😀😀\ud83d…');
+    // Every id the gateway actually emits is ASCII, where UTF-16 units and code points coincide.
+    assert.equal(shortTraceId('session-9f8e7d6c-5b4a-3210'), 'session-…');
+
+    // Branch capsules clip at 44 / 32 characters; the clip is code-point based so it cannot split an
+    // emoji into two broken halves on a narrow screen.
+    const long = '很长的分支标题'.repeat(12);
+    assert.equal(Array.from(clipText(long, 44)).length, 44);
+    assert.ok(clipText(long, 44).endsWith('…'));
+    assert.equal(clipText(long, 44), clipText(long, 44), 'clipping is deterministic');
+    const emoji = '😀'.repeat(60);
+    const clipped = clipText(emoji, 10);
+    assert.equal(Array.from(clipped).length, 10);
+    assert.equal(Array.from(clipped).slice(0, 9).join(''), '😀'.repeat(9), 'no surrogate pair is cut in half');
+    // Text that already fits is untouched, so a short branch title keeps its exact wording.
+    assert.equal(clipText('修登录', 44), '修登录');
+
+    // The detail heading prefers the human title, falls back to the coordinator session, then the raw
+    // id: a heading is the object's identity, and the mobile rule wraps it (`overflow-wrap: anywhere`)
+    // rather than abbreviating it. The compact back bar and the list rows use `traceShortTitle`.
+    assert.equal(traceDisplayTitle({ traceId: 'trace-x', title: '修复登录' }), '修复登录');
+    assert.equal(traceDisplayTitle({ traceId: 'trace-x', coordinatorSessionTitle: '总管会话' }), '总管会话');
+    assert.equal(traceDisplayTitle({ traceId: 'trace-0123456789' }), 'trace-0123456789');
+    assert.equal(traceShortTitle({ traceId: 'trace-x', title: '', coordinatorSessionTitle: '总管会话' }), '总管会话');
+    assert.equal(traceShortTitle({ traceId: 'trace-0123456789abcdef' }), '01234567…');
+});
