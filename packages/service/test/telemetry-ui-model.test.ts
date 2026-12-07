@@ -816,7 +816,7 @@ test('PR-T5 M1: un-anchored dispatches are surfaced, never dropped, and keep the
     // The summary label no longer claims "local exploration": a turn with no anchored dispatch is
     // described as exactly that (M1 wording).
     const localOnly = view.summary.find(row => row.key === 'localOnly')!;
-    assert.equal(localOnly.label, '未锚定派发轮次');
+    assert.equal(localOnly.label, '未匹配派发轮次');
     assert.equal(localOnly.label.includes('本地探索'), false);
 
     // Without un-anchored jobs an empty session is still honestly empty.
