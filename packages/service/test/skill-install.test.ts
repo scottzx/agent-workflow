@@ -7,13 +7,14 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import {
-  ACP_SKILL_AGENTS,
+  ACP_DSH_A2A_MARKER,
   ACP_PROFILE_DIR,
+  ACP_SKILL_AGENTS,
   ACP_SKILL_MARKER,
   ACP_SKILL_NAME,
   acpSkillStatus,
@@ -22,8 +23,10 @@ import {
   describeAcpSkillState,
   discoverAcpProfileHomes,
   installAcpSkill,
+  skillTreeDigest,
   uninstallAcpSkill,
 } from '../src/skill-install.js';
+import { exemplarCaptureSchema } from '../src/execution/exemplar.js';
 import { validateSkillFrontmatter } from '../src/roles/worktree-projection.js';
 import { runSkillCli } from '../bin/skill.js';
 
@@ -65,6 +68,10 @@ test('the bundled acp-service skill declares valid frontmatter', async () => {
   }
   assert.ok(text.includes('>=22.15.0'), 'the documented minimum Node version must match package.json');
   assert.ok(text.includes('references/workbench-and-dispatch.md'), 'SKILL.md must link the new reference');
+  // M1: no shorthand or not-yet-merged route may be presented as an existing capability.
+  assert.doesNotMatch(text, /`GET \/handoff`/, 'the handoff route must be written in full');
+  assert.ok(text.includes('GET /workbench/telemetry/sessions/<sessionId>/handoff'));
+  assert.match(text, /distill-evidence[^。]*PR-D1/, 'the distill route is marked as a later PR-D1 route');
 });
 
 test('references/workbench-and-dispatch.md exists and carries no host paths or credentials', async () => {
@@ -72,6 +79,9 @@ test('references/workbench-and-dispatch.md exists and carries no host paths or c
   assert.ok(text.includes('/workbench/ui/'));
   assert.ok(text.includes('/workbench/telemetry/sessions'));
   assert.ok(text.includes('distill-evidence'));
+  assert.match(text, /现网 5 条只读路由/, 'the five routes already on origin/main are named as current');
+  assert.match(text, /PR-D1/, 'the distill-evidence route is marked as a later PR-D1 route');
+  assert.doesNotMatch(text, /`GET \/distill-evidence`/, 'no shorthand distill route');
   assert.ok(text.includes('a2a_session_handoff'));
   assert.doesNotMatch(text, /\/Users\/[A-Za-z0-9._-]+/, 'no local user paths');
   assert.doesNotMatch(text, /\/(?:home|root)\/[A-Za-z0-9._-]+\/(?:\.ssh|\.aws|\.config)/, 'no host-specific home paths');
@@ -356,4 +366,190 @@ test('the skill subcommand is wired ahead of the legacy --skill flag', async () 
   assert.ok(subcommand > 0, 'acp-service.ts must route `skill` to runSkillCli');
   assert.ok(legacy > subcommand, '`acp-service --skill ...` must keep its skillflag path, evaluated after the subcommand');
   assert.match(bin, /skill status\|install\|uninstall/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 8. CR Round 1 regressions (M2 / M3 / M4 / S1-S3 / S5).
+// ---------------------------------------------------------------------------------------------
+const TAMPERED_SKILL = '---\nname: acp-service\ndescription: stale copy\n---\n# stale\n';
+
+/** Staging and backup entries a replace may leave behind; a clean run leaves none. */
+async function swapLeftovers(skillsDir: string): Promise<string[]> {
+  const names = await readdir(skillsDir);
+  return names.filter(name => name.startsWith('.acp-service-staging-') || name.startsWith('.acp-service-skill-backup-'));
+}
+
+test('M2: replacing an entry backs it up, swaps, and rolls back instead of rm-then-rename', async t => {
+  const { home } = await fakeHome(t);
+  const skillsDir = join(home, '.claude/skills');
+  const entry = join(skillsDir, ACP_SKILL_NAME);
+  await installAcpSkill({ home, mode: 'copy', agents: ['claude'], includeAcpProfiles: false });
+  assert.ok(existsSync(join(entry, 'SKILL.md')));
+  assert.deepEqual(await swapLeftovers(skillsDir), [], 'a first install into an empty slot leaves no staging or backup');
+
+  // Make the next install a real replace, with a file only the old copy has.
+  await writeFile(join(entry, 'SKILL.md'), TAMPERED_SKILL);
+  await writeFile(join(entry, 'only-in-old-copy.txt'), 'keep me\n');
+
+  // Fail the swap itself: the hook removes the staged entry, so `rename(staging, entryPath)` throws
+  // ENOENT at exactly the window between the backup rename and the swap rename.
+  let stagedSeen: string[] = [];
+  await assert.rejects(
+    installAcpSkill({
+      home,
+      mode: 'copy',
+      agents: ['claude'],
+      includeAcpProfiles: false,
+      testHooks: {
+        beforeSwap: async () => {
+          stagedSeen = (await readdir(skillsDir)).filter(name => name.startsWith('.acp-service-staging-'));
+          for (const name of stagedSeen) await rm(join(skillsDir, name), { recursive: true, force: true });
+        },
+      },
+    }),
+    (error: NodeJS.ErrnoException) => error.code === 'ENOENT',
+  );
+  assert.equal(stagedSeen.length, 1, 'the swap runs with a fully staged entry present');
+  // The previous entry comes back byte for byte: nothing was deleted before the replacement existed.
+  assert.equal(await readFile(join(entry, 'SKILL.md'), 'utf8'), TAMPERED_SKILL);
+  assert.equal(await readFile(join(entry, 'only-in-old-copy.txt'), 'utf8'), 'keep me\n');
+  assert.deepEqual(await swapLeftovers(skillsDir), [], 'the failed swap cleans both staging and backup');
+
+  // A successful replace is a full swap (no merge) and still leaves nothing behind.
+  const repaired = await installAcpSkill({ home, mode: 'copy', agents: ['claude'], includeAcpProfiles: false });
+  assert.deepEqual(repaired.map(result => result.action), ['copied']);
+  assert.equal(existsSync(join(entry, 'only-in-old-copy.txt')), false, 'the replaced entry is not merged with the old one');
+  assert.deepEqual(await swapLeftovers(skillsDir), []);
+  const current = (await acpSkillStatus({ home, agents: ['claude'], includeAcpProfiles: false }))[0]!;
+  assert.equal(current.state.kind === 'copied' && current.state.current, true);
+});
+
+test('M3: a copy written by the same package dsh-a2a installer is ours, not foreign', async t => {
+  const { home } = await fakeHome(t);
+  const skillsDir = join(home, '.dsh/skills');
+  const entry = join(skillsDir, ACP_SKILL_NAME);
+  await cp(SKILL_SOURCE, entry, { recursive: true });
+  await writeFile(
+    join(entry, ACP_DSH_A2A_MARKER),
+    `${JSON.stringify({ package: '@1agents/acp-service/dsh-a2a', version: '1.1.1' }, null, 2)}\n`,
+  );
+
+  // Same bytes, different marker file: still `current`, and the marker does not move the digest.
+  const status = (await acpSkillStatus({ home, agents: ['dsh'], includeAcpProfiles: false }))[0]!;
+  assert.equal(status.state.kind, 'copied', JSON.stringify(status.state));
+  assert.equal(status.state.kind === 'copied' && status.state.managedBy, 'dsh-a2a');
+  assert.equal(status.state.kind === 'copied' && status.state.current, true);
+  assert.equal(status.state.kind === 'copied' && status.state.digest, skillTreeDigest(SKILL_SOURCE));
+  assert.equal(skillTreeDigest(entry), skillTreeDigest(SKILL_SOURCE), 'skillTreeDigest ignores both markers');
+  assert.match(status.summary, /由同包 dsh-a2a 写入/);
+
+  const unchanged = await installAcpSkill({ home, mode: 'copy', agents: ['dsh'], includeAcpProfiles: false });
+  assert.deepEqual(unchanged.map(result => result.action), ['unchanged'], 'no churn just to rewrite the marker');
+
+  // An older dsh-a2a copy is upgraded in place without --force, and becomes ours.
+  await writeFile(join(entry, 'SKILL.md'), TAMPERED_SKILL);
+  const stale = (await acpSkillStatus({ home, agents: ['dsh'], includeAcpProfiles: false }))[0]!;
+  assert.equal(stale.state.kind === 'copied' && stale.state.current, false);
+  assert.equal(stale.state.kind === 'copied' && stale.state.managedBy, 'dsh-a2a');
+  const upgraded = await installAcpSkill({ home, mode: 'copy', agents: ['dsh'], includeAcpProfiles: false });
+  assert.deepEqual(upgraded.map(result => result.action), ['copied']);
+  assert.ok(existsSync(join(entry, ACP_SKILL_MARKER)), 'the upgrade records our own marker');
+  assert.equal(existsSync(join(entry, ACP_DSH_A2A_MARKER)), false, 'the sibling marker does not survive a rewrite');
+  const after = (await acpSkillStatus({ home, agents: ['dsh'], includeAcpProfiles: false }))[0]!;
+  assert.equal(after.state.kind === 'copied' && after.state.current, true);
+
+  // And a dsh-a2a copy can be uninstalled without --force.
+  const other = join(home, '.grok/skills/acp-service');
+  await mkdir(join(home, '.grok/skills'), { recursive: true });
+  await cp(SKILL_SOURCE, other, { recursive: true });
+  await writeFile(join(other, ACP_DSH_A2A_MARKER), `${JSON.stringify({ package: '@1agents/acp-service/dsh-a2a' })}\n`);
+  const removed = await uninstallAcpSkill({ home, agents: ['grok'], includeAcpProfiles: false });
+  assert.deepEqual(removed.map(result => result.action), ['removed']);
+  assert.equal(existsSync(other), false);
+});
+
+test('M4: the documented exemplar_capture shapes satisfy the real schema', async () => {
+  const reference = await readFile(join(SKILL_SOURCE, 'references/workbench-and-dispatch.md'), 'utf8');
+  type CaptureShape = { originSessionId?: string; source: { kind: string; jobId?: string; sessionId?: string } };
+  const documented = [...reference.matchAll(/```json\n([\s\S]*?)```/g)]
+    .map(match => JSON.parse(match[1]!) as CaptureShape | Record<string, unknown>)
+    .filter((block): block is CaptureShape => typeof block === 'object' && block !== null && 'source' in block);
+  assert.equal(documented.length, 2, 'the reference must show exactly the two capture shapes');
+  assert.deepEqual(documented.map(block => block.source.kind).sort(), ['dsh_session', 'job']);
+
+  for (const block of documented) {
+    const parsed = exemplarCaptureSchema.safeParse(block);
+    assert.equal(
+      parsed.success,
+      true,
+      `documented ${block.source.kind} shape must parse: ${parsed.success ? '' : JSON.stringify(parsed.error.issues)}`,
+    );
+  }
+  const job = documented.find(block => block.source.kind === 'job')!;
+  assert.equal(job.originSessionId, 'actual-parent-session-id', 'job shape keeps originSessionId at the top level');
+
+  // The old, wrong shape must stay rejected: originSessionId inside the strict `source` object.
+  const nested = exemplarCaptureSchema.safeParse({
+    originSessionId: 'actual-parent-session-id',
+    source: { kind: 'job', jobId: 'worker-job-id', originSessionId: 'actual-parent-session-id' },
+    annotation: { whyWorthDistilling: 'x' },
+  });
+  assert.equal(nested.success, false, 'originSessionId inside source must be rejected');
+  const missingOrigin = exemplarCaptureSchema.safeParse({
+    source: { kind: 'job', jobId: 'worker-job-id' },
+    annotation: { whyWorthDistilling: 'x' },
+  });
+  assert.equal(missingOrigin.success, false, 'a job capture without a top-level originSessionId must be rejected');
+});
+
+test('S1/S2/S3/S5: uninstall rejects --mode, marker-first inspection, blocked exits 1', async t => {
+  const { home } = await fakeHome(t);
+  // S3: `uninstall` has no mode to choose.
+  await assert.rejects(runSkillCli(['uninstall', '--home', home, '--mode', 'copy'], capture()), /uninstall 不接受 --mode/);
+
+  // S5: the marker is read before SKILL.md, so a copy with a deleted guide is still ours.
+  const entry = join(home, '.codex/skills/acp-service');
+  await installAcpSkill({ home, mode: 'copy', agents: ['codex'], includeAcpProfiles: false });
+  await rm(join(entry, 'SKILL.md'));
+  const broken = (await acpSkillStatus({ home, agents: ['codex'], includeAcpProfiles: false }))[0]!;
+  assert.equal(broken.state.kind, 'copied', 'a marker without SKILL.md is our copy, not foreign');
+  assert.equal(broken.state.kind === 'copied' && broken.state.current, false);
+  const repaired = await installAcpSkill({ home, mode: 'copy', agents: ['codex'], includeAcpProfiles: false });
+  assert.deepEqual(repaired.map(result => result.action), ['copied'], 'no --force needed to repair');
+  assert.ok(existsSync(join(entry, 'SKILL.md')));
+  await rm(join(entry, 'SKILL.md'));
+  const removedBroken = await uninstallAcpSkill({ home, agents: ['codex'], includeAcpProfiles: false });
+  assert.deepEqual(removedBroken.map(result => result.action), ['removed'], 'no --force needed to remove');
+
+  // S2: a report ending in refusals still prints everything, but must not look like success.
+  const foreign = join(home, '.gemini/skills/acp-service');
+  await mkdir(foreign, { recursive: true });
+  await writeFile(join(foreign, 'SKILL.md'), '---\nname: acp-service\ndescription: not ours\n---\n');
+  const savedExitCode = process.exitCode;
+  try {
+    process.exitCode = undefined;
+    const human = capture();
+    await runSkillCli(['install', '--home', home, '--agent', 'gemini', '--no-profiles'], human);
+    const text = human.lines.join('\n');
+    assert.match(text, /gemini\s+blocked/);
+    assert.match(text, /退出码 1/);
+    assert.equal(process.exitCode, 1);
+
+    process.exitCode = undefined;
+    const json = capture();
+    await runSkillCli(['install', '--home', home, '--agent', 'gemini', '--no-profiles', '--json'], json);
+    const payload = JSON.parse(json.lines.join('\n')) as { blocked: number; exitCode: number; results: Array<{ action: string }> };
+    assert.equal(payload.blocked, 1);
+    assert.equal(payload.exitCode, 1);
+    assert.deepEqual(payload.results.map(result => result.action), ['blocked']);
+    assert.equal(process.exitCode, 1);
+
+    // A dry-run plan changes nothing, so it stays a success.
+    process.exitCode = undefined;
+    await runSkillCli(['install', '--home', home, '--agent', 'gemini', '--no-profiles', '--dry-run'], capture());
+    assert.equal(process.exitCode, undefined);
+  } finally {
+    process.exitCode = savedExitCode;
+  }
+  assert.equal(await readFile(join(foreign, 'SKILL.md'), 'utf8'), '---\nname: acp-service\ndescription: not ours\n---\n');
 });

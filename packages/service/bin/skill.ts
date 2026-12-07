@@ -7,6 +7,11 @@
  * missing flag value throws one clear Error. `bin/acp-service.ts` turns that into a single stderr
  * line and exit code 1, and a test can simply `assert.rejects`. `--dry-run` is the only way to see
  * the plan without touching the filesystem.
+ *
+ * A run that only *refused* something is not an error, but it must not look like success either:
+ * after printing the full report, `install`/`uninstall` set `process.exitCode = 1` when any target
+ * came back `blocked` (except under `--dry-run`), so `acp-service skill install && …` does not
+ * continue on top of an untouched foreign directory.
  */
 import {
   ACP_SKILL_AGENTS,
@@ -44,6 +49,11 @@ const HELP = `用法: acp-service skill <status|install|uninstall> [选项]
   --no-profiles             跳过 ~/.1agents/acp-profiles/* 自动发现
   --json                    以 JSON 输出结果
   -h, --help                显示本帮助
+
+退出码:
+  0  全部成功（含 unchanged / skipped / absent），或 --dry-run 的计划
+  1  参数错误；或 install / uninstall 有目标被拒绝（blocked）且未加 --dry-run
+     （报告仍完整输出，脚本据此判断「没装成」而不是成功）
 
 示例:
   acp-service skill status
@@ -109,6 +119,7 @@ function parseFlags(command: ParsedFlags['command'], args: string[]): ParsedFlag
         flags.home = value;
       } else {
         if (command === 'status') throw new SkillCliError('status 是只读命令，不接受 --mode');
+        if (command === 'uninstall') throw new SkillCliError('uninstall 不接受 --mode（只删除条目，不写入新内容）');
         if (value !== 'link' && value !== 'copy') {
           throw new SkillCliError(`无效的 --mode "${value}"；可用值：link, copy`);
         }
@@ -136,6 +147,18 @@ function line(label: string, entryPath: string, action: string, note: string): s
 
 function label(agent: AcpSkillAgent, profile?: string): string {
   return profile ? `${agent} (${profile})` : agent;
+}
+
+/**
+ * Count the refusals in a report and fail the shell for them. `--dry-run` plans change nothing, so
+ * they stay exit code 0; anything else with a `blocked` target is "did not install/remove", which a
+ * `skill install && …` chain must not read as success.
+ */
+function settleExitCode(results: ReadonlyArray<{ action: string }>, dryRun: boolean): { blocked: number; exitCode: number } {
+  const blocked = results.filter(result => result.action === 'blocked').length;
+  const exitCode = blocked > 0 && !dryRun ? 1 : 0;
+  if (exitCode !== 0) process.exitCode = exitCode;
+  return { blocked, exitCode };
 }
 
 export async function runSkillCli(args: string[], io: SkillCliIo = console): Promise<void> {
@@ -180,8 +203,9 @@ export async function runSkillCli(args: string[], io: SkillCliIo = console): Pro
   if (command === 'install') {
     const mode: AcpSkillInstallMode = flags.mode ?? 'link';
     const results = await installAcpSkill({ ...targetOptions(flags), mode, force: flags.force, dryRun: flags.dryRun });
+    const { blocked, exitCode } = settleExitCode(results, flags.dryRun);
     if (flags.json) {
-      io.log(JSON.stringify({ command, source, mode, dryRun: flags.dryRun, results }, null, 2));
+      io.log(JSON.stringify({ command, source, mode, dryRun: flags.dryRun, blocked, exitCode, results }, null, 2));
     } else {
       io.log(`内置技能源: ${source}（mode=${mode}${flags.dryRun ? '，dry-run' : ''}）`);
       if (results.length === 0) {
@@ -190,17 +214,18 @@ export async function runSkillCli(args: string[], io: SkillCliIo = console): Pro
       for (const result of results) {
         io.log(line(label(result.agent, result.profile), result.entryPath, result.action, result.note));
       }
-      const blocked = results.filter(result => result.action === 'blocked');
-      if (blocked.length > 0) {
-        io.log(`\n${blocked.length} 个目标被拒绝覆盖（原内容未改动）：确认无用后加 --force。`);
+      if (blocked > 0) {
+        io.log(`\n${blocked} 个目标被拒绝覆盖（原内容未改动）：确认无用后加 --force。`);
+        if (exitCode !== 0) io.log('退出码 1：有目标未能安装（不是成功）。');
       }
     }
     return;
   }
 
   const results = await uninstallAcpSkill({ ...targetOptions(flags), force: flags.force, dryRun: flags.dryRun });
+  const { blocked, exitCode } = settleExitCode(results, flags.dryRun);
   if (flags.json) {
-    io.log(JSON.stringify({ command, source, dryRun: flags.dryRun, results }, null, 2));
+    io.log(JSON.stringify({ command, source, dryRun: flags.dryRun, blocked, exitCode, results }, null, 2));
   } else {
     io.log(`内置技能源: ${source}（uninstall${flags.dryRun ? '，dry-run' : ''}）`);
     if (results.length === 0) {
@@ -209,9 +234,9 @@ export async function runSkillCli(args: string[], io: SkillCliIo = console): Pro
     for (const result of results) {
       io.log(line(label(result.agent, result.profile), result.entryPath, result.action, result.note));
     }
-    const blocked = results.filter(result => result.action === 'blocked');
-    if (blocked.length > 0) {
-      io.log(`\n${blocked.length} 个目标未删除（不是本安装器创建的条目）：确认无用后加 --force。`);
+    if (blocked > 0) {
+      io.log(`\n${blocked} 个目标未删除（不是本安装器创建的条目）：确认无用后加 --force。`);
+      if (exitCode !== 0) io.log('退出码 1：有目标未能删除（不是成功）。');
     }
   }
 }

@@ -46,6 +46,8 @@
 
 页面用的就是这些接口。它们都以 Bearer token 或同源登录页鉴权，且**只读**：不写账本、不追加遥测、不 flush、不改存储健康状态。
 
+**现网 5 条只读路由（`origin/main` 已提供）**：
+
 | 方法 | 路径 | 参数 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/workbench/telemetry/traces` | `limit` 1–200（可选） | 近期任务链摘要 |
@@ -53,7 +55,12 @@
 | GET | `/workbench/telemetry/sessions` | `limit`（可选） | 近期会话列表 |
 | GET | `/workbench/telemetry/sessions/:sessionId/timeline` | — | 会话轮次时间线 |
 | GET | `/workbench/telemetry/sessions/:sessionId/handoff` | `recentTurns` 1–10、`recentJobs` 0–20、`includeWorkspace` `0\|1\|true\|false`、`format` `json\|markdown` | 中途接力交接单，见第 3 节 |
-| GET | `/workbench/telemetry/sessions/:sessionId/distill-evidence` | `format` `json\|markdown`、`includeTrajectory` `0\|1\|true\|false`、`trajectoryView` `brief\|full` | 双源蒸馏证据，见第 4 节 |
+
+**规划路由（需随 PR-D1 底座合入后才生效，当前 `origin/main` 上请求会 404，不要在现网依赖）**：
+
+| 方法 | 路径 | 参数 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/workbench/telemetry/sessions/:sessionId/distill-evidence` | `format` `json\|markdown`、`includeTrajectory` `0\|1\|true\|false`、`trajectoryView` `brief\|full` | 双源蒸馏证据聚合视图，见第 4 节「入口二」 |
 
 统一约定：
 
@@ -143,9 +150,9 @@
 
 ### 通知与查询的严格参数
 
-- `a2a_notice_ack` **只接受** `{ originSessionId, noticeId }`。省略 `kind` 时先按 `remote_agent_ack` 匹配，未命中再按 `execution_ack`；不要自己拼 `kind` 之外的别名。
-- `a2a_task_get` 必须带 `originSessionId`，再给 `jobId`，或 `remote` + `taskId`。
-- 这些 schema 都是 **strict**：多传一个键（`sessionId`、`job`、`notice` 之类的别名）会直接报错，而不是被忽略。
+- `a2a_notice_ack` 的参数是 `{ noticeId, originSessionId?, kind? }`：`noticeId` 必填；`kind` 只能是 `"remote"` 或 `"execution"`（省略时先按 `remote_agent_ack` 匹配，未命中再按 `execution_ack`）。`jobId`、`taskId`、`remote` 这些键**不属于**该 schema，传了直接报错。
+- `a2a_task_get` 的 `originSessionId` **可选**：省略时走 `resolveOrigin()`（即网关配置的默认 origin），显式传入最稳妥——一个进程服务多个主会话时，默认值未必就是你以为的那条会话。任务定位再给 `jobId`，或 `remote` + `taskId`（二选一，同时给会报错）。
+- 这些 schema 都是 **strict**：多传一个键（`sessionId`、`job`、`notice` 之类的别名，或 `jobId` 与 `remote`/`taskId` 混用）会直接报错，而不是被忽略。
 
 ### 教练审批边界
 
@@ -192,21 +199,40 @@
 
 ### 入口一：`exemplar_capture` 冻结只读标杆包
 
-```
-exemplar_capture {
-  source: { kind: "job", originSessionId, jobId } | { kind: "dsh_session", sessionId },
-  annotation: { whyWorthDistilling, humanRedlines? },
-  businessLine?, targetRoleId?, exemplarId?,
-  artifactPaths?, requireTrajectory?
+参数是 **strict** 对象，多传一个键直接报错。两种调用形状必须先分清——`originSessionId` 属于**顶层**，不属于 `source`：
+
+**从网关 job 冻结**（`originSessionId` 必填，`source` 只放 `kind` + `jobId`）：
+
+```json
+{
+  "originSessionId": "actual-parent-session-id",
+  "source": { "kind": "job", "jobId": "worker-job-id" },
+  "annotation": { "whyWorthDistilling": "为什么这轮值得沉淀成样板" }
 }
 ```
 
+**从本机 DSH 会话冻结**（不需要 `originSessionId`，`sessionId` 放 `source`）：
+
+```json
+{
+  "source": { "kind": "dsh_session", "sessionId": "dsh-session-id" },
+  "annotation": {
+    "whyWorthDistilling": "为什么这轮值得沉淀成样板",
+    "humanRedlines": ["人工画过的红线（可选）"]
+  }
+}
+```
+
+- 把 `originSessionId` 塞进 `source`（`source: { kind: "job", jobId, originSessionId }`）会被 `.strict()` 直接拒绝：`source` 只接受 `{ kind, jobId?, sessionId?, host?, cwd? }`，而 `kind: "job"` 时 `sessionId` / `host` / `cwd` 也不允许出现。
+- 其余可选键（顶层的）：`artifactPaths`、`businessLine`、`targetRoleId`、`exemplarId`、`requireTrajectory`。
 - 确定性冻结，**无模型参与**：从 job 冻结时自动带出已登记产物（可再用 `artifactPaths` 合并）；从本地 DSH 会话冻结需要网关配置 `exemplar.dshHome`。
 - 只返回紧凑摘要与 digest，**不回传原始会话正文**；`trajectoryBrief` 只给指针，正文在只读包的 `artifacts/trajectory-brief.md`。
 - `requireTrajectory: true` 让「拿不到脱敏轨迹」变成 `trajectory_unavailable` 失败，而不是悄悄降级成一个没有过程的样板。
 - 同一份证据不要重复 capture：先 `exemplar_list` / `exemplar_get` 看有没有已冻结的。
 
-### 入口二：`GET .../distill-evidence` 聚合视图
+### 入口二：`GET …/distill-evidence` 聚合视图（PR-D1 后续路由）
+
+> **尚未合入 `origin/main`**：该路由随 PR-D1 底座生效，当前版本上请求它只会 404。现在做事后蒸馏，用上面的 `exemplar_capture` + 第 3 节的交接单 + `docs/solutions/` 经验卡片；不要把下面的证据视图当成已可用的能力。
 
 ```
 GET /workbench/telemetry/sessions/<sessionId>/distill-evidence

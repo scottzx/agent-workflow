@@ -14,8 +14,13 @@
  *   without `--force`;
  * - `dryRun` performs no `mkdir`/`link`/`cp`/`rm` at all;
  * - `SKILL.md` is validated with the same frontmatter rules the worktree projection enforces.
+ *
+ * The same package ships a second installer (`@1agents/dsh-a2a`) that writes its own copy plus
+ * `.installed-by-dsh-a2a.json`. Entries carrying that marker are still *ours*: they are reported as
+ * `copied` (with `managedBy: 'dsh-a2a'`) and can be upgraded, taken over or removed without
+ * `--force`, so the two installers of one npm package never fight over the same directory.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
@@ -28,6 +33,15 @@ export const ACP_SKILL_NAME = 'acp-service';
 
 /** Marker written next to a `copy` install: it is the only proof of ownership for a real directory. */
 export const ACP_SKILL_MARKER = '.acp-service-skill.json';
+
+/**
+ * Marker the same package's `@1agents/dsh-a2a` installer writes (`{ package, version }`).
+ * A directory carrying it is a sibling installer's copy of this very skill, not a foreign skill.
+ */
+export const ACP_DSH_A2A_MARKER = '.installed-by-dsh-a2a.json';
+
+/** Ownership markers are provenance, not content: both are excluded from every tree digest. */
+const DIGEST_MARKERS: readonly string[] = [ACP_SKILL_MARKER, ACP_DSH_A2A_MARKER];
 
 /** ACP isolated profile homes live here, one directory per profile (`<home>/.1agents/acp-profiles`). */
 export const ACP_PROFILE_DIR = '.1agents/acp-profiles';
@@ -67,11 +81,14 @@ export interface AcpSkillTarget {
   skillsDir: string;
 }
 
+/** Which install path of this package wrote a `copy` entry; both are ours, neither is `foreign`. */
+export type AcpSkillEntryManager = 'acp-service' | 'dsh-a2a';
+
 /** What an entry at the install path currently is, before we touch anything. */
 export type AcpSkillEntryState =
   | { kind: 'absent' }
   | { kind: 'linked'; target: string; current: boolean }
-  | { kind: 'copied'; current: boolean; digest: string }
+  | { kind: 'copied'; current: boolean; digest: string; managedBy: AcpSkillEntryManager }
   | { kind: 'foreign'; reason: string };
 
 export interface AcpSkillStatus extends AcpSkillTarget {
@@ -100,6 +117,18 @@ export interface AcpSkillInstallOptions extends AcpSkillTargetOptions {
   force?: boolean;
   /** Report the plan without creating, replacing or deleting a single filesystem entry. */
   dryRun?: boolean;
+  /**
+   * Test-only seam into `placeEntry`'s swap window. Never set from the CLI: the real code path only
+   * needs it so a regression test can make the staging→entry `rename` fail and prove the previous
+   * entry is rolled back intact.
+   */
+  testHooks?: AcpSkillInstallTestHooks;
+}
+
+/** Injection points for the swap regression; see {@link AcpSkillInstallOptions.testHooks}. */
+export interface AcpSkillInstallTestHooks {
+  /** Runs after `staging` exists (and after any existing entry moved to its backup), before the swap. */
+  beforeSwap?: () => void | Promise<void>;
 }
 
 export type AcpSkillInstallAction = 'linked' | 'copied' | 'unchanged' | 'skipped' | 'blocked';
@@ -155,6 +184,20 @@ function defaultHome(): string {
   return os.homedir();
 }
 
+/**
+ * Code-point comparison. `localeCompare` depends on the host locale (collation, case folding,
+ * numeric tailoring), which would make digests and listings differ between machines; ordering by
+ * code point is identical everywhere.
+ */
+function compareCodePoints(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/** Error text for a caught `unknown`, so a wrapped failure can name both causes. */
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** Every agent's own global skill directory. */
 export function agentSkillTargets(home: string = defaultHome()): AcpSkillTarget[] {
   const at = (agent: AcpSkillAgent, homeDir: string, skillsDir: string): AcpSkillTarget => ({
@@ -194,7 +237,7 @@ export function discoverAcpProfileHomes(baseHome: string = defaultHome()): AcpSk
     return [];
   }
   const targets: AcpSkillTarget[] = [];
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of entries.sort((a, b) => compareCodePoints(a.name, b.name))) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     if (entry.name.startsWith('.') || !PROFILE_NAME.test(entry.name)) continue;
     const profileHome = path.join(profilesRoot, entry.name);
@@ -244,12 +287,14 @@ function bundledVersion(skillDir: string): string {
 }
 
 /**
- * Deterministic SHA-256 over a skill tree: sorted relative paths plus file bytes, with the marker
- * file itself excluded so writing it cannot change what it records. A symlink is recorded as a name
- * only — a bundled skill never contains one, and following it would make the digest unreproducible.
+ * Deterministic SHA-256 over a skill tree: sorted relative paths plus file bytes, with both
+ * ownership markers (`.acp-service-skill.json`, `.installed-by-dsh-a2a.json`) always excluded so
+ * writing a marker cannot change what the digest records, and a sibling installer's copy of the
+ * same bytes digests identically to ours. A symlink is recorded as a name only — a bundled skill
+ * never contains one, and following it would make the digest unreproducible.
  */
 export function skillTreeDigest(root: string, options: { ignore?: readonly string[] } = {}): string {
-  const ignore = new Set(options.ignore ?? []);
+  const ignore = new Set<string>([...DIGEST_MARKERS, ...(options.ignore ?? [])]);
   const hash = createHash('sha256');
   const walk = (dir: string, prefix: string): void => {
     let entries: fs.Dirent[];
@@ -258,7 +303,7 @@ export function skillTreeDigest(root: string, options: { ignore?: readonly strin
     } catch {
       return;
     }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const entry of entries.sort((a, b) => compareCodePoints(a.name, b.name))) {
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (ignore.has(rel)) continue;
       const abs = path.join(dir, entry.name);
@@ -303,13 +348,36 @@ function readMarker(entryPath: string): AcpSkillMarker | undefined {
   }
 }
 
+/** Marker content written by the sibling `@1agents/dsh-a2a` installer of the same npm package. */
+interface AcpSkillDshA2aMarker {
+  package: string;
+  version: string;
+}
+
+/** A `dsh-a2a` marker only counts when it names this package (fail-closed on any other claim). */
+const DSH_A2A_MARKER_PACKAGE = /(^|@|\/)acp-service(\/|$)/;
+
+function readDshA2aMarker(entryPath: string): AcpSkillDshA2aMarker | undefined {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(entryPath, ACP_DSH_A2A_MARKER), 'utf8')) as {
+      package?: unknown;
+      version?: unknown;
+    };
+    if (typeof raw.package !== 'string' || !DSH_A2A_MARKER_PACKAGE.test(raw.package)) return undefined;
+    return { package: raw.package, version: typeof raw.version === 'string' ? raw.version : 'unknown' };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Inspect one entry. `source` must already be a realpath; `sourceDigest` is the digest of that tree.
  *
- * A real directory counts as `copied` only when it carries our marker. A directory with a
- * `SKILL.md` but no marker — or a symlink that points somewhere else — is `foreign`: it might be a
- * hand-written skill, another installer's, or a leftover pointer, and none of those may be replaced
- * or deleted on a guess.
+ * Both markers are read *before* `SKILL.md`: a copy this package owns stays provably ours even when
+ * its `SKILL.md` was deleted by mistake, so `status` reports `copied (current: false)` and
+ * `install`/`uninstall` can repair or remove it without `--force` instead of stranding it as
+ * `foreign`. An entry with no marker at all — a hand-written skill, another installer's copy, or a
+ * leftover pointer — is `foreign`: none of those may be replaced or deleted on a guess.
  */
 function inspectEntry(entryPath: string, source: string, sourceDigest: string): AcpSkillEntryState {
   let stat: fs.Stats;
@@ -329,13 +397,26 @@ function inspectEntry(entryPath: string, source: string, sourceDigest: string): 
     return { kind: 'linked', target, current: target === source };
   }
   if (!stat.isDirectory()) return { kind: 'foreign', reason: 'not_a_skill_dir' };
-  if (!fs.existsSync(path.join(entryPath, 'SKILL.md'))) return { kind: 'foreign', reason: 'not_a_skill_dir' };
+  const digest = skillTreeDigest(entryPath);
   const marker = readMarker(entryPath);
-  if (!marker) return { kind: 'foreign', reason: 'unmarked_copy' };
-  // Two independent checks: the marker must claim the current source, and the bytes on disk must
-  // still match it. A hand-edited copy therefore reads as stale instead of "current".
-  const digest = skillTreeDigest(entryPath, { ignore: [ACP_SKILL_MARKER] });
-  return { kind: 'copied', current: marker.digest === sourceDigest && digest === sourceDigest, digest };
+  if (marker) {
+    // Two independent checks: the marker must claim the current source, and the bytes on disk must
+    // still match it. A hand-edited copy therefore reads as stale instead of "current".
+    return {
+      kind: 'copied',
+      managedBy: 'acp-service',
+      current: marker.digest === sourceDigest && digest === sourceDigest,
+      digest,
+    };
+  }
+  const dshA2a = readDshA2aMarker(entryPath);
+  if (dshA2a) {
+    // The sibling installer records no digest, so `current` is decided by the bytes alone. Both
+    // marker files are excluded from the digest, which is why an otherwise identical copy matches.
+    return { kind: 'copied', managedBy: 'dsh-a2a', current: digest === sourceDigest, digest };
+  }
+  if (!fs.existsSync(path.join(entryPath, 'SKILL.md'))) return { kind: 'foreign', reason: 'not_a_skill_dir' };
+  return { kind: 'foreign', reason: 'unmarked_copy' };
 }
 
 /** Read the bundled skill, validate its frontmatter and return its realpath plus tree digest. */
@@ -344,7 +425,7 @@ function loadBundledSkill(): { source: string; digest: string; version: string }
   const skillText = fs.readFileSync(path.join(source, 'SKILL.md'), 'utf8');
   // Fail-closed before any filesystem write: an invalid guide must never be fanned out to 8+ agents.
   validateSkillFrontmatter(skillText, ACP_SKILL_NAME);
-  return { source, digest: skillTreeDigest(source, { ignore: [ACP_SKILL_MARKER] }), version: bundledVersion(source) };
+  return { source, digest: skillTreeDigest(source), version: bundledVersion(source) };
 }
 
 /** Short human summary of an entry state; the CLI prints exactly this text. */
@@ -354,8 +435,14 @@ export function describeAcpSkillState(state: AcpSkillEntryState): string {
       return '未安装';
     case 'linked':
       return state.current ? '链接 → 当前包' : `链接 → ${state.target}（指向别处）`;
-    case 'copied':
-      return state.current ? '拷贝（current，与当前包一致）' : '拷贝（stale，与当前包不一致，重装以更新）';
+    case 'copied': {
+      // A copy written by the same package's `dsh-a2a` installer is ours too; say so, so an
+      // operator does not read it as a foreign directory that only `--force` may touch.
+      const sibling = state.managedBy === 'dsh-a2a' ? '；由同包 dsh-a2a 写入' : '';
+      return state.current
+        ? `拷贝（current，与当前包一致${sibling}）`
+        : `拷贝（stale，与当前包不一致，重装以更新${sibling}）`;
+    }
     case 'foreign':
       return `已存在同名条目但不归本安装器管理（${state.reason}）`;
   }
@@ -390,8 +477,63 @@ async function writeMarker(entryPath: string, marker: AcpSkillMarker): Promise<v
 }
 
 /**
- * Place the entry via a temporary sibling and a single `rename`, so a crash mid-write cannot leave
- * a half-copied skill where an agent would load it. The temporary name never ends in `acp-service`.
+ * Move an existing entry aside and put the prepared staging entry in its place: prepare → back up →
+ * swap → clean up. `entryPath` is never `rm`-ed first, so a failure between the two renames restores
+ * the previous entry instead of leaving the agent with nothing to load.
+ */
+async function swapIntoPlace(options: {
+  entryPath: string;
+  staging: string;
+  parent: string;
+  testHooks?: AcpSkillInstallTestHooks;
+}): Promise<void> {
+  const { entryPath, staging, parent, testHooks } = options;
+  let occupied = true;
+  try {
+    await fsp.lstat(entryPath);
+  } catch (error) {
+    // Only "not there" means nothing to keep; any other probe failure must not be read as absence.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    occupied = false;
+  }
+  let backup: string | undefined;
+  if (occupied) {
+    backup = path.join(parent, `.acp-service-skill-backup-${randomUUID()}`);
+    // A rename inside the same directory, so the previous entry is kept (not deleted) until the new
+    // one is in place; if this fails, the entry is untouched and the error propagates as-is.
+    await fsp.rename(entryPath, backup);
+  }
+  try {
+    await testHooks?.beforeSwap?.();
+    await fsp.rename(staging, entryPath);
+  } catch (swapError) {
+    await restoreBackup(backup, entryPath, swapError);
+    throw swapError;
+  }
+  if (backup !== undefined) await fsp.rm(backup, { recursive: true, force: true }).catch(() => undefined);
+}
+
+/**
+ * Undo the backup step after a failed swap. If even the restore fails, the previous entry still
+ * exists at `backup`; report that path rather than dropping it on the floor.
+ */
+async function restoreBackup(backup: string | undefined, entryPath: string, swapError: unknown): Promise<void> {
+  if (backup === undefined) return;
+  try {
+    await fsp.rename(backup, entryPath);
+  } catch (restoreError) {
+    throw new Error(
+      `替换 ${entryPath} 失败，且原条目回滚也失败：原内容仍保留在 ${backup}，请手工移回。`
+      + `切换错误：${errorMessage(swapError)}；回滚错误：${errorMessage(restoreError)}`,
+    );
+  }
+}
+
+/**
+ * Place the entry through a same-directory staging path, so a crash mid-copy cannot leave a
+ * half-copied skill where an agent would load it. Replacement keeps the previous entry until the new
+ * one is fully in place (backup rename → swap rename → rollback on failure → cleanup). Neither the
+ * staging nor the backup name ever ends in `acp-service`.
  */
 async function placeEntry(options: {
   entryPath: string;
@@ -399,12 +541,15 @@ async function placeEntry(options: {
   source: string;
   mode: AcpSkillInstallMode;
   marker: AcpSkillMarker;
+  testHooks?: AcpSkillInstallTestHooks;
 }): Promise<void> {
-  const { entryPath, skillsDir, source, mode, marker } = options;
+  const { entryPath, skillsDir, source, mode, marker, testHooks } = options;
   await fsp.mkdir(skillsDir, { recursive: true });
+  const parent = path.dirname(entryPath);
   const stamp = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const staging = path.join(skillsDir, `.acp-service-staging-${stamp}`);
+  const staging = path.join(parent, `.acp-service-staging-${stamp}`);
   await fsp.rm(staging, { recursive: true, force: true });
+  let staged = false;
   try {
     if (mode === 'link') {
       await fsp.symlink(source, staging, 'dir');
@@ -412,11 +557,11 @@ async function placeEntry(options: {
       await fsp.cp(source, staging, { recursive: true });
       await writeMarker(staging, marker);
     }
-    // `rm` before `rename`: replacing an existing directory with `rename` is not portable.
-    await fsp.rm(entryPath, { recursive: true, force: true });
-    await fsp.rename(staging, entryPath);
+    staged = true;
+    await swapIntoPlace({ entryPath, staging, parent, testHooks });
+    staged = false;
   } catch (error) {
-    await fsp.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+    if (staged) await fsp.rm(staging, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
 }
@@ -429,7 +574,7 @@ async function placeEntry(options: {
  * explicitly opts into creating its directory, so a freshly installed agent picks the skill up later.
  */
 export async function installAcpSkill(options: AcpSkillInstallOptions = {}): Promise<AcpSkillInstallResult[]> {
-  const { mode = 'link', force = false, dryRun = false } = options;
+  const { mode = 'link', force = false, dryRun = false, testHooks } = options;
   const { source, digest, version } = loadBundledSkill();
   const marker: AcpSkillMarker = {
     schemaVersion: 1,
@@ -451,8 +596,9 @@ export async function installAcpSkill(options: AcpSkillInstallOptions = {}): Pro
       result('skipped', `未安装（${status.homeDir} 不存在）`);
       continue;
     }
-    // Ownership, not shape, decides whether the entry may be replaced. `inspectEntry` only reports
-    // `copied` for a directory carrying our marker, so those two shapes are exactly the owned ones.
+    // Ownership, not shape, decides whether the entry may be replaced. `inspectEntry` reports
+    // `copied` for a directory carrying either marker file (ours or the same package's `dsh-a2a`),
+    // so those two shapes are exactly the owned ones.
     const owned = (state.kind === 'linked' && state.current) || state.kind === 'copied';
     if (state.kind !== 'absent' && !owned && !force) {
       result('blocked', `${describeAcpSkillState(state)}；确认无用后再加 --force 覆盖`);
@@ -470,15 +616,16 @@ export async function installAcpSkill(options: AcpSkillInstallOptions = {}): Pro
       result(action, `将${verb}（--dry-run 未执行）`);
       continue;
     }
-    await placeEntry({ entryPath, skillsDir, source, mode, marker });
+    await placeEntry({ entryPath, skillsDir, source, mode, marker, testHooks });
     result(action, mode === 'link' ? `→ ${source}` : `← ${source}`);
   }
   return results;
 }
 
 /**
- * Remove only entries this installer can prove it created: a symlink to the bundled directory, or
- * a directory carrying our marker. Anything else is `blocked` unless `force` is set.
+ * Remove only entries this installer can prove the package created: a symlink to the bundled
+ * directory, or a directory carrying our marker file (written by this installer or by the same
+ * package's `dsh-a2a` installer). Anything else is `blocked` unless `force` is set.
  */
 export async function uninstallAcpSkill(options: AcpSkillUninstallOptions = {}): Promise<AcpSkillUninstallResult[]> {
   const { force = false, dryRun = false } = options;
