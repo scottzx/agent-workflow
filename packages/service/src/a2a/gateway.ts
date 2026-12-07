@@ -58,6 +58,13 @@ import {
   type TimelineMessageInput,
 } from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
+import {
+  bareSessionId, buildSessionHandoffPacket, formatSessionHandoffMarkdown, SESSION_HANDOFF_DEFAULT_JOBS,
+  SESSION_HANDOFF_DEFAULT_TURNS, SESSION_HANDOFF_MAX_JOBS, SESSION_HANDOFF_MAX_TURNS, SESSION_HANDOFF_MIN_JOBS,
+  SESSION_HANDOFF_MIN_TURNS,
+  type SessionHandoffApprovalFacts, type SessionHandoffApprovalItem, type SessionHandoffInboxMessage,
+  type SessionHandoffJobFacts, type SessionHandoffPacket,
+} from '../execution/session-handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
 import { caseOpenSchema, CaseError, openCase, projectCase, requireCase, type CaseRecord } from '../execution/cases.js';
 import { exportCaseGraphToTrialWorkflow } from '../execution/case-workflow-export.js';
@@ -6559,6 +6566,121 @@ export class RemoteAgentGateway {
     catch { return undefined; }
   }
   /**
+   * PR-T19: the read-only mid-flight handoff packet for one coordinator session.
+   *
+   * A session that takes over mid-task needs four facts and nothing else: where the predecessor stopped,
+   * which A2A jobs it left in flight, what a person still has to decide, and which worktree holds the
+   * uncommitted work. `session-handoff.ts` owns the projection; this method only gathers the A2A-side
+   * facts and hands them over.
+   *
+   * STRICTLY READ-ONLY. Every source below is a projection over in-memory state:
+   *   - `ledger.readonlyState()` — the live hot state, never cloned, never mutated;
+   *   - `pendingApprovals()` — a projection over `readonlyState()` plus the process-request/ticket maps;
+   *   - `sessions.inbox()` — a projection over the delivery store's own read paths. Its `requireWritable()`
+   *     guard refuses only when the store is closed or unhealthy, which is caught here and degrades to
+   *     "no inbox facts"; it never mutates and never persists.
+   * No `flush()`, no telemetry append, no `save()`, no `git` command that changes a repository.
+   *
+   * Fail-open by contract, like the timeline: an unknown session, an unreadable journal, a missing `git`
+   * binary or an unhealthy delivery store each degrade one section (or answer `available: false` with a
+   * machine reason). The packet is always returned.
+   */
+  async workbenchSessionHandoff(
+    sessionId: string,
+    options: { recentTurns?: number; recentJobs?: number; includeWorkspace?: boolean } = {},
+  ): Promise<SessionHandoffPacket> {
+    const config = this.config.sessionTimeline;
+    const sessionsDir = config?.sessionsDir;
+    const jobs: SessionHandoffJobFacts[] = [];
+    try {
+      const state = this.ledger.readonlyState();
+      // One pass over attempts so a job's execution cwd and child session cost O(1) each, not O(attempts).
+      const attemptsByJob = new Map<string, LedgerAttempt[]>();
+      for (const attempt of Object.values(state.attempts)) {
+        const bucket = attemptsByJob.get(attempt.jobId) ?? [];
+        bucket.push(attempt);
+        attemptsByJob.set(attempt.jobId, bucket);
+      }
+      for (const job of Object.values(state.jobs)) {
+        if (job.originSessionId !== sessionId && job.originSessionId !== bareSessionId(sessionId)
+          && `session-${bareSessionId(job.originSessionId)}` !== sessionId) continue;
+        const bucket = attemptsByJob.get(job.jobId) ?? [];
+        const current = job.currentAttemptId ? bucket.find(attempt => attempt.attemptId === job.currentAttemptId) : undefined;
+        const latest = current ?? [...bucket].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))).at(-1);
+        const snapshotCwd = latest?.targetSnapshot && typeof latest.targetSnapshot.cwd === 'string' ? latest.targetSnapshot.cwd : undefined;
+        const inputCwd = latest?.input && typeof (latest.input as { cwd?: unknown } | null)?.cwd === 'string'
+          ? (latest.input as { cwd: string }).cwd : undefined;
+        const cwd = job.stepRuntime?.cwd ?? snapshotCwd ?? inputCwd;
+        const sessionLike = latest as (LedgerAttempt & { sessionId?: string }) | undefined;
+        const childSessionId = latest?.backendRunRef?.sessionId ?? sessionLike?.sessionId;
+        const acceptance = (state.acceptances?.[job.jobId] ?? []).at(-1);
+        const gateStatus: SessionHandoffJobFacts['gateStatus'] = acceptance
+          ? acceptance.reviewStatus === 'accepted' ? 'passed'
+            : acceptance.reviewStatus === 'changes_requested' ? 'rejected' : 'pending'
+          : 'none';
+        const resultSummary = latest?.result?.resultSummary;
+        jobs.push({
+          jobId: job.jobId,
+          ...(job.title ? { title: job.title } : {}),
+          targetId: job.targetId,
+          ...(cwd ? { cwd } : {}),
+          executionStatus: job.executionStatus,
+          ...(childSessionId ? { childSessionId } : {}),
+          updatedAt: job.updatedAt,
+          ...(job.createdAt ? { createdAt: job.createdAt } : {}),
+          inFlightAttemptIds: job.inFlightAttemptIds,
+          unresolvedAttemptIds: job.unresolvedAttemptIds,
+          ...(typeof resultSummary === 'string' && resultSummary.trim() ? { resultSummary } : {}),
+          gateStatus,
+          ...(acceptance ? { reviewStatus: acceptance.reviewStatus } : {}),
+        });
+      }
+    } catch { /* a ledger read failure means "no A2A facts"; the journal section still renders. */ }
+
+    let approvals: SessionHandoffApprovalFacts =
+      { pendingProcessRequests: 0, openTicketProposals: 0, activeTickets: 0, items: [] };
+    try {
+      const queue = this.pendingApprovals({ originSessionId: sessionId, includeResolved: false, limit: 50 });
+      const items: SessionHandoffApprovalItem[] = [
+        ...queue.processRequests.map(item => ({ kind: 'process_request', id: item.requestId, jobId: item.jobId,
+          ...(item.title ? { title: item.title } : {}),
+          ...(item.toolTitle ?? item.planContent ?? item.questions?.[0]?.question ? { summary: item.toolTitle ?? item.planContent ?? item.questions![0]!.question } : {}) })),
+        ...queue.ticketProposals.map(item => ({ kind: 'ticket_proposal', id: item.id, jobId: item.jobId,
+          ...(item.title ? { title: item.title } : {}), ...(item.text ? { summary: item.text } : {}) })),
+      ];
+      approvals = {
+        pendingProcessRequests: queue.counts.pendingProcessRequests,
+        openTicketProposals: queue.counts.openTicketProposals,
+        activeTickets: queue.counts.activeTickets,
+        items,
+      };
+    } catch { /* fail-open: "no approvals readable" is not "no approvals", but it is not a failed read either. */ }
+
+    const inbox: SessionHandoffInboxMessage[] = [];
+    try {
+      const view = this.sessions.inbox({ sessionId, pendingOnly: true, direction: 'received', limit: 50 });
+      for (const item of view.items) {
+        inbox.push({
+          messageId: item.messageId,
+          direction: item.direction === 'received' ? 'in' : 'out',
+          peerSessionId: item.fromSessionId,
+          ...(item.summary ? { summary: item.summary } : item.preview ? { summary: item.preview } : {}),
+          expectsReply: item.expectsReply,
+          createdAt: item.createdAt,
+        });
+      }
+    } catch { /* fail-open: a closed/unhealthy delivery store means "no inbox facts". */ }
+
+    return buildSessionHandoffPacket(sessionId, { jobs, approvals, inbox }, {
+      // Forward the directory ONLY when it was explicitly configured: the reader default is the hot DSH
+      // store, and a configured directory must stay authoritative (tests and multi-root hosts rely on it).
+      ...(sessionsDir ? { sessionsDirectory: sessionsDir } : {}),
+      ...(options.recentTurns === undefined ? {} : { recentTurns: options.recentTurns }),
+      ...(options.recentJobs === undefined ? {} : { recentJobs: options.recentJobs }),
+      ...(options.includeWorkspace === undefined ? {} : { includeWorkspace: options.includeWorkspace }),
+    });
+  }
+  /**
    * One metadata read through a request-scoped cold-read budget (PR-T7 M3, made concurrency-safe in T10).
    *
    * A WARM reader-cache entry is free; a COLD read is charged once against `budget`. When the budget is
@@ -7290,8 +7412,11 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (pathname.startsWith('/workbench/telemetry/sessions/')) {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
           const raw = pathname.slice('/workbench/telemetry/sessions/'.length);
-          if (!raw.endsWith('/timeline')) return json(res, 404, { error: 'No workbench route' });
-          const encoded = raw.slice(0, -'/timeline'.length);
+          // PR-T19: `<sessionId>/handoff` is the mid-flight handoff packet; `<sessionId>/timeline` is the
+          // turn timeline. Anything else under this prefix is not a session route at all.
+          const suffix = raw.endsWith('/handoff') ? '/handoff' : raw.endsWith('/timeline') ? '/timeline' : undefined;
+          if (!suffix) return json(res, 404, { error: 'No workbench route' });
+          const encoded = raw.slice(0, -suffix.length);
           // Exactly one path segment, never empty: `/sessions//timeline` and `/sessions/a/b/timeline`
           // are not session routes.
           if (!encoded || encoded.includes('/')) return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be one path segment' });
@@ -7300,6 +7425,29 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           catch { return json(res, 400, { error: 'invalid_session_id', message: 'sessionId is not valid percent-encoding' }); }
           if (!isValidSessionId(sessionId)) {
             return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be a printable identifier without separators' });
+          }
+          if (suffix === '/handoff') {
+            // The handoff query is strict: an unknown key or an out-of-range bound is a 400, never a
+            // silent clamp, so a caller that asked for 50 turns learns it is not supported.
+            const query = z.object({
+              recentTurns: z.coerce.number().int().min(SESSION_HANDOFF_MIN_TURNS).max(SESSION_HANDOFF_MAX_TURNS).optional(),
+              recentJobs: z.coerce.number().int().min(SESSION_HANDOFF_MIN_JOBS).max(SESSION_HANDOFF_MAX_JOBS).optional(),
+              includeWorkspace: z.enum(['0', '1', 'true', 'false']).optional(),
+              format: z.enum(['json', 'markdown']).optional(),
+            }).strict().parse(Object.fromEntries(url.searchParams));
+            const packet = await gateway.workbenchSessionHandoff(sessionId, {
+              ...(query.recentTurns === undefined ? {} : { recentTurns: query.recentTurns }),
+              ...(query.recentJobs === undefined ? {} : { recentJobs: query.recentJobs }),
+              ...(query.includeWorkspace === undefined ? {} : { includeWorkspace: query.includeWorkspace === '1' || query.includeWorkspace === 'true' }),
+            });
+            // `format=markdown` is the copy-paste form a resuming session reads; JSON stays the default so
+            // the page and any programmatic caller keep one contract.
+            if (query.format === 'markdown') {
+              const markdown = formatSessionHandoffMarkdown(packet);
+              res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'no-store' });
+              return void res.end(markdown);
+            }
+            return reply(200, packet);
           }
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
           return reply(200, await gateway.workbenchSessionTimeline(sessionId));
