@@ -91,7 +91,7 @@
       "locked": true,
       "selfCheck": true,
       "source": "PR-D2: exemplar_capture 双源证据（gate-evidence.json + artifacts/gate-evidence.md，schemaVersion 1）",
-      "rule": "同时读取并消费 gate-evidence.json 与 artifacts/gate-evidence.md（提取 reviewChains 的 CR 打回链、ticketEvidence 的 MUST 意见与自检失败项、escalations 提权拦截、orphans 孤儿失败、ungatedJobs 无门禁缺口与 distillSignals 建议落点）；缺失或 status 为 unavailable 时显式标注 DEGRADED: gate-evidence unavailable 并附 gateEvidence.reason 或 legacy_pack_without_gate_evidence；不整段回流门禁正文，也不凭空编造门禁结论"
+      "rule": "只读读取 gate-evidence.json 与 artifacts/gate-evidence.md，不修改也不解除其 0o444 只读属性；消费顶层字段 schemaVersion/collectedAt/scope/summary/jobs/truncatedJobs/reviewChains/ticketEvidence/escalations/orphans/trajectoryJoin/distillSignals（提取 reviewChains 的 CR 打回链、ticketEvidence 的 MUST 意见与自检失败项、escalations 提权拦截、orphans 孤儿失败、ungatedJobs 无门禁缺口与 distillSignals 建议落点）；缺失或 status 为 unavailable 时显式标注 DEGRADED: gate-evidence unavailable 并附 gateEvidence.reason 或 legacy_pack_without_gate_evidence；不整段回流门禁正文，也不凭空编造门禁结论"
     },
     {
       "id": "distill_backflow_grounded",
@@ -100,7 +100,7 @@
       "locked": true,
       "selfCheck": true,
       "source": "PR-D2: 双源蒸馏四类标准回流落点（qa_rule / l1_check / solution_card / backlog）",
-      "rule": "门禁高信号已按 qa_rule / l1_check / solution_card / backlog 准确落位：CR 打回、ticket MUST 与提权拦截中的跨任务通用问题已转为 QA.md 与 checklist.json 硬检查条并带 source 溯源（exemplar:<exemplarId>:<evidenceRef>）；improvement-backlog.md 每条给出 kind（harden_check|fix|governance|proposal|feature）、layer（如 A1/A2a/A3/A5）与幂等 sourceRef（exemplar:<exemplarId>:<category>:<ref>）以对齐 acp-service rsi backlog add；solution-cards-draft/ 经验卡片草稿符合 docs/solutions/README.md frontmatter 约定（module/tags/problem_type/status: active/source/paths）；golden-baseline.md 包含至少 1 条源自门禁打回教训的反回归验证用例"
+      "rule": "门禁高信号已按真实 GATE_EVIDENCE_CATEGORY_DEFAULT_TARGET 逐对准确落位（cr_bounce→qa_rule、ticket_must→l1_check、escalation_rejected→solution_card、orphan_failure→solution_card、accepted_proposal→backlog、ungated_work→l1_check）：CR 打回、ticket MUST 与提权拦截中的跨任务通用问题已转为 QA.md 与 checklist.json 硬检查条并带 source 溯源（exemplar:<exemplarId>:<evidenceRef>）；improvement-backlog.md 每条给出目标、输入、验收口径与依赖（dependencies）四项，以及建议落点类别 kind（对齐 BACKLOG_KINDS 闭集：harden_check / fix / governance / proposal / feature / refactor / docs）、可组合 layer（如 A1/A3、A2a、A5）与幂等 sourceRef（exemplar:<exemplarId>:<category>:<ref>；category 取 cr_bounce / ticket_must / escalation_rejected / orphan_failure / accepted_proposal / ungated_work / trajectory_pitfall / env_gap），可直接 acp-service rsi backlog add 入列；solution-cards-draft/ 经验卡片草稿符合 docs/solutions/README.md frontmatter 约定（module / tags / problem_type / status: active / source 五项必填，paths 可选（省略时按 module 匹配，建议提供）），无需新增时在 solution-cards-draft/README.md 或交付说明写「无需新增经验卡」，不留空目录；golden-baseline.md 仅在 gateEvidence.status === \"captured\" 且存在真实打回/失败信号时记录门禁基线五项计数（totalJobs / gatedJobs / bounceCount / escalationCount / orphanJobs）与至少 1 条源自真实门禁打回的反回归验证用例，captured 但零打回时记录计数并写「本轮门禁零打回，反回归用例基于轨迹陷阱补充或标明无」；gateEvidence 缺失或 status === \"unavailable\" 时执行单源降级豁免：golden-baseline.md 只记录轨迹观测成本并标注 DEGRADED: gate-evidence unavailable（附 reason 或 legacy_pack_without_gate_evidence），反回归陷阱栏写「本轮无门禁反回归用例（门禁源不可用）」，绝不捏造门禁计数或虚构打回案例"
     }
   ]
 }
