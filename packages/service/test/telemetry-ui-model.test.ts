@@ -1302,14 +1302,15 @@ test('PR-T14: buildBranchTreeLayout extracts trace swimlanes and focusedTraceId 
 test('PR-T16: gateFilter isolates ungated / attention / orphan branches while preserving gateSummary totals', () => {
     const timeline = treeTimeline({
         1: { dispatched: [{ jobId: 'ok-1', traceId: 't1', executionStatus: 'completed', gate: { status: 'passed', kinds: ['review'] } }] },
-        2: { returned: [{ jobId: 'ok-1', traceId: 't1', executionStatus: 'completed' }] },
+        2: { returned: [{ jobId: 'ok-1', traceId: 't1', executionStatus: 'completed', gate: { status: 'passed', kinds: ['review'] } }] },
         3: { dispatched: [{ jobId: 'bare-1', traceId: 't2', executionStatus: 'completed', gate: { status: 'none', kinds: [] } }] },
-        4: { returned: [{ jobId: 'bare-1', traceId: 't2', executionStatus: 'completed' }] },
+        4: { returned: [{ jobId: 'bare-1', traceId: 't2', executionStatus: 'completed', gate: { status: 'none', kinds: [] } }] },
         5: { dispatched: [{ jobId: 'fail-1', traceId: 't3', executionStatus: 'failed', failureReason: 'timeout', gate: { status: 'rejected', kinds: ['review'] } }] },
-        6: { returned: [{ jobId: 'fail-1', traceId: 't3', executionStatus: 'failed' }] },
+        6: { returned: [{ jobId: 'fail-1', traceId: 't3', executionStatus: 'failed', failureReason: 'timeout', gate: { status: 'rejected', kinds: ['review'] } }] },
     });
     const ungated = buildBranchTreeLayout(timeline, { gateFilter: 'ungated' });
     assert.deepEqual(ungated.rows.flatMap(r => r.forks.map(f => f.jobId)), ['bare-1']);
+    assert.deepEqual(ungated.rows.flatMap(r => r.merges.map(m => m.jobId)), ['bare-1'], 'filtered ungated branch still merges back into trunk');
     assert.equal(ungated.rows[0]!.kind, 'collapsed', 'non-matching turns 1-2 collapse cleanly');
     assert.deepEqual(ungated.gateSummary, { total: 3, gated: 2, passed: 1, rejected: 1, pending: 0, ungated: 1, orphans: 1 });
 

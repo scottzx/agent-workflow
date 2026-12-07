@@ -1114,6 +1114,7 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
 function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionSpectrum; onOpenTrace: (traceId: string) => void }) {
     const [sessionQuery, setSessionQuery] = useState('');
     const [frameStack, setFrameStack] = useState<Array<{ sessionId: string; title?: string; workspaceLabel?: string }>>([]);
+    const [mobileListOpen, setMobileListOpen] = useState(false);
 
     const orderedSessions = useMemo(() => {
         const needle = sessionQuery.trim().toLowerCase();
@@ -1131,21 +1132,23 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
             });
     }, [spectrum.sessions, sessionQuery]);
 
-    // Auto-select the leading session when nothing is selected yet or the root disappeared.
+    // Auto-select the leading session when nothing is selected yet or the root disappeared,
+    // unless the user explicitly navigated back to the session list on narrow viewports.
     useEffect(() => {
-        if (orderedSessions.length === 0) return;
+        if (mobileListOpen || orderedSessions.length === 0) return;
         const root = frameStack[0];
         if (!root || !spectrum.sessions.some(entry => entry.sessionId === root.sessionId)) {
             const first = orderedSessions[0]!;
             setFrameStack([{ sessionId: first.sessionId, title: first.sessionTitle, workspaceLabel: first.workspaceLabel }]);
         }
-    }, [orderedSessions, spectrum.sessions, frameStack]);
+    }, [mobileListOpen, orderedSessions, spectrum.sessions, frameStack]);
 
     if (spectrum.sessions.length === 0) {
         return <EmptyState title={text('近期没有会话协作记录', 'No session activity yet')} description={text('派发任务后，这里会按会话展示分支树与门禁覆盖情况。', 'Once tasks are dispatched, this view shows each session branch tree and gate coverage.')} />;
     }
 
     const selectRootSession = (entry: AcpSessionSpectrum['sessions'][number]) => {
+        setMobileListOpen(false);
         setFrameStack([{ sessionId: entry.sessionId, title: entry.sessionTitle, workspaceLabel: entry.workspaceLabel }]);
     };
     const drillDown = (sessionId: string, title?: string) => {
@@ -1164,7 +1167,7 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
 
     return (
         <section class="acp-telemetry-spectrum">
-            <div class={`acp-telemetry-layout${currentFrame ? ' is-showing-detail' : ''}`}>
+            <div class={`acp-telemetry-layout${currentFrame && !mobileListOpen ? ' is-showing-detail' : ''}`}>
                 <div class="acp-telemetry-list">
                     <label class="acp-workflow-search">
                         <span>{text('搜索', 'Search')}</span>
@@ -1204,6 +1207,11 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
                 <div class="acp-telemetry-detail-pane">
                     {currentFrame ? (
                         <section class="acp-telemetry-detail">
+                            <div class="acp-backbar">
+                                <button type="button" class="acp-button" onClick={() => setMobileListOpen(true)}>
+                                    {text('← 返回会话列表', '← Back to sessions')}
+                                </button>
+                            </div>
                             {frameStack.length > 1 && (
                                 <nav class="acp-bt-crumbs" aria-label={text('当前会话层级', 'Session hierarchy')}>
                                     {frameStack.map((frame, index) => (
