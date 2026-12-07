@@ -58,6 +58,13 @@ import {
   type TimelineMessageInput,
 } from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
+import {
+  bareSessionId, buildSessionHandoffPacket, formatSessionHandoffMarkdown, resolveSessionHandoffId,
+  sessionIdCandidates, SESSION_HANDOFF_MAX_JOBS, SESSION_HANDOFF_MAX_TURNS, SESSION_HANDOFF_MIN_JOBS,
+  SESSION_HANDOFF_MIN_TURNS,
+  type SessionHandoffApprovalFacts, type SessionHandoffApprovalItem, type SessionHandoffInboxMessage,
+  type SessionHandoffJobFacts, type SessionHandoffPacket,
+} from '../execution/session-handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
 import { caseOpenSchema, CaseError, openCase, projectCase, requireCase, type CaseRecord } from '../execution/cases.js';
 import { exportCaseGraphToTrialWorkflow } from '../execution/case-workflow-export.js';
@@ -6700,6 +6707,168 @@ export class RemoteAgentGateway {
     catch { return undefined; }
   }
   /**
+   * PR-T19: the read-only mid-flight handoff packet for one coordinator session.
+   *
+   * A session that takes over mid-task needs four facts and nothing else: where the predecessor stopped,
+   * which A2A jobs it left in flight, what a person still has to decide, and which worktree holds the
+   * uncommitted work. `session-handoff.ts` owns the projection; this method only gathers the A2A-side
+   * facts and hands them over.
+   *
+   * STRICTLY READ-ONLY. Every source below is a projection over in-memory state:
+   *   - `ledger.readonlyState()` — the live hot state, never cloned, never mutated;
+   *   - `pendingApprovals()` — a projection over `readonlyState()` plus the process-request/ticket maps;
+   *   - `sessions.inbox()` — a projection over the delivery store's own read paths. Its `requireWritable()`
+   *     guard refuses only when the store is closed or unhealthy, which is caught here and degrades to
+   *     "no inbox facts"; it never mutates and never persists.
+   * No `flush()`, no telemetry append, no `save()`, no `git` command that changes a repository.
+   *
+   * Fail-open by contract, like the timeline: an unknown session, an unreadable journal, a missing `git`
+   * binary or an unhealthy delivery store each degrade one section (or answer `available: false` with a
+   * machine reason). The packet is always returned.
+   */
+  async workbenchSessionHandoff(
+    sessionId: string,
+    options: { recentTurns?: number; recentJobs?: number; includeWorkspace?: boolean } = {},
+  ): Promise<SessionHandoffPacket> {
+    const config = this.config.sessionTimeline;
+    const sessionsDir = config?.sessionsDir;
+    // PR-T19 M3: ONE normalized identity, used by all three reads.
+    //
+    // The ledger stores whichever spelling the caller dispatched under, and the DSH directory is
+    // `session-<uuid>` while 1ACP's own `suggestedOriginSessionId` prefers that prefixed form. Matching
+    // `jobs` by a normalized set but `approvals`/`inbox` by exact equality produced a self-contradictory
+    // packet ("jobs in flight, but zero approvals and an empty inbox") for the very spelling this packet
+    // recommends. Every read below therefore matches the SAME candidate set.
+    const identity = new Set(sessionIdCandidates(sessionId));
+    const matchesSession = (value: string | undefined): boolean => {
+      if (!value) return false;
+      if (identity.has(value)) return true;
+      // `sessionIdCandidates` is total for valid ids, but a ledger row may hold any string; normalize it
+      // the same way rather than assuming the row was written in a shape we recognise.
+      return identity.has(resolveSessionHandoffId(value)) || identity.has(bareSessionId(value));
+    };
+    const jobs: SessionHandoffJobFacts[] = [];
+    // M2: an unread section must SAY it was unread. Silently returning an empty list turns "the delivery
+    // store is down" into "nothing is waiting for you", which is the one lie a takeover packet cannot
+    // afford. Each read below records its own failure; the first one wins the reason.
+    let ledgerAvailable = true;
+    let ledgerReason: string | undefined;
+    const noteUnreadable = (reason: string): void => {
+      ledgerAvailable = false;
+      ledgerReason ??= reason;
+    };
+    try {
+      const state = this.ledger.readonlyState();
+      // One pass over attempts so a job's execution cwd and child session cost O(1) each, not O(attempts).
+      const attemptsByJob = new Map<string, LedgerAttempt[]>();
+      for (const attempt of Object.values(state.attempts)) {
+        const bucket = attemptsByJob.get(attempt.jobId) ?? [];
+        bucket.push(attempt);
+        attemptsByJob.set(attempt.jobId, bucket);
+      }
+      for (const job of Object.values(state.jobs)) {
+        if (!matchesSession(job.originSessionId)) continue;
+        const bucket = attemptsByJob.get(job.jobId) ?? [];
+        const current = job.currentAttemptId ? bucket.find(attempt => attempt.attemptId === job.currentAttemptId) : undefined;
+        const latest = current ?? [...bucket].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))).at(-1);
+        const snapshotCwd = latest?.targetSnapshot && typeof latest.targetSnapshot.cwd === 'string' ? latest.targetSnapshot.cwd : undefined;
+        const inputCwd = latest?.input && typeof (latest.input as { cwd?: unknown } | null)?.cwd === 'string'
+          ? (latest.input as { cwd: string }).cwd : undefined;
+        const cwd = job.stepRuntime?.cwd ?? snapshotCwd ?? inputCwd;
+        const sessionLike = latest as (LedgerAttempt & { sessionId?: string }) | undefined;
+        const childSessionId = latest?.backendRunRef?.sessionId ?? sessionLike?.sessionId;
+        const acceptance = (state.acceptances?.[job.jobId] ?? []).at(-1);
+        const gateStatus: SessionHandoffJobFacts['gateStatus'] = acceptance
+          ? acceptance.reviewStatus === 'accepted' ? 'passed'
+            : acceptance.reviewStatus === 'changes_requested' ? 'rejected' : 'pending'
+          : 'none';
+        const resultSummary = latest?.result?.resultSummary;
+        jobs.push({
+          jobId: job.jobId,
+          ...(job.title ? { title: job.title } : {}),
+          targetId: job.targetId,
+          ...(cwd ? { cwd } : {}),
+          executionStatus: job.executionStatus,
+          ...(childSessionId ? { childSessionId } : {}),
+          updatedAt: job.updatedAt,
+          ...(job.createdAt ? { createdAt: job.createdAt } : {}),
+          inFlightAttemptIds: job.inFlightAttemptIds,
+          unresolvedAttemptIds: job.unresolvedAttemptIds,
+          ...(typeof resultSummary === 'string' && resultSummary.trim() ? { resultSummary } : {}),
+          gateStatus,
+          ...(acceptance ? { reviewStatus: acceptance.reviewStatus } : {}),
+        });
+      }
+    } catch { noteUnreadable('ledger_unavailable'); }
+
+    let approvals: SessionHandoffApprovalFacts =
+      { pendingProcessRequests: 0, openTicketProposals: 0, activeTickets: 0, items: [] };
+    try {
+      // M3: one query per candidate spelling, merged and deduped. A single exact query would miss every
+      // row stored under the other spelling; the merge keeps the three counts honest.
+      const seenItems = new Set<string>();
+      const items: SessionHandoffApprovalItem[] = [];
+      let pendingProcessRequests = 0, openTicketProposals = 0, activeTickets = 0;
+      for (const candidate of identity) {
+        const queue = this.pendingApprovals({ originSessionId: candidate, includeResolved: false, limit: 50 });
+        pendingProcessRequests += queue.counts.pendingProcessRequests;
+        openTicketProposals += queue.counts.openTicketProposals;
+        activeTickets += queue.counts.activeTickets;
+        for (const item of queue.processRequests) {
+          const key = `process_request:${item.requestId}`;
+          if (seenItems.has(key)) continue;
+          seenItems.add(key);
+          items.push({ kind: 'process_request', id: item.requestId, jobId: item.jobId,
+            ...(item.title ? { title: item.title } : {}),
+            ...(item.toolTitle ?? item.planContent ?? item.questions?.[0]?.question ? { summary: item.toolTitle ?? item.planContent ?? item.questions![0]!.question } : {}) });
+        }
+        for (const item of queue.ticketProposals) {
+          const key = `ticket_proposal:${item.jobId}:${item.id}`;
+          if (seenItems.has(key)) continue;
+          seenItems.add(key);
+          items.push({ kind: 'ticket_proposal', id: item.id, jobId: item.jobId,
+            ...(item.title ? { title: item.title } : {}), ...(item.text ? { summary: item.text } : {}) });
+        }
+      }
+      approvals = { pendingProcessRequests, openTicketProposals, activeTickets, items };
+    } catch { noteUnreadable('approvals_unavailable'); }
+
+    const inbox: SessionHandoffInboxMessage[] = [];
+    try {
+      // M3 again, and `messageId` dedupes across the candidate spellings: one thread must not be counted
+      // twice just because both `session-<uuid>` and `<uuid>` were queried.
+      const seenMessages = new Set<string>();
+      for (const candidate of identity) {
+        const view = this.sessions.inbox({ sessionId: candidate, pendingOnly: true, direction: 'received', limit: 50 });
+        for (const item of view.items) {
+          if (seenMessages.has(item.messageId)) continue;
+          seenMessages.add(item.messageId);
+          inbox.push({
+            messageId: item.messageId,
+            direction: item.direction === 'received' ? 'in' : 'out',
+            peerSessionId: item.fromSessionId,
+            ...(item.summary ? { summary: item.summary } : item.preview ? { summary: item.preview } : {}),
+            expectsReply: item.expectsReply,
+            createdAt: item.createdAt,
+          });
+        }
+      }
+    } catch { noteUnreadable('inbox_unavailable'); }
+
+    return buildSessionHandoffPacket(sessionId, {
+      jobs, approvals, inbox, ledgerAvailable, ...(ledgerReason ? { ledgerReason } : {}),
+    }, {
+      // Forward the directory ONLY when it was explicitly configured. Left unset, `session-handoff.ts`
+      // searches the DSH hot store AND the cold archive through the reader's own `dshPaths()` — never a
+      // `defaultSessionsDirectory()` fallback, which would ignore `DSH_SESSIONS_DIR` and hide every
+      // cold-archived session (the PR-T10 invariant).
+      ...(sessionsDir ? { sessionsDirectory: sessionsDir } : {}),
+      ...(options.recentTurns === undefined ? {} : { recentTurns: options.recentTurns }),
+      ...(options.recentJobs === undefined ? {} : { recentJobs: options.recentJobs }),
+      ...(options.includeWorkspace === undefined ? {} : { includeWorkspace: options.includeWorkspace }),
+    });
+  }
+  /**
    * One metadata read through a request-scoped cold-read budget (PR-T7 M3, made concurrency-safe in T10).
    *
    * A WARM reader-cache entry is free; a COLD read is charged once against `budget`. When the budget is
@@ -7486,8 +7655,11 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (pathname.startsWith('/workbench/telemetry/sessions/')) {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
           const raw = pathname.slice('/workbench/telemetry/sessions/'.length);
-          if (!raw.endsWith('/timeline')) return json(res, 404, { error: 'No workbench route' });
-          const encoded = raw.slice(0, -'/timeline'.length);
+          // PR-T19: `<sessionId>/handoff` is the mid-flight handoff packet; `<sessionId>/timeline` is the
+          // turn timeline. Anything else under this prefix is not a session route at all.
+          const suffix = raw.endsWith('/handoff') ? '/handoff' : raw.endsWith('/timeline') ? '/timeline' : undefined;
+          if (!suffix) return json(res, 404, { error: 'No workbench route' });
+          const encoded = raw.slice(0, -suffix.length);
           // Exactly one path segment, never empty: `/sessions//timeline` and `/sessions/a/b/timeline`
           // are not session routes.
           if (!encoded || encoded.includes('/')) return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be one path segment' });
@@ -7496,6 +7668,29 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           catch { return json(res, 400, { error: 'invalid_session_id', message: 'sessionId is not valid percent-encoding' }); }
           if (!isValidSessionId(sessionId)) {
             return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be a printable identifier without separators' });
+          }
+          if (suffix === '/handoff') {
+            // The handoff query is strict: an unknown key or an out-of-range bound is a 400, never a
+            // silent clamp, so a caller that asked for 50 turns learns it is not supported.
+            const query = z.object({
+              recentTurns: z.coerce.number().int().min(SESSION_HANDOFF_MIN_TURNS).max(SESSION_HANDOFF_MAX_TURNS).optional(),
+              recentJobs: z.coerce.number().int().min(SESSION_HANDOFF_MIN_JOBS).max(SESSION_HANDOFF_MAX_JOBS).optional(),
+              includeWorkspace: z.enum(['0', '1', 'true', 'false']).optional(),
+              format: z.enum(['json', 'markdown']).optional(),
+            }).strict().parse(Object.fromEntries(url.searchParams));
+            const packet = await gateway.workbenchSessionHandoff(sessionId, {
+              ...(query.recentTurns === undefined ? {} : { recentTurns: query.recentTurns }),
+              ...(query.recentJobs === undefined ? {} : { recentJobs: query.recentJobs }),
+              ...(query.includeWorkspace === undefined ? {} : { includeWorkspace: query.includeWorkspace === '1' || query.includeWorkspace === 'true' }),
+            });
+            // `format=markdown` is the copy-paste form a resuming session reads; JSON stays the default so
+            // the page and any programmatic caller keep one contract.
+            if (query.format === 'markdown') {
+              const markdown = formatSessionHandoffMarkdown(packet);
+              res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'no-store' });
+              return void res.end(markdown);
+            }
+            return reply(200, packet);
           }
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
           return reply(200, await gateway.workbenchSessionTimeline(sessionId));

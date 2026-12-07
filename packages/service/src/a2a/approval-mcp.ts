@@ -16,6 +16,7 @@ import { deliveryModeSchema } from './job-directory.js';
 import { notifySubscriptionInputSchema, notifyTargetSchema, subscriptionEventSchema, subscriptionModeSchema, subscriptionRoleSchema } from './notifications.js';
 import { sessionLifecycleSchema } from './session-lifecycle.js';
 import { telemetryTraceIdSchema } from '../execution/topology-telemetry.js';
+import { buildSessionHandoffPacket, emptySessionHandoffFacts, formatSessionHandoffMarkdown } from '../execution/session-handoff.js';
 import { assertAllowedRoleProjectPath, readRoleRules, resolveProjectRootFromCwd, type RoleRulesPhase } from '../roles/role-rules.js';
 
 export const A2A_APPROVAL_MCP_SERVER_NAME = 'a2a-approval';
@@ -89,7 +90,18 @@ const taskDispatchArgsSchema = z.object({
   input: z.record(z.string(), z.unknown()).optional(),
   agentPreset: id.optional(),
   title: id.optional(),
-  roleId: id.optional(),
+  /**
+   * Two different things share this name in the gateway, so say which one this is. As a top-level
+   * argument it is the ROUTING role: it selects `.1agents/roles/<roleId>/routing.json` (and, with
+   * `input.routingSlot`, the worker/reviewer slot). It does NOT load role instructions. To actually run
+   * a fixed role's prompts, dispatch to that role's registered `targetId` instead.
+   */
+  roleId: id.optional().describe(
+    '路由角色 ID。优先级：input.routingRoleId 高于顶层 roleId；顶层 roleId 只是没有绑定角色时的 agent_host 兜底。'
+    + '它仅用于读取 .1agents/roles/<roleId>/routing.json 选路（配合 input.routingSlot("worker"|"reviewer")），'
+    + '不会加载该角色的提示词。注意 lifecycle="formal" 时该 roleId 会进入 verifyRoleFormalLifecycle() 校验：'
+    + '若 cwd 下存在 .1agents/roles/<roleId>/asset-lifecycle.json，必须通过只读 formal 快照核验才放行，'
+    + '否则按目标登记的 development.channel 判定。要按固定角色执行，请派发到该角色登记的 targetId。'),
   provider: id.optional(),
   model: id.optional(),
   lifecycle: sessionLifecycleSchema.optional(),
@@ -204,6 +216,20 @@ const roleRulesArgsSchema = z.object({
   roleId: id,
   phase: roleRulesPhaseArg.optional(),
   projectRoot: id.optional(),
+}).strict();
+
+/**
+ * PR-T19: the mid-flight handoff packet. Read-only by construction — the gateway method behind it is a
+ * projection over in-memory state plus one bounded journal read, and this schema has no field that could
+ * change anything.
+ */
+const sessionHandoffArgsSchema = z.object({
+  originSessionId: id.optional(),
+  sessionId: id.optional(),
+  recentTurns: z.number().int().min(1).max(10).optional(),
+  recentJobs: z.number().int().min(0).max(20).optional(),
+  includeWorkspace: z.boolean().optional(),
+  format: z.enum(['json', 'markdown']).optional(),
 }).strict();
 
 const executionReviewArgsSchema = z.object({
@@ -339,6 +365,11 @@ export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
     description: '只读热加载项目 `.1agents/roles/<roleId>/`（每次调用直接读盘并返回内容 digest，不访问 a2a-gateway）。phase 省略为 all；implement 不含审查提示词，review 不含实施提示词。若服务通过 --project-root 或 A2A_PROJECT_ROOT 固定了项目根，显式 projectRoot 不得越出该根或其同仓真实 worktree；未固定时从显式 projectRoot 或当前工作目录解析。',
     inputSchema: z.toJSONSchema(roleRulesArgsSchema) as Record<string, unknown>,
   },
+  {
+    name: 'a2a_session_handoff',
+    description: '中途接力交接单（只读聚合）：一次拿到「前任停在哪、还有哪些 A2A 任务在飞、哪些审批等人、工作区哪些 worktree 有未提交改动」，用于接手被配额/中断打断的会话，避免重读整份 transcript。返回 session（含 endState、journalAvailable）、recentTurns（默认 3，上限 10，userText/assistantTail 各截断 400 字并已脱敏）、a2aLedger（activeJobs、pendingApprovals、recentTerminalJobs、pendingInboxMessages）、workspaceLiveState（只跑 git worktree list / status --porcelain）与 takeoverGuidance。严格只读：不写账本、不追加遥测、不 flush、不返回任何凭据或 token。format="markdown" 返回可直接粘进上下文的紧凑文本。已配置 A2A_WORKBENCH_TOKEN 时经网关读全量（含账本）；未配置时本地只读会话日志与工作区，并在 a2aLedger.available=false 中明确说明账本未读取。',
+    inputSchema: z.toJSONSchema(sessionHandoffArgsSchema) as Record<string, unknown>,
+  },
 ];
 
 export interface A2AApprovalMcpOptions {
@@ -367,6 +398,16 @@ export interface A2AApprovalMcpOptions {
    * When set, an explicit projectRoot must be this directory, a child path, or a worktree of the same repository.
    */
   projectRoot?: string;
+  /**
+   * Workbench bearer token, used ONLY by the read-only `a2a_session_handoff` tool to reach
+   * `GET /workbench/telemetry/sessions/<id>/handoff`. Env: A2A_WORKBENCH_TOKEN.
+   *
+   * Deliberately separate from every write path: no other tool reads it, it is never logged, never
+   * echoed in a result and never forwarded anywhere but that one GET on the configured gateway origin.
+   * Unset, the handoff tool still works from the local journal and workspace and reports
+   * `a2aLedger.available: false`, so a missing token degrades the packet instead of failing the call.
+   */
+  workbenchToken?: string;
 }
 
 export interface McpToolCallResult {
@@ -424,6 +465,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   const defaultHostSessionId = (options.defaultHostSessionId ?? process.env.A2A_DEFAULT_HOST_SESSION_ID ?? '').trim() || defaultOriginSessionId;
   const autoBindDefaultSession = options.autoBindDefaultSession ?? envFlag(process.env.A2A_AUTO_BIND_DEFAULT_SESSION, true);
   const configuredProjectRoot = (options.projectRoot ?? process.env.A2A_PROJECT_ROOT ?? '').trim() || undefined;
+  /** Read-only handoff credential. Never logged, never returned, used by exactly one GET. */
+  const workbenchToken = (options.workbenchToken ?? process.env.A2A_WORKBENCH_TOKEN ?? '').trim() || undefined;
   const timeoutMs = options.timeoutMs ?? 30_000;
   const version = options.version ?? '1.0.1';
   const fetchFn = options.fetch ?? globalThis.fetch;
@@ -835,6 +878,63 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           const projectRoot = await roleRulesProjectRoot(input.projectRoot);
           const phase = input.phase as RoleRulesPhase | undefined;
           data = await readRoleRules({ projectRoot, roleId: input.roleId, ...(phase ? { phase } : {}) });
+          break;
+        }
+        case 'a2a_session_handoff': {
+          const input = sessionHandoffArgsSchema.parse(args);
+          // The session to inspect: an EXPLICIT argument always wins over an environment default, in the
+          // order sessionId → originSessionId → the configured host session → the default origin. (The
+          // reverse order silently ignored a caller's own `originSessionId` whenever the process happened
+          // to have `A2A_DEFAULT_HOST_SESSION_ID` set — the packet then described the wrong session.)
+          // It is NOT a write, so an unconfigured default must not make it fail: only an unknown target does.
+          const sessionId = input.sessionId ?? input.originSessionId ?? defaultHostSessionId ?? defaultOriginSessionId;
+          if (!sessionId) {
+            throw new Error('a2a_session_handoff needs a sessionId: pass one, or set A2A_DEFAULT_HOST_SESSION_ID / A2A_DEFAULT_ORIGIN_SESSION_ID');
+          }
+          // One read-only packet, two sources. With a workbench credential the gateway is asked for the
+          // full packet (journal + ledger + approvals + workspace) through the same GET the page uses;
+          // without one the local journal and workspace are still readable, and the packet says in
+          // `a2aLedger.available: false` that the ledger was NOT consulted — never that it was empty.
+          if (!workbenchToken) {
+            const packet = await buildSessionHandoffPacket(sessionId, emptySessionHandoffFacts('no_workbench_token'), {
+              ...(input.recentTurns === undefined ? {} : { recentTurns: input.recentTurns }),
+              ...(input.recentJobs === undefined ? {} : { recentJobs: input.recentJobs }),
+              ...(input.includeWorkspace === undefined ? {} : { includeWorkspace: input.includeWorkspace }),
+            });
+            if (input.format === 'markdown') {
+              return { content: [{ type: 'text', text: formatSessionHandoffMarkdown(packet) }] };
+            }
+            data = packet;
+            break;
+          }
+          const query = new URLSearchParams();
+          if (input.recentTurns !== undefined) query.set('recentTurns', String(input.recentTurns));
+          if (input.recentJobs !== undefined) query.set('recentJobs', String(input.recentJobs));
+          if (input.includeWorkspace !== undefined) query.set('includeWorkspace', input.includeWorkspace ? '1' : '0');
+          if (input.format !== undefined) query.set('format', input.format);
+          const suffix = query.size > 0 ? `?${query.toString()}` : '';
+          const url = `${gatewayOrigin}/workbench/telemetry/sessions/${encodeURIComponent(sessionId)}/handoff${suffix}`;
+          const response = await fetchFn(url, {
+            method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${workbenchToken}` },
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          const text = await response.text();
+          if (!response.ok) {
+            let message = `a2a-gateway HTTP ${response.status}`;
+            try {
+              const parsed = JSON.parse(text) as { message?: unknown; error?: unknown };
+              if (typeof parsed.message === 'string' && parsed.message.trim()) message = parsed.message;
+              else if (typeof parsed.error === 'string' && parsed.error.trim()) message = parsed.error;
+            } catch { /* a non-JSON error body keeps the status line */ }
+            throw new Error(message);
+          }
+          // `format=markdown` is served as text/markdown; hand it to the caller verbatim so the resuming
+          // session gets the copy-paste form instead of a JSON string containing it.
+          if (input.format === 'markdown') return { content: [{ type: 'text', text }] };
+          let parsed: unknown;
+          try { parsed = text ? JSON.parse(text) : {}; }
+          catch { throw new Error('a2a-gateway returned a non-JSON handoff packet'); }
+          data = parsed;
           break;
         }
         default:
