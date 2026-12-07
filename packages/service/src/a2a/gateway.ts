@@ -1359,21 +1359,6 @@ export class RemoteAgentGateway {
     return best;
   }
 
-  /** Build the `reroute` edges for a batch of consumed return-window entries (fan-in aware). */
-  private rerouteEdgesFor(returns: readonly { traceId: string; jobId: string; attemptId: string; noticeId: string;
-    fromSessionId?: string; anchorMs: number }[], to: { originSessionId: string }, nowMs: number): TopologyEdge[] {
-    const edges: TopologyEdge[] = [];
-    for (const entry of returns) {
-      // Dispatch-side direction: the waking router session is the `from` (it decided to route again);
-      // the executor is resolved later from the target attempt, so `toSessionId` stays absent.
-      const edge = this.edgeOf('reroute', 'inferred', { traceId: entry.traceId, fromJobId: entry.jobId,
-        fromAttemptId: entry.attemptId, fromSessionId: to.originSessionId, noticeId: entry.noticeId,
-        latencyMs: Math.max(0, nowMs - entry.anchorMs), identity: ['return', entry.noticeId] });
-      if (edge) edges.push(edge);
-    }
-    return edges;
-  }
-
   /**
    * The trace an explicit Case already owns: the trace of its FIRST root task, in creation order.
    *
@@ -1402,15 +1387,15 @@ export class RemoteAgentGateway {
   }
 
   /**
-   * Plan the causal identity and edges of a NEW task without mutating anything. Order matters:
+   * Plan the causal identity and edges of a NEW task without mutating anything. PR-T14 records ONLY
+   * deterministic causal facts — never guessed return-window splices. Order matters:
    *   1. explicit `causedBy` / `traceId` (the caller knows best),
-   *   2. explicit structural refs (`parentJobRef`, `peerJobId`, `handoffId`),
+   *   2. explicit structural refs (`parentJobRef`, `peerJobId`, `handoffId`, `replacesJobRef`),
    *   3. an explicit `caseId` (PR-T4): the Case owns one trace,
-   *   4. session-derived decomposition (a task that ran as this origin session),
-   *   5. the inferred return window (the router woke up because a notice came back),
-   *   6. otherwise this job roots a brand-new trace.
+   *   4. session-derived decomposition (a task that literally ran as this origin session),
+   *   5. otherwise this job roots a brand-new trace (`traceId = jobId`).
    * Nothing is consumed or written here: the caller commits only after `ledger.prepare` succeeded, so a
-   * failed dispatch leaves the window intact and produces no dangling edge.
+   * failed dispatch leaves state intact and produces no dangling edge.
    */
   private planDispatchCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
     parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
@@ -1419,57 +1404,30 @@ export class RemoteAgentGateway {
     const edges = [...explicit.edges];
     const consumeNoticeIds = [...explicit.noticeIds];
     let traceId = explicit.traceId;
-    // Explicit causality wins outright: only when NOTHING was named do we look for inferred parents.
-    // `replacesJobRef` only counts when it RESOLVED: an unresolvable ref (another tenant's task, or one
-    // that does not exist) names nothing, so the Case / session / return-window plan must still run —
-    // otherwise `caseId + replacesJobRef` would lose the Case trace AND write zero in-edges.
     const explicitHit = explicit.edges.length > 0 || Boolean(input.traceId) || explicit.replacesHit;
     if (!explicitHit) {
       const caseTrace = input.caseId === undefined ? undefined : this.caseTraceAnchor(input.originSessionId, input.caseId);
       if (input.caseId !== undefined && caseTrace === undefined) {
-        // PR-T4: a Case with no job yet is a NEW causal story. It must root `traceId = jobId`; inheriting
-        // the router's return window here is exactly the cross-Case leak (and the cross-Case
-        // `reroute(inferred)` edge) this guard exists to prevent. The window is left untouched for the
-        // task that actually owns it.
         return { edges, consumeNoticeIds };
       }
       if (caseTrace !== undefined) {
-        // An existing Case anchors its own trace. Only returns from THIS Case (or this exact trace) may
-        // re-route into it: a notice from an unrelated trace must never become an edge inside the Case.
         traceId ??= caseTrace;
         const derived = this.deriveSessionCausality(input.originSessionId, input.excludeJobId ?? input.jobId);
-        // A task dispatched BY a session that was executing a task of this same Case is still a real
-        // decomposition hop, so keep that edge. A session running some OTHER trace's task is a different
-        // story: anchoring on the Case wins, and no cross-Case edge is written.
         if (derived && derived.traceId === caseTrace) {
           const edge = this.edgeOf('decompose', 'explicit', { traceId: derived.traceId, fromJobId: derived.jobId,
             fromAttemptId: derived.attemptId, fromSessionId: input.originSessionId,
             identity: ['session', derived.attemptId] });
           if (edge) edges.push(edge);
         }
-        const returns = this.routingReturns.peekForDispatch(input.originSessionId, this.now())
-          .filter(entry => entry.traceId === caseTrace || (entry.caseId !== undefined && entry.caseId === input.caseId));
-        if (returns.length) {
-          edges.push(...this.rerouteEdgesFor(returns, { originSessionId: input.originSessionId }, this.now()));
-          consumeNoticeIds.push(...returns.map(entry => entry.noticeId));
-        }
         return { ...(traceId ? { traceId } : {}), edges, consumeNoticeIds };
       }
       const derived = this.deriveSessionCausality(input.originSessionId, input.excludeJobId ?? input.jobId);
       if (derived) {
         traceId ??= derived.traceId;
-        // The submitting session routed the child out; the executor is resolved at projection time.
         const edge = this.edgeOf('decompose', 'explicit', { traceId: derived.traceId, fromJobId: derived.jobId,
           fromAttemptId: derived.attemptId, fromSessionId: input.originSessionId,
           identity: ['session', derived.attemptId] });
         if (edge) edges.push(edge);
-      } else {
-        const returns = this.routingReturns.peekForDispatch(input.originSessionId, this.now());
-        if (returns.length) {
-          traceId ??= returns.find(entry => entry.traceId)?.traceId;
-          edges.push(...this.rerouteEdgesFor(returns, { originSessionId: input.originSessionId }, this.now()));
-          consumeNoticeIds.push(...returns.map(entry => entry.noticeId));
-        }
       }
     }
     return { ...(traceId ? { traceId } : {}), edges, consumeNoticeIds };
@@ -2465,14 +2423,9 @@ export class RemoteAgentGateway {
             : explicit.edges;
           return { traceId: continuingTrace, edges, consumeNoticeIds: explicit.noticeIds };
         }
-        // A continue with no explicit cause may still be the router waking up on a returned notice — but
-        // ONLY a notice from this job's own trace. Another parallel trace's return must not be swallowed
-        // by this continue (it still belongs to whichever dispatch that trace makes next).
-        const returns = this.routingReturns.peekForDispatch(input.originSessionId, this.now())
-          .filter(entry => continuingTrace === undefined || entry.traceId === continuingTrace);
-        return { traceId: continuingTrace,
-          edges: this.rerouteEdgesFor(returns, { originSessionId: input.originSessionId }, this.now()),
-          consumeNoticeIds: returns.map(entry => entry.noticeId) };
+        // PR-T14: a continue without explicit `causedBy` writes its own explicit rework edge below;
+        // never fabricate guessed return-window `inferred` edges.
+        return { traceId: continuingTrace, edges: [], consumeNoticeIds: [] };
       })()
       : this.planDispatchCausality({ originSessionId: input.originSessionId,
         ...(telemetryInput.traceId ? { traceId: telemetryInput.traceId } : {}),
