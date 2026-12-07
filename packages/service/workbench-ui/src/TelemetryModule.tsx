@@ -31,7 +31,6 @@ import {
     shapeLabel,
     shortTraceId,
     spectrumEntryKind,
-    timelineView,
     timingSegmentLabel,
     timingSegments,
     timingShares,
@@ -41,7 +40,7 @@ import {
     traceWorkspaceLabel,
     UNASSIGNED_WORKSPACE,
 } from './telemetry-model';
-import type { BranchTreeRow } from './telemetry-model';
+import type { BranchTreeGateFilter, BranchTreeRow } from './telemetry-model';
 import type {
     AcpSessionRoleProfile,
     AcpSessionSpectrum,
@@ -217,122 +216,6 @@ function EdgeList({ edges }: { edges: AcpTraceTopology['edges'] }) {
                 </li>
             ))}
         </ul>
-    );
-}
-
-/**
- * PR-T5: the read-only "主管会话轮次时间线" block.
- *
- * It renders the gateway's timeline verbatim: turn numbers, durations, step/tool/todo counts, tokens and
- * the A2A tasks each turn dispatched. Nothing here reads a prompt, an assistant message or a tool
- * argument — those fields do not exist in the response at all.
- *
- * Three states are distinguished on purpose (loading / unavailable / list): collapsing "unavailable"
- * into "no turns" would state that a session did nothing, which is a different and false claim.
- */
-function SessionTimelinePanel({ sessionId, sessionTitle, onOpenTrace }: { sessionId: string | undefined; sessionTitle?: string; onOpenTrace: (traceId: string) => void }) {
-    const [timeline, setTimeline] = useState<AcpSessionTimeline | null>(null);
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState('');
-    const [reload, setReload] = useState(0);
-
-    useEffect(() => {
-        if (!sessionId) { setTimeline(null); setError(''); return; }
-        let disposed = false;
-        setLoading(true);
-        setError('');
-        void (async () => {
-            try {
-                const next = await acpTelemetryService.sessionTimeline(sessionId);
-                if (!disposed) setTimeline(next);
-            } catch (failure) {
-                if (!disposed) setError(failure instanceof Error ? failure.message : String(failure));
-            } finally {
-                if (!disposed) setLoading(false);
-            }
-        })();
-        return () => { disposed = true; };
-    }, [sessionId, reload]);
-
-    const view = useMemo(() => timelineView(timeline ?? undefined, { loading }), [timeline, loading]);
-
-    return (
-        <section class="acp-telemetry-timeline" id="acp-telemetry-timeline">
-            <h4>{text('主管会话轮次时间线', 'Coordinator session timeline')}</h4>
-            {sessionId ? (
-                <p class="acp-muted acp-timeline-session" title={sessionId}>
-                    {sessionTitle ? <strong>{sessionTitle}</strong> : text('会话', 'Session')} <code>{shortTraceId(sessionId)}</code>
-                </p>
-            ) : (
-                <p class="acp-muted">{text('这条任务链没有可定位的主协调会话。', 'This trace names no coordinating session.')}</p>
-            )}
-            {sessionId && error && (
-                <ErrorState title={text('轮次时间线读取失败', 'Could not load the timeline')} message={error} onRetry={() => setReload(value => value + 1)} />
-            )}
-            {sessionId && !error && view.state === 'loading' && <p class="acp-muted">{view.notice}</p>}
-            {sessionId && !error && view.state === 'unavailable' && (
-                <p class="acp-agent-note is-warning">{view.notice}</p>
-            )}
-            {sessionId && !error && view.state === 'empty' && (
-                <p class="acp-muted">{text('这条会话还没有可展示的轮次。', 'This session has no turn to show yet.')}</p>
-            )}
-            {sessionId && !error && view.state === 'list' && (
-                <>
-                    <dl class="acp-telemetry-metrics acp-timeline-summary">
-                        {view.summary.map(row => <Metric key={row.key} label={row.label} value={row.value} />)}
-                    </dl>
-                    <ol class="acp-timeline-turns">
-                        {view.rows.map(row => (
-                            <li key={row.turn} class={`acp-timeline-turn${row.jobs.length > 0 ? ' is-a2a' : ' is-local'}`}>
-                                <header>
-                                    <strong>{text('第', 'Turn ')}{row.turn}{text(' 轮', '')}</strong>
-                                    <span class="acp-nums">{row.duration}</span>
-                                    {row.reason && <small class="acp-muted">{row.reason}</small>}
-                                </header>
-                                <span class="acp-timeline-turn-facts acp-nums">
-                                    <span>{text('步数', 'Steps')} {row.steps}</span>
-                                    <span>{text('工具', 'Tools')} {row.toolCalls}</span>
-                                    <span>{text('Token', 'Tokens')} {row.tokens}</span>
-                                    <span>{text('待办', 'Todos')} {row.todoSummary}</span>
-                                </span>
-                                {row.jobs.length > 0 ? (
-                                    <span class="acp-timeline-turn-jobs">
-                                        {row.jobs.map(job => (
-                                            <button key={job.jobId} type="button" class="acp-timeline-job" title={`${job.jobId} · ${job.status}`}
-                                                onClick={() => onOpenTrace(job.traceId)}>
-                                                {job.label}
-                                            </button>
-                                        ))}
-                                    </span>
-                                ) : (
-                                    <small class="acp-muted">{text('本轮无协作派发', 'No A2A dispatch in this turn')}</small>
-                                )}
-                            </li>
-                        ))}
-                    </ol>
-                    {view.unmatchedJobs.length > 0 && (
-                        <div class="acp-timeline-unmatched">
-                            <h5>{text('未匹配到轮次的派发', 'Dispatches not matched to a turn')}（{view.unmatchedJobs.length}）</h5>
-                            <p class="acp-muted">
-                                {text('这些派发发生在首轮之前、末轮之后，或没有时间戳，无法诚实地归到某一轮。',
-                                    'These dispatches happened before the first turn, after the last one, or carry no timestamp, so no turn can honestly own them.')}
-                            </p>
-                            <ul>
-                                {view.unmatchedJobs.map(job => (
-                                    <li key={job.jobId}>
-                                        <button type="button" class="acp-timeline-job" title={`${job.jobId} · ${job.status}`}
-                                            onClick={() => onOpenTrace(job.traceId)}>
-                                            {job.label}
-                                        </button>
-                                        <small class="acp-muted">{job.status}</small>
-                                    </li>
-                                ))}
-                            </ul>
-                        </div>
-                    )}
-                </>
-            )}
-        </section>
     );
 }
 
@@ -571,7 +454,9 @@ function BranchTreeRowGutter({ row, isFirst, isLast, gutterWidth }: {
     // trunk dot and mark it "running" with a hollow circle instead of running it off the bottom.
     const throughPassing = isLast ? [] : row.passingLanes;
     const openPassing = isLast ? row.passingLanes : [];
-    const trunkActive = row.forks.length > 0 || row.merges.length > 0 || row.sameTurnBranches.length > 0;
+    const trunkActive = row.forks.length > 0 || row.merges.length > 0 || row.terminations.length > 0 || row.sameTurnBranches.length > 0 || row.messages.length > 0;
+    const hasOutMsg = row.messages.some(m => m.direction === 'out');
+    const hasInMsg = row.messages.some(m => m.direction === 'in');
     return (
         <svg class="acp-bt-row-gutter" width={gutterWidth} height="100%" aria-hidden="true">
             {/* Continuous trunk: top → dot (except on the first row), dot → bottom (except on the last). */}
@@ -634,6 +519,15 @@ function BranchTreeRowGutter({ row, isFirst, isLast, gutterWidth }: {
                 <path key={`s-${fork.lane}`} class={`acp-bt-arc is-${fork.tone}`} fill="none"
                     d={`M ${trunkX} ${dotY - 6} C ${laneX(fork.lane)} ${dotY - 6}, ${laneX(fork.lane)} ${dotY + 6}, ${trunkX} ${dotY + 6}`} />
             ))}
+            {/* PR-T16: directional cross-session message flow indicators (outgoing → purple, incoming ← teal). */}
+            {hasOutMsg && (
+                <path class="acp-bt-msg-arrow-svg is-out" fill="none"
+                    d={`M ${trunkX + 4} ${dotY - 4} L ${trunkX + 13} ${dotY - 4} M ${trunkX + 10} ${dotY - 7} L ${trunkX + 13} ${dotY - 4} L ${trunkX + 10} ${dotY - 1}`} />
+            )}
+            {hasInMsg && (
+                <path class="acp-bt-msg-arrow-svg is-in" fill="none"
+                    d={`M ${trunkX + 13} ${dotY + 4} L ${trunkX + 4} ${dotY + 4} M ${trunkX + 7} ${dotY + 1} L ${trunkX + 4} ${dotY + 4} L ${trunkX + 7} ${dotY + 7}`} />
+            )}
             <circle class={`acp-bt-dot is-trunk${trunkActive ? ' is-active' : ''}`} cx={trunkX} cy={dotY} r={BRANCH_TREE_DOT_R} />
         </svg>
     );
@@ -654,13 +548,19 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, defaultFoc
     const [reload, setReload] = useState(0);
     const [expandedRuns, setExpandedRuns] = useState<ReadonlySet<string>>(new Set());
     const [focusedTraceId, setFocusedTraceId] = useState<string | undefined>(defaultFocusedTraceId);
+    const [gateFilter, setGateFilter] = useState<BranchTreeGateFilter>('all');
     const layout = useMemo(
-        () => buildBranchTreeLayout(timeline ?? undefined, { expandedRuns, ...(focusedTraceId ? { focusedTraceId } : {}) }),
-        [timeline, expandedRuns, focusedTraceId],
+        () => buildBranchTreeLayout(timeline ?? undefined, {
+            expandedRuns,
+            ...(focusedTraceId ? { focusedTraceId } : {}),
+            ...(gateFilter !== 'all' ? { gateFilter } : {}),
+        }),
+        [timeline, expandedRuns, focusedTraceId, gateFilter],
     );
 
     useEffect(() => {
         setFocusedTraceId(defaultFocusedTraceId);
+        setGateFilter('all');
     }, [defaultFocusedTraceId, sessionId]);
 
     useEffect(() => {
@@ -724,54 +624,65 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, defaultFoc
                     )}
                 </div>
             </header>
-            <ul class="acp-bt-legend">
-                <li><span class="acp-bt-swatch is-merge" />{text('主干（当前会话）', 'Trunk (current session)')}</li>
-                <li>
-                    <span class="acp-bt-swatch-group" aria-hidden="true">
-                        <span class="acp-bt-swatch is-p0" />
-                        <span class="acp-bt-swatch is-p1" />
-                        <span class="acp-bt-swatch is-p2" />
-                    </span>
-                    {text('子会话 / 任务分支（同色对应分叉与合入）', 'Session / task branches (color pairs fork & merge)')}
-                </li>
-                <li><span class="acp-bt-swatch-x" aria-hidden="true">×</span>{text('未合入分支（失败/取消）', 'Unmerged branch (failed/canceled)')}</li>
-                <li><span class="acp-bt-swatch is-message" />{text('跨会话消息', 'Cross-session message')}</li>
-            </ul>
-            {layout.swimlanes && layout.swimlanes.length > 0 && (
-                <nav class="acp-bt-swimlanes" aria-label={text('任务链筛选', 'Task chains')}>
-                    <span class="acp-bt-swimlanes-label">{text('任务链：', 'Task chains:')}</span>
-                    <button type="button" class="acp-bt-swimlane-pill"
-                        aria-pressed={!focusedTraceId}
-                        onClick={() => setFocusedTraceId(undefined)}>
-                        {text('全部任务', 'All tasks')}
-                        <span class="acp-bt-swimlane-count acp-nums">{layout.swimlanes.length}</span>
-                    </button>
-                    {layout.swimlanes.map(lane => (
-                        <button key={lane.traceId} type="button"
-                            class={`acp-bt-swimlane-pill is-${lane.tone}`}
-                            aria-pressed={focusedTraceId === lane.traceId}
-                            title={`${lane.title}\ntraceId: ${lane.traceId} (T${lane.firstTurn}–T${lane.lastTurn})`}
-                            onClick={() => toggleFocusSwimlane(lane.traceId)}>
-                            <span class={`acp-bt-branch-dot is-${lane.tone}`} aria-hidden="true" />
-                            <span>{clipText(lane.title, 26)}</span>
-                            <span class="acp-bt-swimlane-count acp-nums">{lane.jobCount}</span>
-                            <span class="acp-bt-swimlane-turns acp-nums">T{lane.firstTurn}{lane.lastTurn > lane.firstTurn ? `–T${lane.lastTurn}` : ''}</span>
-                        </button>
-                    ))}
-                </nav>
-            )}
-            {layout.gateSummary && (
-                <div class="acp-bt-gate-bar acp-nums">
-                    <span>{text('门禁覆盖：', 'Gate coverage: ')}<strong>{layout.gateSummary.gated} / {layout.gateSummary.total}</strong></span>
-                    <span class="acp-bt-gate-stat is-passed">{text('通过', 'Passed')} {layout.gateSummary.passed}</span>
-                    {(layout.gateSummary.rejected > 0 || layout.gateSummary.pending > 0) && (
-                        <span class="acp-bt-gate-stat is-pending">
-                            {text('打回/待审', 'Rejected/Pending')} {layout.gateSummary.rejected + layout.gateSummary.pending}
-                        </span>
-                    )}
-                    <span class="acp-bt-gate-stat is-none">{text('无门禁', 'No gate')} {layout.gateSummary.ungated}</span>
-                </div>
-            )}
+            <div class="acp-bt-toolbar">
+                {layout.swimlanes && layout.swimlanes.length > 0 && (
+                    <label class="acp-bt-select-wrap">
+                        <span>{text('任务链', 'Chain')}</span>
+                        <select class="acp-bt-select" aria-label={text('按任务链筛选', 'Filter by task chain')}
+                            value={focusedTraceId ?? ''}
+                            onChange={event => setFocusedTraceId(event.currentTarget.value || undefined)}>
+                            <option value="">{text(`全部任务（${layout.swimlanes.length}）`, `All chains (${layout.swimlanes.length})`)}</option>
+                            {layout.swimlanes.map(lane => (
+                                <option key={lane.traceId} value={lane.traceId}>
+                                    {clipText(lane.title, 32)} ({lane.jobCount} · T{lane.firstTurn}{lane.lastTurn > lane.firstTurn ? `–T${lane.lastTurn}` : ''})
+                                </option>
+                            ))}
+                        </select>
+                    </label>
+                )}
+                {layout.gateSummary && (
+                    <label class="acp-bt-select-wrap">
+                        <span>{text('门禁/状态', 'Gate')}</span>
+                        <select class="acp-bt-select" aria-label={text('按门禁或状态筛选', 'Filter by gate or status')}
+                            value={gateFilter}
+                            onChange={event => setGateFilter(event.currentTarget.value as BranchTreeGateFilter)}>
+                            <option value="all">
+                                {text(`全部 · 门禁覆盖 ${layout.gateSummary.gated}/${layout.gateSummary.total}（已过 ${layout.gateSummary.passed}）`,
+                                    `All · Gated ${layout.gateSummary.gated}/${layout.gateSummary.total} (passed ${layout.gateSummary.passed})`)}
+                            </option>
+                            {layout.gateSummary.ungated > 0 && (
+                                <option value="ungated">{text(`仅无门禁（${layout.gateSummary.ungated}）`, `Ungated only (${layout.gateSummary.ungated})`)}</option>
+                            )}
+                            {(layout.gateSummary.rejected + layout.gateSummary.pending) > 0 && (
+                                <option value="attention">
+                                    {text(`打回 / 待审（${layout.gateSummary.rejected + layout.gateSummary.pending}）`,
+                                        `Rejected / Pending (${layout.gateSummary.rejected + layout.gateSummary.pending})`)}
+                                </option>
+                            )}
+                            {layout.gateSummary.orphans > 0 && (
+                                <option value="orphan">{text(`仅未合入分支（${layout.gateSummary.orphans}）`, `Unmerged only (${layout.gateSummary.orphans})`)}</option>
+                            )}
+                        </select>
+                    </label>
+                )}
+                <details class="acp-bt-legend-details">
+                    <summary>{text('图例', 'Legend')}</summary>
+                    <ul class="acp-bt-legend">
+                        <li><span class="acp-bt-swatch is-merge" />{text('主干（当前会话）', 'Trunk (current session)')}</li>
+                        <li>
+                            <span class="acp-bt-swatch-group" aria-hidden="true">
+                                <span class="acp-bt-swatch is-p0" />
+                                <span class="acp-bt-swatch is-p1" />
+                                <span class="acp-bt-swatch is-p2" />
+                            </span>
+                            {text('子会话 / 任务分支（同色对应分叉与合入）', 'Session / task branches (color pairs fork & merge)')}
+                        </li>
+                        <li><span class="acp-bt-swatch-x" aria-hidden="true">×</span>{text('未合入分支（失败/取消）', 'Unmerged branch (failed/canceled)')}</li>
+                        <li><span class="acp-bt-swatch is-msg-out" />{text('↗ 发出跨会话消息', '↗ Outgoing message')}</li>
+                        <li><span class="acp-bt-swatch is-msg-in" />{text('↙ 收到跨会话消息', '↙ Incoming message')}</li>
+                    </ul>
+                </details>
+            </div>
             {error && <ErrorState title={text('轮次时间线读取失败', 'Could not load the timeline')} message={error} onRetry={() => setReload(value => value + 1)} />}
             {!error && loading && <p class="acp-muted">{text('正在读取主管会话轮次…', 'Loading the coordinator turns…')}</p>}
             {!error && !loading && timeline && !timeline.available && (
@@ -983,12 +894,16 @@ function TurnRow({ row, onDrillDown, onFocusSwimlane }: {
                 <div class="acp-bt-msg-row">
                     {row.messages.map(message => (
                         <button key={message.messageId} type="button"
-                            class="acp-bt-msg"
+                            class={`acp-bt-msg is-${message.direction}`}
+                            title={message.peerSessionId}
                             onClick={() => onDrillDown(message.peerSessionId, message.peerSessionTitle ?? undefined)}>
-                            <span class="acp-bt-msg-arrow" aria-hidden="true">⇄</span>
+                            <span class="acp-bt-msg-arrow" aria-hidden="true">
+                                {message.direction === 'out' ? '↗' : '↙'}
+                            </span>
+                            <span class="acp-bt-msg-dir">
+                                {message.direction === 'out' ? text('发出 →', 'Sent →') : text('收到 ←', 'Received ←')}
+                            </span>
                             <span class="acp-bt-msg-text">
-                                {message.direction === 'out'
-                                    ? text('发往 ', 'to ') : text('来自 ', 'from ')}
                                 {message.peerSessionTitle ? clipText(message.peerSessionTitle, 32) : shortTraceId(message.peerSessionId)}
                             </span>
                         </button>
@@ -1121,56 +1036,64 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                         onDrillDown={drillDown}
                         onOpenTrace={onOpenTrace}
                     />
-                    <dl class="acp-telemetry-metrics">
-                        <Metric label={text('任务', 'Jobs')} value={String(active.timingSummary.jobs)} />
-                        <Metric label={text('轮次', 'Rounds')} value={String(active.timingSummary.attempts)} />
-                        <Metric label={text('最大并发', 'Max concurrency')} value={String(active.maxConcurrency)} />
-                        <Metric label={text('整链耗时', 'Trace wall clock')} value={formatMs(active.timingSummary.traceWallMs, language)} />
-                        <Metric label={text('并行加速比', 'Parallel speedup')} value={formatRatio(active.parallelSpeedup)}
-                            hint={text('子任务执行毫秒之和 ÷ 整链实际耗时毫秒', 'Sum of child execution ms ÷ trace wall clock ms')} />
-                        <Metric label={text('单位耗时成本', 'Cost rate')} value={formatCostSpeedup(active.costSpeedup)}
-                            hint={text('子任务花费 ÷ 整链实际耗时（按每秒折算）', 'Child spend ÷ trace wall clock (shown per second)')} />
-                        <Metric label={text('token 合计', 'Total tokens')} value={formatTokens(active.totalTokens)} />
-                        <Metric label={text('成本合计', 'Total cost')} value={formatUsd(active.totalCostUsd)} />
-                        <Metric label={text('排队', 'Queued')} value={formatMs(active.timingSummary.queueMs, language)} />
-                        <Metric label={text('执行', 'Executing')} value={formatMs(active.timingSummary.executionMs, language)} />
-                        <Metric label={text('等人', 'Human wait')} value={formatMs(active.timingSummary.humanWaitMs, language)} />
-                        <Metric label={text('回执送达', 'Notice delivered')} value={formatMs(active.timingSummary.noticeDeliveryMs, language)} />
-                        <Metric label={text('回执确认', 'Notice acked')} value={formatMs(active.timingSummary.noticeAckMs, language)} />
-                        <Metric label={text('未结束轮次', 'Open rounds')} value={String(active.timingSummary.openAttempts)} />
-                    </dl>
-                    {active.concurrencyGroups.length > 0 && (
-                        <section class="acp-telemetry-groups">
-                            <h4>{text('并发分组', 'Concurrency groups')}</h4>
-                            <ul>
-                                {active.concurrencyGroups.map(group => (
-                                    <li key={`${group.key}-${group.jobIds.join('-')}`}>
-                                        <span class="acp-mode-label">{group.scope === 'parent' ? text('同父任务', 'Same parent') : text('同发起会话', 'Same origin')}</span>
-                                        <code>{group.jobIds.join(' · ')}</code>
-                                        <span class="acp-nums">{text('并发', 'Concurrency')} {group.maxConcurrency}</span>
-                                    </li>
+                    <details class="acp-telemetry-details">
+                        <summary>{text('耗时与成本指标', 'Timing & cost metrics')}（{active.timingSummary.jobs} {text('任务', 'jobs')} · {formatMs(active.timingSummary.traceWallMs, language)} · {formatUsd(active.totalCostUsd)}）</summary>
+                        <dl class="acp-telemetry-metrics">
+                            <Metric label={text('任务', 'Jobs')} value={String(active.timingSummary.jobs)} />
+                            <Metric label={text('轮次', 'Rounds')} value={String(active.timingSummary.attempts)} />
+                            <Metric label={text('最大并发', 'Max concurrency')} value={String(active.maxConcurrency)} />
+                            <Metric label={text('整链耗时', 'Trace wall clock')} value={formatMs(active.timingSummary.traceWallMs, language)} />
+                            <Metric label={text('并行加速比', 'Parallel speedup')} value={formatRatio(active.parallelSpeedup)}
+                                hint={text('子任务执行毫秒之和 ÷ 整链实际耗时毫秒', 'Sum of child execution ms ÷ trace wall clock ms')} />
+                            <Metric label={text('单位耗时成本', 'Cost rate')} value={formatCostSpeedup(active.costSpeedup)}
+                                hint={text('子任务花费 ÷ 整链实际耗时（按每秒折算）', 'Child spend ÷ trace wall clock (shown per second)')} />
+                            <Metric label={text('token 合计', 'Total tokens')} value={formatTokens(active.totalTokens)} />
+                            <Metric label={text('成本合计', 'Total cost')} value={formatUsd(active.totalCostUsd)} />
+                            <Metric label={text('排队', 'Queued')} value={formatMs(active.timingSummary.queueMs, language)} />
+                            <Metric label={text('执行', 'Executing')} value={formatMs(active.timingSummary.executionMs, language)} />
+                            <Metric label={text('等人', 'Human wait')} value={formatMs(active.timingSummary.humanWaitMs, language)} />
+                            <Metric label={text('回执送达', 'Notice delivered')} value={formatMs(active.timingSummary.noticeDeliveryMs, language)} />
+                            <Metric label={text('回执确认', 'Notice acked')} value={formatMs(active.timingSummary.noticeAckMs, language)} />
+                            <Metric label={text('未结束轮次', 'Open rounds')} value={String(active.timingSummary.openAttempts)} />
+                        </dl>
+                        {active.concurrencyGroups.length > 0 && (
+                            <section class="acp-telemetry-groups">
+                                <h4>{text('并发分组', 'Concurrency groups')}</h4>
+                                <ul>
+                                    {active.concurrencyGroups.map(group => (
+                                        <li key={`${group.key}-${group.jobIds.join('-')}`}>
+                                            <span class="acp-mode-label">{group.scope === 'parent' ? text('同父任务', 'Same parent') : text('同发起会话', 'Same origin')}</span>
+                                            <code>{group.jobIds.join(' · ')}</code>
+                                            <span class="acp-nums">{text('并发', 'Concurrency')} {group.maxConcurrency}</span>
+                                        </li>
+                                    ))}
+                                </ul>
+                            </section>
+                        )}
+                    </details>
+                    <details class="acp-telemetry-details">
+                        <summary>{text('任务明细与执行轮次', 'Jobs and rounds')}（{active.nodes.length}）</summary>
+                        <section class="acp-telemetry-nodes">
+                            <ul class="acp-telemetry-node-list">
+                                {active.nodes.map(job => (
+                                    <JobNode key={job.jobId} job={job} selected={selectedJob === job.jobId}
+                                        onSelect={() => setSelectedJob(current => current === job.jobId ? undefined : job.jobId)} />
                                 ))}
                             </ul>
+                            {active.nodes.length === 0 && <p class="acp-muted">{text('这条任务链没有任务节点。', 'This trace has no job node.')}</p>}
                         </section>
-                    )}
-                    <section class="acp-telemetry-nodes">
-                        <h4>{text('任务与执行轮次', 'Jobs and rounds')}</h4>
-                        <ul class="acp-telemetry-node-list">
-                            {active.nodes.map(job => (
-                                <JobNode key={job.jobId} job={job} selected={selectedJob === job.jobId}
-                                    onSelect={() => setSelectedJob(current => current === job.jobId ? undefined : job.jobId)} />
-                            ))}
-                        </ul>
-                        {active.nodes.length === 0 && <p class="acp-muted">{text('这条任务链没有任务节点。', 'This trace has no job node.')}</p>}
-                    </section>
-                    <section class="acp-telemetry-edges-section">
-                        <h4>{text('关联关系', 'Relations')}</h4>
-                        <EdgeList edges={active.edges} />
-                    </section>
-                    <section class="acp-telemetry-sessions-section">
-                        <h4>{text('本链会话分工', 'Session breakdown (this chain)')}</h4>
-                        <TraceSessions profiles={active.sessionProfiles} />
-                    </section>
+                    </details>
+                    <details class="acp-telemetry-details">
+                        <summary>{text('关联关系与本链会话分工', 'Relations & session breakdown')}（{active.edges.length} / {active.sessionProfiles.length}）</summary>
+                        <section class="acp-telemetry-edges-section">
+                            <h4>{text('关联关系', 'Relations')}</h4>
+                            <EdgeList edges={active.edges} />
+                        </section>
+                        <section class="acp-telemetry-sessions-section">
+                            <h4>{text('本链会话分工', 'Session breakdown (this chain)')}</h4>
+                            <TraceSessions profiles={active.sessionProfiles} />
+                        </section>
+                    </details>
                 </>
             )}
         </section>
@@ -1183,85 +1106,140 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
  * PR-T5: a session row is a button that loads that session's turn timeline underneath, so the spectrum
  * answers "how much did it route" and "what did its turns actually do" from one place.
  */
-function SessionSpectrumPanel({ spectrum }: { spectrum: AcpSessionSpectrum }) {
-    const [timelineSession, setTimelineSession] = useState<string | undefined>(undefined);
-    /** A reload of the spectrum invalidates a session that may no longer appear in it. */
+/**
+ * PR-T16: Session-first collaboration view. Left pane lists active sessions (coordinators first);
+ * right pane renders the selected session's vertical branch tree with task-chain & gate filters and
+ * recursive child-session drill-down.
+ */
+function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionSpectrum; onOpenTrace: (traceId: string) => void }) {
+    const [sessionQuery, setSessionQuery] = useState('');
+    const [frameStack, setFrameStack] = useState<Array<{ sessionId: string; title?: string; workspaceLabel?: string }>>([]);
+    const [mobileListOpen, setMobileListOpen] = useState(false);
+
+    const orderedSessions = useMemo(() => {
+        const needle = sessionQuery.trim().toLowerCase();
+        return [...spectrum.sessions]
+            .filter(entry => {
+                if (!needle) return true;
+                const hay = `${entry.sessionTitle ?? ''} ${entry.sessionId} ${entry.workspaceLabel ?? ''} ${entry.workspacePath ?? ''}`.toLowerCase();
+                return hay.includes(needle);
+            })
+            .sort((a, b) => {
+                const aCoord = a.routedOutCount > 0 ? 1 : 0;
+                const bCoord = b.routedOutCount > 0 ? 1 : 0;
+                if (aCoord !== bCoord) return bCoord - aCoord;
+                return (b.lastSeenAt ?? '').localeCompare(a.lastSeenAt ?? '');
+            });
+    }, [spectrum.sessions, sessionQuery]);
+
+    // Auto-select the leading session when nothing is selected yet or the root disappeared,
+    // unless the user explicitly navigated back to the session list on narrow viewports.
     useEffect(() => {
-        if (timelineSession && !spectrum.sessions.some(entry => entry.sessionId === timelineSession)) setTimelineSession(undefined);
-    }, [spectrum, timelineSession]);
-    const openTimeline = (sessionId: string) => {
-        setTimelineSession(current => current === sessionId ? undefined : sessionId);
-        document.getElementById('acp-telemetry-timeline')?.scrollIntoView({ block: 'nearest' });
-    };
+        if (mobileListOpen || orderedSessions.length === 0) return;
+        const root = frameStack[0];
+        if (!root || !spectrum.sessions.some(entry => entry.sessionId === root.sessionId)) {
+            const first = orderedSessions[0]!;
+            setFrameStack([{ sessionId: first.sessionId, title: first.sessionTitle, workspaceLabel: first.workspaceLabel }]);
+        }
+    }, [mobileListOpen, orderedSessions, spectrum.sessions, frameStack]);
+
     if (spectrum.sessions.length === 0) {
-        return <EmptyState title={text('近期没有会话协作记录', 'No session activity yet')} description={text('派发任务后，这里会按会话汇总亲自执行与派发协作的占比。', 'Once tasks are dispatched, this panel sums own work and delegation per session.')} />;
+        return <EmptyState title={text('近期没有会话协作记录', 'No session activity yet')} description={text('派发任务后，这里会按会话展示分支树与门禁覆盖情况。', 'Once tasks are dispatched, this view shows each session branch tree and gate coverage.')} />;
     }
+
+    const selectRootSession = (entry: AcpSessionSpectrum['sessions'][number]) => {
+        setMobileListOpen(false);
+        setFrameStack([{ sessionId: entry.sessionId, title: entry.sessionTitle, workspaceLabel: entry.workspaceLabel }]);
+    };
+    const drillDown = (sessionId: string, title?: string) => {
+        setFrameStack(current => {
+            const last = current[current.length - 1];
+            if (last && last.sessionId === sessionId) return current;
+            return [...current, { sessionId, title }];
+        });
+    };
+    const popToFrame = (index: number) => {
+        setFrameStack(current => (index >= 0 && index < current.length ? current.slice(0, index + 1) : current));
+    };
+    const rootId = frameStack[0]?.sessionId;
+    const currentFrame = frameStack[frameStack.length - 1];
     const totals = spectrum.totals;
+
     return (
         <section class="acp-telemetry-spectrum">
-            <p class="acp-agent-note">
-                {text(
-                    `汇总最近 ${spectrum.traces} 条任务链（共 ${spectrum.availableTraces} 条可用）。委派占比按耗时加权重算，不是各链比值的平均。`,
-                    `Aggregated over the ${spectrum.traces} most recent task chains (${spectrum.availableTraces} available). Delegation share is recomputed from summed durations, not averaged per chain.`
-                )}
-            </p>
-            <dl class="acp-telemetry-metrics">
-                <Metric label={text('会话', 'Sessions')} value={String(totals.sessions)} />
-                <Metric label={text('亲自执行轮次', 'Own rounds')} value={String(totals.executedAttempts)} />
-                <Metric label={text('亲自执行耗时', 'Own time')} value={formatMs(totals.executedMs, language)} />
-                <Metric label={text('亲自执行 token', 'Own tokens')} value={formatTokens(totals.executedTokens)} />
-                <Metric label={text('亲自执行成本', 'Own cost')} value={formatUsd(totals.executedCostUsd)} />
-                <Metric label={text('派发次数', 'Delegated hops')} value={String(totals.routedOutCount)} />
-                <Metric label={text('派发耗时', 'Delegated time')} value={formatMs(totals.delegatedMs, language)} />
-                <Metric label={text('派发成本', 'Delegated cost')} value={formatUsd(totals.delegatedCostUsd)} />
-                <Metric label={text('整体委派占比', 'Overall delegation share')} value={formatRatio(totals.routerRatio)} hint={routerRatioLabel(totals.routerRatio, language)} />
-            </dl>
-            <ul class="acp-telemetry-sessions">
-                {spectrum.sessions.map(entry => {
-                    const sessionTitle = (entry.sessionTitle ?? '').trim();
-                    const workspace = entry.workspaceLabel;
-                    return (
-                        <li key={entry.sessionId} class={`acp-telemetry-session is-${routerTone(entry.routerRatio)}${timelineSession === entry.sessionId ? ' is-selected' : ''}`}>
-                            <header>
-                                <button type="button" class="acp-telemetry-session-select" aria-pressed={timelineSession === entry.sessionId}
-                                    onClick={() => openTimeline(entry.sessionId)}>
-                                    <strong title={sessionTitle ? `${sessionTitle}\n${entry.sessionId}` : entry.sessionId}>
-                                        {sessionTitle || shortTraceId(entry.sessionId)}
-                                    </strong>
-                                    <small class="acp-muted acp-nums" title={entry.sessionId}>{entry.sessionId}</small>
+            <div class={`acp-telemetry-layout${currentFrame && !mobileListOpen ? ' is-showing-detail' : ''}`}>
+                <div class="acp-telemetry-list">
+                    <label class="acp-workflow-search">
+                        <span>{text('搜索', 'Search')}</span>
+                        <input value={sessionQuery} placeholder={text('按会话标题、工作空间或 sessionId 筛选', 'Filter by title, workspace or sessionId')} onInput={event => setSessionQuery(event.currentTarget.value)} />
+                    </label>
+                    <p class="acp-muted acp-nums">
+                        {text(`共 ${spectrum.sessions.length} 个活跃会话 · 亲自执行 ${formatMs(totals.executedMs, language)} · 派发协作 ${totals.routedOutCount} 次`,
+                            `${spectrum.sessions.length} active sessions · Own ${formatMs(totals.executedMs, language)} · Delegated ${totals.routedOutCount}`)}
+                    </p>
+                    <ul class="acp-telemetry-sessions">
+                        {orderedSessions.map(entry => {
+                            const sessionTitle = (entry.sessionTitle ?? '').trim();
+                            const workspace = entry.workspaceLabel;
+                            const isSelected = rootId === entry.sessionId;
+                            return (
+                                <li key={entry.sessionId} class={`acp-telemetry-session is-${routerTone(entry.routerRatio)}${isSelected ? ' is-selected' : ''}`}>
+                                    <header>
+                                        <button type="button" class="acp-telemetry-session-select" aria-pressed={isSelected}
+                                            onClick={() => selectRootSession(entry)}>
+                                            <strong title={sessionTitle ? `${sessionTitle}\n${entry.sessionId}` : entry.sessionId}>
+                                                {sessionTitle || shortTraceId(entry.sessionId)}
+                                            </strong>
+                                            <small class="acp-muted acp-nums" title={entry.sessionId}>{shortTraceId(entry.sessionId)}</small>
+                                        </button>
+                                        {workspace && <span class="acp-telemetry-workspace-tag" title={entry.workspacePath ?? workspace}>{workspace}</span>}
+                                    </header>
+                                    <small class="acp-muted">
+                                        {spectrumEntryKind(entry, language)} · {text('出现于', 'In')} {entry.traces} {text('条链', 'chains')}
+                                        {entry.lastSeenAt ? ` · ${date(entry.lastSeenAt)}` : ''}
+                                    </small>
+                                    <RouterSplitBar profile={entry} />
+                                </li>
+                            );
+                        })}
+                    </ul>
+                </div>
+                <div class="acp-telemetry-detail-pane">
+                    {currentFrame ? (
+                        <section class="acp-telemetry-detail">
+                            <div class="acp-backbar">
+                                <button type="button" class="acp-button" onClick={() => setMobileListOpen(true)}>
+                                    {text('← 返回会话列表', '← Back to sessions')}
                                 </button>
-                                {workspace && <span class="acp-telemetry-workspace-tag" title={entry.workspacePath ?? workspace}>{workspace}</span>}
-                                <span class={`acp-telemetry-ratio is-${routerTone(entry.routerRatio)}`} title={routerRatioLabel(entry.routerRatio, language)}>
-                                    {text('委派占比', 'Delegation share')} {formatRatio(entry.routerRatio)}
-                                </span>
-                            </header>
-                            <small class="acp-muted">
-                                {spectrumEntryKind(entry, language)} · {text('出现于', 'In')} {entry.traces} {text('条链', 'chains')}
-                                {entry.lastSeenAt ? ` · ${date(entry.lastSeenAt)}` : ''}
-                            </small>
-                            <RouterSplitBar profile={entry} />
-                            <dl class="acp-telemetry-node-facts">
-                                <Metric label={text('亲自执行轮次', 'Own rounds')} value={String(entry.executedAttempts)} />
-                                <Metric label={text('亲自执行耗时', 'Own time')} value={formatMs(entry.executedMs, language)} />
-                                <Metric label={text('亲自执行 token', 'Own tokens')} value={formatTokens(entry.executedTokens)} />
-                                <Metric label={text('亲自执行成本', 'Own cost')} value={formatUsd(entry.executedCostUsd)} />
-                                <Metric label={text('派发次数', 'Delegated hops')} value={String(entry.routedOutCount)} />
-                                <Metric label={text('派发耗时', 'Delegated time')} value={formatMs(entry.delegatedMs, language)} />
-                                <Metric label={text('派发成本', 'Delegated cost')} value={formatUsd(entry.delegatedCostUsd)} />
-                            </dl>
-                        </li>
-                    );
-                })}
-            </ul>
-            {timelineSession && (
-                <SessionBranchTree
-                    sessionId={timelineSession}
-                    sessionTitle={spectrum.sessions.find(entry => entry.sessionId === timelineSession)?.sessionTitle}
-                    workspaceLabel={spectrum.sessions.find(entry => entry.sessionId === timelineSession)?.workspaceLabel}
-                    onDrillDown={(childId) => setTimelineSession(childId)}
-                    onOpenTrace={() => {}}
-                />
-            )}
+                            </div>
+                            {frameStack.length > 1 && (
+                                <nav class="acp-bt-crumbs" aria-label={text('当前会话层级', 'Session hierarchy')}>
+                                    {frameStack.map((frame, index) => (
+                                        <span key={`${frame.sessionId}-${index}`} class={`acp-bt-crumb is-${index === frameStack.length - 1 ? 'current' : 'ancestor'}`}>
+                                            {index > 0 && <span class="acp-bt-crumb-sep" aria-hidden="true">/</span>}
+                                            <button type="button" class="acp-bt-crumb-btn" onClick={() => popToFrame(index)} title={frame.sessionId}>
+                                                {frame.title || shortTraceId(frame.sessionId)}
+                                            </button>
+                                        </span>
+                                    ))}
+                                </nav>
+                            )}
+                            <SessionBranchTree
+                                sessionId={currentFrame.sessionId}
+                                sessionTitle={currentFrame.title}
+                                workspaceLabel={currentFrame.workspaceLabel}
+                                onDrillDown={drillDown}
+                                onOpenTrace={onOpenTrace}
+                            />
+                        </section>
+                    ) : (
+                        <EmptyState
+                            title={text('选择一个会话', 'Pick a session')}
+                            description={text('左侧列出近期活跃会话，选中即可查看该会话的纵向分支树、任务链筛选与门禁覆盖情况。', 'Pick a session on the left to inspect its branch tree, task-chain filters, and gate coverage.')}
+                        />
+                    )}
+                </div>
+            </div>
         </section>
     );
 }
@@ -1287,7 +1265,7 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
     const [openOnly, setOpenOnly] = useState(false);
     /** PR-T7: the selected workspace capsule; `undefined` = 全部工作空间 (grouped). */
     const [workspace, setWorkspace] = useState<string | undefined>(undefined);
-    const [tab, setTab] = useState<'topology' | 'spectrum'>('topology');
+    const [tab, setTab] = useState<'spectrum' | 'topology'>('spectrum');
 
     useEffect(() => {
         let disposed = false;
@@ -1329,20 +1307,25 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                 )}
             </p>
             <nav class="acp-workbench-views" aria-label={text('协作视图', 'Collaboration views')}>
-                <button type="button" aria-pressed={tab === 'topology'} onClick={() => setTab('topology')}>
-                    {text('任务视图', 'Task chains')}
-                    <span class="acp-nums">{list?.total ?? 0}</span>
-                </button>
                 <button type="button" aria-pressed={tab === 'spectrum'} onClick={() => setTab('spectrum')}>
-                    {text('会话分工', 'Sessions')}
+                    {text('会话分支', 'Sessions')}
                     <span class="acp-nums">{spectrum?.sessions.length ?? 0}</span>
+                </button>
+                <button type="button" aria-pressed={tab === 'topology'} onClick={() => setTab('topology')}>
+                    {text('任务链列表', 'Task chains')}
+                    <span class="acp-nums">{list?.total ?? 0}</span>
                 </button>
             </nav>
             {loading && !list && !spectrum && <p class="acp-muted">{text('正在读取协作数据…', 'Loading telemetry…')}</p>}
             {tab === 'spectrum' && spectrumError && (
-                <ErrorState title={text('会话分工读取失败', 'Could not load session breakdown')} message={spectrumError} onRetry={() => setReload(value => value + 1)} />
+                <ErrorState title={text('会话分支读取失败', 'Could not load sessions')} message={spectrumError} onRetry={() => setReload(value => value + 1)} />
             )}
-            {tab === 'spectrum' && !spectrumError && spectrum && <SessionSpectrumPanel spectrum={spectrum} />}
+            {tab === 'spectrum' && !spectrumError && spectrum && (
+                <SessionSpectrumPanel
+                    spectrum={spectrum}
+                    onOpenTrace={traceId => { setSelected(traceId); setTab('topology'); }}
+                />
+            )}
             {tab === 'topology' && listError && (
                 <ErrorState title={text('任务链列表读取失败', 'Could not load task chains')} message={listError} onRetry={() => setReload(value => value + 1)} />
             )}

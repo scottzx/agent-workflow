@@ -1354,6 +1354,8 @@ export interface BranchTreeTermination {
 }
 
 /** PR-T13: aggregated gate coverage across non-review dispatched work tasks in this session. */
+export type BranchTreeGateFilter = 'all' | 'ungated' | 'attention' | 'orphan';
+
 export interface BranchTreeGateSummary {
     total: number;
     gated: number;
@@ -1361,6 +1363,7 @@ export interface BranchTreeGateSummary {
     rejected: number;
     pending: number;
     ungated: number;
+    orphans: number;
 }
 
 /** True when a job ended in a non-merged failure/cancel/reject state (orphan branch). */
@@ -1566,7 +1569,7 @@ function metricTotals(turns: readonly AcpTimelineTurn[]) {
  */
 export function buildBranchTreeLayout(
     timeline: AcpSessionTimeline | undefined,
-    options: { expandedRuns?: ReadonlySet<string>; focusedTraceId?: string } = {},
+    options: { expandedRuns?: ReadonlySet<string>; focusedTraceId?: string; gateFilter?: BranchTreeGateFilter } = {},
 ): BranchTreeLayout {
     const layout: BranchTreeLayout = { maxLane: 0, rows: [], empty: true };
     if (!timeline) return layout;
@@ -1618,7 +1621,7 @@ export function buildBranchTreeLayout(
 
     const focusedTraceId = options.focusedTraceId?.trim() || undefined;
     if (focusedTraceId) layout.focusedTraceId = focusedTraceId;
-    const turns = focusedTraceId
+    const scopedTurns = focusedTraceId
         ? rawTurns.map(turn => ({
             ...turn,
             dispatchedJobs: (turn.dispatchedJobs ?? []).filter(job => branchTreeSwimlaneKey(job) === focusedTraceId),
@@ -1626,6 +1629,48 @@ export function buildBranchTreeLayout(
             crossSessionMessages: [],
         }))
         : rawTurns;
+
+    // PR-T13 / PR-T16: compute gate & orphan counts over the current trace scope BEFORE applying
+    // `gateFilter`, so quick-filter pills keep accurate totals while one filter is active.
+    const seenScopedJobs = new Set<string>();
+    let gateTotal = 0, gated = 0, passed = 0, rejected = 0, pending = 0, ungated = 0, orphans = 0;
+    for (const turn of scopedTurns) {
+        for (const job of turn.dispatchedJobs ?? []) {
+            if (seenScopedJobs.has(job.jobId)) continue;
+            seenScopedJobs.add(job.jobId);
+            if (isOrphanBranchStatus(job.executionStatus)) orphans += 1;
+            if (job.branchKind === 'review') continue;
+            if (!job.gate) continue;
+            gateTotal += 1;
+            if (job.gate.status === 'none') { ungated += 1; }
+            else {
+                gated += 1;
+                if (job.gate.status === 'passed') passed += 1;
+                else if (job.gate.status === 'rejected') rejected += 1;
+                else pending += 1;
+            }
+        }
+    }
+    if (gateTotal > 0 || orphans > 0) {
+        layout.gateSummary = { total: gateTotal, gated, passed, rejected, pending, ungated, orphans };
+    }
+
+    const gateFilter = options.gateFilter ?? 'all';
+    const matchesGateFilter = (job: AcpTimelineJob): boolean => {
+        if (gateFilter === 'all') return true;
+        if (gateFilter === 'orphan') return isOrphanBranchStatus(job.executionStatus);
+        if (job.branchKind === 'review' || !job.gate) return false;
+        if (gateFilter === 'ungated') return job.gate.status === 'none';
+        return job.gate.status === 'rejected' || job.gate.status === 'pending';
+    };
+    const turns = gateFilter !== 'all'
+        ? scopedTurns.map(turn => ({
+            ...turn,
+            dispatchedJobs: (turn.dispatchedJobs ?? []).filter(matchesGateFilter),
+            returnedJobs: (turn.returnedJobs ?? []).filter(matchesGateFilter),
+            crossSessionMessages: [],
+        }))
+        : scopedTurns;
 
     // ---- 1. Partition turns into render rows (collapsing silent runs). --------------------------
     // A silent run of `BRANCH_TREE_COLLAPSE_MIN`+ pure-local turns becomes one `collapsed` row, which
@@ -1821,24 +1866,6 @@ export function buildBranchTreeLayout(
             row.passingLanes.push({ lane, branchKey, tone, ...(orphan ? { orphan: true } : {}) });
         }
         layout.rows.push(row);
-    }
-
-    // PR-T13: aggregate gate coverage over non-review work jobs so bare-running tasks stand out.
-    let gateTotal = 0, gated = 0, passed = 0, rejected = 0, pending = 0, ungated = 0;
-    for (const { job } of jobFacts.values()) {
-        if (job.branchKind === 'review') continue;
-        if (!job.gate) continue;
-        gateTotal += 1;
-        if (job.gate.status === 'none') { ungated += 1; }
-        else {
-            gated += 1;
-            if (job.gate.status === 'passed') passed += 1;
-            else if (job.gate.status === 'rejected') rejected += 1;
-            else pending += 1;
-        }
-    }
-    if (gateTotal > 0) {
-        layout.gateSummary = { total: gateTotal, gated, passed, rejected, pending, ungated };
     }
 
     layout.maxLane = maxLaneTracker.value;
