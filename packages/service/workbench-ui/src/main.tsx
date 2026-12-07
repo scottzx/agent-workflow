@@ -103,8 +103,9 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const route = useRoute();
     const explicitModule = moduleFromHash(location.hash);
     const landed = useRef(explicitModule !== undefined);
-    // Approvals lead when something is waiting and the page was opened without a hash.
-    const [module, setModule] = useState<AcpModule>(explicitModule ?? 'cases');
+    // Approvals lead when something is waiting and the page was opened without a hash;
+    // otherwise land directly on the session-first collaboration view (PR-T16).
+    const [module, setModule] = useState<AcpModule>(explicitModule ?? 'telemetry');
     const [approvals, setApprovals] = useState<AcpApprovals | null>(null);
     const [seenTick, setSeenTick] = useState(0);
     const [filter, setFilter] = useState<AcpTaskFilter>('all');
@@ -210,18 +211,19 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                 <div class="acp-workbench-title">
                     <h1>{text('任务工作台', 'Task workbench')}</h1>
                     <nav class="acp-module-switch" aria-label={text('工作台模块', 'Workbench modules')}>
+                        <button
+                            type="button"
+                            aria-pressed={module === 'telemetry'}
+                            {...preloadProps('module:telemetry', loadTelemetry)}
+                            onClick={() => openModule('telemetry')}
+                        >
+                            <TabIcon name="telemetry" />
+                            <span>{text('会话与协作', 'Sessions')}</span>
+                        </button>
                         <button type="button" aria-pressed={module === 'approvals'} {...preloadProps('module:approvals', loadApprovals)} onClick={() => openModule('approvals')}>
                             <TabIcon name="approvals" />
                             <span>{text('待审批', 'Approvals')}</span>
                             {!!approvals?.totalPending && <span class="acp-tab-count">{approvals.totalPending}</span>}
-                        </button>
-                        <button type="button" aria-pressed={module === 'cases'} {...preloadProps('module:cases', loadCases)} onClick={() => openModule('cases')}>
-                            <TabIcon name="cases" />
-                            <span>{text('事情', 'Cases')}</span>
-                        </button>
-                        <button type="button" aria-pressed={module === 'tasks'} {...preloadProps('module:task-detail', loadTaskDetail)} onClick={() => openModule('tasks')}>
-                            <TabIcon name="tasks" />
-                            <span>{text('任务', 'Tasks')}</span>
                         </button>
                         <button
                             type="button"
@@ -240,15 +242,6 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                         >
                             <TabIcon name="agents" />
                             <span>{text('智能体', 'Agents')}</span>
-                        </button>
-                        <button
-                            type="button"
-                            aria-pressed={module === 'telemetry'}
-                            {...preloadProps('module:telemetry', loadTelemetry)}
-                            onClick={() => openModule('telemetry')}
-                        >
-                            <TabIcon name="telemetry" />
-                            <span>{text('遥测', 'Telemetry')}</span>
                         </button>
                     </nav>
                 </div>

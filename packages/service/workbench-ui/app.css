@@ -509,8 +509,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-workbench:not(.is-full-detail) .acp-workflow-list,
 .acp-workbench:not(.is-full-detail) .acp-workflow-detail,
 .acp-workbench:not(.is-full-detail) .acp-telemetry-list,
-.acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane,
-.acp-workbench:not(.is-full-detail) .acp-telemetry-spectrum { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+.acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+.acp-workbench:not(.is-full-detail) .acp-telemetry-spectrum { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .acp-workbench:not(.is-full-detail) .acp-agent-detail,
 .acp-workbench:not(.is-full-detail) .acp-workflow-detail,
 .acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane { grid-column: 2; }
@@ -1845,16 +1845,71 @@ tbody tr:last-child td { border-bottom: 0; }
 }
 .acp-bt-swimlane-turns { font-size: 10px; color: var(--text-muted); }
 
+/* PR-T16: interactive gate/orphan quick-filter pills and collapsible trace details. */
+.acp-bt-gate-filter {
+  appearance: none; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+  border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-secondary);
+  padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 500;
+}
+.acp-bt-gate-filter:hover { border-color: var(--accent); color: var(--text-primary); }
+.acp-bt-gate-filter[aria-pressed="true"] {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--bg-card));
+  color: var(--text-primary); font-weight: 600;
+}
+.acp-bt-gate-filter.is-pending { color: #b45309; }
+.acp-bt-gate-filter.is-orphan { color: #dc2626; }
+.acp-telemetry-details {
+  margin-top: 12px; border: 1px solid var(--border-color); border-radius: var(--radius-small);
+  background: var(--bg-panel); padding: 8px 12px;
+}
+.acp-telemetry-details > summary {
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-secondary); user-select: none;
+}
+.acp-telemetry-details[open] > summary { margin-bottom: 10px; color: var(--text-primary); }
+
+/* PR-T16: compact dropdown toolbar, collapsible legend & directional cross-session messages. */
+.acp-bt-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  margin: 0 0 10px; padding: 6px 10px;
+  background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: var(--radius-small);
+}
+.acp-bt-select-wrap {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); font-weight: 600;
+}
+.acp-bt-select {
+  max-width: 260px; height: 26px; padding: 0 8px;
+  border: 1px solid var(--border-color); border-radius: var(--radius-small);
+  background: var(--bg-card); color: var(--text-primary); font: inherit; font-size: 11.5px; font-weight: 500;
+  cursor: pointer;
+}
+.acp-bt-select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.acp-bt-legend-details { margin-left: auto; font-size: 11px; color: var(--text-muted); }
+.acp-bt-legend-details > summary { cursor: pointer; user-select: none; list-style: none; font-weight: 600; }
+.acp-bt-legend-details > summary::after { content: ' ▾'; }
+.acp-bt-legend-details[open] > summary::after { content: ' ▴'; }
+.acp-bt-legend-details .acp-bt-legend { margin: 6px 0 0; }
+.acp-bt-swatch.is-msg-out { background: #7c3aed; }
+.acp-bt-swatch.is-msg-in { background: #0d9488; }
+.acp-bt-msg-arrow-svg { stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.acp-bt-msg-arrow-svg.is-out { stroke: #7c3aed; }
+.acp-bt-msg-arrow-svg.is-in { stroke: #0d9488; }
+
 /* Cross-session message. */
 .acp-bt-msg-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .acp-bt-msg {
   appearance: none; display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
-  border: 1px solid transparent; background: rgba(124, 58, 237, 0.08); color: #6d28d9;
-  padding: 1px 7px; border-radius: var(--radius-small); font-size: 11px;
+  border: 1px solid transparent; padding: 2px 8px; border-radius: var(--radius-small); font-size: 11px;
 }
-.acp-bt-msg:hover { border-color: rgba(124, 58, 237, 0.5); }
+.acp-bt-msg.is-out { background: rgba(124, 58, 237, 0.09); color: #6d28d9; border-color: rgba(124, 58, 237, 0.22); }
+.acp-bt-msg.is-out:hover { border-color: rgba(124, 58, 237, 0.6); }
+.acp-bt-msg.is-in { background: rgba(13, 148, 136, 0.1); color: #0f766e; border-color: rgba(13, 148, 136, 0.25); }
+.acp-bt-msg.is-in:hover { border-color: rgba(13, 148, 136, 0.6); }
+.acp-bt-msg-dir { font-weight: 600; }
 @media (prefers-color-scheme: dark) {
-  .acp-bt-msg { color: #c4b5fd; background: rgba(124, 58, 237, 0.16); }
+  .acp-bt-msg.is-out { color: #c4b5fd; background: rgba(124, 58, 237, 0.18); border-color: rgba(167, 139, 250, 0.35); }
+  .acp-bt-msg.is-in { color: #5eead4; background: rgba(20, 184, 166, 0.16); border-color: rgba(45, 212, 191, 0.35); }
+  .acp-bt-msg-arrow-svg.is-out { stroke: #a78bfa; }
+  .acp-bt-msg-arrow-svg.is-in { stroke: #2dd4bf; }
   .acp-bt-branch-turn, .acp-bt-branch-dur { color: var(--text-muted); }
   .acp-bt-swatch.is-p6 { background: #eab308; }
   .acp-bt-swatch.is-p7 { background: #818cf8; }
@@ -1867,4 +1922,6 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-bt-gate-pill.is-passed { background: rgba(34, 197, 94, 0.16); }
   .acp-bt-gate-pill.is-pending, .acp-bt-gate-stat.is-pending { color: #fbbf24; }
   .acp-bt-gate-pill.is-pending { background: rgba(245, 158, 11, 0.16); }
+  .acp-bt-gate-filter.is-pending { color: #fbbf24; }
+  .acp-bt-gate-filter.is-orphan { color: #f87171; }
 }
