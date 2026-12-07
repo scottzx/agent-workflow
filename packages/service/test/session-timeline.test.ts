@@ -619,6 +619,25 @@ test('PR-T9: a same-turn fork-and-return and a still-open (no completedAt) branc
   assert.equal(merged.turns[1]!.returnedJobs!.length, 0);
 });
 
+test('PR-T11: deferSameTurnReturn advances a queued same-turn completion to N+1 when a next turn exists, and stays on N at the tail', () => {
+  const turns = [
+    turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z'),
+    turn(2, '2026-12-06T01:01:00.002Z', '2026-12-06T01:02:00.000Z'),
+  ];
+  const merged = mergeSessionTimelineWithJobs(turns, [
+    // Dispatched and delivered inside turn 1 without ack → queued for turn 2 (N+1).
+    { jobId: 'queued-fast', executionStatus: 'completed', createdAt: '2026-12-06T01:00:10.000Z', completedAt: '2026-12-06T01:00:12.000Z', deferSameTurnReturn: true },
+    // Dispatched and delivered inside the LAST turn (turn 2) without ack → no turn 3 yet, stays on turn 2.
+    { jobId: 'queued-tail', executionStatus: 'completed', createdAt: '2026-12-06T01:01:10.000Z', completedAt: '2026-12-06T01:01:12.000Z', deferSameTurnReturn: true },
+  ]);
+  const fast = merged.turns[0]!.dispatchedJobs.find(job => job.jobId === 'queued-fast')!;
+  assert.equal(fast.returnTurn, 2, 'queued completion during turn 1 advances to N+1 (turn 2)');
+  assert.equal(merged.turns[0]!.returnedJobs!.length, 0, 'turn 1 must not show a spurious same-turn merge');
+  const tail = merged.turns[1]!.dispatchedJobs.find(job => job.jobId === 'queued-tail')!;
+  assert.equal(tail.returnTurn, 2, 'at the last recorded turn with no N+1 yet, returnTurn stays on N');
+  assert.deepEqual(merged.turns[1]!.returnedJobs!.map(job => job.jobId).sort(), ['queued-fast', 'queued-tail']);
+});
+
 test('PR-T9: completedAt in the gap between two turns anchors to the immediately FOLLOWING turn', () => {
   const turns = [
     turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z'),
@@ -1093,6 +1112,57 @@ test('PR-T9: workbenchSessionTimeline projects childSessionId, returnTurn, branc
   // through the new childSessionId/returnTurn/branchKind/title fields would be caught here.
   const serialized = JSON.stringify(timeline);
   for (const canary of CANARIES) assert.equal(serialized.includes(canary), false, `the PR-T9 timeline must not contain ${canary}`);
+});
+
+test('PR-T11: workbenchSessionTimeline prefers noticeAckedAt and falls back to N+1 when unacked delivery lands inside forkTurn', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const base = 1_796_000_000_000;
+  await f.writeJournal(SESSION_ID, journalText(base));
+  const route = await routeFixture(t, f.sessionsDirectory);
+  const gateway = route.gateway();
+
+  // Case A: fast sub-task dispatched in turn 2 [61_000, 121_000], delivered in turn 2 (65_000),
+  // but actually acked by the coordinator in turn 4 [183_000, 243_000] → must anchor to turn 4.
+  const ackedJob = gateway.ledger.prepare({
+    originSessionId: SESSION_ID, title: '快返已签收任务',
+    targetSnapshot: { targetId: 'delivery', provider: 'resident_role', roleId: 'delivery' },
+    input: {},
+  });
+  gateway.ledger.readonlyState().jobs[ackedJob.job.jobId]!.createdAt = new Date(base + 62_000).toISOString();
+  gateway.ledger.readonlyState().attempts[ackedJob.attempt.attemptId]!.timing = {
+    preparedAt: new Date(base + 62_000).toISOString(),
+    dispatchedAt: new Date(base + 62_100).toISOString(),
+    terminalAt: new Date(base + 64_000).toISOString(),
+    noticeDeliveredAt: new Date(base + 65_000).toISOString(), // still inside turn 2
+    noticeAckedAt: new Date(base + 190_000).toISOString(), // inside turn 4
+  };
+
+  // Case B: fast sub-task dispatched in turn 2, delivered in turn 2 (66_000), NO noticeAckedAt →
+  // N+1 fallback must advance returnTurn to turn 3 instead of a spurious same-turn loop on turn 2.
+  const unackedJob = gateway.ledger.prepare({
+    originSessionId: SESSION_ID, title: '快返未签收任务',
+    targetSnapshot: { targetId: 'delivery', provider: 'resident_role', roleId: 'delivery' },
+    input: {},
+  });
+  gateway.ledger.readonlyState().jobs[unackedJob.job.jobId]!.createdAt = new Date(base + 62_500).toISOString();
+  gateway.ledger.readonlyState().attempts[unackedJob.attempt.attemptId]!.timing = {
+    preparedAt: new Date(base + 62_500).toISOString(),
+    dispatchedAt: new Date(base + 62_600).toISOString(),
+    terminalAt: new Date(base + 65_000).toISOString(),
+    noticeDeliveredAt: new Date(base + 66_000).toISOString(), // still inside turn 2, unacked
+  };
+
+  const timeline = await gateway.workbenchSessionTimeline(SESSION_ID);
+  assert.equal(timeline.available, true);
+  const turn2 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 2)!;
+  const turn3 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 3)!;
+  const turn4 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 4)!;
+
+  assert.equal(turn2.returnedJobs!.length, 0, 'neither fast sub-task may anchor back to forkTurn (turn 2)');
+  assert.deepEqual(turn3.returnedJobs!.map((j: { jobId: string }) => j.jobId), [unackedJob.job.jobId],
+    'unacked same-turn delivery advances to N+1 (turn 3)');
+  assert.deepEqual(turn4.returnedJobs!.map((j: { jobId: string }) => j.jobId), [ackedJob.job.jobId],
+    'noticeAckedAt wins over noticeDeliveredAt and anchors to turn 4');
 });
 
 test('PR-T10: peer-title lookups honour a 16-cold-read budget and are free once warm', { timeout: 30_000 }, async t => {

@@ -387,6 +387,13 @@ export interface SessionTimelineJob {
   durationMs?: number;
   /** Branch semantic class, used for coloring. */
   branchKind?: TimelineBranchKind;
+  /**
+   * PR-T11: when `completedAt` is a queued delivery/terminal timestamp (no explicit `noticeAckedAt`),
+   * an async A2A notice that arrives while `forkTurn` is still running cannot be read mid-turn — it
+   * is dequeued by the next turn (`N+1`). When true and `returnTurn === forkTurn`, advance to the
+   * immediately following recorded turn if one exists.
+   */
+  deferSameTurnReturn?: boolean;
 }
 
 /**
@@ -522,6 +529,13 @@ export interface TimelineJobInput {
   durationMs?: number;
   /** Branch semantic class, used for coloring. */
   branchKind?: TimelineBranchKind;
+  /**
+   * PR-T11: when `completedAt` is a queued delivery/terminal timestamp (no explicit `noticeAckedAt`),
+   * an async A2A notice that arrives while `forkTurn` is still running cannot be read mid-turn — it
+   * is dequeued by the next turn (`N+1`). When true and `returnTurn === forkTurn`, advance to the
+   * immediately following recorded turn if one exists.
+   */
+  deferSameTurnReturn?: boolean;
 }
 
 /**
@@ -683,6 +697,14 @@ export function mergeSessionTimelineWithJobs(
     let returnTurn = anchorReturnTurn(completed, anchored);
     // A receipt may not land before its own dispatch.
     if (returnTurn === undefined || returnTurn < forkTurn) returnTurn = forkTurn;
+    // PR-T11: an async A2A completion notice delivered while `forkTurn` is still running is queued
+    // in the host inbox and cannot be consumed mid-turn. When `completedAt` came from delivery/
+    // terminal time rather than an explicit ack (`deferSameTurnReturn`), advance to `N+1` if a
+    // following turn exists; otherwise stay on `forkTurn` (never invent a non-existent turn).
+    if (job.deferSameTurnReturn && returnTurn === forkTurn) {
+      const nextTurn = ordered.find(turn => turn.turn > forkTurn);
+      if (nextTurn) returnTurn = nextTurn.turn;
+    }
     // Find the entry to stamp it onto.
     const stamped = ordered.flatMap(turn => turn.dispatchedJobs).find(item => item.jobId === job.jobId)
       ?? unmatchedJobs.find(item => item.jobId === job.jobId);
