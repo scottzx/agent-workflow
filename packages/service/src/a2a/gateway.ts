@@ -53,7 +53,8 @@ import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import {
   buildSessionTimeline, isValidSessionId, readDshSessionMetadata, resolveCanonicalWorkspace,
   sessionMetadataIsCached,
-  type SessionTimeline, type SessionTimelineMetadata, type TimelineBranchKind, type TimelineJobInput,
+  type SessionTimeline, type SessionTimelineGate, type SessionTimelineMetadata, type TimelineBranchKind,
+  type TimelineFailureReason, type TimelineGateKind, type TimelineGateStatus, type TimelineJobInput,
   type TimelineMessageInput,
 } from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
@@ -6369,6 +6370,111 @@ export class RemoteAgentGateway {
       }
     } catch { /* a ledger read failure just means "no dispatch facts"; the journal still renders. */ }
 
+    // PR-T13: read telemetry edges once and reuse for both `review_of` gate attribution and cross-session messages.
+    let allEdges: readonly TopologyEdge[] = [];
+    try { allEdges = this.telemetry.query({}); } catch { allEdges = []; }
+    const reviewJobsByTarget = new Map<string, string[]>();
+    for (const edge of allEdges) {
+      if (edge.kind === 'review_of' && edge.fromJobId && edge.toJobId) {
+        const list = reviewJobsByTarget.get(edge.fromJobId) ?? [];
+        if (!list.includes(edge.toJobId)) list.push(edge.toJobId);
+        reviewJobsByTarget.set(edge.fromJobId, list);
+      }
+    }
+    const approvalsByJob = new Map<string, Array<{ status: string; outcome?: string }>>();
+    try {
+      for (const req of this.state.processRequests ?? []) {
+        const list = approvalsByJob.get(req.jobId) ?? [];
+        list.push({ status: req.status, outcome: req.answer?.outcome });
+        approvalsByJob.set(req.jobId, list);
+      }
+    } catch { /* fail-open */ }
+
+    const classifyFailureReason = (
+      status: string,
+      latest: LedgerAttempt | undefined,
+      durationMs: number | undefined,
+    ): TimelineFailureReason | undefined => {
+      if (status !== 'failed' && status !== 'canceled' && status !== 'rejected') return undefined;
+      const cat = latest?.error?.category;
+      if (cat === 'timeout' || cat === 'cancelled' || cat === 'auth' || cat === 'quota'
+        || cat === 'permission' || cat === 'rate_limit' || cat === 'budget') {
+        return cat;
+      }
+      const unwatchedReason = latest?.unwatched?.reason?.toLowerCase() ?? '';
+      if (unwatchedReason.includes('timeout')) return 'timeout';
+      if (unwatchedReason.includes('cancel')) return 'cancelled';
+      // 24h stale-job reaper timeout (86,400,000 ms) marks the job failed without an error.category.
+      if (status === 'failed' && durationMs !== undefined && durationMs >= 86_000_000) return 'timeout';
+      if (status === 'canceled') return 'cancelled';
+      if (status === 'rejected') return 'rejected';
+      return 'unknown';
+    };
+
+    const classifyGate = (
+      job: LedgerJob,
+      attemptBucket: LedgerAttempt[],
+      state: ReturnType<JobLedger['readonlyState']>,
+    ): SessionTimelineGate => {
+      const kinds: TimelineGateKind[] = [];
+      const reviewJobIds = reviewJobsByTarget.get(job.jobId) ?? [];
+      if (reviewJobIds.length > 0) kinds.push('review');
+      const acceptances = state.acceptances?.[job.jobId] ?? [];
+      const hasReportReview = attemptBucket.some(a => Boolean(this.state.reportReviews?.[a.attemptId]));
+      if (acceptances.length > 0 || hasReportReview) kinds.push('acceptance');
+      const approvals = approvalsByJob.get(job.jobId) ?? [];
+      if (approvals.length > 0) kinds.push('approval');
+      if (job.stepWorkflow || (job.steps && job.steps.length > 0)) kinds.push('workflow');
+
+      const attempts = attemptBucket.length > 1 ? attemptBucket.length : undefined;
+      const reviewRounds = reviewJobIds.length > 0 ? reviewJobIds.length : undefined;
+      if (kinds.length === 0) {
+        return { status: 'none', kinds, ...(attempts !== undefined ? { attempts } : {}) };
+      }
+
+      let hasPending = false;
+      let hasRejected = false;
+      let hasPassed = false;
+
+      if (acceptances.length > 0) {
+        const latestAcc = acceptances[acceptances.length - 1]!;
+        if (latestAcc.reviewStatus === 'pending') hasPending = true;
+        else if (latestAcc.reviewStatus === 'changes_requested') hasRejected = true;
+        else if (latestAcc.reviewStatus === 'accepted') hasPassed = true;
+      }
+      for (const req of approvals) {
+        if (req.status === 'pending') hasPending = true;
+        else if (req.outcome === 'rejected') hasRejected = true;
+        else if (req.outcome === 'approved') hasPassed = true;
+      }
+      if (reviewJobIds.length > 0) {
+        const reviewJobs = reviewJobIds.map(id => state.jobs[id]).filter((item): item is LedgerJob => Boolean(item));
+        if (reviewJobs.some(rj => !TERMINAL.has(rj.executionStatus))) {
+          hasPending = true;
+        } else if (reviewJobs.length > 0) {
+          const latestReview = [...reviewJobs].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))).at(-1)!;
+          if (latestReview.executionStatus === 'completed') hasPassed = true;
+          else hasRejected = true;
+        }
+      }
+      if (kinds.includes('workflow') && !hasPending && !hasRejected && !hasPassed) {
+        if (job.executionStatus === 'completed') hasPassed = true;
+        else if (job.executionStatus === 'failed' || job.executionStatus === 'rejected' || job.executionStatus === 'canceled') hasRejected = true;
+        else hasPending = true;
+      }
+
+      const status: TimelineGateStatus = hasPending ? 'pending'
+        : (hasRejected && !hasPassed) ? 'rejected'
+        : hasPassed ? 'passed'
+        : 'pending';
+      return {
+        status,
+        kinds,
+        ...(reviewRounds !== undefined ? { reviewRounds } : {}),
+        ...(attempts !== undefined ? { attempts } : {}),
+      };
+    };
+
     const TERMINAL: ReadonlySet<string> = new Set(['completed', 'failed', 'canceled', 'rejected']);
     const latestAttemptOf = (jobId: string, currentAttemptId?: string): LedgerAttempt | undefined => {
       const bucket = attemptsByJob.get(jobId);
@@ -6423,6 +6529,8 @@ export class RemoteAgentGateway {
           if (Number.isFinite(startMs) && Number.isFinite(endMs)) durationMs = Math.max(0, endMs - startMs);
         }
         const branchKind = classifyBranch(job, attemptBucket);
+        const failureReason = classifyFailureReason(job.executionStatus, latest, durationMs);
+        const gate = classifyGate(job, attemptBucket, state);
         jobs.push({
           jobId: job.jobId,
           ...(job.traceId ? { traceId: job.traceId } : {}),
@@ -6434,6 +6542,8 @@ export class RemoteAgentGateway {
           ...(durationMs !== undefined ? { durationMs } : {}),
           ...(deferSameTurnReturn ? { deferSameTurnReturn: true } : {}),
           branchKind,
+          ...(failureReason ? { failureReason } : {}),
+          gate,
         });
       }
     } catch { /* a ledger read failure just means "no dispatch facts"; the journal still renders. */ }
@@ -6445,8 +6555,7 @@ export class RemoteAgentGateway {
     const messages: TimelineMessageInput[] = [];
     let peerColdBudget = 16;
     try {
-      const edges = this.telemetry.query({});
-      const related = edges.filter(edge => edge.kind === 'cross_session_msg'
+      const related = allEdges.filter(edge => edge.kind === 'cross_session_msg'
         && (edge.fromSessionId === sessionId || edge.toSessionId === sessionId));
       // `has()` (not `get() !== undefined`) so a peer with NO title is a NEGATIVE hit: it is remembered
       // and never re-read, while a title-less result stays distinguishable from "not looked up yet".

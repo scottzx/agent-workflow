@@ -362,6 +362,26 @@ function readGitdirTarget(gitFile: string, dir: string): string | undefined {
  */
 export type TimelineBranchKind = 'dispatch' | 'review' | 'rework';
 
+/** Bounded, privacy-safe failure reason enum for orphan (failed/canceled/rejected) branches (PR-T13). */
+export type TimelineFailureReason =
+  | 'timeout' | 'cancelled' | 'rejected' | 'auth' | 'quota' | 'permission' | 'rate_limit' | 'budget' | 'unknown';
+
+/** Authoritative 1ACP gate mechanism kinds observed for a job (PR-T13). */
+export type TimelineGateKind = 'review' | 'acceptance' | 'approval' | 'workflow';
+
+/** Aggregated gate outcome for a job (PR-T13). `none` marks tasks without any recorded gate. */
+export type TimelineGateStatus = 'passed' | 'rejected' | 'pending' | 'none';
+
+/** Read-only gate summary derived strictly from 1ACP ledger & telemetry facts (never transcript text). */
+export interface SessionTimelineGate {
+  status: TimelineGateStatus;
+  kinds: TimelineGateKind[];
+  /** Number of independent `review_of` CR rounds targeting this job, when > 0. */
+  reviewRounds?: number;
+  /** Total attempt count for this job when > 1 (indicates rework/retry rounds). */
+  attempts?: number;
+}
+
 /**
  * The A2A job a turn dispatched, as the timeline anchors it.
  *
@@ -387,13 +407,10 @@ export interface SessionTimelineJob {
   durationMs?: number;
   /** Branch semantic class, used for coloring. */
   branchKind?: TimelineBranchKind;
-  /**
-   * PR-T11: when `completedAt` is a queued delivery/terminal timestamp (no explicit `noticeAckedAt`),
-   * an async A2A notice that arrives while `forkTurn` is still running cannot be read mid-turn — it
-   * is dequeued by the next turn (`N+1`). When true and `returnTurn === forkTurn`, advance to the
-   * immediately following recorded turn if one exists.
-   */
-  deferSameTurnReturn?: boolean;
+  /** PR-T13: bounded failure reason enum for failed/canceled/rejected orphan branches. */
+  failureReason?: TimelineFailureReason;
+  /** PR-T13: authoritative 1ACP gate summary (independent CR, acceptance, approval, workflow). */
+  gate?: SessionTimelineGate;
 }
 
 /**
@@ -529,6 +546,10 @@ export interface TimelineJobInput {
   durationMs?: number;
   /** Branch semantic class, used for coloring. */
   branchKind?: TimelineBranchKind;
+  /** PR-T13: bounded failure reason enum for failed/canceled/rejected orphan branches. */
+  failureReason?: TimelineFailureReason;
+  /** PR-T13: authoritative 1ACP gate summary derived from 1ACP ledger & telemetry. */
+  gate?: SessionTimelineGate;
   /**
    * PR-T11: when `completedAt` is a queued delivery/terminal timestamp (no explicit `noticeAckedAt`),
    * an async A2A notice that arrives while `forkTurn` is still running cannot be read mid-turn — it
@@ -643,6 +664,15 @@ export function mergeSessionTimelineWithJobs(
     ...(job.childSessionId ? { childSessionId: job.childSessionId } : {}),
     ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
     ...(job.branchKind ? { branchKind: job.branchKind } : {}),
+    ...(job.failureReason ? { failureReason: job.failureReason } : {}),
+    ...(job.gate ? {
+      gate: {
+        status: job.gate.status,
+        kinds: [...job.gate.kinds],
+        ...(job.gate.reviewRounds !== undefined ? { reviewRounds: job.gate.reviewRounds } : {}),
+        ...(job.gate.attempts !== undefined ? { attempts: job.gate.attempts } : {}),
+      },
+    } : {}),
   });
   // Jobs are attached in creation order so a turn's dispatch list reads chronologically.
   const orderedJobs = [...jobs].sort((a, b) => {

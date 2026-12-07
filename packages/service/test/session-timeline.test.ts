@@ -1165,6 +1165,63 @@ test('PR-T11: workbenchSessionTimeline prefers noticeAckedAt and falls back to N
     'noticeAckedAt wins over noticeDeliveredAt and anchors to turn 4');
 });
 
+test('PR-T13: workbenchSessionTimeline classifies failureReason (timeout) and 1ACP ledger/telemetry gates (review_of vs ungated)', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const base = 1_796_000_000_000;
+  await f.writeJournal(SESSION_ID, journalText(base));
+  const route = await routeFixture(t, f.sessionsDirectory);
+  const gateway = route.gateway();
+
+  // 1) Failed 24h timeout job with no gate.
+  const timedOut = gateway.ledger.prepare({
+    originSessionId: SESSION_ID, title: '24h 超时废单',
+    targetSnapshot: { targetId: 'delivery', provider: 'resident_role', roleId: 'delivery' },
+    input: {},
+  });
+  gateway.ledger.readonlyState().jobs[timedOut.job.jobId]!.executionStatus = 'failed';
+  gateway.ledger.readonlyState().jobs[timedOut.job.jobId]!.createdAt = new Date(base + 62_000).toISOString();
+  gateway.ledger.readonlyState().attempts[timedOut.attempt.attemptId]!.timing = {
+    preparedAt: new Date(base + 62_000).toISOString(),
+    terminalAt: new Date(base + 62_000 + 86_401_000).toISOString(),
+  };
+
+  // 2) Completed worker job backed by a completed independent CR job (`review_of` edge).
+  const gatedWork = gateway.ledger.prepare({
+    originSessionId: SESSION_ID, title: '有独立 CR 门禁的任务',
+    targetSnapshot: { targetId: 'delivery', provider: 'resident_role', roleId: 'delivery' },
+    input: {},
+  });
+  gateway.ledger.readonlyState().jobs[gatedWork.job.jobId]!.executionStatus = 'completed';
+  gateway.ledger.readonlyState().jobs[gatedWork.job.jobId]!.createdAt = new Date(base + 63_000).toISOString();
+  gateway.ledger.readonlyState().attempts[gatedWork.attempt.attemptId]!.timing = {
+    preparedAt: new Date(base + 63_000).toISOString(),
+    terminalAt: new Date(base + 150_000).toISOString(),
+    noticeAckedAt: new Date(base + 155_000).toISOString(),
+  };
+
+  const crJob = gateway.ledger.prepare({
+    originSessionId: SESSION_ID, title: '独立 CR',
+    targetSnapshot: { targetId: 'reviewer', provider: 'resident_role', roleId: 'reviewer' },
+    input: { routingSlot: 'reviewer' },
+  });
+  gateway.ledger.readonlyState().jobs[crJob.job.jobId]!.executionStatus = 'completed';
+  gateway.ledger.readonlyState().jobs[crJob.job.jobId]!.createdAt = new Date(base + 125_000).toISOString();
+  gateway.telemetry.append({
+    edgeId: 'edge-pr-t13-review', traceId: gatedWork.job.jobId, kind: 'review_of', confidence: 'explicit',
+    fromJobId: gatedWork.job.jobId, toJobId: crJob.job.jobId, recordedAt: new Date(base + 125_000).toISOString(),
+  });
+
+  const timeline = await gateway.workbenchSessionTimeline(SESSION_ID);
+  assert.equal(timeline.available, true);
+  const t2 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 2)!;
+  const out = t2.dispatchedJobs.find((j: { jobId: string }) => j.jobId === timedOut.job.jobId)!;
+  const gated = t2.dispatchedJobs.find((j: { jobId: string }) => j.jobId === gatedWork.job.jobId)!;
+
+  assert.equal(out.failureReason, 'timeout', '24h failed job gets bounded failureReason=timeout');
+  assert.deepEqual(out.gate, { status: 'none', kinds: [] }, 'unreviewed job reports gate.status=none');
+  assert.deepEqual(gated.gate, { status: 'passed', kinds: ['review'], reviewRounds: 1 }, 'job with completed review_of edge reports gate.status=passed');
+});
+
 test('PR-T10: peer-title lookups honour a 16-cold-read budget and are free once warm', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const base = 1_796_000_000_000;

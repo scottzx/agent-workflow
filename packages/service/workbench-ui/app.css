@@ -1692,6 +1692,12 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-bt-swatch.is-p5 { background: #db2777; }
 .acp-bt-swatch.is-p6 { background: #a16207; }
 .acp-bt-swatch.is-p7 { background: #4f46e5; }
+.acp-bt-swatch-x { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; font-size: 11px; font-weight: 700; color: #dc2626; line-height: 1; }
+.acp-bt-gate-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); padding: 4px 8px; background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: var(--radius-small); }
+.acp-bt-gate-bar strong { color: var(--text-main); }
+.acp-bt-gate-stat.is-passed { color: #15803d; }
+.acp-bt-gate-stat.is-pending { color: #b45309; }
+.acp-bt-gate-stat.is-none { color: var(--text-muted); }
 
 /* Breadcrumb reference frame. */
 .acp-bt-crumbs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 8px 10px; margin: 0 0 4px;
@@ -1736,6 +1742,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-bt-trunk { stroke: var(--text-main); stroke-width: 2; stroke-linecap: round; }
 .acp-bt-rail { stroke: var(--bt-color, #2563eb); stroke-width: 2; stroke-linecap: round; fill: none; }
 .acp-bt-arc { stroke: var(--bt-color, #2563eb); stroke-width: 2; stroke-linecap: round; }
+.acp-bt-rail.is-orphan, .acp-bt-arc.is-orphan { stroke-dasharray: 4 3; opacity: 0.75; }
+.acp-bt-orphan-halo { fill: var(--bg-card); stroke: #dc2626; stroke-width: 1.4; }
+.acp-bt-orphan-x { stroke: #dc2626; stroke-width: 1.8; stroke-linecap: round; }
 .acp-bt-rail.is-dispatch, .acp-bt-arc.is-dispatch { stroke: #2563eb; }
 .acp-bt-rail.is-review, .acp-bt-arc.is-review { stroke: #16a34a; }
 .acp-bt-rail.is-rework, .acp-bt-arc.is-rework { stroke: #ea580c; }
@@ -1780,6 +1789,14 @@ tbody tr:last-child td { border-bottom: 0; }
   padding: 2px 8px; border-radius: 20px; font-size: 11px; max-width: 100%;
 }
 .acp-bt-branch:hover { border-color: var(--bt-color, var(--accent)); }
+.acp-bt-branch.is-orphan { border-style: dashed; border-color: rgba(220, 38, 38, 0.55); background: rgba(220, 38, 38, 0.04); }
+.acp-bt-branch.is-orphan:hover { border-color: #dc2626; }
+.acp-bt-fail-tag { font-size: 10px; font-weight: 600; color: #b91c1c; background: rgba(220, 38, 38, 0.12); padding: 0 5px; border-radius: 4px; flex-shrink: 0; white-space: nowrap; }
+.acp-bt-gate-pill { font-size: 10px; font-weight: 500; padding: 0 5px; border-radius: 4px; flex-shrink: 0; white-space: nowrap; }
+.acp-bt-gate-pill.is-passed { color: #15803d; background: rgba(22, 163, 74, 0.12); }
+.acp-bt-gate-pill.is-rejected { color: #b91c1c; background: rgba(220, 38, 38, 0.12); }
+.acp-bt-gate-pill.is-pending { color: #b45309; background: rgba(234, 88, 12, 0.12); }
+.acp-bt-gate-pill.is-none { color: var(--text-muted); border: 1px dashed var(--border-color); background: transparent; }
 .acp-bt-branch-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; background: var(--bt-color, #2563eb); }
 .acp-bt-branch-dot.is-dispatch { background: #2563eb; }
 .acp-bt-branch-dot.is-review { background: #16a34a; }
@@ -1819,4 +1836,11 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-bt-swatch.is-p7 { background: #818cf8; }
   .acp-bt-rail.is-p6, .acp-bt-arc.is-p6, .acp-bt-dot.is-p6, .acp-bt-branch.is-p6, .acp-bt-branch-dot.is-p6, .acp-bt-merge.is-p6 { --bt-color: #eab308; }
   .acp-bt-rail.is-p7, .acp-bt-arc.is-p7, .acp-bt-dot.is-p7, .acp-bt-branch.is-p7, .acp-bt-branch-dot.is-p7, .acp-bt-merge.is-p7 { --bt-color: #818cf8; }
+  .acp-bt-orphan-halo { stroke: #f87171; }
+  .acp-bt-orphan-x, .acp-bt-swatch-x { stroke: #f87171; color: #f87171; }
+  .acp-bt-fail-tag, .acp-bt-gate-pill.is-rejected { color: #fca5a5; background: rgba(239, 68, 68, 0.18); }
+  .acp-bt-gate-pill.is-passed, .acp-bt-gate-stat.is-passed { color: #4ade80; }
+  .acp-bt-gate-pill.is-passed { background: rgba(34, 197, 94, 0.16); }
+  .acp-bt-gate-pill.is-pending, .acp-bt-gate-stat.is-pending { color: #fbbf24; }
+  .acp-bt-gate-pill.is-pending { background: rgba(245, 158, 11, 0.16); }
 }

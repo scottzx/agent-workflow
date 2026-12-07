@@ -1326,15 +1326,46 @@ export interface BranchTreeFork {
     lane: number;
     /** The trunk turn that dispatched it. */
     forkTurn: number;
-    /** The trunk turn it merged back on; `undefined` while the branch is still running. */
+    /** The trunk turn it merged back (or terminated) on; `undefined` while the branch is still running. */
     returnTurn?: number;
     durationMs?: number;
     branchKind?: 'dispatch' | 'review' | 'rework';
-    /** CSS class suffix: `dispatch` / `review` / `rework`. */
+    /** CSS class suffix: palette slot `p0`..`p7`. */
     tone: string;
     /** True when the branch has not merged yet (still open at the bottom). */
     open: boolean;
+    /** PR-T13: true when executionStatus is failed/canceled/rejected (orphan branch, never merges to trunk). */
+    orphan?: boolean;
     job: AcpTimelineJob;
+}
+
+/** PR-T13: one orphan branch that terminated on this turn without merging back into the trunk. */
+export interface BranchTreeTermination {
+    branchKey: string;
+    jobId: string;
+    title: string;
+    lane: number;
+    forkTurn: number;
+    endTurn: number;
+    executionStatus: string;
+    failureReason?: AcpTimelineJob['failureReason'];
+    tone: string;
+    job: AcpTimelineJob;
+}
+
+/** PR-T13: aggregated gate coverage across non-review dispatched work tasks in this session. */
+export interface BranchTreeGateSummary {
+    total: number;
+    gated: number;
+    passed: number;
+    rejected: number;
+    pending: number;
+    ungated: number;
+}
+
+/** True when a job ended in a non-merged failure/cancel/reject state (orphan branch). */
+export function isOrphanBranchStatus(status: string | undefined): boolean {
+    return status === 'failed' || status === 'canceled' || status === 'rejected';
 }
 
 /** One branch merging back into the trunk on a row. */
@@ -1357,6 +1388,7 @@ export interface BranchTreePassing {
     lane: number;
     branchKey: string;
     tone: string;
+    orphan?: boolean;
 }
 
 /** One cross-session message anchored to a row (clicking it switches reference frame). */
@@ -1393,13 +1425,14 @@ export interface BranchTreeTurnRow extends BranchTreeRowBase {
     kind: 'turn';
     forks: BranchTreeFork[];
     merges: BranchTreeMerge[];
+    /** PR-T13: failed/canceled/rejected orphan branches that end on this turn without merging to trunk. */
+    terminations: BranchTreeTermination[];
     messages: BranchTreeMessage[];
     /** Rails for branches alive during this row that neither fork nor merge exactly here. */
     passingLanes: BranchTreePassing[];
     /**
-     * Branches that fork AND merge on this same turn (a lightweight round-trip). Drawn as a compact
-     * loop anchored at the trunk dot rather than a full-height rail, because the lane is released on
-     * this very row and nothing continues below it.
+     * Branches that fork AND merge (or terminate as orphan) on this same turn. Drawn as a compact
+     * loop (or dead-end stub for orphan) anchored at the trunk dot rather than a full-height rail.
      */
     sameTurnBranches: BranchTreeFork[];
 }
@@ -1410,6 +1443,7 @@ export interface BranchTreeCollapsedRow extends BranchTreeRowBase {
     expanded?: boolean;
     forks: BranchTreeFork[];
     merges: BranchTreeMerge[];
+    terminations: BranchTreeTermination[];
     messages: BranchTreeMessage[];
     passingLanes: BranchTreePassing[];
     sameTurnBranches: BranchTreeFork[];
@@ -1426,6 +1460,8 @@ export interface BranchTreeLayout {
     /** The display title / workspace for the trunk (breadcrumb), when the timeline carries them. */
     sessionTitle?: string;
     workspaceLabel?: string;
+    /** PR-T13: gate coverage counts across non-review work jobs in this session. */
+    gateSummary?: BranchTreeGateSummary;
 }
 
 /** A run of silent (no fork/merge/message) pure-local turns collapses when it is at least this long. */
@@ -1609,6 +1645,7 @@ export function buildBranchTreeLayout(
             turns: groupTurns,
             forks: [] as BranchTreeFork[],
             merges: [] as BranchTreeMerge[],
+            terminations: [] as BranchTreeTermination[],
             messages: [] as BranchTreeMessage[],
             passingLanes: [] as BranchTreePassing[],
             sameTurnBranches: [] as BranchTreeFork[],
@@ -1639,6 +1676,7 @@ export function buildBranchTreeLayout(
                 const fact = jobFacts.get(job.jobId);
                 const forkTurn = fact?.forkTurn ?? turn.turn;
                 const returnTurn = fact?.returnTurn;
+                const orphan = isOrphanBranchStatus(job.executionStatus);
                 row.forks.push({
                     branchKey: job.jobId, jobId: job.jobId, title: branchTitle(job), lane,
                     ...(job.childSessionId ? { childSessionId: job.childSessionId } : {}),
@@ -1648,10 +1686,11 @@ export function buildBranchTreeLayout(
                     ...(job.branchKind ? { branchKind: job.branchKind } : {}),
                     tone,
                     open: returnTurn === undefined,
+                    ...(orphan ? { orphan: true } : {}),
                     job,
                 });
             }
-            // ---- merges on this turn (after forks, so a same-row merge releases a lane for reuse) ----
+            // ---- merges / orphan terminations on this turn (after forks, releasing lanes for reuse) ----
             const returned = (turn.returnedJobs ?? []).filter(job => job.returnTurn === turn.turn);
             for (const job of returned) {
                 const lane = laneOf.get(job.jobId);
@@ -1659,19 +1698,29 @@ export function buildBranchTreeLayout(
                 const tone = activeTone.get(job.jobId) ?? toneByIdentity.get(branchTreeColorKey(job)) ?? branchTreeToneForIdentity(branchTreeColorKey(job));
                 const fact = jobFacts.get(job.jobId);
                 const forkTurn = fact?.forkTurn ?? turn.turn;
-                row.merges.push({
-                    branchKey: job.jobId, jobId: job.jobId, title: branchTitle(job),
-                    ...(job.childSessionId ? { childSessionId: job.childSessionId } : {}),
-                    lane, forkTurn, returnTurn: turn.turn,
-                    ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
-                    tone, job,
-                });
-                // Release the lane the moment the branch merges so a later fork reuses it.
+                if (isOrphanBranchStatus(job.executionStatus)) {
+                    // PR-T13: failed/canceled/rejected branches terminate as dead-end orphans, never merging to trunk.
+                    row.terminations.push({
+                        branchKey: job.jobId, jobId: job.jobId, title: branchTitle(job),
+                        lane, forkTurn, endTurn: turn.turn,
+                        executionStatus: job.executionStatus,
+                        ...(job.failureReason ? { failureReason: job.failureReason } : {}),
+                        tone, job,
+                    });
+                } else {
+                    row.merges.push({
+                        branchKey: job.jobId, jobId: job.jobId, title: branchTitle(job),
+                        ...(job.childSessionId ? { childSessionId: job.childSessionId } : {}),
+                        lane, forkTurn, returnTurn: turn.turn,
+                        ...(job.durationMs !== undefined ? { durationMs: job.durationMs } : {}),
+                        tone, job,
+                    });
+                }
+                // Release the lane the moment the branch ends (merged or terminated) so a later fork reuses it.
                 releaseLane(lane);
                 laneOf.delete(job.jobId);
                 activeTone.delete(job.jobId);
-                // A fork and its merge on the SAME turn is a compact round-trip, not a full-height rail:
-                // record it separately so the glyph can draw a small loop at the trunk dot.
+                // A fork and its end on the SAME turn is a compact glyph, not a full-height rail.
                 if (forkTurn === turn.turn) {
                     const fork = row.forks.find(item => item.branchKey === job.jobId);
                     if (fork) row.sameTurnBranches.push(fork);
@@ -1698,9 +1747,28 @@ export function buildBranchTreeLayout(
             // A rail that forks exactly here has no separate vertical segment to draw (the arc covers it).
             const forkedHere = group.kind === 'turn' && forkTurn === groupTurns[0]!.turn;
             if (forkedHere) continue;
-            row.passingLanes.push({ lane, branchKey, tone });
+            const orphan = isOrphanBranchStatus(base?.job.executionStatus);
+            row.passingLanes.push({ lane, branchKey, tone, ...(orphan ? { orphan: true } : {}) });
         }
         layout.rows.push(row);
+    }
+
+    // PR-T13: aggregate gate coverage over non-review work jobs so bare-running tasks stand out.
+    let gateTotal = 0, gated = 0, passed = 0, rejected = 0, pending = 0, ungated = 0;
+    for (const { job } of jobFacts.values()) {
+        if (job.branchKind === 'review') continue;
+        if (!job.gate) continue;
+        gateTotal += 1;
+        if (job.gate.status === 'none') { ungated += 1; }
+        else {
+            gated += 1;
+            if (job.gate.status === 'passed') passed += 1;
+            else if (job.gate.status === 'rejected') rejected += 1;
+            else pending += 1;
+        }
+    }
+    if (gateTotal > 0) {
+        layout.gateSummary = { total: gateTotal, gated, passed, rejected, pending, ungated };
     }
 
     layout.maxLane = maxLaneTracker.value;
