@@ -1451,6 +1451,16 @@ export interface BranchTreeCollapsedRow extends BranchTreeRowBase {
 
 export type BranchTreeRow = BranchTreeTurnRow | BranchTreeCollapsedRow;
 
+export interface BranchTreeSwimlane {
+    traceId: string;
+    title: string;
+    tone: string;
+    jobCount: number;
+    firstTurn: number;
+    lastTurn: number;
+    hasOrphan: boolean;
+}
+
 export interface BranchTreeLayout {
     /** The number of columns used, === the maximum number of concurrently-running branches. */
     maxLane: number;
@@ -1460,8 +1470,12 @@ export interface BranchTreeLayout {
     /** The display title / workspace for the trunk (breadcrumb), when the timeline carries them. */
     sessionTitle?: string;
     workspaceLabel?: string;
-    /** PR-T13: gate coverage counts across non-review work jobs in this session. */
+    /** PR-T13: gate coverage counts across non-review work jobs in the current view. */
     gateSummary?: BranchTreeGateSummary;
+    /** PR-T14: deterministic causal-trace swimlanes present in this session (full session, unaffected by focus). */
+    swimlanes?: BranchTreeSwimlane[];
+    /** PR-T14: active swimlane focus (`traceId`), when filtering the session backbone to one causal story. */
+    focusedTraceId?: string;
 }
 
 /** A run of silent (no fork/merge/message) pure-local turns collapses when it is at least this long. */
@@ -1479,6 +1493,12 @@ export function branchTreeTone(kind: 'dispatch' | 'review' | 'rework' | undefine
 export function branchTreeColorKey(job: { childSessionId?: string; jobId: string }): string {
     const session = job.childSessionId?.trim();
     return session || job.jobId;
+}
+
+/** PR-T14: deterministic causal swimlane key (`traceId`, falling back to `jobId`). */
+export function branchTreeSwimlaneKey(job: { traceId?: string; jobId: string }): string {
+    const trace = job.traceId?.trim();
+    return trace || job.jobId;
 }
 
 /** Deterministic FNV-1a 32-bit hash for stable palette selection across renders. */
@@ -1546,7 +1566,7 @@ function metricTotals(turns: readonly AcpTimelineTurn[]) {
  */
 export function buildBranchTreeLayout(
     timeline: AcpSessionTimeline | undefined,
-    options: { expandedRuns?: ReadonlySet<string> } = {},
+    options: { expandedRuns?: ReadonlySet<string>; focusedTraceId?: string } = {},
 ): BranchTreeLayout {
     const layout: BranchTreeLayout = { maxLane: 0, rows: [], empty: true };
     if (!timeline) return layout;
@@ -1554,8 +1574,58 @@ export function buildBranchTreeLayout(
     if (timeline.sessionTitle) layout.sessionTitle = timeline.sessionTitle;
     if (timeline.workspaceLabel) layout.workspaceLabel = timeline.workspaceLabel;
 
-    const turns = [...timeline.turns].sort((a, b) => a.turn - b.turn);
-    if (turns.length === 0) return layout;
+    const rawTurns = [...timeline.turns].sort((a, b) => a.turn - b.turn);
+    if (rawTurns.length === 0) return layout;
+
+    // ---- 0. PR-T14: collect deterministic causal-trace swimlanes across the full session. --------
+    const swimlaneMap = new Map<string, BranchTreeSwimlane & { hasNonReviewTitle: boolean }>();
+    for (const turn of rawTurns) {
+        for (const job of turn.dispatchedJobs ?? []) {
+            const traceId = branchTreeSwimlaneKey(job);
+            const endTurn = typeof job.returnTurn === 'number' ? Math.max(turn.turn, job.returnTurn) : turn.turn;
+            const title = branchTitle(job);
+            const isReview = job.branchKind === 'review';
+            const orphan = isOrphanBranchStatus(job.executionStatus);
+            const existing = swimlaneMap.get(traceId);
+            if (!existing) {
+                swimlaneMap.set(traceId, {
+                    traceId,
+                    title,
+                    tone: branchTreeToneForIdentity(traceId),
+                    jobCount: 1,
+                    firstTurn: turn.turn,
+                    lastTurn: endTurn,
+                    hasOrphan: orphan,
+                    hasNonReviewTitle: !isReview,
+                });
+            } else {
+                existing.jobCount += 1;
+                if (turn.turn < existing.firstTurn) existing.firstTurn = turn.turn;
+                if (endTurn > existing.lastTurn) existing.lastTurn = endTurn;
+                if (orphan) existing.hasOrphan = true;
+                if (!existing.hasNonReviewTitle && !isReview) {
+                    existing.title = title;
+                    existing.hasNonReviewTitle = true;
+                }
+            }
+        }
+    }
+    if (swimlaneMap.size > 0) {
+        layout.swimlanes = [...swimlaneMap.values()]
+            .sort((a, b) => a.firstTurn - b.firstTurn || a.traceId.localeCompare(b.traceId))
+            .map(({ hasNonReviewTitle: _ignore, ...lane }) => lane);
+    }
+
+    const focusedTraceId = options.focusedTraceId?.trim() || undefined;
+    if (focusedTraceId) layout.focusedTraceId = focusedTraceId;
+    const turns = focusedTraceId
+        ? rawTurns.map(turn => ({
+            ...turn,
+            dispatchedJobs: (turn.dispatchedJobs ?? []).filter(job => branchTreeSwimlaneKey(job) === focusedTraceId),
+            returnedJobs: (turn.returnedJobs ?? []).filter(job => branchTreeSwimlaneKey(job) === focusedTraceId),
+            crossSessionMessages: [],
+        }))
+        : rawTurns;
 
     // ---- 1. Partition turns into render rows (collapsing silent runs). --------------------------
     // A silent run of `BRANCH_TREE_COLLAPSE_MIN`+ pure-local turns becomes one `collapsed` row, which

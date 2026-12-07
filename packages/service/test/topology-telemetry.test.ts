@@ -252,31 +252,42 @@ test('F2: window expiry drops a stale return and a bounded buffer keeps only rec
   assert.deepEqual(fresh.map(entry => entry.noticeId), ['notice-new-2', 'notice-new-3', 'notice-new-4'], 'oldest-first ordering survives trimming');
 });
 
-test('F2: two concurrent returns fan in to one dispatch and produce two inferred reroute edges', { timeout: 30_000 }, async t => {
+test('PR-T14: pending return notices NEVER auto-splice an unrelated dispatch; explicit causedBy.noticeIds fans in deterministically', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const gateway = f.gateway();
   const internals = gateway as any;
   const nowIso = new Date().toISOString();
 
-  // Two upstream tasks report back to the SAME router session, concurrently, before it dispatches again.
+  // Two upstream tasks report back to the SAME router session concurrently.
   for (const [index, upstream] of ['up-1', 'up-2'].entries()) {
     internals.routingReturns.recordReturn({ originSessionId: 'router', traceId: 'trace-fan', jobId: upstream,
       attemptId: `att-${upstream}`, noticeId: `notice-${upstream}`, fromSessionId: `worker-${index}`,
       deliveredAt: nowIso, ackedAt: nowIso });
   }
-  const submitted = await gateway.invoke('execution_submit', submitOf('router', { title: 'wake up' })) as any;
-  assert.equal(submitted.error, undefined, submitted.error);
+  // 1) A dispatch with NO causal declaration must root its own fresh trace and write zero inferred edges.
+  const unrelated = await gateway.invoke('execution_submit', submitOf('router', { title: 'unrelated task' })) as any;
+  assert.equal(unrelated.error, undefined, unrelated.error);
+  const fanBefore = await gateway.projectTraceTopology('trace-fan');
+  assert.equal(fanBefore.edges.filter(edge => edge.kind === 'reroute').length, 0,
+    'PR-T14: return window must NOT fabricate inferred reroute edges');
+  assert.ok(!fanBefore.nodes.some(node => node.jobId === unrelated.jobId),
+    'PR-T14: an unrelated dispatch must NOT be spliced into trace-fan');
+  assert.equal(internals.routingReturns.peekForDispatch('router').length, 2,
+    'unrelated dispatch leaves return notices untouched');
 
+  // 2) An explicit causedBy.noticeIds fans both upstream notices in with explicit confidence.
+  const explicitFanIn = await gateway.invoke('execution_submit', submitOf('router', { title: 'explicit fan-in',
+    input: { cwd: '/synthetic/project', prompt: 'combine results', agentPreset: 'standard',
+      causedBy: { noticeIds: ['notice-up-1', 'notice-up-2'] } } })) as any;
+  assert.equal(explicitFanIn.error, undefined, explicitFanIn.error);
   const projection = await gateway.projectTraceTopology('trace-fan');
   const reroutes = projection.edges.filter(edge => edge.kind === 'reroute');
-  assert.equal(reroutes.length, 2, 'each returned notice is its own edge (fan-in is preserved, not collapsed)');
+  assert.equal(reroutes.length, 2, 'each explicitly named notice produces its own edge');
   assert.deepEqual(reroutes.map(edge => edge.noticeId).sort(), ['notice-up-1', 'notice-up-2']);
-  assert.ok(reroutes.every(edge => edge.confidence === 'inferred'), 'an automatic re-route is inferred, not explicit');
-  assert.ok(reroutes.every(edge => edge.toJobId === submitted.jobId && edge.toAttemptId === submitted.attemptId));
-  assert.ok(reroutes.every(edge => typeof edge.latencyMs === 'number' && edge.latencyMs >= 0));
-  // The new task joined the upstream trace rather than rooting a fresh one.
-  assert.ok(projection.nodes.some(node => node.jobId === submitted.jobId));
-  assert.equal(internals.routingReturns.peekForDispatch('router').length, 0, 'the window is consumed exactly once');
+  assert.ok(reroutes.every(edge => edge.confidence === 'explicit'), 'declared fan-in is explicit');
+  assert.ok(reroutes.every(edge => edge.toJobId === explicitFanIn.jobId && edge.toAttemptId === explicitFanIn.attemptId));
+  assert.ok(projection.nodes.some(node => node.jobId === explicitFanIn.jobId));
+  assert.equal(internals.routingReturns.peekForDispatch('router').length, 0, 'explicitly referenced notices are consumed');
 });
 
 test('F2: an explicit causedBy.jobIds overrides the inferred window and is recorded as explicit', { timeout: 30_000 }, async t => {
@@ -814,23 +825,36 @@ test('F5 R2: a two-hop router (J1 → return → auto reroute → J2) has router
   await until(() => f.backend.runs.length, count => count >= 1);
   f.backend.runs[0]!.finish({ outcome: 'completed', text: 'J1 done' });
 
-  // J1's notice comes back to the router and is acked: this arms the return window.
+  // J1's notice comes back to the router and is acked.
   const inbox = await untilReconciled(gateway, () => gateway.invoke('remote_agent_inbox', { originSessionId: 'router' }) as Promise<any>,
     value => value.notices.length > 0);
   await gateway.invoke('remote_agent_ack', { originSessionId: 'router', noticeId: inbox.notices[0].noticeId });
   await until(() => f.sessions.prompts.length, count => count > 0);
 
-  // The router wakes up and dispatches J2 with NO causal input at all: the window must produce the edge.
-  const second = await gateway.invoke('execution_submit', submitOf('router', { title: 'J2' })) as any;
-  assert.equal(second.error, undefined, second.error);
+  // PR-T14: dispatching J2 with NO causal input must NOT guess-splice into J1's trace.
+  const unrelated = await gateway.invoke('execution_submit', submitOf('router', { title: 'J2 unrelated' })) as any;
+  assert.equal(unrelated.error, undefined, unrelated.error);
   await until(() => f.backend.runs.length, count => count >= 2);
-  f.backend.runs[1]!.finish({ outcome: 'completed', text: 'J2 done' });
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: 'J2 unrelated done' });
+  const j1AfterUnrelated = await gateway.projectTraceTopology(first.jobId);
+  assert.equal(j1AfterUnrelated.edges.filter(edge => edge.confidence === 'inferred').length, 0,
+    'PR-T14: no inferred reroute edge is fabricated without an explicit cause');
+  assert.ok(!j1AfterUnrelated.nodes.some(node => node.jobId === unrelated.jobId),
+    'PR-T14: J2 without causal declaration stays in its own trace');
+
+  // With explicit causedBy.noticeIds, J3 joins J1's trace with an explicit reroute edge.
+  const second = await gateway.invoke('execution_submit', submitOf('router', { title: 'J3 linked',
+    input: { cwd: '/synthetic/project', prompt: 'follow-up', agentPreset: 'standard',
+      causedBy: { noticeIds: [inbox.notices[0].noticeId] } } })) as any;
+  assert.equal(second.error, undefined, second.error);
+  await until(() => f.backend.runs.length, count => count >= 3);
+  f.backend.runs[2]!.finish({ outcome: 'completed', text: 'J3 done' });
   await untilReconciled(gateway, async () => (await gateway.projectTraceTopology(first.jobId)).nodes.length, count => count >= 2);
 
   const projection = await gateway.projectTraceTopology(first.jobId);
   const reroutes = projection.edges.filter(edge => edge.kind === 'reroute');
-  assert.ok(reroutes.length >= 1, 'the automatic re-route must be recorded');
-  assert.equal(reroutes[0]!.confidence, 'inferred', 'nobody declared this cause: it is inferred');
+  assert.ok(reroutes.length >= 1, 'the explicit re-route must be recorded');
+  assert.equal(reroutes[0]!.confidence, 'explicit', 'PR-T14: declared cause is explicit');
   assert.equal(reroutes[0]!.fromSessionId, 'router', 'the waking router is the dispatch side');
   assert.equal(reroutes[0]!.toSessionId, undefined, 'the executor is resolved by projection, not stored');
 
