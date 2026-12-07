@@ -471,15 +471,19 @@ test('the frozen payload schema bounds every ledger row and strips unknown keys'
   assert.equal(trajectoryBriefPayloadSchema.safeParse(basePayload()).success, true, 'the baseline is valid');
 
   // CR-M1: 5 MiB is what the old `z.record(z.string(), z.unknown())` happily froze verbatim.
+  // CR-R2 M1/M2: the same ceiling now applies to `session` (a bounded whitelist) and `commits`
+  // (aligned with the reader's `GitCommit`), the last two fields that could still carry a loose row.
   const fiveMiB = 'A'.repeat(5 * 1024 * 1024);
   const oversized: Array<[string, Record<string, unknown>]> = [
     ['steps.items[0].title', { ...basePayload(), steps: { source: 'todo/write', items: [{ title: fiveMiB, status: 'done' }] } }],
     ['messages[0].summary', { ...basePayload(), messages: [{ tool: 'conversation_send', summary: fiveMiB }] }],
     ['todos.items[0].title', {
       ...basePayload(),
-      todos: { total: 1, counts: { done: 1 }, items: [{ title: fiveMiB, status: 'done' }] },
+      todos: { total: 1, counts: { done: 1 }, events: { snapshots: 1 }, items: [{ title: fiveMiB, status: 'done' }] },
     }],
     ['delegations[0].title', { ...basePayload(), delegations: [{ tool: 'a2a_task_dispatch', title: fiveMiB }] }],
+    ['commits[0].message', { ...basePayload(), commits: [{ message: fiveMiB }] }],
+    ['session.title', { ...basePayload(), session: { id: SESSION_ID, title: fiveMiB } }],
   ];
   for (const [label, payload] of oversized) {
     assert.equal(trajectoryBriefPayloadSchema.safeParse(payload).success, false,
@@ -489,32 +493,41 @@ test('the frozen payload schema bounds every ledger row and strips unknown keys'
   // An unknown key is STRIPPED, never copied: this is the `{ stdout: "<5 MiB>" }` hole.
   const parsed = trajectoryBriefPayloadSchema.parse({
     ...basePayload(),
+    session: { id: SESSION_ID, provider: 'dsh', stdout: 'secret-dump' },
     delegations: [{
       tool: 'a2a_task_dispatch', turn: 1, eventIndex: 4, title: '审查样板', purpose: 'review',
       stdout: 'secret-dump', stderr: 'secret-dump', raw: { argv: ['secret-dump'] },
     }],
     messages: [{ tool: 'conversation_send', direction: 'sent', summary: '已发', toSessionId: 'session-downstream' }],
     steps: { source: 'todo/write', items: [{ title: '整理门禁证据', status: 'done', stdout: 'secret-dump' }] },
+    commits: [{ message: 'fix(distill): strip unknown keys', sha: 'abc1234', stdout: 'secret-dump', raw: { argv: ['secret-dump'] } }],
   });
   assert.equal('stdout' in parsed.delegations![0]!, false, 'an undisinfected key is dropped from a delegation');
   assert.equal('raw' in parsed.delegations![0]!, false);
+  assert.equal('stdout' in parsed.session, false, 'an undisinfected key is dropped from the session whitelist');
+  assert.equal('stdout' in parsed.commits![0]!, false, 'an undisinfected key is dropped from a commit');
+  assert.equal('raw' in parsed.commits![0]!, false);
   assert.equal(JSON.stringify(parsed).includes('secret-dump'), false, 'nothing from the unknown keys is frozen');
   // …while every LEGAL field the reader really emits survives the boundary.
   assert.deepEqual(parsed.delegations![0], {
     tool: 'a2a_task_dispatch', title: '审查样板', purpose: 'review', turn: 1, eventIndex: 4,
   });
+  assert.deepEqual(parsed.commits![0], { message: 'fix(distill): strip unknown keys', sha: 'abc1234' });
+  assert.equal(parsed.session.id, SESSION_ID);
+  assert.equal(parsed.session.provider, 'dsh');
   assert.equal(parsed.messages![0]!.direction, 'sent');
   assert.equal(parsed.steps!.items[0]!.title, '整理门禁证据');
 });
 
 test('a payload over the 4 MiB reader ceiling degrades to trajectory_too_large', () => {
-  // The schema is row/field bounded, so only the loose `session` block (or `turns`) can still blow the
-  // byte budget; the freeze step is the LAST line of defence and must refuse instead of writing it.
+  // `session` is a bounded whitelist now, so the byte budget is blown through a field the schema
+  // deliberately keeps opaque: `turns` (reader-owned `unknown[]`). `stats.models` and a legal 4 MiB
+  // `markdown` can do the same. The freeze step is the LAST line of defence and must refuse, not write.
   const payload = trajectoryBriefPayloadSchema.parse({
     schemaVersion: '1.0.0', view: 'brief', redacted: true, redactionCount: 0,
-    session: { id: SESSION_ID, title: 'A'.repeat(5 * 1024 * 1024) },
+    session: { id: SESSION_ID },
     stats: { totalTurns: 0, includedTurns: 0, totalEvents: 0, droppedNoiseEvents: 0, filesChanged: 0, commands: 0, errors: 0, models: [] },
-    goal: null, turns: [], deliverables: [], pitfalls: [],
+    goal: null, turns: [{ index: 1, assistant: 'A'.repeat(5 * 1024 * 1024) }], deliverables: [], pitfalls: [],
     truncated: false, charBudget: 24_000, charCount: 12, markdown: '# 会话轨迹',
   });
   const frozen = freezeTrajectoryPayload(payload);

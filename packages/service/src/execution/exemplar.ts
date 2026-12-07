@@ -437,7 +437,27 @@ export const trajectoryBriefPayloadSchema = z.object({
   view: z.enum(['brief', 'full']),
   redacted: z.boolean(),
   redactionCount: z.number().int().min(0),
-  session: z.record(z.string(), z.unknown()),
+  /**
+   * PR-D1 / CR-R2 M2: an explicit bounded whitelist, never `z.record(z.string(), z.unknown())`.
+   *
+   * The union below covers BOTH producers this module must accept: `@1agents/session-reader@0.12.13`
+   * really emits `{ id, provider, workspace?, title?, createdAt?, updatedAt?, sizeBytes? }`, while the
+   * existing rescue-suite stub (`exemplar-trajectory-rescue.test.ts:68`) emits `{ sessionId, provider,
+   * project }`. Every field is optional because the two shapes do not share a common required key.
+   * Zod strips an undeclared key, so `session.stdout` can no longer be frozen verbatim, and the caps
+   * refuse a 5 MiB `title` instead of writing it into a pack that must stay cheap to read.
+   */
+  session: z.object({
+    id: z.string().max(256).optional(),
+    sessionId: z.string().max(256).optional(),
+    provider: z.string().max(64).optional(),
+    workspace: z.string().max(4096).optional(),
+    project: z.string().max(512).optional(),
+    title: z.string().max(500).optional(),
+    createdAt: z.string().max(64).optional(),
+    updatedAt: z.string().max(64).optional(),
+    sizeBytes: z.number().int().min(0).optional(),
+  }),
   stats: z.object({
     totalTurns: z.number().int().min(0),
     includedTurns: z.number().int().min(0),
@@ -469,9 +489,10 @@ export const trajectoryBriefPayloadSchema = z.object({
    * open, which sessions were messaged, which commits landed).
    *
    * CR-M1: they are now WHITELISTED row schemas with per-field caps instead of `z.record(unknown)`. A
-   * loose record accepted `{ stdout: "<5 MiB>" }` and froze it verbatim; the explicit shapes above
+   * loose record accepted `{ stdout: "<5 MiB>" }` and froze it verbatim; the explicit shapes below
    * reject or strip exactly that. Row counts stay bounded for the reason stated at
-   * `TRAJECTORY_LEDGER_MAX_ROWS`.
+   * `TRAJECTORY_LEDGER_MAX_ROWS`. CR-R2 M1 finished the same tightening for `commits` (`GitCommit`),
+   * the last loose row schema, so no reader ledger accepts an undeclared key any more.
    */
   steps: z.object({
     source: z.enum(['update_steps', 'todo/write']),
@@ -483,11 +504,24 @@ export const trajectoryBriefPayloadSchema = z.object({
   todos: z.object({
     total: z.number().int().min(0),
     counts: z.record(z.string().max(TRAJECTORY_LEDGER_STATUS_MAX_CHARS), z.number().int().min(0)),
-    events: z.record(z.string().max(TRAJECTORY_LEDGER_STATUS_MAX_CHARS), z.number().int().min(0)).optional(),
+    /**
+     * CR-R2 S3: REQUIRED, matching `TodoTrajectory.events` in `@1agents/session-reader@0.12.13`
+     * (`{ snapshots, created, updated, closed }` cumulative counters). Both the CLI and the in-process
+     * reader build it unconditionally, so a missing `events` means a hand-written stub rather than a
+     * real brief — there is no observed producer that omits it, and an optional field here would hide
+     * a reader regression instead of surfacing it.
+     */
+    events: z.record(z.string().max(TRAJECTORY_LEDGER_STATUS_MAX_CHARS), z.number().int().min(0)),
     items: z.array(trajectoryTodoItemSchema).max(TRAJECTORY_LEDGER_MAX_ROWS),
   }).optional(),
   messages: z.array(trajectoryMessageSchema).max(TRAJECTORY_LEDGER_MAX_ROWS).optional(),
-  commits: z.array(z.looseObject({
+  commits: z.array(z.object({
+    /**
+     * CR-R2 M1: aligned 1:1 with `GitCommit` in `@1agents/session-reader@0.12.13`
+     * (`{ sha?: string; message: string; timestamp?: string }`). This was the last
+     * `z.looseObject` in the payload: a loose row froze `stdout` / `raw` verbatim, and only a plain
+     * `z.object` guarantees Zod strips every undeclared key instead of copying it into the pack.
+     */
     message: z.string().max(TRAJECTORY_LEDGER_MAX_COMMIT_CHARS),
     sha: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
     timestamp: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
