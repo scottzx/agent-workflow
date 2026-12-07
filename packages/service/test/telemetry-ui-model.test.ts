@@ -18,6 +18,7 @@ import {
     ROUTER_HEAVY_THRESHOLD,
     UNASSIGNED_WORKSPACE,
     displayWidthEm,
+    buildBranchTreeLayout,
     buildTraceDagLayout,
     clipText,
     confidenceLabel,
@@ -53,7 +54,7 @@ import {
 } from '../workbench-ui/src/telemetry-model.js';
 import { hashForModule, moduleFromHash, modules } from '../workbench-ui/src/routing.js';
 import type {
-    AcpConcurrencyGroup, AcpTopologyEdge, AcpTopologyEdgeKind, AcpTraceJobNode, AcpTraceSummary,
+    AcpConcurrencyGroup, AcpSessionTimeline, AcpTopologyEdge, AcpTopologyEdgeKind, AcpTraceJobNode, AcpTraceSummary,
 } from '../workbench-ui/src/types.js';
 
 const summary = (traceId: string, overrides: Partial<AcpTraceSummary> = {}): AcpTraceSummary => ({
@@ -1020,4 +1021,168 @@ test('PR-T8: timelineView formats todo created/updated/closed breakdown for turn
     }, { language: 'zh-CN' });
     assert.equal(legacy.rows[0]!.todoSummary, '7');
     assert.equal(legacy.summary.find(m => m.key === 'todos'), undefined);
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T9: vertical Git branch tree — lane reuse, concurrency, and silent-run collapsing
+// -------------------------------------------------------------------------------------------------
+
+interface SimpleTurn {
+    jobId?: string;
+    childSessionId?: string;
+    returnTurn?: number;
+    branchKind?: 'dispatch' | 'review' | 'rework';
+}
+
+/**
+ * A tiny branch-tree fixture: `turns` is a map of turnNo → { dispatched, returned } where each sub-task
+ * may be a string (jobId, dispatched here, returnTurn 0=never) or an object. Returns a minimal
+ * `AcpSessionTimeline`-shaped object the layout can consume.
+ */
+function treeTimeline(turns: Record<number, { dispatched?: SimpleTurn[]; returned?: SimpleTurn[] }>): AcpSessionTimeline {
+    const rows = Object.keys(turns).sort((a, b) => Number(a) - Number(b)).map(turnNo => {
+        const spec = turns[Number(turnNo)]!;
+        const jobs = (spec.dispatched ?? []).map(s => {
+            const base = typeof s === 'string' ? { jobId: s, title: s } : { jobId: s.jobId!, title: s.jobId!, ...(s.childSessionId ? { childSessionId: s.childSessionId } : {}) };
+            return { ...base, traceId: base.jobId, executionStatus: 'completed', branchKind: (typeof s === 'string' ? 'dispatch' : s.branchKind ?? 'dispatch') };
+        });
+        const returned = (spec.returned ?? []).map(s => {
+            const jobId = typeof s === 'string' ? s : s.jobId!;
+            return {
+                jobId, title: jobId, traceId: jobId, executionStatus: 'completed',
+                ...(typeof s === 'string' ? {} : s.childSessionId ? { childSessionId: s.childSessionId } : {}),
+                branchKind: typeof s === 'string' ? 'dispatch' : s.branchKind ?? 'dispatch',
+            };
+        });
+        return {
+            turn: Number(turnNo), steps: 1, toolCalls: 0, todoUpdates: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0,
+            dispatchedJobs: jobs,
+            returnedJobs: returned.map(job => ({ ...job, returnTurn: Number(turnNo) })),
+            crossSessionMessages: [],
+        };
+    });
+    return {
+        sessionId: 'session-tree', available: true,
+        turns: rows,
+        unmatchedJobs: [],
+        summary: { totalTurns: rows.length, totalSteps: 0, totalToolCalls: 0, totalTodoUpdates: 0, a2aTurns: 0, localOnlyTurns: rows.length, totalTokens: 0 },
+    };
+}
+
+test('PR-T9: branch A (T2→T4) holds lane 1 and releases it, so branch B (T5→T7) reuses lane 1; maxLane stays 1', () => {
+    const timeline = treeTimeline({
+        1: {}, 2: { dispatched: [{ jobId: 'A' }] }, 3: {}, 4: { returned: [{ jobId: 'A' }] },
+        5: { dispatched: [{ jobId: 'B' }] }, 6: {}, 7: { returned: [{ jobId: 'B' }] },
+    });
+    const layout = buildBranchTreeLayout(timeline);
+    assert.equal(layout.maxLane, 1, 'two sequential branches MUST reuse the same lane; maxLane must never grow to 2');
+    const rowOfTurn = (no: number) => layout.rows.find(row => row.kind === 'turn' && row.turns[0]!.turn === no)!;
+    const forkA = rowOfTurn(2).forks.find(fork => fork.jobId === 'A')!;
+    const mergeA = rowOfTurn(4).merges.find(merge => merge.jobId === 'A')!;
+    const forkB = rowOfTurn(5).forks.find(fork => fork.jobId === 'B')!;
+    const mergeB = rowOfTurn(7).merges.find(merge => merge.jobId === 'B')!;
+    assert.equal(forkA.lane, 1);
+    assert.equal(mergeA.lane, 1);
+    assert.equal(forkB.lane, 1, 'branch B reuses lane 1 freed by branch A');
+    assert.equal(mergeB.lane, 1);
+});
+
+test('PR-T9: concurrent branches A (T2→T6) and B (T3→T6) use lanes 1 and 2, merge together at T6, then C reuses lane 1', () => {
+    const timeline = treeTimeline({
+        1: {}, 2: { dispatched: [{ jobId: 'A' }] }, 3: { dispatched: [{ jobId: 'B' }] },
+        6: { returned: [{ jobId: 'A' }, { jobId: 'B' }] }, 7: { dispatched: [{ jobId: 'C' }] },
+    });
+    const layout = buildBranchTreeLayout(timeline);
+    assert.equal(layout.maxLane, 2, 'two concurrent branches need exactly two lanes');
+    const rowOfTurn = (no: number) => layout.rows.find(row => row.kind === 'turn' && row.turns[0]!.turn === no)!;
+    assert.equal(rowOfTurn(2).forks.find(fork => fork.jobId === 'A')!.lane, 1);
+    assert.equal(rowOfTurn(3).forks.find(fork => fork.jobId === 'B')!.lane, 2);
+    const mergeRow = rowOfTurn(6);
+    assert.equal(mergeRow.merges.length, 2, 'both branches merge back into the same turn at once');
+    assert.equal(mergeRow.merges.map(merge => merge.lane).sort().join(','), '1,2');
+    assert.equal(mergeRow.merges.some(merge => merge.jobId === 'A'), true);
+    assert.equal(mergeRow.merges.some(merge => merge.jobId === 'B'), true);
+    // After both merge at T6, lane 1 is free again: C at T7 reuses it.
+    assert.equal(rowOfTurn(7).forks.find(fork => fork.jobId === 'C')!.lane, 1);
+});
+
+test('PR-T9: silent local-only turns collapse into one row, and expand back into per-turn rows', () => {
+    const timeline = treeTimeline({
+        1: {}, 2: {}, 3: {}, 4: {}, 5: {}, 6: { dispatched: [{ jobId: 'Z' }] },
+    });
+    const collapsed = buildBranchTreeLayout(timeline);
+    const collapsedRow = collapsed.rows.find(row => row.kind === 'collapsed' && row.runKey === 'T1-T5');
+    assert.ok(collapsedRow, 'T1–T5 with no activity must collapse to a single run row');
+    assert.equal((collapsedRow! as { turnCount: number }).turnCount, 5);
+    assert.equal(collapsed.rows.filter(row => row.kind === 'collapsed').length, 1);
+
+    // Expanding the run yields the underlying turns as ordinary rows.
+    const expanded = buildBranchTreeLayout(timeline, { expandedRuns: new Set(['T1-T5']) });
+    assert.equal(expanded.rows.filter(row => row.kind === 'turn' && row.turns.length === 1).length, 6);
+    assert.equal(expanded.rows.some(row => row.kind === 'collapsed'), false);
+});
+
+test('PR-T9: an unfinished branch (no returnTurn) keeps its lane open through the bottom', () => {
+    const timeline = treeTimeline({
+        1: {}, 2: { dispatched: [{ jobId: 'RUN' }] }, 3: {}, 4: {},
+    });
+    const layout = buildBranchTreeLayout(timeline);
+    assert.equal(layout.maxLane, 1);
+    const lastRow = layout.rows[layout.rows.length - 1]!;
+    // The open branch must still be drawn as a through-rail on the last row (kind 'turn' or 'collapsed').
+    assert.equal(lastRow.passingLanes.some(pass => pass.branchKey === 'RUN'), true, 'open branch rail reaches the bottom');
+});
+
+test('PR-T9: a branch that spans a collapsed run keeps its rail on the collapsed row and releases the lane where it merges', () => {
+    // A forks at T2; T3–T6 are pure-local (a collapsed run); A merges at T7.
+    const timeline = treeTimeline({
+        1: {}, 2: { dispatched: [{ jobId: 'A' }] },
+        3: {}, 4: {}, 5: {}, 6: {},
+        7: { returned: [{ jobId: 'A' }] },
+    });
+    const layout = buildBranchTreeLayout(timeline);
+    assert.equal(layout.maxLane, 1);
+    const collapsedRow = layout.rows.find(row => row.kind === 'collapsed');
+    assert.ok(collapsedRow, 'T3–T6 must collapse to a single run row');
+    assert.equal(collapsedRow!.runKey, 'T3-T6');
+    // The rail must be present ON the collapsed row: otherwise the picture breaks across the fold.
+    assert.equal(collapsedRow!.passingLanes.some(pass => pass.branchKey === 'A'), true,
+        'the collapsed row carries the through-rail for a branch spanning it');
+    assert.equal(collapsedRow!.passingLanes.find(pass => pass.branchKey === 'A')!.lane, 1);
+    // The merge row releases the lane: no passing rail there, and the merge is recorded on lane 1.
+    const mergeRow = layout.rows.find(row => row.kind === 'turn' && row.turns[0]!.turn === 7)!;
+    assert.equal(mergeRow.merges.some(merge => merge.branchKey === 'A' && merge.lane === 1), true);
+    assert.equal(mergeRow.passingLanes.some(pass => pass.branchKey === 'A'), false, 'the merged lane is released, not still passing');
+    // The lane is genuinely free afterwards: a later fork reuses lane 1 and maxLane never grew.
+    const after = treeTimeline({
+        1: {}, 2: { dispatched: [{ jobId: 'A' }] }, 3: {}, 4: {}, 5: {}, 6: {}, 7: { returned: [{ jobId: 'A' }] },
+        8: { dispatched: [{ jobId: 'B' }] },
+    });
+    const afterLayout = buildBranchTreeLayout(after);
+    assert.equal(afterLayout.maxLane, 1, 'the freed lane is reused; maxLane stays 1');
+});
+
+test('PR-T9: fork + same-turn round-trip + still-open mixed — maxLane equals the peak concurrency, never more', () => {
+    // T2: A forks (stays open). T3: B forks AND returns on the same turn (round-trip).
+    // T4: C forks. Peak concurrency = A + B + C? No: B is released on T3, so peak = A + B at T3 (2),
+    // then A + C at T4 (2). maxLane must be exactly 2, never 3.
+    const timeline = treeTimeline({
+        1: {},
+        2: { dispatched: [{ jobId: 'A' }] },
+        3: { dispatched: [{ jobId: 'B' }], returned: [{ jobId: 'B' }] },
+        4: { dispatched: [{ jobId: 'C' }] },
+        5: {},
+    });
+    const layout = buildBranchTreeLayout(timeline);
+    assert.equal(layout.maxLane, 2, 'a same-turn round-trip does not permanently widen the tree');
+    const rowOf = (no: number) => layout.rows.find(row => row.kind === 'turn' && row.turns[0]!.turn === no)!;
+    assert.equal(rowOf(2).forks.find(fork => fork.jobId === 'A')!.lane, 1);
+    // B is a same-turn round trip: it is recorded as both a fork and a merge on T3, and as sameTurnBranches.
+    assert.equal(rowOf(3).sameTurnBranches.some(fork => fork.branchKey === 'B'), true, 'B is a same-turn loop');
+    assert.equal(rowOf(3).merges.some(merge => merge.branchKey === 'B'), true);
+    // C reuses a lane (1 or 2) but the tree never needed a third column.
+    assert.ok(rowOf(4).forks.find(fork => fork.jobId === 'C')!.lane <= 2);
+    // A is still open at the bottom: it is a passing rail on the last row.
+    const lastRow = layout.rows[layout.rows.length - 1]!;
+    assert.equal(lastRow.passingLanes.some(pass => pass.branchKey === 'A'), true, 'A stays open to the bottom');
 });

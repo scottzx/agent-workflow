@@ -139,7 +139,7 @@ test('PR-T3: GET /workbench/telemetry/traces lists recent trace summaries, newes
   assert.equal(newest.openAttempts, 0);
   // The list row is the projection's own numbers, not a second computation: assert that agreement
   // rather than re-deriving the clock from the seed (the ledger stamps preparedAt itself).
-  const expected = summarizeTraceTopology(gateway.projectTraceTopology(newer.jobId));
+  const expected = summarizeTraceTopology(await gateway.projectTraceTopology(newer.jobId));
   assert.deepEqual(newest, JSON.parse(JSON.stringify(expected)),
     'the list row must equal summarizeTraceTopology(projectTraceTopology(traceId))');
   assert.ok(Date.parse(newest.startedAt) <= Date.parse(newest.endedAt), 'the trace clock is ordered');
@@ -195,8 +195,8 @@ test('PR-T5: a reconcile-polluted job.updatedAt cannot outrank a genuinely newer
   assert.ok(Date.parse(staleUpdatedAt) > Date.parse(freshUpdatedAt),
     'precondition: the stale job is the most recently UPDATED job in the ledger');
   // And its own business clock is genuinely older: the ranking must read THAT, not `updatedAt`.
-  const staleProjection = summarizeTraceTopology(gateway.projectTraceTopology(stale.jobId));
-  const freshProjection = summarizeTraceTopology(gateway.projectTraceTopology(parent.jobId));
+  const staleProjection = summarizeTraceTopology(await gateway.projectTraceTopology(stale.jobId));
+  const freshProjection = summarizeTraceTopology(await gateway.projectTraceTopology(parent.jobId));
   assert.ok(Date.parse(staleProjection.endedAt!) < Date.parse(freshProjection.endedAt!),
     'precondition: the stale trace really did end earlier than the fresh one');
 
@@ -228,7 +228,7 @@ test('PR-T3: GET /workbench/telemetry/traces/:traceId returns the full projectio
   assert.equal(response.status, 200);
   const detail = await response.json() as any;
   // Same shape as the in-process projection: the route adds nothing and removes nothing.
-  const inProcess = gateway.projectTraceTopology(seeded.jobId);
+  const inProcess = await gateway.projectTraceTopology(seeded.jobId);
   assert.deepEqual(detail, JSON.parse(JSON.stringify(inProcess)), 'the HTTP answer IS the projection');
   assert.equal(detail.traceId, seeded.jobId);
   assert.equal(detail.nodes.length, 1);
@@ -311,7 +311,7 @@ test('PR-T3: all three telemetry routes are GET-only — a non-GET answers 405 a
   const seeded = seedAttempt(gateway, { originSessionId: 'S_router', title: 'method', executorSession: 'S_exec',
     startMs: Date.now(), endMs: Date.now() + 4_000 });
   const before = JSON.stringify(gateway.ledger.snapshot());
-  const edgesBefore = JSON.stringify(gateway.projectTraceTopology(seeded.jobId).edges);
+  const edgesBefore = JSON.stringify(await gateway.projectTraceTopology(seeded.jobId).edges);
 
   for (const path of ['/workbench/telemetry/traces', '/workbench/telemetry/sessions',
     `/workbench/telemetry/traces/${encodeURIComponent(seeded.jobId)}`]) {
@@ -323,7 +323,7 @@ test('PR-T3: all three telemetry routes are GET-only — a non-GET answers 405 a
   }
   // Nothing was written: the ledger bytes and the edge set are identical.
   assert.equal(JSON.stringify(gateway.ledger.snapshot()), before, 'a telemetry route must never write the ledger');
-  assert.equal(JSON.stringify(gateway.projectTraceTopology(seeded.jobId).edges), edgesBefore, 'and never append an edge');
+  assert.equal(JSON.stringify(await gateway.projectTraceTopology(seeded.jobId).edges), edgesBefore, 'and never append an edge');
   assert.equal(gateway.storageHealthy, true);
 });
 
@@ -666,7 +666,7 @@ test('PR-T3: a read-only projection changes neither the ledger nor the edge sink
   assert.equal((await f.request('/workbench/telemetry/traces')).status, 200);
   assert.equal((await f.request('/workbench/telemetry/sessions')).status, 200);
   assert.equal((await f.request(`/workbench/telemetry/traces/${encodeURIComponent(seeded.jobId)}`)).status, 200);
-  gateway.projectTraceTopology(seeded.jobId);
+  await gateway.projectTraceTopology(seeded.jobId);
 
   assert.equal(await readFile(sink, 'utf8').catch(() => ''), before, 'the telemetry sink gained no line');
   assert.equal(JSON.stringify(gateway.ledger.snapshot()), ledgerBefore, 'the ledger is byte-identical');
@@ -721,7 +721,7 @@ test('PR-T3: the list and the spectrum agree because they share one projection p
   const internals = gateway as any;
   const original = internals.projectTraceTopologyWithEdges.bind(internals);
   let calls = 0;
-  internals.projectTraceTopologyWithEdges = (traceId: string, edges: any) => { calls++; return original(traceId, edges); };
+  internals.projectTraceTopologyWithEdges = (traceId: string, edges: any, budget: any) => { calls++; return original(traceId, edges, budget); };
 
   assert.equal((await f.request('/workbench/telemetry/traces')).status, 200);
   assert.equal(calls, 3, 'the list projects each shown trace exactly once');

@@ -5,10 +5,7 @@ minimumReleaseAge: 2880
 minimumReleaseAgeExclude:
   # Exact first-party releases verified by the coordinated release, not all recent dependencies.
   - "@1agents/dreammate-node@0.15.0"
-  - "@1agents/dreammate-network@0.5.0"
-  - "@1agents/dreammate-network@0.6.0"
-  - "@1agents/dreammate-network@0.8.1"
-  - "@1agents/dreammate-network@0.10.0"
+  - '@1agents/dreammate-network@0.5.0 || 0.6.0 || 0.8.1 || 0.10.0'
   - "@openclaw/fs-safe@0.18.1"
   - "@openclaw/fs-safe-darwin-arm64@0.18.1"
   - "@openclaw/fs-safe-darwin-x64@0.18.1"
@@ -17,6 +14,7 @@ minimumReleaseAgeExclude:
   - "@openclaw/fs-safe-linux-x64-gnu@0.18.1"
   - "@openclaw/fs-safe-linux-x64-musl@0.18.1"
   - "@openclaw/fs-safe-win32-x64-msvc@0.18.1"
+  - '@1agents/session-reader@0.12.11'
 
 allowBuilds:
   # Published runtime is prebuilt; skip automatic installation of user-level skills.

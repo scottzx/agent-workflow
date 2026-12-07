@@ -230,6 +230,9 @@ importers:
       '@1agents/dreammate-node':
         specifier: ^0.15.0
         version: 0.15.0(supports-color@7.2.0)(zod@4.6.7)
+      '@1agents/session-reader':
+        specifier: ^0.12.11
+        version: 0.12.11(supports-color@7.2.0)(zod@4.6.7)
       '@a2a-js/sdk':
         specifier: 1.3.0
         version: 1.3.0(express@5.3.0(supports-color@7.2.0))
@@ -285,6 +288,16 @@ importers:
 
 packages:
 
+  '@1agents/artifact-index@0.2.0':
+    resolution: {integrity: sha512-3Y1uQ8BvRod92X+Krorc4ewb3CfKcKXMbiUqSXB6eWi+tRPerzAWVd7HDg+T6cd0KnCRO1DkQULqAq8bpIWtwA==}
+    engines: {node: '>=22.13'}
+    hasBin: true
+
+  '@1agents/chat-ui@0.1.0':
+    resolution: {integrity: sha512-VIxfiAhfib/Am/qnFX7CkAyCytDzIBpNhZbA/RJ1Fl5IkIX03RagYyo6S83VZ+geMPZbnxb16/bPsHAHSunOng==}
+    peerDependencies:
+      preact: '>=10.0.0'
+
   '@1agents/dreammate-network@0.10.0':
     resolution: {integrity: sha512-i6OLZXwSsNOIbk7jFwqDjjm5IamOMG2eQG/fpoj/ZVAWeZl861pel5BANQQ92meEwwW+sAIkLdKPkSwHIENxkg==}
     engines: {node: '>=22.12'}
@@ -296,6 +309,11 @@ packages:
   '@1agents/dreammate-node@0.15.0':
     resolution: {integrity: sha512-ouhovUf8Pq+nSf5xhO8Y7Yg3mkwh6jEnZ5PaUseLw7d45OPir4E2ODFDd7hnrTttO0Es/oZSWkFtn2wlUbL3vg==}
     engines: {node: '>=22.5'}
+    hasBin: true
+
+  '@1agents/session-reader@0.12.11':
+    resolution: {integrity: sha512-UgJqJaN5/55tM/jawkpLoFfYzmqSn23PghuFB6uMQUwyQUWFmJK3NsUIK/n8EfuazUQpcxpdP8zE4nEOhvzJCQ==}
+    engines: {node: '>=22.15'}
     hasBin: true
 
   '@a2a-js/sdk@1.3.0':
@@ -2857,6 +2875,14 @@ packages:
 
 snapshots:
 
+  '@1agents/artifact-index@0.2.0': {}
+
+  '@1agents/chat-ui@0.1.0(preact@10.29.2)':
+    dependencies:
+      highlight.js: 11.12.0
+      marked: 18.0.14
+      preact: 10.29.2
+
   '@1agents/dreammate-network@0.10.0': {}
 
   '@1agents/dreammate-network@0.5.0': {}
@@ -2865,6 +2891,18 @@ snapshots:
     dependencies:
       '@1agents/dreammate-network': 0.5.0
       '@modelcontextprotocol/sdk': 1.32.1(supports-color@7.2.0)(zod@4.6.7)
+    transitivePeerDependencies:
+      - '@cfworker/json-schema'
+      - supports-color
+      - zod
+
+  '@1agents/session-reader@0.12.11(supports-color@7.2.0)(zod@4.6.7)':
+    dependencies:
+      '@1agents/artifact-index': 0.2.0
+      '@1agents/chat-ui': 0.1.0(preact@10.29.2)
+      '@1agents/dreammate-network': 0.5.0
+      '@1agents/dreammate-node': 0.15.0(supports-color@7.2.0)(zod@4.6.7)
+      preact: 10.29.2
     transitivePeerDependencies:
       - '@cfworker/json-schema'
       - supports-color
