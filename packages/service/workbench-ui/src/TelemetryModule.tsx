@@ -141,8 +141,8 @@ function TraceRow({ trace, selected, onOpen }: { trace: AcpTraceSummary; selecte
             </span>
             <span class="acp-telemetry-trace-facts acp-nums">
                 <span>{text('并行加速', 'Speedup')} {formatRatio(trace.parallelSpeedup)}</span>
-                <span title={text('每个实际耗时毫秒花掉的钱（USD/ms）', 'Money per elapsed millisecond (USD/ms)')}>
-                    {text('单位耗时成本', 'Cost per ms')} {formatCostSpeedup(trace.costSpeedup)}
+                <span title={text('子任务花费 ÷ 整链实际耗时（按每秒折算）', 'Child spend ÷ trace wall clock (shown per second)')}>
+                    {text('单位耗时成本', 'Cost rate')} {formatCostSpeedup(trace.costSpeedup)}
                 </span>
                 <span>{text('token', 'Tokens')} {formatTokens(trace.totalTokens)}</span>
                 <span>{text('成本', 'Cost')} {formatUsd(trace.totalCostUsd)}</span>
@@ -1128,8 +1128,8 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                         <Metric label={text('整链耗时', 'Trace wall clock')} value={formatMs(active.timingSummary.traceWallMs, language)} />
                         <Metric label={text('并行加速比', 'Parallel speedup')} value={formatRatio(active.parallelSpeedup)}
                             hint={text('子任务执行毫秒之和 ÷ 整链实际耗时毫秒', 'Sum of child execution ms ÷ trace wall clock ms')} />
-                        <Metric label={text('单位耗时成本', 'Cost per ms')} value={formatCostSpeedup(active.costSpeedup)}
-                            hint={text('子任务花费 ÷ 整链实际耗时毫秒（USD/ms）', 'Child spend ÷ trace wall clock ms (USD/ms)')} />
+                        <Metric label={text('单位耗时成本', 'Cost rate')} value={formatCostSpeedup(active.costSpeedup)}
+                            hint={text('子任务花费 ÷ 整链实际耗时（按每秒折算）', 'Child spend ÷ trace wall clock (shown per second)')} />
                         <Metric label={text('token 合计', 'Total tokens')} value={formatTokens(active.totalTokens)} />
                         <Metric label={text('成本合计', 'Total cost')} value={formatUsd(active.totalCostUsd)} />
                         <Metric label={text('排队', 'Queued')} value={formatMs(active.timingSummary.queueMs, language)} />
