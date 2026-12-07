@@ -97,9 +97,11 @@ const taskDispatchArgsSchema = z.object({
    * a fixed role's prompts, dispatch to that role's registered `targetId` instead.
    */
   roleId: id.optional().describe(
-    '路由角色 ID（等价于 input.routingRoleId）：只用于读取 .1agents/roles/<roleId>/routing.json 选路，'
-    + '配合 input.routingSlot("worker"|"reviewer") 使用；它不会加载该角色的提示词。'
-    + '要按固定角色执行，请改为派发到该角色登记的 targetId。'),
+    '路由角色 ID。优先级：input.routingRoleId 高于顶层 roleId；顶层 roleId 只是没有绑定角色时的 agent_host 兜底。'
+    + '它仅用于读取 .1agents/roles/<roleId>/routing.json 选路（配合 input.routingSlot("worker"|"reviewer")），'
+    + '不会加载该角色的提示词。注意 lifecycle="formal" 时该 roleId 会进入 verifyRoleFormalLifecycle() 校验：'
+    + '若 cwd 下存在 .1agents/roles/<roleId>/asset-lifecycle.json，必须通过只读 formal 快照核验才放行，'
+    + '否则按目标登记的 development.channel 判定。要按固定角色执行，请派发到该角色登记的 targetId。'),
   provider: id.optional(),
   model: id.optional(),
   lifecycle: sessionLifecycleSchema.optional(),
@@ -880,11 +882,12 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         }
         case 'a2a_session_handoff': {
           const input = sessionHandoffArgsSchema.parse(args);
-          // The session to inspect is an explicit `sessionId`, else the bound host session, else the
-          // default origin. It is NOT a write, so an unconfigured default must not make it fail: only an
-          // entirely unknown target does.
-          const sessionId = input.sessionId ?? defaultHostSessionId ?? defaultOriginSessionId
-            ?? (input.originSessionId ?? '').trim();
+          // The session to inspect: an EXPLICIT argument always wins over an environment default, in the
+          // order sessionId → originSessionId → the configured host session → the default origin. (The
+          // reverse order silently ignored a caller's own `originSessionId` whenever the process happened
+          // to have `A2A_DEFAULT_HOST_SESSION_ID` set — the packet then described the wrong session.)
+          // It is NOT a write, so an unconfigured default must not make it fail: only an unknown target does.
+          const sessionId = input.sessionId ?? input.originSessionId ?? defaultHostSessionId ?? defaultOriginSessionId;
           if (!sessionId) {
             throw new Error('a2a_session_handoff needs a sessionId: pass one, or set A2A_DEFAULT_HOST_SESSION_ID / A2A_DEFAULT_ORIGIN_SESSION_ID');
           }

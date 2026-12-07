@@ -59,8 +59,8 @@ import {
 } from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
 import {
-  bareSessionId, buildSessionHandoffPacket, formatSessionHandoffMarkdown, SESSION_HANDOFF_DEFAULT_JOBS,
-  SESSION_HANDOFF_DEFAULT_TURNS, SESSION_HANDOFF_MAX_JOBS, SESSION_HANDOFF_MAX_TURNS, SESSION_HANDOFF_MIN_JOBS,
+  bareSessionId, buildSessionHandoffPacket, formatSessionHandoffMarkdown, resolveSessionHandoffId,
+  sessionIdCandidates, SESSION_HANDOFF_MAX_JOBS, SESSION_HANDOFF_MAX_TURNS, SESSION_HANDOFF_MIN_JOBS,
   SESSION_HANDOFF_MIN_TURNS,
   type SessionHandoffApprovalFacts, type SessionHandoffApprovalItem, type SessionHandoffInboxMessage,
   type SessionHandoffJobFacts, type SessionHandoffPacket,
@@ -6591,7 +6591,31 @@ export class RemoteAgentGateway {
   ): Promise<SessionHandoffPacket> {
     const config = this.config.sessionTimeline;
     const sessionsDir = config?.sessionsDir;
+    // PR-T19 M3: ONE normalized identity, used by all three reads.
+    //
+    // The ledger stores whichever spelling the caller dispatched under, and the DSH directory is
+    // `session-<uuid>` while 1ACP's own `suggestedOriginSessionId` prefers that prefixed form. Matching
+    // `jobs` by a normalized set but `approvals`/`inbox` by exact equality produced a self-contradictory
+    // packet ("jobs in flight, but zero approvals and an empty inbox") for the very spelling this packet
+    // recommends. Every read below therefore matches the SAME candidate set.
+    const identity = new Set(sessionIdCandidates(sessionId));
+    const matchesSession = (value: string | undefined): boolean => {
+      if (!value) return false;
+      if (identity.has(value)) return true;
+      // `sessionIdCandidates` is total for valid ids, but a ledger row may hold any string; normalize it
+      // the same way rather than assuming the row was written in a shape we recognise.
+      return identity.has(resolveSessionHandoffId(value)) || identity.has(bareSessionId(value));
+    };
     const jobs: SessionHandoffJobFacts[] = [];
+    // M2: an unread section must SAY it was unread. Silently returning an empty list turns "the delivery
+    // store is down" into "nothing is waiting for you", which is the one lie a takeover packet cannot
+    // afford. Each read below records its own failure; the first one wins the reason.
+    let ledgerAvailable = true;
+    let ledgerReason: string | undefined;
+    const noteUnreadable = (reason: string): void => {
+      ledgerAvailable = false;
+      ledgerReason ??= reason;
+    };
     try {
       const state = this.ledger.readonlyState();
       // One pass over attempts so a job's execution cwd and child session cost O(1) each, not O(attempts).
@@ -6602,8 +6626,7 @@ export class RemoteAgentGateway {
         attemptsByJob.set(attempt.jobId, bucket);
       }
       for (const job of Object.values(state.jobs)) {
-        if (job.originSessionId !== sessionId && job.originSessionId !== bareSessionId(sessionId)
-          && `session-${bareSessionId(job.originSessionId)}` !== sessionId) continue;
+        if (!matchesSession(job.originSessionId)) continue;
         const bucket = attemptsByJob.get(job.jobId) ?? [];
         const current = job.currentAttemptId ? bucket.find(attempt => attempt.attemptId === job.currentAttemptId) : undefined;
         const latest = current ?? [...bucket].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))).at(-1);
@@ -6635,45 +6658,69 @@ export class RemoteAgentGateway {
           ...(acceptance ? { reviewStatus: acceptance.reviewStatus } : {}),
         });
       }
-    } catch { /* a ledger read failure means "no A2A facts"; the journal section still renders. */ }
+    } catch { noteUnreadable('ledger_unavailable'); }
 
     let approvals: SessionHandoffApprovalFacts =
       { pendingProcessRequests: 0, openTicketProposals: 0, activeTickets: 0, items: [] };
     try {
-      const queue = this.pendingApprovals({ originSessionId: sessionId, includeResolved: false, limit: 50 });
-      const items: SessionHandoffApprovalItem[] = [
-        ...queue.processRequests.map(item => ({ kind: 'process_request', id: item.requestId, jobId: item.jobId,
-          ...(item.title ? { title: item.title } : {}),
-          ...(item.toolTitle ?? item.planContent ?? item.questions?.[0]?.question ? { summary: item.toolTitle ?? item.planContent ?? item.questions![0]!.question } : {}) })),
-        ...queue.ticketProposals.map(item => ({ kind: 'ticket_proposal', id: item.id, jobId: item.jobId,
-          ...(item.title ? { title: item.title } : {}), ...(item.text ? { summary: item.text } : {}) })),
-      ];
-      approvals = {
-        pendingProcessRequests: queue.counts.pendingProcessRequests,
-        openTicketProposals: queue.counts.openTicketProposals,
-        activeTickets: queue.counts.activeTickets,
-        items,
-      };
-    } catch { /* fail-open: "no approvals readable" is not "no approvals", but it is not a failed read either. */ }
+      // M3: one query per candidate spelling, merged and deduped. A single exact query would miss every
+      // row stored under the other spelling; the merge keeps the three counts honest.
+      const seenItems = new Set<string>();
+      const items: SessionHandoffApprovalItem[] = [];
+      let pendingProcessRequests = 0, openTicketProposals = 0, activeTickets = 0;
+      for (const candidate of identity) {
+        const queue = this.pendingApprovals({ originSessionId: candidate, includeResolved: false, limit: 50 });
+        pendingProcessRequests += queue.counts.pendingProcessRequests;
+        openTicketProposals += queue.counts.openTicketProposals;
+        activeTickets += queue.counts.activeTickets;
+        for (const item of queue.processRequests) {
+          const key = `process_request:${item.requestId}`;
+          if (seenItems.has(key)) continue;
+          seenItems.add(key);
+          items.push({ kind: 'process_request', id: item.requestId, jobId: item.jobId,
+            ...(item.title ? { title: item.title } : {}),
+            ...(item.toolTitle ?? item.planContent ?? item.questions?.[0]?.question ? { summary: item.toolTitle ?? item.planContent ?? item.questions![0]!.question } : {}) });
+        }
+        for (const item of queue.ticketProposals) {
+          const key = `ticket_proposal:${item.jobId}:${item.id}`;
+          if (seenItems.has(key)) continue;
+          seenItems.add(key);
+          items.push({ kind: 'ticket_proposal', id: item.id, jobId: item.jobId,
+            ...(item.title ? { title: item.title } : {}), ...(item.text ? { summary: item.text } : {}) });
+        }
+      }
+      approvals = { pendingProcessRequests, openTicketProposals, activeTickets, items };
+    } catch { noteUnreadable('approvals_unavailable'); }
 
     const inbox: SessionHandoffInboxMessage[] = [];
     try {
-      const view = this.sessions.inbox({ sessionId, pendingOnly: true, direction: 'received', limit: 50 });
-      for (const item of view.items) {
-        inbox.push({
-          messageId: item.messageId,
-          direction: item.direction === 'received' ? 'in' : 'out',
-          peerSessionId: item.fromSessionId,
-          ...(item.summary ? { summary: item.summary } : item.preview ? { summary: item.preview } : {}),
-          expectsReply: item.expectsReply,
-          createdAt: item.createdAt,
-        });
+      // M3 again, and `messageId` dedupes across the candidate spellings: one thread must not be counted
+      // twice just because both `session-<uuid>` and `<uuid>` were queried.
+      const seenMessages = new Set<string>();
+      for (const candidate of identity) {
+        const view = this.sessions.inbox({ sessionId: candidate, pendingOnly: true, direction: 'received', limit: 50 });
+        for (const item of view.items) {
+          if (seenMessages.has(item.messageId)) continue;
+          seenMessages.add(item.messageId);
+          inbox.push({
+            messageId: item.messageId,
+            direction: item.direction === 'received' ? 'in' : 'out',
+            peerSessionId: item.fromSessionId,
+            ...(item.summary ? { summary: item.summary } : item.preview ? { summary: item.preview } : {}),
+            expectsReply: item.expectsReply,
+            createdAt: item.createdAt,
+          });
+        }
       }
-    } catch { /* fail-open: a closed/unhealthy delivery store means "no inbox facts". */ }
+    } catch { noteUnreadable('inbox_unavailable'); }
 
-    return buildSessionHandoffPacket(sessionId, { jobs, approvals, inbox }, {
-      // Forward the directory ONLY when it was explicitly configured: the reader default is the hot DSH
-      // store, and a configured directory must stay authoritative (tests and multi-root hosts rely on it).
+    return buildSessionHandoffPacket(sessionId, {
+      jobs, approvals, inbox, ledgerAvailable, ...(ledgerReason ? { ledgerReason } : {}),
+    }, {
+      // Forward the directory ONLY when it was explicitly configured. Left unset, `session-handoff.ts`
+      // searches the DSH hot store AND the cold archive through the reader's own `dshPaths()` — never a
+      // `defaultSessionsDirectory()` fallback, which would ignore `DSH_SESSIONS_DIR` and hide every
+      // cold-archived session (the PR-T10 invariant).
       ...(sessionsDir ? { sessionsDirectory: sessionsDir } : {}),
       ...(options.recentTurns === undefined ? {} : { recentTurns: options.recentTurns }),
       ...(options.recentJobs === undefined ? {} : { recentJobs: options.recentJobs }),

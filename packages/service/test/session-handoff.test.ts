@@ -35,7 +35,8 @@ import {
   emptySessionHandoffFacts, formatSessionHandoffMarkdown, isHandoffActiveJob, parseSessionHandoffJournal,
   readSessionHandoffJournal, resolveSessionHandoffId, sessionIdCandidates,
   SESSION_HANDOFF_DEFAULT_JOBS, SESSION_HANDOFF_DEFAULT_TURNS, SESSION_HANDOFF_JOURNAL_MAX_BYTES,
-  SESSION_HANDOFF_MAX_JOBS, SESSION_HANDOFF_MAX_TURNS, SESSION_HANDOFF_RESULT_SUMMARY_MAX_CHARS,
+  SESSION_HANDOFF_MAX_ACTIVE_JOBS, SESSION_HANDOFF_MAX_JOBS, SESSION_HANDOFF_MAX_TURNS,
+  SESSION_HANDOFF_RESULT_SUMMARY_MAX_CHARS,
   SESSION_HANDOFF_SCHEMA_VERSION, SESSION_HANDOFF_TEXT_MAX_CHARS, SESSION_HANDOFF_TOOL_ACTIONS_MAX,
   type SessionHandoffFacts, type SessionHandoffPacket, type SessionHandoffWorkspace,
 } from '../src/execution/session-handoff.js';
@@ -585,6 +586,109 @@ test('PR-T19: a missing journal is an answer, not an error, and the ledger still
   assert.ok(body.takeoverGuidance.blockers.some(text => /no readable journal/.test(text)));
 });
 
+test('PR-T19 M1: with no configured root, a cold-archived session is found in sessions-archive', async t => {
+  // The exact regression M1 named: a session already moved to the cold archive must still hand off. The
+  // old code fell back to `defaultSessionsDirectory()` = `<DSH_HOME>/sessions` only, so this answered
+  // `journalAvailable: false` / "the transcript is not on this host" while `/timeline` read it fine.
+  const root = await mkdtemp(join(tmpdir(), 'session-handoff-cold-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const archiveDir = join(root, 'sessions-archive');
+  const directory = join(archiveDir, WORKSPACE, SESSION_ID);
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'session.v4.jsonl'), journalText());
+
+  const previousHome = process.env.DSH_HOME;
+  const previousDir = process.env.DSH_SESSIONS_DIR;
+  const previousArchive = process.env.DSH_SESSIONS_ARCHIVE_DIR;
+  process.env.DSH_HOME = root;
+  delete process.env.DSH_SESSIONS_DIR;
+  process.env.DSH_SESSIONS_ARCHIVE_DIR = archiveDir;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousHome;
+    if (previousDir === undefined) delete process.env.DSH_SESSIONS_DIR; else process.env.DSH_SESSIONS_DIR = previousDir;
+    if (previousArchive === undefined) delete process.env.DSH_SESSIONS_ARCHIVE_DIR;
+    else process.env.DSH_SESSIONS_ARCHIVE_DIR = previousArchive;
+  });
+
+  // NO sessionsDirectory: this is the host-wide path the route takes when unconfigured.
+  const journal = await readSessionHandoffJournal(SESSION_ID);
+  assert.equal(journal.available, true, `a cold-archived journal must be readable, got ${journal.reason}`);
+  assert.equal(journal.totalTurns, 4);
+  assert.equal(journal.endState, 'quota_or_error');
+
+  const packet = await buildSessionHandoffPacket(SESSION_ID, facts(), { includeWorkspace: false, recentTurns: 4 });
+  assert.equal(packet.session.journalAvailable, true, packet.session.journalReason);
+  assert.equal(packet.session.totalTurns, 4);
+  assert.equal(packet.recentTurns.length, 4, 'recentTurns are extracted from the archived journal');
+  // The checklist and the tool calls survive the archive round trip too.
+  const turn1 = packet.recentTurns.find(turn => turn.turnNo === 1);
+  assert.deepEqual(turn1!.latestSteps!.map(step => step.status), ['completed', 'in_progress', 'pending']);
+  assert.deepEqual(turn1!.recentToolActions!.map(action => action.name), ['Read', 'update_steps', 'Bash']);
+});
+
+test('PR-T19 M1: DSH_SESSIONS_DIR is honoured when no root is configured', async t => {
+  // `defaultSessionsDirectory()` reads only DSH_HOME, so an operator who relocated the store with
+  // DSH_SESSIONS_DIR got "not on this host" for a session sitting right there.
+  const root = await mkdtemp(join(tmpdir(), 'session-handoff-dshenv-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const relocated = join(root, 'relocated-sessions');
+  const directory = join(relocated, WORKSPACE, SESSION_ID);
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'session.v4.jsonl'), journalText());
+
+  const previousHome = process.env.DSH_HOME;
+  const previousDir = process.env.DSH_SESSIONS_DIR;
+  const previousArchive = process.env.DSH_SESSIONS_ARCHIVE_DIR;
+  // DSH_HOME points somewhere with NO sessions, so only DSH_SESSIONS_DIR can satisfy the read.
+  process.env.DSH_HOME = join(root, 'empty-home');
+  process.env.DSH_SESSIONS_DIR = relocated;
+  process.env.DSH_SESSIONS_ARCHIVE_DIR = join(root, 'empty-archive');
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previousHome;
+    if (previousDir === undefined) delete process.env.DSH_SESSIONS_DIR; else process.env.DSH_SESSIONS_DIR = previousDir;
+    if (previousArchive === undefined) delete process.env.DSH_SESSIONS_ARCHIVE_DIR;
+    else process.env.DSH_SESSIONS_ARCHIVE_DIR = previousArchive;
+  });
+
+  const journal = await readSessionHandoffJournal(SESSION_ID);
+  assert.equal(journal.available, true, `DSH_SESSIONS_DIR must be honoured, got ${journal.reason}`);
+  assert.equal(journal.totalTurns, 4);
+});
+
+test('PR-T19 M1: an explicit sessionsDirectory is honoured exclusively, never widened to the host', async t => {
+  const f = await sessionsFixture(t);
+  // The journal exists ONLY in the fixture root; the real host store is not consulted.
+  await f.writeJournal(SESSION_ID, journalText());
+  const pinned = await readSessionHandoffJournal(SESSION_ID, { sessionsDirectory: f.sessionsDirectory });
+  assert.equal(pinned.available, true);
+
+  // A pinned directory that does NOT hold the session answers not-found, even though the host might.
+  const empty = join(f.root, 'empty');
+  await mkdir(empty, { recursive: true });
+  const missing = await readSessionHandoffJournal(SESSION_ID, { sessionsDirectory: empty });
+  assert.equal(missing.available, false);
+  assert.equal(missing.reason, 'session_not_found');
+});
+
+test('PR-T19 M1/S6: a decompression bomb is bounded by maxBytes instead of inflating without limit', async () => {
+  // 175 compressed bytes expand to 5 MB of 'x'. Without a bound this is a memory amplification.
+  const bomb = zstdCompressSync(Buffer.from(`{"type":"session"}\n${'x'.repeat(5_000_000)}`));
+  assert.ok(bomb.length < 10_000, 'the fixture really is a small compressed payload');
+  assert.throws(() => decodeJournalZstd(bomb, 64 * 1024), /exceeds the read budget/,
+    'a frame over the budget must be refused, not inflated');
+  // The same bytes decode fine when the budget genuinely allows them.
+  assert.ok(decodeJournalZstd(bomb, 6_000_000).length > 5_000_000);
+});
+
+test('PR-T19 M1/S6: an over-budget journal is reported as file_too_large, never as corruption', async t => {
+  const f = await sessionsFixture(t);
+  await f.writeJournal(SESSION_ID, multiFrameZstd(journalText(), 4), 'session.v4.jsonl.zstd');
+  // A budget far below the journal's inflated size: the answer is a SIZE, not `session_unreadable`.
+  const journal = await readSessionHandoffJournal(SESSION_ID, { sessionsDirectory: f.sessionsDirectory, maxBytes: 1024 });
+  assert.equal(journal.available, false);
+  assert.equal(journal.reason, 'file_too_large');
+});
+
 test('PR-T19: a multi-frame .jsonl.zstd journal is decoded frame by frame, never just the first', async t => {
   const f = await sessionsFixture(t);
   const text = journalText();
@@ -797,6 +901,164 @@ test('PR-T19: the gateway wires real ledger facts — an in-flight job, its cwd 
   assert.equal(JSON.stringify(packet).includes('not mine'), false, 'another session’s job is out of scope');
 });
 
+test('PR-T19 M2: an unreadable delivery store is reported, never rendered as an empty inbox', { timeout: 30_000 }, async t => {
+  const f = await gatewayFixture(t);
+  const gateway = f.gateway();
+  seedJob(gateway, { originSessionId: SESSION_ID, title: 'in flight' });
+  // The exact M2 scenario: `inbox()` throws (closed or unhealthy store). The old code swallowed it and
+  // still reported `available: true` with `pendingInboxMessages: []` — "nothing is waiting for you" when
+  // the truth is "we could not look".
+  const original = gateway.sessions.inbox.bind(gateway.sessions);
+  gateway.sessions.inbox = () => { throw new Error('Session delivery storage is unavailable'); };
+  t.after(() => { gateway.sessions.inbox = original; });
+
+  const response = await f.request(`/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/handoff`);
+  assert.equal(response.status, 200, 'an unreadable section must not fail the whole request');
+  const packet = await response.json() as SessionHandoffPacket;
+  assert.equal(packet.a2aLedger.available, false, 'the packet must admit the ledger was not fully read');
+  assert.equal(packet.a2aLedger.reason, 'inbox_unavailable');
+  assert.deepEqual(packet.a2aLedger.pendingInboxMessages, []);
+  // The other two reads still succeeded, so the in-flight job is still reported.
+  assert.equal(packet.a2aLedger.activeJobs.length, 1);
+  // And the warning is loud in BOTH renderings.
+  assert.ok(packet.takeoverGuidance.blockers.some(text => /ledger was not read \(inbox_unavailable\)/.test(text)),
+    `guidance must warn, got ${JSON.stringify(packet.takeoverGuidance.blockers)}`);
+  const markdown = await f.request(`/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/handoff?format=markdown`)
+    .then(res => res.text());
+  assert.match(markdown, /not read \(inbox_unavailable\)/);
+  assert.match(markdown, /NOT "nothing in flight"/);
+});
+
+test('PR-T19 M2: an approvals read failure and a ledger read failure each name their own reason', { timeout: 30_000 }, async t => {
+  const f = await gatewayFixture(t);
+  const gateway = f.gateway();
+  seedJob(gateway, { originSessionId: SESSION_ID, title: 'in flight' });
+
+  const originalApprovals = gateway.pendingApprovals.bind(gateway);
+  gateway.pendingApprovals = () => { throw new Error('process request store is unreadable'); };
+  t.after(() => { gateway.pendingApprovals = originalApprovals; });
+  const approvalsDown = await f.request(`/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/handoff`)
+    .then(response => response.json()) as SessionHandoffPacket;
+  assert.equal(approvalsDown.a2aLedger.available, false);
+  assert.equal(approvalsDown.a2aLedger.reason, 'approvals_unavailable');
+  gateway.pendingApprovals = originalApprovals;
+
+  const originalState = gateway.ledger.readonlyState.bind(gateway.ledger);
+  gateway.ledger.readonlyState = () => { throw new Error('ledger storage is unreadable'); };
+  t.after(() => { gateway.ledger.readonlyState = originalState; });
+  const ledgerDown = await f.request(`/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/handoff`)
+    .then(response => response.json()) as SessionHandoffPacket;
+  assert.equal(ledgerDown.a2aLedger.available, false);
+  assert.equal(ledgerDown.a2aLedger.reason, 'ledger_unavailable');
+  assert.deepEqual(ledgerDown.a2aLedger.activeJobs, []);
+});
+
+test('PR-T19 M3: session-<uuid> and the bare <uuid> return identical, non-empty ledger sections', { timeout: 30_000 }, async t => {
+  const f = await gatewayFixture(t);
+  const gateway = f.gateway();
+  // Everything is recorded under the BARE uuid — the spelling a caller may well not use, because this
+  // very packet recommends `session-<uuid>` as `suggestedOriginSessionId`.
+  const active = seedJob(gateway, { originSessionId: UUID, title: 'bare-uuid job' });
+  await gateway.openProcessRequest(active.jobId, {
+    jobId: active.jobId, attemptId: active.attemptId, sessionId: UUID,
+    kind: 'permission', toolTitle: 'Bash', toolDetail: 'run the tests',
+  });
+  // A waiting cross-session message, recorded under the BARE uuid only. Stubbing `inbox` is deliberate:
+  // it lets the fixture answer for one spelling and be empty for the other, which is exactly the skew
+  // M3 is about, and it also proves the gateway queries EVERY candidate rather than only the first.
+  const originalInbox = gateway.sessions.inbox.bind(gateway.sessions);
+  const asked: string[] = [];
+  gateway.sessions.inbox = ((input: { sessionId: string }) => {
+    asked.push(input.sessionId);
+    if (input.sessionId !== UUID) return { items: [], total: 0, hasMore: false };
+    return { items: [{
+      messageId: 'msg-m3-1', lastMessageId: 'msg-m3-1', threadId: 'msg-m3-1', direction: 'received',
+      fromSessionId: 'session-peer', toSessionId: UUID, toHost: 'dsh-local',
+      createdAt: '2026-12-07T00:00:00.000Z', updatedAt: '2026-12-07T00:00:00.000Z',
+      expectsReply: true, pending: true, deliveryStatus: 'accepted', replyState: 'awaiting_reply',
+      replyCount: 0, summary: 'check in',
+    }], total: 1, hasMore: false };
+  }) as typeof gateway.sessions.inbox;
+  t.after(() => { gateway.sessions.inbox = originalInbox; });
+
+  const prefixed = await f.request(`/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/handoff`)
+    .then(response => response.json()) as SessionHandoffPacket;
+  const bare = await f.request(`/workbench/telemetry/sessions/${encodeURIComponent(UUID)}/handoff`)
+    .then(response => response.json()) as SessionHandoffPacket;
+
+  for (const [label, packet] of [['prefixed', prefixed], ['bare', bare]] as const) {
+    assert.deepEqual(packet.a2aLedger.activeJobs.map(job => job.jobId), [active.jobId], `${label}: the in-flight job is found`);
+    assert.equal(packet.a2aLedger.pendingApprovals.pendingProcessRequests, 1, `${label}: the process request is found`);
+    assert.equal(packet.a2aLedger.pendingApprovals.items.length, 1, `${label}: and its item is listed`);
+    assert.equal(packet.a2aLedger.pendingInboxMessages.length, 1, `${label}: the waiting message is found`);
+  }
+  // The three sections agree across the two spellings, which is the whole point of M3.
+  assert.deepEqual(prefixed.a2aLedger.activeJobs, bare.a2aLedger.activeJobs);
+  assert.deepEqual(prefixed.a2aLedger.pendingApprovals, bare.a2aLedger.pendingApprovals);
+  assert.deepEqual(prefixed.a2aLedger.pendingInboxMessages, bare.a2aLedger.pendingInboxMessages);
+  assert.equal(prefixed.a2aLedger.available, true);
+  assert.equal(bare.a2aLedger.available, true);
+  // Both candidate spellings were queried, and the one thread was still counted exactly once.
+  assert.ok(asked.includes(UUID) && asked.includes(SESSION_ID),
+    `the inbox must be queried for every candidate spelling, asked ${JSON.stringify([...new Set(asked)])}`);
+  assert.equal(prefixed.a2aLedger.pendingInboxMessages.filter(m => m.messageId === 'msg-m3-1').length, 1,
+    'a message found under two spellings is deduped by messageId');
+});
+
+test('PR-T19 S1: a credential inside an A2A job title is scrubbed, on both lists', async t => {
+  const f = await sessionsFixture(t);
+  await f.writeJournal(SESSION_ID, journalText());
+  const packet = await buildSessionHandoffPacket(SESSION_ID, facts({ jobs: [
+    { jobId: 'j-active', title: `review with token=${ENV_CANARY}`, targetId: 'worker', executionStatus: 'working',
+      inFlightAttemptIds: ['a'], unresolvedAttemptIds: [], updatedAt: '2026-12-07T00:00:01.000Z' },
+    { jobId: 'j-done', title: `finished with api_key=${COOKIE_CANARY}`, targetId: 'worker', executionStatus: 'completed',
+      inFlightAttemptIds: [], unresolvedAttemptIds: [], updatedAt: '2026-12-07T00:00:00.000Z' },
+  ] }), { sessionsDirectory: f.sessionsDirectory, includeWorkspace: false });
+  const serialized = JSON.stringify(packet);
+  for (const canary of [ENV_CANARY, COOKIE_CANARY]) {
+    assert.equal(serialized.includes(canary), false, `a job title must not leak ${canary}`);
+  }
+  assert.match(packet.a2aLedger.activeJobs[0]!.title!, /^review with token=\[REDACTED\]$/);
+  assert.match(packet.a2aLedger.recentTerminalJobs[0]!.title!, /^finished with api_key=\[REDACTED\]$/);
+});
+
+test('PR-T19 S2: in-flight jobs are capped, and the true total is still reported', async t => {
+  const f = await sessionsFixture(t);
+  await f.writeJournal(SESSION_ID, journalText());
+  const many = Array.from({ length: 35 }, (_, index) => ({
+    jobId: `j-${String(index).padStart(2, '0')}`, title: `job ${index}`, targetId: 'worker',
+    executionStatus: 'working', inFlightAttemptIds: ['a'], unresolvedAttemptIds: [],
+    updatedAt: new Date(Date.parse('2026-12-07T00:00:00.000Z') + index * 1_000).toISOString(),
+  }));
+  const packet = await buildSessionHandoffPacket(SESSION_ID, facts({ jobs: many }), {
+    sessionsDirectory: f.sessionsDirectory, includeWorkspace: false,
+  });
+  assert.equal(packet.a2aLedger.activeJobs.length, SESSION_HANDOFF_MAX_ACTIVE_JOBS, 'the list is bounded');
+  assert.equal(packet.a2aLedger.activeJobTotal, 35, 'the true total is still reported');
+  // Newest first, so the newest survive truncation.
+  assert.equal(packet.a2aLedger.activeJobs[0]!.jobId, 'j-34');
+  assert.ok(packet.takeoverGuidance.blockers.some(text => /35 A2A job\(s\) still in flight \(showing the newest 20\)/.test(text)),
+    `guidance must state the true total, got ${JSON.stringify(packet.takeoverGuidance.blockers)}`);
+});
+
+test('PR-T19 S3: the workspace collector clamps its own maxWorktrees', async () => {
+  // The collector is exported, so it must not trust a caller-supplied number.
+  const { execFileSync } = await import('node:child_process');
+  const root = await mkdtemp(join(tmpdir(), 'session-handoff-clamp-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root, stdio: 'pipe' });
+    execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-q', '--allow-empty', '-m', 'init'],
+      { cwd: root, stdio: 'pipe' });
+    // 999 is above the documented ceiling; the collector must still behave (and not throw).
+    const state = await collectWorkspaceLiveState(root, { timeoutMs: 5_000, maxWorktrees: 999 });
+    assert.equal(state.available, true, state.reason);
+    assert.equal(state.worktrees.length, 1);
+    assert.equal(typeof state.worktrees[0]!.dirtyCount, 'number');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 // -------------------------------------------------------------------------------------------------
 // 8. Workspace live state
 // -------------------------------------------------------------------------------------------------
@@ -969,6 +1231,34 @@ test('PR-T19: the MCP tool lists a2a_session_handoff and returns the packet end 
   // A bound-parameter violation is refused by the schema, not silently clamped.
   const bad = await mcp.invokeTool('a2a_session_handoff', { sessionId: SESSION_ID, recentTurns: 50 });
   assert.equal(bad.isError, true);
+});
+
+test('PR-T19 S4: an explicit originSessionId beats a configured default host session', async t => {
+  const f = await sessionsFixture(t);
+  await f.writeJournal(SESSION_ID, journalText());
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = f.root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+  });
+  // The process has a default host session configured; an explicit `originSessionId` must still win.
+  // The old order (host default before originSessionId) described the WRONG session whenever an operator
+  // had A2A_DEFAULT_HOST_SESSION_ID set — the packet looked authoritative and was about someone else.
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:1', workbenchToken: '',
+    defaultHostSessionId: 'session-someone-else', defaultOriginSessionId: 'session-someone-else',
+  });
+  const explicitOrigin = await mcp.invokeTool('a2a_session_handoff', { originSessionId: UUID });
+  assert.ok(!explicitOrigin.isError, explicitOrigin.content[0]?.text);
+  assert.equal((explicitOrigin.structuredContent as unknown as SessionHandoffPacket).session.sessionId, UUID,
+    'the explicit originSessionId wins over the configured default');
+
+  // `sessionId` outranks `originSessionId`, and the configured default is the last resort.
+  const explicitSession = await mcp.invokeTool('a2a_session_handoff', { sessionId: SESSION_ID, originSessionId: 'session-other' });
+  assert.equal((explicitSession.structuredContent as unknown as SessionHandoffPacket).session.sessionId, SESSION_ID);
+  const fromDefault = await mcp.invokeTool('a2a_session_handoff', {});
+  assert.equal((fromDefault.structuredContent as unknown as SessionHandoffPacket).session.sessionId, 'session-someone-else');
 });
 
 test('PR-T19: without a workbench token the MCP tool still answers and says the ledger was not read', async t => {

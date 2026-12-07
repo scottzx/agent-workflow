@@ -29,11 +29,12 @@
  */
 import { execFile } from 'node:child_process';
 import { lstat, readdir, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
-import { redactTrajectoryText } from '@1agents/session-reader';
+import { dshPaths, FileTooLargeError, redactTrajectoryText } from '@1agents/session-reader';
 import {
-  defaultSessionsDirectory, isValidSessionId, resolveCanonicalWorkspace,
+  isValidSessionId, resolveCanonicalWorkspace,
 } from './session-timeline.js';
 
 // -------------------------------------------------------------------------------------------------
@@ -58,6 +59,12 @@ export const SESSION_HANDOFF_TEXT_MAX_CHARS = 400;
 export const SESSION_HANDOFF_TOOL_ACTIONS_MAX = 8;
 /** `resultSummary` of a terminal job. */
 export const SESSION_HANDOFF_RESULT_SUMMARY_MAX_CHARS = 200;
+/**
+ * How many in-flight jobs a packet lists. A coordinator that dispatched 60 jobs would otherwise blow the
+ * packet's whole budget on the one section a takeover reader scans first; the exact total is still
+ * reported in `takeoverGuidance`, so truncation never hides that there is more.
+ */
+export const SESSION_HANDOFF_MAX_ACTIVE_JOBS = 20;
 /** A decompressed journal larger than this is reported, not parsed. */
 export const SESSION_HANDOFF_JOURNAL_MAX_BYTES = 32 * 1024 * 1024;
 /** Per-`git` invocation budget. A slow filesystem degrades the section, never the request. */
@@ -181,6 +188,11 @@ export interface SessionHandoffLedger {
   available: boolean;
   reason?: string;
   activeJobs: SessionHandoffActiveJob[];
+  /**
+   * The TRUE number of in-flight jobs, which exceeds `activeJobs.length` when the list was capped at
+   * {@link SESSION_HANDOFF_MAX_ACTIVE_JOBS}. Absent when nothing was truncated.
+   */
+  activeJobTotal?: number;
   pendingApprovals: SessionHandoffPendingApprovals;
   recentTerminalJobs: SessionHandoffTerminalJob[];
   pendingInboxMessages: SessionHandoffInboxMessage[];
@@ -350,9 +362,17 @@ function frameEnd(buf: Buffer, at: number): number | undefined {
  * flush — 1294 frames on a 10 MiB file) would silently yield a single line. A frame that fails to
  * inflate is skipped rather than failing the whole file: it is a flush that was interrupted, not a
  * reason to pretend the session is empty.
+ *
+ * `maxOutputBytes` is a hard ceiling on the CONCATENATED output, and it is also handed to every frame as
+ * `maxOutputLength`. A journal is attacker-adjacent input (any process that can write the session store
+ * can write one), so an unbounded inflate would be a zip bomb: 175 compressed bytes expand to 5 MB of
+ * 'x'. The caller passes the same budget it later applies to the parsed text, so the ceiling is one
+ * number, not two that can disagree. Throws `FileTooLargeError` — the same class the reader raises — so
+ * a caller already handling that case needs no second branch.
  */
-export function decodeJournalZstd(buf: Buffer): string {
+export function decodeJournalZstd(buf: Buffer, maxOutputBytes?: number): string {
   const parts: Buffer[] = [];
+  let total = 0;
   let at = 0;
   while (at + 4 <= buf.length) {
     const magic = buf.readUInt32LE(at);
@@ -369,8 +389,24 @@ export function decodeJournalZstd(buf: Buffer): string {
       at = next;
       continue;
     }
-    try { parts.push(zstdDecompressSync(buf.subarray(at, end))); }
-    catch { /* a frame written mid-flush is not worth failing the whole session for */ }
+    try {
+      // Budget what is LEFT, not the whole ceiling per frame: 1294 frames each allowed the full
+      // `maxOutputBytes` would still be an unbounded total.
+      const room = maxOutputBytes === undefined ? undefined : Math.max(1, maxOutputBytes - total);
+      const chunk = room === undefined ? zstdDecompressSync(buf.subarray(at, end))
+        : zstdDecompressSync(buf.subarray(at, end), { maxOutputLength: room });
+      parts.push(chunk);
+      total += chunk.length;
+      if (maxOutputBytes !== undefined && total > maxOutputBytes) throw new FileTooLargeError('decompressed journal exceeds the read budget');
+    } catch (error) {
+      // A frame written mid-flush is not worth failing the whole session for; an over-budget frame is.
+      // Node reports the ceiling as a `RangeError` with `ERR_BUFFER_TOO_LARGE`, NOT as a zstd error, so
+      // that code is the one signal that means "too big" rather than "corrupt".
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (error instanceof FileTooLargeError || code === 'ERR_BUFFER_TOO_LARGE') {
+        throw error instanceof FileTooLargeError ? error : new FileTooLargeError('decompressed journal exceeds the read budget');
+      }
+    }
     at = end;
   }
   return Buffer.concat(parts).toString('utf8');
@@ -388,26 +424,62 @@ interface LocatedJournal {
   file: string;
   /** The session directory's own name, which is the id spelling the host really used. */
   directoryName: string;
+  /** Whether the file came from the cold archive rather than the hot store. */
+  coldArchived: boolean;
 }
 
 /**
- * Find one session's journal strictly inside `sessionsDirectory`.
+ * The DSH roots a lookup may consult, in priority order, when no directory was configured.
+ *
+ * A live copy always wins over a cold one, which is the reader's own rule (`parsers/dsh.ts` dedupes by
+ * id with `coldArchived` losing). `dshPaths()` is the reader's single source of truth for these
+ * locations, so this module cannot drift from it: it already honours `DSH_HOME`, `DSH_SESSIONS_DIR` and
+ * `DSH_SESSIONS_ARCHIVE_DIR`.
+ *
+ * This deliberately REPLACES a `defaultSessionsDirectory()` fallback. That helper returns
+ * `<DSH_HOME>/sessions` only: it silently ignores `DSH_SESSIONS_DIR` and never looks at
+ * `sessions-archive`, so an already-cold-archived session would report `journalAvailable: false` and
+ * "the transcript is not on this host" while the sibling `/timeline` route (which delegates to the
+ * reader) reads it fine. That is the PR-T10 invariant: never narrow the search silently.
+ */
+function defaultJournalRoots(): Array<{ directory: string; coldArchived: boolean }> {
+  try {
+    const paths = dshPaths();
+    const roots: Array<{ directory: string; coldArchived: boolean }> = [
+      { directory: paths.sessionsDir, coldArchived: false },
+      { directory: paths.archiveDir, coldArchived: true },
+    ];
+    // `DSH_SESSIONS_DIR` is already what the reader's `dshPaths()` sessions root resolves to, but an operator may
+    // set BOTH it and `DSH_HOME`; keeping the explicit value first makes the intent unambiguous.
+    const explicit = process.env.DSH_SESSIONS_DIR?.trim();
+    if (explicit && explicit !== paths.sessionsDir) roots.unshift({ directory: explicit, coldArchived: false });
+    return roots.filter((root, index) => roots.findIndex(item => item.directory === root.directory) === index);
+  } catch {
+    // `dshPaths()` is total today, but a hostile env must not make the packet throw: fall back to the
+    // documented default rather than failing the read.
+    return [{ directory: join(homedir(), '.dsh', 'sessions'), coldArchived: false },
+      { directory: join(homedir(), '.dsh', 'sessions-archive'), coldArchived: true }];
+  }
+}
+
+/**
+ * Find one session's journal under one root.
  *
  * The walk is bounded (at most {@link MAX_PROJECT_DIRECTORIES} project directories), refuses symlinked
  * project/session directories (so a link cannot walk the reader out of the archive) and accepts only a
  * regular file whose name is one of {@link JOURNAL_FILES}. Any failure is "not found", never a throw.
  */
-async function locateJournal(
-  sessionsDirectory: string,
+async function locateJournalIn(
+  root: { directory: string; coldArchived: boolean },
   candidates: readonly string[],
 ): Promise<LocatedJournal | undefined> {
   let projects;
-  try { projects = await readdir(sessionsDirectory, { withFileTypes: true }); }
+  try { projects = await readdir(root.directory, { withFileTypes: true }); }
   catch { return undefined; }
   const wanted = new Set(candidates);
   for (const project of projects.slice(0, MAX_PROJECT_DIRECTORIES)) {
     if (!project.isDirectory() || project.isSymbolicLink()) continue;
-    const projectDirectory = join(sessionsDirectory, project.name);
+    const projectDirectory = join(root.directory, project.name);
     let entries;
     try { entries = await readdir(projectDirectory, { withFileTypes: true }); }
     catch { continue; }
@@ -419,10 +491,30 @@ async function locateJournal(
         try {
           const info = await lstat(file);
           if (!info.isFile() || info.isSymbolicLink()) continue;
-          return { file, directoryName: entry.name };
+          return { file, directoryName: entry.name, coldArchived: root.coldArchived };
         } catch { /* try the next spelling */ }
       }
     }
+  }
+  return undefined;
+}
+
+/**
+ * Find one session's journal across the configured root, or across the DSH hot store AND cold archive.
+ *
+ * An explicit `sessionsDirectory` is honoured EXCLUSIVELY: a test (or an operator pinning one root) must
+ * never have a host-wide search leak into it.
+ */
+async function locateJournal(
+  sessionsDirectory: string | undefined,
+  candidates: readonly string[],
+): Promise<LocatedJournal | undefined> {
+  if (sessionsDirectory !== undefined) {
+    return locateJournalIn({ directory: sessionsDirectory, coldArchived: false }, candidates);
+  }
+  for (const root of defaultJournalRoots()) {
+    const located = await locateJournalIn(root, candidates);
+    if (located) return located;
   }
   return undefined;
 }
@@ -860,7 +952,12 @@ export function parseSessionHandoffJournal(text: string, recentTurns: number): {
 }
 
 export interface ReadSessionHandoffJournalOptions {
-  /** The DSH sessions root. Omitted: `defaultSessionsDirectory()` (the hot store only). */
+  /**
+   * Pin the DSH sessions root. Omitted (the normal case) means "search the host": the hot store from
+   * `dshPaths()` (which honours `DSH_HOME` and `DSH_SESSIONS_DIR`) and then the cold archive
+   * `sessions-archive`, live copy first. An explicit value is honoured EXCLUSIVELY, so a test or an
+   * operator pinning one root never gets a host-wide search leaking into it.
+   */
   sessionsDirectory?: string;
   /** How many turns to return (1..10). */
   recentTurns?: number;
@@ -887,8 +984,7 @@ export async function readSessionHandoffJournal(
   if (!isValidSessionId(sessionId)) return empty('invalid_session_id');
   const candidates = sessionIdCandidates(sessionId);
   if (candidates.length === 0) return empty('invalid_session_id');
-  const sessionsDirectory = options.sessionsDirectory ?? defaultSessionsDirectory();
-  const located = await locateJournal(sessionsDirectory, candidates);
+  const located = await locateJournal(options.sessionsDirectory, candidates);
   if (!located) return empty('session_not_found');
   const maxBytes = options.maxBytes ?? SESSION_HANDOFF_JOURNAL_MAX_BYTES;
   let bytes: Buffer;
@@ -900,8 +996,13 @@ export async function readSessionHandoffJournal(
   } catch { return empty('session_unreadable', { resolvedSessionId: located.directoryName }); }
   let text: string;
   try {
-    text = located.file.endsWith('.zstd') ? decodeJournalZstd(bytes) : bytes.toString('utf8');
-  } catch { return empty('session_unreadable', { resolvedSessionId: located.directoryName }); }
+    text = located.file.endsWith('.zstd') ? decodeJournalZstd(bytes, maxBytes) : bytes.toString('utf8');
+  } catch (error) {
+    // An over-budget inflate is a size answer, not a corruption answer: the caller asked for a bounded
+    // read and the file is simply too big to be one.
+    return empty(error instanceof FileTooLargeError ? 'file_too_large' : 'session_unreadable',
+      { resolvedSessionId: located.directoryName });
+  }
   if (Buffer.byteLength(text, 'utf8') > maxBytes) return empty('file_too_large', { resolvedSessionId: located.directoryName });
   const parsed = parseSessionHandoffJournal(text, recentTurns);
   const workspace = parsed.cwd ? resolveCanonicalWorkspace(parsed.cwd) : undefined;
@@ -960,6 +1061,9 @@ export type WorkspaceLiveStateCollector = (
 export const collectWorkspaceLiveState: WorkspaceLiveStateCollector = async (workspacePath, options) => {
   const run = defaultGitRunner;
   const timeoutMs = Math.max(100, Math.min(options.timeoutMs, SESSION_HANDOFF_GIT_TIMEOUT_MS));
+  // Clamp HERE as well as at the call site: the collector is exported and a caller may hand in any
+  // number, and one `git status` per worktree on a repo with hundreds of them is a real cost.
+  const maxWorktrees = Math.max(0, Math.min(Math.trunc(options.maxWorktrees), SESSION_HANDOFF_MAX_WORKTREES));
   const listing = await run(['worktree', 'list', '--porcelain'], workspacePath, timeoutMs);
   if (listing === undefined) return { available: false, reason: 'git_unavailable', worktrees: [] };
   const worktrees: SessionHandoffWorktree[] = [];
@@ -985,7 +1089,7 @@ export const collectWorkspaceLiveState: WorkspaceLiveStateCollector = async (wor
   const repoRoot = worktrees[0]!.path;
   const focused = worktrees.find(item => item.path === workspacePath) ?? worktrees[0]!;
   // Dirty counts, bounded: one `status` per worktree, never more than the documented cap.
-  await Promise.all(worktrees.slice(0, options.maxWorktrees).map(async worktree => {
+  await Promise.all(worktrees.slice(0, maxWorktrees).map(async worktree => {
     try {
       const info = await lstat(worktree.path);
       if (!info.isDirectory()) return;
@@ -1106,12 +1210,12 @@ export async function buildSessionHandoffPacket(
     ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
   });
 
-  const activeJobs: SessionHandoffActiveJob[] = facts.jobs
-    .filter(isHandoffActiveJob)
-    .sort(byUpdatedAtDesc)
+  const activeJobFacts = facts.jobs.filter(isHandoffActiveJob).sort(byUpdatedAtDesc);
+  const activeJobs: SessionHandoffActiveJob[] = activeJobFacts
+    .slice(0, SESSION_HANDOFF_MAX_ACTIVE_JOBS)
     .map(job => ({
       jobId: job.jobId,
-      ...(job.title ? { title: job.title } : {}),
+      ...(job.title ? { title: scrubClip(job.title, MAX_TITLE_CHARS) } : {}),
       targetId: job.targetId,
       ...(job.cwd ? { cwd: job.cwd } : {}),
       executionStatus: job.executionStatus,
@@ -1125,7 +1229,7 @@ export async function buildSessionHandoffPacket(
     .slice(0, recentJobs)
     .map(job => ({
       jobId: job.jobId,
-      ...(job.title ? { title: job.title } : {}),
+      ...(job.title ? { title: scrubClip(job.title, MAX_TITLE_CHARS) } : {}),
       executionStatus: job.executionStatus,
       updatedAt: job.updatedAt,
       ...(job.gateStatus ? { gateStatus: job.gateStatus } : {}),
@@ -1149,6 +1253,7 @@ export async function buildSessionHandoffPacket(
     available: facts.ledgerAvailable !== false,
     ...(facts.ledgerReason ? { reason: facts.ledgerReason } : {}),
     activeJobs,
+    ...(activeJobFacts.length > activeJobs.length ? { activeJobTotal: activeJobFacts.length } : {}),
     pendingApprovals: {
       pendingProcessRequests: facts.approvals.pendingProcessRequests,
       openTicketProposals: facts.approvals.openTicketProposals,
@@ -1237,7 +1342,11 @@ export function buildTakeoverGuidance(packet: SessionHandoffPacket): SessionHand
     nextActions.push('read the ledger from the gateway (or the workbench page) before assuming nothing is in flight');
   }
   if (a2aLedger.activeJobs.length > 0) {
-    blockers.push(`${a2aLedger.activeJobs.length} A2A job(s) still in flight`);
+    // Say the TRUE total when the list was truncated, so a reader never mistakes the shown slice for all.
+    const total = a2aLedger.activeJobTotal ?? a2aLedger.activeJobs.length;
+    blockers.push(total > a2aLedger.activeJobs.length
+      ? `${total} A2A job(s) still in flight (showing the newest ${a2aLedger.activeJobs.length})`
+      : `${total} A2A job(s) still in flight`);
     for (const job of a2aLedger.activeJobs.slice(0, 3)) {
       nextActions.push(`check ${job.jobId} with a2a_task_get before starting duplicate work`);
     }
