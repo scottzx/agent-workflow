@@ -39,7 +39,7 @@ import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
 import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '../execution/targets.js';
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
-import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, loadInProcessTrajectory, type GateEvidenceCaptureContext, type JobLookupContext } from '../execution/exemplar.js';
+import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, loadInProcessTrajectory, sanitizeDelegations, type GateEvidenceCaptureContext, type JobLookupContext } from '../execution/exemplar.js';
 import {
   buildGateEvidencePacket, formatGateEvidenceMarkdown,
   type GateEvidenceFacts, type GateEvidencePacket,
@@ -1056,26 +1056,29 @@ export class RemoteAgentGateway {
   // -----------------------------------------------------------------------------------------------
 
   /**
-   * The jobs a gate-evidence packet should cover.
+   * The jobs a gate-evidence packet should cover, plus how many the scan cap itself dropped.
    *
    * `job` scope is the root job plus its causal neighbourhood (same `traceId`, anything that replaced
    * it, and every delegation the trajectory named). `session` scope is every job whose
    * `originSessionId` — or whose executor `backendRunRef.sessionId` — is one of the session's own
    * spellings, matched through the PR-T19 normalization set so `session-<uuid>` and `<uuid>` agree.
+   *
+   * CR-S1: `scanTruncatedJobs` reports the rows `GATE_EVIDENCE_MAX_SCANNED_JOBS` dropped, so the packet
+   * can state the TRUE scope instead of only what this bounded scan materialized.
    */
   private gateEvidenceJobsFor(input: {
     kind: 'job' | 'session';
     jobId?: string;
     sessionId?: string;
     delegationJobIds?: ReadonlySet<string>;
-  }): LedgerJobView[] {
+  }): { jobs: LedgerJobView[]; scanTruncatedJobs: number } {
     let state: LedgerState;
-    try { state = this.ledger.readonlyState(); } catch { return []; }
+    try { state = this.ledger.readonlyState(); } catch { return { jobs: [], scanTruncatedJobs: 0 }; }
     const allJobs = state.jobs;
     const selected = new Set<string>();
     if (input.kind === 'job') {
       const root = input.jobId ? allJobs[input.jobId] : undefined;
-      if (!root) return [];
+      if (!root) return { jobs: [], scanTruncatedJobs: 0 };
       const rootTrace = root.traceId ?? root.jobId;
       selected.add(root.jobId);
       for (const job of Object.values(allJobs)) {
@@ -1114,7 +1117,7 @@ export class RemoteAgentGateway {
     for (const job of scanned) {
       try { views.push(this.ledger.get(job.originSessionId, job.jobId)); } catch { /* a cold or foreign row is simply not evidence. */ }
     }
-    return views;
+    return { jobs: views, scanTruncatedJobs: Math.max(0, selected.size - scanned.length) };
   }
 
   /** Read the ledger + telemetry + tickets + approvals side of the dual-source join. */
@@ -1129,7 +1132,7 @@ export class RemoteAgentGateway {
         .map(record => record.jobId)
         .filter((id): id is string => typeof id === 'string' && id.length > 0),
     );
-    const jobs = this.gateEvidenceJobsFor({
+    const { jobs, scanTruncatedJobs } = this.gateEvidenceJobsFor({
       kind: input.scope.kind,
       ...(input.jobId ? { jobId: input.jobId } : {}),
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
@@ -1161,6 +1164,7 @@ export class RemoteAgentGateway {
       edges,
       tickets,
       processRequests,
+      ...(scanTruncatedJobs > 0 ? { scanTruncatedJobs } : {}),
       ...(input.trajectoryDelegations && input.trajectoryDelegations.length > 0
         ? { trajectoryDelegations: input.trajectoryDelegations }
         : {}),
@@ -7707,7 +7711,10 @@ function projectDistillTrajectory(trajectory: SessionTrajectory): DistillTraject
     goal: trajectory.goal,
     deliverables: trajectory.deliverables,
     pitfalls: trajectory.pitfalls,
-    delegations: Array.isArray(trajectory.delegations) ? trajectory.delegations : [],
+    // CR-M2: never echo the reader's array verbatim. The reader redacts rendered `title`/`purpose` but
+    // NOT the structured `jobId`, so a credential copied out of a tool result would otherwise reach the
+    // HTTP response (and any log in front of it). Reuse the frozen pack's ONE whitelist instead.
+    delegations: sanitizeDelegations(trajectory.delegations),
     truncated: trajectory.truncated,
     charBudget: trajectory.charBudget,
     charCount: trajectory.charCount,

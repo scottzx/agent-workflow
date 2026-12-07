@@ -12,7 +12,7 @@ import { constants, mkdirSync, realpathSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  adapters, buildSessionTrajectory, loadSession,
+  adapters, buildSessionTrajectory, loadSession, redactTrajectoryText,
   type DelegationRecord, type SessionTrajectory,
 } from '@1agents/session-reader';
 import { z } from 'zod';
@@ -353,6 +353,75 @@ const TRAJECTORY_LEDGER_MAX_ROWS = 10 * TRAJECTORY_READER_FULL_VIEW_ROWS;
 const TRAJECTORY_LEDGER_MAX_TOKEN_CHARS = 64;
 /** One commit subject/body, already redacted by the reader. */
 const TRAJECTORY_LEDGER_MAX_COMMIT_CHARS = 8 * 1024;
+/**
+ * PR-D1 / CR-M1: per-field caps for the reader ledgers.
+ *
+ * A bare `z.record(z.string(), z.unknown())` let a 5 MiB string — or an undisinfected key such as
+ * `stdout` / `stderr` / `raw` — be frozen verbatim into `trajectory-brief.json`. Each ledger row is now
+ * an explicit whitelist derived from `@1agents/session-reader@0.12.13`'s real types
+ * (`StepSnapshot` / `TodoTrajectory` / `SessionMessageRecord` / `DelegationRecord`), and every string
+ * field is bounded. Zod strips a key that is not declared here, so an unknown key is dropped at the
+ * boundary instead of being copied into the pack.
+ */
+const TRAJECTORY_LEDGER_MAX_TITLE_CHARS = 500;
+const TRAJECTORY_LEDGER_REF_MAX_CHARS = 256;
+const TRAJECTORY_LEDGER_NAME_MAX_CHARS = 128;
+const TRAJECTORY_LEDGER_STATUS_MAX_CHARS = 64;
+const TRAJECTORY_LEDGER_SUMMARY_MAX_CHARS = 1_000;
+/** The reader's own full-view delegation window is 100 rows; 200 leaves room for two windows. */
+const TRAJECTORY_DELEGATION_MAX_ROWS = 200;
+
+/** One `StepSnapshot` row (`StepItem`): a checklist entry, never free-form tool output. */
+const trajectoryStepItemSchema = z.object({
+  title: z.string().max(TRAJECTORY_LEDGER_MAX_TITLE_CHARS),
+  status: z.string().max(TRAJECTORY_LEDGER_STATUS_MAX_CHARS),
+});
+
+/** One `TodoHistoryItem`: the deduplicated lifecycle of a single todo across the whole session. */
+const trajectoryTodoItemSchema = z.object({
+  title: z.string().max(TRAJECTORY_LEDGER_MAX_TITLE_CHARS),
+  status: z.string().max(TRAJECTORY_LEDGER_STATUS_MAX_CHARS),
+  firstTurn: z.number().int().min(0).optional(),
+  lastTurn: z.number().int().min(0).optional(),
+  firstEventIndex: z.number().int().min(0).optional(),
+  lastEventIndex: z.number().int().min(0).optional(),
+  firstSeenAt: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
+  lastUpdatedAt: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
+  transitions: z.array(z.string().max(TRAJECTORY_LEDGER_STATUS_MAX_CHARS)).max(64).optional(),
+  inLatest: z.boolean().optional(),
+});
+
+/** One `SessionMessageRecord`: a bounded cross-session message identity, never its body. */
+const trajectoryMessageSchema = z.object({
+  tool: z.string().max(TRAJECTORY_LEDGER_NAME_MAX_CHARS).optional(),
+  direction: z.literal('sent').optional(),
+  toSessionId: z.string().max(TRAJECTORY_LEDGER_REF_MAX_CHARS).optional(),
+  replyToMessageId: z.string().max(TRAJECTORY_LEDGER_REF_MAX_CHARS).optional(),
+  summary: z.string().max(TRAJECTORY_LEDGER_SUMMARY_MAX_CHARS).optional(),
+  expectsReply: z.boolean().optional(),
+  messageId: z.string().max(TRAJECTORY_LEDGER_REF_MAX_CHARS).optional(),
+  ok: z.boolean().optional(),
+  turn: z.number().int().min(0).optional(),
+  eventIndex: z.number().int().min(0).optional(),
+  callId: z.string().max(TRAJECTORY_LEDGER_REF_MAX_CHARS).optional(),
+  timestamp: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
+});
+
+/** One `DelegationRecord`: an observed outbound dispatch, never the tool arguments behind it. */
+const trajectoryDelegationSchema = z.object({
+  tool: z.string().max(TRAJECTORY_LEDGER_NAME_MAX_CHARS).optional(),
+  method: z.string().max(TRAJECTORY_LEDGER_NAME_MAX_CHARS).optional(),
+  title: z.string().max(TRAJECTORY_LEDGER_MAX_TITLE_CHARS).optional(),
+  purpose: z.string().max(TRAJECTORY_LEDGER_MAX_TITLE_CHARS).optional(),
+  roleId: z.string().max(TRAJECTORY_LEDGER_NAME_MAX_CHARS).optional(),
+  targetId: z.string().max(TRAJECTORY_LEDGER_REF_MAX_CHARS).optional(),
+  jobId: z.string().max(TRAJECTORY_LEDGER_REF_MAX_CHARS).optional(),
+  ok: z.boolean().optional(),
+  turn: z.number().int().min(0).optional(),
+  eventIndex: z.number().int().min(0).optional(),
+  callId: z.string().max(TRAJECTORY_LEDGER_REF_MAX_CHARS).optional(),
+  timestamp: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
+});
 
 /**
  * Strict shape of `1session trajectory <sessionId> --view <brief|full> --no-index --json`.
@@ -389,34 +458,35 @@ export const trajectoryBriefPayloadSchema = z.object({
   markdown: z.string().min(1).max(TRAJECTORY_READER_MAX_BUFFER),
   /**
    * PR-D1: the reader's own delegation ledger, kept on the frozen payload so the gate-evidence join
-   * can be replayed from the pack alone. Bounded and already redacted by the reader.
+   * can be replayed from the pack alone. Whitelisted and bounded by
+   * {@link trajectoryDelegationSchema}; an unknown key (tool output, raw arguments) is stripped here.
    */
-  delegations: z.array(z.record(z.string(), z.unknown())).max(200).optional(),
+  delegations: z.array(trajectoryDelegationSchema).max(TRAJECTORY_DELEGATION_MAX_ROWS).optional(),
   /**
    * PR-D1 / M1: `@1agents/session-reader@0.12.13` also emits these four ledgers, and a plain `z.object`
    * would SILENTLY STRIP them from the frozen `trajectory-brief.json` — the exact class of loss this
    * round exists to stop. They are the highest-signal rows a transcript has (what was planned, what was
-   * open, which sessions were messaged, which commits landed), already redacted upstream by the
-   * reader's own scrubber, so they are validated and then frozen as-is rather than dropped.
+   * open, which sessions were messaged, which commits landed).
    *
-   * Nested objects are LOOSE (`z.looseObject`): a future reader release may add a field to `steps` /
-   * `todos` / a commit, and that new field must survive into the pack instead of vanishing at the
-   * boundary. Row counts and the one free-text value are bounded for the reasons above.
+   * CR-M1: they are now WHITELISTED row schemas with per-field caps instead of `z.record(unknown)`. A
+   * loose record accepted `{ stdout: "<5 MiB>" }` and froze it verbatim; the explicit shapes above
+   * reject or strip exactly that. Row counts stay bounded for the reason stated at
+   * `TRAJECTORY_LEDGER_MAX_ROWS`.
    */
-  steps: z.looseObject({
+  steps: z.object({
     source: z.enum(['update_steps', 'todo/write']),
-    items: z.array(z.record(z.string(), z.unknown())).max(TRAJECTORY_LEDGER_MAX_ROWS),
+    items: z.array(trajectoryStepItemSchema).max(TRAJECTORY_LEDGER_MAX_ROWS),
     turn: z.number().int().min(0).optional(),
     eventIndex: z.number().int().min(0).optional(),
     timestamp: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
   }).optional(),
-  todos: z.looseObject({
+  todos: z.object({
     total: z.number().int().min(0),
-    counts: z.record(z.string(), z.number().int().min(0)),
-    events: z.record(z.string(), z.number().int().min(0)),
-    items: z.array(z.record(z.string(), z.unknown())).max(TRAJECTORY_LEDGER_MAX_ROWS),
+    counts: z.record(z.string().max(TRAJECTORY_LEDGER_STATUS_MAX_CHARS), z.number().int().min(0)),
+    events: z.record(z.string().max(TRAJECTORY_LEDGER_STATUS_MAX_CHARS), z.number().int().min(0)).optional(),
+    items: z.array(trajectoryTodoItemSchema).max(TRAJECTORY_LEDGER_MAX_ROWS),
   }).optional(),
-  messages: z.array(z.record(z.string(), z.unknown())).max(TRAJECTORY_LEDGER_MAX_ROWS).optional(),
+  messages: z.array(trajectoryMessageSchema).max(TRAJECTORY_LEDGER_MAX_ROWS).optional(),
   commits: z.array(z.looseObject({
     message: z.string().max(TRAJECTORY_LEDGER_MAX_COMMIT_CHARS),
     sha: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
@@ -533,38 +603,89 @@ function unavailableTrajectoryBrief(reason: string): UnavailableTrajectoryBrief 
 }
 
 /**
- * Keep ONLY the delegation fields this repo consumes, with bounded strings.
+ * Scrub then clip ONE free-text value; `undefined` when nothing survives.
  *
- * The reader has already redacted `title`/`purpose`; this pass exists so a hostile or future-shaped
- * reader payload cannot smuggle an unbounded object (tool output, raw arguments) into 1ACP or into
- * the gate-evidence join. Unknown keys are dropped, never copied.
+ * CR-M2: the reader redacts `title`/`purpose` when it RENDERS a trajectory, but it does NOT redact the
+ * structured `jobId` (or, on the in-process path, anything at all before this module sees it). Every
+ * delegation string therefore passes the deterministic credential scrubber here as well, and a scrubber
+ * fault DROPS the value instead of emitting it raw (fail closed, privacy over completeness).
  */
-function sanitizeDelegations(raw: readonly unknown[] | undefined): DelegationRecord[] {
+function scrubDelegationText(raw: unknown, max: number): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  let redacted: string;
+  try {
+    redacted = redactTrajectoryText(raw).text;
+  } catch {
+    return undefined;
+  }
+  // One line: a newline inside a field would rewrite the layout of the frozen JSON/Markdown.
+  const oneLine = redacted.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!oneLine) return undefined;
+  // Clip by CODE POINTS so a clipped emoji never leaves a lone surrogate behind.
+  const points = Array.from(oneLine);
+  return points.length <= max ? oneLine : points.slice(0, max).join('');
+}
+
+/**
+ * Keep ONLY the delegation fields this repo consumes, scrubbed and bounded.
+ *
+ * The reader has already redacted `title`/`purpose` when it rendered its trajectory; this pass exists so
+ * a hostile or future-shaped payload cannot smuggle an unbounded object (tool output, raw arguments) or
+ * a credential inside `jobId` into 1ACP, the frozen pack or the gate-evidence join. Unknown keys are
+ * dropped, never copied.
+ *
+ * EXPORTED because `gateway.ts` must project the SAME whitelist onto the `/distill-evidence` response
+ * instead of echoing the reader's `delegations` array verbatim.
+ */
+export function sanitizeDelegations(raw: readonly unknown[] | undefined): DelegationRecord[] {
   if (!Array.isArray(raw)) return [];
   const out: DelegationRecord[] = [];
-  for (const item of raw.slice(0, 200)) {
+  for (const item of raw.slice(0, TRAJECTORY_DELEGATION_MAX_ROWS)) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const record = item as Record<string, unknown>;
-    const tool = typeof record.tool === 'string' ? record.tool.slice(0, 200) : undefined;
+    const text = (key: string, max: number): string | undefined => scrubDelegationText(record[key], max);
+    const tool = text('tool', TRAJECTORY_LEDGER_NAME_MAX_CHARS);
     if (!tool) continue;
-    const text = (key: string, max: number): string | undefined =>
-      typeof record[key] === 'string' && (record[key] as string).trim() ? (record[key] as string).slice(0, max) : undefined;
+    const method = text('method', TRAJECTORY_LEDGER_NAME_MAX_CHARS);
+    const title = text('title', TRAJECTORY_LEDGER_MAX_TITLE_CHARS);
+    const purpose = text('purpose', TRAJECTORY_LEDGER_MAX_TITLE_CHARS);
+    const roleId = text('roleId', TRAJECTORY_LEDGER_NAME_MAX_CHARS);
+    const targetId = text('targetId', TRAJECTORY_LEDGER_REF_MAX_CHARS);
+    const jobId = text('jobId', TRAJECTORY_LEDGER_REF_MAX_CHARS);
+    const callId = text('callId', TRAJECTORY_LEDGER_REF_MAX_CHARS);
+    const timestamp = text('timestamp', TRAJECTORY_LEDGER_MAX_TOKEN_CHARS);
     out.push({
       tool,
-      ...(text('method', 200) ? { method: text('method', 200)! } : {}),
-      ...(text('title', 200) ? { title: text('title', 200)! } : {}),
-      ...(text('purpose', 200) ? { purpose: text('purpose', 200)! } : {}),
-      ...(text('roleId', 200) ? { roleId: text('roleId', 200)! } : {}),
-      ...(text('targetId', 500) ? { targetId: text('targetId', 500)! } : {}),
-      ...(text('jobId', 500) ? { jobId: text('jobId', 500)! } : {}),
+      ...(method ? { method } : {}),
+      ...(title ? { title } : {}),
+      ...(purpose ? { purpose } : {}),
+      ...(roleId ? { roleId } : {}),
+      ...(targetId ? { targetId } : {}),
+      ...(jobId ? { jobId } : {}),
       ...(typeof record.ok === 'boolean' ? { ok: record.ok } : {}),
       turn: typeof record.turn === 'number' && Number.isFinite(record.turn) ? Math.max(0, Math.trunc(record.turn)) : 0,
       eventIndex: typeof record.eventIndex === 'number' && Number.isFinite(record.eventIndex) ? Math.max(0, Math.trunc(record.eventIndex)) : 0,
-      ...(text('callId', 500) ? { callId: text('callId', 500)! } : {}),
-      ...(text('timestamp', 64) ? { timestamp: text('timestamp', 64)! } : {}),
+      ...(callId ? { callId } : {}),
+      ...(timestamp ? { timestamp } : {}),
     });
   }
   return out;
+}
+
+/**
+ * Serialize a VALIDATED payload for freezing, enforcing the hard byte ceiling (CR-M1).
+ *
+ * Both extraction routes (CLI stdout and in-process reader) funnel through this ONE function, so the
+ * ceiling cannot drift between them and no path can write an unbounded `trajectory-brief.json`. The
+ * compact reader stdout is re-serialized pretty-printed, which GROWS it; a 3.5 MiB compact document can
+ * therefore exceed 4 MiB here even though the reader was happy.
+ */
+export function freezeTrajectoryPayload(
+  payload: TrajectoryBriefPayload,
+): { status: 'frozen'; jsonBytes: Buffer; markdownBytes: Buffer } | { status: 'refused'; reason: 'trajectory_too_large' } {
+  const jsonBytes = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  if (jsonBytes.byteLength > TRAJECTORY_READER_MAX_BUFFER) return { status: 'refused', reason: 'trajectory_too_large' };
+  return { status: 'frozen', jsonBytes, markdownBytes: Buffer.from(payload.markdown, 'utf8') };
 }
 
 function classifyReaderFailure(error: unknown): string {
@@ -1201,9 +1322,10 @@ export class ExemplarStore {
     if (!parsed.success) return unavailableTrajectoryBrief('schema_invalid');
     // Fail closed: a trajectory the reader itself marks as unredacted must never reach the pack.
     if (parsed.data.redacted !== true) return unavailableTrajectoryBrief('not_redacted');
-
-    const jsonBytes = Buffer.from(`${JSON.stringify(parsed.data, null, 2)}\n`, 'utf8');
-    const markdownBytes = Buffer.from(parsed.data.markdown, 'utf8');
+    // CR-M1: hard byte ceiling. An oversized document degrades instead of freezing unbounded JSON.
+    const frozen = freezeTrajectoryPayload(parsed.data);
+    if (frozen.status !== 'frozen') return unavailableTrajectoryBrief(frozen.reason);
+    const { jsonBytes, markdownBytes } = frozen;
     return {
       status: 'captured',
       jsonBytes,
@@ -1245,8 +1367,10 @@ export class ExemplarStore {
     const parsed = trajectoryBriefPayloadSchema.safeParse(outcome.trajectory);
     if (!parsed.success) return unavailableTrajectoryBrief('schema_invalid');
     if (parsed.data.redacted !== true) return unavailableTrajectoryBrief('not_redacted');
-    const jsonBytes = Buffer.from(`${JSON.stringify(parsed.data, null, 2)}\n`, 'utf8');
-    const markdownBytes = Buffer.from(parsed.data.markdown, 'utf8');
+    // CR-M1: the SAME ceiling as the CLI path, applied to the bytes we are about to freeze.
+    const frozen = freezeTrajectoryPayload(parsed.data);
+    if (frozen.status !== 'frozen') return unavailableTrajectoryBrief(frozen.reason);
+    const { jsonBytes, markdownBytes } = frozen;
     return {
       status: 'captured',
       jsonBytes,

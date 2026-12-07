@@ -31,7 +31,8 @@ import {
   type GateEvidenceFacts,
 } from '../src/execution/gate-evidence.js';
 import {
-  ExemplarStore, exemplarCaptureSchema, exemplarConfigSchema, trajectoryBriefPayloadSchema,
+  ExemplarStore, exemplarCaptureSchema, exemplarConfigSchema, freezeTrajectoryPayload,
+  sanitizeDelegations, trajectoryBriefPayloadSchema,
 } from '../src/execution/exemplar.js';
 import type { BusinessAcceptance, LedgerAttempt, LedgerJobView } from '../src/execution/ledger.js';
 import type { ProcessRequest } from '../src/execution/process-request.js';
@@ -434,6 +435,160 @@ test('list caps hold and the Markdown rendering stays under its hard ceiling', (
     'the Markdown rendering never exceeds its documented ceiling');
   assert.ok(markdown.includes('# 门禁证据包'));
   assertNoCanaries(markdown, 'markdown');
+
+  // CR-S1: rows the CALLER's own scan cap dropped are part of the truncation, so
+  // `jobs.length + truncatedJobs` stays the true scope instead of the already-truncated scan.
+  const scanTruncated = buildGateEvidencePacket({
+    scope: { kind: 'session', rootSessionId: SESSION_ID },
+    jobs,
+    edges: [],
+    tickets: {},
+    processRequests: [],
+    scanTruncatedJobs: 30,
+    collectedAt: '2026-12-07T00:00:00.000Z',
+  });
+  assert.equal(scanTruncated.truncatedJobs, 35, '5 past the list cap + 30 dropped by the scan cap');
+  assert.equal(scanTruncated.jobs.length + scanTruncated.truncatedJobs, 75);
+  assert.match(formatGateEvidenceMarkdown(scanTruncated), /还有 35 个任务未列出/);
+});
+
+test('the frozen payload schema bounds every ledger row and strips unknown keys', () => {
+  /** The smallest document the schema accepts; every case below perturbs ONE ledger. */
+  const basePayload = (): Record<string, unknown> => ({
+    schemaVersion: '1.0.0',
+    view: 'brief',
+    redacted: true,
+    redactionCount: 0,
+    session: { id: SESSION_ID, provider: 'dsh' },
+    stats: {
+      totalTurns: 1, includedTurns: 1, totalEvents: 3, droppedNoiseEvents: 0,
+      filesChanged: 0, commands: 0, errors: 0, models: [],
+    },
+    goal: '把门禁证据整理出来',
+    turns: [], deliverables: [], pitfalls: [],
+    truncated: false, charBudget: 24_000, charCount: 12, markdown: '# 会话轨迹',
+  });
+  assert.equal(trajectoryBriefPayloadSchema.safeParse(basePayload()).success, true, 'the baseline is valid');
+
+  // CR-M1: 5 MiB is what the old `z.record(z.string(), z.unknown())` happily froze verbatim.
+  const fiveMiB = 'A'.repeat(5 * 1024 * 1024);
+  const oversized: Array<[string, Record<string, unknown>]> = [
+    ['steps.items[0].title', { ...basePayload(), steps: { source: 'todo/write', items: [{ title: fiveMiB, status: 'done' }] } }],
+    ['messages[0].summary', { ...basePayload(), messages: [{ tool: 'conversation_send', summary: fiveMiB }] }],
+    ['todos.items[0].title', {
+      ...basePayload(),
+      todos: { total: 1, counts: { done: 1 }, items: [{ title: fiveMiB, status: 'done' }] },
+    }],
+    ['delegations[0].title', { ...basePayload(), delegations: [{ tool: 'a2a_task_dispatch', title: fiveMiB }] }],
+  ];
+  for (const [label, payload] of oversized) {
+    assert.equal(trajectoryBriefPayloadSchema.safeParse(payload).success, false,
+      `${label} must be refused instead of frozen as an unbounded string`);
+  }
+
+  // An unknown key is STRIPPED, never copied: this is the `{ stdout: "<5 MiB>" }` hole.
+  const parsed = trajectoryBriefPayloadSchema.parse({
+    ...basePayload(),
+    delegations: [{
+      tool: 'a2a_task_dispatch', turn: 1, eventIndex: 4, title: '审查样板', purpose: 'review',
+      stdout: 'secret-dump', stderr: 'secret-dump', raw: { argv: ['secret-dump'] },
+    }],
+    messages: [{ tool: 'conversation_send', direction: 'sent', summary: '已发', toSessionId: 'session-downstream' }],
+    steps: { source: 'todo/write', items: [{ title: '整理门禁证据', status: 'done', stdout: 'secret-dump' }] },
+  });
+  assert.equal('stdout' in parsed.delegations![0]!, false, 'an undisinfected key is dropped from a delegation');
+  assert.equal('raw' in parsed.delegations![0]!, false);
+  assert.equal(JSON.stringify(parsed).includes('secret-dump'), false, 'nothing from the unknown keys is frozen');
+  // …while every LEGAL field the reader really emits survives the boundary.
+  assert.deepEqual(parsed.delegations![0], {
+    tool: 'a2a_task_dispatch', title: '审查样板', purpose: 'review', turn: 1, eventIndex: 4,
+  });
+  assert.equal(parsed.messages![0]!.direction, 'sent');
+  assert.equal(parsed.steps!.items[0]!.title, '整理门禁证据');
+});
+
+test('a payload over the 4 MiB reader ceiling degrades to trajectory_too_large', () => {
+  // The schema is row/field bounded, so only the loose `session` block (or `turns`) can still blow the
+  // byte budget; the freeze step is the LAST line of defence and must refuse instead of writing it.
+  const payload = trajectoryBriefPayloadSchema.parse({
+    schemaVersion: '1.0.0', view: 'brief', redacted: true, redactionCount: 0,
+    session: { id: SESSION_ID, title: 'A'.repeat(5 * 1024 * 1024) },
+    stats: { totalTurns: 0, includedTurns: 0, totalEvents: 0, droppedNoiseEvents: 0, filesChanged: 0, commands: 0, errors: 0, models: [] },
+    goal: null, turns: [], deliverables: [], pitfalls: [],
+    truncated: false, charBudget: 24_000, charCount: 12, markdown: '# 会话轨迹',
+  });
+  const frozen = freezeTrajectoryPayload(payload);
+  assert.equal(frozen.status, 'refused');
+  if (frozen.status === 'refused') assert.equal(frozen.reason, 'trajectory_too_large');
+
+  // A normal payload still freezes, so the ceiling is not accidentally refusing everything.
+  const small = trajectoryBriefPayloadSchema.parse({
+    schemaVersion: '1.0.0', view: 'brief', redacted: true, redactionCount: 0,
+    session: { id: SESSION_ID }, stats: { totalTurns: 0, includedTurns: 0, totalEvents: 0, droppedNoiseEvents: 0, filesChanged: 0, commands: 0, errors: 0, models: [] },
+    goal: null, turns: [], deliverables: [], pitfalls: [],
+    truncated: false, charBudget: 24_000, charCount: 12, markdown: '# 会话轨迹',
+  });
+  const ok = freezeTrajectoryPayload(small);
+  assert.equal(ok.status, 'frozen');
+  if (ok.status === 'frozen') {
+    assert.equal(ok.jsonBytes.byteLength <= 4 * 1024 * 1024, true);
+    assert.equal(ok.markdownBytes.toString('utf8'), '# 会话轨迹');
+  }
+});
+
+test('a credential in a delegation jobId never reaches the trajectory join', () => {
+  const packet = buildGateEvidencePacket({
+    scope: { kind: 'session', rootSessionId: SESSION_ID },
+    jobs: [jobView({ jobId: 'job-a' })],
+    edges: [],
+    tickets: {},
+    processRequests: [],
+    trajectoryDelegations: [
+      // The reader copies `jobId` out of a tool result verbatim: no validation, no redaction.
+      { tool: 'a2a_task_dispatch', jobId: TOKEN_CANARY, turn: 1, eventIndex: 1 },
+      { tool: 'a2a_task_dispatch', jobId: `job-${SECRET_CANARY}`, turn: 2, eventIndex: 2 },
+      { tool: 'a2a_task_dispatch', jobId: 'job-a', turn: 3, eventIndex: 3 },
+      { tool: 'a2a_task_dispatch', jobId: 'job-a', turn: 4, eventIndex: 4 },
+    ],
+    collectedAt: '2026-12-07T00:00:00.000Z',
+  });
+  const join = packet.trajectoryJoin!;
+  assert.equal(join.trajectoryDelegationCount, 4);
+  assert.equal(join.matchedLedgerJobs, 1, 'the real id still matches after scrubbing');
+  assert.equal(join.unmatchedDelegationJobIds.length, 2, 'two DISTINCT scrubbed ids, deduplicated');
+  for (const id of join.unmatchedDelegationJobIds) {
+    assert.ok(id.includes('[REDACTED]'), `an unmatched id is scrubbed, got ${id}`);
+  }
+  assertNoCanaries(packet, 'trajectory join packet');
+  assertNoCanaries(formatGateEvidenceMarkdown(packet), 'trajectory join markdown');
+});
+
+test('sanitizeDelegations scrubs every string field of a reader record', () => {
+  const [record] = sanitizeDelegations([{
+    tool: 'a2a_task_dispatch',
+    method: 'a2a_task_dispatch',
+    title: `审查 ${TOKEN_CANARY}`,
+    purpose: `purpose ${SECRET_CANARY}`,
+    roleId: `role-${TOKEN_CANARY}`,
+    targetId: `role:${SECRET_CANARY}`,
+    jobId: TOKEN_CANARY,
+    ok: true,
+    turn: 2,
+    eventIndex: 7,
+    callId: 'call-1',
+    timestamp: new Date(BASE).toISOString(),
+    stdout: 'secret-dump',
+  }]);
+  assert.ok(record, 'the record survives');
+  assertNoCanaries(record, 'sanitized delegation');
+  assert.equal('stdout' in record!, false, 'an unknown key is never copied');
+  assert.ok(record!.title!.includes('[REDACTED]'), 'the free-text title is scrubbed');
+  assert.ok(record!.jobId!.includes('[REDACTED]'), 'the structured jobId is scrubbed too');
+  assert.equal(record!.turn, 2);
+  assert.equal(record!.eventIndex, 7);
+  // A scrubber fault FAILS CLOSED: the field is dropped rather than emitted raw, and a record whose
+  // only required field (`tool`) cannot be cleaned is dropped entirely.
+  assert.deepEqual(sanitizeDelegations([null, 'nope', { tool: '' }, { title: 'no tool' }]), []);
 });
 
 test('review verdicts are read deterministically, including the untagged vocabulary', () => {
@@ -489,13 +644,18 @@ function journalText(sessionId: string, jobId: string): string {
   ].join('');
 }
 
-async function writeDshSession(root: string, sessionId: string, jobId: string): Promise<{ dshHome: string; sessionsDirectory: string; file: string }> {
+async function writeDshSession(
+  root: string,
+  sessionId: string,
+  jobId: string,
+  journal?: string,
+): Promise<{ dshHome: string; sessionsDirectory: string; file: string }> {
   const dshHome = join(root, 'dsh-home');
   const sessionsDirectory = join(dshHome, 'sessions');
   const sessionDirectory = join(sessionsDirectory, WORKSPACE, `session-${sessionId.replace(/^session-/, '')}`);
   await mkdir(sessionDirectory, { recursive: true });
   const file = join(sessionDirectory, 'session.v4.jsonl');
-  await writeFile(file, journalText(sessionId, jobId));
+  await writeFile(file, journal ?? journalText(sessionId, jobId));
   return { dshHome, sessionsDirectory, file };
 }
 
@@ -705,6 +865,148 @@ test('the reader steps/todos/messages ledgers survive the freeze instead of bein
   }, 'steps/todos/messages must survive into trajectory-brief.json instead of being stripped by Zod');
 });
 
+/**
+ * A journal whose ONLY delegation carries credentials in all three places a reader record can hold
+ * text: the rendered `title`, the `purpose` and — the hole this round closes — the structured `jobId`,
+ * which the reader copies out of the tool result WITHOUT redacting.
+ */
+function credentialJournalText(sessionId: string): string {
+  const acpTool = (input: { sequence: number; name: string; status: string; rawInput: Record<string, unknown>; toolCallId: string }) => ({
+    turn: 1, step: 1, requestId: 'd1-canary-request', sequence: input.sequence,
+    tool: { toolCallId: input.toolCallId, title: input.name, status: input.status, kind: 'execute', name: input.name, rawInput: input.rawInput },
+  });
+  return [
+    `${JSON.stringify({ type: 'session', version: 4, id: sessionId, createdAt: BASE, cwd: '/Users/scott/d1-project', agentPreset: 'standard' })}\n`,
+    line('session/title', { title: 'PR-D1 凭据金丝雀夹具' }, BASE + 1, 1),
+    line('user/message', { content: [{ type: 'text', text: '派发一个审查任务' }], source: { kind: 'user' } }, BASE + 10, 2),
+    line('turn/start', { turn: 1 }, BASE + 11, 3),
+    line('assistant/message', {
+      turn: 1, step: 1,
+      message: { role: 'assistant', content: [
+        { type: 'text', text: '先派发一个审查任务。' },
+        { type: 'text', text: '', acpTool: acpTool({
+          sequence: 1, name: 'a2a_task_dispatch', status: 'in_progress', toolCallId: 'call-canary',
+          rawInput: {
+            title: `审查 ${TOKEN_CANARY}`, purpose: `复核 ${SECRET_CANARY}`,
+            roleId: 'pr-reviewer', targetId: 'role:pr-reviewer',
+          },
+        }) },
+      ] },
+    }, BASE + 20, 4),
+    line('tool/result', {
+      turn: 1, step: 1,
+      message: { role: 'tool', toolCallId: 'call-canary', content: [
+        { type: 'tool-result', toolCallId: 'call-canary', content: [
+          { type: 'text', text: JSON.stringify({ jobId: TOKEN_CANARY }) },
+        ] },
+      ] },
+    }, BASE + 21, 5),
+    line('turn/end', { turn: 1, reason: { kind: 'completed' } }, BASE + 30_000, 6),
+  ].join('');
+}
+
+/**
+ * A journal whose declared model name alone is 5 MiB.
+ *
+ * `stats.models` is the one reader field this module neither clips nor scrubs (it is a provider
+ * identity, not prose), so it is exactly the path by which an otherwise-validated payload can still
+ * overflow the byte ceiling. It is also cheap to produce, unlike a 5 MiB title that the scrubber has to
+ * walk.
+ */
+function oversizedModelJournalText(sessionId: string): string {
+  return [
+    `${JSON.stringify({ type: 'session', version: 4, id: sessionId, createdAt: BASE, cwd: '/Users/scott/d1-project', agentPreset: 'standard' })}\n`,
+    line('model/selection', { model: 'A'.repeat(5 * 1024 * 1024) }, BASE + 1, 1),
+    line('user/message', { content: [{ type: 'text', text: '整理门禁证据' }], source: { kind: 'user' } }, BASE + 10, 2),
+    line('turn/start', { turn: 1 }, BASE + 11, 3),
+    line('assistant/message', {
+      turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '好的。' }] },
+    }, BASE + 20, 4),
+    line('turn/end', { turn: 1, reason: { kind: 'completed' } }, BASE + 30_000, 5),
+  ].join('');
+}
+
+test('an in-process trajectory over the byte ceiling degrades to trajectory_too_large and writes nothing', async t => {
+  const root = await mkdtemp(join(tmpdir(), '1acp-d1-oversized-'));
+  t.after(() => cleanupDir(root));
+  const { dshHome } = await writeDshSession(root, SESSION_ID, 'job-delegated', oversizedModelJournalText(SESSION_ID));
+  const previous = { home: process.env.DSH_HOME, dir: process.env.DSH_SESSIONS_DIR, readerHome: process.env.SESSION_READER_HOME };
+  process.env.DSH_HOME = dshHome;
+  delete process.env.DSH_SESSIONS_DIR;
+  process.env.SESSION_READER_HOME = root;
+  t.after(() => {
+    if (previous.home === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous.home;
+    if (previous.dir === undefined) delete process.env.DSH_SESSIONS_DIR; else process.env.DSH_SESSIONS_DIR = previous.dir;
+    if (previous.readerHome === undefined) delete process.env.SESSION_READER_HOME; else process.env.SESSION_READER_HOME = previous.readerHome;
+  });
+
+  const store = new ExemplarStore({
+    stateDirectory: join(root, 'state'),
+    config: { dshHome, inProcessTrajectory: true },
+    now: () => new Date('2026-12-07T01:00:00.000Z'),
+  });
+  const captured = await store.capture({
+    source: { kind: 'dsh_session', sessionId: SESSION_ID },
+    annotation: { whyWorthDistilling: '核对超限轨迹不落盘' },
+  }, () => { throw new Error('unused'); });
+
+  assert.equal(captured.trajectoryBrief?.status, 'unavailable');
+  assert.equal(captured.trajectoryBrief?.reason, 'trajectory_too_large');
+  const entries = await readdir(captured.exemplarDir);
+  assert.equal(entries.includes('trajectory-brief.json'), false, 'no unbounded JSON is ever frozen');
+  const artifacts = await readdir(join(captured.exemplarDir, 'artifacts')).catch(() => [] as string[]);
+  assert.equal(artifacts.includes('trajectory-brief.md'), false);
+});
+
+test('a credential in the reader delegation ledger never reaches gate-evidence.json / .md', async t => {
+  const root = await mkdtemp(join(tmpdir(), '1acp-d1-canary-'));
+  t.after(() => cleanupDir(root));
+  const { dshHome } = await writeDshSession(root, SESSION_ID, 'job-delegated', credentialJournalText(SESSION_ID));
+  const previous = { home: process.env.DSH_HOME, dir: process.env.DSH_SESSIONS_DIR, readerHome: process.env.SESSION_READER_HOME };
+  process.env.DSH_HOME = dshHome;
+  delete process.env.DSH_SESSIONS_DIR;
+  process.env.SESSION_READER_HOME = root;
+  t.after(() => {
+    if (previous.home === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = previous.home;
+    if (previous.dir === undefined) delete process.env.DSH_SESSIONS_DIR; else process.env.DSH_SESSIONS_DIR = previous.dir;
+    if (previous.readerHome === undefined) delete process.env.SESSION_READER_HOME; else process.env.SESSION_READER_HOME = previous.readerHome;
+  });
+
+  const store = new ExemplarStore({
+    stateDirectory: join(root, 'state'),
+    config: { dshHome, inProcessTrajectory: true },
+    now: () => new Date('2026-12-07T01:00:00.000Z'),
+  });
+  let seenDelegations: Array<{ jobId?: string }> = [];
+  const captured = await store.capture({
+    source: { kind: 'dsh_session', sessionId: SESSION_ID },
+    annotation: { whyWorthDistilling: '核对委派凭据是否被冻结' },
+  }, () => { throw new Error('unused'); }, context => {
+    seenDelegations = context.trajectoryDelegations ?? [];
+    return buildGateEvidencePacket({
+      scope: { kind: 'session', rootSessionId: context.sessionId! },
+      jobs: [jobView({ jobId: 'job-delegated', title: '被派发的审查任务' })],
+      edges: [], tickets: {}, processRequests: [],
+      ...(context.trajectoryDelegations ? { trajectoryDelegations: context.trajectoryDelegations } : {}),
+      collectedAt: '2026-12-07T01:00:00.000Z',
+    });
+  });
+
+  assert.equal(captured.trajectoryBrief?.status, 'captured');
+  assert.equal(seenDelegations.length, 1);
+  // The collector already receives a SCRUBBED ledger: sanitizeDelegations runs before the join.
+  assertNoCanaries(seenDelegations, 'collector delegations');
+
+  const gateJson = await readFile(join(captured.exemplarDir, 'gate-evidence.json'), 'utf8');
+  const gateMarkdown = await readFile(join(captured.exemplarDir, 'artifacts', 'gate-evidence.md'), 'utf8');
+  assertNoCanaries(gateJson, 'gate-evidence.json');
+  assertNoCanaries(gateMarkdown, 'gate-evidence.md');
+  const packet = JSON.parse(gateJson) as { trajectoryJoin: { unmatchedDelegationJobIds: string[] } };
+  assert.equal(packet.trajectoryJoin.unmatchedDelegationJobIds.length, 1);
+  assert.ok(packet.trajectoryJoin.unmatchedDelegationJobIds[0]!.includes('[REDACTED]'),
+    'the scrubbed jobId is what the join reports');
+});
+
 test('a failing gate collector degrades the pack instead of blocking the freeze', async t => {
   const root = await mkdtemp(join(tmpdir(), '1acp-d1-exemplar-degrade-'));
   t.after(() => cleanupDir(root));
@@ -764,9 +1066,9 @@ interface RouteFixture {
   sessionsDirectory: string;
 }
 
-async function routeFixture(t: TestContext): Promise<RouteFixture> {
+async function routeFixture(t: TestContext, journal?: string): Promise<RouteFixture> {
   const root = await mkdtemp(join(tmpdir(), '1acp-d1-route-'));
-  const { dshHome } = await writeDshSession(root, UUID, 'job-delegated');
+  const { dshHome } = await writeDshSession(root, UUID, 'job-delegated', journal);
   const config: A2AGatewayConfig = {
     stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000, storageBackend: 'json',
     workbench: { token, reviewerId: 'local-owner', reviewerName: '本机用户' },
@@ -888,6 +1190,32 @@ test('the distill-evidence route answers 200/400/405 and never writes', async t 
   const after = await readFile(fixture.stateFile);
   assert.equal(Buffer.compare(before, after), 0, 'a pure GET must leave the ledger byte-identical');
   assert.equal(gateway.telemetry.query({}).length, edgesBefore, 'a pure GET must not append telemetry');
+});
+
+test('the distill-evidence route never echoes a credential from the trajectory delegations', async t => {
+  const fixture = await routeFixture(t, credentialJournalText(SESSION_ID));
+  const response = await fixture.request(`/workbench/telemetry/sessions/${SESSION_ID}/distill-evidence`);
+  assert.equal(response.status, 200);
+  const raw = await response.text();
+  const body = JSON.parse(raw) as {
+    trajectory?: { redacted: boolean; delegations: Array<{ jobId?: string; title?: string }> };
+    gateEvidence: { trajectoryJoin?: { unmatchedDelegationJobIds: string[] } };
+  };
+
+  assert.ok(body.trajectory, 'the trajectory is present');
+  assert.equal(body.trajectory!.redacted, true);
+  assert.equal(body.trajectory!.delegations.length, 1, 'the delegation ledger is still carried');
+  // CR-M2: the response is rebuilt from the whitelist, so the structured jobId is scrubbed too.
+  assertNoCanaries(body.trajectory!.delegations, 'route trajectory delegations');
+  assert.ok((body.trajectory!.delegations[0]!.jobId ?? '').includes('[REDACTED]'),
+    'the echoed jobId is scrubbed rather than copied verbatim');
+
+  const unmatched = body.gateEvidence.trajectoryJoin?.unmatchedDelegationJobIds ?? [];
+  assert.equal(unmatched.length, 1, 'the token-bearing id is unmatched, and reported');
+  assertNoCanaries(unmatched, 'route unmatched ids');
+
+  // Nothing anywhere in the response (JSON body, markdown rendering, join) carries the plaintext.
+  assertNoCanaries(raw, 'distill-evidence response');
 });
 
 test('an unknown journal is a documented, fail-open trajectory reason (never a 500)', async t => {

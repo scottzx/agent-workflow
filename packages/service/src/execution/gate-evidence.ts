@@ -58,6 +58,11 @@ export const GATE_EVIDENCE_MAX_ORPHANS = 20;
 export const GATE_EVIDENCE_MAX_DISTILL_SIGNALS = 30;
 /** How many unmatched/missing ids one side of the trajectory join reports. */
 export const GATE_EVIDENCE_MAX_JOIN_IDS = 20;
+/**
+ * How long one delegation `jobId` may be before it is reported. It is free text copied out of a tool
+ * result, so it is scrubbed, collapsed to one line and clipped to this length first.
+ */
+const DELEGATION_JOB_ID_MAX_CHARS = 128;
 /** Hard ceiling for {@link formatGateEvidenceMarkdown}; beyond it the text says it was truncated. */
 export const GATE_EVIDENCE_MARKDOWN_MAX_BYTES = 24 * 1024;
 
@@ -95,6 +100,14 @@ export interface GateEvidenceFacts {
   processRequests: ProcessRequest[];
   /** `trajectory.delegations` from `@1agents/session-reader` — the OTHER source of this join. */
   trajectoryDelegations?: DelegationRecord[];
+  /**
+   * CR-S1: how many scoped jobs the CALLER's own scan cap dropped before it reached this function.
+   *
+   * The gateway materializes at most `GATE_EVIDENCE_MAX_SCANNED_JOBS` (120) jobs per read, so without
+   * this the packet would quietly understate the scope. It is added to `truncatedJobs`, which is what
+   * makes `jobs.length + truncatedJobs` the true scoped count instead of the scanned one.
+   */
+  scanTruncatedJobs?: number;
   /** ISO timestamp of the read; defaults to "now" so a pure caller can pin it for replay. */
   collectedAt?: string;
 }
@@ -276,7 +289,11 @@ export interface GateEvidencePacket {
   };
   summary: GateEvidenceSummary;
   jobs: GateEvidenceJob[];
-  /** How many scoped jobs did NOT fit in `jobs` (0 when everything fit). */
+  /**
+   * How many scoped jobs are NOT listed in `jobs`: the ones past {@link GATE_EVIDENCE_MAX_JOBS} PLUS the
+   * rows the caller's scan cap dropped (`facts.scanTruncatedJobs`). `jobs.length + truncatedJobs` is
+   * therefore the real scope, never the already-truncated scan.
+   */
   truncatedJobs: number;
   reviewChains: GateEvidenceReviewChain[];
   ticketEvidence: {
@@ -563,13 +580,16 @@ function projectJob(input: {
   });
   const latest = latestAttemptOf(job);
   const summarySource = latest?.result?.resultSummary ?? job.result?.resultSummary;
+  // One scrub, one clip: the value is computed ONCE instead of being scrubbed twice for the spread.
+  const purpose = scrubOptional(job.purpose, TITLE_MAX_CHARS);
+  const resultSummary = scrubOptional(summarySource, RESULT_SUMMARY_MAX_CHARS);
   return {
     jobId: job.jobId,
     ...(job.traceId ? { traceId: job.traceId } : {}),
     title: scrubClip(job.title, TITLE_MAX_CHARS) || '(untitled)',
     ...(job.roleId ? { roleId: job.roleId } : {}),
     targetId: job.targetId,
-    ...(scrubOptional(job.purpose, TITLE_MAX_CHARS) ? { purpose: scrubOptional(job.purpose, TITLE_MAX_CHARS) } : {}),
+    ...(purpose ? { purpose } : {}),
     status: job.executionStatus,
     branchKind: branchKindOf(job, linkage.reviewerJobIds),
     attemptsCount: job.attempts.length,
@@ -577,9 +597,7 @@ function projectJob(input: {
     gate,
     reviewJobIds: [...reviewJobIds],
     childSessionIds: childSessionIdsOf(job),
-    ...(scrubOptional(summarySource, RESULT_SUMMARY_MAX_CHARS)
-      ? { resultSummary: scrubOptional(summarySource, RESULT_SUMMARY_MAX_CHARS) }
-      : {}),
+    ...(resultSummary ? { resultSummary } : {}),
   };
 }
 
@@ -766,7 +784,12 @@ function projectTrajectoryJoin(input: {
   const ledgerJobIds = new Set(input.jobs.map(job => job.jobId));
   const delegationJobIds = new Set<string>();
   for (const record of input.delegations) {
-    if (typeof record.jobId === 'string' && record.jobId.trim()) delegationJobIds.add(record.jobId);
+    // CR-M2: a delegation `jobId` is FREE TEXT the reader copied out of a tool result — it is neither
+    // validated nor redacted upstream, so `"jobId": "ghp_…"` used to land verbatim in
+    // `gate-evidence.json`, `gate-evidence.md` and this join. Scrub, one-line and clip BEFORE the id is
+    // sorted/deduplicated, so no credential can appear in the frozen packet.
+    const id = scrubClip(record.jobId, DELEGATION_JOB_ID_MAX_CHARS);
+    if (id) delegationJobIds.add(id);
   }
   const unmatched = [...delegationJobIds].filter(id => !ledgerJobIds.has(id)).sort();
   const missing = [...ledgerJobIds].filter(id => !delegationJobIds.has(id)).sort();
@@ -953,7 +976,8 @@ export function buildGateEvidencePacket(facts: GateEvidenceFacts): GateEvidenceP
     },
     summary,
     jobs: emittedJobs,
-    truncatedJobs: Math.max(0, jobViews.length - emittedJobs.length),
+    // CR-S1: unlisted = (scanned − listed) + rows the caller's own scan cap never materialized.
+    truncatedJobs: Math.max(0, jobViews.length - emittedJobs.length) + Math.max(0, Math.trunc(facts.scanTruncatedJobs ?? 0)),
     reviewChains,
     ticketEvidence,
     escalations,
@@ -1037,7 +1061,9 @@ export function formatGateEvidenceMarkdown(packet: GateEvidencePacket): string {
     lines.push(bits.join(' · '));
     if (job.resultSummary) lines.push(`  - 结果：${job.resultSummary}`);
   }
-  if (packet.truncatedJobs > 0) lines.push(`- …还有 ${packet.truncatedJobs} 个任务未列出（已按更新时间保留最新 ${GATE_EVIDENCE_MAX_JOBS} 个）`);
+  if (packet.truncatedJobs > 0) {
+    lines.push(`- …还有 ${packet.truncatedJobs} 个任务未列出（已按更新时间保留最新 ${GATE_EVIDENCE_MAX_JOBS} 个；超出采集扫描上限的也计入此处）`);
+  }
   lines.push('');
 
   lines.push('## 审查链', '');
