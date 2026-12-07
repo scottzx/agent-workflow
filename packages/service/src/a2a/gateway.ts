@@ -192,11 +192,12 @@ const configSchema = z.object({
     intervalMs: z.number().int().min(1000).max(30 * 24 * 60 * 60 * 1000).default(24 * 60 * 60 * 1000),
   }).strict().optional(),
   /**
-   * PR-T5: where the read-only coordinator-session timeline route looks for DSH session journals.
+   * PR-T5/T10: optional override for where the read-only coordinator-session timeline route looks for
+   * session journals.
    *
-   * Omitted, the route uses `join(DSH_HOME ?? join(homedir(), '.dsh'), 'sessions')` — the same tree the
-   * archive scanner reads. An explicit `sessionsDir` (config or a test) wins, so the route can be
-   * exercised against a fixture without ever touching the host's real journals.
+   * When omitted, `@1agents/session-reader` performs its all-host search (DSH hot store, DSH cold
+   * archive, Claude Code, Codex, Antigravity, Grok). An explicit `sessionsDir` (config or a test)
+   * restricts lookup to that single DSH root so tests never touch the host's real journals.
    */
   sessionTimeline: z.object({
     sessionsDir: z.string().min(1).refine(value => path.isAbsolute(value) && !value.includes('\0'), 'sessionsDir must be an absolute path').optional(),
@@ -6404,8 +6405,14 @@ export class RemoteAgentGateway {
         const childSessionId = latest?.backendRunRef?.sessionId ?? sessionLike.sessionId;
         const terminalAt = latest?.timing?.terminalAt;
         const noticeDeliveredAt = latest?.timing?.noticeDeliveredAt;
+        const noticeAckedAt = latest?.timing?.noticeAckedAt;
         const terminal = TERMINAL.has(job.executionStatus);
-        const completedAt = noticeDeliveredAt ?? terminalAt ?? (terminal ? (job.updatedAt ?? undefined) : undefined);
+        // PR-T11: prefer `noticeAckedAt` (when the coordinator actually consumed the completion notice)
+        // over `noticeDeliveredAt` (when the gateway merely enqueued it). If no ack timestamp exists yet,
+        // mark `deferSameTurnReturn` so a queued notice that landed before `forkTurn` ended advances to
+        // `N+1` instead of rendering as a spurious same-turn loop.
+        const completedAt = noticeAckedAt ?? noticeDeliveredAt ?? terminalAt ?? (terminal ? (job.updatedAt ?? undefined) : undefined);
+        const deferSameTurnReturn = !noticeAckedAt && completedAt !== undefined;
         let durationMs: number | undefined;
         if (latest?.timing) {
           const startText = latest.timing.dispatchedAt ?? latest.timing.preparedAt;
@@ -6425,6 +6432,7 @@ export class RemoteAgentGateway {
           ...(childSessionId ? { childSessionId } : {}),
           ...(completedAt ? { completedAt } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(deferSameTurnReturn ? { deferSameTurnReturn: true } : {}),
           branchKind,
         });
       }
