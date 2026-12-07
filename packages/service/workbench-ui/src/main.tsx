@@ -30,6 +30,16 @@ import {
 const filters: AcpTaskFilter[] = ['all', 'pending', 'working', 'failed'];
 const emptyCounts = { all: 0, pending: 0, working: 0, failed: 0 };
 const PAGE_SIZE = 20;
+
+/**
+ * PR-T18: a top-level tab swap replaces the whole pane. On a phone the previous pane's scroll offset
+ * would otherwise carry over, landing the reader in the middle of a list they never scrolled to.
+ * Guarded so the shell stays importable where there is no DOM.
+ */
+function resetScroll() {
+    if (typeof window === 'undefined' || typeof window.scrollTo !== 'function') return;
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+}
 const loadApprovals = () => import('./ApprovalsModule');
 const loadCases = () => import('./CaseModule');
 const loadWorkflows = () => import('./WorkflowsModule');
@@ -113,6 +123,9 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const [refreshKey, setRefreshKey] = useState(0);
     const filterRef = useRef(filter);
     filterRef.current = filter;
+    /** The module currently painted, readable from the hash listener without re-subscribing. */
+    const moduleRef = useRef(module);
+    moduleRef.current = module;
     const list = useChunkedList<AcpTaskSummary>({
         active: module === 'tasks',
         refreshKey,
@@ -131,6 +144,9 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     /** A top-level tab is a hash route: clicking it writes the hash, and the hash is what the tab follows. */
     const openModule = useCallback((next: AcpModule) => {
         landed.current = true;
+        // CR R1 (S3): only a real module change resets the scroll position. Re-tapping the already
+        // active tab must leave the reader where they are, matching `switchTab` in TelemetryModule.
+        if (moduleRef.current !== next) resetScroll();
         setModule(next);
         if (moduleFromHash(location.hash) !== next) location.hash = hashForModule(next);
     }, []);
@@ -139,10 +155,11 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     useEffect(() => {
         const sync = () => {
             const next = moduleFromHash(location.hash);
-            if (next) {
-                landed.current = true;
-                setModule(next);
-            }
+            if (!next) return;
+            landed.current = true;
+            // Back/forward is a navigation too: the arriving pane starts at its own top (PR-T18).
+            if (moduleRef.current !== next) resetScroll();
+            setModule(next);
         };
         window.addEventListener('hashchange', sync);
         return () => window.removeEventListener('hashchange', sync);

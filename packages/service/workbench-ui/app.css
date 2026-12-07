@@ -969,6 +969,28 @@ tbody tr:last-child td { border-bottom: 0; }
 
 .acp-load-sentinel { height: 1px; }
 .acp-backbar { display: none; }
+/* PR-T18: the back bar's right-hand side. It names where the reader is on a phone; on desktop the bar
+   stays hidden, so these rules cost nothing there. */
+.acp-backbar-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.acp-backbar-title strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-main);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.acp-backbar-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 
 .acp-ticket-card,
 .acp-mobile-card {
@@ -1035,7 +1057,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-dag-swatch.is-cached { width: 14px; height: 14px; border: 1px solid var(--accent); border-radius: 4px; background: var(--accent-bg); }
 
 @media (max-width: 768px) {
-  .acp-workbench { padding: 0 12px calc(72px + env(safe-area-inset-bottom)); }
+  /* The 4-cell bottom nav is fixed: the page reserves its height plus the home-indicator inset, so the
+     last card never hides under the bar. */
+  .acp-workbench { padding: 0 12px calc(84px + env(safe-area-inset-bottom)); }
   .acp-workbench-header {
     min-height: 52px;
     margin: 0 -12px 14px;
@@ -1414,7 +1438,10 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-telemetry-dag-section h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text-main); }
 .acp-telemetry-dag-scroll {
   overflow-x: auto;
+  max-width: 100%;
   overscroll-behavior-x: contain;
+  /* The graph scrolls sideways on its own, with momentum, and never drags the page with it (PR-T18). */
+  -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border-color);
   border-radius: var(--radius);
   background: var(--bg-panel);
@@ -1562,7 +1589,7 @@ tbody tr:last-child td { border-bottom: 0; }
 }
 .acp-timeline-job:hover { border-color: var(--accent); color: var(--accent); }
 .acp-timeline-unmatched { display: grid; gap: 4px; margin-top: 4px; padding: 8px 10px;
-  border: 1px dashed var(--border-color); border-radius: var(--radius-sm); }
+  border: 1px dashed var(--border-color); border-radius: var(--radius-small); }
 .acp-timeline-unmatched h5 { margin: 0; font-size: 12px; }
 .acp-timeline-unmatched p { margin: 0; font-size: 11.5px; }
 .acp-timeline-unmatched ul { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
@@ -1910,4 +1937,326 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-bt-gate-pill.is-passed { background: rgba(34, 197, 94, 0.16); }
   .acp-bt-gate-pill.is-pending, .acp-bt-gate-stat.is-pending { color: #fbbf24; }
   .acp-bt-gate-pill.is-pending { background: rgba(245, 158, 11, 0.16); }
+}
+
+/* ------------------------------------------------------------------------------------------------
+   PR-T18: H5 / phone pass (<= 768px, tuned against 375 / 390 / 430 px).
+
+   Everything here is scoped to the phone breakpoint, so the desktop two-column layouts above keep
+   their geometry. The three problems this block solves, in order:
+
+   1. horizontal bleed — a long sessionId / traceId / branch title used to widen the page, because a
+      nowrap `code` inside a flex row has an automatic minimum size larger than the screen;
+   2. cramped touch targets — filter selects, toolbar summaries and branch capsules were 26–28px tall,
+      below the 40px a thumb needs;
+   3. iOS zoom — a form control under 16px makes Safari zoom the whole page on focus.
+
+   Only variables defined in `:root` are used, so light and dark themes both resolve.
+   ------------------------------------------------------------------------------------------------ */
+@media (max-width: 768px) {
+  /* --- 1. zero horizontal overflow ------------------------------------------------------------ */
+  /* `overflow-x: clip` contains a stray wide child without creating a scroll container: `hidden` here
+     would also lock vertical scrolling in some iOS versions, `clip` cannot. */
+  html, body { max-width: 100%; overflow-x: clip; }
+  .acp-workbench, .acp-telemetry-module, .acp-telemetry-layout, .acp-telemetry-list,
+  .acp-telemetry-detail-pane, .acp-telemetry-detail, .acp-telemetry-spectrum, .acp-telemetry-timeline {
+    min-width: 0;
+    max-width: 100%;
+  }
+  /* A grid container's implicit column is `auto`, i.e. max-content: one long id inside would size the
+     whole track to 412px on a 375px screen. Pinning the phone-level grid containers to
+     `minmax(0, 1fr)` is what actually keeps the column inside the viewport — `overflow-x: clip` alone
+     would only hide the bleed. */
+  .acp-telemetry-detail, .acp-telemetry-timeline, .acp-telemetry-layout,
+  .acp-telemetry-session, .acp-telemetry-node {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  /* A flex/grid item's automatic minimum is its content width; `min-width: 0` is what lets long ids
+     wrap or ellipsize instead of pushing the page wider than the viewport. */
+  .acp-telemetry-detail-title-row, .acp-telemetry-detail-sub, .acp-telemetry-detail-sub code,
+  .acp-telemetry-session > header, .acp-telemetry-session-select,
+  .acp-bt-head, .acp-bt-title, .acp-bt-row-body, .acp-bt-turn, .acp-bt-turn-head {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .acp-telemetry-detail-sub code {
+    display: block;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-all;
+  }
+  .acp-telemetry-detail-title { font-size: 16px; line-height: 1.35; }
+  .acp-telemetry-trace-head strong, .acp-telemetry-trace-title { white-space: normal; overflow-wrap: anywhere; }
+
+  /* --- 2. scroll & sticky behaviour ---------------------------------------------------------- */
+  /* The page scrolls vertically as one document on a phone; nothing inside may lock it.
+     The `:not(.is-full-detail)` prefix repeats the desktop selector's specificity on purpose: a bare
+     `.acp-telemetry-spectrum { overflow: visible }` loses to the desktop `overflow: hidden`, and a
+     remaining `overflow-x: hidden` re-computes `overflow-y: visible` to `auto` — which would make the
+     spectrum an inner scroll container and leave the sticky back bar behind on scroll. */
+  .acp-workbench:not(.is-full-detail) .acp-workbench-body,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-layout,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-list,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-spectrum,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-detail,
+  .acp-telemetry-module, .acp-telemetry-detail, .acp-telemetry-spectrum {
+    overflow: visible;
+  }
+  .acp-backbar {
+    align-items: center;
+    gap: 8px;
+    /* `top: 0` is correct because the workbench header is NOT sticky: it scrolls away with the
+       document, and on a phone it is a 52px bar that leaves the viewport entirely. The bar's own
+       `border-bottom` (declared in the base mobile block) is the only hairline — a box-shadow here
+       would draw a second 1px line right under it. */
+    top: 0;
+    padding: 6px 12px;
+    min-height: 44px;
+    touch-action: manipulation;
+  }
+  .acp-backbar .acp-button {
+    /* One line, never two: a wrapped "← 返回会话列表" doubles the bar's height on a 375px screen. */
+    flex: 0 0 auto;
+    white-space: nowrap;
+    min-height: 40px;
+    padding: 8px 14px;
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+  /* The telemetry detail pane has no horizontal padding of its own, so the bar needs no bleed. */
+  .acp-telemetry-detail .acp-backbar { margin: 0 0 8px; }
+  /* The bottom nav is fixed and opaque; content clears it (see `.acp-workbench` padding above). */
+  .acp-module-switch { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+  .acp-sticky-actions { bottom: calc(68px + env(safe-area-inset-bottom)); }
+
+  /* --- 3. filter toolbar & form controls ----------------------------------------------------- */
+  /* A stacked toolbar: each control owns a full-width row, so a long chain name never squeezes the
+     select into a 90px slot. */
+  .acp-bt-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .acp-bt-select-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    font-size: 12px;
+    width: 100%;
+  }
+  .acp-bt-select {
+    width: 100%;
+    max-width: 100%;
+    min-height: 40px;
+    /* 16px is the iOS Safari threshold: anything smaller zooms the page on focus. */
+    font-size: 16px;
+    height: auto;
+    padding: 8px 10px;
+  }
+  .acp-bt-legend-details {
+    margin-left: 0;
+    width: 100%;
+    border-top: 1px solid var(--divider);
+    padding-top: 6px;
+  }
+  .acp-bt-legend-details > summary {
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    font-size: 12px;
+  }
+  .acp-bt-legend { gap: 8px 14px; }
+  .acp-bt-legend li { font-size: 11.5px; }
+  /* Search fields, the segmented view switch and the workspace capsules all get a thumb-sized row. */
+  .acp-workflow-search { padding: 10px 12px; gap: 6px; font-size: 12.5px; }
+  .acp-workflow-search input { min-height: 40px; font-size: 16px; }
+  .acp-workbench-views {
+    width: 100%;
+    padding: 4px;
+    gap: 4px;
+    border-radius: 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .acp-workbench-views button { min-height: 40px; padding: 8px 12px; font-size: 13px; }
+  .acp-telemetry-workspace-filter {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .acp-telemetry-workspace-filter::-webkit-scrollbar { display: none; }
+  .acp-telemetry-workspace-capsule {
+    flex: 0 0 auto;
+    min-height: 40px;
+    padding: 6px 12px;
+    font-size: 13px;
+    touch-action: manipulation;
+  }
+  .acp-telemetry-shape-filter { gap: 6px; }
+  /* The chain row itself is one big button: it keeps `touch-action` for the whole tap area. */
+  .acp-telemetry-trace { touch-action: manipulation; }
+  .acp-telemetry-shape-filter button {
+    min-height: 40px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    touch-action: manipulation;
+  }
+  .acp-telemetry-details > summary,
+  .acp-telemetry-details .acp-telemetry-metrics { min-width: 0; }
+  .acp-telemetry-details > summary {
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
+
+  /* --- 4. session cards --------------------------------------------------------------------- */
+  /* The whole card header is the tap target: the title button stretches over it, the workspace tag
+     stays a tag instead of being pushed into a one-character column. */
+  .acp-telemetry-sessions { gap: 8px; }
+  .acp-telemetry-session { padding: 10px 12px; gap: 6px; min-width: 0; }
+  .acp-telemetry-session > header {
+    align-items: flex-start;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .acp-telemetry-session-select {
+    display: grid;
+    gap: 2px;
+    flex: 1 1 100%;
+    width: 100%;
+    min-height: 40px;
+    padding: 2px 0;
+    touch-action: manipulation;
+  }
+  .acp-telemetry-session-select strong,
+  .acp-telemetry-session > header strong {
+    /* At most two lines of title, then an ellipsis: a long title must not push the workspace tag into
+       a vertical stack of single characters. */
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font-size: 13.5px;
+    line-height: 1.4;
+  }
+  .acp-telemetry-session > header strong small {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+  .acp-telemetry-workspace-tag { max-width: 100%; }
+  .acp-telemetry-ratio { margin-left: 0; }
+  .acp-telemetry-node-facts, .acp-telemetry-metrics {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .acp-telemetry-metrics { padding: 10px; }
+
+  /* --- 5. branch tree rows ------------------------------------------------------------------ */
+  /* The gutter is a fixed pixel column; the body keeps the rest. Tightening the row padding is what
+     buys the reading column its width back on a 375px screen. */
+  .acp-bt-rows { gap: 0; }
+  .acp-bt-row { max-width: 100%; }
+  .acp-bt-row-body { padding-bottom: 6px; }
+  .acp-bt-turn { padding-top: 2px; gap: 2px; }
+  .acp-bt-turn-head { gap: 6px; min-height: 24px; }
+  .acp-bt-turn-facts { gap: 4px 10px; }
+  .acp-bt-turn-collapsed { gap: 6px; min-height: 32px; flex-wrap: wrap; }
+  .acp-bt-expand { min-height: 32px; padding: 4px 6px; }
+  .acp-bt-unfold { min-height: 32px; padding: 4px 10px; font-size: 11.5px; margin-left: 0; }
+  .acp-bt-branch-row, .acp-bt-merge-row, .acp-bt-msg-row {
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  /* Capsules may wrap their own label on a very narrow screen instead of forcing a horizontal scroll.
+     `text-align: left` matters: a `<button>` centres by default, which floats a wrapped title under
+     the branch dot instead of reading as one left-aligned line. */
+  .acp-bt-branch, .acp-bt-merge, .acp-bt-msg {
+    max-width: 100%;
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    line-height: 1.35;
+    flex-wrap: wrap;
+    align-items: center;
+    text-align: left;
+    touch-action: manipulation;
+  }
+  /* The dot keeps its 8px cell; the title takes the rest of the line, so the two stay on one row and
+     only the metadata below wraps. */
+  .acp-bt-branch-title {
+    max-width: 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    flex: 1 1 calc(100% - 18px);
+    min-width: 0;
+  }
+  /* The merge label shares the first line with its dot and arrow, then wraps below on its own. */
+  .acp-bt-merge-title { flex: 1 1 calc(100% - 40px); min-width: 0; overflow-wrap: anywhere; }
+  /* Gate state, turn range, duration and the drill hint each keep their own line when they do not fit. */
+  .acp-bt-gate-pill { flex: 0 1 auto; }
+  .acp-bt-merge-arrow, .acp-bt-msg-arrow { flex: 0 0 auto; }
+  .acp-bt-merge { flex: 1 1 100%; }
+  .acp-bt-msg { flex: 1 1 100%; }
+  .acp-bt-msg-text { min-width: 0; overflow-wrap: anywhere; }
+  .acp-bt-gate-pill, .acp-bt-fail-tag, .acp-bt-branch-kind {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+  }
+  .acp-bt-branch-turn, .acp-bt-branch-dur, .acp-bt-branch-drill { white-space: nowrap; }
+  .acp-bt-crumbs { padding: 6px 8px; gap: 2px; }
+  .acp-bt-crumb { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+  .acp-bt-crumb-btn {
+    min-height: 32px;
+    padding: 4px 6px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+    text-align: left;
+    touch-action: manipulation;
+  }
+  /* The DAG keeps its own horizontal scroll with momentum; it must not stretch the page. */
+  .acp-telemetry-dag-scroll { max-width: 100%; }
+  .acp-telemetry-dag { max-width: none; }
+
+  /* --- 6. task cards in the legacy task list ------------------------------------------------- */
+  .acp-mobile-cards { padding: 8px; gap: 8px; }
+  .acp-mobile-card { padding: 12px; }
+  .acp-mobile-card-head strong {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* 375px and narrower: the tightest gutter still has to leave a readable body column. */
+@media (max-width: 400px) {
+  .acp-telemetry-detail-title { font-size: 15px; }
+  .acp-bt-branch, .acp-bt-merge, .acp-bt-msg { font-size: 11px; padding: 6px 8px; }
+  .acp-bt-turn-facts { gap: 4px 8px; font-size: 10.5px; }
+  .acp-telemetry-workspace-capsule { padding: 6px 10px; font-size: 12.5px; }
+}
+
+/* Narrow-screen tidy-up for the branch capsules: the extra spans get the same wrapping rules as their
+   parent, so a long gate detail or merge title never widens the row. */
+@media (max-width: 768px) {
+  .acp-bt-gate-detail, .acp-bt-merge-title, .acp-bt-merge-turn { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .acp-bt-branch-title { order: 0; }
 }
