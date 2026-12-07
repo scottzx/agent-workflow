@@ -5,7 +5,7 @@
  * mutation call and no local re-derivation of a metric — the only client it touches is
  * `acpTelemetryService`, whose three methods are all GETs.
  */
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { acpTelemetryService } from './api';
 import {
     branchTreeSwimlaneKey,
@@ -54,6 +54,75 @@ import { date, EmptyState, ErrorState, language, Status, text } from './ui';
 
 const SHAPES: AcpTraceShape[] = ['single_hop', 'sequential', 'parallel_fanout', 'rework_loop', 'hybrid_dag'];
 const SHAPE_FILTERS: Array<AcpTraceShape | 'all'> = ['all', ...SHAPES];
+
+/** One session in the reference-frame stack: the id the tree loads, plus the labels its crumb shows. */
+export interface SessionFrame {
+    sessionId: string;
+    title?: string;
+    workspaceLabel?: string;
+}
+
+/**
+ * PR-T18: the phone master/detail switch is ONE state value, not two booleans that can disagree.
+ *
+ * `frames` is the drill-down stack (frames[0] is the trunk) and `listOpen` says which half of the
+ * split is on screen. Keeping them together is what makes the phone flow falsifiable: every action
+ * below has exactly one legal outcome, so "back to the list" can never leave a stale frame behind and
+ * "pick a session" can never leave the list covering the tree.
+ */
+export interface SessionViewState {
+    frames: SessionFrame[];
+    listOpen: boolean;
+}
+
+export type SessionViewAction =
+    | { kind: 'list' }
+    | { kind: 'root'; frame: SessionFrame }
+    | { kind: 'drill'; frame: SessionFrame }
+    | { kind: 'pop'; index: number };
+
+export const initialSessionView: SessionViewState = { frames: [], listOpen: false };
+
+/** The next master/detail state for one navigation. A no-op action returns the SAME object. */
+export function reduceSessionView(state: SessionViewState, action: SessionViewAction): SessionViewState {
+    switch (action.kind) {
+        case 'list':
+            // Going back keeps the frame stack: the tree is still mounted behind the list on desktop,
+            // and re-opening the same session must not reload its timeline.
+            return state.listOpen ? state : { frames: state.frames, listOpen: true };
+        case 'root':
+            return { frames: [action.frame], listOpen: false };
+        case 'drill': {
+            const last = state.frames[state.frames.length - 1];
+            // Drilling into the session already on screen would push a duplicate crumb.
+            if (last && last.sessionId === action.frame.sessionId && !state.listOpen) return state;
+            return { frames: [...state.frames, action.frame], listOpen: false };
+        }
+        case 'pop': {
+            if (!Number.isInteger(action.index) || action.index < 0 || action.index >= state.frames.length) return state;
+            if (action.index === state.frames.length - 1) return state;
+            return { frames: state.frames.slice(0, action.index + 1), listOpen: false };
+        }
+        default:
+            return state;
+    }
+}
+
+/** Whether the action moves the reader to a different screen — the cases that must reset scroll. */
+export function sessionViewResetsScroll(action: SessionViewAction): boolean {
+    // Every action either swaps list↔detail or swaps which session's tree is on screen. A pop to the
+    // frame already on screen is a no-op and keeps the reader where they were.
+    return action.kind !== 'pop';
+}
+
+/**
+ * A phone navigation that replaces the visible pane must start at the top of that pane; otherwise the
+ * reader lands mid-tree on content they never chose. Guarded so the pure module stays importable in node.
+ */
+export function scrollPageToTop(): void {
+    if (typeof window === 'undefined' || typeof window.scrollTo !== 'function') return;
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+}
 
 /** One failed read, as the sentence the panel shows. Never a stack trace. */
 const failureText = (reason: unknown): string => (reason instanceof Error ? reason.message : String(reason));
@@ -856,7 +925,7 @@ function TurnRow({ row, onDrillDown, onFocusSwimlane }: {
                                             : gate.status === 'rejected' ? text('门禁打回', 'Gate ✕')
                                             : gate.status === 'pending' ? text('待门禁', 'Gate …')
                                             : text('无门禁', 'No gate')}
-                                        {gateDetail ? ` · ${gateDetail}` : ''}
+                                        {gateDetail && <span class="acp-bt-gate-detail"> · {gateDetail}</span>}
                                     </span>
                                 )}
                                 <span class="acp-bt-branch-turn acp-nums">
@@ -884,8 +953,8 @@ function TurnRow({ row, onDrillDown, onFocusSwimlane }: {
                                 : onFocusSwimlane(branchTreeSwimlaneKey(merge.job))}>
                             <span class={`acp-bt-branch-dot is-${merge.tone}`} aria-hidden="true" />
                             <span class="acp-bt-merge-arrow" aria-hidden="true">↙</span>
-                            {text('合入：', 'Merge: ')}{clipText(merge.title, 32)}
-                            <span class="acp-nums">（{text('自 T', 'from T')}{merge.forkTurn}）</span>
+                            <span class="acp-bt-merge-title">{text('合入：', 'Merge: ')}{clipText(merge.title, 32)}</span>
+                            <span class="acp-nums acp-bt-merge-turn">（{text('自 T', 'from T')}{merge.forkTurn}）</span>
                         </button>
                     ))}
                 </div>
@@ -964,17 +1033,28 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
 
     /** Push a session onto the reference-frame stack (drill down), or no-op for the same session. */
     const drillDown = (sessionId: string, title?: string) => {
+        let changed = false;
         setFrameStack(current => {
             const copy = current.slice();
             const last = copy[copy.length - 1];
             if (last && last.sessionId === sessionId) return current;
+            changed = true;
             copy.push({ sessionId, title });
             return copy;
         });
+        // PR-T18: a drill-down swaps the whole tree, so the reader starts at the new trunk's top
+        // instead of landing mid-row in a tree they never scrolled to.
+        if (changed) scrollPageToTop();
     };
     /** Pop back up to a given stack index (breadcrumb click). */
     const popToFrame = (index: number) => {
-        setFrameStack(current => (index >= 0 && index < current.length ? current.slice(0, index + 1) : current));
+        let changed = false;
+        setFrameStack(current => {
+            if (index < 0 || index >= current.length || index === current.length - 1) return current;
+            changed = true;
+            return current.slice(0, index + 1);
+        });
+        if (changed) scrollPageToTop();
     };
     const currentFrame = frameStack[frameStack.length - 1]
         ?? { sessionId: defaultTimelineSession, title: undefined };
@@ -992,9 +1072,16 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
     return (
         <section class="acp-telemetry-detail">
             <div class="acp-backbar">
-                <button type="button" class="acp-button" onClick={onBack}>
+                <button type="button" class="acp-button" onClick={() => { scrollPageToTop(); onBack(); }}>
                     {text('← 返回任务链列表', '← Back to task chains')}
                 </button>
+                {/* PR-T18: the bar carries the chain's short title, so a phone reader knows which chain
+                    the sticky bar belongs to without scrolling up to the heading. */}
+                <div class="acp-backbar-title">
+                    <strong title={active ? traceDisplayTitle(active) : traceId}>
+                        {active ? traceShortTitle(active) : shortTraceId(traceId)}
+                    </strong>
+                </div>
             </div>
             {loading && !active && <p class="acp-muted">{text('正在读取任务链…', 'Loading task chain…')}</p>}
             {error && <ErrorState title={text('任务链读取失败', 'Could not load task chain')} message={error} onRetry={() => setReload(value => value + 1)} />}
@@ -1113,8 +1200,15 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
  */
 function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionSpectrum; onOpenTrace: (traceId: string) => void }) {
     const [sessionQuery, setSessionQuery] = useState('');
-    const [frameStack, setFrameStack] = useState<Array<{ sessionId: string; title?: string; workspaceLabel?: string }>>([]);
-    const [mobileListOpen, setMobileListOpen] = useState(false);
+    // PR-T18: one reducer owns the frame stack and the phone master/detail switch (see reduceSessionView).
+    const [view, setView] = useState<SessionViewState>(initialSessionView);
+    const frameStack = view.frames;
+    const mobileListOpen = view.listOpen;
+
+    const dispatch = useCallback((action: SessionViewAction) => {
+        setView(current => reduceSessionView(current, action));
+        if (sessionViewResetsScroll(action)) scrollPageToTop();
+    }, []);
 
     const orderedSessions = useMemo(() => {
         const needle = sessionQuery.trim().toLowerCase();
@@ -1139,7 +1233,10 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
         const root = frameStack[0];
         if (!root || !spectrum.sessions.some(entry => entry.sessionId === root.sessionId)) {
             const first = orderedSessions[0]!;
-            setFrameStack([{ sessionId: first.sessionId, title: first.sessionTitle, workspaceLabel: first.workspaceLabel }]);
+            setView(current => reduceSessionView(current, {
+                kind: 'root',
+                frame: { sessionId: first.sessionId, title: first.sessionTitle, workspaceLabel: first.workspaceLabel },
+            }));
         }
     }, [mobileListOpen, orderedSessions, spectrum.sessions, frameStack]);
 
@@ -1148,18 +1245,13 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
     }
 
     const selectRootSession = (entry: AcpSessionSpectrum['sessions'][number]) => {
-        setMobileListOpen(false);
-        setFrameStack([{ sessionId: entry.sessionId, title: entry.sessionTitle, workspaceLabel: entry.workspaceLabel }]);
+        dispatch({ kind: 'root', frame: { sessionId: entry.sessionId, title: entry.sessionTitle, workspaceLabel: entry.workspaceLabel } });
     };
     const drillDown = (sessionId: string, title?: string) => {
-        setFrameStack(current => {
-            const last = current[current.length - 1];
-            if (last && last.sessionId === sessionId) return current;
-            return [...current, { sessionId, title }];
-        });
+        dispatch({ kind: 'drill', frame: { sessionId, title } });
     };
     const popToFrame = (index: number) => {
-        setFrameStack(current => (index >= 0 && index < current.length ? current.slice(0, index + 1) : current));
+        dispatch({ kind: 'pop', index });
     };
     const rootId = frameStack[0]?.sessionId;
     const currentFrame = frameStack[frameStack.length - 1];
@@ -1208,9 +1300,19 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
                     {currentFrame ? (
                         <section class="acp-telemetry-detail">
                             <div class="acp-backbar">
-                                <button type="button" class="acp-button" onClick={() => setMobileListOpen(true)}>
+                                <button type="button" class="acp-button" onClick={() => dispatch({ kind: 'list' })}>
                                     {text('← 返回会话列表', '← Back to sessions')}
                                 </button>
+                                {/* The right side names where the reader is, so the bar answers "which
+                                    session am I in" without scrolling back to the tree header. */}
+                                <div class="acp-backbar-title">
+                                    <strong title={currentFrame.sessionId}>
+                                        {currentFrame.title?.trim() || shortTraceId(currentFrame.sessionId)}
+                                    </strong>
+                                    {frameStack.length > 1 && (
+                                        <span class="acp-nums">{text(`第 ${frameStack.length} 层`, `Level ${frameStack.length}`)}</span>
+                                    )}
+                                </div>
                             </div>
                             {frameStack.length > 1 && (
                                 <nav class="acp-bt-crumbs" aria-label={text('当前会话层级', 'Session hierarchy')}>
@@ -1266,6 +1368,14 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
     /** PR-T7: the selected workspace capsule; `undefined` = 全部工作空间 (grouped). */
     const [workspace, setWorkspace] = useState<string | undefined>(undefined);
     const [tab, setTab] = useState<'spectrum' | 'topology'>('spectrum');
+    /** The painted sub-view, readable outside a state updater (updaters must stay side-effect free). */
+    const tabRef = useRef(tab);
+    tabRef.current = tab;
+    /** PR-T18: 会话分支 ↔ 任务链列表 swaps the whole pane, so the arriving view starts at its top. */
+    const switchTab = useCallback((next: 'spectrum' | 'topology') => {
+        if (tabRef.current !== next) scrollPageToTop();
+        setTab(next);
+    }, []);
 
     useEffect(() => {
         let disposed = false;
@@ -1307,11 +1417,11 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                 )}
             </p>
             <nav class="acp-workbench-views" aria-label={text('协作视图', 'Collaboration views')}>
-                <button type="button" aria-pressed={tab === 'spectrum'} onClick={() => setTab('spectrum')}>
+                <button type="button" aria-pressed={tab === 'spectrum'} onClick={() => switchTab('spectrum')}>
                     {text('会话分支', 'Sessions')}
                     <span class="acp-nums">{spectrum?.sessions.length ?? 0}</span>
                 </button>
-                <button type="button" aria-pressed={tab === 'topology'} onClick={() => setTab('topology')}>
+                <button type="button" aria-pressed={tab === 'topology'} onClick={() => switchTab('topology')}>
                     {text('任务链列表', 'Task chains')}
                     <span class="acp-nums">{list?.total ?? 0}</span>
                 </button>
@@ -1323,7 +1433,7 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
             {tab === 'spectrum' && !spectrumError && spectrum && (
                 <SessionSpectrumPanel
                     spectrum={spectrum}
-                    onOpenTrace={traceId => { setSelected(traceId); setTab('topology'); }}
+                    onOpenTrace={traceId => { setSelected(traceId); switchTab('topology'); }}
                 />
             )}
             {tab === 'topology' && listError && (
@@ -1393,7 +1503,7 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
                     </div>
                     <div class="acp-telemetry-detail-pane">
                         {selected ? (
-                            <TraceDetail traceId={selected} onBack={() => setSelected(undefined)} onOpenTrace={traceId => setSelected(traceId)} />
+                            <TraceDetail traceId={selected} onBack={() => setSelected(undefined)} onOpenTrace={traceId => { setSelected(traceId); scrollPageToTop(); }} />
                         ) : (
                             <EmptyState
                                 title={text('选择一条任务链', 'Pick a task chain')}

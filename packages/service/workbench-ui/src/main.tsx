@@ -30,6 +30,16 @@ import {
 const filters: AcpTaskFilter[] = ['all', 'pending', 'working', 'failed'];
 const emptyCounts = { all: 0, pending: 0, working: 0, failed: 0 };
 const PAGE_SIZE = 20;
+
+/**
+ * PR-T18: a top-level tab swap replaces the whole pane. On a phone the previous pane's scroll offset
+ * would otherwise carry over, landing the reader in the middle of a list they never scrolled to.
+ * Guarded so the shell stays importable where there is no DOM.
+ */
+function resetScroll() {
+    if (typeof window === 'undefined' || typeof window.scrollTo !== 'function') return;
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+}
 const loadApprovals = () => import('./ApprovalsModule');
 const loadCases = () => import('./CaseModule');
 const loadWorkflows = () => import('./WorkflowsModule');
@@ -113,6 +123,9 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const [refreshKey, setRefreshKey] = useState(0);
     const filterRef = useRef(filter);
     filterRef.current = filter;
+    /** The module currently painted, readable from the hash listener without re-subscribing. */
+    const moduleRef = useRef(module);
+    moduleRef.current = module;
     const list = useChunkedList<AcpTaskSummary>({
         active: module === 'tasks',
         refreshKey,
@@ -132,6 +145,8 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const openModule = useCallback((next: AcpModule) => {
         landed.current = true;
         setModule(next);
+        // A tab click shows a different module, so the new pane starts at its own top (PR-T18).
+        resetScroll();
         if (moduleFromHash(location.hash) !== next) location.hash = hashForModule(next);
     }, []);
 
@@ -139,10 +154,11 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     useEffect(() => {
         const sync = () => {
             const next = moduleFromHash(location.hash);
-            if (next) {
-                landed.current = true;
-                setModule(next);
-            }
+            if (!next) return;
+            landed.current = true;
+            // Back/forward is a navigation too: the arriving pane starts at its own top (PR-T18).
+            if (moduleRef.current !== next) resetScroll();
+            setModule(next);
         };
         window.addEventListener('hashchange', sync);
         return () => window.removeEventListener('hashchange', sync);

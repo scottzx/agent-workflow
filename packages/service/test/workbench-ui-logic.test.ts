@@ -277,3 +277,72 @@ test('workflow failures explain the three real cases instead of echoing a raw st
     assert.doesNotMatch(generic, /409/);
     assert.match(workflowErrorMessage(undefined, 'en'), /failed/);
 });
+
+
+/** The structural shape of the phone master/detail reducer, typed here so the test needs no JSX config. */
+interface SessionFrameT { sessionId: string; title?: string; workspaceLabel?: string }
+type SessionViewActionT =
+    | { kind: 'list' }
+    | { kind: 'root'; frame: SessionFrameT }
+    | { kind: 'drill'; frame: SessionFrameT }
+    | { kind: 'pop'; index: number };
+interface SessionViewStateT { frames: SessionFrameT[]; listOpen: boolean }
+interface SessionViewModuleT {
+    initialSessionView: SessionViewStateT;
+    reduceSessionView(state: SessionViewStateT, action: SessionViewActionT): SessionViewStateT;
+    sessionViewResetsScroll(action: SessionViewActionT): boolean;
+    scrollPageToTop(): void;
+}
+
+// ---------------------------------------------------------------------------------------------
+// PR-T18: the phone master/detail switch. The reducer is the only place the "which half is on
+// screen" decision lives, so it is tested as a state machine rather than through a DOM.
+// ---------------------------------------------------------------------------------------------
+
+test('session view reducer: back to the list, drill down, breadcrumb pop and re-select each land exactly once', async () => {
+    const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
+    const { reduceSessionView, initialSessionView } = await import(spec) as SessionViewModuleT;
+
+    // Opening the module: nothing selected, list visible.
+    assert.deepEqual(initialSessionView, { frames: [], listOpen: false });
+
+    const listed = reduceSessionView(initialSessionView, { kind: 'list' });
+    assert.equal(listed.listOpen, true);
+
+    const rooted = reduceSessionView(listed, { kind: 'root', frame: { sessionId: 'session-a', title: '总管 A' } });
+    assert.deepEqual(rooted, { frames: [{ sessionId: 'session-a', title: '总管 A' }], listOpen: false });
+
+    const drilled = reduceSessionView(rooted, { kind: 'drill', frame: { sessionId: 'session-b', title: '子会话 B' } });
+    assert.deepEqual(drilled.frames.map(frame => frame.sessionId), ['session-a', 'session-b']);
+    assert.equal(drilled.listOpen, false, 'drilling closes the list');
+
+    // A breadcrumb pop trims the stack and stays on the tree.
+    const popped = reduceSessionView(drilled, { kind: 'pop', index: 0 });
+    assert.deepEqual(popped.frames.map(frame => frame.sessionId), ['session-a']);
+
+    // Re-selecting a root from the list REPLACES the stack: a stale drill-down can never survive it.
+    const reselected = reduceSessionView(drilled, { kind: 'root', frame: { sessionId: 'session-c' } });
+    assert.deepEqual(reselected.frames.map(frame => frame.sessionId), ['session-c']);
+
+    // Going back keeps the frames, so re-opening the same session does not reload its timeline.
+    const back = reduceSessionView(drilled, { kind: 'list' });
+    assert.deepEqual(back.frames.map(frame => frame.sessionId), ['session-a', 'session-b']);
+});
+
+test('session view reducer is idempotent where the reader did not move, so no spurious scroll reset fires', async () => {
+    const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
+    const { reduceSessionView, sessionViewResetsScroll } = await import(spec) as SessionViewModuleT;
+
+    const view = { frames: [{ sessionId: 'a' }, { sessionId: 'b' }], listOpen: false };
+    assert.equal(reduceSessionView(view, { kind: 'pop', index: 1 }), view, 'popping the current frame is a no-op');
+    assert.equal(reduceSessionView(view, { kind: 'pop', index: 9 }), view, 'out-of-range pop is a no-op');
+    assert.equal(reduceSessionView(view, { kind: 'pop', index: -1 }), view);
+    assert.equal(reduceSessionView(view, { kind: 'drill', frame: { sessionId: 'b' } }), view, 'drilling the current session is a no-op');
+    assert.equal(reduceSessionView({ ...view, listOpen: true }, { kind: 'list' }).listOpen, true);
+
+    // Only a real screen change resets the scroll position.
+    assert.equal(sessionViewResetsScroll({ kind: 'pop', index: 0 }), false);
+    for (const action of [{ kind: 'list' as const }, { kind: 'root' as const, frame: { sessionId: 'x' } }, { kind: 'drill' as const, frame: { sessionId: 'x' } }]) {
+        assert.equal(sessionViewResetsScroll(action), true);
+    }
+});
