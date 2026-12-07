@@ -81,7 +81,7 @@ test('gateway ledger merges queued cross-session messages and A2A notices into o
   sessions.enqueue({ originSessionId: origin, messageId: 'a2a-notice:notice-1', notice: { form: 'notice', summary: '任务完成' }, text: '[A2A任务通知]\n任务完成 body' });
   sessions.enqueue({
     originSessionId: origin, messageId: 'session-msg:m-1', fromSessionId: 'sender-a',
-    notice: { form: 'notice', summary: '来自 sender-a 的留言' }, text: '[跨会话留言]\nmsg_from_session_id: sender-a\n---\n第一条留言',
+    notice: { form: 'notice', summary: '来自 sender-a 的留言' }, text: '[跨会话留言]\nmsg_id: session-msg:m-1\n无需回复。\n---\n第一条留言',
   });
   sessions.enqueue({ originSessionId: origin, messageId: 'execution-notice:exec-1', notice: { form: 'notice', summary: '交付通知' }, text: '[A2A交付通知]\n交付 body' });
   await sessions.reconcile();
@@ -96,7 +96,8 @@ test('gateway ledger merges queued cross-session messages and A2A notices into o
   assert.match(call.summary, /共 3 条消息/);
   assert.match(call.text, /^\[队列合并 · 共 3 条消息\]/);
   assert.match(call.text, /第 1\/3 条/);
-  assert.match(call.text, /msg_from_session_id: sender-a/);
+  assert.match(call.text, /来自: sender-a/);
+  assert.match(call.text, /msg_id: session-msg:m-1/);
   assert.match(call.text, /第一条留言/);
   assert.match(call.text, /任务完成 body/);
   assert.match(call.text, /交付 body/);
@@ -253,7 +254,7 @@ test('session_message_send queues on the owner FIFO when bound, on its own targe
   assert.equal(ownerReceipt.fromSessionId, 'sender-a');
   const stored = JSON.parse(await readFile(join(root, 'session-delivery.json'), 'utf8'));
   const storedOwner = stored.deliveries.find((delivery: { messageId: string }) => delivery.messageId === owned.messageId);
-  assert.match(storedOwner.text, /^\[跨会话留言\]\nmsg_id: session-msg:[0-9a-f-]{36}\nmsg_thread_id: session-thread:[a-f0-9]{64}\nmsg_from_session_id: sender-a\nmsg_expects_reply: false\n---\nowner bound message$/);
+  assert.match(storedOwner.text, /^\[跨会话留言\]\nmsg_id: session-msg:[0-9a-f-]{36}\n无需回复。\n---\nowner bound message$/);
   assert.deepEqual(storedOwner.notice, { form: 'notice', summary: '来自 sender-a' });
 
   const targeted = await gateway.invoke('session_message_send', {
@@ -264,7 +265,7 @@ test('session_message_send queues on the owner FIFO when bound, on its own targe
   assert.equal(gateway.sessions.getTarget({ targetKey, messageId: targeted.messageId }).fromSessionId, 'sender-b');
   const storedTargeted = (JSON.parse(await readFile(join(root, 'session-delivery.json'), 'utf8')).targetDeliveries as Array<{ targetKey: string; messageId: string; text: string; notice: unknown }>)
     .find(delivery => delivery.targetKey === targetKey && delivery.messageId === targeted.messageId);
-  assert.match(storedTargeted!.text, /msg_from_session_id: sender-b/);
+  assert.match(storedTargeted!.text, /msg_id: session-msg:[0-9a-f-]{36}/);
   assert.deepEqual(storedTargeted!.notice, { form: 'notice', summary: '来自 sender-b 的留言（无需回复）' });
 
   const beforeAmbiguity = totalOwned();

@@ -251,7 +251,7 @@ const closeSchema = z.object({ ...originFields, remote: string, taskId: string.o
 const sessionsSchema = z.object({}).strict();
 const inboxSchema = z.object(originFields).strict();
 const ackSchema = z.object({ ...originFields, noticeId: string }).strict();
-/** Cross-session message: the sender must name itself, and the receiving session sees msg_from_session_id. */
+/** Cross-session message: the sender must name itself; routing metadata stays in the gateway ledger. */
 const sessionDeliveryModeSchema = z.enum(SESSION_DELIVERY_MODES);
 const publicSessionMessageId = z.string().trim().min(1).max(512).refine(value => !/[\u0000-\u001f\u007f]/.test(value), 'message ids must not contain control characters');
 const sessionMessageSendSchema = z.object({
@@ -633,7 +633,7 @@ export const REMOTE_AGENT_METHODS = attachMethodReturns({
   remote_agent_ack: { description: '确认主会话已处理指定通知。noticeId 稳定，重复确认安全。', parameters: z.toJSONSchema(ackSchema) },
   session_bind: { description: '将主会话绑定到配置的 Codex 或 DSH 宿主及其已有会话 ID。同一归属不可静默换目标；在派任务前绑定可自动接收其完成通知。', parameters: z.toJSONSchema(sessionBindSchema) },
   session_send: { description: '向已绑定的主会话可靠投递消息。messageId 是稳定幂等键；立即返回持久投递回执，通过 session_delivery_get 查询。accepted 仅表示宿主已接收入队。', parameters: z.toJSONSchema(sessionSendSchema) },
-  session_message_send: { description: '留言：携带 msg_id、发件人与回复要求；按绑定入队并幂等。', parameters: caseMethodParameters(sessionMessageSendSchema) },
+  session_message_send: { description: '留言：带 msg_id、回复要求；发件人/宿主/threadId 后台保存，回复时解析。', parameters: caseMethodParameters(sessionMessageSendSchema) },
   session_message_reply: { description: '按消息 ID 回复：校验接收方，解析发件人/宿主/threadId；拒绝目标参数，支持 expectsReply。', parameters: caseMethodParameters(sessionMessageReplySchema) },
   session_message_inbox: { description: '查询线程；pendingOnly 仅看需回复且未获回复的消息。', parameters: caseMethodParameters(sessionMessageInboxSchema) },
   session_delivery_get: { description: '查询本主会话的消息投递状态。unknown 必须先核实宿主是否已接收，不能盲目重发。', parameters: z.toJSONSchema(sessionMessageSchema) },
@@ -4388,13 +4388,7 @@ export class RemoteAgentGateway {
     const threadId = `session-thread:${createHash('sha256').update(JSON.stringify([
       fromSessionId, input.fromHost ?? null, toHost, toSessionId, messageId,
     ])).digest('hex')}`;
-    const metadata = formatSessionMessageMetadata({
-      messageId,
-      threadId,
-      fromSessionId,
-      ...(input.fromHost ? { fromHost: input.fromHost } : {}),
-      expectsReply,
-    });
+    const metadata = formatSessionMessageMetadata({ messageId, expectsReply });
     const text = `[跨会话留言]\n${metadata}\n---\n${input.text}`;
     // The wrapper is part of the delivered body; refuse before enqueue when it no longer fits the host limit.
     if (Buffer.byteLength(text, 'utf8') > 256 * 1024) {
@@ -4536,23 +4530,10 @@ export class RemoteAgentGateway {
     const correlation = resolved.parentCorrelation;
     const mode = input.mode ?? 'queue';
     const expectsReply = input.expectsReply ?? false;
-    const metadata = formatSessionMessageMetadata({
-      messageId,
-      threadId: resolved.threadId,
-      fromSessionId,
-      fromHost,
-      replyToMessageId,
-      expectsReply,
-    });
-    const originalContext = [
-      `msg_original_expects_reply: ${resolved.parentExpectsReply}`,
-      `msg_original_created_at: ${resolved.parentCreatedAt}`,
-      ...(resolved.parentSummary ? [`msg_original_summary: ${Array.from(resolved.parentSummary.replace(/\s+/g, ' ').trim()).slice(0, 240).join('')}`] : []),
-      ...(resolved.parentPreview ? [`msg_original_preview: ${resolved.parentPreview}`] : []),
-    ].join('\n');
-    const text = `[跨会话回复]\n${metadata}\n${originalContext}\n---\n${input.text}`;
+    const metadata = formatSessionMessageMetadata({ messageId, expectsReply });
+    const text = `[跨会话回复]\n${metadata}\n---\n${input.text}`;
     if (Buffer.byteLength(text, 'utf8') > 256 * 1024) {
-      throw new Error('Cross-session reply exceeds the 256 KiB host delivery limit after adding reply context');
+      throw new Error('Cross-session reply exceeds the 256 KiB host delivery limit after adding reply metadata');
     }
     const rawSummary = input.summary ?? `回复消息 ${replyToMessageId}`;
     const summary = rawSummary.length <= 240 ? rawSummary : `${rawSummary.slice(0, 239)}…`;
