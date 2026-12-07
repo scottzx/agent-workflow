@@ -119,8 +119,16 @@ async function fixture(t: TestContext, options: { storageBackend?: 'json' | 'sql
   const url = await listen(server);
   host = await createA2AServer({ backend, capacity: testCapacity(root), publicUrl: url, stateDirectory: join(root, 'host'), token: 'synthetic-host-token', defaultAgentPreset: 'standard' });
   const stateDirectory = join(root, 'gateway');
+  // PR-T17: the projection's display enrichment asks `@1agents/session-reader` for the seeded session
+  // ids' `cwd`/title. Left unpinned that is an all-host search over the developer's real DSH/Claude/
+  // Codex stores — seconds per unknown id, and a machine-dependent pass/fail. Pinning the lookup to an
+  // empty temp root keeps the fixture hermetic and leaves the assertion about the page cache (and the
+  // work bound) as the only variable.
+  const sessionsDirectory = join(root, 'sessions');
+  await mkdir(sessionsDirectory, { recursive: true });
   const config: A2AGatewayConfig = { stateDirectory, port: 0, storageBackend: options.storageBackend ?? 'json',
     remotes: { local: { url, token: 'synthetic-host-token' } }, pollIntervalMs: 60_000,
+    sessionTimeline: { sessionsDir: sessionsDirectory },
     sessionHosts: { dsh: { kind: 'dsh', url: sessionUrl, headers: { Authorization: 'Bearer synthetic-session-token' }, timeoutMs: 2000 } } };
   const gateways = new Set<RemoteAgentGateway>();
   t.after(async () => {
@@ -1522,4 +1530,80 @@ test('PR-T7 (M1/M4): gateway folds main repo + two distinct worktrees into one w
   assert.ok(t1 && t2, 'both traces must appear in the list');
   assert.equal(t1!.workspacePath, t2!.workspacePath, 'main repo trace and worktree trace must share one workspacePath');
   assert.equal(t1!.mergedWorktreeCount, 2);
+});
+
+test('PR-T17: telemetryProjectionPage coalesces concurrent /traces + /sessions, caches warm reads, and busts on every mutation', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const internals = gateway as any;
+
+  const first = await gateway.invoke('execution_submit', submitOf('router', { title: 'first job' })) as any;
+  assert.equal(first.error, undefined, first.error);
+
+  let queryCount = 0;
+  const origQuery = internals.telemetry.query.bind(internals.telemetry);
+  internals.telemetry.query = (filter: any) => {
+    queryCount += 1;
+    return origQuery(filter);
+  };
+
+  // 1) Concurrent /traces and /sessions share ONE projection pass via in-flight coalescing.
+  const [traces1, sessions1] = await Promise.all([
+    gateway.workbenchTelemetryTraces({ limit: 20 }),
+    gateway.workbenchTelemetrySessions({ limit: 20 }),
+  ]);
+  assert.equal(traces1.total, 1);
+  assert.equal(sessions1.availableTraces, 1);
+  assert.equal(queryCount, 1, 'concurrent /traces + /sessions must coalesce onto a single telemetry scan');
+
+  // 2) Warm read within TTL hits cache without re-scanning telemetry.
+  const traces2 = await gateway.workbenchTelemetryTraces({ limit: 20 });
+  assert.equal(traces2.total, 1);
+  assert.equal(queryCount, 1, 'warm repeat read must hit telemetryPageCache');
+
+  // 3) A DIFFERENT limit is a different page: it must not reuse the 20-row projection.
+  const narrow = await gateway.workbenchTelemetryTraces({ limit: 5 });
+  assert.equal(narrow.limit, 5);
+  assert.equal(queryCount, 2, 'a different limit must not share the cached page');
+
+  // 4) A cached page is never handed out by reference: mutating a response cannot poison the cache.
+  const traceId = traces2.traces[0]!.traceId;
+  traces2.traces.length = 0;
+  traces2.traces.push({ traceId: 'forged' } as any);
+  const tracesAfterMutation = await gateway.workbenchTelemetryTraces({ limit: 20 });
+  assert.equal(tracesAfterMutation.traces.length, 1, 'the cached page survived a caller mutating its own copy');
+  assert.equal(tracesAfterMutation.traces[0]!.traceId, traceId, 'the real row came back, not the forged one');
+  assert.equal(queryCount, 2, 'and reading it again is still warm');
+
+  // 5) An ATTEMPT update (not just a new job) busts the revision too.
+  const attemptId = gateway.ledger.get('router', traceId).currentAttemptId;
+  gateway.ledger.processEvent(traceId, attemptId, 'attempt.reconciled', { note: 'probe' });
+  await gateway.workbenchTelemetryTraces({ limit: 20 });
+  assert.equal(queryCount, 3, 'an attempt/status update must immediately bust telemetryPageCache');
+
+  // 6) An edge appended STRAIGHT to the store (bypassing recordEdge) busts it as well.
+  internals.telemetry.append(sanitizeTopologyEdge({ edgeId: 'edge-direct-bust', traceId,
+    kind: 'cross_session_msg', confidence: 'explicit', fromSessionId: 'router', toSessionId: 'peer',
+    messageId: 'msg-direct-bust', recordedAt: new Date().toISOString() }));
+  await gateway.workbenchTelemetryTraces({ limit: 20 });
+  assert.equal(queryCount, 4, 'a direct telemetry.append must bust telemetryPageCache, not go unnoticed');
+
+  // 7) A DUPLICATE edge id writes nothing, so it must not move the revision either.
+  internals.telemetry.append(sanitizeTopologyEdge({ edgeId: 'edge-direct-bust', traceId,
+    kind: 'cross_session_msg', confidence: 'explicit', fromSessionId: 'router', toSessionId: 'peer',
+    messageId: 'msg-direct-bust', recordedAt: new Date().toISOString() }));
+  await gateway.workbenchTelemetryTraces({ limit: 20 });
+  assert.equal(queryCount, 4, 'a rejected duplicate append must not invalidate the page');
+
+  // 8) Submitting a new job immediately busts the revision-keyed cache (zero stale data).
+  const second = await gateway.invoke('execution_submit', submitOf('router', { title: 'second job' })) as any;
+  assert.equal(second.error, undefined, second.error);
+  const traces3 = await gateway.workbenchTelemetryTraces({ limit: 20 });
+  assert.equal(traces3.total, 2, 'new job must immediately bust telemetryPageCache');
+  assert.equal(queryCount, 5);
+
+  // 9) The cache is BOUNDED: many distinct limits cannot grow it past its cap.
+  for (const limit of [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12]) await gateway.workbenchTelemetryTraces({ limit });
+  assert.ok(internals.telemetryPageCache.size <= 8,
+    `telemetryPageCache must stay bounded (got ${internals.telemetryPageCache.size})`);
 });
