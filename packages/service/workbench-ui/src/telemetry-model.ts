@@ -81,9 +81,9 @@ export function routerSplit(profile: { routerRatio: number }): { routerRatio: nu
 export function routerRatioLabel(ratio: number, language = 'zh-CN'): string {
     const text = (zh: string, en: string) => (language === 'zh-CN' ? zh : en);
     const value = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
-    if (value === 0) return text('不路由（自己干）', 'No routing (does its own work)');
-    if (value === 1) return text('纯路由协调', 'Pure routing coordinator');
-    return text('自干与路由混合', 'Mixes own work and routing');
+    if (value === 0) return text('全亲自执行', 'All own work');
+    if (value === 1) return text('纯派发协调', 'Pure coordinator');
+    return text('执行与派发混合', 'Mixes own work and delegation');
 }
 
 /** Shape labels: what the topology actually looked like, in the operator's words. */
@@ -1208,7 +1208,7 @@ export function timelineView(
     }));
     const summary: TimelineSummaryRow[] = [
         { key: 'turns', label: text('总轮次', 'Turns'), value: String(timeline.summary.totalTurns) },
-        { key: 'localOnly', label: text('未锚定派发轮次', 'Unanchored-dispatch turns'), value: String(timeline.summary.localOnlyTurns) },
+        { key: 'localOnly', label: text('未匹配派发轮次', 'Unmatched-dispatch turns'), value: String(timeline.summary.localOnlyTurns) },
         { key: 'a2a', label: text('A2A 派发轮次', 'A2A turns'), value: String(timeline.summary.a2aTurns) },
         { key: 'duration', label: text('总耗时', 'Total duration'), value: formatMs(timeline.summary.totalDurationMs, language) },
         { key: 'tokens', label: text('总 Token', 'Total tokens'), value: formatTokens(timeline.summary.totalTokens) },
