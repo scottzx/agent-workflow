@@ -1030,6 +1030,8 @@ test('PR-T8: timelineView formats todo created/updated/closed breakdown for turn
 
 interface SimpleTurn {
     jobId?: string;
+    traceId?: string;
+    title?: string;
     childSessionId?: string;
     returnTurn?: number;
     branchKind?: 'dispatch' | 'review' | 'rework';
@@ -1047,13 +1049,16 @@ function treeTimeline(turns: Record<number, { dispatched?: SimpleTurn[]; returne
     const rows = Object.keys(turns).sort((a, b) => Number(a) - Number(b)).map(turnNo => {
         const spec = turns[Number(turnNo)]!;
         const jobs = (spec.dispatched ?? []).map(s => {
-            const base = typeof s === 'string' ? { jobId: s, title: s } : { jobId: s.jobId!, title: s.jobId!, ...(s.childSessionId ? { childSessionId: s.childSessionId } : {}), ...(s.failureReason ? { failureReason: s.failureReason } : {}), ...(s.gate ? { gate: s.gate } : {}) };
-            return { ...base, traceId: base.jobId, executionStatus: typeof s === 'string' ? 'completed' : (s.executionStatus ?? 'completed'), branchKind: (typeof s === 'string' ? 'dispatch' : s.branchKind ?? 'dispatch') };
+            const base = typeof s === 'string'
+                ? { jobId: s, title: s }
+                : { jobId: s.jobId!, title: s.title ?? s.jobId!, ...(s.childSessionId ? { childSessionId: s.childSessionId } : {}), ...(s.failureReason ? { failureReason: s.failureReason } : {}), ...(s.gate ? { gate: s.gate } : {}) };
+            return { ...base, traceId: typeof s === 'string' ? base.jobId : (s.traceId ?? base.jobId), executionStatus: typeof s === 'string' ? 'completed' : (s.executionStatus ?? 'completed'), branchKind: (typeof s === 'string' ? 'dispatch' : s.branchKind ?? 'dispatch') };
         });
         const returned = (spec.returned ?? []).map(s => {
             const jobId = typeof s === 'string' ? s : s.jobId!;
             return {
-                jobId, title: jobId, traceId: jobId,
+                jobId, title: typeof s === 'string' ? jobId : (s.title ?? jobId),
+                traceId: typeof s === 'string' ? jobId : (s.traceId ?? jobId),
                 executionStatus: typeof s === 'string' ? 'completed' : (s.executionStatus ?? 'completed'),
                 ...(typeof s === 'string' ? {} : s.childSessionId ? { childSessionId: s.childSessionId } : {}),
                 ...(typeof s === 'string' ? {} : s.failureReason ? { failureReason: s.failureReason } : {}),
@@ -1263,4 +1268,33 @@ test('PR-T13: failed/canceled jobs become orphan terminations (no merge to trunk
     assert.equal(layout.maxLane, 1, 'terminated orphan branch releases its lane for ok-2 to reuse');
     assert.equal(rowOf(5).merges.length, 1, 'successful ok-2 still merges normally into trunk');
     assert.deepEqual(layout.gateSummary, { total: 2, gated: 1, passed: 1, rejected: 0, pending: 0, ungated: 1 });
+});
+
+test('PR-T14: buildBranchTreeLayout extracts trace swimlanes and focusedTraceId isolates one swimlane while collapsing unrelated turns', () => {
+    const timeline = treeTimeline({
+        1: { dispatched: [{ jobId: 'a1', traceId: 'trace-A', title: 'Task A', executionStatus: 'completed', gate: { status: 'passed', kinds: ['review'] } }] },
+        2: { returned: [{ jobId: 'a1', traceId: 'trace-A', executionStatus: 'completed' }] },
+        3: { dispatched: [{ jobId: 'b1', traceId: 'trace-B', title: 'Task B', executionStatus: 'failed', failureReason: 'timeout', gate: { status: 'none', kinds: [] } }] },
+        4: { returned: [{ jobId: 'b1', traceId: 'trace-B', executionStatus: 'failed' }] },
+        5: { dispatched: [{ jobId: 'b2', traceId: 'trace-B', title: 'Task B rework', executionStatus: 'completed', gate: { status: 'passed', kinds: ['review'] } }] },
+        6: { returned: [{ jobId: 'b2', traceId: 'trace-B', executionStatus: 'completed' }] },
+    });
+    const full = buildBranchTreeLayout(timeline);
+    assert.equal(full.swimlanes?.length, 2, 'full session lists both trace swimlanes');
+    assert.equal(full.swimlanes![0]!.traceId, 'trace-A');
+    assert.equal(full.swimlanes![0]!.jobCount, 1);
+    assert.equal(full.swimlanes![1]!.traceId, 'trace-B');
+    assert.equal(full.swimlanes![1]!.jobCount, 2);
+    assert.equal(full.swimlanes![1]!.hasOrphan, true);
+
+    const focused = buildBranchTreeLayout(timeline, { focusedTraceId: 'trace-B' });
+    assert.equal(focused.focusedTraceId, 'trace-B');
+    assert.equal(focused.swimlanes?.length, 2, 'swimlane switcher still exposes all swimlanes while one is focused');
+    // Turns 1-2 only had trace-A, so under trace-B focus they collapse into one local run!
+    assert.equal(focused.rows[0]!.kind, 'collapsed', 'unrelated turns 1-2 collapse cleanly under swimlane focus');
+    assert.equal(focused.rows[0]!.fromTurn, 1);
+    assert.equal(focused.rows[0]!.toTurn, 2);
+    const allForkIds = focused.rows.flatMap(r => r.forks.map(f => f.jobId));
+    assert.deepEqual(allForkIds, ['b1', 'b2'], 'only trace-B branches appear when focused on trace-B');
+    assert.deepEqual(focused.gateSummary, { total: 2, gated: 1, passed: 1, rejected: 0, pending: 0, ungated: 1 });
 });

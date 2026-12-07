@@ -8,6 +8,7 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { acpTelemetryService } from './api';
 import {
+    branchTreeSwimlaneKey,
     buildBranchTreeLayout,
     buildTraceDagLayout,
     clipText,
@@ -638,11 +639,12 @@ function BranchTreeRowGutter({ row, isFirst, isLast, gutterWidth }: {
     );
 }
 
-/** The vertical Git-branch tree for ONE reference-frame session (PR-T9). */
-function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDown, onOpenTrace }: {
+/** The vertical Git-branch tree for ONE reference-frame session (PR-T9 / PR-T14 swimlanes). */
+function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, defaultFocusedTraceId, onDrillDown, onOpenTrace }: {
     sessionId: string | undefined;
     sessionTitle?: string;
     workspaceLabel?: string;
+    defaultFocusedTraceId?: string;
     onDrillDown: (sessionId: string, title?: string) => void;
     onOpenTrace: (traceId: string) => void;
 }) {
@@ -651,7 +653,15 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
     const [error, setError] = useState('');
     const [reload, setReload] = useState(0);
     const [expandedRuns, setExpandedRuns] = useState<ReadonlySet<string>>(new Set());
-    const layout = useMemo(() => buildBranchTreeLayout(timeline ?? undefined, { expandedRuns }), [timeline, expandedRuns]);
+    const [focusedTraceId, setFocusedTraceId] = useState<string | undefined>(defaultFocusedTraceId);
+    const layout = useMemo(
+        () => buildBranchTreeLayout(timeline ?? undefined, { expandedRuns, ...(focusedTraceId ? { focusedTraceId } : {}) }),
+        [timeline, expandedRuns, focusedTraceId],
+    );
+
+    useEffect(() => {
+        setFocusedTraceId(defaultFocusedTraceId);
+    }, [defaultFocusedTraceId, sessionId]);
 
     useEffect(() => {
         if (!sessionId) { setTimeline(null); setError(''); setExpandedRuns(new Set()); return; }
@@ -683,6 +693,10 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
             else next.add(runKey);
             return next;
         });
+    };
+
+    const toggleFocusSwimlane = (traceId: string) => {
+        setFocusedTraceId(current => (current === traceId ? undefined : traceId));
     };
 
     if (!sessionId) {
@@ -723,6 +737,29 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
                 <li><span class="acp-bt-swatch-x" aria-hidden="true">×</span>{text('失败/孤儿分支（不合入）', 'Failed / orphan (unmerged)')}</li>
                 <li><span class="acp-bt-swatch is-message" />{text('跨会话消息', 'Cross-session message')}</li>
             </ul>
+            {layout.swimlanes && layout.swimlanes.length > 0 && (
+                <nav class="acp-bt-swimlanes" aria-label={text('因果泳道', 'Causal swimlanes')}>
+                    <span class="acp-bt-swimlanes-label">{text('因果泳道：', 'Swimlanes:')}</span>
+                    <button type="button" class="acp-bt-swimlane-pill"
+                        aria-pressed={!focusedTraceId}
+                        onClick={() => setFocusedTraceId(undefined)}>
+                        {text('全部泳道', 'All swimlanes')}
+                        <span class="acp-bt-swimlane-count acp-nums">{layout.swimlanes.length}</span>
+                    </button>
+                    {layout.swimlanes.map(lane => (
+                        <button key={lane.traceId} type="button"
+                            class={`acp-bt-swimlane-pill is-${lane.tone}`}
+                            aria-pressed={focusedTraceId === lane.traceId}
+                            title={`${lane.title}\ntraceId: ${lane.traceId} (T${lane.firstTurn}–T${lane.lastTurn})`}
+                            onClick={() => toggleFocusSwimlane(lane.traceId)}>
+                            <span class={`acp-bt-branch-dot is-${lane.tone}`} aria-hidden="true" />
+                            <span>{clipText(lane.title, 26)}</span>
+                            <span class="acp-bt-swimlane-count acp-nums">{lane.jobCount}</span>
+                            <span class="acp-bt-swimlane-turns acp-nums">T{lane.firstTurn}{lane.lastTurn > lane.firstTurn ? `–T${lane.lastTurn}` : ''}</span>
+                        </button>
+                    ))}
+                </nav>
+            )}
             {layout.gateSummary && (
                 <div class="acp-bt-gate-bar acp-nums">
                     <span>{text('门禁覆盖：', 'Gate coverage: ')}<strong>{layout.gateSummary.gated} / {layout.gateSummary.total}</strong></span>
@@ -747,7 +784,7 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
                 <p class="acp-muted">{text('这条会话还没有可展示的轮次。', 'This session has no turn to show yet.')}</p>
             )}
             {!error && !loading && timeline?.available && layout.rows.length > 0 && (
-                <SessionBranchTreeRows layout={layout} onDrillDown={onDrillDown} onOpenTrace={onOpenTrace} onToggleExpand={toggleExpand} />
+                <SessionBranchTreeRows layout={layout} onDrillDown={onDrillDown} onFocusSwimlane={toggleFocusSwimlane} onToggleExpand={toggleExpand} />
             )}
             {!error && !loading && timeline?.available && unmatched.length > 0 && (
                 <div class="acp-timeline-unmatched">
@@ -783,10 +820,10 @@ function TodoBreakdown({ created, updated, closed }: { created?: number; updated
  * The tree rows. Each `<li>` is a 2-column CSS grid — `[gutter | body]` — so the per-row SVG is exactly
  * the row's height and the trunk/rails can never drift out of alignment with the business content.
  */
-function SessionBranchTreeRows({ layout, onDrillDown, onOpenTrace, onToggleExpand }: {
+function SessionBranchTreeRows({ layout, onDrillDown, onFocusSwimlane, onToggleExpand }: {
     layout: ReturnType<typeof buildBranchTreeLayout>;
     onDrillDown: (sessionId: string, title?: string) => void;
-    onOpenTrace: (traceId: string) => void;
+    onFocusSwimlane: (traceId: string) => void;
     onToggleExpand: (runKey: string) => void;
 }) {
     const gutterWidth = BRANCH_TREE_GUTTER_PAD * 2 + layout.maxLane * BRANCH_TREE_LANE_GAP;
@@ -802,7 +839,7 @@ function SessionBranchTreeRows({ layout, onDrillDown, onOpenTrace, onToggleExpan
                     <div class="acp-bt-row-body">
                         {row.kind === 'collapsed'
                             ? <CollapsedRowRow row={row} onToggleExpand={onToggleExpand} />
-                            : <TurnRow row={row} onDrillDown={onDrillDown} onOpenTrace={onOpenTrace} />}
+                            : <TurnRow row={row} onDrillDown={onDrillDown} onFocusSwimlane={onFocusSwimlane} />}
                     </div>
                 </li>
             ))}
@@ -838,10 +875,10 @@ function CollapsedRowRow({ row, onToggleExpand }: {
 }
 
 /** A single-turn row: facts + branch capsules / merge badges / cross-session messages. */
-function TurnRow({ row, onDrillDown, onOpenTrace }: {
+function TurnRow({ row, onDrillDown, onFocusSwimlane }: {
     row: BranchTreeRow & { kind: 'turn' };
     onDrillDown: (sessionId: string, title?: string) => void;
-    onOpenTrace: (traceId: string) => void;
+    onFocusSwimlane: (traceId: string) => void;
 }) {
     const turn = row.turns[0]!;
     return (
@@ -887,7 +924,9 @@ function TurnRow({ row, onDrillDown, onOpenTrace }: {
                             <button key={fork.branchKey} type="button"
                                 class={`acp-bt-branch is-${fork.tone}${fork.orphan ? ' is-orphan' : ''}`}
                                 title={fork.title}
-                                onClick={() => fork.childSessionId ? onDrillDown(fork.childSessionId, fork.title) : onOpenTrace(fork.job.traceId)}>
+                                onClick={() => fork.childSessionId
+                                    ? onDrillDown(fork.childSessionId, fork.title)
+                                    : onFocusSwimlane(branchTreeSwimlaneKey(fork.job))}>
                                 <span class={`acp-bt-branch-dot is-${fork.tone}`} aria-hidden="true" />
                                 <span class="acp-bt-branch-title">{clipText(fork.title, 44)}</span>
                                 {fork.orphan && statusLabel && (
@@ -929,7 +968,9 @@ function TurnRow({ row, onDrillDown, onOpenTrace }: {
                         <button key={merge.branchKey} type="button"
                             class={`acp-bt-merge is-${merge.tone}`}
                             title={merge.title}
-                            onClick={() => merge.childSessionId ? onDrillDown(merge.childSessionId, merge.title) : onOpenTrace(merge.job.traceId)}>
+                            onClick={() => merge.childSessionId
+                                ? onDrillDown(merge.childSessionId, merge.title)
+                                : onFocusSwimlane(branchTreeSwimlaneKey(merge.job))}>
                             <span class={`acp-bt-branch-dot is-${merge.tone}`} aria-hidden="true" />
                             <span class="acp-bt-merge-arrow" aria-hidden="true">↙</span>
                             {text('合入：', 'Merge: ')}{clipText(merge.title, 32)}
@@ -1076,6 +1117,7 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                     <SessionBranchTree
                         sessionId={currentFrame.sessionId}
                         sessionTitle={frameTitleOf(currentFrame.sessionId)}
+                        defaultFocusedTraceId={frameStack.length <= 1 ? active.traceId : undefined}
                         onDrillDown={drillDown}
                         onOpenTrace={onOpenTrace}
                     />
@@ -1211,11 +1253,15 @@ function SessionSpectrumPanel({ spectrum }: { spectrum: AcpSessionSpectrum }) {
                     );
                 })}
             </ul>
-            <SessionTimelinePanel
-                sessionId={timelineSession}
-                sessionTitle={spectrum.sessions.find(entry => entry.sessionId === timelineSession)?.sessionTitle}
-                onOpenTrace={() => {}}
-            />
+            {timelineSession && (
+                <SessionBranchTree
+                    sessionId={timelineSession}
+                    sessionTitle={spectrum.sessions.find(entry => entry.sessionId === timelineSession)?.sessionTitle}
+                    workspaceLabel={spectrum.sessions.find(entry => entry.sessionId === timelineSession)?.workspaceLabel}
+                    onDrillDown={(childId) => setTimelineSession(childId)}
+                    onOpenTrace={() => {}}
+                />
+            )}
         </section>
     );
 }
