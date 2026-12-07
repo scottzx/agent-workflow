@@ -90,12 +90,21 @@ export function reduceSessionView(state: SessionViewState, action: SessionViewAc
             // Going back keeps the frame stack: the tree is still mounted behind the list on desktop,
             // and re-opening the same session must not reload its timeline.
             return state.listOpen ? state : { frames: state.frames, listOpen: true };
-        case 'root':
+        case 'root': {
+            const only = state.frames.length === 1 ? state.frames[0] : undefined;
+            // Re-picking the session already shown as the trunk is a no-op, so it must not reset
+            // the reader's scroll position either (CR R1 S1).
+            if (!state.listOpen && only && only.sessionId === action.frame.sessionId) return state;
             return { frames: [action.frame], listOpen: false };
+        }
         case 'drill': {
             const last = state.frames[state.frames.length - 1];
+            const sameAsTrunk = last !== undefined && last.sessionId === action.frame.sessionId;
             // Drilling into the session already on screen would push a duplicate crumb.
-            if (last && last.sessionId === action.frame.sessionId && !state.listOpen) return state;
+            if (sameAsTrunk && !state.listOpen) return state;
+            // With the list covering the tree, the same drill is still a real navigation: it closes
+            // the list, but it must not duplicate the crumb it already sits on.
+            if (sameAsTrunk) return { frames: state.frames, listOpen: false };
             return { frames: [...state.frames, action.frame], listOpen: false };
         }
         case 'pop': {
@@ -108,11 +117,18 @@ export function reduceSessionView(state: SessionViewState, action: SessionViewAc
     }
 }
 
-/** Whether the action moves the reader to a different screen — the cases that must reset scroll. */
-export function sessionViewResetsScroll(action: SessionViewAction): boolean {
-    // Every action either swaps list↔detail or swaps which session's tree is on screen. A pop to the
-    // frame already on screen is a no-op and keeps the reader where they were.
-    return action.kind !== 'pop';
+/**
+ * Whether this action actually moves the reader to a different screen — the cases that reset scroll.
+ *
+ * CR R1 (M1): this MUST be derived from the reducer, never from `action.kind`. A breadcrumb `pop`
+ * back to an ancestor session really does swap the tree on screen and must start at the top, while a
+ * `pop` onto the current frame, a repeated `drill` into the same session, a repeated `root` and a
+ * `list` while already listing are no-ops that must NOT yank the reader upward. `reduceSessionView`
+ * already encodes exactly that distinction by returning the same object for a no-op, so identity is
+ * the single source of truth here.
+ */
+export function sessionViewResetsScroll(state: SessionViewState, action: SessionViewAction): boolean {
+    return reduceSessionView(state, action) !== state;
 }
 
 /**
@@ -1031,30 +1047,37 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [active, defaultTimelineSession]);
 
-    /** Push a session onto the reference-frame stack (drill down), or no-op for the same session. */
+    /** The painted stack, readable from a handler without re-subscribing it. */
+    const frameStackRef = useRef(frameStack);
+    frameStackRef.current = frameStack;
+
+    /**
+     * Push a session onto the reference-frame stack (drill down), or no-op for the same session.
+     *
+     * CR R1 (S2): the next stack is computed here, in the handler, from the painted value — never
+     * inside a `setFrameStack` updater. A React/Preact updater may be invoked more than once or be
+     * discarded, so mutating an outer `changed` flag from inside one makes the scroll reset depend on
+     * render timing.
+     */
     const drillDown = (sessionId: string, title?: string) => {
-        let changed = false;
-        setFrameStack(current => {
-            const copy = current.slice();
-            const last = copy[copy.length - 1];
-            if (last && last.sessionId === sessionId) return current;
-            changed = true;
-            copy.push({ sessionId, title });
-            return copy;
-        });
+        const current = frameStackRef.current;
+        const last = current[current.length - 1];
+        if (last && last.sessionId === sessionId) return;
+        const next = [...current, { sessionId, title }];
+        frameStackRef.current = next;
+        setFrameStack(next);
         // PR-T18: a drill-down swaps the whole tree, so the reader starts at the new trunk's top
         // instead of landing mid-row in a tree they never scrolled to.
-        if (changed) scrollPageToTop();
+        scrollPageToTop();
     };
     /** Pop back up to a given stack index (breadcrumb click). */
     const popToFrame = (index: number) => {
-        let changed = false;
-        setFrameStack(current => {
-            if (index < 0 || index >= current.length || index === current.length - 1) return current;
-            changed = true;
-            return current.slice(0, index + 1);
-        });
-        if (changed) scrollPageToTop();
+        const current = frameStackRef.current;
+        if (index < 0 || index >= current.length || index === current.length - 1) return;
+        const next = current.slice(0, index + 1);
+        frameStackRef.current = next;
+        setFrameStack(next);
+        scrollPageToTop();
     };
     const currentFrame = frameStack[frameStack.length - 1]
         ?? { sessionId: defaultTimelineSession, title: undefined };
@@ -1205,9 +1228,22 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
     const frameStack = view.frames;
     const mobileListOpen = view.listOpen;
 
+    /** The painted view, readable from a handler without re-subscribing the callback. */
+    const viewRef = useRef(view);
+    viewRef.current = view;
+
+    /**
+     * CR R1 (M1/S1): compute the next state synchronously from the painted one, so the scroll reset
+     * is decided by a real screen change rather than by the action's name, and never inside a state
+     * updater (an updater may run twice or be discarded).
+     */
     const dispatch = useCallback((action: SessionViewAction) => {
-        setView(current => reduceSessionView(current, action));
-        if (sessionViewResetsScroll(action)) scrollPageToTop();
+        const current = viewRef.current;
+        const next = reduceSessionView(current, action);
+        if (next === current) return;
+        viewRef.current = next;
+        setView(next);
+        if (sessionViewResetsScroll(current, action)) scrollPageToTop();
     }, []);
 
     const orderedSessions = useMemo(() => {
@@ -1233,12 +1269,17 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
         const root = frameStack[0];
         if (!root || !spectrum.sessions.some(entry => entry.sessionId === root.sessionId)) {
             const first = orderedSessions[0]!;
-            setView(current => reduceSessionView(current, {
+            // Auto-selection is not a reader navigation: it never resets the scroll position.
+            const next = reduceSessionView(view, {
                 kind: 'root',
                 frame: { sessionId: first.sessionId, title: first.sessionTitle, workspaceLabel: first.workspaceLabel },
-            }));
+            });
+            if (next !== view) {
+                viewRef.current = next;
+                setView(next);
+            }
         }
-    }, [mobileListOpen, orderedSessions, spectrum.sessions, frameStack]);
+    }, [mobileListOpen, orderedSessions, spectrum.sessions, frameStack, view]);
 
     if (spectrum.sessions.length === 0) {
         return <EmptyState title={text('近期没有会话协作记录', 'No session activity yet')} description={text('派发任务后，这里会按会话展示分支树与门禁覆盖情况。', 'Once tasks are dispatched, this view shows each session branch tree and gate coverage.')} />;

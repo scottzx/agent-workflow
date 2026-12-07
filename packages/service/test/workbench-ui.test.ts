@@ -258,35 +258,33 @@ interface SessionViewStateT { frames: SessionFrameT[]; listOpen: boolean }
 interface SessionViewModuleT {
     initialSessionView: SessionViewStateT;
     reduceSessionView(state: SessionViewStateT, action: SessionViewActionT): SessionViewStateT;
-    sessionViewResetsScroll(action: SessionViewActionT): boolean;
+    sessionViewResetsScroll(state: SessionViewStateT, action: SessionViewActionT): boolean;
     scrollPageToTop(): void;
 }
 
 test('mobile master/detail state is one reducer: list, root, drill and pop each have one outcome', async () => {
   // Imported by URL because the module is `.tsx` and only a runtime import lets node pick the tsx loader.
   const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
-  const { reduceSessionView, sessionViewResetsScroll, initialSessionView, scrollPageToTop } = await import(spec) as SessionViewModuleT;
+  const { reduceSessionView, initialSessionView, scrollPageToTop } = await import(spec) as SessionViewModuleT;
 
   const empty = reduceSessionView(initialSessionView, { kind: 'list' });
   assert.deepEqual(empty, { frames: [], listOpen: true }, 'back from an empty stack still shows the list');
 
   const root = reduceSessionView(empty, { kind: 'root', frame: { sessionId: 's-root', title: '总管' } });
   assert.deepEqual(root, { frames: [{ sessionId: 's-root', title: '总管' }], listOpen: false });
-  assert.equal(sessionViewResetsScroll({ kind: 'root', frame: { sessionId: 's-root' } }), true, 'entering a session resets scroll');
 
   const drilled = reduceSessionView(root, { kind: 'drill', frame: { sessionId: 's-child' } });
   assert.deepEqual(drilled.frames.map(frame => frame.sessionId), ['s-root', 's-child']);
   assert.equal(drilled.listOpen, false);
 
   // Drilling into the session already on screen is a no-op object, not a duplicate crumb.
-  const again = reduceSessionView(drilled, { kind: 'drill', frame: { sessionId: 's-child' } });
-  assert.equal(again, drilled, 'a same-session drill must not push a duplicate frame');
+  assert.equal(reduceSessionView(drilled, { kind: 'drill', frame: { sessionId: 's-child' } }), drilled,
+    'a same-session drill must not push a duplicate frame');
 
   // Back to the list keeps the stack (the tree is still mounted behind it) and only flips the switch.
   const back = reduceSessionView(drilled, { kind: 'list' });
   assert.equal(back.listOpen, true);
   assert.deepEqual(back.frames.map(frame => frame.sessionId), ['s-root', 's-child']);
-  assert.equal(sessionViewResetsScroll({ kind: 'list' }), true, 'showing the list resets scroll');
 
   // A breadcrumb pops to its own level; popping the current level or an out-of-range index is a no-op.
   const popped = reduceSessionView(drilled, { kind: 'pop', index: 0 });
@@ -295,7 +293,6 @@ test('mobile master/detail state is one reducer: list, root, drill and pop each 
   assert.equal(reduceSessionView(drilled, { kind: 'pop', index: 1 }), drilled, 'popping the current frame is a no-op');
   assert.equal(reduceSessionView(drilled, { kind: 'pop', index: 5 }), drilled, 'an out-of-range pop is a no-op');
   assert.equal(reduceSessionView(drilled, { kind: 'pop', index: -1 }), drilled);
-  assert.equal(sessionViewResetsScroll({ kind: 'pop', index: 0 }), false, 'a breadcrumb pop keeps the reader in place');
 
   // Re-selecting a root from the list replaces the whole stack: no stale drill-down survives.
   const reselected = reduceSessionView(drilled, { kind: 'root', frame: { sessionId: 's-other' } });
@@ -303,6 +300,81 @@ test('mobile master/detail state is one reducer: list, root, drill and pop each 
 
   // The scroll helper is a no-op outside a browser, so importing the module in node is safe.
   assert.doesNotThrow(() => scrollPageToTop());
+});
+
+test('CR R1 M1: the scroll reset follows a real screen change, never the action kind', async () => {
+  const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
+  const { reduceSessionView, sessionViewResetsScroll, initialSessionView } = await import(spec) as SessionViewModuleT;
+
+  const listed = reduceSessionView(initialSessionView, { kind: 'list' });
+  const root = reduceSessionView(listed, { kind: 'root', frame: { sessionId: 's-root' } });
+  const drilled = reduceSessionView(root, { kind: 'drill', frame: { sessionId: 's-child' } });
+  assert.deepEqual(drilled.frames.map(frame => frame.sessionId), ['s-root', 's-child']);
+
+  // THE REGRESSION: a breadcrumb pop back to an ancestor session swaps the tree on screen, so it MUST
+  // reset the scroll position. The old `action.kind !== 'pop'` returned false here and stranded the
+  // reader mid-tree of a session they had just navigated away from.
+  const popToAncestor = { kind: 'pop', index: 0 } as const;
+  assert.notEqual(reduceSessionView(drilled, popToAncestor), drilled, 'popping to an ancestor really changes the view');
+  assert.equal(sessionViewResetsScroll(drilled, popToAncestor), true, 'a real breadcrumb pop must reset scroll');
+
+  // Every genuine screen change resets, including the ones the old predicate happened to get right.
+  assert.equal(sessionViewResetsScroll(listed, { kind: 'root', frame: { sessionId: 's-root' } }), true, 'entering a session');
+  assert.equal(sessionViewResetsScroll(root, { kind: 'drill', frame: { sessionId: 's-child' } }), true, 'drilling in');
+  assert.equal(sessionViewResetsScroll(drilled, { kind: 'list' }), true, 'back to the list');
+  assert.equal(sessionViewResetsScroll(drilled, { kind: 'root', frame: { sessionId: 's-other' } }), true, 'picking another root');
+
+  // ...and every no-op leaves the reader exactly where they are (CR R1 S1). Each of these returns the
+  // SAME object reference from the reducer, which is what makes the predicate falsifiable.
+  const noops: Array<[SessionViewStateT, SessionViewActionT, string]> = [
+    [drilled, { kind: 'pop', index: 1 }, 'popping onto the current frame'],
+    [drilled, { kind: 'pop', index: 7 }, 'an out-of-range pop'],
+    [drilled, { kind: 'pop', index: -1 }, 'a negative pop index'],
+    [drilled, { kind: 'drill', frame: { sessionId: 's-child' } }, 're-drilling the current session'],
+    [listed, { kind: 'list' }, 'listing while already listing'],
+    [root, { kind: 'root', frame: { sessionId: 's-root' } }, 're-picking the root already shown'],
+  ];
+  for (const [state, action, label] of noops) {
+    assert.equal(reduceSessionView(state, action), state, `${label} must return the same object`);
+    assert.equal(sessionViewResetsScroll(state, action), false, `${label} must not reset scroll`);
+  }
+
+  // Picking an ancestor as the new root DOES truncate the stack (a different tree on screen), so it is
+  // a real change and must reset — the contrast that keeps the no-op list above honest.
+  const repickAncestor = { kind: 'root', frame: { sessionId: 's-root' } } as const;
+  assert.notEqual(reduceSessionView(drilled, repickAncestor), drilled, 're-rooting on an ancestor truncates the stack');
+  assert.equal(sessionViewResetsScroll(drilled, repickAncestor), true, 're-rooting resets scroll');
+
+  // The predicate is exactly `reduceSessionView(state, action) !== state` — prove it over a matrix of
+  // states × actions rather than trusting the hand-written list above.
+  const states: SessionViewStateT[] = [
+    initialSessionView,
+    listed,
+    root,
+    drilled,
+    reduceSessionView(drilled, { kind: 'pop', index: 0 }),
+    { frames: [{ sessionId: 'a' }, { sessionId: 'b' }, { sessionId: 'c' }], listOpen: false },
+  ];
+  const actions: SessionViewActionT[] = [
+    { kind: 'list' },
+    { kind: 'root', frame: { sessionId: 'a' } },
+    { kind: 'root', frame: { sessionId: 's-root' } },
+    { kind: 'drill', frame: { sessionId: 'a' } },
+    { kind: 'drill', frame: { sessionId: 'c' } },
+    { kind: 'pop', index: 0 },
+    { kind: 'pop', index: 1 },
+    { kind: 'pop', index: 2 },
+    { kind: 'pop', index: 9 },
+  ];
+  for (const state of states) {
+    for (const action of actions) {
+      assert.equal(
+        sessionViewResetsScroll(state, action),
+        reduceSessionView(state, action) !== state,
+        `predicate must mirror the reducer for ${JSON.stringify(state)} × ${JSON.stringify(action)}`,
+      );
+    }
+  }
 });
 
 test('the bearer workbench API still refuses browser origins', async t => {

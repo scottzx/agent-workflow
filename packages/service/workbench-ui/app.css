@@ -2007,11 +2007,13 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-backbar {
     align-items: center;
     gap: 8px;
-    /* 48px header + 1px rule keeps the bar clear of the sticky top bar it sits under. */
+    /* `top: 0` is correct because the workbench header is NOT sticky: it scrolls away with the
+       document, and on a phone it is a 52px bar that leaves the viewport entirely. The bar's own
+       `border-bottom` (declared in the base mobile block) is the only hairline — a box-shadow here
+       would draw a second 1px line right under it. */
     top: 0;
     padding: 6px 12px;
     min-height: 44px;
-    box-shadow: 0 1px 0 var(--divider);
     touch-action: manipulation;
   }
   .acp-backbar .acp-button {

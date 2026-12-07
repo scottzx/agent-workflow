@@ -290,7 +290,7 @@ interface SessionViewStateT { frames: SessionFrameT[]; listOpen: boolean }
 interface SessionViewModuleT {
     initialSessionView: SessionViewStateT;
     reduceSessionView(state: SessionViewStateT, action: SessionViewActionT): SessionViewStateT;
-    sessionViewResetsScroll(action: SessionViewActionT): boolean;
+    sessionViewResetsScroll(state: SessionViewStateT, action: SessionViewActionT): boolean;
     scrollPageToTop(): void;
 }
 
@@ -329,20 +329,59 @@ test('session view reducer: back to the list, drill down, breadcrumb pop and re-
     assert.deepEqual(back.frames.map(frame => frame.sessionId), ['session-a', 'session-b']);
 });
 
-test('session view reducer is idempotent where the reader did not move, so no spurious scroll reset fires', async () => {
+test('CR R1 M1/S1: only a real screen change resets scroll — a real pop does, every no-op does not', async () => {
     const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
     const { reduceSessionView, sessionViewResetsScroll } = await import(spec) as SessionViewModuleT;
 
     const view = { frames: [{ sessionId: 'a' }, { sessionId: 'b' }], listOpen: false };
-    assert.equal(reduceSessionView(view, { kind: 'pop', index: 1 }), view, 'popping the current frame is a no-op');
-    assert.equal(reduceSessionView(view, { kind: 'pop', index: 9 }), view, 'out-of-range pop is a no-op');
-    assert.equal(reduceSessionView(view, { kind: 'pop', index: -1 }), view);
-    assert.equal(reduceSessionView(view, { kind: 'drill', frame: { sessionId: 'b' } }), view, 'drilling the current session is a no-op');
-    assert.equal(reduceSessionView({ ...view, listOpen: true }, { kind: 'list' }).listOpen, true);
 
-    // Only a real screen change resets the scroll position.
-    assert.equal(sessionViewResetsScroll({ kind: 'pop', index: 0 }), false);
-    for (const action of [{ kind: 'list' as const }, { kind: 'root' as const, frame: { sessionId: 'x' } }, { kind: 'drill' as const, frame: { sessionId: 'x' } }]) {
-        assert.equal(sessionViewResetsScroll(action), true);
+    // A breadcrumb pop onto an ancestor really swaps the tree, so it must start at the top again.
+    // (The pre-CR `action.kind !== 'pop'` predicate returned false here and left the reader mid-tree.)
+    assert.notEqual(reduceSessionView(view, { kind: 'pop', index: 0 }), view);
+    assert.equal(sessionViewResetsScroll(view, { kind: 'pop', index: 0 }), true, 'a real pop resets scroll');
+
+    // No-ops: the reducer returns the same object, and no scroll reset may fire.
+    const noops: Array<[SessionViewStateT, SessionViewActionT, string]> = [
+        [view, { kind: 'pop', index: 1 }, 'popping the current frame'],
+        [view, { kind: 'pop', index: 9 }, 'an out-of-range pop'],
+        [view, { kind: 'pop', index: -1 }, 'a negative pop index'],
+        [view, { kind: 'drill', frame: { sessionId: 'b' } }, 're-drilling the current session'],
+        [{ ...view, listOpen: true }, { kind: 'list' }, 'listing while already listing'],
+        [{ frames: [{ sessionId: 'a' }], listOpen: false }, { kind: 'root', frame: { sessionId: 'a' } }, 're-picking the root already shown'],
+    ];
+    for (const [state, action, label] of noops) {
+        assert.equal(reduceSessionView(state, action), state, `${label} returns the same object`);
+        assert.equal(sessionViewResetsScroll(state, action), false, `${label} must not reset scroll`);
     }
+
+    // Re-rooting on an ancestor truncates the stack — a different tree, so it is a real change.
+    assert.notEqual(reduceSessionView(view, { kind: 'root', frame: { sessionId: 'a' } }), view);
+    assert.equal(sessionViewResetsScroll(view, { kind: 'root', frame: { sessionId: 'a' } }), true, 're-rooting resets scroll');
+
+    // Real changes reset, whatever their kind.
+    assert.equal(sessionViewResetsScroll({ frames: [], listOpen: false }, { kind: 'list' }), true);
+    assert.equal(sessionViewResetsScroll({ frames: [], listOpen: true }, { kind: 'root', frame: { sessionId: 'x' } }), true);
+    assert.equal(sessionViewResetsScroll({ frames: [{ sessionId: 'a' }], listOpen: false }, { kind: 'drill', frame: { sessionId: 'x' } }), true);
+    assert.equal(sessionViewResetsScroll(view, { kind: 'root', frame: { sessionId: 'z' } }), true);
+});
+
+test('CR R1 S5: drilling while the list is open closes the list AND pushes the child frame', async () => {
+    const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
+    const { reduceSessionView, sessionViewResetsScroll } = await import(spec) as SessionViewModuleT;
+
+    // The list is open on a phone with an existing trunk; a drill from a branch capsule must both
+    // close the list and push the child — the one branch the old same-session guard could swallow.
+    const listed: SessionViewStateT = { frames: [{ sessionId: 'a', title: '总管 A' }], listOpen: true };
+    const drilled = reduceSessionView(listed, { kind: 'drill', frame: { sessionId: 'b', title: '子会话 B' } });
+    assert.equal(drilled.listOpen, false, 'drilling closes the list');
+    assert.deepEqual(drilled.frames.map(frame => frame.sessionId), ['a', 'b'], 'and pushes the child frame');
+    assert.equal(sessionViewResetsScroll(listed, { kind: 'drill', frame: { sessionId: 'b' } }), true, 'that is a real screen change');
+
+    // Even re-drilling the session that is already the trunk is a real change when the list covers it:
+    // the reader moves from list to tree, so the list must close and the scroll must reset — but the
+    // crumb must NOT be duplicated, or the breadcrumb would show the same session twice.
+    const reDrillTrunk = reduceSessionView(listed, { kind: 'drill', frame: { sessionId: 'a' } });
+    assert.equal(reDrillTrunk.listOpen, false, 'the list closes');
+    assert.deepEqual(reDrillTrunk.frames.map(frame => frame.sessionId), ['a'], 'no duplicate crumb is pushed');
+    assert.equal(sessionViewResetsScroll(listed, { kind: 'drill', frame: { sessionId: 'a' } }), true);
 });

@@ -1320,20 +1320,33 @@ test('PR-T16: gateFilter isolates ungated / attention / orphan branches while pr
 });
 
 test('PR-T18: ids and branch titles stay inside a phone-width budget instead of widening the row', () => {
-    // A sessionId / traceId is the widest unbreakable string on the page. `shortTraceId` must bound it
-    // by characters (not bytes) so a 375px row never has to scroll, and CJK/emoji count as one cell each.
+    // A sessionId / traceId is the widest unbreakable string on the page, so `shortTraceId` must bound
+    // it. CR R1 (S4): the ACTUAL contract is UTF-16 based — it drops the `trace-` prefix, keeps up to
+    // 10 units as-is and otherwise slices to 8 units plus `…`. It is not code-point aware, so an id
+    // whose 8th unit lands inside a surrogate pair is cut there. That is acceptable because ids are
+    // hex/UUID strings (ASCII); the mobile rule is what guarantees no overflow (`overflow-wrap:
+    // anywhere`), not this helper. The assertion below pins the real behaviour rather than a claim.
     for (const raw of [
         'trace-0123456789abcdef0123456789abcdef',
         'session-9f8e7d6c-5b4a-3210-fedc-ba9876543210',
         '短会话-一二三四五六七八九十',
-        'trace-😀😀😀😀😀😀😀😀😀😀😀😀',
     ]) {
         const short = shortTraceId(raw);
-        assert.ok(Array.from(short).length <= 9, `${raw} → ${short} must fit 9 code points`);
+        assert.ok(short.length <= 9, `${raw} → ${short} must fit 9 UTF-16 units`);
         assert.ok(!short.includes('trace-'), 'the prefix is dropped, not counted against the budget');
+        assert.equal(short.length, 9, `${raw} is long enough to be truncated`);
+        assert.ok(short.endsWith('…'), 'a truncated id is marked with an ellipsis');
     }
-    // A short id is returned verbatim: the helper never truncates something that already fits.
+    // A short id is returned verbatim: the helper never truncates something that already fits, and
+    // exactly 10 units is still "fits".
     assert.equal(shortTraceId('abc'), 'abc');
+    assert.equal(shortTraceId('trace-abcdefghij'), 'abcdefghij');
+    assert.equal(shortTraceId('trace-abcdefghijk'), 'abcdefgh…');
+    // Documented limitation of the UTF-16 slice: an emoji spanning the cut leaves a lone surrogate.
+    // Pinned here so a future switch to `Array.from` is a visible, deliberate change.
+    assert.equal(shortTraceId('a😀😀😀😀😀'), 'a😀😀😀\ud83d…');
+    // Every id the gateway actually emits is ASCII, where UTF-16 units and code points coincide.
+    assert.equal(shortTraceId('session-9f8e7d6c-5b4a-3210'), 'session-…');
 
     // Branch capsules clip at 44 / 32 characters; the clip is code-point based so it cannot split an
     // emoji into two broken halves on a narrow screen.

@@ -144,9 +144,10 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     /** A top-level tab is a hash route: clicking it writes the hash, and the hash is what the tab follows. */
     const openModule = useCallback((next: AcpModule) => {
         landed.current = true;
+        // CR R1 (S3): only a real module change resets the scroll position. Re-tapping the already
+        // active tab must leave the reader where they are, matching `switchTab` in TelemetryModule.
+        if (moduleRef.current !== next) resetScroll();
         setModule(next);
-        // A tab click shows a different module, so the new pane starts at its own top (PR-T18).
-        resetScroll();
         if (moduleFromHash(location.hash) !== next) location.hash = hashForModule(next);
     }, []);
 
