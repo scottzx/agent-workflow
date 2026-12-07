@@ -691,11 +691,16 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
                 </div>
             </header>
             <ul class="acp-bt-legend">
-                <li><span class="acp-bt-swatch is-dispatch" />{text('派发', 'Dispatch')}</li>
-                <li><span class="acp-bt-swatch is-review" />{text('审查', 'Review')}</li>
-                <li><span class="acp-bt-swatch is-rework" />{text('返工', 'Rework')}</li>
-                <li><span class="acp-bt-swatch is-message" />{text('跨会话', 'Cross-session')}</li>
-                <li><span class="acp-bt-swatch is-merge" />{text('合入', 'Merge')}</li>
+                <li><span class="acp-bt-swatch is-merge" />{text('主干（当前会话）', 'Trunk (current session)')}</li>
+                <li>
+                    <span class="acp-bt-swatch-group" aria-hidden="true">
+                        <span class="acp-bt-swatch is-p0" />
+                        <span class="acp-bt-swatch is-p1" />
+                        <span class="acp-bt-swatch is-p2" />
+                    </span>
+                    {text('子会话 / 任务分支（同色对应分叉与合入）', 'Session / task branches (color pairs fork & merge)')}
+                </li>
+                <li><span class="acp-bt-swatch is-message" />{text('跨会话消息', 'Cross-session message')}</li>
             </ul>
             {error && <ErrorState title={text('轮次时间线读取失败', 'Could not load the timeline')} message={error} onRetry={() => setReload(value => value + 1)} />}
             {!error && loading && <p class="acp-muted">{text('正在读取主管会话轮次…', 'Loading the coordinator turns…')}</p>}
@@ -828,6 +833,11 @@ function TurnRow({ row, onDrillDown, onOpenTrace }: {
                             onClick={() => fork.childSessionId ? onDrillDown(fork.childSessionId, fork.title) : onOpenTrace(fork.job.traceId)}>
                             <span class={`acp-bt-branch-dot is-${fork.tone}`} aria-hidden="true" />
                             <span class="acp-bt-branch-title">{clipText(fork.title, 44)}</span>
+                            {(fork.branchKind === 'review' || fork.branchKind === 'rework') && (
+                                <span class="acp-bt-branch-kind">
+                                    {fork.branchKind === 'review' ? text('审查', 'Review') : text('返工', 'Rework')}
+                                </span>
+                            )}
                             <span class="acp-bt-branch-turn acp-nums">
                                 {fork.returnTurn !== undefined
                                     ? `${fork.forkTurn} → ${fork.returnTurn}`
@@ -846,6 +856,7 @@ function TurnRow({ row, onDrillDown, onOpenTrace }: {
                             class={`acp-bt-merge is-${merge.tone}`}
                             title={merge.title}
                             onClick={() => merge.childSessionId ? onDrillDown(merge.childSessionId, merge.title) : onOpenTrace(merge.job.traceId)}>
+                            <span class={`acp-bt-branch-dot is-${merge.tone}`} aria-hidden="true" />
                             <span class="acp-bt-merge-arrow" aria-hidden="true">↙</span>
                             {text('合入：', 'Merge: ')}{clipText(merge.title, 32)}
                             <span class="acp-nums">（{text('自 T', 'from T')}{merge.forkTurn}）</span>
