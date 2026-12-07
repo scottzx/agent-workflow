@@ -1523,3 +1523,40 @@ test('PR-T7 (M1/M4): gateway folds main repo + two distinct worktrees into one w
   assert.equal(t1!.workspacePath, t2!.workspacePath, 'main repo trace and worktree trace must share one workspacePath');
   assert.equal(t1!.mergedWorktreeCount, 2);
 });
+
+test('PR-T17: telemetryProjectionPage coalesces concurrent /traces + /sessions, caches warm reads, and busts immediately on new job/edge', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = f.gateway();
+  const internals = gateway as any;
+
+  const first = await gateway.invoke('execution_submit', submitOf('router', { title: 'first job' })) as any;
+  assert.equal(first.error, undefined, first.error);
+
+  let queryCount = 0;
+  const origQuery = internals.telemetry.query.bind(internals.telemetry);
+  internals.telemetry.query = (filter: any) => {
+    queryCount += 1;
+    return origQuery(filter);
+  };
+
+  // 1) Concurrent /traces and /sessions share ONE projection pass via in-flight coalescing.
+  const [traces1, sessions1] = await Promise.all([
+    gateway.workbenchTelemetryTraces({ limit: 20 }),
+    gateway.workbenchTelemetrySessions({ limit: 20 }),
+  ]);
+  assert.equal(traces1.total, 1);
+  assert.equal(sessions1.availableTraces, 1);
+  assert.equal(queryCount, 1, 'concurrent /traces + /sessions must coalesce onto a single telemetry scan');
+
+  // 2) Warm read within TTL hits cache without re-scanning telemetry.
+  const traces2 = await gateway.workbenchTelemetryTraces({ limit: 20 });
+  assert.equal(traces2.total, 1);
+  assert.equal(queryCount, 1, 'warm repeat read must hit telemetryPageCache');
+
+  // 3) Submitting a new job immediately busts the revision-keyed cache (zero stale data).
+  const second = await gateway.invoke('execution_submit', submitOf('router', { title: 'second job' })) as any;
+  assert.equal(second.error, undefined, second.error);
+  const traces3 = await gateway.workbenchTelemetryTraces({ limit: 20 });
+  assert.equal(traces3.total, 2, 'new job must immediately bust telemetryPageCache');
+  assert.equal(queryCount, 2);
+});

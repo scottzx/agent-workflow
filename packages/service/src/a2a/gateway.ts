@@ -841,6 +841,16 @@ export class RemoteAgentGateway {
   private readonly telemetry: TelemetryEdgeStore;
   /** PR-T1: bounded "notice came back, not yet re-dispatched" window that makes the router loop visible. */
   private readonly routingReturns = new RoutingReturnTracker();
+  /** PR-T17: monotonic counter bumped on every recorded telemetry edge to bust the projection page cache. */
+  private telemetryEdgeEpoch = 0;
+  /** PR-T17: short-lived, revision-keyed cache + in-flight coalescing shared by `/traces` and `/sessions`. */
+  private readonly telemetryPageCache = new Map<string, {
+    expiresAt: number;
+    value: { summaries: TraceSummary[]; projections: TraceTopologyProjection[]; total: number; limit: number };
+  }>();
+  private readonly telemetryPageInFlight = new Map<string, Promise<{
+    summaries: TraceSummary[]; projections: TraceTopologyProjection[]; total: number; limit: number;
+  }>>();
   constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
@@ -1047,7 +1057,10 @@ export class RemoteAgentGateway {
 
   /** Append one edge, isolated: a telemetry fault never propagates into the business path. */
   private recordEdge(edge: Parameters<TelemetryEdgeStore['append']>[0]): void {
-    try { this.telemetry.append(edge); } catch { /* TelemetryEdgeStore already swallows; belt and braces. */ }
+    try {
+      this.telemetry.append(edge);
+      this.telemetryEdgeEpoch += 1;
+    } catch { /* TelemetryEdgeStore already swallows; belt and braces. */ }
   }
 
   /**
@@ -5943,14 +5956,27 @@ export class RemoteAgentGateway {
     traceId: string,
     edges: readonly TopologyEdge[],
     coldBudget: TelemetryColdReadBudget,
+    pageIndex?: {
+      jobsByTrace: ReadonlyMap<string, LedgerJob[]>;
+      attemptsByJob: ReadonlyMap<string, LedgerAttempt[]>;
+      workspaceCache: Map<string, ReturnType<typeof resolveCanonicalWorkspace>>;
+    },
   ): Promise<TraceTopologyProjection> {
     const state = this.ledger.readonlyState();
     const jobs: LedgerJob[] = [];
     const attempts: LedgerAttempt[] = [];
-    for (const job of Object.values(state.jobs)) {
-      if ((job.traceId ?? job.jobId) !== traceId) continue;
-      jobs.push(job);
-      for (const attempt of Object.values(state.attempts)) if (attempt.jobId === job.jobId) attempts.push(attempt);
+    if (pageIndex) {
+      for (const job of pageIndex.jobsByTrace.get(traceId) ?? []) {
+        jobs.push(job);
+        const list = pageIndex.attemptsByJob.get(job.jobId);
+        if (list) attempts.push(...list);
+      }
+    } else {
+      for (const job of Object.values(state.jobs)) {
+        if ((job.traceId ?? job.jobId) !== traceId) continue;
+        jobs.push(job);
+        for (const attempt of Object.values(state.attempts)) if (attempt.jobId === job.jobId) attempts.push(attempt);
+      }
     }
     // A cold job can still belong to the trace: the archive/backend is the read-only fallback.
     const coldJobIds = new Set<string>();
@@ -5970,7 +5996,10 @@ export class RemoteAgentGateway {
       const archived = this.ledger.findAttemptReadonly(summary.currentAttemptId);
       if (archived && archived.jobId === summary.jobId) attempts.push(archived);
     }
-    return this.enrichTraceTopology(projectTraceTopologyView({ traceId, jobs, attempts, edges: [...edges] }), jobs, attempts, coldBudget);
+    return this.enrichTraceTopology(
+      projectTraceTopologyView({ traceId, jobs, attempts, edges: [...edges] }),
+      jobs, attempts, coldBudget, pageIndex?.workspaceCache,
+    );
   }
   /**
    * PR-T7: attach display enrichment (workspace grouping, titles) to one projection.
@@ -5986,6 +6015,7 @@ export class RemoteAgentGateway {
     jobs: readonly LedgerJob[],
     attempts: readonly LedgerAttempt[],
     coldBudget: TelemetryColdReadBudget,
+    workspaceCache?: Map<string, ReturnType<typeof resolveCanonicalWorkspace>>,
   ): Promise<TraceTopologyProjection> {
     // PR-T10: an explicit `sessionsDir` is forwarded ONLY when configured. Passing a default directory
     // here would pin `@1agents/session-reader` to that one DSH root and hide every other host it knows
@@ -6036,7 +6066,11 @@ export class RemoteAgentGateway {
     let mergedWorktreeCount = 0;
     const foldedWorktrees = new Set<string>();
     for (const cwd of candidates) {
-      const workspace = resolveCanonicalWorkspace(cwd);
+      let workspace = workspaceCache?.get(cwd);
+      if (!workspace) {
+        workspace = resolveCanonicalWorkspace(cwd);
+        workspaceCache?.set(cwd, workspace);
+      }
       if (!workspace.workspacePath) continue;
       if (workspacePath === undefined) {
         workspacePath = workspace.workspacePath;
@@ -6158,30 +6192,84 @@ export class RemoteAgentGateway {
    * callers then read the SAME projections, so the sessions route never projects a trace a second time
    * and the list row and the spectrum row can never disagree.
    */
+  /** PR-T17: cheap revision fingerprint over hot ledger + edge epoch so any mutation immediately busts cache. */
+  private telemetryPageCacheKey(limit: number): string {
+    const state = this.ledger.readonlyState();
+    const jobs = Object.values(state.jobs);
+    const attempts = Object.values(state.attempts);
+    let maxJobUpdated = '';
+    for (const job of jobs) {
+      const u = String(job.updatedAt ?? '');
+      if (u > maxJobUpdated) maxJobUpdated = u;
+    }
+    let maxAttemptUpdated = '';
+    for (const attempt of attempts) {
+      const u = String(attempt.updatedAt ?? attempt.createdAt ?? '');
+      if (u > maxAttemptUpdated) maxAttemptUpdated = u;
+    }
+    return `${limit}|${this.telemetryEdgeEpoch}|${jobs.length}|${maxJobUpdated}|${attempts.length}|${maxAttemptUpdated}`;
+  }
+
   private async telemetryProjectionPage(query: { limit?: number }) {
     const limit = Math.min(TELEMETRY_TRACE_LIST_MAX, Math.max(1, Math.trunc(query.limit ?? TELEMETRY_TRACE_LIST_DEFAULT)));
-    // ONE edge read for the whole request. A filtered `query({ traceId })` per listed trace would rescan
-    // the store (a JSONL read, or a SQL scan) once per row — O(limit × total edges) — so the page reads
-    // every edge once, groups by traceId, and hands each projection its own slice.
-    const edgesByTrace = groupEdgesByTrace(this.telemetry.query({}));
-    const activity = this.telemetryTraceActivity(edgesByTrace);
-    const total = activity.size;
-    const ranked = [...activity.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .slice(0, limit);
-    // PR-T7 M3 / PR-T10: a cold-read budget for THIS page only. Each trace's workspace enrichment reads
-    // that coordinator's session metadata; capping how many COLD (not yet cached) logs we decompress keeps
-    // a large list from fanning out into unbounded disk reads. The budget is a local value passed down the
-    // call chain — metadata reads are async now, so instance-level counters would let two concurrent
-    // `/workbench/telemetry/traces` requests spend and reset each other's allowance.
-    const coldBudget: TelemetryColdReadBudget = { active: true, used: 0, limit: TELEMETRY_COLD_READ_BUDGET };
-    const projected: TraceTopologyProjection[] = [];
-    // Sequential on purpose: the budget is only meaningful if the traces are enriched one at a time.
-    for (const [traceId] of ranked) {
-      projected.push(await this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? [], coldBudget));
+    const nowMs = this.now();
+    const cacheKey = this.telemetryPageCacheKey(limit);
+    const cached = this.telemetryPageCache.get(cacheKey);
+    if (cached && cached.expiresAt > nowMs) return cached.value;
+    const pending = this.telemetryPageInFlight.get(cacheKey);
+    if (pending) return pending;
+
+    const task = (async () => {
+      // ONE edge read for the whole request.
+      const edgesByTrace = groupEdgesByTrace(this.telemetry.query({}));
+      const activity = this.telemetryTraceActivity(edgesByTrace);
+      const total = activity.size;
+      const ranked = [...activity.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, limit);
+      // PR-T17: pre-index jobsByTrace and attemptsByJob once in O(jobs + attempts) instead of rescanning
+      // the full ledger inside every trace projection, and share a workspace resolution cache across the page.
+      const state = this.ledger.readonlyState();
+      const jobsByTrace = new Map<string, LedgerJob[]>();
+      for (const job of Object.values(state.jobs)) {
+        const key = job.traceId ?? job.jobId;
+        const bucket = jobsByTrace.get(key);
+        if (bucket) bucket.push(job);
+        else jobsByTrace.set(key, [job]);
+      }
+      const attemptsByJob = new Map<string, LedgerAttempt[]>();
+      for (const attempt of Object.values(state.attempts)) {
+        const bucket = attemptsByJob.get(attempt.jobId);
+        if (bucket) bucket.push(attempt);
+        else attemptsByJob.set(attempt.jobId, [attempt]);
+      }
+      const pageIndex = {
+        jobsByTrace,
+        attemptsByJob,
+        workspaceCache: new Map<string, ReturnType<typeof resolveCanonicalWorkspace>>(),
+      };
+      const coldBudget: TelemetryColdReadBudget = { active: true, used: 0, limit: TELEMETRY_COLD_READ_BUDGET };
+      const projected: TraceTopologyProjection[] = [];
+      for (const [traceId] of ranked) {
+        projected.push(await this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? [], coldBudget, pageIndex));
+      }
+      const summaries = projected.map(summarizeTraceTopology).sort(compareTraceSummaryRecency);
+      const value = { summaries, projections: projected, total, limit };
+      // Bounded 8-entry cache with a 10s TTL (mutation-invalidated immediately via `cacheKey`).
+      if (this.telemetryPageCache.size >= 8) {
+        const oldestKey = this.telemetryPageCache.keys().next().value;
+        if (oldestKey !== undefined) this.telemetryPageCache.delete(oldestKey);
+      }
+      this.telemetryPageCache.set(cacheKey, { expiresAt: this.now() + 10_000, value });
+      return value;
+    })();
+
+    this.telemetryPageInFlight.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      this.telemetryPageInFlight.delete(cacheKey);
     }
-    const summaries = projected.map(summarizeTraceTopology).sort(compareTraceSummaryRecency);
-    return { summaries, projections: projected, total, limit };
   }
   /**
    * PR-T3: one trace's full topology, or `undefined` when this gateway has never seen the id.
