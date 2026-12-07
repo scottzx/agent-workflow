@@ -101,7 +101,9 @@ export interface GateEvidenceFacts {
   /** `trajectory.delegations` from `@1agents/session-reader` — the OTHER source of this join. */
   trajectoryDelegations?: DelegationRecord[];
   /**
-   * CR-S1: how many scoped jobs the CALLER's own scan cap dropped before it reached this function.
+   * CR-S1: how many scoped jobs the CALLER could not materialize before it reached this function:
+   * rows dropped by its own scan cap PLUS rows whose `ledger.get` threw (CR-R2 S1 — such a row is not
+   * evidence, but it is still in scope).
    *
    * The gateway materializes at most `GATE_EVIDENCE_MAX_SCANNED_JOBS` (120) jobs per read, so without
    * this the packet would quietly understate the scope. It is added to `truncatedJobs`, which is what
@@ -628,14 +630,14 @@ function projectReviewChains(input: {
         else if (ticket.status === 'closed') verdict = 'pass';
       }
       const childSessionId = latest?.backendRunRef?.sessionId;
+      // CR-R2 S2: scrub once, then reuse — the old ternary called `scrubOptional` twice per row.
+      const summary = scrubOptional(summaryText, RESULT_SUMMARY_MAX_CHARS);
       return {
         jobId: review.jobId,
         status: review.executionStatus,
         verdict,
         round: index + 1,
-        ...(scrubOptional(summaryText, RESULT_SUMMARY_MAX_CHARS)
-          ? { summary: scrubOptional(summaryText, RESULT_SUMMARY_MAX_CHARS) }
-          : {}),
+        ...(summary ? { summary } : {}),
         ...(typeof childSessionId === 'string' && childSessionId ? { childSessionId } : {}),
       };
     });
@@ -678,15 +680,15 @@ function projectTicketEvidence(input: {
     const ticket = ticketForJob(tickets, job.jobId);
     if (!ticket) continue;
     for (const item of ticket.items) {
+      // CR-R2 S2: one scrub per row, not one for the guard and one for the value.
+      const suggestion = scrubOptional(item.suggestion, TICKET_TEXT_MAX_CHARS);
       issueRows.push({
         jobId: job.jobId,
         id: item.id,
         severity: item.severity,
         where: scrubClip(item.where, TICKET_WHERE_MAX_CHARS) || '(unspecified)',
         problem: scrubClip(item.problem, TICKET_TEXT_MAX_CHARS) || '(redacted)',
-        ...(scrubOptional(item.suggestion, TICKET_TEXT_MAX_CHARS)
-          ? { suggestion: scrubOptional(item.suggestion, TICKET_TEXT_MAX_CHARS) }
-          : {}),
+        ...(suggestion ? { suggestion } : {}),
         state: item.state,
         round: item.raisedInRound,
         _pending: item.state === 'open' || item.state === 'reopened',
@@ -735,19 +737,21 @@ function projectTicketEvidence(input: {
 }
 
 function projectEscalations(requests: readonly ProcessRequest[]): GateEvidenceEscalation[] {
-  const rows = requests.map(request => ({
-    requestId: request.requestId,
-    jobId: request.jobId,
-    kind: request.kind,
-    status: request.status,
-    ...(request.answer?.outcome ? { outcome: request.answer.outcome } : {}),
-    ...(scrubOptional(request.answer?.note, ESCALATION_REASON_MAX_CHARS)
-      ? { reason: scrubOptional(request.answer?.note, ESCALATION_REASON_MAX_CHARS) }
-      : {}),
-    ...(request.answer?.decidedBy?.kind ? { resolvedBy: request.answer.decidedBy.kind } : {}),
-    _escalation: request.escalation === true,
-    _createdAt: request.createdAt,
-  }));
+  const rows = requests.map(request => {
+    // CR-R2 S2: scrub once, then reuse — the old ternary called `scrubOptional` twice per row.
+    const reason = scrubOptional(request.answer?.note, ESCALATION_REASON_MAX_CHARS);
+    return {
+      requestId: request.requestId,
+      jobId: request.jobId,
+      kind: request.kind,
+      status: request.status,
+      ...(request.answer?.outcome ? { outcome: request.answer.outcome } : {}),
+      ...(reason ? { reason } : {}),
+      ...(request.answer?.decidedBy?.kind ? { resolvedBy: request.answer.decidedBy.kind } : {}),
+      _escalation: request.escalation === true,
+      _createdAt: request.createdAt,
+    };
+  });
   rows.sort((a, b) =>
     Number(b._escalation) - Number(a._escalation)
     || Number(b.status === 'pending') - Number(a.status === 'pending')

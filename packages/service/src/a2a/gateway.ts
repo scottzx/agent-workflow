@@ -1114,10 +1114,19 @@ export class RemoteAgentGateway {
       .sort((a, b) => (a.updatedAt === b.updatedAt ? (a.jobId < b.jobId ? -1 : 1) : (a.updatedAt < b.updatedAt ? 1 : -1)))
       .slice(0, GATE_EVIDENCE_MAX_SCANNED_JOBS);
     const views: LedgerJobView[] = [];
+    let unmaterialized = 0;
     for (const job of scanned) {
-      try { views.push(this.ledger.get(job.originSessionId, job.jobId)); } catch { /* a cold or foreign row is simply not evidence. */ }
+      try { views.push(this.ledger.get(job.originSessionId, job.jobId)); } catch {
+        // CR-R2 S1: a cold or foreign row is not evidence, but it IS still in scope. Counting it as
+        // truncated keeps `jobs.length + truncatedJobs` equal to the real scoped count, which is what
+        // `gate-evidence.ts` documents — silently dropping it would understate the scope.
+        unmaterialized += 1;
+      }
     }
-    return { jobs: views, scanTruncatedJobs: Math.max(0, selected.size - scanned.length) };
+    return {
+      jobs: views,
+      scanTruncatedJobs: Math.max(0, selected.size - scanned.length) + unmaterialized,
+    };
   }
 
   /** Read the ledger + telemetry + tickets + approvals side of the dual-source join. */
