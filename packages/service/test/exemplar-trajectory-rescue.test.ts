@@ -164,6 +164,47 @@ test('config and capture schemas stay strict and backward compatible', () => {
     enum: ['captured', 'unavailable'],
   });
   assert.equal((returns.required ?? []).includes('trajectoryBrief'), false, 'old packs have no trajectoryBrief');
+
+  // PR-D1: two opt-in additions, both defaulting to the pre-PR-D1 behaviour.
+  assert.equal(defaults.inProcessTrajectory, undefined, 'in-process reading is opt-in, so the CLI contract is unchanged');
+  assert.equal(exemplarConfigSchema.safeParse({ inProcessTrajectory: true }).success, true);
+  assert.equal(exemplarConfigSchema.safeParse({ inProcessTrajectory: 'yes' }).success, false);
+  assert.deepEqual(captureParams.properties?.trajectoryView, { type: 'string', enum: ['brief', 'full'] });
+  assert.equal((captureParams.required ?? []).includes('trajectoryView'), false);
+  assert.ok(returns.properties?.gateEvidence, 'exemplarRecord returns schema must describe gateEvidence');
+  assert.deepEqual(returns.properties?.gateEvidence?.properties?.status, {
+    type: 'string',
+    enum: ['captured', 'unavailable'],
+  });
+  assert.equal((returns.required ?? []).includes('gateEvidence'), false, 'PR-D1 packs are optional too');
+});
+
+test('PR-D1: trajectoryView is forwarded to the reader CLI and the frozen summary reports it', async t => {
+  const root = await mkdtemp(join(tmpdir(), '1acp-exemplar-trajectory-full-'));
+  t.after(() => cleanupDir(root));
+  const dshHome = await makeDshHome(root);
+  const argvFile = join(root, 'reader-argv-full.json');
+  const readerExecutable = await writeStubReader(root, {
+    name: 'reader-full',
+    payload: briefPayload({ view: 'full', charBudget: 120_000 }),
+    argvFile,
+  });
+  const store = new ExemplarStore({
+    stateDirectory: join(root, 'state'),
+    config: { dshHome, readerExecutable },
+    now: () => new Date('2026-12-01T02:00:00.000Z'),
+  });
+  const captured = await store.capture({
+    source: { kind: 'dsh_session', sessionId },
+    annotation: { whyWorthDistilling: '需要更完整的轨迹' },
+    trajectoryView: 'full',
+  }, () => { throw new Error('unused'); });
+  assert.deepEqual(JSON.parse(await readFile(argvFile, 'utf8')), [
+    'trajectory', sessionId, '--view', 'full', '--max-chars', '24000', '--no-index', '--json',
+  ]);
+  assert.equal(captured.trajectoryBrief?.status, 'captured');
+  assert.equal(captured.trajectoryBrief?.view, 'full');
+  assert.equal(captured.trajectoryBrief?.redacted, true);
 });
 
 test('dsh_session capture freezes a redacted brief trajectory and exposes only a compact summary', async t => {

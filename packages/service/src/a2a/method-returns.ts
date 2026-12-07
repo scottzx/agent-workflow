@@ -337,7 +337,7 @@ const exemplarSignalArtifact = object({
 const exemplarTrajectoryBrief = object({
   status: { type: 'string', enum: ['captured', 'unavailable'] },
   schemaVersion: str,
-  view: { type: 'string', enum: ['brief'] },
+  view: { type: 'string', enum: ['brief', 'full'] },
   redacted: bool,
   redactionCount: num,
   totalTurns: num,
@@ -349,6 +349,23 @@ const exemplarTrajectoryBrief = object({
   sha256: str,
   reason: str,
 }, ['status']);
+
+/**
+ * PR-D1: the compact pointer to the frozen dual-source gate evidence. Optional, because packs captured
+ * before PR-D1 have none; the evidence itself is read from `gate-evidence.json` on disk, so only
+ * counters and file names travel over the RPC.
+ *
+ * Published as an explicitly open Draft 2020-12 object for the same reason as `caseGraphProjection`:
+ * the pointer grows counters by release, and enumerating them here cost ~1 KiB of `/manifest` in two
+ * copies without making the contract any stricter. `status` is the one field a consumer branches on,
+ * so it stays a closed enum; everything else is deliberately open.
+ */
+const exemplarGateEvidence: JsonSchema = {
+  type: 'object',
+  properties: { status: { type: 'string', enum: ['captured', 'unavailable'] } },
+  required: ['status'],
+  additionalProperties: true,
+};
 
 const exemplarRecord = object({
   schemaVersion: str, exemplarId: str, capturedAt: str,
@@ -370,6 +387,7 @@ const exemplarRecord = object({
   signalArtifacts: array(exemplarSignalArtifact),
   discardedNoise: object({ filesCount: { type: 'integer', minimum: 0 }, files: array(str) }, ['filesCount', 'files']),
   trajectoryBrief: exemplarTrajectoryBrief,
+  gateEvidence: exemplarGateEvidence,
   exemplarDir: str, manifestPath: str, digest: str, idempotentReplay: bool,
 }, ['schemaVersion', 'exemplarId', 'capturedAt', 'lifecycle', 'source', 'observedCost', 'annotation',
   'signalArtifactCount', 'discardedNoiseCount', 'signalArtifacts', 'discardedNoise',

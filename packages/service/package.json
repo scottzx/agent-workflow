@@ -119,7 +119,7 @@
     "@1agents/acp-runtime-sdk": "npm:@agentclientprotocol/sdk@^1.9.0",
     "@1agents/dreammate-network": "^0.10.0",
     "@1agents/dreammate-node": "^0.15.0",
-    "@1agents/session-reader": "^0.12.11",
+    "@1agents/session-reader": "^0.12.13",
     "@a2a-js/sdk": "1.3.0",
     "@agentclientprotocol/sdk": "1.4.0",
     "@openclaw/fs-safe": "^0.28.0",
