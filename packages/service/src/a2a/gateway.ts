@@ -10,6 +10,7 @@ import { CancelTaskRequest, GetTaskRequest, SendMessageRequest, Task } from '@a2
 import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client } from '@a2a-js/sdk/client';
 import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-node/client';
 import { z } from 'zod';
+import type { DelegationRecord, SessionTrajectory } from '@1agents/session-reader';
 import type { LifecycleMode } from '@1agents/dreammate-network';
 import { FileA2AStore } from './store.js';
 import { createGatewayStorage, type GatewayStorage, type GatewayWrapperState, type ColdLedgerJobInfo } from './gateway-storage.js';
@@ -38,9 +39,13 @@ import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
 import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '../execution/targets.js';
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
-import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, type JobLookupContext } from '../execution/exemplar.js';
+import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, loadInProcessTrajectory, type GateEvidenceCaptureContext, type JobLookupContext } from '../execution/exemplar.js';
+import {
+  buildGateEvidencePacket, formatGateEvidenceMarkdown,
+  type GateEvidenceFacts, type GateEvidencePacket,
+} from '../execution/gate-evidence.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
-import { JobLedger, latestTimestampMs, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
+import { JobLedger, latestTimestampMs, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import {
   aggregateSessionSpectrum, causedByInputSchema, compareTraceSummaryRecency, makeEdgeId,
@@ -1041,6 +1046,204 @@ export class RemoteAgentGateway {
       : (rawJob?.cwd ? resolveDefaultJobDirectory(rawJob.cwd, job.jobId) : undefined);
     const cwd = rawJob?.cwd ?? snapCwd ?? inputCwd;
     return { job, ...(cwd ? { cwd } : {}), ...(jobDirectory ? { jobDirectory } : {}) };
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // PR-D1: read-only dual-source evidence (redacted trajectory + authoritative gate facts).
+  //
+  // Everything below READS. No ledger mutation, no `flush()`, no telemetry append, no model call: the
+  // same facts always project the same packet, which is what makes the frozen copy replayable.
+  // -----------------------------------------------------------------------------------------------
+
+  /**
+   * The jobs a gate-evidence packet should cover.
+   *
+   * `job` scope is the root job plus its causal neighbourhood (same `traceId`, anything that replaced
+   * it, and every delegation the trajectory named). `session` scope is every job whose
+   * `originSessionId` — or whose executor `backendRunRef.sessionId` — is one of the session's own
+   * spellings, matched through the PR-T19 normalization set so `session-<uuid>` and `<uuid>` agree.
+   */
+  private gateEvidenceJobsFor(input: {
+    kind: 'job' | 'session';
+    jobId?: string;
+    sessionId?: string;
+    delegationJobIds?: ReadonlySet<string>;
+  }): LedgerJobView[] {
+    let state: LedgerState;
+    try { state = this.ledger.readonlyState(); } catch { return []; }
+    const allJobs = state.jobs;
+    const selected = new Set<string>();
+    if (input.kind === 'job') {
+      const root = input.jobId ? allJobs[input.jobId] : undefined;
+      if (!root) return [];
+      const rootTrace = root.traceId ?? root.jobId;
+      selected.add(root.jobId);
+      for (const job of Object.values(allJobs)) {
+        if ((job.traceId ?? job.jobId) === rootTrace) selected.add(job.jobId);
+        // A rework job names the job it replaces; keep the superseded round in view.
+        if (job.replacesJobRef?.jobId === root.jobId) selected.add(job.jobId);
+      }
+      const replaced = root.replacesJobRef?.jobId;
+      if (replaced && allJobs[replaced]) selected.add(replaced);
+    } else {
+      const candidates = new Set(sessionIdCandidates(input.sessionId ?? ''));
+      if (candidates.size > 0) {
+        const attemptsByJob = new Map<string, string[]>();
+        for (const attempt of Object.values(state.attempts)) {
+          const sessionId = attempt.backendRunRef?.sessionId;
+          if (typeof sessionId !== 'string' || !sessionId) continue;
+          const bucket = attemptsByJob.get(attempt.jobId) ?? [];
+          bucket.push(sessionId);
+          attemptsByJob.set(attempt.jobId, bucket);
+        }
+        for (const job of Object.values(allJobs)) {
+          if (candidates.has(job.originSessionId)
+            || (attemptsByJob.get(job.jobId) ?? []).some(id => candidates.has(id))) {
+            selected.add(job.jobId);
+          }
+        }
+      }
+    }
+    // A delegation the trajectory recorded is evidence even when the session match missed it.
+    for (const jobId of input.delegationJobIds ?? []) if (allJobs[jobId]) selected.add(jobId);
+    const scanned = [...selected]
+      .map(jobId => allJobs[jobId]!)
+      .sort((a, b) => (a.updatedAt === b.updatedAt ? (a.jobId < b.jobId ? -1 : 1) : (a.updatedAt < b.updatedAt ? 1 : -1)))
+      .slice(0, GATE_EVIDENCE_MAX_SCANNED_JOBS);
+    const views: LedgerJobView[] = [];
+    for (const job of scanned) {
+      try { views.push(this.ledger.get(job.originSessionId, job.jobId)); } catch { /* a cold or foreign row is simply not evidence. */ }
+    }
+    return views;
+  }
+
+  /** Read the ledger + telemetry + tickets + approvals side of the dual-source join. */
+  private gateEvidenceFacts(input: {
+    scope: GateEvidenceFacts['scope'];
+    jobId?: string;
+    sessionId?: string;
+    trajectoryDelegations?: DelegationRecord[];
+  }): GateEvidenceFacts {
+    const delegationJobIds = new Set(
+      (input.trajectoryDelegations ?? [])
+        .map(record => record.jobId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    const jobs = this.gateEvidenceJobsFor({
+      kind: input.scope.kind,
+      ...(input.jobId ? { jobId: input.jobId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      delegationJobIds,
+    });
+    const jobIds = new Set(jobs.map(job => job.jobId));
+    // Edges are read PER TRACE (bounded) rather than by scanning the whole store into memory.
+    const edges: TopologyEdge[] = [];
+    const seenEdges = new Set<string>();
+    for (const traceId of [...new Set(jobs.map(job => job.traceId ?? job.jobId))].sort().slice(0, GATE_EVIDENCE_MAX_TRACES)) {
+      for (const edge of this.telemetry.query({ traceId })) {
+        if (seenEdges.has(edge.edgeId)) continue;
+        seenEdges.add(edge.edgeId);
+        edges.push(edge);
+      }
+    }
+    const tickets: Record<string, Ticket> = {};
+    let stateTickets: Record<string, Ticket> | undefined;
+    try { stateTickets = this.ledger.readonlyState().tickets; } catch { stateTickets = undefined; }
+    for (const [jobId, ticket] of Object.entries(stateTickets ?? {})) {
+      if (jobIds.has(jobId)) tickets[jobId] = ticket;
+    }
+    const sessionCandidates = new Set(input.sessionId ? sessionIdCandidates(input.sessionId) : []);
+    const processRequests = (this.state.processRequests ?? []).filter(request =>
+      jobIds.has(request.jobId) || (sessionCandidates.size > 0 && sessionCandidates.has(request.sessionId)));
+    return {
+      scope: input.scope,
+      jobs,
+      edges,
+      tickets,
+      processRequests,
+      ...(input.trajectoryDelegations && input.trajectoryDelegations.length > 0
+        ? { trajectoryDelegations: input.trajectoryDelegations }
+        : {}),
+    };
+  }
+
+  /**
+   * The `exemplar_capture` collector: freeze the gate facts that belong to the exemplar's own source.
+   *
+   * Returns `undefined` when the source has no ledger facts at all (nothing honest to freeze); the
+   * store then records `gate_evidence_unavailable` and the pack is written exactly as before.
+   */
+  private collectExemplarGateEvidence(context: GateEvidenceCaptureContext): GateEvidencePacket | undefined {
+    try {
+      if (context.sourceKind === 'job') {
+        if (!context.jobId) return undefined;
+        const facts = this.gateEvidenceFacts({
+          scope: { kind: 'job', rootJobId: context.jobId },
+          jobId: context.jobId,
+          ...(context.trajectoryDelegations ? { trajectoryDelegations: context.trajectoryDelegations } : {}),
+        });
+        if (facts.jobs.length === 0) return undefined;
+        return buildGateEvidencePacket(facts);
+      }
+      if (!context.sessionId) return undefined;
+      const facts = this.gateEvidenceFacts({
+        scope: { kind: 'session', rootSessionId: context.sessionId },
+        sessionId: context.sessionId,
+        ...(context.trajectoryDelegations ? { trajectoryDelegations: context.trajectoryDelegations } : {}),
+      });
+      if (facts.jobs.length === 0 && facts.processRequests.length === 0) return undefined;
+      return buildGateEvidencePacket(facts);
+    } catch {
+      // Fail-open: a gate read may never block freezing a useful exemplar.
+      return undefined;
+    }
+  }
+
+  /**
+   * PR-D1: the read-only dual-source evidence of one session.
+   *
+   * Source one is the reader's redacted trajectory (in process, `@1agents/session-reader`); source two
+   * is this gateway's authoritative ledger projection. The trajectory's own `delegations` are joined
+   * 1:1 against the ledger so a caller can see what the transcript claimed versus what was recorded.
+   *
+   * Read-only by contract: no ledger write, no telemetry append, no `flush()`. Fail-open on the
+   * trajectory side (a missing/oversized/corrupt journal answers `trajectoryUnavailableReason`), and
+   * the gate side still answers from the ledger.
+   */
+  async workbenchSessionDistillEvidence(
+    sessionId: string,
+    options: { includeTrajectory?: boolean; trajectoryView?: 'brief' | 'full' } = {},
+  ): Promise<SessionDistillEvidence> {
+    const view = options.trajectoryView ?? 'brief';
+    let trajectory: SessionTrajectory | undefined;
+    let trajectoryUnavailableReason: string | undefined;
+    if (options.includeTrajectory !== false) {
+      const outcome = await loadInProcessTrajectory(sessionId, {
+        view,
+        maxChars: view === 'full' ? DISTILL_TRAJECTORY_FULL_MAX_CHARS : DISTILL_TRAJECTORY_BRIEF_MAX_CHARS,
+        // Forward the directory ONLY when the operator configured one. Left unset, the reader performs
+        // its own all-host + cold-archive search — a default DSH directory here would silently hide
+        // every other host the reader supports (the PR-T10 invariant).
+        ...(this.config.sessionTimeline?.sessionsDir
+          ? { sessionsDirectory: this.config.sessionTimeline.sessionsDir }
+          : {}),
+      });
+      if (outcome.status === 'captured') trajectory = outcome.trajectory;
+      else trajectoryUnavailableReason = outcome.reason;
+    }
+    const facts = this.gateEvidenceFacts({
+      scope: { kind: 'session', rootSessionId: sessionId },
+      sessionId,
+      ...(trajectory?.delegations ? { trajectoryDelegations: trajectory.delegations } : {}),
+    });
+    return {
+      schemaVersion: 1,
+      sessionId,
+      ...(trajectory ? { trajectory: projectDistillTrajectory(trajectory) } : {}),
+      ...(trajectoryUnavailableReason ? { trajectoryUnavailableReason } : {}),
+      ...(options.includeTrajectory === false ? { trajectorySkipped: true as const } : {}),
+      gateEvidence: buildGateEvidencePacket(facts),
+    };
   }
 
   /**
@@ -4639,7 +4842,12 @@ export class RemoteAgentGateway {
     if (Object.hasOwn(EXEMPLAR_METHODS, method)) {
       if (method === 'exemplar_get') return this.exemplars.get(params);
       if (method === 'exemplar_list') return this.exemplars.list(params);
-      return this.exemplars.capture(params, (originSessionId, jobId) => this.lookupJobForExemplar(originSessionId, jobId));
+      // PR-D1: freeze the authoritative gate facts next to the trajectory. The collector only READS.
+      return this.exemplars.capture(
+        params,
+        (originSessionId, jobId) => this.lookupJobForExemplar(originSessionId, jobId),
+        context => this.collectExemplarGateEvidence(context),
+      );
     }
     if (Object.hasOwn(TARGET_METHODS, method)) {
       if (method === 'execution_target_probe') return this.probeTarget(z.object({ targetId: string }).strict().parse(params).targetId, { force: true });
@@ -7420,6 +7628,117 @@ function inactiveColdReadBudget(): TelemetryColdReadBudget {
 const WORKBENCH_TIMELINE_MAX_MESSAGES = 200;
 
 /**
+ * PR-D1: how many scoped jobs one gate-evidence read may materialize.
+ *
+ * `LedgerJobView` clones a job's attempts and acceptance history, so an unbounded walk over a large
+ * ledger would make a diagnostic GET expensive. 120 comfortably covers a coordinator session; the
+ * packet itself keeps only the newest 40 in `jobs` and reports the rest as `truncatedJobs`.
+ */
+const GATE_EVIDENCE_MAX_SCANNED_JOBS = 120;
+/** How many distinct traces one gate-evidence read may query telemetry for. */
+const GATE_EVIDENCE_MAX_TRACES = 50;
+/** Character budgets for the in-process trajectory behind `/distill-evidence`. */
+const DISTILL_TRAJECTORY_BRIEF_MAX_CHARS = 24_000;
+const DISTILL_TRAJECTORY_FULL_MAX_CHARS = 96_000;
+
+/** One bounded, redacted trajectory for the dual-source distill route. */
+export interface DistillTrajectoryProjection {
+  schemaVersion: string;
+  view: 'handoff' | 'brief' | 'full';
+  redacted: boolean;
+  redactionCount: number;
+  session: {
+    id: string;
+    provider: string;
+    workspace?: string;
+    title?: string;
+    createdAt?: string;
+    updatedAt?: string;
+    sizeBytes?: number;
+  };
+  stats: SessionTrajectory['stats'];
+  goal: string;
+  deliverables: string[];
+  pitfalls: string[];
+  delegations: DelegationRecord[];
+  truncated: boolean;
+  charBudget: number;
+  charCount: number;
+  /** Already redacted and character-budgeted by the reader. */
+  markdown: string;
+}
+
+/** The dual-source answer: redacted trajectory + authoritative gate evidence. */
+export interface SessionDistillEvidence {
+  schemaVersion: 1;
+  sessionId: string;
+  trajectory?: DistillTrajectoryProjection;
+  /** Machine code, present only when the trajectory was requested but unreadable. */
+  trajectoryUnavailableReason?: string;
+  /** `true` when the caller asked for ledger-only evidence (`includeTrajectory=false`). */
+  trajectorySkipped?: true;
+  gateEvidence: GateEvidencePacket;
+}
+
+/**
+ * Copy the reader's trajectory into the route's bounded shape.
+ *
+ * `turns`/`steps`/`todos`/`messages`/`commits` are intentionally NOT copied: the redacted `markdown`
+ * already carries the process outline, and the structured gate facts come from the ledger, so
+ * duplicating them here would only inflate the response.
+ */
+function projectDistillTrajectory(trajectory: SessionTrajectory): DistillTrajectoryProjection {
+  const session = trajectory.session;
+  return {
+    schemaVersion: trajectory.schemaVersion,
+    view: trajectory.view,
+    redacted: trajectory.redacted,
+    redactionCount: trajectory.redactionCount,
+    session: {
+      id: session.id,
+      provider: session.provider,
+      ...(session.workspace ? { workspace: session.workspace } : {}),
+      ...(session.title ? { title: session.title } : {}),
+      ...(session.createdAt ? { createdAt: session.createdAt } : {}),
+      ...(session.updatedAt ? { updatedAt: session.updatedAt } : {}),
+      ...(session.sizeBytes === undefined ? {} : { sizeBytes: session.sizeBytes }),
+    },
+    stats: trajectory.stats,
+    goal: trajectory.goal,
+    deliverables: trajectory.deliverables,
+    pitfalls: trajectory.pitfalls,
+    delegations: Array.isArray(trajectory.delegations) ? trajectory.delegations : [],
+    truncated: trajectory.truncated,
+    charBudget: trajectory.charBudget,
+    charCount: trajectory.charCount,
+    markdown: trajectory.markdown,
+  };
+}
+
+/** Render the dual-source answer as one Markdown document (trajectory first, gate evidence second). */
+export function formatSessionDistillEvidenceMarkdown(evidence: SessionDistillEvidence): string {
+  const lines: string[] = [];
+  lines.push('# 会话双源蒸馏证据', '');
+  lines.push(`- 会话：\`${evidence.sessionId}\``);
+  lines.push(`- schemaVersion：${evidence.schemaVersion}`);
+  lines.push('');
+  lines.push('## 源一：脱敏轨迹（@1agents/session-reader）', '');
+  if (evidence.trajectory) {
+    lines.push(`- view：${evidence.trajectory.view}；redacted：${evidence.trajectory.redacted ? '是' : '否'}；脱敏命中：${evidence.trajectory.redactionCount}`);
+    if (evidence.trajectory.session.title) lines.push(`- 标题：${evidence.trajectory.session.title}`);
+    if (evidence.trajectory.session.workspace) lines.push(`- 工作区：${evidence.trajectory.session.workspace}`);
+    lines.push('', evidence.trajectory.markdown, '');
+  } else if (evidence.trajectorySkipped) {
+    lines.push('_（本次未请求轨迹：`includeTrajectory=false`）_', '');
+  } else {
+    lines.push(`_（轨迹不可用：${evidence.trajectoryUnavailableReason ?? 'unknown'}）_`, '');
+  }
+  lines.push('## 源二：门禁证据（1ACP 权威账本）', '');
+  lines.push(formatGateEvidenceMarkdown(evidence.gateEvidence));
+  return lines.join('\n');
+}
+
+/**
  * Bucket an already-read edge list by `traceId`, preserving the store's own order inside each bucket.
  *
  * The telemetry store returns edges oldest-first, and `projectTraceTopology` sorts by `recordedAt`
@@ -7657,7 +7976,13 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           const raw = pathname.slice('/workbench/telemetry/sessions/'.length);
           // PR-T19: `<sessionId>/handoff` is the mid-flight handoff packet; `<sessionId>/timeline` is the
           // turn timeline. Anything else under this prefix is not a session route at all.
-          const suffix = raw.endsWith('/handoff') ? '/handoff' : raw.endsWith('/timeline') ? '/timeline' : undefined;
+          // PR-T19: `<sessionId>/handoff` is the mid-flight handoff packet; `<sessionId>/timeline` is the
+          // turn timeline; PR-D1 adds `<sessionId>/distill-evidence` (trajectory + gate evidence).
+          // Anything else under this prefix is not a session route at all.
+          const suffix = raw.endsWith('/handoff') ? '/handoff'
+            : raw.endsWith('/timeline') ? '/timeline'
+              : raw.endsWith('/distill-evidence') ? '/distill-evidence'
+                : undefined;
           if (!suffix) return json(res, 404, { error: 'No workbench route' });
           const encoded = raw.slice(0, -suffix.length);
           // Exactly one path segment, never empty: `/sessions//timeline` and `/sessions/a/b/timeline`
@@ -7691,6 +8016,25 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
               return void res.end(markdown);
             }
             return reply(200, packet);
+          }
+          if (suffix === '/distill-evidence') {
+            // PR-D1. The query is strict for the same reason the handoff query is: an unknown key or an
+            // unsupported enum value is a 400, never a silent fallback to a default shape.
+            const query = z.object({
+              format: z.enum(['json', 'markdown']).optional(),
+              includeTrajectory: z.enum(['0', '1', 'true', 'false']).optional(),
+              trajectoryView: z.enum(['brief', 'full']).optional(),
+            }).strict().parse(Object.fromEntries(url.searchParams));
+            const evidence = await gateway.workbenchSessionDistillEvidence(sessionId, {
+              ...(query.includeTrajectory === undefined
+                ? {} : { includeTrajectory: query.includeTrajectory === '1' || query.includeTrajectory === 'true' }),
+              ...(query.trajectoryView === undefined ? {} : { trajectoryView: query.trajectoryView }),
+            });
+            if (query.format === 'markdown') {
+              res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'no-store' });
+              return void res.end(formatSessionDistillEvidenceMarkdown(evidence));
+            }
+            return reply(200, evidence);
           }
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
           return reply(200, await gateway.workbenchSessionTimeline(sessionId));

@@ -11,7 +11,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, mkdirSync, realpathSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import {
+  adapters, buildSessionTrajectory, loadSession,
+  type DelegationRecord, type SessionTrajectory,
+} from '@1agents/session-reader';
 import { z } from 'zod';
+import type { GateEvidencePacket } from './gate-evidence.js';
+import { formatGateEvidenceMarkdown } from './gate-evidence.js';
 import type { LedgerAttempt, LedgerJobView } from './ledger.js';
 
 const safeId = z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/, 'Expected a safe identifier (alphanumeric, ., _, -)');
@@ -43,6 +49,13 @@ export const exemplarConfigSchema = z.object({
   trajectoryMaxChars: z.number().int().min(2000).max(200_000).default(24_000),
   /** Hard wall-clock timeout for one reader invocation (default 15_000 ms). */
   trajectoryTimeoutMs: z.number().int().min(500).max(60_000).default(15_000),
+  /**
+   * PR-D1: read the trajectory IN PROCESS through `@1agents/session-reader` instead of spawning the
+   * `1session` CLI. Only used when `readerExecutable` is NOT configured, so the documented
+   * `reader_not_configured` contract for existing configs is untouched. The reader performs its own
+   * all-host + cold-archive search: this flag never pins a default DSH directory (PR-T10 invariant).
+   */
+  inProcessTrajectory: z.boolean().optional(),
 }).strict();
 export type ExemplarConfigInput = z.input<typeof exemplarConfigSchema>;
 export type ExemplarConfig = z.output<typeof exemplarConfigSchema>;
@@ -71,6 +84,12 @@ export const exemplarCaptureSchema = z.object({
    * trajectory can be frozen. Defaults to `false` so existing offline callers keep working.
    */
   requireTrajectory: z.boolean().optional(),
+  /**
+   * PR-D1: which reader view to freeze. `brief` (default) is the compact冷启动 outline; `full` keeps
+   * more turns for a deep distillation pass. The frozen file names stay `trajectory-brief.*` either
+   * way so `role-distiller`'s documented read path never changes.
+   */
+  trajectoryView: z.enum(['brief', 'full']).optional(),
 }).strict().superRefine((value, ctx) => {
   if (value.source.kind === 'job') {
     if (!value.source.jobId) ctx.addIssue({ code: 'custom', path: ['source', 'jobId'], message: 'jobId is required when source.kind is "job"' });
@@ -97,16 +116,21 @@ export const exemplarListSchema = z.object({
 }).strict();
 
 export const EXEMPLAR_METHODS = {
+  // These three descriptions ship inside `/manifest`, so they are kept to the words an MCP client needs
+  // to CHOOSE the method (source, prerequisite, selector, filters). Every payload guarantee that used
+  // to be spelled out here — noise stripping, compact summary + digest, never returning the raw
+  // transcript — is still enforced by the code and documented in the exemplar docs, but it would cost
+  // manifest bytes on every discovery call.
   exemplar_capture: {
-    description: '收藏样板（确定性冻结只读标杆包，无模型）：支持从网关 job（自动带出已登记产物并可合并 artifactPaths）或本地 DSH session（需配置 exemplar.dshHome）剥离噪音并冻结只读快照，仅返回紧凑摘要与 digest，不回传原始会话正文。',
+    description: '收藏样板：从 job 或 DSH session（需 exemplar.dshHome）冻结只读包。',
     parameters: z.toJSONSchema(exemplarCaptureSchema),
   },
   exemplar_get: {
-    description: '按 exemplarId 读取已收藏样板（只读标杆包）的紧凑摘要、观测成本与信号产物哈希清单，不回传原始会话正文。',
+    description: '按 exemplarId 读样板摘要与产物哈希。',
     parameters: z.toJSONSchema(exemplarGetSchema),
   },
   exemplar_list: {
-    description: '列出已收藏样板（只读标杆包）索引，支持按 businessLine、targetRoleId 与 sourceKind 筛选；limit 可选，默认 50。',
+    description: '列出样板索引，按业务线/角色/来源筛选。',
     parameters: z.toJSONSchema(exemplarListSchema),
   },
 };
@@ -163,7 +187,7 @@ export interface ExemplarSignalArtifact {
 export interface ExemplarTrajectoryBrief {
   status: 'captured' | 'unavailable';
   schemaVersion?: string;
-  view?: 'brief';
+  view?: 'brief' | 'full';
   redacted?: boolean;
   redactionCount?: number;
   totalTurns?: number;
@@ -177,6 +201,36 @@ export interface ExemplarTrajectoryBrief {
   /** sha256 of the frozen `trajectory-brief.json` bytes. */
   sha256?: string;
   /** Redacted short reason, only when `status === 'unavailable'`. */
+  reason?: string;
+}
+
+/**
+ * PR-D1: compact pointer to the frozen gate-evidence pair.
+ *
+ * Same rule as {@link ExemplarTrajectoryBrief}: the RPC value carries ONLY counters and file
+ * pointers. `role-distiller` reads `gate-evidence.json` / `artifacts/gate-evidence.md` from the
+ * read-only pack, so `exemplar_capture` / `exemplar_get` / `exemplar_list` never grow a megabyte.
+ */
+export interface ExemplarGateEvidenceSummary {
+  status: 'captured' | 'unavailable';
+  schemaVersion?: number;
+  scopeKind?: 'job' | 'session';
+  totalJobs?: number;
+  gatedJobs?: number;
+  ungatedJobs?: number;
+  bounceCount?: number;
+  escalationCount?: number;
+  orphanJobs?: number;
+  openTicketIssues?: number;
+  acceptedProposals?: number;
+  distillSignalCount?: number;
+  /** `gate-evidence.json` — the full bounded packet at the pack root. */
+  jsonFile?: 'gate-evidence.json';
+  /** `artifacts/gate-evidence.md` — the human-readable rendering. */
+  markdownFile?: 'artifacts/gate-evidence.md';
+  /** sha256 of the frozen `gate-evidence.json` bytes. */
+  sha256?: string;
+  /** Machine code, only when `status === 'unavailable'`. */
   reason?: string;
 }
 
@@ -201,6 +255,8 @@ export interface ExemplarRecord {
     files: string[];
   };
   trajectoryBrief?: ExemplarTrajectoryBrief;
+  /** PR-D1: compact pointer to the frozen gate-evidence pair (counters + file names only). */
+  gateEvidence?: ExemplarGateEvidenceSummary;
   exemplarDir: string;
   manifestPath: string;
   digest: string;
@@ -272,17 +328,44 @@ const TEXT_SNAPSHOT_EXTS = new Set([
 /** Frozen pack layout for the redacted `1session trajectory --view brief` output. */
 const TRAJECTORY_JSON_FILE = 'trajectory-brief.json';
 const TRAJECTORY_MARKDOWN_FILE = 'artifacts/trajectory-brief.md';
+/** PR-D1: the frozen dual-source gate-evidence pair, next to (never inside) `exemplar.json`. */
+const GATE_EVIDENCE_JSON_FILE = 'gate-evidence.json';
+const GATE_EVIDENCE_MARKDOWN_FILE = 'artifacts/gate-evidence.md';
 /** Bounded reader output: a brief is character-budgeted upstream, so 4 MiB is already generous. */
 const TRAJECTORY_READER_MAX_BUFFER = 4 * 1024 * 1024;
+/**
+ * Hard ceiling for the frozen gate-evidence JSON. The packet is already bounded per list by
+ * `gate-evidence.ts`; this is the last line of defence so a hostile collector cannot write a
+ * multi-megabyte file into a pack that must stay cheap to read.
+ */
+const GATE_EVIDENCE_JSON_MAX_BYTES = 1024 * 1024;
 
 /**
- * Strict shape of `1session trajectory <sessionId> --view brief --no-index --json`.
+ * Row cap for the reader's own high-signal ledgers (`steps.items`, `todos.items`, `messages`,
+ * `commits`). `@1agents/session-reader` already slices `messages` / `commits` / `delegations` to 20
+ * (`brief`) or 100 (`full`) rows, and `steps.items` is ONE snapshot rather than a history, so 1,000 is
+ * unreachable for a real session while still bounding a hostile document. Derived from the reader's own
+ * full-view window so the two never drift silently.
+ */
+const TRAJECTORY_READER_FULL_VIEW_ROWS = 100;
+const TRAJECTORY_LEDGER_MAX_ROWS = 10 * TRAJECTORY_READER_FULL_VIEW_ROWS;
+/** Short machine values (`sha`, `timestamp`). Generous next to a real git sha / ISO instant. */
+const TRAJECTORY_LEDGER_MAX_TOKEN_CHARS = 64;
+/** One commit subject/body, already redacted by the reader. */
+const TRAJECTORY_LEDGER_MAX_COMMIT_CHARS = 8 * 1024;
+
+/**
+ * Strict shape of `1session trajectory <sessionId> --view <brief|full> --no-index --json`.
  * `redacted` is deliberately validated as a boolean here and then re-checked as `=== true` so an
  * explicitly unredacted document is refused with a precise reason instead of a generic schema error.
+ *
+ * EXPORTED because the frozen `trajectory-brief.json` is a cross-role contract: `role-distiller` and
+ * the PR-D2 regression suite must assert the SAME shape this module freezes, instead of keeping a
+ * private copy that could drift.
  */
-const trajectoryBriefPayloadSchema = z.object({
+export const trajectoryBriefPayloadSchema = z.object({
   schemaVersion: z.string().trim().min(1).max(32),
-  view: z.literal('brief'),
+  view: z.enum(['brief', 'full']),
   redacted: z.boolean(),
   redactionCount: z.number().int().min(0),
   session: z.record(z.string(), z.unknown()),
@@ -304,7 +387,44 @@ const trajectoryBriefPayloadSchema = z.object({
   charBudget: z.number().int().min(0),
   charCount: z.number().int().min(0),
   markdown: z.string().min(1).max(TRAJECTORY_READER_MAX_BUFFER),
+  /**
+   * PR-D1: the reader's own delegation ledger, kept on the frozen payload so the gate-evidence join
+   * can be replayed from the pack alone. Bounded and already redacted by the reader.
+   */
+  delegations: z.array(z.record(z.string(), z.unknown())).max(200).optional(),
+  /**
+   * PR-D1 / M1: `@1agents/session-reader@0.12.13` also emits these four ledgers, and a plain `z.object`
+   * would SILENTLY STRIP them from the frozen `trajectory-brief.json` — the exact class of loss this
+   * round exists to stop. They are the highest-signal rows a transcript has (what was planned, what was
+   * open, which sessions were messaged, which commits landed), already redacted upstream by the
+   * reader's own scrubber, so they are validated and then frozen as-is rather than dropped.
+   *
+   * Nested objects are LOOSE (`z.looseObject`): a future reader release may add a field to `steps` /
+   * `todos` / a commit, and that new field must survive into the pack instead of vanishing at the
+   * boundary. Row counts and the one free-text value are bounded for the reasons above.
+   */
+  steps: z.looseObject({
+    source: z.enum(['update_steps', 'todo/write']),
+    items: z.array(z.record(z.string(), z.unknown())).max(TRAJECTORY_LEDGER_MAX_ROWS),
+    turn: z.number().int().min(0).optional(),
+    eventIndex: z.number().int().min(0).optional(),
+    timestamp: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
+  }).optional(),
+  todos: z.looseObject({
+    total: z.number().int().min(0),
+    counts: z.record(z.string(), z.number().int().min(0)),
+    events: z.record(z.string(), z.number().int().min(0)),
+    items: z.array(z.record(z.string(), z.unknown())).max(TRAJECTORY_LEDGER_MAX_ROWS),
+  }).optional(),
+  messages: z.array(z.record(z.string(), z.unknown())).max(TRAJECTORY_LEDGER_MAX_ROWS).optional(),
+  commits: z.array(z.looseObject({
+    message: z.string().max(TRAJECTORY_LEDGER_MAX_COMMIT_CHARS),
+    sha: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
+    timestamp: z.string().max(TRAJECTORY_LEDGER_MAX_TOKEN_CHARS).optional(),
+  })).max(TRAJECTORY_LEDGER_MAX_ROWS).optional(),
 });
+/** Inferred reader payload: the one document both the CLI and in-process paths must satisfy. */
+export type TrajectoryBriefPayload = z.infer<typeof trajectoryBriefPayloadSchema>;
 
 interface CapturedTrajectoryBrief {
   status: 'captured';
@@ -313,12 +433,94 @@ interface CapturedTrajectoryBrief {
   jsonBytes: Buffer;
   markdownBytes: Buffer;
   totalTurns: number;
+  /** PR-D1: the reader's own delegation records, already redacted, for the authoritative-ledger join. */
+  delegations: DelegationRecord[];
 }
 interface UnavailableTrajectoryBrief {
   status: 'unavailable';
   summary: ExemplarTrajectoryBrief;
 }
 type TrajectoryBriefExtraction = CapturedTrajectoryBrief | UnavailableTrajectoryBrief;
+
+/**
+ * PR-D1: what the gateway hands `ExemplarStore.capture` so the pack can freeze authoritative gate
+ * facts next to the trajectory it just read.
+ *
+ * The store NEVER reads the ledger itself: it only supplies identity (which job/session this pack is
+ * about, plus the trajectory's own delegation ledger) and lets the gateway do the read-only join.
+ */
+export interface GateEvidenceCaptureContext {
+  sourceKind: 'job' | 'dsh_session';
+  jobId?: string;
+  originSessionId?: string;
+  sessionId?: string;
+  trajectoryDelegations?: DelegationRecord[];
+}
+export type GateEvidenceCollector =
+  (context: GateEvidenceCaptureContext) => Promise<GateEvidencePacket | undefined> | GateEvidencePacket | undefined;
+
+/** A frozen (or deliberately unavailable) gate-evidence pair, held in memory before staging. */
+interface CollectedGateEvidence {
+  summary: ExemplarGateEvidenceSummary;
+  jsonBytes?: Buffer;
+  markdownBytes?: Buffer;
+}
+
+function unavailableGateEvidence(reason: string): CollectedGateEvidence {
+  return { summary: { status: 'unavailable', reason: reason.slice(0, 200) || 'gate_evidence_failed' } };
+}
+
+/**
+ * Collect gate evidence with a HARD fail-open boundary.
+ *
+ * A gate read must never block freezing an exemplar: a throwing collector, a packet that fails to
+ * serialize and an oversized packet each degrade to `status: "unavailable"` with a machine-code
+ * reason. Nothing about the ledger leaks into that reason.
+ */
+async function collectGateEvidenceOrDegrade(
+  collect: GateEvidenceCollector | undefined,
+  context: GateEvidenceCaptureContext,
+): Promise<CollectedGateEvidence | undefined> {
+  // Legacy callers pass no collector at all: keep the pre-PR-D1 pack shape (no `gateEvidence` key).
+  if (!collect) return undefined;
+  let packet: GateEvidencePacket | undefined;
+  try {
+    packet = await collect(context);
+  } catch {
+    return unavailableGateEvidence('gate_evidence_failed');
+  }
+  if (!packet) return unavailableGateEvidence('gate_evidence_unavailable');
+  let jsonBytes: Buffer;
+  try {
+    jsonBytes = Buffer.from(`${JSON.stringify(packet, null, 2)}\n`, 'utf8');
+  } catch {
+    return unavailableGateEvidence('gate_evidence_unserializable');
+  }
+  if (jsonBytes.byteLength > GATE_EVIDENCE_JSON_MAX_BYTES) {
+    return unavailableGateEvidence('gate_evidence_too_large');
+  }
+  return {
+    summary: {
+      status: 'captured',
+      schemaVersion: packet.schemaVersion,
+      scopeKind: packet.scope.kind,
+      totalJobs: packet.summary.totalJobs,
+      gatedJobs: packet.summary.gatedJobs,
+      ungatedJobs: packet.summary.ungatedJobs,
+      bounceCount: packet.summary.bounceCount,
+      escalationCount: packet.summary.escalationCount,
+      orphanJobs: packet.summary.orphanJobs,
+      openTicketIssues: packet.summary.openTicketIssues,
+      acceptedProposals: packet.summary.acceptedProposals,
+      distillSignalCount: packet.distillSignals.length,
+      jsonFile: GATE_EVIDENCE_JSON_FILE,
+      markdownFile: GATE_EVIDENCE_MARKDOWN_FILE,
+      sha256: sha256Hex(jsonBytes),
+    },
+    jsonBytes,
+    markdownBytes: Buffer.from(formatGateEvidenceMarkdown(packet), 'utf8'),
+  };
+}
 
 /** Reasons are machine codes only — never stderr text, paths or credentials. */
 function sanitizeTrajectoryReason(raw: string): string {
@@ -328,6 +530,41 @@ function sanitizeTrajectoryReason(raw: string): string {
 
 function unavailableTrajectoryBrief(reason: string): UnavailableTrajectoryBrief {
   return { status: 'unavailable', summary: { status: 'unavailable', reason: sanitizeTrajectoryReason(reason) } };
+}
+
+/**
+ * Keep ONLY the delegation fields this repo consumes, with bounded strings.
+ *
+ * The reader has already redacted `title`/`purpose`; this pass exists so a hostile or future-shaped
+ * reader payload cannot smuggle an unbounded object (tool output, raw arguments) into 1ACP or into
+ * the gate-evidence join. Unknown keys are dropped, never copied.
+ */
+function sanitizeDelegations(raw: readonly unknown[] | undefined): DelegationRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DelegationRecord[] = [];
+  for (const item of raw.slice(0, 200)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const tool = typeof record.tool === 'string' ? record.tool.slice(0, 200) : undefined;
+    if (!tool) continue;
+    const text = (key: string, max: number): string | undefined =>
+      typeof record[key] === 'string' && (record[key] as string).trim() ? (record[key] as string).slice(0, max) : undefined;
+    out.push({
+      tool,
+      ...(text('method', 200) ? { method: text('method', 200)! } : {}),
+      ...(text('title', 200) ? { title: text('title', 200)! } : {}),
+      ...(text('purpose', 200) ? { purpose: text('purpose', 200)! } : {}),
+      ...(text('roleId', 200) ? { roleId: text('roleId', 200)! } : {}),
+      ...(text('targetId', 500) ? { targetId: text('targetId', 500)! } : {}),
+      ...(text('jobId', 500) ? { jobId: text('jobId', 500)! } : {}),
+      ...(typeof record.ok === 'boolean' ? { ok: record.ok } : {}),
+      turn: typeof record.turn === 'number' && Number.isFinite(record.turn) ? Math.max(0, Math.trunc(record.turn)) : 0,
+      eventIndex: typeof record.eventIndex === 'number' && Number.isFinite(record.eventIndex) ? Math.max(0, Math.trunc(record.eventIndex)) : 0,
+      ...(text('callId', 500) ? { callId: text('callId', 500)! } : {}),
+      ...(text('timestamp', 64) ? { timestamp: text('timestamp', 64)! } : {}),
+    });
+  }
+  return out;
 }
 
 function classifyReaderFailure(error: unknown): string {
@@ -545,7 +782,7 @@ function parseTrajectoryBrief(raw: unknown): ExemplarTrajectoryBrief | undefined
 
   const brief: ExemplarTrajectoryBrief = { status: rec.status };
   if (typeof rec.schemaVersion === 'string' && rec.schemaVersion) brief.schemaVersion = rec.schemaVersion.slice(0, 32);
-  if (rec.view === 'brief') brief.view = 'brief';
+  if (rec.view === 'brief' || rec.view === 'full') brief.view = rec.view;
   if (typeof rec.redacted === 'boolean') brief.redacted = rec.redacted;
   if (typeof rec.truncated === 'boolean') brief.truncated = rec.truncated;
   for (const key of ['redactionCount', 'totalTurns', 'includedTurns', 'droppedNoiseEvents'] as const) {
@@ -557,6 +794,39 @@ function parseTrajectoryBrief(raw: unknown): ExemplarTrajectoryBrief | undefined
     if (typeof value === 'string' && value) brief[key] = value.slice(0, 4096);
   }
   return brief;
+}
+
+/**
+ * Tolerant reader for `exemplar.json#gateEvidence`.
+ *
+ * Packs written before PR-D1 have no such key and MUST keep loading unchanged, so anything
+ * unexpected is dropped instead of failing the pack. Counters are non-negative integers only.
+ */
+function parseGateEvidence(raw: unknown): ExemplarGateEvidenceSummary | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (rec.status !== 'captured' && rec.status !== 'unavailable') return undefined;
+  const summary: ExemplarGateEvidenceSummary = { status: rec.status };
+  if (typeof rec.schemaVersion === 'number' && Number.isInteger(rec.schemaVersion) && rec.schemaVersion > 0) {
+    summary.schemaVersion = rec.schemaVersion;
+  }
+  if (rec.scopeKind === 'job' || rec.scopeKind === 'session') summary.scopeKind = rec.scopeKind;
+  for (const key of ['totalJobs', 'gatedJobs', 'ungatedJobs', 'bounceCount', 'escalationCount', 'orphanJobs',
+    'openTicketIssues', 'acceptedProposals', 'distillSignalCount'] as const) {
+    const value = parseNumber(rec[key]);
+    if (value !== undefined) summary[key] = value;
+  }
+  for (const key of ['jsonFile', 'markdownFile', 'sha256', 'reason'] as const) {
+    const value = rec[key];
+    if (key === 'jsonFile') {
+      if (value === GATE_EVIDENCE_JSON_FILE) summary.jsonFile = GATE_EVIDENCE_JSON_FILE;
+    } else if (key === 'markdownFile') {
+      if (value === GATE_EVIDENCE_MARKDOWN_FILE) summary.markdownFile = GATE_EVIDENCE_MARKDOWN_FILE;
+    } else if (typeof value === 'string' && value) {
+      summary[key] = value.slice(0, 4096);
+    }
+  }
+  return summary;
 }
 
 function parseProjcache(raw: unknown): {
@@ -669,6 +939,125 @@ function extractAttemptRouting(attempt?: LedgerAttempt): { provider?: string; mo
   };
 }
 
+/**
+ * In-process trajectory read through `@1agents/session-reader` (PR-D1).
+ *
+ * RESPONSIBILITY SPLIT — load-bearing, same as PR-T10:
+ *
+ *   `@1agents/session-reader` owns the READ side. It locates the transcript across every supported
+ *   host (DSH hot store, DSH cold archive, Claude Code, Codex, Antigravity, Grok), decompresses the
+ *   multi-frame zstd journal, parses it, redacts free text and renders the bounded trajectory view.
+ *
+ *   1ACP owns only the OPTIONAL directory pin (an operator/test that explicitly configured one root)
+ *   and the identity check. When `sessionsDirectory` is omitted the reader performs its own all-host
+ *   + cold-archive search — this helper NEVER substitutes a `defaultSessionsDirectory()`, because
+ *   that would silently narrow the search to one DSH root and hide every other host (PR-T10).
+ */
+export interface InProcessTrajectoryOptions {
+  view?: 'brief' | 'full';
+  maxChars?: number;
+  /**
+   * An explicitly configured DSH sessions root. Honoured EXCLUSIVELY (no fallback beyond it), so a
+   * test or an operator pinning one tree can never pick up a session from somewhere else.
+   */
+  sessionsDirectory?: string;
+}
+
+export type InProcessTrajectoryOutcome =
+  | { status: 'captured'; trajectory: SessionTrajectory; delegations: DelegationRecord[] }
+  | { status: 'unavailable'; reason: string };
+
+/** Transcript file names a DSH session directory may hold, newest supported version first. */
+const DSH_TRANSCRIPT_NAMES = ['session.v4.jsonl.zstd', 'session.v4.jsonl', 'session.v2.jsonl.zstd', 'session.v2.jsonl'];
+/** Bounded project-directory scan for the explicitly pinned root. */
+const DSH_PROJECT_SCAN_LIMIT = 200;
+
+/** Every spelling of one session id, validated first so a derived name is never a bad path segment. */
+function inProcessSessionCandidates(sessionId: string): string[] {
+  const bare = sessionId.startsWith('session-') ? sessionId.slice('session-'.length) : sessionId;
+  const wanted = new Set<string>([sessionId, bare, `session-${bare}`]);
+  return [...wanted].filter(value => safeId.safeParse(value).success);
+}
+
+/**
+ * Load one session from an explicitly configured DSH sessions root.
+ *
+ * Discovery is deliberately tiny (root → project dir → session dir → transcript) and every hop is
+ * symlink-rejected and realpath-confined to the root. PARSING is entirely the reader's: the dsh
+ * adapter's own `parse` produces the `NormalizedSession` 1ACP then renders a trajectory from.
+ */
+async function loadScopedDshSession(sessionsDirectory: string, sessionId: string) {
+  const root = await realpath(sessionsDirectory).catch(() => undefined);
+  if (!root) return undefined;
+  const adapter = adapters.find(item => item.provider === 'dsh');
+  if (!adapter) return undefined;
+  const wanted = new Set(inProcessSessionCandidates(sessionId));
+  if (wanted.size === 0) return undefined;
+  const projects = await readdir(root, { withFileTypes: true }).catch(() => []);
+  for (const projectEntry of projects.slice(0, DSH_PROJECT_SCAN_LIMIT)) {
+    if (!projectEntry.isDirectory() || projectEntry.isSymbolicLink()) continue;
+    const projectDirectory = path.join(root, projectEntry.name);
+    const projectReal = await realpath(projectDirectory).catch(() => undefined);
+    if (!projectReal || !strictlyWithin(root, projectReal)) continue;
+    const entries = await readdir(projectReal, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || !wanted.has(entry.name)) continue;
+      const sessionDirectory = path.join(projectReal, entry.name);
+      for (const name of DSH_TRANSCRIPT_NAMES) {
+        const file = path.join(sessionDirectory, name);
+        const info = await lstat(file).catch(() => undefined);
+        if (!info || !info.isFile() || info.isSymbolicLink()) continue;
+        const real = await realpath(file).catch(() => undefined);
+        if (!real || !strictlyWithin(root, real)) continue;
+        const id = entry.name.startsWith('session-') ? entry.name.slice('session-'.length) : entry.name;
+        return adapter.parse({ id, path: real, mtimeMs: info.mtimeMs, sizeBytes: info.size });
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Read one redacted trajectory in process. Pure read: no index write, no telemetry, no model.
+ *
+ * `{ useIndex: false }` is intentional — a diagnostic read must not append to the reader's SQLite
+ * index (that would be a disk write behind a GET route).
+ */
+export async function loadInProcessTrajectory(
+  sessionId: string,
+  options: InProcessTrajectoryOptions = {},
+): Promise<InProcessTrajectoryOutcome> {
+  if (!safeId.safeParse(sessionId).success) return { status: 'unavailable', reason: 'unsafe_session_id' };
+  let session;
+  try {
+    session = options.sessionsDirectory
+      ? await loadScopedDshSession(options.sessionsDirectory, sessionId)
+      : await loadSession(sessionId, { useIndex: false });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : '';
+    return { status: 'unavailable', reason: /not found/i.test(message) ? 'session_not_found' : 'session_unreadable' };
+  }
+  if (!session) return { status: 'unavailable', reason: 'session_not_found' };
+  let trajectory: SessionTrajectory;
+  try {
+    trajectory = buildSessionTrajectory(session, {
+      ...(options.view ? { view: options.view } : {}),
+      ...(options.maxChars ? { maxChars: options.maxChars } : {}),
+      // Never render an unredacted trajectory into 1ACP's memory in the first place.
+      redact: true,
+    });
+  } catch {
+    return { status: 'unavailable', reason: 'trajectory_failed' };
+  }
+  // Fail closed: a trajectory the reader itself marks as unredacted must never leave this function.
+  if (trajectory.redacted !== true) return { status: 'unavailable', reason: 'not_redacted' };
+  return {
+    status: 'captured',
+    trajectory,
+    delegations: Array.isArray(trajectory.delegations) ? trajectory.delegations : [],
+  };
+}
+
 export class ExemplarStore {
   readonly directory: string;
   private readonly config: ExemplarConfig;
@@ -764,20 +1153,25 @@ export class ExemplarStore {
     };
   }
 
-  /**
-   * Deterministically extract a redacted `brief` trajectory through the trusted `1session` reader.
-   * Pure read: nothing is written here. Any failure degrades to an `unavailable` summary whose
-   * reason is a machine code, never stderr text, so credentials cannot leak into the manifest.
-   */
-  private async extractTrajectoryBrief(sessionId: string | undefined): Promise<TrajectoryBriefExtraction> {
+/**
+ * Deterministically extract a redacted trajectory through the trusted `1session` reader.
+ * Pure read: nothing is written here. Any failure degrades to an `unavailable` summary whose
+ * reason is a machine code, never stderr text, so credentials cannot leak into the manifest.
+ */
+  private async extractTrajectoryBrief(sessionId: string | undefined, view: 'brief' | 'full'): Promise<TrajectoryBriefExtraction> {
     if (!sessionId) return unavailableTrajectoryBrief('no_session_id');
     if (!safeId.safeParse(sessionId).success) return unavailableTrajectoryBrief('unsafe_session_id');
     const executable = this.config.readerExecutable;
-    if (!executable) return unavailableTrajectoryBrief('reader_not_configured');
+    // PR-D1: with no CLI configured, an operator may opt into the in-process reader. The default
+    // stays "unavailable / reader_not_configured" so every pre-existing config keeps its contract.
+    if (!executable) {
+      if (this.config.inProcessTrajectory !== true) return unavailableTrajectoryBrief('reader_not_configured');
+      return this.extractTrajectoryInProcess(sessionId, view);
+    }
 
     const readerArgs = [
       'trajectory', sessionId,
-      '--view', 'brief',
+      '--view', view,
       '--max-chars', String(this.config.trajectoryMaxChars),
       '--no-index',
       '--json',
@@ -815,10 +1209,54 @@ export class ExemplarStore {
       jsonBytes,
       markdownBytes,
       totalTurns: parsed.data.stats.totalTurns,
+      delegations: sanitizeDelegations(parsed.data.delegations),
       summary: {
         status: 'captured',
         schemaVersion: parsed.data.schemaVersion,
-        view: 'brief',
+        view,
+        redacted: true,
+        redactionCount: parsed.data.redactionCount,
+        totalTurns: parsed.data.stats.totalTurns,
+        includedTurns: parsed.data.stats.includedTurns,
+        droppedNoiseEvents: parsed.data.stats.droppedNoiseEvents,
+        truncated: parsed.data.truncated,
+        markdownFile: TRAJECTORY_MARKDOWN_FILE,
+        jsonFile: TRAJECTORY_JSON_FILE,
+        sha256: sha256Hex(jsonBytes),
+      },
+    };
+  }
+
+  /**
+   * PR-D1: freeze the reader's own trajectory rendered IN PROCESS.
+   *
+   * The rendered object is pushed through the SAME payload schema the CLI path validates, so the
+   * frozen `trajectory-brief.json` has one contract regardless of how it was produced.
+   */
+  private async extractTrajectoryInProcess(
+    sessionId: string,
+    view: 'brief' | 'full',
+  ): Promise<TrajectoryBriefExtraction> {
+    const outcome = await loadInProcessTrajectory(sessionId, {
+      view,
+      maxChars: this.config.trajectoryMaxChars,
+    });
+    if (outcome.status === 'unavailable') return unavailableTrajectoryBrief(outcome.reason);
+    const parsed = trajectoryBriefPayloadSchema.safeParse(outcome.trajectory);
+    if (!parsed.success) return unavailableTrajectoryBrief('schema_invalid');
+    if (parsed.data.redacted !== true) return unavailableTrajectoryBrief('not_redacted');
+    const jsonBytes = Buffer.from(`${JSON.stringify(parsed.data, null, 2)}\n`, 'utf8');
+    const markdownBytes = Buffer.from(parsed.data.markdown, 'utf8');
+    return {
+      status: 'captured',
+      jsonBytes,
+      markdownBytes,
+      totalTurns: parsed.data.stats.totalTurns,
+      delegations: sanitizeDelegations(outcome.delegations),
+      summary: {
+        status: 'captured',
+        schemaVersion: parsed.data.schemaVersion,
+        view: parsed.data.view,
         redacted: true,
         redactionCount: parsed.data.redactionCount,
         totalTurns: parsed.data.stats.totalTurns,
@@ -891,6 +1329,7 @@ export class ExemplarStore {
       if (n !== undefined) observedCost[key] = n;
     }
     const trajectoryBrief = parseTrajectoryBrief(parsed.trajectoryBrief);
+    const gateEvidence = parseGateEvidence(parsed.gateEvidence);
 
     return {
       schemaVersion: typeof parsed.schemaVersion === 'string' ? parsed.schemaVersion : '1.0.0',
@@ -910,6 +1349,7 @@ export class ExemplarStore {
       signalArtifacts,
       discardedNoise: { filesCount, files: noiseFiles },
       ...(trajectoryBrief ? { trajectoryBrief } : {}),
+      ...(gateEvidence ? { gateEvidence } : {}),
       exemplarDir: realDir,
       manifestPath,
       digest,
@@ -960,6 +1400,12 @@ export class ExemplarStore {
   async capture(
     raw: unknown,
     lookupJob: (originSessionId: string, jobId: string) => JobLookupContext,
+    /**
+     * PR-D1: a READ-ONLY gate-evidence collector supplied by the gateway. Omitted => the pack keeps
+     * its pre-PR-D1 shape (no `gateEvidence` key). Never allowed to block the freeze: a throw, an
+     * unserializable packet and an oversized packet all degrade to `status: "unavailable"`.
+     */
+    collectGateEvidence?: GateEvidenceCollector,
   ): Promise<ExemplarRecord> {
     // --- Stage 1: Full pre-validation & deterministic collection (ZERO disk writes) ---
     const input = exemplarCaptureSchema.parse(raw);
@@ -1047,7 +1493,7 @@ export class ExemplarStore {
     const trajectorySessionId = input.source.kind === 'dsh_session'
       ? input.source.sessionId
       : sourceRecord.sessionId;
-    const trajectory = await this.extractTrajectoryBrief(trajectorySessionId);
+    const trajectory = await this.extractTrajectoryBrief(trajectorySessionId, input.trajectoryView ?? 'brief');
     if (trajectory.status === 'unavailable' && input.requireTrajectory === true) {
       throw new ExemplarError(
         'trajectory_unavailable',
@@ -1058,6 +1504,20 @@ export class ExemplarStore {
     if (trajectory.status === 'captured' && observedCost.turns === undefined) {
       observedCost = { ...observedCost, turns: trajectory.totalTurns };
     }
+
+    // PR-D1: the second source. The gateway joins the trajectory's own delegation ledger against the
+    // authoritative A2A ledger, and the result is frozen next to the trajectory (never inside
+    // `exemplar.json`). Collected here, in the ZERO-write phase, so a failure can only degrade.
+    const gateEvidence = await collectGateEvidenceOrDegrade(collectGateEvidence, {
+      sourceKind: input.source.kind === 'job' ? 'job' : 'dsh_session',
+      ...(input.source.kind === 'job'
+        ? { jobId: input.source.jobId!, originSessionId: input.originSessionId! }
+        : { sessionId: input.source.sessionId! }),
+      // The trajectory's own delegations are the "other" half of the 1:1 join, when it produced any.
+      ...(trajectory.status === 'captured' && trajectory.delegations.length > 0
+        ? { trajectoryDelegations: trajectory.delegations }
+        : {}),
+    });
 
     for (const callerPath of input.artifactPaths ?? []) {
       candidateArtifacts.push({ filePath: callerPath, origin: 'caller' });
@@ -1074,6 +1534,9 @@ export class ExemplarStore {
     // Reserve the trajectory brief name so a caller artifact of the same name is suffixed instead of
     // silently overwriting the redacted brief inside `artifacts/`.
     if (trajectory.status === 'captured') usedSnapshotNames.add(path.basename(TRAJECTORY_MARKDOWN_FILE));
+    // Same reservation for the gate-evidence Markdown: a caller artifact named `gate-evidence.md`
+    // must never overwrite the frozen dual-source evidence.
+    if (gateEvidence?.jsonBytes) usedSnapshotNames.add(path.basename(GATE_EVIDENCE_MARKDOWN_FILE));
 
     for (const candidate of candidateArtifacts) {
       // A job-registered artifact already verified by the host may live in a dedicated external artifactSpace;
@@ -1189,6 +1652,20 @@ export class ExemplarStore {
         await writeFile(trajectoryMarkdownPath, trajectory.markdownBytes, { mode: 0o600 });
         await chmod(trajectoryMarkdownPath, 0o444);
       }
+      if (gateEvidence?.jsonBytes) {
+        // Same atomicity as the trajectory pair: both files land inside the staging directory and
+        // only the final `rename` publishes a complete pack. `0o444` on both, so a distiller cannot
+        // rewrite the evidence it is supposed to reason FROM.
+        await mkdir(path.join(stagingDir, 'artifacts'), { recursive: true, mode: 0o700 });
+        const gateJsonPath = path.join(stagingDir, GATE_EVIDENCE_JSON_FILE);
+        await writeFile(gateJsonPath, gateEvidence.jsonBytes, { mode: 0o600 });
+        await chmod(gateJsonPath, 0o444);
+        if (gateEvidence.markdownBytes) {
+          const gateMarkdownPath = path.join(stagingDir, GATE_EVIDENCE_MARKDOWN_FILE);
+          await writeFile(gateMarkdownPath, gateEvidence.markdownBytes, { mode: 0o600 });
+          await chmod(gateMarkdownPath, 0o444);
+        }
+      }
 
       const manifestPayload = {
         schemaVersion: '1.0.0' as const,
@@ -1208,6 +1685,9 @@ export class ExemplarStore {
           files: discardedNoiseFiles,
         },
         trajectoryBrief: trajectory.summary,
+        // PR-D1: ONLY the compact summary. `gate-evidence.json` / `artifacts/gate-evidence.md` are
+        // read from the pack by path, so `exemplar_get` never returns a megabyte of evidence.
+        ...(gateEvidence ? { gateEvidence: gateEvidence.summary } : {}),
       };
       const manifestJson = `${JSON.stringify(manifestPayload, null, 2)}\n`;
       const manifestBytes = Buffer.from(manifestJson, 'utf8');
