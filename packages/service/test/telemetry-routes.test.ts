@@ -10,7 +10,7 @@
  * a failure, not a warning.
  */
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -50,12 +50,21 @@ interface Fixture {
  * The seeding deliberately records a hostile attempt `input` (prompt, tool args, cookie, env, bearer):
  * the routes read the ledger, so this is the strongest available proof that the projection never
  * reaches into `attempt.input`.
+ *
+ * `sessionTimeline.sessionsDir` is pinned to an EMPTY temp directory. Without it the projection's
+ * display enrichment performs the reader's all-host search for every seeded session id, which walks
+ * the host's real DSH/Claude/Codex stores — that made these route tests take seconds each and let a
+ * developer's local session count decide whether they passed. Pinning it keeps the fixture hermetic and
+ * makes the per-request work bound (edge reads, projection passes) the only variable under test.
  */
 async function fixture(t: TestContext): Promise<Fixture> {
   const root = await mkdtemp(join(tmpdir(), 'telemetry-routes-'));
+  const sessionsDirectory = join(root, 'sessions');
+  await mkdir(sessionsDirectory, { recursive: true });
   const config: A2AGatewayConfig = {
     stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000, storageBackend: 'json',
     workbench: { token, reviewerId: 'local-owner', reviewerName: '本机用户' },
+    sessionTimeline: { sessionsDir: sessionsDirectory },
   };
   let host = await serveA2AGateway(config, { report: false });
   t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }); });
@@ -673,7 +682,16 @@ test('PR-T3: a read-only projection changes neither the ledger nor the edge sink
   assert.equal(gateway.storageHealthy, true);
 });
 
-test('PR-T3 S1: a multi-trace list request reads the edge store exactly ONCE', { timeout: 30_000 }, async t => {
+/**
+ * PR-T3 S1 + PR-T17: the work bound of a list request, asserted on COLD and on WARM pages separately.
+ *
+ * The PR-T3 invariant is unchanged and must never be weakened: one list request reads the edge store
+ * exactly ONCE (never once per trace), and the spectrum over the same page never issues a second read.
+ * PR-T17 adds a second, equally falsifiable half: inside one revision the second route reuses the page
+ * cache — zero additional reads — and ANY data change (a new task, a directly appended edge) makes the
+ * very next request cold again, so reuse can never turn into a stale answer.
+ */
+test('PR-T3 S1: a multi-trace list request reads the edge store exactly ONCE — cold or warm', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const gateway = f.gateway();
   const base = Date.now();
@@ -692,24 +710,47 @@ test('PR-T3 S1: a multi-trace list request reads the edge store exactly ONCE', {
   const reads: Array<{ traceId?: string }> = [];
   internals.telemetry.query = (filter: { traceId?: string } = {}) => { reads.push({ ...filter }); return original(filter); };
 
+  // ---- COLD: the list reads the whole edge store exactly once for the whole page -------------------
   assert.equal((await f.request('/workbench/telemetry/traces')).status, 200);
   assert.equal(reads.length, 1, `the list must read the edge store once, not once per trace (got ${reads.length})`);
   assert.equal(reads[0]!.traceId, undefined, 'that single read is the unfiltered one');
 
+  // ---- WARM (PR-T17): the spectrum over the SAME revision reuses the page, so it reads NOTHING -----
   reads.length = 0;
   assert.equal((await f.request('/workbench/telemetry/sessions')).status, 200);
-  assert.equal(reads.length, 1, 'the spectrum reuses the same single read');
+  assert.equal(reads.length, 0, 'PR-T17: a warm spectrum reuses the page cache instead of re-reading edges');
+
+  // ---- and a directly appended edge busts it: the next spectrum is cold and reads once -------------
+  (gateway as any).telemetry.append(sanitizeTopologyEdge({ edgeId: 'edge-shared-late', traceId: Object.keys(gateway.ledger.readonlyState().jobs)[0]!,
+    kind: 'cross_session_msg', confidence: 'explicit', fromSessionId: 'S_router', toSessionId: 'S_deploy',
+    messageId: 'msg-shared-late', recordedAt: new Date(base + 9_000).toISOString() }));
+  reads.length = 0;
+  assert.equal((await f.request('/workbench/telemetry/sessions')).status, 200);
+  assert.equal(reads.length, 1, 'a new edge must immediately bust the page cache, and the cold spectrum still reads once');
+
+  // ---- a new task busts it too, so a COLD spectrum (not only a cold list) is covered ---------------
+  seedAttempt(gateway, { originSessionId: 'S_router', title: 'shared-new', executorSession: 'S_exec_new',
+    startMs: base + 20_000, endMs: base + 20_400 });
+  reads.length = 0;
+  assert.equal((await f.request('/workbench/telemetry/sessions')).status, 200);
+  assert.equal(reads.length, 1, 'a new task must bust the page cache, and the cold spectrum still reads once');
 
   // The detail route projects one trace, so its own filtered read IS the one read.
   reads.length = 0;
-  const detail = await f.request('/workbench/telemetry/traces/' + encodeURIComponent(gateway.ledger.readonlyState().jobs
-    ? Object.keys(gateway.ledger.readonlyState().jobs)[0]! : 'none'));
+  const detail = await f.request('/workbench/telemetry/traces/' + encodeURIComponent(Object.keys(gateway.ledger.readonlyState().jobs)[0]!));
   assert.equal(detail.status, 200);
   assert.equal(reads.length, 1, 'the detail route reads exactly its own trace');
 
   internals.telemetry.query = original;
 });
 
+/**
+ * PR-T3 + PR-T17: the list and the spectrum must agree, and must each project a trace at most once.
+ *
+ * Cold, the list projects every shown trace exactly once. Warm, the spectrum projects NOTHING — it reads
+ * the same projections the list produced, which is strictly stronger than "projects them again the same
+ * way". Both halves are asserted, and the agreement between the two answers is checked on the data.
+ */
 test('PR-T3: the list and the spectrum agree because they share one projection pass', { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const gateway = f.gateway();
@@ -721,13 +762,35 @@ test('PR-T3: the list and the spectrum agree because they share one projection p
   const internals = gateway as any;
   const original = internals.projectTraceTopologyWithEdges.bind(internals);
   let calls = 0;
-  internals.projectTraceTopologyWithEdges = (traceId: string, edges: any, budget: any) => { calls++; return original(traceId, edges, budget); };
+  // Forward the PR-T17 page index too: the projection signature gained a 4th argument, and dropping it
+  // here would silently measure a slower code path than the route really runs.
+  internals.projectTraceTopologyWithEdges = (...args: any[]) => { calls++; return (original as any)(...args); };
 
-  assert.equal((await f.request('/workbench/telemetry/traces')).status, 200);
+  const coldList = await f.request('/workbench/telemetry/traces');
+  assert.equal(coldList.status, 200);
+  const coldListBody = await coldList.json() as any;
   assert.equal(calls, 3, 'the list projects each shown trace exactly once');
+  assert.equal(coldListBody.traces.length, 3);
+
   calls = 0;
-  assert.equal((await f.request('/workbench/telemetry/sessions')).status, 200);
-  assert.equal(calls, 3, 'the spectrum reuses the same pass instead of projecting every trace again');
+  const warmSpectrum = await f.request('/workbench/telemetry/sessions');
+  assert.equal(warmSpectrum.status, 200);
+  const warmSpectrumBody = await warmSpectrum.json() as any;
+  assert.equal(calls, 0, 'PR-T17: the spectrum reuses the same pass instead of projecting every trace again');
+  // Reuse must not change the answer: the spectrum covers exactly the traces the list just showed.
+  assert.equal(warmSpectrumBody.traces, 3);
+  assert.deepEqual([...warmSpectrumBody.traceIds].sort(), coldListBody.traces.map((row: any) => row.traceId).sort(),
+    'the spectrum covers exactly the traces the list showed');
+
+  // A data change makes the NEXT spectrum cold again, and it still projects each trace exactly once.
+  seedAttempt(gateway, { originSessionId: 'S_router', title: 'shared-3', executorSession: 'S_exec_3',
+    startMs: base + 30_000, endMs: base + 30_400, tokens: 10, costUsd: 0.0001 });
+  calls = 0;
+  const bustedSpectrum = await f.request('/workbench/telemetry/sessions');
+  assert.equal(bustedSpectrum.status, 200);
+  assert.equal(calls, 4, 'after a new task the spectrum re-projects every shown trace exactly once');
+  assert.equal((await bustedSpectrum.json() as any).traces, 4, 'and it sees the new trace, not a cached page');
+
   internals.projectTraceTopologyWithEdges = original;
 });
 
