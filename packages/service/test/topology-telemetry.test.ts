@@ -165,7 +165,7 @@ test('F1: dispatch → notice delivered → ack → CR → return → continue a
   await until(() => f.sessions.prompts.length, count => count > 0);
 
   // The delivery itself recorded the return hop and the trace clock, without the caller saying anything.
-  const afterDelivery = gateway.projectTraceTopology(first.jobId);
+  const afterDelivery = await gateway.projectTraceTopology(first.jobId);
   const deliveredEdge = afterDelivery.edges.find(edge => edge.kind === 'return_to_router');
   assert.ok(deliveredEdge, 'a return_to_router edge must exist once the notice was admitted');
   assert.equal(deliveredEdge!.noticeId, noticeId);
@@ -176,7 +176,7 @@ test('F1: dispatch → notice delivered → ack → CR → return → continue a
   assert.ok(deliveredAttempt.timing?.terminalAt, 'terminalAt must be stamped when the round ended');
 
   await gateway.invoke('remote_agent_ack', { originSessionId: 'router', noticeId });
-  const afterAck = gateway.projectTraceTopology(first.jobId);
+  const afterAck = await gateway.projectTraceTopology(first.jobId);
   const ackedAttempt = afterAck.nodes.flatMap(node => node.attempts)[0]!;
   assert.ok(ackedAttempt.timing?.noticeAckedAt, 'noticeAckedAt must be stamped by the ack');
   assert.equal(afterAck.edges.filter(edge => edge.kind === 'return_to_router').length, 1, 'the ack must not duplicate the delivery edge');
@@ -187,7 +187,7 @@ test('F1: dispatch → notice delivered → ack → CR → return → continue a
   assert.equal(second.jobId, first.jobId);
   assert.notEqual(second.attemptId, first.attemptId);
   await until(() => f.backend.runs.length, count => count >= 2);
-  const loop = gateway.projectTraceTopology(first.jobId);
+  const loop = await gateway.projectTraceTopology(first.jobId);
   const rework = loop.edges.filter(edge => edge.kind === 'reroute' && edge.fromJobId === first.jobId && edge.toJobId === first.jobId);
   assert.equal(rework.length, 1, 'the same-task rework loop must be one reroute edge');
   assert.equal(rework[0]!.fromAttemptId, first.attemptId);
@@ -197,7 +197,7 @@ test('F1: dispatch → notice delivered → ack → CR → return → continue a
   // A cross-session message from the executing session is a hop, not a fake trace.
   await gateway.invoke('session_message_send', { fromSessionId: 'router', toSessionId: 'deploy-session',
     text: 'ship it', messageId: 'msg-deploy-1', correlation: { job_id: first.jobId } });
-  const withMessage = gateway.projectTraceTopology(first.jobId);
+  const withMessage = await gateway.projectTraceTopology(first.jobId);
   const messageEdge = withMessage.edges.find(edge => edge.kind === 'cross_session_msg' && edge.messageId === 'msg-deploy-1');
   assert.ok(messageEdge, 'a correlated cross-session message must be recorded as a hop');
   assert.equal(messageEdge!.toSessionId, 'deploy-session');
@@ -267,7 +267,7 @@ test('F2: two concurrent returns fan in to one dispatch and produce two inferred
   const submitted = await gateway.invoke('execution_submit', submitOf('router', { title: 'wake up' })) as any;
   assert.equal(submitted.error, undefined, submitted.error);
 
-  const projection = gateway.projectTraceTopology('trace-fan');
+  const projection = await gateway.projectTraceTopology('trace-fan');
   const reroutes = projection.edges.filter(edge => edge.kind === 'reroute');
   assert.equal(reroutes.length, 2, 'each returned notice is its own edge (fan-in is preserved, not collapsed)');
   assert.deepEqual(reroutes.map(edge => edge.noticeId).sort(), ['notice-up-1', 'notice-up-2']);
@@ -294,7 +294,7 @@ test('F2: an explicit causedBy.jobIds overrides the inferred window and is recor
   const child = await gateway.invoke('execution_submit', submitOf('router', { title: 'explicit child',
     input: { cwd: '/synthetic/project', prompt: 'do it', agentPreset: 'standard', causedBy: { jobIds: [upstream.jobId] } } })) as any;
   assert.equal(child.error, undefined, child.error);
-  const projection = gateway.projectTraceTopology(upstream.jobId);
+  const projection = await gateway.projectTraceTopology(upstream.jobId);
   const explicit = projection.edges.filter(edge => edge.kind === 'reroute' && edge.confidence === 'explicit');
   assert.equal(explicit.length, 1, 'exactly the named cause is recorded explicitly');
   assert.equal(explicit[0]!.fromJobId, upstream.jobId);
@@ -323,7 +323,7 @@ test('F2: a malformed causedBy fails closed BEFORE ledger.prepare, leaving zero 
   assert.equal(Object.keys(internals.ledger.readonlyState().jobs).length, jobsBefore, 'no orphan job may be persisted');
   assert.equal(Object.keys(internals.ledger.readonlyState().attempts).length, 0, 'no orphan attempt may be persisted');
   assert.equal(internals.routingReturns.peekForDispatch('router').length, 1, 'a failed submit must not consume the window');
-  assert.deepEqual(gateway.projectTraceTopology('trace-keep').edges, [], 'a failed submit must not leave a dangling edge');
+  assert.deepEqual((await gateway.projectTraceTopology('trace-keep')).edges, [], 'a failed submit must not leave a dangling edge');
 });
 
 test('F2: an unresolvable causedBy.jobId never fabricates an edge and never breaks the submit', { timeout: 30_000 }, async t => {
@@ -332,7 +332,7 @@ test('F2: an unresolvable causedBy.jobId never fabricates an edge and never brea
   const submitted = await gateway.invoke('execution_submit', submitOf('router', {
     input: { cwd: '/synthetic/project', prompt: 'do it', agentPreset: 'standard', causedBy: { jobIds: ['job-that-does-not-exist'] } } })) as any;
   assert.equal(submitted.error, undefined, submitted.error);
-  const projection = gateway.projectTraceTopology(submitted.jobId);
+  const projection = await gateway.projectTraceTopology(submitted.jobId);
   assert.deepEqual(projection.edges.filter(edge => edge.fromJobId === 'job-that-does-not-exist'), []);
   // With nothing resolvable, the task legitimately roots its own trace.
   assert.equal(projection.nodes[0]!.traceId, submitted.jobId);
@@ -553,7 +553,7 @@ test('F5: a session that executed a parent and submits a child inherits the trac
   const child = await gateway.invoke('execution_submit', submitOf(backendSessionId, { title: 'child' })) as any;
   assert.equal(child.error, undefined, child.error);
 
-  const projection = gateway.projectTraceTopology(parent.jobId);
+  const projection = await gateway.projectTraceTopology(parent.jobId);
   const decompose = projection.edges.filter(edge => edge.kind === 'decompose');
   assert.equal(decompose.length, 1, 'session-derived decomposition must be recorded once');
   assert.equal(decompose[0]!.fromJobId, parent.jobId);
@@ -606,7 +606,7 @@ test('S2: telemetry edges survive a restart on both the JSONL and the SQLite bac
     assert.equal(submitted.error, undefined, submitted.error);
     await gateway.invoke('session_message_send', { fromSessionId: 'router', toSessionId: 'deploy-session',
       text: 'notify deploy', messageId: `msg-restart-${storageBackend}`, correlation: { job_id: submitted.jobId } });
-    const before = gateway.projectTraceTopology(submitted.jobId);
+    const before = await gateway.projectTraceTopology(submitted.jobId);
     assert.ok(before.edges.length >= 1, `${storageBackend}: the run must persist at least one real edge before the restart`);
     const persistedEdge = before.edges.find(edge => edge.messageId === `msg-restart-${storageBackend}`);
     assert.ok(persistedEdge, `${storageBackend}: the cross-session edge must exist before the restart`);
@@ -621,7 +621,7 @@ test('S2: telemetry edges survive a restart on both the JSONL and the SQLite bac
     gateway = f.gateway();
     t.after(() => gateway.close());
     // The edge written before the restart is still readable, and the projection still resolves the trace.
-    const projection = gateway.projectTraceTopology(submitted.jobId);
+    const projection = await gateway.projectTraceTopology(submitted.jobId);
     assert.equal(projection.nodes.length, 1, `${storageBackend}: the job survives the restart`);
     assert.ok(projection.nodes[0]!.attempts.length >= 1, `${storageBackend}: its attempt survives the restart`);
     assert.ok(projection.nodes[0]!.attempts[0]!.timing?.preparedAt, `${storageBackend}: the clock survives the restart`);
@@ -672,7 +672,7 @@ test('S3: a telemetry write failure is fail-open — it never throws and never f
   assert.equal(gateway.storageHealthy, true, 'telemetry must never flip the main storage health gate');
   internals.telemetry.append = original;
   // The task itself is intact and readable.
-  assert.equal(gateway.projectTraceTopology(submitted.jobId).nodes.length, 1);
+  assert.equal((await gateway.projectTraceTopology(submitted.jobId)).nodes.length, 1);
 });
 
 test('S3: a corrupt JSONL line is skipped with a warning instead of breaking the store', async t => {
@@ -787,7 +787,7 @@ test('F5 R2: a single-hop task keeps routerRatio === 0 on BOTH sides even after 
   await gateway.invoke('remote_agent_ack', { originSessionId: 'router', noticeId: inbox.notices[0].noticeId });
   await until(() => f.sessions.prompts.length, count => count > 0);
 
-  const projection = gateway.projectTraceTopology(job.jobId);
+  const projection = await gateway.projectTraceTopology(job.jobId);
   // The return hop really happened, and it is a completion callback — not an outward routing decision.
   assert.ok(projection.edges.some(edge => edge.kind === 'return_to_router'), 'the return hop must be recorded');
   assert.equal(projection.shape, 'single_hop', 'a delivered notice must not turn a single hop into a routed trace');
@@ -825,9 +825,9 @@ test('F5 R2: a two-hop router (J1 → return → auto reroute → J2) has router
   assert.equal(second.error, undefined, second.error);
   await until(() => f.backend.runs.length, count => count >= 2);
   f.backend.runs[1]!.finish({ outcome: 'completed', text: 'J2 done' });
-  await untilReconciled(gateway, () => gateway.projectTraceTopology(first.jobId).nodes.length, count => count >= 2);
+  await untilReconciled(gateway, async () => (await gateway.projectTraceTopology(first.jobId)).nodes.length, count => count >= 2);
 
-  const projection = gateway.projectTraceTopology(first.jobId);
+  const projection = await gateway.projectTraceTopology(first.jobId);
   const reroutes = projection.edges.filter(edge => edge.kind === 'reroute');
   assert.ok(reroutes.length >= 1, 'the automatic re-route must be recorded');
   assert.equal(reroutes[0]!.confidence, 'inferred', 'nobody declared this cause: it is inferred');
@@ -856,7 +856,7 @@ test('F2 R2: a continue on Trace A never swallows Trace B\'s pending return, and
   // A continue requires Trace A's previous round to be over; Trace B stays untouched and running.
   await until(() => f.backend.runs.length, count => count >= 2);
   f.backend.runs[0]!.finish({ outcome: 'completed', text: 'A done' });
-  await untilReconciled(gateway, () => gateway.projectTraceTopology(traceA.jobId).nodes[0]?.executionStatus,
+  await untilReconciled(gateway, async () => (await gateway.projectTraceTopology(traceA.jobId)).nodes[0]?.executionStatus,
     status => status === 'completed');
 
   // Trace B has an unconsumed return in the SAME router session's window.
@@ -875,13 +875,13 @@ test('F2 R2: a continue on Trace A never swallows Trace B\'s pending return, and
   assert.equal(pendingB.length, 1, 'Trace B\'s return must NOT be consumed by a Trace A continue');
 
   // No fake edge points from Trace B into Trace A's new attempt.
-  const traceBProjection = gateway.projectTraceTopology(traceB.jobId);
+  const traceBProjection = await gateway.projectTraceTopology(traceB.jobId);
   assert.deepEqual(traceBProjection.edges.filter(edge => edge.toJobId === traceA.jobId), [],
     'Trace B must not gain an edge into Trace A');
   assert.deepEqual(traceBProjection.edges.filter(edge => edge.noticeId === 'notice-trace-b'), [],
     'an unconsumed return has not produced an edge yet');
   // Trace A's own continue rework edge exists and stays inside Trace A.
-  const traceAProjection = gateway.projectTraceTopology(traceA.jobId);
+  const traceAProjection = await gateway.projectTraceTopology(traceA.jobId);
   assert.ok(traceAProjection.edges.every(edge => edge.traceId === traceA.jobId));
   assert.ok(traceAProjection.edges.some(edge => edge.kind === 'reroute' && edge.toAttemptId === continued.attemptId));
 });
@@ -893,7 +893,7 @@ test('S4 R2: another origin cannot splice its task into a trace it does not own'
 
   const ownedByA = await gateway.invoke('execution_submit', submitOf('tenant-a', { title: 'A owns this' })) as any;
   assert.equal(ownedByA.error, undefined, ownedByA.error);
-  const edgesBefore = gateway.projectTraceTopology(ownedByA.jobId).edges.length;
+  const edgesBefore = (await gateway.projectTraceTopology(ownedByA.jobId)).edges.length;
 
   // `tenant-b` names tenant A's job as its cause. It must be ignored, not honoured.
   const intruder = await gateway.invoke('execution_submit', submitOf('tenant-b', { title: 'B intrudes',
@@ -903,12 +903,12 @@ test('S4 R2: another origin cannot splice its task into a trace it does not own'
 
   // The intruder roots its OWN trace: it is not spliced into A's.
   assert.equal(internals.ledger.getJobSummary(intruder.jobId).traceId, intruder.jobId);
-  const intruderProjection = gateway.projectTraceTopology(intruder.jobId);
+  const intruderProjection = await gateway.projectTraceTopology(intruder.jobId);
   assert.deepEqual(intruderProjection.edges.filter(edge => edge.fromJobId === ownedByA.jobId), [],
     'an unauthorized causedBy must not fabricate an edge');
 
   // Tenant A's trace is unchanged: no new edge, and the intruder never appears in it.
-  const ownedProjection = gateway.projectTraceTopology(ownedByA.jobId);
+  const ownedProjection = await gateway.projectTraceTopology(ownedByA.jobId);
   assert.equal(ownedProjection.edges.length, edgesBefore, 'Trace A must gain no edge from the intruder');
   assert.deepEqual(ownedProjection.nodes.filter(node => node.jobId === intruder.jobId), [],
     'the intruder must not appear in Trace A');
@@ -918,7 +918,7 @@ test('S4 R2: another origin cannot splice its task into a trace it does not own'
     input: { cwd: '/synthetic/project', prompt: 'follow up', agentPreset: 'standard',
       causedBy: { jobIds: [ownedByA.jobId] } } })) as any;
   assert.equal(legitimate.error, undefined, legitimate.error);
-  const afterLegitimate = gateway.projectTraceTopology(ownedByA.jobId);
+  const afterLegitimate = await gateway.projectTraceTopology(ownedByA.jobId);
   assert.ok(afterLegitimate.edges.some(edge => edge.kind === 'reroute' && edge.fromJobId === ownedByA.jobId
     && edge.toJobId === legitimate.jobId), 'the owner may still declare its own cause');
 });
@@ -1026,10 +1026,10 @@ test('PR-T2: host usage reaches the ledger through the gateway result metadata',
     usage: { tokens: 4321, cachedTokens: 1200, outputTokens: 321, costUsd: 0.0075, maxConcurrency: 2,
       sampledAt: '2026-12-04T10:00:09.000Z' } };
   f.backend.runs[0]!.finish(measured);
-  await untilReconciled(gateway, () => gateway.projectTraceTopology(submitted.jobId),
+  await untilReconciled(gateway, async () => await gateway.projectTraceTopology(submitted.jobId),
     projection => projection.nodes.flatMap(node => node.attempts).some(attempt => attempt.metrics?.tokens === 4321));
 
-  const projection = gateway.projectTraceTopology(submitted.jobId);
+  const projection = await gateway.projectTraceTopology(submitted.jobId);
   const attempt = projection.nodes.flatMap(node => node.attempts)[0]!;
   assert.ok(attempt.metrics, 'the host sample must reach the attempt');
   assert.equal(attempt.metrics.tokens, 4321);
@@ -1045,9 +1045,9 @@ test('PR-T2: a host that reports nothing leaves metrics absent and never fabrica
   const submitted = await gateway.invoke('execution_submit', submitOf('router', { title: 'unmetered' })) as any;
   await until(() => f.backend.runs.length, count => count >= 1);
   f.backend.runs[0]!.finish({ outcome: 'completed', text: 'no measurement' });
-  await untilReconciled(gateway, () => gateway.projectTraceTopology(submitted.jobId),
+  await untilReconciled(gateway, async () => await gateway.projectTraceTopology(submitted.jobId),
     projection => projection.nodes.flatMap(node => node.attempts).some(attempt => attempt.executionStatus === 'completed'));
-  const projection = gateway.projectTraceTopology(submitted.jobId);
+  const projection = await gateway.projectTraceTopology(submitted.jobId);
   const attempt = projection.nodes.flatMap(node => node.attempts)[0]!;
   assert.equal('metrics' in attempt, false, 'an unmeasured round has no metrics field at all');
   assert.equal(projection.totalTokens, 0);
@@ -1223,14 +1223,14 @@ test('PR-T4: a brand-new caseId dispatched inside the return window roots its ow
   assert.notEqual(firstSummary.traceId, prior.jobId);
 
   // Zero cross-Case reroute edges — in BOTH directions. This is the assertion that fails on the bug.
-  const newCaseProjection = gateway.projectTraceTopology(first.jobId);
+  const newCaseProjection = await gateway.projectTraceTopology(first.jobId);
   assert.deepEqual(newCaseProjection.edges.filter(edge => edge.kind === 'reroute'), [],
     'a new Case must not gain a reroute edge from an unrelated task');
   assert.deepEqual(newCaseProjection.edges.filter(edge => edge.traceId !== first.jobId), [],
     'every edge of the new Case stays inside its own trace');
   assert.deepEqual(newCaseProjection.nodes.filter(node => node.jobId === prior.jobId), [],
     'the previous task must not appear in the new Case');
-  assert.deepEqual(gateway.projectTraceTopology(prior.jobId).edges.filter(edge => edge.toJobId === first.jobId), [],
+  assert.deepEqual((await gateway.projectTraceTopology(prior.jobId)).edges.filter(edge => edge.toJobId === first.jobId), [],
     'the previous task\'s trace must not gain an edge into the new Case');
 
   // The unrelated return is untouched: it still belongs to whoever dispatches next in its own trace.
@@ -1246,7 +1246,7 @@ test('PR-T4: a brand-new caseId dispatched inside the return window roots its ow
   assert.equal(internals.ledger.getJobSummary(second.jobId).traceId, first.jobId,
     'every task of one Case shares the Case trace anchored on its first root task');
   // Both hops now project as one trace, and it is still free of the unrelated task.
-  const shared = gateway.projectTraceTopology(first.jobId);
+  const shared = await gateway.projectTraceTopology(first.jobId);
   assert.deepEqual(shared.nodes.map(node => node.jobId).sort(), [first.jobId, second.jobId].sort());
   assert.ok(shared.edges.every(edge => edge.traceId === first.jobId));
   assert.deepEqual(shared.edges.filter(edge => edge.kind === 'reroute'), [],
@@ -1275,7 +1275,7 @@ test('PR-T4: a Case only consumes returns from its own Case/trace, and its ancho
   // The foreign return was neither consumed nor turned into an edge inside the Case.
   const pending = internals.routingReturns.peekForDispatch('router').filter((entry: any) => entry.noticeId === 'notice-else');
   assert.equal(pending.length, 1, 'a foreign return must stay available to its own trace');
-  const projection = gateway.projectTraceTopology(first.jobId);
+  const projection = await gateway.projectTraceTopology(first.jobId);
   assert.deepEqual(projection.edges.filter(edge => edge.noticeId === 'notice-else'), [],
     'a foreign notice must never become an edge inside the Case');
   assert.ok(projection.edges.every(edge => edge.traceId === first.jobId));
@@ -1314,7 +1314,7 @@ test('PR-T4 M1: a replacesJobRef dispatch inherits the replaced task trace and r
     'a replacing task must inherit the trace of the task it replaces');
 
   // 2) It has a real in-edge: `reroute(explicit)` from the replaced task.
-  const projection = gateway.projectTraceTopology(replaced.jobId);
+  const projection = await gateway.projectTraceTopology(replaced.jobId);
   const hops = projection.edges.filter(edge => edge.kind === 'reroute');
   assert.equal(hops.length, 1, 'exactly one explicit reroute hop is recorded for the replacement');
   assert.equal(hops[0]!.fromJobId, replaced.jobId);
@@ -1347,11 +1347,11 @@ test('PR-T4 M1: caseId + replacesJobRef keeps the Case trace, and an unresolvabl
   assert.equal(second.error, undefined, second.error);
   assert.equal(internals.ledger.getJobSummary(second.jobId).traceId, first.jobId,
     'caseId + replacesJobRef keeps the SAME Case trace (the replaced task is the Case root here)');
-  const hops = gateway.projectTraceTopology(first.jobId).edges.filter(edge => edge.kind === 'reroute');
+  const hops = (await gateway.projectTraceTopology(first.jobId)).edges.filter(edge => edge.kind === 'reroute');
   assert.equal(hops.length, 1, 'the replacement is still an explicit hop inside the Case');
   assert.equal(hops[0]!.fromJobId, first.jobId);
   assert.equal(hops[0]!.toJobId, second.jobId);
-  assert.ok(gateway.projectTraceTopology(first.jobId).edges.every(edge => edge.traceId === first.jobId),
+  assert.ok((await gateway.projectTraceTopology(first.jobId)).edges.every(edge => edge.traceId === first.jobId),
     'every edge of the Case stays inside its own trace');
 
   // 3) An unresolvable `replacesJobRef` names nothing, so it must NOT suppress the Case plan: the Case
@@ -1429,7 +1429,7 @@ test('PR-T7: projectTraceTopology derives workspace fields from the job working 
   // The job input carries a cwd that is NOT a worktree; the enrichment resolves it as its own workspace.
   const submitted = await gateway.invoke('execution_submit', submitOf('router', { title: 'has cwd' })) as any;
   assert.equal(submitted.error, undefined, submitted.error);
-  const projection = gateway.projectTraceTopology(submitted.jobId);
+  const projection = await gateway.projectTraceTopology(submitted.jobId);
   assert.equal(projection.title, 'has cwd', 'the root job title is used when there is no Case');
   assert.equal(projection.workspaceLabel, 'project', 'the cwd basename becomes the workspace label');
   assert.equal(projection.workspacePath, '/synthetic/project');
@@ -1480,19 +1480,19 @@ test('PR-T7 (M1/M4): gateway folds main repo + two distinct worktrees into one w
   })) as any;
   assert.equal(standaloneWt.error, undefined, standaloneWt.error);
 
-  const detail1 = gateway.workbenchTelemetryTrace(rootJob.jobId);
+  const detail1 = await gateway.workbenchTelemetryTrace(rootJob.jobId);
   assert.ok(detail1, 'trace 1 must be projected');
   assert.equal(detail1!.workspacePath, canonicalMain);
   assert.equal(detail1!.workspaceLabel, 'alpha-repo');
   assert.equal(detail1!.mergedWorktreeCount, 2, 'two distinct worktrees must count as 2, not 1');
 
-  const detail2 = gateway.workbenchTelemetryTrace(standaloneWt.jobId);
+  const detail2 = await gateway.workbenchTelemetryTrace(standaloneWt.jobId);
   assert.ok(detail2, 'trace 2 must be projected');
   assert.equal(detail2!.workspacePath, canonicalMain);
   assert.equal(detail2!.workspaceLabel, 'alpha-repo');
   assert.equal(detail2!.mergedWorktreeCount, 1);
 
-  const list = gateway.workbenchTelemetryTraces({ limit: 10 });
+  const list = await gateway.workbenchTelemetryTraces({ limit: 10 });
   const t1 = list.traces.find(item => item.traceId === rootJob.jobId);
   const t2 = list.traces.find(item => item.traceId === standaloneWt.jobId);
   assert.ok(t1 && t2, 'both traces must appear in the list');

@@ -1311,4 +1311,6 @@ export interface AcpSessionTimeline {
     sessionTitle?: string;
     /** PR-T9: the canonical workspace label this session ran in. */
     workspaceLabel?: string;
+    /** PR-T10: which host's log served this timeline (`dsh`, `claude`, `codex`, `antigravity`, `grok`). */
+    provider?: string;
 }

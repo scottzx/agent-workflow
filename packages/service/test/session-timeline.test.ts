@@ -1,20 +1,24 @@
 /**
- * PR-T5: the read-only coordinator-session turn timeline.
+ * PR-T5 / PR-T9 / PR-T10: the read-only coordinator-session turn timeline.
  *
- * Two properties are load-bearing and both are asserted here against the REAL filesystem and the REAL
- * zstd codec (no mocks):
+ * PR-T10 re-based this module on `@1agents/session-reader`, so these tests exercise the REAL dependency
+ * against the REAL filesystem and the REAL zstd codec (no mocks): a fixture journal is written in the
+ * shape DSH really writes (multi-frame `.jsonl.zstd`, `{ type, seq, time, data }` records) and the public
+ * 1ACP API is asserted end to end. What 1ACP still owns and what this file therefore guards:
  *
- *   1. PRIVACY. The DSH journal is a full transcript. The parser must read structured metadata ONLY, so
- *      the tests plant canaries in `user/message` bodies, assistant text, tool arguments, tool results
+ *   1. PRIVACY. A session log is a full transcript. The projection must read structured metadata ONLY, so
+ *      the fixtures plant canaries in `user/message` bodies, assistant text, tool arguments, tool results
  *      and `.env`-shaped records, then scan the ENTIRE serialized answer for them. A hit is a failure.
  *
- *   2. FAIL-OPEN + TRAVERSAL. A missing, oversized, corrupt or non-zstd journal must answer
+ *   2. FAIL-OPEN + TRAVERSAL. A missing, oversized, corrupt or symlinked log must answer
  *      `available: false`, and a `sessionId` carrying a separator, `..` or a control character must be a
  *      400 from the route — before any filesystem access happens.
  *
- * Falsifiability: the `.zstd` cases use a MULTI-FRAME journal, because DSH appends one zstd frame per
- * flush. A per-platform `zstdDecompressSync` (macOS: first frame only; newer libzstd: `offset..EOF`) is
- * exactly what the walk must normalise, so the tests assert the WALK's output, never one bare decode.
+ *   3. LEDGER ANCHORING. Dispatch / `returnTurn` / `returnedJobs` / `crossSessionMessages` are 1ACP's own
+ *      orchestration facts and are asserted as pure functions, plus the gateway path that feeds them.
+ *
+ *   4. HOST ROUTING (new in T10). `provider` and `sessionsDirectory` are forwarded only when given, so the
+ *      reader's default all-host search is never silently narrowed.
  */
 import assert from 'node:assert/strict';
 import { chmodSync, realpathSync, symlinkSync } from 'node:fs';
@@ -22,18 +26,18 @@ import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
+import { zstdCompressSync } from 'node:zlib';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import {
-  buildSessionTimeline, decompressZstdFrames, isValidSessionId, locateSessionJournals,
-  mergeSessionTimelineWithJobs, parseSessionJournal, readDshSessionMetadata, readSessionJournal,
+  buildSessionTimeline, isValidSessionId, mergeSessionTimelineWithJobs, readDshSessionMetadata,
   resetCanonicalWorkspaceCache, resetSessionMetadataCache, resetSessionTimelineCache, resolveCanonicalWorkspace,
-  sessionMetadataCacheStats, sessionTimelineCacheStats,
-  SESSION_TIMELINE_CACHE_LIMIT, SESSION_TIMELINE_MAX_BYTES,
-  type SessionTimelineTurn, type ZstdFrameDecoder,
+  sessionMetadataIsCached,
+  SESSION_METADATA_MAX_BYTES, SESSION_TIMELINE_MAX_BYTES, SESSION_TIMELINE_MAX_TURNS,
+  type SessionTimelineTurn,
 } from '../src/execution/session-timeline.js';
+import { sanitizeTopologyEdge } from '../src/execution/topology-telemetry.js';
 
-const token = '{{SECRET_t5wbtok}}';
+const token = '{{SECRET_t10wbtok}}';
 
 /** The privacy canaries: none of these may appear anywhere in a timeline response. */
 const PROMPT_TEXT = 'PRIVATE-T5-PROMPT-do-not-leak';
@@ -55,12 +59,18 @@ function line(type: string, data: Record<string, unknown>, time: number, seq: nu
 
 /**
  * A journal that exercises every field the timeline reads AND plants every canary in the fields it must
- * never read. 3 turns: turn 1 local-only, turn 2 dispatches one A2A task, turn 3 dispatches two.
+ * never read. 4 turns: turn 1 local-only, turn 2 dispatches one A2A task, turn 3 dispatches two, turn 4
+ * carries a `todo/write` with no turn number.
+ *
+ * The counters are the reader's own definitions, which is what 1ACP now projects:
+ *   - `steps`      counts `step/start`;
+ *   - `toolCalls`  counts `tool/call` records (the shape DSH writes, one per invocation);
+ *   - `inputTokens` = inputTokens + cacheReadTokens + cacheWriteTokens, `cachedTokens` = cache read only.
  */
 function journalText(base = 1_796_000_000_000): string {
   const chunks: string[] = [
     `${JSON.stringify({ type: 'session', version: 4, id: SESSION_ID, createdAt: base, cwd: '/Users/scott/project', agentPreset: 'standard' })}\n`,
-    // ---- turn 1: local exploration, 2 steps, 3 tool calls, one todo write ----------------------
+    // ---- turn 1: local exploration, 2 steps, 2 tool calls, one todo write -----------------------
     line('turn/start', { turn: 1 }, base, 1),
     line('step/start', { turn: 1, step: 1 }, base + 10, 2),
     line('assistant/message', {
@@ -86,11 +96,12 @@ function journalText(base = 1_796_000_000_000): string {
       ] },
       usage: { inputTokens: 50, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 100 },
     }, base + 40, 10),
-    line('step/end', { turn: 1, step: 2 }, base + 50, 11),
-    line('turn/end', { turn: 1, reason: { kind: 'completed' } }, base + 60_000, 12),
+    line('tool/call', { turn: 1, step: 2, callId: 'c3', name: 'grep', arguments: JSON.stringify({ pattern: TOOL_ARG }) }, base + 41, 11),
+    line('step/end', { turn: 1, step: 2 }, base + 50, 12),
+    line('turn/end', { turn: 1, reason: { kind: 'completed' } }, base + 60_000, 13),
     // ---- turn 2: one A2A dispatch, 1 step --------------------------------------------------------
-    line('turn/start', { turn: 2 }, base + 61_000, 13),
-    line('step/start', { turn: 2, step: 1 }, base + 61_010, 14),
+    line('turn/start', { turn: 2 }, base + 61_000, 14),
+    line('step/start', { turn: 2, step: 1 }, base + 61_010, 15),
     line('assistant/message', {
       turn: 2, step: 1,
       message: { role: 'assistant', content: [
@@ -98,28 +109,32 @@ function journalText(base = 1_796_000_000_000): string {
         { type: 'tool-call', id: 'c4', name: 'send_message', arguments: JSON.stringify({ text: TOOL_ARG, secret: SECRET }) },
       ] },
       usage: { inputTokens: 200, outputTokens: 40, cacheReadTokens: 300 },
-    }, base + 61_020, 15),
-    line('step/end', { turn: 2, step: 1 }, base + 61_030, 16),
-    line('turn/end', { turn: 2, reason: { kind: 'completed' } }, base + 121_000, 17),
+    }, base + 61_020, 16),
+    line('tool/call', { turn: 2, step: 1, callId: 'c4', name: 'send_message', arguments: JSON.stringify({ text: TOOL_ARG }) }, base + 61_025, 17),
+    line('step/end', { turn: 2, step: 1 }, base + 61_030, 18),
+    line('turn/end', { turn: 2, reason: { kind: 'completed' } }, base + 121_000, 19),
     // ---- turn 3: two A2A dispatches, 3 steps -----------------------------------------------------
-    line('turn/start', { turn: 3 }, base + 122_000, 18),
-    line('step/start', { turn: 3, step: 1 }, base + 122_010, 19),
+    line('turn/start', { turn: 3 }, base + 122_000, 20),
+    line('step/start', { turn: 3, step: 1 }, base + 122_010, 21),
     line('assistant/message', { turn: 3, step: 1,
       message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c5', name: 'bash', arguments: '{}' }] },
-      usage: { inputTokens: 10, outputTokens: 5 } }, base + 122_020, 20),
-    line('step/start', { turn: 3, step: 2 }, base + 122_030, 21),
+      usage: { inputTokens: 10, outputTokens: 5 } }, base + 122_020, 22),
+    line('tool/call', { turn: 3, step: 1, callId: 'c5', name: 'bash', arguments: '{}' }, base + 122_021, 23),
+    line('step/start', { turn: 3, step: 2 }, base + 122_030, 24),
     line('assistant/message', { turn: 3, step: 2,
       message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c6', name: 'bash', arguments: '{}' }] },
-      usage: { inputTokens: 20, outputTokens: 5 } }, base + 122_040, 22),
-    line('step/start', { turn: 3, step: 3 }, base + 122_050, 23),
+      usage: { inputTokens: 20, outputTokens: 5 } }, base + 122_040, 25),
+    line('tool/call', { turn: 3, step: 2, callId: 'c6', name: 'bash', arguments: '{}' }, base + 122_041, 26),
+    line('step/start', { turn: 3, step: 3 }, base + 122_050, 27),
     line('assistant/message', { turn: 3, step: 3,
       message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c7', name: 'bash', arguments: '{}' }] },
-      usage: { inputTokens: 30, outputTokens: 5 } }, base + 122_060, 24),
-    line('turn/end', { turn: 3, reason: { kind: 'completed' } }, base + 182_000, 25),
+      usage: { inputTokens: 30, outputTokens: 5 } }, base + 122_060, 28),
+    line('tool/call', { turn: 3, step: 3, callId: 'c7', name: 'bash', arguments: '{}' }, base + 122_061, 29),
+    line('turn/end', { turn: 3, reason: { kind: 'completed' } }, base + 182_000, 30),
     // A `todo/write` with no explicit turn: attributed to the turn that was open when it happened.
-    line('turn/start', { turn: 4 }, base + 183_000, 26),
-    line('todo/write', { todos: [{ content: 'x', status: 'done' }] }, base + 183_500, 27),
-    line('turn/end', { turn: 4, reason: { kind: 'canceled' } }, base + 184_000, 28),
+    line('turn/start', { turn: 4 }, base + 183_000, 31),
+    line('todo/write', { todos: [{ content: 'x', status: 'done' }] }, base + 183_500, 32),
+    line('turn/end', { turn: 4, reason: { kind: 'canceled' } }, base + 184_000, 33),
     // Garbage lines are skipped, not fatal.
     'not json at all\n',
     '\n',
@@ -164,17 +179,21 @@ async function fixture(t: TestContext): Promise<Fixture> {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Parsing: metadata only, canaries dropped
+// Projection: metadata only, canaries dropped, real multi-frame zstd
 // -------------------------------------------------------------------------------------------------
 
-test('PR-T5: a plain .jsonl journal parses into per-turn metadata with no transcript text', () => {
-  const turns = parseSessionJournal(journalText());
-  assert.equal(turns.length, 4, 'four turns were recorded');
-  const [one, two, three, four] = turns;
+test('PR-T10: a plain .jsonl journal projects into per-turn metadata with no transcript text', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, journalText());
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.available, true, timeline.reason);
+  assert.equal(timeline.turns.length, 4, 'four turns were recorded');
+
+  const [one, two, three, four] = timeline.turns;
   assert.equal(one!.turn, 1);
   assert.equal(one!.steps, 2, 'two step/start records');
-  assert.equal(one!.toolCalls, 3, 'three tool-call blocks across the two assistant messages');
-  assert.equal(one!.todoUpdates, 2, 'the todo/write carried two items');
+  assert.equal(one!.toolCalls, 2, 'two tool/call records');
+  assert.equal(one!.todoCreated, 2, 'the todo/write introduced two items');
   assert.equal(one!.inputTokens, 100 + 900 + 50 + 100, 'input + cacheRead + cacheWrite, summed');
   assert.equal(one!.outputTokens, 30);
   assert.equal(one!.cachedTokens, 900, 'cached = cache READ only; a cache WRITE is stored, not a hit');
@@ -187,22 +206,27 @@ test('PR-T5: a plain .jsonl journal parses into per-turn metadata with no transc
   assert.equal(three!.steps, 3);
   assert.equal(three!.toolCalls, 3);
   // A `todo/write` without a turn number belongs to the turn that was open.
-  assert.equal(four!.todoUpdates, 1);
+  assert.equal(four!.todoCreated, 1, 'turn 4 introduced one item');
   assert.equal(four!.reason, 'canceled');
+  assert.deepEqual(four!.dispatchedJobs, []);
 });
 
-test('PR-T5: the parser never retains prompt, assistant text, tool arguments, tool results or secrets', () => {
-  const serialized = JSON.stringify(parseSessionJournal(journalText()));
+test('PR-T10: the projection never retains prompt, assistant text, tool arguments, results or secrets', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, journalText());
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  const serialized = JSON.stringify(timeline);
   for (const canary of CANARIES) {
-    assert.equal(serialized.includes(canary), false, `the parsed turns must not contain ${canary}`);
+    assert.equal(serialized.includes(canary), false, `the timeline must not contain ${canary}`);
   }
   // Nor do the field NAMES of a transcript appear: the model is counts and a clock, not a log.
   for (const forbidden of ['"content"', '"arguments"', '"result"', '"text"', '"reasoning"']) {
-    assert.equal(serialized.includes(forbidden), false, `no ${forbidden} field may survive parsing`);
+    assert.equal(serialized.includes(forbidden), false, `no ${forbidden} field may survive projection`);
   }
 });
 
-test('PR-T5: a corrupt line is skipped instead of failing the whole journal', () => {
+test('PR-T10: a corrupt line is skipped instead of failing the whole journal', async t => {
+  const f = await fixture(t);
   const text = [
     line('turn/start', { turn: 1 }, 1_000, 1),
     '{"type":"assistant/message","data":{"turn":1,"message":',   // truncated JSON
@@ -213,60 +237,207 @@ test('PR-T5: a corrupt line is skipped instead of failing the whole journal', ()
     line('step/start', { turn: 1, step: 1 }, 1_010, 2),
     line('turn/end', { turn: 1, reason: { kind: 'completed' } }, 2_000, 3),
   ].join('');
-  const turns = parseSessionJournal(text);
-  assert.equal(turns.length, 1);
-  assert.equal(turns[0]!.steps, 1);
-  assert.equal(turns[0]!.durationMs, 1_000);
+  await f.writeJournal(SESSION_ID, text);
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.available, true, timeline.reason);
+  assert.equal(timeline.turns.length, 1, 'the corrupt lines never open a turn of their own');
+  // `step/start` with an unusable `turn` is attributed to the turn that is OPEN at that instant (the
+  // reader's documented fallback), so both step records land on turn 1 rather than one being dropped.
+  assert.equal(timeline.turns[0]!.steps, 2);
+  assert.equal(timeline.turns[0]!.durationMs, 1_000);
 });
 
-// -------------------------------------------------------------------------------------------------
-// S1 / S5 / S6 / S8: identifier whitelist, unversioned journals, path-free reasons, ISO timestamps
-// -------------------------------------------------------------------------------------------------
-
-test('PR-T5 S1: a turn reason kind that is not an identifier is dropped, never echoed', () => {
+test('PR-T10: a turn reason carrying prose or a path is never echoed into the answer', async t => {
+  const f = await fixture(t);
   const text = [
     line('turn/start', { turn: 1 }, 1_000, 1),
-    // A journal (or an attacker with write access to it) cannot smuggle prose, a path or a secret into
-    // the API through `reason.kind`.
+    // A log (or an attacker with write access to it) cannot smuggle prose, a path or a secret into the
+    // API through `reason.kind`: the reader maps anything that is not a short identifier to `completed`.
     line('turn/end', { turn: 1, reason: { kind: '../../etc/passwd is my prompt' } }, 2_000, 2),
     line('turn/start', { turn: 2 }, 3_000, 3),
     line('turn/end', { turn: 2, reason: { kind: 'canceled' } }, 4_000, 4),
-    line('turn/start', { turn: 3 }, 5_000, 5),
-    line('turn/end', { turn: 3, reason: { kind: 'x'.repeat(40) } }, 6_000, 6),
   ].join('');
-  const turns = parseSessionJournal(text);
-  assert.equal(turns[0]!.reason, undefined, 'free text is not a reason identifier');
-  assert.equal(turns[1]!.reason, 'canceled', 'a real identifier still survives');
-  assert.equal(turns[2]!.reason, undefined, 'an over-long kind is refused too');
-  assert.equal(JSON.stringify(turns).includes('etc/passwd'), false);
+  await f.writeJournal(SESSION_ID, text);
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.turns[0]!.reason, 'completed', 'a free-text kind degrades to the neutral identifier');
+  assert.equal(timeline.turns[1]!.reason, 'canceled', 'a real identifier still survives');
+  assert.equal(JSON.stringify(timeline).includes('etc/passwd'), false);
 });
 
-test('PR-T5 S8: a journal that timestamps records as ISO strings still produces durations', () => {
+test('PR-T10: a journal that timestamps records as ISO strings still produces durations', async t => {
+  const f = await fixture(t);
   const text = [
     `${JSON.stringify({ type: 'turn/start', time: '2026-12-06T01:00:00.000Z', data: { turn: 1 } })}\n`,
     `${JSON.stringify({ type: 'turn/end', time: '2026-12-06T01:00:02.500Z', data: { turn: 1 } })}\n`,
   ].join('');
-  const turns = parseSessionJournal(text);
-  assert.equal(turns.length, 1);
-  assert.equal(turns[0]!.durationMs, 2_500);
+  await f.writeJournal(SESSION_ID, text);
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.turns.length, 1);
+  assert.equal(timeline.turns[0]!.durationMs, 2_500);
 });
 
-test('PR-T5 S5: an unversioned session.jsonl / session.jsonl.zstd is located and parsed', async t => {
+test('PR-T10: a multi-frame .jsonl.zstd journal is reassembled exactly once per frame', async t => {
   const f = await fixture(t);
-  await f.writeJournal(SESSION_ID, journalText(), 'session.jsonl');
-  const plain = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
-  assert.equal(plain.available, true);
-  assert.equal(plain.turns.length, 4);
-  assert.match(plain.reason ?? '', /^journal: session\.jsonl$/);
-
-  const g = await fixture(t);
-  await g.writeJournal(SESSION_ID, multiFrameZstd(journalText()), 'session.jsonl.zstd');
-  const compressed = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: g.sessionsDirectory });
-  assert.equal(compressed.available, true);
-  assert.equal(compressed.turns.length, 4, 'a versionless compressed journal decompresses frame by frame');
+  const text = journalText();
+  await f.writeJournal(SESSION_ID, multiFrameZstd(text, 8), 'session.v4.jsonl.zstd');
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.available, true, `expected an available timeline, got ${timeline.reason}`);
+  assert.equal(timeline.turns.length, 4);
+  // Falsifiability for the frame-duplication bug: the total steps are the journal's own 2+1+3+0, NOT a
+  // multiple of it. A walk that decodes a frame more than once reports 12/18/24 here.
+  assert.equal(timeline.summary.totalSteps, 2 + 1 + 3 + 0);
+  assert.equal(timeline.summary.totalToolCalls, 2 + 1 + 3 + 0);
 });
 
-test('PR-T5 S4: a symlinked session directory is refused, so the walk cannot escape the archive', async t => {
+test('PR-T10: a .zstd journal on disk parses exactly like the same .jsonl', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, multiFrameZstd(journalText()), 'session.v4.jsonl.zstd');
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory,
+    jobs: [{ jobId: 'job-a', executionStatus: 'completed', createdAt: new Date(1_796_000_061_500).toISOString() }] });
+  assert.equal(timeline.available, true, `expected an available timeline, got ${timeline.reason}`);
+  assert.equal(timeline.turns.length, 4);
+  assert.equal(timeline.summary.totalSteps, 6);
+  assert.equal(timeline.summary.totalTodoUpdates, 2 + 0 + 0 + 4);
+  assert.equal(timeline.summary.a2aTurns, 1, 'the job landed inside turn 2');
+  assert.equal(timeline.turns[1]!.dispatchedJobs.map(job => job.jobId).join(','), 'job-a');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T10: host routing — provider + explicit sessionsDirectory
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T10: buildSessionTimeline reports the reader host it used (`provider: dsh`)', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, journalText());
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.available, true, timeline.reason);
+  assert.equal(timeline.provider, 'dsh', 'the DSH hot store is the host that served this log');
+  assert.equal(timeline.reason, 'session-reader: dsh', 'the reason names the reader and the host');
+});
+
+test('PR-T10: an explicit sessionsDirectory RESTRICTS the search, and provider pins the host', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, journalText());
+  // A second, empty DSH root: the same session must NOT be found there, proving the directory is
+  // forwarded verbatim instead of being widened back to the host's real store.
+  const other = await fixture(t);
+  const elsewhere = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: other.sessionsDirectory });
+  assert.equal(elsewhere.available, false);
+  assert.equal(elsewhere.reason, 'session_not_found');
+
+  // A provider that does not match the pinned DSH root cannot serve this log: with an explicit
+  // `sessionsDirectory`, the reader only looks at that DSH root, so `claude` is a clean miss.
+  const wrongHost = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory, provider: 'claude' });
+  assert.equal(wrongHost.available, false);
+  assert.equal(wrongHost.reason, 'session_not_found');
+  assert.equal(wrongHost.provider, 'claude', 'the requested host is echoed back as diagnostics');
+
+  // The matching provider resolves.
+  const dsh = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory, provider: 'dsh' });
+  assert.equal(dsh.available, true, dsh.reason);
+  assert.equal(dsh.provider, 'dsh');
+});
+
+test('PR-T10: 1ACP never injects a default sessions directory of its own', async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, journalText());
+  // With no `sessionsDirectory`, the reader performs its ALL-HOST search (DSH hot store, DSH cold archive,
+  // Claude, Codex, Antigravity, Grok). The fixture lives in a temp root that search cannot know about, so a
+  // miss here is the proof that 1ACP did not quietly substitute `defaultSessionsDirectory()` — the exact
+  // bug that would hide every non-DSH host.
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID });
+  assert.equal(timeline.available, false);
+  assert.equal(timeline.reason, 'session_not_found');
+});
+
+// -------------------------------------------------------------------------------------------------
+// Path safety and fail-open
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T10: session ids carrying a separator, traversal or a control character are refused', () => {
+  for (const bad of ['', '.', '..', '../etc', 'a/b', 'a\\b', 'session\u0000x', 'session\u001fx', ' session', 'session ', 'session\u007fx',
+    '.hidden', 'a'.repeat(200)]) {
+    assert.equal(isValidSessionId(bad), false, `${JSON.stringify(bad)} must be refused`);
+  }
+  for (const good of ['session-abc', 'session-2f1a-4c3d', 'orchestrator-14cd049b', 'a', 'A.b_c-1']) {
+    assert.equal(isValidSessionId(good), true, `${good} must be accepted`);
+  }
+});
+
+test('PR-T10: an invalid sessionId is refused before the reader is even called', async () => {
+  // No filesystem, no reader: the boundary answer is produced locally and synchronously-shaped.
+  for (const bad of ['../etc/passwd', 'a/b', 'session\u0000x']) {
+    const timeline = await buildSessionTimeline({ sessionId: bad });
+    assert.equal(timeline.available, false);
+    assert.equal(timeline.reason, 'invalid_session_id');
+    assert.deepEqual(timeline.turns, []);
+  }
+});
+
+test('PR-T10: a missing session, an empty tree and a non-journal file are all fail-open', async t => {
+  const f = await fixture(t);
+  const missing = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(missing.available, false);
+  assert.equal(missing.reason, 'session_not_found');
+  assert.deepEqual(missing.turns, []);
+  assert.deepEqual(missing.unmatchedJobs, []);
+  assert.deepEqual(missing.summary, { totalTurns: 0, a2aTurns: 0, localOnlyTurns: 0, totalSteps: 0,
+    totalToolCalls: 0, totalTodoUpdates: 0, totalTodoCreated: 0, totalTodoUpdated: 0, totalTodoClosed: 0, totalTokens: 0 });
+
+  // A directory that holds something which is not a journal: still "not found", never a throw.
+  await f.writeJournal(SESSION_ID, 'x', 'notes.txt');
+  assert.equal((await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory })).available, false);
+
+  // A journal with no parsable turn: reported, not crashed.
+  await f.writeJournal(SESSION_ID, 'garbage\n', 'session.v4.jsonl');
+  const empty = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(empty.available, false);
+  assert.equal(empty.reason, 'session_has_no_turns');
+
+  // An unreadable sessions root: still an answer.
+  const unreadable = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: join(f.root, 'nope') });
+  assert.equal(unreadable.available, false);
+});
+
+test('PR-T10: a corrupt zstd payload and an oversized journal are reported, never thrown', async t => {
+  // Separate session trees: the reader's directory index lives for a few seconds, and a second journal
+  // written into the same session directory would be resolved through that warm index rather than
+  // re-scanned. One fixture per case keeps each assertion about the payload, not about index timing.
+  const corruptFixture = await fixture(t);
+  // A file that claims to be zstd but is not: no frame yields a line, so no turn.
+  await corruptFixture.writeJournal(SESSION_ID, Buffer.from([0x00, 0x01, 0x02, 0x03]), 'session.v4.jsonl.zstd');
+  const corrupt = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: corruptFixture.sessionsDirectory });
+  assert.equal(corrupt.available, false);
+  assert.equal(corrupt.reason, 'session_has_no_turns', 'an undecodable payload reads as "no turns", not as a crash');
+
+  // An oversized journal is refused by size BEFORE it is parsed into memory.
+  const bigFixture = await fixture(t);
+  await bigFixture.writeJournal(SESSION_ID, journalText(), 'session.v4.jsonl');
+  const limited = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: bigFixture.sessionsDirectory, maxBytes: 64 });
+  assert.equal(limited.available, false);
+  assert.equal(limited.reason, 'file_too_large', 'the reader names the ceiling instead of pretending the session is empty');
+  assert.equal(SESSION_TIMELINE_MAX_BYTES, 64 * 1024 * 1024, 'the documented cap is 64 MiB');
+  assert.equal(SESSION_TIMELINE_MAX_TURNS, 2_000, 'the documented turn cap is 2000');
+  assert.equal(SESSION_METADATA_MAX_BYTES, 16 * 1024 * 1024, 'the metadata read uses a smaller cap');
+});
+
+test('PR-T10: an unreadable journal is fail-open, and the reason is a code, never a machine path', async t => {
+  const f = await fixture(t);
+  const file = await f.writeJournal(SESSION_ID, journalText());
+  chmodSync(file, 0o000);
+  // Restore before the fixture's rm removes the tree; a failure here must not mask the assertions.
+  t.after(() => { try { chmodSync(file, 0o600); } catch { /* already gone */ } });
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  // Running as root defeats the permission bit; either way the answer is a value, never a throw.
+  if (!timeline.available) {
+    const reason = timeline.reason ?? '';
+    assert.match(reason, /^[a-z0-9_]+$/i, `the reason must be a code, got ${reason}`);
+    assert.equal(reason.includes(f.root), false, 'the temp root must not leak');
+    assert.equal(reason.includes(f.sessionsDirectory), false, 'no absolute path may leak');
+  }
+});
+
+test('PR-T10: a symlinked session directory is refused, so the walk cannot escape the archive', async t => {
   const f = await fixture(t);
   // A real session tree OUTSIDE the sessions root, then a symlink pointing at it from inside.
   const outside = join(f.root, 'outside', 'session-evil');
@@ -276,90 +447,23 @@ test('PR-T5 S4: a symlinked session directory is refused, so the walk cannot esc
   await mkdir(workspace, { recursive: true });
   symlinkSync(outside, join(workspace, 'session-evil'), 'dir');
 
-  assert.deepEqual(locateSessionJournals(f.sessionsDirectory, 'session-evil'), [],
-    'a symlinked session directory must not be read');
-  const timeline = buildSessionTimeline({ sessionId: 'session-evil', sessionsDirectory: f.sessionsDirectory });
+  const timeline = await buildSessionTimeline({ sessionId: 'session-evil', sessionsDirectory: f.sessionsDirectory });
   assert.equal(timeline.available, false);
-  assert.equal(timeline.reason, 'session_not_found');
+  assert.equal(timeline.reason, 'session_not_found', 'a symlinked session directory must not be read');
 });
 
-test('PR-T5 S6: an unreadable journal reports a code, never a machine-local absolute path', async t => {
+test('PR-T10: the newest SUPPORTED schema version wins, and a bad one falls back to the readable sibling', async t => {
   const f = await fixture(t);
-  const file = await f.writeJournal(SESSION_ID, journalText());
-  chmodSync(file, 0o000);
-  // Restore before the fixture's rm removes the tree; a failure here must not mask the assertions.
-  t.after(() => { try { chmodSync(file, 0o600); } catch { /* already gone */ } });
-  const timeline = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
-  assert.equal(timeline.available, false);
-  const reason = timeline.reason ?? '';
-  assert.match(reason, /^session_unreadable: [A-Z0-9_]+$/,
-    `the reason must be a code, got ${reason}`);
-  assert.equal(reason.includes(f.root), false, 'the temp root must not leak');
-  assert.equal(reason.includes(f.sessionsDirectory), false, 'no absolute path may leak');
-});
-
-// -------------------------------------------------------------------------------------------------
-// Real decompression: multi-frame zstd, the way DSH writes it
-// -------------------------------------------------------------------------------------------------
-
-test('PR-T5: a multi-frame .jsonl.zstd journal is decompressed exactly once per frame', () => {
-  const text = journalText();
-  const compressed = multiFrameZstd(text, 8);
-  // Platform-independence (CI Linux vs dev macOS): do NOT assert what a single bare
-  // `zstdDecompressSync(compressed)` returns. macOS decodes only the first frame, while newer libzstd on
-  // Linux decodes `offset..EOF` in one call — asserting the first-frame behaviour is what made the old
-  // test pass locally and fail on CI. Assert the WALK's result instead.
-  const decoded = decompressZstdFrames(compressed).toString('utf8');
-  // Frame boundaries do not fall on line boundaries, so compare the LINE CONTENT, not the raw bytes.
-  assert.deepEqual(decoded.split('\n').filter(Boolean), text.split('\n').filter(Boolean),
-    'the frame walk reassembles every journal line, in order, exactly once');
-  const turns = parseSessionJournal(decoded);
-  assert.equal(turns.length, 4);
-  // Falsifiability for the duplication bug: the total steps are the journal's own 2+1+3+0, NOT a
-  // multiple of it. A walk that decodes a frame more than once reports 12/18/24 here.
-  assert.equal(turns.reduce((sum, turn) => sum + turn.steps, 0), 6);
-});
-
-test('PR-T5: a false zstd magic inside a frame is skipped, never used to truncate the walk', () => {
-  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-  // A raw-block frame that LITERALLY contains the magic bytes at a non-zero offset: a real frame, not a
-  // corrupted one. `zstdCompressSync` stores this small payload uncompressed, so the magic survives.
-  const payload = Buffer.concat([Buffer.from('line before\n'), magic, Buffer.from('\nline after\n')]);
-  const frame = zstdCompressSync(payload);
-  const offsets: number[] = [];
-  for (let at = frame.indexOf(magic); at >= 0; at = frame.indexOf(magic, at + 1)) offsets.push(at);
-  assert.ok(offsets.length >= 2, `fixture must embed a false magic inside the frame, saw ${offsets.length}`);
-  // The walk must return the WHOLE payload once, not stop at the internal magic (S3) and not repeat it.
-  const decoded = decompressZstdFrames(Buffer.concat([frame, zstdCompressSync(Buffer.from('tail\n'))]));
-  assert.equal(decoded.toString('latin1'), `${payload.toString('latin1')}tail\n`);
-});
-
-test('PR-T5: a decompression bomb is refused by the per-frame output ceiling (S2)', () => {
-  const frame = zstdCompressSync(Buffer.from('x'.repeat(4_096)));
-  assert.throws(() => decompressZstdFrames(frame, 32), /exceeds 32 bytes when decompressed/,
-    'a single frame larger than the budget must throw, not fill memory');
-  // The guard is a CEILING, not a fixed size: the same frame decodes fine under a generous budget.
-  assert.equal(decompressZstdFrames(frame, 4_096).length, 4_096);
-});
-
-test('PR-T5: a .zstd journal on disk parses exactly like the same .jsonl', async t => {
-  const f = await fixture(t);
-  const text = journalText();
-  await f.writeJournal(SESSION_ID, multiFrameZstd(text), 'session.v4.jsonl.zstd');
-  const timeline = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory,
-    jobs: [{ jobId: 'job-a', executionStatus: 'completed', createdAt: new Date(1_796_000_061_500).toISOString() }] });
-  assert.equal(timeline.available, true, `expected an available timeline, got ${timeline.reason}`);
+  // The reader accepts DSH transcript versions 2 and 4 and prefers the newest supported one.
+  await f.writeJournal(SESSION_ID, journalText(), 'session.v2.jsonl');
+  await f.writeJournal(SESSION_ID, journalText(), 'session.v4.jsonl');
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.available, true, `expected the v4 journal, got ${timeline.reason}`);
   assert.equal(timeline.turns.length, 4);
-  assert.equal(timeline.summary.totalSteps, 2 + 1 + 3 + 0);
-  assert.equal(timeline.summary.totalToolCalls, 3 + 1 + 3 + 0);
-  assert.equal(timeline.summary.totalTodoUpdates, 2 + 0 + 0 + 1);
-  assert.equal(timeline.summary.a2aTurns, 1, 'the job landed inside turn 2');
-  assert.equal(timeline.turns[1]!.dispatchedJobs.map(job => job.jobId).join(','), 'job-a');
-  assert.match(timeline.reason ?? '', /^journal: session\.v4\.jsonl\.zstd$/);
 });
 
 // -------------------------------------------------------------------------------------------------
-// Anchoring A2A jobs to turns
+// Anchoring A2A jobs to turns (pure)
 // -------------------------------------------------------------------------------------------------
 
 const turn = (number: number, startedAt: string, endedAt?: string): SessionTimelineTurn => ({
@@ -526,197 +630,6 @@ test('PR-T9: branch metadata (childSessionId, durationMs, branchKind) is project
   assert.equal(job.branchKind, 'review');
 });
 
-// -------------------------------------------------------------------------------------------------
-// Path safety and fail-open
-// -------------------------------------------------------------------------------------------------
-
-test('PR-T5: session ids carrying a separator, traversal or a control character are refused', () => {
-  for (const bad of ['', '.', '..', '../etc', 'a/b', 'a\\b', 'session\u0000x', 'session\u001fx', ' session', 'session ', 'session\u007fx',
-    '.hidden', 'a'.repeat(200)]) {
-    assert.equal(isValidSessionId(bad), false, `${JSON.stringify(bad)} must be refused`);
-  }
-  for (const good of ['session-abc', 'session-2f1a-4c3d', 'orchestrator-14cd049b', 'a', 'A.b_c-1']) {
-    assert.equal(isValidSessionId(good), true, `${good} must be accepted`);
-  }
-  // `locateSessionJournals` is a second line of defence: a bad id yields no candidate file at all.
-  assert.deepEqual(locateSessionJournals('/nonexistent', '../../etc'), []);
-  assert.deepEqual(locateSessionJournals('/nonexistent', 'session-ok'), []);
-});
-
-test('PR-T5: a missing session, an empty tree and a non-journal file are all fail-open', async t => {
-  const f = await fixture(t);
-  const missing = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
-  assert.equal(missing.available, false);
-  assert.equal(missing.reason, 'session_not_found');
-  assert.deepEqual(missing.turns, []);
-  assert.deepEqual(missing.unmatchedJobs, []);
-  assert.deepEqual(missing.summary, { totalTurns: 0, a2aTurns: 0, localOnlyTurns: 0, totalSteps: 0,
-    totalToolCalls: 0, totalTodoUpdates: 0, totalTodoCreated: 0, totalTodoUpdated: 0, totalTodoClosed: 0, totalTokens: 0 });
-
-  // A directory that holds something which is not a journal: still "not found", never a throw.
-  await f.writeJournal(SESSION_ID, 'x', 'notes.txt');
-  assert.equal(buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory }).available, false);
-
-  // A journal with no parsable turn: reported, not crashed.
-  await f.writeJournal(SESSION_ID, 'garbage\n', 'session.v4.jsonl');
-  const empty = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
-  assert.equal(empty.available, false);
-  assert.equal(empty.reason, 'session_has_no_turns');
-
-  // An unreadable sessions root: still an answer.
-  const unreadable = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: join(f.root, 'nope') });
-  assert.equal(unreadable.available, false);
-});
-
-test('PR-T5: a corrupt zstd payload and an oversized journal are reported, never thrown', async t => {
-  const f = await fixture(t);
-  // A file that claims to be zstd but is not: the frame walk finds nothing and yields no turn.
-  await f.writeJournal(SESSION_ID, Buffer.from([0x00, 0x01, 0x02, 0x03]), 'session.v4.jsonl.zstd');
-  const corrupt = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
-  assert.equal(corrupt.available, false);
-  assert.ok((corrupt.reason ?? '').length > 0);
-
-  // An oversized journal is refused by size BEFORE it is read.
-  await f.writeJournal(SESSION_ID, journalText(), 'session.v4.jsonl');
-  assert.throws(() => readSessionJournal(join(f.sessionsDirectory, WORKSPACE, SESSION_ID, 'session.v4.jsonl'), 64),
-    /over the 64 byte limit/);
-  const limited = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory, maxBytes: 64 });
-  assert.equal(limited.available, false);
-  assert.match(limited.reason ?? '', /session_unreadable|session_has_no_turns/);
-  assert.equal(SESSION_TIMELINE_MAX_BYTES, 64 * 1024 * 1024, 'the documented cap is 64 MiB');
-});
-
-test('PR-T5: the newest schema version wins, and a bad version falls back to the readable one', async t => {
-  const f = await fixture(t);
-  await f.writeJournal(SESSION_ID, journalText(), 'session.v3.jsonl');
-  await f.writeJournal(SESSION_ID, journalText(), 'session.v4.jsonl');
-  const files = locateSessionJournals(f.sessionsDirectory, SESSION_ID);
-  assert.deepEqual(files.map(file => file.slice(file.lastIndexOf('/') + 1)), ['session.v4.jsonl', 'session.v3.jsonl'],
-    'newest version first');
-  // When the newest is unreadable, the older one is used rather than answering "unavailable".
-  await f.writeJournal(SESSION_ID, 'garbage\n', 'session.v5.jsonl');
-  const timeline = buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
-  assert.equal(timeline.available, true, `expected the v4 fallback, got ${timeline.reason}`);
-  assert.match(timeline.reason ?? '', /session\.v4\.jsonl$/);
-});
-
-// -------------------------------------------------------------------------------------------------
-// The HTTP route
-// -------------------------------------------------------------------------------------------------
-
-interface RouteFixture { request: (path: string, init?: RequestInit, credential?: string | null) => Promise<Response>; gateway: () => any; root: string }
-
-async function routeFixture(t: TestContext, sessionsDirectory: string): Promise<RouteFixture> {
-  const root = await mkdtemp(join(tmpdir(), 'session-timeline-route-'));
-  const config: A2AGatewayConfig = {
-    stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000, storageBackend: 'json',
-    workbench: { token, reviewerId: 'local-owner', reviewerName: '本机用户' },
-    sessionTimeline: { sessionsDir: sessionsDirectory },
-  };
-  const host = await serveA2AGateway(config, { report: false });
-  t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }); });
-  return {
-    request: (path, init = {}, credential = token) => fetch(`http://127.0.0.1:${host.port}${path}`, {
-      ...init, headers: { ...(credential ? { Authorization: `Bearer ${credential}` } : {}), ...(init.headers ?? {}) },
-    }),
-    gateway: () => host.gateway,
-    root,
-  };
-}
-
-test('PR-T5: GET /workbench/telemetry/sessions/:id/timeline returns turns, anchored jobs and a summary', { timeout: 30_000 }, async t => {
-  const f = await fixture(t);
-  await f.writeJournal(SESSION_ID, multiFrameZstd(journalText()), 'session.v4.jsonl.zstd');
-  const route = await routeFixture(t, f.sessionsDirectory);
-  const gateway = route.gateway();
-  // Seed one real ledger job dispatched by this session inside turn 2's window.
-  const base = 1_796_000_000_000;
-  const prepared = gateway.ledger.prepare({
-    originSessionId: SESSION_ID, title: '官网改造 · 首页重构',
-    targetSnapshot: { targetId: 'delivery', provider: 'resident_role', roleId: 'delivery' },
-    input: { prompt: PROMPT_TEXT, env: ENV_VALUE, authorization: `Bearer ${SECRET}` },
-  });
-  gateway.ledger.readonlyState().jobs[prepared.job.jobId]!.createdAt = new Date(base + 61_500).toISOString();
-
-  const response = await route.request(`/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/timeline`);
-  assert.equal(response.status, 200);
-  const body = await response.json() as any;
-  assert.equal(body.sessionId, SESSION_ID);
-  assert.equal(body.available, true);
-  assert.equal(body.turns.length, 4);
-  assert.equal(body.summary.totalTurns, 4);
-  assert.equal(body.summary.a2aTurns, 1);
-  assert.equal(body.summary.localOnlyTurns, 3);
-  assert.equal(body.summary.totalSteps, 6);
-  assert.equal(body.summary.totalToolCalls, 7);
-  assert.equal(body.summary.totalTodoUpdates, 3);
-  assert.equal(body.turns[1].dispatchedJobs.length, 1);
-  assert.equal(body.turns[1].dispatchedJobs[0].jobId, prepared.job.jobId);
-  assert.equal(body.turns[1].dispatchedJobs[0].title, '官网改造 · 首页重构');
-  assert.equal(body.turns[1].dispatchedJobs[0].traceId, prepared.job.jobId, 'a root job is its own trace');
-  // The PRIVACY assertion: no canary anywhere in the serialized answer.
-  const serialized = JSON.stringify(body);
-  for (const canary of CANARIES) assert.equal(serialized.includes(canary), false, `the response must not contain ${canary}`);
-});
-
-test('PR-T9: workbenchSessionTimeline projects childSessionId, returnTurn, branchKind and sessionTitle', { timeout: 30_000 }, async t => {
-  const f = await fixture(t);
-  const base = 1_796_000_000_000;
-  // A journal with a human title (and the standard 4-turn windows) so the breadcrumb is not a bare id.
-  const titled = `${line('session/title', { title: '一芥智能官网展示' }, base, 0)}${journalText()}`;
-  await f.writeJournal(SESSION_ID, multiFrameZstd(titled), 'session.v4.jsonl.zstd');
-  const route = await routeFixture(t, f.sessionsDirectory);
-  const gateway = route.gateway();
-
-  // Seed a REVIEW-routed job dispatched inside turn 2 and whose receipt arrives inside turn 3. The
-  // input carries every privacy canary, so the later serialization scan is a real leak test.
-  const prepared = gateway.ledger.prepare({
-    originSessionId: SESSION_ID, title: '官网视觉走查',
-    targetSnapshot: { targetId: 'reviewer', provider: 'resident_role', roleId: 'reviewer' },
-    input: { routingSlot: 'reviewer', prompt: PROMPT_TEXT, env: ENV_VALUE, cookie: COOKIE_VALUE,
-      authorization: `Bearer ${SECRET}`, toolResult: TOOL_RESULT, assistant: ASSISTANT_TEXT },
-  });
-  const job = gateway.ledger.readonlyState().jobs[prepared.job.jobId]!;
-  job.createdAt = new Date(base + 61_500).toISOString(); // inside turn 2 [61_000, 121_000]
-  // Drive the attempt's PR-T9 facts straight onto the hot ledger (the runtime submission path is not
-  // what this test is about): a child session, a reviewer routing slot, and a receipt inside turn 3.
-  const attempt = gateway.ledger.readonlyState().attempts[prepared.attempt.attemptId]!;
-  attempt.input = { routingSlot: 'reviewer', prompt: PROMPT_TEXT, env: ENV_VALUE, cookie: COOKIE_VALUE,
-    authorization: `Bearer ${SECRET}`, toolResult: TOOL_RESULT, assistant: ASSISTANT_TEXT };
-  attempt.backendRunRef = {
-    remote: 'local', taskId: `task-${prepared.job.jobId}`, sessionId: 'session-child-77777777-0000-0000-0000-000000000001',
-  };
-  attempt.timing = {
-    preparedAt: new Date(base + 61_000).toISOString(),
-    dispatchedAt: new Date(base + 61_200).toISOString(),
-    terminalAt: new Date(base + 150_000).toISOString(),
-    noticeDeliveredAt: new Date(base + 160_000).toISOString(), // inside turn 3 [122_000, 182_000]
-  };
-
-  const timeline = gateway.workbenchSessionTimeline(SESSION_ID);
-  assert.equal(timeline.available, true, 'the seeded session has a readable journal');
-  assert.equal(timeline.sessionTitle, '一芥智能官网展示', 'the timeline carries the session title for the breadcrumb');
-
-  const turn2 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 2)!;
-  assert.equal(turn2.dispatchedJobs.length, 1);
-  const dispatched = turn2.dispatchedJobs[0]!;
-  assert.equal(dispatched.jobId, prepared.job.jobId);
-  assert.equal(dispatched.childSessionId, 'session-child-77777777-0000-0000-0000-000000000001', 'backendRunRef.sessionId becomes childSessionId');
-  assert.equal(dispatched.branchKind, 'review', 'a reviewer-routed attempt is classified review');
-  assert.equal(dispatched.returnTurn, 3, 'the receipt inside turn 3 anchors to turn 3');
-  assert.ok(typeof dispatched.durationMs === 'number' && dispatched.durationMs! >= 0, 'durationMs is a non-negative number');
-
-  const turn3 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 3)!;
-  assert.equal(turn3.returnedJobs!.length, 1, 'turn 3 merges the sub-task back');
-  assert.equal(turn3.returnedJobs![0]!.jobId, prepared.job.jobId);
-
-  // PRIVACY (S-9): the whole PR-T9 answer is serialized and scanned for every canary. The job's
-  // `input` deliberately carried the prompt text, a `.env`-shaped value and a bearer token, so a leak
-  // through the new childSessionId/returnTurn/branchKind/title fields would be caught here.
-  const serialized = JSON.stringify(timeline);
-  for (const canary of CANARIES) assert.equal(serialized.includes(canary), false, `the PR-T9 timeline must not contain ${canary}`);
-});
-
 test('PR-T9: a receipt that arrives after every turn has started anchors to the LAST turn', () => {
   const turns = [
     turn(1, '2026-12-06T01:00:00.000Z', '2026-12-06T01:01:00.000Z'),
@@ -747,246 +660,9 @@ test('PR-T9: an OVERLAPPING window attributes returnTurn to the LAST matching tu
   assert.deepEqual(merged.turns[0]!.returnedJobs, [], 'the earlier overlapping turn does not also claim it');
 });
 
-test('PR-T5: the timeline route is GET-only, requires the workbench credential and writes nothing', { timeout: 30_000 }, async t => {
-  const f = await fixture(t);
-  await f.writeJournal(SESSION_ID, journalText(), 'session.v4.jsonl');
-  const route = await routeFixture(t, f.sessionsDirectory);
-  const gateway = route.gateway();
-  const path = `/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/timeline`;
-  const before = JSON.stringify(gateway.ledger.snapshot());
-
-  for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
-    const response = await route.request(path, { method, headers: { 'Content-Type': 'application/json' },
-      body: method === 'DELETE' ? undefined : '{}' });
-    assert.equal(response.status, 405, `${method} must be 405`);
-    assert.equal((await response.json() as any).error, 'Method not allowed');
-  }
-  assert.equal((await route.request(path, {}, null)).status, 401, 'no token is 401');
-  assert.equal((await route.request(path, {}, 'wrong')).status, 401, 'a wrong token is 401');
-  assert.equal((await route.request(path, { headers: { Origin: 'http://web.example' } })).status, 403,
-    'a browser origin on the bearer API is 403');
-  assert.equal((await route.request(path)).status, 200);
-
-  // Read-only: the ledger bytes are unchanged after every one of those calls.
-  assert.equal(JSON.stringify(gateway.ledger.snapshot()), before, 'the timeline route must never write the ledger');
-  assert.equal(gateway.storageHealthy, true);
-});
-
-test('PR-T5: an unusable sessionId is a 400 before any filesystem access; an unknown one is a fail-open 200', { timeout: 30_000 }, async t => {
-  const f = await fixture(t);
-  await f.writeJournal(SESSION_ID, journalText(), 'session.v4.jsonl');
-  const route = await routeFixture(t, f.sessionsDirectory);
-
-  // Traversal, separators and control characters never reach `locateSessionJournals`. Note that the
-  // WHATWG URL parser resolves a literal `%2e%2e` segment itself, so that one 404s as "no route"
-  // instead of reaching the 400 — either way it is refused, and the assertion is "never a 200".
-  for (const bad of ['..%2F..%2Fetc%2Fpasswd', '%2e%2e', 'session%00x', 'session%2Fx', '..']) {
-    const response = await route.request(`/workbench/telemetry/sessions/${bad}/timeline`);
-    assert.notEqual(response.status, 200, `${bad} must be refused, got ${response.status}`);
-    assert.ok([400, 404].includes(response.status), `${bad} must be 400 or 404, got ${response.status}`);
-  }
-  // The cases the route itself sees are the ones it must name precisely.
-  for (const bad of ['..%2F..%2Fetc%2Fpasswd', 'session%00x', 'session%2Fx']) {
-    const response = await route.request(`/workbench/telemetry/sessions/${bad}/timeline`);
-    assert.equal(response.status, 400, `${bad} must be a 400, got ${response.status}`);
-    assert.equal((await response.json() as any).error, 'invalid_session_id');
-  }
-  // `/sessions//timeline` and a nested path are not session routes.
-  assert.equal((await route.request('/workbench/telemetry/sessions//timeline')).status, 400);
-  assert.equal((await route.request('/workbench/telemetry/sessions/a/b/timeline')).status, 400);
-  // A suffix that is not `/timeline` is not this route.
-  assert.equal((await route.request(`/workbench/telemetry/sessions/${SESSION_ID}/turns`)).status, 404);
-
-  // A well-formed but unknown session: 200 with `available: false` and an empty, complete shape.
-  const unknown = await route.request('/workbench/telemetry/sessions/session-does-not-exist/timeline');
-  assert.equal(unknown.status, 200, 'a missing journal must not be an error status');
-  const body = await unknown.json() as any;
-  assert.equal(body.available, false);
-  assert.equal(body.reason, 'session_not_found');
-  assert.deepEqual(body.turns, []);
-  assert.deepEqual(body.unmatchedJobs, []);
-  assert.deepEqual(body.summary, { totalTurns: 0, a2aTurns: 0, localOnlyTurns: 0, totalSteps: 0,
-    totalToolCalls: 0, totalTodoUpdates: 0, totalTodoCreated: 0, totalTodoUpdated: 0, totalTodoClosed: 0, totalTokens: 0 });
-
-  // A query string is refused: this route takes no parameters, so accepting one would be a silent typo.
-  assert.equal((await route.request(`/workbench/telemetry/sessions/${SESSION_ID}/timeline?limit=5`)).status, 400);
-});
-
-test('PR-T5: the walk is platform-independent — an all-frames codec yields the same bytes as a first-frame one', () => {
-  const text = journalText();
-  const compressed = multiFrameZstd(text, 6);
-  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-  // Emulate newer libzstd (the Linux CI codec): one decode of a slice returns EVERY frame it contains,
-  // whereas the native macOS codec here returns only the first. This is the exact divergence that made
-  // the old walk decode the tail three times and report 18 steps instead of 6.
-  const allFrames: ZstdFrameDecoder = (slice, options) => {
-    const starts: number[] = [];
-    for (let at = slice.indexOf(magic); at >= 0; at = slice.indexOf(magic, at + 1)) starts.push(at);
-    if (starts.length === 0) return Buffer.alloc(0);
-    const parts: Buffer[] = [];
-    let total = 0;
-    for (let index = 0; index < starts.length; index += 1) {
-      const end = index + 1 < starts.length ? starts[index + 1]! : slice.length;
-      const out = zstdDecompressSync(slice.subarray(starts[index]!, end), options);
-      total += out.length;
-      if (total > options.maxOutputLength) {
-        const error = new Error('Cannot create a Buffer larger than maxOutputLength');
-        (error as { code?: string }).code = 'ERR_BUFFER_TOO_LARGE';
-        throw error;
-      }
-      parts.push(out);
-    }
-    return Buffer.concat(parts, total);
-  };
-  const firstFrameOnly = decompressZstdFrames(compressed);
-  const decodedAll = decompressZstdFrames(compressed, SESSION_TIMELINE_MAX_BYTES, allFrames);
-  assert.equal(decodedAll.toString('utf8'), firstFrameOnly.toString('utf8'),
-    'both codec behaviours must reconstruct byte-identical journals');
-  assert.deepEqual(decodedAll.toString('utf8').split('\n').filter(Boolean), text.split('\n').filter(Boolean));
-  // The duplication regression, asserted directly: an all-frames codec must not triple the step count.
-  assert.equal(parseSessionJournal(decodedAll.toString('utf8')).reduce((sum, turn) => sum + turn.steps, 0), 6);
-});
-
 // -------------------------------------------------------------------------------------------------
-// PR-T6 S1: the walk must be linear on an all-frames codec, and the parsed journal must be cached
-//
-// The previous boundary scan decoded `offset..end` for EVERY candidate end. On a first-frame codec that
-// stops at the first real end, but on newer libzstd (Linux) every intermediate slice decodes a prefix,
-// so a 200-frame journal decoded ~N²/2 frame-bodies. The regression is asserted in the only unit that
-// cannot be argued with: cumulative DECODED BYTES, measured by the codec itself.
+// PR-T7 / PR-T10: metadata — only cwd + latest title + pure-fs workspace, never transcript content
 // -------------------------------------------------------------------------------------------------
-
-test('PR-T6 S1: an all-frames codec decodes a 200-frame journal in ≤3× its output, not O(N²)', () => {
-  // 200 one-line frames, the shape a long coordinator journal actually has.
-  const text = Array.from({ length: 200 }, (_, index) =>
-    `${JSON.stringify({ type: 'step/start', seq: index + 1, data: { turn: index + 1, step: 1 } })}\n`).join('');
-  const compressed = multiFrameZstd(text, 200);
-  const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
-  let decodedBytes = 0;
-  // Emulate the Linux all-frames codec: one decode of `offset..end` returns EVERY whole frame in that
-  // slice. This is the codec that made the old walk quadratic.
-  const allFrames: ZstdFrameDecoder = (slice, options) => {
-    const starts: number[] = [];
-    for (let at = slice.indexOf(magic); at >= 0; at = slice.indexOf(magic, at + 1)) starts.push(at);
-    if (starts.length === 0) return Buffer.alloc(0);
-    const parts: Buffer[] = [];
-    let total = 0;
-    for (let index = 0; index < starts.length; index += 1) {
-      const end = index + 1 < starts.length ? starts[index + 1]! : slice.length;
-      const out = zstdDecompressSync(slice.subarray(starts[index]!, end), options);
-      decodedBytes += out.length;
-      total += out.length;
-      if (total > options.maxOutputLength) {
-        const error = new Error('Cannot create a Buffer larger than maxOutputLength');
-        (error as { code?: string }).code = 'ERR_BUFFER_TOO_LARGE';
-        throw error;
-      }
-      parts.push(out);
-    }
-    return Buffer.concat(parts, total);
-  };
-  const decoded = decompressZstdFrames(compressed, SESSION_TIMELINE_MAX_BYTES, allFrames);
-  assert.equal(decoded.toString('utf8'), text, 'every frame must still be reassembled in order');
-  const ratio = decodedBytes / decoded.length;
-  // The old scan decoded ~100× the output here; 3× leaves room for the one whole-file probe plus the
-  // one first-frame probe while still failing any return to per-candidate tail decoding.
-  assert.ok(decodedBytes <= decoded.length * 3,
-    `decoded ${decodedBytes} bytes for ${decoded.length} output bytes (${ratio.toFixed(1)}×); the walk is not linear`);
-});
-
-test('PR-T6: a parsed journal is cached by (path, mtime, size, maxBytes) and invalidated by mtime or size', async (t) => {
-  resetSessionTimelineCache();
-  const f = await fixture(t);
-  const text = journalText();
-  const file = await f.writeJournal(SESSION_ID, text); // plain JSONL: the cache is codec-independent
-  const build = (maxBytes?: number) => buildSessionTimeline({
-    sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory, ...(maxBytes === undefined ? {} : { maxBytes }),
-  });
-
-  const first = build();
-  assert.equal(first.available, true, first.reason);
-  assert.equal(first.turns.length, 4);
-  let stats = sessionTimelineCacheStats();
-  assert.deepEqual({ hits: stats.hits, misses: stats.misses, size: stats.size }, { hits: 0, misses: 1, size: 1 });
-
-  // A hit returns a DEFENSIVE COPY: mutating the answer must not poison the cached turns.
-  const second = build();
-  assert.deepEqual(second.turns, first.turns);
-  stats = sessionTimelineCacheStats();
-  assert.deepEqual({ hits: stats.hits, misses: stats.misses }, { hits: 1, misses: 1 });
-  second.turns[0]!.steps = 999;
-  second.turns[0]!.dispatchedJobs.push({ jobId: 'poison', traceId: 'poison', executionStatus: 'completed' });
-  const third = build();
-  assert.equal(third.turns[0]!.steps, first.turns[0]!.steps, 'a caller mutation must not change later reads');
-  assert.deepEqual(third.turns[0]!.dispatchedJobs, []);
-  stats = sessionTimelineCacheStats();
-  assert.equal(stats.hits, 2);
-
-  // mtime changes with the SAME size: different identity, so a miss.
-  const before = await stat(file);
-  await utimes(file, before.atime, new Date(before.mtimeMs + 5_000));
-  build();
-  stats = sessionTimelineCacheStats();
-  assert.equal(stats.misses, 2, 'an mtime change must invalidate the cached parse');
-  const mtimeAfter = (await stat(file)).mtimeMs;
-
-  // size changes while mtime is pinned to the previous value: the key must still differ.
-  await writeFile(file, `${text}\n`); // one extra newline: parse result unchanged, size +1
-  await utimes(file, before.atime, new Date(mtimeAfter));
-  build();
-  stats = sessionTimelineCacheStats();
-  assert.equal(stats.misses, 3, 'a size change must invalidate even when mtime is unchanged');
-
-  // maxBytes is part of the identity: a different budget must not reuse the entry.
-  build(SESSION_TIMELINE_MAX_BYTES - 1_024);
-  stats = sessionTimelineCacheStats();
-  assert.equal(stats.misses, 4, 'a different maxBytes must not hit the previous entry');
-});
-
-test('PR-T6: a custom decoder bypasses the cache so decode-count tests stay honest', async (t) => {
-  resetSessionTimelineCache();
-  const f = await fixture(t);
-  await f.writeJournal(SESSION_ID, multiFrameZstd(journalText(), 4), 'session.v4.jsonl.zstd');
-  let decodeCalls = 0;
-  const counting: ZstdFrameDecoder = (slice, options) => { decodeCalls += 1; return zstdDecompressSync(slice, options); };
-  const build = () => buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory, decode: counting });
-  build();
-  const firstCalls = decodeCalls;
-  assert.ok(firstCalls > 0);
-  build();
-  assert.ok(decodeCalls > firstCalls, 'an injected decoder must run on every call, never a cached answer');
-  const stats = sessionTimelineCacheStats();
-  assert.deepEqual({ hits: stats.hits, misses: stats.misses, size: stats.size }, { hits: 0, misses: 0, size: 0 });
-});
-
-test('PR-T6: the journal cache is LRU-bounded, evicting the oldest entry at 64', async (t) => {
-  resetSessionTimelineCache();
-  const f = await fixture(t);
-  const text = journalText();
-  const ids = Array.from({ length: SESSION_TIMELINE_CACHE_LIMIT + 1 }, (_, index) => `session-cache-${String(index).padStart(2, '0')}`);
-  for (const sessionId of ids) await f.writeJournal(sessionId, text);
-  const build = (sessionId: string) => buildSessionTimeline({ sessionId, sessionsDirectory: f.sessionsDirectory });
-  for (const sessionId of ids) assert.equal(build(sessionId).available, true);
-
-  let stats = sessionTimelineCacheStats();
-  assert.equal(stats.size, SESSION_TIMELINE_CACHE_LIMIT, 'the cache must never exceed its bound');
-  assert.equal(stats.misses, ids.length);
-
-  // The first session was the least-recently-used and must have been evicted: reading it again is a miss.
-  assert.equal(build(ids[0]!).available, true);
-  stats = sessionTimelineCacheStats();
-  assert.equal(stats.misses, ids.length + 1, 'the oldest entry must be evicted, not retained');
-  assert.equal(stats.size, SESSION_TIMELINE_CACHE_LIMIT);
-
-  // The most recent session is still a hit (the just-re-read first entry is now the newest).
-  assert.equal(build(ids.at(-1)!).available, true);
-  stats = sessionTimelineCacheStats();
-  assert.equal(stats.hits, 1);
-});
-
-// ---------------------------------------------------------------------------------------------
-// PR-T7: readDshSessionMetadata — only cwd + latest session/title, never transcript content
-// ---------------------------------------------------------------------------------------------
 
 const META_SESSION = 'session-meta-aaaaaaaa-0000-0000-0000-000000000001';
 const META_CWD = '/Users/scott/project/oneacp';
@@ -1009,54 +685,157 @@ function metadataJournal(opts: { cwd?: string; titles?: string[]; canary?: boole
   return `${lines.join('\n')}\n`;
 }
 
-test('PR-T7: readDshSessionMetadata extracts cwd and the LATEST session/title only', async t => {
+test('PR-T10: readSessionMetadata extracts cwd, the LATEST title, and the pure-fs workspace', async t => {
   const f = await fixture(t);
   await f.writeJournal(META_SESSION, metadataJournal({
     cwd: META_CWD,
     titles: ['first title', '中间标题\nwith newline/control\u0007 chars  ', 'final title'],
   }));
   resetSessionMetadataCache();
-  const meta = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  const meta = await readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
   assert.equal(meta.cwd, META_CWD);
   assert.equal(meta.title, 'final title', 'the LAST session/title wins');
-  // Control characters are stripped and the string is trimmed.
-  const dirty = readDshSessionMetadata('session-meta-aaaaaaaa-0000-0000-0000-000000000099', { sessionsDirectory: f.sessionsDirectory });
-  assert.deepEqual(dirty, {}, 'unknown session is fail-open {}');
+  assert.equal(meta.provider, 'dsh');
+  // The reader folds `cwd` onto its main workspace with pure fs only (no subprocess, no git call). The
+  // fixture cwd does not exist on this machine, so the fold keeps the lexical path and labels it.
+  assert.equal(meta.workspacePath, META_CWD, 'a non-existent cwd stays its own workspace');
+  assert.equal(meta.workspaceLabel, 'oneacp', 'the label is the basename, ready for the trace list');
+  assert.equal(meta.isWorktree, false, 'a plain project path is not a worktree');
+  // Unknown session is fail-open {}.
+  assert.deepEqual(await readDshSessionMetadata('session-meta-aaaaaaaa-0000-0000-0000-000000000099',
+    { sessionsDirectory: f.sessionsDirectory }), {});
 });
 
-test('PR-T7: readDshSessionMetadata never leaks user/assistant text or tool results', async t => {
+test('PR-T10: readSessionMetadata never leaks user/assistant text or tool results', async t => {
   const f = await fixture(t);
   await f.writeJournal(META_SESSION, metadataJournal({ cwd: META_CWD, titles: ['titled'] }));
   resetSessionMetadataCache();
-  const meta = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  const meta = await readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
   const serialized = JSON.stringify(meta);
   for (const canary of [PROMPT_TEXT, ASSISTANT_TEXT, TOOL_ARG, TOOL_RESULT, SECRET]) {
     assert.equal(serialized.includes(canary), false, `metadata must not contain ${canary}`);
   }
 });
 
-test('PR-T7: metadata reads are cached, and an mtime/size change invalidates the entry', async t => {
+test('PR-T10: a metadata read is cached, and sessionMetadataIsCached is a free O(1) probe', async t => {
   const f = await fixture(t);
   await f.writeJournal(META_SESSION, metadataJournal({ cwd: '/first/cwd', titles: ['one'] }));
   resetSessionMetadataCache();
+  // Cold: the probe answers false without reading anything.
+  assert.equal(sessionMetadataIsCached(META_SESSION, f.sessionsDirectory), false);
+  // An invalid id can never be cached, and must not reach the reader either.
+  assert.equal(sessionMetadataIsCached('../etc/passwd', f.sessionsDirectory), false);
+
+  const first = await readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  assert.equal(first.cwd, '/first/cwd');
+  // Warm: the probe now answers true, still without touching disk.
+  assert.equal(sessionMetadataIsCached(META_SESSION, f.sessionsDirectory), true);
+  // The probe is directory-scoped: a different root is a different cache key.
+  assert.equal(sessionMetadataIsCached(META_SESSION, join(f.root, 'other-root')), false);
+
+  // A second read is served from the warm entry and answers identically.
+  assert.deepEqual(await readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory }), first);
+
+  // Rewriting the log invalidates the (realPath, mtime, size) identity, so the next read sees the new cwd.
+  await f.writeJournal(META_SESSION, metadataJournal({ cwd: '/second/cwd', titles: ['two'] }));
+  const third = await readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
+  assert.equal(third.cwd, '/second/cwd');
+  assert.equal(third.title, 'two');
+
+  // The reset drops the warm entry for both caches.
+  resetSessionMetadataCache();
+  assert.equal(sessionMetadataIsCached(META_SESSION, f.sessionsDirectory), false);
+});
+
+test('PR-T10: a parsed journal is cached by (path, mtime, size), and a reset forces a real re-parse', async t => {
+  const f = await fixture(t);
+  const file = await f.writeJournal(SESSION_ID, journalText());
   resetSessionTimelineCache();
 
-  assert.equal(sessionMetadataCacheStats().misses, 0);
-  const first = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
-  assert.equal(first.cwd, '/first/cwd');
-  assert.equal(sessionMetadataCacheStats().misses, 1);
-  assert.equal(sessionMetadataCacheStats().hits, 0);
+  // Pin a whole-millisecond mtime so the identity can be reproduced byte-for-byte below.
+  const pinned = new Date(Math.floor((await stat(file)).mtimeMs));
+  await utimes(file, pinned, pinned);
+  const build = () => buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
 
-  // A second read of the identical file is served from the cache.
-  const second = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
-  assert.deepEqual(second, first);
-  assert.equal(sessionMetadataCacheStats().hits, 1);
+  const first = await build();
+  assert.equal(first.available, true, first.reason);
+  assert.equal(first.summary.totalSteps, 6);
 
-  // Rewriting the journal (new size) invalidates the (path, mtime, size) entry.
-  await f.writeJournal(META_SESSION, metadataJournal({ cwd: '/second/cwd', titles: ['two'] }));
-  const third = readDshSessionMetadata(META_SESSION, { sessionsDirectory: f.sessionsDirectory });
-  assert.equal(third.cwd, '/second/cwd');
-  assert.equal(sessionMetadataCacheStats().misses, 2, 'a changed journal must be re-read');
+  // Rewrite the file with the SAME byte length but a DIFFERENT turn-1 reason, then restore the pinned
+  // mtime. (path, mtime, size) is therefore unchanged, so the reader's LRU must answer with the cached
+  // parse — seeing `cancelled` here would prove the file was re-read behind the cache's back.
+  // `completed` and `cancelled` are both 9 characters, so the size is bit-identical by construction.
+  const original = journalText();
+  const swapped = original.replace('"turn":1,"reason":{"kind":"completed"}', '"turn":1,"reason":{"kind":"cancelled"}');
+  assert.notEqual(swapped, original, 'the fixture must contain the marker being mutated');
+  assert.equal(Buffer.byteLength(swapped), Buffer.byteLength(original), 'the mutation must not change the size');
+  await writeFile(file, swapped);
+  await utimes(file, pinned, pinned);
+  const warm = await build();
+  assert.equal(warm.turns[0]!.reason, 'completed', 'an unchanged (path, mtime, size) identity serves the cached parse');
+
+  // Changing the mtime is a new identity: the journal is really re-read, so the mutation becomes visible.
+  await utimes(file, pinned, new Date(pinned.getTime() + 5_000));
+  const reread = await build();
+  assert.equal(reread.available, true, reread.reason);
+  assert.equal(reread.turns[0]!.reason, 'cancelled', 'a new mtime must invalidate the cached parse');
+
+  // A reset drops everything, so the next call re-parses even with an identical identity.
+  resetSessionTimelineCache();
+  const afterReset = await build();
+  assert.equal(afterReset.available, true, afterReset.reason);
+  assert.equal(afterReset.turns[0]!.reason, 'cancelled');
+});
+
+// -------------------------------------------------------------------------------------------------
+// PR-T8: todo/write lifecycle diffs, without leaking todo prose
+// -------------------------------------------------------------------------------------------------
+
+test('PR-T8: todo/write events compute created, updated and closed deltas without leaking todo prose', async t => {
+  const secretTodo = 'SECRET_TODO_PROSE_NEVER_LEAK_98765';
+  const lines = [
+    JSON.stringify({ type: 'turn/start', time: '2026-12-06T01:00:00.000Z', data: { turn: 1 } }),
+    // Write 1: create 3 items (1 in_progress, 2 pending)
+    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:00:05.000Z', data: { todos: [
+      { content: secretTodo, status: 'in_progress' },
+      { content: 'step two', status: 'pending' },
+      { content: 'step three', status: 'pending' },
+    ] } }),
+    // Write 2: close first (in_progress → completed), update second (pending → in_progress), third unchanged
+    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:00:10.000Z', data: { todos: [
+      { content: secretTodo, status: 'completed' },
+      { content: 'step two', status: 'in_progress' },
+      { content: 'step three', status: 'pending' },
+    ] } }),
+    JSON.stringify({ type: 'turn/end', time: '2026-12-06T01:00:20.000Z', data: { turn: 1, reason: { kind: 'completed' } } }),
+    JSON.stringify({ type: 'turn/start', time: '2026-12-06T01:01:00.000Z', data: { turn: 2 } }),
+    // Write 3 (Turn 2): close second via completed, remove open third (counts as closed), add a 4th item already done
+    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:01:05.000Z', data: { todos: [
+      { content: secretTodo, status: 'completed' },
+      { content: 'step two', status: 'completed' },
+      { content: 'step four', status: 'done' },
+    ] } }),
+    JSON.stringify({ type: 'turn/end', time: '2026-12-06T01:01:10.000Z', data: { turn: 2, reason: { kind: 'completed' } } }),
+  ].join('\n');
+
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, `${lines}\n`);
+  const timeline = await buildSessionTimeline({ sessionId: SESSION_ID, sessionsDirectory: f.sessionsDirectory });
+  assert.equal(timeline.available, true, timeline.reason);
+  assert.equal(timeline.turns.length, 2);
+  assert.equal(timeline.turns[0]!.todoCreated, 3, 'turn 1 created 3 todos');
+  assert.equal(timeline.turns[0]!.todoUpdated, 1, 'turn 1 moved step two pending → in_progress');
+  assert.equal(timeline.turns[0]!.todoClosed, 1, 'turn 1 completed item 1');
+
+  assert.equal(timeline.turns[1]!.todoCreated, 1, 'turn 2 created step four');
+  assert.equal(timeline.turns[1]!.todoUpdated, 0, 'turn 2 had no non-closing status update');
+  assert.equal(timeline.turns[1]!.todoClosed, 3, 'turn 2 closed step two (completed), step three (removed while open), step four (created done)');
+
+  assert.equal(timeline.summary.totalTodoCreated, 4);
+  assert.equal(timeline.summary.totalTodoUpdated, 1);
+  assert.equal(timeline.summary.totalTodoClosed, 4);
+  // Privacy canary: todo prose must NEVER appear anywhere in the serialized timeline.
+  assert.equal(JSON.stringify(timeline).includes(secretTodo), false);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1160,48 +939,222 @@ test('PR-T7 (S7): malicious commondir escaping outside a .git directory is rejec
   assert.equal(ws.workspacePath, realpathSync(wtDir));
 });
 
-test('PR-T8: todo/write events compute created, updated and closed deltas without leaking todo prose', () => {
-  const secretTodo = 'SECRET_TODO_PROSE_NEVER_LEAK_98765';
-  const lines = [
-    JSON.stringify({ type: 'turn/start', time: '2026-12-06T01:00:00.000Z', data: { turn: 1 } }),
-    // Write 1: create 3 items (1 in_progress, 2 pending)
-    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:00:05.000Z', data: { todos: [
-      { content: secretTodo, status: 'in_progress' },
-      { content: 'step two', status: 'pending' },
-      { content: 'step three', status: 'pending' },
-    ] } }),
-    // Write 2: close first (in_progress → completed), update second (pending → in_progress), third unchanged
-    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:00:10.000Z', data: { todos: [
-      { content: secretTodo, status: 'completed' },
-      { content: 'step two', status: 'in_progress' },
-      { content: 'step three', status: 'pending' },
-    ] } }),
-    JSON.stringify({ type: 'turn/end', time: '2026-12-06T01:00:20.000Z', data: { turn: 1, reason: { kind: 'completed' } } }),
-    JSON.stringify({ type: 'turn/start', time: '2026-12-06T01:01:00.000Z', data: { turn: 2 } }),
-    // Write 3 (Turn 2): close second via completed, remove open third (counts as closed), add a 4th item already done
-    JSON.stringify({ type: 'todo/write', time: '2026-12-06T01:01:05.000Z', data: { todos: [
-      { content: secretTodo, status: 'completed' },
-      { content: 'step two', status: 'completed' },
-      { content: 'step four', status: 'done' },
-    ] } }),
-    JSON.stringify({ type: 'turn/end', time: '2026-12-06T01:01:10.000Z', data: { turn: 2, reason: { kind: 'completed' } } }),
-  ].join('\n');
+// -------------------------------------------------------------------------------------------------
+// The HTTP route
+// -------------------------------------------------------------------------------------------------
 
-  const turns = parseSessionJournal(lines);
-  assert.equal(turns.length, 2);
-  assert.equal(turns[0]!.todoCreated, 3, 'turn 1 created 3 todos');
-  assert.equal(turns[0]!.todoUpdated, 1, 'turn 1 moved step two pending → in_progress');
-  assert.equal(turns[0]!.todoClosed, 1, 'turn 1 completed item 1');
-  assert.equal(turns[0]!.todoUpdates, 6, 'legacy cumulative item count stays intact');
+interface RouteFixture { request: (path: string, init?: RequestInit, credential?: string | null) => Promise<Response>; gateway: () => any; root: string }
 
-  assert.equal(turns[1]!.todoCreated, 1, 'turn 2 created step four');
-  assert.equal(turns[1]!.todoUpdated, 0, 'turn 2 had no non-closing status update');
-  assert.equal(turns[1]!.todoClosed, 3, 'turn 2 closed step two (completed), step three (removed while open), step four (created done)');
+async function routeFixture(t: TestContext, sessionsDirectory: string): Promise<RouteFixture> {
+  const root = await mkdtemp(join(tmpdir(), 'session-timeline-route-'));
+  const config: A2AGatewayConfig = {
+    stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000, storageBackend: 'json',
+    workbench: { token, reviewerId: 'local-owner', reviewerName: '本机用户' },
+    sessionTimeline: { sessionsDir: sessionsDirectory },
+  };
+  const host = await serveA2AGateway(config, { report: false });
+  t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }); });
+  return {
+    request: (path, init = {}, credential = token) => fetch(`http://127.0.0.1:${host.port}${path}`, {
+      ...init, headers: { ...(credential ? { Authorization: `Bearer ${credential}` } : {}), ...(init.headers ?? {}) },
+    }),
+    gateway: () => host.gateway,
+    root,
+  };
+}
 
-  const merged = mergeSessionTimelineWithJobs(turns, []);
-  assert.equal(merged.summary.totalTodoCreated, 4);
-  assert.equal(merged.summary.totalTodoUpdated, 1);
-  assert.equal(merged.summary.totalTodoClosed, 4);
-  // Privacy canary: todo prose must NEVER appear anywhere in the serialized timeline.
-  assert.equal(JSON.stringify(merged).includes(secretTodo), false);
+test('PR-T5: GET /workbench/telemetry/sessions/:id/timeline returns turns, anchored jobs and a summary', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, multiFrameZstd(journalText()), 'session.v4.jsonl.zstd');
+  const route = await routeFixture(t, f.sessionsDirectory);
+  const gateway = route.gateway();
+  // Seed one real ledger job dispatched by this session inside turn 2's window.
+  const base = 1_796_000_000_000;
+  const prepared = gateway.ledger.prepare({
+    originSessionId: SESSION_ID, title: '官网改造 · 首页重构',
+    targetSnapshot: { targetId: 'delivery', provider: 'resident_role', roleId: 'delivery' },
+    input: { prompt: PROMPT_TEXT, env: ENV_VALUE, authorization: `Bearer ${SECRET}` },
+  });
+  gateway.ledger.readonlyState().jobs[prepared.job.jobId]!.createdAt = new Date(base + 61_500).toISOString();
+
+  const response = await route.request(`/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/timeline`);
+  assert.equal(response.status, 200);
+  const body = await response.json() as any;
+  assert.equal(body.sessionId, SESSION_ID);
+  assert.equal(body.available, true);
+  assert.equal(body.provider, 'dsh', 'PR-T10: the answer names the host that served the log');
+  assert.equal(body.reason, 'session-reader: dsh');
+  assert.equal(body.turns.length, 4);
+  assert.equal(body.summary.totalTurns, 4);
+  assert.equal(body.summary.a2aTurns, 1);
+  assert.equal(body.summary.localOnlyTurns, 3);
+  assert.equal(body.summary.totalSteps, 6);
+  assert.equal(body.summary.totalToolCalls, 6);
+  assert.equal(body.turns[1].dispatchedJobs.length, 1);
+  assert.equal(body.turns[1].dispatchedJobs[0].jobId, prepared.job.jobId);
+  assert.equal(body.turns[1].dispatchedJobs[0].title, '官网改造 · 首页重构');
+  assert.equal(body.turns[1].dispatchedJobs[0].traceId, prepared.job.jobId, 'a root job is its own trace');
+  // The PRIVACY assertion: no canary anywhere in the serialized answer.
+  const serialized = JSON.stringify(body);
+  for (const canary of CANARIES) assert.equal(serialized.includes(canary), false, `the response must not contain ${canary}`);
+});
+
+test('PR-T9: workbenchSessionTimeline projects childSessionId, returnTurn, branchKind and sessionTitle', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const base = 1_796_000_000_000;
+  // A journal with a human title (and the standard 4-turn windows) so the breadcrumb is not a bare id.
+  const titled = `${line('session/title', { title: '一芥智能官网展示' }, base, 0)}${journalText()}`;
+  await f.writeJournal(SESSION_ID, multiFrameZstd(titled), 'session.v4.jsonl.zstd');
+  const route = await routeFixture(t, f.sessionsDirectory);
+  const gateway = route.gateway();
+
+  // Seed a REVIEW-routed job dispatched inside turn 2 and whose receipt arrives inside turn 3. The
+  // input carries every privacy canary, so the later serialization scan is a real leak test.
+  const prepared = gateway.ledger.prepare({
+    originSessionId: SESSION_ID, title: '官网视觉走查',
+    targetSnapshot: { targetId: 'reviewer', provider: 'resident_role', roleId: 'reviewer' },
+    input: { routingSlot: 'reviewer', prompt: PROMPT_TEXT, env: ENV_VALUE, cookie: COOKIE_VALUE,
+      authorization: `Bearer ${SECRET}`, toolResult: TOOL_RESULT, assistant: ASSISTANT_TEXT },
+  });
+  const job = gateway.ledger.readonlyState().jobs[prepared.job.jobId]!;
+  job.createdAt = new Date(base + 61_500).toISOString(); // inside turn 2 [61_000, 121_000]
+  // Drive the attempt's PR-T9 facts straight onto the hot ledger (the runtime submission path is not
+  // what this test is about): a child session, a reviewer routing slot, and a receipt inside turn 3.
+  const attempt = gateway.ledger.readonlyState().attempts[prepared.attempt.attemptId]!;
+  attempt.input = { routingSlot: 'reviewer', prompt: PROMPT_TEXT, env: ENV_VALUE, cookie: COOKIE_VALUE,
+    authorization: `Bearer ${SECRET}`, toolResult: TOOL_RESULT, assistant: ASSISTANT_TEXT };
+  attempt.backendRunRef = {
+    remote: 'local', taskId: `task-${prepared.job.jobId}`, sessionId: 'session-child-77777777-0000-0000-0000-000000000001',
+  };
+  attempt.timing = {
+    preparedAt: new Date(base + 61_000).toISOString(),
+    dispatchedAt: new Date(base + 61_200).toISOString(),
+    terminalAt: new Date(base + 150_000).toISOString(),
+    noticeDeliveredAt: new Date(base + 160_000).toISOString(), // inside turn 3 [122_000, 182_000]
+  };
+
+  const timeline = await gateway.workbenchSessionTimeline(SESSION_ID);
+  assert.equal(timeline.available, true, 'the seeded session has a readable journal');
+  assert.equal(timeline.sessionTitle, '一芥智能官网展示', 'the timeline carries the session title for the breadcrumb');
+
+  const turn2 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 2)!;
+  assert.equal(turn2.dispatchedJobs.length, 1);
+  const dispatched = turn2.dispatchedJobs[0]!;
+  assert.equal(dispatched.jobId, prepared.job.jobId);
+  assert.equal(dispatched.childSessionId, 'session-child-77777777-0000-0000-0000-000000000001', 'backendRunRef.sessionId becomes childSessionId');
+  assert.equal(dispatched.branchKind, 'review', 'a reviewer-routed attempt is classified review');
+  assert.equal(dispatched.returnTurn, 3, 'the receipt inside turn 3 anchors to turn 3');
+  assert.ok(typeof dispatched.durationMs === 'number' && dispatched.durationMs! >= 0, 'durationMs is a non-negative number');
+
+  const turn3 = timeline.turns.find((item: SessionTimelineTurn) => item.turn === 3)!;
+  assert.equal(turn3.returnedJobs!.length, 1, 'turn 3 merges the sub-task back');
+  assert.equal(turn3.returnedJobs![0]!.jobId, prepared.job.jobId);
+
+  // PRIVACY (S-9): the whole PR-T9 answer is serialized and scanned for every canary. The job's
+  // `input` deliberately carried the prompt text, a `.env`-shaped value and a bearer token, so a leak
+  // through the new childSessionId/returnTurn/branchKind/title fields would be caught here.
+  const serialized = JSON.stringify(timeline);
+  for (const canary of CANARIES) assert.equal(serialized.includes(canary), false, `the PR-T9 timeline must not contain ${canary}`);
+});
+
+test('PR-T10: peer-title lookups honour a 16-cold-read budget and are free once warm', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const base = 1_796_000_000_000;
+  await f.writeJournal(SESSION_ID, journalText());
+  // 20 peers, each with a real titled journal in the SAME DSH root the gateway is pinned to.
+  const peers = Array.from({ length: 20 }, (_, index) => `session-peer-${String(index).padStart(2, '0')}`);
+  for (const [index, peer] of peers.entries()) {
+    await f.writeJournal(peer, `${line('session/title', { title: `peer-${index}` }, base, 0)}${line('turn/start', { turn: 1 }, base, 1)}`);
+  }
+  const route = await routeFixture(t, f.sessionsDirectory);
+  const gateway = route.gateway();
+  resetSessionMetadataCache();
+  // One cross-session message per peer, all anchored inside turn 1's window.
+  for (const [index, peer] of peers.entries()) {
+    gateway.telemetry.append(sanitizeTopologyEdge({
+      edgeId: `edge-peer-${index}`, traceId: SESSION_ID, kind: 'cross_session_msg', confidence: 'explicit',
+      fromSessionId: SESSION_ID, toSessionId: peer, messageId: `msg-peer-${index}`,
+      recordedAt: new Date(base + 100 + index).toISOString(),
+    }));
+  }
+
+  const first = await gateway.workbenchSessionTimeline(SESSION_ID);
+  assert.equal(first.available, true, first.reason);
+  const titled = (timeline: typeof first) => timeline.turns
+    .flatMap((item: SessionTimelineTurn) => item.crossSessionMessages ?? [])
+    .filter((message: { peerSessionTitle?: string }) => message.peerSessionTitle !== undefined);
+  const firstTitled = titled(first);
+  assert.equal(firstTitled.length, 16, 'exactly the 16 cold-read budget is spent on peer titles');
+  assert.deepEqual(firstTitled.map((message: { peerSessionTitle?: string }) => message.peerSessionTitle).sort(),
+    Array.from({ length: 16 }, (_, index) => `peer-${index}`).sort(),
+    'the earliest peers are the ones the budget covers');
+
+  // Second pass: every peer read above is now a WARM cache entry, which costs no budget — all 20 resolve.
+  const second = await gateway.workbenchSessionTimeline(SESSION_ID);
+  assert.equal(titled(second).length, 20, 'warm metadata is free, so the remaining peers now resolve too');
+});
+
+test('PR-T5: the timeline route is GET-only, requires the workbench credential and writes nothing', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, journalText(), 'session.v4.jsonl');
+  const route = await routeFixture(t, f.sessionsDirectory);
+  const gateway = route.gateway();
+  const path = `/workbench/telemetry/sessions/${encodeURIComponent(SESSION_ID)}/timeline`;
+  const before = JSON.stringify(gateway.ledger.snapshot());
+
+  for (const method of ['POST', 'PUT', 'DELETE', 'PATCH']) {
+    const response = await route.request(path, { method, headers: { 'Content-Type': 'application/json' },
+      body: method === 'DELETE' ? undefined : '{}' });
+    assert.equal(response.status, 405, `${method} must be 405`);
+    assert.equal((await response.json() as any).error, 'Method not allowed');
+  }
+  assert.equal((await route.request(path, {}, null)).status, 401, 'no token is 401');
+  assert.equal((await route.request(path, {}, 'wrong')).status, 401, 'a wrong token is 401');
+  assert.equal((await route.request(path, { headers: { Origin: 'http://web.example' } })).status, 403,
+    'a browser origin on the bearer API is 403');
+  assert.equal((await route.request(path)).status, 200);
+
+  // Read-only: the ledger bytes are unchanged after every one of those calls.
+  assert.equal(JSON.stringify(gateway.ledger.snapshot()), before, 'the timeline route must never write the ledger');
+  assert.equal(gateway.storageHealthy, true);
+});
+
+test('PR-T5: an unusable sessionId is a 400 before any filesystem access; an unknown one is a fail-open 200', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  await f.writeJournal(SESSION_ID, journalText(), 'session.v4.jsonl');
+  const route = await routeFixture(t, f.sessionsDirectory);
+
+  // Traversal, separators and control characters never reach the reader. Note that the WHATWG URL parser
+  // resolves a literal `%2e%2e` segment itself, so that one 404s as "no route" instead of reaching the
+  // 400 — either way it is refused, and the assertion is "never a 200".
+  for (const bad of ['..%2F..%2Fetc%2Fpasswd', '%2e%2e', 'session%00x', 'session%2Fx', '..']) {
+    const response = await route.request(`/workbench/telemetry/sessions/${bad}/timeline`);
+    assert.notEqual(response.status, 200, `${bad} must be refused, got ${response.status}`);
+    assert.ok([400, 404].includes(response.status), `${bad} must be 400 or 404, got ${response.status}`);
+  }
+  // The cases the route itself sees are the ones it must name precisely.
+  for (const bad of ['..%2F..%2Fetc%2Fpasswd', 'session%00x', 'session%2Fx']) {
+    const response = await route.request(`/workbench/telemetry/sessions/${bad}/timeline`);
+    assert.equal(response.status, 400, `${bad} must be a 400, got ${response.status}`);
+    assert.equal((await response.json() as any).error, 'invalid_session_id');
+  }
+  // `/sessions//timeline` and a nested path are not session routes.
+  assert.equal((await route.request('/workbench/telemetry/sessions//timeline')).status, 400);
+  assert.equal((await route.request('/workbench/telemetry/sessions/a/b/timeline')).status, 400);
+  // A suffix that is not `/timeline` is not this route.
+  assert.equal((await route.request(`/workbench/telemetry/sessions/${SESSION_ID}/turns`)).status, 404);
+
+  // A well-formed but unknown session: 200 with `available: false` and an empty, complete shape.
+  const unknown = await route.request('/workbench/telemetry/sessions/session-does-not-exist/timeline');
+  assert.equal(unknown.status, 200, 'a missing journal must not be an error status');
+  const body = await unknown.json() as any;
+  assert.equal(body.available, false);
+  assert.equal(body.reason, 'session_not_found');
+  assert.deepEqual(body.turns, []);
+  assert.deepEqual(body.unmatchedJobs, []);
+  assert.deepEqual(body.summary, { totalTurns: 0, a2aTurns: 0, localOnlyTurns: 0, totalSteps: 0,
+    totalToolCalls: 0, totalTodoUpdates: 0, totalTodoCreated: 0, totalTodoUpdated: 0, totalTodoClosed: 0, totalTokens: 0 });
+
+  // A query string is refused: this route takes no parameters, so accepting one would be a silent typo.
+  assert.equal((await route.request(`/workbench/telemetry/sessions/${SESSION_ID}/timeline?limit=5`)).status, 400);
 });

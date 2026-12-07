@@ -51,9 +51,10 @@ import {
 } from '../execution/topology-telemetry.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
 import {
-  buildSessionTimeline, defaultSessionsDirectory, isValidSessionId, readDshSessionMetadata, resolveCanonicalWorkspace,
+  buildSessionTimeline, isValidSessionId, readDshSessionMetadata, resolveCanonicalWorkspace,
   sessionMetadataIsCached,
-  type SessionTimeline, type TimelineBranchKind, type TimelineJobInput, type TimelineMessageInput,
+  type SessionTimeline, type SessionTimelineMetadata, type TimelineBranchKind, type TimelineJobInput,
+  type TimelineMessageInput,
 } from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
@@ -838,10 +839,6 @@ export class RemoteAgentGateway {
   private readonly telemetry: TelemetryEdgeStore;
   /** PR-T1: bounded "notice came back, not yet re-dispatched" window that makes the router loop visible. */
   private readonly routingReturns = new RoutingReturnTracker();
-  /** PR-T7 M3: request-scoped cold DSH metadata-read budget for the list/spectrum page (see {@link telemetryProjectionPage}). */
-  private telemetryColdReadBudgetActive = false;
-  private telemetryColdReadsUsed = 0;
-
   constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
@@ -5995,8 +5992,8 @@ export class RemoteAgentGateway {
    * health. PR-T3's `/workbench/telemetry/*` HTTP routes reuse exactly this method, so the numbers the
    * UI shows and the numbers the tests assert come from one implementation.
    */
-  projectTraceTopology(traceId: string): TraceTopologyProjection {
-    return this.projectTraceTopologyWithEdges(traceId, this.telemetry.query({ traceId }));
+  async projectTraceTopology(traceId: string): Promise<TraceTopologyProjection> {
+    return this.projectTraceTopologyWithEdges(traceId, this.telemetry.query({ traceId }), inactiveColdReadBudget());
   }
   /**
    * The projection body, with the trace's edges supplied by the caller.
@@ -6006,7 +6003,11 @@ export class RemoteAgentGateway {
    * (O(limit × total edges) reads). A single-trace caller passes exactly what the filtered query
    * returned, so both paths project the same input.
    */
-  private projectTraceTopologyWithEdges(traceId: string, edges: readonly TopologyEdge[]): TraceTopologyProjection {
+  private async projectTraceTopologyWithEdges(
+    traceId: string,
+    edges: readonly TopologyEdge[],
+    coldBudget: TelemetryColdReadBudget,
+  ): Promise<TraceTopologyProjection> {
     const state = this.ledger.readonlyState();
     const jobs: LedgerJob[] = [];
     const attempts: LedgerAttempt[] = [];
@@ -6033,7 +6034,7 @@ export class RemoteAgentGateway {
       const archived = this.ledger.findAttemptReadonly(summary.currentAttemptId);
       if (archived && archived.jobId === summary.jobId) attempts.push(archived);
     }
-    return this.enrichTraceTopology(projectTraceTopologyView({ traceId, jobs, attempts, edges: [...edges] }), jobs, attempts);
+    return this.enrichTraceTopology(projectTraceTopologyView({ traceId, jobs, attempts, edges: [...edges] }), jobs, attempts, coldBudget);
   }
   /**
    * PR-T7: attach display enrichment (workspace grouping, titles) to one projection.
@@ -6044,12 +6045,16 @@ export class RemoteAgentGateway {
    * enriched `sessionProfiles`. Every read is fail-open: a missing journal, an unknown session or a
    * missing job case yields the fallback (ids / no group), never a throw.
    */
-  private enrichTraceTopology(
+  private async enrichTraceTopology(
     projection: TraceTopologyProjection,
     jobs: readonly LedgerJob[],
     attempts: readonly LedgerAttempt[],
-  ): TraceTopologyProjection {
-    const sessionsDir = this.config.sessionTimeline?.sessionsDir ?? defaultSessionsDirectory();
+    coldBudget: TelemetryColdReadBudget,
+  ): Promise<TraceTopologyProjection> {
+    // PR-T10: an explicit `sessionsDir` is forwarded ONLY when configured. Passing a default directory
+    // here would pin `@1agents/session-reader` to that one DSH root and hide every other host it knows
+    // (DSH cold archive, Claude Code, Codex, Antigravity, Grok).
+    const sessionsDir = this.config.sessionTimeline?.sessionsDir;
     // ---- coordinator session ----------------------------------------------------------------
     // Same deterministic choice the UI panel makes: most work routed out, then highest coordination
     // share, then id order. Falls back to the earliest root job's origin when there is no profile.
@@ -6064,19 +6069,12 @@ export class RemoteAgentGateway {
 
     // ---- candidate cwds, in priority order --------------------------------------------------
     // Read metadata through a request-scoped cold-read gate: the list/spectrum page caps cold (not-yet
-    // cached) session-journal reads, so more than a handshake of DSH journals is never decompressed per
+    // cached) session-log reads, so more than a handshake of session logs is never decompressed per
     // request. Warm (cached) sessions pass through freely; the single-trace detail route does NOT
-    // activate the budget and always reads in full.
-    const readMeta = (sessionId: string): ReturnType<typeof readDshSessionMetadata> => {
-      if (this.telemetryColdReadBudgetActive) {
-        if (!sessionMetadataIsCached(sessionId, sessionsDir)) {
-          if (this.telemetryColdReadsUsed >= TELEMETRY_COLD_READ_BUDGET) return {};
-          this.telemetryColdReadsUsed += 1;
-        }
-      }
-      return readDshSessionMetadata(sessionId, { sessionsDirectory: sessionsDir });
-    };
-    const coordinatorMeta = coordinator === undefined ? {} : readMeta(coordinator);
+    // activate the budget and always reads in full. The gate is threaded through as a value, never as
+    // instance state, so concurrent requests cannot spend each other's budget (PR-T10).
+    const readMeta = (sessionId: string): Promise<SessionTimelineMetadata> => this.readSessionMetadataGated(sessionId, sessionsDir, coldBudget);
+    const coordinatorMeta = coordinator === undefined ? {} : await readMeta(coordinator);
     const cwdOfJob = (job: LedgerJob): string | undefined => {
       const attempt = attempts.find(item => item.jobId === job.jobId);
       const snap = attempt?.targetSnapshot && typeof attempt.targetSnapshot.cwd === 'string' ? attempt.targetSnapshot.cwd : undefined;
@@ -6113,6 +6111,14 @@ export class RemoteAgentGateway {
       }
     }
     mergedWorktreeCount = foldedWorktrees.size;
+    // PR-T10: the reader already folds the coordinator's `cwd` onto its main workspace with pure fs. That
+    // answer is used ONLY when the candidate fold above produced nothing — it must never add or remove a
+    // candidate, because `mergedWorktreeCount` counts the DISTINCT source worktrees folded into the chosen
+    // workspace and would change if the candidate list did.
+    if (workspacePath === undefined && coordinatorMeta.workspacePath) {
+      workspacePath = coordinatorMeta.workspacePath;
+      workspaceLabel = coordinatorMeta.workspaceLabel ?? coordinatorMeta.workspacePath;
+    }
 
     // ---- title -------------------------------------------------------------------------------
     // Priority: (1) the trace's Case title, (2) earliest root job's title, (3) coordinator session title.
@@ -6144,7 +6150,7 @@ export class RemoteAgentGateway {
     for (const job of jobs) if (job.originSessionId) sessionsToTitle.add(job.originSessionId);
     const sessionTitles: Record<string, string> = {};
     for (const sessionId of sessionsToTitle) {
-      const meta = sessionId === coordinator ? coordinatorMeta : readMeta(sessionId);
+      const meta = sessionId === coordinator ? coordinatorMeta : await readMeta(sessionId);
       if (meta.title) sessionTitles[sessionId] = meta.title;
     }
 
@@ -6204,8 +6210,8 @@ export class RemoteAgentGateway {
    * number here is computed a second way. The limit bounds how many traces are PROJECTED (each one
    * reads its own edges), so a large ledger cannot turn one list request into unbounded work.
    */
-  workbenchTelemetryTraces(query: { limit?: number } = {}) {
-    const page = this.telemetryProjectionPage(query);
+  async workbenchTelemetryTraces(query: { limit?: number } = {}) {
+    const page = await this.telemetryProjectionPage(query);
     return { traces: page.summaries, total: page.total, limit: page.limit };
   }
   /**
@@ -6216,7 +6222,7 @@ export class RemoteAgentGateway {
    * callers then read the SAME projections, so the sessions route never projects a trace a second time
    * and the list row and the spectrum row can never disagree.
    */
-  private telemetryProjectionPage(query: { limit?: number }) {
+  private async telemetryProjectionPage(query: { limit?: number }) {
     const limit = Math.min(TELEMETRY_TRACE_LIST_MAX, Math.max(1, Math.trunc(query.limit ?? TELEMETRY_TRACE_LIST_DEFAULT)));
     // ONE edge read for the whole request. A filtered `query({ traceId })` per listed trace would rescan
     // the store (a JSONL read, or a SQL scan) once per row — O(limit × total edges) — so the page reads
@@ -6227,20 +6233,16 @@ export class RemoteAgentGateway {
     const ranked = [...activity.entries()]
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .slice(0, limit);
-    // PR-T7 M3: activate the request-scoped cold-read budget for the whole page. Each trace's workspace
-    // enrichment reads that coordinator's DSH metadata; capping how many COLD (not yet cached) journals
-    // we decompress keeps a large list from fanning out into unbounded disk reads. Restored afterwards
-    // because these methods are synchronous — nothing interleaves.
-    const previousActive = this.telemetryColdReadBudgetActive;
-    const previousUsed = this.telemetryColdReadsUsed;
-    this.telemetryColdReadBudgetActive = true;
-    this.telemetryColdReadsUsed = 0;
-    let projected: TraceTopologyProjection[];
-    try {
-      projected = ranked.map(([traceId]) => this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? []));
-    } finally {
-      this.telemetryColdReadBudgetActive = previousActive;
-      this.telemetryColdReadsUsed = previousUsed;
+    // PR-T7 M3 / PR-T10: a cold-read budget for THIS page only. Each trace's workspace enrichment reads
+    // that coordinator's session metadata; capping how many COLD (not yet cached) logs we decompress keeps
+    // a large list from fanning out into unbounded disk reads. The budget is a local value passed down the
+    // call chain — metadata reads are async now, so instance-level counters would let two concurrent
+    // `/workbench/telemetry/traces` requests spend and reset each other's allowance.
+    const coldBudget: TelemetryColdReadBudget = { active: true, used: 0, limit: TELEMETRY_COLD_READ_BUDGET };
+    const projected: TraceTopologyProjection[] = [];
+    // Sequential on purpose: the budget is only meaningful if the traces are enriched one at a time.
+    for (const [traceId] of ranked) {
+      projected.push(await this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? [], coldBudget));
     }
     const summaries = projected.map(summarizeTraceTopology).sort(compareTraceSummaryRecency);
     return { summaries, projections: projected, total, limit };
@@ -6252,12 +6254,13 @@ export class RemoteAgentGateway {
    * the same object shape. `undefined` (not an empty projection) is what makes the route's 404 honest:
    * an unknown trace and a trace whose jobs all vanished are different answers.
    */
-  workbenchTelemetryTrace(traceId: string): TraceTopologyProjection | undefined {
+  async workbenchTelemetryTrace(traceId: string): Promise<TraceTopologyProjection | undefined> {
     const id = telemetryTraceIdSchema.parse(traceId);
-    // The detail route projects exactly one trace, so its own filtered edge read IS the one read.
+    // The detail route projects exactly one trace, so its own filtered edge read IS the one read. A single
+    // detail view does NOT activate the cold-read budget: it is one explicit user action, not a fan-out.
     const edges = this.telemetry.query({ traceId: id });
     if (!this.telemetryTraceActivity(groupEdgesByTrace(edges)).has(id)) return undefined;
-    return this.projectTraceTopologyWithEdges(id, edges);
+    return this.projectTraceTopologyWithEdges(id, edges, inactiveColdReadBudget());
   }
   /**
    * PR-T3: the cross-trace session role spectrum over the recent traces the list route would show.
@@ -6266,8 +6269,8 @@ export class RemoteAgentGateway {
    * are sums of the per-trace projections and `routerRatio` is recomputed from the summed durations
    * rather than averaged over traces. Read-only like the rest of the family.
    */
-  workbenchTelemetrySessions(query: { limit?: number } = {}) {
-    const page = this.telemetryProjectionPage(query);
+  async workbenchTelemetrySessions(query: { limit?: number } = {}) {
+    const page = await this.telemetryProjectionPage(query);
     const summaryById = new Map(page.summaries.map(summary => [summary.traceId, summary] as const));
     const inputs: SessionSpectrumInput[] = page.projections.map(projection => ({
       traceId: projection.traceId,
@@ -6336,18 +6339,23 @@ export class RemoteAgentGateway {
   /**
    * PR-T5: the read-only turn timeline of one coordinator session.
    *
-   * Reads the DSH session journal for `sessionId`, keeps STRUCTURED METADATA only (turn/step numbers,
-   * usage counters, tool-call counts, todo counts) and anchors the A2A jobs this session dispatched to
-   * the turn that was running at the time. Prompt bodies, assistant text, tool arguments and tool
-   * results are never parsed, never retained and never returned — see `session-timeline.ts`.
+   * Reads the session log for `sessionId` through `@1agents/session-reader` (PR-T10), keeps STRUCTURED
+   * METADATA only (turn/step numbers, usage counters, tool-call counts, todo counts) and anchors the A2A
+   * jobs this session dispatched to the turn that was running at the time. Prompt bodies, assistant text,
+   * tool arguments and tool results are never parsed, never retained and never returned — see
+   * `session-timeline.ts`.
    *
-   * Fail-open by contract: an unknown session, an unreadable or oversized journal, or a decompression
-   * failure answers `available: false` with a reason, never an exception. It writes nothing: no ledger
-   * mutation, no telemetry edge, no flush.
+   * `sessionsDir` is forwarded only when the operator configured one. Left unset, the reader searches
+   * every host it supports (DSH hot store, DSH cold archive, Claude Code, Codex, Antigravity, Grok);
+   * passing a default DSH directory would silently narrow that search to one root.
+   *
+   * Fail-open by contract: an unknown session, an unreadable or oversized log, or a decompression failure
+   * answers `available: false` with a reason, never an exception. It writes nothing: no ledger mutation,
+   * no telemetry edge, no flush.
    */
-  workbenchSessionTimeline(sessionId: string): SessionTimeline {
+  async workbenchSessionTimeline(sessionId: string): Promise<SessionTimeline> {
     const config = this.config.sessionTimeline;
-    const sessionsDir = config?.sessionsDir ?? defaultSessionsDirectory();
+    const sessionsDir = config?.sessionsDir;
     const jobs: TimelineJobInput[] = [];
     // Group attempts by jobId in one pass so per-job lookups are O(1) instead of O(jobs × attempts).
     const attemptsByJob = new Map<string, LedgerAttempt[]>();
@@ -6423,6 +6431,9 @@ export class RemoteAgentGateway {
     } catch { /* a ledger read failure just means "no dispatch facts"; the journal still renders. */ }
 
     // ---- PR-T9: cross-session messages this session exchanged, plus peer titles.
+    // PR-T10: peer-title lookups get their own small request-local allowance (16 COLD reads), separate from
+    // the list/spectrum page budget — a single timeline row must not be able to fan out into unbounded
+    // metadata reads, and warm entries stay free.
     const messages: TimelineMessageInput[] = [];
     let peerColdBudget = 16;
     try {
@@ -6432,15 +6443,15 @@ export class RemoteAgentGateway {
       // `has()` (not `get() !== undefined`) so a peer with NO title is a NEGATIVE hit: it is remembered
       // and never re-read, while a title-less result stays distinguishable from "not looked up yet".
       const peerTitleCache = new Map<string, string | undefined>();
-      const peerTitle = (id: string | undefined): string | undefined => {
+      const peerTitle = async (id: string | undefined): Promise<string | undefined> => {
         if (!id) return undefined;
         if (peerTitleCache.has(id)) return peerTitleCache.get(id);
         let title: string | undefined;
-        // A WARM metadata entry costs no cold-read budget; only a genuinely cold journal read is charged.
+        // A WARM metadata entry costs no cold-read budget; only a genuinely cold log read is charged.
         const cached = sessionMetadataIsCached(id, sessionsDir);
         if (cached || peerColdBudget > 0) {
           if (!cached) peerColdBudget -= 1;
-          title = readDshSessionMetadata(id, { sessionsDirectory: sessionsDir }).title;
+          title = (await readDshSessionMetadata(id, sessionsDir ? { sessionsDirectory: sessionsDir } : {})).title;
         }
         peerTitleCache.set(id, title);
         return title;
@@ -6458,7 +6469,7 @@ export class RemoteAgentGateway {
         const key = `${edge.messageId}:${String(edge.recordedAt)}:${peerSessionId}:${outgoing ? 'out' : 'in'}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        const peerTitleText = peerTitle(peerSessionId);
+        const peerTitleText = await peerTitle(peerSessionId);
         messages.push({
           messageId: edge.messageId,
           direction: outgoing ? 'out' : 'in',
@@ -6470,23 +6481,50 @@ export class RemoteAgentGateway {
       }
     } catch { /* telemetry failure means "no cross-session messages", never a failed request. */ }
 
-    const timeline = buildSessionTimeline({
+    const timeline = await buildSessionTimeline({
       sessionId,
       jobs,
       messages,
-      sessionsDirectory: sessionsDir,
+      // Forward the directory ONLY when it was explicitly configured: the reader's default is an
+      // all-host search, and an explicit directory would pin it to this one DSH root.
+      ...(sessionsDir ? { sessionsDirectory: sessionsDir } : {}),
       ...(config?.maxBytes === undefined ? {} : { maxBytes: config.maxBytes }),
     });
-    // ---- PR-T9: attach the session title & workspace label so drill-down breadcrumbs are readable.
-    const meta = readDshSessionMetadata(sessionId, { sessionsDirectory: sessionsDir });
-    if (meta.title) timeline.sessionTitle = meta.title;
-    if (meta.cwd) {
-      try {
-        const workspace = resolveCanonicalWorkspace(meta.cwd);
-        if (workspace.workspaceLabel) timeline.workspaceLabel = workspace.workspaceLabel;
-      } catch { /* not the workspace's job to fail the timeline */ }
-    }
+    // ---- PR-T9/T10: attach the session title & workspace label so drill-down breadcrumbs are readable.
+    // The reader already folds a pure-fs worktree `cwd` onto its main workspace, so its `workspaceLabel`
+    // wins; `resolveCanonicalWorkspace` is the 1ACP-side fallback for a host whose log carries only `cwd`.
+    const meta = await this.readSessionMetadataGated(sessionId, sessionsDir, inactiveColdReadBudget());
+    const title = timeline.sessionTitle ?? meta.title;
+    if (title) timeline.sessionTitle = title;
+    const label = meta.workspaceLabel
+      ?? (meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined);
+    if (label) timeline.workspaceLabel = label;
     return timeline;
+  }
+  /** `resolveCanonicalWorkspace(cwd).workspaceLabel`, fail-open: a bad path never fails a timeline. */
+  private canonicalWorkspaceLabel(cwd: string): string | undefined {
+    try { return resolveCanonicalWorkspace(cwd).workspaceLabel || undefined; }
+    catch { return undefined; }
+  }
+  /**
+   * One metadata read through a request-scoped cold-read budget (PR-T7 M3, made concurrency-safe in T10).
+   *
+   * A WARM reader-cache entry is free; a COLD read is charged once against `budget`. When the budget is
+   * spent (or inactive) the caller gets `{}` and must fall back to ids. `budget` is a value owned by one
+   * request, never gateway state, so concurrent requests cannot spend each other's allowance.
+   */
+  private async readSessionMetadataGated(
+    sessionId: string,
+    sessionsDir: string | undefined,
+    budget: TelemetryColdReadBudget,
+  ): Promise<SessionTimelineMetadata> {
+    if (budget.active && !sessionMetadataIsCached(sessionId, sessionsDir)) {
+      if (budget.used >= budget.limit) return {};
+      budget.used += 1;
+    }
+    return readDshSessionMetadata(sessionId, {
+      ...(sessionsDir ? { sessionsDirectory: sessionsDir } : {}),
+    });
   }
   /** Read-only transcript from the stored A2A history of the job's attempts; the same scope check as the task detail. */
   workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {
@@ -6933,8 +6971,27 @@ const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench
  */
 const TELEMETRY_TRACE_LIST_MAX = 200;
 const TELEMETRY_TRACE_LIST_DEFAULT = 50;
-/** Hard cap on COLD (not-yet-cached) DSH session-metadata reads a list/spectrum request may make. */
+/** Hard cap on COLD (not-yet-cached) session-metadata reads a list/spectrum request may make. */
 const TELEMETRY_COLD_READ_BUDGET = 24;
+
+/**
+ * One request's cold-metadata allowance (PR-T10).
+ *
+ * A plain mutable value, deliberately NOT gateway state: session metadata reads became async, so an
+ * instance-level counter would be shared by every in-flight request and two concurrent
+ * `/workbench/telemetry/traces` calls would spend — and reset — each other's budget. Each page creates
+ * its own; a single-trace detail view passes {@link inactiveColdReadBudget}.
+ */
+interface TelemetryColdReadBudget {
+  active: boolean;
+  used: number;
+  limit: number;
+}
+
+/** The "no budget" value: unlimited reads, nothing charged. Used by single-trace detail paths. */
+function inactiveColdReadBudget(): TelemetryColdReadBudget {
+  return { active: false, used: 0, limit: 0 };
+}
 /**
  * How many cross-session messages ONE session timeline may carry.
  *
@@ -7154,8 +7211,8 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
           const query = z.object({ limit: z.coerce.number().int().min(1).max(TELEMETRY_TRACE_LIST_MAX).optional() })
             .strict().parse(Object.fromEntries(url.searchParams));
-          if (pathname === '/workbench/telemetry/traces') return reply(200, gateway.workbenchTelemetryTraces(query));
-          if (pathname === '/workbench/telemetry/sessions') return reply(200, gateway.workbenchTelemetrySessions(query));
+          if (pathname === '/workbench/telemetry/traces') return reply(200, await gateway.workbenchTelemetryTraces(query));
+          if (pathname === '/workbench/telemetry/sessions') return reply(200, await gateway.workbenchTelemetrySessions(query));
           const raw = pathname.slice('/workbench/telemetry/traces/'.length);
           // One path segment only: a slash inside the id is not a trace route at all.
           if (!raw || raw.includes('/')) return json(res, 404, { error: 'No workbench route' });
@@ -7163,7 +7220,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           try { traceId = decodeURIComponent(raw); }
           catch { return json(res, 400, { error: 'invalid_trace_id', message: 'traceId is not valid percent-encoding' }); }
           let projection: TraceTopologyProjection | undefined;
-          try { projection = gateway.workbenchTelemetryTrace(traceId); }
+          try { projection = await gateway.workbenchTelemetryTrace(traceId); }
           catch (error) {
             if (error instanceof z.ZodError) return json(res, 400, { error: 'invalid_trace_id', message: 'traceId must be a printable identifier' });
             throw error;
@@ -7193,7 +7250,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be a printable identifier without separators' });
           }
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
-          return reply(200, gateway.workbenchSessionTimeline(sessionId));
+          return reply(200, await gateway.workbenchSessionTimeline(sessionId));
         }
         if (pathname === '/workbench/approvals') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });

@@ -551,11 +551,10 @@ const BRANCH_TREE_DOT_Y = 18;
  * `dotY` on the title line. Adjacent rows abut with zero gap, so a rail ending at `100%` meets the next
  * row's rail starting at `0%` with no seam.
  */
-function BranchTreeRowGutter({ row, isFirst, isLast, laneCount, gutterWidth }: {
+function BranchTreeRowGutter({ row, isFirst, isLast, gutterWidth }: {
     row: BranchTreeRow;
     isFirst: boolean;
     isLast: boolean;
-    laneCount: number;
     gutterWidth: number;
 }) {
     const trunkX = BRANCH_TREE_GUTTER_PAD;
@@ -571,7 +570,6 @@ function BranchTreeRowGutter({ row, isFirst, isLast, laneCount, gutterWidth }: {
     const throughPassing = isLast ? [] : row.passingLanes;
     const openPassing = isLast ? row.passingLanes : [];
     const trunkActive = row.forks.length > 0 || row.merges.length > 0 || row.sameTurnBranches.length > 0;
-    void laneCount;
     return (
         <svg class="acp-bt-row-gutter" width={gutterWidth} height="100%" aria-hidden="true">
             {/* Continuous trunk: top → dot (except on the first row), dot → bottom (except on the last). */}
@@ -761,7 +759,7 @@ function SessionBranchTreeRows({ layout, onDrillDown, onOpenTrace, onToggleExpan
                     style={{ gridTemplateColumns: `${gutterWidth}px minmax(0, 1fr)` }}>
                     <div class="acp-bt-row-gutter-cell">
                         <BranchTreeRowGutter row={row} isFirst={index === 0} isLast={index === layout.rows.length - 1}
-                            laneCount={layout.maxLane} gutterWidth={gutterWidth} />
+                            gutterWidth={gutterWidth} />
                     </div>
                     <div class="acp-bt-row-body">
                         {row.kind === 'collapsed'
