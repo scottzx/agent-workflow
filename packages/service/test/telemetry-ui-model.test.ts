@@ -18,6 +18,7 @@ import {
     ROUTER_HEAVY_THRESHOLD,
     UNASSIGNED_WORKSPACE,
     displayWidthEm,
+    branchTreeToneForIdentity,
     buildBranchTreeLayout,
     buildTraceDagLayout,
     clipText,
@@ -1185,4 +1186,56 @@ test('PR-T9: fork + same-turn round-trip + still-open mixed — maxLane equals t
     // A is still open at the bottom: it is a passing rail on the last row.
     const lastRow = layout.rows[layout.rows.length - 1]!;
     assert.equal(lastRow.passingLanes.some(pass => pass.branchKey === 'A'), true, 'A stays open to the bottom');
+});
+
+test('PR-T12: branchTreeToneForIdentity linear-probes past colliding active tones', () => {
+    // Both 'session-a' and 'worker-1' hash to the same base palette bucket (`p5`).
+    const baseA = branchTreeToneForIdentity('session-a');
+    const baseB = branchTreeToneForIdentity('worker-1');
+    assert.equal(baseA, baseB, 'fixture precondition: both identities collide on the same raw hash bucket');
+    // With `baseA` already held by an active concurrent branch, `worker-1` must probe to the next slot.
+    const probed = branchTreeToneForIdentity('worker-1', new Set([baseA]));
+    assert.notEqual(probed, baseA, 'linear probe must avoid colliding with an active concurrent tone');
+    assert.match(probed, /^p[0-7]$/);
+});
+
+test('PR-T12: concurrent parallel branches with colliding hashes and identical branchKind receive DISTINCT palette tones', () => {
+    // 'session-a' and 'worker-1' collide on the same raw FNV-1a bucket; without linear probing in
+    // `buildBranchTreeLayout`, both branches would share a tone and this assertion turns RED.
+    const timeline = treeTimeline({
+        1: { dispatched: [
+            { jobId: 'rev-1', childSessionId: 'session-a', branchKind: 'review' },
+            { jobId: 'rev-2', childSessionId: 'worker-1', branchKind: 'review' },
+            { jobId: 'rev-3', childSessionId: 'session-r3', branchKind: 'review' },
+        ] },
+        2: {},
+        3: { returned: [{ jobId: 'rev-1' }, { jobId: 'rev-2' }, { jobId: 'rev-3' }] },
+    });
+    const layout = buildBranchTreeLayout(timeline);
+    const t1 = layout.rows.find(row => row.kind === 'turn' && row.turns[0]!.turn === 1)!;
+    const tones = t1.forks.map(fork => fork.tone);
+    assert.equal(new Set(tones).size, 3, `three concurrent branches (including a hash collision) must get 3 distinct palette tones, got: ${tones.join(',')}`);
+    for (const tone of tones) assert.match(tone, /^p[0-7]$/, 'branch tones come from the 8-color palette, not branchKind');
+});
+
+test('PR-T12: the same childSessionId keeps one stable color across multiple dispatches, and fork/passing/merge share the exact same tone', () => {
+    const timeline = treeTimeline({
+        1: { dispatched: [{ jobId: 'j-1', childSessionId: 'session-worker-shared', branchKind: 'dispatch' }] },
+        2: {},
+        3: { returned: [{ jobId: 'j-1' }] },
+        4: { dispatched: [{ jobId: 'j-2', childSessionId: 'session-worker-shared', branchKind: 'rework' }] },
+        5: { returned: [{ jobId: 'j-2' }] },
+    });
+    const layout = buildBranchTreeLayout(timeline);
+    const rowOf = (no: number) => layout.rows.find(row => row.kind === 'turn' && row.turns[0]!.turn === no)!;
+    const fork1 = rowOf(1).forks[0]!;
+    const pass2 = rowOf(2).passingLanes.find(p => p.branchKey === 'j-1')!;
+    const merge3 = rowOf(3).merges[0]!;
+    const fork2 = rowOf(4).forks[0]!;
+    const merge5 = rowOf(5).merges[0]!;
+    assert.match(fork1.tone, /^p[0-7]$/);
+    assert.equal(pass2.tone, fork1.tone, 'passing rail keeps the exact fork color');
+    assert.equal(merge3.tone, fork1.tone, 'merge badge keeps the exact fork color');
+    assert.equal(fork2.tone, fork1.tone, 'same childSessionId keeps the exact same color on rework');
+    assert.equal(merge5.tone, fork1.tone, 'rework merge keeps the exact same color');
 });

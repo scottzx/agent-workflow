@@ -1678,11 +1678,20 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-bt-legend { display: flex; gap: 14px; flex-wrap: wrap; margin: 0; padding: 0; list-style: none; align-items: center; }
 .acp-bt-legend li { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); }
 .acp-bt-swatch { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.acp-bt-swatch-group { display: inline-flex; align-items: center; gap: 3px; }
 .acp-bt-swatch.is-dispatch { background: #2563eb; }
 .acp-bt-swatch.is-review { background: #16a34a; }
 .acp-bt-swatch.is-rework { background: #ea580c; }
 .acp-bt-swatch.is-message { background: #7c3aed; }
 .acp-bt-swatch.is-merge { background: var(--text-main); }
+.acp-bt-swatch.is-p0 { background: #2563eb; }
+.acp-bt-swatch.is-p1 { background: #16a34a; }
+.acp-bt-swatch.is-p2 { background: #ea580c; }
+.acp-bt-swatch.is-p3 { background: #7c3aed; }
+.acp-bt-swatch.is-p4 { background: #0891b2; }
+.acp-bt-swatch.is-p5 { background: #db2777; }
+.acp-bt-swatch.is-p6 { background: #a16207; }
+.acp-bt-swatch.is-p7 { background: #4f46e5; }
 
 /* Breadcrumb reference frame. */
 .acp-bt-crumbs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 8px 10px; margin: 0 0 4px;
@@ -1715,19 +1724,28 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-bt-row-gutter-cell { position: relative; min-width: 0; }
 .acp-bt-row-gutter { display: block; position: absolute; inset: 0; overflow: visible; }
 
-/* Strokes: rails and arcs share the semantic palette. */
+/* Strokes: PR-T12 colors branches by session/task identity (`p0`..`p7`) so fork & merge pair visually. */
+.acp-bt-rail.is-p0, .acp-bt-arc.is-p0, .acp-bt-dot.is-p0, .acp-bt-branch.is-p0, .acp-bt-branch-dot.is-p0, .acp-bt-merge.is-p0 { --bt-color: #2563eb; }
+.acp-bt-rail.is-p1, .acp-bt-arc.is-p1, .acp-bt-dot.is-p1, .acp-bt-branch.is-p1, .acp-bt-branch-dot.is-p1, .acp-bt-merge.is-p1 { --bt-color: #16a34a; }
+.acp-bt-rail.is-p2, .acp-bt-arc.is-p2, .acp-bt-dot.is-p2, .acp-bt-branch.is-p2, .acp-bt-branch-dot.is-p2, .acp-bt-merge.is-p2 { --bt-color: #ea580c; }
+.acp-bt-rail.is-p3, .acp-bt-arc.is-p3, .acp-bt-dot.is-p3, .acp-bt-branch.is-p3, .acp-bt-branch-dot.is-p3, .acp-bt-merge.is-p3 { --bt-color: #7c3aed; }
+.acp-bt-rail.is-p4, .acp-bt-arc.is-p4, .acp-bt-dot.is-p4, .acp-bt-branch.is-p4, .acp-bt-branch-dot.is-p4, .acp-bt-merge.is-p4 { --bt-color: #0891b2; }
+.acp-bt-rail.is-p5, .acp-bt-arc.is-p5, .acp-bt-dot.is-p5, .acp-bt-branch.is-p5, .acp-bt-branch-dot.is-p5, .acp-bt-merge.is-p5 { --bt-color: #db2777; }
+.acp-bt-rail.is-p6, .acp-bt-arc.is-p6, .acp-bt-dot.is-p6, .acp-bt-branch.is-p6, .acp-bt-branch-dot.is-p6, .acp-bt-merge.is-p6 { --bt-color: #a16207; }
+.acp-bt-rail.is-p7, .acp-bt-arc.is-p7, .acp-bt-dot.is-p7, .acp-bt-branch.is-p7, .acp-bt-branch-dot.is-p7, .acp-bt-merge.is-p7 { --bt-color: #4f46e5; }
 .acp-bt-trunk { stroke: var(--text-main); stroke-width: 2; stroke-linecap: round; }
-.acp-bt-rail { stroke-width: 2; stroke-linecap: round; fill: none; }
-.acp-bt-arc { stroke-width: 2; stroke-linecap: round; }
+.acp-bt-rail { stroke: var(--bt-color, #2563eb); stroke-width: 2; stroke-linecap: round; fill: none; }
+.acp-bt-arc { stroke: var(--bt-color, #2563eb); stroke-width: 2; stroke-linecap: round; }
 .acp-bt-rail.is-dispatch, .acp-bt-arc.is-dispatch { stroke: #2563eb; }
 .acp-bt-rail.is-review, .acp-bt-arc.is-review { stroke: #16a34a; }
 .acp-bt-rail.is-rework, .acp-bt-arc.is-rework { stroke: #ea580c; }
 .acp-bt-rail.is-message, .acp-bt-arc.is-message { stroke: #7c3aed; }
+.acp-bt-dot { fill: var(--bt-color, #2563eb); }
 .acp-bt-dot.is-dispatch { fill: #2563eb; }
 .acp-bt-dot.is-review { fill: #16a34a; }
 .acp-bt-dot.is-rework { fill: #ea580c; }
 .acp-bt-dot.is-message { fill: #7c3aed; }
-.acp-bt-dot.is-open { fill: var(--bg-card); stroke-width: 2; }
+.acp-bt-dot.is-open { fill: var(--bg-card); stroke: var(--bt-color, #2563eb); stroke-width: 2; }
 .acp-bt-dot.is-open.is-dispatch { stroke: #2563eb; }
 .acp-bt-dot.is-open.is-review { stroke: #16a34a; }
 .acp-bt-dot.is-open.is-rework { stroke: #ea580c; }
@@ -1757,15 +1775,17 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-bt-branch-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .acp-bt-branch {
   appearance: none; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
-  border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-main);
+  border: 1px solid color-mix(in srgb, var(--bt-color, var(--border-color)) 40%, var(--border-color));
+  background: var(--bg-card); color: var(--text-main);
   padding: 2px 8px; border-radius: 20px; font-size: 11px; max-width: 100%;
 }
-.acp-bt-branch:hover { border-color: var(--accent); }
-.acp-bt-branch-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.acp-bt-branch:hover { border-color: var(--bt-color, var(--accent)); }
+.acp-bt-branch-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; background: var(--bt-color, #2563eb); }
 .acp-bt-branch-dot.is-dispatch { background: #2563eb; }
 .acp-bt-branch-dot.is-review { background: #16a34a; }
 .acp-bt-branch-dot.is-rework { background: #ea580c; }
 .acp-bt-branch-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
+.acp-bt-branch-kind { font-size: 10px; color: var(--text-muted); padding: 0 4px; border-radius: 4px; background: var(--bg-panel); flex-shrink: 0; white-space: nowrap; }
 .acp-bt-branch-turn { color: var(--text-muted); font-size: 10.5px; }
 .acp-bt-branch-dur { color: var(--text-muted); font-size: 10.5px; }
 .acp-bt-branch-drill { color: var(--accent); font-size: 10.5px; }
@@ -1773,15 +1793,16 @@ tbody tr:last-child td { border-bottom: 0; }
 /* Merge badge. */
 .acp-bt-merge-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .acp-bt-merge {
-  appearance: none; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
-  border: 1px dashed var(--border-color); background: var(--bg-panel); color: var(--text-secondary);
+  appearance: none; display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+  border: 1px dashed color-mix(in srgb, var(--bt-color, var(--border-color)) 55%, var(--border-color));
+  background: var(--bg-panel); color: var(--text-secondary);
   padding: 1px 7px; border-radius: var(--radius-small); font-size: 11px;
 }
-.acp-bt-merge:hover { border-color: var(--accent); color: var(--accent); }
+.acp-bt-merge:hover { border-color: var(--bt-color, var(--accent)); color: var(--accent); }
 .acp-bt-merge.is-dispatch { border-color: rgba(37, 99, 235, 0.4); }
 .acp-bt-merge.is-review { border-color: rgba(22, 163, 74, 0.4); }
 .acp-bt-merge.is-rework { border-color: rgba(234, 88, 12, 0.4); }
-.acp-bt-merge-arrow { color: var(--text-muted); }
+.acp-bt-merge-arrow { color: var(--bt-color, var(--text-muted)); font-weight: 600; }
 
 /* Cross-session message. */
 .acp-bt-msg-row { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -1793,5 +1814,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-bt-msg:hover { border-color: rgba(124, 58, 237, 0.5); }
 @media (prefers-color-scheme: dark) {
   .acp-bt-msg { color: #c4b5fd; background: rgba(124, 58, 237, 0.16); }
-  .acp-bt-merge-arrow, .acp-bt-branch-turn, .acp-bt-branch-dur { color: var(--text-muted); }
+  .acp-bt-branch-turn, .acp-bt-branch-dur { color: var(--text-muted); }
+  .acp-bt-swatch.is-p6 { background: #eab308; }
+  .acp-bt-swatch.is-p7 { background: #818cf8; }
+  .acp-bt-rail.is-p6, .acp-bt-arc.is-p6, .acp-bt-dot.is-p6, .acp-bt-branch.is-p6, .acp-bt-branch-dot.is-p6, .acp-bt-merge.is-p6 { --bt-color: #eab308; }
+  .acp-bt-rail.is-p7, .acp-bt-arc.is-p7, .acp-bt-dot.is-p7, .acp-bt-branch.is-p7, .acp-bt-branch-dot.is-p7, .acp-bt-merge.is-p7 { --bt-color: #818cf8; }
 }

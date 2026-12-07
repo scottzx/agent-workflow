@@ -1431,9 +1431,45 @@ export interface BranchTreeLayout {
 /** A run of silent (no fork/merge/message) pure-local turns collapses when it is at least this long. */
 export const BRANCH_TREE_COLLAPSE_MIN = 2;
 
-/** CSS suffix for a branch semantic kind. */
+/** Number of distinct palette hues used to color branches by session/task identity (PR-T12). */
+export const BRANCH_TREE_PALETTE_SIZE = 8;
+
+/** CSS suffix for a branch semantic kind (legacy helper; branch rails now color by session/task identity). */
 export function branchTreeTone(kind: 'dispatch' | 'review' | 'rework' | undefined): string {
     return kind ?? 'dispatch';
+}
+
+/** Stable identity key for branch coloring: same child session keeps one color; fallback to `jobId`. */
+export function branchTreeColorKey(job: { childSessionId?: string; jobId: string }): string {
+    const session = job.childSessionId?.trim();
+    return session || job.jobId;
+}
+
+/** Deterministic FNV-1a 32-bit hash for stable palette selection across renders. */
+function hashIdentity(value: string): number {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < value.length; i += 1) {
+        hash ^= value.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return hash >>> 0;
+}
+
+/**
+ * Pick a deterministic palette tone (`p0`..`p7`) for a branch's session/task identity.
+ * When `activeTones` is supplied (tones currently held by other live concurrent branches), probes
+ * linearly so concurrent parallel branches avoid colliding on the same hue whenever a free slot exists.
+ */
+export function branchTreeToneForIdentity(identity: string, activeTones?: ReadonlySet<string>): string {
+    const start = hashIdentity(identity) % BRANCH_TREE_PALETTE_SIZE;
+    if (!activeTones || activeTones.size === 0 || activeTones.size >= BRANCH_TREE_PALETTE_SIZE) {
+        return `p${start}`;
+    }
+    for (let offset = 0; offset < BRANCH_TREE_PALETTE_SIZE; offset += 1) {
+        const candidate = `p${(start + offset) % BRANCH_TREE_PALETTE_SIZE}`;
+        if (!activeTones.has(candidate)) return candidate;
+    }
+    return `p${start}`;
 }
 
 function branchTitle(job: { title?: string; jobId: string }): string {
@@ -1516,7 +1552,8 @@ export function buildBranchTreeLayout(
     // ---- 2. Assign lanes and build rows in a single forward pass. -------------------------------
     const maxLaneTracker = { value: 0 };
     const laneOf = new Map<string, number>(); // branchKey(fork) -> active lane
-    const activeTone = new Map<string, string>(); // branchKey -> tone while active
+    const activeTone = new Map<string, string>(); // branchKey -> palette tone (`p0`..`p7`) while active
+    const toneByIdentity = new Map<string, string>(); // childSessionId || jobId -> stable palette tone
     const freeLanes: number[] = []; // sorted ascending free lanes (reuse pool)
     const occupied = new Set<number>(); // lanes currently in use (>=1)
     const allocateLane = (): number => {
@@ -1591,7 +1628,13 @@ export function buildBranchTreeLayout(
             for (const job of turn.dispatchedJobs ?? []) {
                 const lane = allocateLane();
                 laneOf.set(job.jobId, lane);
-                const tone = branchTreeTone(job.branchKind);
+                const identity = branchTreeColorKey(job);
+                let tone = toneByIdentity.get(identity);
+                if (!tone) {
+                    const usedNow = new Set(activeTone.values());
+                    tone = branchTreeToneForIdentity(identity, usedNow);
+                    toneByIdentity.set(identity, tone);
+                }
                 activeTone.set(job.jobId, tone);
                 const fact = jobFacts.get(job.jobId);
                 const forkTurn = fact?.forkTurn ?? turn.turn;
@@ -1613,7 +1656,7 @@ export function buildBranchTreeLayout(
             for (const job of returned) {
                 const lane = laneOf.get(job.jobId);
                 if (lane === undefined) continue; // not a tracked fork — skip rail but keep the badge
-                const tone = activeTone.get(job.jobId) ?? branchTreeTone(job.branchKind);
+                const tone = activeTone.get(job.jobId) ?? toneByIdentity.get(branchTreeColorKey(job)) ?? branchTreeToneForIdentity(branchTreeColorKey(job));
                 const fact = jobFacts.get(job.jobId);
                 const forkTurn = fact?.forkTurn ?? turn.turn;
                 row.merges.push({
@@ -1651,7 +1694,7 @@ export function buildBranchTreeLayout(
         for (const [branchKey, lane] of laneOf) {
             const base = jobFacts.get(branchKey);
             const forkTurn = base?.forkTurn ?? -1;
-            const tone = activeTone.get(branchKey) ?? 'dispatch';
+            const tone = activeTone.get(branchKey) ?? 'p0';
             // A rail that forks exactly here has no separate vertical segment to draw (the arc covers it).
             const forkedHere = group.kind === 'turn' && forkTurn === groupTurns[0]!.turn;
             if (forkedHere) continue;
