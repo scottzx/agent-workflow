@@ -1033,6 +1033,9 @@ interface SimpleTurn {
     childSessionId?: string;
     returnTurn?: number;
     branchKind?: 'dispatch' | 'review' | 'rework';
+    executionStatus?: string;
+    failureReason?: 'timeout' | 'cancelled' | 'rejected' | 'auth' | 'quota' | 'permission' | 'rate_limit' | 'budget' | 'unknown';
+    gate?: { status: 'passed' | 'rejected' | 'pending' | 'none'; kinds: Array<'review' | 'acceptance' | 'approval' | 'workflow'>; reviewRounds?: number; attempts?: number };
 }
 
 /**
@@ -1044,14 +1047,17 @@ function treeTimeline(turns: Record<number, { dispatched?: SimpleTurn[]; returne
     const rows = Object.keys(turns).sort((a, b) => Number(a) - Number(b)).map(turnNo => {
         const spec = turns[Number(turnNo)]!;
         const jobs = (spec.dispatched ?? []).map(s => {
-            const base = typeof s === 'string' ? { jobId: s, title: s } : { jobId: s.jobId!, title: s.jobId!, ...(s.childSessionId ? { childSessionId: s.childSessionId } : {}) };
-            return { ...base, traceId: base.jobId, executionStatus: 'completed', branchKind: (typeof s === 'string' ? 'dispatch' : s.branchKind ?? 'dispatch') };
+            const base = typeof s === 'string' ? { jobId: s, title: s } : { jobId: s.jobId!, title: s.jobId!, ...(s.childSessionId ? { childSessionId: s.childSessionId } : {}), ...(s.failureReason ? { failureReason: s.failureReason } : {}), ...(s.gate ? { gate: s.gate } : {}) };
+            return { ...base, traceId: base.jobId, executionStatus: typeof s === 'string' ? 'completed' : (s.executionStatus ?? 'completed'), branchKind: (typeof s === 'string' ? 'dispatch' : s.branchKind ?? 'dispatch') };
         });
         const returned = (spec.returned ?? []).map(s => {
             const jobId = typeof s === 'string' ? s : s.jobId!;
             return {
-                jobId, title: jobId, traceId: jobId, executionStatus: 'completed',
+                jobId, title: jobId, traceId: jobId,
+                executionStatus: typeof s === 'string' ? 'completed' : (s.executionStatus ?? 'completed'),
                 ...(typeof s === 'string' ? {} : s.childSessionId ? { childSessionId: s.childSessionId } : {}),
+                ...(typeof s === 'string' ? {} : s.failureReason ? { failureReason: s.failureReason } : {}),
+                ...(typeof s === 'string' ? {} : s.gate ? { gate: s.gate } : {}),
                 branchKind: typeof s === 'string' ? 'dispatch' : s.branchKind ?? 'dispatch',
             };
         });
@@ -1238,4 +1244,23 @@ test('PR-T12: the same childSessionId keeps one stable color across multiple dis
     assert.equal(merge3.tone, fork1.tone, 'merge badge keeps the exact fork color');
     assert.equal(fork2.tone, fork1.tone, 'same childSessionId keeps the exact same color on rework');
     assert.equal(merge5.tone, fork1.tone, 'rework merge keeps the exact same color');
+});
+
+test('PR-T13: failed/canceled jobs become orphan terminations (no merge to trunk) and release their lanes for reuse', () => {
+    const timeline = treeTimeline({
+        1: { dispatched: [{ jobId: 'bad-1', executionStatus: 'failed', failureReason: 'timeout', gate: { status: 'none', kinds: [] } }] },
+        2: {},
+        3: { returned: [{ jobId: 'bad-1', executionStatus: 'failed', failureReason: 'timeout' }] },
+        4: { dispatched: [{ jobId: 'ok-2', executionStatus: 'completed', gate: { status: 'passed', kinds: ['review'], reviewRounds: 2, attempts: 2 } }] },
+        5: { returned: [{ jobId: 'ok-2', executionStatus: 'completed' }] },
+    });
+    const layout = buildBranchTreeLayout(timeline);
+    const rowOf = (no: number) => layout.rows.find(row => row.kind === 'turn' && row.turns[0]!.turn === no)!;
+    assert.equal(rowOf(1).forks[0]!.orphan, true, 'failed fork is flagged orphan');
+    assert.equal(rowOf(3).merges.length, 0, 'orphan branch must NOT merge back into trunk');
+    assert.equal(rowOf(3).terminations.length, 1, 'orphan branch terminates on its own lane');
+    assert.equal(rowOf(3).terminations[0]!.failureReason, 'timeout');
+    assert.equal(layout.maxLane, 1, 'terminated orphan branch releases its lane for ok-2 to reuse');
+    assert.equal(rowOf(5).merges.length, 1, 'successful ok-2 still merges normally into trunk');
+    assert.deepEqual(layout.gateSummary, { total: 2, gated: 1, passed: 1, rejected: 0, pending: 0, ungated: 1 });
 });

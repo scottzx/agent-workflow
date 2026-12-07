@@ -1233,6 +1233,19 @@ export interface AcpSessionSpectrum {
 // can reach these fields, because the gateway parser never reads them.
 // -------------------------------------------------------------------------------------------------
 
+export type AcpTimelineFailureReason =
+    | 'timeout' | 'cancelled' | 'rejected' | 'auth' | 'quota' | 'permission' | 'rate_limit' | 'budget' | 'unknown';
+
+export type AcpTimelineGateKind = 'review' | 'acceptance' | 'approval' | 'workflow';
+export type AcpTimelineGateStatus = 'passed' | 'rejected' | 'pending' | 'none';
+
+export interface AcpTimelineGate {
+    status: AcpTimelineGateStatus;
+    kinds: AcpTimelineGateKind[];
+    reviewRounds?: number;
+    attempts?: number;
+}
+
 /** One A2A job a turn dispatched, as the ledger records it. `title` is caller-supplied text. */
 export interface AcpTimelineJob {
     jobId: string;
@@ -1248,6 +1261,10 @@ export interface AcpTimelineJob {
     durationMs?: number;
     /** PR-T9: the trunk turn this sub-task's receipt was anchored to. */
     returnTurn?: number;
+    /** PR-T13: bounded failure reason enum for failed/canceled/rejected orphan branches. */
+    failureReason?: AcpTimelineFailureReason;
+    /** PR-T13: authoritative 1ACP gate summary derived from ledger & telemetry. */
+    gate?: AcpTimelineGate;
 }
 
 /** One cross-session message anchored to a turn (PR-T9). Never carries message content. */

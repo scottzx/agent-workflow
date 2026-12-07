@@ -565,6 +565,7 @@ function BranchTreeRowGutter({ row, isFirst, isLast, gutterWidth }: {
     const sameTurn = new Set(row.sameTurnBranches.map(item => item.branchKey));
     const longForks = row.forks.filter(fork => !sameTurn.has(fork.branchKey));
     const longMerges = row.merges.filter(merge => !sameTurn.has(merge.branchKey));
+    const longTerminations = row.terminations.filter(term => !sameTurn.has(term.branchKey));
     // On the LAST row every still-passing lane belongs to a branch that never merged: stop it at the
     // trunk dot and mark it "running" with a hollow circle instead of running it off the bottom.
     const throughPassing = isLast ? [] : row.passingLanes;
@@ -577,11 +578,11 @@ function BranchTreeRowGutter({ row, isFirst, isLast, gutterWidth }: {
             {!isLast && <line class="acp-bt-trunk" x1={trunkX} y1={dotY} x2={trunkX} y2="100%" />}
             {/* Through-rails for branches alive across this whole row: 0% → 100%, never a seam. */}
             {throughPassing.map(pass => (
-                <line key={`pr-${pass.lane}`} class={`acp-bt-rail is-${pass.tone}`}
+                <line key={`pr-${pass.lane}`} class={`acp-bt-rail is-${pass.tone}${pass.orphan ? ' is-orphan' : ''}`}
                     x1={laneX(pass.lane)} y1="0%" x2={laneX(pass.lane)} y2="100%" />
             ))}
             {openPassing.map(pass => (
-                <line key={`po-${pass.lane}`} class={`acp-bt-rail is-${pass.tone}`}
+                <line key={`po-${pass.lane}`} class={`acp-bt-rail is-${pass.tone}${pass.orphan ? ' is-orphan' : ''}`}
                     x1={laneX(pass.lane)} y1="0%" x2={laneX(pass.lane)} y2={dotY} />
             ))}
             {openPassing.map(pass => (
@@ -591,11 +592,11 @@ function BranchTreeRowGutter({ row, isFirst, isLast, gutterWidth }: {
             {/* Fork: smooth arc out of the trunk dot, then a rail that meets the next row's 0%. */}
             {longForks.map(fork => (
                 <g key={`f-${fork.lane}`}>
-                    <path class={`acp-bt-arc is-${fork.tone}`} fill="none"
+                    <path class={`acp-bt-arc is-${fork.tone}${fork.orphan ? ' is-orphan' : ''}`} fill="none"
                         d={`M ${trunkX} ${dotY} C ${trunkX} ${dotY + 10}, ${laneX(fork.lane)} ${dotY + 4}, ${laneX(fork.lane)} ${dotY + 16}`} />
                     {isLast
                         ? <circle class={`acp-bt-dot is-open is-${fork.tone}`} cx={laneX(fork.lane)} cy={dotY + 16} r={BRANCH_TREE_DOT_R} />
-                        : <line class={`acp-bt-rail is-${fork.tone}`} x1={laneX(fork.lane)} y1={dotY + 16} x2={laneX(fork.lane)} y2="100%" />}
+                        : <line class={`acp-bt-rail is-${fork.tone}${fork.orphan ? ' is-orphan' : ''}`} x1={laneX(fork.lane)} y1={dotY + 16} x2={laneX(fork.lane)} y2="100%" />}
                     {!isLast && <circle class={`acp-bt-dot is-${fork.tone}`} cx={laneX(fork.lane)} cy={dotY + 16} r={BRANCH_TREE_DOT_R * 0.7} />}
                 </g>
             ))}
@@ -608,8 +609,27 @@ function BranchTreeRowGutter({ row, isFirst, isLast, gutterWidth }: {
                         d={`M ${laneX(merge.lane)} ${dotY - 14} C ${laneX(merge.lane)} ${dotY - 4}, ${trunkX} ${dotY - 10}, ${trunkX} ${dotY}`} />
                 </g>
             ))}
-            {/* Same-turn round trip: a compact loop hugging the trunk dot, never touching top/bottom. */}
-            {row.sameTurnBranches.map(fork => (
+            {/* PR-T13 Orphan termination: dashed rail stops at dead-end × on its own lane — NO merge to trunk. */}
+            {longTerminations.map(term => {
+                const x = laneX(term.lane);
+                return (
+                    <g key={`t-${term.lane}`}>
+                        <line class={`acp-bt-rail is-${term.tone} is-orphan`} x1={x} y1="0%" x2={x} y2={dotY} />
+                        <circle class="acp-bt-orphan-halo" cx={x} cy={dotY} r={BRANCH_TREE_DOT_R + 1.5} />
+                        <line class="acp-bt-orphan-x" x1={x - 3.2} y1={dotY - 3.2} x2={x + 3.2} y2={dotY + 3.2} />
+                        <line class="acp-bt-orphan-x" x1={x + 3.2} y1={dotY - 3.2} x2={x - 3.2} y2={dotY + 3.2} />
+                    </g>
+                );
+            })}
+            {/* Same-turn branch: compact loop for completed round-trip; dead-end × stub for failed orphan. */}
+            {row.sameTurnBranches.map(fork => fork.orphan ? (
+                <g key={`so-${fork.lane}`}>
+                    <line class={`acp-bt-rail is-${fork.tone} is-orphan`} x1={trunkX} y1={dotY} x2={laneX(fork.lane)} y2={dotY} />
+                    <circle class="acp-bt-orphan-halo" cx={laneX(fork.lane)} cy={dotY} r={BRANCH_TREE_DOT_R + 1.5} />
+                    <line class="acp-bt-orphan-x" x1={laneX(fork.lane) - 3.2} y1={dotY - 3.2} x2={laneX(fork.lane) + 3.2} y2={dotY + 3.2} />
+                    <line class="acp-bt-orphan-x" x1={laneX(fork.lane) + 3.2} y1={dotY - 3.2} x2={laneX(fork.lane) - 3.2} y2={dotY + 3.2} />
+                </g>
+            ) : (
                 <path key={`s-${fork.lane}`} class={`acp-bt-arc is-${fork.tone}`} fill="none"
                     d={`M ${trunkX} ${dotY - 6} C ${laneX(fork.lane)} ${dotY - 6}, ${laneX(fork.lane)} ${dotY + 6}, ${trunkX} ${dotY + 6}`} />
             ))}
@@ -700,8 +720,21 @@ function SessionBranchTree({ sessionId, sessionTitle, workspaceLabel, onDrillDow
                     </span>
                     {text('子会话 / 任务分支（同色对应分叉与合入）', 'Session / task branches (color pairs fork & merge)')}
                 </li>
+                <li><span class="acp-bt-swatch-x" aria-hidden="true">×</span>{text('失败/孤儿分支（不合入）', 'Failed / orphan (unmerged)')}</li>
                 <li><span class="acp-bt-swatch is-message" />{text('跨会话消息', 'Cross-session message')}</li>
             </ul>
+            {layout.gateSummary && (
+                <div class="acp-bt-gate-bar acp-nums">
+                    <span>{text('门禁覆盖：', 'Gate coverage: ')}<strong>{layout.gateSummary.gated} / {layout.gateSummary.total}</strong></span>
+                    <span class="acp-bt-gate-stat is-passed">{text('通过', 'Passed')} {layout.gateSummary.passed}</span>
+                    {(layout.gateSummary.rejected > 0 || layout.gateSummary.pending > 0) && (
+                        <span class="acp-bt-gate-stat is-pending">
+                            {text('打回/待审', 'Rejected/Pending')} {layout.gateSummary.rejected + layout.gateSummary.pending}
+                        </span>
+                    )}
+                    <span class="acp-bt-gate-stat is-none">{text('无门禁', 'No gate')} {layout.gateSummary.ungated}</span>
+                </div>
+            )}
             {error && <ErrorState title={text('轮次时间线读取失败', 'Could not load the timeline')} message={error} onRetry={() => setReload(value => value + 1)} />}
             {!error && loading && <p class="acp-muted">{text('正在读取主管会话轮次…', 'Loading the coordinator turns…')}</p>}
             {!error && !loading && timeline && !timeline.available && (
@@ -826,27 +859,68 @@ function TurnRow({ row, onDrillDown, onOpenTrace }: {
             </div>
             {row.forks.length > 0 && (
                 <div class="acp-bt-branch-row">
-                    {row.forks.map(fork => (
-                        <button key={fork.branchKey} type="button"
-                            class={`acp-bt-branch is-${fork.tone}`}
-                            title={fork.title}
-                            onClick={() => fork.childSessionId ? onDrillDown(fork.childSessionId, fork.title) : onOpenTrace(fork.job.traceId)}>
-                            <span class={`acp-bt-branch-dot is-${fork.tone}`} aria-hidden="true" />
-                            <span class="acp-bt-branch-title">{clipText(fork.title, 44)}</span>
-                            {(fork.branchKind === 'review' || fork.branchKind === 'rework') && (
-                                <span class="acp-bt-branch-kind">
-                                    {fork.branchKind === 'review' ? text('审查', 'Review') : text('返工', 'Rework')}
+                    {row.forks.map(fork => {
+                        const statusLabel = fork.job.executionStatus === 'failed' ? text('失败', 'Failed')
+                            : fork.job.executionStatus === 'canceled' ? text('已取消', 'Canceled')
+                            : fork.job.executionStatus === 'rejected' ? text('已拒绝', 'Rejected')
+                            : '';
+                        const reasonLabel = fork.job.failureReason === 'timeout' ? text('超时', 'Timeout')
+                            : fork.job.failureReason === 'cancelled' ? text('取消', 'Canceled')
+                            : fork.job.failureReason === 'rejected' ? text('拒绝', 'Rejected')
+                            : fork.job.failureReason === 'auth' ? text('鉴权', 'Auth')
+                            : fork.job.failureReason === 'quota' ? text('配额', 'Quota')
+                            : fork.job.failureReason === 'permission' ? text('权限', 'Permission')
+                            : fork.job.failureReason === 'rate_limit' ? text('限流', 'Rate limit')
+                            : fork.job.failureReason === 'budget' ? text('预算', 'Budget')
+                            : '';
+                        const gate = fork.branchKind !== 'review' ? fork.job.gate : undefined;
+                        const gateDetail = gate && gate.status !== 'none'
+                            ? [
+                                gate.reviewRounds ? `CR×${gate.reviewRounds}` : '',
+                                gate.kinds.includes('acceptance') ? text('验收', 'Accept') : '',
+                                gate.kinds.includes('approval') ? text('审批', 'Approve') : '',
+                                gate.kinds.includes('workflow') && !gate.reviewRounds && !gate.kinds.includes('acceptance') ? text('流程', 'Flow') : '',
+                                gate.attempts && gate.attempts > 1 ? text(`${gate.attempts}轮`, `${gate.attempts}x`) : '',
+                            ].filter(Boolean).join(' · ')
+                            : '';
+                        return (
+                            <button key={fork.branchKey} type="button"
+                                class={`acp-bt-branch is-${fork.tone}${fork.orphan ? ' is-orphan' : ''}`}
+                                title={fork.title}
+                                onClick={() => fork.childSessionId ? onDrillDown(fork.childSessionId, fork.title) : onOpenTrace(fork.job.traceId)}>
+                                <span class={`acp-bt-branch-dot is-${fork.tone}`} aria-hidden="true" />
+                                <span class="acp-bt-branch-title">{clipText(fork.title, 44)}</span>
+                                {fork.orphan && statusLabel && (
+                                    <span class="acp-bt-fail-tag">
+                                        {statusLabel}{reasonLabel && reasonLabel !== statusLabel ? ` · ${reasonLabel}` : ''}
+                                    </span>
+                                )}
+                                {!fork.orphan && (fork.branchKind === 'review' || fork.branchKind === 'rework') && (
+                                    <span class="acp-bt-branch-kind">
+                                        {fork.branchKind === 'review' ? text('审查', 'Review') : text('返工', 'Rework')}
+                                    </span>
+                                )}
+                                {gate && !fork.orphan && (
+                                    <span class={`acp-bt-gate-pill is-${gate.status}`}>
+                                        {gate.status === 'passed' ? text('门禁通过', 'Gated ✓')
+                                            : gate.status === 'rejected' ? text('门禁打回', 'Gate ✕')
+                                            : gate.status === 'pending' ? text('待门禁', 'Gate …')
+                                            : text('无门禁', 'No gate')}
+                                        {gateDetail ? ` · ${gateDetail}` : ''}
+                                    </span>
+                                )}
+                                <span class="acp-bt-branch-turn acp-nums">
+                                    {fork.orphan
+                                        ? `T${fork.forkTurn} ×`
+                                        : fork.returnTurn !== undefined
+                                            ? `${fork.forkTurn} → ${fork.returnTurn}`
+                                            : text('进行中', 'Running')}
                                 </span>
-                            )}
-                            <span class="acp-bt-branch-turn acp-nums">
-                                {fork.returnTurn !== undefined
-                                    ? `${fork.forkTurn} → ${fork.returnTurn}`
-                                    : text('进行中', 'Running')}
-                            </span>
-                            {fork.durationMs !== undefined && <span class="acp-nums acp-bt-branch-dur">{formatMs(fork.durationMs, language)}</span>}
-                            {fork.childSessionId && <span class="acp-bt-branch-drill">{text('下钻 →', 'Drill →')}</span>}
-                        </button>
-                    ))}
+                                {fork.durationMs !== undefined && <span class="acp-nums acp-bt-branch-dur">{formatMs(fork.durationMs, language)}</span>}
+                                {fork.childSessionId && <span class="acp-bt-branch-drill">{text('下钻 →', 'Drill →')}</span>}
+                            </button>
+                        );
+                    })}
                 </div>
             )}
             {row.merges.length > 0 && (
