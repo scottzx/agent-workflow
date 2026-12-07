@@ -841,16 +841,22 @@ export class RemoteAgentGateway {
   private readonly telemetry: TelemetryEdgeStore;
   /** PR-T1: bounded "notice came back, not yet re-dispatched" window that makes the router loop visible. */
   private readonly routingReturns = new RoutingReturnTracker();
-  /** PR-T17: monotonic counter bumped on every recorded telemetry edge to bust the projection page cache. */
-  private telemetryEdgeEpoch = 0;
   /** PR-T17: short-lived, revision-keyed cache + in-flight coalescing shared by `/traces` and `/sessions`. */
-  private readonly telemetryPageCache = new Map<string, {
-    expiresAt: number;
-    value: { summaries: TraceSummary[]; projections: TraceTopologyProjection[]; total: number; limit: number };
-  }>();
-  private readonly telemetryPageInFlight = new Map<string, Promise<{
-    summaries: TraceSummary[]; projections: TraceTopologyProjection[]; total: number; limit: number;
-  }>>();
+  private readonly telemetryPageCache = new Map<string, { expiresAt: number; value: TelemetryProjectionPage }>();
+  private readonly telemetryPageInFlight = new Map<string, Promise<TelemetryProjectionPage>>();
+  /**
+   * PR-T17: monotonic revision counter bumped by EVERY accepted edge append (see the constructor,
+   * where it wraps `telemetry.append` itself) so a direct store write cannot leave the page cache
+   * serving a projection built from an edge set the caller has already changed.
+   */
+  private telemetryEdgeEpoch = 0;
+  /**
+   * PR-T17: bumped by the hot-record moves that bypass `ledger.mutate` — cold archiving, session-archive
+   * hiding and rehydration. Those add or remove jobs/attempts WITHOUT recording a job event, so
+   * `nextSequence`/`events.length` alone would not see them and the page cache would keep listing a job
+   * that has just been archived (or miss one that has just been restored).
+   */
+  private telemetryLedgerEpoch = 0;
   constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
@@ -900,6 +906,17 @@ export class RemoteAgentGateway {
             queryEdges: (filter?: TelemetryEdgeFilter) => this.storage.queryTelemetryEdges!(filter) } }
           : {}),
       });
+      // PR-T17: the edge epoch must count EVERY append, not only the ones this class routes through
+      // `recordEdge`. Tests and in-process tooling call `gateway.telemetry.append(...)` directly, and a
+      // cache keyed on the ledger alone would then keep serving a page projected from the old edge set.
+      // Wrapping the store's own method is the only place that cannot be bypassed.
+      const appendEdge = this.telemetry.append.bind(this.telemetry);
+      this.telemetry.append = (edge: Parameters<TelemetryEdgeStore['append']>[0]): boolean => {
+        const written = appendEdge(edge);
+        // A duplicate `edgeId` changes nothing, so it must not move the revision.
+        if (written) this.telemetryEdgeEpoch += 1;
+        return written;
+      };
       // The delivery pump reports the exact instant a batch became `accepted`, which is the only honest
       // source for `noticeDeliveredAt` (a later poll would measure the poll, not the delivery).
       this.sessions.setOnEntriesAccepted(entries => this.recordNoticeDeliveries(entries));
@@ -1057,10 +1074,9 @@ export class RemoteAgentGateway {
 
   /** Append one edge, isolated: a telemetry fault never propagates into the business path. */
   private recordEdge(edge: Parameters<TelemetryEdgeStore['append']>[0]): void {
-    try {
-      this.telemetry.append(edge);
-      this.telemetryEdgeEpoch += 1;
-    } catch { /* TelemetryEdgeStore already swallows; belt and braces. */ }
+    // The store's wrapped `append` owns the revision bump (it also covers direct callers), so this
+    // helper must not bump a second time.
+    try { this.telemetry.append(edge); } catch { /* TelemetryEdgeStore already swallows; belt and braces. */ }
   }
 
   /**
@@ -3398,7 +3414,7 @@ export class RemoteAgentGateway {
         this.state.reportReviews = remainingReportRuns;
         this.state.processRequests = remainingProcessRequests;
         this.state.executionNotices = remainingExecutionNotices;
-        if (ledgerPlan.jobIds.length) this.ledger.discardHotRecords(ledgerPlan.jobIds);
+        if (ledgerPlan.jobIds.length) { this.ledger.discardHotRecords(ledgerPlan.jobIds); this.telemetryLedgerEpoch += 1; }
         this.dirty = true;
       } else {
       try {
@@ -3436,7 +3452,7 @@ export class RemoteAgentGateway {
       this.state.reportReviews = remainingReportRuns;
       this.state.processRequests = remainingProcessRequests;
       this.state.executionNotices = remainingExecutionNotices;
-      if (ledgerPlan.jobIds.length) this.ledger.commitColdArchive(ledgerPlan.jobIds); else this.save();
+      if (ledgerPlan.jobIds.length) { this.ledger.commitColdArchive(ledgerPlan.jobIds); this.telemetryLedgerEpoch += 1; } else this.save();
       }
     }
     // Archiving is a durable checkpoint: make the trimmed hot state (and any pending write) hit disk now.
@@ -4267,6 +4283,7 @@ export class RemoteAgentGateway {
         stats.hiddenWrapperJobs = result.hiddenWrapperJobs;
         // Only after the durable move: drop the hot copies from memory and persist the trimmed wrapper list.
         this.ledger.discardHotRecords(hideIds);
+        this.telemetryLedgerEpoch += 1;
         this.state.jobs = this.state.jobs.filter(job => !(job.ledgerJobId && hideIds.has(job.ledgerJobId)));
         this.dirty = true;
         this.flush();
@@ -4287,7 +4304,7 @@ export class RemoteAgentGateway {
     if (restoreIds.size && this.storage.restoreColdJobs) {
       try {
         const restored = this.storage.restoreColdJobs([...restoreIds]);
-        if (restored.ledger.length) this.ledger.applyRehydratedRecords(restored.ledger);
+        if (restored.ledger.length) { this.ledger.applyRehydratedRecords(restored.ledger); this.telemetryLedgerEpoch += 1; }
         if (restored.wrapperJobs.length) this.state.jobs.push(...(restored.wrapperJobs as Job[]));
         stats.restoredLedgerJobs = restored.ledger.length;
         stats.restoredWrapperJobs = restored.wrapperJobs.length;
@@ -6138,7 +6155,13 @@ export class RemoteAgentGateway {
     const workspaceBySession = new Map<string, { workspacePath: string; workspaceLabel: string }>();
     for (const [sessionId, cwd] of sessionCwd) {
       if (!sessionId) continue;
-      const workspace = resolveCanonicalWorkspace(cwd);
+      // PR-T17: same request-level workspace cache as the candidate fold above. Resolving a cwd costs a
+      // pure-fs walk; a page with many sessions sharing one repo must not repeat it per session.
+      let workspace = workspaceCache?.get(cwd);
+      if (!workspace) {
+        workspace = resolveCanonicalWorkspace(cwd);
+        workspaceCache?.set(cwd, workspace);
+      }
       if (!workspace.workspacePath) continue;
       if (!workspaceBySession.has(sessionId)) {
         workspaceBySession.set(sessionId, {
@@ -6185,39 +6208,55 @@ export class RemoteAgentGateway {
     return { traces: page.summaries, total: page.total, limit: page.limit };
   }
   /**
-   * The one projection pass the list and the spectrum share.
+   * PR-T17: O(1) revision fingerprint for the projection page.
    *
-   * Recency must be known before the projection budget can be spent, so this ranks the ids first with a
-   * cheap read (ledger job timestamps + edge timestamps) and only projects the newest `limit`. Both
-   * callers then read the SAME projections, so the sessions route never projects a trace a second time
-   * and the list row and the spectrum row can never disagree.
+   * The page reads three mutable sources — the hot ledger, the edge store, and the case store (a case
+   * title outranks the root job's) — so the key is built from the counters those three keep:
+   *
+   *   - `nextSequence` / `events.length` move on every ledger event, which is exactly the write set that
+   *     can change a row (prepare, status transition, timing back-fill, rework, case update);
+   *   - `telemetryEdgeEpoch` moves on every ACCEPTED edge append, including one written straight to the
+   *     store instead of through {@link recordEdge};
+   *   - the case count and newest case `updatedAt` cover a case write that records no job event;
+   *   - `limit` decides which traces are projected at all, so two page sizes are two pages.
+   *
+   * Deliberately NOT a full `Object.values(state.jobs)` scan: that would put the O(N) cost back into
+   * every warm read, which is the work this cache exists to avoid.
    */
-  /** PR-T17: cheap revision fingerprint over hot ledger + edge epoch so any mutation immediately busts cache. */
   private telemetryPageCacheKey(limit: number): string {
     const state = this.ledger.readonlyState();
-    const jobs = Object.values(state.jobs);
-    const attempts = Object.values(state.attempts);
-    let maxJobUpdated = '';
-    for (const job of jobs) {
-      const u = String(job.updatedAt ?? '');
-      if (u > maxJobUpdated) maxJobUpdated = u;
+    const cases = Object.values(state.cases ?? {});
+    let maxCaseUpdated = '';
+    for (const record of cases) {
+      const u = String(record.updatedAt ?? '');
+      if (u > maxCaseUpdated) maxCaseUpdated = u;
     }
-    let maxAttemptUpdated = '';
-    for (const attempt of attempts) {
-      const u = String(attempt.updatedAt ?? attempt.createdAt ?? '');
-      if (u > maxAttemptUpdated) maxAttemptUpdated = u;
-    }
-    return `${limit}|${this.telemetryEdgeEpoch}|${jobs.length}|${maxJobUpdated}|${attempts.length}|${maxAttemptUpdated}`;
+    return [limit, this.telemetryEdgeEpoch, this.telemetryLedgerEpoch, state.nextSequence, state.events.length,
+      cases.length, maxCaseUpdated].join('|');
   }
 
-  private async telemetryProjectionPage(query: { limit?: number }) {
+  /**
+   * The projection page behind both list routes, memoized per revision.
+   *
+   * The cached value is never handed out directly: a caller may sort, annotate or otherwise mutate the
+   * arrays it receives, and a shared object would then poison every later request inside the TTL. Each
+   * caller gets its own deep-enough copy of the (limit-bounded) page.
+   */
+  private async telemetryProjectionPage(query: { limit?: number }): Promise<TelemetryProjectionPage> {
     const limit = Math.min(TELEMETRY_TRACE_LIST_MAX, Math.max(1, Math.trunc(query.limit ?? TELEMETRY_TRACE_LIST_DEFAULT)));
     const nowMs = this.now();
     const cacheKey = this.telemetryPageCacheKey(limit);
     const cached = this.telemetryPageCache.get(cacheKey);
-    if (cached && cached.expiresAt > nowMs) return cached.value;
+    if (cached && cached.expiresAt > nowMs) {
+      // Refresh the LRU position: eviction below drops the least RECENTLY used entry, not the oldest one.
+      this.telemetryPageCache.delete(cacheKey);
+      this.telemetryPageCache.set(cacheKey, cached);
+      return cloneTelemetryProjectionPage(cached.value);
+    }
+    if (cached) this.telemetryPageCache.delete(cacheKey);
     const pending = this.telemetryPageInFlight.get(cacheKey);
-    if (pending) return pending;
+    // A coalesced waiter shares the computation but never the result object.
+    if (pending) return cloneTelemetryProjectionPage(await pending);
 
     const task = (async () => {
       // ONE edge read for the whole request.
@@ -6254,22 +6293,36 @@ export class RemoteAgentGateway {
         projected.push(await this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? [], coldBudget, pageIndex));
       }
       const summaries = projected.map(summarizeTraceTopology).sort(compareTraceSummaryRecency);
-      const value = { summaries, projections: projected, total, limit };
-      // Bounded 8-entry cache with a 10s TTL (mutation-invalidated immediately via `cacheKey`).
-      if (this.telemetryPageCache.size >= 8) {
-        const oldestKey = this.telemetryPageCache.keys().next().value;
-        if (oldestKey !== undefined) this.telemetryPageCache.delete(oldestKey);
-      }
-      this.telemetryPageCache.set(cacheKey, { expiresAt: this.now() + 10_000, value });
+      const value: TelemetryProjectionPage = { summaries, projections: projected, total, limit };
+      this.storeTelemetryProjectionPage(cacheKey, value);
       return value;
     })();
 
     this.telemetryPageInFlight.set(cacheKey, task);
     try {
-      return await task;
+      return cloneTelemetryProjectionPage(await task);
     } finally {
       this.telemetryPageInFlight.delete(cacheKey);
     }
+  }
+
+  /**
+   * Insert one page into the bounded cache, dropping expired entries first and then the least recently
+   * used one. Without the expiry sweep a burst of distinct `limit` values could evict a live page while
+   * keeping several dead ones.
+   */
+  private storeTelemetryProjectionPage(cacheKey: string, value: TelemetryProjectionPage): void {
+    const nowMs = this.now();
+    for (const [key, entry] of this.telemetryPageCache) {
+      if (entry.expiresAt <= nowMs) this.telemetryPageCache.delete(key);
+    }
+    this.telemetryPageCache.delete(cacheKey);
+    while (this.telemetryPageCache.size >= TELEMETRY_PAGE_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.telemetryPageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.telemetryPageCache.delete(oldestKey);
+    }
+    this.telemetryPageCache.set(cacheKey, { expiresAt: nowMs + TELEMETRY_PAGE_CACHE_TTL_MS, value });
   }
   /**
    * PR-T3: one trace's full topology, or `undefined` when this gateway has never seen the id.
@@ -7113,6 +7166,61 @@ const TELEMETRY_TRACE_LIST_MAX = 200;
 const TELEMETRY_TRACE_LIST_DEFAULT = 50;
 /** Hard cap on COLD (not-yet-cached) session-metadata reads a list/spectrum request may make. */
 const TELEMETRY_COLD_READ_BUDGET = 24;
+/** PR-T17: how many distinct revision pages the projection cache keeps, and how long each lives. */
+const TELEMETRY_PAGE_CACHE_MAX_ENTRIES = 8;
+const TELEMETRY_PAGE_CACHE_TTL_MS = 10_000;
+
+/**
+ * PR-T17: one memoized projection pass, shared by `/traces` and `/sessions`.
+ *
+ * `projections` is the exact object array both routes derive from, so the list row and the spectrum row
+ * can never be computed two different ways. Never hand a caller the cached instance: use
+ * {@link cloneTelemetryProjectionPage}.
+ */
+interface TelemetryProjectionPage {
+  summaries: TraceSummary[];
+  projections: TraceTopologyProjection[];
+  total: number;
+  limit: number;
+}
+
+/**
+ * A caller-owned copy of a cached page.
+ *
+ * `structuredClone` would throw on the projection's non-cloneable members if any were ever added, and a
+ * JSON round-trip would drop `undefined`-valued keys the contract relies on being ABSENT. Both are wrong
+ * here, so the clone is explicit: arrays are new, and every nested object/array inside a projection is
+ * copied one level deep, which is all the routes ever mutate (sorting `traces`, annotating rows).
+ */
+function cloneTelemetryProjectionPage(page: TelemetryProjectionPage): TelemetryProjectionPage {
+  return {
+    summaries: page.summaries.map(summary => ({
+      ...summary,
+      ...(summary.sessionTitles ? { sessionTitles: { ...summary.sessionTitles } } : {}),
+    })),
+    projections: page.projections.map(projection => cloneTraceTopologyProjection(projection)),
+    total: page.total,
+    limit: page.limit,
+  };
+}
+
+/** Deep-enough copy of one projection: new arrays and new plain objects at every level, no shared rows. */
+function cloneTraceTopologyProjection(projection: TraceTopologyProjection): TraceTopologyProjection {
+  return {
+    ...projection,
+    nodes: projection.nodes.map(node => ({
+      ...node,
+      attempts: node.attempts.map(attempt => ({ ...attempt, durations: { ...attempt.durations },
+        ...(attempt.timing ? { timing: { ...attempt.timing } } : {}),
+        ...(attempt.metrics ? { metrics: { ...attempt.metrics } } : {}) })),
+    })),
+    edges: projection.edges.map(edge => ({ ...edge })),
+    concurrencyGroups: projection.concurrencyGroups.map(group => ({ ...group, jobIds: [...group.jobIds] })),
+    timingSummary: { ...projection.timingSummary },
+    sessionProfiles: projection.sessionProfiles.map(profile => ({ ...profile })),
+    ...(projection.sessionTitles ? { sessionTitles: { ...projection.sessionTitles } } : {}),
+  };
+}
 
 /**
  * One request's cold-metadata allowance (PR-T10).
