@@ -18,6 +18,7 @@ import {
     ROUTER_HEAVY_THRESHOLD,
     UNASSIGNED_WORKSPACE,
     displayWidthEm,
+    branchTreeToneForIdentity,
     buildBranchTreeLayout,
     buildTraceDagLayout,
     clipText,
@@ -1187,11 +1188,24 @@ test('PR-T9: fork + same-turn round-trip + still-open mixed — maxLane equals t
     assert.equal(lastRow.passingLanes.some(pass => pass.branchKey === 'A'), true, 'A stays open to the bottom');
 });
 
-test('PR-T12: concurrent parallel branches with the same branchKind receive DISTINCT palette tones so fork & merge pair visually', () => {
+test('PR-T12: branchTreeToneForIdentity linear-probes past colliding active tones', () => {
+    // Both 'session-a' and 'worker-1' hash to the same base palette bucket (`p5`).
+    const baseA = branchTreeToneForIdentity('session-a');
+    const baseB = branchTreeToneForIdentity('worker-1');
+    assert.equal(baseA, baseB, 'fixture precondition: both identities collide on the same raw hash bucket');
+    // With `baseA` already held by an active concurrent branch, `worker-1` must probe to the next slot.
+    const probed = branchTreeToneForIdentity('worker-1', new Set([baseA]));
+    assert.notEqual(probed, baseA, 'linear probe must avoid colliding with an active concurrent tone');
+    assert.match(probed, /^p[0-7]$/);
+});
+
+test('PR-T12: concurrent parallel branches with colliding hashes and identical branchKind receive DISTINCT palette tones', () => {
+    // 'session-a' and 'worker-1' collide on the same raw FNV-1a bucket; without linear probing in
+    // `buildBranchTreeLayout`, both branches would share a tone and this assertion turns RED.
     const timeline = treeTimeline({
         1: { dispatched: [
-            { jobId: 'rev-1', childSessionId: 'session-r1', branchKind: 'review' },
-            { jobId: 'rev-2', childSessionId: 'session-r2', branchKind: 'review' },
+            { jobId: 'rev-1', childSessionId: 'session-a', branchKind: 'review' },
+            { jobId: 'rev-2', childSessionId: 'worker-1', branchKind: 'review' },
             { jobId: 'rev-3', childSessionId: 'session-r3', branchKind: 'review' },
         ] },
         2: {},
@@ -1200,7 +1214,7 @@ test('PR-T12: concurrent parallel branches with the same branchKind receive DIST
     const layout = buildBranchTreeLayout(timeline);
     const t1 = layout.rows.find(row => row.kind === 'turn' && row.turns[0]!.turn === 1)!;
     const tones = t1.forks.map(fork => fork.tone);
-    assert.equal(new Set(tones).size, 3, `three concurrent branches must get 3 distinct palette tones, got: ${tones.join(',')}`);
+    assert.equal(new Set(tones).size, 3, `three concurrent branches (including a hash collision) must get 3 distinct palette tones, got: ${tones.join(',')}`);
     for (const tone of tones) assert.match(tone, /^p[0-7]$/, 'branch tones come from the 8-color palette, not branchKind');
 });
 
