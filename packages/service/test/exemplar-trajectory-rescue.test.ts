@@ -164,6 +164,47 @@ test('config and capture schemas stay strict and backward compatible', () => {
     enum: ['captured', 'unavailable'],
   });
   assert.equal((returns.required ?? []).includes('trajectoryBrief'), false, 'old packs have no trajectoryBrief');
+
+  // PR-D1: two opt-in additions, both defaulting to the pre-PR-D1 behaviour.
+  assert.equal(defaults.inProcessTrajectory, undefined, 'in-process reading is opt-in, so the CLI contract is unchanged');
+  assert.equal(exemplarConfigSchema.safeParse({ inProcessTrajectory: true }).success, true);
+  assert.equal(exemplarConfigSchema.safeParse({ inProcessTrajectory: 'yes' }).success, false);
+  assert.deepEqual(captureParams.properties?.trajectoryView, { type: 'string', enum: ['brief', 'full'] });
+  assert.equal((captureParams.required ?? []).includes('trajectoryView'), false);
+  assert.ok(returns.properties?.gateEvidence, 'exemplarRecord returns schema must describe gateEvidence');
+  assert.deepEqual(returns.properties?.gateEvidence?.properties?.status, {
+    type: 'string',
+    enum: ['captured', 'unavailable'],
+  });
+  assert.equal((returns.required ?? []).includes('gateEvidence'), false, 'PR-D1 packs are optional too');
+});
+
+test('PR-D1: trajectoryView is forwarded to the reader CLI and the frozen summary reports it', async t => {
+  const root = await mkdtemp(join(tmpdir(), '1acp-exemplar-trajectory-full-'));
+  t.after(() => cleanupDir(root));
+  const dshHome = await makeDshHome(root);
+  const argvFile = join(root, 'reader-argv-full.json');
+  const readerExecutable = await writeStubReader(root, {
+    name: 'reader-full',
+    payload: briefPayload({ view: 'full', charBudget: 120_000 }),
+    argvFile,
+  });
+  const store = new ExemplarStore({
+    stateDirectory: join(root, 'state'),
+    config: { dshHome, readerExecutable },
+    now: () => new Date('2026-12-01T02:00:00.000Z'),
+  });
+  const captured = await store.capture({
+    source: { kind: 'dsh_session', sessionId },
+    annotation: { whyWorthDistilling: '需要更完整的轨迹' },
+    trajectoryView: 'full',
+  }, () => { throw new Error('unused'); });
+  assert.deepEqual(JSON.parse(await readFile(argvFile, 'utf8')), [
+    'trajectory', sessionId, '--view', 'full', '--max-chars', '24000', '--no-index', '--json',
+  ]);
+  assert.equal(captured.trajectoryBrief?.status, 'captured');
+  assert.equal(captured.trajectoryBrief?.view, 'full');
+  assert.equal(captured.trajectoryBrief?.redacted, true);
 });
 
 test('dsh_session capture freezes a redacted brief trajectory and exposes only a compact summary', async t => {
@@ -554,4 +595,53 @@ test('role-distiller package projects cleanly and keeps the five hard checks', a
   const qaText = await readFile(join(roleDir, 'QA.md'), 'utf8');
   assert.ok(qaText.includes('trajectory-brief.md'), 'QA.md must gate on the frozen brief');
   assert.ok(qaText.includes('improvement-backlog.md'), 'QA.md must gate on the improvement backlog');
+
+  // PR-D2: the same package now consumes the second evidence source, the 1ACP gate evidence.
+  // Both the projected skill and the role prose must name the files, the degraded marker and the
+  // backflow keys, so a half-migrated package (trajectory only) cannot pass.
+  for (const needle of ['gate-evidence.json', 'artifacts/gate-evidence.md', 'DEGRADED: gate-evidence unavailable', 'distillSignals']) {
+    assert.ok(skillText.includes(needle), `SKILL.md must mention ${needle} after PR-D2`);
+    assert.ok(roleText.includes(needle), `ROLE.md must mention ${needle} after PR-D2`);
+    assert.ok(qaText.includes(needle), `QA.md must mention ${needle} after PR-D2`);
+  }
+  for (const needle of ['sourceRef', 'solution-card', 'docs/solutions']) {
+    assert.ok(skillText.includes(needle), `SKILL.md must name the backflow key ${needle}`);
+    assert.ok(roleText.includes(needle), `ROLE.md must name the backflow key ${needle}`);
+    assert.ok(qaText.includes(needle), `QA.md must name the backflow key ${needle}`);
+  }
+  assert.ok(roleText.includes('DEGRADED: trajectory-brief unavailable'), 'the trajectory degradation rule must survive');
+  assert.ok(checklist.artifacts.includes('solution_cards_draft'), 'the optional fifth artifact must be declared');
+
+  // The nine pre-existing hard checks all survive byte-for-byte as blocking, locked self checks.
+  const survivorIds = [
+    'exemplar_readonly', 'env_parameterized', 'skill_frontmatter_valid', 'business_card_compact',
+    'golden_baseline_ready', 'trajectory_brief_consumed', 'improvement_backlog_ready',
+    'profile_schema_strict', 'business_card_exemplar_digest',
+  ];
+  assert.equal(checklist.items.length, 11, 'PR-D2 adds exactly two checks to the existing nine');
+  for (const id of survivorIds) {
+    const item = checklist.items.find(entry => entry.id === id);
+    assert.ok(item, `pre-existing hard check ${id} must survive PR-D2`);
+    assert.equal(item.severity, 'must', `${id} stays a must`);
+    assert.equal(item.locked, true, `${id} stays locked`);
+    assert.equal(item.selfCheck, true, `${id} stays self-checked`);
+  }
+  // The two new dual-source checks block in both modes and carry provenance for the audit.
+  for (const id of ['gate_evidence_consumed', 'distill_backflow_grounded']) {
+    const item = checklist.items.find(entry => entry.id === id);
+    assert.ok(item, `PR-D2 check ${id} must exist`);
+    assert.equal(item.kind, 'self_and_qa', `${id} must be reviewed by both the role and QA`);
+    assert.equal(item.severity, 'must', `${id} must block`);
+    assert.equal(item.locked, true, `${id} must be locked`);
+    assert.equal(item.selfCheck, true, `${id} must be self-checked`);
+    assert.ok((item.source ?? '').includes('PR-D2'), `${id} needs PR-D2 provenance`);
+  }
+  const gateCheck = checklist.items.find(entry => entry.id === 'gate_evidence_consumed')!;
+  assert.ok(gateCheck.rule.includes('DEGRADED: gate-evidence unavailable'), 'the gate check must name the degraded marker');
+  assert.ok(gateCheck.rule.includes('reviewChains') && gateCheck.rule.includes('escalations') && gateCheck.rule.includes('orphans'),
+    'the gate check must enumerate the review chains, escalations and orphans it reads');
+  const backflowCheck = checklist.items.find(entry => entry.id === 'distill_backflow_grounded')!;
+  for (const key of ['kind', 'layer', 'sourceRef', 'docs/solutions/README.md', 'golden-baseline.md']) {
+    assert.ok(backflowCheck.rule.includes(key), `the backflow check must demand ${key}`);
+  }
 });
