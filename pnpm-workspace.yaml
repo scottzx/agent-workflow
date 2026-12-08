@@ -14,7 +14,7 @@ minimumReleaseAgeExclude:
   - "@openclaw/fs-safe-linux-x64-gnu@0.18.1"
   - "@openclaw/fs-safe-linux-x64-musl@0.18.1"
   - "@openclaw/fs-safe-win32-x64-msvc@0.18.1"
-  - '@1agents/session-reader@0.12.11'
+  - '@1agents/session-reader@0.12.11 || 0.12.13'
 
 allowBuilds:
   # Published runtime is prebuilt; skip automatic installation of user-level skills.
