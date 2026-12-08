@@ -78,6 +78,7 @@ function printUnifiedHelp(binName: string) {
   mcp [--url <url>] [--agent <name>]      Start lightweight A2A approval & task-ticket MCP server (stdio)
   trail --job <id>                        One task's record: who asked, what ran, who approved, what came out, who read it
   dsh archive --days <n> [--dry-run]     Archive DSH sessions that have been silent for n days (manual; no timer)
+  skill status|install|uninstall          Sync the bundled acp-service skill to every agent's global skills dir
   serve [options]                         Start DreamMate Network ACP runtime daemon (HTTP + WS)`;
 
   help = help.replace(/^Commands:/m, serverCommands);
@@ -217,6 +218,14 @@ async function main() {
   if (rawArgs[0] === 'profile') {
     const { runProfileCli } = await import('./profile.js');
     await runProfileCli(rawArgs.slice(1));
+    return;
+  }
+  // `acp-service skill ...` is the multi-agent global sync subcommand. The legacy flag form
+  // (`acp-service --skill ...`, handled below by `skillflag`) keeps its exact behavior: this branch
+  // only matches the subcommand position, never the flag.
+  if (rawArgs[0] === 'skill') {
+    const { runSkillCli } = await import('./skill.js');
+    await runSkillCli(rawArgs.slice(1));
     return;
   }
   if (rawArgs.includes('--skill')) {

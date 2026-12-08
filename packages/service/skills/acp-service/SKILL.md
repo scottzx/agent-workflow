@@ -1,7 +1,7 @@
 ---
 name: acp-service
 version: 1.1.1
-description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通过 A2A 调用固定角色、派发临时任务、查询父子任务和执行轮次、记录业务验收及处理通知，并回投 Codex/DSH 原会话。也用于把已记录产物交给另一个角色（handoff_propose、handoff_decide、handoff_offer）、登记共享产物空间、项目/角色候选探查、目标登记和网络技能更新。用户说交接、下一跳、交给另一个角色、共享产物或 caseId 时使用。不用于无关的系统巡检或模型配置；执行中的 ACP 会话没有 handoff 工具。
+description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通过 A2A 调用固定角色、派发临时任务、查询父子任务和执行轮次、记录业务验收及处理通知，并回投 Codex/DSH 原会话。也用于查看 A2A 工作台（会话分支、任务链、门禁覆盖、待审批、H5 移动端）与 `origin/main` 现已提供的 5 条只读工作台路由（`/traces`、`/traces/:traceId`、`/sessions`、`/sessions/:id/timeline`、`/sessions/:id/handoff`），按 routing.json 标准路由派单（routingRoleId/routingSlot）和异模型只读 CR 审查（sandboxMode read-only、peerJobId），在中途接力时取只读交接单（a2a_session_handoff），并在事后用 exemplar_capture 收藏样板做双源蒸馏（`/distill-evidence` 证据视图是需随 PR-D1 底座合入后才生效的后续路由，本版不提供）。还用于把已记录产物交给另一个角色（handoff_propose、handoff_decide、handoff_offer）、登记共享产物空间、项目/角色候选探查、目标登记、网络技能更新和一键把内置技能同步到各智能体全局目录（skill install/status/uninstall）。用户说交接、下一跳、交给另一个角色、共享产物、接力、复盘、蒸馏或 caseId 时使用。不用于无关的系统巡检或模型配置；执行中的 ACP 会话没有 handoff 工具。
 ---
 
 # ACP Service
@@ -26,6 +26,9 @@ description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通�
 | 把消息或 A2A 完成通知送回已存在的 Codex/DSH 主会话 | 配置 gateway `sessionHosts`，使用 `session_bind`、`session_send` 和投递查询工具 | [原会话排队投递](references/a2a.md#原会话排队投递本次新增) |
 | 发起 A2A 子任务、绑定会话、审批过程请求（工具权限/计划/提问）或处理任务单提议 | 轻量 MCP `acp-service mcp`（DreamMate `mcp-a2a-approval`，全链路 MCP 直调，跳过 search/inspect） | [派单、审批与任务单 MCP](references/approval-mcp.md) |
 | 为其他 A2A 客户端开放 DSH 能力 | DSH `a2a` 配置、Agent Card、标准 JSON-RPC/SSE | [A2A 调度与收件箱](references/a2a.md) |
+| 查看 A2A 工作台（会话分支 / 任务链 / 门禁覆盖 / 待审批 / H5 移动端）与遥测复盘 | `/workbench/ui/` 页面与其只读 `GET /workbench/telemetry/*` 接口 | [工作台与标准派单](references/workbench-and-dispatch.md) |
+| 按 routing.json 标准派单（`input.routingRoleId` + `routingSlot`），或派异模型只读 CR（`sandboxMode: "read-only"` + `peerJobId`） | `execution_submit` / `a2a_task_dispatch` 的严格参数 | [工作台与标准派单](references/workbench-and-dispatch.md) |
+| 中途接力被配额或中断打断的会话，或事后收藏样板做双源蒸馏 | `a2a_session_handoff`、`GET /workbench/telemetry/sessions/<sessionId>/handoff`、`exemplar_capture`（`GET …/distill-evidence` 是需随 PR-D1 底座合入后才生效的后续路由） | [工作台与标准派单](references/workbench-and-dispatch.md) |
 
 先检查现有服务和安装版本；服务已经可用时直接复用。需要哪种入口就读对应引用文件。不要为了派发一次远端任务重新安装或重启正常运行的服务。
 
@@ -51,7 +54,7 @@ DSH 多会话场景把工具面拆成两层，避免每个主会话都依赖静�
 
 ## 安装与技能发现
 
-需要 Node.js `>=22.13.0`。安装指定版本或用户提供的构建包；A2A 命令以实际安装版本的帮助输出为准，源码功能不代表 npm 上的旧版本已包含它。
+需要 Node.js `>=22.15.0`。安装指定版本或用户提供的构建包；A2A 命令以实际安装版本的帮助输出为准，源码功能不代表 npm 上的旧版本已包含它。
 
 ```sh
 npm install -g @1agents/acp-service
@@ -71,6 +74,25 @@ acp-service --skill install acp-service --agent codex --scope repo
 ```
 
 `--skill` 同时保留内嵌 runtime 的 `acpx` 技能。`acp-service` **不带参数会启动 ACP 常驻服务**；查看帮助要显式传 `--help`。
+
+### 一键同步到多智能体全局目录（`skill` 子命令）
+
+`--skill` 是单项目安装；要把**同一个**内置技能一次性铺到本机各智能体的全局技能目录，用子命令 `skill`（与 `--skill` 互不影响）：
+
+```sh
+acp-service skill status                     # 只读：每个目标当前是 链接 / 拷贝(current|stale) / 未安装 / 不归本安装器管理
+acp-service skill install                    # 默认软链：npm 升级后各智能体自动跟随
+acp-service skill install --mode copy        # 复制快照并写 .acp-service-skill.json 标记（有加载器不跟随软链时用）
+acp-service skill uninstall                  # 只删本安装器创建的条目
+```
+
+- 目标：`agents`(`~/.agents/skills`)、`claude`、`codex`、`dsh`、`gemini`、`antigravity`(`~/.gemini/antigravity/skills`)、`grok`、`magpie`(`~/.config/magpie/library/skills`)，并自动发现 `~/.1agents/acp-profiles/<name>/.agents/skills`。
+- 常用参数：`--agent <a,b>` 只处理指定智能体（显式指定会为其创建目录）；`--force` 才允许替换/删除不归本安装器管理的同名条目；`--dry-run` 只报告不落盘；`--home <dir>`、`--no-profiles` 用于隔离环境；`--json` 供脚本读取。`--mode` 只属于 `install`，`uninstall` 与 `status` 都拒绝它。
+- 退出码：全部成功（含 `unchanged`/`skipped`/`absent`）为 `0`；参数错误，或 `install`/`uninstall` 有目标被拒（`blocked`）且未加 `--dry-run` 时为 `1`。被拒时报告仍完整输出，脚本据此判断「没装成」，不会把全部 `blocked` 误判为成功。
+- 与同包内嵌 `dsh-a2a` 安装器兼容：`@1agents/dsh-a2a` 会写 `.installed-by-dsh-a2a.json` 安装同一份技能。带该标记的目录被识别为**同包自有拷贝**（`status` 显示 `拷贝（current|stale…；由同包 dsh-a2a 写入）`），不是 `foreign`，因此免 `--force` 即可升级、接管或卸载；两个标记文件都不参与 `skillTreeDigest`，内容一致的拷贝直接判为 `current`。
+- 安全边界：未指定 `--agent` 时只处理本机已安装的智能体（其余 `skipped`）；同名目录或指向别处的软链默认 `blocked`，原内容零改动；安装前先校验 `SKILL.md` frontmatter，非法即失败；替换已存在条目走「同目录临时准备 → 旧条目改名备份 → `rename` 切换（失败回滚）→ 清理备份」，绝不先 `rm` 后 `rename`。
+
+全部判定与参数以 `acp-service skill --help` 为准。
 
 ## 异步调用纪律
 
