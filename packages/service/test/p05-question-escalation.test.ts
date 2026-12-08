@@ -1,35 +1,42 @@
 /**
  * P0.5 §5.4 regression: `ask_user_question` is a first-class citizen.
  *
- * 1. HARD BACKSTOP — a `kind: "question"` request is decided by a PERSON only. The pure function refuses an
- *    explicit coach, and the `execution_process_answer` RPC/MCP entry refuses every non-person channel
- *    (HTTP 403 `forbidden`), while the workbench page / authenticated page relay answers normally and a
- *    replay stays idempotent. A non-escalation `permission` request still lets the coach decide.
- * 2. MULTI-HOP BUBBLE-UP — a 3-level chain (root → mid → leaf) wakes every DIFFERENT bound ancestor origin
- *    session with one `steer` notice that names `sourceJobId` and the delegation chain, de-duplicates a
- *    shared origin, and terminates on a `parentJobRef` cycle instead of looping.
- * 3. TOP-DOWN AGGREGATION — `execution_get` and `execution_process_requests` on the TOP-LEVEL parent see the
- *    leaf's pending question, keep its original `requestId`, and name `sourceJobId`; the count returns to 0
- *    once a person answers.
- * 4. REVERSE CLEAR — `process_request_resolved` reaches the subscribers (owner and ancestors) exactly once,
- *    with `requestId` / `sourceJobId` / `outcome`, and an idempotent replay broadcasts nothing new.
+ * 1. HARD BACKSTOP — a `kind: "question"` request is decided by a PERSON only. The pure function refuses
+ *    an explicit coach (accept AND cancel) and an accepted answer with no positive `person` claim; the
+ *    `execution_process_answer` RPC/MCP entry refuses every non-person channel, while the workbench page
+ *    / authenticated page relay answers normally and a replay stays idempotent. A non-escalation
+ *    `permission` request still lets the coach decide.
+ * 2. MULTI-HOP BUBBLE-UP — a REAL 3-level cross-session chain built only through `execution_submit` and
+ *    the backend's own `sessionId` (root → pm → leaf, where each parent runs in the child's origin
+ *    session) wakes every DIFFERENT bound ancestor origin with exactly one `steer` notice naming
+ *    `sourceJobId`, the delegation chain and the ancestor's OWN `a2a_task_id`; an unrelated tenant sees
+ *    nothing.
+ * 3. TOP-DOWN AGGREGATION — `execution_get` and `execution_process_requests` on the TOP-LEVEL parent see
+ *    the leaf's pending question, keep its original `requestId`, name `sourceJobId`, and agree on
+ *    `canAnswer: true`; the count returns to 0 once a person answers and every ancestor reminder is acked.
+ * 4. REVERSE CLEAR — `process_request_resolved` reaches the subscribers (owner and ancestors) exactly
+ *    once, with `requestId` / `sourceJobId` / `outcome`, and an idempotent replay broadcasts nothing new.
  * 5. GATE EVIDENCE — `questionCount`, `answeredQuestionCount`, `totalQuestionWaitMs` and the redacted,
  *    bounded `questions[]` plus its Markdown section.
  * 6. /manifest stays under the 251,808-byte red line (≥10 KiB headroom under 256 KiB).
  */
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { buildGatewayServiceManifest, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { createA2AServer } from '../src/a2a/server.js';
+import type { A2ABackend, A2APrepareInput, A2APreflightInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 import { GATE_EVIDENCE_MAX_QUESTIONS, buildGateEvidencePacket, formatGateEvidenceMarkdown } from '../src/execution/gate-evidence.js';
 import { QUESTION_REQUIRES_PERSON, ProcessRequestError, answerProcessRequest, createProcessRequest, type ProcessRequest } from '../src/execution/process-request.js';
+import { testCapacity } from './capacity-fixture.js';
 
 const token = 'p05-question-workbench-page-token-0001';
 const relaySecret = 'p05-question-workbench-relay-secret-0001';
+const hostToken = 'p05-a2a-host-token';
 const MANIFEST_RED_LINE_BYTES = 251_808;
 const at = new Date('2026-12-08T02:00:00.000Z');
 
@@ -55,6 +62,42 @@ async function sessionHost(t: TestContext) {
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, received };
 }
 
+/**
+ * A real execution host. `prepare` returns the NEXT session id in the fixture's list, which is what makes
+ * the ledger see a genuine cross-session delegation hop: the gateway records the returned session on the
+ * attempt, and the next `execution_submit` from that session derives its parent from it.
+ */
+class SessionBackend implements A2ABackend {
+  private index = 0;
+  readonly runs: { target: A2ATarget; run: (result: A2ARunResult) => void; signal: AbortSignal }[] = [];
+  constructor(private readonly sessions: string[]) {}
+  async preflight(input: A2APreflightInput) {
+    return { ok: true, cwd: input.cwd, checkedAt: new Date().toISOString(), checks: [{ id: 'p05-fixture-host', ok: true }] };
+  }
+  async prepare(_input: A2APrepareInput): Promise<A2ATarget> {
+    const sessionId = this.sessions[this.index++];
+    if (!sessionId) throw new Error('p05 fixture backend has no session left');
+    return { sessionId, cwd: '/project', agentPreset: 'standard' };
+  }
+  async run(target: A2ATarget, _prompt: string, options: { signal: AbortSignal }): Promise<A2ARunResult> {
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(options.signal.reason);
+      options.signal.addEventListener('abort', abort, { once: true });
+      this.runs.push({ target, signal: options.signal, run: result => { options.signal.removeEventListener('abort', abort); resolve(result); } });
+      if (options.signal.aborted) abort();
+    });
+  }
+}
+
+async function listen(server: Server): Promise<string> {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  return `http://127.0.0.1:${address.port}`;
+}
+async function stop(server: Server): Promise<void> {
+  const done = new Promise<void>(resolve => server.close(() => resolve())); server.closeAllConnections(); await done;
+}
+
 async function until(predicate: () => boolean, label: string, attempts = 60): Promise<void> {
   for (let i = 0; i < attempts; i++) {
     if (predicate()) return;
@@ -66,27 +109,36 @@ async function until(predicate: () => boolean, label: string, attempts = 60): Pr
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'p05-question-'));
   const sessions = await sessionHost(t);
+  const backend = new SessionBackend(['pm-origin', 'leaf-origin', 'leaf-exec']);
+  let remote: Awaited<ReturnType<typeof createA2AServer>>;
+  const remoteServer = createServer((req, res) => {
+    if (req.url === '/.well-known/agent-card.json') remote.cardHandler(req, res);
+    else void remote.handler(req, res);
+  });
+  const remoteUrl = await listen(remoteServer);
+  remote = await createA2AServer({ backend, capacity: testCapacity(join(root, 'remote')), publicUrl: remoteUrl,
+    stateDirectory: join(root, 'remote-state'), token: hostToken });
   const config: A2AGatewayConfig = {
-    stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000,
+    stateDirectory: join(root, 'state'), port: 0, remotes: { local: { url: remoteUrl, token: hostToken } }, pollIntervalMs: 60_000,
     workbench: { token, reviewerId: 'local-owner', reviewerName: '本机用户', allowedOrigins: ['root-origin', 'pm-origin', 'leaf-origin'], pageRelaySecret: relaySecret },
     sessionHosts: { localDsh: { kind: 'dsh', url: sessions.url } },
   };
   let host = await serveA2AGateway(config, { report: false });
   await new Promise<void>(resolve => setImmediate(resolve));
   (host.gateway as any).advanceDelivery = async () => {};
-  t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await host.close(); await remote.close(); await stop(remoteServer); await rm(root, { recursive: true, force: true }); });
   const request = (path: string, init: RequestInit = {}, auth: string | null = token) => fetch(`http://127.0.0.1:${host.port}` + path, {
     ...init, headers: { ...(auth ? { Authorization: `Bearer ${auth}` } : {}), ...(init.headers ?? {}) },
   });
   return {
-    root, config, sessions, request,
+    root, config, sessions, request, backend,
     get gateway() { return host.gateway; },
     get port() { return host.port; },
     restart: async () => { await host.close(); host = await serveA2AGateway(config, { report: false }); (host.gateway as any).advanceDelivery = async () => {}; },
   };
 }
 
-/** A running task whose current attempt may open process requests. */
+/** A running task whose current attempt may open process requests (hard-stop test only; no parent chain). */
 function seedJob(gateway: any, originSessionId: string, title: string) {
   const prepared = gateway.ledger.prepare({ originSessionId, title, targetSnapshot: { targetId: 'legacy:host' }, input: {} });
   gateway.ledger.markDispatching(prepared.attempt.attemptId);
@@ -94,47 +146,64 @@ function seedJob(gateway: any, originSessionId: string, title: string) {
   return { jobId: prepared.job.jobId as string, attemptId: prepared.attempt.attemptId as string };
 }
 
-/** Stitch a real 3-level delegation chain onto the ledger (root → mid → leaf), cycle-safe by construction. */
-function linkParent(gateway: any, childJobId: string, parentJobId: string, parentAttemptId: string) {
-  const state = gateway.ledger.readonlyState();
-  state.jobs[childJobId].parentJobRef = { sourceId: state.sourceId, jobId: parentJobId };
-  state.jobs[childJobId].parentAttemptId = parentAttemptId;
-}
-
-const question = (requestId: string, jobId: string, attemptId: string, text = '深层子单要部署到哪个环境？') => ({
-  requestId, jobId, attemptId, sessionId: 'dsh-leaf', kind: 'question' as const,
-  questions: [{ id: '0', question: text, options: [{ label: 'local' }, { label: 'network' }] }],
-});
-
-/** root (SuperAgent) → mid (子目录 PM) → leaf (底层执行子单), each with its own bound session. */
+/**
+ * The REAL delegation chain, built entirely through `execution_submit`:
+ *   root-origin → rootJob (its executor session = pm-origin)
+ *   pm-origin   → pmJob   (its executor session = leaf-origin)
+ *   leaf-origin → leafJob (its executor session = leaf-exec)
+ * The structural parent of each job is derived from the session its parent really ran as — exactly what
+ * production does — so no test mutation of `parentJobRef` is involved.
+ */
 async function delegationChain(f: Awaited<ReturnType<typeof fixture>>) {
   const gateway = f.gateway as any;
-  const root = seedJob(gateway, 'root-origin', '顶层委派');
-  const mid = seedJob(gateway, 'pm-origin', '子目录 PM');
-  const leaf = seedJob(gateway, 'leaf-origin', '底层执行子单');
-  linkParent(gateway, mid.jobId, root.jobId, root.attemptId);
-  linkParent(gateway, leaf.jobId, mid.jobId, mid.attemptId);
+  const submit = async (originSessionId: string, title: string) => {
+    const view = await gateway.invoke('execution_submit', { originSessionId, targetId: 'legacy:local', title,
+      input: { cwd: '/project', prompt: title, agentPreset: 'standard' } }) as any;
+    assert.ok(view.jobId && view.attemptId, `execution_submit for ${originSessionId} returned a job/attempt`);
+    return view;
+  };
+  const root = await submit('root-origin', '顶层委派');
+  const mid = await submit('pm-origin', '子目录 PM');
+  const leaf = await submit('leaf-origin', '底层执行子单');
+  // The session each host REALLY dispatched to is what makes the chain structural.
+  assert.equal(root.sessionId, 'pm-origin', 'the root task runs in the PM origin session');
+  assert.equal(mid.sessionId, 'leaf-origin', 'the PM task runs in the leaf origin session');
   for (const [origin, session] of [['root-origin', 'dsh-root'], ['pm-origin', 'dsh-pm'], ['leaf-origin', 'dsh-leaf']] as const) {
     await gateway.invoke('session_bind', { originSessionId: origin, host: 'localDsh', sessionId: session });
   }
   return { root, mid, leaf };
 }
 
-test('a question is decided by a person only: the coach and every RPC channel are refused, the page relay answers once', async t => {
+const question = (requestId: string, jobId: string, attemptId: string, sessionId: string, text = '深层子单要部署到哪个环境？') => ({
+  requestId, jobId, attemptId, sessionId, kind: 'question' as const,
+  questions: [{ id: '0', question: text, options: [{ label: 'local' }, { label: 'network' }] }],
+});
+
+test('a question is decided by a person only: coach, anonymous and every RPC channel are refused, the page relay answers once', async t => {
   const f = await fixture(t);
   const gateway = f.gateway as any;
   const { jobId, attemptId } = seedJob(gateway, 'root-origin', '提问硬兜底');
   const path = `/workbench/tasks/${jobId}/process-requests`;
-  const body = question('prc-q-hard', jobId, attemptId);
-
-  // ---- pure function: an explicit coach is refused, the page-side caller (no decidedBy) is not.
-  const stored = createProcessRequest({ ...body, sessionId: 'dsh-leaf' }, at);
+  const body = question('prc-q-hard', jobId, attemptId, 'dsh-root');
+  const text = '深层子单要部署到哪个环境？';
+  const person = { kind: 'person' as const };
   const coach = { kind: 'coach' as const, agent: 'claude-code', sessionId: 'coach-session' };
-  assert.throws(() => answerProcessRequest(stored, { clientRequestId: 'cli-1', outcome: 'accepted', answers: { '深层子单要部署到哪个环境？': 'local' }, decidedBy: coach }, at),
+
+  // ---- pure function: coach (accept or cancel) and a missing person claim are refused; a person answers.
+  const stored = createProcessRequest(body, at);
+  assert.throws(() => answerProcessRequest(stored, { clientRequestId: 'cli-1', outcome: 'accepted', answers: { [text]: 'local' }, decidedBy: coach }, at),
     (error: ProcessRequestError) => error.code === 'forbidden' && error.message === QUESTION_REQUIRES_PERSON,
     'a coach may never answer a question, even through the pure function');
-  assert.equal(answerProcessRequest(stored, { clientRequestId: 'page-1', outcome: 'accepted', answers: { '深层子单要部署到哪个环境？': 'local' } }, at).request.status,
-    'answered', 'the page-side caller that omits decidedBy still answers');
+  assert.throws(() => answerProcessRequest(stored, { clientRequestId: 'cli-2', outcome: 'cancelled', decidedBy: coach }, at),
+    (error: ProcessRequestError) => error.code === 'forbidden' && error.message === QUESTION_REQUIRES_PERSON,
+    'a coach may never cancel a question either');
+  assert.throws(() => answerProcessRequest(stored, { clientRequestId: 'cli-3', outcome: 'accepted', answers: { [text]: 'local' } }, at),
+    (error: ProcessRequestError) => error.code === 'forbidden' && error.message === QUESTION_REQUIRES_PERSON,
+    'an anonymous caller that omits decidedBy cannot accept a question');
+  assert.equal(answerProcessRequest(stored, { clientRequestId: 'cli-4', outcome: 'accepted', answers: { [text]: 'local' }, decidedBy: person }, at).request.status,
+    'answered', 'a positive person claim answers through the pure function');
+  assert.equal(answerProcessRequest(stored, { clientRequestId: 'dsh-cancel:prc-q-hard', outcome: 'cancelled' }, at).request.status,
+    'cancelled', 'the DSH cancel cleanup still closes a request without deciding it');
 
   // ---- the real page opens the request; only the page/relay may then answer it.
   assert.equal((await f.request(path, post(body))).status, 200);
@@ -142,26 +211,36 @@ test('a question is decided by a person only: the coach and every RPC channel ar
     { originSessionId: 'root-origin', jobId, requestId: 'prc-q-hard', ...extra });
 
   // An RPC/MCP caller cannot claim to be a person …
-  await assert.rejects(rpcAnswer({ clientRequestId: 'rpc-person', outcome: 'accepted', answers: { '深层子单要部署到哪个环境？': 'local' }, decidedBy: { kind: 'person' } }),
+  await assert.rejects(rpcAnswer({ clientRequestId: 'rpc-person', outcome: 'accepted', answers: { [text]: 'local' }, decidedBy: person }),
     /cannot claim decidedBy\.kind="person"/);
   // … and a coach (or an anonymous agent) may not answer a question at all.
-  await assert.rejects(rpcAnswer({ clientRequestId: 'rpc-coach', outcome: 'accepted', answers: { '深层子单要部署到哪个环境？': 'local' }, decidedBy: coach }),
+  await assert.rejects(rpcAnswer({ clientRequestId: 'rpc-coach', outcome: 'accepted', answers: { [text]: 'local' }, decidedBy: coach }),
     (error: ProcessRequestError) => error.code === 'forbidden' && error.message === QUESTION_REQUIRES_PERSON);
-  await assert.rejects(rpcAnswer({ clientRequestId: 'rpc-anon', outcome: 'accepted', answers: { '深层子单要部署到哪个环境？': 'local' } }),
+  await assert.rejects(rpcAnswer({ clientRequestId: 'rpc-anon', outcome: 'accepted', answers: { [text]: 'local' } }),
     (error: ProcessRequestError) => error.code === 'forbidden' && error.message === QUESTION_REQUIRES_PERSON);
 
   // Over HTTP the same refusal is a 403 `forbidden`, level with the escalation gate.
   const overHttp = await f.request('/invoke', post({ method: 'execution_process_answer',
     params: { originSessionId: 'root-origin', jobId, requestId: 'prc-q-hard', clientRequestId: 'rpc-http', outcome: 'accepted',
-      answers: { '深层子单要部署到哪个环境？': 'local' }, decidedBy: coach } }));
+      answers: { [text]: 'local' }, decidedBy: coach } }));
   assert.equal(overHttp.status, 403);
   assert.equal((await overHttp.json() as any).error, 'forbidden');
+  // A plain workbench bearer (no page relay) is ALSO refused: omitted, coach and forged person alike.
+  for (const [clientRequestId, extra] of [
+    ['bearer-anon', {}],
+    ['bearer-coach', { decidedBy: coach }],
+    ['bearer-person', { decidedBy: person }],
+  ] as const) {
+    const bearer = await f.request(`${path}/prc-q-hard/answers`, post({ clientRequestId, outcome: 'accepted', answers: { [text]: 'local' }, ...extra }));
+    assert.equal(bearer.status, 403, `${clientRequestId} over a plain bearer must be forbidden`);
+    assert.equal((await bearer.json() as any).error, 'forbidden');
+  }
   // Nothing was recorded by any refused channel.
   assert.equal(gateway.state.processRequests.find((item: any) => item.requestId === 'prc-q-hard').answer, undefined,
     'a refused non-person answer leaves no decision on the record');
 
   // The page relay answers as a person, and the record says so.
-  const answer = { clientRequestId: 'page-1', outcome: 'accepted', answers: { '深层子单要部署到哪个环境？': 'local' }, decidedBy: { kind: 'person' } };
+  const answer = { clientRequestId: 'page-1', outcome: 'accepted', answers: { [text]: 'local' }, decidedBy: person };
   const answered = await f.request(`${path}/prc-q-hard/answers`, relayed(answer));
   assert.equal(answered.status, 200);
   const detail = await answered.json() as any;
@@ -173,7 +252,7 @@ test('a question is decided by a person only: the coach and every RPC channel ar
   assert.equal((await f.request(`${path}/prc-q-hard/answers`, relayed({ ...answer, clientRequestId: 'page-2' }))).status, 409);
 
   // ---- a non-escalation permission request still lets the coach decide.
-  const permission = { requestId: 'prc-p-coach', jobId, attemptId, sessionId: 'dsh-leaf', kind: 'permission' as const,
+  const permission = { requestId: 'prc-p-coach', jobId, attemptId, sessionId: 'dsh-root', kind: 'permission' as const,
     toolTitle: 'run_terminal_command', toolDetail: '{"command":"pnpm test"}' };
   assert.equal((await f.request(path, post(permission))).status, 200);
   const approved = await gateway.invoke('execution_process_answer', { originSessionId: 'root-origin', jobId, requestId: 'prc-p-coach',
@@ -182,16 +261,18 @@ test('a question is decided by a person only: the coach and every RPC channel ar
     'an ordinary tool permission still accepts the coach decision');
 });
 
-test('a leaf question bubbles up every different bound ancestor session exactly once', async t => {
+test('a real three-level cross-session chain bubbles up once per ancestor, aggregates to the top and clears on a human answer', async t => {
   const f = await fixture(t);
+  const gateway = f.gateway as any;
   const { root, mid, leaf } = await delegationChain(f);
-  const opened = await f.request(`/workbench/tasks/${leaf.jobId}/process-requests`, post(question('prc-q-hop', leaf.jobId, leaf.attemptId)));
-  assert.equal(opened.status, 200);
+  const text = '核心子单：交付目录用哪一个？';
+  assert.equal((await f.request(`/workbench/tasks/${leaf.jobId}/process-requests`,
+    post(question('prc-q-hop', leaf.jobId, leaf.attemptId, leaf.sessionId, text)))).status, 200);
 
   await until(() => f.sessions.received.length >= 3, 'three ancestor/intermediary wakeups');
   // Give a fourth (wrong) delivery a chance to appear before asserting the count.
   await new Promise(resolve => setTimeout(resolve, 120));
-  assert.equal(f.sessions.received.length, 3, 'one steer per bound origin: the leaf origin, then mid and root');
+  assert.equal(f.sessions.received.length, 3, 'one steer per bound origin: the leaf origin, then pm and root');
   assert.deepEqual(f.sessions.received.map(item => item.sessionId).sort(), ['dsh-leaf', 'dsh-pm', 'dsh-root']);
   assert.ok(f.sessions.received.every(item => item.mode === 'steer'), 'every bubble-up is a real-time steer');
 
@@ -199,57 +280,47 @@ test('a leaf question bubbles up every different bound ancestor session exactly 
   assert.match(bySession.get('dsh-pm')!.text, /来源子单：/);
   assert.match(bySession.get('dsh-pm')!.text, new RegExp(`"sourceJobId":"${leaf.jobId}"`), 'the ancestor copy names the task that really waits');
   assert.match(bySession.get('dsh-root')!.text, new RegExp(`委派链：${root.jobId}@root-origin → ${mid.jobId}@pm-origin → ${leaf.jobId}`),
-    'the whole delegation chain is stated, root first');
+    'the whole session-derived delegation chain is stated, root first');
   assert.match(bySession.get('dsh-root')!.text, /子任务等待问题答复/);
 
-  // The ancestor wakeup carries the ancestor's own correlation, so a receiving session can route on it.
-  const pmDelivery = await (f.gateway as any).invoke('session_delivery_get', { originSessionId: 'pm-origin', messageId: `process-request:prc-q-hop:ancestor:pm-origin` }) as any;
+  // The ancestor wakeup carries the ancestor's OWN correlation, so a receiving session can route on it.
+  const pmDelivery = await gateway.invoke('session_delivery_get', { originSessionId: 'pm-origin', messageId: `process-request:prc-q-hop:ancestor:pm-origin` }) as any;
   assert.equal(pmDelivery.mode, 'steer');
   assert.equal(pmDelivery.correlation.job_id, mid.jobId);
+  assert.equal(pmDelivery.correlation.a2a_task_id, mid.taskId, 'the PM copy is correlated to the PM task, not the leaf task');
   assert.equal(pmDelivery.correlation.pending_approval_id, 'prc-q-hop');
-  const rootDelivery = await (f.gateway as any).invoke('session_delivery_get', { originSessionId: 'root-origin', messageId: `process-request:prc-q-hop:ancestor:root-origin` }) as any;
+  const rootDelivery = await gateway.invoke('session_delivery_get', { originSessionId: 'root-origin', messageId: `process-request:prc-q-hop:ancestor:root-origin` }) as any;
   assert.equal(rootDelivery.correlation.job_id, root.jobId);
-
-  // ---- cycle guard: mid → root → mid must terminate, and the already-notified origins stay deduplicated.
-  const state = (f.gateway as any).ledger.readonlyState();
-  state.jobs[root.jobId].parentJobRef = { sourceId: state.sourceId, jobId: mid.jobId };
-  state.jobs[root.jobId].parentAttemptId = mid.attemptId;
-  f.sessions.received.length = 0;
-  const cycled = await f.request(`/workbench/tasks/${root.jobId}/process-requests`, post(question('prc-q-cycle', root.jobId, root.attemptId, '防环验证：继续吗？')));
-  assert.equal(cycled.status, 200, 'a parentJobRef cycle must not block opening a request');
-  await until(() => f.sessions.received.length >= 2, 'the cycle-safe ancestor walk');
-  await new Promise(resolve => setTimeout(resolve, 120));
-  const cycledSessions = f.sessions.received.map(item => item.sessionId);
-  assert.deepEqual(cycledSessions.sort(), ['dsh-pm', 'dsh-root'], 'the cycle stops instead of re-notifying');
-});
-
-test('the top-level parent aggregates a deep pending question and clears it once a person answers', async t => {
-  const f = await fixture(t);
-  const gateway = f.gateway as any;
-  const { root, leaf } = await delegationChain(f);
-  const text = '核心子单：交付目录用哪一个？';
-  assert.equal((await f.request(`/workbench/tasks/${leaf.jobId}/process-requests`, post(question('prc-q-agg', leaf.jobId, leaf.attemptId, text)))).status, 200);
+  assert.equal(rootDelivery.correlation.a2a_task_id, root.taskId, 'the root copy is correlated to the root task, not the leaf task');
+  assert.notEqual(rootDelivery.correlation.a2a_task_id, leaf.taskId, 'the leaf a2a_task_id is never mis-attached to an ancestor');
 
   // `execution_process_requests` on the TOP-LEVEL parent returns the leaf request with its own ids.
   const listed = await gateway.invoke('execution_process_requests', { originSessionId: 'root-origin', jobId: root.jobId }) as any;
-  const leafRow = listed.requests.find((item: any) => item.requestId === 'prc-q-agg');
+  const leafRow = listed.requests.find((item: any) => item.requestId === 'prc-q-hop');
   assert.ok(leafRow, 'the leaf question is visible from the top-level parent');
   assert.equal(leafRow.sourceJobId, leaf.jobId, 'the row names the task that opened it');
   assert.equal(leafRow.jobId, leaf.jobId, 'the original requestId/jobId pair is preserved for the answer route');
   assert.equal(leafRow.status, 'pending');
   assert.equal(leafRow.canAnswer, true, 'the row stays answerable, and `sourceJobId` says on whose route');
 
-  // `execution_get` on the same parent mirrors the deep pending state.
+  // `execution_get` on the same parent mirrors the deep pending state with the SAME canAnswer answer.
   const view = await gateway.invoke('execution_get', { originSessionId: 'root-origin', jobId: root.jobId, includeDelegationMirror: true }) as any;
   assert.equal(view.pendingProcessRequestCount, 1);
-  assert.equal(view.pendingApprovalId, 'prc-q-agg');
-  assert.equal(view.pendingProcessRequest.requestId, 'prc-q-agg');
+  assert.equal(view.pendingApprovalId, 'prc-q-hop');
+  assert.equal(view.pendingProcessRequest.requestId, 'prc-q-hop');
   assert.equal(view.pendingProcessRequest.kind, 'question');
   assert.equal(view.pendingProcessRequest.sourceJobId, leaf.jobId);
-  assert.equal(view.delegationMirror.pending_approval_id, 'prc-q-agg', 'the L0 mirror also reflects the deep pending question');
+  assert.equal(view.pendingProcessRequest.canAnswer, leafRow.canAnswer, 'both read faces agree on canAnswer');
+  assert.equal(view.delegationMirror.pending_approval_id, 'prc-q-hop', 'the L0 mirror also reflects the deep pending question');
+
+  // An unrelated tenant can see neither the root task nor the row above.
+  await assert.rejects(gateway.invoke('execution_get', { originSessionId: 'outsider-origin', jobId: root.jobId }), /not found/i);
+  await assert.rejects(gateway.invoke('execution_process_requests', { originSessionId: 'outsider-origin', jobId: root.jobId }), /not found/i);
+  assert.doesNotMatch(JSON.stringify(await gateway.invoke('execution_list', { originSessionId: 'outsider-origin' })), new RegExp(leaf.jobId),
+    'the outsider task list never names the chain');
 
   // A person answers on the LEAF's own route (exactly what sourceJobId points at).
-  const answers = await f.request(`/workbench/tasks/${leaf.jobId}/process-requests/prc-q-agg/answers`,
+  const answers = await f.request(`/workbench/tasks/${leaf.jobId}/process-requests/prc-q-hop/answers`,
     relayed({ clientRequestId: 'page-agg', outcome: 'accepted', answers: { [text]: 'network' } }));
   assert.equal(answers.status, 200);
 
@@ -258,10 +329,16 @@ test('the top-level parent aggregates a deep pending question and clears it once
   assert.equal(after.pendingApprovalId, undefined);
   assert.equal(after.delegationMirror.pending_approval_id ?? null, null, 'the mirror drops the cleared approval');
   const listedAfter = await gateway.invoke('execution_process_requests', { originSessionId: 'root-origin', jobId: root.jobId }) as any;
-  const resolvedRow = listedAfter.requests.find((item: any) => item.requestId === 'prc-q-agg');
+  const resolvedRow = listedAfter.requests.find((item: any) => item.requestId === 'prc-q-hop');
   assert.equal(resolvedRow.status, 'answered');
   assert.equal(resolvedRow.sourceJobId, leaf.jobId);
   assert.equal(resolvedRow.answer.decidedBy.kind, 'person');
+
+  // Both ancestor reminders are acknowledged, so no stale card survives in pm/root.
+  for (const origin of ['pm-origin', 'root-origin']) {
+    const delivered = await gateway.invoke('session_delivery_get', { originSessionId: origin, messageId: `process-request:prc-q-hop:ancestor:${origin}` }) as any;
+    assert.ok(delivered.processedAt, `${origin} ancestor reminder is acknowledged after the human answer`);
+  }
 });
 
 test('a resolved question broadcasts one process_request_resolved to owner and ancestor subscribers, and a replay broadcasts none', async t => {
@@ -273,12 +350,13 @@ test('a resolved question broadcasts one process_request_resolved to owner and a
     await gateway.invoke('notification_subscribe', { originSessionId, scope: 'job', jobId, target: watcher, role: 'observer',
       events: ['process_request'], mode: 'queue' });
   }
-  assert.equal((await f.request(`/workbench/tasks/${leaf.jobId}/process-requests`, post(question('prc-q-res', leaf.jobId, leaf.attemptId)))).status, 200);
+  const text = '深层子单要部署到哪个环境？';
+  assert.equal((await f.request(`/workbench/tasks/${leaf.jobId}/process-requests`,
+    post(question('prc-q-res', leaf.jobId, leaf.attemptId, leaf.sessionId, text)))).status, 200);
   await until(() => f.sessions.received.some(item => item.sessionId === 'dsh-watcher'), 'the process_request subscriber copy');
   await new Promise(resolve => setTimeout(resolve, 120));
   f.sessions.received.length = 0;
 
-  const text = '深层子单要部署到哪个环境？';
   assert.equal((await f.request(`/workbench/tasks/${leaf.jobId}/process-requests/prc-q-res/answers`,
     relayed({ clientRequestId: 'page-res', outcome: 'accepted', answers: { [text]: 'local' } }))).status, 200);
   await until(() => f.sessions.received.some(item => item.sessionId === 'dsh-watcher' && item.text.includes('过程请求已决')), 'the resolution broadcast');
@@ -290,12 +368,6 @@ test('a resolved question broadcasts one process_request_resolved to owner and a
   assert.match(resolutions[0]!.text, new RegExp(`来源子单：${leaf.jobId}`), 'and the task that opened it');
   assert.match(resolutions[0]!.text, /accepted/, 'and the outcome');
   assert.match(resolutions[0]!.text, /decidedBy=person/, 'and who decided');
-
-  // The ancestor wakeups were acknowledged: a stale "waiting" card cannot survive in mid/root.
-  for (const origin of ['pm-origin', 'root-origin']) {
-    const delivered = await gateway.invoke('session_delivery_get', { originSessionId: origin, messageId: `process-request:prc-q-res:ancestor:${origin}` }) as any;
-    assert.ok(delivered.processedAt, `${origin} ancestor reminder is acknowledged after the human answer`);
-  }
 
   // An idempotent replay records nothing and broadcasts nothing.
   const before = f.sessions.received.length;

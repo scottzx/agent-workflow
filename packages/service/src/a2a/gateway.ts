@@ -1828,36 +1828,93 @@ export class RemoteAgentGateway {
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   /**
-   * P0.5 — the ancestor chain of a job, nearest parent first. Cycle-safe and depth-capped: a corrupt or
-   * adversarial `parentJobRef` loop can never hang a request, and a missing parent ends the walk.
+   * P0.5 — every attempt that really ran AS some session, indexed once. This is the same fact
+   * `deriveSessionCausality` reads: the session a round was dispatched to (`backendRunRef.sessionId`,
+   * then the companion-session map). Building it once keeps an ancestor walk or a subtree BFS O(jobs +
+   * attempts) instead of O(jobs × attempts).
+   */
+  private sessionRunsBySession(state: LedgerState): Map<string, { jobId: string; attemptId: string; createdAt: string }[]> {
+    const runs = new Map<string, { jobId: string; attemptId: string; createdAt: string }[]>();
+    for (const attempt of Object.values(state.attempts)) {
+      const job = state.jobs[attempt.jobId];
+      if (!job) continue;
+      const session = attempt.backendRunRef?.sessionId ?? job.sessions?.[attempt.sessionRole ?? 'executor']?.sessionId
+        ?? job.sessions?.executor?.sessionId;
+      if (!session) continue;
+      const entry = { jobId: job.jobId, attemptId: attempt.attemptId,
+        createdAt: String(attempt.createdAt ?? job.createdAt ?? job.updatedAt ?? '') };
+      const bucket = runs.get(session);
+      if (bucket) bucket.push(entry); else runs.set(session, [entry]);
+    }
+    return runs;
+  }
+  /**
+   * P0.5 — the deterministic structural parent of one job, using exactly TWO edges:
+   *
+   *   1. a SAME-SOURCE `parentJobRef` (a ref naming another source is never followed, so a corrupt or
+   *      hostile ref cannot leak another tenant's job into this subtree);
+   *   2. the session-derived delegation hop: the most recent attempt that ran AS this job's
+   *      `originSessionId` and started no later than this job. This is how a real multi-tenant chain
+   *      looks — `parentJobRef` is deliberately restricted to one origin at prepare time, while a
+   *      parent dispatches its child FROM the session it owns, so the child's origin session is the
+   *      parent's executor session.
+   *
+   * A valid same-source `parentJobRef` wins; otherwise the session-derived parent is used.
+   */
+  private structuralParentOf(state: LedgerState, job: LedgerJob,
+    runs: Map<string, { jobId: string; attemptId: string; createdAt: string }[]>): LedgerJob | undefined {
+    const ref = job.parentJobRef;
+    if (ref && ref.sourceId === state.sourceId) {
+      const parent = state.jobs[ref.jobId];
+      if (parent && parent.jobId !== job.jobId) return parent;
+    }
+    const boundary = String(job.createdAt ?? '');
+    let best: { jobId: string; attemptId: string; createdAt: string } | undefined;
+    for (const run of runs.get(job.originSessionId) ?? []) {
+      if (run.jobId === job.jobId || run.createdAt > boundary) continue;
+      if (!best || run.createdAt > best.createdAt || (run.createdAt === best.createdAt && run.attemptId > best.attemptId)) best = run;
+    }
+    return best ? state.jobs[best.jobId] : undefined;
+  }
+  /**
+   * P0.5 — the ancestor chain of a job, nearest parent first. Follows both structural edges above.
+   * Cycle-safe (`seen`) and depth-capped (`PROCESS_REQUEST_MAX_DELEGATION_HOPS`): a corrupt or
+   * adversarial loop can never hang a request, and a missing parent ends the walk.
    */
   private ancestorJobsOf(jobId: string): LedgerJob[] {
-    let jobs: LedgerState['jobs'];
-    try { jobs = this.ledger.readonlyState().jobs; } catch { return []; }
+    let state: LedgerState;
+    try { state = this.ledger.readonlyState(); } catch { return []; }
+    const first = state.jobs[jobId];
+    if (!first) return [];
+    const runs = this.sessionRunsBySession(state);
     const chain: LedgerJob[] = [], seen = new Set<string>([jobId]);
-    let parent = jobs[jobId]?.parentJobRef?.jobId;
-    while (parent && chain.length < PROCESS_REQUEST_MAX_DELEGATION_HOPS && !seen.has(parent)) {
-      const job = jobs[parent];
-      if (!job) break;
-      seen.add(job.jobId);
-      chain.push(job);
-      parent = job.parentJobRef?.jobId;
+    let current: LedgerJob | undefined = first;
+    while (chain.length < PROCESS_REQUEST_MAX_DELEGATION_HOPS) {
+      const parent: LedgerJob | undefined = current ? this.structuralParentOf(state, current, runs) : undefined;
+      if (!parent || seen.has(parent.jobId)) break;
+      seen.add(parent.jobId);
+      chain.push(parent);
+      current = parent;
     }
     return chain;
   }
   /**
-   * P0.5 — every job hanging under `rootJobId` through `parentJobRef`, cycle-safe and depth-capped.
-   * One pass over the ledger builds the child index, so a deep chain costs O(jobs) once, not O(depth·jobs).
+   * P0.5 — every job hanging under `rootJobId` through EITHER structural edge: a same-source
+   * `parentJobRef`, or a session-derived hop whose deterministic parent resolves to the current job.
+   * One pass builds the child index, so a deep chain costs O(jobs + attempts) once, not O(depth·jobs).
+   * Cycle-safe and depth-capped.
    */
   private descendantJobsOf(rootJobId: string): LedgerJob[] {
-    let jobs: LedgerState['jobs'];
-    try { jobs = this.ledger.readonlyState().jobs; } catch { return []; }
+    let state: LedgerState;
+    try { state = this.ledger.readonlyState(); } catch { return []; }
+    const runs = this.sessionRunsBySession(state);
     const childrenOf = new Map<string, LedgerJob[]>();
-    for (const job of Object.values(jobs)) {
-      const parent = job.parentJobRef?.jobId;
+    for (const job of Object.values(state.jobs)) {
+      if (job.jobId === rootJobId) continue;
+      const parent = this.structuralParentOf(state, job, runs);
       if (!parent) continue;
-      const bucket = childrenOf.get(parent);
-      if (bucket) bucket.push(job); else childrenOf.set(parent, [job]);
+      const bucket = childrenOf.get(parent.jobId);
+      if (bucket) bucket.push(job); else childrenOf.set(parent.jobId, [job]);
     }
     const found: LedgerJob[] = [], seen = new Set<string>([rootJobId]);
     let level = [rootJobId];
@@ -1928,11 +1985,17 @@ export class RemoteAgentGateway {
     // subtree, not only its own round. A single-level task reads exactly what it did before.
     const pendingRequests = this.subtreePendingProcessRequests(view.jobId);
     const latestPending = pendingRequests[0];
+    // SHOULD-1: `canAnswer` is about the OWNER of the pending request, not the task the reader asked
+    // about. Read the owner's current attempt and terminal state exactly like `processRequestsInSubtree`,
+    // so a deep child row is answerable here iff it is answerable on its own route.
+    let ownerJob: LedgerJob | undefined;
+    try { ownerJob = latestPending ? this.ledger.readonlyState().jobs[latestPending.jobId] : undefined; } catch { ownerJob = undefined; }
     const canAnswerLatest = Boolean(
       latestPending
       && latestPending.status === 'pending'
-      && latestPending.attemptId === attempt.attemptId
-      && !['completed', 'failed', 'canceled', 'rejected'].includes(attempt.executionStatus),
+      && ownerJob
+      && ownerJob.currentAttemptId === latestPending.attemptId
+      && !ledgerTerminalStatuses.has(ownerJob.executionStatus),
     );
     return { ...view, ...(delivery ? { deliveryProgress: deliveryProgress(delivery) } : {}),
       ...(this.state.artifactSpaceRefusals?.[jobId] ? { artifactSpaceRefusal: this.state.artifactSpaceRefusals[jobId] } : {}),
@@ -7342,13 +7405,17 @@ export class RemoteAgentGateway {
             // actually waits (`sourceJobId`), so the answer route and the reader are never misled.
             const ancestorPayload = { ...noticePayload, originSessionId: origin, jobId: ancestor.jobId,
               sourceJobId: created.jobId, ancestors: delegationChain };
+            // SHOULD-2: the correlation must describe the ANCESTOR's own remote A2A task. Reusing the
+            // leaf's `a2a_task_id` here would route the receiving session to the wrong task.
+            const ancestorTaskId = this.state.jobs.find(item => item.attemptId === ancestor.currentAttemptId)?.taskId;
             this.sessions.enqueue({
               originSessionId: origin,
               messageId: `process-request:${created.requestId}:ancestor:${origin}`,
               mode: 'steer',
               notice: { form: 'notice', summary: formatProcessRequestSummary(ancestorPayload) },
               text: formatProcessRequestNotice(ancestorPayload),
-              correlation: { ...correlation, job_id: ancestor.jobId },
+              correlation: { job_id: ancestor.jobId, ...(ancestorTaskId ? { a2a_task_id: ancestorTaskId } : {}),
+                pending_approval_id: created.requestId },
             });
           } catch { /* One unreachable ancestor must not stop the others. */ }
         }

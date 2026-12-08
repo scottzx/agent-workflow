@@ -173,12 +173,16 @@ function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput)
   }
   if (input.stopTask && input.outcome !== 'rejected') throw new ProcessRequestError('invalid', 'Only a rejection stops the task');
   if (input.note && input.outcome !== 'rejected' && input.decidedBy?.kind !== 'coach') throw new ProcessRequestError('invalid', 'Only a rejection, or the coach, gives a reason');
-  // P0.5 §5.4 fail-closed backstop: a question may only be decided by a person. A coach that names
-  // itself here is refused, exactly like a coach approving a privilege escalation. The gateway's RPC /
-  // MCP entry additionally refuses every non-person channel (including a missing `decidedBy`), because
-  // that entry can never be the workbench page; the page-side callers that legitimately omit
-  // `decidedBy` keep working through this pure function.
+  // P0.5 §5.4 fail-closed backstop: a question may only be decided by a person, on EVERY write entry.
+  // A coach that names itself here is refused for both accept and cancel, exactly like a coach approving
+  // a privilege escalation. An accepted question additionally demands a positive `person` claim: a
+  // missing `decidedBy` (an anonymous bearer / an RPC caller) can no longer slip through the page lane.
+  // A `cancelled` outcome stays open so the DSH adapter's `dsh-cancel:` cleanup can still close a
+  // request when the local UI is dismissed; it is not an answer to the question.
   if (request.kind === 'question' && input.decidedBy?.kind === 'coach') {
+    throw new ProcessRequestError('forbidden', QUESTION_REQUIRES_PERSON);
+  }
+  if (request.kind === 'question' && input.outcome === 'accepted' && input.decidedBy?.kind !== 'person') {
     throw new ProcessRequestError('forbidden', QUESTION_REQUIRES_PERSON);
   }
   if (request.kind === 'question') {
