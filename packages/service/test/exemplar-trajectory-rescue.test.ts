@@ -595,4 +595,53 @@ test('role-distiller package projects cleanly and keeps the five hard checks', a
   const qaText = await readFile(join(roleDir, 'QA.md'), 'utf8');
   assert.ok(qaText.includes('trajectory-brief.md'), 'QA.md must gate on the frozen brief');
   assert.ok(qaText.includes('improvement-backlog.md'), 'QA.md must gate on the improvement backlog');
+
+  // PR-D2: the same package now consumes the second evidence source, the 1ACP gate evidence.
+  // Both the projected skill and the role prose must name the files, the degraded marker and the
+  // backflow keys, so a half-migrated package (trajectory only) cannot pass.
+  for (const needle of ['gate-evidence.json', 'artifacts/gate-evidence.md', 'DEGRADED: gate-evidence unavailable', 'distillSignals']) {
+    assert.ok(skillText.includes(needle), `SKILL.md must mention ${needle} after PR-D2`);
+    assert.ok(roleText.includes(needle), `ROLE.md must mention ${needle} after PR-D2`);
+    assert.ok(qaText.includes(needle), `QA.md must mention ${needle} after PR-D2`);
+  }
+  for (const needle of ['sourceRef', 'solution-card', 'docs/solutions']) {
+    assert.ok(skillText.includes(needle), `SKILL.md must name the backflow key ${needle}`);
+    assert.ok(roleText.includes(needle), `ROLE.md must name the backflow key ${needle}`);
+    assert.ok(qaText.includes(needle), `QA.md must name the backflow key ${needle}`);
+  }
+  assert.ok(roleText.includes('DEGRADED: trajectory-brief unavailable'), 'the trajectory degradation rule must survive');
+  assert.ok(checklist.artifacts.includes('solution_cards_draft'), 'the optional fifth artifact must be declared');
+
+  // The nine pre-existing hard checks all survive byte-for-byte as blocking, locked self checks.
+  const survivorIds = [
+    'exemplar_readonly', 'env_parameterized', 'skill_frontmatter_valid', 'business_card_compact',
+    'golden_baseline_ready', 'trajectory_brief_consumed', 'improvement_backlog_ready',
+    'profile_schema_strict', 'business_card_exemplar_digest',
+  ];
+  assert.equal(checklist.items.length, 11, 'PR-D2 adds exactly two checks to the existing nine');
+  for (const id of survivorIds) {
+    const item = checklist.items.find(entry => entry.id === id);
+    assert.ok(item, `pre-existing hard check ${id} must survive PR-D2`);
+    assert.equal(item.severity, 'must', `${id} stays a must`);
+    assert.equal(item.locked, true, `${id} stays locked`);
+    assert.equal(item.selfCheck, true, `${id} stays self-checked`);
+  }
+  // The two new dual-source checks block in both modes and carry provenance for the audit.
+  for (const id of ['gate_evidence_consumed', 'distill_backflow_grounded']) {
+    const item = checklist.items.find(entry => entry.id === id);
+    assert.ok(item, `PR-D2 check ${id} must exist`);
+    assert.equal(item.kind, 'self_and_qa', `${id} must be reviewed by both the role and QA`);
+    assert.equal(item.severity, 'must', `${id} must block`);
+    assert.equal(item.locked, true, `${id} must be locked`);
+    assert.equal(item.selfCheck, true, `${id} must be self-checked`);
+    assert.ok((item.source ?? '').includes('PR-D2'), `${id} needs PR-D2 provenance`);
+  }
+  const gateCheck = checklist.items.find(entry => entry.id === 'gate_evidence_consumed')!;
+  assert.ok(gateCheck.rule.includes('DEGRADED: gate-evidence unavailable'), 'the gate check must name the degraded marker');
+  assert.ok(gateCheck.rule.includes('reviewChains') && gateCheck.rule.includes('escalations') && gateCheck.rule.includes('orphans'),
+    'the gate check must enumerate the review chains, escalations and orphans it reads');
+  const backflowCheck = checklist.items.find(entry => entry.id === 'distill_backflow_grounded')!;
+  for (const key of ['kind', 'layer', 'sourceRef', 'docs/solutions/README.md', 'golden-baseline.md']) {
+    assert.ok(backflowCheck.rule.includes(key), `the backflow check must demand ${key}`);
+  }
 });
