@@ -128,6 +128,13 @@ export interface ProcessRequestNotice {
   planContent?: string;
   questions?: { id: string; question: string; header?: string; options?: { label: string; description?: string }[]; multiSelect?: boolean }[];
   deadlineAt: string;
+  /**
+   * P0.5: the task that actually asked. Set on an ancestor bubble-up, where `jobId` is the ancestor the
+   * wakeup is addressed to but the pending request belongs to a deeper child (leaf) task.
+   */
+  sourceJobId?: string;
+  /** P0.5: the delegation chain above `sourceJobId`, nearest parent first, for a multi-hop bubble-up. */
+  ancestors?: { jobId: string; originSessionId: string }[];
 }
 
 const processLabels: Record<ProcessRequestNotice['kind'], string> = {
@@ -183,14 +190,23 @@ export function formatProcessRequestNotice(notice: ProcessRequestNotice): string
     : bypass
       ? `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"rejected","note":"<理由与替代约束>"}`
       : `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"approved|rejected","note":"<理由与替代约束>"}`;
-  const directInvoke = `快速直调（已知精确契约，可跳过 dreammate_search_tools / dreammate_inspect，直接 dreammate_invoke）：
+  // The answer route always belongs to the task that OPENED the request, which is `sourceJobId` on an
+  // ancestor bubble-up and `jobId` everywhere else.
+  const answerPath = `/workbench/tasks/${notice.sourceJobId ?? notice.jobId}/process-requests/${notice.requestId}/answers`;
+  // P0.5 §5.4: a question is a person-only decision point. The coach is told what the server will do to
+  // an agent-side answer, and where the human actually answers, instead of being invited to self-answer.
+  const directInvoke = notice.kind === 'question'
+    ? `本问题只由人决定（服务端硬兜底，教练不得代答）：
+- 人来回答：任务工作台页面 POST ${answerPath}（页面及其受信中继自动记 decidedBy={"kind":"person"}）。
+- 教练直接调用 mcp-a2a-approval.a2a_process_answer 或 a2a-gateway.execution_process_answer 并自传 ${mcpParams} 会被网关以 403 forbidden 拒绝：kind="question" 不接受 coach 或匿名代答。`
+    : `快速直调（已知精确契约，可跳过 dreammate_search_tools / dreammate_inspect，直接 dreammate_invoke）：
 - 首选 MCP：service_id="mcp-a2a-approval", method="mcp-a2a-approval.a2a_process_answer", params=${mcpParams}（自动补 clientRequestId 并记为 coach；拒绝并让子会话继续时只传 note，拒绝并终止整个子任务时才加 stopTask=true）
 - 备用网关：service_id="a2a-gateway", method="execution_process_answer"（需自传 clientRequestId 与 decidedBy={"kind":"coach","agent":"...","sessionId":"..."}）`;
   const dangerLine = bypass
     ? '⚠️ 高危提级：本请求涉及沙箱提权/bypass，教练严禁批准——调用 outcome="approved" 将被网关 403 forbidden 拒绝。'
     : undefined;
   const guidance = notice.kind === 'question'
-    ? '请在原任务授权范围内评估：若你已掌握明确答案，请立即用 outcome="accepted" 并附 answers 答复；若需要人类拍板，请提示用户在任务工作台回答。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。'
+    ? '你是教练，不能代答这个问题：kind="question" 只能由人（工作台页面或受信页面中继）决定。请在原任务授权范围内评估，把已知信息、建议答案和取舍写清楚，提示用户到任务工作台作答；需要推进时只能等人工结论，不要提交 outcome="accepted"。若接口返回 403 forbidden，说明服务端按硬兜底拦截了非 person 代答；若返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。'
     : bypass
       ? '本请求涉及沙箱提权/bypass，教练严禁批准。你只能：① 用 outcome="rejected" + note="<理由与替代约束>" 拒绝本次调用，并指导子会话改用非提权方案继续；或 ② 保持待决并提示用户到任务工作台由人工批准。切勿提交 outcome="approved"，否则网关会返回 403 forbidden。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。'
       : '请在原任务授权范围内评估本次请求：若风险可控且符合任务授权，请立即用 outcome="approved" 批准。拒绝有两种模式：① outcome="rejected" + note="<理由与替代约束>"（不传 stopTask）——只拒绝本次工具调用，并把 note 注入子会话，让子会话据此调整方案继续执行；② outcome="rejected" + stopTask=true——拒绝并立即终止整个子任务（仅在高危或明确要求终止时使用）。若超出授权范围或涉及高危操作，请勿擅自批准，交由用户在任务工作台处理。若接口返回 already_decided 或 expired，说明已被处理或已超时，无需重复提交。';
@@ -198,6 +214,12 @@ export function formatProcessRequestNotice(notice: ProcessRequestNotice): string
     '<system-reminder>',
     `[A2A过程审批]${bypass ? ' [高危提级 · 仅限人工批准]' : ''} ${processLabels[notice.kind]}`,
     ...(notice.title ? [`任务：${notice.title}`] : []),
+    // P0.5: a bubble-up tells the ancestor which deeper task really waits, so the note is never mistaken
+    // for the ancestor's own request.
+    ...(notice.sourceJobId && notice.sourceJobId !== notice.jobId ? [`来源子单：${notice.sourceJobId}（本提醒沿委派链向上冒泡，实际未决在子单）`] : []),
+    ...(notice.ancestors?.length
+      ? [`委派链：${[...notice.ancestors].reverse().map(item => `${item.jobId}@${item.originSessionId}`).join(' → ')} → ${notice.sourceJobId ?? notice.jobId}`]
+      : []),
     `截止时间：${notice.deadlineAt}`,
     '',
     formatProcessBody(notice),
@@ -215,6 +237,7 @@ export function formatProcessRequestNotice(notice: ProcessRequestNotice): string
       jobId: notice.jobId,
       attemptId: notice.attemptId,
       requestId: notice.requestId,
+      ...(notice.sourceJobId ? { sourceJobId: notice.sourceJobId } : {}),
       ...(bypass ? { escalation: true } : {}),
       deadlineAt: notice.deadlineAt,
     }),
@@ -223,7 +246,7 @@ export function formatProcessRequestNotice(notice: ProcessRequestNotice): string
 }
 
 export type SubscriberRole = 'coordinator' | 'downstream' | 'observer';
-export type SubscriberEventName = 'terminal' | 'handoff' | 'progress' | 'process_request';
+export type SubscriberEventName = 'terminal' | 'handoff' | 'progress' | 'process_request' | 'process_request_resolved';
 
 /** Read-only fan-out. It does not replace the owner's approval or the owner's ack. */
 export interface SubscriberNotice {
@@ -237,7 +260,10 @@ export interface SubscriberNotice {
   summary?: string;
   handoff?: { handoffId: string; status: string; purpose?: string; toTargetId?: string; childJobId?: string };
   artifacts?: { name: string; url?: string }[];
-  processRequest?: { requestId: string; kind: string };
+  /** `outcome` / `decidedByKind` are present only on `process_request_resolved`. */
+  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach' };
+  /** P0.5: the task that opened the request (equal to `jobId` unless this copy bubbled up an ancestor). */
+  sourceJobId?: string;
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */
   error?: SafeErrorSummary;
 }
@@ -252,6 +278,7 @@ const eventLabels: Record<SubscriberEventName, string> = {
   handoff: '交接',
   progress: '进度',
   process_request: '过程请求',
+  process_request_resolved: '过程请求已决',
 };
 
 function oneLine(text: string): string {
@@ -297,7 +324,12 @@ export function formatSubscriberNotice(notice: SubscriberNotice): string {
     ...(notice.caseId ? [`caseId：${notice.caseId}`] : []),
     ...(notice.jobId ? [`jobId：${notice.jobId}`] : []),
     `主归属：${notice.originSessionId}`,
-    ...(notice.processRequest ? [`过程请求：${notice.processRequest.kind} ${notice.processRequest.requestId}（仅通知，请主归属处理）`] : []),
+    ...(notice.processRequest
+      ? [`过程请求：${notice.processRequest.kind} ${notice.processRequest.requestId}${notice.processRequest.outcome ? ` → ${notice.processRequest.outcome}` : ''}${notice.processRequest.decidedByKind ? `（decidedBy=${notice.processRequest.decidedByKind}）` : ''}（仅通知，请主归属处理）`]
+      : []),
+    // P0.5: every process-request copy names the task that opened the request (equal to `jobId` on the
+    // owner copy), so an external consumer can route the answer without guessing.
+    ...(notice.sourceJobId ? [`来源子单：${notice.sourceJobId}`] : []),
     ...(handoff.length ? ['', ...handoff] : []),
     ...(body ? ['', body] : []),
     ...(artifacts.length ? ['', '产物摘要：', ...artifacts] : []),

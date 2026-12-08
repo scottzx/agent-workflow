@@ -52,6 +52,8 @@ export const GATE_EVIDENCE_MAX_SELF_CHECKS = 20;
 export const GATE_EVIDENCE_MAX_PROPOSALS = 20;
 /** How many approval/escalation requests a packet carries. */
 export const GATE_EVIDENCE_MAX_ESCALATIONS = 20;
+/** P0.5 §5.4: how many `question` requests (with their human-wait timing) a packet carries. */
+export const GATE_EVIDENCE_MAX_QUESTIONS = 20;
 /** How many failed/canceled/rejected jobs a packet carries. */
 export const GATE_EVIDENCE_MAX_ORPHANS = 20;
 /** How many distill signals a packet carries. */
@@ -73,6 +75,8 @@ const TICKET_TEXT_MAX_CHARS = 300;
 const SELF_CHECK_RULE_MAX_CHARS = 200;
 const ESCALATION_REASON_MAX_CHARS = 200;
 const SIGNAL_SUMMARY_MAX_CHARS = 240;
+/** P0.5: a question's text is caller-supplied free text, so it is scrubbed and clipped before it ships. */
+const QUESTION_SUMMARY_MAX_CHARS = 200;
 
 // -------------------------------------------------------------------------------------------------
 // Facts in
@@ -262,6 +266,22 @@ export interface GateEvidenceSignal {
   evidenceRef: string;
 }
 
+/**
+ * P0.5 §5.4: one `question` request, reduced to the facts a distiller needs — who was asked, whether a
+ * human answered, and how long that human took. The question text is scrubbed and clipped, never raw.
+ */
+export interface GateEvidenceQuestion {
+  requestId: string;
+  jobId: string;
+  status: string;
+  /** Scrubbed, one line, at most {@link QUESTION_SUMMARY_MAX_CHARS} characters. */
+  questionSummary: string;
+  outcome?: string;
+  decidedByKind?: string;
+  /** Human wait in ms: `answer.at - createdAt`, floored at 0. Absent until answered. */
+  waitMs?: number;
+}
+
 export interface GateEvidenceSummary {
   totalJobs: number;
   gatedJobs: number;
@@ -278,6 +298,12 @@ export interface GateEvidenceSummary {
   rejectedEscalations: number;
   openTicketIssues: number;
   acceptedProposals: number;
+  /** P0.5: `kind === 'question'` requests in scope. */
+  questionCount: number;
+  /** P0.5: question requests that carry a recorded decision. */
+  answeredQuestionCount: number;
+  /** P0.5: summed `max(0, answer.at - createdAt)` over the answered questions; unusable timestamps count 0. */
+  totalQuestionWaitMs: number;
 }
 
 export interface GateEvidencePacket {
@@ -305,6 +331,8 @@ export interface GateEvidencePacket {
   };
   escalations: GateEvidenceEscalation[];
   orphans: GateEvidenceOrphan[];
+  /** P0.5: the `question` requests in scope, newest first, capped at {@link GATE_EVIDENCE_MAX_QUESTIONS}. */
+  questions: GateEvidenceQuestion[];
   /** Present only when the caller supplied `trajectoryDelegations`. */
   trajectoryJoin?: GateEvidenceTrajectoryJoin;
   distillSignals: GateEvidenceSignal[];
@@ -762,6 +790,41 @@ function projectEscalations(requests: readonly ProcessRequest[]): GateEvidenceEs
     .map(({ _escalation, _createdAt, ...rest }) => rest);
 }
 
+/**
+ * P0.5 §5.4: how long a human question waited, in ms. A missing or unparseable timestamp counts as 0 so
+ * one dirty record can never poison the total.
+ */
+function questionWaitMs(request: ProcessRequest): number | undefined {
+  if (!request.answer) return undefined;
+  const asked = Date.parse(request.createdAt), answered = Date.parse(request.answer.at);
+  if (!Number.isFinite(asked) || !Number.isFinite(answered)) return 0;
+  return Math.max(0, answered - asked);
+}
+
+/** The `question` requests, newest first, scrubbed and capped — the projection behind `summary.question*`. */
+function projectQuestions(requests: readonly ProcessRequest[]): GateEvidenceQuestion[] {
+  return requests
+    .filter(request => request.kind === 'question')
+    .map(request => {
+      const waitMs = questionWaitMs(request);
+      const decidedByKind = request.answer?.decidedBy?.kind;
+      return {
+        requestId: request.requestId,
+        jobId: request.jobId,
+        status: request.status,
+        questionSummary: scrubClip((request.questions ?? []).map(item => item.question).join('；'), QUESTION_SUMMARY_MAX_CHARS),
+        ...(request.answer?.outcome ? { outcome: request.answer.outcome } : {}),
+        ...(decidedByKind ? { decidedByKind } : {}),
+        ...(waitMs === undefined ? {} : { waitMs }),
+        _createdAt: request.createdAt,
+      };
+    })
+    .sort((a, b) => (a._createdAt < b._createdAt ? 1 : a._createdAt > b._createdAt ? -1 : 0)
+      || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0))
+    .slice(0, GATE_EVIDENCE_MAX_QUESTIONS)
+    .map(({ _createdAt, ...rest }) => rest);
+}
+
 function projectOrphans(jobs: readonly LedgerJobView[]): GateEvidenceOrphan[] {
   return jobs
     .filter(job => ORPHAN_STATUSES.has(job.executionStatus))
@@ -948,6 +1011,10 @@ export function buildGateEvidencePacket(facts: GateEvidenceFacts): GateEvidenceP
   const ticketEvidence = projectTicketEvidence({ jobs, tickets: facts.tickets });
   const escalations = projectEscalations(facts.processRequests);
   const orphans = projectOrphans(jobs);
+  const questions = projectQuestions(facts.processRequests);
+  // The counts are over EVERY question in scope; only the emitted `questions` list is capped.
+  const questionRequests = facts.processRequests.filter(request => request.kind === 'question');
+  const questionWaits = questionRequests.map(questionWaitMs).filter((value): value is number => value !== undefined);
 
   const summary: GateEvidenceSummary = {
     totalJobs: jobViews.length,
@@ -965,6 +1032,9 @@ export function buildGateEvidencePacket(facts: GateEvidenceFacts): GateEvidenceP
     rejectedEscalations: facts.processRequests.filter(request => request.answer?.outcome === 'rejected').length,
     openTicketIssues: ticketEvidence.issues.filter(issue => issue.state === 'open' || issue.state === 'reopened').length,
     acceptedProposals: ticketEvidence.proposals.filter(proposal => proposal.decision === 'accepted').length,
+    questionCount: questionRequests.length,
+    answeredQuestionCount: questionWaits.length,
+    totalQuestionWaitMs: questionWaits.reduce((total, waitMs) => total + waitMs, 0),
   };
 
   const traceIds = [...new Set(jobs.map(job => job.traceId ?? job.jobId))].sort();
@@ -986,6 +1056,7 @@ export function buildGateEvidencePacket(facts: GateEvidenceFacts): GateEvidenceP
     ticketEvidence,
     escalations,
     orphans,
+    questions,
     ...(facts.trajectoryDelegations
       ? { trajectoryJoin: projectTrajectoryJoin({ delegations: facts.trajectoryDelegations, jobs }) }
       : {}),
@@ -1105,6 +1176,21 @@ export function formatGateEvidenceMarkdown(packet: GateEvidencePacket): string {
     lines.push(`- \`${escalation.requestId}\` \`${escalation.jobId}\` ${escalation.kind}/${escalation.status}${escalation.outcome ? ` → ${escalation.outcome}` : ''}${escalation.reason ? `：${escalation.reason}` : ''}`);
   }
   lines.push('');
+
+  // P0.5 §5.4: questions and the human time they cost. Rendered only when there is at least one.
+  if (s.questionCount > 0) {
+    lines.push('## 提问与人工等待', '');
+    lines.push(`- 提问：${s.questionCount}（已回答 ${s.answeredQuestionCount}；累计人工等待 ${Math.round(s.totalQuestionWaitMs / 1000)}s）`);
+    for (const question of packet.questions) {
+      const waited = question.waitMs === undefined ? '' : ` · 等待 ${Math.round(question.waitMs / 1000)}s`;
+      const decided = [question.outcome, question.decidedByKind ? `by ${question.decidedByKind}` : ''].filter(Boolean).join(' ');
+      lines.push(`- \`${question.requestId}\` \`${question.jobId}\` ${question.status}${decided ? ` → ${decided}` : ''}${waited}：${question.questionSummary}`);
+    }
+    if (s.questionCount > packet.questions.length) {
+      lines.push(`- …还有 ${s.questionCount - packet.questions.length} 条提问未列出（按创建时间保留最新 ${GATE_EVIDENCE_MAX_QUESTIONS} 条）`);
+    }
+    lines.push('');
+  }
 
   lines.push('## 孤儿失败', '');
   if (packet.orphans.length === 0) lines.push('_（无）_');

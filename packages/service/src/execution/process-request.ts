@@ -110,6 +110,12 @@ export class ProcessRequestError extends Error {
   constructor(readonly code: 'forbidden' | 'expired' | 'already_decided' | 'idempotency_conflict' | 'not_found' | 'invalid' | 'stale', message: string) { super(message); }
 }
 
+/**
+ * P0.5 §5.4: a question is a first-class human answer point. One message states the rule for every
+ * entry point (pure function, workbench route, RPC/MCP), so the wording never drifts between them.
+ */
+export const QUESTION_REQUIRES_PERSON = 'Question process requests require a human person decision via the workbench page or page relay';
+
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
   if (value && typeof value === 'object') {
@@ -167,6 +173,14 @@ function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput)
   }
   if (input.stopTask && input.outcome !== 'rejected') throw new ProcessRequestError('invalid', 'Only a rejection stops the task');
   if (input.note && input.outcome !== 'rejected' && input.decidedBy?.kind !== 'coach') throw new ProcessRequestError('invalid', 'Only a rejection, or the coach, gives a reason');
+  // P0.5 §5.4 fail-closed backstop: a question may only be decided by a person. A coach that names
+  // itself here is refused, exactly like a coach approving a privilege escalation. The gateway's RPC /
+  // MCP entry additionally refuses every non-person channel (including a missing `decidedBy`), because
+  // that entry can never be the workbench page; the page-side callers that legitimately omit
+  // `decidedBy` keep working through this pure function.
+  if (request.kind === 'question' && input.decidedBy?.kind === 'coach') {
+    throw new ProcessRequestError('forbidden', QUESTION_REQUIRES_PERSON);
+  }
   if (request.kind === 'question') {
     if (input.outcome !== 'accepted' && input.outcome !== 'cancelled') throw new ProcessRequestError('invalid', 'Question answers must be accepted or cancelled');
     if (input.outcome === 'cancelled' && input.answers && Object.keys(input.answers).length) throw new ProcessRequestError('invalid', 'A cancelled question has no answers');

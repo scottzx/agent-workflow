@@ -81,7 +81,7 @@ import {
 import { factRecordSchema, factSatisfied, receiptRecordSchema, recordFact, recordReceipt } from '../execution/externals.js';
 import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
-import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
+import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
 import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, type WorkbenchListQuery } from '../execution/workbench.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
@@ -707,6 +707,8 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
 /** Terminal ledger execution statuses (the wire `TASK_STATE_*` set above is for wrapper tasks). */
 const ledgerTerminalStatuses = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
+/** P0.5: how far a process request bubbles up, and how deep a parent may aggregate. Also the cycle guard. */
+const PROCESS_REQUEST_MAX_DELEGATION_HOPS = 16;
 const actionable = new Set([...terminal, 'TASK_STATE_INPUT_REQUIRED', 'TASK_STATE_AUTH_REQUIRED']);
 const wire = (task: Task): Record<string, any> => Task.toJSON(task) as Record<string, any>;
 const taskState = (job: Job): string => wire(Task.fromJSON(job.task)).status?.state ?? 'TASK_STATE_UNSPECIFIED';
@@ -1825,13 +1827,106 @@ export class RemoteAgentGateway {
       .filter(item => item.status === 'pending')
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
+  /**
+   * P0.5 — the ancestor chain of a job, nearest parent first. Cycle-safe and depth-capped: a corrupt or
+   * adversarial `parentJobRef` loop can never hang a request, and a missing parent ends the walk.
+   */
+  private ancestorJobsOf(jobId: string): LedgerJob[] {
+    let jobs: LedgerState['jobs'];
+    try { jobs = this.ledger.readonlyState().jobs; } catch { return []; }
+    const chain: LedgerJob[] = [], seen = new Set<string>([jobId]);
+    let parent = jobs[jobId]?.parentJobRef?.jobId;
+    while (parent && chain.length < PROCESS_REQUEST_MAX_DELEGATION_HOPS && !seen.has(parent)) {
+      const job = jobs[parent];
+      if (!job) break;
+      seen.add(job.jobId);
+      chain.push(job);
+      parent = job.parentJobRef?.jobId;
+    }
+    return chain;
+  }
+  /**
+   * P0.5 — every job hanging under `rootJobId` through `parentJobRef`, cycle-safe and depth-capped.
+   * One pass over the ledger builds the child index, so a deep chain costs O(jobs) once, not O(depth·jobs).
+   */
+  private descendantJobsOf(rootJobId: string): LedgerJob[] {
+    let jobs: LedgerState['jobs'];
+    try { jobs = this.ledger.readonlyState().jobs; } catch { return []; }
+    const childrenOf = new Map<string, LedgerJob[]>();
+    for (const job of Object.values(jobs)) {
+      const parent = job.parentJobRef?.jobId;
+      if (!parent) continue;
+      const bucket = childrenOf.get(parent);
+      if (bucket) bucket.push(job); else childrenOf.set(parent, [job]);
+    }
+    const found: LedgerJob[] = [], seen = new Set<string>([rootJobId]);
+    let level = [rootJobId];
+    for (let depth = 0; depth < PROCESS_REQUEST_MAX_DELEGATION_HOPS && level.length; depth++) {
+      const next: string[] = [];
+      for (const parentId of level) {
+        for (const child of childrenOf.get(parentId) ?? []) {
+          if (seen.has(child.jobId)) continue;
+          seen.add(child.jobId);
+          found.push(child);
+          next.push(child.jobId);
+        }
+      }
+      level = next;
+    }
+    return found;
+  }
+  /**
+   * P0.5 — active pending requests on the task AND its whole delegation subtree, newest first. A leaf
+   * `question` must reach the top-level parent, so it is never buried under a deep child session.
+   */
+  private subtreePendingProcessRequests(rootJobId: string, now = Date.now()): ProcessRequest[] {
+    let jobs: LedgerState['jobs'];
+    try { jobs = this.ledger.readonlyState().jobs; } catch { return []; }
+    const scope = new Set<string>([rootJobId, ...this.descendantJobsOf(rootJobId).map(job => job.jobId)]);
+    return (this.state.processRequests ?? [])
+      .filter(item => scope.has(item.jobId))
+      .map(item => projectProcessRequest(item, now))
+      .filter(item => {
+        if (item.status !== 'pending') return false;
+        const owner = jobs[item.jobId];
+        return Boolean(owner && owner.currentAttemptId === item.attemptId && !ledgerTerminalStatuses.has(owner.executionStatus));
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  /**
+   * P0.5 — the task's own process requests plus those of every descendant job, newest first, one row per
+   * `requestId`. Each row keeps its ORIGINAL `requestId` and names `sourceJobId`, so an external consumer
+   * can POST `/workbench/tasks/:sourceJobId/process-requests/:requestId/answers` without guessing.
+   */
+  private processRequestsInSubtree(jobId: string): (ProcessRequest & { canAnswer: boolean; sourceJobId: string })[] {
+    const rows = new Map<string, ProcessRequest & { canAnswer: boolean }>();
+    // The workbench projection already answers for this job and its DIRECT children with the exact
+    // `canAnswer` rule the page uses; deeper descendants are added below with the same rule.
+    for (const request of this.workbenchTask(jobId).processRequests) rows.set(request.requestId, request);
+    let jobs: LedgerState['jobs'];
+    try { jobs = this.ledger.readonlyState().jobs; } catch { jobs = {}; }
+    const descendants = new Set(this.descendantJobsOf(jobId).map(job => job.jobId));
+    for (const request of this.state.processRequests ?? []) {
+      if (rows.has(request.requestId) || !descendants.has(request.jobId)) continue;
+      const owner = jobs[request.jobId];
+      const projected = projectProcessRequest(request);
+      rows.set(request.requestId, { ...projected,
+        canAnswer: projected.status === 'pending' && Boolean(owner) && owner!.currentAttemptId === request.attemptId
+          && !ledgerTerminalStatuses.has(owner!.executionStatus) });
+    }
+    return [...rows.values()]
+      .map(request => ({ ...request, sourceJobId: request.jobId }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0));
+  }
   private ledgerView(originSessionId: string, jobId: string, options?: { delegationMirror?: boolean }) {
     const view = this.ledger.get(originSessionId, jobId);
     const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId)!;
     const raw = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
     const delivery = this.state.pptDeliveries?.runs[attempt.attemptId] as PptDeliveryRun | undefined;
     const report = this.state.reportReviews?.[attempt.attemptId];
-    const pendingRequests = this.activePendingProcessRequests(view.jobId, attempt.attemptId, attempt.executionStatus);
+    // P0.5: the top-level parent sees a pending question/permission from ANY depth of its delegation
+    // subtree, not only its own round. A single-level task reads exactly what it did before.
+    const pendingRequests = this.subtreePendingProcessRequests(view.jobId);
     const latestPending = pendingRequests[0];
     const canAnswerLatest = Boolean(
       latestPending
@@ -1848,7 +1943,10 @@ export class RemoteAgentGateway {
       resultSummary: view.result?.resultSummary, artifactLinks: view.result?.artifactLinks ?? [],
       resultDigest: view.result?.resultDigest, resultRevision: view.result?.resultRevision ?? view.resultRevision,
       pendingProcessRequestCount: pendingRequests.length,
-      ...(latestPending ? { pendingApprovalId: latestPending.requestId, pendingProcessRequest: { ...structuredClone(latestPending), canAnswer: canAnswerLatest } } : {}),
+      // `sourceJobId` names the task that really waits, so a top-level reader can answer on the child's
+      // own route (`/workbench/tasks/:sourceJobId/process-requests/:requestId/answers`).
+      ...(latestPending ? { pendingApprovalId: latestPending.requestId,
+        pendingProcessRequest: { ...structuredClone(latestPending), canAnswer: canAnswerLatest, sourceJobId: latestPending.jobId } } : {}),
       ...(options?.delegationMirror ? { delegationMirror: this.delegationMirrorOf(view, attempt, raw?.taskId, latestPending?.requestId) } : {}),
       ...(raw ? { remote: raw.remote, taskId: raw.taskId, contextId: raw.contextId,
         sessionId: Task.fromJSON(raw.task).metadata?.['1agents']?.sessionId,
@@ -2179,10 +2277,17 @@ export class RemoteAgentGateway {
     event: SubscriberNotice['event']; eventKey: string; status: string; title?: string; summary?: string;
     artifacts?: SubscriberNotice['artifacts']; handoff?: SubscriberNotice['handoff']; processRequest?: SubscriberNotice['processRequest'];
     error?: SubscriberNotice['error'];
-  }): void {
+    /** P0.5: names the task that opened the request when this copy is an ancestor bubble-up. */
+    sourceJobId?: string;
+  }, seen: Set<string> = new Set()): void {
     if (!this.sessions.healthy) return;
     const matches = (this.state.subscriptions ?? []).filter(sub => {
-      if (sub.originSessionId !== input.originSessionId || !sub.events.includes(input.event)) return false;
+      // P0.5: the resolution event belongs to the same subscription family as the request it closes, so a
+      // consumer that asked for `process_request` also receives `process_request_resolved` (and can clear
+      // its card). The stored event vocabulary itself is unchanged.
+      const subscribes = (sub.events as readonly string[]).includes(input.event)
+        || (input.event === 'process_request_resolved' && sub.events.includes('process_request'));
+      if (sub.originSessionId !== input.originSessionId || !subscribes) return false;
       const jobMatch = Boolean(input.jobId && sub.scope === 'job' && sub.jobId === input.jobId);
       const caseMatch = Boolean(input.caseId && sub.scope === 'case' && sub.caseId === input.caseId);
       if (!jobMatch && !caseMatch) return false;
@@ -2196,7 +2301,6 @@ export class RemoteAgentGateway {
       const status = this.sessions.getBindingStatus(input.originSessionId);
       if (status.binding) owner = { host: status.binding.host, sessionId: status.binding.sessionId };
     } catch { return; }
-    const seen = new Set<string>();
     for (const sub of matches) {
       try {
         const resolved = this.sessions.resolveTarget(sub.target);
@@ -2215,6 +2319,7 @@ export class RemoteAgentGateway {
           ...(input.artifacts?.length ? { artifacts: input.artifacts } : {}),
           ...(input.handoff ? { handoff: input.handoff } : {}),
           ...(input.processRequest ? { processRequest: input.processRequest } : {}),
+          ...(input.sourceJobId ? { sourceJobId: input.sourceJobId } : {}),
           ...(input.error ? { error: input.error } : {}),
         };
         this.sessions.enqueueTarget({
@@ -5166,7 +5271,9 @@ export class RemoteAgentGateway {
     if (method === 'execution_process_requests') {
       const input = executionJobSchema.parse(params);
       this.ledger.get(input.originSessionId, input.jobId);
-      return { requests: this.workbenchTask(input.jobId).processRequests };
+      // P0.5: a parent reads its whole delegation subtree, newest first, each row keeping its own
+      // `requestId` and naming `sourceJobId` (the child that opened it).
+      return { requests: this.processRequestsInSubtree(input.jobId) };
     }
     if (method === 'execution_process_answer') {
       const { originSessionId, jobId, requestId, ...answer } = processAnswerSchema.parse(params);
@@ -5176,6 +5283,11 @@ export class RemoteAgentGateway {
         throw new ProcessRequestError('forbidden', 'execution_process_answer cannot claim decidedBy.kind="person"; human approvals must use the workbench page or page relay');
       }
       this.ledger.get(originSessionId, jobId);
+      // P0.5 §5.4 hard backstop: a `question` is a person-only decision. This entry can never BE the
+      // workbench page (a `person` claim is refused just above), so every question answer that arrives
+      // here is refused — coach, anonymous and any future agent caller alike.
+      const stored = (this.state.processRequests ?? []).find(item => item.requestId === requestId && item.jobId === jobId);
+      if (stored?.kind === 'question') throw new ProcessRequestError('forbidden', QUESTION_REQUIRES_PERSON);
       return (await this.answerProcessRequest(jobId, requestId, answer)).processRequests.find(request => request.requestId === requestId);
     }
     if (method === 'execution_pending_approvals') {
@@ -7178,30 +7290,35 @@ export class RemoteAgentGateway {
         const what = created.kind === 'permission' ? `工具「${created.toolTitle}」等待批准` : created.kind === 'plan' ? '计划等待批准' : '问题等待回答';
         notifyDesktop(`任务工作台 · ${scope.title}`.slice(0, 120), `${what}，${config.requestTimeoutMinutes} 分钟内处理`.slice(0, 240), config.publicBaseUrl);
       }
-      if (config?.notifyOriginOnProcessRequest !== false && this.sessions.healthy && this.sessions.hasBinding(scope.originSessionId)) {
+      const noticePayload = {
+        originSessionId: scope.originSessionId,
+        jobId: created.jobId,
+        attemptId: created.attemptId,
+        requestId: created.requestId,
+        title: scope.title,
+        kind: created.kind,
+        ...(created.toolTitle ? { toolTitle: created.toolTitle } : {}),
+        ...(created.toolDetail ? { toolDetail: created.toolDetail } : {}),
+        ...(created.escalation ? { escalation: true } : {}),
+        ...(created.planContent ? { planContent: created.planContent } : {}),
+        ...(created.questions ? { questions: created.questions } : {}),
+        deadlineAt: created.deadlineAt,
+      };
+      const rawJob = this.state.jobs.find(item => item.attemptId === created.attemptId);
+      // The wakeup names its context: which job, which remote A2A task, and which approval is waiting,
+      // so the receiving session can tell this `steer` apart from an unrelated chat turn.
+      const correlation: MessageCorrelation = {
+        job_id: created.jobId,
+        ...(rawJob?.taskId ? { a2a_task_id: rawJob.taskId } : {}),
+        pending_approval_id: created.requestId,
+      };
+      // P0.5 §5.4: a pending question/permission bubbles up the whole delegation chain, so a leaf task
+      // never buries its human decision under a deep child session. Cycle-safe and hop-capped.
+      const ancestors = this.ancestorJobsOf(created.jobId);
+      const delegationChain = ancestors.map(item => ({ jobId: item.jobId, originSessionId: item.originSessionId }));
+      const notifyOrigins = config?.notifyOriginOnProcessRequest !== false && this.sessions.healthy;
+      if (notifyOrigins && this.sessions.hasBinding(scope.originSessionId)) {
         try {
-          const noticePayload = {
-            originSessionId: scope.originSessionId,
-            jobId: created.jobId,
-            attemptId: created.attemptId,
-            requestId: created.requestId,
-            title: scope.title,
-            kind: created.kind,
-            ...(created.toolTitle ? { toolTitle: created.toolTitle } : {}),
-            ...(created.toolDetail ? { toolDetail: created.toolDetail } : {}),
-            ...(created.escalation ? { escalation: true } : {}),
-            ...(created.planContent ? { planContent: created.planContent } : {}),
-            ...(created.questions ? { questions: created.questions } : {}),
-            deadlineAt: created.deadlineAt,
-          };
-          const rawJob = this.state.jobs.find(item => item.attemptId === created.attemptId);
-          // The wakeup names its context: which job, which remote A2A task, and which approval is waiting,
-          // so the receiving session can tell this `steer` apart from an unrelated chat turn.
-          const correlation: MessageCorrelation = {
-            job_id: created.jobId,
-            ...(rawJob?.taskId ? { a2a_task_id: rawJob.taskId } : {}),
-            pending_approval_id: created.requestId,
-          };
           this.sessions.enqueue({
             originSessionId: scope.originSessionId,
             messageId: `process-request:${created.requestId}`,
@@ -7210,17 +7327,57 @@ export class RemoteAgentGateway {
             text: formatProcessRequestNotice(noticePayload),
             correlation,
           });
-          void this.sessions.reconcile().catch(() => {});
         } catch { /* Best-effort origin wakeup must not hide the durable workbench request. */ }
       }
+      if (notifyOrigins) {
+        // One steer per DIFFERENT bound ancestor origin session: the direct parent already has one, and a
+        // chain that reuses the same origin must not be woken twice for the same request.
+        const notified = new Set([scope.originSessionId]);
+        for (const ancestor of ancestors) {
+          const origin = ancestor.originSessionId;
+          if (notified.has(origin) || !this.sessions.hasBinding(origin)) continue;
+          notified.add(origin);
+          try {
+            // Addressed TO the ancestor (its jobId is the hop target), but it names the task that
+            // actually waits (`sourceJobId`), so the answer route and the reader are never misled.
+            const ancestorPayload = { ...noticePayload, originSessionId: origin, jobId: ancestor.jobId,
+              sourceJobId: created.jobId, ancestors: delegationChain };
+            this.sessions.enqueue({
+              originSessionId: origin,
+              messageId: `process-request:${created.requestId}:ancestor:${origin}`,
+              mode: 'steer',
+              notice: { form: 'notice', summary: formatProcessRequestSummary(ancestorPayload) },
+              text: formatProcessRequestNotice(ancestorPayload),
+              correlation: { ...correlation, job_id: ancestor.jobId },
+            });
+          } catch { /* One unreachable ancestor must not stop the others. */ }
+        }
+        void this.sessions.reconcile().catch(() => {});
+      }
+      // Subscriber copies are deduplicated ACROSS the owner copy and every ancestor copy, so a session
+      // subscribed at two levels of the chain still receives one notice.
+      const subscriberTargets = new Set<string>();
       try {
         this.fanoutSubscribers({
           originSessionId: scope.originSessionId, jobId: created.jobId, caseId: scope.caseId, purpose: scope.purpose, targetId: scope.targetId,
           event: 'process_request', eventKey: `process:${created.requestId}`, status: created.kind, title: scope.title,
           summary: created.kind === 'permission' ? created.toolTitle : created.kind,
           processRequest: { requestId: created.requestId, kind: created.kind },
-        });
+        }, subscriberTargets);
       } catch { /* Subscriber copies are optional and must not hide the durable request. */ }
+      for (const ancestor of ancestors) {
+        try {
+          this.fanoutSubscribers({
+            originSessionId: ancestor.originSessionId, jobId: ancestor.jobId, targetId: ancestor.targetId,
+            ...(ancestor.caseId ? { caseId: ancestor.caseId } : {}), ...(ancestor.purpose ? { purpose: ancestor.purpose } : {}),
+            event: 'process_request', eventKey: `process:${created.requestId}:ancestor:${ancestor.jobId}`, status: created.kind,
+            ...(ancestor.title ? { title: ancestor.title } : {}),
+            summary: created.kind === 'permission' ? created.toolTitle : created.kind,
+            processRequest: { requestId: created.requestId, kind: created.kind },
+            sourceJobId: created.jobId,
+          }, subscriberTargets);
+        } catch { /* Each ancestor copy is independent and optional. */ }
+      }
       return created;
     });
   }
@@ -7267,6 +7424,13 @@ export class RemoteAgentGateway {
       if (!result.idempotent) {
         this.writeProcessRequest(result.request);
         if (this.sessions.healthy) try { this.sessions.acknowledgeProcessRequest(scope.originSessionId, requestId); } catch {}
+        // P0.5: a multi-hop bubble-up left the same warning in every ancestor session. Clearing only the
+        // direct parent would leave stale "waiting" cards above it, so every ancestor copy is acknowledged.
+        if (this.sessions.healthy) {
+          for (const ancestor of this.ancestorJobsOf(stored.jobId)) {
+            try { this.sessions.acknowledgeMessage(ancestor.originSessionId, `process-request:${requestId}:ancestor:${ancestor.originSessionId}`); } catch {}
+          }
+        }
         // PR-T1: the round was blocked on a person from `createdAt` until now. That wait is not execution
         // time, so it is accumulated and later subtracted from `executionMs`.
         const waitedMs = Date.parse(result.request.answer?.at ?? '') - Date.parse(stored.createdAt);
@@ -7275,6 +7439,34 @@ export class RemoteAgentGateway {
         }
       }
       const view = this.workbenchTask(jobId);
+      // P0.5: one `process_request_resolved` per real decision (an idempotent replay broadcasts nothing),
+      // fanned out to this task's subscribers AND its ancestors', so an external consumer such as the
+      // :3082 page can clear/disable the inline card the moment a person answers.
+      if (!result.idempotent) {
+        const kind = result.request.kind, outcome = result.request.answer?.outcome ?? result.request.status;
+        const decidedByKind = result.request.answer?.decidedBy?.kind;
+        const summary = `${kind} ${outcome}${decidedByKind ? ` (${decidedByKind})` : ''}`;
+        const targets = new Set<string>();
+        const emit = (scopeOf: { originSessionId: string; jobId: string; caseId?: string; purpose?: string; targetId?: string; title?: string }) => {
+          this.fanoutSubscribers({
+            originSessionId: scopeOf.originSessionId, jobId: scopeOf.jobId, targetId: scopeOf.targetId,
+            ...(scopeOf.caseId ? { caseId: scopeOf.caseId } : {}), ...(scopeOf.purpose ? { purpose: scopeOf.purpose } : {}),
+            event: 'process_request_resolved', eventKey: `process-resolved:${requestId}`, status: result.request.status,
+            ...(scopeOf.title ? { title: scopeOf.title } : {}), summary,
+            processRequest: { requestId, kind, ...(result.request.answer?.outcome ? { outcome: result.request.answer.outcome } : {}),
+              ...(decidedByKind ? { decidedByKind } : {}) },
+            sourceJobId: stored.jobId,
+          }, targets);
+        };
+        try { emit({ originSessionId: view.originSessionId, jobId, caseId: view.caseId, purpose: view.purpose, targetId: view.targetId, title: view.title }); }
+        catch { /* The decision is already durable; a subscriber copy is optional. */ }
+        for (const ancestor of this.ancestorJobsOf(stored.jobId)) {
+          try {
+            emit({ originSessionId: ancestor.originSessionId, jobId: ancestor.jobId, caseId: ancestor.caseId,
+              purpose: ancestor.purpose, targetId: ancestor.targetId, title: ancestor.title });
+          } catch { /* Each ancestor copy is independent. */ }
+        }
+      }
       if (parsed.stopTask && !result.idempotent) stop = { origin: view.originSessionId,
         reason: `人工拒绝工具调用并停止任务${stored.toolTitle ? `（${stored.toolTitle.slice(0, 200)}）` : ''}${parsed.note ? `：${parsed.note}` : ''}` };
       return view;
