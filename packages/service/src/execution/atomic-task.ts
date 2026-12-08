@@ -388,8 +388,9 @@ export function collectAtomicTaskReceipt(input: {
  */
 export function resolveAtomicTaskOutcome(frozenSpec: AtomicTaskFreeze, executionStatus: string, candidateReceipt: unknown): AtomicTaskOutcome {
   const receipt = projectReceipt(candidateReceipt, frozenSpec.spec.id);
-  // A `gates.script` without `required: false` demands a receipt; without one the gate cannot pass.
-  const required = frozenSpec.spec.gates?.script?.required !== false;
+  // Only a declared `gates.script` can demand a receipt: a package that never declared one must not
+  // report `required: true`, or every such round would look like a gate that failed for a missing file.
+  const required = Boolean(frozenSpec.spec.gates?.script && frozenSpec.spec.gates.script.required !== false);
   const completed = executionStatus === 'completed';
   const passed = completed && receipt?.ok === true;
   const reason = !completed ? `executionStatus=${executionStatus}`

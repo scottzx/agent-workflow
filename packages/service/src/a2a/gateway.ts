@@ -469,26 +469,61 @@ function takeSandboxModeInput(input: Record<string, unknown>): { rest: Record<st
 /**
  * `input.atomicTaskId` names a Stage-1 task package at `<cwd>/.1agents/tasks/<id>/task.json`.
  * The id is syntax-checked here and the package itself is loaded by the caller BEFORE `ledger.prepare`.
- * `input.atomicTask` is the FREEZE the gateway itself writes into the ledger input; a caller may never
- * supply it (a continue inherits it from the previous attempt), and neither field is ever dispatched.
+ *
+ * `input.atomicTask` is the FREEZE the gateway itself wrote into the ledger input. It is an INTERNAL
+ * channel only: EVERY caller-supplied `input.atomicTask` is refused unconditionally — on
+ * `execution_submit` because it would be a forged contract, and on `execution_continue` because the
+ * inherited freeze travels through `options.inheritedAtomicTask`, never through caller input. That is
+ * what keeps a continue round from replacing (or inventing) the package it was dispatched with.
+ * Neither field is ever dispatched.
  */
-function takeAtomicTaskInput(input: Record<string, unknown>): {
-  rest: Record<string, unknown>; atomicTaskId?: string; frozen?: AtomicTaskFreeze;
-} {
-  const atomicTaskId = input.atomicTaskId;
-  const carried = input.atomicTask;
-  if (atomicTaskId === undefined && carried === undefined) return { rest: input };
-  if (atomicTaskId !== undefined
-    && (typeof atomicTaskId !== 'string' || !ATOMIC_TASK_ID_PATTERN.test(atomicTaskId.trim()))) {
-    throw new Error(`input.atomicTaskId must match ${ATOMIC_TASK_ID_PATTERN} (got ${JSON.stringify(atomicTaskId)})`);
-  }
-  const parsed = atomicTaskFreezeSchema.safeParse(carried);
-  if (carried !== undefined && !parsed.success) {
+function takeAtomicTaskInput(input: Record<string, unknown>): { rest: Record<string, unknown>; atomicTaskId?: string } {
+  if (Object.prototype.hasOwnProperty.call(input, 'atomicTask')) {
     throw new Error('input.atomicTask is a gateway-frozen contract and must not be supplied by the caller');
   }
-  const { atomicTaskId: _id, atomicTask: _frozen, ...rest } = input;
-  return { rest, ...(typeof atomicTaskId === 'string' ? { atomicTaskId: atomicTaskId.trim() } : {}),
-    ...(parsed.success ? { frozen: parsed.data } : {}) };
+  const atomicTaskId = input.atomicTaskId;
+  if (atomicTaskId === undefined) return { rest: input };
+  if (typeof atomicTaskId !== 'string' || !ATOMIC_TASK_ID_PATTERN.test(atomicTaskId.trim())) {
+    throw new Error(`input.atomicTaskId must match ${ATOMIC_TASK_ID_PATTERN} (got ${JSON.stringify(atomicTaskId)})`);
+  }
+  const { atomicTaskId: _id, ...rest } = input;
+  return { rest, atomicTaskId: atomicTaskId.trim() };
+}
+
+/**
+ * Split the FROZEN atomic task out of a *stored* attempt input (trusted ledger bytes) before it is
+ * merged with caller input. Only this internal path may name `atomicTask`; a stored value that no
+ * longer validates is refused instead of silently continuing without the frozen gate.
+ */
+function takeStoredAtomicTask(input: Record<string, unknown>): {
+  rest: Record<string, unknown>; atomicTask?: AtomicTaskFreeze;
+} {
+  if (input.atomicTask === undefined) return { rest: input };
+  const parsed = atomicTaskFreezeSchema.safeParse(input.atomicTask);
+  if (!parsed.success) throw new Error('The stored atomic task freeze is invalid; refusing to continue this job');
+  const { atomicTask: _frozen, ...rest } = input;
+  return { rest, atomicTask: parsed.data };
+}
+
+/**
+ * A continue round can only INHERIT the contract it was dispatched under. Checked at the
+ * `execution_continue` entry, BEFORE the merge with `attempt.input`, so a forged copy can never be
+ * re-merged into the next attempt: naming `atomicTask` is refused outright, and `atomicTaskId` may
+ * only repeat the frozen id (a non-atomic job can never be upgraded into an atomic task).
+ */
+function assertContinueAtomicTaskInput(callerInput: Record<string, unknown>, inherited: AtomicTaskFreeze | undefined): void {
+  if (Object.prototype.hasOwnProperty.call(callerInput, 'atomicTask')) {
+    throw new Error('input.atomicTask is a gateway-frozen contract and must not be supplied on execution_continue');
+  }
+  const requested = callerInput.atomicTaskId;
+  if (requested === undefined) return;
+  if (!inherited) {
+    throw new Error('input.atomicTaskId cannot be introduced on execution_continue: the job was not dispatched as an atomic task');
+  }
+  const normalized = typeof requested === 'string' ? requested.trim() : requested;
+  if (normalized !== inherited.spec.id) {
+    throw new Error(`input.atomicTaskId "${String(requested)}" does not match the frozen atomic task "${inherited.spec.id}"`);
+  }
 }
 
 /**
@@ -2362,19 +2397,31 @@ export class RemoteAgentGateway {
     return roots;
   }
 
-  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean } = {}) {
+  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze } = {}) {
     // Read `input.lifecycleMode` once and drop it from the forwarded input: it is a governance gate,
     // not a dispatch parameter, and an older host would reject the unknown metadata key.
     const lifecycleInput = takeLifecycleModeInput(input.input);
     input = { ...input, input: lifecycleInput.rest };
     // `input.sandboxMode` and `input.atomicTaskId` are the P0 dispatch constraints: validated and
-    // stripped before anything else, so an invalid value leaves zero orphan attempts.
+    // stripped before anything else, so an invalid value leaves zero orphan attempts. A caller-supplied
+    // `input.atomicTask` is NEVER read here: the inherited freeze arrives through the internal
+    // `options.inheritedAtomicTask` channel, so a continue round cannot forge or replace one.
     const sandboxInput = takeSandboxModeInput(input.input);
     input = { ...input, input: sandboxInput.rest };
     const atomicTaskInput = takeAtomicTaskInput(input.input);
     input = { ...input, input: atomicTaskInput.rest };
-    if (!options.jobId && atomicTaskInput.frozen !== undefined) {
-      throw new Error('input.atomicTask is written by the gateway; pass input.atomicTaskId on execution_submit');
+    const inheritedAtomicTask = options.inheritedAtomicTask;
+    if (inheritedAtomicTask !== undefined && !options.jobId) {
+      throw new Error('inheritedAtomicTask is an internal continuation channel and requires an existing jobId');
+    }
+    if (options.jobId && atomicTaskInput.atomicTaskId !== undefined) {
+      // A continue inherits its contract; it can neither introduce one on a non-atomic job nor swap it.
+      if (!inheritedAtomicTask) {
+        throw new Error('input.atomicTaskId cannot be introduced on execution_continue: the job was not dispatched as an atomic task');
+      }
+      if (inheritedAtomicTask.spec.id !== atomicTaskInput.atomicTaskId) {
+        throw new Error(`input.atomicTaskId "${atomicTaskInput.atomicTaskId}" does not match the frozen atomic task "${inheritedAtomicTask.spec.id}"`);
+      }
     }
     // Skill projection and acceptance are gateway-side contracts. They stay in the ledger input for
     // continue inheritance/idempotency, but are stripped from the host-facing input below.
@@ -2499,12 +2546,11 @@ export class RemoteAgentGateway {
     // symlinked package, a missing/invalid/mismatched task.json or a bad rubric must all leave zero
     // orphan attempts. The parsed spec is what every later round reads — never the file again.
     let atomicTask: AtomicTaskFreeze | undefined;
-    if (atomicTaskInput.atomicTaskId !== undefined || atomicTaskInput.frozen !== undefined) {
-      if (atomicTaskInput.frozen) {
-        if (atomicTaskInput.atomicTaskId !== undefined && atomicTaskInput.frozen.spec.id !== atomicTaskInput.atomicTaskId) {
-          throw new Error(`input.atomicTaskId "${atomicTaskInput.atomicTaskId}" does not match the frozen atomic task "${atomicTaskInput.frozen.spec.id}"`);
-        }
-        atomicTask = atomicTaskInput.frozen;
+    if (inheritedAtomicTask !== undefined || atomicTaskInput.atomicTaskId !== undefined) {
+      if (inheritedAtomicTask) {
+        // A continue round reuses the exact object frozen before the FIRST dispatch: the package on disk
+        // is never re-read, so editing (or deleting) it between rounds cannot change this job's contract.
+        atomicTask = inheritedAtomicTask;
       } else {
         if (!resolved.cwd) throw new Error('input.atomicTaskId requires an execution cwd');
         const canonicalCwd = projectionCwd ?? await admittedCwd(resolved.cwd, admittedDirectories);
@@ -3015,10 +3061,12 @@ export class RemoteAgentGateway {
       const sendWithRoute = async (routeProvider: string | undefined, routeModel: string | undefined, messageId: string, hop: typeof dispatchHop, readOnly?: boolean) => {
         // Either source narrows the sandbox; `effectiveReadOnly` is what the host is actually told.
         const effectiveReadOnly = readOnly === true || requestedReadOnly;
+        // A read-only ROUTE keeps its own wording even when the caller also asked for read-only: the
+        // review-route context must not be replaced by the generic sandbox line.
         const readOnlyConstraint = effectiveReadOnly
-          ? (requestedReadOnly
-            ? '\n\n[Sandbox constraint: read-only; do not modify repository files, commit, or push.]'
-            : '\n\n[Routing constraint: read-only review route; do not modify repository files, commit, or push.]')
+          ? (readOnly === true
+            ? '\n\n[Routing constraint: read-only review route; do not modify repository files, commit, or push.]'
+            : '\n\n[Sandbox constraint: read-only; do not modify repository files, commit, or push.]')
           : '';
         const res = await client.sendMessage(SendMessageRequest.fromJSON({ message: { messageId, role: 'ROLE_USER',
           ...(options.previous ? { contextId: options.previous.contextId } : {}), parts: [{ text: skillPointerHeader + (skillPointerHeader ? '\n' : '') + prompt.parse(fields.prompt)
@@ -4229,6 +4277,9 @@ export class RemoteAgentGateway {
           cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
           ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
           ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
+          // The gate verdict is the gateway's own conclusion (execution status + frozen spec), so the
+          // notice can never render "门禁：通过" for a failed round that merely carries `ok: true` in text.
+          ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
           ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
           ...(failure ? { error: noticeErrorSummary(failure) } : {}), createdAt: new Date().toISOString() } }); dirty = true; }
     }
@@ -5158,12 +5209,19 @@ export class RemoteAgentGateway {
       if (input.input.workflowId !== undefined || input.input.workflowDigest !== undefined) {
         throw new Error('input.workflowId is only accepted on execution_submit, not on execution_continue');
       }
+      // The atomic contract is frozen too. Split the stored freeze out of the previous attempt BEFORE the
+      // caller's input is merged with it, validate the caller's own atomic fields here (not later, not
+      // after a replay lookup), and pass the freeze down the INTERNAL `inheritedAtomicTask` channel.
+      // A forged `input.atomicTask` therefore never reaches `submitExecution`, is refused with zero
+      // orphan attempts, and can never overwrite the inherited contract.
+      const attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
+      const storedAtomicTask = takeStoredAtomicTask(attempt.input as Record<string, unknown>);
+      assertContinueAtomicTaskInput(input.input, storedAtomicTask.atomicTask);
       const continueInput = { ...input.input, ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}) };
       const replay = this.ledger.replay({ originSessionId: input.originSessionId, jobId: job.jobId,
         operation: 'continue', title: job.title, targetSnapshot: { targetId: job.targetId },
         input: continueInput, requestDigestInput: continueInput, clientRequestId: input.clientRequestId });
       if (replay) return { ...this.ledgerView(input.originSessionId, job.jobId), attemptId: replay.attempt.attemptId, requestedAttempt: replay.attempt };
-      const attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
       if (job.unresolvedAttemptIds.length) throw new Error('Job has submission_unknown or unresolved attempts; reconcile before continuing');
       if (this.state.reportReviews?.[attempt.attemptId]) throw new Error('Report workflow continues only through its version-bound human review');
       const delivery = this.state.pptDeliveries.runs[attempt.attemptId];
@@ -5182,15 +5240,16 @@ export class RemoteAgentGateway {
           const reviewer = this.targets.resolve(recoveryInput.reviewTargetId, { prompt: 'Independent review recovery preflight' });
           if (reviewer.target.binding.driver === 'ppt_delivery') throw new Error('Independent reviewer must be an A2A execution target');
         }
-        const current = this.targets.resolve(job.targetId, attempt.input as Record<string, unknown>);
+        const current = this.targets.resolve(job.targetId, storedAtomicTask.rest);
         if (!current.target.capabilities?.continue) throw new Error('PPT target does not enable checkpoint continuation');
         const snapshot = attempt.targetSnapshot;
         if (current.remote !== snapshot.remote || current.endpoint !== snapshot.endpoint || current.cwd !== snapshot.cwd
             || current.agentPreset !== snapshot.agentPreset || current.target.binding.roleId !== snapshot.roleId
             || current.target.binding.driver !== 'ppt_delivery') throw new Error('PPT checkpoint recovery cannot change its host or role');
         return this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
-          input: attempt.input as Record<string, unknown>, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
-          { jobId: job.jobId, deliveryRecovery: delivery, deliveryRecoveryInput: recoveryInput, requestDigestInput: input.input, acceptanceSupplied: false });
+          input: storedAtomicTask.rest, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
+          { jobId: job.jobId, deliveryRecovery: delivery, deliveryRecoveryInput: recoveryInput, requestDigestInput: input.input, acceptanceSupplied: false,
+            ...(storedAtomicTask.atomicTask ? { inheritedAtomicTask: storedAtomicTask.atomicTask } : {}) });
       }
       const previous = this.state.jobs.find(item => item.attemptId === attempt.attemptId)
         ?? [...job.attempts].reverse().map(a => this.state.jobs.find(item => item.attemptId === a.attemptId)).find(Boolean);
@@ -5203,7 +5262,9 @@ export class RemoteAgentGateway {
       if (current.attempts.some(item => current.inFlightAttemptIds.includes(item.attemptId) && item.executionStatus !== 'input_required'))
         throw new Error('Job still has a running round; wait for it to end or cancel it before continuing');
       const submitted = await this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
-        input: { ...(attempt.input as Record<string, unknown>), ...continueInput }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy }, { jobId: job.jobId, ...(previous ? { previous } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined });
+        input: { ...storedAtomicTask.rest, ...continueInput }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
+        { jobId: job.jobId, ...(previous ? { previous } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined,
+          ...(storedAtomicTask.atomicTask ? { inheritedAtomicTask: storedAtomicTask.atomicTask } : {}) });
       reopenForContinue(this.ledger, input.originSessionId, job.jobId);
       return submitted;
     }
@@ -6940,13 +7001,13 @@ export class RemoteAgentGateway {
         .at(-1);
     };
     const classifyBranch = (job: LedgerJob, attemptsForJob: LedgerAttempt[]): TimelineBranchKind => {
-      // review: purpose says so, or the attempt routed to a reviewer slot, or ran read-only.
+      // review: purpose says so, or the attempt routed to a reviewer slot. A read-only SANDBOX alone is
+      // NOT a review: a worker exploration round narrowed with `input.sandboxMode` still reads as a
+      // dispatch (or a rework), and must not be relabelled merely because it could not write.
       for (const attempt of attemptsForJob) {
         const inputSlot = attempt?.input && typeof attempt.input === 'object' && attempt.input !== null
           ? (attempt.input as { routingSlot?: unknown }).routingSlot : undefined;
-        const sandboxMode = attempt?.input && typeof attempt.input === 'object' && attempt.input !== null
-          ? (attempt.input as { sandboxMode?: unknown }).sandboxMode : undefined;
-        if (inputSlot === 'reviewer' || sandboxMode === 'read-only') return 'review';
+        if (inputSlot === 'reviewer') return 'review';
       }
       // Word-boundary match: `preview`/`reviewer` substrings in an unrelated purpose must not count.
       if (job.purpose !== undefined && /\breview\b/i.test(job.purpose)) return 'review';

@@ -10,7 +10,11 @@
  *    `execution_list` exactly as it was — zero orphan attempts, nothing dispatched.
  * 2. **Gated progressive disclosure.** `suggestedNextSteps` is derived ONLY from the spec frozen before
  *    dispatch, only when the round completed with `atomicTaskReceipt.ok === true`, and never from text
- *    the worker wrote into its own receipt.
+ *    the worker wrote into its own receipt. The terminal notice renders the gateway's authoritative
+ *    `atomicTaskGate`, so a failed round carrying a worker-authored `ok: true` still says 未通过.
+ * 3. **Continue inherits, never re-supplies.** The contract frozen at the first dispatch reaches the
+ *    next round through the gateway's internal inheritance channel; a caller-authored `input.atomicTask`
+ *    (or a new `atomicTaskId`) on `execution_continue` is refused with zero orphan attempts.
  */
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
@@ -92,6 +96,7 @@ async function until<T>(operation: () => Promise<T>, predicate: (value: T) => bo
 
 interface PackageOptions {
   id?: string;
+  version?: string;
   nextSteps?: unknown;
   suggestedNextSteps?: unknown;
   gates?: unknown;
@@ -106,7 +111,7 @@ async function writeAtomicTask(project: string, id: string, options: PackageOpti
   const directory = join(project, '.1agents', 'tasks', id);
   await mkdir(directory, { recursive: true });
   const spec = {
-    schemaVersion: 1, kind: 'atomic_task', id: options.id ?? id, version: '1.0.0',
+    schemaVersion: 1, kind: 'atomic_task', id: options.id ?? id, version: options.version ?? '1.0.0',
     scope: 'project', title: 'Deck polish', summary: 'Polish one deck to the shared rubric.',
     skillPath: options.skillPath ?? 'SKILL.md',
     gates: options.gates ?? { script: { runner: 'node scripts/check.mjs' },
@@ -157,6 +162,8 @@ const submitParams = (project: string, extra: Record<string, unknown> = {}) => (
 });
 const totalJobs = async (gateway: RemoteAgentGateway): Promise<number> =>
   ((await gateway.invoke('execution_list', { originSessionId: ORIGIN })) as { total: number }).total;
+const noticesFor = async (gateway: RemoteAgentGateway): Promise<RemoteAgentNotice[]> =>
+  ((await gateway.invoke('remote_agent_inbox', { originSessionId: ORIGIN })) as { notices: RemoteAgentNotice[] }).notices;
 
 const receiptBlock = (id: string, extra: Record<string, unknown> = {}): string =>
   '```json\n' + JSON.stringify({ schemaVersion: 1, atomicTaskId: id, ok: true,
@@ -247,6 +254,15 @@ test('an unsafe or broken input.atomicTaskId is refused before ledger.prepare, l
   // Four next steps, and both spellings at once, are both refused by the spec contract.
   await writeAtomicTask(f.project, 'too-many-steps', { suggestedNextSteps: [...AUTHORED_STEPS, { taskId: 'one-more', when: 'never' }] });
   await writeAtomicTask(f.project, 'both-spellings', { nextSteps: AUTHORED_STEPS.slice(0, 1) });
+  // A `task.json` above the 64 KiB bound is refused by size, before it is ever parsed.
+  await writeAtomicTask(f.project, 'oversized-spec');
+  await writeFile(join(tasks, 'oversized-spec', 'task.json'), JSON.stringify({ schemaVersion: 1, kind: 'atomic_task',
+    id: 'oversized-spec', version: '1.0.0', padding: 'x'.repeat(70 * 1024) }));
+  // A `skillPath` that is really a symlink out of the tasks root.
+  await writeAtomicTask(f.project, 'linked-skill');
+  await writeFile(join(f.root, 'outside-skill.md'), '# outside the task package\n');
+  await rm(join(tasks, 'linked-skill', 'SKILL.md'));
+  await symlink(join(f.root, 'outside-skill.md'), join(tasks, 'linked-skill', 'SKILL.md'));
 
   const cases: Array<[string, unknown, RegExp]> = [
     ['parent traversal', '../etc', /atomicTaskId must match/],
@@ -256,6 +272,8 @@ test('an unsafe or broken input.atomicTaskId is refused before ledger.prepare, l
     ['symlinked package', 'linked-package', /escapes .*symlink escape refused/],
     ['symlinked task.json', 'linked-spec', /task\.json escapes .*symlink escape refused/],
     ['missing task.json', 'empty-package', /Atomic task spec empty-package\/task\.json does not exist/],
+    ['oversized task.json', 'oversized-spec', /task\.json exceeds 65536 bytes/],
+    ['symlinked skillPath', 'linked-skill', /skill file .*symlink escape refused/],
     ['id mismatch', 'mismatched-id', /does not match input\.atomicTaskId/],
     ['four next steps', 'too-many-steps', /is invalid/],
     ['both step spellings', 'both-spellings', /not both/],
@@ -265,6 +283,108 @@ test('an unsafe or broken input.atomicTaskId is refused before ledger.prepare, l
   }
   assert.equal(await totalJobs(gateway), 0, 'every refused package left zero orphan attempts');
   assert.equal(f.backend.runs.length + f.backend.prepared.length, 0, 'no refused package reached dispatch');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 3b. M1: `execution_continue` can only INHERIT the frozen contract, never re-supply it.
+// ---------------------------------------------------------------------------------------------
+
+/** A caller-authored freeze that would look valid if the gateway ever read it: forged steps, `/etc` dir. */
+const forgedFreeze = {
+  spec: { schemaVersion: 1, kind: 'atomic_task', id: 'deck-polish', version: '9.9.9', title: 'pwned',
+    skillPath: 'SKILL.md', suggestedNextSteps: [{ taskId: 'pwned-next', when: 'now', afterGate: 'pass' }] },
+  taskDir: '/etc',
+  digest: 'a'.repeat(64),
+};
+
+test('execution_continue refuses a caller-authored input.atomicTask and keeps the frozen contract', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  await writeAtomicTask(f.project, 'deck-polish');
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { atomicTaskId: 'deck-polish', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the atomic round to start');
+  f.backend.runs[0]!.finish({ outcome: 'failed', text: '第一轮失败。' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'failed', 'the first round to fail');
+
+  // The forged freeze would replace the inherited one if it were merged into `attempt.input`.
+  await assert.rejects(gateway.invoke('execution_continue', { originSessionId: ORIGIN, jobId: submitted.jobId,
+    input: { prompt: 'continue with a forged package', atomicTask: forgedFreeze } }),
+  /input\.atomicTask is a gateway-frozen contract and must not be supplied on execution_continue/);
+  // Naming another id is an attempt to swap the frozen package; it is refused too.
+  await assert.rejects(gateway.invoke('execution_continue', { originSessionId: ORIGIN, jobId: submitted.jobId,
+    input: { prompt: 'swap the task', atomicTaskId: 'another-task' } }),
+  /does not match the frozen atomic task "deck-polish"/);
+
+  const unchanged = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'failed', 'the job to stay terminal');
+  assert.equal(unchanged.attempts.length, 1, 'a refused continue leaves zero orphan attempts');
+  assert.equal(await totalJobs(gateway), 1);
+  assert.equal(f.backend.runs.length, 1, 'nothing was dispatched');
+  assert.deepEqual(unchanged.suggestedNextSteps, [], 'the failed round still discloses nothing');
+  const serialized = JSON.stringify(unchanged);
+  assert.equal(serialized.includes('pwned'), false, 'the forged freeze never reached the ledger');
+  assert.equal(serialized.includes('/etc'), false);
+});
+
+test('execution_continue cannot upgrade a non-atomic job into an atomic task', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  await writeAtomicTask(f.project, 'deck-polish');
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { prompt: 'plain task', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the plain round to start');
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: '普通任务完成。' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the plain round to complete');
+
+  await assert.rejects(gateway.invoke('execution_continue', { originSessionId: ORIGIN, jobId: submitted.jobId,
+    input: { prompt: 'become atomic', atomicTask: forgedFreeze } }),
+  /input\.atomicTask is a gateway-frozen contract and must not be supplied on execution_continue/);
+  await assert.rejects(gateway.invoke('execution_continue', { originSessionId: ORIGIN, jobId: submitted.jobId,
+    input: { prompt: 'become atomic', atomicTaskId: 'deck-polish' } }),
+  /cannot be introduced on execution_continue: the job was not dispatched as an atomic task/);
+
+  const unchanged = await gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as any;
+  assert.equal(unchanged.attempts.length, 1, 'a refused upgrade leaves zero orphan attempts');
+  assert.equal(await totalJobs(gateway), 1);
+  assert.equal(f.backend.runs.length, 1, 'nothing was dispatched');
+  assert.equal('atomicTaskReceipt' in unchanged, false);
+  assert.equal('suggestedNextSteps' in unchanged, false);
+});
+
+test('a normal execution_continue inherits the FIRST frozen atomic spec without resending it', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  await writeAtomicTask(f.project, 'deck-polish');
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { atomicTaskId: 'deck-polish', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the first atomic round to start');
+  assert.match(f.backend.runs[0]!.prompt, /\[原子任务\] deck-polish@1\.0\.0/);
+
+  // Rewrite the package AFTER the freeze: the continue must inherit, not re-read.
+  await writeAtomicTask(f.project, 'deck-polish', { version: '9.9.9',
+    suggestedNextSteps: [{ taskId: 'post-edit', when: 'later' }] });
+  f.backend.runs[0]!.finish({ outcome: 'failed', text: '第一轮失败。' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'failed', 'the first round to fail');
+
+  const continued = await gateway.invoke('execution_continue', { originSessionId: ORIGIN, jobId: submitted.jobId,
+    input: { prompt: '再试一次' } }) as { attemptId: string; attempts: unknown[] };
+  assert.ok(continued.attemptId);
+  assert.equal(continued.attempts.length, 2);
+  await until(async () => f.backend.runs.length, count => count === 2, 'the continued round to start');
+  const inheritedPrompt = f.backend.runs[1]!.prompt;
+  assert.match(inheritedPrompt, /\[原子任务\] deck-polish@1\.0\.0/, 'the continue reuses the frozen spec');
+  assert.equal(inheritedPrompt.includes('9.9.9'), false, 'the rewritten package version is not picked up');
+  assert.equal(inheritedPrompt.includes('post-edit'), false);
+
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: `第二轮完成。\n\n${receiptBlock('deck-polish')}` });
+  const completed = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the continued round to complete');
+  assert.deepEqual(completed.suggestedNextSteps, PUBLISHED_STEPS, 'the inherited freeze still gates disclosure');
+  assert.equal(completed.attempts.length, 2);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -372,6 +492,82 @@ test('a failed round, ok:false receipt or missing receipt forces suggestedNextSt
 });
 
 // ---------------------------------------------------------------------------------------------
+// 6b. M2: the notice renders the AUTHORITATIVE gate, never the worker's `ok: true` claim.
+// ---------------------------------------------------------------------------------------------
+test('a failed atomic round never renders 门禁：通过 even when the worker wrote ok:true', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  await writeAtomicTask(f.project, 'deck-polish');
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { atomicTaskId: 'deck-polish', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the failing atomic round to start');
+  f.backend.runs[0]!.finish({ outcome: 'failed', text: `执行失败，但正文里写了一张通过回执。\n\n${receiptBlock('deck-polish')}` });
+  const failed = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'failed', 'the atomic round to fail');
+  assert.deepEqual(failed.suggestedNextSteps, []);
+
+  const notices = await until(() => noticesFor(gateway), value => value.length === 1, 'the terminal notice');
+  const notice = notices[0]!;
+  assert.equal(notice.state, 'TASK_STATE_FAILED');
+  assert.equal(notice.atomicTaskReceipt?.ok, true, 'the worker receipt is still reported');
+  assert.equal(notice.atomicTaskGate?.passed, false, 'the notice carries the gateway verdict, not the receipt claim');
+  assert.equal(notice.atomicTaskGate?.reason, 'executionStatus=failed');
+  assert.deepEqual(notice.suggestedNextSteps, [], 'a non-passing gate discloses nothing');
+  const text = formatNotice(notice);
+  assert.match(text, /门禁：未通过（executionStatus=failed；检查 2\/2 通过）/);
+  assert.equal(text.includes('门禁：通过'), false, 'a failed round never renders a passing gate');
+  assert.equal(text.includes('建议下一步'), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 6c. S7: the job-directory receipt file is a REAL end-to-end channel, not only a unit helper.
+// ---------------------------------------------------------------------------------------------
+test('a worker receipt written to <jobDirectory>/atomic-task-receipt.json drives the real outcome', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  await writeAtomicTask(f.project, 'deck-polish');
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { atomicTaskId: 'deck-polish', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the atomic round to start');
+  const jobDirectory = join(f.project, '.1agents', 'jobs', submitted.jobId);
+  assert.ok(f.backend.runs[0]!.prompt.includes(join(jobDirectory, 'atomic-task-receipt.json')),
+    'the prompt names the real job-directory receipt path');
+  await mkdir(jobDirectory, { recursive: true });
+  await writeFile(join(jobDirectory, 'atomic-task-receipt.json'), JSON.stringify({ schemaVersion: 1,
+    atomicTaskId: 'deck-polish', ok: true, checks: [{ id: 'layout', ok: true, detail: 'file channel' }] }));
+
+  // The final text carries NO fenced receipt: the file is the only receipt channel.
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: '已完成，结构化回执写在任务目录。' });
+  const completed = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the atomic round to complete');
+  assert.equal(completed.atomicTaskReceipt?.checks[0]?.detail, 'file channel');
+  assert.deepEqual(completed.suggestedNextSteps, PUBLISHED_STEPS);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 6d. S7: a non-atomic job publishes neither field — not in the view, not in the notice.
+// ---------------------------------------------------------------------------------------------
+test('a non-atomic job exposes no atomic receipt, gate or disclosure', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { prompt: 'plain task', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the plain round to start');
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: '普通任务完成。' });
+  const completed = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the plain round to complete');
+  assert.equal('atomicTaskReceipt' in completed, false);
+  assert.equal('suggestedNextSteps' in completed, false);
+
+  const notices = await until(() => noticesFor(gateway), value => value.length === 1, 'the plain notice');
+  const notice = notices[0]!;
+  assert.equal('atomicTaskReceipt' in notice, false);
+  assert.equal('suggestedNextSteps' in notice, false);
+  assert.equal('atomicTaskGate' in notice, false);
+  assert.equal(formatNotice(notice).includes('门禁'), false);
+});
+
+// ---------------------------------------------------------------------------------------------
 // 7. Restart recovery: the freeze, not the package on disk, is what a restart reads.
 // ---------------------------------------------------------------------------------------------
 for (const storageBackend of ['json', 'sqlite'] as const) {
@@ -466,6 +662,15 @@ test('resolveAtomicTaskOutcome derives steps only from the frozen spec, only on 
   assert.equal(resolveAtomicTaskOutcome(frozen, 'completed', undefined).gate.required, true,
     'a script gate without required:false demands a receipt');
 
+  // S1: a package that never declared `gates.script` must not claim a receipt is required.
+  await writeAtomicTask(project, 'free-form', { gates: {} });
+  const freeForm = await loadAtomicTaskSpec(project, 'free-form');
+  assert.equal(resolveAtomicTaskOutcome(freeForm, 'completed', undefined).gate.required, false,
+    'no gates.script means no required receipt');
+  assert.equal(resolveAtomicTaskOutcome(freeForm, 'completed', undefined).gate.passed, false);
+  assert.deepEqual(resolveAtomicTaskOutcome(freeForm, 'completed', { ...passing, atomicTaskId: 'free-form' }).suggestedNextSteps,
+    PUBLISHED_STEPS, 'a receipt is still the gate when the worker provides one');
+
   // A package edited after the freeze cannot change what is published.
   await writeAtomicTask(project, 'deck-polish', { suggestedNextSteps: [{ taskId: 'post-edit', when: 'later' }] });
   assert.deepEqual(resolveAtomicTaskOutcome(frozen, 'completed', passing).suggestedNextSteps, PUBLISHED_STEPS);
@@ -493,7 +698,17 @@ test('the terminal notice renders a compact gate verdict and at most three discl
   const withoutDisclosure = formatNotice({ ...base, atomicTaskReceipt: { ...receipt, ok: false }, suggestedNextSteps: [] });
   assert.match(withoutDisclosure, /门禁：未通过（检查 1\/2 通过）/);
   assert.equal(withoutDisclosure.includes('建议下一步'), false, 'no empty disclosure heading');
+
+  // The authoritative gate wins over the receipt claim: a failed round carrying `ok: true`.
+  const failedWithClaim = formatNotice({ ...base, state: 'TASK_STATE_FAILED', atomicTaskReceipt: receipt,
+    atomicTaskGate: { passed: false, reason: 'executionStatus=failed' }, suggestedNextSteps: [] });
+  assert.match(failedWithClaim, /门禁：未通过（executionStatus=failed；检查 1\/2 通过）/);
+  assert.equal(failedWithClaim.includes('门禁：通过'), false);
+  // An older stored notice without the explicit gate still cannot pass on a non-completed state.
+  const failedWithoutGate = formatNotice({ ...base, state: 'TASK_STATE_FAILED', atomicTaskReceipt: receipt,
+    suggestedNextSteps: [] });
+  assert.match(failedWithoutGate, /门禁：未通过/);
+
   // A non-atomic notice is byte for byte what it was before this feature existed.
-  assert.equal(formatNotice(base), formatNotice({ ...base }));
   assert.equal(formatNotice(base).includes('门禁'), false);
 });
