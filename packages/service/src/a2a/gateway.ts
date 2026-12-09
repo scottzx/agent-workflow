@@ -157,6 +157,19 @@ const configSchema = z.object({
   projectDiscovery: projectDiscoveryConfigSchema.optional(),
   exemplar: exemplarConfigSchema.optional(),
   pollIntervalMs: z.number().int().min(50).max(60_000).default(3000),
+  /**
+   * Hard upper bound for ONE phase of `reconcile()`. A phase that never settles is abandoned after this
+   * window (the work itself is not killable, but the round stops waiting for it) so a stuck probe, refresh
+   * or cancellation can never pin `this.reconciling` and starve the notification/delivery phases behind it.
+   * The physical session-archive scan gets `Math.max(this, 60_000)` because it walks real directories.
+   */
+  reconcilePhaseTimeoutMs: z.number().int().min(50).max(10 * 60_000).default(30_000),
+  /**
+   * Staleness threshold for the `/health` reconcile watchdog. Omitted, it derives from the poll cadence:
+   * `Math.max(60_000, pollIntervalMs * 10)`. Exceeding it while a round is in flight (or after the last
+   * completed round) reports `reconcile.status: "degraded"` instead of a silent `ok`.
+   */
+  reconcileStallThresholdMs: z.number().int().min(1_000).max(24 * 60 * 60_000).optional(),
   /** Upper bound for the in-memory exponential backoff applied to a stuck or failing non-terminal job. */
   refreshMaxBackoffMs: z.number().int().min(50).max(24 * 60 * 60_000).default(5 * 60_000),
   /**
@@ -876,6 +889,15 @@ function requestedDeliveryMode(field: unknown, declared: DeliveryMode | undefine
 const ARCHIVE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 /** Short window within which repeated save() calls collapse into one atomic write (well under 500 ms). */
 const SAVE_COALESCE_MS = 200;
+/** One `reconcile()` phase may warn at most this often, so a permanently failing phase cannot flood the log. */
+const RECONCILE_ERROR_LOG_INTERVAL_MS = 60_000;
+/** Raised by the per-phase watchdog; the phase's own work is left running, only the wait is abandoned. */
+class ReconcilePhaseTimeout extends Error {
+  constructor(readonly phase: string, readonly timeoutMs: number) {
+    super(`reconcile phase ${phase} did not settle within ${timeoutMs}ms`);
+    this.name = 'ReconcilePhaseTimeout';
+  }
+}
 
 export class RemoteAgentGateway {
   readonly config: Config;
@@ -921,6 +943,15 @@ export class RemoteAgentGateway {
   private readonly inputRequiredAlerts = new Map<string, { sessionId?: string; contextId: string; since: string }>();
   private closeFailures = 0;
   private reconciling?: Promise<void>;
+  /** Watchdog bookkeeping for the background main loop; all times are `this.now()` milliseconds. */
+  private reconcileStartedAt?: number;
+  private lastReconcileCompletedAt?: string;
+  private lastReconcileDurationMs?: number;
+  private lastReconcileError?: { phase: string; message: string; at: string };
+  private reconcileTimeouts = 0;
+  private reconcileFailures = 0;
+  /** Last throttled warn per phase, so one permanently broken phase cannot flood the log. */
+  private readonly reconcileErrorLoggedAt = new Map<string, number>();
   private workbenchQueue: Promise<void> = Promise.resolve();
   /** Immutable, digest-anchored workflow version history; the formal pointer is a person's decision only. */
   private readonly workflowVersions: WorkflowVersionStore;
@@ -1085,9 +1116,13 @@ export class RemoteAgentGateway {
       }
     }
     catch (error) { void this.projectDiscovery?.close().catch(() => {}); try { this.storage.close(); } catch { /* best effort */ } this.lease.close(); throw error; }
-    this.timer = setInterval(() => { void this.reconcile().catch(() => {}); }, this.config.pollIntervalMs);
+    this.timer = setInterval(() => {
+      // Never silently swallow a failed round: `logReconcileError` is throttled per phase, so a persistent
+      // fault is visible in the log without writing one line per poll tick.
+      void this.reconcile().catch(error => this.logReconcileError('reconcile', error instanceof Error ? error.message : String(error)));
+    }, this.config.pollIntervalMs);
     this.timer.unref();
-    void this.reconcile().catch(() => {});
+    void this.reconcile().catch(error => this.logReconcileError('reconcile', error instanceof Error ? error.message : String(error)));
   }
 
   /** Load the initial in-memory state (hot only) from the configured backend with the historical validation. */
@@ -4432,6 +4467,8 @@ export class RemoteAgentGateway {
     // A job that has just entered a terminal state has nothing left to back off for.
     if (terminal.has(state)) this.refreshBackoff.delete(this.jobRefreshKey(job));
     const stepIncomplete = this.stepJobIncomplete(job);
+    /** A newly persisted, owner-bound notice that must be queued on the main path, not left to `reconcile()`. */
+    let immediateDelivery: { notice: RemoteAgentNotice; deliveryId: string } | undefined;
     if (actionable.has(state) && !stepIncomplete) {
       const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
       const failure = failureOf(task);
@@ -4439,9 +4476,10 @@ export class RemoteAgentGateway {
       // the frozen pre-dispatch spec, never from the worker's own text.
       const atomicOutcome = this.atomicTaskOutcome(job.attemptId, this.standardState(state), task, this.atomicJobDirectoryOf(job));
       const noticeId = createHash('sha256').update(JSON.stringify([job.remote, job.taskId, state, task.status?.timestamp])).digest('hex');
-      if (!this.state.notices.some(value => value.notice.noticeId === noticeId)) { this.state.notices.push({
-        ...(this.sessions.hasBinding(job.originSessionId) ? { sessionDeliveryId: `a2a-notice:${noticeId}` } : { target: job.notificationTarget }),
-        notice: { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
+      const deliveryId = `a2a-notice:${noticeId}`;
+      const ownerBound = this.sessions.hasBinding(job.originSessionId);
+      if (!this.state.notices.some(value => value.notice.noticeId === noticeId)) {
+        const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
           cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
           ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
           ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
@@ -4449,7 +4487,16 @@ export class RemoteAgentGateway {
           // notice can never render "门禁：通过" for a failed round that merely carries `ok: true` in text.
           ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
           ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
-          ...(failure ? { error: noticeErrorSummary(failure) } : {}), createdAt: new Date().toISOString() } }); dirty = true; }
+          ...(failure ? { error: noticeErrorSummary(failure) } : {}), createdAt: new Date().toISOString() };
+        this.state.notices.push({
+          ...(ownerBound ? { sessionDeliveryId: deliveryId } : { target: job.notificationTarget }),
+          notice,
+        });
+        // Main-path decoupling: a bound owner is served here and now. `reconcile()` stays the backfill path for
+        // every other record, but a stalled background loop can no longer strand a finished single-step task.
+        if (ownerBound) immediateDelivery = { notice, deliveryId };
+        dirty = true;
+      }
     }
     if (job.attemptId) {
       const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}) };
@@ -4464,6 +4511,22 @@ export class RemoteAgentGateway {
     // would otherwise be skipped and a restart could roll the job back to the pre-poll snapshot. A redundant JSON
     // save() is a coalesced no-op.
     if (dirty) this.save();
+    // Push the just-persisted notice to a bound owner WITHOUT waiting for the background main loop. The
+    // `hasDelivery` guard keeps a repeated poll from replacing already-admitted queue text; the durable notice
+    // record plus `reconcile()` stay as the retry/backfill path if this immediate attempt fails.
+    if (immediateDelivery && this.sessions.healthy && this.sessions.hasBinding(job.originSessionId)) {
+      try {
+        if (!this.sessions.hasDelivery(job.originSessionId, immediateDelivery.deliveryId)) {
+          this.sessions.enqueue({
+            originSessionId: job.originSessionId,
+            messageId: immediateDelivery.deliveryId,
+            notice: { form: 'notice', summary: formatNoticeSummary(immediateDelivery.notice) },
+            text: formatNotice(immediateDelivery.notice),
+          });
+        }
+      } catch { /* the durable notice is already in state.notices; reconcile() backfills it */ }
+      void this.sessions.reconcile().catch(() => {});
+    }
     if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
     try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
   }
@@ -4515,8 +4578,13 @@ export class RemoteAgentGateway {
     this.state.notices.push({ ...(ownerBound ? { sessionDeliveryId: `a2a-notice:${noticeId}` } : (raw?.notificationTarget ? { target: raw.notificationTarget } : {})), notice });
     this.save();
     if (this.sessions.healthy && this.sessions.hasBinding(originSessionId)) {
-      try { this.sessions.enqueue({ originSessionId, messageId: `a2a-notice:${noticeId}`, notice: { form: 'notice', summary: formatNoticeSummary(notice) }, text: formatNotice(notice) }); }
-      catch { /* durable notice is already in state.notices; reconcile drains it */ }
+      try {
+        if (!this.sessions.hasDelivery(originSessionId, `a2a-notice:${noticeId}`)) {
+          this.sessions.enqueue({ originSessionId, messageId: `a2a-notice:${noticeId}`, notice: { form: 'notice', summary: formatNoticeSummary(notice) }, text: formatNotice(notice) });
+        }
+      } catch { /* durable notice is already in state.notices; reconcile drains it */ }
+      // Same main-path rule as `update()`: enqueueing must not wait for the background reconcile loop.
+      void this.sessions.reconcile().catch(() => {});
     }
     try {
       this.fanoutSubscribers({ originSessionId, jobId, ...(view.caseId ? { caseId: view.caseId } : {}), ...(view.purpose ? { purpose: view.purpose } : {}),
@@ -4684,97 +4752,108 @@ export class RemoteAgentGateway {
   async reconcile(): Promise<void> {
     if (this.closed) return;
     if (this.reconciling) return this.reconciling;
+    const startedAt = this.now();
+    this.reconcileStartedAt = startedAt;
+    const phaseTimeoutMs = this.config.reconcilePhaseTimeoutMs;
     const pending = (async () => {
-      await Promise.allSettled(this.targets.listTargets().filter(target => target.enabled && target.kind !== 'workflow' && !this.targets.getHealth(target.targetId))
-        .map(target => this.probeTarget(target.targetId)));
-      await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
-      this.pruneRefreshBackoff();
+      // Every phase below is isolated: a throw OR a promise that never settles is recorded and then abandoned,
+      // and the phases after it still run. Notification backfill and session delivery are deliberately near the
+      // end, so a stuck probe/refresh/cancellation can never starve them again (the 1.1.29 silent standstill).
+      await this.runReconcilePhase('probeTargets', () => Promise.allSettled(this.targets.listTargets()
+        .filter(target => target.enabled && target.kind !== 'workflow' && !this.targets.getHealth(target.targetId))
+        .map(target => this.probeTarget(target.targetId))), phaseTimeoutMs);
+      await this.runReconcilePhase('refreshJobs', async () => {
+        await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
+        this.pruneRefreshBackoff();
+      }, phaseTimeoutMs);
       // Converge zombie `submission_unknown` attempts that provably never reached a remote Task before any
       // consumer drives the job again, so the active view and the later session-archive scan see a terminal job.
-      if (this.storage.healthy) this.convergeZombieUnknownAttempts();
+      await this.runReconcilePhase('convergeZombieUnknown', () => {
+        if (this.storage.healthy) this.convergeZombieUnknownAttempts();
+      }, phaseTimeoutMs);
       // Resume the step funnel for every active multi-step job whose current executor turn has finished.
       // The ledger is the only state: a restart simply re-runs this loop from `job.steps[]`.
-      for (const row of this.ledger.listActiveStepJobs()) {
-        if (this.closed) break;
-        try {
-          const view = this.ledger.get(row.originSessionId, row.jobId);
-          if (view.inFlightAttemptIds.length) continue; // a companion/executor turn is still running
-          const current = view.attempts.find(attempt => attempt.attemptId === view.currentAttemptId);
-          // Adopt the finished executor turn's session so the next step continues the SAME session.
-          if (current?.sessionRole === 'executor' && current.backendRunRef?.sessionId
-              && view.steps?.some(step => step.status === 'running') && !view.sessions?.executor?.sessionId) {
-            this.ledger.updateCompanionSession(row.originSessionId, row.jobId, 'executor',
-              { status: 'active', sessionId: String(current.backendRunRef.sessionId), backendRunRef: current.backendRunRef });
+      await this.runReconcilePhase('advanceStepJobs', async () => {
+        for (const row of this.ledger.listActiveStepJobs()) {
+          if (this.closed) break;
+          try {
+            const view = this.ledger.get(row.originSessionId, row.jobId);
+            if (view.inFlightAttemptIds.length) continue; // a companion/executor turn is still running
+            const current = view.attempts.find(attempt => attempt.attemptId === view.currentAttemptId);
+            // Adopt the finished executor turn's session so the next step continues the SAME session.
+            if (current?.sessionRole === 'executor' && current.backendRunRef?.sessionId
+                && view.steps?.some(step => step.status === 'running') && !view.sessions?.executor?.sessionId) {
+              this.ledger.updateCompanionSession(row.originSessionId, row.jobId, 'executor',
+                { status: 'active', sessionId: String(current.backendRunRef.sessionId), backendRunRef: current.backendRunRef });
+            }
+            await advanceStepJob(this.ledger, this.stepAdapter(), row.originSessionId, row.jobId);
+            this.emitStepJobProgressIfActive(row.originSessionId, row.jobId);
+            this.emitStepJobTerminalNoticeIfReady(row.originSessionId, row.jobId);
+          } catch (error) {
+            console.error(`[a2a-gateway] step advance failed for job ${row.jobId}: ${error instanceof Error ? error.message : String(error)}`);
           }
-          await advanceStepJob(this.ledger, this.stepAdapter(), row.originSessionId, row.jobId);
-          this.emitStepJobProgressIfActive(row.originSessionId, row.jobId);
-          this.emitStepJobTerminalNoticeIfReady(row.originSessionId, row.jobId);
-        } catch (error) {
-          console.error(`[a2a-gateway] step advance failed for job ${row.jobId}: ${error instanceof Error ? error.message : String(error)}`);
         }
-      }
-      // A step job that has folded to a terminal status emits its integer-job notice exactly once here.
-      for (const job of Object.values(this.ledger.readonlyState().jobs)) {
-        if (!job.steps?.length) continue;
-        if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
-        this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
-      }
-      this.reconcileCaseNodesForTerminalJobs();
-      for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
-        if (cancellation.status !== 'completed') await this.reconcileCancellation(cancellation);
-      }
-      for (const run of Object.values(this.state.pptDeliveries.runs) as PptDeliveryRun[]) {
-        if (this.closed) break;
-        if (run.cancellationRequestedAt && run.executionStatus !== 'canceled') continue;
-        if (run.executionStatus === 'working' || run.parentUpdatePending || run.humanReviews?.some(review => review.resume?.status === 'pending')) {
-          try { await this.advanceDelivery(run); }
-          catch (error) { run.diagnostics.push(error instanceof Error ? error.message : 'Delivery reconciliation failed'); this.save(); }
+        // A step job that has folded to a terminal status emits its integer-job notice exactly once here.
+        for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+          if (!job.steps?.length) continue;
+          if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
+          this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
         }
-        if (run.executionStatus !== 'working' && !run.parentUpdatePending) this.executionNotice(run,
-          run.resultSummary ?? this.ledgerView(run.originSessionId, run.jobId).resultSummary ?? run.diagnostics.at(-1) ?? 'PPT delivery requires attention', run.validation?.artifacts ?? []);
-      }
-      for (const run of Object.values(this.state.reportReviews ?? {})) {
-        if (this.closed) break;
-        if (this.state.executionCancellations?.[run.attemptId]) continue;
-        const terminalNoticeId = ['completed', 'failed', 'canceled'].includes(run.executionStatus)
-          ? createHash('sha256').update(JSON.stringify([run.sourceId, run.jobId, run.attemptId, reportRevision(run), run.executionStatus])).digest('hex')
-          : undefined;
-        const needsTerminalNotice = terminalNoticeId && !this.state.executionNotices?.some(notice => notice.noticeId === terminalNoticeId);
-        if (run.executionStatus === 'working' || run.humanReviews.some(review => review.resume?.status === 'pending') || needsTerminalNotice) {
-          try { await this.advanceReport(run); }
-          catch (error) {
-            const summary = `报告协调器等待处理：${error instanceof Error ? error.message : 'unknown error'}`;
-            if (run.resultSummary !== summary) {
-              run.resultSummary = summary;
-              this.save();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileCaseNodes', () => this.reconcileCaseNodesForTerminalJobs(), phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileCancellations', async () => {
+        for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
+          if (cancellation.status !== 'completed') await this.reconcileCancellation(cancellation);
+        }
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('advancePptDeliveries', async () => {
+        for (const run of Object.values(this.state.pptDeliveries.runs) as PptDeliveryRun[]) {
+          if (this.closed) break;
+          if (run.cancellationRequestedAt && run.executionStatus !== 'canceled') continue;
+          if (run.executionStatus === 'working' || run.parentUpdatePending || run.humanReviews?.some(review => review.resume?.status === 'pending')) {
+            try { await this.advanceDelivery(run); }
+            catch (error) { run.diagnostics.push(error instanceof Error ? error.message : 'Delivery reconciliation failed'); this.save(); }
+          }
+          if (run.executionStatus !== 'working' && !run.parentUpdatePending) this.executionNotice(run,
+            run.resultSummary ?? this.ledgerView(run.originSessionId, run.jobId).resultSummary ?? run.diagnostics.at(-1) ?? 'PPT delivery requires attention', run.validation?.artifacts ?? []);
+        }
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('advanceReportReviews', async () => {
+        for (const run of Object.values(this.state.reportReviews ?? {})) {
+          if (this.closed) break;
+          if (this.state.executionCancellations?.[run.attemptId]) continue;
+          const terminalNoticeId = ['completed', 'failed', 'canceled'].includes(run.executionStatus)
+            ? createHash('sha256').update(JSON.stringify([run.sourceId, run.jobId, run.attemptId, reportRevision(run), run.executionStatus])).digest('hex')
+            : undefined;
+          const needsTerminalNotice = terminalNoticeId && !this.state.executionNotices?.some(notice => notice.noticeId === terminalNoticeId);
+          if (run.executionStatus === 'working' || run.humanReviews.some(review => review.resume?.status === 'pending') || needsTerminalNotice) {
+            try { await this.advanceReport(run); }
+            catch (error) {
+              const summary = `报告协调器等待处理：${error instanceof Error ? error.message : 'unknown error'}`;
+              if (run.resultSummary !== summary) {
+                run.resultSummary = summary;
+                this.save();
+              }
             }
           }
         }
-      }
-      // The persisted notice owns its route. Later bindings must not double-deliver old webhooks.
-      if (this.sessions.healthy) for (const record of this.state.notices) {
-        if (!record.sessionDeliveryId) continue;
-        if (record.acknowledged) { this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId); continue; }
-        const notice = record.notice;
-        // Keep already-persisted queue text immutable across notification format upgrades.
-        if (this.sessions.hasDelivery(notice.originSessionId, record.sessionDeliveryId)) continue;
-        this.sessions.enqueue({
-          originSessionId: notice.originSessionId,
-          messageId: record.sessionDeliveryId,
-          notice: { form: 'notice', summary: formatNoticeSummary(notice) },
-          text: formatNotice(notice),
-        });
-      }
-      if (this.sessions.healthy) {
-        const nowMs = this.now();
-        for (const req of this.state.processRequests ?? []) {
-          if (req.status !== 'pending' || Date.parse(req.deadlineAt) > nowMs) continue;
-          const origin = this.ledger.originOf(req.jobId);
-          if (origin) this.sessions.acknowledgeProcessRequest(origin, req.requestId);
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('enqueueNotices', () => {
+        if (!this.sessions.healthy) return;
+        // The persisted notice owns its route. Later bindings must not double-deliver old webhooks.
+        for (const record of this.state.notices) {
+          if (!record.sessionDeliveryId) continue;
+          if (record.acknowledged) { this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId); continue; }
+          const notice = record.notice;
+          // Keep already-persisted queue text immutable across notification format upgrades.
+          if (this.sessions.hasDelivery(notice.originSessionId, record.sessionDeliveryId)) continue;
+          this.sessions.enqueue({
+            originSessionId: notice.originSessionId,
+            messageId: record.sessionDeliveryId,
+            notice: { form: 'notice', summary: formatNoticeSummary(notice) },
+            text: formatNotice(notice),
+          });
         }
-      }
-      if (this.sessions.healthy) await this.sessions.reconcile();
-      if (this.sessions.healthy) {
         for (const notice of this.state.executionNotices ?? []) {
           if (!notice.processedAt && this.sessions.hasBinding(notice.originSessionId) && !this.sessions.hasDelivery(notice.originSessionId, notice.messageId)) {
             const summary = `A2A交付通知 · ${notice.executionStatus}（${notice.jobId}）`.slice(0, 120);
@@ -4786,34 +4865,128 @@ export class RemoteAgentGateway {
             });
           }
         }
-        await this.sessions.reconcile();
-      }
-      await Promise.allSettled(this.state.notices.filter(record => record.target && !record.delivered && !record.acknowledged).map(record => this.deliver(record)));
-      for (const job of this.state.jobs) {
-        if (this.closed) break;
-        if (oneShotShouldClose(job.lifecycle, taskState(job), this.taskAcknowledged(job, taskState(job)))) this.releaseOneShot(job);
-      }
-      await this.reconcileIdleSessions();
-      await this.automation?.reconcileAcknowledgements();
-      if (this.storage.kind === 'json') {
-        // JSON backend keeps the historical wall-clock retention archive.
-        if (this.now() - this.lastArchivedAt >= 24 * 60 * 60 * 1000) {
-          this.archiveColdState();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('expireProcessRequests', () => {
+        if (!this.sessions.healthy) return;
+        const nowMs = this.now();
+        for (const req of this.state.processRequests ?? []) {
+          if (req.status !== 'pending' || Date.parse(req.deadlineAt) > nowMs) continue;
+          const origin = this.ledger.originOf(req.jobId);
+          if (origin) this.sessions.acknowledgeProcessRequest(origin, req.requestId);
         }
-      } else if (this.config.sessionArchiveScan?.enabled !== false) {
-        // SQLite backend: retire the day-based cold archive; instead run the physical DSH session-archive
-        // scan on its own interval (immediately on first reconcile, then once per `intervalMs`). The scan is
-        // fail-safe and serialized; a skipped/failed round advances `lastSessionArchiveScanAt` so it can
-        // never hot-loop against an unreadable directory, and it never throws into the main reconcile.
-        // A disabled scan short-circuits here so the throttle branch is never re-entered every tick.
-        const intervalMs = this.config.sessionArchiveScan?.intervalMs ?? 24 * 60 * 60 * 1000;
-        if (this.lastSessionArchiveScanAt === 0 || this.now() - this.lastSessionArchiveScanAt >= intervalMs) {
-          await this.scanArchivedSessions();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileSessions', async () => {
+        if (this.sessions.healthy) await this.sessions.reconcile();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('deliverWebhooks', () => Promise.allSettled(this.state.notices
+        .filter(record => record.target && !record.delivered && !record.acknowledged).map(record => this.deliver(record))), phaseTimeoutMs);
+      await this.runReconcilePhase('releaseOneShots', () => {
+        for (const job of this.state.jobs) {
+          if (this.closed) break;
+          if (oneShotShouldClose(job.lifecycle, taskState(job), this.taskAcknowledged(job, taskState(job)))) this.releaseOneShot(job);
         }
-      }
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileIdleSessions', () => this.reconcileIdleSessions(), phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileAutomationAcks', () => this.automation?.reconcileAcknowledgements(), phaseTimeoutMs);
+      // The physical scan walks real directories, so it keeps the larger floor the operator-facing budget implies.
+      await this.runReconcilePhase('archiveOrScanSessions', () => this.reconcileRetention(), Math.max(phaseTimeoutMs, 60_000));
     })();
     this.reconciling = pending;
-    try { await pending; } finally { this.reconciling = undefined; }
+    try { await pending; } finally {
+      const finishedAt = this.now();
+      this.lastReconcileCompletedAt = new Date(finishedAt).toISOString();
+      this.lastReconcileDurationMs = Math.max(0, finishedAt - startedAt);
+      this.reconcileStartedAt = undefined;
+      this.reconciling = undefined;
+    }
+  }
+
+  /**
+   * Run ONE reconcile phase under an independent try/catch and a clearable timeout race.
+   *
+   * Promise work is not cancellable, but the ROUND stops waiting for it: a never-settling phase is abandoned
+   * after `timeoutMs` and the next phase starts. Late rejections are swallowed so a timed-out phase can never
+   * surface as an unhandled rejection, and the timer is cleared/unref'd so it leaks neither a handle nor a
+   * reason to keep the process alive.
+   */
+  private async runReconcilePhase(phase: string, run: () => unknown | Promise<unknown>, timeoutMs: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const work = Promise.resolve().then(run).then(() => undefined);
+    // A timed-out phase may settle later; that late outcome must be observed and dropped, never rethrown.
+    void work.catch(() => undefined);
+    const guard = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new ReconcilePhaseTimeout(phase, timeoutMs)), timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      await Promise.race([work, guard]);
+    } catch (error) {
+      if (error instanceof ReconcilePhaseTimeout) {
+        this.reconcileTimeouts += 1;
+        this.logReconcileError(phase, `phase did not settle within ${timeoutMs}ms; continuing with the remaining phases`, { timeout: true });
+      } else {
+        this.reconcileFailures += 1;
+        this.logReconcileError(phase, error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** Derived staleness threshold for the watchdog; an explicit config value wins. */
+  private reconcileStallThresholdMs(): number {
+    return this.config.reconcileStallThresholdMs ?? Math.max(60_000, this.config.pollIntervalMs * 10);
+  }
+
+  /** Record the latest reconcile fault and warn at most once per phase per minute. */
+  private logReconcileError(phase: string, message: string, options: { timeout?: boolean } = {}): void {
+    const now = this.now();
+    this.lastReconcileError = { phase, message, at: new Date(now).toISOString() };
+    const last = this.reconcileErrorLoggedAt.get(phase);
+    if (last !== undefined && now - last < RECONCILE_ERROR_LOG_INTERVAL_MS) return;
+    this.reconcileErrorLoggedAt.set(phase, now);
+    console.warn(`[a2a-gateway] ${new Date(now).toISOString()} reconcile ${options.timeout ? 'phase timeout' : 'error'} (${phase}): ${message}`);
+  }
+
+  /**
+   * Compact, content-free reconcile watchdog view for `GET /health`. `stalled` is true when the current round
+   * has been in flight longer than the threshold, or when the last completed round is older than it. Before the
+   * first round completes only the in-flight age counts, so a gateway that is still starting up never lies.
+   */
+  reconcileHealth(): { status: 'ok' | 'degraded'; lastCompletedAt: string | null; inFlightMs: number; stalled: boolean;
+    timeouts: number; failures: number; lastError: { phase: string; message: string; at: string } | null } {
+    const now = this.now();
+    const threshold = this.reconcileStallThresholdMs();
+    const inFlightMs = this.reconcileStartedAt !== undefined ? Math.max(0, now - this.reconcileStartedAt) : 0;
+    const sinceCompletion = this.lastReconcileCompletedAt !== undefined ? now - Date.parse(this.lastReconcileCompletedAt) : undefined;
+    const stalled = !this.closed && (inFlightMs >= threshold || (sinceCompletion !== undefined && sinceCompletion >= threshold));
+    return {
+      status: stalled ? 'degraded' : 'ok',
+      lastCompletedAt: this.lastReconcileCompletedAt ?? null,
+      inFlightMs,
+      stalled,
+      timeouts: this.reconcileTimeouts,
+      failures: this.reconcileFailures,
+      lastError: this.lastReconcileError ?? null,
+    };
+  }
+
+  /** Background retention: the JSON wall-clock archive, or the SQLite physical DSH session-archive scan. */
+  private async reconcileRetention(): Promise<void> {
+    if (this.storage.kind === 'json') {
+      // JSON backend keeps the historical wall-clock retention archive.
+      if (this.now() - this.lastArchivedAt >= 24 * 60 * 60 * 1000) this.archiveColdState();
+      return;
+    }
+    // SQLite backend: retire the day-based cold archive; instead run the physical DSH session-archive scan on
+    // its own interval (immediately on first reconcile, then once per `intervalMs`). The scan is fail-safe and
+    // serialized; a skipped/failed round advances `lastSessionArchiveScanAt` so it can never hot-loop against an
+    // unreadable directory, and it never throws into the main reconcile.
+    if (this.config.sessionArchiveScan?.enabled === false) return;
+    const intervalMs = this.config.sessionArchiveScan?.intervalMs ?? 24 * 60 * 60 * 1000;
+    if (this.lastSessionArchiveScanAt === 0 || this.now() - this.lastSessionArchiveScanAt >= intervalMs) {
+      await this.scanArchivedSessions();
+    }
   }
 
   /**
@@ -8367,8 +8540,8 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
   };
 }
 
-export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean } = {}) {
-  const gateway = new RemoteAgentGateway(input);
+export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number } = {}) {
+  const gateway = new RemoteAgentGateway(input, options.now ? { now: options.now } : {});
   const workbenchUi = gateway.config.workbench ? new WorkbenchUi(gateway.config.workbench.token) : undefined;
   const callbackHealth: { state?: 'pending' | 'listening' } = {};
   // Only known after `listen()`; `GET /manifest` reports the port the socket really bound.
@@ -8378,10 +8551,14 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (req.method === 'GET' && req.url === '/health') {
         const slots = await gateway.capacityReport();
         const healthy = gateway.storageHealthy && gateway.sessions.healthy;
+        // The reconcile watchdog is a DEGRADATION signal, not a liveness failure: a stalled main loop reports
+        // `degraded` in the body while only unavailable storage/session delivery may flip the HTTP status to 503.
+        const reconcile = gateway.reconcileHealth();
         return json(res, healthy ? 200 : 503, {
-          status: healthy ? 'ok' : 'degraded', service: 'a2a-gateway', remotes: Object.keys(gateway.config.remotes),
+          status: healthy && !reconcile.stalled ? 'ok' : 'degraded', service: 'a2a-gateway', remotes: Object.keys(gateway.config.remotes),
           sessionDelivery: gateway.sessions.healthy ? 'ok' : 'storage-unavailable',
           ...(healthy ? {} : { storage: 'storage-unavailable' }),
+          reconcile,
           sessionDeliveryStats: gateway.sessions.summary(),
           ...(slots ? { taskSlot: slots.taskSlot, processSlot: slots.processSlot } : {}),
           sessions: gateway.lifecycleReport(),

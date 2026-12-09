@@ -1,0 +1,281 @@
+/**
+ * a2a-gateway reconcile resilience: the 1.1.29 outage was a background main loop that silently stood still.
+ *
+ * One unsettled `reconcile()` phase pinned `this.reconciling`, so single-step completion notices — which were
+ * only ever enqueued by `reconcile()` — stayed stranded in `state.notices` forever, while `/health` kept saying
+ * `status: "ok"`. These cases drive the real gateway over real HTTP and assert the three defences added here:
+ *
+ *   1. `update()` enqueues a terminal notice for a bound owner immediately, not via the main loop;
+ *   2. every reconcile phase is isolated, timed out and logged, so a throw or a never-settling Promise cannot
+ *      abort the round or pin `this.reconciling`, and the notification/delivery phases still run;
+ *   3. `/health` exposes a compact reconcile watchdog and degrades instead of lying.
+ */
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { createA2AServer } from '../src/a2a/server.js';
+import { sessionHostSchema } from '../src/a2a/session-hosts.js';
+import {
+  buildGatewayServiceManifest, RemoteAgentGateway, serveA2AGateway, type A2AGatewayConfig,
+} from '../src/a2a/gateway.js';
+import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
+import { testCapacity } from './capacity-fixture.js';
+
+async function listen(server: Server): Promise<number> {
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  return address.port;
+}
+
+async function stop(server: Server): Promise<void> {
+  const done = new Promise<void>(resolve => server.close(() => resolve()));
+  server.closeAllConnections();
+  await done;
+}
+
+async function until<T>(operation: () => Promise<T> | T, predicate: (value: T) => boolean): Promise<T> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const value = await operation();
+    if (predicate(value)) return value;
+    if (Date.now() > deadline) throw new Error('Test condition deadline');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+/** Completes real work only when the test calls {@link finish}, so a task can enter a terminal state on demand. */
+class DeferredBackend implements A2ABackend {
+  readonly started: Promise<void>;
+  private resolveStarted!: () => void;
+  private finishRun?: (result: A2ARunResult) => void;
+
+  constructor() {
+    this.started = new Promise<void>(resolve => { this.resolveStarted = resolve; });
+  }
+
+  async prepare(input: A2APrepareInput): Promise<A2ATarget> {
+    return { sessionId: input.sessionId ?? 'backend-session', cwd: input.cwd!, agentPreset: input.agentPreset };
+  }
+
+  run(): Promise<A2ARunResult> {
+    this.resolveStarted();
+    return new Promise<A2ARunResult>(resolve => { this.finishRun = resolve; });
+  }
+
+  finish(result: A2ARunResult): void {
+    assert.ok(this.finishRun, 'the backend run must have started before it can finish');
+    this.finishRun!(result);
+  }
+
+  async close() { return { processReleased: true as const, acp: false }; }
+  async status() { return { attached: true, activeTurn: false }; }
+}
+
+/**
+ * A real A2A execution host plus a real DSH session-host sink. The sink records every admitted delivery by its
+ * stable `rpcId` (the notice message id), which is what proves a completion actually reached the bound session.
+ */
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'gateway-reconcile-'));
+  const received: Array<{ rpcId: string; text: string; summary?: string }> = [];
+  const sink = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const request = JSON.parse(raw) as { rpcId?: string; payload?: { args?: { request?: { text?: string; summary?: string } } } };
+    received.push({ rpcId: String(request.rpcId ?? ''), text: request.payload?.args?.request?.text ?? '',
+      ...(request.payload?.args?.request?.summary !== undefined ? { summary: request.payload.args.request.summary } : {}) });
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: { accepted: true } } }));
+  });
+  const sinkPort = await listen(sink);
+
+  const backend = new DeferredBackend();
+  const capacity = testCapacity(root);
+  let host: Awaited<ReturnType<typeof createA2AServer>>;
+  const execution = createServer((req, res) => {
+    if (req.url === '/.well-known/agent-card.json') host.cardHandler(req, res);
+    else void host.handler(req, res);
+  });
+  const executionUrl = `http://127.0.0.1:${await listen(execution)}`;
+  host = await createA2AServer({ backend, capacity, publicUrl: executionUrl, stateDirectory: join(root, 'host'), token: 'execution-secret', defaultAgentPreset: 'coding' });
+
+  const config: A2AGatewayConfig = {
+    stateDirectory: join(root, 'gateway'), port: 0, storageBackend: 'json',
+    remotes: { wsl: { url: executionUrl, token: 'execution-secret' } },
+    sessionHosts: { 'dsh-local': sessionHostSchema.parse({ kind: 'dsh', url: `http://127.0.0.1:${sinkPort}`,
+      headers: { Authorization: 'Bearer session-host-secret' } }) },
+    pollIntervalMs: 60_000,
+    capacityDirectory: capacity.directory,
+  };
+  const gateways = new Set<RemoteAgentGateway>();
+  t.after(async () => {
+    for (const gateway of gateways) await gateway.close();
+    await host.close();
+    await stop(execution);
+    await stop(sink);
+    await rm(root, { recursive: true, force: true });
+  });
+  return { root, backend, received, config, gateways };
+}
+
+function seedExecutionNotice(gateway: RemoteAgentGateway, originSessionId: string, messageId: string): void {
+  (gateway as any).state.executionNotices.push({
+    noticeId: `notice-${messageId}`, messageId, originSessionId, jobId: `job-${messageId}`, attemptId: `attempt-${messageId}`,
+    executionStatus: 'completed', resultSummary: 'delivered while the main loop was broken',
+    artifactLinks: [], createdAt: new Date().toISOString(), text: `execution notice body for ${messageId}`,
+  });
+}
+
+test('1: update() enqueues a terminal single-step notice for the bound owner even while reconcile() is suspended', async t => {
+  const f = await fixture(t);
+  const gateway = new RemoteAgentGateway(f.config);
+  f.gateways.add(gateway);
+  await (gateway as any).reconciling;
+  await gateway.invoke('session_bind', { originSessionId: 'owner-1', host: 'dsh-local', sessionId: 'session-owner-1' });
+
+  // Suspend the background main loop outright. Anything delivered below therefore came from `update()` itself.
+  (gateway as any).reconcile = () => new Promise(() => {});
+
+  const task = await gateway.invoke('remote_agent_spawn', {
+    remote: 'wsl', originSessionId: 'owner-1', cwd: '/home/scott/project', prompt: 'do the work', agentPreset: 'coding',
+  }) as any;
+  assert.ok(['TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING'].includes(task.state));
+  await f.backend.started;
+  f.backend.finish({ outcome: 'completed', text: 'all work done' });
+
+  const view = await until(
+    () => gateway.invoke('remote_agent_get', { remote: 'wsl', originSessionId: 'owner-1', taskId: task.taskId }) as Promise<any>,
+    value => value.state === 'TASK_STATE_COMPLETED',
+  );
+  assert.equal(view.result, 'all work done');
+
+  const inbox = await gateway.invoke('remote_agent_inbox', { originSessionId: 'owner-1' }) as any;
+  assert.equal(inbox.notices.length, 1, 'the single-step terminal notice was recorded');
+  const messageId = `a2a-notice:${inbox.notices[0].noticeId}`;
+  assert.ok(gateway.sessions.hasDelivery('owner-1', messageId),
+    'the terminal notice was admitted to the owner queue without the background loop');
+  const delivered = await until(() => f.received, list => list.some(item => item.text.includes('all work done')));
+  assert.match(delivered.find(item => item.text.includes('all work done'))!.text, /A2A任务通知/);
+
+  // Repeated polls must not enqueue (or deliver) the same notice a second time.
+  await gateway.invoke('remote_agent_get', { remote: 'wsl', originSessionId: 'owner-1', taskId: task.taskId });
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(f.received.filter(item => item.text.includes('all work done')).length, 1, 'no duplicate delivery');
+  assert.equal(gateway.sessions.summary().deliveries.total, 1, 'no duplicate queue entry');
+});
+
+test('2: a never-settling phase times out, cannot pin reconciling, and the later notification phases still run', async t => {
+  const f = await fixture(t);
+  const gateway = new RemoteAgentGateway({ ...f.config, reconcilePhaseTimeoutMs: 50 });
+  f.gateways.add(gateway);
+  await (gateway as any).reconciling;
+  await gateway.invoke('session_bind', { originSessionId: 'owner-2', host: 'dsh-local', sessionId: 'session-owner-2' });
+
+  // A non-terminal wrapper job makes the refresh phase pick up work; then that phase is made unkillable.
+  (gateway as any).state.jobs.push({
+    remote: 'wsl', originSessionId: 'owner-2', taskId: 'task-stuck', contextId: 'ctx-stuck', cwd: '/w',
+    task: { id: 'task-stuck', contextId: 'ctx-stuck', status: { state: 'TASK_STATE_WORKING' } }, checkedAt: new Date().toISOString(),
+  });
+  seedExecutionNotice(gateway, 'owner-2', 'execution-notice:timeout-backfill');
+  const realRefresh = (gateway as any).refreshWithBackoff.bind(gateway);
+  (gateway as any).refreshWithBackoff = () => new Promise(() => {});
+
+  const startedAt = Date.now();
+  await gateway.reconcile();
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed >= 45 && elapsed < 5_000, `the stuck phase must be abandoned promptly, took ${elapsed}ms`);
+  assert.equal((gateway as any).reconciling, undefined, 'this.reconciling was released despite the stuck phase');
+  const stalledHealth = gateway.reconcileHealth();
+  assert.ok(stalledHealth.timeouts >= 1, 'the timeout is counted');
+  assert.equal(stalledHealth.lastError?.phase, 'refreshJobs', 'the exact phase is recorded');
+  assert.match(stalledHealth.lastError?.message ?? '', /did not settle within 50ms/);
+  assert.ok(gateway.sessions.hasDelivery('owner-2', 'execution-notice:timeout-backfill'),
+    'the later enqueueNotices phase still ran after the timeout');
+  await until(() => f.received, list => list.some(item => item.text.includes('execution-notice:timeout-backfill')));
+
+  // The next round is admitted normally once the phase is healthy again.
+  (gateway as any).refreshWithBackoff = realRefresh;
+  await gateway.reconcile();
+  assert.equal((gateway as any).reconciling, undefined);
+  assert.ok(gateway.reconcileHealth().lastCompletedAt, 'the second round completed');
+  assert.equal(gateway.reconcileHealth().timeouts, 1, 'a healthy round adds no timeout');
+});
+
+test('3: a throwing phase is isolated, counted, logged and never blocks notice delivery', async t => {
+  const f = await fixture(t);
+  const gateway = new RemoteAgentGateway(f.config);
+  f.gateways.add(gateway);
+  await (gateway as any).reconciling;
+  await gateway.invoke('session_bind', { originSessionId: 'owner-3', host: 'dsh-local', sessionId: 'session-owner-3' });
+  seedExecutionNotice(gateway, 'owner-3', 'execution-notice:throw-backfill');
+
+  (gateway as any).convergeZombieUnknownAttempts = () => { throw new Error('converge exploded'); };
+
+  await gateway.reconcile();
+  const health = gateway.reconcileHealth();
+  assert.ok(health.failures >= 1, 'the failure is counted, not silently swallowed');
+  assert.equal(health.lastError?.phase, 'convergeZombieUnknown', 'the failing phase is recorded');
+  assert.equal(health.lastError?.message, 'converge exploded');
+  assert.equal(health.timeouts, 0);
+  assert.ok(health.lastCompletedAt, 'the round completed despite the throw');
+  assert.ok(gateway.sessions.hasDelivery('owner-3', 'execution-notice:throw-backfill'));
+  await until(() => f.received, list => list.some(item => item.text.includes('execution-notice:throw-backfill')));
+});
+
+test('4: /health exposes the reconcile watchdog and degrades on a stall without failing liveness', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'gateway-reconcile-health-'));
+  let clock = Date.now();
+  const host = await serveA2AGateway({
+    stateDirectory: join(root, 'state'), port: 0, storageBackend: 'json', remotes: {},
+    pollIntervalMs: 60_000, reconcileStallThresholdMs: 5_000,
+  }, { report: false, now: () => clock });
+  t.after(async () => { await host.close(); await rm(root, { recursive: true, force: true }); });
+  const health = async () => (await fetch(`http://127.0.0.1:${host.port}/health`)).json() as Promise<any>;
+
+  const healthy = await until(health, body => body.reconcile?.lastCompletedAt != null);
+  assert.equal(healthy.status, 'ok');
+  assert.equal(healthy.reconcile.status, 'ok');
+  assert.equal(healthy.reconcile.stalled, false);
+  assert.equal(healthy.reconcile.inFlightMs, 0);
+  assert.equal(healthy.reconcile.lastError, null);
+  assert.equal(healthy.reconcile.timeouts, 0);
+  assert.equal(healthy.reconcile.failures, 0);
+  assert.equal(typeof healthy.reconcile.lastCompletedAt, 'string');
+
+  // An in-flight round that has overrun the threshold is a stall, not a liveness failure.
+  (host.gateway as any).reconcileStartedAt = clock - 6_000;
+  const response = await fetch(`http://127.0.0.1:${host.port}/health`);
+  assert.equal(response.status, 200, 'a stalled reconcile degrades the body; only storage/session loss is a 503');
+  const stalled = await response.json() as any;
+  assert.equal(stalled.status, 'degraded');
+  assert.equal(stalled.reconcile.status, 'degraded');
+  assert.equal(stalled.reconcile.stalled, true);
+  assert.ok(stalled.reconcile.inFlightMs >= 5_000);
+  assert.ok(stalled.reconcile.lastCompletedAt);
+});
+
+test('4b: a freshly started gateway is not misreported as stalled before its first round completes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'gateway-reconcile-startup-'));
+  let clock = 1_000_000;
+  const gateway = new RemoteAgentGateway({
+    stateDirectory: join(root, 'state'), storageBackend: 'json', remotes: {},
+    pollIntervalMs: 60_000, reconcileStallThresholdMs: 5_000,
+  }, { now: () => clock });
+  t.after(async () => { await gateway.close(); await rm(root, { recursive: true, force: true }); });
+  // Read before the first round's microtasks settle: no completion yet, but also no elapsed stall window.
+  const startup = gateway.reconcileHealth();
+  assert.equal(startup.lastCompletedAt, null);
+  assert.equal(startup.inFlightMs, 0);
+  assert.equal(startup.stalled, false, 'the first seconds of a fresh gateway are not a stall');
+  assert.equal(startup.status, 'ok');
+  await (gateway as any).reconciling;
+  assert.equal(gateway.reconcileHealth().stalled, false);
+});
+
+test('5: the published manifest keeps the 251,808-byte red line', () => {
+  const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
+  assert.ok(bytes <= 251_808, `manifest is ${bytes} bytes, over the 251,808-byte red line`);
+});
