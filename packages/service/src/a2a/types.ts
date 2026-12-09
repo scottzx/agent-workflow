@@ -24,6 +24,12 @@ export interface A2APreflightRequirements {
   /** `<cwd>/.1agents/roles/<roleId>/published`. The host may create this exact path. */
   rolePublication?: string;
   requiredFiles?: string[];
+  /**
+   * Extra host paths the task may READ only. Each is canonicalised (realpath) and must clear the
+   * sensitive-path blacklist before the host grants it `ro`; a task can never widen to a write through
+   * this field.
+   */
+  readOnlyPaths?: string[];
   python?: { executable: string; modules: string[] };
   node?: { executable: string; modules?: string[]; moduleRoot?: string };
   /** The sandbox this target runs commands in, when it has one. */

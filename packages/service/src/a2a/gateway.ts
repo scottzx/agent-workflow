@@ -27,7 +27,7 @@ import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES,
 import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
-import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema } from './preflight.js';
+import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
 import { a2aResultContractSchema, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
 import { ARTIFACT_CONTENT_LIMIT } from './artifact-content.js';
 import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, snapshotInstructions, spaceInstructions, type DeliveryMode } from './job-directory.js';
@@ -46,9 +46,10 @@ import {
 } from '../execution/gate-evidence.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
 import {
-  ATOMIC_TASK_ID_PATTERN, atomicTaskFreezeSchema, atomicTaskInstructions,
-  collectAtomicTaskReceipt, loadAtomicTaskSpec, resolveAtomicTaskOutcome,
-  type AtomicTaskFreeze, type AtomicTaskOutcome,
+  ATOMIC_TASK_ID_PATTERN, ATOMIC_TASK_RECEIPT_FILE, atomicTaskFreezeSchema, atomicTaskInstructions,
+  collectAtomicTaskReceipt, deriveAtomicTaskAllowedOutputRoots, loadAtomicTaskSpec,
+  resolveAtomicTaskOutcome, runAtomicTaskScriptGate,
+  type AtomicTaskFreeze, type AtomicTaskOutcome, type AtomicTaskReceipt,
 } from '../execution/atomic-task.js';
 import { JobLedger, latestTimestampMs, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
@@ -263,20 +264,25 @@ const actorSchema = z.object({ kind: z.enum(['person', 'coach']), id: string.opt
 const taskFields = { ...originFields, remote: string, taskId: string };
 const prompt = z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim()), 'Prompt must contain text');
 const notifySessionsSchema = z.array(notifySubscriptionInputSchema).max(32).optional();
+// `readOnlyPaths` is an accepted host-preflight requirement, but the PUBLIC `/manifest` argument schemas
+// must stay byte-identical (a hard published-byte budget). The exposed variants omit it; the open
+// `input` record of `execution_submit`/`execution_continue` is where a caller actually declares it.
+const exposedPreflightRequirementsSchema = a2aPreflightRequirementsSchema.omit({ readOnlyPaths: true });
+const exposedPreflightInputSchema = a2aPreflightInputSchema.omit({ readOnlyPaths: true });
 const spawnSchema = z.object({ ...originFields, remote: string, prompt,
   cwd: string.refine(value => path.posix.isAbsolute(value), 'cwd must be an absolute remote path'),
   agentPreset: string.optional(), notificationTarget: string.optional(), title: string.optional(),
   roleId: string.optional(),
-  preflight: a2aPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(),
+  preflight: exposedPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(),
   deliveryMode: deliveryModeSchema.optional(),
   clientRequestId: string.optional(), lifecycle: sessionLifecycleSchema.optional(),
   provider: string.optional(), model: string.optional(), reasoning: reasoningSchema.optional(), initiatedBy: actorSchema.optional(),
   notifySessions: notifySessionsSchema,
 }).strict();
-const preflightSchema = a2aPreflightInputSchema.extend({ ...originFields, remote: string }).strict();
+const preflightSchema = exposedPreflightInputSchema.extend({ ...originFields, remote: string }).strict();
 const modelCatalogQuerySchema = z.object({ ...originFields, remote: string }).strict();
 const taskSchema = z.object(taskFields).strict();
-const messageSchema = z.object({ ...taskFields, prompt, initiatedBy: actorSchema.optional(), clientRequestId: string.optional(), roleId: string.optional(), preflight: a2aPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(), lifecycle: sessionLifecycleSchema.optional(), autoResume: z.boolean().optional(), provider: string.optional(), model: string.optional(), reasoning: reasoningSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
+const messageSchema = z.object({ ...taskFields, prompt, initiatedBy: actorSchema.optional(), clientRequestId: string.optional(), roleId: string.optional(), preflight: exposedPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(), lifecycle: sessionLifecycleSchema.optional(), autoResume: z.boolean().optional(), provider: string.optional(), model: string.optional(), reasoning: reasoningSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
 const closeSchema = z.object({ ...originFields, remote: string, taskId: string.optional(), contextId: string.optional(), sessionId: string.optional(), mode: z.enum(['close', 'delete']).optional(), force: z.boolean().optional(), clientRequestId: string.optional() }).strict();
 const sessionsSchema = z.object({}).strict();
 const inboxSchema = z.object(originFields).strict();
@@ -504,6 +510,23 @@ function takeAtomicTaskInput(input: Record<string, unknown>): { rest: Record<str
 }
 
 /**
+ * `input.readOnlyPaths` is a caller's request to give the task READ-ONLY access to extra host paths.
+ * It is validated here (a non-empty absolute array, each entry canonicalised and cleared against the
+ * sensitive-path blacklist by {@link validateReadOnlyPaths}) BEFORE `ledger.prepare`, so an invalid or
+ * sensitive entry leaves ZERO orphan attempts. The list is stripped from the forwarded input and
+ * re-applied as `metadata['1agents'].preflight.readOnlyPaths` by `sendWithRoute`, so the host grants it
+ * `ro` only and a task can never widen itself to a write through this field.
+ */
+async function takeReadOnlyPathsInput(input: Record<string, unknown>): Promise<{
+  rest: Record<string, unknown>; readOnlyPaths?: string[];
+}> {
+  if (input.readOnlyPaths === undefined) return { rest: input };
+  const readOnlyPaths = await validateReadOnlyPaths(input.readOnlyPaths);
+  const { readOnlyPaths: _paths, ...rest } = input;
+  return { rest, readOnlyPaths };
+}
+
+/**
  * Split the FROZEN atomic task out of a *stored* attempt input (trusted ledger bytes) before it is
  * merged with caller input. Only this internal path may name `atomicTask`; a stored value that no
  * longer validates is refused instead of silently continuing without the frozen gate.
@@ -648,6 +671,22 @@ function isPathInside(root: string, candidate: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
+/** A canonical spelling of a path: `realpath` when it exists, otherwise a lexical `resolve`. */
+function canonicalPathSafe(value: string): string {
+  try { return realpathSync(value); } catch { return path.resolve(value); }
+}
+
+/**
+ * Whether two host paths denote the SAME location. The previous round records the HOST-reported
+ * (canonical) `cwd`, while a continue resolves the caller's own spelling, so a symlinked/relative
+ * equivalent — or one side being absent — must not be mistaken for a changed cwd.
+ */
+function sameCanonicalPath(a: string | undefined, b: string | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a === '' || b === '') return false;
+  return canonicalPathSafe(a) === canonicalPathSafe(b);
+}
+
 /**
  * A stable key for a worker-tree SOURCE path, for deduplicating `mergedWorktreeCount`.
  *
@@ -776,6 +815,13 @@ interface Job {
   deliveryMode?: DeliveryMode;
   /** Actual selected route & fallback trail recorded at dispatch acceptance. */
   routing?: AttemptRoutingRecord;
+  /**
+   * The gateway's OWN measured `AtomicTaskReceipt` for a task whose script gate froze as
+   * `runnableAtSubmit: true`. Stored in gateway state (JSON `gateway.json` / SQLite `a2a_jobs`), which
+   * the worker cannot write, so it is the sole authority for that round's gate verdict. Persisting it
+   * also makes a restart idempotent: the gate is never measured twice.
+   */
+  gatewayAtomicTaskReceipt?: AtomicTaskReceipt;
 }
 
 export class WorkbenchArtifactError extends Error {
@@ -938,6 +984,15 @@ export class RemoteAgentGateway {
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly automaticCloseStopped = new Set<string>();
   private readonly now: () => number;
+  /**
+   * Optional, injectable observer for a rejected `/invoke` (P1). It is handed the SAME redacted audit
+   * record the gateway logs, never the raw params/prompt/header, so a unit test can assert on it without
+   * the gateway exposing anything sensitive. Default: no-op.
+   */
+  readonly onInvokeRejected?: (audit: {
+    status: 400; method: string; originSessionId?: string; kind: string;
+    issues?: { path: string; code: string }[];
+  }) => void;
   private idleScannedAt = Number.NEGATIVE_INFINITY;
   /** taskId and status timestamp of INPUT_REQUIRED turns already warned about. */
   private readonly inputRequiredAlerts = new Map<string, { sessionId?: string; contextId: string; since: string }>();
@@ -984,9 +1039,11 @@ export class RemoteAgentGateway {
    * that has just been archived (or miss one that has just been restored).
    */
   private telemetryLedgerEpoch = 0;
-  constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
+  constructor(input: A2AGatewayConfig, options: { now?: () => number;
+    onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
+    if (options.onInvokeRejected) this.onInvokeRejected = options.onInvokeRejected;
     if (!path.isAbsolute(this.config.stateDirectory)) throw new Error('stateDirectory must be absolute');
     mkdirSync(this.config.stateDirectory, { recursive: true, mode: 0o700 });
     // Reuse the A2A store's tested single-owner lease, in a separate empty
@@ -2113,14 +2170,85 @@ export class RemoteAgentGateway {
    * PRE-DISPATCH frozen spec, gated on `completed && receipt.ok`. `undefined` for a non-atomic job, so
    * every existing caller keeps its exact shape.
    */
-  private atomicTaskOutcome(attemptId: string | undefined, executionStatus: string, task: Task | undefined,
-    jobDirectory: string | undefined): AtomicTaskOutcome | undefined {
-    const frozen = this.atomicTaskFreezeOf(attemptId);
+  /**
+   * Resolve what this round may publish.
+   *
+   * For a task whose gate froze as `runnableAtSubmit: true`, ONLY the gateway's own measured
+   * `job.gatewayAtomicTaskReceipt` (stored in gateway state the worker cannot write) is authoritative —
+   * a worker can never influence it through result metadata, the job-directory receipt file or its final
+   * text, and an unmeasured round is fail-closed (`passed: false`, no disclosure). Every other atomic
+   * task keeps the legacy three-channel `collectAtomicTaskReceipt` path.
+   */
+  private atomicTaskOutcomeOf(job: Job | undefined, executionStatus: string, task: Task | undefined): AtomicTaskOutcome | undefined {
+    const frozen = this.atomicTaskFreezeOf(job?.attemptId);
     if (!frozen) return undefined;
+    if (frozen.scriptGate?.runnableAtSubmit === true) {
+      const receipt = job?.gatewayAtomicTaskReceipt;
+      if (!receipt) {
+        return { suggestedNextSteps: [], gate: { required: true, passed: false, reason: 'script gate not measured yet' } };
+      }
+      return resolveAtomicTaskOutcome(frozen, executionStatus, receipt);
+    }
     const resultMetadata = task ? (task.metadata?.['1agents'] as { result?: unknown } | undefined)?.result : undefined;
+    const jobDirectory = job ? this.atomicJobDirectoryOf(job) : undefined;
     const receipt = collectAtomicTaskReceipt({ metadata: resultMetadata, ...(jobDirectory ? { jobDirectory } : {}),
       resultText: task ? resultText(task) : '', atomicTaskId: frozen.spec.id });
     return resolveAtomicTaskOutcome(frozen, executionStatus, receipt);
+  }
+  /** In-flight gate measurements, keyed by attemptId, so one round measures the gate exactly once. */
+  private readonly atomicGateInFlight = new Map<string, Promise<AtomicTaskReceipt>>();
+  /**
+   * Measure a runnable script gate ONCE per attempt and persist the authoritative receipt on the
+   * gateway-owned wrapper job (`job.gatewayAtomicTaskReceipt`, in gateway state the worker cannot
+   * write). Concurrent callers share one promise; a task with no runnable gate, a non-completed round or
+   * an already-measured receipt is a no-op, so a restart never re-runs the script.
+   */
+  private async ensureAtomicTaskScriptGate(job: Job, task: Task): Promise<void> {
+    if (!job.attemptId || job.gatewayAtomicTaskReceipt) return;
+    if ((wire(task).status?.state ?? 'TASK_STATE_UNSPECIFIED') !== 'TASK_STATE_COMPLETED') return;
+    const frozen = this.atomicTaskFreezeOf(job.attemptId);
+    if (frozen?.scriptGate?.runnableAtSubmit !== true) return;
+    const key = job.attemptId;
+    const inFlight = this.atomicGateInFlight.get(key);
+    if (inFlight) { await inFlight.catch(() => undefined); return; }
+    const promise = this.measureAtomicTaskScriptGate(job, frozen);
+    this.atomicGateInFlight.set(key, promise);
+    try { await promise; } finally { this.atomicGateInFlight.delete(key); }
+  }
+  private async measureAtomicTaskScriptGate(job: Job, frozen: AtomicTaskFreeze): Promise<AtomicTaskReceipt> {
+    let attemptInput: unknown, artifacts: unknown;
+    try {
+      const attempt = this.ledger.getAttempt(job.attemptId!);
+      attemptInput = attempt.input;
+      artifacts = attempt.result?.resultArtifacts;
+    } catch { attemptInput = undefined; artifacts = undefined; }
+    const jobDirectory = this.atomicJobDirectoryOf(job);
+    let receipt: AtomicTaskReceipt;
+    try {
+      receipt = await runAtomicTaskScriptGate({
+        frozenSpec: frozen,
+        cwd: job.cwd ?? '',
+        ...(jobDirectory !== undefined ? { jobDirectory } : {}),
+        ...(attemptInput !== undefined ? { inputs: attemptInput } : {}),
+        ...(artifacts !== undefined ? { artifacts } : {}),
+        executionStatus: 'completed',
+      });
+    } catch (error) {
+      receipt = { schemaVersion: 1 as const, atomicTaskId: frozen.spec.id, ok: false,
+        checks: [{ id: 'gate', ok: false, detail: error instanceof Error ? error.message : 'gate runner failed' }] };
+    }
+    // The gateway-owned field is the ONLY authority for a runnable gate; persisting it also makes a
+    // restart idempotent (the gate is never measured twice).
+    job.gatewayAtomicTaskReceipt = receipt;
+    this.save();
+    // Best-effort informational copy for operators. It is NEVER read back for an authoritative decision.
+    if (jobDirectory) {
+      try {
+        mkdirSync(jobDirectory, { recursive: true, mode: 0o700 });
+        writeFileSync(path.join(jobDirectory, ATOMIC_TASK_RECEIPT_FILE), JSON.stringify(receipt, null, 2), { mode: 0o600 });
+      } catch { /* best effort */ }
+    }
+    return receipt;
   }
   private ledgerView(originSessionId: string, jobId: string, options?: { delegationMirror?: boolean }) {
     const view = this.ledger.get(originSessionId, jobId);
@@ -2139,8 +2267,8 @@ export class RemoteAgentGateway {
     try { ownerJob = latestPending ? this.ledger.readonlyState().jobs[latestPending.jobId] : undefined; } catch { ownerJob = undefined; }
     // Only a job dispatched with `input.atomicTaskId` publishes these two keys; every other view is byte
     // for byte what it was before this feature existed.
-    const atomicOutcome = this.atomicTaskOutcome(attempt.attemptId, attempt.executionStatus,
-      raw ? Task.fromJSON(raw.task) : undefined, raw ? this.atomicJobDirectoryOf(raw) : undefined);
+    const atomicOutcome = this.atomicTaskOutcomeOf(raw, attempt.executionStatus,
+      raw ? Task.fromJSON(raw.task) : undefined);
     const canAnswerLatest = Boolean(
       latestPending
       && latestPending.status === 'pending'
@@ -2613,6 +2741,11 @@ export class RemoteAgentGateway {
     input = { ...input, input: sandboxInput.rest };
     const atomicTaskInput = takeAtomicTaskInput(input.input);
     input = { ...input, input: atomicTaskInput.rest };
+    // P1: `input.readOnlyPaths` is a request for extra READ-ONLY host access. It is validated
+    // (realpath + sensitive-path blacklist) and stripped here, BEFORE `ledger.prepare`, so an invalid
+    // entry leaves zero orphan attempts. The list is re-applied as host preflight metadata below.
+    const readOnlyPathsInput = await takeReadOnlyPathsInput(input.input);
+    input = { ...input, input: readOnlyPathsInput.rest };
     const inheritedAtomicTask = options.inheritedAtomicTask;
     if (inheritedAtomicTask !== undefined && !options.jobId) {
       throw new Error('inheritedAtomicTask is an internal continuation channel and requires an existing jobId');
@@ -2720,6 +2853,9 @@ export class RemoteAgentGateway {
     const dispatchDigestFields = {
       ...(sandboxInput.sandboxMode !== undefined ? { sandboxMode: sandboxInput.sandboxMode } : {}),
       ...(atomicTaskInput.atomicTaskId !== undefined ? { atomicTaskId: atomicTaskInput.atomicTaskId } : {}),
+      // The read-only path set is part of what the caller asked for: two requests that differ only by
+      // one entry must not look like one idempotent request.
+      ...(readOnlyPathsInput.readOnlyPaths !== undefined ? { readOnlyPaths: readOnlyPathsInput.readOnlyPaths } : {}),
     };
     const hadDispatchInput = Object.keys(dispatchDigestFields).length > 0;
     const requestDigestInput = options.requestDigestInput
@@ -2770,6 +2906,9 @@ export class RemoteAgentGateway {
     const dispatchLedgerFields = {
       ...(sandboxInput.sandboxMode !== undefined ? { sandboxMode: sandboxInput.sandboxMode } : {}),
       ...(atomicTask ? { atomicTask } : {}),
+      // Persist the validated read-only roots with the attempt so `execution_continue` inherits them and
+      // a restart restores the same read boundary instead of silently dropping it.
+      ...(readOnlyPathsInput.readOnlyPaths !== undefined ? { readOnlyPaths: readOnlyPathsInput.readOnlyPaths } : {}),
     };
     // All source-bound projection checks happen before ledger.prepare. A bad skill graph, unsafe source
     // root, invalid acceptance file or continue acceptance conflict therefore leaves zero orphan attempts.
@@ -2850,8 +2989,18 @@ export class RemoteAgentGateway {
     } else if (stepExtract.workflow !== undefined && options.jobId) {
       throw new Error('input.stepWorkflow is only accepted on execution_submit, not on execution_continue');
     }
-    if (options.previous && (options.previous.remote !== resolved.remote || (options.previous.remoteEndpoint && options.previous.remoteEndpoint !== resolved.endpoint) || options.previous.cwd !== resolved.cwd || options.previous.agentPreset !== resolved.agentPreset)) {
-      throw new RemoteAgentError('SESSION_CONFLICT', 'Continue must preserve the original remote, cwd and preset');
+    if (options.previous) {
+      // P1: a continue may OMIT `cwd`/`agentPreset` — it inherits them from the frozen attempt snapshot.
+      // The previous cwd is the HOST-reported (already canonical) path, while the resolved cwd is the
+      // caller's own spelling, so an omitted/echoed cwd must compare canonically, not byte-for-byte.
+      const endpointConflict = Boolean(options.previous.remoteEndpoint && options.previous.remoteEndpoint !== resolved.endpoint);
+      const cwdConflict = !sameCanonicalPath(options.previous.cwd, resolved.cwd);
+      // S6: a continue must not silently switch the execution environment. If the previous round had no
+      // preset, supplying a NEW one is a change (only omit/inherit or an identical value is allowed).
+      const presetConflict = options.previous.agentPreset !== resolved.agentPreset;
+      if (options.previous.remote !== resolved.remote || endpointConflict || cwdConflict || presetConflict) {
+        throw new RemoteAgentError('SESSION_CONFLICT', 'Continue must preserve the original remote, cwd and preset');
+      }
     }
     const reportRequest = input.input.reportReview;
     if (reportRequest !== undefined && (options.jobId || resolved.target.kind !== 'agent_host' || !this.config.reportReview || !this.config.workbench)) throw new Error('Report review requires a new temporary agent_host task and configured report/workbench policy');
@@ -3170,6 +3319,12 @@ export class RemoteAgentGateway {
       const atomicJobDirectory = atomicTask ? located : undefined;
       const atomicPromptSection = atomicTask
         ? `\n\n${atomicTaskInstructions(atomicTask.spec, atomicTask.taskDir, atomicJobDirectory)}` : '';
+      // P1: an atomic task's declared `outputs[].path` derives extra `allowedOutputRoots` (relative inside
+      // `cwd`) so a finished piece of work that legitimately lands next to the job directory is not refused
+      // as `artifact-outside-job-directory`. Merged into every hop's result contract below.
+      const atomicOutputRoots = atomicTask && resolved.cwd
+        ? deriveAtomicTaskAllowedOutputRoots(atomicTask.spec, resolved.input as Record<string, unknown> | undefined)
+        : undefined;
       // A caller-declared `input.sandboxMode: "read-only"` narrows the whole dispatch, including every
       // routing hop, exactly like a read-only routing candidate does.
       const requestedReadOnly = sandboxInput.sandboxMode === 'read-only';
@@ -3183,8 +3338,16 @@ export class RemoteAgentGateway {
         const hopArtifacts = wantsDirectory && !declaredResult?.artifactManifestPath && !declaredRequirements?.jobDirectory && located
           ? { directory: located, manifest: path.posix.join(located, `manifest-${attempt.attemptId}.json`) } : undefined;
         const includeMode = hopMode !== 'artifacts' || explicitMode || preRoutingPolicy !== undefined;
+        const baseOptions = declaredResult ?? { jobId: job.jobId };
+        const mergedRoots = atomicOutputRoots?.length
+          ? Array.from(new Set([...(declaredResult?.allowedOutputRoots ?? []), ...atomicOutputRoots])).slice(0, 32)
+          : undefined;
         const base: A2AResultContract | undefined = !declaredResult && !includeMode ? undefined
-          : { ...(declaredResult ?? { jobId: job.jobId }), ...(includeMode ? { deliveryMode: hopMode } : {}) };
+          : {
+            ...baseOptions,
+            ...(includeMode ? { deliveryMode: hopMode } : {}),
+            ...(mergedRoots ? { allowedOutputRoots: mergedRoots } : {}),
+          };
         const hopRequirements = sandboxed === undefined && hopArtifacts === undefined && Object.keys(admittedSpaces).length === 0 ? undefined
           : { ...sandboxed, ...(hopArtifacts ? { jobDirectory: hopArtifacts.directory } : {}), ...admittedSpaces };
         return { mode: hopMode, artifacts: hopArtifacts, requirements: hopRequirements,
@@ -3282,7 +3445,12 @@ export class RemoteAgentGateway {
           metadata: { '1agents': { ...(!options.previous ? { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
             ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) } : {}),
             ...(explicitRole ? { roleId: explicitRole } : !options.previous && boundRole ? { roleId: boundRole } : {}),
-            ...(hop.requirements ? { preflight: hop.requirements } : {}), ...(hop.resultContract ? { resultContract: hop.resultContract } : {}),
+            // A caller-declared `input.readOnlyPaths` (or one inherited from the previous attempt) travels
+            // as host preflight metadata; the host grants each canonical path `ro` and never a write.
+            ...(hop.requirements || readOnlyPathsInput.readOnlyPaths ? { preflight: {
+              ...(hop.requirements ?? {}),
+              ...(readOnlyPathsInput.readOnlyPaths ? { readOnlyPaths: readOnlyPathsInput.readOnlyPaths } : {}),
+            } } : {}), ...(hop.resultContract ? { resultContract: hop.resultContract } : {}),
             ...(routeProvider && routeModel ? { provider: routeProvider, model: routeModel } : {}),
             ...(reasoning !== undefined && routeProvider && routeModel ? { reasoning } : {}),
             // A read-only routing candidate (e.g. routing.json's `readOnly: true` reviewer slot) or a
@@ -4474,7 +4642,7 @@ export class RemoteAgentGateway {
       const failure = failureOf(task);
       // An atomic task's terminal notice carries its gate verdict and gated next steps. Both come from
       // the frozen pre-dispatch spec, never from the worker's own text.
-      const atomicOutcome = this.atomicTaskOutcome(job.attemptId, this.standardState(state), task, this.atomicJobDirectoryOf(job));
+      const atomicOutcome = this.atomicTaskOutcomeOf(job, this.standardState(state), task);
       const noticeId = createHash('sha256').update(JSON.stringify([job.remote, job.taskId, state, task.status?.timestamp])).digest('hex');
       const deliveryId = `a2a-notice:${noticeId}`;
       const ownerBound = this.sessions.hasBinding(job.originSessionId);
@@ -4632,7 +4800,11 @@ export class RemoteAgentGateway {
     const pending = (async (): Promise<'progress' | 'unchanged' | 'failed'> => {
       try {
         const client = await this.client(job.remote, job.remoteEndpoint);
-        this.update(job, await client.getTask(GetTaskRequest.fromJSON({ id: job.taskId }), this.auth(job.remote)));
+        const fresh = await client.getTask(GetTaskRequest.fromJSON({ id: job.taskId }), this.auth(job.remote));
+        // Measure a runnable script gate BEFORE `update()` renders the terminal notice, so the notice and
+        // the ledger view carry the gateway's own verdict immediately (one measurement per attempt).
+        await this.ensureAtomicTaskScriptGate(job, fresh);
+        this.update(job, fresh);
         return before === signature(job) ? 'unchanged' : 'progress';
       } catch {
         job.stale = true;
@@ -5558,7 +5730,12 @@ export class RemoteAgentGateway {
       const attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
       const storedAtomicTask = takeStoredAtomicTask(attempt.input as Record<string, unknown>);
       assertContinueAtomicTaskInput(input.input, storedAtomicTask.atomicTask);
-      const continueInput = { ...input.input, ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}) };
+      // P1: an explicit `undefined` must not mask an inherited value during the merge below, so drop
+      // every undefined-valued key before merging the caller input over the stored attempt input.
+      const continueInput = Object.fromEntries(Object.entries({
+        ...input.input,
+        ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
+      }).filter(([, value]) => value !== undefined)) as Record<string, unknown>;
       const replay = this.ledger.replay({ originSessionId: input.originSessionId, jobId: job.jobId,
         operation: 'continue', title: job.title, targetSnapshot: { targetId: job.targetId },
         input: continueInput, requestDigestInput: continueInput, clientRequestId: input.clientRequestId });
@@ -5602,8 +5779,19 @@ export class RemoteAgentGateway {
       const current = this.ledger.get(input.originSessionId, job.jobId);
       if (current.attempts.some(item => current.inFlightAttemptIds.includes(item.attemptId) && item.executionStatus !== 'input_required'))
         throw new Error('Job still has a running round; wait for it to end or cancel it before continuing');
+      // P1: after merging, a continue round that omits `cwd`/`agentPreset` inherits the round's context
+      // from the attempt snapshot (or the previous wrapper job) instead of dropping it — unless the
+      // target itself pins `cwd` or a fixed role/preset.
+      const continueMerged = { ...storedAtomicTask.rest, ...continueInput };
+      const continueTarget = this.targets.resolve(job.targetId, continueMerged);
+      const cwdFallback = typeof attempt.targetSnapshot?.cwd === 'string' ? attempt.targetSnapshot.cwd : previous?.cwd;
+      const presetFallback = typeof attempt.targetSnapshot?.agentPreset === 'string' ? attempt.targetSnapshot.agentPreset : previous?.agentPreset;
+      const continueDefaults: Record<string, unknown> = {
+        ...(continueTarget.cwd === undefined && continueTarget.target.binding.cwd === undefined && typeof cwdFallback === 'string' ? { cwd: cwdFallback } : {}),
+        ...(continueTarget.agentPreset === undefined && continueTarget.target.binding.agentPreset === undefined && typeof presetFallback === 'string' ? { agentPreset: presetFallback } : {}),
+      };
       const submitted = await this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
-        input: { ...storedAtomicTask.rest, ...continueInput }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
+        input: { ...continueMerged, ...continueDefaults }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
         { jobId: job.jobId, ...(previous ? { previous } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined,
           ...(storedAtomicTask.atomicTask ? { inheritedAtomicTask: storedAtomicTask.atomicTask } : {}) });
       reopenForContinue(this.ledger, input.originSessionId, job.jobId);
@@ -8540,13 +8728,19 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
   };
 }
 
-export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number } = {}) {
-  const gateway = new RemoteAgentGateway(input, options.now ? { now: options.now } : {});
+export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number;
+  onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
+  const gateway = new RemoteAgentGateway(input, { ...(options.now ? { now: options.now } : {}),
+    ...(options.onInvokeRejected ? { onInvokeRejected: options.onInvokeRejected } : {}) });
   const workbenchUi = gateway.config.workbench ? new WorkbenchUi(gateway.config.workbench.token) : undefined;
   const callbackHealth: { state?: 'pending' | 'listening' } = {};
   // Only known after `listen()`; `GET /manifest` reports the port the socket really bound.
   let manifestPort: number | undefined;
   const server = http.createServer((req, res) => { void (async () => {
+    // P1: the catch-all below must be able to name the rejected method without ever reading raw params or
+    // a prompt. Only the method string and a derived originSessionId are captured for the redacted audit.
+    let rejectedMethod: string | undefined;
+    let rejectedOriginSessionId: string | undefined;
     try {
       if (req.method === 'GET' && req.url === '/health') {
         const slots = await gateway.capacityReport();
@@ -8971,6 +9165,12 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       // Local tools are trusted. The separate tailnet receiver below never exposes /invoke.
       if (req.headers.origin) return json(res, 403, { error: 'Browser-origin invocation is not allowed' });
       const request = z.object({ method: string.optional(), capability: string.optional(), params: z.unknown() }).parse(await body(req));
+      rejectedMethod = request.method ?? request.capability;
+      // Derive the origin session for the audit WITHOUT keeping or logging the params themselves.
+      const params = request.params;
+      rejectedOriginSessionId = params && typeof params === 'object' && !Array.isArray(params)
+        && typeof (params as { originSessionId?: unknown }).originSessionId === 'string'
+        ? (params as { originSessionId: string }).originSessionId : undefined;
       return json(res, 200, await gateway.invoke(request.method ?? request.capability ?? '', request.params));
     } catch (error) {
       // Align /invoke with the workbench: deterministic policy/parameter failures are 4xx, never retryable 5xx.
@@ -8981,7 +9181,27 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         { error: error.code, message: error.message });
       if (error instanceof CaseDagError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'forbidden' ? 403 : 400,
         { error: error.code, message: error.message });
-      return json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' });
+      // P1: a deterministic 400 gets ONE redacted audit line. It names the status/method/originSessionId/
+      // kind and — for a ZodError only — `issues: [{ path, code }]`. It never carries the prompt, the raw
+      // params, a token, a secret or a header. An optional `onInvokeRejected` lets a host record it too.
+      const isZod = error instanceof z.ZodError;
+      const issues = isZod
+        ? error.issues.map(issue => ({ path: issue.path.join('.') || '<root>', code: String(issue.code) }))
+        : undefined;
+      const kind = isZod ? 'schema' : error instanceof Error ? error.name : 'unknown';
+      try {
+        // S8: bound the audit fields so a hostile request cannot flood logs with a megabyte-long method
+        // or origin id. Nothing here is derived from the prompt/params/headers.
+        const audit = { status: 400 as const,
+          method: (rejectedMethod ?? '<unknown>').slice(0, 128),
+          ...(rejectedOriginSessionId !== undefined ? { originSessionId: rejectedOriginSessionId.slice(0, 256) } : {}),
+          kind, ...(issues ? { issues } : {}) };
+        console.error(`[a2a-gateway] invoke.rejected ${JSON.stringify(audit)}`);
+        gateway.onInvokeRejected?.(audit);
+      } catch { /* auditing must never change the response */ }
+      return json(res, 400, isZod
+        ? { error: 'Invalid method parameters', ...(issues ? { issues } : {}) }
+        : { error: error instanceof Error ? error.message : 'Invocation failed' });
     } finally {
       // Workbench/bearer routes mutate state directly; persist any pending coalesced write once the request is done.
       try { gateway.flush(); } catch { /* best effort at the request boundary */ }

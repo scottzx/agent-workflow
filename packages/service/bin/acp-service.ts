@@ -79,6 +79,7 @@ function printUnifiedHelp(binName: string) {
   trail --job <id>                        One task's record: who asked, what ran, who approved, what came out, who read it
   dsh archive --days <n> [--dry-run]     Archive DSH sessions that have been silent for n days (manual; no timer)
   skill status|install|uninstall          Sync the bundled acp-service skill to every agent's global skills dir
+  task schema|validate                    Offline authoritative task.json/receipt schema and task-package validation
   serve [options]                         Start DreamMate Network ACP runtime daemon (HTTP + WS)`;
 
   help = help.replace(/^Commands:/m, serverCommands);
@@ -275,6 +276,12 @@ async function main() {
   if (rawArgs[0] === 'dsh') {
     const { runDshArchiveCli } = await import('./dsh.js');
     await runDshArchiveCli(rawArgs.slice(1));
+    return;
+  }
+  // `acp-service task schema|validate` — offline authoring/validation for Stage-1 atomic task packages.
+  if (rawArgs[0] === 'task') {
+    const { runTaskCli } = await import('./task.js');
+    await runTaskCli(rawArgs.slice(1));
     return;
   }
   const isServe = rawArgs[0] === 'serve' || rawArgs[0] === 'run';
