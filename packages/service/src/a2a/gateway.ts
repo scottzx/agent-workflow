@@ -6657,12 +6657,20 @@ export class RemoteAgentGateway {
    * The counts a fresh `GET /workbench/events` client starts from. Scoped by origin when the stream
    * asked for one, and computed from the same in-memory projections every other read uses.
    */
+  /**
+   * The ONE allowed-origin set every Step-1 read uses. Polarity is copied verbatim from
+   * `workbench.ts` / `approvals-view.ts` / `case-view.ts`: a CONFIGURED list (even `[]`) restricts the
+   * view, so `allowedOrigins: []` hides every origin instead of meaning "no restriction".
+   */
+  workbenchAllowedOrigins(): ReadonlySet<string> | undefined {
+    const configured = this.config.workbench?.allowedOrigins;
+    return configured !== undefined ? new Set(configured) : undefined;
+  }
   workbenchEventSnapshot(originSessionId?: string) {
     const now = this.now();
     // The snapshot obeys the SAME whitelist as the REST projections: a hidden origin contributes no
     // counts, and a subscription that names a disallowed origin sees an empty stream (0/0).
-    const configured = this.config.workbench?.allowedOrigins;
-    const allowed = configured && configured.length ? new Set(configured) : undefined;
+    const allowed = this.workbenchAllowedOrigins();
     let jobs: LedgerJob[] = [];
     try {
       const all = Object.values(this.ledger.readonlyState().jobs);
@@ -9073,14 +9081,14 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           const headerRaw = typeof headerCursor === 'string' ? headerCursor.trim() : '';
           const headerValid = /^[1-9][0-9]{0,15}$/.test(headerRaw);
           // A malformed `Last-Event-ID` is NOT silently ignored: the client's position is unknown, so
-          // the stream answers `resync_required` (reason `cursor_invalid`) and skips the replay.
-          const invalidHeaderCursor = headerRaw !== '' && !headerValid;
+          // the stream answers `resync_required` (reason `cursor_invalid`) and skips the replay. An
+          // explicit, valid `?afterEventId=` is authoritative and wins over the broken header.
+          const invalidHeaderCursor = query.afterEventId === undefined && headerRaw !== '' && !headerValid;
           // An explicit query cursor wins over the reconnection header.
           const afterEventId = query.afterEventId === undefined ? (headerValid ? Number(headerRaw) : undefined) : Number(query.afterEventId);
           // M1: the same origin whitelist every other `/workbench/*` read uses, passed into the hub so a
           // hidden origin can never be delivered (not even via `?jobId=` or an explicit `?originSessionId=`).
-          const whitelist = gateway.config.workbench?.allowedOrigins;
-          const allowedOrigins = whitelist && whitelist.length ? new Set(whitelist) : undefined;
+          const allowedOrigins = gateway.workbenchAllowedOrigins();
           const opened = gateway.workbenchEvents.open(req, res, {
             filter: {
               ...(query.originSessionId ? { originSessionId: query.originSessionId } : {}),

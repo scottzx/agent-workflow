@@ -262,14 +262,13 @@ export function matchesWorkbenchEventFilter(event: WorkbenchEvent, filter: Workb
 }
 
 function matchesFilter(event: WorkbenchEvent, filter: WorkbenchEventFilter): boolean {
-  // The whitelist is checked FIRST: an event from a hidden origin must never reach a subscriber, not
-  // even through an explicit ?jobId or a replay after a reconnect.
+  // The whitelist is checked FIRST and judged ONLY by the event's own origin, exactly like every REST
+  // projection (`job.originSessionId`). An allowed ancestor must never widen the whitelist: a hidden
+  // child of an allowed root stays hidden. A CONFIGURED but empty list therefore hides everything.
   const allowed = filter.allowedOrigins;
-  if (allowed && allowed.size > 0) {
-    const inScope = allowed.has(event.originSessionId)
-      || (event.ancestorOriginSessionIds ?? []).some(origin => allowed.has(origin));
-    if (!inScope) return false;
-  }
+  if (allowed !== undefined && !allowed.has(event.originSessionId)) return false;
+  // Subscription scope, unchanged: the caller's own origin also matches a descendant that names it as
+  // an ancestor, so a chief still receives a multi-hop child's process_request / _resolved frames.
   const origin = filter.originSessionId;
   if (origin !== undefined && event.originSessionId !== origin && !(event.ancestorOriginSessionIds ?? []).includes(origin)) return false;
   const jobId = filter.jobId;

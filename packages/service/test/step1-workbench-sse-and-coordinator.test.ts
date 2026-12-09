@@ -91,7 +91,7 @@ async function fixture(t: TestContext, options: { bufferSize?: number; maxStream
     stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000,
     storageBackend: options.storageBackend ?? 'json',
     workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户',
-      ...(options.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}) },
+      ...(options.allowedOrigins !== undefined ? { allowedOrigins: options.allowedOrigins } : {}) },
   };
   const hubOptions = (extra: { bufferSize?: number; maxStreams?: number } = {}) => ({
     bufferSize: extra.bufferSize ?? options.bufferSize,
@@ -443,19 +443,21 @@ test('the coordinator profile rejects a caller originSessionId and stamps the de
 test('M1: allowedOrigins isolates the SSE stream, its snapshot, ?jobId=? and replay', async t => {
   const app = await fixture(t, { allowedOrigins: ['allowed-root'] });
   const allowed = app.seed('allowed-root');
-  const hidden = app.seed('private-root');
+  app.seed('private-root');
 
   // Streams opened BEFORE the hidden job emits anything: the whitelist must drop every frame.
   const all = await openEvents(app.base, '');
   const byOrigin = await openEvents(app.base, '?originSessionId=private-root');
-  const byJob = await openEvents(app.base, `?jobId=${hidden.jobId}`);
   const allowedFirst = await all.waitForEvent('snapshot');
   assert.equal(typeof allowedFirst.data.activeTaskCount, 'number');
 
   // Seeding is pure ledger work, so it produces real hidden-origin events without ever going through
   // the workbench-scoped admin routes (which correctly refuse a hidden origin).
   const hiddenJob = app.seed('private-root');
-  assert.ok(hiddenJob.jobId);
+  // Subscribe to the REAL hidden job id, and keep emitting hidden events through the ledger while the
+  // stream is live: only the whitelist can stop these frames.
+  const byJob = await openEvents(app.base, `?jobId=${hiddenJob.jobId}`);
+  app.gateway.ledger.observe(hiddenJob.attemptId, { executionStatus: 'completed', resultSummary: 'hidden', resultAvailable: true });
   await app.gateway.openProcessRequest(allowed.jobId, {
     jobId: allowed.jobId, attemptId: allowed.attemptId, sessionId: 'fixture-session', kind: 'permission', toolTitle: 'Read',
   });
@@ -465,12 +467,12 @@ test('M1: allowedOrigins isolates the SSE stream, its snapshot, ?jobId=? and rep
   assert.equal(allowedFrame.data.originSessionId, 'allowed-root');
   await new Promise(done => setTimeout(done, 150));
   assert.equal(all.body.includes('private-root'), false, 'a hidden origin never reaches an unfiltered stream');
-  assert.equal(all.body.includes(hidden.jobId), false);
+  assert.equal(all.body.includes(hiddenJob.jobId), false);
   // A subscription that names a hidden origin (or its job) receives nothing at all.
   assert.deepEqual(parseFrames(byOrigin.body).filter(frame => frame.event !== 'snapshot'), []);
   assert.deepEqual(parseFrames(byJob.body).filter(frame => frame.event !== 'snapshot'), []);
   assert.equal(byOrigin.body.includes('private-root'), false);
-  assert.equal(byJob.body.includes(hidden.jobId), false);
+  assert.equal(byJob.body.includes(hiddenJob.jobId), false);
 
   // Snapshot counts are whitelist-scoped: only the allowed origin is counted, and a hidden-origin
   // subscription starts from zero.
@@ -482,19 +484,69 @@ test('M1: allowedOrigins isolates the SSE stream, its snapshot, ?jobId=? and rep
   assert.equal(hiddenSnapshot.data.activeTaskCount, 0);
   assert.equal(hiddenSnapshot.data.pendingApprovalCount, 0);
 
-  // Replay is filtered by the same whitelist: a cursor replays only allowed events.
+  // Replay is filtered by the same whitelist: an origin-scoped cursor AND an unfiltered cursor both
+  // replay only allowed events.
   const cursor = allowedFrame.data.eventId as number;
   const replay = await openEvents(app.base, `?originSessionId=allowed-root&afterEventId=${cursor}`);
   await new Promise(done => setTimeout(done, 120));
   assert.equal(replay.body.includes('private-root'), false, 'replay must never carry a hidden origin');
-  assert.equal(replay.body.includes(hidden.jobId), false);
-  all.close(); byOrigin.close(); byJob.close(); replay.close();
+  assert.equal(replay.body.includes(hiddenJob.jobId), false);
+  const unfilteredReplay = await openEvents(app.base, `?afterEventId=${cursor}`);
+  await new Promise(done => setTimeout(done, 120));
+  assert.equal(unfilteredReplay.body.includes('private-root'), false,
+    'an UNFILTERED afterEventId replay is still narrowed by the whitelist');
+  assert.equal(unfilteredReplay.body.includes(hiddenJob.jobId), false);
+  all.close(); byOrigin.close(); byJob.close(); replay.close(); unfilteredReplay.close();
+});
+
+test('M1: an empty allowedOrigins list hides everything, exactly like the REST projections', async t => {
+  const app = await fixture(t, { allowedOrigins: [] });
+  const stream = await openEvents(app.base, '');
+  const snapshot = await stream.waitForEvent('snapshot');
+  assert.equal(snapshot.data.activeTaskCount, 0);
+  assert.equal(snapshot.data.pendingApprovalCount, 0);
+
+  // `/workbench/tasks` and `/workbench/approvals` already hide everything under the same polarity.
+  app.seed('any-origin');
+  const listed = await (await app.request('/workbench/tasks')).json() as { total: number };
+  assert.equal(listed.total, 0);
+  const approvals = await (await app.request('/workbench/approvals')).json() as { totalPending: number };
+  assert.equal(approvals.totalPending, 0);
+
+  await new Promise(done => setTimeout(done, 150));
+  assert.deepEqual(parseFrames(stream.body).filter(frame => frame.event !== 'snapshot'), [],
+    'no origin may publish while the whitelist is an empty set');
+  const byOrigin = await openEvents(app.base, '?originSessionId=any-origin');
+  await new Promise(done => setTimeout(done, 120));
+  assert.equal(byOrigin.body.includes('any-origin'), false);
+  stream.close(); byOrigin.close();
+});
+
+test('M1: a hidden origin is blocked even when the event names an allowed ancestor origin', async () => {
+  const hub = new WorkbenchEventHub({ bufferSize: 10, heartbeatMs: 60_000 });
+  const writes: string[] = [];
+  const res = {
+    writeHead: () => res, flushHeaders: () => {}, write: (chunk: string) => { writes.push(chunk); return true; },
+    end: () => {}, on: () => res, writableEnded: false,
+  };
+  const req = { on: () => req };
+  assert.equal(hub.open(req as never, res as never, {
+    filter: { allowedOrigins: new Set(['allowed-root']) }, includeSnapshot: false,
+  }), 'opened');
+  hub.publish({ name: 'process_request', jobId: 'hidden-child', originSessionId: 'hidden-child-origin',
+    ancestorOriginSessionIds: ['allowed-root'], data: { requestId: 'req-1' } });
+  hub.publish({ name: 'task_updated', jobId: 'allowed-job', originSessionId: 'allowed-root', data: { jobId: 'allowed-job' } });
+  const text = writes.join('');
+  assert.equal(text.includes('hidden-child-origin'), false, 'an allowed ancestor must not widen the whitelist');
+  assert.equal(text.includes('hidden-child'), false);
+  assert.equal(text.includes('allowed-job'), true, 'the allowed origin still gets its own frames');
+  hub.close();
 });
 
 // ---------------------------------------------------------------------------------------------
 // 5. M2: the default SQLite backend publishes through the post-commit hook.
 // ---------------------------------------------------------------------------------------------
-test('M2: SQLite backend publishes task creation, status, completion, gate and acceptance', async t => {
+test('M2: SQLite backend publishes task creation, status, completion and acceptance', async t => {
   const app = await fixture(t, { storageBackend: 'sqlite' });
   const stream = await openEvents(app.base, '?originSessionId=coach-sqlite&includeSnapshot=0');
   const job = app.seed('coach-sqlite');
@@ -541,6 +593,18 @@ test('resync stops the replay and an invalid Last-Event-ID asks for a resync ins
   await new Promise(done => setTimeout(done, 120));
   assert.deepEqual(parseFrames(invalid.body).filter(item => item.event === 'task_updated'), []);
   invalid.close();
+
+  // An explicit, valid `?afterEventId=` is authoritative: it wins over a broken `Last-Event-ID` header
+  // instead of triggering a needless resync. The cursor sits one event behind the newest buffered one.
+  const inBufferCursor = app.gateway.workbenchEvents.cursor - 1;
+  const explicit = await openEvents(app.base, `?originSessionId=coach-a&includeSnapshot=0&afterEventId=${inBufferCursor}`,
+    { 'Last-Event-ID': 'not-a-cursor' });
+  const replayed = await explicit.waitForEvent('task_updated');
+  assert.ok((replayed.data.eventId as number) > inBufferCursor);
+  await new Promise(done => setTimeout(done, 120));
+  assert.equal(parseFrames(explicit.body).some(item => item.event === 'resync_required'), false,
+    'the valid query cursor must not be overridden by a malformed header');
+  explicit.close();
 });
 
 test('SHOULD #4: process_request toolDetail is truncated and strips credential shapes', async t => {
