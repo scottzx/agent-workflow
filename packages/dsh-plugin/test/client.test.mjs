@@ -7,6 +7,9 @@ function mount(preset, writable = true, assistantChildren, customFetch, reactHoo
   let client, command;
   const remoteHandlers = new Map();
   const localHandlers = new Map();
+  const documentListeners = new Map();
+  const openedResources = [];
+  const alerts = [];
   const presets = new Map();
   const slots = new Map();
   const calls = [], blocks = new Map(), cleanups = [];
@@ -18,10 +21,25 @@ function mount(preset, writable = true, assistantChildren, customFetch, reactHoo
   const native = { writable, blocked: writable ? undefined : 'active-writer', configOptions: [{ id: 'native-model', category: 'model', type: 'select', currentValue: 'b', options: [{ group: 'family', name: 'Family', options: [{ value: 'b', name: 'Native B' }] }] }] };
   runInNewContext(readFileSync(process.env.ACP_CLIENT_BUNDLE ?? new URL('../dist/client.js', import.meta.url), 'utf8'), {
     AbortController,
+    URL,
     setInterval: () => 0, clearInterval: () => {},
-    window: { __ModuleLoader__: { load: module => { client = module.factory(() => ({ createElement: (type, props, ...children) => ({ type, props, children }), ...reactHooks })); } } },
-    document: { createElement: () => ({ remove() {} }), head: { append() {} } },
-    fetch: async (url, options) => { calls.push([url, options]); if (customFetch) return customFetch(url, options); return { ok: true, json: async () => native }; },
+    window: { alert: message => alerts.push(message), __ModuleLoader__: { load: module => { client = module.factory(() => ({ createElement: (type, props, ...children) => ({ type, props, children }), ...reactHooks })); } } },
+    document: {
+      createElement: () => ({ remove() {} }), head: { append() {} },
+      addEventListener: (type, listener) => documentListeners.set(type, listener),
+      removeEventListener: (type, listener) => { if (documentListeners.get(type) === listener) documentListeners.delete(type); },
+    },
+    fetch: async (url, options) => {
+      if (url === '/api/1agents-acp/presets') {
+        if (overrides.catalogFetch) return overrides.catalogFetch();
+        return { ok: true, json: async () => ({ agents: [
+          { id: 'antigravity', label: 'Antigravity', type: 'antigravity' },
+          { id: 'agy2', label: 'Antigravity · 账号2', type: 'antigravity' },
+          { id: 'grok-build', label: 'Grok', type: 'grok-build' },
+        ] }) };
+      }
+      calls.push([url, options]); if (customFetch) return customFetch(url, options); return { ok: true, json: async () => native };
+    },
   });
   const ctx = {
     uiConversation: { events: { register: () => {} } },
@@ -33,7 +51,11 @@ function mount(preset, writable = true, assistantChildren, customFetch, reactHoo
       const key = options.key ?? options.name; slots.set(key, { options, component });
       return () => slots.delete(key);
     } },
-    sessions: { binding: id => ({ session: { projections: { faceOf: name => ({ subscribe: () => () => {}, getSnapshot: () => name === "modelSelection" ? overrides.modelSelection?.(id) : (presets.get(id) ?? preset) }) } } }), subagentAddress: id => overrides.subagentAddress?.(id) },
+    sessions: {
+      list: { getSnapshot: () => ({ byId: overrides.sessionList ?? { main: { id: 'main', cwd: '/work', retainedBy: { mainView: 1 } } } }) },
+      binding: id => ({ session: { projections: { faceOf: name => ({ subscribe: () => () => {}, getSnapshot: () => name === "modelSelection" ? overrides.modelSelection?.(id) : (presets.get(id) ?? preset) }) } } }), subagentAddress: id => overrides.subagentAddress?.(id),
+    },
+    sidebarRight: { openResource: overrides.openResource ?? ((...args) => openedResources.push(args)) },
     remote: { $on: (name, handler) => remoteHandlers.set(name, handler), session: {
       modelCatalog: async () => overrides.modelCatalog ? overrides.modelCatalog() : ({ ok: true, value: { groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'dsh-model', name: 'DSH model' }] }] } }),
       selectModel: async value => { calls.push(value); return overrides.selectModel ? overrides.selectModel(value) : { ok: true }; },
@@ -41,8 +63,67 @@ function mount(preset, writable = true, assistantChildren, customFetch, reactHoo
     commandUi: { register: value => { command = value; } },
   };
   client.apply(ctx);
-  return { command, calls, slots, blocks, native, nativeAssistant, nativeBash, emitLocal: name => localHandlers.get(name)?.(), emitRemote: (name, ...args) => remoteHandlers.get(name)?.(...args), setPreset: (id, value) => presets.set(id, value), dispose: () => { for (const cleanup of cleanups) cleanup(); } };
+  return { command, calls, slots, blocks, native, nativeAssistant, nativeBash, openedResources, alerts, documentListenerCount: () => documentListeners.size,
+    emitDocumentClick: (href, options = {}) => {
+      let prevented = false;
+      documentListeners.get('click')?.({ button: 0, defaultPrevented: false, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
+        target: { closest: () => ({ getAttribute: () => href }) }, preventDefault: () => { prevented = true; }, ...options });
+      return prevented;
+    },
+    emitLocal: name => localHandlers.get(name)?.(), emitRemote: (name, ...args) => remoteHandlers.get(name)?.(...args), setPreset: (id, value) => presets.set(id, value), dispose: () => { for (const cleanup of cleanups) cleanup(); } };
 }
+
+test('the bundled client bridges Antigravity file URLs to the Sidebar and removes the listener on unload', async () => {
+  const f = mount('oneagents-acp-agy2');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.documentListenerCount(), 1);
+  assert.equal(f.emitDocumentClick('file:///work/docs/a%20b.md#L12'), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.openedResources)), [[
+    'dsh-resource://file/session/main/docs/a%20b.md',
+    { params: { line: 12 } },
+  ]]);
+  f.dispose();
+  assert.equal(f.documentListenerCount(), 0);
+  assert.equal(f.emitDocumentClick('file:///work/docs/a%20b.md'), false);
+});
+
+test('the bundled client leaves Grok file URLs untouched', async () => {
+  const f = mount('oneagents-acp-grok-build');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.emitDocumentClick('file:///work/a.md'), false);
+  assert.deepEqual(f.openedResources, []);
+  f.dispose();
+});
+
+test('a failed catalog refresh clears stale Antigravity authorization', async () => {
+  let fail = false;
+  const f = mount('oneagents-acp-agy2', true, undefined, undefined, {}, {
+    catalogFetch: async () => {
+      if (fail) throw new Error('catalog offline');
+      return { ok: true, json: async () => ({ agents: [
+        { id: 'agy2', label: 'Antigravity · 账号2', type: 'antigravity' },
+      ] }) };
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.emitDocumentClick('file:///work/a.md'), true);
+  fail = true;
+  f.emitLocal('connection/reset');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.emitDocumentClick('file:///work/a.md'), false);
+  assert.equal(f.openedResources.length, 1);
+  f.dispose();
+});
+
+test('the bundled client shows a visible error when the Sidebar cannot open a file', async () => {
+  const f = mount('oneagents-acp-agy2', true, undefined, undefined, {}, {
+    openResource: () => { throw new Error('no file tab'); },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.emitDocumentClick('file:///work/a.md'), true);
+  assert.deepEqual(f.alerts, ['fileOpenError']);
+  f.dispose();
+});
 
 test('/model in ACP sessions uses native grouped options and forwards the native config id', async () => {
   const { command, calls } = mount('oneagents-acp-codex');

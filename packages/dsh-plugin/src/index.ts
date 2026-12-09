@@ -101,7 +101,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
   const { serviceUrl } = service;
   const presets = input.agents === undefined
     ? await discoverPresets(serviceUrl)
-    : [...new Set(input.agents)].map(id => ({ id, label: id }));
+    : [...new Set(input.agents)].map(id => ({ id, label: id, type: '' }));
   const config: Config = {
     serviceUrl, agents: presets.map(preset => preset.id),
     stateDirectory: input.stateDirectory ?? join(home, 'plugins', '1agents-acp', 'sessions'),
@@ -150,6 +150,15 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
   };
   try {
     releaseService = await acquireService(service);
+    // Explicit `agents` keeps its configured ids/labels, but the service inventory still supplies the
+    // underlying Agent type needed by Antigravity-only client features (e.g. `file://` link bridge).
+    if (input.agents !== undefined) {
+      try {
+        const discovered = await discoverPresets(serviceUrl);
+        const types = new Map(discovered.map(agent => [agent.id, agent.type]));
+        for (const preset of presets) preset.type = types.get(preset.id) ?? '';
+      } catch { /* best-effort: keep empty type when discovery is unreachable */ }
+    }
     const a2aEnabled = Boolean(input.a2a && input.a2a.enabled !== false);
     const bypassApprovalMode = input.a2a?.bypassApprovalMode;
     if (bypassApprovalMode !== undefined && bypassApprovalMode !== 'workbench' && bypassApprovalMode !== 'native') {
@@ -208,6 +217,10 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
       try {
+        if (url.pathname === '/api/1agents-acp/presets' && req.method === 'GET') {
+          res.end(JSON.stringify({ agents: presets.map(({ id, label, type }) => ({ id, label, type })) }));
+          return;
+        }
         if (url.pathname !== '/api/1agents-acp/session' || !['GET', 'POST'].includes(req.method!)) { res.statusCode = 404; res.end('{}'); return; }
         const id = url.searchParams.get('id');
         if (!id || id.length > 256) throw new Error('Session id required');
