@@ -4,7 +4,7 @@ import test from 'node:test';
 import { SendMessageRequest } from '@a2a-js/sdk';
 import { bindA2AExecution, currentA2AExecution, unbindA2AExecution } from '../src/a2a/execution-binding.js';
 import { parseA2AInput } from '../src/a2a/executor.js';
-import { answerProcessRequest, createProcessRequest, expireProcessRequest, isBypassOrEscalationRequest, PROCESS_REQUEST_TTL_MS, ProcessRequestError, processRequestSchema, projectProcessRequest, sameProcessRequest } from '../src/execution/process-request.js';
+import { answerProcessRequest, createProcessRequest, expireProcessRequest, isBypassOrEscalationRequest, PROCESS_REQUEST_TTL_MS, ProcessRequestError, processRequestSchema, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest } from '../src/execution/process-request.js';
 
 const at = new Date('2026-10-27T02:00:00.000Z');
 const question = { requestId: 'prc-1', jobId: 'job-1', attemptId: 'attempt-1', sessionId: 'dsh-1', kind: 'question' as const,
@@ -13,7 +13,8 @@ const question = { requestId: 'prc-1', jobId: 'job-1', attemptId: 'attempt-1', s
 test('process request answers are idempotent and a mismatched replay conflicts', () => {
   const request = createProcessRequest(question, at);
   assert.equal(Date.parse(request.deadlineAt) - at.getTime(), PROCESS_REQUEST_TTL_MS);
-  const answer = { clientRequestId: 'wb-1', outcome: 'accepted' as const, answers: { 'Choose targets': ['A', 'B'] } };
+  const answer = { clientRequestId: 'wb-1', outcome: 'accepted' as const, answers: { 'Choose targets': ['A', 'B'] },
+    decidedBy: { kind: 'person' as const } };
   const first = answerProcessRequest(request, answer, new Date(at.getTime() + 1000));
   assert.equal(first.idempotent, false); assert.equal(first.request.status, 'answered');
   const replay = answerProcessRequest(first.request, answer, new Date(at.getTime() + 2000));
@@ -23,10 +24,29 @@ test('process request answers are idempotent and a mismatched replay conflicts',
   assert.throws(() => answerProcessRequest(request, { clientRequestId: 'wb-3', outcome: 'approved' }), (error: ProcessRequestError) => error.code === 'invalid');
 });
 
+test('an accepted question requires a positive person claim; cancel/abandon cleanup stays open', () => {
+  const request = createProcessRequest(question, at);
+  const answers = { 'Choose targets': 'A' };
+  // A missing decidedBy (anonymous bearer / RPC) and a coach can no longer accept a question.
+  assert.throws(() => answerProcessRequest(request, { clientRequestId: 'anon-accept', outcome: 'accepted', answers }, at),
+    (error: ProcessRequestError) => error.code === 'forbidden' && error.message === QUESTION_REQUIRES_PERSON);
+  const coach = { kind: 'coach' as const, agent: 'claude-code', sessionId: 'coach-session' };
+  assert.throws(() => answerProcessRequest(request, { clientRequestId: 'coach-accept', outcome: 'accepted', answers, decidedBy: coach }, at),
+    (error: ProcessRequestError) => error.code === 'forbidden' && error.message === QUESTION_REQUIRES_PERSON);
+  // The coach may not cancel it either: a question is never an agent decision.
+  assert.throws(() => answerProcessRequest(request, { clientRequestId: 'coach-cancel', outcome: 'cancelled', decidedBy: coach }, at),
+    (error: ProcessRequestError) => error.code === 'forbidden' && error.message === QUESTION_REQUIRES_PERSON);
+  // A person accepts normally, and the DSH `dsh-cancel:` cleanup may still close it without a decision.
+  assert.equal(answerProcessRequest(request, { clientRequestId: 'person-accept', outcome: 'accepted', answers,
+    decidedBy: { kind: 'person' } }, at).request.status, 'answered');
+  assert.equal(answerProcessRequest(request, { clientRequestId: 'dsh-cancel:prc-1', outcome: 'cancelled' }, at).request.status, 'cancelled');
+});
+
 test('a late answer expires the request and reading does not rewrite a pending record', () => {
   const request = createProcessRequest(question, at);
   const late = new Date(at.getTime() + PROCESS_REQUEST_TTL_MS + 1);
-  assert.throws(() => answerProcessRequest(request, { clientRequestId: 'wb-late', outcome: 'accepted', answers: { 'Choose targets': ['A'] } }, late), (error: ProcessRequestError) => error.code === 'expired');
+  assert.throws(() => answerProcessRequest(request, { clientRequestId: 'wb-late', outcome: 'accepted', answers: { 'Choose targets': ['A'] },
+    decidedBy: { kind: 'person' } }, late), (error: ProcessRequestError) => error.code === 'expired');
   assert.equal(request.status, 'pending');
   const expired = expireProcessRequest(request, late);
   assert.equal(expired.status, 'expired'); assert.equal(request.status, 'pending');
