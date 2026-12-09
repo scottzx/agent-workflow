@@ -22,6 +22,7 @@
  * and its rubric file are all `realpath`-resolved and must stay inside `<cwd>/.1agents/tasks`, so a
  * symlink in (or next to) a package can never widen the read boundary.
  */
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
@@ -106,6 +107,13 @@ const atomicTaskSpecObjectSchema = z.object({
   nextSteps: z.array(suggestedNextStepSchema).max(ATOMIC_TASK_MAX_NEXT_STEPS).optional(),
 }).strict();
 
+/**
+ * The raw, pre-transform `task.json` document schema. It is exported for `z.toJSONSchema` (the
+ * `atomicTaskSpecSchema` below carries a `.transform`, which JSON Schema cannot represent), and it is
+ * the exact field contract authoring tooling reads. `.strict()` means unknown keys are rejected.
+ */
+export const atomicTaskSpecDocumentSchema = atomicTaskSpecObjectSchema;
+
 export const atomicTaskSpecSchema = atomicTaskSpecObjectSchema
   .superRefine((spec, ctx) => {
     if (spec.suggestedNextSteps !== undefined && spec.nextSteps !== undefined) {
@@ -158,15 +166,20 @@ const receiptRubricSchema = z.object({
 /**
  * The structured receipt a worker reports. The id may be declared as `atomicTaskId` or (legacy
  * alias) `taskId`; the normalized output always carries `atomicTaskId` only.
+ *
+ * `atomicTaskReceiptDocumentSchema` is the raw, pre-transform contract exported for `z.toJSONSchema`
+ * (JSON Schema cannot represent the `.transform` below).
  */
-export const atomicTaskReceiptSchema = z.object({
+export const atomicTaskReceiptDocumentSchema = z.object({
   schemaVersion: z.literal(1),
   atomicTaskId: text(128).optional(),
   taskId: text(128).optional(),
   ok: z.boolean(),
   checks: z.array(receiptCheckSchema).max(50),
   rubric: receiptRubricSchema.optional(),
-}).strict()
+}).strict();
+
+export const atomicTaskReceiptSchema = atomicTaskReceiptDocumentSchema
   .superRefine((receipt, ctx) => {
     if (receipt.atomicTaskId === undefined && receipt.taskId === undefined) {
       ctx.addIssue({ code: 'custom', message: 'atomicTaskReceipt requires atomicTaskId' });
@@ -406,6 +419,350 @@ export function resolveAtomicTaskOutcome(frozenSpec: AtomicTaskFreeze, execution
     suggestedNextSteps: steps,
     gate: { required, passed, ...(reason ? { reason } : {}) },
   };
+}
+
+/**
+ * The compact prompt section injected into the dispatched message. It names the package, the skill,
+ * the receipt contract and the fact that next steps are published by the gateway — never by the
+ * worker. Under a read-only sandbox the worker cannot write the file, so the two in-task channels are
+ * spelled out as well.
+ */
+export interface AtomicTaskOutputRootOptions {
+  /** Raw caller inputs, used to resolve `{{placeholder}}` roots like `{{output_dir}}` where a value is supplied. */
+  rawInputs?: Record<string, unknown>;
+}
+
+/** A placeholder-prefixed output root must not produce a path segment that yields absolute/`..`/`.git`/`.1agents`. */
+function unsafeOutputRootSegment(segment: string): boolean {
+  return segment === '' || segment === '.' || segment === '..' || segment === '.git' || segment === '.1agents';
+}
+
+function rootFromPlaceholder(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const resolved = value.trim();
+  if (resolved.startsWith('~') || resolved.startsWith('${')) return undefined;
+  // Keep it lexical: only a single leading-segment root is admitted, so a `..`/absolute placeholder
+  // can never smuggle an escape past `deriveAtomicTaskAllowedOutputRoots`.
+  if (resolved.startsWith('\\')) return undefined;
+  const segments = resolved.split('/');
+  if (segments.includes('..') || segments.includes('')) return undefined;
+  if (unsafeOutputRootSegment(segments[0]!)) return undefined;
+  return segments[0]!;
+}
+
+/**
+ * Derive the relative (inside `cwd`) output roots that a task's declared `outputs[].path` admits.
+ *
+ * A safety net for `artifact-outside-job-directory`: the gateway merges these roots into
+ * `resultContract.allowedOutputRoots` so a finished piece of work that legitimately lands next to the
+ * job directory (not orphaning an arbitrary artifact) is not refused.
+ *
+ * Rules:
+ * - `articles/{{slug}}.md` derives the single leading segment `articles`.
+ * - `{{output_dir}}/{{slug}}.md` tries `rawInputs.output_dir` (and a few common capitalisations) and
+ *   keeps only a single safe leading segment; a missing/resolved-unsafe placeholder yields nothing for
+ *   that root (fail-closed — never a broad `cwd` grant).
+ * - A path whose very first segment is `.`, `..`, `.git` or `.1agents` is dropped.
+ * - Absolute paths are never admitted. Results are deduplicated and capped at 32 entries.
+ */
+export function deriveAtomicTaskAllowedOutputRoots(
+  spec: Pick<AtomicTaskSpec, 'outputs'>,
+  _cwd: string,
+  rawInputs?: AtomicTaskOutputRootOptions['rawInputs'],
+): string[] {
+  const roots: string[] = [];
+  const inputs = rawInputs ?? {};
+  const resolveInput = (key: string): unknown => {
+    if (typeof inputs === 'object' && inputs !== null && !Array.isArray(inputs) && key in (inputs as Record<string, unknown>)) {
+      return (inputs as Record<string, unknown>)[key];
+    }
+    return undefined;
+  };
+  for (const output of spec.outputs ?? []) {
+    const declared = output.path;
+    if (!declared) continue;
+    const normalized = declared.split('\\').join('/');
+    if (normalized.startsWith('/')) continue;
+    const segments = normalized.split('/').filter(segment => segment);
+    if (segments.length === 0) continue;
+    let first = segments[0]!;
+    // A leading placeholder like `{{output_dir}}`: try to resolve it from the raw caller inputs and
+    // keep only a single safe result segment relative to `cwd`.
+    if (first.startsWith('{{') && first.endsWith('}}')) {
+      const key = first.slice(2, -2).trim();
+      const value = resolveInput(key);
+      const root = rootFromPlaceholder(value);
+      if (root === undefined) continue; // fail-closed: no broad grant for an unresolvable placeholder
+      first = root;
+    }
+    if (unsafeOutputRootSegment(first)) continue;
+    if (!roots.includes(first)) roots.push(first);
+    if (roots.length >= 32) break;
+  }
+  return roots;
+}
+
+const TASK_GATE_PLACEHOLDER = /\{\{\s*([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)\s*\}\}/g;
+/** Non-global form used for a plain "still contains a placeholder" test. */
+const TASK_GATE_PLACEHOLDER_SINGLE = /\{\{\s*[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\s*\}\}/;
+/** A substituted value that could smuggle a second command/option through tokenisation is refused. */
+function taskGateValueSafe(value: string): boolean {
+  return !/[;&|$<>()\n\r]/.test(value);
+}
+
+/** Parse a runner string into argv, honouring simple double-quoted tokens; never invokes a shell. */
+function tokenizeRunner(runner: string): string[] {
+  const tokens: string[] = [];
+  let buffer = '';
+  let quote: string | null = null;
+  const flush = () => { if (buffer.length > 0) { tokens.push(buffer); buffer = ''; } };
+  for (const char of runner) {
+    if (quote) {
+      if (char === quote) quote = null;
+      else buffer += char;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (/\s/.test(char)) {
+      flush();
+    } else {
+      buffer += char;
+    }
+  }
+  flush();
+  return tokens;
+}
+
+function lookupTaskGateValue(inputs: unknown, artifacts: unknown, key: string): string | undefined {
+  const source = (value: unknown): unknown => {
+    if (value && typeof value === 'object' && !Array.isArray(value) && key in (value as Record<string, unknown>)) {
+      return (value as Record<string, unknown>)[key];
+    }
+    return undefined;
+  };
+  const candidate = source(inputs) ?? source(artifacts);
+  return typeof candidate === 'string' && candidate.trim() ? candidate : undefined;
+}
+
+/** Context the atomic-task runner needs to build the authoritative `AtomicTaskReceipt`. */
+export interface AtomicTaskScriptGateOptions {
+  frozenSpec: AtomicTaskFreeze;
+  /** The execution working directory the task ran in. */
+  cwd: string;
+  /** The wrapper job's directory (default receipt location for output/marker placeholder). */
+  jobDirectory?: string;
+  /** Caller/worker artifacts from the completed round, used to resolve `{{<name>}}` placeholders. */
+  artifacts?: unknown;
+  /** The `input` of the round, used to resolve `{{<name>}}` placeholders. */
+  inputs?: unknown;
+  /** The execution status of the round. Only `completed` runs the gate. */
+  executionStatus?: string;
+  timeoutMs?: number;
+}
+
+const TASK_GATE_MAX_BUFFER = 64 * 1024;
+const TASK_GATE_TIMEOUT_DEFAULT = 30_000;
+
+/** A runner token that names a script file (rather than a bare command or a CLI flag). */
+function looksLikeScriptPath(token: string): boolean {
+  return token.startsWith('./') || token.startsWith('../') || token.startsWith('/') || token.includes('/')
+    || /\.(?:mjs|cjs|js|ts|tsx|py|sh|bash|zsh|rb|pl|go|rs)$/.test(token);
+}
+
+/**
+ * Whether a declared `gates.script.runner` is worth executing.
+ *
+ * A runner that names a package/cwd-relative script which does not exist is a DECLARATIVE gate (the
+ * p0 authoring contract allowed one), not a measured one: invoking it would make `node missing.mjs`
+ * fail and wrongly override a valid worker receipt. A command-based runner (no script path, e.g.
+ * `make check`) is always attempted. A runner that DOES name a real script is executed and its result
+ * is authoritative.
+ */
+export function isAtomicTaskGateRunnable(runner: string | undefined, cwd: string, taskDir?: string): boolean {
+  if (runner === undefined || runner.length === 0) return false;
+  const tokens = tokenizeRunner(runner);
+  let sawScriptPath = false;
+  for (const token of tokens) {
+    if (!looksLikeScriptPath(token)) continue;
+    sawScriptPath = true;
+    if (token.includes('{{')) continue; // a placeholder is resolved at run time, not here
+    const candidates = [path.resolve(cwd, token), ...(taskDir ? [path.resolve(taskDir, token)] : [])];
+    for (const candidate of candidates) {
+      try { if (statSync(candidate)) return true; } catch { /* keep trying */ }
+    }
+  }
+  // No script-path token at all → a command gate; attempt it. A path token that resolves nowhere → skip.
+  return !sawScriptPath;
+}
+
+function taskGateReceipt(atomicTaskId: string, ok: boolean, checks: { id: string; ok: boolean; detail?: string }[]): AtomicTaskReceipt {
+  return {
+    schemaVersion: 1, atomicTaskId, ok,
+    checks: checks.map(check => ({ id: check.id, ok: check.ok, detail: check.detail ?? '' })),
+  };
+}
+
+/** Every balanced top-level `{…}` block in `text`, string/escape aware so nested objects stay intact. */
+function balancedJsonBlocks(text: string): string[] {
+  const blocks: string[] = [];
+  let depth = 0, start = -1, inString = false, escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === '{') { if (depth === 0) start = index; depth += 1; }
+    else if (char === '}') { depth -= 1; if (depth === 0 && start >= 0) { blocks.push(text.slice(start, index + 1)); start = -1; } }
+  }
+  return blocks;
+}
+
+function parseTaskGateReceipt(stdout: string, atomicTaskId: string): AtomicTaskReceipt | undefined {
+  if (!stdout) return undefined;
+  const blocks = balancedJsonBlocks(stdout);
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index]!;
+    if (Buffer.byteLength(block, 'utf8') > TASK_GATE_MAX_BUFFER) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(block); } catch { continue; }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const record = parsed as Record<string, unknown>;
+    // Standard `atomicTaskReceipt` shape.
+    if (record.atomicTaskId !== undefined || record.taskId !== undefined) {
+      const parsedReceipt = atomicTaskReceiptSchema.safeParse(record);
+      if (parsedReceipt.success) return parsedReceipt.data.atomicTaskId === atomicTaskId ? parsedReceipt.data : undefined;
+      continue;
+    }
+    // `{ gate: 'pass' | 'fail', checks }` shape.
+    if (record.gate !== undefined) {
+      const passed = record.gate === 'pass' || record.gate === true;
+      const checks = Array.isArray(record.checks)
+        ? record.checks.slice(0, 50).map(check => {
+          const c = check as Record<string, unknown> | null;
+          return c && typeof c === 'object'
+            ? { id: String(c.id ?? 'gate'), ok: c.ok === true, detail: typeof c.detail === 'string' ? c.detail : '' }
+            : { id: 'gate', ok: passed, detail: '' };
+        })
+        : [{ id: 'gate', ok: passed, detail: '' } as { id: string; ok: boolean; detail: string }];
+      return { schemaVersion: 1, atomicTaskId, ok: passed, checks };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Post-dispatched trusted execution of a task's `gates.script.runner`. Called by the gateway ONLY when
+ * the round reached `completed` AND the frozen spec declares a script gate. The result is the
+ * authoritative `AtomicTaskReceipt` and must always win over a worker-authored one.
+ *
+ * Invariants (fail-closed):
+ * - Runs only for `executionStatus === 'completed'`.
+ * - Missing a critical placeholder, a non-zero exit code or a timeout all yield `ok: false`.
+ * - The runner is never passed through a shell: it is tokenised and invoked with `execFile`.
+ */
+export function runAtomicTaskScriptGate(options: AtomicTaskScriptGateOptions): AtomicTaskReceipt {
+  const taskId = options.frozenSpec.spec.id;
+  const gate = options.frozenSpec.spec.gates?.script;
+  if (gate?.runner === undefined) return taskGateReceipt(taskId, false, [{ id: 'gate', ok: false, detail: 'gate.script.runner is not declared' }]);
+  if (options.executionStatus !== 'completed') {
+    return taskGateReceipt(taskId, false, [{ id: 'gate', ok: false, detail: `gate only runs on completed (got ${String(options.executionStatus)})` }]);
+  }
+  const argv = tokenizeRunner(gate.runner);
+  if (argv.length === 0) return taskGateReceipt(taskId, false, [{ id: 'gate', ok: false, detail: 'gate.script.runner is empty' }]);
+  const cwd = options.cwd;
+  if (!taskGateValueSafe(cwd)) return taskGateReceipt(taskId, false, [{ id: 'gate', ok: false, detail: 'cwd contains unsafe characters' }]);
+  const frozenTaskDir = options.frozenSpec.taskDir;
+  const taskDir = taskGateValueSafe(frozenTaskDir) ? frozenTaskDir : undefined;
+  // Build the placeholder table. Reserved ones come from the verified gateway context; any other
+  // `{{<name>}}` is resolved first from the round inputs then from its artifacts. A value that is not
+  // a safe simple string is left un-substituted so the fail-closed pass below can reject it.
+  const placeholders = new Map<string, string>();
+  const setPlaceholder = (name: string, value: string | undefined): void => {
+    if (value !== undefined && taskGateValueSafe(value)) placeholders.set(name, value);
+  };
+  setPlaceholder('cwd', cwd);
+  setPlaceholder('job_dir', options.jobDirectory);
+  setPlaceholder('task_dir', taskDir);
+  const namedPlaceholders = new Set<string>();
+  for (const token of argv) {
+    TASK_GATE_PLACEHOLDER.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TASK_GATE_PLACEHOLDER.exec(token)) !== null) {
+      const name = match[1]!.trim();
+      if (!['cwd', 'job_dir', 'task_dir'].includes(name)) namedPlaceholders.add(name);
+    }
+  }
+  for (const name of namedPlaceholders) {
+    const value = lookupTaskGateValue(options.inputs, options.artifacts, name);
+    if (value !== undefined) setPlaceholder(name, value);
+  }
+  const resolveToken = (token: string): string => {
+    return token.replace(TASK_GATE_PLACEHOLDER, (whole, name: string) => {
+      const value = placeholders.get(name.trim());
+      return value === undefined ? whole : value;
+    });
+  };
+  const safeArgs: string[] = [];
+  let failClosed: string | undefined;
+  for (const token of argv) {
+    // A raw runner token (no placeholder) is passed through untouched: `execFile` never invokes a shell,
+    // so its metacharacters are literal argv. Only a SUBSTITUTED value has to be re-checked, because it
+    // came from caller input.
+    if (!TASK_GATE_PLACEHOLDER_SINGLE.test(token)) { safeArgs.push(token); continue; }
+    const resolved = resolveToken(token);
+    if (TASK_GATE_PLACEHOLDER_SINGLE.test(resolved)) {
+      failClosed ??= `gate placeholder in "${token}" has no resolvable value`;
+      safeArgs.push(token);
+      continue;
+    }
+    if (!taskGateValueSafe(resolved)) {
+      failClosed ??= `gate argument is unsafe after substitution`;
+      safeArgs.push(token);
+      continue;
+    }
+    safeArgs.push(resolved);
+  }
+  if (failClosed) return taskGateReceipt(taskId, false, [{ id: 'gate', ok: false, detail: failClosed }]);
+  const command = safeArgs[0]!;
+  const args = safeArgs.slice(1);
+  const env = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
+  // When the runner references a `./` file that really lives in the frozen task package, run FROM the
+  // package so its relative siblings resolve; otherwise run from the task cwd.
+  let executionDir = cwd;
+  if (taskDir !== undefined && argv.some(token => token.startsWith('./') || token.startsWith('.\\'))) {
+    for (const token of argv) {
+      const relative = token.startsWith('./') ? token.slice(2) : token.startsWith('.\\') ? token.slice(2) : undefined;
+      if (relative === undefined || relative.length === 0) continue;
+      try {
+        if (statSync(path.resolve(taskDir, relative))) { executionDir = taskDir; break; }
+      } catch { /* not under the package; keep cwd */ }
+    }
+  }
+  try {
+    // Synchronous on purpose: `update()` runs this exactly once for a completed round BEFORE it renders
+    // the terminal notice, and `update()` must stay synchronous for its callers. `execFileSync` never
+    // invokes a shell, so argv metacharacters stay literal.
+    const stdout = execFileSync(command, args, {
+      cwd: executionDir,
+      env,
+      timeout: options.timeoutMs ?? TASK_GATE_TIMEOUT_DEFAULT,
+      maxBuffer: TASK_GATE_MAX_BUFFER,
+      windowsHide: true,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const parsed = parseTaskGateReceipt(typeof stdout === 'string' ? stdout : String(stdout ?? ''), taskId);
+    if (parsed) return parsed;
+    // No structured receipt: fall back to the exit code (a non-zero exit threw above, so this is exit 0).
+    return taskGateReceipt(taskId, true, [{ id: 'gate', ok: true, detail: 'exit 0; runner completed' }]);
+  } catch (error) {
+    const message = error && typeof error === 'object' && 'message' in error
+      ? String((error as { message: unknown }).message) : String(error);
+    return taskGateReceipt(taskId, false, [{ id: 'gate', ok: false, detail: message.slice(0, 500) }]);
+  }
 }
 
 /**

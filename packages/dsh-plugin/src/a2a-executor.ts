@@ -1027,12 +1027,25 @@ export class DshA2ABackend implements A2ABackend {
     // Declared task directories are pre-approved for non-escalating read-only 3A
     // requests; an admission allowlist should not require a human for plain reads.
     // The previous turn's pre-approvals are carried forward too.
+    // P1: `input.preflight.readOnlyPaths` are owner-declared READ-ONLY host paths. Each is canonicalised
+    // and kept AS DECLARED — a regular file is NOT widened to its containing directory, because
+    // `grantRoot`/`assertSafeExtraRoot` already accepts a single file path and widening would expose its
+    // siblings (e.g. `.env`). A read-only root may join the pre-approved allowlist ONLY after it clears
+    // the host-path blacklist and every protected root; this list can never grant a write.
+    const readOnlyPathRoots = new Set<string>();
+    for (const declared of input.preflight?.readOnlyPaths ?? []) {
+      if (typeof declared !== 'string' || declared.length === 0) continue;
+      readOnlyPathRoots.add(canonicalMaybe(declared));
+    }
+    const grantableReadOnlyRoots = [...readOnlyPathRoots]
+      .filter((path) => isGrantableExtraRoot(path) && !protectedRoots.some((root) => underOrEqual(path, root)));
     const allowedExtraRoots = [...new Set([
       ...(existing.allowedExtraRoots ?? []).map((path) => canonicalMaybe(path)),
       ...[preflight.jobDirectory, preflight.artifactSpace, preflight.rolePublication]
         .filter((path): path is string => typeof path === 'string'),
       ...(input.preflight?.allowedDirectories ?? []).map((path) => canonicalMaybe(path)),
       ...(this.pathFenceOptions.allowedExtraRoots ?? []).map((path) => canonicalMaybe(path)),
+      ...grantableReadOnlyRoots,
     ])];
     try {
       setBoundary.call(host, agent.session, {
@@ -1061,6 +1074,10 @@ export class DshA2ABackend implements A2ABackend {
       ...[preflight.jobDirectory, preflight.artifactSpace, preflight.rolePublication]
         .filter((path): path is string => typeof path === 'string')
         .map((path) => ({ path, access: 'rw' as const, source: 'delegation' as const, reason: 'A2A task directory' })),
+      // P1: owner-declared `readOnlyPaths` are ALWAYS `ro` and always a delegation grant; only the
+      // already-filtered grantable set is used, so a blacklisted/protected path never even becomes a
+      // grant candidate and can never be widened to `rw`.
+      ...grantableReadOnlyRoots.map((path) => ({ path, access: 'ro' as const, source: 'delegation' as const, reason: 'A2A read-only path' })),
     ])
       // A `read-only` session must NEVER hold a writable grant: every candidate,
       // including the worktree `.git` and the declared task directories, is
