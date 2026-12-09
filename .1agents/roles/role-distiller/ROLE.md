@@ -11,9 +11,9 @@
 
    从这里提取「**怎么做成**」：目标、参数化工作流步骤、待办收敛模式与可复用产出模板。这是理解历史会话的主入口，不要先去啃原始 transcript。
 3. **消费门禁源（Gate-Second）**：读样板包根目录的 `gate-evidence.json`（`schemaVersion: 1`）与 `artifacts/gate-evidence.md`（来自 1ACP 权威账本 + 遥测边 + tickets + processRequests）。
-   - 顶层字段：`schemaVersion`、`collectedAt`、`scope`、`summary`、`jobs`、`truncatedJobs`、`reviewChains`、`ticketEvidence`、`escalations`、`orphans`、`trajectoryJoin`、`distillSignals`。
-   - `summary` 的完整键：`totalJobs`、`gatedJobs`、`ungatedJobs`、`passedJobs`、`rejectedJobs`、`pendingJobs`、`orphanJobs`、`totalAttempts`、`reworkJobs`、`reviewCount`、`bounceCount`、`escalationCount`、`rejectedEscalations`、`openTicketIssues`、`acceptedProposals`。
-   - `ticketEvidence` 含 `issues` / `selfChecks` / `proposals`；`reviewChains` 是 CR `review_of` 打回链与 R1→R2 演变；`trajectoryJoin` 做轨迹外派与权威账本 1:1 对账；`distillSignals` 是机器预筛的高价值教训线索。
+   - 顶层字段：`schemaVersion`、`collectedAt`、`scope`、`summary`、`jobs`、`truncatedJobs`、`reviewChains`、`ticketEvidence`、`escalations`、`orphans`、`questions`、`trajectoryJoin`、`distillSignals`。
+   - `summary` 的完整键：`totalJobs`、`gatedJobs`、`ungatedJobs`、`passedJobs`、`rejectedJobs`、`pendingJobs`、`orphanJobs`、`totalAttempts`、`reworkJobs`、`reviewCount`、`bounceCount`、`escalationCount`、`rejectedEscalations`、`openTicketIssues`、`acceptedProposals`、`questionCount`、`answeredQuestionCount`、`totalQuestionWaitMs`。
+   - `ticketEvidence` 含 `issues` / `selfChecks` / `proposals`；`reviewChains` 是 CR `review_of` 打回链与 R1→R2 演变；`questions` 是脱敏、有界的 `kind: "question"` 过程请求行（含 `requestId` / `jobId` / `status` / `questionSummary` / `outcome?` / `decidedByKind?` / `waitMs?`），其计数与人工等待由 `summary.questionCount` / `answeredQuestionCount` / `totalQuestionWaitMs` 汇总；`trajectoryJoin` 做轨迹外派与权威账本 1:1 对账；`distillSignals` 是机器预筛的高价值教训线索。
 
    `distillSignals` 的 `category` 是闭集，其默认落点必须与真实 `GATE_EVIDENCE_CATEGORY_DEFAULT_TARGET` 精确配对（任一行改错都应在回归测试中变红）：
 

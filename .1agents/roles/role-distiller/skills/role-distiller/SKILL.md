@@ -14,9 +14,9 @@ description: Distill a frozen read-only 1ACP Exemplar snapshot from two redacted
 
    提取「**怎么做成**」：目标、参数化工作流步骤、待办收敛模式与可复用产出模板。这是历史会话的主入口，不要先啃原始 transcript。
 3. **再读门禁源（Gate-Second）**：`gate-evidence.json`（`schemaVersion: 1`）与 `artifacts/gate-evidence.md`。
-   - 顶层字段：`schemaVersion`、`collectedAt`、`scope`、`summary`、`jobs`、`truncatedJobs`、`reviewChains`、`ticketEvidence`、`escalations`、`orphans`、`trajectoryJoin`、`distillSignals`。
-   - `summary` 的完整键：`totalJobs`、`gatedJobs`、`ungatedJobs`、`passedJobs`、`rejectedJobs`、`pendingJobs`、`orphanJobs`、`totalAttempts`、`reworkJobs`、`reviewCount`、`bounceCount`、`escalationCount`、`rejectedEscalations`、`openTicketIssues`、`acceptedProposals`。
-   - `ticketEvidence`：`issues` 的 MUST 意见、`selfChecks` 失败项、`proposals` 裁决；`reviewChains`：CR `review_of` 打回链与 R1→R2 演变（**最重要**的教训来源）；`escalations`：提权拦截；`orphans`：失败 / 取消的孤儿分支；`trajectoryJoin`：轨迹外派与权威账本 1:1 对账（不一致处本身就是教训）；`distillSignals`：机器预筛的高价值线索。
+   - 顶层字段：`schemaVersion`、`collectedAt`、`scope`、`summary`、`jobs`、`truncatedJobs`、`reviewChains`、`ticketEvidence`、`escalations`、`orphans`、`questions`、`trajectoryJoin`、`distillSignals`。
+   - `summary` 的完整键：`totalJobs`、`gatedJobs`、`ungatedJobs`、`passedJobs`、`rejectedJobs`、`pendingJobs`、`orphanJobs`、`totalAttempts`、`reworkJobs`、`reviewCount`、`bounceCount`、`escalationCount`、`rejectedEscalations`、`openTicketIssues`、`acceptedProposals`、`questionCount`、`answeredQuestionCount`、`totalQuestionWaitMs`。
+   - `ticketEvidence`：`issues` 的 MUST 意见、`selfChecks` 失败项、`proposals` 裁决；`reviewChains`：CR `review_of` 打回链与 R1→R2 演变（**最重要**的教训来源）；`questions`：`kind: "question"` 的脱敏有界请求行，回答人数与人工等待看 `questionCount` / `answeredQuestionCount` / `totalQuestionWaitMs`；`escalations`：提权拦截；`orphans`：失败 / 取消的孤儿分支；`trajectoryJoin`：轨迹外派与权威账本 1:1 对账（不一致处本身就是教训）；`distillSignals`：机器预筛的高价值线索。
 
    `distillSignals` 的 `category` 是闭集，默认落点必须与真实 `GATE_EVIDENCE_CATEGORY_DEFAULT_TARGET` 精确配对（任一行改错都应在回归测试中变红）：
 

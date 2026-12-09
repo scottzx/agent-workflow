@@ -839,7 +839,11 @@ export class AcpAdapter implements LlmAdapter {
         waitAbort.abort();
         const outcome = typeof winner.value.outcome === 'string' ? winner.value.outcome : fallback;
         const answers = winner.value.answers as Record<string, string | string[]> | undefined;
-        void this.reportProcess(binding.jobId, opened.requestId, outcome, answers, outcome === 'cancelled' || outcome === 'abandoned' ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`);
+        const closed = outcome === 'cancelled' || outcome === 'abandoned';
+        // A real click in the DSH desktop UI is a person decision relayed for its page. Cancel/abandon
+        // fallbacks are cleanup, not an answer, so they never claim to be a person.
+        void this.reportProcess(binding.jobId, opened.requestId, outcome, answers,
+          closed ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`, closed ? undefined : { asPerson: true });
         return { value: winner.value, requestId: opened.requestId };
       }
       child.abort();
@@ -854,8 +858,10 @@ export class AcpAdapter implements LlmAdapter {
       throw error;
     } finally { signal.removeEventListener('abort', stop); }
   }
-  private reportProcess(jobId: string, requestId: string, outcome: string, answers?: Record<string, string | string[]>, clientRequestId?: string): Promise<void> {
-    return this.processRequests!.report({ jobId, requestId, clientRequestId: clientRequestId ?? `dsh-ui:${requestId}`, outcome, ...(answers ? { answers } : {}) }).catch(() => {});
+  private reportProcess(jobId: string, requestId: string, outcome: string, answers?: Record<string, string | string[]>,
+    clientRequestId?: string, options?: { asPerson?: boolean }): Promise<void> {
+    return this.processRequests!.report({ jobId, requestId, clientRequestId: clientRequestId ?? `dsh-ui:${requestId}`, outcome,
+      ...(answers ? { answers } : {}), ...(options?.asPerson ? { asPerson: true } : {}) }).catch(() => {});
   }
   private async run(agent: Agent, options: GenerateOptions, signal: AbortSignal, queue: Queue<StreamChunk>): Promise<void> {
     const cwd = agent.session.header.cwd;
