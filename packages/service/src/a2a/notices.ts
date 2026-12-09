@@ -2,6 +2,7 @@
 import type { Task } from '@a2a-js/sdk';
 import { noticeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
 import { isBypassOrEscalationRequest } from '../execution/process-request.js';
+import type { AtomicTaskReceipt, PublishedNextStep } from '../execution/atomic-task.js';
 
 export type { SafeErrorSummary } from '../safe-error-summary.js';
 
@@ -20,6 +21,25 @@ export interface RemoteAgentNotice {
   artifactLinks?: ArtifactLink[];
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */
   error?: SafeErrorSummary;
+  /**
+   * The parsed Stage-1 atomic-task receipt of this round. Present only for a job dispatched with
+   * `input.atomicTaskId`; it is the worker's structured report, re-validated by the gateway.
+   */
+  atomicTaskReceipt?: AtomicTaskReceipt;
+  /**
+   * The AUTHORITATIVE gate verdict of this round, resolved by the gateway from the frozen pre-dispatch
+   * spec plus the execution status (`outcome.gate`). `atomicTaskReceipt.ok` is only the worker's claim:
+   * a `TASK_STATE_FAILED` round can carry a receipt that says `ok: true`, and the notice must still
+   * render "门禁：未通过". When absent (an older stored notice), the renderer falls back to
+   * `state === 'TASK_STATE_COMPLETED' && receipt.ok`.
+   */
+  atomicTaskGate?: { passed: boolean; reason?: string };
+  /**
+   * Progressive disclosure: at most three next steps, derived from the pre-dispatch frozen task spec
+   * and published only when the round completed with `ok: true`. Always present (possibly empty) for an
+   * atomic task, so an empty list means "the gate did not pass", never "no opinion".
+   */
+  suggestedNextSteps?: PublishedNextStep[];
   createdAt: string;
 }
 
@@ -83,12 +103,43 @@ export function formatNoticeSummary(notice: RemoteAgentNotice): string {
   return line.length <= 120 ? line : `${line.slice(0, 119)}…`;
 }
 
+/**
+ * The compact gate conclusion of an atomic task: the gateway's verdict, the reason it did not pass,
+ * and how many of the worker's checks were ok. Rendered as ONE line, so a coordinator reads the
+ * verdict first. The verdict comes from `atomicTaskGate` — NEVER from `receipt.ok` alone, because a
+ * failed round can carry a worker-authored `ok: true`.
+ */
+function atomicGateLine(notice: RemoteAgentNotice, receipt: AtomicTaskReceipt): string {
+  const passed = receipt.checks.filter(check => check.ok).length;
+  const checks = `检查 ${passed}/${receipt.checks.length} 通过`;
+  const authoritative = notice.atomicTaskGate
+    ? notice.atomicTaskGate.passed
+    : notice.state === 'TASK_STATE_COMPLETED' && receipt.ok;
+  if (authoritative) return `门禁：通过（${checks}）`;
+  const reason = notice.atomicTaskGate?.reason;
+  return `门禁：未通过（${reason ? `${oneLineText(reason)}；` : ''}${checks}）`;
+}
+
+/** Progressive disclosure lines: at most three, each bounded and reduced to one line. */
+function atomicNextStepLines(steps: PublishedNextStep[]): string[] {
+  return steps.slice(0, 3).map((step, index) => {
+    const hint = step.inputsHint?.length ? `（准备：${step.inputsHint.map(item => oneLineText(item)).join('、')}）` : '';
+    return `${index + 1}. ${oneLineText(step.taskId)} — ${oneLineText(step.when)}${hint}`;
+  });
+}
+
+function oneLineText(value: string): string {
+  const line = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return line.length <= 200 ? line : `${line.slice(0, 199)}…`;
+}
+
 export function formatNotice(notice: RemoteAgentNotice): string {
   const text = notice.result.trim();
   const failure = failureOf(notice);
   const body = Buffer.byteLength(text) > 48 * 1024
     ? `${excerpt(text, 48 * 1024)}\n\n（正文较长，以上为节选；完整答复可通过 remote_agent_get 或 remote_agent_inbox 查询。）`
     : text || '远端尚未提供答复正文，可查询任务详情。';
+  const steps = notice.suggestedNextSteps?.length ? atomicNextStepLines(notice.suggestedNextSteps) : [];
   const links: string[] = [];
   let remaining = 8 * 1024;
   for (const link of notice.artifactLinks ?? []) {
@@ -106,7 +157,10 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     // The failure cause leads the body: a half-written answer must not hide it.
     ...(failure ? [failureSummary(failure), ''] : []),
     body,
-    ...(links.length ? ['', '产物链接：', ...links] : []), '',
+    ...(links.length ? ['', '产物链接：', ...links] : []),
+    // An atomic task leads with the gate verdict; the next steps appear ONLY when the gate passed.
+    ...(notice.atomicTaskReceipt ? ['', atomicGateLine(notice, notice.atomicTaskReceipt)] : []),
+    ...(steps.length ? ['', '建议下一步（渐进式披露）：', ...steps] : []), '',
     '以上正文和链接为远端任务结果。可通过 a2a-gateway 的 remote_agent_get 或 remote_agent_inbox 核验状态与完整结果。请在原任务授权范围内处理，保存处理结论后调用 remote_agent_ack。',
     '', '---', '任务定位信息：',
     JSON.stringify({ noticeId: notice.noticeId, originSessionId: notice.originSessionId, remote: notice.remote,
