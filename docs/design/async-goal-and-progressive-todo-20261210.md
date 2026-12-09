@@ -4,7 +4,8 @@
 > 状态：**设计定稿，待分 PR 实施；本文所有能力均以 814555e5 源码为准**  
 > Round 2：已按三路独立只读审查闭合 12 条 MUST 与全部 SHOULD；重点修正整单聚合时序、唯一 BusinessAcceptance、person 硬边界、原子任务 fail-closed、SQLite overlay、同步 CAS、Watchdog FIFO 与 manifest 精确断言。
 > Round 3：闭合 6 条残留 MUST 与 7 条 SHOULD；聚合交付改为专用 queue_delivery attempt + 持久化 deliverySeq，终态通知兼容存量 Job，DeepSeek 审查 PASS。
-> Round 4：终版收口 Work/Grok 最后 2 条 MUST 与三方 7 项 SHOULD——封堵队列 Job 三条直写 `ledger.acceptance()` 入口，person-only 统一覆盖所有 Async Todo Job（`asyncTodoId || asyncTodoQueueId`），补全 4 条 `finalizePass` 路径与 `queue_delivery` 必填字段、`task_dispatch.prompt` 条件必填与唯一持久真源，测试矩阵扩充至 A1–A42。
+> Round 4：闭合 Work/Grok 最后 2 条 MUST 与三方 7 项 SHOULD，Grok 审查 PASS（`MUST: 无`、`SHOULD: 无`）。
+> Round 5：最终闭环队列整单验收双支与 person 出口（任一退回立即写唯一整单 `changes_requested` 防 Case 误标 `passed`；队列含 `advancePolicy:'person'` Todo 时 coach review 只停 `blocked_human` 由工作台 person 终验，补 A43），解耦 `step.passed` 推入与 `refresh()` 折叠，拆分 `TodoJobLinkView`、O(1) `todoIdSeq` 消除写放大、补齐 `topology-telemetry.ts` 与测试迁移归属，测试矩阵扩充至 A1–A43。
 > 适用范围：`@1agents/acp-service`、`@1agents/dsh-acp`、A2A 网关、`:36814` 工作台，以及 `:3082` / 宿主 `/goal` 的协同边界  
 > 关联设计：[同会话 Step-by-Step 强门禁编排](./step-by-step-gated-orchestration-20261201.md)、[RSI 清单对校与工作台设计](./rsi-checklist-dag-workbench-design-20261125.md)、[术语库](../glossary.md)
 
@@ -321,8 +322,11 @@ export interface TodoJobLink {
   boundAt: string;
   lastAttemptId?: string;
   lastExecutionStatus?: string;
-  /** 不落盘持久化；读视图时从唯一持久真源 LedgerJob.queueDelivery 投影，避免与 Job 侧状态漂移。 */
-  readonly queueDeliveryProjection?: QueueDeliveryBinding;
+}
+
+/** 只读视图投影（不落盘持久化）；`queueDelivery` 永远从唯一持久真源 `LedgerJob.queueDelivery` 实时投影。 */
+export interface TodoJobLinkView extends TodoJobLink {
+  readonly queueDelivery?: QueueDeliveryBinding;
 }
 
 export interface TodoItem {
@@ -361,10 +365,10 @@ export interface AsyncTodoBoard {
   boardRevision: number;
   items: Record<string, TodoItem>;
   orderCounter: number;
+  /** O(1) 单调自增 Todo 序号；系统签发的 `todo-<seq>` 永不因墓碑淘汰而复用复活。 */
+  todoIdSeq: number;
   /** 软删除墓碑（与非墓碑 200 上限分离）；每 origin 最多保留 MAX_TOMBSTONES=100 条，超限按 deletedAt 最早 FIFO 淘汰。 */
   tombstones?: Record<string, { todoId: string; deletedAt: string }>;
-  /** 已被 FIFO 淘汰的墓碑 ID 轻量去重集合（防迟到/重放 upsert 复活旧已删 Todo）。 */
-  retiredTodoIds?: string[];
   /** Watchdog 的持久 quiet epoch 与熔断状态，不保存在进程内。 */
   watchdog: {
     epoch: number;
@@ -523,7 +527,7 @@ asyncTodos?: Record<string, AsyncTodoBoard>; // key = originSessionId
 5. `LedgerDelta`（`gateway-storage.ts:34-66`）：声明上述两个增量字段。
 6. `persistDelta()` + `loadLedgerState()`（`gateway-storage-sqlite.ts:100-170,473-506`）：按 origin 局部 upsert/read；migrate、verify、export-json 同步纳入 `GATEWAY_TABLES` 往返。
 
-单 origin 板最多 **200 个非墓碑 Todo**（含 active/parked/blocked/terminal），超过即 400/413，保护 JSON 全量写放大；墓碑保留上限常量 `MAX_TOMBSTONES = 100`（不写死为接口字面量类型），超限按 `deletedAt` 最早 FIFO 淘汰并将淘汰 ID 记入 `retiredTodoIds` 轻量去重集合。被淘汰墓碑 ID 既不得与现存活动 ID 或任何历史 Job/Step 引用冲突，也不允许被迟到/重放的 `todo_update` 复活（一律 409）；`todo_update` 批量写入前先校验本批及现有总数，不能写入后再截断。
+单 origin 板最多 **200 个非墓碑 Todo**（含 active/parked/blocked/terminal），超过即 400/413，保护 JSON 全量写放大；墓碑保留上限常量 `MAX_TOMBSTONES = 100`（不写死为接口字面量类型），超限按 `deletedAt` 最早 FIFO 淘汰。防复活采用 **O(1) 有界策略**（不引入无上限数组破坏 200 项写放大保护）：系统签发 ID 使用单调递增的 `board.todoIdSeq`（任何 `seq <= todoIdSeq` 的已删系统 ID 永远拒绝复活），自定义 ID 命中现存项、未淘汰墓碑或任何历史 Job/Step 引用一律 409；`todo_update` 批量写入前先校验本批及现有总数，不能写入后再截断。
 
 迁移兼容：
 
@@ -694,16 +698,18 @@ todos[]
 
 聚合交付的时序与实现固定如下：
 
-1. **同一次账本事务、新建专用 Attempt（覆盖全部 4 条 `finalizePass` 路径）**：凡 `transitionStep()` 使最后一步进入 `passed`——覆盖 `step-orchestration.ts` 全部四条 `finalizePass` 路径：`advanceAfterGate`（`:428`）、`submit`（`:463`）、`approve`（`:540`）、`recover_takeover_pass`（`:608`）——`transitionJobStep()` 必须在同一次 `mutate()` 内、且在 `refresh() → foldStepsToExecutionStatus()`（`ledger.ts:913-929`）之前，先记录 `step.passed` 事件、再调用 `finalizeStepJobDelivery(state, job, finalStep, action, now)` 并通过二次 `this.event()` 追加 `queue.delivery_finalized` 事件（确保 trace 时间线中 `step.passed` 严格先于 `queue.delivery_finalized`）。该函数**新建**一条 `operation:'queue_delivery'`、`executionStatus:'completed'`、`resultAvailable:true` 的专用聚合 attempt，并把 `job.currentAttemptId` 指向它；绝不覆写最后一步的 executor/checker/evaluator attempt 或任何 StepRecord。旧 current attempt 原样保留，若已有 result 也自然留在历史中。
+1. **同一次账本事务、新建专用 Attempt（覆盖全部 4 条 `finalizePass` 路径，解耦事件推入与折叠）**：凡 `transitionStep()` 使最后一步进入 `passed`——覆盖 `step-orchestration.ts` 全部四条 `finalizePass` 路径：`advanceAfterGate`（`:428`）、`submit`（`:463`）、`approve`（`:540`）、`recover_takeover_pass`（`:608`）——鉴于现码 `this.event()`（`ledger.ts:1062-1077`）会在入队前调用 `this.refresh()` 触发状态折叠，`transitionJobStep()` 在同一次 `mutate()` 内按以下严格顺序执行：① 先通过跳过中途 `refresh()` 的内部 helper 直接追加 `step.passed` 事件（仅递增 `jobVersion`/`nextSequence` 并 push 到 `state.events`，**不提前**把 `executionStatus` 折成 `completed`）；② 调用 `finalizeStepJobDelivery(state, job, finalStep, action, now)` **新建**一条 `operation:'queue_delivery'`、`executionStatus:'completed'`、`resultAvailable:true` 的专用聚合 attempt 并写入 `job.queueDelivery`、将 `job.currentAttemptId` 指向它；③ 最后调用 `this.event()` 追加 `queue.delivery_finalized` 事件并统一执行 `this.refresh() → foldStepsToExecutionStatus()`（`ledger.ts:913-929`）。由此同时保证 trace 时间线中 `step.passed` 严格先于 `queue.delivery_finalized`，且 `queueDelivery` 与聚合 attempt 落盘后才折叠 `completed`。绝不覆写最后一步的 executor/checker/evaluator attempt 或任何 StepRecord；旧 current attempt 原样保留，若已有 result 也自然留在历史中。
 2. **专用 Attempt 完整类型契约与计数排除**：新建 attempt 必须满足现码 `LedgerAttempt`（`ledger.ts:116-126`）与 `LedgerResult`（`ledger.ts:38-49`）全部必填字段：`attemptId`、`jobId`、`operation:'queue_delivery'`、`requestDigest: transitionKey`、`targetId`、`provider`（复制触发终步 attempt 的 `provider`）、`targetSnapshot`、`input`（稳定聚合载荷 `{ kind: 'queue_delivery', transitionKey, deliverySeq }`）、`submissionStatus:'accepted'`、`executionStatus:'completed'`、`stale:false`、`createdAt`、`updatedAt`、`result`；`result` 必填含 `attemptId`（等于新 `attemptId`）、`resultRevision`、`resultDigest`、`resultAvailable:true`、`artifactLinks`、`resultArtifacts`、`observedAt`。合成 attempt **显式不携带** `backendRunRef`、`sessionRole`、`stepId`（主会话槽 `job.sessions.executor.backendRunRef.contextId` 保持不变供回滚续接），且 `topology-telemetry.ts` 的 trace/轮次统计显式排除 `operation === 'queue_delivery'`。聚合产物由全部 passed Step 的 `frozenArtifacts` 按 `(path,digest)` 去重生成。
-3. **持久化单调 `deliverySeq` 与唯一真源**：`LedgerJob.queueDelivery` 是 `QueueDeliveryBinding`（含 `deliverySeq`、`transitionKey`、新 `attemptId`、`resultRevision`、`resultDigest`、`businessAcceptanceRecorded`）的**唯一持久真源**；板侧 `TodoJobLink` 不落盘保存副本，仅在读视图投影。每次新聚合 `deliverySeq = (job.queueDelivery?.deliverySeq ?? 0) + 1`，`resultRevision = queue-<jobId>-d<deliverySeq>`，新 binding 的 `businessAcceptanceRecorded` 重置 `false`；严禁使用 `attemptsOf(jobId)` 数量、固定 `r1` 或任何热态 attempt 计数，避免 SQLite 冷热归档后版本倒退碰撞。
+3. **持久化单调 `deliverySeq` 与唯一真源**：`LedgerJob.queueDelivery` 是 `QueueDeliveryBinding`（含 `deliverySeq`、`transitionKey`、新 `attemptId`、`resultRevision`、`resultDigest`、`businessAcceptanceRecorded`）的**唯一持久真源**；持久化类型 `TodoJobLink` 不包含该字段，仅在只读视图类型 `TodoJobLinkView` 实时投影。每次新聚合 `deliverySeq = (job.queueDelivery?.deliverySeq ?? 0) + 1`，`resultRevision = queue-<jobId>-d<deliverySeq>`，新 binding 的 `businessAcceptanceRecorded` 重置 `false`；严禁使用 `attemptsOf(jobId)` 数量、固定 `r1` 或任何热态 attempt 计数，避免 SQLite 冷热归档后版本倒退碰撞。
 4. **幂等与回滚重跑**：`transitionKey = sha256(canonical({jobId, finalStepId, stepAttemptIndex: finalStep.attemptCount, actionType: action.type, stepResultRevision: finalStep.resultRevision ?? null, stepResultDigest: finalStep.resultDigest ?? null, priorDeliverySeq: job.queueDelivery?.deliverySeq ?? 0}))`。幂等比较 `(job.queueDelivery.transitionKey, resultRevision)`：同一终步转换重放返回现有 binding；`approve`（`advancePolicy:'person'` 队列终步）与 `recover_takeover_pass` 触发的最后一步通过同样生成 `d1`；`completed → person rollback_to_step → 重跑全部 passed` 时 `transitionKey` 变化，递增为 `d2` 并新建聚合 attempt，旧 `d1` attempt/结果/验收完整保留且不会匹配 `d2`。
-5. `transitionJobStep()` 只有在聚合 binding 与新 attempt 落盘后才允许 Job 折叠为 completed。`emitStepJobTerminalNoticeIfReady()` 的唯一定义在 `gateway.ts:4810`，共有 **8 处调用点**：`:3897, :5109, :5118, :5991, :6007, :7241, :7270, :7283`。仅当 `job.queueDelivery` 存在时，completed 分支 noticeId 纳入 `job.queueDelivery.resultRevision`；非队列普通多步 Job 严格保持既有 `['step-job-terminal', sourceId, jobId, status]` 不变，升级零重复通知。
-6. **封堵三条既有直写 `ledger.acceptance()` 路径与唯一整单验收守卫**：凡 `job.asyncTodoQueueId` 非空的纵向队列 Job，严禁任何入口直接调用共享 `JobLedger.acceptance()`（`ledger.ts:1465-1475`）或抢先触发 `continueByConvention()`：
+5. `transitionJobStep()` 只有在聚合 binding 与新 attempt 落盘后才通过 `queue.delivery_finalized` 那次 `this.event()` 统一折叠为 `completed`。`emitStepJobTerminalNoticeIfReady()` 的唯一定义在 `gateway.ts:4810`，共有 **8 处调用点**：`:3897, :5109, :5118, :5991, :6007, :7241, :7270, :7283`。仅当 `job.queueDelivery` 存在时，completed 分支 noticeId 纳入 `job.queueDelivery.resultRevision`；非队列普通多步 Job 严格保持既有 `['step-job-terminal', sourceId, jobId, status]` 不变，升级零重复通知。
+6. **封堵三条既有直写 `ledger.acceptance()` 路径与唯一整单验收双支守卫**：凡 `job.asyncTodoQueueId` 非空的纵向队列 Job，严禁任何入口直接调用共享 `JobLedger.acceptance()`（`ledger.ts:1465-1475`）或抢先触发 `continueByConvention()`：
    - `execution_review`（`gateway.ts:6016-6019`）：遇到队列 Job 直接返回 400/409 拒绝（指引改走 `async_todo_review` 逐项验收），绝不绕过 `TodoItem.reviews`；
    - Layer B `task_review`（`packages/dsh-plugin/src/coordinator-tools.ts:218-222`）：识别队列 Job 后，带 `todoId` 自动路由至 `async_todo_review`，未传 `todoId` 且队列含多项 Todo 时拒绝猜选，绝不透传调用 `execution_review`；
-   - 工作台 `/acceptance`（`gateway.ts:4505-4516` `acceptWorkbenchTask`）：对队列 Job 的 `person` 终验必须经同一**队列整单验收专用 mutation**（校验全部 Todo 已完成逐项 review 且 `job.queueDelivery.businessAcceptanceRecorded === false`），在同一 `mutate()` 内联执行等价 current-attempt/version 校验、写入唯一 `BusinessAcceptance` 并原子置 `job.queueDelivery.businessAcceptanceRecorded = true`，绝不直调共享 `ledger.acceptance()` 或同版本写第二条记录；
-   - `async_todo_review` 只更新对应 `TodoItem.reviews`；全部 Todo accepted 后才调用上述队列整单验收专用 mutation 写入唯一整单 `BusinessAcceptance` 并按需触发 `continueByConvention()`。同一聚合版本一旦写过 `changes_requested` 或 `accepted` 即禁止第二条；继续返工必须生成新聚合 revision。共享 `JobLedger.acceptance()` 对非队列普通 Job 的既有契约保持不变。
+   - **队列整单验收专用 mutation（双支收口）**：工作台 `/acceptance`（`gateway.ts:4505-4516` `acceptWorkbenchTask`）与 `async_todo_review` 共用同一队列整单验收专用 mutation，内联执行等价 current-attempt/version 校验，并按 `businessAcceptanceRecorded === false` 严格分两支：
+     - **退回支（`changes_requested`）**：`async_todo_review` 记录任一 Todo 为 `changes_requested` 时，若当前聚合版本尚未落账，**立即**经该专用 mutation 写入唯一整单 `BusinessAcceptance(changes_requested)`（`note` 附 `asyncTodoId`），原子置 `job.queueDelivery.businessAcceptanceRecorded = true`，**不调用** `continueByConvention()`（从而阻止现码 Case 收敛 `gateway.ts:2514-2552` 在缺验收记录时将 `completed` 队列误标为 `passed`）；此后拒绝同版本任何 `accepted`（含工作台 `/acceptance`）；
+     - **通过支（`accepted`）**：仅当队列中**全部** Todo 的最新逐项 review **均为 `accepted`**（无缺失、无 `changes_requested`）且 `businessAcceptanceRecorded === false` 时允许写入唯一整单 `BusinessAcceptance(accepted)` 并原子置 `true`、按需触发 `continueByConvention()`。进一步按 `advancePolicy` 分流：**若队列任一 Todo 的 `advancePolicy === 'person'`，该通过支强制要求 `decidedBy.kind === 'person'`（仅工作台页面 `/acceptance` 或受信中继注入）**——coach 提交最后一条 `async_todo_review(accepted)` 后只把队列推进到 `blocked_human` 等待工作台人工终验，**绝不**由 coach 代写整单 `BusinessAcceptance` 或抢占 `businessAcceptanceRecorded`；仅当队列所有 Todo 均非 `advancePolicy === 'person'` 时，最后一条 `async_todo_review(accepted)` 才由 coach 触发写入唯一整单 `accepted`。
+   - 同一聚合版本一旦写过 `changes_requested` 或 `accepted` 即禁止第二条；继续返工必须生成新聚合 revision。共享 `JobLedger.acceptance()` 对非队列普通 Job 的既有契约保持不变。
 7. 新专用 attempt 天然满足 `JobLedger.acceptance()` 的 `attemptId === currentAttemptId && executionStatus === 'completed' && result.resultAvailable === true`；聚合、逐项 review、整单 acceptance 与通知按同一 Job/Board 版本串行化，`person` Step receipt 不替代最终整单业务终验。
 
 ### 5.2 原子任务桥接与防篡改预冻结
@@ -1072,6 +1078,7 @@ SSE：
 - 修改 `packages/service/src/execution/step-orchestration.ts`
 - 修改 `packages/service/src/execution/step-driver.ts`
 - 修改 `packages/service/src/execution/ledger.ts`（在 PR-A 字段基础上增加同事务聚合交付与唯一整单验收）
+- 修改 `packages/service/src/execution/topology-telemetry.ts`（trace/轮次统计显式排除 `operation === 'queue_delivery'`）
 - 修改 `packages/service/src/rsi/engine.ts`
 - 修改 `packages/service/src/a2a/gateway.ts`（仅 submit/step adapter/终态通知时序/私有分支）
 - 新增 compiler、atomic-step、动态追加测试
@@ -1094,7 +1101,7 @@ SSE：
 
 **核心不变量**：origin 由认证注入；11 个旧工具行为不变；13 个 DSH 工具全部通过真实 defineTool；manifest 零增量；Snapshot ≤12KiB 且脱敏；重复唤醒幂等。
 
-**验收**：native/HTTP MCP/stdio MCP 同参同果；执行者子会话调用 403；13 工具 DSL 递归白名单通过；`manifest === 251804`。
+**验收**：native/HTTP MCP/stdio MCP 同参同果；执行者子会话调用 403；13 工具 DSL 递归白名单通过；`manifest === 251804`；同步将既有 `packages/dsh-plugin/test/coordinator-tools.test.mjs:45-49` 的 `dispatch.inputSchema.required` 断言更新为 `[]`，并把传统模式 `prompt` 必填断言迁至 `validateCoordinatorArguments()` 用例。
 
 ### 7.5 PR-D：Workbench、Watchdog 与真实宿主端到端
 
@@ -1167,15 +1174,16 @@ SSE：
 | A36 | `/manifest` | 精确 251,804 bytes，增量 0 |
 | A37 | 删除带活动 Job 的 Todo | 409；终态后可软删除且历史可查 |
 | A38 | auto_advance 遇 humanGate=true；person 遇 humanGate=false | 两种组合均派单前 400；归一化结果始终含显式布尔 humanGate |
-| A39 | N 个 Todo 逐个 accepted/退回；最后 Step passed；全部 passed 但未终验；分别直调 `execution_review`、无 `todoId` 的 `task_review`、工作台 `/acceptance` | 同事务先记 `step.passed` 再新建 `queue_delivery` attempt（含 `provider/input/result.attemptId`，`d1`）并记 `queue.delivery_finalized` 先于 completed，不覆写 Step attempt；队列 noticeId 含 d1，传统 Job noticeId 不变；reviews 有 N 条但 BusinessAcceptance 仅 1 条，第 1 条 accepted 不触发 convention；三条直写路径均无法绕过逐项 review 或重复写第二条验收；未终验 Todo 仍 awaiting_acceptance |
+| A39 | N 个 Todo 逐个 accepted/退回；最后 Step passed；全部 passed 但未终验；分别直调 `execution_review`、无 `todoId` 的 `task_review`、工作台 `/acceptance` | 同事务先无刷新追加 `step.passed`、再新建 `queue_delivery` attempt（含 `provider/input/result.attemptId`，`d1`）、再 `event('queue.delivery_finalized')` 统一折叠 completed，不覆写 Step attempt；队列 noticeId 含 d1，传统 Job noticeId 不变；**首条 Todo 退回立即写入且仅写入一条整单 `BusinessAcceptance(changes_requested)`（note 带 `asyncTodoId`），不触发 convention，Case 节点（`gateway.ts:2514-2552`）不得标 `passed`，后续工作台 `/acceptance` 被拒**；全 accepted 时 reviews 有 N 条但 BusinessAcceptance 仅 1 条，第 1 条 accepted 不触发 convention；三条直写路径均无法绕过或写第二条；未终验 Todo 仍 awaiting_acceptance |
 | A40 | 通知已 ack 但未 task_review | Todo 不 terminal；ack 与验收分离 |
 | A41 | 最后一步 blocked→person recover_takeover_pass（allowHumanOverride=true、非空 frozenArtifacts、版本绑定齐全）；随后 completed→person rollback_to_step→重跑全部 passed；对已验收版本重放工作台 `/acceptance` 与 `execution_review` | 首次生成 d1 专用聚合 attempt；回滚重跑生成 d2 新 attempt，deliverySeq 递增，旧 d1/验收完整保留且不污染 d2；transitionKey 变化，重放同转换不重复生成；对已验收版本重放 `/acceptance` 或直调 `execution_review` 均拒绝 |
-| A42 | `advancePolicy:'person'` 纵向队列最后一步经 `approve`（`step-orchestration.ts:540`）通过 | 同事务先记 `step.passed` 再生成 `d1` 专用 `queue_delivery` attempt 并记 `queue.delivery_finalized`，`job.currentAttemptId` 指向该 attempt 且可完成唯一整单验收；trace 轮次统计排除 `queue_delivery` |
+| A42 | `advancePolicy:'person'` 纵向队列最后一步经 `approve`（`step-orchestration.ts:540`）通过 | 同事务先无刷新追加 `step.passed`、再生成 `d1` 专用 `queue_delivery` attempt、再 `event('queue.delivery_finalized')` 统一折叠 completed，`job.currentAttemptId` 指向该 attempt；trace 轮次统计排除 `queue_delivery` |
+| A43 | 含 `advancePolicy:'person'` Todo 的纵向队列，coach 经 `async_todo_review` 逐项标记全部 `accepted` 后，再尝试由工作台 `person` `/acceptance` 终验及重复触发 | N 条 coach `async_todo_review(accepted)` 后**不写**整单 `BusinessAcceptance`、不置 `businessAcceptanceRecorded`，队列停在 `blocked_human` 等待人工；工作台 `person` `/acceptance` 校验全部 Todo 均为 `accepted` 且未落账后写入唯一 `BusinessAcceptance(accepted)`（`decidedBy.kind='person'`）并按需触发 convention；重复 coach 或页面触发均拒绝 |
 
 ### 7.8 建议三路异模型审核员重点攻防
 
 1. **magpie/group/work**：攻击“计划态与执行态分离是否真实落地”。重点检查 3.3、3.5、5.1，寻找可能产生第二套执行状态、默认人工关被误关、Job completed 被误当 Todo accepted 的漏洞。
-2. **magpie/group/deepseek-v4.1**：攻击存储与并发。重点检查 3.6、4.1、5.1、5.5、7.7 的 A2/A3/A21/A22/A32/A33/A41/A42，验证 JSON/SQLite CAS、聚合 attempt、回滚重跑、事件归属、动态追加与冷热迁移没有覆盖窗口。
+2. **magpie/group/deepseek-v4.1**：攻击存储与并发。重点检查 3.6、4.1、5.1、5.5、7.7 的 A2/A3/A21/A22/A32/A33/A41–A43，验证 JSON/SQLite CAS、聚合 attempt、回滚重跑、person 终验不抢占、事件归属、动态追加与冷热迁移没有覆盖窗口。
 3. **magpie-responses/grok/grok-4.7@500k**：攻击安全边界与跨仓协同。重点检查 5.2、6.3–6.6、7.7 的 A9–A19/A24–A36，要求逐条证明原子任务不可伪造、person 不可冒充、Watchdog 不盲推、13 工具 DSL 合规、manifest 零增量。
 
 ---
