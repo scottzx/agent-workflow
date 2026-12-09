@@ -271,8 +271,14 @@ async function scanAtomicTasks(cwd: string | undefined): Promise<{ atomicTasks: 
   const atomicTasks: AtomicTaskSummaryRow[] = [], invalidTasks: { taskDir: string; error: string }[] = [];
   if (!cwd) return { atomicTasks, invalidTasks };
   let base: string;
-  try { base = await realpath(join(cwd, '.1agents', 'tasks')); }
-  catch { return { atomicTasks, invalidTasks }; }
+  try {
+    // `.1agents/tasks` itself must resolve INSIDE the workspace: a symlinked tasks directory could
+    // otherwise point anywhere on the host and be scanned as if it were this project's.
+    const root = await realpath(cwd);
+    if (!root) return { atomicTasks, invalidTasks };
+    base = await realpath(join(root, '.1agents', 'tasks'));
+    if (!(base === root || base.startsWith(`${root}${sep}`))) return { atomicTasks, invalidTasks };
+  } catch { return { atomicTasks, invalidTasks }; }
   let entries;
   try { entries = await readdir(base, { withFileTypes: true }); }
   catch { return { atomicTasks, invalidTasks }; }

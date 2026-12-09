@@ -708,7 +708,13 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   const scanCoordinatorAtomicTasks = async (cwd: string) => {
     const atomicTasks: Array<Record<string, unknown>> = [], invalidTasks: Array<{ taskDir: string; error: string }> = [];
     let base: string;
-    try { base = await realpath(join(cwd, '.1agents', 'tasks')); } catch { return { atomicTasks, invalidTasks }; }
+    try {
+      // The tasks directory itself must resolve inside the workspace (a symlinked one could otherwise
+      // make the scan read an arbitrary host directory).
+      const root = await realpath(cwd);
+      base = await realpath(join(root, '.1agents', 'tasks'));
+      if (!(base === root || base.startsWith(`${root}${sep}`))) return { atomicTasks, invalidTasks };
+    } catch { return { atomicTasks, invalidTasks }; }
     let entries; try { entries = await readdir(base, { withFileTypes: true }); } catch { return { atomicTasks, invalidTasks }; }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue; // a symlinked task dir is never followed

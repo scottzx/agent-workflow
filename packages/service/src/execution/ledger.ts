@@ -744,7 +744,13 @@ export class JobLedger {
   private readonly attemptsByJob = new Map<string, Set<string>>();
   /** Maps the current SQLite-mode mutation facade back to its overlay, so `refresh()` can use the index. */
   private readonly overlayOf = new WeakMap<object, LedgerOverlay>();
-  constructor(initial: LedgerState | undefined, private readonly persist: (next: LedgerState) => void, private readonly backend?: LedgerBackend) {
+  /**
+   * `onCommit` runs AFTER a mutation is durable on EITHER backend (JSON `persist` or the SQLite
+   * transaction commit), and is never called for a rolled-back mutation. Observers (the gateway's SSE
+   * publisher) hang here so they behave identically on both backends instead of only on JSON.
+   */
+  constructor(initial: LedgerState | undefined, private readonly persist: (next: LedgerState) => void, private readonly backend?: LedgerBackend,
+    private readonly options: { onCommit?: (state: LedgerState) => void } = {}) {
     if (initial) {
       if (initial.version !== 1 || !initial.sourceId || !initial.jobs || !initial.attempts || !initial.requests || !Array.isArray(initial.events)
         || !Number.isSafeInteger(initial.nextSequence) || !initial.acceptances) throw new Error('Invalid execution ledger state');
@@ -987,6 +993,13 @@ export class JobLedger {
       return { steps: structuredClone(job.steps), blocked: exceeded, attemptCount: step.attemptCount };
     });
   }
+  /** Notify the post-commit observer exactly once per committed mutation; a throwing observer is contained. */
+  private commitObserver(): void {
+    const observer = this.options.onCommit;
+    if (!observer) return;
+    try { observer(this.state); }
+    catch { /* an observer must never turn a committed ledger write into a caller-visible failure */ }
+  }
   private mutate<T>(operation: (next: LedgerState) => T): T {
     // Default JSON mode: mutate a single full working clone, persist it, then publish it. Unchanged for
     // compatibility; the SQLite path below never pays this whole-state clone.
@@ -995,6 +1008,7 @@ export class JobLedger {
       const value = operation(next);
       this.persist(next);
       this.state = next;
+      this.commitObserver();
       return clone(value);
     }
     // SQLite mode: run the mutation over a lightweight copy-on-write overlay and persist only the touched
@@ -1011,6 +1025,7 @@ export class JobLedger {
         return result;
       });
       overlay.commit();
+      this.commitObserver();
       return clone(value);
     } finally {
       this.rehydratedEventIds = undefined;

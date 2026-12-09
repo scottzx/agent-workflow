@@ -56,6 +56,13 @@ export interface WorkbenchEvent {
 export interface WorkbenchEventFilter {
   originSessionId?: string;
   jobId?: string;
+  /**
+   * The workbench's configured origin whitelist (exactly the set `workbenchSource()` uses). When it is
+   * present and non-empty an event is only delivered when its own origin — or one of its delegation
+   * ancestors — is allowed. A subscription that names a disallowed origin therefore receives nothing,
+   * and its snapshot counts are zero.
+   */
+  allowedOrigins?: ReadonlySet<string>;
 }
 
 /** Counts a client needs at connect time; always computed by the gateway, never by the hub. */
@@ -72,6 +79,11 @@ export interface WorkbenchEventStreamOptions {
   afterEventId?: number;
   /** `false` suppresses the `snapshot` first frame; the route defaults this to `true`. */
   includeSnapshot?: boolean;
+  /**
+   * The client sent an unparseable cursor (an invalid `Last-Event-ID`): say "resync required" instead
+   * of silently replaying nothing, which would look to the client like "there were no missed events".
+   */
+  forceResync?: boolean;
   snapshot?: () => WorkbenchEventSnapshot;
 }
 
@@ -167,15 +179,20 @@ export class WorkbenchEventHub {
     res.on('close', forget);
     req.on('close', forget);
     this.ensureHeartbeat();
-    // A cursor older than the oldest buffered event means the gap was evicted: say so explicitly
-    // instead of replaying an incomplete tail as if it were complete.
-    if (options.afterEventId !== undefined && this.cursorExpired(options.afterEventId)) {
-      this.writeEvent(stream, 'resync_required', { cursor: this.lastEventId, reason: 'cursor_expired' });
+    // A cursor older than the oldest buffered event means the gap was evicted, and an unparseable
+    // cursor means the client's position is unknown. Either way say so explicitly and do NOT replay a
+    // partial tail as if it were complete: the client re-reads the REST projection instead.
+    const stale = options.forceResync === true
+      || (options.afterEventId !== undefined && this.cursorExpired(options.afterEventId));
+    if (stale) {
+      this.writeEvent(stream, 'resync_required', {
+        cursor: this.lastEventId, reason: options.forceResync === true ? 'cursor_invalid' : 'cursor_expired',
+      });
     }
     if (options.includeSnapshot !== false && options.snapshot) {
       this.writeEvent(stream, 'snapshot', { ...options.snapshot(), cursor: this.lastEventId });
     }
-    if (options.afterEventId !== undefined) {
+    if (!stale && options.afterEventId !== undefined) {
       for (const event of this.buffer) {
         if (event.eventId <= options.afterEventId) continue;
         if (matchesFilter(event, filter)) this.writeEvent(stream, event.name, event.data);
@@ -245,6 +262,14 @@ export function matchesWorkbenchEventFilter(event: WorkbenchEvent, filter: Workb
 }
 
 function matchesFilter(event: WorkbenchEvent, filter: WorkbenchEventFilter): boolean {
+  // The whitelist is checked FIRST: an event from a hidden origin must never reach a subscriber, not
+  // even through an explicit ?jobId or a replay after a reconnect.
+  const allowed = filter.allowedOrigins;
+  if (allowed && allowed.size > 0) {
+    const inScope = allowed.has(event.originSessionId)
+      || (event.ancestorOriginSessionIds ?? []).some(origin => allowed.has(origin));
+    if (!inScope) return false;
+  }
   const origin = filter.originSessionId;
   if (origin !== undefined && event.originSessionId !== origin && !(event.ancestorOriginSessionIds ?? []).includes(origin)) return false;
   const jobId = filter.jobId;

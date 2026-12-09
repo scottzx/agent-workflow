@@ -85,12 +85,13 @@ interface Fixture {
   close: () => Promise<void>;
 }
 
-async function fixture(t: TestContext, options: { bufferSize?: number; maxStreams?: number; storageBackend?: 'json' | 'sqlite' } = {}): Promise<Fixture> {
+async function fixture(t: TestContext, options: { bufferSize?: number; maxStreams?: number; storageBackend?: 'json' | 'sqlite'; allowedOrigins?: string[] } = {}): Promise<Fixture> {
   const root = await mkdtemp(join(tmpdir(), 'step1-workbench-'));
   const config: A2AGatewayConfig = {
     stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000,
     storageBackend: options.storageBackend ?? 'json',
-    workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户' },
+    workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户',
+      ...(options.allowedOrigins ? { allowedOrigins: options.allowedOrigins } : {}) },
   };
   const hubOptions = (extra: { bufferSize?: number; maxStreams?: number } = {}) => ({
     bufferSize: extra.bufferSize ?? options.bufferSize,
@@ -434,4 +435,128 @@ test('the coordinator profile rejects a caller originSessionId and stamps the de
   assert.equal(submit.originSessionId, 'coach-x');
   assert.deepEqual(submit.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'sess-x' });
   assert.equal(submit.title, '做一份汇报');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 4. M1: the SSE surface obeys `workbench.allowedOrigins` exactly like every REST projection.
+// ---------------------------------------------------------------------------------------------
+test('M1: allowedOrigins isolates the SSE stream, its snapshot, ?jobId=? and replay', async t => {
+  const app = await fixture(t, { allowedOrigins: ['allowed-root'] });
+  const allowed = app.seed('allowed-root');
+  const hidden = app.seed('private-root');
+
+  // Streams opened BEFORE the hidden job emits anything: the whitelist must drop every frame.
+  const all = await openEvents(app.base, '');
+  const byOrigin = await openEvents(app.base, '?originSessionId=private-root');
+  const byJob = await openEvents(app.base, `?jobId=${hidden.jobId}`);
+  const allowedFirst = await all.waitForEvent('snapshot');
+  assert.equal(typeof allowedFirst.data.activeTaskCount, 'number');
+
+  // Seeding is pure ledger work, so it produces real hidden-origin events without ever going through
+  // the workbench-scoped admin routes (which correctly refuse a hidden origin).
+  const hiddenJob = app.seed('private-root');
+  assert.ok(hiddenJob.jobId);
+  await app.gateway.openProcessRequest(allowed.jobId, {
+    jobId: allowed.jobId, attemptId: allowed.attemptId, sessionId: 'fixture-session', kind: 'permission', toolTitle: 'Read',
+  });
+
+  // The allowed stream receives its own event and never the hidden one.
+  const allowedFrame = await all.waitFor(frame => frame.event === 'task_updated' && frame.data.jobId === allowed.jobId);
+  assert.equal(allowedFrame.data.originSessionId, 'allowed-root');
+  await new Promise(done => setTimeout(done, 150));
+  assert.equal(all.body.includes('private-root'), false, 'a hidden origin never reaches an unfiltered stream');
+  assert.equal(all.body.includes(hidden.jobId), false);
+  // A subscription that names a hidden origin (or its job) receives nothing at all.
+  assert.deepEqual(parseFrames(byOrigin.body).filter(frame => frame.event !== 'snapshot'), []);
+  assert.deepEqual(parseFrames(byJob.body).filter(frame => frame.event !== 'snapshot'), []);
+  assert.equal(byOrigin.body.includes('private-root'), false);
+  assert.equal(byJob.body.includes(hidden.jobId), false);
+
+  // Snapshot counts are whitelist-scoped: only the allowed origin is counted, and a hidden-origin
+  // subscription starts from zero.
+  const scopedSnapshot = await (await openEvents(app.base, '?originSessionId=allowed-root')).waitForEvent('snapshot');
+  assert.equal(scopedSnapshot.data.activeTaskCount, 1);
+  assert.equal(typeof scopedSnapshot.data.pendingApprovalCount, 'number');
+  assert.ok((scopedSnapshot.data.pendingApprovalCount as number) >= 1, 'the allowed origin still sees its own request');
+  const hiddenSnapshot = await (await openEvents(app.base, '?originSessionId=private-root')).waitForEvent('snapshot');
+  assert.equal(hiddenSnapshot.data.activeTaskCount, 0);
+  assert.equal(hiddenSnapshot.data.pendingApprovalCount, 0);
+
+  // Replay is filtered by the same whitelist: a cursor replays only allowed events.
+  const cursor = allowedFrame.data.eventId as number;
+  const replay = await openEvents(app.base, `?originSessionId=allowed-root&afterEventId=${cursor}`);
+  await new Promise(done => setTimeout(done, 120));
+  assert.equal(replay.body.includes('private-root'), false, 'replay must never carry a hidden origin');
+  assert.equal(replay.body.includes(hidden.jobId), false);
+  all.close(); byOrigin.close(); byJob.close(); replay.close();
+});
+
+// ---------------------------------------------------------------------------------------------
+// 5. M2: the default SQLite backend publishes through the post-commit hook.
+// ---------------------------------------------------------------------------------------------
+test('M2: SQLite backend publishes task creation, status, completion, gate and acceptance', async t => {
+  const app = await fixture(t, { storageBackend: 'sqlite' });
+  const stream = await openEvents(app.base, '?originSessionId=coach-sqlite&includeSnapshot=0');
+  const job = app.seed('coach-sqlite');
+  const created = await stream.waitFor(frame => frame.event === 'task_updated' && frame.data.jobId === job.jobId
+    && frame.data.executionStatus === 'working');
+  assert.equal(created.data.originSessionId, 'coach-sqlite');
+
+  const gateway = app.gateway as any;
+  gateway.ledger.observe(job.attemptId, { executionStatus: 'completed', resultSummary: 'done', resultAvailable: true });
+  const completed = await stream.waitFor(frame => frame.event === 'task_updated' && frame.data.jobId === job.jobId
+    && frame.data.executionStatus === 'completed');
+  assert.equal(completed.data.resultSummaryPreview, 'done');
+
+  const attempt = gateway.ledger.getAttempt(job.attemptId) as { result?: { resultRevision?: string; resultDigest?: string } };
+  assert.ok(attempt.result?.resultRevision && attempt.result.resultDigest);
+  gateway.ledger.acceptance('coach-sqlite', job.jobId, { attemptId: job.attemptId,
+    resultRevision: attempt.result.resultRevision, resultDigest: attempt.result.resultDigest, reviewStatus: 'accepted' });
+  const accepted = await stream.waitFor(frame => frame.event === 'task_updated' && frame.data.jobId === job.jobId
+    && (frame.data.eventId as number) > (completed.data.eventId as number));
+  assert.ok((accepted.data.eventId as number) > (completed.data.eventId as number), 'acceptance publishes a fresh frame');
+  stream.close();
+});
+
+// ---------------------------------------------------------------------------------------------
+// 6. SHOULD #1/#2: resync never replays a partial tail; an invalid cursor asks for a resync.
+// ---------------------------------------------------------------------------------------------
+test('resync stops the replay and an invalid Last-Event-ID asks for a resync instead of losing events', async t => {
+  const app = await fixture(t, { bufferSize: 2 });
+  const activator = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0');
+  await new Promise(done => setTimeout(done, 60));
+  activator.close();
+  for (let index = 0; index < 4; index += 1) app.seed('coach-a');
+
+  const stale = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0&afterEventId=1');
+  await stale.waitForEvent('resync_required');
+  await new Promise(done => setTimeout(done, 120));
+  assert.deepEqual(parseFrames(stale.body).filter(frame => frame.event === 'task_updated'), [],
+    'an expired cursor must not be followed by a partial replay');
+  stale.close();
+
+  const invalid = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0', { 'Last-Event-ID': 'not-a-cursor' });
+  const frame = await invalid.waitForEvent('resync_required');
+  assert.equal(frame.data.reason, 'cursor_invalid');
+  await new Promise(done => setTimeout(done, 120));
+  assert.deepEqual(parseFrames(invalid.body).filter(item => item.event === 'task_updated'), []);
+  invalid.close();
+});
+
+test('SHOULD #4: process_request toolDetail is truncated and strips credential shapes', async t => {
+  const app = await fixture(t);
+  const job = app.seed('coach-a');
+  const stream = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0');
+  const detail = 'Authorization: Bearer abcdefghijklmnop api_key=sk-ABCDEFGH12345678 token=ghp_ABCDEFGH12345678 ' + 'x'.repeat(400);
+  await app.gateway.openProcessRequest(job.jobId, {
+    jobId: job.jobId, attemptId: job.attemptId, sessionId: 'fixture-session', kind: 'permission', toolTitle: 'Bash', toolDetail: detail,
+  });
+  const frame = await stream.waitFor(frame => frame.event === 'process_request' && Boolean(frame.data.requestId));
+  const text = String(frame.data.toolDetail);
+  assert.ok(text.length <= 240, `toolDetail must be <=240 chars (was ${text.length})`);
+  for (const secret of ['abcdefghijklmnop', 'sk-ABCDEFGH12345678', 'ghp_ABCDEFGH12345678']) {
+    assert.equal(text.includes(secret), false, `credential shape leaked: ${secret}`);
+  }
+  assert.match(text, /\[redacted\]/);
+  stream.close();
 });

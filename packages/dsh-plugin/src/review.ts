@@ -694,10 +694,15 @@ export class ReviewHandBack {
   }
 
   /** The stdio fallback's Layer B coordinator tools; `run` is the same executor the native/HTTP surfaces use. */
-  coordinatorHandler(run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) {
+  coordinatorHandler(run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>,
+    options: { blocked?: (sessionId: string) => boolean } = {}) {
     return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
       const reply = replier(res), call = await this.authorized(req, reply);
       if (!call) return;
+      // M3: a session that is itself running an A2A task can never use the Layer B surface.
+      if (options.blocked?.(call.sessionId)) {
+        return reply(403, { error: 'a2a_execution_in_progress', message: 'A2A 执行中的子工位不能调用协调者工具（Layer B）' });
+      }
       const tool = call.body.tool, args = call.body.arguments ?? {};
       if (typeof tool !== 'string' || !COORDINATOR_TOOL_NAMES.includes(tool as never) || typeof args !== 'object' || Array.isArray(args)) {
         return reply(400, { error: 'Unknown coordinator tool or invalid arguments' });
@@ -823,6 +828,8 @@ export class ReviewHandBack {
       catch (error) { return failure(message(error)); }
     }
     if (COORDINATOR_TOOL_NAMES.includes(name as never)) {
+      // M3: fail closed for a session that is currently executing an A2A task; never touch the gateway.
+      if (handlers.hasA2AExecution?.(sessionId)) return failure('A2A 执行中的子工位不能调用协调者工具（Layer B）');
       if (!handlers.runCoordinator) return failure('This MCP server was started without its DSH session binding');
       if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) return failure('arguments must be an object');
       try { return text(await handlers.runCoordinator(sessionId, name, (rawArgs ?? {}) as Record<string, unknown>)); }

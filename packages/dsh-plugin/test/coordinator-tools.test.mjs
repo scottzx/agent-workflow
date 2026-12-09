@@ -7,9 +7,12 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { createHmac, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ReviewHandBack } from '../dist/review.js';
 import { COORDINATOR_TOOLS, coordinatorMcpTools, validateCoordinatorArguments } from '../dist/coordinator-spec.js';
 import { runCoordinatorTool, runCoordinatorToolText, resetCoordinatorBindingCache } from '../dist/coordinator-tools.js';
 
@@ -226,6 +229,67 @@ test('target_list scans atomic tasks safely: good loaded, bad reported, symlink 
 
   const withDisabled = await run(gateway, 'target_list', { cwd: root, includeDisabled: true }, ctx);
   assert.deepEqual(withDisabled.targets.map(target => target.targetId), ['host-1', 'off']);
+
+  // SHOULD #5: a `.1agents/tasks` directory that is ITSELF a symlink out of the workspace is refused.
+  const escapedRoot = await mkdtemp(join(tmpdir(), 'coordinator-escape-'));
+  t.after(() => rm(escapedRoot, { recursive: true, force: true }));
+  const outsideTasks = await mkdtemp(join(tmpdir(), 'coordinator-outside-tasks-'));
+  t.after(() => rm(outsideTasks, { recursive: true, force: true }));
+  await mkdir(join(outsideTasks, 'leaked'), { recursive: true });
+  await writeFile(join(outsideTasks, 'leaked', 'task.json'), JSON.stringify({ id: 'leaked', version: '1' }));
+  await mkdir(join(escapedRoot, '.1agents'), { recursive: true });
+  await symlink(outsideTasks, join(escapedRoot, '.1agents', 'tasks'));
+  const escaped = await run(gateway, 'target_list', { cwd: escapedRoot }, ctx);
+  assert.deepEqual(escaped.atomicTasks, [], 'a symlinked tasks dir is never scanned');
+  assert.equal(JSON.stringify(escaped).includes('leaked'), false);
+});
+
+async function serve(handler) {
+  const server = createServer((req, res) => { void handler(req, res); });
+  await new Promise((resolveListen, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolveListen); });
+  const address = server.address();
+  return { server, url: `http://127.0.0.1:${address.port}`, close: () => new Promise(done => server.close(done)) };
+}
+
+test('M3: an active A2A executor is refused by HTTP tools/call and the loopback coordinator endpoint', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'coordinator-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const secret = randomBytes(32);
+  const secretFile = join(dir, 'review.secret');
+  await writeFile(secretFile, secret.toString('base64url'), { mode: 0o600 });
+  const review = await ReviewHandBack.open(secretFile);
+  const calls = [];
+  const gateway = { invoke: async (method) => { calls.push(method); return { jobId: 'job-1' }; } };
+  const blocked = id => id === 'a2a-session';
+  const run = (sessionId, tool, args) => runCoordinatorToolText(gateway, { ...ctx, sessionId }, tool, args);
+  const http = await serve(review.mcpHttpHandler({ runCoordinator: run, hasA2AExecution: blocked }));
+  const loop = await serve(review.coordinatorHandler(run, { blocked }));
+  t.after(async () => { await http.close(); await loop.close(); });
+
+  const token = createHmac('sha256', secret).update('a2a-session').digest('base64url');
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'X-Oneagents-Session': 'a2a-session' };
+  for (const [name, args] of [['telemetry_read', { view: 'trace' }], ['task_dispatch', { prompt: 'x' }]]) {
+    const response = await fetch(http.url, { method: 'POST', headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+    const body = await response.json();
+    assert.equal(body.result.isError, true, `${name} must be refused`);
+    assert.match(body.result.content[0].text, /A2A 执行中/);
+    const looped = await fetch(loop.url, { method: 'POST', headers, body: JSON.stringify({ tool: name, arguments: args }) });
+    assert.equal(looped.status, 403, `${name} must be refused on the loopback endpoint`);
+    assert.equal((await looped.json()).error, 'a2a_execution_in_progress');
+  }
+  assert.deepEqual(calls, [], 'no gateway request is ever made for a blocked session');
+
+  // Sanity: the very same runners DO work for a session that is not executing an A2A task.
+  const open = await serve(review.mcpHttpHandler({ runCoordinator: run, hasA2AExecution: () => false }));
+  t.after(() => open.close());
+  const token2 = createHmac('sha256', secret).update('coach-session').digest('base64url');
+  const response = await fetch(open.url, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token2}`, 'X-Oneagents-Session': 'coach-session' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'task_get', arguments: { jobId: 'job-1' } } }) });
+  const body = await response.json();
+  assert.equal(body.result.isError, undefined, body.result.content?.[0]?.text);
+  assert.deepEqual(calls, ['execution_get']);
 });
 
 test('telemetry_read hits the workbench GET with the bearer token and honours markdown', async () => {

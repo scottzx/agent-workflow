@@ -854,14 +854,28 @@ const ledgerTerminalStatuses = new Set<ExecutionStatus>(['completed', 'failed', 
  * indistinguishable to a reader, so a heartbeat/timestamp-only mutation publishes nothing.
  */
 function taskUpdateSignature(job: LedgerJob, attempt: LedgerAttempt | undefined,
-  acceptances: readonly BusinessAcceptance[] | undefined, receipt: AtomicTaskReceipt | undefined): string {
-  const acceptance = acceptances?.at(-1);
+  acceptance: BusinessAcceptance | undefined, receipt: AtomicTaskReceipt | undefined): string {
   const steps = job.steps?.map(step => `${step.stepId}:${step.status}:${step.resultRevision ?? ''}`).join(',') ?? '';
   return [job.executionStatus, job.currentAttemptId, job.title ?? '', job.resultRevision ?? '',
     attempt?.executionStatus ?? '', attempt?.submissionStatus ?? '', attempt?.phase ?? '',
     attempt?.result?.observedAt ?? '', attempt?.result?.resultDigest ?? '', String(attempt?.result?.resultSummary?.length ?? 0),
     acceptance?.reviewStatus ?? '', acceptance?.recordedAt ?? '',
     receipt ? `${receipt.atomicTaskId}:${receipt.ok}` : '', steps].join('\u0000');
+}
+/**
+ * A `process_request` detail is person-facing approval context, so it is trimmed to one line AND
+ * stripped of the common credential shapes before it ever enters an SSE frame.
+ */
+function redactEventText(value: string, max = 240): string {
+  const redacted = value
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[redacted]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,})/g, '[redacted]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{8,})/g, '[redacted]')
+    .replace(/\b(xox[baprs]-[A-Za-z0-9-]{8,})/g, '[redacted]')
+    .replace(/\b(AKIA[0-9A-Z]{12,})/g, '[redacted]')
+    .replace(/\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g, '[redacted]');
+  const single = redacted.replace(/\s+/g, ' ').trim();
+  return single.length <= max ? single : `${single.slice(0, max - 1)}…`;
 }
 /** One line, bounded: a result preview is a hint that the result changed, never the result text. */
 function workbenchPreview(value: string): string {
@@ -1036,6 +1050,10 @@ export class RemoteAgentGateway {
    * extra poll. `serveA2AGateway` closes it as part of its own shutdown.
    */
   readonly workbenchEvents: WorkbenchEventHub;
+  /** Highest ledger event sequence already turned into a `task_updated` frame. */
+  private lastPublishedSequence = 0;
+  /** Last published signature per job, so a timing-only mutation publishes nothing. */
+  private readonly taskUpdateSignatures = new Map<string, string>();
   /** Immutable, digest-anchored workflow version history; the formal pointer is a person's decision only. */
   private readonly workflowVersions: WorkflowVersionStore;
   private readonly timer: NodeJS.Timeout;
@@ -1136,16 +1154,22 @@ export class RemoteAgentGateway {
       // source for `noticeDeliveredAt` (a later poll would measure the poll, not the delivery).
       this.sessions.setOnEntriesAccepted(entries => this.recordNoticeDeliveries(entries));
       const ledgerBackend = this.storage.ledgerBackend;
-      this.ledger = new JobLedger(this.storage.kind === 'sqlite' ? this.initialLedgerState : this.state.ledger, next => {
-        // Step-1: one `task_updated` frame per job whose user-visible facts changed in this write. The
-        // previous mirror is still `this.state.ledger` here (JSON mode reassigns it just below, SQLite
-        // mode never does), so the comparison always sees the true preimage.
-        this.publishTaskUpdates(next);
+      const initialLedgerState = this.storage.kind === 'sqlite' ? this.initialLedgerState : this.state.ledger;
+      this.ledger = new JobLedger(initialLedgerState, next => {
         // JSON mode: route ledger mutations through the same coalesced writer as the rest of gateway.json.
         // SQLite mode: the backend already persisted the delta; only the in-memory mirror needs updating.
         this.state.version = 2;
         if (this.storage.kind === 'json') { this.state.ledger = next; this.save(); }
-      }, ledgerBackend);
+      }, ledgerBackend, {
+        // M2: the SSE publisher runs on BOTH backends (JSON persist and the SQLite transaction commit).
+        // It is a post-commit observer: a rolled-back mutation never publishes, and an observer error can
+        // never fail a ledger write (the ledger contains it).
+        onCommit: state => this.publishTaskUpdates(state),
+      });
+      // Baseline: history that predates this process is not replayed as if it just happened; a fresh
+      // client gets the snapshot instead.
+      const initialEvents = initialLedgerState?.events ?? [];
+      this.lastPublishedSequence = initialEvents.length ? initialEvents[initialEvents.length - 1]!.sequence : 0;
       if (this.storage.kind === 'json') {
         // Historical lookups (execution_get / remote_agent_get) pass through to terminal records moved cold.
         this.ledger.setArchivedLedgerSource(() => {
@@ -2276,6 +2300,7 @@ export class RemoteAgentGateway {
     // restart idempotent (the gate is never measured twice).
     job.gatewayAtomicTaskReceipt = receipt;
     this.save();
+    if (job.attemptId) this.publishTaskUpdateForAttempt(job.attemptId);
     // Best-effort informational copy for operators. It is NEVER read back for an authoritative decision.
     if (jobDirectory) {
       try {
@@ -6217,7 +6242,7 @@ export class RemoteAgentGateway {
           ancestorOriginSessionIds, sourceJobId: request.jobId,
           data: { ...shared, attemptId: request.attemptId, requestId: request.requestId, kind: request.kind,
             escalation: request.escalation === true, toolTitle: request.toolTitle ?? '',
-            ...(request.toolDetail ? { toolDetail: request.toolDetail } : {}),
+            ...(request.toolDetail ? { toolDetail: redactEventText(request.toolDetail) } : {}),
             ...(first ? { question: first.question, ...(first.options?.length ? { options: first.options } : {}) } : {}),
             deadlineAt: request.deadlineAt },
         });
@@ -6234,29 +6259,54 @@ export class RemoteAgentGateway {
     } catch { /* a frame is best-effort and must never change a durable decision */ }
   }
   /**
-   * Emit `task_updated` for every job whose user-visible facts changed in one ledger write. Runs inside
-   * the ledger's persist hook, where the PREVIOUS mirror is still available for comparison.
+   * Emit `task_updated` for the jobs a committed ledger write actually touched. Instead of scanning the
+   * whole ledger, it walks only the ledger events appended since the last commit and publishes each
+   * distinct job: creation, status change, result update, gate receipt and business acceptance all
+   * append an event, so the incremental path sees exactly the same facts with O(new events) cost.
    */
   private publishTaskUpdates(next: LedgerState): void {
     if (this.closed) return;
-    // No client has ever opened the stream: the per-job scan would be pure overhead. Once SSE has been
-    // used at least once we keep buffering so a later reconnect can replay what it missed.
-    if (!this.workbenchEvents.active) return;
-    const previousJobs = this.state.ledger?.jobs ?? {};
-    const previousAttempts = this.state.ledger?.attempts ?? {};
-    const previousAcceptances = this.state.ledger?.acceptances ?? {};
-    for (const job of Object.values(next.jobs)) {
-      const before = previousJobs[job.jobId];
-      const attempt = next.attempts[job.currentAttemptId];
-      const receipt = this.gatewayJobFor(job.currentAttemptId)?.gatewayAtomicTaskReceipt;
-      if (before) {
-        const beforeAttempt = previousAttempts[before.currentAttemptId];
-        const beforeReceipt = this.gatewayJobFor(before.currentAttemptId)?.gatewayAtomicTaskReceipt;
-        if (taskUpdateSignature(before, beforeAttempt, previousAcceptances[job.jobId], beforeReceipt)
-          === taskUpdateSignature(job, attempt, next.acceptances[job.jobId], receipt)) continue;
-      }
-      try { this.publishTaskUpdate(job, attempt, receipt); } catch { /* never fail a ledger write for a frame */ }
+    const events = next.events ?? [];
+    const latest = events.length ? events[events.length - 1]!.sequence : 0;
+    // No client has ever opened the stream: remember the watermark so the first real subscriber starts
+    // from "now" instead of replaying the whole ledger history.
+    if (!this.workbenchEvents.active) {
+      if (latest > this.lastPublishedSequence) this.lastPublishedSequence = latest;
+      return;
     }
+    if (latest <= this.lastPublishedSequence) return;
+    const changed = new Set<string>();
+    for (let index = events.length - 1; index >= 0 && events[index]!.sequence > this.lastPublishedSequence; index -= 1) {
+      changed.add(events[index]!.jobId);
+    }
+    this.lastPublishedSequence = latest;
+    for (const jobId of changed) {
+      const job = next.jobs[jobId];
+      if (!job) continue;
+      this.emitTaskUpdate(job, next.attempts[job.currentAttemptId], next.acceptances[jobId]?.at(-1));
+    }
+  }
+  /** Publish one job's current facts unless the last published signature already described them. */
+  private emitTaskUpdate(job: LedgerJob, attempt: LedgerAttempt | undefined, acceptance: BusinessAcceptance | undefined): void {
+    const receipt = this.gatewayJobFor(job.currentAttemptId)?.gatewayAtomicTaskReceipt;
+    const signature = taskUpdateSignature(job, attempt, acceptance, receipt);
+    if (this.taskUpdateSignatures.get(job.jobId) === signature) return;
+    this.taskUpdateSignatures.set(job.jobId, signature);
+    try { this.publishTaskUpdate(job, attempt, receipt); } catch { /* never fail a ledger write for a frame */ }
+  }
+  /**
+   * The gateway-owned atomic gate receipt is written OUTSIDE the ledger (it is gateway state the worker
+   * cannot write), so its readiness is pushed explicitly: a coordinator learns "the gate is measured"
+   * immediately, without waiting for the next ledger mutation.
+   */
+  private publishTaskUpdateForAttempt(attemptId: string): void {
+    if (this.closed || !this.workbenchEvents.active) return;
+    try {
+      const state = this.ledger.readonlyState();
+      const job = Object.values(state.jobs).find(item => item.currentAttemptId === attemptId);
+      if (!job) return;
+      this.emitTaskUpdate(job, state.attempts[attemptId], state.acceptances[job.jobId]?.at(-1));
+    } catch { /* best effort: a frame must never affect the gate decision */ }
   }
   /** One compact, secret-free `task_updated` frame: no prompt, no token, only a short result preview. */
   private publishTaskUpdate(job: LedgerJob, attempt: LedgerAttempt | undefined, receipt: AtomicTaskReceipt | undefined): void {
@@ -6609,11 +6659,20 @@ export class RemoteAgentGateway {
    */
   workbenchEventSnapshot(originSessionId?: string) {
     const now = this.now();
+    // The snapshot obeys the SAME whitelist as the REST projections: a hidden origin contributes no
+    // counts, and a subscription that names a disallowed origin sees an empty stream (0/0).
+    const configured = this.config.workbench?.allowedOrigins;
+    const allowed = configured && configured.length ? new Set(configured) : undefined;
     let jobs: LedgerJob[] = [];
     try {
       const all = Object.values(this.ledger.readonlyState().jobs);
-      const scope = originSessionId ? this.workbenchOriginJobIds(originSessionId) : undefined;
-      jobs = scope ? all.filter(job => scope.has(job.jobId)) : all;
+      const visible = allowed ? all.filter(job => allowed.has(job.originSessionId)) : all;
+      if (originSessionId === undefined) jobs = visible;
+      else if (allowed && !allowed.has(originSessionId)) jobs = [];
+      else {
+        const scope = this.workbenchOriginJobIds(originSessionId);
+        jobs = visible.filter(job => scope.has(job.jobId));
+      }
     } catch { jobs = []; }
     const activeTaskCount = jobs.filter(job => !ledgerTerminalStatuses.has(job.executionStatus)).length;
     const jobIds = new Set(jobs.map(job => job.jobId));
@@ -9011,16 +9070,25 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             includeSnapshot: z.enum(['0', '1']).optional(),
           }).strict().parse(Object.fromEntries(url.searchParams));
           const headerCursor = req.headers['last-event-id'];
-          const headerValue = typeof headerCursor === 'string' && /^[1-9][0-9]{0,15}$/.test(headerCursor.trim())
-            ? Number(headerCursor.trim()) : undefined;
+          const headerRaw = typeof headerCursor === 'string' ? headerCursor.trim() : '';
+          const headerValid = /^[1-9][0-9]{0,15}$/.test(headerRaw);
+          // A malformed `Last-Event-ID` is NOT silently ignored: the client's position is unknown, so
+          // the stream answers `resync_required` (reason `cursor_invalid`) and skips the replay.
+          const invalidHeaderCursor = headerRaw !== '' && !headerValid;
           // An explicit query cursor wins over the reconnection header.
-          const afterEventId = query.afterEventId === undefined ? headerValue : Number(query.afterEventId);
+          const afterEventId = query.afterEventId === undefined ? (headerValid ? Number(headerRaw) : undefined) : Number(query.afterEventId);
+          // M1: the same origin whitelist every other `/workbench/*` read uses, passed into the hub so a
+          // hidden origin can never be delivered (not even via `?jobId=` or an explicit `?originSessionId=`).
+          const whitelist = gateway.config.workbench?.allowedOrigins;
+          const allowedOrigins = whitelist && whitelist.length ? new Set(whitelist) : undefined;
           const opened = gateway.workbenchEvents.open(req, res, {
             filter: {
               ...(query.originSessionId ? { originSessionId: query.originSessionId } : {}),
               ...(query.jobId ? { jobId: query.jobId } : {}),
+              ...(allowedOrigins ? { allowedOrigins } : {}),
             },
             ...(afterEventId === undefined ? {} : { afterEventId }),
+            ...(invalidHeaderCursor ? { forceResync: true } : {}),
             includeSnapshot: query.includeSnapshot !== '0',
             snapshot: () => gateway.workbenchEventSnapshot(query.originSessionId),
           });

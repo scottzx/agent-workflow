@@ -357,6 +357,12 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         }));
         // The 11 Layer B coordinator tools: one executor shared by native, HTTP and stdio surfaces.
         runCoordinator = async (sessionId: string, tool: string, args: Record<string, unknown>): Promise<string> => {
+          // M3: an active A2A executor session must never reach the coordinator surface. Otherwise it
+          // could borrow the workbench bearer for `telemetry_read` or dispatch as its own origin. Fail
+          // closed BEFORE any gateway/telemetry call, exactly like `runTicketTool` does for tickets.
+          if (a2aEnabled && Boolean(currentA2AExecution(sessionId))) {
+            throw new Error('A2A 执行中的子工位不能调用协调者工具（Layer B）；这些工具只对非执行中的主理会话开放。');
+          }
           const cwd = await resolveSessionCwd(sessionId);
           return runCoordinatorToolText(gateway, {
             sessionId, defaultHost, ...(cwd ? { cwd } : {}),
@@ -377,7 +383,9 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           }));
         }
         track(webServer.register({ kind: 'exact', path: COORDINATOR_MCP_PATH,
-          handler: reviewServer.coordinatorHandler((sessionId, tool, args) => runCoordinator!(sessionId, tool, args)) }));
+          handler: reviewServer.coordinatorHandler((sessionId, tool, args) => runCoordinator!(sessionId, tool, args),
+            // The loopback endpoint enforces the same fail-closed guard as the native/HTTP surfaces.
+            { blocked: sessionId => a2aEnabled && Boolean(currentA2AExecution(sessionId)) }) }));
         if (a2aEnabled) {
           for (const tool of ticketTools(gateway, defineTool)) registerTool(tool);
           for (const tool of handoffTools(gateway, defineTool)) registerTool(tool);

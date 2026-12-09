@@ -292,6 +292,32 @@ test('without a2a config ACP sessions keep identity and role rules, while gatewa
   assert.equal(f.gatewayCalls.length, 0);
 });
 
+test('M3: an active A2A executor cannot invoke a Layer B coordinator tool natively or over HTTP', async t => {
+  const f = await fixture(t, 'enabled');
+  const { bindA2AExecution, unbindA2AExecution } = await import('@1agents/acp-service/a2a');
+  const sessionId = 'executor-session';
+  bindA2AExecution(sessionId, { jobId: 'job-exec', attemptId: 'attempt-1' });
+  try {
+    const before = f.gatewayCalls.length;
+    const native = f.tools.get('telemetry_read');
+    assert.ok(native, 'the coordinator tools are registered as native tools');
+    await assert.rejects(native.execute({ view: 'trace' }, { agent: { id: sessionId } }), /A2A 执行中/);
+    const dispatch = f.tools.get('task_dispatch');
+    await assert.rejects(dispatch.execute({ prompt: 'x' }, { agent: { id: sessionId } }), /A2A 执行中/);
+    assert.equal(f.gatewayCalls.length, before, 'a blocked native call never reaches the gateway');
+
+    const server = await conversationServer(f, sessionId);
+    for (const [name, args] of [['telemetry_read', { view: 'trace' }], ['task_dispatch', { prompt: 'x' }]]) {
+      const denied = await call(server, name, args);
+      assert.equal(denied.isError, true, `${name} must be refused over HTTP too`);
+      assert.match(denied.content[0].text, /A2A 执行中/);
+    }
+    assert.equal(f.gatewayCalls.length, before, 'a blocked HTTP call never reaches the gateway');
+  } finally {
+    unbindA2AExecution(sessionId);
+  }
+});
+
 test('enabled A2A retains inbound routes and native A2A tools alongside conversation MCP', async t => {
   const f = await fixture(t, 'enabled');
   const paths = f.routes.map(route => route.path);
