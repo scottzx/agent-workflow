@@ -26,6 +26,7 @@ description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通�
 | 把已记录产物交给另一个角色，或登记共享产物空间 | 主会话调用 `handoff_*`；接受后再 `execution_submit` 并带 `handoffId` | [交接](references/roles-and-tasks.md#交接) |
 | 把消息或 A2A 完成通知送回已存在的 Codex/DSH 主会话 | 配置 gateway `sessionHosts`，使用 `session_bind`、`session_send` 和投递查询工具 | [原会话排队投递](references/a2a.md#原会话排队投递本次新增) |
 | 发起 A2A 子任务、绑定会话、审批过程请求（工具权限/计划/提问）或处理任务单提议 | 轻量 MCP `acp-service mcp`（DreamMate `mcp-a2a-approval`，全链路 MCP 直调，跳过 search/inspect） | [派单、审批与任务单 MCP](references/approval-mcp.md) |
+| 让外部独立 ACP 主理（agy2/Codex/Claude）开箱直连精简协调者工具面 | `acp-service mcp --profile coordinator`（Layer A 6 + Layer B 11，与 DSH 原生同契约） | [派单、审批与任务单 MCP](references/approval-mcp.md) |
 | 为其他 A2A 客户端开放 DSH 能力 | DSH `a2a` 配置、Agent Card、标准 JSON-RPC/SSE | [A2A 调度与收件箱](references/a2a.md) |
 | 查看 A2A 工作台（会话分支 / 任务链 / 门禁覆盖 / 待审批 / H5 移动端）与遥测复盘 | `/workbench/ui/` 页面与其只读 `GET /workbench/telemetry/*` 接口 | [工作台与标准派单](references/workbench-and-dispatch.md) |
 | 按 routing.json 标准派单（`input.routingRoleId` + `routingSlot`），或派异模型只读 CR（`sandboxMode: "read-only"` + `peerJobId`） | `execution_submit` / `a2a_task_dispatch` 的严格参数 | [工作台与标准派单](references/workbench-and-dispatch.md) |
@@ -52,6 +53,12 @@ DSH 多会话场景把工具面拆成两层，避免每个主会话都依赖静�
 2. **层 2：`a2a-gateway`（经 `dreammate-node` 渐进式披露）**
    - 通过 `dreammate_search_tools` → `dreammate_inspect` → `dreammate_invoke` 逐层发现并调用：统一任务派发 / 查询 / 审批 / 验收 / 订阅 / 远端进程管理。
    - 多会话 DSH 优先使用 `oneagents-conversation`（会话身份与留言）+ `a2a-gateway`（任务面）组合，不再依赖静态全局会话环境变量驱动的 `mcp-a2a-approval`。
+
+## 只读协作事件流与来源过滤（Step 1）
+
+- **`GET /workbench/tasks` / `GET /workbench/approvals` 支持可选 `originSessionId`（1..512）**：只返回归属该来源会话的任务；审批还包含其整棵委派子树（请求祖先链含该来源）。未传时行为完全不变。
+- **`GET /workbench/events`（SSE，只读）**：与其余 `/workbench/*` 同一鉴权与跨域守卫，`text/event-stream`，支持 `originSessionId` / `jobId` / `afterEventId`（或 `Last-Event-ID`）/ `includeSnapshot=0|1`。首帧 `snapshot`，随后 `task_updated` / `process_request` / `process_request_resolved`；事件按来源（含祖先来源）与任务过滤，环形缓冲（默认 200）淘汰后旧游标收到 `resync_required`。连接上限默认 64，15s 心跳，`server.close()` 主动关闭所有流。
+- 事件与 `task_get` 均不泄露 prompt / token / secret；`resultSummaryPreview` 截断 ≤240 字符。
 
 ## 安装与技能发现
 

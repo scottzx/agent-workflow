@@ -23,12 +23,14 @@ import {
 import { HANDOFF_TOOLS } from './handoff-spec.js';
 import { ROLE_RULES_TOOL, roleRulesArguments } from './role-rules-spec.js';
 import { TICKET_TOOLS } from './ticket-spec.js';
+import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 
 const url = process.env.ONEAGENTS_REVIEW_URL, ticketUrl = process.env.ONEAGENTS_TICKET_URL, handoffUrl = process.env.ONEAGENTS_HANDOFF_URL, roleRulesUrl = process.env.ONEAGENTS_ROLE_RULES_URL;
 const conversationSendUrl = process.env.ONEAGENTS_CONVERSATION_SEND_URL;
 const conversationReplyUrl = process.env.ONEAGENTS_CONVERSATION_REPLY_URL;
 const conversationInboxUrl = process.env.ONEAGENTS_CONVERSATION_INBOX_URL;
 const sessionBindUrl = process.env.ONEAGENTS_SESSION_BIND_URL;
+const coordinatorUrl = process.env.ONEAGENTS_COORDINATOR_URL;
 const session = process.env.ONEAGENTS_REVIEW_SESSION, token = process.env.ONEAGENTS_REVIEW_TOKEN;
 const defaultHost = process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
 const origin = process.env.ONEAGENTS_DSH_ORIGIN ?? '';
@@ -49,6 +51,9 @@ const tools = [
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
   ...(handoffUrl ? HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
+  // Layer B coordinator tools appear only when the host injected their loopback endpoint, i.e. the
+  // session is not itself running an A2A execution task.
+  ...(coordinatorUrl ? coordinatorMcpTools() : []),
 ];
 
 const write = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -67,6 +72,13 @@ async function postJson(target: string, body: unknown): Promise<{ content: { typ
 
 async function call(name: string, args: unknown): Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }> {
   if (name === 'session_identity') return { content: [{ type: 'text', text: JSON.stringify(identity) }] };
+  if (COORDINATOR_TOOL_NAMES.includes(name as never)) {
+    if (!coordinatorUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+    if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
+      return { content: [{ type: 'text', text: 'arguments must be an object' }], isError: true };
+    }
+    return postJson(coordinatorUrl, { tool: name, arguments: args ?? {} });
+  }
   if (name === CONVERSATION_SEND_TOOL) {
     const parsed = conversationSendArguments(args);
     if ('error' in parsed) return { content: [{ type: 'text', text: parsed.error }], isError: true };

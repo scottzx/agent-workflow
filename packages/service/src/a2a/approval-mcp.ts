@@ -9,6 +9,8 @@
  * `kind: "coach"` and never impersonate `kind: "person"` or bypass PAGE_ONLY_ROUTES.
  */
 import { randomUUID } from 'node:crypto';
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { processRequestAnswerSchema } from '../execution/process-request.js';
@@ -372,9 +374,163 @@ export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
+
+// ================================================================================================
+// Layer B coordinator profile: `acp-service mcp --profile=coordinator`.
+//
+// This is the SAME 11-tool contract the DSH plugin's `coordinator-spec.ts` publishes (the schemas below
+// are generated from it verbatim), plus the trimmed Layer A identity/conversation tools, so an external
+// main agent (agy2 / Codex / Claude) can open a single stdio MCP and run the whole loop. Nothing here
+// accepts a caller-supplied originSessionId: identity comes from the configured default session.
+// ================================================================================================
+export interface CoordinatorProfileProperty {
+  type: 'string' | 'integer' | 'number' | 'boolean' | 'array' | 'object';
+  description: string;
+  enum?: readonly string[];
+  minimum?: number; maximum?: number; minLength?: number; maxLength?: number; maxItems?: number;
+  items?: CoordinatorProfileProperty;
+  properties?: Record<string, CoordinatorProfileProperty>;
+  required?: readonly string[];
+}
+export interface CoordinatorProfileToolSpec {
+  name: string; description: string;
+  parameters: Record<string, CoordinatorProfileProperty>;
+  required: readonly string[];
+}
+
+const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
+  {"name": "task_dispatch", "description": "派发一个新的 A2A 子任务（首次派单前自动幂等绑定当前会话到网关，落账 session_bindings）。省略 targetId 时若恰有 1 个启用的 agent_host 目标则自动选中，0 个或 >1 个则失败并提示先调 target_list。固定角色或固定 cwd 的目标不会收到 cwd/agentPreset。originSessionId 一律由当前会话注入。", "parameters": {"prompt": {"type": "string", "description": "任务提示词（≤256KiB）。", "minLength": 1, "maxLength": 262144}, "targetId": {"type": "string", "description": "执行目标 ID；省略时自动解析唯一启用的 agent_host。", "minLength": 1, "maxLength": 512}, "title": {"type": "string", "description": "任务标题；省略取 prompt 前 120 字符单行摘要。", "maxLength": 512}, "cwd": {"type": "string", "description": "工作目录；固定角色/固定 cwd 目标不要传。", "maxLength": 4096}, "agentPreset": {"type": "string", "description": "ACP agent preset；固定角色目标不要传。", "maxLength": 512}, "sandboxMode": {"type": "string", "enum": ["read-only"], "description": "只读沙箱（沙箱只能收紧）。"}, "atomicTaskId": {"type": "string", "description": "Stage-1 原子任务包 ID（<cwd>/.1agents/tasks/<id>/task.json）。", "maxLength": 512}, "readOnlyPaths": {"type": "array", "description": "额外只读宿主路径。", "maxItems": 64, "items": {"type": "string", "description": "绝对或仓库内路径。", "minLength": 1, "maxLength": 4096}}, "deliveryMode": {"type": "string", "enum": ["none", "artifacts", "workspace_files", "workspace_git"], "description": "交付方式。"}, "routingRoleId": {"type": "string", "description": "路由角色 ID（读取 routing.json 选路，不加载提示词）。", "maxLength": 512}, "routingSlot": {"type": "string", "enum": ["worker", "reviewer"], "description": "路由槽位。"}, "peerJobId": {"type": "string", "description": "同族约束校验用的对端任务 ID。", "minLength": 1, "maxLength": 512}, "replacesJobId": {"type": "string", "description": "被本任务替换的任务 ID；自动拼 replacesJobRef。", "minLength": 1, "maxLength": 512}, "parentJobId": {"type": "string", "description": "父任务 ID；自动拼 parentJobRef。", "minLength": 1, "maxLength": 512}, "purpose": {"type": "string", "description": "任务用途。", "maxLength": 512}, "clientRequestId": {"type": "string", "description": "幂等键；省略自动生成。", "maxLength": 512}}, "required": ["prompt"]},
+  {"name": "task_get", "description": "查询单个 A2A 任务的紧凑状态（默认不返回大 prompt）：执行状态、当前轮次、traceId、结果摘要与产物、原子任务回执与门禁、待处理请求计数与最新验收。includeAttempts 才带轮次历史，includePrompt 才带首轮提示词。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "includeAttempts": {"type": "boolean", "description": "是否返回执行轮次历史（默认 false）。"}, "includePrompt": {"type": "boolean", "description": "是否返回首轮提示词（默认 false，避免大字段）。"}}, "required": ["jobId"]},
+  {"name": "task_list", "description": "按来源会话分页列出本会话发起的 A2A 任务，可按 executionStatus/targetId 过滤。返回 total/offset/limit 与紧凑任务行。", "parameters": {"executionStatus": {"type": "string", "description": "执行状态过滤。", "maxLength": 64}, "targetId": {"type": "string", "description": "目标过滤。", "maxLength": 512}, "limit": {"type": "integer", "description": "每页条数，1..100，默认 20。", "minimum": 1, "maximum": 100}, "offset": {"type": "integer", "description": "分页偏移，≥0，默认 0。", "minimum": 0}}, "required": []},
+  {"name": "task_continue", "description": "对已有 A2A 任务新建一个执行轮次继续或返工。prompt 必填；自动补齐幂等 clientRequestId 并以 coach 身份落账。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "prompt": {"type": "string", "description": "本轮提示词。", "minLength": 1, "maxLength": 262144}, "deliveryMode": {"type": "string", "enum": ["none", "artifacts", "workspace_files", "workspace_git"], "description": "交付方式。"}, "clientRequestId": {"type": "string", "description": "幂等键；省略自动生成。", "maxLength": 512}}, "required": ["jobId", "prompt"]},
+  {"name": "task_cancel", "description": "取消并持久关闭指定 A2A 任务；cascade=true 时级联取消子任务。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "cascade": {"type": "boolean", "description": "是否级联取消子任务。"}}, "required": ["jobId"]},
+  {"name": "task_review", "description": "为已完成结果记录版本绑定的业务验收结论。缺省 attemptId/resultRevision/resultDigest 时自动从当前轮次补齐；decidedBy 自动锁定 coach/coordinator。网关只接受 accepted/changes_requested，rejected 以 changes_requested 落账并保留请求值。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "reviewStatus": {"type": "string", "enum": ["accepted", "changes_requested", "rejected"], "description": "验收结论。"}, "note": {"type": "string", "description": "验收说明。", "maxLength": 4000}, "attemptId": {"type": "string", "description": "轮次 ID；省略自动补齐。", "maxLength": 512}, "resultRevision": {"type": "string", "description": "结果版本；省略自动补齐。", "maxLength": 512}, "resultDigest": {"type": "string", "description": "64 位 SHA256 结果摘要；省略自动补齐。", "maxLength": 64}}, "required": ["jobId", "reviewStatus", "note"]},
+  {"name": "approval_list", "description": "列出待审批/待答的 A2A 过程请求。传 jobId 返回该任务整棵委派子树的请求；省略则汇总本会话全会话的待审批项。", "parameters": {"jobId": {"type": "string", "description": "可选：只看该任务的整棵委派子树。", "minLength": 1, "maxLength": 512}}, "required": []},
+  {"name": "approval_answer", "description": "审批或答复 A2A 子任务的过程请求（permission/plan/question）。decidedBy 自动锁定 coach/coordinator，clientRequestId 自动生成；question 与提权 403 forbidden 由网关服务端硬守卫。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "requestId": {"type": "string", "description": "过程请求 ID。", "minLength": 1, "maxLength": 512}, "outcome": {"type": "string", "enum": ["approved", "rejected"], "description": "批准或拒绝。"}, "note": {"type": "string", "description": "决策理由。", "maxLength": 2000}, "stopTask": {"type": "boolean", "description": "拒绝并立即终止整个子任务。"}}, "required": ["jobId", "requestId", "outcome"]},
+  {"name": "target_list", "description": "组合执行目标清单与只读原子任务包扫描（<cwd>/.1agents/tasks/*）：返回可用目标与合法任务包摘要，坏包跳过并记录 invalidTasks。", "parameters": {"cwd": {"type": "string", "description": "扫描目录；省略取当前会话 cwd。", "maxLength": 4096}, "includeDisabled": {"type": "boolean", "description": "是否包含已停用目标。"}}, "required": []},
+  {"name": "exemplar_capture", "description": "收藏一条样板用于双源蒸馏。originSessionId 自动锁定当前会话；source.kind=dsh_session 且省略 sessionId/host 时默认填当前会话与默认宿主。", "parameters": {"source": {"type": "object", "description": "样板来源。", "properties": {"kind": {"type": "string", "description": "来源类型。", "enum": ["job", "dsh_session"]}, "jobId": {"type": "string", "description": "任务来源时的任务 ID。", "minLength": 1, "maxLength": 512}, "sessionId": {"type": "string", "description": "DSH 会话 ID。", "maxLength": 128}, "host": {"type": "string", "description": "会话所在宿主。", "maxLength": 128}, "cwd": {"type": "string", "description": "会话工作目录。", "maxLength": 4096}}, "required": ["kind"]}, "annotation": {"type": "object", "description": "为什么值得蒸馏。", "properties": {"whyWorthDistilling": {"type": "string", "description": "蒸馏价值说明。", "minLength": 1, "maxLength": 4000}, "humanRedlines": {"type": "array", "description": "人工红线。", "maxItems": 32, "items": {"type": "string", "description": "红线。", "maxLength": 1000}}}, "required": ["whyWorthDistilling"]}, "artifactPaths": {"type": "array", "description": "样板产物路径。", "maxItems": 64, "items": {"type": "string", "description": "绝对或仓库内路径。", "minLength": 1, "maxLength": 4096}}, "businessLine": {"type": "string", "description": "业务线标识。", "maxLength": 128}, "targetRoleId": {"type": "string", "description": "目标角色 ID。", "maxLength": 128}, "exemplarId": {"type": "string", "description": "样板 ID；省略自动生成。", "maxLength": 128}, "requireTrajectory": {"type": "boolean", "description": "是否要求轨迹。"}, "trajectoryView": {"type": "string", "enum": ["brief", "full"], "description": "轨迹视图。"}}, "required": ["source", "annotation"]},
+  {"name": "telemetry_read", "description": "只读读取 :36814 的 /workbench/telemetry/*：trace（拓扑）/timeline（轮次时间线）/handoff（交接单）/distill（蒸馏证据）。sessionId 省略取当前会话；format=markdown 仅 handoff/distill 支持。", "parameters": {"view": {"type": "string", "enum": ["trace", "timeline", "handoff", "distill"], "description": "视图。"}, "traceId": {"type": "string", "description": "trace 视图的 traceId；省略则列出近期 trace。", "maxLength": 512}, "sessionId": {"type": "string", "description": "会话 ID；省略取当前会话。", "maxLength": 128}, "format": {"type": "string", "enum": ["json", "markdown"], "description": "输出格式。"}, "limit": {"type": "integer", "description": "列表条数上限。", "minimum": 1, "maximum": 200}, "recentTurns": {"type": "integer", "description": "handoff 近轮次数。", "minimum": 1, "maximum": 10}, "recentJobs": {"type": "integer", "description": "handoff 近期任务数。", "minimum": 0, "maximum": 20}, "includeTrajectory": {"type": "boolean", "description": "distill 是否带轨迹。"}, "trajectoryView": {"type": "string", "enum": ["brief", "full"], "description": "distill 轨迹视图。"}}, "required": ["view"]}
+];
+
+/** The trimmed Layer A surface exposed alongside the 11 Layer B tools. */
+const COORDINATOR_LAYER_A_TOOLS: readonly McpToolDefinition[] = [
+  { name: 'session_identity', description: '只读返回当前 ACP 会话身份：sessionId、默认宿主 defaultHost、以及网关 origin。不返回任何凭据。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'session_bind', description: '一键把当前会话绑定到宿主，以便自动接收 A2A 完成通知与跨会话留言。originSessionId 与 sessionId 都由本会话自动锁定，不接受调用方传。host 省略时用默认宿主。',
+    inputSchema: { type: 'object', properties: { host: { type: 'string', description: '可选：目标宿主名，省略用默认宿主。' } }, required: [], additionalProperties: false } },
+  { name: 'conversation_send', description: '跨对话统一入口：传 toSessionId 发送新消息，或传 replyToMessageId 回复。发件方身份由当前会话自动锁定。',
+    inputSchema: { type: 'object', properties: {
+      toSessionId: { type: 'string', description: '接收消息的会话 ID。' }, replyToMessageId: { type: 'string', description: '要回复的留言 ID。' },
+      text: { type: 'string', description: '正文。' }, toHost: { type: 'string', description: '目标宿主。' }, summary: { type: 'string', description: '摘要。' },
+      mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' }, messageId: { type: 'string', description: '幂等键。' },
+      expectsReply: { type: 'boolean', description: '是否希望回复。' }, traceId: { type: 'string', description: '因果 traceId（仅新消息）。' },
+    }, required: ['text'], additionalProperties: false } },
+  { name: 'conversation_reply', description: '回复跨会话留言（conversation_send({replyToMessageId}) 的兼容别名）。',
+    inputSchema: { type: 'object', properties: {
+      replyToMessageId: { type: 'string', description: '要回复的留言 ID。' }, text: { type: 'string', description: '回复正文。' },
+      messageId: { type: 'string', description: '幂等键。' }, mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue 或 steer。' },
+      summary: { type: 'string', description: '摘要。' }, expectsReply: { type: 'boolean', description: '是否希望继续回复。' },
+    }, required: ['replyToMessageId', 'text'], additionalProperties: false } },
+  { name: 'conversation_inbox', description: '读取当前会话的跨会话收件箱，可按方向、待处理状态与分页筛选。',
+    inputSchema: { type: 'object', properties: {
+      direction: { type: 'string', enum: ['all', 'sent', 'received'], description: '方向。' }, pendingOnly: { type: 'boolean', description: '仅待处理。' },
+      limit: { type: 'integer', minimum: 1, maximum: 200, description: '条数。' }, offset: { type: 'integer', minimum: 0, description: '偏移。' },
+    }, required: [], additionalProperties: false } },
+  { name: 'role_rules_get', description: '只读读取项目 .1agents/roles/<roleId>/ 的当前角色规则。',
+    inputSchema: { type: 'object', properties: {
+      roleId: { type: 'string', description: '角色 ID。' }, phase: { type: 'string', enum: ['all', 'implement', 'review', 'gate', 'coach'], description: '阶段。' },
+      projectRoot: { type: 'string', description: '项目根（可选）。' },
+    }, required: ['roleId'], additionalProperties: false } },
+];
+
+export const COORDINATOR_PROFILE_TOOL_NAMES: readonly string[] = [
+  ...COORDINATOR_LAYER_A_TOOLS.map(tool => tool.name), ...COORDINATOR_PROFILE_TOOL_SPECS.map(tool => tool.name),
+];
+
+/** The `tools/list` catalogue for `--profile=coordinator`: 6 Layer A + 11 Layer B. */
+export const COORDINATOR_PROFILE_TOOLS: readonly McpToolDefinition[] = [
+  ...COORDINATOR_LAYER_A_TOOLS,
+  ...COORDINATOR_PROFILE_TOOL_SPECS.map(spec => ({ name: spec.name, description: spec.description,
+    inputSchema: { type: 'object', properties: spec.parameters, required: [...spec.required], additionalProperties: false } as Record<string, unknown> })),
+];
+
+export function isCoordinatorProfileTool(name: string): boolean { return COORDINATOR_PROFILE_TOOL_NAMES.includes(name); }
+
+export function validateCoordinatorProfileArguments(name: string, args: unknown): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const spec = COORDINATOR_PROFILE_TOOL_SPECS.find(tool => tool.name === name);
+  if (!spec) return { ok: false, error: `Unknown coordinator tool: ${name}` };
+  const record = args === undefined ? {} : args;
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) return { ok: false, error: 'arguments must be an object' };
+  const input = record as Record<string, unknown>;
+  if ('originSessionId' in input) return { ok: false, error: 'originSessionId is not accepted; it is bound to the authenticated session' };
+  const unknown = Object.keys(input).filter(key => !(key in spec.parameters));
+  if (unknown.length) return { ok: false, error: `unexpected argument: ${unknown.join(', ')}` };
+  const value: Record<string, unknown> = {};
+  for (const [key, property] of Object.entries(spec.parameters)) {
+    const raw = input[key];
+    if (raw === undefined || raw === null) { if (spec.required.includes(key)) return { ok: false, error: `${key} is required` }; continue; }
+    const normalized = validateProfileProperty(property, raw, key);
+    if ('error' in normalized) return { ok: false, error: normalized.error };
+    value[key] = normalized.value;
+  }
+  return { ok: true, value };
+}
+
+function validateProfileProperty(property: CoordinatorProfileProperty, raw: unknown, path: string): { value: unknown } | { error: string } {
+  const fail = (message: string) => ({ error: `${path}: ${message}` });
+  if (property.type === 'object') {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return fail('must be an object');
+    const record = raw as Record<string, unknown>, allowed = property.properties ?? {};
+    const extra = Object.keys(record).filter(key => !(key in allowed));
+    if (extra.length) return fail(`unexpected argument: ${extra.join(', ')}`);
+    const value: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(allowed)) {
+      const item = record[key];
+      if (item === undefined || item === null) { if (property.required?.includes(key)) return fail(`${key} is required`); continue; }
+      const normalized = validateProfileProperty(child, item, `${path}.${key}`);
+      if ('error' in normalized) return normalized;
+      value[key] = normalized.value;
+    }
+    return { value };
+  }
+  if (property.type === 'array') {
+    if (!Array.isArray(raw)) return fail('must be an array');
+    if (property.maxItems !== undefined && raw.length > property.maxItems) return fail(`must have at most ${property.maxItems} items`);
+    const value: unknown[] = [];
+    for (let index = 0; index < raw.length; index += 1) {
+      const normalized = validateProfileProperty(property.items!, raw[index], `${path}[${index}]`);
+      if ('error' in normalized) return normalized;
+      value.push(normalized.value);
+    }
+    return { value };
+  }
+  if (property.type === 'string') {
+    if (typeof raw !== 'string') return fail('must be a string');
+    if (property.minLength !== undefined && raw.length < property.minLength) return fail(`must be at least ${property.minLength} characters`);
+    if (property.maxLength !== undefined && raw.length > property.maxLength) return fail(`must be at most ${property.maxLength} characters`);
+    if (property.enum && !property.enum.includes(raw)) return fail(`must be one of ${property.enum.join(', ')}`);
+    return { value: raw };
+  }
+  if (property.type === 'integer') {
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw)) return fail('must be an integer');
+    if (property.minimum !== undefined && raw < property.minimum) return fail(`must be >= ${property.minimum}`);
+    if (property.maximum !== undefined && raw > property.maximum) return fail(`must be <= ${property.maximum}`);
+    return { value: raw };
+  }
+  if (property.type === 'number') { if (typeof raw !== 'number' || !Number.isFinite(raw)) return fail('must be a number'); return { value: raw }; }
+  if (typeof raw !== 'boolean') return fail('must be a boolean');
+  return { value: raw };
+}
+
 export interface A2AApprovalMcpOptions {
   /** Base URL of the local a2a-gateway HTTP server (default: http://127.0.0.1:36814). */
   gatewayUrl?: string;
+  /**
+   * Which tool surface to expose. `full` (default) is the historical a2a_* approval/ticket server;
+   * `coordinator` exposes the trimmed Layer A identity tools plus the 11 Layer B coordinator tools so
+   * an external main agent connects with one stdio MCP. Env: A2A_MCP_PROFILE.
+   */
+  profile?: 'full' | 'coordinator';
   /** Default coach agent name stamped into decidedBy/by/initiatedBy when caller omits coachAgent. */
   coachAgent?: string;
   /** Default coach session ID stamped into decidedBy/by/initiatedBy when caller omits coachSessionId. */
@@ -467,6 +623,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   const configuredProjectRoot = (options.projectRoot ?? process.env.A2A_PROJECT_ROOT ?? '').trim() || undefined;
   /** Read-only handoff credential. Never logged, never returned, used by exactly one GET. */
   const workbenchToken = (options.workbenchToken ?? process.env.A2A_WORKBENCH_TOKEN ?? '').trim() || undefined;
+  const profile = options.profile ?? ((process.env.A2A_MCP_PROFILE ?? '').trim().toLowerCase() === 'coordinator' ? 'coordinator' : 'full');
   const timeoutMs = options.timeoutMs ?? 30_000;
   const version = options.version ?? '1.0.1';
   const fetchFn = options.fetch ?? globalThis.fetch;
@@ -519,7 +676,293 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     return parsed;
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // The `--profile=coordinator` executor. Same semantics as the DSH plugin's `coordinator-tools.ts`,
+  // talking to the gateway directly. Identity is the configured default session; the caller never
+  // supplies originSessionId.
+  // ---------------------------------------------------------------------------------------------
+  const coordinatorHost = () => defaultSessionHost ?? 'dsh-local';
+  const coordinatorCwd = () => configuredProjectRoot ?? process.cwd();
+  /** The A2A access scope is the origin session; the coach names the host session that actually acts. */
+  const coordinatorCoach = (originSessionId: string) =>
+    ({ kind: 'coach' as const, agent: 'coordinator', sessionId: defaultHostSessionId ?? originSessionId });
+  const coordinatorBound = new Set<string>();
+  const ensureCoordinatorBound = async (sessionId: string): Promise<void> => {
+    const key = `${sessionId}\u0000${coordinatorHost()}`;
+    if (coordinatorBound.has(key)) return;
+    await invokeGateway('session_bind', { originSessionId: sessionId, host: coordinatorHost(), sessionId });
+    coordinatorBound.add(key);
+  };
+  const compactRow = (value: unknown): Record<string, unknown> =>
+    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const singleLine = (value: string) => value.replace(/\s+/g, ' ').trim();
+  const listCoordinatorTargets = async (): Promise<Array<Record<string, unknown>>> => {
+    const result = compactRow(await invokeGateway('execution_target_list', {}));
+    return Array.isArray(result.targets) ? result.targets as Array<Record<string, unknown>> : [];
+  };
+  const resolveCoordinatorSession = (): string => {
+    const id = defaultOriginSessionId ?? defaultHostSessionId;
+    if (!id) throw new Error('coordinator 工具需要绑定的会话身份：请设置 A2A_DEFAULT_ORIGIN_SESSION_ID 或 A2A_DEFAULT_HOST_SESSION_ID');
+    return id;
+  };
+  const scanCoordinatorAtomicTasks = async (cwd: string) => {
+    const atomicTasks: Array<Record<string, unknown>> = [], invalidTasks: Array<{ taskDir: string; error: string }> = [];
+    let base: string;
+    try {
+      // The tasks directory itself must resolve inside the workspace (a symlinked one could otherwise
+      // make the scan read an arbitrary host directory).
+      const root = await realpath(cwd);
+      base = await realpath(join(root, '.1agents', 'tasks'));
+      if (!(base === root || base.startsWith(`${root}${sep}`))) return { atomicTasks, invalidTasks };
+    } catch { return { atomicTasks, invalidTasks }; }
+    let entries; try { entries = await readdir(base, { withFileTypes: true }); } catch { return { atomicTasks, invalidTasks }; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue; // a symlinked task dir is never followed
+      const taskDir = join(base, entry.name);
+      try {
+        const real = await realpath(taskDir);
+        if (!(real === base || real.startsWith(`${base}${sep}`))) throw new Error('task dir escapes .1agents/tasks');
+        if (!(await lstat(real)).isDirectory()) throw new Error('task dir is not a directory');
+        const spec = JSON.parse(await readFile(join(real, 'task.json'), 'utf8')) as Record<string, unknown>;
+        const id = typeof spec.id === 'string' ? spec.id.trim() : '';
+        const version = typeof spec.version === 'string' ? spec.version : (typeof spec.version === 'number' ? String(spec.version) : '');
+        if (!id) throw new Error('task.json has no id');
+        if (!version) throw new Error('task.json has no version');
+        const gates = spec.gates && typeof spec.gates === 'object' ? spec.gates as Record<string, unknown> : {};
+        const steps = Array.isArray(spec.suggestedNextSteps) ? spec.suggestedNextSteps : (Array.isArray(spec.nextSteps) ? spec.nextSteps : []);
+        atomicTasks.push({ id, version, ...(typeof spec.title === 'string' ? { title: spec.title } : {}),
+          ...(typeof spec.summary === 'string' ? { summary: spec.summary } : {}), taskDir: real,
+          hasScriptGate: Boolean(gates.script), suggestedNextStepCount: steps.length });
+      } catch (error) { invalidTasks.push({ taskDir, error: error instanceof Error ? error.message : String(error) }); }
+    }
+    return { atomicTasks, invalidTasks };
+  };
+  async function runCoordinatorData(name: string, args: Record<string, unknown>, sessionId: string): Promise<unknown> {
+    const coach = coordinatorCoach(sessionId);
+    switch (name) {
+      case 'task_dispatch': {
+        await ensureCoordinatorBound(sessionId);
+        const prompt = String(args.prompt);
+        let targetId = typeof args.targetId === 'string' ? args.targetId : undefined, target: Record<string, unknown> | undefined;
+        const targets = await listCoordinatorTargets();
+        if (targetId) target = targets.find(item => item.targetId === targetId);
+        else {
+          const hosts = targets.filter(item => item.kind === 'agent_host' && item.enabled !== false);
+          if (hosts.length !== 1) throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标。请先调用 target_list 并显式传 targetId。`);
+          target = hosts[0]; targetId = String(hosts[0].targetId);
+        }
+        const binding = compactRow(target?.binding);
+        const fixedRole = Boolean(target && (target.kind === 'resident_agent' || target.roleId || binding.roleId || binding.loadRole));
+        const input: Record<string, unknown> = { prompt };
+        if (args.cwd !== undefined && !fixedRole && !binding.cwd) input.cwd = args.cwd;
+        if (args.agentPreset !== undefined && !fixedRole) input.agentPreset = args.agentPreset;
+        for (const key of ['sandboxMode', 'atomicTaskId', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId'] as const) {
+          if (args[key] !== undefined) input[key] = args[key];
+        }
+        const params: Record<string, unknown> = { originSessionId: sessionId, targetId, input,
+          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`, initiatedBy: coach,
+          title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : singleLine(prompt).slice(0, 120) };
+        if (typeof args.purpose === 'string') params.purpose = args.purpose;
+        const sourceOf = async (jobId: string) => {
+          const view = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId }));
+          if (typeof view.sourceId !== 'string') throw new Error(`无法解析任务 ${jobId} 的 sourceId`);
+          return view.sourceId;
+        };
+        if (typeof args.parentJobId === 'string') params.parentJobRef = { sourceId: await sourceOf(args.parentJobId), jobId: args.parentJobId };
+        if (typeof args.replacesJobId === 'string') params.replacesJobRef = { sourceId: await sourceOf(args.replacesJobId), jobId: args.replacesJobId };
+        const view = compactRow(await invokeGateway('execution_submit', params));
+        return { jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? targetId,
+          traceId: view.traceId ?? view.jobId, ...(view.taskId ? { taskId: view.taskId } : {}), ...(view.sessionId ? { sessionId: view.sessionId } : {}),
+          ...(args.atomicTaskId !== undefined ? { atomicTaskId: args.atomicTaskId } : {}),
+          ...(args.sandboxMode !== undefined ? { sandboxMode: args.sandboxMode } : {}),
+          ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}) };
+      }
+      case 'task_get': {
+        const includeAttempts = args.includeAttempts === true, includePrompt = args.includePrompt === true;
+        const view = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }));
+        const result = compactRow(view.result), acceptance = compactRow(view.businessAcceptance);
+        const history = Array.isArray(view.acceptanceHistory) ? view.acceptanceHistory : [];
+        const latestAcceptance = Object.keys(acceptance).length ? acceptance : (history.at(-1) as Record<string, unknown> | undefined);
+        const metadata = compactRow(view.resultMetadata), attempts = Array.isArray(view.attempts) ? view.attempts : [];
+        return { jobId: view.jobId, sourceId: view.sourceId, title: view.title ?? '', targetId: view.targetId,
+          executionStatus: view.executionStatus, currentAttemptId: view.currentAttemptId, traceId: view.traceId ?? view.jobId, updatedAt: view.updatedAt,
+          resultSummary: view.resultSummary ?? result.resultSummary ?? '',
+          resultArtifacts: Array.isArray(result.resultArtifacts) ? result.resultArtifacts : (Array.isArray(view.artifactLinks) ? view.artifactLinks : []),
+          ...(view.atomicTaskReceipt ? { atomicTaskReceipt: view.atomicTaskReceipt } : {}),
+          ...(view.atomicTaskGate ? { atomicTaskGate: view.atomicTaskGate } : {}),
+          ...(Array.isArray(view.suggestedNextSteps) ? { suggestedNextSteps: view.suggestedNextSteps } : {}),
+          ...(metadata.validation ? { validation: metadata.validation } : {}),
+          pendingProcessRequestCount: typeof view.pendingProcessRequestCount === 'number' ? view.pendingProcessRequestCount : 0,
+          ...(view.pendingApprovalId ? { pendingApprovalId: view.pendingApprovalId } : {}),
+          ...(view.pendingProcessRequest ? { pendingProcessRequest: view.pendingProcessRequest } : {}),
+          ...(latestAcceptance ? { latestAcceptance } : {}), ...(view.error ? { error: view.error } : {}),
+          ...(includeAttempts ? { attempts: attempts.map(attempt => { const row = compactRow(attempt);
+            return { attemptId: row.attemptId, executionStatus: row.executionStatus, submissionStatus: row.submissionStatus, phase: row.phase,
+              createdAt: row.createdAt, updatedAt: row.updatedAt, resultSummary: compactRow(row.result).resultSummary,
+              resultRevision: row.resultRevision, resultDigest: row.resultDigest, ...(includePrompt ? { input: row.input } : {}) };
+          }) } : {}) };
+      }
+      case 'task_list': {
+        const limit = typeof args.limit === 'number' ? args.limit : 20, offset = typeof args.offset === 'number' ? args.offset : 0;
+        const listed = compactRow(await invokeGateway('execution_list', { originSessionId: sessionId,
+          ...(args.executionStatus !== undefined ? { executionStatus: args.executionStatus } : {}),
+          ...(args.targetId !== undefined ? { targetId: args.targetId } : {}), limit, offset }));
+        const jobs = Array.isArray(listed.jobs) ? listed.jobs : [];
+        const rows = await Promise.all(jobs.map(async raw => {
+          const job = compactRow(raw);
+          let detail: Record<string, unknown> = {};
+          try { detail = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: job.jobId })); } catch { detail = {}; }
+          return { jobId: job.jobId, title: job.title ?? '', executionStatus: job.executionStatus, targetId: job.targetId, updatedAt: job.updatedAt,
+            pendingProcessRequestCount: typeof detail.pendingProcessRequestCount === 'number' ? detail.pendingProcessRequestCount : 0,
+            ...(detail.pendingApprovalId ? { pendingApprovalId: detail.pendingApprovalId } : {}),
+            ...(typeof detail.atomicTaskId === 'string' ? { atomicTaskId: detail.atomicTaskId } : {}),
+            ...(detail.atomicTaskReceipt ? { hasReceipt: true } : {}),
+            ...(Array.isArray(detail.suggestedNextSteps) ? { suggestedNextStepCount: detail.suggestedNextSteps.length } : {}) };
+        }));
+        return { total: typeof listed.total === 'number' ? listed.total : rows.length, offset, limit, jobs: rows };
+      }
+      case 'task_continue': {
+        const view = compactRow(await invokeGateway('execution_continue', { originSessionId: sessionId, jobId: args.jobId, input: { prompt: args.prompt },
+          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`, initiatedBy: coach,
+          ...(args.deliveryMode !== undefined ? { deliveryMode: args.deliveryMode } : {}) }));
+        return { jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId };
+      }
+      case 'task_cancel': {
+        const view = compactRow(await invokeGateway('execution_cancel', { originSessionId: sessionId, jobId: args.jobId,
+          ...(args.cascade !== undefined ? { cascade: args.cascade } : {}) }));
+        return { jobId: view.jobId ?? args.jobId, executionStatus: view.executionStatus, cancelled: view.executionStatus === 'canceled' };
+      }
+      case 'task_review': {
+        const requested = String(args.reviewStatus), recorded = requested === 'rejected' ? 'changes_requested' : requested;
+        let attemptId = typeof args.attemptId === 'string' ? args.attemptId : undefined;
+        let resultRevision = typeof args.resultRevision === 'string' ? args.resultRevision : undefined;
+        let resultDigest = typeof args.resultDigest === 'string' ? args.resultDigest : undefined;
+        if (!attemptId || !resultRevision || !resultDigest) {
+          const view = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }));
+          const result = compactRow(view.result);
+          attemptId ??= typeof view.currentAttemptId === 'string' ? view.currentAttemptId : undefined;
+          resultRevision ??= typeof view.resultRevision === 'string' ? view.resultRevision : (typeof result.resultRevision === 'string' ? result.resultRevision : undefined);
+          resultDigest ??= typeof view.resultDigest === 'string' ? view.resultDigest : (typeof result.resultDigest === 'string' ? result.resultDigest : undefined);
+        }
+        if (!attemptId || !resultRevision || !resultDigest) throw new Error('无法从当前轮次补齐 attemptId/resultRevision/resultDigest，请显式传入');
+        const note = typeof args.note === 'string' ? args.note : '';
+        const view = compactRow(await invokeGateway('execution_review', { originSessionId: sessionId, jobId: args.jobId, attemptId, resultRevision, resultDigest,
+          reviewStatus: recorded, ...(note ? { note: requested === 'rejected' ? `[rejected] ${note}` : note } : {}), decidedBy: coach }));
+        const acceptance = compactRow(view.businessAcceptance), history = Array.isArray(view.acceptanceHistory) ? view.acceptanceHistory : [];
+        const last = history.at(-1) as Record<string, unknown> | undefined;
+        const recordedAt = (typeof acceptance.recordedAt === 'string' ? acceptance.recordedAt : undefined)
+          ?? (typeof last?.recordedAt === 'string' ? String(last.recordedAt) : new Date().toISOString());
+        return { jobId: args.jobId, attemptId, reviewStatus: requested, ...(recorded !== requested ? { recordedReviewStatus: recorded } : {}), recordedAt };
+      }
+      case 'approval_list': {
+        const response = typeof args.jobId === 'string'
+          ? compactRow(await invokeGateway('execution_process_requests', { originSessionId: sessionId, jobId: args.jobId }))
+          : compactRow(await invokeGateway('execution_pending_approvals', { originSessionId: sessionId }));
+        const candidate = typeof args.jobId === 'string' ? response.requests : response.processRequests;
+        const rows = Array.isArray(candidate) ? candidate as Array<Record<string, unknown>> : [];
+        const items = rows.map(row => { const request = compactRow(row); const questions = Array.isArray(request.questions) ? request.questions : [];
+          const first = compactRow(questions[0]); const options = Array.isArray(first.options) ? first.options : undefined;
+          return { requestId: request.requestId, sourceJobId: request.sourceJobId ?? request.jobId, jobId: request.jobId, kind: request.kind, status: request.status,
+            escalation: request.escalation === true, toolTitle: request.toolTitle ?? '', ...(request.toolDetail ? { toolDetail: request.toolDetail } : {}),
+            ...(first.question ? { question: first.question } : {}), ...(options ? { options } : {}), createdAt: request.createdAt, deadlineAt: request.deadlineAt,
+            canAnswer: typeof request.canAnswer === 'boolean' ? request.canAnswer : request.status === 'pending' };
+        });
+        return { total: items.length, items };
+      }
+      case 'approval_answer': {
+        const clientRequestId = `coordinator:${randomUUID()}`;
+        const result = compactRow(await invokeGateway('execution_process_answer', { originSessionId: sessionId, jobId: args.jobId, requestId: args.requestId,
+          clientRequestId, outcome: args.outcome, decidedBy: coach, ...(args.note !== undefined ? { note: args.note } : {}), ...(args.stopTask === true ? { stopTask: true } : {}) }));
+        const answer = compactRow(result.answer);
+        return { requestId: result.requestId ?? args.requestId, status: result.status, outcome: answer.outcome ?? args.outcome,
+          ...(answer.clientRequestId !== undefined && answer.clientRequestId !== clientRequestId ? { alreadyDecided: true } : {}) };
+      }
+      case 'target_list': {
+        const includeDisabled = args.includeDisabled === true;
+        const targets = (await listCoordinatorTargets()).filter(target => includeDisabled || target.enabled !== false).map(target => {
+          const binding = compactRow(target.binding);
+          return { targetId: target.targetId, targetKind: target.kind ?? 'agent_host', name: target.name ?? target.targetId,
+            enabled: target.enabled !== false, ...(target.roleId ?? binding.roleId ? { roleId: target.roleId ?? binding.roleId } : {}),
+            ...(binding.cwd ? { cwd: binding.cwd } : {}), ...(binding.agentPreset ? { agentPreset: binding.agentPreset } : {}) };
+        });
+        const cwd = typeof args.cwd === 'string' ? args.cwd : coordinatorCwd();
+        const scanned = await scanCoordinatorAtomicTasks(cwd);
+        return { targets, atomicTasks: scanned.atomicTasks, ...(scanned.invalidTasks.length ? { invalidTasks: scanned.invalidTasks } : {}) };
+      }
+      case 'exemplar_capture': {
+        const source = { ...(args.source as Record<string, unknown>) };
+        if (source.kind === 'dsh_session') { if (source.sessionId === undefined) source.sessionId = sessionId; if (source.host === undefined) source.host = coordinatorHost(); }
+        return compactRow(await invokeGateway('exemplar_capture', { originSessionId: sessionId, source, annotation: args.annotation,
+          ...(args.artifactPaths !== undefined ? { artifactPaths: args.artifactPaths } : {}), ...(args.businessLine !== undefined ? { businessLine: args.businessLine } : {}),
+          ...(args.targetRoleId !== undefined ? { targetRoleId: args.targetRoleId } : {}), ...(args.exemplarId !== undefined ? { exemplarId: args.exemplarId } : {}),
+          ...(args.requireTrajectory !== undefined ? { requireTrajectory: args.requireTrajectory } : {}), ...(args.trajectoryView !== undefined ? { trajectoryView: args.trajectoryView } : {}) }));
+      }
+      case 'telemetry_read': {
+        if (!workbenchToken) throw new Error('telemetry_read 需要工作台 token：请设置 A2A_WORKBENCH_TOKEN');
+        const view = String(args.view), targetSession = typeof args.sessionId === 'string' ? args.sessionId : sessionId;
+        const format = args.format === 'markdown' ? 'markdown' : 'json';
+        const url = (path: string, query: Record<string, string | number | undefined> = {}) => {
+          const u = new URL(path, gatewayOrigin);
+          for (const [key, value] of Object.entries(query)) if (value !== undefined) u.searchParams.set(key, String(value));
+          return u.href;
+        };
+        let href: string;
+        if (view === 'trace') href = typeof args.traceId === 'string' ? url(`/workbench/telemetry/traces/${encodeURIComponent(args.traceId)}`)
+          : url('/workbench/telemetry/traces', { ...(typeof args.limit === 'number' ? { limit: args.limit } : {}) });
+        else if (view === 'timeline') { if (format === 'markdown') throw new Error('timeline 视图只返回 JSON，不支持 markdown');
+          href = url(`/workbench/telemetry/sessions/${encodeURIComponent(targetSession)}/timeline`); }
+        else if (view === 'handoff') href = url(`/workbench/telemetry/sessions/${encodeURIComponent(targetSession)}/handoff`, {
+          ...(typeof args.recentTurns === 'number' ? { recentTurns: args.recentTurns } : {}), ...(typeof args.recentJobs === 'number' ? { recentJobs: args.recentJobs } : {}),
+          ...(format === 'markdown' ? { format: 'markdown' } : {}) });
+        else href = url(`/workbench/telemetry/sessions/${encodeURIComponent(targetSession)}/distill-evidence`, {
+          ...(typeof args.includeTrajectory === 'boolean' ? { includeTrajectory: args.includeTrajectory ? '1' : '0' } : {}),
+          ...(args.trajectoryView !== undefined ? { trajectoryView: String(args.trajectoryView) } : {}), ...(format === 'markdown' ? { format: 'markdown' } : {}) });
+        const response = await fetchFn(href, { method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${workbenchToken}` }, signal: AbortSignal.timeout(timeoutMs) });
+        const text = await response.text();
+        if (!response.ok) throw new Error(text || `工作台返回 ${response.status}`);
+        return format === 'markdown' ? text : (text ? JSON.parse(text) : {});
+      }
+      default: throw new Error(`Unknown coordinator tool: ${name}`);
+    }
+  }
+  async function callLayerA(name: string, rawArgs: unknown): Promise<McpToolCallResult> {
+    if (name === 'session_identity') {
+      const response = { sessionId: defaultHostSessionId ?? defaultOriginSessionId ?? '', defaultHost: coordinatorHost(), origin: gatewayOrigin };
+      return { content: [{ type: 'text', text: JSON.stringify(response, null, 2) }], structuredContent: response };
+    }
+    if (name === 'session_bind') {
+      // The coordinator contract exposes only `host`; originSessionId/sessionId are always the
+      // authenticated identity and a caller must not be able to assert them here.
+      const record = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
+      if (typeof record !== 'object' || Array.isArray(record)) throw new Error('arguments must be an object');
+      const fields = record as Record<string, unknown>;
+      const extra = Object.keys(fields).filter(key => key !== 'host');
+      if (extra.length) throw new Error(`unexpected argument: ${extra.join(', ')}`);
+      if (fields.host !== undefined && typeof fields.host !== 'string') throw new Error('host must be a string');
+      const parsed = { host: typeof fields.host === 'string' && fields.host.trim() ? fields.host.trim() : undefined };
+      const sessionId = resolveCoordinatorSession();
+      const response = await invokeGateway('session_bind', { originSessionId: sessionId, host: parsed.host ?? coordinatorHost(), sessionId });
+      return { content: [{ type: 'text', text: JSON.stringify(response, null, 2) }], ...(response && typeof response === 'object' ? { structuredContent: response as Record<string, unknown> } : {}) };
+    }
+    if (name === 'conversation_send') return invokeTool('a2a_session_message_send', rawArgs);
+    if (name === 'conversation_reply') return invokeTool('a2a_session_message_reply', rawArgs);
+    if (name === 'conversation_inbox') return invokeTool('a2a_session_message_inbox', rawArgs);
+    return invokeTool('a2a_role_rules_get', rawArgs);
+  }
+  async function callCoordinatorProfile(name: string, rawArgs: unknown): Promise<McpToolCallResult> {
+    try {
+      if (COORDINATOR_LAYER_A_TOOLS.some(tool => tool.name === name)) return await callLayerA(name, rawArgs);
+      const validated = validateCoordinatorProfileArguments(name, rawArgs);
+      if ('error' in validated) return { content: [{ type: 'text', text: validated.error }], isError: true };
+      const data = await runCoordinatorData(name, validated.value, resolveCoordinatorSession());
+      const isObject = Boolean(data && typeof data === 'object' && !Array.isArray(data));
+      return { content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }],
+        ...(isObject && typeof data !== 'string' ? { structuredContent: data as Record<string, unknown> } : {}) };
+    } catch (error) { return { content: [{ type: 'text', text: formatError(error) }], isError: true }; }
+  }
+
   async function invokeTool(name: string, rawArgs: unknown): Promise<McpToolCallResult> {
+    if (profile === 'coordinator' && isCoordinatorProfileTool(name)) return callCoordinatorProfile(name, rawArgs);
     try {
       const args = rawArgs === undefined ? {} : rawArgs;
       let data: unknown;
@@ -967,10 +1410,12 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
       };
     }
     if (method === 'ping') return { jsonrpc: '2.0', id: reqId, result: {} };
-    if (method === 'tools/list') return { jsonrpc: '2.0', id: reqId, result: { tools: A2A_APPROVAL_MCP_TOOLS } };
+    if (method === 'tools/list') return { jsonrpc: '2.0', id: reqId,
+      result: { tools: profile === 'coordinator' ? COORDINATOR_PROFILE_TOOLS : A2A_APPROVAL_MCP_TOOLS } };
     if (method === 'tools/call') {
       const toolName = typeof params?.name === 'string' ? params.name : '';
-      if (!A2A_APPROVAL_MCP_TOOLS.some(tool => tool.name === toolName)) {
+      const catalogue = profile === 'coordinator' ? COORDINATOR_PROFILE_TOOLS : A2A_APPROVAL_MCP_TOOLS;
+      if (!catalogue.some(tool => tool.name === toolName)) {
         return { jsonrpc: '2.0', id: reqId, error: { code: -32602, message: `Unknown tool: ${toolName}` } };
       }
       const result = await invokeTool(toolName, params?.arguments);
@@ -979,7 +1424,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     return { jsonrpc: '2.0', id: reqId, error: { code: -32601, message: `Method not found: ${String(method ?? '')}` } };
   }
 
-  return { tools: A2A_APPROVAL_MCP_TOOLS, invokeTool, handleJsonRpc };
+  return { tools: profile === 'coordinator' ? COORDINATOR_PROFILE_TOOLS : A2A_APPROVAL_MCP_TOOLS, invokeTool, handleJsonRpc };
 }
 
 /** Runs the A2A dispatch/approval/ticket MCP server on stdio (newline-delimited JSON-RPC 2.0). Never writes logs to stdout. */
