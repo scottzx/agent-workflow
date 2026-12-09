@@ -644,3 +644,86 @@ test('S8: an over-long /invoke method is truncated in the audit', async t => {
   assert.ok(audit, 'the rejected invoke was audited');
   assert.ok(audit!.method.length <= 128, `method length ${audit!.method.length} must be <= 128`);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Workbench task detail projection (`GET /workbench/tasks/:jobId`): top-level Stage 1 outcome.
+// ---------------------------------------------------------------------------------------------
+test('workbench task detail projects atomicTaskReceipt, atomicTaskGate and suggestedNextSteps with the same gate rules as execution_get', async t => {
+  const f = await fixture(t);
+  const passDir = await writeAtomicTask(f.project, 'wb-pass');
+  await writeFile(join(passDir, 'gate.mjs'), GATE_SCRIPT);
+  const failDir = await writeAtomicTask(f.project, 'wb-fail');
+  await writeFile(join(failDir, 'gate.mjs'), 'process.exit(2);\n');
+
+  const wbToken = 'wb-atomic-test-token';
+  const served = await serveA2AGateway({
+    ...f.config,
+    workbench: { token: wbToken, allowedOrigins: [ORIGIN] },
+  }, { report: false });
+  t.after(async () => { await served.close(); });
+  const headers = { Authorization: `Bearer ${wbToken}` };
+  const getDetail = async (jobId: string) => {
+    const res = await fetch(`http://127.0.0.1:${served.port}/workbench/tasks/${encodeURIComponent(jobId)}`, { headers });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+
+  // 1) Passing Stage 1 atomic task: detail matches execution_get verbatim.
+  const passSubmit = await served.gateway.invoke('execution_submit', submitParams(f.project, { atomicTaskId: 'wb-pass' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'wb-pass run to start');
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: '完成。' });
+  const passGet = await until(
+    () => served.gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: passSubmit.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'wb-pass to complete',
+  );
+  const passDetail = await getDetail(passSubmit.jobId);
+  assert.equal(passDetail.status, 200);
+  assert.deepEqual(passDetail.body.atomicTaskReceipt, passGet.atomicTaskReceipt);
+  assert.equal(passDetail.body.atomicTaskReceipt?.ok, true);
+  assert.deepEqual(passDetail.body.atomicTaskGate, { required: true, passed: true });
+  assert.deepEqual(passDetail.body.suggestedNextSteps, passGet.suggestedNextSteps);
+  assert.equal(passDetail.body.suggestedNextSteps.length, 1);
+  assert.equal(passDetail.body.suggestedNextSteps[0].taskId, 'deck-visual-audit');
+
+  // 2) Failing Stage 1 atomic task: receipt & gate show failure; suggestedNextSteps MUST stay empty.
+  const failSubmit = await served.gateway.invoke('execution_submit', submitParams(f.project, { atomicTaskId: 'wb-fail' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 2, 'wb-fail run to start');
+  f.backend.runs[1]!.finish({ outcome: 'completed', text: '```json\n{"atomicTaskId":"wb-fail","ok":true,"checks":[]}\n```' });
+  const failGet = await until(
+    () => served.gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: failSubmit.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'wb-fail to complete',
+  );
+  const failDetail = await getDetail(failSubmit.jobId);
+  assert.equal(failDetail.status, 200);
+  assert.deepEqual(failDetail.body.atomicTaskReceipt, failGet.atomicTaskReceipt);
+  assert.equal(failDetail.body.atomicTaskReceipt?.ok, false);
+  assert.equal(failDetail.body.atomicTaskGate?.required, true);
+  assert.equal(failDetail.body.atomicTaskGate?.passed, false);
+  assert.deepEqual(failDetail.body.suggestedNextSteps, []);
+
+  // 3) Regular non-atomic task: zero extra keys on detail.
+  const plainSubmit = await served.gateway.invoke('execution_submit', submitParams(f.project)) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 3, 'plain run to start');
+  f.backend.runs[2]!.finish({ outcome: 'completed', text: '普通完成。' });
+  await until(
+    () => served.gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: plainSubmit.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'plain to complete',
+  );
+  const plainDetail = await getDetail(plainSubmit.jobId);
+  assert.equal(plainDetail.status, 200);
+  assert.equal('atomicTaskReceipt' in plainDetail.body, false);
+  assert.equal('atomicTaskGate' in plainDetail.body, false);
+  assert.equal('suggestedNextSteps' in plainDetail.body, false);
+
+  // 4) Hidden origin still returns 404 (allowedOrigins fence stays intact).
+  const hiddenSubmit = await served.gateway.invoke('execution_submit', {
+    ...submitParams(f.project, { atomicTaskId: 'wb-pass' }), originSessionId: 'hidden-origin',
+  }) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 4, 'hidden run to start');
+  f.backend.runs[3]!.finish({ outcome: 'completed', text: '完成。' });
+  await until(
+    () => served.gateway.invoke('execution_get', { originSessionId: 'hidden-origin', jobId: hiddenSubmit.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'hidden run to complete',
+  );
+  const hiddenDetail = await getDetail(hiddenSubmit.jobId);
+  assert.equal(hiddenDetail.status, 404);
+});

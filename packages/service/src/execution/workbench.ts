@@ -12,6 +12,7 @@ import { describeTaskDevelopment, projectWorkbenchAgents, type AgentDraft, type 
 import type { Handoff, HandoffConvention, LegalNext } from './handoff.js';
 import { factSatisfied, type FactOperator } from './externals.js';
 import type { BlockedReason, CompanionSessionRole, GateStage, JobCompanionSessions, StepRecord, StepStatus } from './step-orchestration.js';
+import type { AtomicTaskGate, AtomicTaskOutcome, AtomicTaskReceipt, PublishedNextStep } from './atomic-task.js';
 
 export interface WorkbenchServiceInfo {
   kind: 'a2a' | 'gateway_workflow' | 'activepieces' | 'unknown';
@@ -76,9 +77,17 @@ export interface AcpTaskDetail extends AcpTaskSummary {
   workflowRun?: { nodes: unknown[] };
   /** Full multi-step orchestration state (steps, gate receipts, frozen artifacts, 3 companion sessions). Absent on single-step legacy jobs. */
   stepOrchestration?: { currentStepId?: string; steps: StepRecord[]; sessions?: JobCompanionSessions };
+  /** Stage 1 atomic task receipt (only present on jobs dispatched with `input.atomicTaskId`). */
+  atomicTaskReceipt?: AtomicTaskReceipt;
+  /** Authoritative Stage 1 gate verdict (only present on jobs dispatched with `input.atomicTaskId`). */
+  atomicTaskGate?: AtomicTaskGate;
+  /** Progressive-disclosure next steps, populated only when the atomic task completed with gate passed. */
+  suggestedNextSteps?: PublishedNextStep[];
 }
 export interface WorkbenchSource { ledger: LedgerState; runs: readonly PptDeliveryRun[]; reviews: readonly HumanReviewRequest[];
-  reportRuns?: readonly ReportReviewRun[]; processRequests?: readonly ProcessRequest[]; actorId: string; allowedOrigins?: readonly string[]; now?: number }
+  reportRuns?: readonly ReportReviewRun[]; processRequests?: readonly ProcessRequest[]; actorId: string; allowedOrigins?: readonly string[]; now?: number;
+  /** On-demand Stage 1 atomic task outcome lookup, invoked only when projecting a single task detail (`GET /workbench/tasks/:jobId`). */
+  atomicTaskOutcome?: (attemptId: string, executionStatus: string) => AtomicTaskOutcome | undefined; }
 export type { AgentDraft, AgentRelease, WorkbenchAgentRow };
 export interface WorkbenchSnapshot { sourceId: string; tasks: AcpTaskSummary[]; details: Record<string, AcpTaskDetail> }
 export interface WorkbenchListQuery { filter?: 'all' | 'pending' | 'working' | 'failed'; limit?: number; offset?: number }
@@ -540,9 +549,13 @@ function buildTaskDetail(job: LedgerJob, ctx: DetailContext): AcpTaskDetail {
   const description = typeof asked?.prompt === 'string' && asked.prompt.trim() ? asked.prompt.slice(0, 20_000) : undefined;
   const ticket = ledger.tickets?.[job.jobId];
   const workflowRun = workflowRunOf(ticket);
+  const currentAttempt = ledger.attempts[job.currentAttemptId];
+  const atomicOutcome = source.atomicTaskOutcome?.(job.currentAttemptId, currentAttempt?.executionStatus ?? job.executionStatus);
   return { ...summaries.get(job.jobId)!, ...(description ? { description } : {}), attempts, children, ancestors, ...(next.length ? { legalNext: next } : {}),
-    progress: progress(job, run, index.reviewsByJob.get(job.jobId) ?? [], ledger.attempts[job.currentAttemptId], now),
+    progress: progress(job, run, index.reviewsByJob.get(job.jobId) ?? [], currentAttempt, now),
     ...(ticket ? { ticket: structuredClone(ticket) } : {}), ...(workflowRun ? { workflowRun } : {}),
+    ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: structuredClone(atomicOutcome.atomicTaskReceipt) } : {}),
+    ...(atomicOutcome ? { atomicTaskGate: structuredClone(atomicOutcome.gate), suggestedNextSteps: structuredClone(atomicOutcome.suggestedNextSteps) } : {}),
     processRequests: (source.processRequests ?? []).filter(request => request.jobId === job.jobId || children.some(child => child.jobId === request.jobId)).map(request => {
       const projected = projectProcessRequest(request, now);
       const owner = ledger.jobs[request.jobId];
