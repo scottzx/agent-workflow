@@ -89,7 +89,8 @@ import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
-import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, type WorkbenchListQuery } from '../execution/workbench.js';
+import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, type AcpTaskSummary, type WorkbenchListQuery } from '../execution/workbench.js';
+import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
@@ -848,6 +849,27 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
 /** Terminal ledger execution statuses (the wire `TASK_STATE_*` set above is for wrapper tasks). */
 const ledgerTerminalStatuses = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
+/**
+ * The compact fact set a `task_updated` frame describes. Two writes with the same signature are
+ * indistinguishable to a reader, so a heartbeat/timestamp-only mutation publishes nothing.
+ */
+function taskUpdateSignature(job: LedgerJob, attempt: LedgerAttempt | undefined,
+  acceptances: readonly BusinessAcceptance[] | undefined, receipt: AtomicTaskReceipt | undefined): string {
+  const acceptance = acceptances?.at(-1);
+  const steps = job.steps?.map(step => `${step.stepId}:${step.status}:${step.resultRevision ?? ''}`).join(',') ?? '';
+  return [job.executionStatus, job.currentAttemptId, job.title ?? '', job.resultRevision ?? '',
+    attempt?.executionStatus ?? '', attempt?.submissionStatus ?? '', attempt?.phase ?? '',
+    attempt?.result?.observedAt ?? '', attempt?.result?.resultDigest ?? '', String(attempt?.result?.resultSummary?.length ?? 0),
+    acceptance?.reviewStatus ?? '', acceptance?.recordedAt ?? '',
+    receipt ? `${receipt.atomicTaskId}:${receipt.ok}` : '', steps].join('\u0000');
+}
+/** One line, bounded: a result preview is a hint that the result changed, never the result text. */
+function workbenchPreview(value: string): string {
+  const single = value.replace(/\s+/g, ' ').trim();
+  return single.length <= WORKBENCH_EVENT_PREVIEW_MAX_CHARS
+    ? single
+    : `${single.slice(0, WORKBENCH_EVENT_PREVIEW_MAX_CHARS - 1)}…`;
+}
 /** P0.5: how far a process request bubbles up, and how deep a parent may aggregate. Also the cycle guard. */
 const PROCESS_REQUEST_MAX_DELEGATION_HOPS = 16;
 const actionable = new Set([...terminal, 'TASK_STATE_INPUT_REQUIRED', 'TASK_STATE_AUTH_REQUIRED']);
@@ -1008,6 +1030,12 @@ export class RemoteAgentGateway {
   /** Last throttled warn per phase, so one permanently broken phase cannot flood the log. */
   private readonly reconcileErrorLoggedAt = new Map<string, number>();
   private workbenchQueue: Promise<void> = Promise.resolve();
+  /**
+   * Step-1 read-only SSE event centre (`GET /workbench/events`). It is owned by the gateway process,
+   * so every ledger mutation and every process-request write can publish a compact frame without an
+   * extra poll. `serveA2AGateway` closes it as part of its own shutdown.
+   */
+  readonly workbenchEvents: WorkbenchEventHub;
   /** Immutable, digest-anchored workflow version history; the formal pointer is a person's decision only. */
   private readonly workflowVersions: WorkflowVersionStore;
   private readonly timer: NodeJS.Timeout;
@@ -1040,9 +1068,12 @@ export class RemoteAgentGateway {
    */
   private telemetryLedgerEpoch = 0;
   constructor(input: A2AGatewayConfig, options: { now?: () => number;
+    /** SSE hub tuning for `GET /workbench/events`; production uses the documented defaults. */
+    workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
     onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
+    this.workbenchEvents = new WorkbenchEventHub({ ...(options.workbenchEvents ?? {}), now: this.now });
     if (options.onInvokeRejected) this.onInvokeRejected = options.onInvokeRejected;
     if (!path.isAbsolute(this.config.stateDirectory)) throw new Error('stateDirectory must be absolute');
     mkdirSync(this.config.stateDirectory, { recursive: true, mode: 0o700 });
@@ -1106,6 +1137,10 @@ export class RemoteAgentGateway {
       this.sessions.setOnEntriesAccepted(entries => this.recordNoticeDeliveries(entries));
       const ledgerBackend = this.storage.ledgerBackend;
       this.ledger = new JobLedger(this.storage.kind === 'sqlite' ? this.initialLedgerState : this.state.ledger, next => {
+        // Step-1: one `task_updated` frame per job whose user-visible facts changed in this write. The
+        // previous mirror is still `this.state.ledger` here (JSON mode reassigns it just below, SQLite
+        // mode never does), so the comparison always sees the true preimage.
+        this.publishTaskUpdates(next);
         // JSON mode: route ledger mutations through the same coalesced writer as the rest of gateway.json.
         // SQLite mode: the backend already persisted the delta; only the in-memory mirror needs updating.
         this.state.version = 2;
@@ -2290,6 +2325,9 @@ export class RemoteAgentGateway {
       ...(latestPending ? { pendingApprovalId: latestPending.requestId,
         pendingProcessRequest: { ...structuredClone(latestPending), canAnswer: canAnswerLatest, sourceJobId: latestPending.jobId } } : {}),
       ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
+      // The authoritative gate verdict travels with the view so a coordinator can see "required but not
+      // passed" without re-deriving it from a worker-authored receipt.
+      ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
       ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
       ...(options?.delegationMirror ? { delegationMirror: this.delegationMirrorOf(view, attempt, raw?.taskId, latestPending?.requestId) } : {}),
       ...(raw ? { remote: raw.remote, taskId: raw.taskId, contextId: raw.contextId,
@@ -6156,8 +6194,140 @@ export class RemoteAgentGateway {
     this.save();
     // A process request (open/answer/expire) is a strong-persistence approval fact: land it before returning.
     this.flush();
+    // Step-1: the SSE stream learns about the card (and its resolution) without polling. Published
+    // AFTER the durable write so a frame can never describe a request that did not land.
+    this.publishProcessRequestEvent(request, index < 0);
   }
-  workbenchList(query: WorkbenchListQuery = {}) { return listWorkbenchTasksFromSource(this.workbenchSource(), query); }
+  /**
+   * Emit `process_request` when a request is opened and `process_request_resolved` when it is
+   * answered, cancelled or expired. The ancestor origin sessions travel with the frame so a top-level
+   * coach filters a multi-hop child's card correctly.
+   */
+  private publishProcessRequestEvent(request: ProcessRequest, opened: boolean): void {
+    try {
+      const job = this.ledger.readonlyState().jobs[request.jobId];
+      if (!job) return;
+      const ancestorOriginSessionIds = [...new Set(this.ancestorJobsOf(request.jobId).map(item => item.originSessionId))];
+      const shared = { originSessionId: job.originSessionId, ancestorOriginSessionIds,
+        jobId: request.jobId, sourceJobId: request.jobId };
+      if (opened && request.status === 'pending') {
+        const first = request.questions?.[0];
+        this.workbenchEvents.publish({
+          name: 'process_request', jobId: request.jobId, originSessionId: job.originSessionId,
+          ancestorOriginSessionIds, sourceJobId: request.jobId,
+          data: { ...shared, attemptId: request.attemptId, requestId: request.requestId, kind: request.kind,
+            escalation: request.escalation === true, toolTitle: request.toolTitle ?? '',
+            ...(request.toolDetail ? { toolDetail: request.toolDetail } : {}),
+            ...(first ? { question: first.question, ...(first.options?.length ? { options: first.options } : {}) } : {}),
+            deadlineAt: request.deadlineAt },
+        });
+        return;
+      }
+      if (request.status === 'pending') return;
+      const decidedByKind = request.answer?.decidedBy?.kind;
+      this.workbenchEvents.publish({
+        name: 'process_request_resolved', jobId: request.jobId, originSessionId: job.originSessionId,
+        ancestorOriginSessionIds, sourceJobId: request.jobId,
+        data: { ...shared, requestId: request.requestId, kind: request.kind, status: request.status,
+          outcome: request.answer?.outcome ?? request.status, ...(decidedByKind ? { decidedByKind } : {}) },
+      });
+    } catch { /* a frame is best-effort and must never change a durable decision */ }
+  }
+  /**
+   * Emit `task_updated` for every job whose user-visible facts changed in one ledger write. Runs inside
+   * the ledger's persist hook, where the PREVIOUS mirror is still available for comparison.
+   */
+  private publishTaskUpdates(next: LedgerState): void {
+    if (this.closed) return;
+    // No client has ever opened the stream: the per-job scan would be pure overhead. Once SSE has been
+    // used at least once we keep buffering so a later reconnect can replay what it missed.
+    if (!this.workbenchEvents.active) return;
+    const previousJobs = this.state.ledger?.jobs ?? {};
+    const previousAttempts = this.state.ledger?.attempts ?? {};
+    const previousAcceptances = this.state.ledger?.acceptances ?? {};
+    for (const job of Object.values(next.jobs)) {
+      const before = previousJobs[job.jobId];
+      const attempt = next.attempts[job.currentAttemptId];
+      const receipt = this.gatewayJobFor(job.currentAttemptId)?.gatewayAtomicTaskReceipt;
+      if (before) {
+        const beforeAttempt = previousAttempts[before.currentAttemptId];
+        const beforeReceipt = this.gatewayJobFor(before.currentAttemptId)?.gatewayAtomicTaskReceipt;
+        if (taskUpdateSignature(before, beforeAttempt, previousAcceptances[job.jobId], beforeReceipt)
+          === taskUpdateSignature(job, attempt, next.acceptances[job.jobId], receipt)) continue;
+      }
+      try { this.publishTaskUpdate(job, attempt, receipt); } catch { /* never fail a ledger write for a frame */ }
+    }
+  }
+  /** One compact, secret-free `task_updated` frame: no prompt, no token, only a short result preview. */
+  private publishTaskUpdate(job: LedgerJob, attempt: LedgerAttempt | undefined, receipt: AtomicTaskReceipt | undefined): void {
+    let frozen: AtomicTaskFreeze | undefined;
+    try { frozen = this.atomicTaskFreezeOf(job.currentAttemptId); } catch { frozen = undefined; }
+    const outcome = frozen ? resolveAtomicTaskOutcome(frozen, job.executionStatus, receipt) : undefined;
+    let pendingProcessRequestCount = 0;
+    try { pendingProcessRequestCount = this.subtreePendingProcessRequests(job.jobId).length; } catch { pendingProcessRequestCount = 0; }
+    const summary = attempt?.result?.resultSummary;
+    this.workbenchEvents.publish({
+      name: 'task_updated', jobId: job.jobId, originSessionId: job.originSessionId,
+      data: {
+        originSessionId: job.originSessionId,
+        jobId: job.jobId,
+        attemptId: job.currentAttemptId,
+        title: job.title ?? '',
+        executionStatus: job.executionStatus,
+        targetId: job.targetId,
+        traceId: job.traceId ?? job.jobId,
+        pendingProcessRequestCount,
+        ...(frozen ? { atomicTaskId: frozen.spec.id } : {}),
+        ...(outcome ? { atomicTaskGate: outcome.gate, suggestedNextStepCount: outcome.suggestedNextSteps.length } : {}),
+        ...(summary ? { resultSummaryPreview: workbenchPreview(summary) } : {}),
+      },
+    });
+  }
+  /** The gateway's own wrapper job for one attempt (it holds the gateway-measured atomic gate receipt). */
+  private gatewayJobFor(attemptId: string) { return this.state.jobs.find(item => item.attemptId === attemptId); }
+  workbenchList(query: WorkbenchListQuery & { originSessionId?: string } = {}) {
+    const { originSessionId, ...rest } = query;
+    if (!originSessionId) return listWorkbenchTasksFromSource(this.workbenchSource(), rest);
+    // PR-Step1: an origin-scoped list still counts exactly. Each filter is paged through the same
+    // projection, then narrowed to the requested origin, so `total`/`counts` describe the SCOPED set.
+    const filter = rest.filter ?? 'all';
+    const offset = Math.max(0, Math.trunc(rest.offset ?? 0));
+    const limit = Math.min(200, Math.max(1, Math.trunc(rest.limit ?? 50)));
+    const counts = { all: 0, pending: 0, working: 0, failed: 0 };
+    let matches: AcpTaskSummary[] = [];
+    for (const kind of ['all', 'pending', 'working', 'failed'] as const) {
+      const scoped = this.scopedWorkbenchTasks(originSessionId, kind);
+      counts[kind] = scoped.length;
+      if (kind === filter) matches = scoped;
+    }
+    return { items: matches.slice(offset, offset + limit), total: matches.length, counts, offset, limit };
+  }
+  /** Every visible task owned by exactly this origin session, across all pages of one filter. */
+  private scopedWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed'): AcpTaskSummary[] {
+    const source = this.workbenchSource(), matches: AcpTaskSummary[] = [];
+    let offset = 0;
+    for (;;) {
+      const page = listWorkbenchTasksFromSource(source, { filter, limit: 200, offset });
+      for (const item of page.items) if (item.originSessionId === originSessionId) matches.push(item);
+      offset += page.items.length;
+      if (page.items.length === 0 || offset >= page.total) break;
+    }
+    return matches;
+  }
+  /**
+   * The job ids a coach's own origin may act on: jobs it owns, plus every job whose delegation ancestor
+   * chain contains it. This is the same structural chain the process-request bubble-up walks.
+   */
+  private workbenchOriginJobIds(originSessionId: string): Set<string> {
+    let state: LedgerState;
+    try { state = this.ledger.readonlyState(); } catch { return new Set(); }
+    const ids = new Set<string>();
+    for (const job of Object.values(state.jobs)) {
+      if (job.originSessionId === originSessionId) { ids.add(job.jobId); continue; }
+      if (this.ancestorJobsOf(job.jobId).some(ancestor => ancestor.originSessionId === originSessionId)) ids.add(job.jobId);
+    }
+    return ids;
+  }
   /** Cross-task summary of pending process requests, open ticket proposals and active tickets. */
   pendingApprovals(input: { originSessionId?: string; jobId?: string; includeResolved?: boolean; limit?: number } = {}) {
     const now = Date.now();
@@ -6429,7 +6599,30 @@ export class RemoteAgentGateway {
     return this.workbench(async () => ({ release: this.agents.publish(agentId, input), ...this.workbenchAgents() }));
   }
   /** The four gates a person still has to clear. `summary` drops the rows and keeps the counts. */
-  workbenchApprovals() { return projectApprovals(this.workbenchSource()); }
+  workbenchApprovals(originSessionId?: string) {
+    if (!originSessionId) return projectApprovals(this.workbenchSource());
+    return projectApprovals(this.workbenchSource(), { jobIds: this.workbenchOriginJobIds(originSessionId) });
+  }
+  /**
+   * The counts a fresh `GET /workbench/events` client starts from. Scoped by origin when the stream
+   * asked for one, and computed from the same in-memory projections every other read uses.
+   */
+  workbenchEventSnapshot(originSessionId?: string) {
+    const now = this.now();
+    let jobs: LedgerJob[] = [];
+    try {
+      const all = Object.values(this.ledger.readonlyState().jobs);
+      const scope = originSessionId ? this.workbenchOriginJobIds(originSessionId) : undefined;
+      jobs = scope ? all.filter(job => scope.has(job.jobId)) : all;
+    } catch { jobs = []; }
+    const activeTaskCount = jobs.filter(job => !ledgerTerminalStatuses.has(job.executionStatus)).length;
+    const jobIds = new Set(jobs.map(job => job.jobId));
+    const pendingApprovalCount = (this.state.processRequests ?? []).filter(request => {
+      if (!jobIds.has(request.jobId)) return false;
+      try { return projectProcessRequest(request, now).status === 'pending'; } catch { return false; }
+    }).length;
+    return { cursor: this.workbenchEvents.cursor, serverTime: new Date(now).toISOString(), activeTaskCount, pendingApprovalCount };
+  }
   /**
    * Project roots that may hold `.1agents/workflows`. The caller's own working directory wins (a task in
    * an isolated worktree reads that worktree's workflow), then the configured project root, and the
@@ -8324,6 +8517,9 @@ export class RemoteAgentGateway {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true; clearInterval(this.timer);
+    // Step-1: a direct `new RemoteAgentGateway(...).close()` (tests, embedded use) must also end every
+    // SSE stream, or the process keeps a live socket and a heartbeat timer forever.
+    this.workbenchEvents.close();
     // Exit is a durability boundary: persist any pending coalesced write before releasing storage. Best-effort:
     // a state directory already removed (teardown) must not turn close() into a throw.
     try { this.flush(); } catch { /* storage already gone */ }
@@ -8729,8 +8925,11 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
 }
 
 export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number;
+  /** SSE hub tuning for `GET /workbench/events`; tests pin a small budget, production keeps the defaults. */
+  workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
   onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
   const gateway = new RemoteAgentGateway(input, { ...(options.now ? { now: options.now } : {}),
+    ...(options.workbenchEvents ? { workbenchEvents: options.workbenchEvents } : {}),
     ...(options.onInvokeRejected ? { onInvokeRejected: options.onInvokeRejected } : {}) });
   const workbenchUi = gateway.config.workbench ? new WorkbenchUi(gateway.config.workbench.token) : undefined;
   const callbackHealth: { state?: 'pending' | 'listening' } = {};
@@ -8790,8 +8989,46 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         }
         if (req.method === 'GET' && pathname === '/workbench/tasks') {
           const query = z.object({ filter: z.enum(['all', 'pending', 'working', 'failed']).optional(),
+            // Step-1: a read-only origin scope. Present, only the tasks this origin session owns are
+            // listed; pagination and `total` describe the scoped set, never the global one.
+            originSessionId: z.string().min(1).max(512).optional(),
             limit: z.coerce.number().int().min(1).max(200).optional(), offset: z.coerce.number().int().min(0).optional() }).strict().parse(Object.fromEntries(url.searchParams));
           return reply(200, gateway.workbenchList(query));
+        }
+        // ---------------------------------------------------------------------------------------
+        // Step-1 read-only SSE stream. Same authentication as every other `/workbench/*` route (bearer
+        // token, or the logged-in same-origin page) and the same cross-origin guard; it only READS:
+        // no ledger write, no telemetry append, no flush. The response is never ended here — the hub
+        // owns it until the client goes away or `server.close()` closes every stream.
+        // ---------------------------------------------------------------------------------------
+        if (pathname === WORKBENCH_EVENTS_PATH) {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const query = z.object({
+            originSessionId: z.string().min(1).max(512).optional(),
+            jobId: z.string().min(1).max(512).optional(),
+            // A positive-integer cursor string; a malformed one is a 400, never a silent clamp.
+            afterEventId: z.string().regex(/^[1-9][0-9]{0,15}$/).optional(),
+            includeSnapshot: z.enum(['0', '1']).optional(),
+          }).strict().parse(Object.fromEntries(url.searchParams));
+          const headerCursor = req.headers['last-event-id'];
+          const headerValue = typeof headerCursor === 'string' && /^[1-9][0-9]{0,15}$/.test(headerCursor.trim())
+            ? Number(headerCursor.trim()) : undefined;
+          // An explicit query cursor wins over the reconnection header.
+          const afterEventId = query.afterEventId === undefined ? headerValue : Number(query.afterEventId);
+          const opened = gateway.workbenchEvents.open(req, res, {
+            filter: {
+              ...(query.originSessionId ? { originSessionId: query.originSessionId } : {}),
+              ...(query.jobId ? { jobId: query.jobId } : {}),
+            },
+            ...(afterEventId === undefined ? {} : { afterEventId }),
+            includeSnapshot: query.includeSnapshot !== '0',
+            snapshot: () => gateway.workbenchEventSnapshot(query.originSessionId),
+          });
+          if (opened === 'too_many_streams') {
+            return json(res, 503, { error: 'too_many_streams', message: 'Too many concurrent workbench event streams' });
+          }
+          if (opened === 'closed') return json(res, 503, { error: 'gateway_closing', message: 'The gateway is shutting down' });
+          return;
         }
         // ---------------------------------------------------------------------------------------
         // PR-T3 read-only telemetry. Every route below is a GET, authenticated exactly like the rest
@@ -8898,8 +9135,11 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         }
         if (pathname === '/workbench/approvals') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
-          const query = z.object({ summary: z.literal('1').optional() }).strict().parse(Object.fromEntries(url.searchParams));
-          const view = gateway.workbenchApprovals();
+          const query = z.object({ summary: z.literal('1').optional(),
+            // Step-1: only what belongs to this origin — the jobs it owns plus its whole delegation
+            // subtree (a request whose ancestor chain contains the origin counts as its own).
+            originSessionId: z.string().min(1).max(512).optional() }).strict().parse(Object.fromEntries(url.searchParams));
+          const view = gateway.workbenchApprovals(query.originSessionId);
           if (query.summary !== '1') return reply(200, view);
           const { items: _items, ...summary } = view;
           return reply(200, summary);
@@ -9299,6 +9539,9 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         callbackAbort.abort();
         // Stop the Reader before draining HTTP requests that may be awaiting a scan.
         await gateway.projectDiscovery?.close();
+        // Step-1: end every open SSE response and clear the heartbeat BEFORE `server.close()`, which
+        // would otherwise wait forever on a stream nobody closes.
+        gateway.workbenchEvents.close();
         // Stop accepting requests and drain their ledger writes while this instance
         // still owns the storage lease. Automation continuations and its admission
         // queue can outlive the gateway operation they awaited.
@@ -9309,6 +9552,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
     } };
   } catch (error) {
     callbackAbort.abort();
+    gateway.workbenchEvents.close();
     await Promise.all([stop(server), ...[...callbackServers].map(item => stop(item)), ...(automationServer ? [stop(automationServer)] : [])]);
     await gateway.close(); throw error;
   }

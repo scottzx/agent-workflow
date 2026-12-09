@@ -31,6 +31,7 @@ import {
   CONVERSATION_SEND_PARAMETERS,
   CONVERSATION_SEND_PATH,
   CONVERSATION_SEND_TOOL,
+  COORDINATOR_MCP_PATH,
   REVIEW_MCP_HTTP_PATH,
   REVIEW_SUBMIT_PATH,
   ReviewHandBack,
@@ -49,6 +50,8 @@ import {
   type SessionBindArgs,
 } from './review.js';
 import { ROLE_RULES_PATH, type RoleRulesPhaseName } from './role-rules-spec.js';
+import { COORDINATOR_TOOLS, coordinatorDshParameters } from './coordinator-spec.js';
+import { runCoordinatorToolText } from './coordinator-tools.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
 import { HANDOFF_PATH, type HandoffTool } from './handoff-spec.js';
@@ -276,6 +279,16 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         ...(args.phase ? { phase: args.phase } : {}),
         resolveAgent: id => ctx.sessionController.resolveAgent(id as SessionId),
       });
+      // Resolve a session's workspace cwd for dispatch defaults / atomic-task scanning. Best effort:
+      // a session without a cwd simply leaves it for the gateway target binding to fill.
+      const resolveSessionCwd = async (sessionId: string): Promise<string | undefined> => {
+        try {
+          const resolved = await ctx.sessionController.resolveAgent(sessionId as SessionId);
+          if (!resolved || typeof resolved !== 'object' || 'error' in resolved) return undefined;
+          const cwd = (resolved as { agent?: { session?: { header?: { cwd?: unknown } } } }).agent?.session?.header?.cwd;
+          return typeof cwd === 'string' && cwd.trim() ? cwd : undefined;
+        } catch { return undefined; }
+      };
       const tools = ctx.tools as { register?: (tool: unknown) => (() => void) } | undefined;
       const registerTool = (tool: unknown) => {
         if (typeof tools?.register === 'function') track(tools.register(tool));
@@ -304,6 +317,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       let runConversationReply: ((sessionId: string, args: ConversationReplyArgs) => Promise<string>) | undefined;
       let runConversationInbox: ((sessionId: string, args: ConversationInboxArgs) => Promise<string>) | undefined;
       let runSessionBind: ((sessionId: string, args: SessionBindArgs) => Promise<string>) | undefined;
+      let runCoordinator: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       if (workbench) {
         const gateway = createTicketGateway(workbench);
         runConversationSend = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_send', {
@@ -341,6 +355,29 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           host: args.host?.trim() || defaultHost,
           sessionId,
         }));
+        // The 11 Layer B coordinator tools: one executor shared by native, HTTP and stdio surfaces.
+        runCoordinator = async (sessionId: string, tool: string, args: Record<string, unknown>): Promise<string> => {
+          const cwd = await resolveSessionCwd(sessionId);
+          return runCoordinatorToolText(gateway, {
+            sessionId, defaultHost, ...(cwd ? { cwd } : {}),
+            workbench: { url: workbench!.url, ...(workbench!.token ? { token: workbench!.token } : {}) },
+          }, tool, args);
+        };
+        const coordinatorMessageOutput = { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
+          render: (_args: unknown, value: { message: string }) => [{ type: 'text' as const, text: value.message }] } as const;
+        for (const spec of COORDINATOR_TOOLS) {
+          registerTool(defineTool({
+            name: spec.name, description: spec.description,
+            parameters: coordinatorDshParameters(spec),
+            output: coordinatorMessageOutput,
+            execute: (args: Record<string, unknown>, exec: { agent?: { id: string } }) => {
+              if (!exec.agent) throw new Error(`${spec.name} requires an owning agent session`);
+              return runCoordinator!(exec.agent.id, spec.name, args).then(message => ({ message }));
+            },
+          }));
+        }
+        track(webServer.register({ kind: 'exact', path: COORDINATOR_MCP_PATH,
+          handler: reviewServer.coordinatorHandler((sessionId, tool, args) => runCoordinator!(sessionId, tool, args)) }));
         if (a2aEnabled) {
           for (const tool of ticketTools(gateway, defineTool)) registerTool(tool);
           for (const tool of handoffTools(gateway, defineTool)) registerTool(tool);
@@ -415,6 +452,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH,
         handler: reviewServer.mcpHttpHandler({
           origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runConversationReply, runConversationInbox, runSessionBind,
+          // Assigned above only when a workbench gateway is configured; undefined keeps the tools hidden.
+          runCoordinator,
           allowSubmit: a2aEnabled,
           hasA2AExecution: id => a2aEnabled && Boolean(currentA2AExecution(id)),
         }) }));
@@ -422,7 +461,13 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       track(mcpRegistry.registerInternal({
         id: CONVERSATION_MCP_SERVER_NAME,
         order: 0,
-        resolve: ({ sessionId, agent, mcpCapabilities }) => [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost })],
+        resolve: ({ sessionId, agent, mcpCapabilities }) => {
+          // The 11 Layer B tools are exposed to a session only while it is NOT itself running an A2A
+          // execution task; the stdio fallback learns this because the endpoint is only injected then.
+          const coordinator = runCoordinator && !(a2aEnabled && Boolean(currentA2AExecution(sessionId)))
+            ? { url: new URL(COORDINATOR_MCP_PATH, origin).href } : undefined;
+          return [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost, ...(coordinator ? { coordinator } : {}) })];
+        },
       }));
     }
     if (a2aEnabled && input.a2a && review) {

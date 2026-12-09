@@ -142,3 +142,33 @@ dreammate-node mcp refresh mcp-a2a-approval
 - **强制教练身份（`coach`）**：所有通过本 MCP 发起的任务、落盘的审批、提议裁决与业务验收均自动写入 `kind: "coach"`，禁止且无法通过参数伪造 `kind: "person"`。
 - **不触碰页面强人工关口（`PAGE_ONLY_ROUTES`）**：版本化人工审核决定（PPT 脚本/报告批准）、智能体发布上线、人类交接决定仍只能在工作台页面完成。
 - **前提约束**：只有经 A2A 网关上报 `ProcessRequest` 的任务（外部 ACP 适配器或 `@1agents/dsh-a2a` 启用 `mode: "sdk"`）才会进入待审批列表；`headless --approval-policy never` 或宿主内部未上抛的子智能体不会进入网关账本。
+
+## `--profile=coordinator`：外部 ACP 主理直连的精简工具面（Layer A 6 + Layer B 11）
+
+`acp-service mcp --profile=coordinator`（或环境变量 `A2A_MCP_PROFILE=coordinator`）不再暴露上面的 `a2a_*` 全量工具，而是暴露 **精简的 Layer A（6 个）+ Layer B 协调者工具（11 个）**，供 `agy2` / Codex / Claude 等外部独立 ACP 主理开箱直连，语义与 DSH 插件内原生工具完全一致。`--profile` 非法值会被拒绝，默认 `full` 完全向后兼容。
+
+**Layer A（精简会话身份与对话）**：`session_identity`、`session_bind`、`conversation_send`、`conversation_reply`、`conversation_inbox`、`role_rules_get`。
+
+**Layer B（11 个，与 DSH 插件 `packages/dsh-plugin/src/coordinator-spec.ts` 100% 同名同契约）**：
+
+| 工具 | 用途 |
+| --- | --- |
+| `task_dispatch` | 派发新 A2A 子任务；首次派单前幂等 `session_bind`；省略 `targetId` 时仅自动选中唯一启用的 `agent_host`；固定角色/固定 cwd 目标不传 `cwd`/`agentPreset`；`replacesJobId`/`parentJobId` 自动拼 `replacesJobRef`/`parentJobRef`。 |
+| `task_get` | 紧凑查询（默认不回吐大 prompt）：状态、轮次、`traceId`、结果摘要/产物、原子任务回执与 `atomicTaskGate`、待处理请求计数、最新验收。`includeAttempts`/`includePrompt` 显式索要大字段。 |
+| `task_list` | 按 `executionStatus`/`targetId` 分页列出本会话任务，返回 `total/offset/limit` 与紧凑行。 |
+| `task_continue` | 新建执行轮次继续或返工。 |
+| `task_cancel` | 取消并持久关闭，`cascade` 可级联子任务。 |
+| `task_review` | 版本绑定业务验收；缺省 `attemptId`/`resultRevision`/`resultDigest` 自动从当前轮次补齐；`decidedBy` 锁定 `coach/coordinator`。`rejected` 由网关以 `changes_requested` 落账并保留请求值（响应额外带 `recordedReviewStatus`）。 |
+| `approval_list` | 传 `jobId` 返回该任务整棵委派子树请求，省略则汇总本会话待审批/待答项。 |
+| `approval_answer` | 审批/答复过程请求；自动生成 `clientRequestId`，question 与提权 403 `forbidden` 由网关服务端硬守卫。 |
+| `target_list` | 组合执行目标清单 + 只读扫描 `<cwd>/.1agents/tasks/*`（坏包跳过记入 `invalidTasks`，不跟随符号链接）。 |
+| `exemplar_capture` | 收藏样板做双源蒸馏；`source.kind=dsh_session` 省略 `sessionId`/`host` 时默认当前会话/默认宿主。 |
+| `telemetry_read` | 只读 `GET /workbench/telemetry/*`（`trace`/`timeline`/`handoff`/`distill`）；需 `A2A_WORKBENCH_TOKEN`；`format=markdown` 仅 `handoff`/`distill`。 |
+
+**统一安全规则**：全部 11 个工具拒绝调用方自传 `originSessionId`（由已认证会话/默认总会话自动注入）；写操作一律以 `coach` 身份落账，绝不冒充 `person`。`task_get`/SSE 事件都不含完整 prompt / token / secret。
+
+```sh
+# 外部主理直连精简协调者工具面（默认会话身份来自 A2A_DEFAULT_ORIGIN_SESSION_ID / A2A_DEFAULT_HOST_SESSION_ID）
+acp-service mcp --url http://127.0.0.1:36814 --profile coordinator \
+  --origin-session "$A2A_DEFAULT_ORIGIN_SESSION_ID" --session-host dsh-local
+```

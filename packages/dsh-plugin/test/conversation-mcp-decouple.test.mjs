@@ -210,7 +210,12 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   assert.equal(f.ctx.oneagentsA2aHost?.current, undefined);
   assert.equal((f.listeners.get('approval/request') ?? []).length, 0);
   assert.equal((f.listeners.get('user-questions/request') ?? []).length, 0);
-  assert.deepEqual([...f.tools.keys()].sort(), ['conversation_inbox', 'conversation_reply', 'conversation_send', 'session_bind']);
+  // Step 1: a workbench-backed host also registers the 11 Layer B coordinator tools as native tools;
+  // their per-session visibility is decided by the SuperAgent tools.restrict allowlist.
+  assert.deepEqual([...f.tools.keys()].sort(), [
+    'approval_answer', 'approval_list', 'conversation_inbox', 'conversation_reply', 'conversation_send', 'exemplar_capture',
+    'session_bind', 'target_list', 'task_cancel', 'task_continue', 'task_dispatch', 'task_get', 'task_list', 'task_review', 'telemetry_read',
+  ]);
 
   const server = await conversationServer(f);
   const initialized = await rpc(server, 'initialize', { protocolVersion: '2025-06-18' });
@@ -218,6 +223,8 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   const listed = await rpc(server, 'tools/list');
   assert.deepEqual(listed.result.tools.map(tool => tool.name), [
     'session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
+    'task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review', 'approval_list', 'approval_answer',
+    'target_list', 'exemplar_capture', 'telemetry_read',
   ]);
 
   const identity = await call(server, 'session_identity');

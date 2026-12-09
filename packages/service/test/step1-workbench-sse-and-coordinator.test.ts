@@ -1,0 +1,437 @@
+/**
+ * Step 1: the read-only `:36814` surface a unified coordinator needs.
+ *
+ * 1. `GET /workbench/tasks` / `GET /workbench/approvals` accept an optional `originSessionId` scope and
+ *    answer with the SCOPED set (accurate `total`/`counts`, subtree-aware approvals).
+ * 2. `GET /workbench/events` is a read-only SSE stream: authenticated exactly like the rest of
+ *    `/workbench/*`, a bounded ring buffer with a resync frame for an evicted cursor, per-stream
+ *    `originSessionId`/`jobId` filters that also match ancestor origins, a snapshot first frame and a
+ *    connection budget. `server.close()` ends every stream so neither a test nor a gateway shutdown
+ *    leaves a dangling handle.
+ */
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { WORKBENCH_EVENT_MAX_STREAMS, WorkbenchEventHub } from '../src/a2a/workbench-events.js';
+
+const TOKEN = 'step1-workbench-token';
+
+interface SseFrame { event: string; data: Record<string, unknown> }
+interface SseStream {
+  status: number; headers: Record<string, string | string[] | undefined>;
+  frames: SseFrame[]; body: string;
+  waitFor: (predicate: (frame: SseFrame) => boolean, timeoutMs?: number) => Promise<SseFrame>;
+  waitForEvent: (name: string, timeoutMs?: number) => Promise<SseFrame>;
+  closed: Promise<void>;
+  close: () => void;
+}
+
+function parseFrames(text: string): SseFrame[] {
+  const frames: SseFrame[] = [];
+  for (const chunk of text.split('\n\n')) {
+    const lines = chunk.split('\n').filter(Boolean);
+    const event = lines.find(line => line.startsWith('event: '))?.slice(7);
+    const data = lines.filter(line => line.startsWith('data: ')).map(line => line.slice(6)).join('\n');
+    if (!event || !data) continue;
+    frames.push({ event, data: JSON.parse(data) as Record<string, unknown> });
+  }
+  return frames;
+}
+
+/** Opens one SSE connection and exposes its parsed frames plus a bounded wait helper. */
+function openEvents(base: string, query = '', headers: Record<string, string> = {}): Promise<SseStream> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(`/workbench/events${query}`, base);
+    const req = httpRequest(url, { method: 'GET', headers: { Authorization: `Bearer ${TOKEN}`, ...headers } }, (res: IncomingMessage) => {
+      let body = '';
+      let closedResolve: () => void = () => {};
+      const closed = new Promise<void>(done => { closedResolve = done; });
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => { body += chunk; });
+      res.on('close', () => closedResolve());
+      const stream: SseStream = {
+        status: res.statusCode ?? 0,
+        headers: res.headers,
+        get frames() { return parseFrames(body); },
+        get body() { return body; },
+        async waitFor(predicate, timeoutMs = 10_000) {
+          const deadline = Date.now() + timeoutMs;
+          for (;;) {
+            const found = parseFrames(body).find(predicate);
+            if (found) return found;
+            if (Date.now() > deadline) throw new Error(`timed out waiting for an SSE frame; got ${body}`);
+            await new Promise(done => setTimeout(done, 20));
+          }
+        },
+        waitForEvent(name, timeoutMs) { return this.waitFor(frame => frame.event === name, timeoutMs); },
+        closed,
+        close() { req.destroy(); },
+      };
+      resolve(stream);
+    });
+    req.on('error', error => reject(error));
+    req.end();
+  });
+}
+
+interface Fixture {
+  base: string; gateway: any;
+  seed: (originSessionId: string, options?: { parentJobId?: string; executionStatus?: 'working' | 'completed' }) => { jobId: string; attemptId: string };
+  request: (path: string, init?: RequestInit) => Promise<Response>;
+  close: () => Promise<void>;
+}
+
+async function fixture(t: TestContext, options: { bufferSize?: number; maxStreams?: number; storageBackend?: 'json' | 'sqlite' } = {}): Promise<Fixture> {
+  const root = await mkdtemp(join(tmpdir(), 'step1-workbench-'));
+  const config: A2AGatewayConfig = {
+    stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000,
+    storageBackend: options.storageBackend ?? 'json',
+    workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户' },
+  };
+  const hubOptions = (extra: { bufferSize?: number; maxStreams?: number } = {}) => ({
+    bufferSize: extra.bufferSize ?? options.bufferSize,
+    maxStreams: extra.maxStreams ?? options.maxStreams,
+    // A long heartbeat keeps the assertion windows deterministic; `close()` still clears it.
+    heartbeatMs: 60_000,
+  });
+  let host = await serveA2AGateway(config, { report: false, workbenchEvents: hubOptions() });
+  t.after(async () => {
+    await host.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const seed: Fixture['seed'] = (originSessionId, seedOptions = {}) => {
+    const gateway = host.gateway as any;
+    const prepared = gateway.ledger.prepare({ originSessionId, title: `任务 ${originSessionId}`,
+      targetSnapshot: { targetId: 'fixture-target', provider: 'a2a' }, input: { prompt: 'private-prompt-must-not-leak' },
+      ...(seedOptions.parentJobId ? { parentJobRef: { sourceId: gateway.ledger.sourceId, jobId: seedOptions.parentJobId },
+        parentAttemptId: gateway.ledger.getJobSummary(seedOptions.parentJobId)?.currentAttemptId } : {}) });
+    gateway.ledger.markDispatching(prepared.attempt.attemptId);
+    gateway.ledger.accept(prepared.attempt.attemptId, { taskId: `task-${prepared.job.jobId}`, sessionId: 'fixture-session' },
+      { executionStatus: seedOptions.executionStatus ?? 'working' });
+    return { jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId };
+  };
+  return {
+    get base() { return `http://127.0.0.1:${host.port}`; },
+    get gateway() { return host.gateway; },
+    seed,
+    request(path, init = {}) {
+      return fetch(`http://127.0.0.1:${host.port}${path}`, { ...init, headers: { Authorization: `Bearer ${TOKEN}`, ...(init.headers ?? {}) } });
+    },
+    close: () => host.close(),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. The read-only REST filters.
+// ---------------------------------------------------------------------------------------------
+test('GET /workbench/tasks scopes to originSessionId and keeps total/offset exact', async t => {
+  const app = await fixture(t);
+  const mine = [app.seed('coach-a'), app.seed('coach-a'), app.seed('coach-a')];
+  const other = app.seed('coach-b');
+
+  const all = await (await app.request('/workbench/tasks')).json() as { total: number };
+  assert.equal(all.total, 4, 'unscoped reads are unchanged');
+
+  const scoped = await (await app.request('/workbench/tasks?originSessionId=coach-a')).json() as
+    { total: number; items: { jobId: string; originSessionId: string }[]; counts: { all: number } };
+  assert.equal(scoped.total, 3);
+  assert.equal(scoped.counts.all, 3);
+  assert.deepEqual(new Set(scoped.items.map(item => item.jobId)), new Set(mine.map(item => item.jobId)));
+  assert.equal(scoped.items.every(item => item.originSessionId === 'coach-a'), true);
+
+  const page = await (await app.request('/workbench/tasks?originSessionId=coach-a&limit=2&offset=2')).json() as
+    { total: number; items: unknown[]; offset: number; limit: number };
+  assert.equal(page.total, 3);
+  assert.equal(page.items.length, 1);
+  assert.equal(page.offset, 2);
+  assert.equal(page.limit, 2);
+
+  const empty = await (await app.request('/workbench/tasks?originSessionId=coach-missing')).json() as { total: number; items: unknown[] };
+  assert.equal(empty.total, 0);
+  assert.deepEqual(empty.items, []);
+
+  // The filter is strict: an unknown key or an empty id is a 400, never a silent fallback to "all".
+  assert.equal((await app.request('/workbench/tasks?originSessionId=')).status, 400);
+  assert.equal((await app.request('/workbench/tasks?originSession=x')).status, 400);
+  // `other` exists only so the unscoped count above is meaningful.
+  assert.ok(other.jobId);
+});
+
+test('GET /workbench/approvals scopes to the origin and its whole delegation subtree', async t => {
+  const app = await fixture(t);
+  // `parentJobRef` is restricted to one origin at prepare time, so the same-origin child is the shape
+  // the ledger actually stores; cross-origin ancestry is derived from session runs and is exercised by
+  // the hub's own ancestor filter test below.
+  const parent = app.seed('coach-a');
+  const child = app.seed('coach-a', { parentJobId: parent.jobId });
+  const stranger = app.seed('coach-c');
+
+  const open = async (jobId: string, attemptId: string, toolTitle: string) => {
+    await app.gateway.openProcessRequest(jobId, { jobId, attemptId, sessionId: 'fixture-session', kind: 'permission', toolTitle });
+  };
+  await open(child.jobId, child.attemptId, 'Bash');
+  await open(stranger.jobId, stranger.attemptId, 'Write');
+
+  const all = await (await app.request('/workbench/approvals')).json() as { totalPending: number; items: { jobId: string }[] };
+  assert.equal(all.totalPending, 2);
+
+  // `coach-a` owns the parent and its delegation child, so the child's request is in scope; `coach-c`
+  // owns the stranger request only, and the stranger job is never included in coach-a's view.
+  const coach = await (await app.request('/workbench/approvals?originSessionId=coach-a')).json() as { totalPending: number; items: { jobId: string }[] };
+  assert.equal(coach.totalPending, 1, 'the child request belongs to the origin subtree');
+  assert.equal(coach.items[0]!.jobId, child.jobId);
+
+  const strangerView = await (await app.request('/workbench/approvals?originSessionId=coach-c')).json() as { totalPending: number; items: { jobId: string }[] };
+  assert.equal(strangerView.totalPending, 1);
+  assert.equal(strangerView.items[0]!.jobId, stranger.jobId);
+
+  const summary = await (await app.request('/workbench/approvals?originSessionId=coach-a&summary=1')).json() as { totalPending: number; items?: unknown };
+  assert.equal(summary.totalPending, 1);
+  assert.equal('items' in summary, false, 'summary=1 still drops the item array');
+});
+
+// ---------------------------------------------------------------------------------------------
+// 2. The SSE stream: authentication, headers, snapshot.
+// ---------------------------------------------------------------------------------------------
+test('GET /workbench/events is GET-only, authenticated, and opens with a snapshot frame', async t => {
+  const app = await fixture(t);
+  app.seed('coach-a');
+
+  assert.equal((await fetch(`${app.base}/workbench/events`, { method: 'POST' })).status, 401, 'an unauthenticated POST is refused before routing');
+  assert.equal((await app.request('/workbench/events', { method: 'POST' })).status, 405);
+  assert.equal((await fetch(`${app.base}/workbench/events`)).status, 401);
+
+  const stream = await openEvents(app.base, '?originSessionId=coach-a');
+  assert.equal(stream.status, 200);
+  assert.equal(stream.headers['content-type'], 'text/event-stream; charset=utf-8');
+  assert.equal(stream.headers['cache-control'], 'no-cache, no-transform');
+  assert.equal(stream.headers.connection, 'keep-alive');
+  assert.equal(stream.headers['x-accel-buffering'], 'no');
+  const snapshot = await stream.waitForEvent('snapshot');
+  assert.equal(snapshot.data.activeTaskCount, 1);
+  assert.equal(snapshot.data.pendingApprovalCount, 0);
+  assert.equal(typeof snapshot.data.cursor, 'number');
+  assert.equal(typeof snapshot.data.serverTime, 'string');
+  stream.close();
+
+  const quiet = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0');
+  await new Promise(done => setTimeout(done, 120));
+  assert.deepEqual(parseFrames(quiet.body).filter(frame => frame.event === 'snapshot'), [], 'includeSnapshot=0 suppresses the first frame');
+  quiet.close();
+});
+
+test('the SSE filter matches origin sessions and their delegation ancestors, never a stranger', async t => {
+  const app = await fixture(t);
+  const parent = app.seed('coach-a');
+  const child = app.seed('coach-a', { parentJobId: parent.jobId });
+
+  const coach = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0');
+  const stranger = await openEvents(app.base, '?originSessionId=coach-z&includeSnapshot=0');
+  const byJob = await openEvents(app.base, `?jobId=${child.jobId}&includeSnapshot=0`);
+
+  const opened = await app.gateway.openProcessRequest(child.jobId, {
+    jobId: child.jobId, attemptId: child.attemptId, sessionId: 'fixture-session', kind: 'permission', toolTitle: 'Bash', toolDetail: 'ls -la',
+  });
+  const frame = await coach.waitForEvent('process_request');
+  assert.equal(frame.data.jobId, child.jobId);
+  assert.equal(frame.data.sourceJobId, child.jobId);
+  assert.equal(frame.data.requestId, opened.requestId);
+  assert.equal(frame.data.kind, 'permission');
+  assert.equal(frame.data.escalation, false);
+  assert.equal(frame.data.toolTitle, 'Bash');
+  assert.equal(frame.data.toolDetail, 'ls -la');
+  assert.deepEqual(frame.data.ancestorOriginSessionIds, ['coach-a']);
+  assert.equal(typeof frame.data.deadlineAt, 'string');
+  // The job filter sees the same request through `jobId === child`.
+  assert.equal((await byJob.waitForEvent('process_request')).data.requestId, opened.requestId);
+
+  await app.gateway.answerProcessRequest(child.jobId, opened.requestId, {
+    clientRequestId: 'answer-1', outcome: 'approved', decidedBy: { kind: 'coach', agent: 'coordinator', sessionId: 'coach-a' },
+  });
+  const resolved = await coach.waitForEvent('process_request_resolved');
+  assert.equal(resolved.data.requestId, opened.requestId);
+  assert.equal(resolved.data.status, 'answered');
+  assert.equal(resolved.data.outcome, 'approved');
+  assert.equal(resolved.data.decidedByKind, 'coach');
+
+  await new Promise(done => setTimeout(done, 120));
+  assert.deepEqual(parseFrames(stranger.body), [], 'a stranger origin receives nothing');
+  coach.close(); stranger.close(); byJob.close();
+});
+
+test('the hub itself matches an event through a descendant\'s ancestor origin sessions', () => {
+  const hub = new WorkbenchEventHub({ bufferSize: 10, heartbeatMs: 60_000 });
+  const writes: string[] = [];
+  const res = {
+    writeHead: () => res, flushHeaders: () => {}, write: (chunk: string) => { writes.push(chunk); return true; },
+    end: () => {}, on: () => res, writableEnded: false,
+  };
+  const req = { on: () => req };
+  assert.equal(hub.open(req as never, res as never, { filter: { originSessionId: 'coach-a' }, includeSnapshot: false }), 'opened');
+  hub.publish({ name: 'process_request', jobId: 'child-job', originSessionId: 'worker-b',
+    ancestorOriginSessionIds: ['coach-a'], data: { jobId: 'child-job' } });
+  hub.publish({ name: 'process_request', jobId: 'other-job', originSessionId: 'worker-z', data: { jobId: 'other-job' } });
+  const text = writes.join('');
+  assert.equal(text.includes('child-job'), true, 'the ancestor origin matched the stream');
+  assert.equal(text.includes('other-job'), false, 'an unrelated origin never reaches the stream');
+  hub.close();
+});
+
+test('task_updated carries the compact contract fields and never the prompt', async t => {
+  const app = await fixture(t, { bufferSize: 50 });
+  const stream = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0');
+  const job = app.seed('coach-a');
+  const created = await stream.waitFor(frame => frame.event === 'task_updated' && frame.data.jobId === job.jobId
+    && frame.data.executionStatus === 'working');
+  assert.equal(created.data.originSessionId, 'coach-a');
+  assert.equal(created.data.attemptId, job.attemptId);
+  assert.equal(created.data.executionStatus, 'working');
+  assert.equal(created.data.targetId, 'fixture-target');
+  assert.equal(created.data.traceId, job.jobId, 'a root task is its own trace');
+  assert.equal(created.data.pendingProcessRequestCount, 0);
+  assert.equal('atomicTaskId' in created.data, false, 'a non-atomic task publishes no atomic facts');
+  assert.equal('resultSummaryPreview' in created.data, false);
+  assert.equal(JSON.stringify(created.data).includes('private-prompt-must-not-leak'), false, 'the prompt never enters a frame');
+
+  const gateway = app.gateway as any;
+  gateway.ledger.observe(job.attemptId, { executionStatus: 'working', resultSummary: `x`.repeat(600), resultAvailable: true });
+  const updated = await stream.waitFor(frame => frame.event === 'task_updated' && frame.data.jobId === job.jobId
+    && typeof frame.data.resultSummaryPreview === 'string');
+  const preview = updated.data.resultSummaryPreview as string;
+  assert.ok(preview.length <= 240, `preview must be truncated (was ${preview.length})`);
+  stream.close();
+});
+
+test('afterEventId / Last-Event-ID replay exactly the gap, and an evicted cursor asks for a resync', async t => {
+  const app = await fixture(t);
+  const stream = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0');
+  const first = app.seed('coach-a');
+  const lastFrame = await stream.waitFor(frame => frame.event === 'task_updated' && frame.data.jobId === first.jobId
+    && frame.data.executionStatus === 'working');
+  const cursorBefore = lastFrame.data.eventId as number;
+  await new Promise(done => setTimeout(done, 60));
+  stream.close();
+
+  const second = app.seed('coach-a');
+  const replay = await openEvents(app.base, `?originSessionId=coach-a&includeSnapshot=0&afterEventId=${cursorBefore}`);
+  const replayed = await replay.waitForEvent('task_updated');
+  assert.ok((replayed.data.eventId as number) > cursorBefore, 'only events after the cursor are replayed');
+  assert.equal(replayed.data.jobId, second.jobId);
+  replay.close();
+
+  // `Last-Event-ID` is the same cursor when the query omits it.
+  const viaHeader = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0', { 'Last-Event-ID': String(cursorBefore) });
+  assert.ok(((await viaHeader.waitForEvent('task_updated')).data.eventId as number) > cursorBefore);
+  viaHeader.close();
+
+  // A malformed cursor is a 400, never a silent "send everything".
+  assert.equal((await app.request('/workbench/events?afterEventId=0')).status, 400);
+  assert.equal((await app.request('/workbench/events?afterEventId=abc')).status, 400);
+
+  // With a 2-slot buffer, an old cursor is beyond the retained window: one explicit resync frame.
+  // One connection first arms the hub (it only buffers once SSE has been used at least once).
+  const tiny = await fixture(t, { bufferSize: 2 });
+  const activator = await openEvents(tiny.base, '?includeSnapshot=0&originSessionId=coach-a');
+  await new Promise(done => setTimeout(done, 60));
+  activator.close();
+  for (let index = 0; index < 4; index += 1) tiny.seed('coach-a');
+  const resync = await openEvents(tiny.base, '?originSessionId=coach-a&includeSnapshot=0&afterEventId=1');
+  const frame = await resync.waitForEvent('resync_required');
+  assert.equal(frame.data.reason, 'cursor_expired');
+  assert.equal(typeof frame.data.cursor, 'number');
+  resync.close();
+});
+
+test('the connection budget answers 503 and server.close() ends every stream', async t => {
+  const app = await fixture(t, { maxStreams: 2 });
+  const one = await openEvents(app.base, '?includeSnapshot=0');
+  const two = await openEvents(app.base, '?includeSnapshot=0');
+  assert.equal(WORKBENCH_EVENT_MAX_STREAMS >= 2, true);
+  const refused = await app.request('/workbench/events?includeSnapshot=0');
+  assert.equal(refused.status, 503);
+  assert.equal(((await refused.json()) as { error: string }).error, 'too_many_streams');
+
+  // A closed gateway must not leave the two live responses (or the heartbeat timer) behind.
+  await app.close();
+  await Promise.all([one.closed, two.closed]);
+  assert.equal(one.closed instanceof Promise, true);
+});
+
+// ---------------------------------------------------------------------------------------------
+// 3. `acp-service mcp --profile=coordinator`: the trimmed Layer A + the 11 Layer B tools.
+// ---------------------------------------------------------------------------------------------
+import { existsSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createA2AApprovalMcpHandler, COORDINATOR_PROFILE_TOOLS } from '../src/a2a/approval-mcp.js';
+
+const LAYER_B_NAMES = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
+  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read'];
+
+function fetchRecorder(responses: Record<string, unknown>) {
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const fetchFn = async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { method: string; params: Record<string, unknown> };
+    calls.push({ method: body.method, params: body.params });
+    const result = responses[body.method];
+    if (result === undefined) throw new Error(`unexpected gateway method: ${body.method}`);
+    return { ok: true, status: 200, text: async () => JSON.stringify(result) } as unknown as Response;
+  };
+  return { calls, fetch: fetchFn as unknown as typeof globalThis.fetch };
+}
+
+test('the coordinator profile exposes exactly 6 Layer A + 11 Layer B tools', async () => {
+  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test',
+    defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
+  const listed = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
+  const names = listed.result.tools.map(tool => tool.name);
+  assert.deepEqual(names, ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get', ...LAYER_B_NAMES]);
+  // The full profile is unchanged: it never lists a coordinator tool.
+  const full = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test' });
+  const fullNames = (await full.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } })
+    .result.tools.map(tool => tool.name);
+  assert.equal(fullNames.includes('task_dispatch'), false);
+  assert.equal(fullNames.includes('a2a_task_dispatch'), true);
+
+  // Schema isomorphism with the DSH plugin's own contract when its build is present.
+  const specPath = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-spec.js', import.meta.url));
+  if (existsSync(specPath)) {
+    const plugin = await import(pathToFileURL(specPath).href) as { COORDINATOR_TOOLS: { name: string; description: string; parameters: unknown; required: string[] }[] };
+    const ours = COORDINATOR_PROFILE_TOOLS.filter(tool => LAYER_B_NAMES.includes(tool.name));
+    assert.deepEqual(ours.map(tool => tool.name), plugin.COORDINATOR_TOOLS.map(tool => tool.name));
+    for (const tool of plugin.COORDINATOR_TOOLS) {
+      const mine = ours.find(candidate => candidate.name === tool.name)!;
+      assert.equal(mine.description, tool.description, `${tool.name} description`);
+      assert.deepEqual(mine.inputSchema, { type: 'object', properties: tool.parameters, required: [...tool.required], additionalProperties: false },
+        `${tool.name} schema must be byte-for-byte the DSH contract`);
+    }
+  }
+});
+
+test('the coordinator profile rejects a caller originSessionId and stamps the default identity', async () => {
+  const { calls, fetch } = fetchRecorder({
+    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'coach-x' },
+    execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
+    execution_submit: (() => ({ jobId: 'job-1', attemptId: 'att-1', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-1' })) as unknown as unknown,
+  });
+  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test', fetch,
+    defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
+
+  const rejected = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'task_get', arguments: { jobId: 'j', originSessionId: 'forged' } } }) as { result: { isError?: boolean; content: { text: string }[] } };
+  assert.equal(rejected.result.isError, true);
+  assert.match(rejected.result.content[0].text, /originSessionId/);
+  assert.equal(calls.length, 0, 'a forged argument never reaches the gateway');
+
+  const dispatched = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'task_dispatch', arguments: { prompt: '做一份汇报' } } }) as { result: { isError?: boolean; content: { text: string }[] } };
+  assert.equal(dispatched.result.isError ?? false, false, dispatched.result.content[0].text);
+  assert.deepEqual(calls.map(call => call.method), ['session_bind', 'execution_target_list', 'execution_submit']);
+  const submit = calls.find(call => call.method === 'execution_submit')!.params;
+  assert.equal(submit.originSessionId, 'coach-x');
+  assert.deepEqual(submit.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'sess-x' });
+  assert.equal(submit.title, '做一份汇报');
+});

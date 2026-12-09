@@ -18,6 +18,7 @@ import type { McpServer } from '@agentclientprotocol/sdk';
 import type { A2AHostControls } from './a2a.js';
 import { HANDOFF_PATH, HANDOFF_TOOLS, type HandoffTool } from './handoff-spec.js';
 import { CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
+import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { TICKET_PATH, TICKET_TOOLS, type TicketTool } from './ticket-spec.js';
 
@@ -31,6 +32,8 @@ export const CONVERSATION_SEND_PATH = '/1agents-acp/conversation/send';
 export const CONVERSATION_REPLY_PATH = '/1agents-acp/conversation/reply';
 export const CONVERSATION_INBOX_PATH = '/1agents-acp/conversation/inbox';
 export const SESSION_BIND_PATH = '/1agents-acp/conversation/bind';
+/** The stdio fallback's loopback callback for the Layer B coordinator tools. */
+export const COORDINATOR_MCP_PATH = '/1agents-acp/coordinator';
 /** The `oneagents-conversation` server name, re-exported so callers and tests share one source. */
 export { CONVERSATION_MCP_SERVER_NAME };
 const MCP_SCRIPT = fileURLToPath(new URL('./review-mcp.js', import.meta.url));
@@ -460,6 +463,11 @@ export interface ReviewMcpHttpHandlers {
   runConversationInbox?: (sessionId: string, args: ConversationInboxArgs) => Promise<string>;
   /** One-tap host binding for the authenticated `sessionId`. */
   runSessionBind?: (sessionId: string, args: SessionBindArgs) => Promise<string>;
+  /**
+   * The Layer B coordinator tools, run in-process. Injected only when this host has a workbench; the
+   * 11 tools are exposed only while the session is NOT running an A2A execution task.
+   */
+  runCoordinator?: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>;
   /** Whether the session is running an A2A execution task; `false` hides the ticket/handoff tools. */
   hasA2AExecution?: (sessionId: string) => boolean;
   /** False on hosts with inbound A2A disabled; hides and rejects the A2A-only submit tool. */
@@ -520,6 +528,8 @@ export class ReviewHandBack {
     transport?: ReviewMcpTransport;
     mcpCapabilities?: { readonly http?: boolean; readonly sse?: boolean };
     defaultHost?: string;
+    /** Present only when this session may see the Layer B coordinator tools (not running an A2A task). */
+    coordinator?: { url: string };
   } = {}): McpServer {
     const transport = options.transport ?? normalizeTransport(process.env.ONEAGENTS_REVIEW_MCP_TRANSPORT);
     const http = transport === 'http' || (transport === 'auto' && autoUsesHttp(options));
@@ -545,6 +555,7 @@ export class ReviewHandBack {
         { name: 'ONEAGENTS_CONVERSATION_REPLY_URL', value: new URL(CONVERSATION_REPLY_PATH, origin).href },
         { name: 'ONEAGENTS_CONVERSATION_INBOX_URL', value: new URL(CONVERSATION_INBOX_PATH, origin).href },
         { name: 'ONEAGENTS_SESSION_BIND_URL', value: new URL(SESSION_BIND_PATH, origin).href },
+        ...(options.coordinator ? [{ name: 'ONEAGENTS_COORDINATOR_URL', value: options.coordinator.url }] : []),
         { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
         { name: 'ONEAGENTS_REVIEW_TOKEN', value: this.token(sessionId) },
         { name: 'ONEAGENTS_SESSION_HOST', value: sessionHost },
@@ -682,6 +693,20 @@ export class ReviewHandBack {
     };
   }
 
+  /** The stdio fallback's Layer B coordinator tools; `run` is the same executor the native/HTTP surfaces use. */
+  coordinatorHandler(run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      const tool = call.body.tool, args = call.body.arguments ?? {};
+      if (typeof tool !== 'string' || !COORDINATOR_TOOL_NAMES.includes(tool as never) || typeof args !== 'object' || Array.isArray(args)) {
+        return reply(400, { error: 'Unknown coordinator tool or invalid arguments' });
+      }
+      try { reply(200, { text: await run(call.sessionId, tool, args as Record<string, unknown>) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
   /**
    * Stateless Streamable HTTP JSON-RPC endpoint for HTTP-capable ACP agents. Same security contract as the
    * loopback callbacks (`authorized`): POST only, loopback, no `Origin`, per-session HMAC bearer, 96 KiB cap.
@@ -716,13 +741,19 @@ export class ReviewHandBack {
         const coreTools = handlers.allowSubmit === false
           ? CORE_MCP_TOOLS.filter(tool => tool.name !== SUBMIT_TOOL)
           : CORE_MCP_TOOLS;
-        return send({ tools: a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools });
+        // Layer B coordinator tools: only when injected AND the session is NOT running an A2A task.
+        const coordinatorTools = handlers.runCoordinator && !(handlers.hasA2AExecution?.(sessionId) ?? false)
+          ? coordinatorMcpTools() : [];
+        return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools] });
       }
       if (method === 'tools/call') {
         const name = params.name;
         // Validate against the full catalogue so an old cached client that calls a hidden
         // ticket/handoff tool still gets the existing explicit error instead of a protocol fault.
-        if (typeof name !== 'string' || !REVIEW_MCP_TOOLS.some(tool => tool.name === name)) return fail(-32602, `Unknown tool: ${String(name)}`);
+        if (typeof name !== 'string'
+          || (!REVIEW_MCP_TOOLS.some(tool => tool.name === name) && !COORDINATOR_TOOL_NAMES.includes(name as never))) {
+          return fail(-32602, `Unknown tool: ${String(name)}`);
+        }
         return send(await this.callHttpTool(sessionId, name, params.arguments, { handlers, defaultHost, origin }));
       }
       return fail(-32601, `Method not found: ${method}`);
@@ -789,6 +820,12 @@ export class ReviewHandBack {
       if ('error' in parsed) return failure(parsed.error);
       if (!handlers.runRoleRules) return failure('This MCP server was started without its DSH session binding');
       try { return text(await handlers.runRoleRules(sessionId, parsed.value)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (COORDINATOR_TOOL_NAMES.includes(name as never)) {
+      if (!handlers.runCoordinator) return failure('This MCP server was started without its DSH session binding');
+      if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) return failure('arguments must be an object');
+      try { return text(await handlers.runCoordinator(sessionId, name, (rawArgs ?? {}) as Record<string, unknown>)); }
       catch (error) { return failure(message(error)); }
     }
     const args = rawArgs ?? {};

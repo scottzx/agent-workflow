@@ -1,0 +1,281 @@
+/**
+ * The Layer B coordinator tools: strict contract, security defaults and executor behaviour.
+ *
+ * These tests run with a fake gateway (no DSH host, no network), so they cover exactly what the
+ * three surfaces share: the schema, the strict validator, the coach stamping, the auto-bind, the
+ * compact projections and the safe atomic-task scan.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { COORDINATOR_TOOLS, coordinatorMcpTools, validateCoordinatorArguments } from '../dist/coordinator-spec.js';
+import { runCoordinatorTool, runCoordinatorToolText, resetCoordinatorBindingCache } from '../dist/coordinator-tools.js';
+
+const NAMES = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
+  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read'];
+
+const ctx = { sessionId: 'coach-session', defaultHost: 'dsh-local', cwd: '/workspace/project',
+  workbench: { url: 'http://127.0.0.1:36814', token: 'wb-token' } };
+const run = (gateway, name, args, context = ctx) => runCoordinatorTool(gateway, context, name, args);
+
+function fakeGateway(handlers) {
+  const calls = [];
+  return { calls, invoke: async (method, params) => {
+    calls.push({ method, params: JSON.parse(JSON.stringify(params ?? {})) });
+    const handler = handlers[method];
+    if (handler === undefined) throw new Error(`unexpected gateway method: ${method}`);
+    return typeof handler === 'function' ? handler(params) : handler;
+  } };
+}
+
+test('the contract names exactly 11 tools; every MCP schema is closed and forbids originSessionId', () => {
+  assert.deepEqual(COORDINATOR_TOOLS.map(tool => tool.name), NAMES);
+  const tools = coordinatorMcpTools();
+  assert.equal(tools.length, 11);
+  for (const tool of tools) {
+    assert.equal(tool.inputSchema.type, 'object', tool.name);
+    assert.equal(tool.inputSchema.additionalProperties, false, `${tool.name} must be closed`);
+    assert.equal('originSessionId' in tool.inputSchema.properties, false, `${tool.name} must not accept originSessionId`);
+    const spec = COORDINATOR_TOOLS.find(candidate => candidate.name === tool.name);
+    assert.deepEqual(tool.inputSchema.required, [...spec.required]);
+  }
+  // Spot-check the shapes the rest of the system relies on.
+  const dispatch = tools.find(tool => tool.name === 'task_dispatch');
+  assert.deepEqual(dispatch.inputSchema.required, ['prompt']);
+  const review = tools.find(tool => tool.name === 'task_review');
+  assert.deepEqual(review.inputSchema.properties.reviewStatus.enum, ['accepted', 'changes_requested', 'rejected']);
+  const capture = tools.find(tool => tool.name === 'exemplar_capture');
+  assert.deepEqual(capture.inputSchema.properties.source.required, ['kind']);
+  assert.equal(capture.inputSchema.properties.source.additionalProperties, undefined, 'the nested object is described structurally');
+});
+
+test('the strict validator rejects a self-asserted originSessionId and any unknown key', () => {
+  assert.deepEqual(validateCoordinatorArguments('task_get', { jobId: 'j1' }), { ok: true, value: { jobId: 'j1' } });
+  assert.equal(validateCoordinatorArguments('task_get', { jobId: 'j1', originSessionId: 'x' }).ok, false);
+  assert.equal(validateCoordinatorArguments('task_get', { jobId: 'j1', extra: true }).ok, false);
+  assert.equal(validateCoordinatorArguments('task_get', {}).ok, false, 'jobId is required');
+  assert.equal(validateCoordinatorArguments('task_list', { limit: 101 }).ok, false);
+  assert.equal(validateCoordinatorArguments('task_list', { limit: 0 }).ok, false);
+  assert.equal(validateCoordinatorArguments('task_review', { jobId: 'j', reviewStatus: 'maybe', note: 'n' }).ok, false);
+  assert.equal(validateCoordinatorArguments('exemplar_capture', { source: { kind: 'job', jobId: 'j' }, annotation: { whyWorthDistilling: 'w' } }).ok, true);
+  assert.equal(validateCoordinatorArguments('exemplar_capture', { source: { kind: 'job' }, annotation: {} }).ok, false, 'whyWorthDistilling is required');
+  assert.equal(validateCoordinatorArguments('nope', {}).ok, false);
+});
+
+test('task_dispatch binds once, fills the default title and honours a fixed-role target', async () => {
+  resetCoordinatorBindingCache();
+  const gateway = fakeGateway({
+    session_bind: (params) => ({ originSessionId: params.originSessionId }),
+    execution_target_list: { targets: [
+      { targetId: 'role-1', kind: 'resident_agent', roleId: 'delivery', enabled: true, binding: { cwd: '/fixed', roleId: 'delivery' } },
+      { targetId: 'host-1', kind: 'agent_host', enabled: true },
+    ] },
+    execution_get: (params) => ({ sourceId: 'src-1', jobId: params.jobId }),
+    execution_submit: (params) => ({ jobId: 'job-1', attemptId: 'att-1', executionStatus: 'submitted', targetId: params.targetId, traceId: 'trace-1', taskId: 'task-1' }),
+  });
+  const first = await run(gateway, 'task_dispatch', { prompt: '做一份季度汇报\n第二行', targetId: 'host-1', cwd: '/w', agentPreset: 'claude' }, ctx);
+  assert.equal(first.jobId, 'job-1');
+  assert.equal(first.traceId, 'trace-1');
+  assert.equal(first.taskId, 'task-1');
+  assert.deepEqual(gateway.calls.map(call => call.method), ['session_bind', 'execution_target_list', 'execution_submit']);
+  const submit = gateway.calls.find(call => call.method === 'execution_submit').params;
+  assert.equal(submit.originSessionId, 'coach-session');
+  assert.deepEqual(submit.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-session' });
+  assert.equal(submit.title, '做一份季度汇报 第二行', 'the default title is a single-line prompt summary');
+  assert.equal(submit.input.cwd, '/w');
+  assert.equal(submit.input.agentPreset, 'claude');
+
+  // A second dispatch in the same process never rebinds.
+  await run(gateway, 'task_dispatch', { prompt: 'x', targetId: 'role-1', cwd: '/w', agentPreset: 'claude' }, ctx);
+  assert.equal(gateway.calls.filter(call => call.method === 'session_bind').length, 1);
+  const fixed = gateway.calls.filter(call => call.method === 'execution_submit').at(-1).params;
+  assert.equal('cwd' in fixed.input, false, 'a fixed-role/fixed-cwd target never receives cwd');
+  assert.equal('agentPreset' in fixed.input, false, 'a fixed-role target never receives agentPreset');
+
+  // parentJobId / replacesJobId become explicit refs resolved through execution_get.
+  await run(gateway, 'task_dispatch', { prompt: 'y', targetId: 'host-1', parentJobId: 'parent-1', replacesJobId: 'old-1' }, ctx);
+  const chained = gateway.calls.filter(call => call.method === 'execution_submit').at(-1).params;
+  assert.deepEqual(chained.parentJobRef, { sourceId: 'src-1', jobId: 'parent-1' });
+  assert.deepEqual(chained.replacesJobRef, { sourceId: 'src-1', jobId: 'old-1' });
+});
+
+test('task_dispatch auto-selects only a unique enabled agent_host and fails closed otherwise', async () => {
+  resetCoordinatorBindingCache();
+  const one = fakeGateway({
+    session_bind: {}, execution_submit: () => ({ jobId: 'j' }),
+    execution_target_list: { targets: [{ targetId: 'only', kind: 'agent_host', enabled: true }, { targetId: 'off', kind: 'agent_host', enabled: false }] },
+  });
+  const dispatched = await run(one, 'task_dispatch', { prompt: 'x' }, ctx);
+  assert.equal(dispatched.jobId, 'j');
+  assert.equal(one.calls.find(call => call.method === 'execution_submit').params.targetId, 'only');
+
+  resetCoordinatorBindingCache();
+  const many = fakeGateway({ session_bind: {}, execution_target_list: { targets: [
+    { targetId: 'a', kind: 'agent_host', enabled: true }, { targetId: 'b', kind: 'agent_host', enabled: true }] } });
+  await assert.rejects(run(many, 'task_dispatch', { prompt: 'x' }, ctx), /target_list/);
+  assert.equal(many.calls.some(call => call.method === 'execution_submit'), false);
+
+  // A failed bind is surfaced, never silently swallowed.
+  resetCoordinatorBindingCache();
+  const brokenBind = fakeGateway({ session_bind: () => { throw new Error('bind down'); } });
+  await assert.rejects(run(brokenBind, 'task_dispatch', { prompt: 'x', targetId: 'a' }, ctx), /bind down/);
+});
+
+test('task_get stays compact and only reveals the prompt on request', async () => {
+  const view = {
+    jobId: 'job-1', sourceId: 'src-1', title: 'T', targetId: 'host-1', executionStatus: 'completed', currentAttemptId: 'att-1',
+    traceId: 'trace-1', updatedAt: '2026-12-09T00:00:00.000Z', resultSummary: 'done', pendingProcessRequestCount: 2,
+    atomicTaskReceipt: { atomicTaskId: 'deck', ok: true }, atomicTaskGate: { required: true, passed: true },
+    suggestedNextSteps: [{ taskId: 'a' }], businessAcceptance: { reviewStatus: 'accepted', recordedAt: '2026-12-09T01:00:00.000Z' },
+    result: { resultArtifacts: [{ name: 'a.txt' }] },
+    attempts: [{ attemptId: 'att-1', executionStatus: 'completed', input: { prompt: 'SECRET-PROMPT' } }],
+  };
+  const gateway = fakeGateway({ execution_get: view });
+  const plain = await run(gateway, 'task_get', { jobId: 'job-1' }, ctx);
+  assert.equal(JSON.stringify(plain).includes('SECRET-PROMPT'), false);
+  assert.equal(plain.pendingProcessRequestCount, 2);
+  assert.deepEqual(plain.resultArtifacts, [{ name: 'a.txt' }]);
+  assert.deepEqual(plain.atomicTaskGate, { required: true, passed: true });
+  assert.equal(plain.latestAcceptance.reviewStatus, 'accepted');
+  assert.equal('attempts' in plain, false);
+
+  const withAttempts = await run(gateway, 'task_get', { jobId: 'job-1', includeAttempts: true }, ctx);
+  assert.equal(JSON.stringify(withAttempts).includes('SECRET-PROMPT'), false);
+  assert.equal('input' in withAttempts.attempts[0], false);
+  const withPrompt = await run(gateway, 'task_get', { jobId: 'job-1', includeAttempts: true, includePrompt: true }, ctx);
+  assert.equal(withPrompt.attempts[0].input.prompt, 'SECRET-PROMPT');
+});
+
+test('task_review auto-fills the round facts and stamps a coach decision', async () => {
+  const gateway = fakeGateway({
+    execution_get: { currentAttemptId: 'att-9', resultRevision: 'rev-9', resultDigest: 'a'.repeat(64) },
+    execution_review: { businessAcceptance: { reviewStatus: 'accepted', recordedAt: '2026-12-09T00:00:00.000Z' } },
+  });
+  const accepted = await run(gateway, 'task_review', { jobId: 'job-1', reviewStatus: 'accepted', note: 'ok' }, ctx);
+  assert.equal(accepted.recordedAt, '2026-12-09T00:00:00.000Z');
+  const review = gateway.calls.find(call => call.method === 'execution_review').params;
+  assert.equal(review.attemptId, 'att-9');
+  assert.equal(review.resultRevision, 'rev-9');
+  assert.equal(review.resultDigest, 'a'.repeat(64));
+  assert.deepEqual(review.decidedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-session' });
+
+  // rejected is recorded as changes_requested but the caller's value is echoed, with the reason kept.
+  const rejected = await run(gateway, 'task_review', { jobId: 'job-1', reviewStatus: 'rejected', note: '不合格' }, ctx);
+  assert.equal(rejected.reviewStatus, 'rejected');
+  assert.equal(rejected.recordedReviewStatus, 'changes_requested');
+  const lastReview = gateway.calls.filter(call => call.method === 'execution_review').at(-1).params;
+  assert.equal(lastReview.reviewStatus, 'changes_requested');
+  assert.equal(lastReview.note, '[rejected] 不合格');
+});
+
+test('approval_answer stamps coach identity and a generated clientRequestId', async () => {
+  const gateway = fakeGateway({ execution_process_answer: (params) => ({
+    requestId: params.requestId, status: 'answered', answer: { outcome: params.outcome, clientRequestId: params.clientRequestId } }) });
+  const data = await run(gateway, 'approval_answer', { jobId: 'job-1', requestId: 'req-1', outcome: 'approved', note: 'ok' }, ctx);
+  assert.equal(data.status, 'answered');
+  const params = gateway.calls[0].params;
+  assert.match(params.clientRequestId, /^coordinator:/);
+  assert.deepEqual(params.decidedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-session' });
+});
+
+test('approval_list summarises a subtree query and the session-wide queue', async () => {
+  const request = { requestId: 'req-1', jobId: 'child-1', sourceJobId: 'child-1', kind: 'question', status: 'pending',
+    createdAt: '2026-12-09T00:00:00.000Z', deadlineAt: '2026-12-09T00:05:00.000Z',
+    questions: [{ question: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }] };
+  const subtree = fakeGateway({ execution_process_requests: { requests: [request] } });
+  const listed = await run(subtree, 'approval_list', { jobId: 'parent-1' }, ctx);
+  assert.equal(listed.total, 1);
+  assert.equal(listed.items[0].requestId, 'req-1');
+  assert.equal(listed.items[0].sourceJobId, 'child-1');
+  assert.equal(listed.items[0].question, '选哪个？');
+  assert.equal(listed.items[0].canAnswer, true);
+
+  const queue = fakeGateway({ execution_pending_approvals: { processRequests: [request] } });
+  const all = await run(queue, 'approval_list', {}, ctx);
+  assert.equal(all.total, 1);
+  assert.equal(queue.calls[0].params.originSessionId, 'coach-session');
+});
+
+test('target_list scans atomic tasks safely: good loaded, bad reported, symlink never followed', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'coordinator-tasks-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const tasks = join(root, '.1agents', 'tasks');
+  await mkdir(join(tasks, 'deck'), { recursive: true });
+  await writeFile(join(tasks, 'deck', 'task.json'), JSON.stringify({ id: 'deck', version: '1', title: 'Deck',
+    gates: { script: { runner: 'node check.js' } }, suggestedNextSteps: [{ taskId: 'a' }, { taskId: 'b' }] }));
+  await mkdir(join(tasks, 'broken'), { recursive: true });
+  await writeFile(join(tasks, 'broken', 'task.json'), '{ not json');
+  const outside = await mkdtemp(join(tmpdir(), 'coordinator-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await writeFile(join(outside, 'task.json'), JSON.stringify({ id: 'evil', version: '1' }));
+  await symlink(outside, join(tasks, 'evil'));
+
+  const gateway = fakeGateway({ execution_target_list: { targets: [
+    { targetId: 'host-1', kind: 'agent_host', name: 'H', enabled: true },
+    { targetId: 'off', kind: 'agent_host', name: 'Off', enabled: false }] } });
+  const data = await run(gateway, 'target_list', { cwd: root }, ctx);
+  assert.deepEqual(data.targets.map(target => target.targetId), ['host-1']);
+  assert.deepEqual(data.atomicTasks.map(task => task.id), ['deck']);
+  assert.equal(data.atomicTasks[0].hasScriptGate, true);
+  assert.equal(data.atomicTasks[0].suggestedNextStepCount, 2);
+  assert.equal(data.invalidTasks.length, 1);
+  assert.equal(data.invalidTasks[0].taskDir.endsWith('broken'), true);
+  assert.equal(JSON.stringify(data).includes('evil'), false, 'a symlinked task dir is never followed');
+
+  const withDisabled = await run(gateway, 'target_list', { cwd: root, includeDisabled: true }, ctx);
+  assert.deepEqual(withDisabled.targets.map(target => target.targetId), ['host-1', 'off']);
+});
+
+test('telemetry_read hits the workbench GET with the bearer token and honours markdown', async () => {
+  const seen = [];
+  const fetchStub = async (url, init) => {
+    seen.push({ url: String(url), headers: init.headers, method: init.method });
+    return { ok: true, status: 200, text: async () => String(url).includes('handoff') ? 'handoff-markdown' : '{"trace":"body"}' };
+  };
+  const data = await run(fakeGateway({}), 'telemetry_read', { view: 'trace', traceId: 'trace-1' }, { ...ctx, fetch: fetchStub });
+  assert.deepEqual(data, { trace: 'body' });
+  assert.equal(seen[0].url, 'http://127.0.0.1:36814/workbench/telemetry/traces/trace-1');
+  assert.equal(seen[0].headers.Authorization, 'Bearer wb-token');
+
+  const handoff = await run(fakeGateway({}), 'telemetry_read', { view: 'handoff', format: 'markdown', recentTurns: 3 }, { ...ctx, fetch: fetchStub });
+  assert.equal(handoff, 'handoff-markdown');
+  assert.match(seen[1].url, /\/workbench\/telemetry\/sessions\/coach-session\/handoff\?/);
+  assert.match(seen[1].url, /format=markdown/);
+  assert.match(seen[1].url, /recentTurns=3/);
+
+  await assert.rejects(run(fakeGateway({}), 'telemetry_read', { view: 'timeline', format: 'markdown' }, ctx), /markdown/);
+  await assert.rejects(run(fakeGateway({}), 'telemetry_read', { view: 'trace' }, { ...ctx, workbench: undefined }), /工作台 URL/);
+});
+
+test('exemplar_capture defaults a dsh_session source to the current session/host', async () => {
+  const gateway = fakeGateway({ exemplar_capture: (params) => ({ exemplarId: params.exemplarId ?? 'auto', received: params }) });
+  const data = await run(gateway, 'exemplar_capture', { source: { kind: 'dsh_session' },
+    annotation: { whyWorthDistilling: '好样板' }, businessLine: 'ppt' }, ctx);
+  const params = gateway.calls[0].params;
+  assert.equal(params.originSessionId, 'coach-session');
+  assert.deepEqual(params.source, { kind: 'dsh_session', sessionId: 'coach-session', host: 'dsh-local' });
+  assert.equal(params.businessLine, 'ppt');
+  assert.equal(data.exemplarId, 'auto');
+});
+
+test('task_continue / task_cancel / task_list project the compact rows', async () => {
+  const gateway = fakeGateway({
+    execution_continue: { jobId: 'job-1', attemptId: 'att-2', executionStatus: 'submitted', traceId: 'trace-1' },
+    execution_cancel: { jobId: 'job-1', executionStatus: 'canceled' },
+    execution_list: { total: 1, offset: 0, limit: 20, jobs: [{ jobId: 'job-1', title: 'T', executionStatus: 'working', targetId: 'host-1', updatedAt: 'u' }] },
+    execution_get: { pendingProcessRequestCount: 1, pendingApprovalId: 'req-1', atomicTaskReceipt: { ok: true }, suggestedNextSteps: [{}] },
+  });
+  const continued = await run(gateway, 'task_continue', { jobId: 'job-1', prompt: 'go' }, ctx);
+  assert.deepEqual(continued, { jobId: 'job-1', attemptId: 'att-2', executionStatus: 'submitted', traceId: 'trace-1' });
+  const cancelled = await run(gateway, 'task_cancel', { jobId: 'job-1' }, ctx);
+  assert.deepEqual(cancelled, { jobId: 'job-1', executionStatus: 'canceled', cancelled: true });
+  const listed = await run(gateway, 'task_list', {}, ctx);
+  assert.equal(listed.total, 1);
+  assert.equal(listed.jobs[0].pendingProcessRequestCount, 1);
+  assert.equal(listed.jobs[0].hasReceipt, true);
+  assert.equal(listed.jobs[0].suggestedNextStepCount, 1);
+  const text = await runCoordinatorToolText(gateway, ctx, 'task_cancel', { jobId: 'job-1' });
+  assert.equal(JSON.parse(text).cancelled, true);
+});
