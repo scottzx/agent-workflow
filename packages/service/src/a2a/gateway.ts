@@ -6296,7 +6296,11 @@ export class RemoteAgentGateway {
     const runs = Object.values(this.state.pptDeliveries.runs) as PptDeliveryRun[];
     const reportRuns = Object.values(this.state.reportReviews ?? {});
     return { ledger: this.ledger.readonlyState(), runs, reportRuns, reviews: [...runs.flatMap(run => run.humanReviews ?? []), ...reportRuns.flatMap(run => run.humanReviews)],
-      processRequests: this.state.processRequests ?? [], actorId: config.reviewerId, ...(config.allowedOrigins ? { allowedOrigins: config.allowedOrigins } : {}) };
+      processRequests: this.state.processRequests ?? [], actorId: config.reviewerId, ...(config.allowedOrigins ? { allowedOrigins: config.allowedOrigins } : {}),
+      atomicTaskOutcome: (attemptId: string, executionStatus: string) => {
+        const raw = this.state.jobs.find(item => item.attemptId === attemptId);
+        return this.atomicTaskOutcomeOf(raw, executionStatus, raw?.task ? Task.fromJSON(raw.task) : undefined);
+      } };
   }
   private workbench<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.workbenchQueue.then(operation);
