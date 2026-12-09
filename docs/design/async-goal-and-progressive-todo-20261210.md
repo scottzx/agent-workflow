@@ -3,7 +3,8 @@
 > 日期：2026-12-10（Asia/Shanghai）  
 > 状态：**设计定稿，待分 PR 实施；本文所有能力均以 814555e5 源码为准**  
 > Round 2：已按三路独立只读审查闭合 12 条 MUST 与全部 SHOULD；重点修正整单聚合时序、唯一 BusinessAcceptance、person 硬边界、原子任务 fail-closed、SQLite overlay、同步 CAS、Watchdog FIFO 与 manifest 精确断言。
-> Round 3：最终闭合 6 条残留 MUST 与 7 条 SHOULD；聚合交付改为专用 queue_delivery attempt + 持久化 deliverySeq，person-only 精准限定 Async Todo Job，终态通知兼容存量 Job，测试矩阵扩充至 A1–A41。
+> Round 3：闭合 6 条残留 MUST 与 7 条 SHOULD；聚合交付改为专用 queue_delivery attempt + 持久化 deliverySeq，终态通知兼容存量 Job，DeepSeek 审查 PASS。
+> Round 4：终版收口 Work/Grok 最后 2 条 MUST 与三方 7 项 SHOULD——封堵队列 Job 三条直写 `ledger.acceptance()` 入口，person-only 统一覆盖所有 Async Todo Job（`asyncTodoId || asyncTodoQueueId`），补全 4 条 `finalizePass` 路径与 `queue_delivery` 必填字段、`task_dispatch.prompt` 条件必填与唯一持久真源，测试矩阵扩充至 A1–A42。
 > 适用范围：`@1agents/acp-service`、`@1agents/dsh-acp`、A2A 网关、`:36814` 工作台，以及 `:3082` / 宿主 `/goal` 的协同边界  
 > 关联设计：[同会话 Step-by-Step 强门禁编排](./step-by-step-gated-orchestration-20261201.md)、[RSI 清单对校与工作台设计](./rsi-checklist-dag-workbench-design-20261125.md)、[术语库](../glossary.md)
 
@@ -320,7 +321,8 @@ export interface TodoJobLink {
   boundAt: string;
   lastAttemptId?: string;
   lastExecutionStatus?: string;
-  queueDelivery?: QueueDeliveryBinding;
+  /** 不落盘持久化；读视图时从唯一持久真源 LedgerJob.queueDelivery 投影，避免与 Job 侧状态漂移。 */
+  readonly queueDeliveryProjection?: QueueDeliveryBinding;
 }
 
 export interface TodoItem {
@@ -359,10 +361,10 @@ export interface AsyncTodoBoard {
   boardRevision: number;
   items: Record<string, TodoItem>;
   orderCounter: number;
-  /** 软删除墓碑（与非墓碑 200 上限分离）；每 origin 最多保留 100 条，超限按 deletedAt 最早 FIFO 淘汰。 */
+  /** 软删除墓碑（与非墓碑 200 上限分离）；每 origin 最多保留 MAX_TOMBSTONES=100 条，超限按 deletedAt 最早 FIFO 淘汰。 */
   tombstones?: Record<string, { todoId: string; deletedAt: string }>;
-  /** 墓碑保留上限常量（默认 100）。 */
-  maxTombstones?: 100;
+  /** 已被 FIFO 淘汰的墓碑 ID 轻量去重集合（防迟到/重放 upsert 复活旧已删 Todo）。 */
+  retiredTodoIds?: string[];
   /** Watchdog 的持久 quiet epoch 与熔断状态，不保存在进程内。 */
   watchdog: {
     epoch: number;
@@ -488,7 +490,7 @@ export interface TodoSnapshot {
 asyncTodos?: Record<string, AsyncTodoBoard>; // key = originSessionId
 ```
 
-`LedgerJob` 增加可选 `asyncTodoId?: string`（横向）、`asyncTodoQueueId?: string`（纵向）、`asyncTodoPersonGate?: boolean`（单 Todo 人工关标记）、`queueRevision?: number` 与 `queueDelivery?: QueueDeliveryBinding`；`StepDefinition/StepRecord` 增加可选 `asyncTodoId?: string`；`LedgerAttempt` 增加可选 `asyncTodoId?: string`，用于事件与通知归因。所有旧文件缺字段时按空集合读取，不重写历史文件。
+`LedgerJob` 增加可选 `asyncTodoId?: string`（横向）、`asyncTodoQueueId?: string`（纵向）、`queueRevision?: number` 与 `queueDelivery?: QueueDeliveryBinding`（聚合交付与 `businessAcceptanceRecorded` 的**唯一持久真源**）；`StepDefinition/StepRecord` 增加可选 `asyncTodoId?: string`；`LedgerAttempt` 增加可选 `asyncTodoId?: string`，用于事件与通知归因。所有旧文件缺字段时按空集合读取，不重写历史文件。
 
 #### SQLite
 
@@ -521,7 +523,7 @@ asyncTodos?: Record<string, AsyncTodoBoard>; // key = originSessionId
 5. `LedgerDelta`（`gateway-storage.ts:34-66`）：声明上述两个增量字段。
 6. `persistDelta()` + `loadLedgerState()`（`gateway-storage-sqlite.ts:100-170,473-506`）：按 origin 局部 upsert/read；migrate、verify、export-json 同步纳入 `GATEWAY_TABLES` 往返。
 
-单 origin 板最多 **200 个非墓碑 Todo**（含 active/parked/blocked/terminal），超过即 400/413，保护 JSON 全量写放大；`AsyncTodoBoard.maxTombstones = 100`，超限按 `deletedAt` 最早 FIFO 淘汰。被淘汰墓碑 ID 仍不得与现存活动 ID 或任何历史 Job/Step 引用冲突；`todo_update` 批量写入前先校验本批及现有总数，不能写入后再截断。
+单 origin 板最多 **200 个非墓碑 Todo**（含 active/parked/blocked/terminal），超过即 400/413，保护 JSON 全量写放大；墓碑保留上限常量 `MAX_TOMBSTONES = 100`（不写死为接口字面量类型），超限按 `deletedAt` 最早 FIFO 淘汰并将淘汰 ID 记入 `retiredTodoIds` 轻量去重集合。被淘汰墓碑 ID 既不得与现存活动 ID 或任何历史 Job/Step 引用冲突，也不允许被迟到/重放的 `todo_update` 复活（一律 409）；`todo_update` 批量写入前先校验本批及现有总数，不能写入后再截断。
 
 迁移兼容：
 
@@ -682,8 +684,8 @@ todos[]
 - `StepRecord` 对应可选字段
 - `StepWorkflowStep.goal?: string`、`atomicTaskId?: string`
 - `StepWorkflowStep.atomicTaskFreeze?: AtomicTaskFreeze`（**仅网关生成**）
-- `LedgerJob.asyncTodoId?: string` 用于横向单 Todo Job；纵向队列 Job 使用 `asyncTodoQueueId?: string`，各 Step 自己的 `asyncTodoId` 指向队列项，避免一个 Job 被迫绑定多个 todoId；单 Todo 人工关用 `asyncTodoPersonGate?: boolean` 标记
-- `LedgerJob.queueRevision?: number` 记录动态队尾合同版本；`LedgerJob.queueDelivery?: QueueDeliveryBinding` 记录最终聚合交付，非队列 Job 必须缺省
+- `LedgerJob.asyncTodoId?: string` 用于横向单 Todo Job；纵向队列 Job 使用 `asyncTodoQueueId?: string`，各 Step 自己的 `asyncTodoId` 指向队列项，避免一个 Job 被迫绑定多个 todoId；两者任一存在即标定该 Job 为 Async Todo Job
+- `LedgerJob.queueRevision?: number` 记录动态队尾合同版本；`LedgerJob.queueDelivery?: QueueDeliveryBinding` 记录最终聚合交付（唯一持久真源，板侧仅做只读视图投影），非队列 Job 必须缺省
 - 编译器对每个 `StepDefinition.gates` **显式 emit 归一化后的 `humanGate: false/true`**，不得省略；`advancePolicy` 不参与 `dependsOn`/解锁计算，纵向释放只读原生门禁状态
 
 纵向队列整体属于一个“队列 Job”，最终 Job completed 仅表示所有 Step passed。每一项 Todo 的验收/备注写入 `TodoItem.reviews`；**同一聚合 resultRevision 整单最多一条 `BusinessAcceptance`**。全部 Todo accepted 才写整单 accepted；任一 Todo 退回则写整单 changes_requested，并在 note 中附 `asyncTodoId`。禁止对同一版本写 N 条 BusinessAcceptance。
@@ -692,12 +694,16 @@ todos[]
 
 聚合交付的时序与实现固定如下：
 
-1. **同一次账本事务、新建专用 Attempt**：最后一步通过（正常 `passed`，或 `blocked → person recover_takeover_pass`）时，`transitionJobStep()` 必须在 `this.event() → refresh() → foldStepsToExecutionStatus()`（`ledger.ts:913-929`）之前调用 `finalizeStepJobDelivery(state, job, finalStep, action, now)`。该函数**新建**一条 `operation:'queue_delivery'`、`executionStatus:'completed'`、`resultAvailable:true` 的专用聚合 attempt，并把 `job.currentAttemptId` 指向它；绝不覆写最后一步的 executor/checker/evaluator attempt 或任何 StepRecord。旧 current attempt 原样保留，若已有 result 也自然留在历史中。
-2. 专用 attempt 至少持久化 `attemptId/jobId/operation:'queue_delivery'/requestDigest:transitionKey/targetId/targetSnapshot/submissionStatus:'accepted'/executionStatus:'completed'/stale:false/createdAt/updatedAt/result`；`result` 含聚合 `resultRevision/resultDigest/resultAvailable:true/artifactLinks/resultArtifacts/observedAt`。target/cwd 等上下文从触发终步的 attempt 复制，聚合产物由全部 passed Step 的 `frozenArtifacts` 按 `(path,digest)` 去重生成。同一次 mutate 追加引用新 attemptId 的 `queue.delivery_finalized` 事件。
-3. **持久化单调 `deliverySeq`**：`QueueDeliveryBinding` 与 `LedgerJob.queueDelivery` 保存 `deliverySeq`、`transitionKey`、新 attemptId 与版本。每次新聚合 `deliverySeq = (job.queueDelivery?.deliverySeq ?? 0) + 1`，`resultRevision = queue-<jobId>-d<deliverySeq>`，新 binding 的 `businessAcceptanceRecorded` 重置 false；严禁使用 `attemptsOf(jobId)` 数量、固定 r1 或任何热态 attempt 计数，避免 SQLite 冷热归档后版本倒退碰撞。
-4. **幂等与回滚重跑**：`transitionKey = sha256(canonical({jobId, finalStepId, stepAttemptIndex: finalStep.attemptCount, actionType: action.type, stepResultRevision: finalStep.resultRevision ?? null, stepResultDigest: finalStep.resultDigest ?? null, priorDeliverySeq: job.queueDelivery?.deliverySeq ?? 0}))`。幂等比较 `(job.queueDelivery.transitionKey, resultRevision)`：同一终步转换重放返回现有 binding；`recover_takeover_pass` 触发的最后一步通过同样生成 d1；`completed → person rollback_to_step → 重跑全部 passed` 时 transitionKey 变化，递增为 d2 并新建聚合 attempt，旧 d1 attempt/结果/验收完整保留且不会匹配 d2。
+1. **同一次账本事务、新建专用 Attempt（覆盖全部 4 条 `finalizePass` 路径）**：凡 `transitionStep()` 使最后一步进入 `passed`——覆盖 `step-orchestration.ts` 全部四条 `finalizePass` 路径：`advanceAfterGate`（`:428`）、`submit`（`:463`）、`approve`（`:540`）、`recover_takeover_pass`（`:608`）——`transitionJobStep()` 必须在同一次 `mutate()` 内、且在 `refresh() → foldStepsToExecutionStatus()`（`ledger.ts:913-929`）之前，先记录 `step.passed` 事件、再调用 `finalizeStepJobDelivery(state, job, finalStep, action, now)` 并通过二次 `this.event()` 追加 `queue.delivery_finalized` 事件（确保 trace 时间线中 `step.passed` 严格先于 `queue.delivery_finalized`）。该函数**新建**一条 `operation:'queue_delivery'`、`executionStatus:'completed'`、`resultAvailable:true` 的专用聚合 attempt，并把 `job.currentAttemptId` 指向它；绝不覆写最后一步的 executor/checker/evaluator attempt 或任何 StepRecord。旧 current attempt 原样保留，若已有 result 也自然留在历史中。
+2. **专用 Attempt 完整类型契约与计数排除**：新建 attempt 必须满足现码 `LedgerAttempt`（`ledger.ts:116-126`）与 `LedgerResult`（`ledger.ts:38-49`）全部必填字段：`attemptId`、`jobId`、`operation:'queue_delivery'`、`requestDigest: transitionKey`、`targetId`、`provider`（复制触发终步 attempt 的 `provider`）、`targetSnapshot`、`input`（稳定聚合载荷 `{ kind: 'queue_delivery', transitionKey, deliverySeq }`）、`submissionStatus:'accepted'`、`executionStatus:'completed'`、`stale:false`、`createdAt`、`updatedAt`、`result`；`result` 必填含 `attemptId`（等于新 `attemptId`）、`resultRevision`、`resultDigest`、`resultAvailable:true`、`artifactLinks`、`resultArtifacts`、`observedAt`。合成 attempt **显式不携带** `backendRunRef`、`sessionRole`、`stepId`（主会话槽 `job.sessions.executor.backendRunRef.contextId` 保持不变供回滚续接），且 `topology-telemetry.ts` 的 trace/轮次统计显式排除 `operation === 'queue_delivery'`。聚合产物由全部 passed Step 的 `frozenArtifacts` 按 `(path,digest)` 去重生成。
+3. **持久化单调 `deliverySeq` 与唯一真源**：`LedgerJob.queueDelivery` 是 `QueueDeliveryBinding`（含 `deliverySeq`、`transitionKey`、新 `attemptId`、`resultRevision`、`resultDigest`、`businessAcceptanceRecorded`）的**唯一持久真源**；板侧 `TodoJobLink` 不落盘保存副本，仅在读视图投影。每次新聚合 `deliverySeq = (job.queueDelivery?.deliverySeq ?? 0) + 1`，`resultRevision = queue-<jobId>-d<deliverySeq>`，新 binding 的 `businessAcceptanceRecorded` 重置 `false`；严禁使用 `attemptsOf(jobId)` 数量、固定 `r1` 或任何热态 attempt 计数，避免 SQLite 冷热归档后版本倒退碰撞。
+4. **幂等与回滚重跑**：`transitionKey = sha256(canonical({jobId, finalStepId, stepAttemptIndex: finalStep.attemptCount, actionType: action.type, stepResultRevision: finalStep.resultRevision ?? null, stepResultDigest: finalStep.resultDigest ?? null, priorDeliverySeq: job.queueDelivery?.deliverySeq ?? 0}))`。幂等比较 `(job.queueDelivery.transitionKey, resultRevision)`：同一终步转换重放返回现有 binding；`approve`（`advancePolicy:'person'` 队列终步）与 `recover_takeover_pass` 触发的最后一步通过同样生成 `d1`；`completed → person rollback_to_step → 重跑全部 passed` 时 `transitionKey` 变化，递增为 `d2` 并新建聚合 attempt，旧 `d1` attempt/结果/验收完整保留且不会匹配 `d2`。
 5. `transitionJobStep()` 只有在聚合 binding 与新 attempt 落盘后才允许 Job 折叠为 completed。`emitStepJobTerminalNoticeIfReady()` 的唯一定义在 `gateway.ts:4810`，共有 **8 处调用点**：`:3897, :5109, :5118, :5991, :6007, :7241, :7270, :7283`。仅当 `job.queueDelivery` 存在时，completed 分支 noticeId 纳入 `job.queueDelivery.resultRevision`；非队列普通多步 Job 严格保持既有 `['step-job-terminal', sourceId, jobId, status]` 不变，升级零重复通知。
-6. `async_todo_review` 只更新对应 `TodoItem.reviews`；全部 accepted 后，由**队列整单验收专用 mutation** 在内联执行等价 current-attempt/version 校验后写唯一 BusinessAcceptance，并在同一 `mutate()` 检查并原子置 `job.queueDelivery.businessAcceptanceRecorded=true`。同一版本一旦写过 changes_requested/accepted 就禁止第二条；继续返工必须生成新聚合 revision。不得修改共享 `JobLedger.acceptance()`（`ledger.ts:1465-1476`）对非队列普通 Job 的既有契约。
+6. **封堵三条既有直写 `ledger.acceptance()` 路径与唯一整单验收守卫**：凡 `job.asyncTodoQueueId` 非空的纵向队列 Job，严禁任何入口直接调用共享 `JobLedger.acceptance()`（`ledger.ts:1465-1475`）或抢先触发 `continueByConvention()`：
+   - `execution_review`（`gateway.ts:6016-6019`）：遇到队列 Job 直接返回 400/409 拒绝（指引改走 `async_todo_review` 逐项验收），绝不绕过 `TodoItem.reviews`；
+   - Layer B `task_review`（`packages/dsh-plugin/src/coordinator-tools.ts:218-222`）：识别队列 Job 后，带 `todoId` 自动路由至 `async_todo_review`，未传 `todoId` 且队列含多项 Todo 时拒绝猜选，绝不透传调用 `execution_review`；
+   - 工作台 `/acceptance`（`gateway.ts:4505-4516` `acceptWorkbenchTask`）：对队列 Job 的 `person` 终验必须经同一**队列整单验收专用 mutation**（校验全部 Todo 已完成逐项 review 且 `job.queueDelivery.businessAcceptanceRecorded === false`），在同一 `mutate()` 内联执行等价 current-attempt/version 校验、写入唯一 `BusinessAcceptance` 并原子置 `job.queueDelivery.businessAcceptanceRecorded = true`，绝不直调共享 `ledger.acceptance()` 或同版本写第二条记录；
+   - `async_todo_review` 只更新对应 `TodoItem.reviews`；全部 Todo accepted 后才调用上述队列整单验收专用 mutation 写入唯一整单 `BusinessAcceptance` 并按需触发 `continueByConvention()`。同一聚合版本一旦写过 `changes_requested` 或 `accepted` 即禁止第二条；继续返工必须生成新聚合 revision。共享 `JobLedger.acceptance()` 对非队列普通 Job 的既有契约保持不变。
 7. 新专用 attempt 天然满足 `JobLedger.acceptance()` 的 `attemptId === currentAttemptId && executionStatus === 'completed' && result.resultAvailable === true`；聚合、逐项 review、整单 acceptance 与通知按同一 Job/Board 版本串行化，`person` Step receipt 不替代最终整单业务终验。
 
 ### 5.2 原子任务桥接与防篡改预冻结
@@ -758,12 +764,12 @@ Checklist/rubric prompt 继续复用 `buildCheckerPrompt()` / `buildEvaluatorPro
 | 当前 Step passed | 自动解锁下一步并同会话续发 | 否 |
 | 全部 Step passed | 同事务先聚合交付再折叠 completed，随后整单终态通知 | 是，携带最终 Snapshot 供逐项验收 |
 
-恢复动作继续调用 `recoverBlockedStep()` / `rollbackStepTo()`；不新增“强制跳过”接口。**person-only 收紧严格限定于 Async Todo Job**：`job.asyncTodoQueueId` 存在的纵向队列，或带 `job.asyncTodoPersonGate=true` 标记的单 Todo Job（显式 `humanGate:true` / `advancePolicy:'person'`）。非 Async Todo 的传统多步 Job 保持 `gateway.ts:756-757`  descriptor 与既有 coach 行为不变。
+恢复动作继续调用 `recoverBlockedStep()` / `rollbackStepTo()`；不新增“强制跳过”接口。**person-only 收紧统一覆盖全部 Async Todo Job**：凡带 `job.asyncTodoId`（所有横向单 Todo Job，无论是否显式配置 `humanGate` / `advancePolicy`）或 `job.asyncTodoQueueId`（所有纵向队列 Job）的 Job 均强制启用；仅两字段均缺省的传统非 Async Todo 多步 Job 保持 `gateway.ts:756-757` 公开 descriptor 与既有 coach 行为不变。
 
-1. **纯状态机（限定作用域）**：`transitionStep()` 新增显式选项 `requirePersonForApproval`，由 ledger 根据上述 Job 标记传入；开启时 `approve`（`step-orchestration.ts:530-540`）与 `recover_takeover_pass`（`:597-608`）强制 `decidedBy.kind === 'person'`。默认 false，传统 Job 不改变行为。
-2. **Todo takeover 前置条件**：默认 `allowHumanOverride:false` 时，已配置 script/checklist 但 receipt 非 pass 的 `recover_takeover_pass` 一律拒绝；未配置门禁不要求 receipt，仅 rubric observe warning 可在其他条件满足时由 person 放行。显式 true 时仅工作台/relay 的 person 可接管未通过门禁，必须提供非空 frozenArtifacts、严格 attempt/revision/digest 绑定，并写入包含跳过门禁证据与理由的完整 person 审计；coach/`/invoke` 无论真假均 403。
-3. **RPC 边界（限定作用域）**：`/invoke` 对上述 Async Todo Job 的 `step_decide(approve)`、`step_recover(takeover_pass)` 返回 403，只有工作台/relay 可注入 person；`step_rollback` 保持全 RPC 拒绝。Async Todo 仍允许 coach 的 `request_changes/cancel/retry/reset_session`，但不得记录 person。传统非 Todo Job 的 approve/takeover 保持既有 descriptor 与行为。
-4. **验收边界**：`execution_review` 与 `async_todo_review` 在 RPC 边界拒绝调用方自报 `decidedBy.kind='person'`；coach 验收不能充当 person 出口。页面/relay 由网关注入 person。
+1. **纯状态机统一守卫（无内部旁路）**：`transitionStep()` 新增显式选项 `{ requirePersonForApproval?: boolean; allowHumanOverride?: boolean }`，由 ledger 按上述 Async Todo Job 标记（`Boolean(job.asyncTodoId || job.asyncTodoQueueId)`）与当前 Step 绑定的 Todo 归一化合同统一传入——包括 `recoverBlockedStep()`（`step-driver.ts:1217-1225`）、工作台页面与 RPC 全部共用该状态机入口。`requirePersonForApproval: true` 时，`approve`（`step-orchestration.ts:530-540`）与 `recover_takeover_pass`（`:597-608`）一律强制 `decidedBy.kind === 'person'`；默认 `false` 时，传统非 Async Todo 多步 Job 行为不变。
+2. **Todo takeover 前置条件（状态机层强制执行）**：在 `transitionStep()` 的 `recover_takeover_pass` 分支中，对所有 Async Todo Job（含默认 `coordinator` 横向单 Todo 与纵向队列），默认 `allowHumanOverride: false` 时，已配置 `script`/`checklist` 但 receipt 非 `pass` 的接管一律拒绝；未配置门禁不要求 receipt，仅 rubric `observe` warning 可在其他条件满足时由 person 放行。显式 `allowHumanOverride: true` 时，仅工作台/relay 的 `person` 可接管未通过门禁，必须提供非空 `frozenArtifacts`、严格 attempt/revision/digest 绑定，并写入包含跳过门禁证据与理由的完整 person 审计；coach/`/invoke` 无论真假均 403。
+3. **RPC 边界（覆盖全部 Async Todo Job）**：`/invoke` 对所有带 `job.asyncTodoId` 或 `job.asyncTodoQueueId` 的 Async Todo Job 的 `step_decide(approve)`、`step_recover(takeover_pass)` 一律返回 403（无论 `allowHumanOverride` 真假、无论是否为默认 `coordinator` 横向单 Todo），只有工作台/relay 可注入 `person`；`step_rollback` 保持全 RPC 拒绝。Async Todo 仍允许 coach 的 `request_changes/cancel/retry/reset_session`，但不得记录 `person`。仅两字段均缺省的传统非 Todo 多步 Job 保持既有 descriptor 与行为。
+4. **验收边界**：`execution_review` 与 `async_todo_review` 在 RPC 边界拒绝调用方自报 `decidedBy.kind='person'`；对纵向队列 Job，`execution_review` 直接拒绝、工作台 `/acceptance` 与 `task_review` 走 §5.1 队列专用守卫；coach 验收不能充当 `person` 出口，页面/relay 由网关注入 `person`。
 
 ### 5.5 运行中动态增删未解锁待办与版本 CAS
 
@@ -827,7 +833,7 @@ todo?: TodoItemInput;
 todos?: TodoItemInput[]; // 2..50，纵向队列
 ```
 
-`task_dispatch.parameters.todo` 与 `.todos.items` 必须复用上面的 `todoItemProperty`，不得另抄一份较窄 schema；`todos` 的源约束为 minItems:2、maxItems:50。`todo` 与 `todos` 同时出现返回参数错误；`prompt` 在 Todo 模式下改为可选，但每个 Todo 必须有自己的 goal。既有非 Todo 调用保持 `prompt` 必填。
+`task_dispatch.parameters.todo` 与 `.todos.items` 必须复用上面的 `todoItemProperty`，不得另抄一份较窄 schema；`todos` 的源约束为 minItems:2、maxItems:50。`todo` 与 `todos` 同时出现返回参数错误。为避免现码 `coordinator-spec.ts:74` 的 `required: ['prompt']` 经 `coordinatorDshParameters()` 标死 DSH 顶层 `prompt.required = true` 导致 Todo 模式无 `prompt` 派单被 DSH 拒收，`task_dispatch` 源定义把 `prompt` 移出顶层 `required`（改为 `required: []`），由 `validateCoordinatorArguments()` 按语境条件强制校验：**无 `todo`/`todos` 的传统派单缺少 `prompt` 一律 400**；**有 `todo`/`todos` 时 `prompt` 可选，但每项 Todo 必须有自己的 `goal`（缺失 400）**。
 
 新工具。以下首先是 **`CoordinatorProperty` 源定义**，不是可直接传给 `defineTool()` 的 DSH 参数；每个字段都带 `description`，bounds 供 MCP schema 与执行期校验：
 
@@ -866,7 +872,7 @@ export const todoAcceptanceProperty: CoordinatorProperty = {
   type: 'object', description: '本 Todo 的完成定义；逐项结论只写板内 reviews。', properties: {
     criteria: { type: 'array', description: '可核验完成标准。', minItems: 1, maxItems: 50, items: str('一条标准。', 2000) },
     requiredArtifacts: { type: 'array', description: '必需产物相对路径。', maxItems: 50, items: str('相对路径。', 1024) },
-    allowHumanOverride: bool('是否允许 person 在特定条件下接管放行；默认 false。'),
+    allowHumanOverride: bool('默认 false 拒绝未通过的 script/checklist takeover；显式 true 仅允许工作台/relay 的 person 凭非空冻结产物、版本绑定与跳过审计接管，coach 或 /invoke 一律 403。'),
   }, required: ['criteria'], additionalProperties: false,
 };
 
@@ -918,7 +924,7 @@ export const TODO_UPDATE_TOOL: CoordinatorToolSpec = {
 
 转换后的完整形态约束：顶层 `TODO_UPDATE_TOOL.parameters.items` 本身在该 tool 的 `required` 中，因此转换后 **`items` 属性表节点保留 `required:true`**，同时剥离数组边界键 `maxItems`/`minItems`；而数组元素节点 `items.items` 绝不带 `required`。`todoItemProperty` 是 object，输出 `properties + additionalProperties:false`，不输出 required 数组；`goal` 在源层是可选标注，由执行期按工具语境条件校验（因此 DSH 节点不写 required:true），`acceptance.criteria` 在源 required 中，转换后只有该属性节点写 `required:true`；`gates/script/checklist/rubric/acceptance/wakePolicy` 每个 object 都有显式 additionalProperties:false，所有可选布尔/枚举字段省略 required，所有数组 items 递归后都不带 required。MCP 端仍保留全部 bounds 与条件 required 语义。
 
-`validateCoordinatorArguments()` 强制：`task_dispatch.todos[]` 每一项，以及 `todo_update.items[]` 所有非 `delete:true` 项，缺少 goal 一律 400；删除形态按 `TodoUpdateItemInput` 只接受 `{todoId, delete:true}`。
+`validateCoordinatorArguments()` 强制：`task_dispatch` 在无 `todo`/`todos` 时 `prompt` 必填（缺失 400），有 `todo`/`todos` 时 `prompt` 可选且 `todo` 及 `todos[]` 每一项缺少 `goal` 一律 400；`todo_update.items[]` 所有非 `delete:true` 项缺少 `goal` 一律 400，删除形态按 `TodoUpdateItemInput` 只接受 `{todoId, delete:true}`。
 
 `task_dispatch` 返回新增 `todoBindings: [{todoId, jobId, stepId?}]`；`task_get` 增加可选 `asyncTodo`；`task_review` 增加可选 `todoId`，缺省时若 Job 唯一绑定 Todo 则自动补齐，多绑定时拒绝猜选。
 
@@ -966,8 +972,8 @@ todos: {
 - `buildGatewayServiceManifest()` 的 `capabilities = Object.keys(REMOTE_AGENT_METHODS)`，`methods = REMOTE_AGENT_METHODS`，metadata 也只从既有三个方法表生成。
 - v1 不向 `REMOTE_AGENT_METHODS`、`TARGET_METHODS`、`DISCOVERY_METHODS`、`EXEMPLAR_METHODS`、`TICKET_METHODS`、`HANDOFF_METHODS` 添加任何键；不修改任何既有 descriptor。
 - 防破线清单：禁止修改会被 manifest 序列化的共享 Zod schema、`REMOTE_AGENT_METHODS`、`method-returns.ts`、`sessionNoticeSchema`；禁止把 `todos` 提升为公开 `execution_submit` 的具名 schema 字段。Todo 参数只存在于 Layer B 源定义、执行期验证与私有 RPC。
-- `step_decide` / `step_recover` 的 person-only 仅作用于 Async Todo Job；传统非 Todo 多步 Job 保持 `gateway.ts:756-757` 原 descriptor 与行为。把传统 Job 一并全局收紧需要独立破坏性 PR 同步演进 descriptor，本 v1 不夹带。
-- 私有 `async_todo_*` 由 `invokeMethod()` 独立分支处理，不出现在 DreamMate 节点公开目录。现码 `/invoke` 仅绑定 `127.0.0.1`，依赖本机信任边界，**没有独立 bearer 鉴权**；子 worker 在 `packages/dsh-plugin/src/index.ts:359-365` 的 `runCoordinator` 与 `runCoordinatorTool` 层被拦截且不持有 `async_todo_*` 工具。person 门禁/提问另由路由与状态机双层 403 硬阻断，仅工作台页面/受信中继可注入 person。
+- `step_decide` / `step_recover` 的 person-only 与 `allowHumanOverride` 403 硬阻断覆盖所有 Async Todo Job（`job.asyncTodoId || job.asyncTodoQueueId`）；传统非 Todo 多步 Job 保持 `gateway.ts:756-757` 原 descriptor 与行为。把传统 Job 一并全局收紧需要独立破坏性 PR 同步演进 descriptor，本 v1 不夹带。
+- 私有 `async_todo_*` 由 `invokeMethod()` 独立分支处理，不出现在 DreamMate 节点公开目录。现码 `/invoke` 仅绑定 `127.0.0.1`，依赖本机信任边界，**没有独立 bearer 鉴权**；活跃 A2A 子工位在 `packages/dsh-plugin/src/index.ts:359-365` 的 `runCoordinator` 及 HTTP/stdio MCP 入口的 `blocked` 回调处被拦截（`coordinator-tools.ts` 的 `runCoordinatorTool` 本身不查 `currentA2AExecution`）且不持有 `async_todo_*` 工具。`step_decide`/`step_recover` 的 person 路由+状态机双层 403 是面向 Async Todo Job 的新增行为（不改变既有传统多步 Job 仅拒绝 RPC 自报 person 的现状），仅工作台页面/受信中继可注入 person。
 - 新增 TypeScript interface、JSON 存储字段、REST/SSE 事件名均不经过 manifest 序列化。
 - 因此：
 
@@ -1139,7 +1145,7 @@ SSE：
 | A14 | rubric observe 解析失败/session_lost | 仅 evaluator 在 observe 下 warning；executor/checker 丢失必须 blocked |
 | A15 | rubric block 无 threshold 且只有 score | gate_error→blocked |
 | A16 | humanGate approve 用旧 revision/digest | 409/version conflict |
-| A17 | 三组对照与验收边界：① override=false 且 script/checklist 未 pass；② override=true + person + 非空 frozenArtifacts + 版本绑定齐全；③ override=true 但由 coach 或 `/invoke` 触发；另测 coach approve、execution_review/async_todo_review 自报 person | ①拒绝；②允许接管并留下含跳过证据/理由的 person 审计；③及后续 person 冒充均 403；仅页面/relay 可注入 person |
+| A17 | 四组对照与验收边界：① override=false 且 script/checklist 未 pass；② override=true + person + 非空 frozenArtifacts + 版本绑定齐全；③ override=true 但由 coach 或 `/invoke` 触发；④ 默认 `advancePolicy:'coordinator'`、省略 `humanGate`、仅带 `job.asyncTodoId` 的横向单 Todo 阻塞后（override=false/true 均测）由 coach/`/invoke` 触发 `takeover_pass`；另测 coach approve、execution_review/async_todo_review 自报 person | ①拒绝；②允许接管并留下含跳过证据/理由的 person 审计；③④及后续 person 冒充均由路由与状态机双层 403/拒绝；仅页面/relay 可注入 person |
 | A18 | coach 回答 kind=question | 403 `QUESTION_REQUIRES_PERSON` |
 | A19 | 未完成 ticket_self_check 就 ticket_submit | 拒绝并局部打回；超预算 blocked |
 | A20 | 动态修改 running/passed Step | 409，历史不变 |
@@ -1156,19 +1162,20 @@ SSE：
 | A31 | SSE cursor 过期 | 发 resync_required，客户端回 REST 全量投影 |
 | A32 | JSON→SQLite→JSON；SQLite 在线 todo_upsert→close→loadHotState | Todo、Job 绑定、验收与事件序号完全一致；重启读回同一 boardRevision 与 nudgeSlots |
 | A33 | SQLite CAS 写失败 | 内存板与磁盘均不出现半更新 |
-| A34 | 13 工具真实 DSH 激活 | 0 JsonSchemaError；无 bounds/items.required/缺 additionalProperties |
-| A35 | 旧 11 工具回归 | 名称、参数、返回、权限与基线一致 |
+| A34 | 13 工具真实 DSH 激活 + `task_dispatch` 条件 `prompt` | 0 JsonSchemaError；无 bounds/items.required/缺 additionalProperties；Todo 模式无 `prompt` 通过，非 Todo 模式无 `prompt` 400 |
+| A35 | 旧 11 工具回归 | 名称、参数、返回、权限与基线一致；传统 `task_dispatch` 仍强制 `prompt` |
 | A36 | `/manifest` | 精确 251,804 bytes，增量 0 |
 | A37 | 删除带活动 Job 的 Todo | 409；终态后可软删除且历史可查 |
 | A38 | auto_advance 遇 humanGate=true；person 遇 humanGate=false | 两种组合均派单前 400；归一化结果始终含显式布尔 humanGate |
-| A39 | N 个 Todo 逐个 accepted/退回；最后 Step passed；全部 passed 但未终验 | 同事务新建 queue_delivery attempt（d1）先于 completed，不覆写 Step attempt；队列 noticeId 含 d1，传统 Job noticeId 不变；reviews 有 N 条但 BusinessAcceptance 仅 1 条，第 1 条 accepted 不触发 convention；未终验 Todo 仍 awaiting_acceptance |
+| A39 | N 个 Todo 逐个 accepted/退回；最后 Step passed；全部 passed 但未终验；分别直调 `execution_review`、无 `todoId` 的 `task_review`、工作台 `/acceptance` | 同事务先记 `step.passed` 再新建 `queue_delivery` attempt（含 `provider/input/result.attemptId`，`d1`）并记 `queue.delivery_finalized` 先于 completed，不覆写 Step attempt；队列 noticeId 含 d1，传统 Job noticeId 不变；reviews 有 N 条但 BusinessAcceptance 仅 1 条，第 1 条 accepted 不触发 convention；三条直写路径均无法绕过逐项 review 或重复写第二条验收；未终验 Todo 仍 awaiting_acceptance |
 | A40 | 通知已 ack 但未 task_review | Todo 不 terminal；ack 与验收分离 |
-| A41 | 最后一步 blocked→person recover_takeover_pass（allowHumanOverride=true、非空 frozenArtifacts、版本绑定齐全）；随后 completed→person rollback_to_step→重跑全部 passed | 首次生成 d1 专用聚合 attempt；回滚重跑生成 d2 新 attempt，deliverySeq 递增，旧 d1/验收完整保留且不污染 d2；transitionKey 变化，重放同转换不重复生成 |
+| A41 | 最后一步 blocked→person recover_takeover_pass（allowHumanOverride=true、非空 frozenArtifacts、版本绑定齐全）；随后 completed→person rollback_to_step→重跑全部 passed；对已验收版本重放工作台 `/acceptance` 与 `execution_review` | 首次生成 d1 专用聚合 attempt；回滚重跑生成 d2 新 attempt，deliverySeq 递增，旧 d1/验收完整保留且不污染 d2；transitionKey 变化，重放同转换不重复生成；对已验收版本重放 `/acceptance` 或直调 `execution_review` 均拒绝 |
+| A42 | `advancePolicy:'person'` 纵向队列最后一步经 `approve`（`step-orchestration.ts:540`）通过 | 同事务先记 `step.passed` 再生成 `d1` 专用 `queue_delivery` attempt 并记 `queue.delivery_finalized`，`job.currentAttemptId` 指向该 attempt 且可完成唯一整单验收；trace 轮次统计排除 `queue_delivery` |
 
 ### 7.8 建议三路异模型审核员重点攻防
 
 1. **magpie/group/work**：攻击“计划态与执行态分离是否真实落地”。重点检查 3.3、3.5、5.1，寻找可能产生第二套执行状态、默认人工关被误关、Job completed 被误当 Todo accepted 的漏洞。
-2. **magpie/group/deepseek-v4.1**：攻击存储与并发。重点检查 3.6、4.1、5.1、5.5、7.7 的 A2/A3/A21/A22/A32/A33/A41，验证 JSON/SQLite CAS、聚合 attempt、回滚重跑、事件归属、动态追加与冷热迁移没有覆盖窗口。
+2. **magpie/group/deepseek-v4.1**：攻击存储与并发。重点检查 3.6、4.1、5.1、5.5、7.7 的 A2/A3/A21/A22/A32/A33/A41/A42，验证 JSON/SQLite CAS、聚合 attempt、回滚重跑、事件归属、动态追加与冷热迁移没有覆盖窗口。
 3. **magpie-responses/grok/grok-4.7@500k**：攻击安全边界与跨仓协同。重点检查 5.2、6.3–6.6、7.7 的 A9–A19/A24–A36，要求逐条证明原子任务不可伪造、person 不可冒充、Watchdog 不盲推、13 工具 DSL 合规、manifest 零增量。
 
 ---
@@ -1209,5 +1216,5 @@ SSE：
 - L0 `DelegationMirror` 六态不变。
 - 既有 `SessionDeliveryStatus` 与 FIFO 阻塞语义不变。
 - 既有 11 个 Layer B 工具原调用不变；新增能力显式 opt-in。
-- 传统非 Async Todo 多步 Job 的 coach approve/takeover 行为与 `gateway.ts:756-757` 公开 descriptor 不变；person-only 仅对 Async Todo Job 生效。
+- 传统非 Async Todo 多步 Job（`asyncTodoId` 与 `asyncTodoQueueId` 均缺省）的 coach approve/takeover 行为与 `gateway.ts:756-757` 公开 descriptor 不变；person-only 统一对所有 Async Todo Job（`asyncTodoId || asyncTodoQueueId`）生效。
 - `/manifest` 仍为 251,804 bytes，不新增公开方法。
