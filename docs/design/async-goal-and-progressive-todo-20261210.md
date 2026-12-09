@@ -5,7 +5,8 @@
 > Round 2：已按三路独立只读审查闭合 12 条 MUST 与全部 SHOULD；重点修正整单聚合时序、唯一 BusinessAcceptance、person 硬边界、原子任务 fail-closed、SQLite overlay、同步 CAS、Watchdog FIFO 与 manifest 精确断言。
 > Round 3：闭合 6 条残留 MUST 与 7 条 SHOULD；聚合交付改为专用 queue_delivery attempt + 持久化 deliverySeq，终态通知兼容存量 Job，DeepSeek 审查 PASS。
 > Round 4：闭合 Work/Grok 最后 2 条 MUST 与三方 7 项 SHOULD，Grok 审查 PASS（`MUST: 无`、`SHOULD: 无`）。
-> Round 5：最终闭环队列整单验收双支与 person 出口（任一退回立即写唯一整单 `changes_requested` 防 Case 误标 `passed`；队列含 `advancePolicy:'person'` Todo 时 coach review 只停 `blocked_human` 由工作台 person 终验，补 A43），解耦 `step.passed` 推入与 `refresh()` 折叠，拆分 `TodoJobLinkView`、O(1) `todoIdSeq` 消除写放大、补齐 `topology-telemetry.ts` 与测试迁移归属，测试矩阵扩充至 A1–A43。
+> Round 5：闭环队列整单验收双支与 person 出口，解耦 `step.passed` 推入与 `refresh()` 折叠，拆分 `TodoJobLinkView`、O(1) `todoIdSeq`，DeepSeek 审查 PASS（`MUST: 无`）。
+> Round 6：终版收口 Work/Grok 共同指出的唯一 MUST（在 `gateway.ts:2514-2552` 为纵向队列 Job 增加 Case 收敛守卫：仅 `businessAcceptanceRecorded === true` 且绑定当前聚合版本最新整单 `BusinessAcceptance.reviewStatus === 'accepted'` 才允许节点标 `passed`，覆盖零 review、退回与 `person` 待终验全部窗口），同步第 291/695/829 行 `person` 终验口径并保留 `/^todo-[0-9]+$/` 系统命名空间。
 > 适用范围：`@1agents/acp-service`、`@1agents/dsh-acp`、A2A 网关、`:36814` 工作台，以及 `:3082` / 宿主 `/goal` 的协同边界  
 > 关联设计：[同会话 Step-by-Step 强门禁编排](./step-by-step-gated-orchestration-20261201.md)、[RSI 清单对校与工作台设计](./rsi-checklist-dag-workbench-design-20261125.md)、[术语库](../glossary.md)
 
@@ -288,7 +289,7 @@ export type TodoUpdateItemInput = z.infer<typeof todoUpdateItemInputSchema>;
 
 /**
  * 每个 Todo 的验收/备注只留在板内，不写 BusinessAcceptance。
- * 同一聚合 resultRevision 整单最多一条 BusinessAcceptance；全部 Todo accepted 才写 accepted。
+ * 同一聚合 resultRevision 整单最多一条 BusinessAcceptance；全部 Todo accepted 且无 person 出口时由 coach 写整单 accepted，含 `advancePolicy:'person'` Todo 时须再由工作台/relay 注入 `decidedBy.kind==='person'` 写入。
  */
 export interface TodoReviewRecord {
   reviewId: string;
@@ -527,7 +528,7 @@ asyncTodos?: Record<string, AsyncTodoBoard>; // key = originSessionId
 5. `LedgerDelta`（`gateway-storage.ts:34-66`）：声明上述两个增量字段。
 6. `persistDelta()` + `loadLedgerState()`（`gateway-storage-sqlite.ts:100-170,473-506`）：按 origin 局部 upsert/read；migrate、verify、export-json 同步纳入 `GATEWAY_TABLES` 往返。
 
-单 origin 板最多 **200 个非墓碑 Todo**（含 active/parked/blocked/terminal），超过即 400/413，保护 JSON 全量写放大；墓碑保留上限常量 `MAX_TOMBSTONES = 100`（不写死为接口字面量类型），超限按 `deletedAt` 最早 FIFO 淘汰。防复活采用 **O(1) 有界策略**（不引入无上限数组破坏 200 项写放大保护）：系统签发 ID 使用单调递增的 `board.todoIdSeq`（任何 `seq <= todoIdSeq` 的已删系统 ID 永远拒绝复活），自定义 ID 命中现存项、未淘汰墓碑或任何历史 Job/Step 引用一律 409；`todo_update` 批量写入前先校验本批及现有总数，不能写入后再截断。
+单 origin 板最多 **200 个非墓碑 Todo**（含 active/parked/blocked/terminal），超过即 400/413，保护 JSON 全量写放大；墓碑保留上限常量 `MAX_TOMBSTONES = 100`（不写死为接口字面量类型），超限按 `deletedAt` 最早 FIFO 淘汰。防复活采用 **O(1) 有界策略**（不引入无上限数组破坏 200 项写放大保护）：系统签发 ID 使用单调递增的 `board.todoIdSeq`（形如 `todo-<seq>`），并在 schema 层将 `/^todo-[0-9]+$/` 命名空间保留给网关（调用方自定义 `todoId` 命中该正则一律 400，杜绝与发放器撞车；任何 `seq <= todoIdSeq` 的已删系统 ID 永远拒绝复活）；自定义 ID 命中现存项、未淘汰墓碑或任何历史 Job/Step 引用一律 409；`todo_update` 批量写入前先校验本批及现有总数，不能写入后再截断。
 
 迁移兼容：
 
@@ -692,7 +693,7 @@ todos[]
 - `LedgerJob.queueRevision?: number` 记录动态队尾合同版本；`LedgerJob.queueDelivery?: QueueDeliveryBinding` 记录最终聚合交付（唯一持久真源，板侧仅做只读视图投影），非队列 Job 必须缺省
 - 编译器对每个 `StepDefinition.gates` **显式 emit 归一化后的 `humanGate: false/true`**，不得省略；`advancePolicy` 不参与 `dependsOn`/解锁计算，纵向释放只读原生门禁状态
 
-纵向队列整体属于一个“队列 Job”，最终 Job completed 仅表示所有 Step passed。每一项 Todo 的验收/备注写入 `TodoItem.reviews`；**同一聚合 resultRevision 整单最多一条 `BusinessAcceptance`**。全部 Todo accepted 才写整单 accepted；任一 Todo 退回则写整单 changes_requested，并在 note 中附 `asyncTodoId`。禁止对同一版本写 N 条 BusinessAcceptance。
+纵向队列整体属于一个“队列 Job”，最终 Job completed 仅表示所有 Step passed。每一项 Todo 的验收/备注写入 `TodoItem.reviews`；**同一聚合 resultRevision 整单最多一条 `BusinessAcceptance`**。全部 Todo accepted 后，若队列不含 `advancePolicy:'person'` Todo 则写整单 accepted，含 `person` Todo 时须再等工作台/relay 注入 `decidedBy.kind==='person'` 写入整单 accepted；任一 Todo 退回则立即写整单 `changes_requested`，并在 note 中附 `asyncTodoId`。禁止对同一版本写 N 条 BusinessAcceptance。
 
 此约束是现码单值读者的硬要求：`ledger.ts:1412-1413::JobLedger.get()`、`workbench.ts:244-248::currentAcceptance()` 与 `:361` 的 `canAccept`、`delegation-mirror.ts:125`、`gateway.ts:2402` 都会取最后一条同版本验收；`gateway.ts:6016-6019` 又会据此触发 `continueByConvention()`。N 条记录会把第 1 条 Todo 的 accepted 误当整单结论。
 
@@ -707,8 +708,9 @@ todos[]
    - `execution_review`（`gateway.ts:6016-6019`）：遇到队列 Job 直接返回 400/409 拒绝（指引改走 `async_todo_review` 逐项验收），绝不绕过 `TodoItem.reviews`；
    - Layer B `task_review`（`packages/dsh-plugin/src/coordinator-tools.ts:218-222`）：识别队列 Job 后，带 `todoId` 自动路由至 `async_todo_review`，未传 `todoId` 且队列含多项 Todo 时拒绝猜选，绝不透传调用 `execution_review`；
    - **队列整单验收专用 mutation（双支收口）**：工作台 `/acceptance`（`gateway.ts:4505-4516` `acceptWorkbenchTask`）与 `async_todo_review` 共用同一队列整单验收专用 mutation，内联执行等价 current-attempt/version 校验，并按 `businessAcceptanceRecorded === false` 严格分两支：
-     - **退回支（`changes_requested`）**：`async_todo_review` 记录任一 Todo 为 `changes_requested` 时，若当前聚合版本尚未落账，**立即**经该专用 mutation 写入唯一整单 `BusinessAcceptance(changes_requested)`（`note` 附 `asyncTodoId`），原子置 `job.queueDelivery.businessAcceptanceRecorded = true`，**不调用** `continueByConvention()`（从而阻止现码 Case 收敛 `gateway.ts:2514-2552` 在缺验收记录时将 `completed` 队列误标为 `passed`）；此后拒绝同版本任何 `accepted`（含工作台 `/acceptance`）；
+     - **退回支（`changes_requested`）**：`async_todo_review` 记录任一 Todo 为 `changes_requested` 时，若当前聚合版本尚未落账，**立即**经该专用 mutation 写入唯一整单 `BusinessAcceptance(changes_requested)`（`note` 附 `asyncTodoId`），原子置 `job.queueDelivery.businessAcceptanceRecorded = true`，**不调用** `continueByConvention()`；此后拒绝同版本任何 `accepted`（含工作台 `/acceptance`）；
      - **通过支（`accepted`）**：仅当队列中**全部** Todo 的最新逐项 review **均为 `accepted`**（无缺失、无 `changes_requested`）且 `businessAcceptanceRecorded === false` 时允许写入唯一整单 `BusinessAcceptance(accepted)` 并原子置 `true`、按需触发 `continueByConvention()`。进一步按 `advancePolicy` 分流：**若队列任一 Todo 的 `advancePolicy === 'person'`，该通过支强制要求 `decidedBy.kind === 'person'`（仅工作台页面 `/acceptance` 或受信中继注入）**——coach 提交最后一条 `async_todo_review(accepted)` 后只把队列推进到 `blocked_human` 等待工作台人工终验，**绝不**由 coach 代写整单 `BusinessAcceptance` 或抢占 `businessAcceptanceRecorded`；仅当队列所有 Todo 均非 `advancePolicy === 'person'` 时，最后一条 `async_todo_review(accepted)` 才由 coach 触发写入唯一整单 `accepted`。
+   - **队列 Job 的 Case 收敛守卫（`gateway.ts:2514-2552`）**：现码 Case 收敛（由 `emitStepJobTerminalNoticeIfReady` `:4851` 与 `reconcileCaseNodes` `:5121` 触发）在 `:2524/:2540` 仅对 `changes_requested` 或 pending process request 停住，缺验收记录时会把 `completed` 队列提前标为 `passed`（且被 `assertPassedCaseNodesUnchanged` 锁定不可回退）。因此对 `job.asyncTodoQueueId` 非空且绑定 Case 节点的纵向队列 Job，必须在 `gateway.ts:2524` 与 `:2540` 显式增加收敛前置：**仅当 `job.queueDelivery?.businessAcceptanceRecorded === true` 且绑定当前聚合 attempt/revision/digest 的整单 `BusinessAcceptance.reviewStatus === 'accepted'` 时，才允许 Case 节点收敛为 `passed`**；在刚 `completed` 尚无 review 的窗口、退回 `changes_requested` 后、以及含 `person` Todo 等待工作台人工终验（`blocked_human`）期间，收敛一律 `return` 保持节点 `running`，绝不提前标 `passed` 或放行下游 Case 路由。非队列既有 Job 保持原收敛逻辑不变。
    - 同一聚合版本一旦写过 `changes_requested` 或 `accepted` 即禁止第二条；继续返工必须生成新聚合 revision。共享 `JobLedger.acceptance()` 对非队列普通 Job 的既有契约保持不变。
 7. 新专用 attempt 天然满足 `JobLedger.acceptance()` 的 `attemptId === currentAttemptId && executionStatus === 'completed' && result.resultAvailable === true`；聚合、逐项 review、整单 acceptance 与通知按同一 Job/Board 版本串行化，`person` Step receipt 不替代最终整单业务终验。
 
@@ -826,7 +828,7 @@ request(expectedBoardRevision, expectedJobVersion, queueRevision)
 | `async_todo_get` | origin, todoId | Todo + Job 原生状态 + 验收历史 | 本 origin |
 | `async_todo_delete` | origin, todoId, expectedBoardRevision | 墓碑 + revision | 活动 Job 存在时 409 |
 | `async_todo_dispatch` | origin, todoId 或 todoIds[], targetId?, expectedBoardRevision, clientRequestId | LedgerJobView + todoBindings | 复用 execution_submit 全部预检与路由 |
-| `async_todo_review` | origin, todoId, jobId, reviewStatus, note, attempt/revision/digest? | TodoReviewRecord；全部 accepted 时另返回唯一整单 BusinessAcceptance | 仅 coach；person 仍走工作台 |
+| `async_todo_review` | origin, todoId, jobId, reviewStatus, note, attempt/revision/digest? | TodoReviewRecord；全部 `accepted` 且队列不含 `advancePolicy:'person'` Todo 时另返回唯一整单 `BusinessAcceptance`；含 `person` Todo 时只返回 review 与 `blocked_human` 待决提示；任一 `changes_requested` 时另返回唯一整单 `changes_requested` | 仅 coach；person 仍走工作台 |
 
 `async_todo_dispatch` 的纵向形态接受 `todos: TodoItemInput[]`；`task_dispatch` 只是它的 Layer B 封装。单 Todo 横向形态生成一个隐式 Step 或保持旧单步 Job，由 `纵向队列` 开关区分；v1 推荐统一编译为单 Step，以复用门禁而不改变旧 `execution_submit` 的默认行为。
 
@@ -1174,11 +1176,11 @@ SSE：
 | A36 | `/manifest` | 精确 251,804 bytes，增量 0 |
 | A37 | 删除带活动 Job 的 Todo | 409；终态后可软删除且历史可查 |
 | A38 | auto_advance 遇 humanGate=true；person 遇 humanGate=false | 两种组合均派单前 400；归一化结果始终含显式布尔 humanGate |
-| A39 | N 个 Todo 逐个 accepted/退回；最后 Step passed；全部 passed 但未终验；分别直调 `execution_review`、无 `todoId` 的 `task_review`、工作台 `/acceptance` | 同事务先无刷新追加 `step.passed`、再新建 `queue_delivery` attempt（含 `provider/input/result.attemptId`，`d1`）、再 `event('queue.delivery_finalized')` 统一折叠 completed，不覆写 Step attempt；队列 noticeId 含 d1，传统 Job noticeId 不变；**首条 Todo 退回立即写入且仅写入一条整单 `BusinessAcceptance(changes_requested)`（note 带 `asyncTodoId`），不触发 convention，Case 节点（`gateway.ts:2514-2552`）不得标 `passed`，后续工作台 `/acceptance` 被拒**；全 accepted 时 reviews 有 N 条但 BusinessAcceptance 仅 1 条，第 1 条 accepted 不触发 convention；三条直写路径均无法绕过或写第二条；未终验 Todo 仍 awaiting_acceptance |
+| A39 | N 个 Todo 逐个 accepted/退回；最后 Step passed（零 review 窗口）；全部 passed 但未终验；分别直调 `execution_review`、无 `todoId` 的 `task_review`、工作台 `/acceptance` | 同事务先无刷新追加 `step.passed`、再新建 `queue_delivery` attempt（含 `provider/input/result.attemptId`，`d1`）、再 `event('queue.delivery_finalized')` 统一折叠 completed，不覆写 Step attempt；队列 noticeId 含 d1，传统 Job noticeId 不变；**刚 `completed` 零 review 窗口与首条 Todo 退回写入唯一整单 `BusinessAcceptance(changes_requested)`（note 带 `asyncTodoId`，不触发 convention）后，Case 节点（`gateway.ts:2524/:2540`）均保持 `running` 不得标 `passed`，后续工作台 `/acceptance` 被拒**；全 accepted 时 reviews 有 N 条但 BusinessAcceptance 仅 1 条，第 1 条 accepted 不触发 convention；三条直写路径均无法绕过或写第二条；未终验 Todo 仍 awaiting_acceptance |
 | A40 | 通知已 ack 但未 task_review | Todo 不 terminal；ack 与验收分离 |
 | A41 | 最后一步 blocked→person recover_takeover_pass（allowHumanOverride=true、非空 frozenArtifacts、版本绑定齐全）；随后 completed→person rollback_to_step→重跑全部 passed；对已验收版本重放工作台 `/acceptance` 与 `execution_review` | 首次生成 d1 专用聚合 attempt；回滚重跑生成 d2 新 attempt，deliverySeq 递增，旧 d1/验收完整保留且不污染 d2；transitionKey 变化，重放同转换不重复生成；对已验收版本重放 `/acceptance` 或直调 `execution_review` 均拒绝 |
 | A42 | `advancePolicy:'person'` 纵向队列最后一步经 `approve`（`step-orchestration.ts:540`）通过 | 同事务先无刷新追加 `step.passed`、再生成 `d1` 专用 `queue_delivery` attempt、再 `event('queue.delivery_finalized')` 统一折叠 completed，`job.currentAttemptId` 指向该 attempt；trace 轮次统计排除 `queue_delivery` |
-| A43 | 含 `advancePolicy:'person'` Todo 的纵向队列，coach 经 `async_todo_review` 逐项标记全部 `accepted` 后，再尝试由工作台 `person` `/acceptance` 终验及重复触发 | N 条 coach `async_todo_review(accepted)` 后**不写**整单 `BusinessAcceptance`、不置 `businessAcceptanceRecorded`，队列停在 `blocked_human` 等待人工；工作台 `person` `/acceptance` 校验全部 Todo 均为 `accepted` 且未落账后写入唯一 `BusinessAcceptance(accepted)`（`decidedBy.kind='person'`）并按需触发 convention；重复 coach 或页面触发均拒绝 |
+| A43 | 含 `advancePolicy:'person'` Todo 的纵向队列，coach 经 `async_todo_review` 逐项标记全部 `accepted` 后（人未终验窗口），再由工作台 `person` `/acceptance` 终验及重复触发 | N 条 coach `async_todo_review(accepted)` 后**不写**整单 `BusinessAcceptance`、不置 `businessAcceptanceRecorded`，队列停在 `blocked_human` 等待人工，**且绑定 Case 节点（`gateway.ts:2524/:2540`）在等人终验期间保持 `running` 不得标 `passed`**；工作台 `person` `/acceptance` 校验全部 Todo 均为 `accepted` 且未落账后写入唯一 `BusinessAcceptance(accepted)`（`decidedBy.kind='person'`）、按需触发 convention，此后 Case 节点才允许收敛为 `passed`；重复 coach 或页面触发均拒绝 |
 
 ### 7.8 建议三路异模型审核员重点攻防
 
