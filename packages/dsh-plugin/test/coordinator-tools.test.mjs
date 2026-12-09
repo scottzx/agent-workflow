@@ -13,7 +13,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ReviewHandBack } from '../dist/review.js';
-import { COORDINATOR_TOOLS, coordinatorMcpTools, validateCoordinatorArguments } from '../dist/coordinator-spec.js';
+import { COORDINATOR_TOOLS, coordinatorDshParameters, coordinatorMcpTools, validateCoordinatorArguments } from '../dist/coordinator-spec.js';
 import { runCoordinatorTool, runCoordinatorToolText, resetCoordinatorBindingCache } from '../dist/coordinator-tools.js';
 
 const NAMES = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
@@ -342,4 +342,60 @@ test('task_continue / task_cancel / task_list project the compact rows', async (
   assert.equal(listed.jobs[0].suggestedNextStepCount, 1);
   const text = await runCoordinatorToolText(gateway, ctx, 'task_cancel', { jobId: 'job-1' });
   assert.equal(JSON.parse(text).cancelled, true);
+});
+
+test('coordinatorDshParameters strictly satisfies @deepseek-ai/dsh-tools defineTool DSL (no bounds, no items.required, explicit additionalProperties)', () => {
+  const annotations = ['description', 'title', 'default', 'examples'];
+  const checkNode = (node, path, allowRequired) => {
+    assert.ok(node && typeof node === 'object' && !Array.isArray(node), `${path} must be an object`);
+    const base = [...annotations, ...(allowRequired ? ['required'] : [])];
+    if (allowRequired && Object.hasOwn(node, 'required')) {
+      assert.equal(node.required, true, `${path}.required must be true when present (never false)`);
+    } else {
+      assert.equal(Object.hasOwn(node, 'required'), false, `${path}.required is forbidden when allowRequired=false`);
+    }
+    const allowedByType = {
+      string: [...base, 'type', 'enum', 'const'],
+      number: [...base, 'type', 'enum', 'const'],
+      integer: [...base, 'type', 'enum', 'const'],
+      boolean: [...base, 'type', 'enum', 'const'],
+      null: [...base, 'type', 'enum', 'const'],
+      array: [...base, 'type', 'items'],
+      object: [...base, 'type', 'properties', 'additionalProperties'],
+    };
+    const allowed = new Set(allowedByType[node.type]);
+    assert.ok(allowed.size > 0, `${path}.type "${node.type}" is not supported`);
+    for (const key of Object.keys(node)) {
+      assert.ok(allowed.has(key), `${path}.${key} is not supported by the @deepseek-ai/dsh-tools value schema DSL`);
+    }
+    if (node.type === 'array' && Object.hasOwn(node, 'items')) {
+      checkNode(node.items, `${path}.items`, false);
+    }
+    if (node.type === 'object') {
+      assert.equal(typeof node.additionalProperties, 'boolean', `${path}.additionalProperties must be explicitly true or false`);
+      if (Object.hasOwn(node, 'properties')) {
+        for (const [k, v] of Object.entries(node.properties)) {
+          checkNode(v, `${path}.properties.${k}`, true);
+        }
+      }
+    }
+  };
+  for (const spec of COORDINATOR_TOOLS) {
+    const params = coordinatorDshParameters(spec);
+    for (const [key, prop] of Object.entries(params)) {
+      checkNode(prop, `${spec.name}.parameters.${key}`, true);
+    }
+  }
+  // Sanity: MCP schemas keep their bounds while DSH parameters drop them.
+  const dispatchDsh = coordinatorDshParameters(COORDINATOR_TOOLS.find(t => t.name === 'task_dispatch'));
+  assert.equal('minLength' in dispatchDsh.prompt, false);
+  assert.equal(dispatchDsh.prompt.required, true);
+  assert.equal('required' in dispatchDsh.targetId, false, 'optional property must omit required');
+  assert.equal('required' in dispatchDsh.readOnlyPaths.items, false);
+  const exemplarDsh = coordinatorDshParameters(COORDINATOR_TOOLS.find(t => t.name === 'exemplar_capture'));
+  assert.equal(exemplarDsh.source.additionalProperties, false);
+  assert.equal(exemplarDsh.source.properties.kind.required, true);
+  assert.equal('required' in exemplarDsh.source.properties.jobId, false);
+  assert.equal(exemplarDsh.annotation.additionalProperties, false);
+  assert.equal('required' in exemplarDsh.annotation.properties.humanRedlines.items, false);
 });

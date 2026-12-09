@@ -215,17 +215,33 @@ export function coordinatorMcpTools(): Array<{ name: string; description: string
   }));
 }
 
-/** DSH's native parameter form: every property carries its own `required` boolean. */
+/**
+ * DSH's native `@deepseek-ai/dsh-tools` parameter DSL:
+ * - No JSON Schema bounds (`minLength`/`maxLength`/`minimum`/`maximum`/`maxItems`) — `@deepseek-ai/dsh-tools`'s
+ *   `assertAuthorKeys` rejects them at `defineTool()` time; runtime `validateCoordinatorArguments` enforces all bounds.
+ * - `required: true` is emitted ONLY on required property-map entries (optional properties and `array.items` MUST omit
+ *   `required`; `@deepseek-ai/dsh-tools` throws `required must be true when present` for `required: false`).
+ * - Every `type: 'object'` node declares explicit `additionalProperties: boolean` (`false` when `properties` is declared,
+ *   `true` for open key-value objects without `properties`), and omits JSON Schema `required: string[]`.
+ */
 export function coordinatorDshParameters(spec: CoordinatorToolSpec): Record<string, unknown> {
-  const convert = (property: CoordinatorProperty, isRequired: boolean): Record<string, unknown> => {
-    const { description, type, enum: values, items, properties, required, ...bounds } = property;
-    return {
-      type, description, ...bounds,
-      ...(values ? { enum: values } : {}),
-      ...(items ? { items: convert(items, false) } : {}),
-      ...(properties ? { properties: Object.fromEntries(Object.entries(properties).map(([key, value]) => [key, convert(value, Boolean(required?.includes(key)))])), required: required ?? [] } : {}),
-      required: isRequired,
-    };
+  const convert = (property: CoordinatorProperty, isRequired?: boolean): Record<string, unknown> => {
+    const { description, type, enum: values, items, properties, required } = property;
+    const node: Record<string, unknown> = { type, description };
+    if (values) node.enum = [...values];
+    if (items) node.items = convert(items);
+    if (type === 'object') {
+      if (properties) {
+        node.properties = Object.fromEntries(
+          Object.entries(properties).map(([key, value]) => [key, convert(value, Boolean(required?.includes(key)))]),
+        );
+        node.additionalProperties = false;
+      } else {
+        node.additionalProperties = true;
+      }
+    }
+    if (isRequired === true) node.required = true;
+    return node;
   };
   return Object.fromEntries(Object.entries(spec.parameters).map(([key, value]) => [key, convert(value, spec.required.includes(key))]));
 }
