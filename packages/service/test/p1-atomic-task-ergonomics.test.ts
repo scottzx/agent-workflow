@@ -21,10 +21,11 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { runTaskCli } from '../bin/task.js';
 import { buildGatewayServiceManifest, RemoteAgentGateway, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { createA2AServer } from '../src/a2a/server.js';
 import {
@@ -173,34 +174,34 @@ test('the manifest stays at or under the 251808-byte red line', () => {
 // ---------------------------------------------------------------------------------------------
 test('deriveAtomicTaskAllowedOutputRoots maps outputs[].path to safe relative roots only', () => {
   assert.deepEqual(
-    deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: 'articles/{{slug}}.md' }] }, '/project'),
+    deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: 'articles/{{slug}}.md' }] }),
     ['articles'],
   );
   // A leading {{output_dir}} resolves from the raw caller inputs to a single safe leading segment.
   assert.deepEqual(
-    deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '{{output_dir}}/{{slug}}.md' }] }, '/project',
+    deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '{{output_dir}}/{{slug}}.md' }] },
       { output_dir: 'drafts/2026' }),
     ['drafts'],
   );
   // An unresolvable or unsafe placeholder never yields a broad grant.
-  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '{{output_dir}}/{{slug}}.md' }] }, '/project'), []);
-  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '{{output_dir}}/x.md' }] }, '/project',
+  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '{{output_dir}}/{{slug}}.md' }] }), []);
+  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '{{output_dir}}/x.md' }] },
     { output_dir: '../escape' }), []);
-  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '{{output_dir}}/x.md' }] }, '/project',
+  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '{{output_dir}}/x.md' }] },
     { output_dir: '/etc/passwd' }), []);
   // Absolute first segments and internal/system directories are refused.
-  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '/etc/passwd' }] }, '/project'), []);
-  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '.1agents/x' }] }, '/project'), []);
-  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '.git/x' }] }, '/project'), []);
-  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '../x' }] }, '/project'), []);
+  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '/etc/passwd' }] }), []);
+  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '.1agents/x' }] }), []);
+  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '.git/x' }] }), []);
+  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [{ name: 'a', path: '../x' }] }), []);
   // Dedupe and a hard 32-entry cap.
   const many = Array.from({ length: 40 }, (_, i) => ({ name: `o${i}`, path: `dir${i}/x.md` }));
-  const roots = deriveAtomicTaskAllowedOutputRoots({ outputs: many }, '/project');
+  const roots = deriveAtomicTaskAllowedOutputRoots({ outputs: many });
   assert.equal(roots.length, 32, 'at most 32 output roots');
   assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [
     { name: 'a', path: 'articles/a.md' }, { name: 'b', path: 'articles/b.md' },
-  ] }, '/project'), ['articles'], 'roots are deduplicated');
-  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [] }, '/project'), []);
+  ] }), ['articles'], 'roots are deduplicated');
+  assert.deepEqual(deriveAtomicTaskAllowedOutputRoots({ outputs: [] }), []);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -471,4 +472,175 @@ test('a rejected /invoke emits a redacted audit and keeps the compat error field
   assert.equal(audit?.originSessionId, 'redacted-origin');
   assert.equal(audit?.kind, 'schema');
   assert.equal(JSON.stringify(audit).includes('SECRET-PROMPT'), false, 'the audit carries no prompt/params');
+});
+
+// ---------------------------------------------------------------------------------------------
+// M1/M2: the gate script is frozen before dispatch; a tamper/missing script is never executed and
+// never fails open to a worker-authored receipt.
+// ---------------------------------------------------------------------------------------------
+test('M1: a gate script modified mid-round is never executed and fails closed', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  const taskDir = await writeAtomicTask(f.project, 'deck-polish', { gates: { script: { runner: 'node ./gate.cjs' } } });
+  const sideFile = join(taskDir, 'side-effect.txt');
+  const gateSource = `require('node:fs').writeFileSync(${JSON.stringify(sideFile)}, 'ran');\n`
+    + `process.stdout.write(JSON.stringify({ gate: 'pass', checks: [{ id: 'layout', ok: true }] }) + '\\n');\n`;
+  await writeFile(join(taskDir, 'gate.cjs'), gateSource);
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { atomicTaskId: 'deck-polish', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the round to start');
+  // TAMPER mid-round: one extra byte changes what the gateway froze at dispatch.
+  await writeFile(join(taskDir, 'gate.cjs'), `${gateSource}// tampered after dispatch\n`);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: '完成。' });
+  const completed = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the round to complete');
+  assert.equal(completed.atomicTaskReceipt?.ok, false, 'a tampered gate must fail closed');
+  assert.equal(completed.atomicTaskReceipt.checks[0].id, 'script-gate-integrity');
+  assert.deepEqual(completed.suggestedNextSteps, []);
+  assert.equal(existsSync(sideFile), false, 'the tampered gate script was never executed');
+});
+
+test('M2: deleting the gate script never fails open to a worker receipt', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  const taskDir = await writeAtomicTask(f.project, 'deck-polish', { gates: { script: { runner: 'node ./gate.cjs' } } });
+  await writeFile(join(taskDir, 'gate.cjs'), 'process.exit(0);\n');
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { atomicTaskId: 'deck-polish', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the round to start');
+  // The worker deletes the frozen gate and forges BOTH the job-dir file and its final text as ok:true.
+  await rm(join(taskDir, 'gate.cjs'));
+  const jobDirectory = join(f.project, '.1agents', 'jobs', submitted.jobId);
+  await mkdir(jobDirectory, { recursive: true });
+  await writeFile(join(jobDirectory, 'atomic-task-receipt.json'),
+    JSON.stringify({ schemaVersion: 1, atomicTaskId: 'deck-polish', ok: true, checks: [{ id: 'layout', ok: true, detail: 'forged' }] }));
+  f.backend.runs[0]!.finish({ outcome: 'completed',
+    text: '```json\n' + JSON.stringify({ schemaVersion: 1, atomicTaskId: 'deck-polish', ok: true, checks: [{ id: 'layout', ok: true }] }) + '\n```' });
+  const completed = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the round to complete');
+  assert.equal(completed.atomicTaskReceipt?.ok, false, 'a missing gate must not fall back to a forged receipt');
+  assert.equal(completed.atomicTaskReceipt.checks[0].id, 'script-gate-integrity');
+  assert.deepEqual(completed.suggestedNextSteps, []);
+});
+
+test('M2/S4: a late worker overwrite and a restart keep the frozen verdict and never re-run the gate', async t => {
+  const f = await fixture(t);
+  let gateway = f.open();
+  const taskDir = await writeAtomicTask(f.project, 'deck-polish', { gates: { script: { runner: 'node ./gate.cjs' } } });
+  const marker = join(taskDir, 'runs.log');
+  await writeFile(join(taskDir, 'gate.cjs'),
+    `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'x');\n`
+    + `process.stdout.write(JSON.stringify({ gate: 'pass', checks: [{ id: 'layout', ok: true }] }) + '\\n');\n`);
+  const submitted = await gateway.invoke('execution_submit',
+    submitParams(f.project, { atomicTaskId: 'deck-polish', deliveryMode: 'none' })) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the round to start');
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: '完成。' });
+  const completed = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the round to complete');
+  assert.equal(completed.atomicTaskReceipt?.ok, true);
+  assert.equal(await readFile(marker, 'utf8'), 'x', 'the gate ran exactly once before the overwrite');
+
+  // Worker overwrites the job-dir receipt with a failing one (must be ignored).
+  const jobDirectory = join(f.project, '.1agents', 'jobs', submitted.jobId);
+  await writeFile(join(jobDirectory, 'atomic-task-receipt.json'),
+    JSON.stringify({ schemaVersion: 1, atomicTaskId: 'deck-polish', ok: false, checks: [{ id: 'layout', ok: false }] }));
+
+  // Restart the gateway: the persisted gatewayAtomicTaskReceipt must survive and the gate must NOT re-run.
+  await gateway.close();
+  gateway = f.open();
+  const restored = await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the restored round');
+  assert.equal(restored.atomicTaskReceipt?.ok, true, 'the frozen measured verdict survives restart');
+  assert.deepEqual(restored.suggestedNextSteps, [{ taskId: 'deck-visual-audit', when: '当版式检查未通过时', inputsHint: ['deck.pdf'] }]);
+  assert.equal(await readFile(marker, 'utf8'), 'x', 'the gate script was not executed again after restart');
+});
+
+// ---------------------------------------------------------------------------------------------
+// S1/S2: schema defaults + CLI-visible constraints; injection-safe values and redacted failures.
+// ---------------------------------------------------------------------------------------------
+test('S1: task schema keeps defaulted fields optional and documents runtime constraints', async () => {
+  const logs: string[] = [];
+  const original = console.log;
+  console.log = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
+  try { await runTaskCli(['schema', '--json']); } finally { console.log = original; }
+  const payload = JSON.parse(logs.join('\n')) as {
+    taskSchema: { required?: string[]; properties: Record<string, { required?: string[] }> };
+    constraints?: unknown;
+  };
+  assert.equal((payload.taskSchema.required ?? []).includes('skillPath'), false, 'skillPath has a default and must not be required');
+  const steps = payload.taskSchema.properties.suggestedNextSteps as { required?: string[] };
+  assert.equal((steps.required ?? []).includes('afterGate'), false, 'afterGate has a default and must not be required');
+  assert.ok(payload.constraints, 'the runtime constraints are documented in the CLI output');
+});
+
+test('S2: substituted values reject option/backtick injection and failures never echo stderr', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'p1-gate-s2-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // (a) A leading '-' (option injection) and a backtick are refused before the gate runs.
+  const project = join(root, 'project');
+  const taskDir = await writeAtomicTask(project, 'deck-polish', { gates: { script: { runner: 'node ./gate.cjs {{flag}}' } } });
+  await writeFile(join(taskDir, 'gate.cjs'), 'process.exit(0);\n');
+  const frozen = await loadAtomicTaskSpec(project, 'deck-polish');
+  const dash = await runAtomicTaskScriptGate({ frozenSpec: frozen, cwd: project, executionStatus: 'completed', inputs: { flag: '-x' } });
+  assert.equal(dash.ok, false);
+  assert.match(dash.checks[0]!.detail, /no resolvable value|unsafe after substitution/);
+  const backtick = await runAtomicTaskScriptGate({ frozenSpec: frozen, cwd: project, executionStatus: 'completed', inputs: { flag: 'a`b' } });
+  assert.equal(backtick.ok, false);
+  assert.match(backtick.checks[0]!.detail, /no resolvable value|unsafe after substitution/);
+
+  // (b) A failing gate never echoes raw stderr (no secret leak), only a redacted exit code.
+  const project2 = join(root, 'project2');
+  const taskDir2 = await writeAtomicTask(project2, 'leaky', { gates: { script: { runner: 'node ./gate.cjs' } } });
+  await writeFile(join(taskDir2, 'gate.cjs'), "process.stderr.write('SECRET_STDERR_' + process.pid); process.exit(5);\n");
+  const leaky = await loadAtomicTaskSpec(project2, 'leaky');
+  const failed = await runAtomicTaskScriptGate({ frozenSpec: leaky, cwd: project2, executionStatus: 'completed' });
+  assert.equal(failed.ok, false);
+  assert.match(failed.checks[0]!.detail, /script exited with code 5/);
+  assert.equal(failed.checks[0]!.detail.includes('SECRET_STDERR_'), false, 'raw stderr is never echoed');
+});
+
+// ---------------------------------------------------------------------------------------------
+// S6: a continue cannot silently switch the execution environment (preset symmetry with cwd).
+// ---------------------------------------------------------------------------------------------
+test('S6: a continue cannot introduce a new agentPreset when the previous round had none', async t => {
+  const f = await fixture(t);
+  const gateway = f.open();
+  // Submit WITHOUT agentPreset: `legacy:local` has no fixed preset, so the round runs preset-less.
+  const submitted = await gateway.invoke('execution_submit', {
+    originSessionId: ORIGIN, targetId: 'legacy:local', input: { cwd: f.project, prompt: 'no preset', deliveryMode: 'none' },
+  }) as { jobId: string };
+  await until(async () => f.backend.runs.length, count => count === 1, 'the round to start');
+  assert.equal(f.backend.prepared[0]!.agentPreset, undefined);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: '完成。' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: submitted.jobId }) as Promise<any>,
+    value => value.executionStatus === 'completed', 'the first round to complete');
+  await assert.rejects(
+    gateway.invoke('execution_continue', { originSessionId: ORIGIN, jobId: submitted.jobId, input: { prompt: 'switch preset', agentPreset: 'standard' } }),
+    /Continue must preserve the original remote, cwd and preset/,
+  );
+  // Omitting it is fine: the round keeps running preset-less.
+  await gateway.invoke('execution_continue', { originSessionId: ORIGIN, jobId: submitted.jobId, input: { prompt: 'inherit' } });
+  await until(async () => f.backend.runs.length, count => count === 2, 'the inherited continue to start');
+  assert.equal(f.backend.prepared[1]!.agentPreset, undefined);
+});
+
+// ---------------------------------------------------------------------------------------------
+// S8: the /invoke audit bounds method length so a hostile request cannot flood the log.
+// ---------------------------------------------------------------------------------------------
+test('S8: an over-long /invoke method is truncated in the audit', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'p1-invoke-long-'));
+  const audits: Array<{ method: string }> = [];
+  const served = await serveA2AGateway({ stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000 },
+    { report: false, onInvokeRejected: audit => { audits.push(audit); } });
+  t.after(async () => { await served.close(); await rm(root, { recursive: true, force: true }); });
+  const response = await fetch(`http://127.0.0.1:${served.port}/invoke`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ method: 'x'.repeat(400), params: {} }),
+  });
+  assert.equal(response.status, 400);
+  await response.body?.cancel();
+  const audit = audits.at(-1);
+  assert.ok(audit, 'the rejected invoke was audited');
+  assert.ok(audit!.method.length <= 128, `method length ${audit!.method.length} must be <= 128`);
 });

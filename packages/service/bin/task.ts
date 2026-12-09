@@ -64,10 +64,15 @@ const RECEIPT_EXAMPLE = {
 function printSchema(asJson: boolean): void {
   // Serialize the pre-transform DOCUMENT schemas: `task.json` and the receipt both carry a `.transform`
   // / `.superRefine` on their runtime validator, which JSON Schema cannot represent. The document
-  // schemas are the exact `.strict()` field contract an author writes against.
-  const taskSchema = z.toJSONSchema(atomicTaskSpecDocumentSchema);
-  const receiptSchema = z.toJSONSchema(atomicTaskReceiptDocumentSchema);
-  const payload = { taskSchema, receiptSchema, examples: { task: TASK_EXAMPLE, receipt: RECEIPT_EXAMPLE } };
+  // schemas are the exact `.strict()` field contract an author writes against. `io: 'input'` keeps
+  // defaulted fields (`skillPath`, `afterGate`) OUT of `required`, since an author may omit them.
+  const taskSchema = z.toJSONSchema(atomicTaskSpecDocumentSchema, { io: 'input' });
+  const receiptSchema = z.toJSONSchema(atomicTaskReceiptDocumentSchema, { io: 'input' });
+  const constraints = {
+    idMustEqualDirectoryName: 'task.json 的 id 必须与目录名 <atomicTaskId> 完全一致。',
+    suggestedNextSteps: 'suggestedNextSteps 与旧别名 nextSteps 二选一，不能同时出现（最多 3 条）。',
+  };
+  const payload = { taskSchema, receiptSchema, examples: { task: TASK_EXAMPLE, receipt: RECEIPT_EXAMPLE }, constraints };
   if (asJson) {
     console.log(JSON.stringify(payload, null, 2));
     return;
@@ -80,7 +85,10 @@ function printSchema(asJson: boolean): void {
   console.log(JSON.stringify(receiptSchema, null, 2));
   console.log('\n# 最小合法回执样例\n');
   console.log(JSON.stringify(RECEIPT_EXAMPLE, null, 2));
-  console.log('\n提示：gates.script.runner 声明后，网关会在任务 completed 时实测该脚本并以实测结果签发权威回执。');
+  console.log('\n# 运行期约束（Schema 无法表达，网关与 `task validate` 都强制）\n');
+  console.log(`- task.json 的 id 必须等于目录名：<root>/.1agents/tasks/<id>/task.json。`);
+  console.log(`- suggestedNextSteps 与旧别名 nextSteps 二选一，不能同时出现（最多 3 条）。`);
+  console.log('\n提示：gates.script.runner 声明且其引用的本地脚本在派单时已存在，网关会在任务 completed 时实测该脚本并以实测结果签发权威回执；脚本字节被冻结，轮次内被改动即 fail-closed。');
 }
 
 /** Split a package directory into the `projectRoot` + `atomicTaskId` pair `loadAtomicTaskSpec` expects. */
