@@ -167,6 +167,16 @@ const configSchema = z.object({
    */
   reconcilePhaseTimeoutMs: z.number().int().min(50).max(10 * 60_000).default(30_000),
   /**
+   * Hard upper bound for ONE job's remote pull inside `refresh()`: the transport handshake plus `getTask`.
+   *
+   * Deliberately independent of `reconcilePhaseTimeoutMs`. A single dead remote could otherwise burn the whole
+   * `refreshJobs` phase budget and starve its sibling jobs, while the pull itself stayed pending forever: the
+   * `this.refreshing` entry would keep handing the same zombie promise to every later round (the 324-timeout
+   * incident), and a hung `createFromUrl` would poison every later request to that remote. On expiry the pull is
+   * aborted at the socket, a still-unresolved client promise is evicted, and the job backs off as `failed`.
+   */
+  refreshTimeoutMs: z.number().int().min(50).max(10 * 60_000).default(15_000),
+  /**
    * Staleness threshold for the `/health` reconcile watchdog. Omitted, it derives from the poll cadence:
    * `Math.max(60_000, pollIntervalMs * 10)`. Exceeding it while a round is in flight (or after the last
    * completed round) reports `reconcile.status: "degraded"` instead of a silent `ok`.
@@ -980,6 +990,21 @@ class ReconcilePhaseTimeout extends Error {
     this.name = 'ReconcilePhaseTimeout';
   }
 }
+/**
+ * `reconcile()` rounds in a row ONE phase may time out before `/health` reports `degraded`.
+ *
+ * A single abandoned phase is a blip; the same phase hitting its watchdog round after round (the 324-timeout
+ * incident) means the work is hung, even though every round still "completes" and so never looks stalled.
+ */
+const RECONCILE_DEGRADED_CONSECUTIVE_TIMEOUTS = 3;
+
+/** Raised when ONE job's remote pull exceeds `refreshTimeoutMs`; unlike a phase, that pull is actively aborted. */
+class RefreshTimeoutError extends Error {
+  constructor(readonly remote: string, readonly taskId: string, readonly timeoutMs: number) {
+    super(`refresh for ${remote}/${taskId} did not settle within ${timeoutMs}ms`);
+    this.name = 'RefreshTimeoutError';
+  }
+}
 
 export class RemoteAgentGateway {
   readonly config: Config;
@@ -1041,6 +1066,8 @@ export class RemoteAgentGateway {
   private lastReconcileError?: { phase: string; message: string; at: string };
   private reconcileTimeouts = 0;
   private reconcileFailures = 0;
+  /** Consecutive watchdog hits per phase; cleared the moment that phase settles again (see `runReconcilePhase`). */
+  private readonly consecutivePhaseTimeouts = new Map<string, number>();
   /** Last throttled warn per phase, so one permanently broken phase cannot flood the log. */
   private readonly reconcileErrorLoggedAt = new Map<string, number>();
   private workbenchQueue: Promise<void> = Promise.resolve();
@@ -4854,23 +4881,78 @@ export class RemoteAgentGateway {
   private jobRefreshKey(job: Job): string { return `${job.remote}:${job.taskId}`; }
   /** An explicit read (execution_get / remote_agent_get / remote_agent_message) clears a job's polling backoff. */
   private resetRefreshBackoff(job: Job): void { this.refreshBackoff.delete(this.jobRefreshKey(job)); }
+  /**
+   * Race ONE job's remote pull (transport handshake + `getTask`) against `refreshTimeoutMs`.
+   *
+   * A reconcile phase only stops WAITING for stuck work; a per-job pull is different, because its promise is
+   * cached in `this.refreshing` and reused by every later round. It is therefore cut for real: the controller is
+   * registered in `this.controllers` (so `gateway.close()` aborts it too), `controller.abort(...)` breaks the
+   * underlying fetch/socket immediately, and `onTimeout` may evict transport state that the abort cannot reach.
+   * The pull's late rejection is observed and dropped, so a timeout never surfaces as an unhandled rejection.
+   */
+  private async runWithRefreshTimeout<T>(job: Job, work: (signal: AbortSignal) => Promise<T>,
+    onTimeout?: (error: RefreshTimeoutError) => void): Promise<T> {
+    const timeoutMs = this.config.refreshTimeoutMs;
+    const controller = new AbortController();
+    this.controllers.add(controller);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const pending = work(controller.signal);
+      void pending.catch(() => undefined);
+      const guard = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new RefreshTimeoutError(job.remote, job.taskId, timeoutMs);
+          controller.abort(error);
+          try { onTimeout?.(error); } catch { /* eviction bookkeeping must never mask the timeout itself */ }
+          reject(error);
+        }, timeoutMs);
+        timer.unref?.();
+      });
+      return await Promise.race([pending, guard]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      this.controllers.delete(controller);
+    }
+  }
+
   private async refresh(job: Job): Promise<'progress' | 'unchanged' | 'failed'> {
     const key = `${job.remote}:${job.taskId}`;
     const previous = this.refreshing.get(key);
     if (previous) return previous;
     const signature = (item: Job): string => `${taskState(item)}|${(item.task as { status?: { timestamp?: string } } | undefined)?.status?.timestamp ?? ''}|${item.stale ? 1 : 0}`;
     const before = signature(job);
+    // Exactly the key `client()` caches under, so a hung transport handshake can be evicted by identity below.
+    const clientKey = `${job.remote}:${job.remoteEndpoint ?? this.config.remotes[job.remote]?.url}`;
     const pending = (async (): Promise<'progress' | 'unchanged' | 'failed'> => {
+      let clientPromise: Promise<Client> | undefined;
+      let transportSettled = false;
       try {
-        const client = await this.client(job.remote, job.remoteEndpoint);
-        const fresh = await client.getTask(GetTaskRequest.fromJSON({ id: job.taskId }), this.auth(job.remote));
+        const fresh = await this.runWithRefreshTimeout(job, signal => {
+          clientPromise = this.client(job.remote, job.remoteEndpoint);
+          void clientPromise.then(() => { transportSettled = true; }, () => { transportSettled = true; });
+          return clientPromise.then(client => {
+            if (signal.aborted) return Promise.reject(signal.reason ?? new RefreshTimeoutError(job.remote, job.taskId, this.config.refreshTimeoutMs));
+            return client.getTask(GetTaskRequest.fromJSON({ id: job.taskId }), { ...this.auth(job.remote), signal });
+          });
+        }, () => {
+          // The handshake itself never resolved (`createFromUrl` hangs before any request exists), so no signal
+          // reached the network. Evict the still-pending client promise, or every later refresh of this remote
+          // would await the same zombie transport forever.
+          if (clientPromise && !transportSettled && this.clients.get(clientKey) === clientPromise) this.clients.delete(clientKey);
+        });
         // Measure a runnable script gate BEFORE `update()` renders the terminal notice, so the notice and
-        // the ledger view carry the gateway's own verdict immediately (one measurement per attempt).
+        // the ledger view carry the gateway's own verdict immediately (one measurement per attempt). It has its
+        // own `execFile` timeout, so it stays outside the pull's `refreshTimeoutMs` budget.
         await this.ensureAtomicTaskScriptGate(job, fresh);
         this.update(job, fresh);
         return before === signature(job) ? 'unchanged' : 'progress';
-      } catch {
+      } catch (error) {
         job.stale = true;
+        if (error instanceof RefreshTimeoutError) {
+          // Throttled and content-free: only the remote, the task id and the budget, never a prompt/token/secret.
+          this.logReconcileError('refreshJobs',
+            `job pull for ${error.remote}/${error.taskId} did not settle within ${error.timeoutMs}ms; aborted at the socket and backing off`, { timeout: true });
+        }
         if (job.attemptId) this.ledger.observe(job.attemptId, { stale: true });
         // Always persist: in SQLite mode the ledger write above only touches the ledger tables, so `a2a_jobs` must
         // still be told that `job.stale === true`, which a restart has to preserve.
@@ -4879,7 +4961,8 @@ export class RemoteAgentGateway {
       }
     })();
     this.refreshing.set(key, pending);
-    try { return await pending; } finally { this.refreshing.delete(key); }
+    // Exact identity: a later round may already own a fresh entry for this key, and it must not be deleted here.
+    try { return await pending; } finally { if (this.refreshing.get(key) === pending) this.refreshing.delete(key); }
   }
   /**
    * Refresh one non-terminal job through an in-memory exponential backoff.
@@ -5155,12 +5238,17 @@ export class RemoteAgentGateway {
     });
     try {
       await Promise.race([work, guard]);
+      // The phase settled (even with a result nobody read): it is not hung, so any timeout streak is over.
+      this.consecutivePhaseTimeouts.delete(phase);
     } catch (error) {
       if (error instanceof ReconcilePhaseTimeout) {
         this.reconcileTimeouts += 1;
+        this.consecutivePhaseTimeouts.set(phase, (this.consecutivePhaseTimeouts.get(phase) ?? 0) + 1);
         this.logReconcileError(phase, `phase did not settle within ${timeoutMs}ms; continuing with the remaining phases`, { timeout: true });
       } else {
         this.reconcileFailures += 1;
+        // A thrown phase DID settle: it is broken, not hung, and must not accumulate a degradation streak.
+        this.consecutivePhaseTimeouts.delete(phase);
         this.logReconcileError(phase, error instanceof Error ? error.message : String(error));
       }
     } finally {
@@ -5187,21 +5275,30 @@ export class RemoteAgentGateway {
    * Compact, content-free reconcile watchdog view for `GET /health`. `stalled` is true when the current round
    * has been in flight longer than the threshold, or when the last completed round is older than it. Before the
    * first round completes only the in-flight age counts, so a gateway that is still starting up never lies.
+   *
+   * `consecutiveTimeouts` is the longest current timeout streak of any single phase. A round that abandons the
+   * same hung phase and then "completes" its remaining phases is NOT stalled by the clock, yet the main loop is
+   * effectively dead for that work; `RECONCILE_DEGRADED_CONSECUTIVE_TIMEOUTS` of those in a row degrade too.
    */
   reconcileHealth(): { status: 'ok' | 'degraded'; lastCompletedAt: string | null; inFlightMs: number; stalled: boolean;
-    timeouts: number; failures: number; lastError: { phase: string; message: string; at: string } | null } {
+    timeouts: number; failures: number; consecutiveTimeouts: number;
+    lastError: { phase: string; message: string; at: string } | null } {
     const now = this.now();
     const threshold = this.reconcileStallThresholdMs();
     const inFlightMs = this.reconcileStartedAt !== undefined ? Math.max(0, now - this.reconcileStartedAt) : 0;
     const sinceCompletion = this.lastReconcileCompletedAt !== undefined ? now - Date.parse(this.lastReconcileCompletedAt) : undefined;
     const stalled = !this.closed && (inFlightMs >= threshold || (sinceCompletion !== undefined && sinceCompletion >= threshold));
+    let consecutiveTimeouts = 0;
+    for (const count of this.consecutivePhaseTimeouts.values()) consecutiveTimeouts = Math.max(consecutiveTimeouts, count);
+    const degraded = !this.closed && (stalled || consecutiveTimeouts >= RECONCILE_DEGRADED_CONSECUTIVE_TIMEOUTS);
     return {
-      status: stalled ? 'degraded' : 'ok',
+      status: degraded ? 'degraded' : 'ok',
       lastCompletedAt: this.lastReconcileCompletedAt ?? null,
       inFlightMs,
       stalled,
       timeouts: this.reconcileTimeouts,
       failures: this.reconcileFailures,
+      consecutiveTimeouts,
       lastError: this.lastReconcileError ?? null,
     };
   }
@@ -9015,7 +9112,8 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         // `degraded` in the body while only unavailable storage/session delivery may flip the HTTP status to 503.
         const reconcile = gateway.reconcileHealth();
         return json(res, healthy ? 200 : 503, {
-          status: healthy && !reconcile.stalled ? 'ok' : 'degraded', service: 'a2a-gateway', remotes: Object.keys(gateway.config.remotes),
+          // Degraded is the reconcile verdict too (stall OR a repeated phase timeout), not just the liveness one.
+          status: healthy && reconcile.status === 'ok' ? 'ok' : 'degraded', service: 'a2a-gateway', remotes: Object.keys(gateway.config.remotes),
           sessionDelivery: gateway.sessions.healthy ? 'ok' : 'storage-unavailable',
           ...(healthy ? {} : { storage: 'storage-unavailable' }),
           reconcile,
