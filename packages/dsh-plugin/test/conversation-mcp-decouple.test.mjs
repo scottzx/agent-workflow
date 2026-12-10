@@ -210,11 +210,12 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   assert.equal(f.ctx.oneagentsA2aHost?.current, undefined);
   assert.equal((f.listeners.get('approval/request') ?? []).length, 0);
   assert.equal((f.listeners.get('user-questions/request') ?? []).length, 0);
-  // Step 1: a workbench-backed host also registers the 11 Layer B coordinator tools as native tools;
+  // Step 1: a workbench-backed host also registers the 13 Layer B coordinator tools as native tools;
   // their per-session visibility is decided by the SuperAgent tools.restrict allowlist.
   assert.deepEqual([...f.tools.keys()].sort(), [
     'approval_answer', 'approval_list', 'conversation_inbox', 'conversation_reply', 'conversation_send', 'exemplar_capture',
     'session_bind', 'target_list', 'task_cancel', 'task_continue', 'task_dispatch', 'task_get', 'task_list', 'task_review', 'telemetry_read',
+    'todo_list', 'todo_update',
   ]);
 
   const server = await conversationServer(f);
@@ -224,7 +225,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   assert.deepEqual(listed.result.tools.map(tool => tool.name), [
     'session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
     'task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review', 'approval_list', 'approval_answer',
-    'target_list', 'exemplar_capture', 'telemetry_read',
+    'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update',
   ]);
 
   const identity = await call(server, 'session_identity');
@@ -304,10 +305,18 @@ test('M3: an active A2A executor cannot invoke a Layer B coordinator tool native
     await assert.rejects(native.execute({ view: 'trace' }, { agent: { id: sessionId } }), /A2A 执行中/);
     const dispatch = f.tools.get('task_dispatch');
     await assert.rejects(dispatch.execute({ prompt: 'x' }, { agent: { id: sessionId } }), /A2A 执行中/);
+    // PR-C: the two Async Todo tools are Layer B too, so an executing subagent may not plan or edit the
+    // board of the session it is running for (it could otherwise widen its own pending work).
+    for (const [name, args] of [['todo_list', {}], ['todo_update', { items: [{ title: 'T', goal: 'G' }] }]]) {
+      const tool = f.tools.get(name);
+      assert.ok(tool, `${name} is registered as a native tool`);
+      await assert.rejects(tool.execute(args, { agent: { id: sessionId } }), /A2A 执行中/);
+    }
     assert.equal(f.gatewayCalls.length, before, 'a blocked native call never reaches the gateway');
 
     const server = await conversationServer(f, sessionId);
-    for (const [name, args] of [['telemetry_read', { view: 'trace' }], ['task_dispatch', { prompt: 'x' }]]) {
+    for (const [name, args] of [['telemetry_read', { view: 'trace' }], ['task_dispatch', { prompt: 'x' }],
+      ['todo_list', {}], ['todo_update', { items: [{ title: 'T', goal: 'G' }] }]]) {
       const denied = await call(server, name, args);
       assert.equal(denied.isError, true, `${name} must be refused over HTTP too`);
       assert.match(denied.content[0].text, /A2A 执行中/);

@@ -370,7 +370,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createA2AApprovalMcpHandler, COORDINATOR_PROFILE_TOOLS } from '../src/a2a/approval-mcp.js';
 
 const LAYER_B_NAMES = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
-  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read'];
+  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update'];
 
 function fetchRecorder(responses: Record<string, unknown>) {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
@@ -384,7 +384,7 @@ function fetchRecorder(responses: Record<string, unknown>) {
   return { calls, fetch: fetchFn as unknown as typeof globalThis.fetch };
 }
 
-test('the coordinator profile exposes exactly 6 Layer A + 11 Layer B tools', async () => {
+test('the coordinator profile exposes exactly 6 Layer A + 13 Layer B tools', async () => {
   const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test',
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
   const listed = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };

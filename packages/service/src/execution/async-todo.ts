@@ -525,3 +525,226 @@ export function isAsyncTodoJob(job: Pick<LedgerJob, 'asyncTodoId' | 'asyncTodoQu
 
 /** The persisted result revision of one aggregate queue delivery; monotonic per job, never `r1`. */
 export const queueDeliveryResultRevision = (jobId: string, deliverySeq: number): string => `queue-${jobId}-d${deliverySeq}`;
+
+// -------------------------------------------------------------------------------------------------
+// PR-C: the wakeup frame (`TodoSnapshot`) and the text sanitizer that feeds it (§4.3).
+// -------------------------------------------------------------------------------------------------
+
+/** The WHOLE snapshot JSON must fit in this many UTF-8 bytes; it is never truncated mid-JSON. */
+export const TODO_SNAPSHOT_MAX_BYTES = 12 * 1024;
+/** At most this many items are ever shown; the rest become `omittedCount`. */
+export const TODO_SNAPSHOT_MAX_ITEMS = 20;
+export const TODO_SNAPSHOT_TITLE_CODEPOINTS = 80;
+export const TODO_SNAPSHOT_GOAL_CODEPOINTS = 160;
+export const TODO_SNAPSHOT_DEPENDS_ON = 8;
+
+/** The readiness rank of the wakeup frame: `blocked_human` first, `done` last (§4.3 item 3). */
+export const TODO_SNAPSHOT_READINESS_ORDER = [
+  'human', 'awaiting_acceptance', 'dispatchable', 'waiting_dependency', 'done',
+] as const satisfies readonly TodoSnapshotItem['readiness'][];
+
+/**
+ * The same credential classes `redactEventText()` already knew (gateway.ts), kept byte-compatible here
+ * so a snapshot can never be the weaker path. Applied BEFORE every other rule.
+ */
+const TODO_CREDENTIAL_RE = [
+  /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(sk-[A-Za-z0-9_-]{8,})/g,
+  /\b(gh[pousr]_[A-Za-z0-9]{8,})/g,
+  /\b(xox[baprs]-[A-Za-z0-9-]{8,})/g,
+  /\b(AKIA[0-9A-Z]{12,})/g,
+  /\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g,
+] as const;
+
+/** `api_key=...` / `token: ...` / `password=...` — the KEY survives, the whole value is erased. */
+const TODO_KEY_VALUE_SECRET_RE = new RegExp(
+  String.raw`\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|password|passwd|pwd|secret|authorization|signature|sig)\b`
+  // The value may itself be a `Bearer <token>` pair; erasing only the scheme word would leave the token
+  // visible right after it.
+  + String.raw`(\s*[:=]\s*)("[^"]*"|'[^']*'|(?:Bearer\s+)?[^\s,;&"'}]+)`,
+  'gi',
+);
+
+/** Absolute POSIX paths (`/Users/...`, `/home/...`, `/etc/...`, ...) become `<path>`. */
+const TODO_POSIX_PATH_RE = /\/(?:Users|home|etc|var|tmp|private|opt|root|mnt|srv|usr|Volumes|System|Library)\b[^\s"'`)\]]*/g;
+/** Absolute Windows paths (`C:\...`, `\\server\share`) become `<path>` too. */
+const TODO_WINDOWS_PATH_RE = /(?:\b[A-Za-z]:\\[^\s"'`)\]]*|\\\\[^\s"'`)\]]+)/g;
+/** URL userinfo and sensitive query parameters are erased before the whole URL is kept as context. */
+const TODO_URL_SECRET_QUERY = new Set(['token', 'api_key', 'apikey', 'key', 'secret', 'password', 'sig', 'signature', 'auth', 'authorization']);
+const TODO_CONTROL_AND_ZERO_WIDTH_RE = /[\u0000-\u001f\u007f\u200b-\u200f\u2028\u2029\ufeff]/g;
+
+/** Erase `user:pass@` and every sensitive query value of one `scheme://userinfo@host/path?query` match. */
+function redactUrlSecrets(url: string): string {
+  let redacted = url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/i, '$1');
+  redacted = redacted.replace(/([?&])([^=&#]+)=([^&#]*)/g, (match, separator: string, rawKey: string) => {
+    let key = rawKey;
+    try { key = decodeURIComponent(rawKey); } catch { /* keep the raw spelling when it is not decodable */ }
+    return TODO_URL_SECRET_QUERY.has(key.trim().toLowerCase()) ? `${separator}${rawKey}=<redacted>` : match;
+  });
+  return redacted;
+}
+
+/**
+ * The Todo-specific sanitizer (§4.3 item 5). It is deliberately STRONGER than `redactEventText()`:
+ *
+ *   1. control and zero-width/bidi characters are removed (they are never part of a real goal);
+ *   2. the six credential classes are replaced;
+ *   3. `api_key=`/`token=`/`password=`/`secret=`/`authorization` values are erased, the key kept;
+ *   4. URL userinfo and sensitive query values are erased;
+ *   5. absolute POSIX/Windows paths become `<path>` (a plan never needs to name a host directory);
+ *   6. the result is collapsed to ONE line.
+ *
+ * It runs BEFORE any codepoint budget is applied, so a budget can never cut a secret in half and leave
+ * its tail visible.
+ */
+export function redactTodoText(text: string): string {
+  let value = text.replace(TODO_CONTROL_AND_ZERO_WIDTH_RE, ' ');
+  value = redactUrlLikeSegments(value);
+  // One marker for every class (`<redacted>`, like `<path>`), so the rendered frame has one vocabulary.
+  value = value.replace(TODO_CREDENTIAL_RE[0], '$1<redacted>');
+  for (const pattern of TODO_CREDENTIAL_RE.slice(1)) value = value.replace(pattern, '<redacted>');
+  value = value.replace(TODO_KEY_VALUE_SECRET_RE, (_match, key: string, separator: string) => `${key}${separator}<redacted>`);
+  value = value.replace(TODO_POSIX_PATH_RE, '<path>').replace(TODO_WINDOWS_PATH_RE, '<path>');
+  return value.replace(/\s+/g, ' ').trim();
+}
+
+/** Apply {@link redactUrlSecrets} to every `scheme://...` token of a free-text string. */
+function redactUrlLikeSegments(value: string): string {
+  return value.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>\]]+/gi, match => redactUrlSecrets(match));
+}
+
+/** Clip a string to `max` CODE POINTS (never bytes), marking the cut with an ellipsis. */
+export function clipCodePoints(text: string, max: number): string {
+  const points = Array.from(text);
+  if (points.length <= max) return text;
+  return max <= 1 ? '…' : `${points.slice(0, max - 1).join('')}…`;
+}
+
+/** The readiness a snapshot shows for one todo: a projection of persisted facts, never a new state. */
+export function todoSnapshotReadiness(todo: TodoItem, board: AsyncTodoBoard, jobLookup: TodoJobLookup): TodoSnapshotItem['readiness'] {
+  if (todo.lifecycle === 'blocked_human') return 'human';
+  if (todo.lifecycle === 'terminal') return 'done';
+  if (todo.lifecycle === 'parked_waiting') return 'waiting_dependency';
+  const activeFacts = todo.jobs
+    .filter(link => link.active)
+    .map(link => jobLookup(link.jobId))
+    .filter((facts): facts is TodoJobFacts => facts !== undefined);
+  if (activeFacts.length > 0 && activeFacts.every(jobIsFinished) && latestReviewStatus(todo) !== 'accepted') return 'awaiting_acceptance';
+  if (!dependencyAccepted(board, todo)) return 'waiting_dependency';
+  return 'dispatchable';
+}
+
+/**
+ * Project a persisted {@link TodoItem} back into the dispatch input shape.
+ *
+ * Used to (re)dispatch an existing board todo through the SAME single-step compiler a fresh todo uses,
+ * so an already-planned todo can never reach the host with a weaker gate contract than an inline one.
+ * Every contract field is copied verbatim; the recorded (explicit boolean) `humanGate` is preserved.
+ */
+export function todoDispatchInputOf(todo: TodoItem): TodoItemInput {
+  const gates: TodoGatesInput = {
+    ...(todo.gates.script ? { script: { ...todo.gates.script } } : {}),
+    ...(todo.gates.checklist ? { checklist: { ...todo.gates.checklist } } : {}),
+    ...(todo.gates.rubric ? { rubric: { ...todo.gates.rubric } } : {}),
+    humanGate: todo.gates.humanGate,
+  };
+  return {
+    todoId: todo.todoId,
+    title: todo.title,
+    goal: todo.goal,
+    ...(todo.caseId !== undefined ? { caseId: todo.caseId } : {}),
+    dependsOn: [...todo.dependsOn],
+    advancePolicy: todo.advancePolicy,
+    submitMode: todo.submitMode,
+    gates,
+    acceptance: {
+      criteria: [...todo.acceptance.criteria],
+      ...(todo.acceptance.requiredArtifacts ? { requiredArtifacts: [...todo.acceptance.requiredArtifacts] } : {}),
+      allowHumanOverride: todo.acceptance.allowHumanOverride === true,
+    },
+    ...(todo.atomicTaskId !== undefined ? { atomicTaskId: todo.atomicTaskId } : {}),
+    wakePolicy: { ...todo.wakePolicy },
+    ...(todo.waveId !== undefined ? { waveId: todo.waveId } : {}),
+    ...(todo.replacesTodoId !== undefined ? { replacesTodoId: todo.replacesTodoId } : {}),
+    order: todo.order,
+  };
+}
+
+export interface TodoSnapshotOptions {
+  /** Consistency anchor; defaults to the board's own `updatedAt` so a replay is byte-identical. */
+  generatedAt?: string;
+  maxItems?: number;
+  maxBytes?: number;
+}
+
+/** The exact UTF-8 size of a snapshot's JSON form; the only budget that is ever enforced. */
+export function todoSnapshotBytes(snapshot: TodoSnapshot): number {
+  return Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+}
+
+/** The one job link a snapshot item describes: the active link, else the last recorded one. */
+function snapshotJobFacts(todo: TodoItem, jobLookup: TodoJobLookup): { link: TodoJobLink; facts?: TodoJobFacts } | undefined {
+  const link = todo.jobs.find(candidate => candidate.active) ?? todo.jobs[todo.jobs.length - 1];
+  return link === undefined ? undefined : { link, ...(jobLookup(link.jobId) ? { facts: jobLookup(link.jobId)! } : {}) };
+}
+
+/**
+ * Build the `TodoSnapshot` of EXACTLY one `boardRevision` (§4.3).
+ *
+ * Two independent budgets are applied, and both are expressed as **whole-item** trimming so the JSON
+ * is never cut mid-structure:
+ *   - at most `maxItems` (20) items — the rest are reported through `omittedCount`;
+ *   - the whole JSON at most `maxBytes` (12KiB) UTF-8 — the lowest-priority items are dropped first.
+ *
+ * Ordering is `blocked_human → awaiting_acceptance → dispatchable → waiting_dependency → done`, then the
+ * persisted `order`, then `updatedAt`, then `todoId` (a fully deterministic tie-break so two snapshots
+ * of the same board are byte-identical). Every text field is redacted before it is clipped.
+ */
+export function buildTodoSnapshot(board: AsyncTodoBoard, jobLookup: TodoJobLookup, options: TodoSnapshotOptions = {}): TodoSnapshot {
+  const maxItems = Math.max(1, options.maxItems ?? TODO_SNAPSHOT_MAX_ITEMS);
+  const maxBytes = Math.max(1, options.maxBytes ?? TODO_SNAPSHOT_MAX_BYTES);
+  const all = Object.values(board.items);
+  const totals: Record<TodoLifecycle, number> = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
+  for (const todo of all) totals[todo.lifecycle] += 1;
+  const rank = new Map<string, number>(TODO_SNAPSHOT_READINESS_ORDER.map((readiness, index) => [readiness, index]));
+  const ordered = all.map(todo => ({ todo, readiness: todoSnapshotReadiness(todo, board, jobLookup) }))
+    .sort((a, b) => (rank.get(a.readiness)! - rank.get(b.readiness)!)
+      || (a.todo.order - b.todo.order)
+      || (a.todo.updatedAt < b.todo.updatedAt ? -1 : a.todo.updatedAt > b.todo.updatedAt ? 1 : 0)
+      || (a.todo.todoId < b.todo.todoId ? -1 : a.todo.todoId > b.todo.todoId ? 1 : 0));
+  const items: TodoSnapshotItem[] = ordered.slice(0, maxItems).map(({ todo, readiness }) => {
+    const bound = snapshotJobFacts(todo, jobLookup);
+    const steps = bound?.facts?.steps;
+    const currentIndex = steps && steps.length
+      ? steps.findIndex(step => step.stepId === bound.facts?.currentStepId) : -1;
+    return {
+      todoId: todo.todoId,
+      title: clipCodePoints(redactTodoText(todo.title), TODO_SNAPSHOT_TITLE_CODEPOINTS),
+      goalPreview: clipCodePoints(redactTodoText(todo.goal), TODO_SNAPSHOT_GOAL_CODEPOINTS),
+      lifecycle: todo.lifecycle,
+      advancePolicy: todo.advancePolicy,
+      readiness,
+      ...(bound ? { jobId: bound.link.jobId } : {}),
+      ...(bound?.facts?.executionStatus !== undefined ? { executionStatus: bound.facts.executionStatus } : {}),
+      ...(bound?.facts?.currentStepId !== undefined ? { currentStepId: bound.facts.currentStepId } : {}),
+      ...(steps && steps.length && currentIndex >= 0 ? { stepIndex: currentIndex + 1, stepTotal: steps.length } : {}),
+      dependsOn: todo.dependsOn.slice(0, TODO_SNAPSHOT_DEPENDS_ON).map(dependency => clipCodePoints(redactTodoText(dependency), 64)),
+    };
+  });
+  // Trim WHOLE items until the JSON fits. The header (totals/schema version) itself is tiny, so this
+  // loop always terminates: every iteration strictly shrinks the serialized body.
+  for (;;) {
+    const snapshot: TodoSnapshot = {
+      schemaVersion: 1,
+      originSessionId: board.originSessionId,
+      boardRevision: board.boardRevision,
+      generatedAt: options.generatedAt ?? board.updatedAt,
+      truncated: items.length < all.length,
+      omittedCount: all.length - items.length,
+      totals,
+      items,
+    };
+    if (todoSnapshotBytes(snapshot) <= maxBytes || items.length === 0) return snapshot;
+    items.pop();
+  }
+}

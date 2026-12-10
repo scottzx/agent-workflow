@@ -387,10 +387,11 @@ export interface CoordinatorProfileProperty {
   type: 'string' | 'integer' | 'number' | 'boolean' | 'array' | 'object';
   description: string;
   enum?: readonly string[];
-  minimum?: number; maximum?: number; minLength?: number; maxLength?: number; maxItems?: number;
+  minimum?: number; maximum?: number; minLength?: number; maxLength?: number; maxItems?: number; minItems?: number;
   items?: CoordinatorProfileProperty;
   properties?: Record<string, CoordinatorProfileProperty>;
   required?: readonly string[];
+  additionalProperties?: boolean;
 }
 export interface CoordinatorProfileToolSpec {
   name: string; description: string;
@@ -399,17 +400,19 @@ export interface CoordinatorProfileToolSpec {
 }
 
 const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
-  {"name": "task_dispatch", "description": "派发一个新的 A2A 子任务（首次派单前自动幂等绑定当前会话到网关，落账 session_bindings）。省略 targetId 时若恰有 1 个启用的 agent_host 目标则自动选中，0 个或 >1 个则失败并提示先调 target_list。固定角色或固定 cwd 的目标不会收到 cwd/agentPreset。originSessionId 一律由当前会话注入。", "parameters": {"prompt": {"type": "string", "description": "任务提示词（≤256KiB）。", "minLength": 1, "maxLength": 262144}, "targetId": {"type": "string", "description": "执行目标 ID；省略时自动解析唯一启用的 agent_host。", "minLength": 1, "maxLength": 512}, "title": {"type": "string", "description": "任务标题；省略取 prompt 前 120 字符单行摘要。", "maxLength": 512}, "cwd": {"type": "string", "description": "工作目录；固定角色/固定 cwd 目标不要传。", "maxLength": 4096}, "agentPreset": {"type": "string", "description": "ACP agent preset；固定角色目标不要传。", "maxLength": 512}, "sandboxMode": {"type": "string", "enum": ["read-only"], "description": "只读沙箱（沙箱只能收紧）。"}, "atomicTaskId": {"type": "string", "description": "Stage-1 原子任务包 ID（<cwd>/.1agents/tasks/<id>/task.json）。", "maxLength": 512}, "readOnlyPaths": {"type": "array", "description": "额外只读宿主路径。", "maxItems": 64, "items": {"type": "string", "description": "绝对或仓库内路径。", "minLength": 1, "maxLength": 4096}}, "deliveryMode": {"type": "string", "enum": ["none", "artifacts", "workspace_files", "workspace_git"], "description": "交付方式。"}, "routingRoleId": {"type": "string", "description": "路由角色 ID（读取 routing.json 选路，不加载提示词）。", "maxLength": 512}, "routingSlot": {"type": "string", "enum": ["worker", "reviewer"], "description": "路由槽位。"}, "peerJobId": {"type": "string", "description": "同族约束校验用的对端任务 ID。", "minLength": 1, "maxLength": 512}, "replacesJobId": {"type": "string", "description": "被本任务替换的任务 ID；自动拼 replacesJobRef。", "minLength": 1, "maxLength": 512}, "parentJobId": {"type": "string", "description": "父任务 ID；自动拼 parentJobRef。", "minLength": 1, "maxLength": 512}, "purpose": {"type": "string", "description": "任务用途。", "maxLength": 512}, "clientRequestId": {"type": "string", "description": "幂等键；省略自动生成。", "maxLength": 512}}, "required": ["prompt"]},
-  {"name": "task_get", "description": "查询单个 A2A 任务的紧凑状态（默认不返回大 prompt）：执行状态、当前轮次、traceId、结果摘要与产物、原子任务回执与门禁、待处理请求计数与最新验收。includeAttempts 才带轮次历史，includePrompt 才带首轮提示词。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "includeAttempts": {"type": "boolean", "description": "是否返回执行轮次历史（默认 false）。"}, "includePrompt": {"type": "boolean", "description": "是否返回首轮提示词（默认 false，避免大字段）。"}}, "required": ["jobId"]},
-  {"name": "task_list", "description": "按来源会话分页列出本会话发起的 A2A 任务，可按 executionStatus/targetId 过滤。返回 total/offset/limit 与紧凑任务行。", "parameters": {"executionStatus": {"type": "string", "description": "执行状态过滤。", "maxLength": 64}, "targetId": {"type": "string", "description": "目标过滤。", "maxLength": 512}, "limit": {"type": "integer", "description": "每页条数，1..100，默认 20。", "minimum": 1, "maximum": 100}, "offset": {"type": "integer", "description": "分页偏移，≥0，默认 0。", "minimum": 0}}, "required": []},
-  {"name": "task_continue", "description": "对已有 A2A 任务新建一个执行轮次继续或返工。prompt 必填；自动补齐幂等 clientRequestId 并以 coach 身份落账。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "prompt": {"type": "string", "description": "本轮提示词。", "minLength": 1, "maxLength": 262144}, "deliveryMode": {"type": "string", "enum": ["none", "artifacts", "workspace_files", "workspace_git"], "description": "交付方式。"}, "clientRequestId": {"type": "string", "description": "幂等键；省略自动生成。", "maxLength": 512}}, "required": ["jobId", "prompt"]},
-  {"name": "task_cancel", "description": "取消并持久关闭指定 A2A 任务；cascade=true 时级联取消子任务。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "cascade": {"type": "boolean", "description": "是否级联取消子任务。"}}, "required": ["jobId"]},
-  {"name": "task_review", "description": "为已完成结果记录版本绑定的业务验收结论。缺省 attemptId/resultRevision/resultDigest 时自动从当前轮次补齐；decidedBy 自动锁定 coach/coordinator。网关只接受 accepted/changes_requested，rejected 以 changes_requested 落账并保留请求值。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "reviewStatus": {"type": "string", "enum": ["accepted", "changes_requested", "rejected"], "description": "验收结论。"}, "note": {"type": "string", "description": "验收说明。", "maxLength": 4000}, "attemptId": {"type": "string", "description": "轮次 ID；省略自动补齐。", "maxLength": 512}, "resultRevision": {"type": "string", "description": "结果版本；省略自动补齐。", "maxLength": 512}, "resultDigest": {"type": "string", "description": "64 位 SHA256 结果摘要；省略自动补齐。", "maxLength": 64}}, "required": ["jobId", "reviewStatus", "note"]},
-  {"name": "approval_list", "description": "列出待审批/待答的 A2A 过程请求。传 jobId 返回该任务整棵委派子树的请求；省略则汇总本会话全会话的待审批项。", "parameters": {"jobId": {"type": "string", "description": "可选：只看该任务的整棵委派子树。", "minLength": 1, "maxLength": 512}}, "required": []},
-  {"name": "approval_answer", "description": "审批或答复 A2A 子任务的过程请求（permission/plan/question）。decidedBy 自动锁定 coach/coordinator，clientRequestId 自动生成；question 与提权 403 forbidden 由网关服务端硬守卫。", "parameters": {"jobId": {"type": "string", "description": "任务 ID。", "minLength": 1, "maxLength": 512}, "requestId": {"type": "string", "description": "过程请求 ID。", "minLength": 1, "maxLength": 512}, "outcome": {"type": "string", "enum": ["approved", "rejected"], "description": "批准或拒绝。"}, "note": {"type": "string", "description": "决策理由。", "maxLength": 2000}, "stopTask": {"type": "boolean", "description": "拒绝并立即终止整个子任务。"}}, "required": ["jobId", "requestId", "outcome"]},
-  {"name": "target_list", "description": "组合执行目标清单与只读原子任务包扫描（<cwd>/.1agents/tasks/*）：返回可用目标与合法任务包摘要，坏包跳过并记录 invalidTasks。", "parameters": {"cwd": {"type": "string", "description": "扫描目录；省略取当前会话 cwd。", "maxLength": 4096}, "includeDisabled": {"type": "boolean", "description": "是否包含已停用目标。"}}, "required": []},
-  {"name": "exemplar_capture", "description": "收藏一条样板用于双源蒸馏。originSessionId 自动锁定当前会话；source.kind=dsh_session 且省略 sessionId/host 时默认填当前会话与默认宿主。", "parameters": {"source": {"type": "object", "description": "样板来源。", "properties": {"kind": {"type": "string", "description": "来源类型。", "enum": ["job", "dsh_session"]}, "jobId": {"type": "string", "description": "任务来源时的任务 ID。", "minLength": 1, "maxLength": 512}, "sessionId": {"type": "string", "description": "DSH 会话 ID。", "maxLength": 128}, "host": {"type": "string", "description": "会话所在宿主。", "maxLength": 128}, "cwd": {"type": "string", "description": "会话工作目录。", "maxLength": 4096}}, "required": ["kind"]}, "annotation": {"type": "object", "description": "为什么值得蒸馏。", "properties": {"whyWorthDistilling": {"type": "string", "description": "蒸馏价值说明。", "minLength": 1, "maxLength": 4000}, "humanRedlines": {"type": "array", "description": "人工红线。", "maxItems": 32, "items": {"type": "string", "description": "红线。", "maxLength": 1000}}}, "required": ["whyWorthDistilling"]}, "artifactPaths": {"type": "array", "description": "样板产物路径。", "maxItems": 64, "items": {"type": "string", "description": "绝对或仓库内路径。", "minLength": 1, "maxLength": 4096}}, "businessLine": {"type": "string", "description": "业务线标识。", "maxLength": 128}, "targetRoleId": {"type": "string", "description": "目标角色 ID。", "maxLength": 128}, "exemplarId": {"type": "string", "description": "样板 ID；省略自动生成。", "maxLength": 128}, "requireTrajectory": {"type": "boolean", "description": "是否要求轨迹。"}, "trajectoryView": {"type": "string", "enum": ["brief", "full"], "description": "轨迹视图。"}}, "required": ["source", "annotation"]},
-  {"name": "telemetry_read", "description": "只读读取 :36814 的 /workbench/telemetry/*：trace（拓扑）/timeline（轮次时间线）/handoff（交接单）/distill（蒸馏证据）。sessionId 省略取当前会话；format=markdown 仅 handoff/distill 支持。", "parameters": {"view": {"type": "string", "enum": ["trace", "timeline", "handoff", "distill"], "description": "视图。"}, "traceId": {"type": "string", "description": "trace 视图的 traceId；省略则列出近期 trace。", "maxLength": 512}, "sessionId": {"type": "string", "description": "会话 ID；省略取当前会话。", "maxLength": 128}, "format": {"type": "string", "enum": ["json", "markdown"], "description": "输出格式。"}, "limit": {"type": "integer", "description": "列表条数上限。", "minimum": 1, "maximum": 200}, "recentTurns": {"type": "integer", "description": "handoff 近轮次数。", "minimum": 1, "maximum": 10}, "recentJobs": {"type": "integer", "description": "handoff 近期任务数。", "minimum": 0, "maximum": 20}, "includeTrajectory": {"type": "boolean", "description": "distill 是否带轨迹。"}, "trajectoryView": {"type": "string", "enum": ["brief", "full"], "description": "distill 轨迹视图。"}}, "required": ["view"]}
+  {"name":"task_dispatch","description":"派发一个新的 A2A 子任务（首次派单前自动幂等绑定当前会话到网关，落账 session_bindings）。省略 targetId 时若恰有 1 个启用的 agent_host 目标则自动选中，0 个或 >1 个则失败并提示先调 target_list。固定角色或固定 cwd 的目标不会收到 cwd/agentPreset。originSessionId 一律由当前会话注入。","parameters":{"prompt":{"type":"string","description":"任务提示词（≤256KiB）。","minLength":1,"maxLength":262144},"targetId":{"type":"string","description":"执行目标 ID；省略时自动解析唯一启用的 agent_host。","minLength":1,"maxLength":512},"title":{"type":"string","description":"任务标题；省略取 prompt 前 120 字符单行摘要。","maxLength":512},"cwd":{"type":"string","description":"工作目录；固定角色/固定 cwd 目标不要传。","maxLength":4096},"agentPreset":{"type":"string","description":"ACP agent preset；固定角色目标不要传。","maxLength":512},"sandboxMode":{"type":"string","enum":["read-only"],"description":"只读沙箱（沙箱只能收紧）。"},"atomicTaskId":{"type":"string","description":"Stage-1 原子任务包 ID（<cwd>/.1agents/tasks/<id>/task.json）。","maxLength":512},"readOnlyPaths":{"type":"array","description":"额外只读宿主路径。","maxItems":64,"items":{"type":"string","description":"绝对或仓库内路径。","minLength":1,"maxLength":4096}},"deliveryMode":{"type":"string","enum":["none","artifacts","workspace_files","workspace_git"],"description":"交付方式。"},"routingRoleId":{"type":"string","description":"路由角色 ID（读取 routing.json 选路，不加载提示词）。","maxLength":512},"routingSlot":{"type":"string","enum":["worker","reviewer"],"description":"路由槽位。"},"peerJobId":{"type":"string","description":"同族约束校验用的对端任务 ID。","minLength":1,"maxLength":512},"replacesJobId":{"type":"string","description":"被本任务替换的任务 ID；自动拼 replacesJobRef。","minLength":1,"maxLength":512},"parentJobId":{"type":"string","description":"父任务 ID；自动拼 parentJobRef。","minLength":1,"maxLength":512},"purpose":{"type":"string","description":"任务用途。","maxLength":512},"clientRequestId":{"type":"string","description":"幂等键；省略自动生成。","maxLength":512},"todo":{"type":"object","description":"一项内联 Todo（横向单步派单）；与 todos 互斥，需显式 todoId。","additionalProperties":false,"properties":{"todoId":{"type":"string","description":"稳定 Todo ID。","maxLength":512},"title":{"type":"string","description":"标题。","maxLength":200},"goal":{"type":"string","description":"目标。","maxLength":4000},"caseId":{"type":"string","description":"可选 Case 分组。","maxLength":512},"dependsOn":{"type":"array","description":"会话层依赖。","maxItems":100,"items":{"type":"string","description":"一个 Todo ID。","maxLength":512}},"waveId":{"type":"string","description":"可选波次 ID。","maxLength":512},"replacesTodoId":{"type":"string","description":"被替代 Todo；落盘保留历史。","maxLength":512},"advancePolicy":{"type":"string","description":"仅横向派单与整单终验；不控制纵向释放。","enum":["coordinator","auto_advance","person"]},"submitMode":{"type":"string","description":"原生交卷模式。","enum":["turn_end","ticket_submit"]},"gates":{"type":"object","description":"与 StepGatesConfig 同构的原生门禁；humanGate 省略时按 advancePolicy 推导。","properties":{"script":{"type":"object","description":"确定性脚本门禁。","additionalProperties":false,"properties":{"checks":{"type":"array","description":"检查项 ID。","maxItems":100,"items":{"type":"string","description":"检查项。","maxLength":512}},"maxBounces":{"type":"integer","description":"脚本退回上限。","minimum":0,"maximum":100}}},"checklist":{"type":"object","description":"独立 checker 复审门禁。","additionalProperties":false,"properties":{"checklistRefs":{"type":"array","description":"清单引用。","maxItems":100,"items":{"type":"string","description":"清单引用。","maxLength":4096}},"maxRevisions":{"type":"integer","description":"清单退回上限。","minimum":0,"maximum":100}}},"rubric":{"type":"object","description":"评分门禁。","additionalProperties":false,"properties":{"dimensions":{"type":"array","description":"评分维度。","maxItems":64,"items":{"type":"string","description":"维度名。","maxLength":128}},"enforcement":{"type":"string","description":"observe 或 block。","enum":["observe","block"]},"maxBounces":{"type":"integer","description":"block 模式退回上限。","minimum":0,"maximum":100},"threshold":{"type":"number","description":"0..1 阈值。","minimum":0,"maximum":1}}},"humanGate":{"type":"boolean","description":"是否要求工作台 person 放行；显式 false 与 person 出口互斥。"}},"additionalProperties":false},"acceptance":{"type":"object","description":"本 Todo 的完成定义；逐项结论只写板内 reviews。","additionalProperties":false,"properties":{"criteria":{"type":"array","description":"可核验完成标准。","minItems":1,"maxItems":50,"items":{"type":"string","description":"一条标准。","maxLength":2000}},"requiredArtifacts":{"type":"array","description":"必需产物相对路径。","maxItems":50,"items":{"type":"string","description":"相对路径。","maxLength":1024}},"allowHumanOverride":{"type":"boolean","description":"默认 false 拒绝未通过的 script/checklist takeover；显式 true 仅允许工作台/relay 的 person 凭非空冻结产物、版本绑定与跳过审计接管，coach 或 /invoke 一律 403。"}},"required":["criteria"]},"wakePolicy":{"type":"object","description":"通知聚合与静默轻推策略。","additionalProperties":false,"properties":{"scope":{"type":"string","description":"on_each/on_wave_all/on_failure_only。","enum":["on_each","on_wave_all","on_failure_only"]},"notifyOnTerminal":{"type":"boolean","description":"终态是否附带 Snapshot。"},"nudgeWhenIdle":{"type":"boolean","description":"是否允许 Watchdog 轻推。"},"quietGraceMs":{"type":"integer","description":"静默宽限毫秒。","minimum":30000,"maximum":86400000},"maxNudges":{"type":"integer","description":"本 epoch 轻推上限。","minimum":0,"maximum":10}}},"atomicTaskId":{"type":"string","description":"Stage-1 原子任务包 ID。","maxLength":128},"order":{"type":"integer","description":"排序值。","minimum":0,"maximum":1000000},"delete":{"type":"boolean","description":"软删除；不得删除活动 Job 绑定的 Todo。"}}},"todos":{"type":"array","description":"同一子智能体的有序渐进式待办，2..50 项。","minItems":2,"maxItems":50,"items":{"type":"object","description":"一项动态 Todo；delete=true 时 goal 可不填。","additionalProperties":false,"properties":{"todoId":{"type":"string","description":"稳定 Todo ID。","maxLength":512},"title":{"type":"string","description":"标题。","maxLength":200},"goal":{"type":"string","description":"目标。","maxLength":4000},"caseId":{"type":"string","description":"可选 Case 分组。","maxLength":512},"dependsOn":{"type":"array","description":"会话层依赖。","maxItems":100,"items":{"type":"string","description":"一个 Todo ID。","maxLength":512}},"waveId":{"type":"string","description":"可选波次 ID。","maxLength":512},"replacesTodoId":{"type":"string","description":"被替代 Todo；落盘保留历史。","maxLength":512},"advancePolicy":{"type":"string","description":"仅横向派单与整单终验；不控制纵向释放。","enum":["coordinator","auto_advance","person"]},"submitMode":{"type":"string","description":"原生交卷模式。","enum":["turn_end","ticket_submit"]},"gates":{"type":"object","description":"与 StepGatesConfig 同构的原生门禁；humanGate 省略时按 advancePolicy 推导。","properties":{"script":{"type":"object","description":"确定性脚本门禁。","additionalProperties":false,"properties":{"checks":{"type":"array","description":"检查项 ID。","maxItems":100,"items":{"type":"string","description":"检查项。","maxLength":512}},"maxBounces":{"type":"integer","description":"脚本退回上限。","minimum":0,"maximum":100}}},"checklist":{"type":"object","description":"独立 checker 复审门禁。","additionalProperties":false,"properties":{"checklistRefs":{"type":"array","description":"清单引用。","maxItems":100,"items":{"type":"string","description":"清单引用。","maxLength":4096}},"maxRevisions":{"type":"integer","description":"清单退回上限。","minimum":0,"maximum":100}}},"rubric":{"type":"object","description":"评分门禁。","additionalProperties":false,"properties":{"dimensions":{"type":"array","description":"评分维度。","maxItems":64,"items":{"type":"string","description":"维度名。","maxLength":128}},"enforcement":{"type":"string","description":"observe 或 block。","enum":["observe","block"]},"maxBounces":{"type":"integer","description":"block 模式退回上限。","minimum":0,"maximum":100},"threshold":{"type":"number","description":"0..1 阈值。","minimum":0,"maximum":1}}},"humanGate":{"type":"boolean","description":"是否要求工作台 person 放行；显式 false 与 person 出口互斥。"}},"additionalProperties":false},"acceptance":{"type":"object","description":"本 Todo 的完成定义；逐项结论只写板内 reviews。","additionalProperties":false,"properties":{"criteria":{"type":"array","description":"可核验完成标准。","minItems":1,"maxItems":50,"items":{"type":"string","description":"一条标准。","maxLength":2000}},"requiredArtifacts":{"type":"array","description":"必需产物相对路径。","maxItems":50,"items":{"type":"string","description":"相对路径。","maxLength":1024}},"allowHumanOverride":{"type":"boolean","description":"默认 false 拒绝未通过的 script/checklist takeover；显式 true 仅允许工作台/relay 的 person 凭非空冻结产物、版本绑定与跳过审计接管，coach 或 /invoke 一律 403。"}},"required":["criteria"]},"wakePolicy":{"type":"object","description":"通知聚合与静默轻推策略。","additionalProperties":false,"properties":{"scope":{"type":"string","description":"on_each/on_wave_all/on_failure_only。","enum":["on_each","on_wave_all","on_failure_only"]},"notifyOnTerminal":{"type":"boolean","description":"终态是否附带 Snapshot。"},"nudgeWhenIdle":{"type":"boolean","description":"是否允许 Watchdog 轻推。"},"quietGraceMs":{"type":"integer","description":"静默宽限毫秒。","minimum":30000,"maximum":86400000},"maxNudges":{"type":"integer","description":"本 epoch 轻推上限。","minimum":0,"maximum":10}}},"atomicTaskId":{"type":"string","description":"Stage-1 原子任务包 ID。","maxLength":128},"order":{"type":"integer","description":"排序值。","minimum":0,"maximum":1000000},"delete":{"type":"boolean","description":"软删除；不得删除活动 Job 绑定的 Todo。"}}}}},"required":[]},
+  {"name":"task_get","description":"查询单个 A2A 任务的紧凑状态（默认不返回大 prompt）：执行状态、当前轮次、traceId、结果摘要与产物、原子任务回执与门禁、待处理请求计数与最新验收。includeAttempts 才带轮次历史，includePrompt 才带首轮提示词。","parameters":{"jobId":{"type":"string","description":"任务 ID。","minLength":1,"maxLength":512},"includeAttempts":{"type":"boolean","description":"是否返回执行轮次历史（默认 false）。"},"includePrompt":{"type":"boolean","description":"是否返回首轮提示词（默认 false，避免大字段）。"}},"required":["jobId"]},
+  {"name":"task_list","description":"按来源会话分页列出本会话发起的 A2A 任务，可按 executionStatus/targetId 过滤。返回 total/offset/limit 与紧凑任务行。","parameters":{"executionStatus":{"type":"string","description":"执行状态过滤。","maxLength":64},"targetId":{"type":"string","description":"目标过滤。","maxLength":512},"limit":{"type":"integer","description":"每页条数，1..100，默认 20。","minimum":1,"maximum":100},"offset":{"type":"integer","description":"分页偏移，≥0，默认 0。","minimum":0}},"required":[]},
+  {"name":"task_continue","description":"对已有 A2A 任务新建一个执行轮次继续或返工。prompt 必填；自动补齐幂等 clientRequestId 并以 coach 身份落账。","parameters":{"jobId":{"type":"string","description":"任务 ID。","minLength":1,"maxLength":512},"prompt":{"type":"string","description":"本轮提示词。","minLength":1,"maxLength":262144},"deliveryMode":{"type":"string","enum":["none","artifacts","workspace_files","workspace_git"],"description":"交付方式。"},"clientRequestId":{"type":"string","description":"幂等键；省略自动生成。","maxLength":512}},"required":["jobId","prompt"]},
+  {"name":"task_cancel","description":"取消并持久关闭指定 A2A 任务；cascade=true 时级联取消子任务。","parameters":{"jobId":{"type":"string","description":"任务 ID。","minLength":1,"maxLength":512},"cascade":{"type":"boolean","description":"是否级联取消子任务。"}},"required":["jobId"]},
+  {"name":"task_review","description":"为已完成结果记录版本绑定的业务验收结论。缺省 attemptId/resultRevision/resultDigest 时自动从当前轮次补齐；decidedBy 自动锁定 coach/coordinator。网关只接受 accepted/changes_requested，rejected 以 changes_requested 落账并保留请求值。","parameters":{"jobId":{"type":"string","description":"任务 ID。","minLength":1,"maxLength":512},"reviewStatus":{"type":"string","enum":["accepted","changes_requested","rejected"],"description":"验收结论。"},"note":{"type":"string","description":"验收说明。","maxLength":4000},"attemptId":{"type":"string","description":"轮次 ID；省略自动补齐。","maxLength":512},"resultRevision":{"type":"string","description":"结果版本；省略自动补齐。","maxLength":512},"resultDigest":{"type":"string","description":"64 位 SHA256 结果摘要；省略自动补齐。","maxLength":64},"todoId":{"type":"string","description":"队列任务的逐项验收目标；唯一绑定时自动补齐，多绑定时必填。","maxLength":512}},"required":["jobId","reviewStatus","note"]},
+  {"name":"approval_list","description":"列出待审批/待答的 A2A 过程请求。传 jobId 返回该任务整棵委派子树的请求；省略则汇总本会话全会话的待审批项。","parameters":{"jobId":{"type":"string","description":"可选：只看该任务的整棵委派子树。","minLength":1,"maxLength":512}},"required":[]},
+  {"name":"approval_answer","description":"审批或答复 A2A 子任务的过程请求（permission/plan/question）。decidedBy 自动锁定 coach/coordinator，clientRequestId 自动生成；question 与提权 403 forbidden 由网关服务端硬守卫。","parameters":{"jobId":{"type":"string","description":"任务 ID。","minLength":1,"maxLength":512},"requestId":{"type":"string","description":"过程请求 ID。","minLength":1,"maxLength":512},"outcome":{"type":"string","enum":["approved","rejected"],"description":"批准或拒绝。"},"note":{"type":"string","description":"决策理由。","maxLength":2000},"stopTask":{"type":"boolean","description":"拒绝并立即终止整个子任务。"}},"required":["jobId","requestId","outcome"]},
+  {"name":"target_list","description":"组合执行目标清单与只读原子任务包扫描（<cwd>/.1agents/tasks/*）：返回可用目标与合法任务包摘要，坏包跳过并记录 invalidTasks。","parameters":{"cwd":{"type":"string","description":"扫描目录；省略取当前会话 cwd。","maxLength":4096},"includeDisabled":{"type":"boolean","description":"是否包含已停用目标。"}},"required":[]},
+  {"name":"exemplar_capture","description":"收藏一条样板用于双源蒸馏。originSessionId 自动锁定当前会话；source.kind=dsh_session 且省略 sessionId/host 时默认填当前会话与默认宿主。","parameters":{"source":{"type":"object","description":"样板来源。","properties":{"kind":{"type":"string","description":"来源类型。","enum":["job","dsh_session"]},"jobId":{"type":"string","description":"任务来源时的任务 ID。","minLength":1,"maxLength":512},"sessionId":{"type":"string","description":"DSH 会话 ID。","maxLength":128},"host":{"type":"string","description":"会话所在宿主。","maxLength":128},"cwd":{"type":"string","description":"会话工作目录。","maxLength":4096}},"required":["kind"]},"annotation":{"type":"object","description":"为什么值得蒸馏。","properties":{"whyWorthDistilling":{"type":"string","description":"蒸馏价值说明。","minLength":1,"maxLength":4000},"humanRedlines":{"type":"array","description":"人工红线。","maxItems":32,"items":{"type":"string","description":"红线。","maxLength":1000}}},"required":["whyWorthDistilling"]},"artifactPaths":{"type":"array","description":"样板产物路径。","maxItems":64,"items":{"type":"string","description":"绝对或仓库内路径。","minLength":1,"maxLength":4096}},"businessLine":{"type":"string","description":"业务线标识。","maxLength":128},"targetRoleId":{"type":"string","description":"目标角色 ID。","maxLength":128},"exemplarId":{"type":"string","description":"样板 ID；省略自动生成。","maxLength":128},"requireTrajectory":{"type":"boolean","description":"是否要求轨迹。"},"trajectoryView":{"type":"string","enum":["brief","full"],"description":"轨迹视图。"}},"required":["source","annotation"]},
+  {"name":"telemetry_read","description":"只读读取 :36814 的 /workbench/telemetry/*：trace（拓扑）/timeline（轮次时间线）/handoff（交接单）/distill（蒸馏证据）。sessionId 省略取当前会话；format=markdown 仅 handoff/distill 支持。","parameters":{"view":{"type":"string","enum":["trace","timeline","handoff","distill"],"description":"视图。"},"traceId":{"type":"string","description":"trace 视图的 traceId；省略则列出近期 trace。","maxLength":512},"sessionId":{"type":"string","description":"会话 ID；省略取当前会话。","maxLength":128},"format":{"type":"string","enum":["json","markdown"],"description":"输出格式。"},"limit":{"type":"integer","description":"列表条数上限。","minimum":1,"maximum":200},"recentTurns":{"type":"integer","description":"handoff 近轮次数。","minimum":1,"maximum":10},"recentJobs":{"type":"integer","description":"handoff 近期任务数。","minimum":0,"maximum":20},"includeTrajectory":{"type":"boolean","description":"distill 是否带轨迹。"},"trajectoryView":{"type":"string","enum":["brief","full"],"description":"distill 轨迹视图。"}},"required":["view"]},
+  {"name":"todo_list","description":"列出当前主会话的异步 Todo、原生 Job/Step 状态与验收状态；不派单、不唤醒。","parameters":{"lifecycle":{"type":"string","description":"生命周期过滤。","enum":["active","parked_waiting","blocked_human","terminal"]},"caseId":{"type":"string","description":"Case 分组过滤。","maxLength":512},"limit":{"type":"integer","description":"1..100。","minimum":1,"maximum":100},"offset":{"type":"integer","description":"非负偏移。","minimum":0}},"required":[]},
+  {"name":"todo_update","description":"在当前会话创建、修改或删除未解锁 Todo；expectedBoardRevision 冲突返回 409。","parameters":{"items":{"type":"array","description":"最多 50 项；delete=true 不要求 goal。","maxItems":50,"items":{"type":"object","description":"一项动态 Todo；delete=true 时 goal 可不填。","additionalProperties":false,"properties":{"todoId":{"type":"string","description":"稳定 Todo ID。","maxLength":512},"title":{"type":"string","description":"标题。","maxLength":200},"goal":{"type":"string","description":"目标。","maxLength":4000},"caseId":{"type":"string","description":"可选 Case 分组。","maxLength":512},"dependsOn":{"type":"array","description":"会话层依赖。","maxItems":100,"items":{"type":"string","description":"一个 Todo ID。","maxLength":512}},"waveId":{"type":"string","description":"可选波次 ID。","maxLength":512},"replacesTodoId":{"type":"string","description":"被替代 Todo；落盘保留历史。","maxLength":512},"advancePolicy":{"type":"string","description":"仅横向派单与整单终验；不控制纵向释放。","enum":["coordinator","auto_advance","person"]},"submitMode":{"type":"string","description":"原生交卷模式。","enum":["turn_end","ticket_submit"]},"gates":{"type":"object","description":"与 StepGatesConfig 同构的原生门禁；humanGate 省略时按 advancePolicy 推导。","properties":{"script":{"type":"object","description":"确定性脚本门禁。","additionalProperties":false,"properties":{"checks":{"type":"array","description":"检查项 ID。","maxItems":100,"items":{"type":"string","description":"检查项。","maxLength":512}},"maxBounces":{"type":"integer","description":"脚本退回上限。","minimum":0,"maximum":100}}},"checklist":{"type":"object","description":"独立 checker 复审门禁。","additionalProperties":false,"properties":{"checklistRefs":{"type":"array","description":"清单引用。","maxItems":100,"items":{"type":"string","description":"清单引用。","maxLength":4096}},"maxRevisions":{"type":"integer","description":"清单退回上限。","minimum":0,"maximum":100}}},"rubric":{"type":"object","description":"评分门禁。","additionalProperties":false,"properties":{"dimensions":{"type":"array","description":"评分维度。","maxItems":64,"items":{"type":"string","description":"维度名。","maxLength":128}},"enforcement":{"type":"string","description":"observe 或 block。","enum":["observe","block"]},"maxBounces":{"type":"integer","description":"block 模式退回上限。","minimum":0,"maximum":100},"threshold":{"type":"number","description":"0..1 阈值。","minimum":0,"maximum":1}}},"humanGate":{"type":"boolean","description":"是否要求工作台 person 放行；显式 false 与 person 出口互斥。"}},"additionalProperties":false},"acceptance":{"type":"object","description":"本 Todo 的完成定义；逐项结论只写板内 reviews。","additionalProperties":false,"properties":{"criteria":{"type":"array","description":"可核验完成标准。","minItems":1,"maxItems":50,"items":{"type":"string","description":"一条标准。","maxLength":2000}},"requiredArtifacts":{"type":"array","description":"必需产物相对路径。","maxItems":50,"items":{"type":"string","description":"相对路径。","maxLength":1024}},"allowHumanOverride":{"type":"boolean","description":"默认 false 拒绝未通过的 script/checklist takeover；显式 true 仅允许工作台/relay 的 person 凭非空冻结产物、版本绑定与跳过审计接管，coach 或 /invoke 一律 403。"}},"required":["criteria"]},"wakePolicy":{"type":"object","description":"通知聚合与静默轻推策略。","additionalProperties":false,"properties":{"scope":{"type":"string","description":"on_each/on_wave_all/on_failure_only。","enum":["on_each","on_wave_all","on_failure_only"]},"notifyOnTerminal":{"type":"boolean","description":"终态是否附带 Snapshot。"},"nudgeWhenIdle":{"type":"boolean","description":"是否允许 Watchdog 轻推。"},"quietGraceMs":{"type":"integer","description":"静默宽限毫秒。","minimum":30000,"maximum":86400000},"maxNudges":{"type":"integer","description":"本 epoch 轻推上限。","minimum":0,"maximum":10}}},"atomicTaskId":{"type":"string","description":"Stage-1 原子任务包 ID。","maxLength":128},"order":{"type":"integer","description":"排序值。","minimum":0,"maximum":1000000},"delete":{"type":"boolean","description":"软删除；不得删除活动 Job 绑定的 Todo。"}}}},"expectedBoardRevision":{"type":"integer","description":"乐观锁版本。","minimum":0},"clientRequestId":{"type":"string","description":"幂等键。","maxLength":512}},"required":["items"]},
 ];
 
 /** The trimmed Layer A surface exposed alongside the 11 Layer B tools. */
@@ -447,7 +450,7 @@ export const COORDINATOR_PROFILE_TOOL_NAMES: readonly string[] = [
   ...COORDINATOR_LAYER_A_TOOLS.map(tool => tool.name), ...COORDINATOR_PROFILE_TOOL_SPECS.map(tool => tool.name),
 ];
 
-/** The `tools/list` catalogue for `--profile=coordinator`: 6 Layer A + 11 Layer B. */
+/** The `tools/list` catalogue for `--profile=coordinator`: 6 Layer A + 13 Layer B. */
 export const COORDINATOR_PROFILE_TOOLS: readonly McpToolDefinition[] = [
   ...COORDINATOR_LAYER_A_TOOLS,
   ...COORDINATOR_PROFILE_TOOL_SPECS.map(spec => ({ name: spec.name, description: spec.description,
@@ -473,7 +476,47 @@ export function validateCoordinatorProfileArguments(name: string, args: unknown)
     if ('error' in normalized) return { ok: false, error: normalized.error };
     value[key] = normalized.value;
   }
-  return { ok: true, value };
+  return profileContextualValidation(name, value) ?? { ok: true, value };
+}
+
+/**
+ * The CONDITIONAL rules a flat schema cannot express, mirrored BYTE-FOR-BYTE with the DSH plugin's
+ * `coordinator-spec.ts::contextualValidation()` so all three surfaces answer the same call identically:
+ * `task_dispatch` needs `prompt` without a Todo plan, needs each item's `goal` with one, refuses
+ * `prompt` alongside `todo`/`todos`, and refuses both forms at once; `todo_update` needs `goal` on every
+ * non-delete item and accepts only `{todoId, delete:true}` for a delete.
+ */
+function profileContextualValidation(name: string, value: Record<string, unknown>):
+{ ok: true; value: Record<string, unknown> } | { ok: false; error: string } | undefined {
+  if (name === 'task_dispatch') {
+    const todo = value.todo as Record<string, unknown> | undefined;
+    const todos = value.todos as Record<string, unknown>[] | undefined;
+    if (todo !== undefined && todos !== undefined) return { ok: false, error: 'pass either todo or todos, not both' };
+    if (todo === undefined && todos === undefined) {
+      return value.prompt === undefined ? { ok: false, error: 'prompt is required' } : undefined;
+    }
+    if (value.prompt !== undefined) return { ok: false, error: 'prompt is not accepted with todo/todos: each Todo carries its own goal' };
+    if (todo !== undefined && todo.goal === undefined) return { ok: false, error: 'todo.goal is required' };
+    if (todos !== undefined) {
+      const missing = todos.map((item, index) => (item.goal === undefined ? index : -1)).filter(index => index >= 0);
+      if (missing.length) return { ok: false, error: `todos[${missing.join(',')}].goal is required` };
+    }
+    return undefined;
+  }
+  if (name === 'todo_update') {
+    const items = value.items as Record<string, unknown>[];
+    for (const [index, item] of items.entries()) {
+      if (item.delete === true) {
+        const extra = Object.keys(item).filter(key => key !== 'todoId' && key !== 'delete');
+        if (item.todoId === undefined) return { ok: false, error: `items[${index}].todoId is required for delete` };
+        if (extra.length) return { ok: false, error: `items[${index}]: a delete item accepts only todoId and delete (got ${extra.join(', ')})` };
+        continue;
+      }
+      if (item.goal === undefined) return { ok: false, error: `items[${index}].goal is required` };
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 function validateProfileProperty(property: CoordinatorProfileProperty, raw: unknown, path: string): { value: unknown } | { error: string } {
@@ -481,7 +524,8 @@ function validateProfileProperty(property: CoordinatorProfileProperty, raw: unkn
   if (property.type === 'object') {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return fail('must be an object');
     const record = raw as Record<string, unknown>, allowed = property.properties ?? {};
-    const extra = Object.keys(record).filter(key => !(key in allowed));
+    const open = property.additionalProperties ?? !property.properties;
+    const extra = open ? [] : Object.keys(record).filter(key => !(key in allowed));
     if (extra.length) return fail(`unexpected argument: ${extra.join(', ')}`);
     const value: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(allowed)) {
@@ -495,6 +539,7 @@ function validateProfileProperty(property: CoordinatorProfileProperty, raw: unkn
   }
   if (property.type === 'array') {
     if (!Array.isArray(raw)) return fail('must be an array');
+    if (property.minItems !== undefined && raw.length < property.minItems) return fail(`must have at least ${property.minItems} items`);
     if (property.maxItems !== undefined && raw.length > property.maxItems) return fail(`must have at most ${property.maxItems} items`);
     const value: unknown[] = [];
     for (let index = 0; index < raw.length; index += 1) {
@@ -696,6 +741,37 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   const compactRow = (value: unknown): Record<string, unknown> =>
     value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const singleLine = (value: string) => value.replace(/\s+/g, ' ').trim();
+  // Async Todo v1: the SAME compact row the DSH plugin renders, so the three surfaces cannot drift.
+  const profileTodoRow = (value: unknown): Record<string, unknown> => {
+    const todo = compactRow(value);
+    const jobs = Array.isArray(todo.jobs) ? todo.jobs.map(compactRow) : [];
+    const reviews = Array.isArray(todo.reviews) ? todo.reviews.map(compactRow) : [];
+    const latestReview = reviews[reviews.length - 1];
+    return {
+      todoId: todo.todoId, title: todo.title ?? '', lifecycle: todo.lifecycle,
+      ...(todo.terminalReason !== undefined ? { terminalReason: todo.terminalReason } : {}),
+      advancePolicy: todo.advancePolicy, submitMode: todo.submitMode,
+      ...(todo.caseId !== undefined ? { caseId: todo.caseId } : {}),
+      dependsOn: Array.isArray(todo.dependsOn) ? todo.dependsOn : [],
+      order: todo.order, todoRevision: todo.todoRevision,
+      jobs: jobs.map(job => ({
+        jobId: job.jobId, active: job.active === true,
+        ...(job.stepId !== undefined ? { stepId: job.stepId } : {}),
+        ...(job.executionStatus !== undefined ? { executionStatus: job.executionStatus } : {}),
+        ...(job.currentStepId !== undefined ? { currentStepId: job.currentStepId } : {}),
+        ...(Array.isArray(job.steps) ? { stepCount: job.steps.length } : {}),
+        ...(job.latestAcceptance !== undefined ? { latestAcceptance: job.latestAcceptance } : {}),
+        ...(job.queueDelivery !== undefined ? { queueDelivery: job.queueDelivery } : {}),
+      })),
+      reviewCount: reviews.length,
+      ...(latestReview ? { latestReview } : {}),
+      updatedAt: todo.updatedAt,
+    };
+  };
+  const profileBoundTodoIds = (view: Record<string, unknown>): string[] => [...new Set([
+    ...(typeof view.asyncTodoId === 'string' ? [view.asyncTodoId] : []),
+    ...(Array.isArray(view.steps) ? view.steps.map(step => compactRow(step).asyncTodoId) : []),
+  ].filter((todoId): todoId is string => typeof todoId === 'string' && todoId.length > 0))];
   const listCoordinatorTargets = async (): Promise<Array<Record<string, unknown>>> => {
     const result = compactRow(await invokeGateway('execution_target_list', {}));
     return Array.isArray(result.targets) ? result.targets as Array<Record<string, unknown>> : [];
@@ -742,6 +818,42 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     switch (name) {
       case 'task_dispatch': {
         await ensureCoordinatorBound(sessionId);
+        if (args.todo !== undefined || args.todos !== undefined) {
+          if (typeof args.parentJobId === 'string') {
+            throw new Error('parentJobId is not accepted for a Todo dispatch: a todo job cannot be given a parent');
+          }
+          let targetId = typeof args.targetId === 'string' ? args.targetId : undefined, target: Record<string, unknown> | undefined;
+          const targets = await listCoordinatorTargets();
+          if (targetId) target = targets.find(item => item.targetId === targetId);
+          else {
+            const hosts = targets.filter(item => item.kind === 'agent_host' && item.enabled !== false);
+            if (hosts.length !== 1) throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标。请先调用 target_list 并显式传 targetId。`);
+            target = hosts[0]; targetId = String(hosts[0].targetId);
+          }
+          const binding = compactRow(target?.binding);
+          const fixedRole = Boolean(target && (target.kind === 'resident_agent' || target.roleId || binding.roleId || binding.loadRole));
+          const params: Record<string, unknown> = {
+            originSessionId: sessionId, targetId, initiatedBy: coach,
+            clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+            ...(args.todo !== undefined ? { todo: args.todo } : { todos: args.todos }),
+          };
+          if (args.cwd !== undefined && !fixedRole && !binding.cwd) params.cwd = args.cwd;
+          if (args.agentPreset !== undefined && !fixedRole) params.agentPreset = args.agentPreset;
+          for (const key of ['sandboxMode', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
+            if (args[key] !== undefined) params[key] = args[key];
+          }
+          if (typeof args.atomicTaskId === 'string' && args.todo !== undefined) params.atomicTaskId = args.atomicTaskId;
+          if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
+          if (typeof args.replacesJobId === 'string') params.replacesJobId = args.replacesJobId;
+          const view = compactRow(await invokeGateway('async_todo_dispatch', params));
+          return { jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? targetId,
+            traceId: view.traceId ?? view.jobId, boardRevision: view.boardRevision ?? 0,
+            todoBindings: Array.isArray(view.todoBindings) ? view.todoBindings : [],
+            ...(view.taskId ? { taskId: view.taskId } : {}), ...(view.sessionId ? { sessionId: view.sessionId } : {}),
+            ...(args.atomicTaskId !== undefined ? { atomicTaskId: args.atomicTaskId } : {}),
+            ...(args.sandboxMode !== undefined ? { sandboxMode: args.sandboxMode } : {}),
+            ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}) };
+        }
         const prompt = String(args.prompt);
         let targetId = typeof args.targetId === 'string' ? args.targetId : undefined, target: Record<string, unknown> | undefined;
         const targets = await listCoordinatorTargets();
@@ -784,6 +896,19 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         const history = Array.isArray(view.acceptanceHistory) ? view.acceptanceHistory : [];
         const latestAcceptance = Object.keys(acceptance).length ? acceptance : (history.at(-1) as Record<string, unknown> | undefined);
         const metadata = compactRow(view.resultMetadata), attempts = Array.isArray(view.attempts) ? view.attempts : [];
+        // Async Todo v1: a bound job answers with its plan too; the lookup is best-effort by design.
+        const boundTodoIds = profileBoundTodoIds(view);
+        let asyncTodo: Record<string, unknown> | undefined;
+        if (boundTodoIds.length) {
+          const todos: Array<Record<string, unknown>> = [];
+          for (const todoId of boundTodoIds.slice(0, 5)) {
+            try { todos.push(profileTodoRow(compactRow(await invokeGateway('async_todo_get', { originSessionId: sessionId, todoId })).item)); }
+            catch { /* the job's own facts still answer the call */ }
+          }
+          asyncTodo = { todoIds: boundTodoIds,
+            ...(typeof view.asyncTodoQueueId === 'string' ? { queueId: view.asyncTodoQueueId } : {}),
+            ...(todos.length ? { todos } : {}) };
+        }
         return { jobId: view.jobId, sourceId: view.sourceId, title: view.title ?? '', targetId: view.targetId,
           executionStatus: view.executionStatus, currentAttemptId: view.currentAttemptId, traceId: view.traceId ?? view.jobId, updatedAt: view.updatedAt,
           resultSummary: view.resultSummary ?? result.resultSummary ?? '',
@@ -795,7 +920,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           pendingProcessRequestCount: typeof view.pendingProcessRequestCount === 'number' ? view.pendingProcessRequestCount : 0,
           ...(view.pendingApprovalId ? { pendingApprovalId: view.pendingApprovalId } : {}),
           ...(view.pendingProcessRequest ? { pendingProcessRequest: view.pendingProcessRequest } : {}),
-          ...(latestAcceptance ? { latestAcceptance } : {}), ...(view.error ? { error: view.error } : {}),
+          ...(latestAcceptance ? { latestAcceptance } : {}), ...(asyncTodo ? { asyncTodo } : {}), ...(view.error ? { error: view.error } : {}),
           ...(includeAttempts ? { attempts: attempts.map(attempt => { const row = compactRow(attempt);
             return { attemptId: row.attemptId, executionStatus: row.executionStatus, submissionStatus: row.submissionStatus, phase: row.phase,
               createdAt: row.createdAt, updatedAt: row.updatedAt, resultSummary: compactRow(row.result).resultSummary,
@@ -834,6 +959,29 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
       }
       case 'task_review': {
         const requested = String(args.reviewStatus), recorded = requested === 'rejected' ? 'changes_requested' : requested;
+        const note = typeof args.note === 'string' ? args.note : '';
+        const explicitTodoId = typeof args.todoId === 'string' ? args.todoId : undefined;
+        // Async Todo v1 (§6.2): a vertical queue is reviewed PER ITEM; the same method serves an explicit
+        // `todoId` on a horizontal job (it then records the board-side review too).
+        const jobView = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }));
+        const boundTodoIds = profileBoundTodoIds(jobView);
+        if (typeof jobView.asyncTodoQueueId === 'string' || explicitTodoId !== undefined) {
+          let todoId = explicitTodoId;
+          if (todoId === undefined) {
+            if (boundTodoIds.length !== 1) throw new Error(`任务 ${String(args.jobId)} 绑定了 ${boundTodoIds.length} 个 Todo；请显式传 todoId（不猜选）`);
+            todoId = boundTodoIds[0]!;
+          }
+          const reviewed = compactRow(await invokeGateway('async_todo_review', {
+            originSessionId: sessionId, todoId, jobId: args.jobId, reviewStatus: recorded,
+            ...(note ? { note: requested === 'rejected' ? `[rejected] ${note}` : note } : {}), decidedBy: coach }));
+          const review = compactRow(reviewed.review);
+          return { jobId: args.jobId, todoId, reviewStatus: requested,
+            ...(recorded !== requested ? { recordedReviewStatus: recorded } : {}),
+            recordedAt: typeof review.recordedAt === 'string' ? review.recordedAt : new Date().toISOString(),
+            ...(reviewed.acceptance ? { businessAcceptance: reviewed.acceptance } : {}),
+            ...(reviewed.awaitingPerson === true ? { awaitingPerson: true, blockedHuman: true,
+              ...(typeof reviewed.hint === 'string' ? { hint: reviewed.hint } : {}) } : {}) };
+        }
         let attemptId = typeof args.attemptId === 'string' ? args.attemptId : undefined;
         let resultRevision = typeof args.resultRevision === 'string' ? args.resultRevision : undefined;
         let resultDigest = typeof args.resultDigest === 'string' ? args.resultDigest : undefined;
@@ -845,7 +993,6 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           resultDigest ??= typeof view.resultDigest === 'string' ? view.resultDigest : (typeof result.resultDigest === 'string' ? result.resultDigest : undefined);
         }
         if (!attemptId || !resultRevision || !resultDigest) throw new Error('无法从当前轮次补齐 attemptId/resultRevision/resultDigest，请显式传入');
-        const note = typeof args.note === 'string' ? args.note : '';
         const view = compactRow(await invokeGateway('execution_review', { originSessionId: sessionId, jobId: args.jobId, attemptId, resultRevision, resultDigest,
           reviewStatus: recorded, ...(note ? { note: requested === 'rejected' ? `[rejected] ${note}` : note } : {}), decidedBy: coach }));
         const acceptance = compactRow(view.businessAcceptance), history = Array.isArray(view.acceptanceHistory) ? view.acceptanceHistory : [];
@@ -896,6 +1043,34 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(args.artifactPaths !== undefined ? { artifactPaths: args.artifactPaths } : {}), ...(args.businessLine !== undefined ? { businessLine: args.businessLine } : {}),
           ...(args.targetRoleId !== undefined ? { targetRoleId: args.targetRoleId } : {}), ...(args.exemplarId !== undefined ? { exemplarId: args.exemplarId } : {}),
           ...(args.requireTrajectory !== undefined ? { requireTrajectory: args.requireTrajectory } : {}), ...(args.trajectoryView !== undefined ? { trajectoryView: args.trajectoryView } : {}) }));
+      }
+      case 'todo_list': {
+        const listed = compactRow(await invokeGateway('async_todo_list', {
+          originSessionId: sessionId,
+          ...(args.lifecycle !== undefined ? { lifecycle: args.lifecycle } : {}),
+          ...(args.caseId !== undefined ? { caseId: args.caseId } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          ...(args.offset !== undefined ? { offset: args.offset } : {}),
+        }));
+        const items = Array.isArray(listed.items) ? listed.items : [];
+        return { boardRevision: listed.boardRevision ?? 0,
+          total: typeof listed.total === 'number' ? listed.total : items.length,
+          offset: typeof listed.offset === 'number' ? listed.offset : 0,
+          limit: typeof listed.limit === 'number' ? listed.limit : items.length,
+          todos: items.map(profileTodoRow) };
+      }
+      case 'todo_update': {
+        const items = (Array.isArray(args.items) ? args.items : []).map(raw => {
+          const item = compactRow(raw);
+          return item.delete === true ? { todoId: item.todoId, delete: true } : item;
+        });
+        const updated = compactRow(await invokeGateway('async_todo_upsert', {
+          originSessionId: sessionId, items,
+          ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
+          clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+          decidedBy: coach }));
+        return { boardRevision: updated.boardRevision ?? 0, replayed: updated.replayed === true,
+          todos: (Array.isArray(updated.items) ? updated.items : []).map(profileTodoRow) };
       }
       case 'telemetry_read': {
         if (!workbenchToken) throw new Error('telemetry_read 需要工作台 token：请设置 A2A_WORKBENCH_TOKEN');

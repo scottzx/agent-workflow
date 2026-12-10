@@ -102,7 +102,11 @@ import { agentNamePattern, listAgentFiles } from '../execution/agent-files.js';
 import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverable, advancePptDelivery, pptDeliveryInputSchema, pptDeliveryPolicySchema, pptDeliveryRecoveryInputSchema,
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
-import { isAsyncTodoJob, type TodoItemInput } from '../execution/async-todo.js';
+import {
+  AsyncTodoError, buildTodoSnapshot, isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema,
+  type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
+} from '../execution/async-todo.js';
+import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
 import {
   compileAsyncTodosToStepWorkflow, normalizeQueueTodoInputs, prefreezeAtomicTaskPackages,
   type CompiledAsyncTodoQueue,
@@ -420,6 +424,82 @@ const executionEventsSchema = z.object({ ...originFields, jobId: string.optional
   limit: z.number().int().min(1).max(500).default(100) }).strict();
 const executionReviewSchema = executionJobSchema.extend({ attemptId: string, resultRevision: string, resultDigest: string,
   reviewStatus: z.enum(['pending', 'accepted', 'changes_requested']), note: string.optional(), decidedBy: actorSchema }).strict();
+// -------------------------------------------------------------------------------------------------
+// Async Todo private RPCs (PR-C, §6.1). They are dispatched ONLY by their own `invokeMethod()` branches:
+// none of them is added to REMOTE_AGENT_METHODS / capabilities / the manifest, so the published byte
+// budget cannot move by a single byte (A36).
+// -------------------------------------------------------------------------------------------------
+const asyncTodoItemId = z.string().trim().min(1).max(512);
+/** `async_todo_upsert`: 1..50 items of the `todo_update` union (goal edits and `{todoId, delete:true}`). */
+const asyncTodoUpsertSchema = z.object({ ...originFields,
+  items: z.array(z.unknown()).min(1).max(50),
+  expectedBoardRevision: z.number().int().min(0).optional(),
+  clientRequestId: string.optional(),
+  /** Optional audit identity; it may name a coach, never a person (§6.1 permission column). */
+  decidedBy: actorSchema.optional(),
+}).strict();
+const asyncTodoListSchema = z.object({ ...originFields,
+  lifecycle: z.enum(['active', 'parked_waiting', 'blocked_human', 'terminal']).optional(),
+  caseId: asyncTodoItemId.optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+  offset: z.number().int().min(0).default(0),
+}).strict();
+const asyncTodoGetSchema = z.object({ ...originFields, todoId: asyncTodoItemId }).strict();
+const asyncTodoDeleteSchema = z.object({ ...originFields, todoId: asyncTodoItemId,
+  expectedBoardRevision: z.number().int().min(0).optional() }).strict();
+/**
+ * `async_todo_dispatch` has exactly four mutually exclusive shapes, checked in one refinement so the
+ * caller gets a 400 before any target resolution could create a Job:
+ *   - `todoId`      an existing board todo (single, horizontal);
+ *   - `todo`        one inline todo (single, horizontal, requires an explicit stable `todoId`);
+ *   - `todos`       2..50 inline todos (vertical queue);
+ *   - `todoIds`     2..50 existing board todos (vertical queue).
+ */
+const asyncTodoDispatchSchema = z.object({ ...originFields,
+  todoId: asyncTodoItemId.optional(),
+  todo: todoItemInputSchema.optional(),
+  todos: z.array(todoItemInputSchema).min(2).max(50).optional(),
+  todoIds: z.array(asyncTodoItemId).min(2).max(50).optional(),
+  targetId: string,
+  cwd: z.string().trim().max(4096).optional(),
+  agentPreset: z.string().trim().max(512).optional(),
+  sandboxMode: z.enum(['read-only']).optional(),
+  readOnlyPaths: z.array(z.string()).max(64).optional(),
+  deliveryMode: deliveryModeSchema.optional(),
+  routingRoleId: z.string().trim().max(512).optional(),
+  routingSlot: z.enum(['worker', 'reviewer']).optional(),
+  peerJobId: z.string().trim().max(512).optional(),
+  title: z.string().trim().max(512).optional(),
+  purpose: z.string().trim().max(512).optional(),
+  /** Only the INLINE `todo` form may carry it; a board todo already froze its own atomic task id. */
+  atomicTaskId: z.string().trim().max(512).optional(),
+  replacesJobId: z.string().trim().max(512).optional(),
+  expectedBoardRevision: z.number().int().min(0).optional(),
+  expectedTodoRevision: z.number().int().min(0).optional(),
+  clientRequestId: string.optional(),
+  initiatedBy: actorSchema.optional(),
+  /** Read-only subscribers of the new job; validated and attached by `submitExecution` itself. */
+  notifySessions: notifySessionsSchema,
+}).strict().superRefine((value, ctx) => {
+  const shapes = [value.todoId, value.todo, value.todos, value.todoIds].filter(shape => shape !== undefined).length;
+  if (shapes !== 1) {
+    ctx.addIssue({ code: 'custom', message: 'async_todo_dispatch accepts exactly one of todoId, todo, todos, todoIds', path: ['todoId'] });
+  }
+  if (value.expectedTodoRevision !== undefined && (value.todo !== undefined || value.todos !== undefined || value.todoIds !== undefined)) {
+    ctx.addIssue({ code: 'custom', message: 'expectedTodoRevision is only meaningful when dispatching one existing todoId', path: ['expectedTodoRevision'] });
+  }
+});
+/** `async_todo_review`: one coach verdict on one item of one job. */
+const asyncTodoReviewSchema = z.object({ ...originFields,
+  todoId: asyncTodoItemId,
+  jobId: string,
+  reviewStatus: z.enum(['accepted', 'changes_requested']),
+  note: string.optional(),
+  attemptId: string.optional(),
+  resultRevision: string.optional(),
+  resultDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  decidedBy: actorSchema.optional(),
+}).strict();
 const workbenchContinueSchema = z.object({ prompt: string }).strict();
 const workbenchAcceptSchema = z.object({ note: string.optional() }).strict();
 const executionUnwatchSchema = executionJobSchema.extend({ reason: string }).strict();
@@ -2869,7 +2949,275 @@ export class RemoteAgentGateway {
     return roots;
   }
 
-  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze } = {}) {
+  // ===============================================================================================
+  // Async Todo private RPC implementations (PR-C, §4.1/§6.1).
+  //
+  // These are NOT Layer B tools and are NOT public gateway methods: no key is added to
+  // REMOTE_AGENT_METHODS and nothing here is serialized into the manifest. `originSessionId` is a
+  // required argument of every call (the loopback `/invoke` carries no caller identity), and a todo of
+  // another origin answers 404 — never a silent cross-origin read.
+  // ===============================================================================================
+
+  /**
+   * Reject an RPC that tries to claim provenance only a person may have (§6.1 permission column).
+   * `person` and `via` both fail closed with `TicketError('forbidden')` → HTTP 403, exactly like
+   * `execution_review` and `step_decide`. The workbench page (or its authenticated relay) is the only
+   * channel that may write those claims.
+   */
+  private assertAsyncTodoCoachClaim(actor: { kind?: string; via?: string } | undefined, method: string): void {
+    if (actor?.kind === 'person') {
+      throw new TicketError(`${method} cannot claim decidedBy.kind="person" over RPC; only the workbench page or its trusted relay records a person decision`, 'forbidden');
+    }
+    if (actor?.via !== undefined) {
+      throw new TicketError(`${method} cannot claim decidedBy.via over RPC; only the workbench page or its trusted relay records via="page"|"relay"`, 'forbidden');
+    }
+  }
+
+  /** The board revision a caller must CAS against next; 0 when the origin never wrote a board. */
+  private asyncTodoBoardRevision(originSessionId: string): number {
+    return this.ledger.getAsyncTodoBoard(originSessionId)?.boardRevision ?? 0;
+  }
+
+  /**
+   * Project ONE todo together with its bound Jobs' NATIVE facts and acceptance history (§6.1).
+   *
+   * The plan never restates execution state: `executionStatus`, the steps and the acceptance records are
+   * read live from the ledger, so a client cannot mistake `TodoItem.lifecycle` for a Job status.
+   */
+  private asyncTodoProjection(originSessionId: string, todo: TodoItemView): Record<string, unknown> {
+    const jobs = todo.jobs.map(link => {
+      let view: LedgerJobView | undefined;
+      try { view = this.ledger.get(originSessionId, link.jobId); } catch { view = undefined; }
+      if (!view) return { ...link };
+      const history = (view.acceptanceHistory ?? []).slice(-20).map(record => ({
+        attemptId: record.attemptId, resultRevision: record.resultRevision, resultDigest: record.resultDigest,
+        reviewStatus: record.reviewStatus, recordedAt: record.recordedAt,
+        ...(record.decidedBy ? { decidedBy: record.decidedBy } : {}), ...(record.note ? { note: record.note } : {}),
+      }));
+      return {
+        ...link,
+        executionStatus: view.executionStatus,
+        ...(view.currentStepId !== undefined ? { currentStepId: view.currentStepId } : {}),
+        steps: (view.steps ?? []).map(step => ({ stepId: step.stepId, title: step.title, status: step.status,
+          ...(step.asyncTodoId ? { asyncTodoId: step.asyncTodoId } : {}) })),
+        acceptanceHistory: history,
+        ...(history.length ? { latestAcceptance: history[history.length - 1] } : {}),
+      };
+    });
+    return { ...todo, jobs };
+  }
+
+  /** `async_todo_list`: one page of the origin's todo summaries plus the board revision and total. */
+  private asyncTodoList(input: z.output<typeof asyncTodoListSchema>): Record<string, unknown> {
+    const filter = {
+      ...(input.lifecycle !== undefined ? { lifecycle: input.lifecycle } : {}),
+      ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+    };
+    const total = this.ledger.countAsyncTodos(input.originSessionId, filter);
+    const page = this.ledger.listAsyncTodos(input.originSessionId, { ...filter, limit: input.limit, offset: input.offset });
+    const items = page.map(todo => this.asyncTodoProjection(input.originSessionId, todo));
+    return { boardRevision: this.asyncTodoBoardRevision(input.originSessionId), total, offset: input.offset, limit: input.limit, items };
+  }
+
+  /** `async_todo_get`: one todo (native Job/Step state and acceptance history included) or 404. */
+  private asyncTodoGet(originSessionId: string, todoId: string): Record<string, unknown> {
+    const todo = this.ledger.getAsyncTodo(originSessionId, todoId);
+    if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
+    return { boardRevision: this.asyncTodoBoardRevision(originSessionId), item: this.asyncTodoProjection(originSessionId, todo) };
+  }
+
+  /**
+   * The latest `boardRevision` of one origin, for a 409 answer (public: read by the HTTP layer).
+   */
+  latestAsyncTodoBoardRevision(originSessionId: string): number | undefined {
+    try { return this.ledger.getAsyncTodoBoard(originSessionId)?.boardRevision; } catch { return undefined; }
+  }
+
+  /**
+   * The wakeup frame of one Job's OWNER notice, or `undefined` when nothing is bound / the policy says no
+   * (§4.2, §4.3). Only the owner notice ever calls this: `fanoutSubscribers()` builds its own payload and
+   * never receives the snapshot, so a subscriber copy can never leak the owner's plan (A27).
+   *
+   * Two policy gates, in this order:
+   *   - `notifyOnTerminal === false` on ANY bound todo suppresses the snapshot (the terminal notice itself
+   *     still ships — the snapshot is an addition, never a replacement);
+   *   - `scope === 'on_failure_only'` attaches it only for a failed/canceled/unknown terminal.
+   * `on_wave_all` attaches on every bound terminal here; the wave SETTLEMENT wake is the Watchdog's job
+   * (PR-D) and this method never fakes one.
+   */
+  private asyncTodoSnapshotForJob(originSessionId: string, jobId: string | undefined, failed: boolean): TodoSnapshot | undefined {
+    if (!jobId) return undefined;
+    let bindings: ReturnType<JobLedger['todoBindingsOfJob']>;
+    try { bindings = this.ledger.todoBindingsOfJob(originSessionId, jobId); } catch { return undefined; }
+    if (!bindings.length) return undefined;
+    if (bindings.some(binding => binding.wakePolicy.notifyOnTerminal === false)) return undefined;
+    if (!bindings.some(binding => binding.wakePolicy.scope !== 'on_failure_only' || failed)) return undefined;
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    if (!board) return undefined;
+    return buildTodoSnapshot(board, this.ledger.asyncTodoFactsLookup(originSessionId), { generatedAt: new Date().toISOString() });
+  }
+
+  /** Every dependency of a dispatch batch must already be `terminal && terminalReason === 'accepted'`. */
+  private assertAsyncTodoDependenciesAccepted(originSessionId: string, contracts: readonly TodoItemInput[]): void {
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    const batch = new Set(contracts.map(contract => contract.todoId).filter((todoId): todoId is string => typeof todoId === 'string'));
+    for (const contract of contracts) {
+      for (const dependency of contract.dependsOn) {
+        if (batch.has(dependency)) continue; // an intra-batch dependency is the compiler's linear-chain rule
+        const target = board && Object.hasOwn(board.items, dependency) ? board.items[dependency] : undefined;
+        if (!target) throw new AsyncTodoError('invalid', `Todo ${contract.todoId} depends on unknown todo ${dependency}`);
+        if (target.terminalReason !== 'accepted') {
+          throw new AsyncTodoError('conflict', `Todo ${contract.todoId} waits on ${dependency}, which is not accepted yet (terminalReason=${target.terminalReason ?? 'none'})`);
+        }
+      }
+    }
+  }
+
+  /**
+   * `async_todo_dispatch` (§4.1, §6.1): resolve the requested shape into Todo contracts, then reuse
+   * `submitExecution()` verbatim so every preflight, routing decision, capacity check and the idempotent
+   * `clientRequestId` replay stay identical to `execution_submit`.
+   *
+   * The Todo ⇄ Job binding is written by `ledger.prepare()` in the SAME transaction that creates the
+   * Job/Attempt/steps, so there is no window where a todo claims a Job that does not exist, and two
+   * concurrent dispatchers of one todo cannot both win (A2).
+   */
+  private async dispatchAsyncTodo(input: z.output<typeof asyncTodoDispatchSchema>): Promise<unknown> {
+    this.assertAsyncTodoCoachClaim(input.initiatedBy, 'async_todo_dispatch');
+    const originSessionId = input.originSessionId;
+    // The queue forms require an explicit stable todoId per item: the step id (and every later review
+    // reference) is derived from it BEFORE `ledger.prepare`, exactly like `input.todos` on execution_submit.
+    let contracts: TodoItemInput[];
+    let expectedTodoRevision: number | undefined;
+    if (input.todoIds !== undefined) {
+      const seen = new Set<string>();
+      contracts = input.todoIds.map(todoId => {
+        if (seen.has(todoId)) throw new AsyncTodoError('invalid', `Duplicate todoId in one dispatch: ${todoId}`);
+        seen.add(todoId);
+        const todo = this.ledger.getAsyncTodo(originSessionId, todoId);
+        if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
+        return todoDispatchInputOf(todo);
+      });
+    } else if (input.todoId !== undefined) {
+      const todo = this.ledger.getAsyncTodo(originSessionId, input.todoId);
+      if (!todo) throw new AsyncTodoError('not_found', `No async todo ${input.todoId} in origin scope`);
+      expectedTodoRevision = input.expectedTodoRevision;
+      if (input.atomicTaskId !== undefined && input.atomicTaskId !== todo.atomicTaskId) {
+        throw new AsyncTodoError('invalid', `Todo ${input.todoId} already froze atomicTaskId=${todo.atomicTaskId ?? 'none'}; its contract cannot change at dispatch`);
+      }
+      contracts = [todoDispatchInputOf(todo)];
+    } else if (input.todo !== undefined) {
+      if (input.todo.todoId === undefined) {
+        throw new AsyncTodoError('invalid', 'An inline todo requires an explicit stable todoId (create it with todo_update first to have the gateway issue todo-<seq>)');
+      }
+      const declared = input.todo.atomicTaskId;
+      if (input.atomicTaskId !== undefined && declared !== undefined && input.atomicTaskId !== declared) {
+        throw new AsyncTodoError('invalid', `atomicTaskId ${input.atomicTaskId} conflicts with the todo's own atomicTaskId ${declared}`);
+      }
+      contracts = [{ ...input.todo, ...(input.atomicTaskId !== undefined && declared === undefined ? { atomicTaskId: input.atomicTaskId } : {}) }];
+    } else {
+      contracts = normalizeQueueTodoInputs(input.todos ?? [], { minItems: 2 });
+    }
+    this.assertAsyncTodoDependenciesAccepted(originSessionId, contracts);
+    const single = contracts.length === 1;
+    const first = contracts[0]!;
+    let replacesJobRef: { sourceId: string; jobId: string } | undefined;
+    if (input.replacesJobId !== undefined) {
+      // The replaced Job must belong to THIS origin: a cross-origin ref would silently point at nothing.
+      this.ledger.get(originSessionId, input.replacesJobId);
+      replacesJobRef = { sourceId: this.ledger.sourceId, jobId: input.replacesJobId };
+    }
+    const submitInput: Record<string, unknown> = {
+      prompt: first.goal,
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      ...(input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),
+      ...(input.sandboxMode !== undefined ? { sandboxMode: input.sandboxMode } : {}),
+      ...(input.readOnlyPaths !== undefined ? { readOnlyPaths: input.readOnlyPaths } : {}),
+      ...(input.routingRoleId !== undefined ? { routingRoleId: input.routingRoleId } : {}),
+      ...(input.routingSlot !== undefined ? { routingSlot: input.routingSlot } : {}),
+      ...(input.peerJobId !== undefined ? { peerJobId: input.peerJobId } : {}),
+    };
+    const view = await this.submitExecution({
+      originSessionId, targetId: input.targetId, input: submitInput,
+      clientRequestId: input.clientRequestId ?? `async-todo:${randomUUID()}`,
+      title: input.title ?? (single ? first.title : `${first.title} 等 ${contracts.length} 项`),
+      ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
+      ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
+      ...(input.initiatedBy !== undefined ? { initiatedBy: input.initiatedBy } : {}),
+      ...(input.notifySessions !== undefined ? { notifySessions: input.notifySessions } : {}),
+      ...(replacesJobRef ? { replacesJobRef } : {}),
+    }, {
+      asyncTodo: {
+        contracts,
+        ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
+        ...(expectedTodoRevision !== undefined ? { expectedTodoRevision } : {}),
+      },
+    });
+    const jobId = view.jobId;
+    const ledgerView = this.ledger.get(originSessionId, jobId);
+    const todoBindings = (ledgerView.steps ?? [])
+      .filter(step => step.asyncTodoId !== undefined)
+      .map(step => ({ todoId: step.asyncTodoId!, jobId, stepId: step.stepId }));
+    return { ...view, todoBindings, boardRevision: this.asyncTodoBoardRevision(originSessionId) };
+  }
+
+  /** `async_todo_review`: one coach verdict, routed by the Job's own binding (§6.1). */
+  private async asyncTodoReview(input: z.output<typeof asyncTodoReviewSchema>): Promise<unknown> {
+    this.assertAsyncTodoCoachClaim(input.decidedBy, 'async_todo_review');
+    const originSessionId = input.originSessionId;
+    const decidedBy = input.decidedBy ?? { kind: 'coach' as const };
+    let view: LedgerJobView;
+    try { view = this.ledger.get(originSessionId, input.jobId); }
+    catch { throw new AsyncTodoError('not_found', `No job ${input.jobId} in origin scope`); }
+    if (view.asyncTodoQueueId) {
+      // A VERTICAL queue: per-item verdicts only. The ledger writes the unique whole-contract
+      // `BusinessAcceptance` itself — `changes_requested` immediately, `accepted` only when EVERY item is
+      // accepted AND no item owns a `person` exit.
+      const result: AsyncTodoQueueReviewResult = this.ledger.reviewAsyncTodoQueueItem(originSessionId, input.jobId, {
+        todoId: input.todoId, reviewStatus: input.reviewStatus,
+        ...(input.note !== undefined ? { note: input.note } : {}),
+        decidedBy,
+        ...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
+        ...(input.resultRevision !== undefined ? { resultRevision: input.resultRevision } : {}),
+        ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
+      });
+      this.flush();
+      // A `person` item freezes the whole contract at `blocked_human`: the coach's verdict IS recorded,
+      // but the whole-contract acceptance belongs to the authenticated workbench (A43).
+      if (result.awaitingPerson) {
+        return { ...result, blockedHuman: true, awaitingPerson: true,
+          hint: '队列含 advancePolicy=person 的 Todo：逐项 review 已记录，整单验收必须由工作台 person 写入。' };
+      }
+      return { ...result, awaitingPerson: false };
+    }
+    if (view.asyncTodoId === undefined) {
+      throw new AsyncTodoError('not_found', `Job ${input.jobId} is not bound to any async todo; use execution_review for a traditional job`);
+    }
+    if (view.asyncTodoId !== input.todoId) {
+      throw new AsyncTodoError('conflict', `Job ${input.jobId} is bound to todo ${view.asyncTodoId}, not ${input.todoId}`);
+    }
+    // A HORIZONTAL single-todo job keeps the ordinary coach acceptance semantics; the missing bound
+    // round facts are filled from the current completed attempt, exactly like `task_review` does.
+    const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    const attemptId = input.attemptId ?? view.currentAttemptId;
+    const resultRevision = input.resultRevision ?? attempt?.result?.resultRevision ?? view.resultRevision;
+    const resultDigest = input.resultDigest ?? attempt?.result?.resultDigest;
+    if (!attemptId || !resultRevision || !resultDigest) {
+      throw new AsyncTodoError('invalid', 'async_todo_review needs attemptId/resultRevision/resultDigest (they could not be derived from the current round)');
+    }
+    const result = this.ledger.reviewAsyncTodoJob(originSessionId, {
+      todoId: input.todoId, jobId: input.jobId, reviewStatus: input.reviewStatus,
+      ...(input.note !== undefined ? { note: input.note } : {}),
+      attemptId, resultRevision, resultDigest, decidedBy,
+    });
+    if (input.reviewStatus === 'accepted') continueByConvention(this.ledger, originSessionId, input.jobId);
+    this.flush();
+    return { review: result.review, acceptance: result.acceptance, awaitingPerson: false };
+  }
+
+  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze;
+    /** PR-C internal channel: the already-normalized Async Todo contracts of an `async_todo_dispatch`. */
+    asyncTodo?: { contracts: readonly TodoItemInput[]; expectedBoardRevision?: number; expectedTodoRevision?: number } } = {}) {
     // Read `input.lifecycleMode` once and drop it from the forwarded input: it is a governance gate,
     // not a dispatch parameter, and an older host would reject the unknown metadata key.
     const lifecycleInput = takeLifecycleModeInput(input.input);
@@ -2945,6 +3293,21 @@ export class RemoteAgentGateway {
       const { todos: _todos, ...rest } = input.input;
       input = { ...input, input: rest };
     }
+    // PR-C: an `async_todo_dispatch` hands its ALREADY-normalized contracts in through an internal option.
+    // One contract compiles to ONE step (so the native gates still run for a horizontal single todo);
+    // 2..50 contracts reuse the PR-B queue path unchanged. The option is gateway-internal and can never
+    // be combined with a caller-declared plan, so `execution_submit`'s public behavior is untouched.
+    const asyncTodoContracts = options.asyncTodo?.contracts;
+    if (asyncTodoContracts !== undefined) {
+      if (queueTodos !== undefined || stepExtract.workflow !== undefined || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined) {
+        throw new Error('asyncTodoDispatch cannot be combined with input.todos/input.stepWorkflow/input.workflowId');
+      }
+      if (atomicTaskInput.atomicTaskId !== undefined) {
+        throw new Error('asyncTodoDispatch carries its atomic task on the todo, never as a job-level input.atomicTaskId');
+      }
+    }
+    const singleTodo = asyncTodoContracts !== undefined && asyncTodoContracts.length === 1 ? asyncTodoContracts[0] : undefined;
+    if (asyncTodoContracts !== undefined && asyncTodoContracts.length > 1) queueTodos = [...asyncTodoContracts];
     if (input.handoffId) {
       const handoff = this.ledger.findHandoff(input.originSessionId, input.handoffId);
       if (!handoff || handoff.status === 'rejected' || handoff.status === 'proposed') throw new Error('Handoff must be accepted before it opens a job');
@@ -3002,6 +3365,9 @@ export class RemoteAgentGateway {
       // The declared plan IS part of what the caller asked for: two submits that differ only by their
       // todos (or by one goal) are different requests, never one idempotent replay.
       ...(queueTodos !== undefined ? { todos: queueTodos } : {}),
+      // The declared todo contract IS part of what the caller asked for: two dispatches that differ only
+      // by one goal must never be treated as one idempotent request under the same clientRequestId.
+      ...(asyncTodoContracts !== undefined ? { asyncTodoContracts } : {}),
       ...projectionDigestFields,
     };
     const telemetryDigestFields = {
@@ -3164,6 +3530,21 @@ export class RemoteAgentGateway {
       stepPlan = prepareStepWorkflow({ stepWorkflow: compiledQueue.workflow, cwd: canonicalQueueCwd, basePrompt: '' });
       workflowRef = { digest: inlineWorkflowDigest(compiledQueue.workflow), source: 'inline' };
       // Only the Step-1 progressive-disclosure prompt reaches the remote executor.
+      resolved.input.prompt = stepPlan.step1Prompt;
+    }
+    // PR-C: the HORIZONTAL single-todo dispatch compiles through the SAME pure compiler as a queue item, so
+    // its gates/acceptance/atomic freeze are identical to a one-item queue. It is frozen before
+    // `ledger.prepare`, so a bad package or an inconsistent gate contract leaves zero Jobs and no binding.
+    let singleTodoStepId: string | undefined;
+    if (singleTodo) {
+      const singleCwd = resolved.cwd ?? resolved.target.binding.cwd;
+      if (!singleCwd) throw new Error('async_todo_dispatch requires an execution cwd');
+      const canonicalSingleCwd = await admittedCwd(singleCwd, admittedDirectories);
+      const freezes = await prefreezeAtomicTaskPackages([singleTodo], { cwd: canonicalSingleCwd });
+      const compiledSingle = compileAsyncTodosToStepWorkflow([singleTodo], { freezes, cwd: canonicalSingleCwd });
+      stepPlan = prepareStepWorkflow({ stepWorkflow: compiledSingle.workflow, cwd: canonicalSingleCwd, basePrompt: '' });
+      workflowRef = { digest: inlineWorkflowDigest(compiledSingle.workflow), source: 'inline' };
+      singleTodoStepId = compiledSingle.todos[0]!.stepId;
       resolved.input.prompt = stepPlan.step1Prompt;
     }
     if (options.previous) {
@@ -3399,7 +3780,12 @@ export class RemoteAgentGateway {
       ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
       stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}),
       // The queue binding is part of the SAME transaction as the Job/Attempt/steps (todo links included).
-      ...(compiledQueue ? { asyncTodoQueue: { contracts: compiledQueue.todos.map(todo => ({ input: todo.input, stepId: todo.stepId })) } } : {}),
+      ...(compiledQueue ? { asyncTodoQueue: { contracts: compiledQueue.todos.map(todo => ({ input: todo.input, stepId: todo.stepId })),
+      ...(options.asyncTodo?.expectedBoardRevision !== undefined ? { expectedBoardRevision: options.asyncTodo.expectedBoardRevision } : {}) } } : {}),
+      // The horizontal binding is written by the SAME transaction that creates the Job/Attempt/steps.
+      ...(singleTodo && singleTodoStepId ? { asyncTodoSingle: { input: singleTodo, raw: singleTodo as unknown as Record<string, unknown>, stepId: singleTodoStepId,
+      ...(options.asyncTodo?.expectedBoardRevision !== undefined ? { expectedBoardRevision: options.asyncTodo.expectedBoardRevision } : {}),
+      ...(options.asyncTodo?.expectedTodoRevision !== undefined ? { expectedTodoRevision: options.asyncTodo.expectedTodoRevision } : {}) } } : {}),
       ...(mountedSkills ? { mountedSkills } : {}), ...(acceptanceLock ? { acceptanceLock } : {}),
       // A NEW job freezes the resolved trace; a continue keeps whatever the job already has.
       ...(!options.jobId && causalityPlan.traceId ? { traceId: causalityPlan.traceId } : {}),
@@ -4841,6 +5227,7 @@ export class RemoteAgentGateway {
       const deliveryId = `a2a-notice:${noticeId}`;
       const ownerBound = this.sessions.hasBinding(job.originSessionId);
       if (!this.state.notices.some(value => value.notice.noticeId === noticeId)) {
+        const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, state !== 'TASK_STATE_COMPLETED');
         const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
           cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
           ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
@@ -4849,7 +5236,8 @@ export class RemoteAgentGateway {
           // notice can never render "门禁：通过" for a failed round that merely carries `ok: true` in text.
           ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
           ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
-          ...(failure ? { error: noticeErrorSummary(failure) } : {}), createdAt: new Date().toISOString() };
+          ...(failure ? { error: noticeErrorSummary(failure) } : {}), ...(singleStepSnapshot ? { asyncTodoSnapshot: singleStepSnapshot } : {}),
+          createdAt: new Date().toISOString() };
         this.state.notices.push({
           ...(ownerBound ? { sessionDeliveryId: deliveryId } : { target: job.notificationTarget }),
           notice,
@@ -4930,6 +5318,9 @@ export class RemoteAgentGateway {
     const snap = attempt?.targetSnapshot as { remote?: unknown; cwd?: unknown } | undefined;
     const result = status === 'completed' ? '全部步骤已通过' : status === 'canceled' ? '任务已中止' : '任务失败';
     const taskStateValue = status === 'completed' ? 'TASK_STATE_COMPLETED' : status === 'canceled' ? 'TASK_STATE_CANCELED' : 'TASK_STATE_FAILED';
+    // Async Todo v1 (§4.2/§4.3): an OWNER terminal notice of a bound Job may carry the board snapshot,
+    // gated by the bound todos' `wakePolicy`. The subscriber copies below never receive it (A27).
+    const asyncTodoSnapshot = this.asyncTodoSnapshotForJob(originSessionId, jobId, status !== 'completed');
     const notice: RemoteAgentNotice = {
       noticeId, originSessionId,
       remote: raw?.remote ?? String(snap?.remote ?? ''),
@@ -4938,7 +5329,7 @@ export class RemoteAgentGateway {
       cwd: raw?.cwd ?? String(snap?.cwd ?? ''),
       ...(raw?.agentPreset ? { agentPreset: raw.agentPreset } : {}),
       ...(view.title ? { title: view.title } : {}),
-      state: taskStateValue, result, createdAt: new Date().toISOString(),
+      state: taskStateValue, result, ...(asyncTodoSnapshot ? { asyncTodoSnapshot } : {}), createdAt: new Date().toISOString(),
     };
     // Same delivery fallback as the single-step `update()` path: a bound owner gets a SessionDelivery id,
     // otherwise fall back to the wrapper job's legacy webhook `notificationTarget`.
@@ -6129,6 +6520,39 @@ export class RemoteAgentGateway {
       stepRollbackSchema.parse(params);
       throw new TicketError('step_rollback 只能经认证工作台页面（rollbackWorkbenchStep）以 person 身份执行；/invoke 一律拒绝', 'forbidden');
     }
+    // ---------------------------------------------------------------------------------------------
+    // Async Todo PRIVATE branches (PR-C). They are reached only by name here: none of them is a key of
+    // REMOTE_AGENT_METHODS / TARGET_METHODS / DISCOVERY_METHODS / EXEMPLAR_METHODS / TICKET_METHODS /
+    // HANDOFF_METHODS, so none is published in capabilities, methods or the manifest (A36).
+    // ---------------------------------------------------------------------------------------------
+    if (method === 'async_todo_upsert') {
+      const input = asyncTodoUpsertSchema.parse(params);
+      this.assertAsyncTodoCoachClaim(input.decidedBy, 'async_todo_upsert');
+      const result = this.ledger.upsertAsyncTodos(input.originSessionId, input.items as TodoUpdateItemInput[], {
+        ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
+        ...(input.clientRequestId !== undefined ? { clientRequestId: input.clientRequestId } : {}),
+        ...(input.decidedBy !== undefined ? { decidedBy: input.decidedBy } : {}),
+      });
+      // A board write is durable before the caller sees it: a replayed revision must be readable now.
+      this.flush();
+      return result;
+    }
+    if (method === 'async_todo_list') return this.asyncTodoList(asyncTodoListSchema.parse(params));
+    if (method === 'async_todo_get') {
+      const input = asyncTodoGetSchema.parse(params);
+      return this.asyncTodoGet(input.originSessionId, input.todoId);
+    }
+    if (method === 'async_todo_delete') {
+      const input = asyncTodoDeleteSchema.parse(params);
+      const deleted = this.ledger.softDeleteAsyncTodo(input.originSessionId, input.todoId, {
+        ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
+      });
+      this.flush();
+      return { boardRevision: deleted.boardRevision, todoId: input.todoId, deleted: true,
+        item: this.asyncTodoProjection(input.originSessionId, deleted.item) };
+    }
+    if (method === 'async_todo_dispatch') return this.dispatchAsyncTodo(asyncTodoDispatchSchema.parse(params));
+    if (method === 'async_todo_review') return this.asyncTodoReview(asyncTodoReviewSchema.parse(params));
     if (method === 'execution_review') {
       const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
       // §5.4 item 4 acceptance boundary: NO caller may claim to be a person over RPC — for every job,
@@ -9739,6 +10163,14 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       }
       if (error instanceof CaseError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400,
         { error: error.code, message: error.message });
+      // Async Todo private RPCs (PR-C): the class decides the status, and a CAS conflict answers the
+      // LATEST boardRevision so the caller can retry against the right version instead of re-reading.
+      if (error instanceof AsyncTodoError) {
+        const status = error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'limit' ? 413 : 400;
+        const boardRevision = rejectedOriginSessionId === undefined ? undefined : gateway.latestAsyncTodoBoardRevision(rejectedOriginSessionId);
+        return json(res, status, { error: error.code, message: error.message,
+          ...(status === 409 && boardRevision !== undefined ? { boardRevision } : {}) });
+      }
       if (error instanceof CaseDagError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'forbidden' ? 403 : 400,
         { error: error.code, message: error.message });
       // P1: a deterministic 400 gets ONE redacted audit line. It names the status/method/originSessionId/

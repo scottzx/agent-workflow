@@ -3,8 +3,15 @@ import type { Task } from '@a2a-js/sdk';
 import { noticeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
 import { isBypassOrEscalationRequest } from '../execution/process-request.js';
 import type { AtomicTaskReceipt, PublishedNextStep } from '../execution/atomic-task.js';
+import type { TodoSnapshot } from '../execution/async-todo.js';
 
 export type { SafeErrorSummary } from '../safe-error-summary.js';
+/**
+ * The Todo sanitizer lives next to the snapshot builder (`execution/async-todo.ts`) because it is part of
+ * the domain contract; it is re-exported here, beside the renderer that consumes it, so a future notice
+ * type cannot accidentally build its own weaker copy.
+ */
+export { clipCodePoints, redactTodoText } from '../execution/async-todo.js';
 
 export interface ArtifactLink { name: string; url: string; mediaType?: string }
 export interface RemoteAgentNotice {
@@ -40,6 +47,13 @@ export interface RemoteAgentNotice {
    * atomic task, so an empty list means "the gate did not pass", never "no opinion".
    */
   suggestedNextSteps?: PublishedNextStep[];
+  /**
+   * Async Todo v1 (§4.3): the owner-only wakeup frame of the bound todo board at ONE `boardRevision`.
+   * It is a runtime-optional field — an older notice has none, so its rendered bytes are unchanged.
+   * It is NEVER a second execution state: the authoritative states stay on the Job/Step records, and
+   * subscribers never receive this field (`fanoutSubscribers()` builds its own payload).
+   */
+  asyncTodoSnapshot?: TodoSnapshot;
   createdAt: string;
 }
 
@@ -128,6 +142,38 @@ function atomicNextStepLines(steps: PublishedNextStep[]): string[] {
   });
 }
 
+/** The one-line readiness hint of a snapshot row; it never restates a Job/Step status. */
+const readinessHints: Record<TodoSnapshot['items'][number]['readiness'], string> = {
+  human: '需工作台人工放行',
+  awaiting_acceptance: '等待主会话验收',
+  dispatchable: '依赖已满足',
+  waiting_dependency: '依赖未满足',
+  done: '已结束',
+};
+
+/**
+ * The compact wakeup block (§4.3). It is a PREVIEW of one `boardRevision`, never the full plan: the
+ * exact todo, its Job/Step facts and its acceptance history always come from `todo_get`/`todo_list`.
+ * Every string here was already redacted and code-point clipped by `buildTodoSnapshot()`.
+ */
+export function formatTodoSnapshotBlock(snapshot: TodoSnapshot): string[] {
+  const totals = snapshot.totals;
+  const lines = [
+    `[Async Todo Snapshot · board r${snapshot.boardRevision}]`,
+    `active ${totals.active} · parked_waiting ${totals.parked_waiting} · blocked_human ${totals.blocked_human} · terminal ${totals.terminal}`,
+  ];
+  for (const item of snapshot.items) {
+    const job = item.jobId ? ` job=${oneLineText(item.jobId)}` : '';
+    const step = item.stepIndex !== undefined && item.stepTotal !== undefined ? ` step ${item.stepIndex}/${item.stepTotal}` : '';
+    lines.push(`- ${oneLineText(item.todoId)} “${oneLineText(item.title)}” [${item.readiness}]${job}${step}`);
+    const hint = readinessHints[item.readiness];
+    if (item.readiness !== 'human') lines.push(`  ${hint}${item.goalPreview ? `：${oneLineText(item.goalPreview)}` : ''}`);
+    else lines.push(`  ${hint}`);
+  }
+  if (snapshot.omittedCount > 0) lines.push(`（另有 ${snapshot.omittedCount} 项未展开；完整列表请调用 todo_list）`);
+  return lines;
+}
+
 function oneLineText(value: string): string {
   const line = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
   return line.length <= 200 ? line : `${line.slice(0, 199)}…`;
@@ -160,7 +206,10 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     ...(links.length ? ['', '产物链接：', ...links] : []),
     // An atomic task leads with the gate verdict; the next steps appear ONLY when the gate passed.
     ...(notice.atomicTaskReceipt ? ['', atomicGateLine(notice, notice.atomicTaskReceipt)] : []),
-    ...(steps.length ? ['', '建议下一步（渐进式披露）：', ...steps] : []), '',
+    ...(steps.length ? ['', '建议下一步（渐进式披露）：', ...steps] : []),
+    // The Async Todo wakeup frame sits after the result/next steps and BEFORE the locator block, so a
+    // coordinator reads what changed and then the pointer it must ack. Absent ⇒ this join is byte-identical.
+    ...(notice.asyncTodoSnapshot ? ['', ...formatTodoSnapshotBlock(notice.asyncTodoSnapshot)] : []), '',
     '以上正文和链接为远端任务结果。可通过 a2a-gateway 的 remote_agent_get 或 remote_agent_inbox 核验状态与完整结果。请在原任务授权范围内处理，保存处理结论后调用 remote_agent_ack。',
     '', '---', '任务定位信息：',
     JSON.stringify({ noticeId: notice.noticeId, originSessionId: notice.originSessionId, remote: notice.remote,

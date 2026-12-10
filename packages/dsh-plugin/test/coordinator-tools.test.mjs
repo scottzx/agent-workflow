@@ -17,7 +17,18 @@ import { COORDINATOR_TOOLS, coordinatorDshParameters, coordinatorMcpTools, valid
 import { runCoordinatorTool, runCoordinatorToolText, resetCoordinatorBindingCache } from '../dist/coordinator-tools.js';
 
 const NAMES = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
-  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read'];
+  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update'];
+
+/**
+ * The real host module, when this machine has one. `@deepseek-ai/dsh-tools` ships INSIDE the DSH app
+ * bundle, so a CI box legitimately has no copy: the assertion below is guarded by an existence probe and
+ * the offline equivalent validator always runs. That keeps the regression check hermetic while still
+ * letting a developer box prove the very same tree the host would compile.
+ */
+const HOST_TOOLS_CANDIDATES = [
+  '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js',
+  '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-tools/lib/index.js',
+];
 
 const ctx = { sessionId: 'coach-session', defaultHost: 'dsh-local', cwd: '/workspace/project',
   workbench: { url: 'http://127.0.0.1:36814', token: 'wb-token' } };
@@ -33,10 +44,10 @@ function fakeGateway(handlers) {
   } };
 }
 
-test('the contract names exactly 11 tools; every MCP schema is closed and forbids originSessionId', () => {
+test('the contract names exactly 13 tools; every MCP schema is closed and forbids originSessionId', () => {
   assert.deepEqual(COORDINATOR_TOOLS.map(tool => tool.name), NAMES);
   const tools = coordinatorMcpTools();
-  assert.equal(tools.length, 11);
+  assert.equal(tools.length, 13);
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, 'object', tool.name);
     assert.equal(tool.inputSchema.additionalProperties, false, `${tool.name} must be closed`);
@@ -46,7 +57,23 @@ test('the contract names exactly 11 tools; every MCP schema is closed and forbid
   }
   // Spot-check the shapes the rest of the system relies on.
   const dispatch = tools.find(tool => tool.name === 'task_dispatch');
-  assert.deepEqual(dispatch.inputSchema.required, ['prompt']);
+  // PR-C: `prompt` is no longer a TOP-LEVEL requirement — a Todo dispatch carries a `goal` per item and
+  // the conditional rule lives in `validateCoordinatorArguments()` (see the dedicated test below).
+  assert.deepEqual(dispatch.inputSchema.required, []);
+  assert.ok(dispatch.inputSchema.properties.todo, 'task_dispatch accepts one inline todo');
+  assert.ok(dispatch.inputSchema.properties.todos, 'task_dispatch accepts an ordered todos queue');
+  assert.equal(dispatch.inputSchema.properties.todos.minItems, 2);
+  assert.equal(dispatch.inputSchema.properties.todos.maxItems, 50);
+  assert.equal(dispatch.inputSchema.properties.todos.items.additionalProperties, false);
+  const reviewTool = tools.find(tool => tool.name === 'task_review');
+  assert.ok(reviewTool.inputSchema.properties.todoId, 'task_review accepts a queue item id');
+  const todoListTool = tools.find(tool => tool.name === 'todo_list');
+  assert.deepEqual(todoListTool.inputSchema.required, []);
+  assert.deepEqual(todoListTool.inputSchema.properties.lifecycle.enum, ['active', 'parked_waiting', 'blocked_human', 'terminal']);
+  const todoUpdateTool = tools.find(tool => tool.name === 'todo_update');
+  assert.deepEqual(todoUpdateTool.inputSchema.required, ['items']);
+  assert.equal(todoUpdateTool.inputSchema.properties.items.maxItems, 50);
+  assert.equal(todoUpdateTool.inputSchema.properties.items.items.additionalProperties, false);
   const review = tools.find(tool => tool.name === 'task_review');
   assert.deepEqual(review.inputSchema.properties.reviewStatus.enum, ['accepted', 'changes_requested', 'rejected']);
   const capture = tools.find(tool => tool.name === 'exemplar_capture');
@@ -65,6 +92,39 @@ test('the strict validator rejects a self-asserted originSessionId and any unkno
   assert.equal(validateCoordinatorArguments('exemplar_capture', { source: { kind: 'job', jobId: 'j' }, annotation: { whyWorthDistilling: 'w' } }).ok, true);
   assert.equal(validateCoordinatorArguments('exemplar_capture', { source: { kind: 'job' }, annotation: {} }).ok, false, 'whyWorthDistilling is required');
   assert.equal(validateCoordinatorArguments('nope', {}).ok, false);
+});
+
+test('task_dispatch keeps a conditional prompt rule: traditional needs it, Todo mode must not send it', () => {
+  // Traditional dispatch: unchanged — `prompt` is mandatory even though it left the top-level `required`.
+  assert.deepEqual(validateCoordinatorArguments('task_dispatch', { targetId: 't' }),
+    { ok: false, error: 'prompt is required' });
+  assert.equal(validateCoordinatorArguments('task_dispatch', { prompt: 'go' }).ok, true);
+  // Todo mode: no `prompt`, each item carries its own `goal`.
+  const single = validateCoordinatorArguments('task_dispatch', { targetId: 't', todo: { todoId: 't-1', title: 'T', goal: 'G' } });
+  assert.equal(single.ok, true, JSON.stringify(single));
+  const queue = validateCoordinatorArguments('task_dispatch', { targetId: 't', todos: [
+    { todoId: 'a', title: 'A', goal: 'GA' }, { todoId: 'b', title: 'B', goal: 'GB' }] });
+  assert.equal(queue.ok, true, JSON.stringify(queue));
+  // Mutual exclusion and the goal requirement.
+  assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't',
+    todo: { todoId: 't-1', title: 'T', goal: 'G' }, todos: [{ goal: 'x' }, { goal: 'y' }] }).ok, false);
+  assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't', prompt: 'go', todo: { todoId: 't-1', title: 'T', goal: 'G' } }).ok, false,
+    'a batch prompt is refused instead of silently dropped');
+  assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't', todo: { todoId: 't-1', title: 'T' } }).ok, false, 'todo.goal is required');
+  assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't', todos: [{ todoId: 'a', goal: 'g' }, { todoId: 'b', title: 'B' }] }).ok, false,
+    'every queue item needs a goal');
+  assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't', todos: [{ todoId: 'a', goal: 'g' }] }).ok, false, 'a queue needs at least 2 items');
+
+  // todo_update: a delete carries only { todoId, delete:true }; every other item needs a goal.
+  assert.equal(validateCoordinatorArguments('todo_update', { items: [{ todoId: 't-1', delete: true }] }).ok, true);
+  assert.equal(validateCoordinatorArguments('todo_update', { items: [{ delete: true }] }).ok, false);
+  assert.equal(validateCoordinatorArguments('todo_update', { items: [{ delete: true, goal: 'g' }] }).ok, false,
+    'a delete must not smuggle a goal');
+  assert.equal(validateCoordinatorArguments('todo_update', { items: [{ title: 'T' }] }).ok, false);
+  assert.equal(validateCoordinatorArguments('todo_update', { items: [{ title: 'T', goal: 'G' }] }).ok, true);
+  assert.equal(validateCoordinatorArguments('todo_update', { items: [] }).ok, true, 'an empty batch is caught by the gateway, not the schema');
+  // A Todo plan never carries a caller originSessionId.
+  assert.equal(validateCoordinatorArguments('todo_update', { items: [{ goal: 'g' }], originSessionId: 'x' }).ok, false);
 });
 
 test('task_dispatch binds once, fills the default title and honours a fixed-role target', async () => {
@@ -171,6 +231,136 @@ test('task_review auto-fills the round facts and stamps a coach decision', async
   const lastReview = gateway.calls.filter(call => call.method === 'execution_review').at(-1).params;
   assert.equal(lastReview.reviewStatus, 'changes_requested');
   assert.equal(lastReview.note, '[rejected] 不合格');
+});
+
+test('todo_list / todo_update speak the private RPCs and never leak another origin', async () => {
+  const todo = { todoId: 'todo-1', title: '实现登录页', goal: '完成登录页', lifecycle: 'active', advancePolicy: 'coordinator',
+    submitMode: 'turn_end', dependsOn: [], order: 1, todoRevision: 3, updatedAt: 'u',
+    jobs: [{ jobId: 'job-1', active: true, stepId: 'todo-todo-1', executionStatus: 'working', currentStepId: 'todo-todo-1',
+      steps: [{ stepId: 'todo-todo-1', status: 'running' }] }],
+    reviews: [{ reviewId: 'r1', reviewStatus: 'accepted', recordedAt: 'r' }] };
+  const gateway = fakeGateway({
+    async_todo_list: { boardRevision: 7, total: 1, offset: 0, limit: 50, items: [todo] },
+    async_todo_upsert: (params) => ({ boardRevision: 8, replayed: false, items: [todo], received: params.items }),
+    async_todo_get: { boardRevision: 8, item: todo },
+  });
+  const listed = await run(gateway, 'todo_list', { lifecycle: 'active', limit: 10 }, ctx);
+  assert.equal(listed.boardRevision, 7);
+  assert.equal(listed.total, 1);
+  assert.equal(listed.todos[0].todoId, 'todo-1');
+  assert.equal(listed.todos[0].lifecycle, 'active');
+  assert.equal(listed.todos[0].jobs[0].executionStatus, 'working', 'the native job state is projected next to the plan state');
+  assert.equal(listed.todos[0].reviewCount, 1);
+  const listCall = gateway.calls.find(call => call.method === 'async_todo_list').params;
+  assert.equal(listCall.originSessionId, 'coach-session', 'the origin is the authenticated session, never an argument');
+  assert.equal(listCall.lifecycle, 'active');
+
+  const updated = await run(gateway, 'todo_update', { items: [
+    { todoId: 'todo-1', title: '实现登录页', goal: '完成登录页' }, { todoId: 'todo-2', delete: true }] }, ctx);
+  assert.equal(updated.boardRevision, 8);
+  assert.equal(updated.replayed, false);
+  const upsert = gateway.calls.find(call => call.method === 'async_todo_upsert').params;
+  assert.deepEqual(upsert.items[1], { todoId: 'todo-2', delete: true }, 'a delete never carries a goal');
+  assert.deepEqual(upsert.decidedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-session' });
+  assert.match(upsert.clientRequestId, /^coordinator:/);
+});
+
+test('task_dispatch(todo|todos) routes to async_todo_dispatch and keeps the fixed-role rule', async () => {
+  resetCoordinatorBindingCache();
+  const gateway = fakeGateway({
+    session_bind: {},
+    execution_target_list: { targets: [
+      { targetId: 'role-1', kind: 'resident_agent', roleId: 'delivery', enabled: true, binding: { cwd: '/fixed' } },
+      { targetId: 'host-1', kind: 'agent_host', enabled: true }] },
+    execution_get: { sourceId: 'src-1' },
+    async_todo_dispatch: (params) => ({ jobId: 'job-9', attemptId: 'att-9', executionStatus: 'submitted', targetId: params.targetId,
+      traceId: 'trace-9', boardRevision: 4, todoBindings: [{ todoId: 'todo-1', jobId: 'job-9', stepId: 'todo-todo-1' }] }),
+  });
+  const single = await run(gateway, 'task_dispatch', { targetId: 'host-1', cwd: '/w',
+    todo: { todoId: 'todo-1', title: 'T', goal: 'G' } }, ctx);
+  assert.equal(single.jobId, 'job-9');
+  assert.equal(single.boardRevision, 4);
+  assert.deepEqual(single.todoBindings, [{ todoId: 'todo-1', jobId: 'job-9', stepId: 'todo-todo-1' }]);
+  const dispatch = gateway.calls.find(call => call.method === 'async_todo_dispatch').params;
+  assert.equal(dispatch.originSessionId, 'coach-session');
+  assert.deepEqual(dispatch.todo, { todoId: 'todo-1', title: 'T', goal: 'G' });
+  assert.equal('prompt' in dispatch, false, 'the todo goal is the instruction');
+  assert.equal(dispatch.cwd, '/w');
+  assert.deepEqual(dispatch.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-session' });
+  assert.equal(gateway.calls.some(call => call.method === 'execution_submit'), false, 'the Todo path never uses execution_submit');
+
+  // A fixed-role target still refuses a caller cwd/agentPreset.
+  await run(gateway, 'task_dispatch', { targetId: 'role-1', cwd: '/w', agentPreset: 'claude', todos: [
+    { todoId: 'a', title: 'A', goal: 'GA' }, { todoId: 'b', title: 'B', goal: 'GB' }] }, ctx);
+  const fixed = gateway.calls.filter(call => call.method === 'async_todo_dispatch').at(-1).params;
+  assert.equal('cwd' in fixed, false);
+  assert.equal('agentPreset' in fixed, false);
+  assert.equal(fixed.todos.length, 2);
+
+  // A Todo dispatch refuses a parent ref instead of silently dropping it.
+  await assert.rejects(run(gateway, 'task_dispatch', { targetId: 'host-1', parentJobId: 'p-1',
+    todo: { todoId: 'todo-1', title: 'T', goal: 'G' } }, ctx), /parentJobId/);
+});
+
+test('task_get passes a bound job\'s asyncTodo through and survives a missing board', async () => {
+  const gateway = fakeGateway({
+    execution_get: { jobId: 'job-1', sourceId: 's', targetId: 'host-1', executionStatus: 'working', currentAttemptId: 'a1',
+      traceId: 'job-1', updatedAt: 'u', asyncTodoQueueId: 'queue-1',
+      steps: [{ stepId: 'todo-a', asyncTodoId: 'a' }, { stepId: 'todo-b', asyncTodoId: 'b' }] },
+    async_todo_get: (params) => params.todoId === 'a'
+      ? { boardRevision: 2, item: { todoId: 'a', title: 'A', goal: 'GA', lifecycle: 'active', jobs: [], reviews: [] } }
+      : Promise.reject(new Error('gone')),
+  });
+  const view = await run(gateway, 'task_get', { jobId: 'job-1' }, ctx);
+  assert.deepEqual(view.asyncTodo.todoIds, ['a', 'b']);
+  assert.equal(view.asyncTodo.queueId, 'queue-1');
+  assert.equal(view.asyncTodo.todos.length, 1, 'a board record that no longer exists is skipped, never fatal');
+  assert.equal(view.asyncTodo.todos[0].todoId, 'a');
+
+  const plain = fakeGateway({ execution_get: { jobId: 'job-2', executionStatus: 'completed', currentAttemptId: 'a1' } });
+  const noBinding = await run(plain, 'task_get', { jobId: 'job-2' }, ctx);
+  assert.equal('asyncTodo' in noBinding, false);
+  assert.equal(plain.calls.some(call => call.method === 'async_todo_get'), false);
+});
+
+test('task_review routes a queue job to async_todo_review and refuses to guess among items', async () => {
+  const queueView = (todoIds) => ({ jobId: 'job-1', executionStatus: 'completed', currentAttemptId: 'agg-1',
+    asyncTodoQueueId: 'queue-1', steps: todoIds.map(id => ({ stepId: `todo-${id}`, asyncTodoId: id })) });
+  const queue = fakeGateway({
+    execution_get: queueView(['a', 'b']),
+    async_todo_review: { review: { reviewId: 'r', reviewStatus: 'accepted', recordedAt: '2026-12-10T00:00:00.000Z' }, awaitingPerson: false },
+  });
+  const reviewed = await run(queue, 'task_review', { jobId: 'job-1', todoId: 'a', reviewStatus: 'accepted', note: 'ok' }, ctx);
+  assert.equal(reviewed.todoId, 'a');
+  assert.equal(reviewed.recordedAt, '2026-12-10T00:00:00.000Z');
+  const call = queue.calls.find(entry => entry.method === 'async_todo_review').params;
+  assert.equal(call.todoId, 'a');
+  assert.equal(call.jobId, 'job-1');
+  assert.equal(queue.calls.some(entry => entry.method === 'execution_review'), false);
+  assert.deepEqual(call.decidedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-session' });
+
+  // No todoId on a multi-item queue: refuse, never pick one.
+  await assert.rejects(run(queue, 'task_review', { jobId: 'job-1', reviewStatus: 'accepted', note: 'ok' }, ctx), /todoId/);
+
+  // A one-item queue fills the single binding in automatically.
+  const one = fakeGateway({ execution_get: queueView(['a']),
+    async_todo_review: { review: { recordedAt: 'r' }, awaitingPerson: true, hint: '等人' } });
+  const auto = await run(one, 'task_review', { jobId: 'job-1', reviewStatus: 'accepted', note: 'ok' }, ctx);
+  assert.equal(auto.todoId, 'a');
+  assert.equal(auto.awaitingPerson, true);
+  assert.equal(auto.blockedHuman, true);
+
+  // A traditional job keeps the ordinary coach acceptance path byte for byte.
+  const traditional = fakeGateway({
+    execution_get: { jobId: 'job-2', executionStatus: 'completed', currentAttemptId: 'att-2', resultRevision: 'rev-2', resultDigest: 'a'.repeat(64) },
+    execution_review: { businessAcceptance: { reviewStatus: 'accepted', recordedAt: '2026-12-10T01:00:00.000Z' } },
+  });
+  const plain = await run(traditional, 'task_review', { jobId: 'job-2', reviewStatus: 'accepted', note: 'ok' }, ctx);
+  assert.equal(plain.recordedAt, '2026-12-10T01:00:00.000Z');
+  assert.equal(traditional.calls.some(entry => entry.method === 'async_todo_review'), false);
+  const accepted = traditional.calls.find(entry => entry.method === 'execution_review').params;
+  assert.equal(accepted.attemptId, 'att-2');
+  assert.equal(accepted.resultRevision, 'rev-2');
 });
 
 test('approval_answer stamps coach identity and a generated clientRequestId', async () => {
@@ -389,7 +579,7 @@ test('coordinatorDshParameters strictly satisfies @deepseek-ai/dsh-tools defineT
   // Sanity: MCP schemas keep their bounds while DSH parameters drop them.
   const dispatchDsh = coordinatorDshParameters(COORDINATOR_TOOLS.find(t => t.name === 'task_dispatch'));
   assert.equal('minLength' in dispatchDsh.prompt, false);
-  assert.equal(dispatchDsh.prompt.required, true);
+  assert.equal('required' in dispatchDsh.prompt, false, 'PR-C: prompt is conditionally required at execution time only');
   assert.equal('required' in dispatchDsh.targetId, false, 'optional property must omit required');
   assert.equal('required' in dispatchDsh.readOnlyPaths.items, false);
   const exemplarDsh = coordinatorDshParameters(COORDINATOR_TOOLS.find(t => t.name === 'exemplar_capture'));
@@ -398,4 +588,98 @@ test('coordinatorDshParameters strictly satisfies @deepseek-ai/dsh-tools defineT
   assert.equal('required' in exemplarDsh.source.properties.jobId, false);
   assert.equal(exemplarDsh.annotation.additionalProperties, false);
   assert.equal('required' in exemplarDsh.annotation.properties.humanRedlines.items, false);
+
+  // The nested Todo tree: array bounds stripped, every object explicitly closed, no items.required, and
+  // `acceptance.criteria` (the ONLY source-level required field) as a `required: true` property node.
+  assert.equal('minItems' in dispatchDsh.todos, false);
+  assert.equal('maxItems' in dispatchDsh.todos, false);
+  assert.equal(dispatchDsh.todos.items.additionalProperties, false);
+  assert.equal('required' in dispatchDsh.todos.items, false);
+  const acceptanceDsh = dispatchDsh.todos.items.properties.acceptance;
+  assert.equal(acceptanceDsh.additionalProperties, false);
+  assert.equal(acceptanceDsh.properties.criteria.required, true);
+  assert.equal('minItems' in acceptanceDsh.properties.criteria, false);
+  assert.equal('required' in acceptanceDsh.properties.criteria.items, false);
+  for (const key of ['gates', 'wakePolicy']) {
+    assert.equal(dispatchDsh.todos.items.properties[key].additionalProperties, false, `${key} must be closed`);
+  }
+  assert.equal(dispatchDsh.todos.items.properties.gates.properties.script.additionalProperties, false);
+  assert.equal('required' in dispatchDsh.todos.items.properties.gates.properties.humanGate, false);
+  const updateDsh = coordinatorDshParameters(COORDINATOR_TOOLS.find(t => t.name === 'todo_update'));
+  assert.equal(updateDsh.items.required, true, 'the required property node keeps required:true');
+  assert.equal('maxItems' in updateDsh.items, false);
+  assert.equal(updateDsh.items.items.additionalProperties, false);
+  const listDsh = coordinatorDshParameters(COORDINATOR_TOOLS.find(t => t.name === 'todo_list'));
+  assert.equal('minimum' in listDsh.limit, false);
+  assert.equal('required' in listDsh.lifecycle, false);
+  assert.deepEqual(listDsh.lifecycle.enum, ['active', 'parked_waiting', 'blocked_human', 'terminal']);
+});
+
+/**
+ * The offline equivalent of `defineTool()`'s `assertAuthorKeys` compile step.
+ *
+ * It is intentionally written against the DSL SPEC (not against `coordinatorDshParameters`' internals) so
+ * a regression in the converter cannot satisfy it by construction: the tree is re-walked here, every key
+ * is checked against an independent whitelist, and the same object is fed to the real host module below
+ * whenever this machine has one.
+ */
+function assertDshCompilable(tools) {
+  const annotations = ['description', 'title', 'default', 'examples'];
+  const bounds = ['minLength', 'maxLength', 'minimum', 'maximum', 'minItems', 'maxItems', 'exclusiveMinimum', 'exclusiveMaximum'];
+  const walk = (node, path, isRequiredEntry) => {
+    assert.ok(node && typeof node === 'object' && !Array.isArray(node), `${path} must be an object`);
+    for (const bound of bounds) assert.equal(Object.hasOwn(node, bound), false, `${path}.${bound} is a JSON-Schema bound`);
+    assert.equal(Object.hasOwn(node, 'required') && Array.isArray(node.required), false, `${path}.required must never be an array`);
+    if (Object.hasOwn(node, 'required')) {
+      assert.equal(node.required, true, `${path}.required must be true when present`);
+      assert.equal(isRequiredEntry, true, `${path}.required may only appear on a required property-map entry`);
+    }
+    // `required: true` is a PROPERTY-MAP annotation, so it is allowed on any node reached as a
+    // `properties.<key>` entry (whatever its type), and forbidden everywhere else — including `array.items`.
+    const base = [...annotations, ...(isRequiredEntry ? ['required'] : [])];
+    const byType = {
+      string: [...base, 'type', 'enum', 'const'],
+      number: [...base, 'type', 'enum', 'const'],
+      integer: [...base, 'type', 'enum', 'const'],
+      boolean: [...base, 'type', 'enum', 'const'],
+      array: [...base, 'type', 'items'],
+      object: [...base, 'type', 'properties', 'additionalProperties'],
+    };
+    const allowed = new Set(byType[node.type] ?? []);
+    assert.ok(allowed.size > 0, `${path}.type "${node.type}" is unsupported`);
+    for (const key of Object.keys(node)) assert.ok(allowed.has(key), `${path}.${key} is unsupported by the host DSL`);
+    if (node.enum !== undefined) assert.ok(node.type === 'string' || node.type === 'number' || node.type === 'integer' || node.type === 'boolean',
+      `${path}.enum is only valid on a scalar node`);
+    if (node.type === 'array') walk(node.items, `${path}.items`, false);
+    if (node.type === 'object') {
+      assert.equal(typeof node.additionalProperties, 'boolean', `${path}.additionalProperties must be explicit`);
+      for (const [key, child] of Object.entries(node.properties ?? {})) walk(child, `${path}.properties.${key}`, true);
+    }
+  };
+  for (const tool of tools) {
+    assert.equal(typeof tool.name, 'string');
+    assert.ok(tool.description.length > 0, `${tool.name} needs a description`);
+    for (const [key, property] of Object.entries(tool.parameters)) walk(property, `${tool.name}.parameters.${key}`, true);
+  }
+}
+
+test('the offline DSL compiler accepts all 13 tools, and the REAL host defineTool does too when present', async () => {
+  const { existsSync } = await import('node:fs');
+  const compiled = COORDINATOR_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
+    parameters: coordinatorDshParameters(spec), output: { schema: { type: 'object', additionalProperties: false,
+      properties: { message: { type: 'string', required: true } } }, render: () => [] } }));
+  assertDshCompilable(compiled);
+
+  const candidate = HOST_TOOLS_CANDIDATES.find(path => existsSync(path));
+  if (!candidate) {
+    // Hermetic CI: the offline compiler above is the regression gate, and its coverage is asserted so a
+    // future "skip everything" edit cannot silently disable it.
+    assert.ok(compiled.length === 13);
+    return;
+  }
+  const host = await import(candidate);
+  const defineTool = host.defineTool ?? host.default?.defineTool;
+  assert.equal(typeof defineTool, 'function', 'the host module must export defineTool');
+  const activated = compiled.map(tool => defineTool(tool));
+  assert.deepEqual(activated.map(tool => tool.name), NAMES);
 });

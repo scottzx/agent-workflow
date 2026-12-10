@@ -1,5 +1,5 @@
 /**
- * The executor for the 11 Layer B coordinator tools. It carries no DSH host dependency so the SAME
+ * The executor for the 13 Layer B coordinator tools. It carries no DSH host dependency so the SAME
  * implementation runs behind the native tools, the in-process HTTP MCP endpoint and the stdio MCP
  * process. Every write is stamped as a `coach` (never a `person`) and every session id comes from the
  * authenticated caller, never from the tool arguments.
@@ -81,8 +81,93 @@ async function sourceIdOf(gateway: CoordinatorGateway, originSessionId: string, 
   return sourceId;
 }
 
+/**
+ * One compact Todo row: the PLAN facts plus the NATIVE Job/Step state the gateway projected, never the
+ * full todo. It deliberately keeps `lifecycle` and `executionStatus` in separate fields so a reader
+ * cannot mistake the plan state for the execution state.
+ */
+function todoRow(raw: unknown): Record<string, unknown> {
+  const todo = compact(raw);
+  const jobs = Array.isArray(todo.jobs) ? todo.jobs.map(compact) : [];
+  const reviews = Array.isArray(todo.reviews) ? todo.reviews.map(compact) : [];
+  const latestReview = reviews[reviews.length - 1];
+  return {
+    todoId: todo.todoId, title: todo.title ?? '', lifecycle: todo.lifecycle,
+    ...(todo.terminalReason !== undefined ? { terminalReason: todo.terminalReason } : {}),
+    advancePolicy: todo.advancePolicy, submitMode: todo.submitMode,
+    ...(todo.caseId !== undefined ? { caseId: todo.caseId } : {}),
+    dependsOn: Array.isArray(todo.dependsOn) ? todo.dependsOn : [],
+    order: todo.order, todoRevision: todo.todoRevision,
+    jobs: jobs.map(job => ({
+      jobId: job.jobId, active: job.active === true,
+      ...(job.stepId !== undefined ? { stepId: job.stepId } : {}),
+      ...(job.executionStatus !== undefined ? { executionStatus: job.executionStatus } : {}),
+      ...(job.currentStepId !== undefined ? { currentStepId: job.currentStepId } : {}),
+      ...(Array.isArray(job.steps) ? { stepCount: job.steps.length } : {}),
+      ...(job.latestAcceptance !== undefined ? { latestAcceptance: job.latestAcceptance } : {}),
+      ...(job.queueDelivery !== undefined ? { queueDelivery: job.queueDelivery } : {}),
+    })),
+    reviewCount: reviews.length,
+    ...(latestReview ? { latestReview } : {}),
+    updatedAt: todo.updatedAt,
+  };
+}
+
+/** The Todo ids a job is bound to: its horizontal `asyncTodoId` plus every queue step's own id. */
+function boundTodoIdsOf(view: Record<string, unknown>): string[] {
+  const ids = [
+    ...(typeof view.asyncTodoId === 'string' ? [view.asyncTodoId] : []),
+    ...(Array.isArray(view.steps) ? view.steps.map(step => compact(step).asyncTodoId) : []),
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0);
+  return [...new Set(ids)];
+}
+
+/** `todo_list`: the plan of THIS session with the native state of every bound Job. It never dispatches. */
+async function todoList(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const listed = compact(await gateway.invoke('async_todo_list', {
+    originSessionId: ctx.sessionId,
+    ...(args.lifecycle !== undefined ? { lifecycle: args.lifecycle } : {}),
+    ...(args.caseId !== undefined ? { caseId: args.caseId } : {}),
+    ...(args.limit !== undefined ? { limit: args.limit } : {}),
+    ...(args.offset !== undefined ? { offset: args.offset } : {}),
+  }));
+  const items = Array.isArray(listed.items) ? listed.items : [];
+  return {
+    boardRevision: listed.boardRevision ?? 0,
+    total: typeof listed.total === 'number' ? listed.total : items.length,
+    offset: typeof listed.offset === 'number' ? listed.offset : 0,
+    limit: typeof listed.limit === 'number' ? listed.limit : items.length,
+    todos: items.map(todoRow),
+  };
+}
+
+/** `todo_update`: create / edit / soft-delete up to 50 planned todos; `expectedBoardRevision` is the CAS. */
+async function todoUpdate(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const items = (Array.isArray(args.items) ? args.items : []).map(raw => {
+    const item = compact(raw);
+    // The delete shape is exactly `{todoId, delete:true}` — a goal must never ride along on a delete.
+    return item.delete === true ? { todoId: item.todoId, delete: true } : item;
+  });
+  const result = compact(await gateway.invoke('async_todo_upsert', {
+    originSessionId: ctx.sessionId, items,
+    ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
+    clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+    decidedBy: coach(ctx),
+  }));
+  return {
+    boardRevision: result.boardRevision ?? 0,
+    replayed: result.replayed === true,
+    todos: (Array.isArray(result.items) ? result.items : []).map(todoRow),
+  };
+}
+
 async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  // Async Todo v1 (§6.2): `todo` (one inline todo) or `todos` (a 2..50 vertical queue) turns this into a
+  // Todo dispatch. It still binds the session first and still honours a fixed-role/fixed-cwd target; the
+  // ONLY difference is the gateway method it lands on (async_todo_dispatch, whose atomic todo binding is
+  // written inside the same transaction as the Job).
   await ensureBound(gateway, ctx);
+  if (args.todo !== undefined || args.todos !== undefined) return taskDispatchTodo(gateway, ctx, args);
   const prompt = String(args.prompt);
   const { target, targetId } = await resolveTarget(gateway, typeof args.targetId === 'string' ? args.targetId : undefined);
   const resolvedTargetId = targetId!;
@@ -121,6 +206,47 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
   };
 }
 
+/**
+ * The Todo dispatch path of `task_dispatch`. It resolves the target exactly like the traditional path
+ * (including the fixed-role/fixed-cwd rule) and then calls `async_todo_dispatch`, so the whole
+ * `execution_submit` preflight/routing/idempotency is reused instead of re-implemented.
+ *
+ * `prompt` is not forwarded: a Todo dispatch's instruction IS each item's `goal`, and the validator
+ * already refused a batch that carries both.
+ */
+async function taskDispatchTodo(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (typeof args.parentJobId === 'string') {
+    throw new Error('parentJobId is not accepted for a Todo dispatch: a todo job cannot be given a parent');
+  }
+  const { target, targetId } = await resolveTarget(gateway, typeof args.targetId === 'string' ? args.targetId : undefined);
+  const resolvedTargetId = targetId!;
+  const params: Record<string, unknown> = {
+    originSessionId: ctx.sessionId, targetId: resolvedTargetId, initiatedBy: coach(ctx),
+    clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
+    ...(args.todo !== undefined ? { todo: args.todo } : { todos: args.todos }),
+  };
+  if (args.cwd !== undefined && !isFixedRole(target) && !target?.binding?.cwd) params.cwd = args.cwd;
+  if (args.agentPreset !== undefined && !isFixedRole(target)) params.agentPreset = args.agentPreset;
+  for (const key of ['sandboxMode', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
+    if (args[key] !== undefined) params[key] = args[key];
+  }
+  // Only the INLINE single form may name an atomic task: a board todo already froze its own.
+  if (typeof args.atomicTaskId === 'string' && args.todo !== undefined) params.atomicTaskId = args.atomicTaskId;
+  if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
+  if (typeof args.replacesJobId === 'string') params.replacesJobId = args.replacesJobId;
+  const view = compact(await gateway.invoke('async_todo_dispatch', params));
+  return {
+    jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? resolvedTargetId,
+    traceId: view.traceId ?? view.jobId, boardRevision: view.boardRevision ?? 0,
+    todoBindings: Array.isArray(view.todoBindings) ? view.todoBindings : [],
+    ...(view.taskId ? { taskId: view.taskId } : {}),
+    ...(view.sessionId ? { sessionId: view.sessionId } : {}),
+    ...(args.atomicTaskId !== undefined ? { atomicTaskId: args.atomicTaskId } : {}),
+    ...(args.sandboxMode !== undefined ? { sandboxMode: args.sandboxMode } : {}),
+    ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
+  };
+}
+
 async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const includeAttempts = args.includeAttempts === true, includePrompt = args.includePrompt === true;
   const view = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: args.jobId }));
@@ -130,6 +256,22 @@ async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, arg
   const latestAcceptance = Object.keys(acceptance).length ? acceptance : (history.at(-1) as Record<string, unknown> | undefined);
   const resultMetadata = compact(view.resultMetadata);
   const attempts = Array.isArray(view.attempts) ? view.attempts : [];
+  // Async Todo v1: a bound job answers with its plan too, so a coordinator never has to correlate ids by
+  // hand. The lookup is best-effort: a missing board record must never fail a task read.
+  const boundTodoIds = boundTodoIdsOf(view);
+  let asyncTodo: Record<string, unknown> | undefined;
+  if (boundTodoIds.length) {
+    const todos: Record<string, unknown>[] = [];
+    for (const todoId of boundTodoIds.slice(0, 5)) {
+      try { todos.push(todoRow(compact(await gateway.invoke('async_todo_get', { originSessionId: ctx.sessionId, todoId })).item)); }
+      catch { /* the job's own facts still answer the call */ }
+    }
+    asyncTodo = {
+      todoIds: boundTodoIds,
+      ...(typeof view.asyncTodoQueueId === 'string' ? { queueId: view.asyncTodoQueueId } : {}),
+      ...(todos.length ? { todos } : {}),
+    };
+  }
   return {
     jobId: view.jobId, sourceId: view.sourceId, title: view.title ?? '', targetId: view.targetId,
     executionStatus: view.executionStatus, currentAttemptId: view.currentAttemptId,
@@ -144,6 +286,7 @@ async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, arg
     ...(view.pendingApprovalId ? { pendingApprovalId: view.pendingApprovalId } : {}),
     ...(view.pendingProcessRequest ? { pendingProcessRequest: view.pendingProcessRequest } : {}),
     ...(latestAcceptance ? { latestAcceptance } : {}),
+    ...(asyncTodo ? { asyncTodo } : {}),
     ...(view.error ? { error: view.error } : {}),
     ...(includeAttempts ? { attempts: attempts.map(attempt => {
       const row = compact(attempt);
@@ -203,6 +346,37 @@ async function taskReview(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
   // The gateway ledger records only accepted / changes_requested / pending. A `rejected` verdict is a
   // hard "not accepted", so it lands as changes_requested with the reason preserved in the note.
   const recorded = requested === 'rejected' ? 'changes_requested' : requested;
+  const note = typeof args.note === 'string' ? args.note : '';
+  const explicitTodoId = typeof args.todoId === 'string' ? args.todoId : undefined;
+  // Async Todo v1 (§6.2): a VERTICAL queue is reviewed per item, through `async_todo_review`. The same
+  // method is used when the caller explicitly names a `todoId` on a horizontal job (it then also records
+  // the board-side review). Everything else keeps the ordinary coach acceptance path byte for byte.
+  const jobView = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: args.jobId }));
+  const boundTodoIds = boundTodoIdsOf(jobView);
+  if (typeof jobView.asyncTodoQueueId === 'string' || explicitTodoId !== undefined) {
+    let todoId = explicitTodoId;
+    if (todoId === undefined) {
+      // Never guess inside a queue: an explicit todoId is required unless the job binds exactly one.
+      if (boundTodoIds.length !== 1) {
+        throw new Error(`任务 ${String(args.jobId)} 绑定了 ${boundTodoIds.length} 个 Todo；请显式传 todoId（不猜选）`);
+      }
+      todoId = boundTodoIds[0]!;
+    }
+    const reviewed = compact(await gateway.invoke('async_todo_review', {
+      originSessionId: ctx.sessionId, todoId, jobId: args.jobId, reviewStatus: recorded,
+      ...(note ? { note: requested === 'rejected' ? `[rejected] ${note}` : note } : {}),
+      decidedBy: coach(ctx),
+    }));
+    const review = compact(reviewed.review);
+    return {
+      jobId: args.jobId, todoId, reviewStatus: requested,
+      ...(recorded !== requested ? { recordedReviewStatus: recorded } : {}),
+      recordedAt: typeof review.recordedAt === 'string' ? review.recordedAt : new Date().toISOString(),
+      ...(reviewed.acceptance ? { businessAcceptance: reviewed.acceptance } : {}),
+      ...(reviewed.awaitingPerson === true ? { awaitingPerson: true, blockedHuman: true,
+        ...(typeof reviewed.hint === 'string' ? { hint: reviewed.hint } : {}) } : {}),
+    };
+  }
   let attemptId = typeof args.attemptId === 'string' ? args.attemptId : undefined;
   let resultRevision = typeof args.resultRevision === 'string' ? args.resultRevision : undefined;
   let resultDigest = typeof args.resultDigest === 'string' ? args.resultDigest : undefined;
@@ -214,7 +388,6 @@ async function taskReview(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
     resultDigest ??= typeof view.resultDigest === 'string' ? view.resultDigest : (typeof result.resultDigest === 'string' ? result.resultDigest : undefined);
   }
   if (!attemptId || !resultRevision || !resultDigest) throw new Error('无法从当前轮次补齐 attemptId/resultRevision/resultDigest，请显式传入');
-  const note = typeof args.note === 'string' ? args.note : '';
   const view = compact(await gateway.invoke('execution_review', {
     originSessionId: ctx.sessionId, jobId: args.jobId, attemptId, resultRevision, resultDigest,
     reviewStatus: recorded, ...(note ? { note: requested === 'rejected' ? `[rejected] ${note}` : note } : {}),
@@ -408,6 +581,8 @@ export async function runCoordinatorTool(
     case 'target_list': return targetList(gateway, ctx, args);
     case 'exemplar_capture': return exemplarCapture(gateway, ctx, args);
     case 'telemetry_read': return telemetryRead(ctx, args);
+    case 'todo_list': return todoList(gateway, ctx, args);
+    case 'todo_update': return todoUpdate(gateway, ctx, args);
     default: throw new Error(`Unknown coordinator tool: ${name}`);
   }
 }

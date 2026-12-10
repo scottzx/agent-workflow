@@ -1,7 +1,8 @@
 /**
- * The Layer B coordinator tool contract: 11 tools an external or in-process main agent (a "coach")
- * uses to run the whole A2A loop — dispatch, inspect, list, continue, cancel, review, answer
- * approvals, discover targets/atomic tasks, capture exemplars and read telemetry.
+ * The Layer B coordinator tool contract: 13 tools an external or in-process main agent (a "coach")
+ * uses to run the whole A2A loop — plan the session's Async Todos (`todo_list`/`todo_update`), dispatch
+ * (with or without an inline Todo plan), inspect, list, continue, cancel, review, answer approvals,
+ * discover targets/atomic tasks, capture exemplars and read telemetry.
  *
  * This file is the single source of truth for the names, the descriptions and the STRICT argument
  * shapes. It is shared by all three surfaces:
@@ -17,6 +18,8 @@
 export const COORDINATOR_TOOL_NAMES = [
   'task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
   'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read',
+  // Async Todo v1 (PR-C): the plan is a first-class part of the loop, not a side channel.
+  'todo_list', 'todo_update',
 ] as const;
 
 export type CoordinatorToolName = typeof COORDINATOR_TOOL_NAMES[number];
@@ -31,9 +34,17 @@ export interface CoordinatorProperty {
   minLength?: number;
   maxLength?: number;
   maxItems?: number;
+  /** Array lower bound; a JSON-Schema bound for MCP + `validateCoordinatorArguments()`, never a DSH key. */
+  minItems?: number;
   items?: CoordinatorProperty;
   properties?: Record<string, CoordinatorProperty>;
   required?: readonly string[];
+  /**
+   * Explicit openness of an object node. `false` (the default for an object with `properties`) rejects an
+   * unknown key at both layers; `true` would keep a node open. It is the ONE object annotation DSH
+   * accepts, so every object in this file states it instead of relying on a default.
+   */
+  additionalProperties?: boolean;
 }
 
 export interface CoordinatorToolSpec {
@@ -48,6 +59,100 @@ const stringArray = (description: string): CoordinatorProperty => ({
   type: 'array', description, maxItems: 64,
   items: { type: 'string', description: '绝对或仓库内路径。', minLength: 1, maxLength: 4096 },
 });
+
+// -------------------------------------------------------------------------------------------------
+// Async Todo source properties (PR-C, §6.2). These are `CoordinatorProperty` SOURCE definitions, never
+// ready-to-pass DSH parameters: they keep every JSON-Schema bound for the MCP schema and the runtime
+// validator, and `coordinatorDshParameters()` strips the bounds while emitting the five DSL rules.
+// Every object node states `additionalProperties: false` explicitly, and every field carries a
+// description, because an untitled closed object is indistinguishable from an unfinished one to a model.
+// -------------------------------------------------------------------------------------------------
+const todoStr = (description: string, maxLength: number): CoordinatorProperty => ({ type: 'string', description, maxLength });
+const todoBool = (description: string): CoordinatorProperty => ({ type: 'boolean', description });
+const todoIds = (description: string): CoordinatorProperty => ({
+  type: 'array', description, maxItems: 100, items: todoStr('一个 Todo ID。', 512),
+});
+
+export const todoGatesProperty: CoordinatorProperty = {
+  type: 'object', description: '与 StepGatesConfig 同构的原生门禁；humanGate 省略时按 advancePolicy 推导。',
+  properties: {
+    script: { type: 'object', description: '确定性脚本门禁。', additionalProperties: false, properties: {
+      checks: { type: 'array', description: '检查项 ID。', maxItems: 100, items: todoStr('检查项。', 512) },
+      maxBounces: { type: 'integer', description: '脚本退回上限。', minimum: 0, maximum: 100 },
+    } },
+    checklist: { type: 'object', description: '独立 checker 复审门禁。', additionalProperties: false, properties: {
+      checklistRefs: { type: 'array', description: '清单引用。', maxItems: 100, items: todoStr('清单引用。', 4096) },
+      maxRevisions: { type: 'integer', description: '清单退回上限。', minimum: 0, maximum: 100 },
+    } },
+    rubric: { type: 'object', description: '评分门禁。', additionalProperties: false, properties: {
+      dimensions: { type: 'array', description: '评分维度。', maxItems: 64, items: todoStr('维度名。', 128) },
+      enforcement: { type: 'string', description: 'observe 或 block。', enum: ['observe', 'block'] },
+      maxBounces: { type: 'integer', description: 'block 模式退回上限。', minimum: 0, maximum: 100 },
+      threshold: { type: 'number', description: '0..1 阈值。', minimum: 0, maximum: 1 },
+    } },
+    humanGate: todoBool('是否要求工作台 person 放行；显式 false 与 person 出口互斥。'),
+  },
+  additionalProperties: false,
+};
+
+export const todoAcceptanceProperty: CoordinatorProperty = {
+  type: 'object', description: '本 Todo 的完成定义；逐项结论只写板内 reviews。', additionalProperties: false,
+  properties: {
+    criteria: { type: 'array', description: '可核验完成标准。', minItems: 1, maxItems: 50, items: todoStr('一条标准。', 2000) },
+    requiredArtifacts: { type: 'array', description: '必需产物相对路径。', maxItems: 50, items: todoStr('相对路径。', 1024) },
+    allowHumanOverride: todoBool('默认 false 拒绝未通过的 script/checklist takeover；显式 true 仅允许工作台/relay 的 person 凭非空冻结产物、版本绑定与跳过审计接管，coach 或 /invoke 一律 403。'),
+  },
+  required: ['criteria'],
+};
+
+export const todoWakePolicyProperty: CoordinatorProperty = {
+  type: 'object', description: '通知聚合与静默轻推策略。', additionalProperties: false,
+  properties: {
+    scope: { type: 'string', description: 'on_each/on_wave_all/on_failure_only。', enum: ['on_each', 'on_wave_all', 'on_failure_only'] },
+    notifyOnTerminal: todoBool('终态是否附带 Snapshot。'),
+    nudgeWhenIdle: todoBool('是否允许 Watchdog 轻推。'),
+    quietGraceMs: { type: 'integer', description: '静默宽限毫秒。', minimum: 30000, maximum: 86400000 },
+    maxNudges: { type: 'integer', description: '本 epoch 轻推上限。', minimum: 0, maximum: 10 },
+  },
+};
+
+export const todoItemProperty: CoordinatorProperty = {
+  type: 'object', description: '一项动态 Todo；delete=true 时 goal 可不填。', additionalProperties: false,
+  properties: {
+    todoId: todoStr('稳定 Todo ID。', 512), title: todoStr('标题。', 200), goal: todoStr('目标。', 4000),
+    caseId: todoStr('可选 Case 分组。', 512), dependsOn: todoIds('会话层依赖。'),
+    waveId: todoStr('可选波次 ID。', 512), replacesTodoId: todoStr('被替代 Todo；落盘保留历史。', 512),
+    advancePolicy: { type: 'string', description: '仅横向派单与整单终验；不控制纵向释放。', enum: ['coordinator', 'auto_advance', 'person'] },
+    submitMode: { type: 'string', description: '原生交卷模式。', enum: ['turn_end', 'ticket_submit'] },
+    gates: todoGatesProperty, acceptance: todoAcceptanceProperty, wakePolicy: todoWakePolicyProperty,
+    atomicTaskId: todoStr('Stage-1 原子任务包 ID。', 128),
+    order: { type: 'integer', description: '排序值。', minimum: 0, maximum: 1000000 },
+    delete: todoBool('软删除；不得删除活动 Job 绑定的 Todo。'),
+  },
+};
+
+export const TODO_LIST_TOOL: CoordinatorToolSpec = {
+  name: 'todo_list',
+  description: '列出当前主会话的异步 Todo、原生 Job/Step 状态与验收状态；不派单、不唤醒。',
+  parameters: {
+    lifecycle: { type: 'string', description: '生命周期过滤。', enum: ['active', 'parked_waiting', 'blocked_human', 'terminal'] },
+    caseId: todoStr('Case 分组过滤。', 512),
+    limit: { type: 'integer', description: '1..100。', minimum: 1, maximum: 100 },
+    offset: { type: 'integer', description: '非负偏移。', minimum: 0 },
+  },
+  required: [],
+};
+
+export const TODO_UPDATE_TOOL: CoordinatorToolSpec = {
+  name: 'todo_update',
+  description: '在当前会话创建、修改或删除未解锁 Todo；expectedBoardRevision 冲突返回 409。',
+  parameters: {
+    items: { type: 'array', description: '最多 50 项；delete=true 不要求 goal。', maxItems: 50, items: todoItemProperty },
+    expectedBoardRevision: { type: 'integer', description: '乐观锁版本。', minimum: 0 },
+    clientRequestId: todoStr('幂等键。', 512),
+  },
+  required: ['items'],
+};
 
 export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
   {
@@ -70,8 +175,15 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       parentJobId: jobId('父任务 ID；自动拼 parentJobRef。'),
       purpose: { type: 'string', description: '任务用途。', maxLength: 512 },
       clientRequestId: { type: 'string', description: '幂等键；省略自动生成。', maxLength: 512 },
+      // Async Todo v1 (§6.2): ONE inline todo or an ordered 2..50-item vertical queue. They are mutually
+      // exclusive WITH EACH OTHER and with `prompt`'s traditional role; `prompt` leaves the top-level
+      // `required` list because a Todo dispatch carries its own `goal` per item. The CONDITIONAL rule
+      // (`prompt` mandatory without todo/todos, every item's `goal` mandatory with them) is enforced by
+      // `validateCoordinatorArguments()` — the DSH parameter tree must stay free of `required: string[]`.
+      todo: { ...todoItemProperty, description: '一项内联 Todo（横向单步派单）；与 todos 互斥，需显式 todoId。' },
+      todos: { type: 'array', description: '同一子智能体的有序渐进式待办，2..50 项。', minItems: 2, maxItems: 50, items: todoItemProperty },
     },
-    required: ['prompt'],
+    required: [],
   },
   {
     name: 'task_get',
@@ -124,6 +236,9 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       attemptId: { type: 'string', description: '轮次 ID；省略自动补齐。', maxLength: 512 },
       resultRevision: { type: 'string', description: '结果版本；省略自动补齐。', maxLength: 512 },
       resultDigest: { type: 'string', description: '64 位 SHA256 结果摘要；省略自动补齐。', maxLength: 64 },
+      // Async Todo v1: a vertical queue job is reviewed PER ITEM. Omitted on a job with exactly one bound
+      // todo, the binding is filled in; a multi-item queue without it is refused instead of guessed.
+      todoId: { type: 'string', description: '队列任务的逐项验收目标；唯一绑定时自动补齐，多绑定时必填。', maxLength: 512 },
     },
     required: ['jobId', 'reviewStatus', 'note'],
   },
@@ -204,6 +319,8 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
     },
     required: ['view'],
   },
+  TODO_LIST_TOOL,
+  TODO_UPDATE_TOOL,
 ];
 
 /** One MCP `tools/list` entry per tool; nested object schemas are preserved verbatim. */
@@ -225,20 +342,31 @@ export function coordinatorMcpTools(): Array<{ name: string; description: string
  *   `true` for open key-value objects without `properties`), and omits JSON Schema `required: string[]`.
  */
 export function coordinatorDshParameters(spec: CoordinatorToolSpec): Record<string, unknown> {
+  // The DSL's five rules, applied structurally instead of by hand (a hand-maintained tree drifts):
+  //   1. only whitelisted keys; `enum` is copied for SCALAR types only — an array/object `enum` would be
+  //      an unsupported key on a node that must express its shape through `items`/`properties`;
+  //   2. no JSON-Schema bounds (`minLength`/`maxLength`/`minimum`/`maximum`/`minItems`/`maxItems`) — they
+  //      stay in the MCP schema and in `validateCoordinatorArguments()`;
+  //   3. `required` is only ever `true`, and only on a REQUIRED property-map entry (optional fields and
+  //      `array.items` omit it entirely — `required: false` is rejected by the host);
+  //   4. every `type: 'object'` states `additionalProperties` explicitly;
+  //   5. no `required: string[]` array is emitted at any depth.
+  const scalar = new Set<CoordinatorProperty['type']>(['string', 'number', 'integer', 'boolean']);
   const convert = (property: CoordinatorProperty, isRequired?: boolean): Record<string, unknown> => {
     const { description, type, enum: values, items, properties, required } = property;
     const node: Record<string, unknown> = { type, description };
-    if (values) node.enum = [...values];
+    if (values && scalar.has(type)) node.enum = [...values];
     if (items) node.items = convert(items);
     if (type === 'object') {
       if (properties) {
         node.properties = Object.fromEntries(
           Object.entries(properties).map(([key, value]) => [key, convert(value, Boolean(required?.includes(key)))]),
         );
-        node.additionalProperties = false;
-      } else {
-        node.additionalProperties = true;
       }
+      // An explicitly open node stays open; an object with properties is closed by default.
+      node.additionalProperties = typeof property.additionalProperties === 'boolean'
+        ? property.additionalProperties
+        : !properties;
     }
     if (isRequired === true) node.required = true;
     return node;
@@ -271,7 +399,53 @@ export function validateCoordinatorArguments(name: string, args: unknown): Coord
     if ('error' in normalized) return { ok: false, error: normalized.error };
     value[key] = normalized.value;
   }
-  return { ok: true, value };
+  return contextualValidation(name as CoordinatorToolName, value) ?? { ok: true, value };
+}
+
+/**
+ * The CONDITIONAL rules a flat JSON schema cannot express (§6.2). They run after the shape validation,
+ * so a caller gets ONE deterministic message instead of a guess:
+ *
+ *   - `task_dispatch`: `todo` and `todos` are mutually exclusive; without either, `prompt` is mandatory
+ *     (the traditional dispatch is unchanged); with either, at least one of `todo`/`todos` must carry a
+ *     `goal` per item — and a batch-level `prompt` is refused rather than silently dropped, because a
+ *     Todo dispatch's instruction IS the item goal;
+ *   - `todo_update`: every non-delete item needs a `goal`; a `delete:true` item accepts ONLY
+ *     `{todoId, delete}` (the `TodoUpdateItemInput` delete shape), so a delete can never smuggle a goal.
+ */
+function contextualValidation(name: CoordinatorToolName, value: Record<string, unknown>): CoordinatorValidation | undefined {
+  if (name === 'task_dispatch') {
+    const todo = value.todo as Record<string, unknown> | undefined;
+    const todos = value.todos as Record<string, unknown>[] | undefined;
+    if (todo !== undefined && todos !== undefined) return { ok: false, error: 'pass either todo or todos, not both' };
+    if (todo === undefined && todos === undefined) {
+      if (value.prompt === undefined) return { ok: false, error: 'prompt is required' };
+      return undefined;
+    }
+    if (value.prompt !== undefined) {
+      return { ok: false, error: 'prompt is not accepted with todo/todos: each Todo carries its own goal' };
+    }
+    if (todo !== undefined && todo.goal === undefined) return { ok: false, error: 'todo.goal is required' };
+    if (todos !== undefined) {
+      const missing = todos.map((item, index) => (item.goal === undefined ? index : -1)).filter(index => index >= 0);
+      if (missing.length) return { ok: false, error: `todos[${missing.join(',')}].goal is required` };
+    }
+    return undefined;
+  }
+  if (name === 'todo_update') {
+    const items = value.items as Record<string, unknown>[];
+    for (const [index, item] of items.entries()) {
+      if (item.delete === true) {
+        const extra = Object.keys(item).filter(key => key !== 'todoId' && key !== 'delete');
+        if (item.todoId === undefined) return { ok: false, error: `items[${index}].todoId is required for delete` };
+        if (extra.length) return { ok: false, error: `items[${index}]: a delete item accepts only todoId and delete (got ${extra.join(', ')})` };
+        continue;
+      }
+      if (item.goal === undefined) return { ok: false, error: `items[${index}].goal is required` };
+    }
+    return undefined;
+  }
+  return undefined;
 }
 
 function validateProperty(property: CoordinatorProperty, raw: unknown, path: string): { value: unknown } | { error: string } {
@@ -280,7 +454,11 @@ function validateProperty(property: CoordinatorProperty, raw: unknown, path: str
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return fail('must be an object');
     const record = raw as Record<string, unknown>;
     const allowed = property.properties ?? {};
-    const extra = Object.keys(record).filter(key => !(key in allowed));
+    // An object WITH properties is closed unless the source explicitly opened it; a property-less object
+    // is open by default (it forwards a key-value map, e.g. `source`/`annotation` are described here only
+    // structurally and are checked by the gateway schema).
+    const open = property.additionalProperties ?? !property.properties;
+    const extra = open ? [] : Object.keys(record).filter(key => !(key in allowed));
     if (extra.length) return fail(`unexpected argument: ${extra.join(', ')}`);
     const value: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(allowed)) {
@@ -297,6 +475,7 @@ function validateProperty(property: CoordinatorProperty, raw: unknown, path: str
   }
   if (property.type === 'array') {
     if (!Array.isArray(raw)) return fail('must be an array');
+    if (property.minItems !== undefined && raw.length < property.minItems) return fail(`must have at least ${property.minItems} items`);
     if (property.maxItems !== undefined && raw.length > property.maxItems) return fail(`must have at most ${property.maxItems} items`);
     const value: unknown[] = [];
     for (let index = 0; index < raw.length; index += 1) {
