@@ -339,9 +339,9 @@ test('10: a dispatched todo freezes its contract (A5) and refuses deletion while
 
   // A5: goal / gates / acceptance edits are rejected once an unfinished job is bound.
   assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ todoId, title: 'Plan', goal: 'Changed goal' })]),
-    expectAsyncTodoError('conflict', /unfinished job/));
+    expectAsyncTodoError('conflict', /already dispatched/));
   assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ todoId, title: 'Plan', goal: 'Plan', gates: { humanGate: true } })]),
-    expectAsyncTodoError('conflict', /unfinished job/));
+    expectAsyncTodoError('conflict', /already dispatched/));
   assert.equal(ledger.getAsyncTodo(ORIGIN, todoId)!.goal, 'Plan', 'the frozen goal is unchanged');
 
   // Re-sending the identical contract is not an edit and does not conflict.
@@ -548,9 +548,16 @@ test('17: lifecycle is a pure projection of facts, never a stored execution stat
   assert.equal(projectTodoLifecycle(person, makeBoard({ 'todo-8': person }), lookup({ 'job-4': facts({ jobId: 'job-4', executionStatus: 'completed' }) })), 'blocked_human');
   assert.equal(projectTodoLifecycle(person, makeBoard({ 'todo-8': person }), lookup({ 'job-4': facts({ jobId: 'job-4' }) })), 'active');
 
-  // Cancelled / superseded terminal facts win over everything else.
+  // §3.3 rule 2 is absolute: while a bound job is unfinished NO terminal fact may win, not even an
+  // explicit cancel reason, and not an accepted review sitting on the same record.
   const canceled = makeTodo({ todoId: 'todo-9', terminalReason: 'canceled', jobs: [{ jobId: 'job-5', active: true, boundAt: at(0) }] });
-  assert.equal(projectTodoLifecycle(canceled, makeBoard({ 'todo-9': canceled }), lookup({ 'job-5': facts({ jobId: 'job-5' }) })), 'terminal');
+  assert.equal(projectTodoLifecycle(canceled, makeBoard({ 'todo-9': canceled }), lookup({ 'job-5': facts({ jobId: 'job-5' }) })), 'active');
+  assert.equal(projectTodoLifecycle(canceled, makeBoard({ 'todo-9': canceled }), lookup({ 'job-5': facts({ jobId: 'job-5', executionStatus: 'canceled' }) })), 'terminal');
+  const acceptedButRunning = makeTodo({
+    todoId: 'todo-10', terminalReason: 'accepted', jobs: [{ jobId: 'job-6', active: true, boundAt: at(0) }],
+    reviews: [{ reviewId: 'rev-3', attemptId: 'att-3', resultRevision: 'r1', resultDigest: 'a'.repeat(64), reviewStatus: 'accepted', recordedAt: at(1) }],
+  });
+  assert.equal(projectTodoLifecycle(acceptedButRunning, makeBoard({ 'todo-10': acceptedButRunning }), lookup({ 'job-6': facts({ jobId: 'job-6' }) })), 'active');
 
   // Purity: the projection never mutates its inputs (deep-frozen objects would throw on write).
   const frozenBoard = makeBoard({ 'todo-5': makeTodo({ todoId: 'todo-5', jobs: [{ jobId: 'job-1', active: true, boundAt: at(0) }] }) });
@@ -779,4 +786,240 @@ test('24: the gateway manifest stays at exactly 251,804 bytes with the Async Tod
   const bytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
   assert.equal(bytes, 251_804, 'PR-A adds no public method, so the manifest must not move by one byte');
   assert.ok(bytes <= 251_808, 'manifest red line is 251,808 bytes');
+});
+
+// =================================================================================================
+// 7. Round 2 CR regressions (M1 idempotency, M2 frozen contract, M3 cold history, S1/S2 revisions)
+// =================================================================================================
+for (const backend of ['json', 'sqlite'] as const) {
+  test(`25 (${backend}): a reused clientRequestId with a different batch is a 409, a true retry replays the recorded snapshot (M1)`, async t => {
+    const ledger = backend === 'json' ? jsonLedger().ledger : sqliteLedger(t, 'idem').ledger;
+    const created = ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Original', goal: 'Original goal' })], { clientRequestId: 'req-a' });
+    const originalId = created.items[0]!.todoId;
+    const originalItem = structuredClone(created.items[0]!);
+
+    // A different goal, a different dependency list and a delete under the SAME key are all rejected.
+    assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Original', goal: 'Another goal' })], { clientRequestId: 'req-a' }),
+      expectAsyncTodoError('conflict', /already used for a different async todo batch/));
+    assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Original', goal: 'Original goal', dependsOn: ['todo-9'] })], { clientRequestId: 'req-a' }),
+      expectAsyncTodoError('conflict', /already used for a different async todo batch/));
+    assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [{ todoId: originalId, delete: true }], { clientRequestId: 'req-a' }),
+      expectAsyncTodoError('conflict', /already used for a different async todo batch/));
+    assert.deepEqual(ledger.getAsyncTodo(ORIGIN, originalId)!.goal, 'Original goal', 'the rejected intents changed nothing');
+    assert.equal(ledger.getAsyncTodoBoard(ORIGIN)!.tombstones?.[originalId], undefined);
+
+    // Unrelated later writes must not let a replay stitch a new answer out of the current board.
+    ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Later', goal: 'Later goal' })], { clientRequestId: 'req-b' });
+    ledger.upsertAsyncTodos(ORIGIN, [{ todoId: originalId, delete: true }]);
+    const replay = ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Original', goal: 'Original goal' })], { clientRequestId: 'req-a' });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.boardRevision, created.boardRevision, 'the original revision is returned, not the current one');
+    assert.deepEqual(replay.items, [originalItem], 'the original items snapshot is returned verbatim');
+  });
+}
+
+test('26: the idempotency record (digest + snapshot) survives a SQLite restart (M1)', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'gw-idem-restart-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const first = new SqliteGatewayStorage(directory);
+  const ledger = new JobLedger(undefined, () => {}, first.ledgerBackend);
+  const created = ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Durable', goal: 'Durable goal' })], { clientRequestId: 'req-restart' });
+  ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Noise', goal: 'Noise goal' })]);
+  first.close();
+
+  const second = new SqliteGatewayStorage(directory);
+  try {
+    const resumed = new JobLedger(second.loadHotState().ledger, () => {}, second.ledgerBackend);
+    const replay = resumed.upsertAsyncTodos(ORIGIN, [item({ title: 'Durable', goal: 'Durable goal' })], { clientRequestId: 'req-restart' });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.boardRevision, created.boardRevision);
+    assert.deepEqual(replay.items, [created.items[0]!]);
+    assert.throws(() => resumed.upsertAsyncTodos(ORIGIN, [item({ title: 'Durable', goal: 'Other goal' })], { clientRequestId: 'req-restart' }),
+      expectAsyncTodoError('conflict', /already used for a different async todo batch/));
+  } finally {
+    second.close();
+  }
+});
+
+/** Drive a real job to `failed` (the terminal status the frozen-contract rule must also cover). */
+function failJob(ledger: JobLedger, job: LedgerJob): void {
+  const attemptId = job.currentAttemptId;
+  ledger.markDispatching(attemptId);
+  ledger.accept(attemptId, { taskId: `task-fail-${job.jobId}` });
+  ledger.observe(attemptId, { executionStatus: 'failed', diagnostic: 'boom' });
+}
+
+for (const backend of ['json', 'sqlite'] as const) {
+  test(`27 (${backend}): a dispatched contract stays frozen after the job is terminal — completed AND failed (M2/A5)`, async t => {
+    const ledger = backend === 'json' ? jsonLedger().ledger : sqliteLedger(t, 'freeze').ledger;
+    const completedId = ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Done', goal: 'Done goal' })]).items[0]!.todoId;
+    const completedJob = prepareJob(ledger, 'completed');
+    ledger.bindJobToAsyncTodo(ORIGIN, completedId, completedJob.jobId);
+    finishJob(ledger, completedJob);
+
+    const failedId = ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Broke', goal: 'Broke goal' })]).items[0]!.todoId;
+    const failedJob = prepareJob(ledger, 'failed');
+    ledger.bindJobToAsyncTodo(ORIGIN, failedId, failedJob.jobId);
+    failJob(ledger, failedJob);
+
+    for (const todoId of [completedId, failedId]) {
+      const before = ledger.getAsyncTodo(ORIGIN, todoId)!;
+      assert.ok(before.jobs.length > 0);
+      const base = { todoId, title: before.title, goal: before.goal };
+      assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ ...base, goal: `${before.goal} changed` })]),
+        expectAsyncTodoError('conflict', /already dispatched/), 'goal edit after a terminal job must be refused');
+      assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ ...base, gates: { humanGate: true } })]),
+        expectAsyncTodoError('conflict', /already dispatched/), 'gate edit after a terminal job must be refused');
+      assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ ...base, acceptance: { criteria: ['a different definition of done'] } })]),
+        expectAsyncTodoError('conflict', /already dispatched/), 'acceptance edit after a terminal job must be refused');
+      assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ ...base, title: `${before.title} x` })]),
+        expectAsyncTodoError('conflict', /already dispatched/));
+      const after = ledger.getAsyncTodo(ORIGIN, todoId)!;
+      assert.equal(after.contractDigest, before.contractDigest, 'the frozen contract digest never moved');
+      assert.equal(after.goal, before.goal);
+      assert.equal(after.gates.humanGate, before.gates.humanGate);
+      assert.equal(after.contractRevision, before.contractRevision);
+      // A terminal todo is still soft-deletable (A37 unchanged).
+      ledger.upsertAsyncTodos(ORIGIN, [{ todoId, delete: true }]);
+      assert.equal(ledger.getAsyncTodo(ORIGIN, todoId), undefined);
+    }
+  });
+}
+
+/**
+ * Archive one terminal job through the real cold-archive path of each backend: SQLite moves the row to
+ * the cold partition, JSON hands the planned records to the ledger as its archive source.
+ */
+function archiveJob(ledger: JobLedger, storage: SqliteGatewayStorage | undefined, jobId: string): void {
+  const plan = ledger.planColdArchive(new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString(), {});
+  assert.ok(plan.jobIds.includes(jobId), 'the finished job is cold-archive eligible');
+  if (storage) {
+    storage.archiveColdBatch({
+      nowIso: new Date().toISOString(), jobs: [], notices: [], cancellations: {}, pptRuns: {}, reportRuns: {},
+      processRequests: [], executionNotices: [], ledgerJobIds: plan.jobIds,
+    });
+  }
+  ledger.commitColdArchive(plan.jobIds);
+  if (!storage) ledger.setArchivedLedgerSource(() => ({ jobs: plan.jobs, attempts: plan.attempts, events: plan.events, requests: plan.requests }));
+}
+
+for (const backend of ['json', 'sqlite'] as const) {
+  test(`28 (${backend}): a cold-archived job still forbids reviving its custom todoId after the tombstone was evicted (M3)`, async t => {
+    const fixture = backend === 'json' ? undefined : sqliteLedger(t, 'cold');
+    const ledger = fixture ? fixture.ledger : jsonLedger().ledger;
+    const storage = fixture?.storage;
+
+    const customId = 'custom-cold';
+    ledger.upsertAsyncTodos(ORIGIN, [item({ todoId: customId, title: 'Cold', goal: 'Cold goal' })]);
+    const job = prepareJob(ledger, 'cold job');
+    ledger.bindJobToAsyncTodo(ORIGIN, customId, job.jobId);
+    finishJob(ledger, job);
+    archiveJob(ledger, storage, job.jobId);
+    // The job is no longer hot: only the cold record remembers the todoId.
+    assert.equal(ledger.snapshot().jobs[job.jobId], undefined);
+
+    // Soft delete, then push the tombstone out of the bounded FIFO with 105 later deletes.
+    ledger.upsertAsyncTodos(ORIGIN, [{ todoId: customId, delete: true }], { now: at(0) });
+    const filler: string[] = [];
+    for (let batch = 0; batch < 3; batch += 1) {
+      filler.push(...ledger.upsertAsyncTodos(ORIGIN, Array.from({ length: 35 }, (_unused, index) =>
+        item({ title: `filler-${batch}-${index}`, goal: `filler-${batch}-${index}` }))).items.map(entry => entry.todoId));
+    }
+    filler.forEach((todoId, index) => ledger.upsertAsyncTodos(ORIGIN, [{ todoId, delete: true }], { now: at(index + 1) }));
+    const board = ledger.getAsyncTodoBoard(ORIGIN)!;
+    assert.equal(Object.keys(board.tombstones ?? {}).length, MAX_TOMBSTONES);
+    assert.equal(board.tombstones?.[customId], undefined, 'the tombstones no longer remember this id (bounded FIFO)');
+    // No unbounded id ledger was introduced to compensate.
+    assert.deepEqual(Object.keys(board).sort(), [
+      'boardRevision', 'createdAt', 'items', 'orderCounter', 'originSessionId', 'schemaVersion', 'todoIdSeq', 'tombstones', 'updatedAt', 'watchdog',
+    ]);
+
+    // The cold job still owns the id, so re-creating it with a different goal is refused.
+    assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ todoId: customId, title: 'Zombie', goal: 'Different goal' })]),
+      expectAsyncTodoError('conflict', /already referenced by a historical job or step/));
+    assert.equal(ledger.getAsyncTodo(ORIGIN, customId), undefined);
+  });
+}
+
+test('29: an update is a patch — omitted metadata is preserved and a no-op edit never bumps a revision (S1)', () => {
+  const { ledger } = jsonLedger();
+  const todoId = ledger.upsertAsyncTodos(ORIGIN, [item({
+    title: 'Plan', goal: 'Plan goal', waveId: 'wave-1', replacesTodoId: 'custom-old', order: 42,
+    wakePolicy: { scope: 'on_wave_all', maxNudges: 1 },
+  })]).items[0]!.todoId;
+  const created = ledger.getAsyncTodo(ORIGIN, todoId)!;
+  assert.equal(created.waveId, 'wave-1');
+  assert.equal(created.order, 42);
+  assert.equal(created.wakePolicy.scope, 'on_wave_all');
+  assert.equal(created.wakePolicy.maxNudges, 1);
+  assert.equal(created.wakePolicy.quietGraceMs, 120_000, 'unspecified wake keys still take their defaults');
+
+  // Before dispatch the contract is still editable (title is part of the frozen contract) and every
+  // omitted metadata field survives the edit.
+  ledger.upsertAsyncTodos(ORIGIN, [item({ todoId, title: 'Renamed before dispatch', goal: 'Plan goal' })]);
+  const renamed = ledger.getAsyncTodo(ORIGIN, todoId)!;
+  assert.equal(renamed.title, 'Renamed before dispatch');
+  assert.equal(renamed.waveId, 'wave-1', 'waveId is preserved when omitted');
+  assert.equal(renamed.replacesTodoId, 'custom-old', 'replacesTodoId is preserved when omitted');
+  assert.equal(renamed.order, 42, 'order is preserved when omitted');
+  assert.equal(renamed.wakePolicy.maxNudges, 1, 'wakePolicy is preserved when omitted');
+
+  // Dispatch it: from here on the contract is frozen, but metadata is still patchable.
+  const job = prepareJob(ledger, 'patch job');
+  ledger.bindJobToAsyncTodo(ORIGIN, todoId, job.jobId);
+  const dispatched = ledger.getAsyncTodo(ORIGIN, todoId)!;
+  assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({ todoId, title: 'Renamed after dispatch', goal: 'Plan goal' })]),
+    expectAsyncTodoError('conflict', /already dispatched/), 'a contract field (title) is frozen once dispatched');
+
+  // A partial wakePolicy patch merges onto the recorded policy instead of resetting it.
+  const revisionBefore = ledger.getAsyncTodoBoard(ORIGIN)!.boardRevision;
+  const patchedResult = ledger.upsertAsyncTodos(ORIGIN, [item({
+    todoId, title: dispatched.title, goal: dispatched.goal, wakePolicy: { maxNudges: 2 },
+  })]);
+  assert.equal(patchedResult.boardRevision, revisionBefore + 1, 'a real metadata change bumps the revision once');
+  const patched = ledger.getAsyncTodo(ORIGIN, todoId)!;
+  assert.equal(patched.wakePolicy.maxNudges, 2);
+  assert.equal(patched.wakePolicy.scope, 'on_wave_all', 'an untouched wake key keeps its recorded value');
+  assert.equal(patched.waveId, 'wave-1', 'the metadata patch did not erase waveId');
+  assert.equal(patched.order, 42);
+  assert.equal(patched.todoRevision, dispatched.todoRevision + 1);
+
+  // Re-sending exactly the same content is a no-op: no revision, no timestamp, no byte change.
+  const boardBefore = ledger.getAsyncTodoBoard(ORIGIN)!;
+  const noop = ledger.upsertAsyncTodos(ORIGIN, [item({
+    todoId, title: dispatched.title, goal: dispatched.goal, wakePolicy: { maxNudges: 2 },
+  })]);
+  assert.equal(noop.boardRevision, boardBefore.boardRevision, 'a no-op edit must not bump the board revision');
+  const unchanged = ledger.getAsyncTodoBoard(ORIGIN)!;
+  assert.equal(unchanged.updatedAt, boardBefore.updatedAt);
+  assert.deepEqual(unchanged.items, boardBefore.items);
+  assert.equal(unchanged.items[todoId]!.todoRevision, patched.todoRevision);
+});
+
+test('30: an idempotent re-bind only bumps the board when the projected facts really changed (S2)', () => {
+  const { ledger } = jsonLedger();
+  const todoId = ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Bind', goal: 'Bind goal' })]).items[0]!.todoId;
+  const job = prepareJob(ledger, 'rebind job');
+  ledger.bindJobToAsyncTodo(ORIGIN, todoId, job.jobId);
+  const bound = ledger.getAsyncTodoBoard(ORIGIN)!;
+  const linkBefore = bound.items[todoId]!.jobs[0]!;
+
+  // Nothing moved: an identical re-bind must not rewrite one byte of the board.
+  ledger.bindJobToAsyncTodo(ORIGIN, todoId, job.jobId);
+  const untouched = ledger.getAsyncTodoBoard(ORIGIN)!;
+  assert.equal(untouched.boardRevision, bound.boardRevision, 'an unchanged re-bind never bumps the revision');
+  assert.equal(untouched.updatedAt, bound.updatedAt);
+  assert.deepEqual(untouched.items[todoId]!.jobs, [linkBefore]);
+  assert.equal(untouched.items[todoId]!.todoRevision, bound.items[todoId]!.todoRevision);
+
+  // The job really moved on (dispatching, then working), so the projected link changes and the
+  // revision moves with it — one bump per real fact change, never a silent byte change.
+  ledger.markDispatching(job.currentAttemptId);
+  ledger.accept(job.currentAttemptId, { taskId: 'task-rebind' });
+  ledger.observe(job.currentAttemptId, { executionStatus: 'working' });
+  ledger.bindJobToAsyncTodo(ORIGIN, todoId, job.jobId);
+  const moved = ledger.getAsyncTodoBoard(ORIGIN)!;
+  assert.equal(moved.boardRevision, bound.boardRevision + 1);
+  assert.equal(moved.items[todoId]!.jobs[0]!.lastExecutionStatus, 'working');
+  assert.equal(moved.items[todoId]!.todoRevision, bound.items[todoId]!.todoRevision + 1);
 });

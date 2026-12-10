@@ -363,6 +363,11 @@ export interface AsyncTodoFilter {
   offset?: number;
 }
 
+/** Does this job (hot or archived) already own the Async Todo id? */
+const jobReferencesAsyncTodo = (job: Pick<LedgerJob, 'asyncTodoId' | 'asyncTodoQueueId' | 'steps'>, todoId: string): boolean =>
+  job.asyncTodoId === todoId || job.asyncTodoQueueId === todoId
+  || (Array.isArray(job.steps) && job.steps.some(step => step?.asyncTodoId === todoId));
+
 const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
 /**
  * Write-once timing anchors (PR-T1). Every provided anchor is applied with `??=` so the FIRST
@@ -1170,24 +1175,39 @@ export class JobLedger {
   }
 
   /** Append one board event under the reserved pseudo-job id, keeping the ledger's monotonic sequence. */
-  private appendAsyncTodoEvent(state: LedgerState, board: AsyncTodoBoard, type: string, data: Record<string, unknown>): void {
+  private appendAsyncTodoEvent(state: LedgerState, board: AsyncTodoBoard, type: string, data: Record<string, unknown>,
+    observedAt: string = board.updatedAt): void {
     state.events.push({
       eventId: randomUUID(), sourceId: state.sourceId, sequence: state.nextSequence++,
-      jobId: asyncTodoBoardJobId(board.originSessionId), jobVersion: board.boardRevision, type, observedAt: board.updatedAt,
+      jobId: asyncTodoBoardJobId(board.originSessionId), jobVersion: board.boardRevision, type, observedAt,
       data: clone({ originSessionId: board.originSessionId, boardRevision: board.boardRevision, ...data }),
     });
   }
 
-  /** A retried `clientRequestId` must return the recorded result instead of advancing the board again. */
-  private findAsyncTodoReplay(state: LedgerState, originSessionId: string, clientRequestId: string): { boardRevision: number; todoIds: string[] } | undefined {
+  /**
+   * The stable digest of one normalized upsert request. It is the idempotency identity: replaying a
+   * `clientRequestId` with a different batch (another goal, another dependency, a delete instead of an
+   * edit) is a caller bug, not a retry, and must be rejected rather than silently swallowed.
+   */
+  private asyncTodoRequestDigest(originSessionId: string, items: readonly TodoUpdateItemInput[]): string {
+    return createHash('sha256').update(canonical({ originSessionId, items })).digest('hex');
+  }
+
+  /**
+   * A retried `clientRequestId` returns the result recorded when it first succeeded. The record keeps
+   * the request digest and a deep snapshot of the items, so a replay can neither smuggle in a different
+   * intent nor be stitched together from whatever the board happens to hold now.
+   */
+  private findAsyncTodoReplay(state: LedgerState, originSessionId: string, clientRequestId: string): { boardRevision: number; requestDigest?: string; items?: TodoItem[] } | undefined {
     const jobId = asyncTodoBoardJobId(originSessionId);
     const events = state.events.filter(event => event.jobId === jobId && event.type === 'async_todo.upserted');
     for (let index = events.length - 1; index >= 0; index -= 1) {
-      const data = events[index]?.data as { clientRequestId?: unknown; boardRevision?: unknown; todoIds?: unknown } | undefined;
+      const data = events[index]?.data as { clientRequestId?: unknown; requestDigest?: unknown; boardRevision?: unknown; itemsSnapshot?: unknown } | undefined;
       if (data?.clientRequestId !== clientRequestId) continue;
       return {
         boardRevision: Number(data.boardRevision ?? 0),
-        todoIds: Array.isArray(data.todoIds) ? data.todoIds.filter((value): value is string => typeof value === 'string') : [],
+        ...(typeof data.requestDigest === 'string' ? { requestDigest: data.requestDigest } : {}),
+        ...(Array.isArray(data.itemsSnapshot) ? { items: clone(data.itemsSnapshot as TodoItem[]) } : {}),
       };
     }
     return undefined;
@@ -1229,12 +1249,17 @@ export class JobLedger {
     board.tombstones = Object.fromEntries(entries.slice(entries.length - MAX_TOMBSTONES));
   }
 
-  /** A todo id may never be re-purposed once a job or step referenced it (history stays attached). */
-  private asyncTodoIdReferencedByJob(state: LedgerState, todoId: string): boolean {
-    for (const job of this.peekAllJobs(state)) {
-      if (job.asyncTodoId === todoId || job.asyncTodoQueueId === todoId) return true;
-      if (job.steps?.some(step => step.asyncTodoId === todoId)) return true;
-    }
+  /**
+   * A todo id may never be re-purposed once a job or step referenced it — hot or archived. The hot scan
+   * covers live history, the backend's point query covers SQLite cold rows, and the JSON cold archive
+   * source covers archived records; the tombstone FIFO is deliberately bounded and therefore cannot be
+   * the only memory of a used id.
+   */
+  private asyncTodoReferencedByHistory(state: LedgerState, originSessionId: string, todoId: string): boolean {
+    for (const job of this.peekAllJobs(state)) if (jobReferencesAsyncTodo(job, todoId)) return true;
+    if (this.backend?.hasJobReferencingAsyncTodo?.(originSessionId, todoId)) return true;
+    const archived = this.archivedRecords();
+    if (archived) for (const job of Object.values(archived.jobs ?? {})) if (jobReferencesAsyncTodo(job, todoId)) return true;
     return false;
   }
 
@@ -1258,8 +1283,17 @@ export class JobLedger {
     return { criteria: [derived], allowHumanOverride: false };
   }
 
-  /** Apply one create or update; returns the todo id it touched. */
-  private writeAsyncTodo(state: LedgerState, board: AsyncTodoBoard, input: TodoItemInput, timestamp: string): string {
+  /**
+   * Apply one create or update. Returns the id it touched plus whether the board content actually
+   * changed, so a no-op edit never bumps a revision (a board byte change and `boardRevision` stay in
+   * lockstep).
+   *
+   * An update is a **patch**: an omitted optional field (`caseId`/`waveId`/`replacesTodoId`/`order`/
+   * `wakePolicy`, all non-contract metadata plus the contract fields that are explicit) keeps its
+   * recorded value instead of being silently erased. Contract fields themselves are replaced from the
+   * input and guarded by the frozen-contract rule below.
+   */
+  private writeAsyncTodo(state: LedgerState, board: AsyncTodoBoard, input: TodoItemInput, timestamp: string): { todoId: string; changed: boolean } {
     const existing = input.todoId !== undefined && Object.hasOwn(board.items, input.todoId) ? board.items[input.todoId] : undefined;
     if (input.todoId !== undefined && !existing) {
       // The system namespace is reserved for gateway-issued ids; an existing `todo-<seq>` stays editable
@@ -1270,25 +1304,35 @@ export class JobLedger {
       if (board.tombstones && Object.hasOwn(board.tombstones, input.todoId)) {
         throw new AsyncTodoError('conflict', `todoId ${input.todoId} was deleted and can never be reused`);
       }
-      if (this.asyncTodoIdReferencedByJob(state, input.todoId)) {
+      // Hot AND cold history both count: an archived job keeps its todo id forever, even after the
+      // tombstone that remembered the delete was FIFO-evicted from the board.
+      if (this.asyncTodoReferencedByHistory(state, board.originSessionId, input.todoId)) {
         throw new AsyncTodoError('conflict', `todoId ${input.todoId} is already referenced by a historical job or step`);
       }
     }
     const todoId = existing ? existing.todoId : (input.todoId ?? this.issueAsyncTodoId(board));
     const gates = normalizeTodoGates(input.gates, input.advancePolicy);
     const acceptance = this.asyncTodoAcceptanceOf(input);
-    const wakePolicy = todoWakePolicySchema.parse(input.wakePolicy ?? {});
     const digest = computeTodoContractDigest(this.asyncTodoContractOf(input, todoId, board.originSessionId, gates, acceptance));
     if (existing) {
       const contractChanged = digest !== existing.contractDigest;
-      if (contractChanged && (existing.terminalReason !== undefined || existing.terminalAt !== undefined)) {
-        throw new AsyncTodoError('conflict', `Todo ${todoId} is terminal; its contract is immutable — create a new todo with replacesTodoId`);
+      if (contractChanged) {
+        // The contract freezes on dispatch and STAYS frozen: a terminal job still owns its goal, since the
+        // recorded result/acceptance refers to exactly that contract (A5). Only a new todo can move on.
+        const dispatched = existing.jobs.length > 0
+          || this.asyncTodoReferencedByHistory(state, board.originSessionId, todoId);
+        if (dispatched) {
+          const jobId = existing.jobs[0]?.jobId;
+          throw new AsyncTodoError('conflict', `Todo ${todoId} was already dispatched${jobId ? ` to job ${jobId}` : ''}; its goal/gates/acceptance are frozen — create a new todo with replacesTodoId`);
+        }
+        if (existing.terminalReason !== undefined || existing.terminalAt !== undefined) {
+          throw new AsyncTodoError('conflict', `Todo ${todoId} is terminal; its contract is immutable — create a new todo with replacesTodoId`);
+        }
       }
-      if (contractChanged && this.asyncTodoHasUnfinishedJob(state, existing)) {
-        throw new AsyncTodoError('conflict', `Todo ${todoId} is dispatched to an unfinished job; its goal/gates/acceptance are frozen — create a new todo with replacesTodoId`);
-      }
+      const wakePatch = Object.fromEntries(Object.entries(input.wakePolicy ?? {}).filter(([, value]) => value !== undefined));
       const updated: TodoItem = {
-        todoId, originSessionId: board.originSessionId, title: input.title, goal: input.goal,
+        ...existing,
+        title: input.title, goal: input.goal,
         ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
         dependsOn: [...input.dependsOn],
         ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
@@ -1296,15 +1340,14 @@ export class JobLedger {
         advancePolicy: input.advancePolicy, submitMode: input.submitMode, gates, acceptance,
         ...(input.atomicTaskId !== undefined ? { atomicTaskId: input.atomicTaskId } : {}),
         contractRevision: existing.contractRevision + (contractChanged ? 1 : 0), contractDigest: digest,
-        lifecycle: existing.lifecycle,
-        ...(existing.terminalReason !== undefined ? { terminalReason: existing.terminalReason } : {}),
-        jobs: existing.jobs, reviews: existing.reviews,
-        order: input.order ?? existing.order, wakePolicy,
-        todoRevision: existing.todoRevision + 1, createdAt: existing.createdAt, updatedAt: timestamp,
-        ...(existing.terminalAt !== undefined ? { terminalAt: existing.terminalAt } : {}),
+        order: input.order ?? existing.order,
+        wakePolicy: input.wakePolicy === undefined
+          ? existing.wakePolicy
+          : todoWakePolicySchema.parse({ ...existing.wakePolicy, ...wakePatch }),
       };
-      board.items[todoId] = updated;
-      return todoId;
+      if (sameJson(updated, existing)) return { todoId, changed: false };
+      board.items[todoId] = { ...updated, todoRevision: existing.todoRevision + 1, updatedAt: timestamp };
+      return { todoId, changed: true };
     }
     const created: TodoItem = {
       todoId, originSessionId: board.originSessionId, title: input.title, goal: input.goal,
@@ -1316,11 +1359,11 @@ export class JobLedger {
       ...(input.atomicTaskId !== undefined ? { atomicTaskId: input.atomicTaskId } : {}),
       contractRevision: 1, contractDigest: digest, lifecycle: 'active',
       jobs: [], reviews: [],
-      order: input.order ?? (board.orderCounter += 1), wakePolicy,
+      order: input.order ?? (board.orderCounter += 1), wakePolicy: todoWakePolicySchema.parse(input.wakePolicy ?? {}),
       todoRevision: 1, createdAt: timestamp, updatedAt: timestamp,
     };
     board.items[todoId] = created;
-    return todoId;
+    return { todoId, changed: true };
   }
 
   /** Soft-delete one todo; an unfinished bound job refuses it (409), terminal history stays readable. */
@@ -1355,14 +1398,20 @@ export class JobLedger {
       return result.data;
     });
     const timestamp = options.now ?? now();
+    const requestDigest = this.asyncTodoRequestDigest(originSessionId, parsed);
     return this.mutate(state => {
       const board = this.asyncTodoBoard(state, originSessionId, timestamp);
       if (options.clientRequestId !== undefined) {
         const replayed = this.findAsyncTodoReplay(state, originSessionId, options.clientRequestId);
         if (replayed) {
+          // A retry must be the SAME request: a different batch under a used idempotency key is a
+          // conflict (409), never a silent replay of the old answer.
+          if (replayed.requestDigest !== requestDigest) {
+            throw new AsyncTodoError('conflict', `clientRequestId ${options.clientRequestId} was already used for a different async todo batch`);
+          }
           return {
             boardRevision: replayed.boardRevision,
-            items: replayed.todoIds.filter(todoId => Object.hasOwn(board.items, todoId)).map(todoId => clone(board.items[todoId]!)),
+            items: clone(replayed.items ?? []),
             replayed: true,
           };
         }
@@ -1372,25 +1421,32 @@ export class JobLedger {
       }
       this.assertAsyncTodoCapacity(board, parsed);
       const touched: string[] = [];
+      let changed = false;
       for (const input of parsed) {
-        touched.push('delete' in input
-          ? this.deleteAsyncTodo(state, board, input.todoId, timestamp)
-          : this.writeAsyncTodo(state, board, input, timestamp));
+        if ('delete' in input) {
+          touched.push(this.deleteAsyncTodo(state, board, input.todoId, timestamp));
+          changed = true;
+          continue;
+        }
+        const written = this.writeAsyncTodo(state, board, input, timestamp);
+        touched.push(written.todoId);
+        changed = written.changed || changed;
       }
       assertTodoDependencyGraph(board.items);
-      this.recomputeAsyncTodoLifecycles(state, board);
-      board.boardRevision += 1;
-      board.updatedAt = timestamp;
+      if (changed) {
+        this.recomputeAsyncTodoLifecycles(state, board);
+        board.boardRevision += 1;
+        board.updatedAt = timestamp;
+      }
       const todoIds = [...new Set(touched)];
+      const resultItems = todoIds.filter(todoId => Object.hasOwn(board.items, todoId)).map(todoId => clone(board.items[todoId]!));
+      // The request record is written for every accepted batch (including a no-op edit), because it is
+      // the only durable idempotency evidence: digest + the exact result the first call returned.
       this.appendAsyncTodoEvent(state, board, 'async_todo.upserted', {
-        kind: 'async_todo.upserted', todoIds,
+        kind: 'async_todo.upserted', todoIds, requestDigest, itemsSnapshot: resultItems,
         ...(options.clientRequestId !== undefined ? { clientRequestId: options.clientRequestId } : {}),
-      });
-      return {
-        boardRevision: board.boardRevision,
-        items: todoIds.filter(todoId => Object.hasOwn(board.items, todoId)).map(todoId => clone(board.items[todoId]!)),
-        replayed: false,
-      };
+      }, timestamp);
+      return { boardRevision: board.boardRevision, items: resultItems, replayed: false };
     });
   }
 
@@ -1426,9 +1482,27 @@ export class JobLedger {
       const otherActive = todo.jobs.find(link => link.active && link.jobId !== jobId && !this.asyncTodoJobFinished(state, link.jobId));
       if (otherActive) throw new AsyncTodoError('conflict', `Todo ${todoId} is already bound to unfinished job ${otherActive.jobId}`);
       if (currentLink?.active === true && job.asyncTodoId === todoId) {
-        // Re-binding the same pair is idempotent: refresh the projected facts, never duplicate the link.
-        if (job.currentAttemptId) currentLink.lastAttemptId = job.currentAttemptId;
-        currentLink.lastExecutionStatus = job.executionStatus;
+        // Re-binding the same pair is idempotent. The projected facts may have moved on (a new attempt or
+        // a new execution status), but the board may only change when they really did — a board byte
+        // change always carries a `boardRevision` bump, and an unchanged board is not rewritten at all.
+        const nextAttemptId = job.currentAttemptId || currentLink.lastAttemptId;
+        const nextStatus = job.executionStatus;
+        const nextStepId = options.stepId !== undefined ? options.stepId : currentLink.stepId;
+        const linkChanged = nextAttemptId !== currentLink.lastAttemptId
+          || nextStatus !== currentLink.lastExecutionStatus
+          || nextStepId !== currentLink.stepId;
+        if (!linkChanged) return clone(todo);
+        if (nextAttemptId !== undefined) currentLink.lastAttemptId = nextAttemptId;
+        currentLink.lastExecutionStatus = nextStatus;
+        if (nextStepId !== undefined) currentLink.stepId = nextStepId;
+        todo.todoRevision += 1;
+        todo.updatedAt = timestamp;
+        this.recomputeAsyncTodoLifecycles(state, board);
+        board.boardRevision += 1;
+        board.updatedAt = timestamp;
+        this.appendAsyncTodoEvent(state, board, 'async_todo.job_rebound', {
+          kind: 'async_todo.job_rebound', todoId, jobId, ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
+        }, timestamp);
         return clone(todo);
       }
       const link: TodoJobLink = {
@@ -1445,7 +1519,7 @@ export class JobLedger {
       board.updatedAt = timestamp;
       this.appendAsyncTodoEvent(state, board, 'async_todo.job_bound', {
         kind: 'async_todo.job_bound', todoId, jobId, ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
-      });
+      }, timestamp);
       return clone(todo);
     });
   }

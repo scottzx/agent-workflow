@@ -236,6 +236,23 @@ export class SqliteLedgerBackend implements LedgerBackend {
     });
   }
 
+  /**
+   * Cold-aware identity lookup: scan every `ledger_jobs` row of this origin, hot or cold, for a
+   * reference to `todoId`. `asyncTodoId` lives inside the job's residual JSON (there is no dedicated
+   * column and no schema change), so the row is decoded with the same codec used everywhere else.
+   */
+  hasJobReferencingAsyncTodo(originSessionId: string, todoId: string): boolean {
+    return runStorage(() => {
+      const spec = gatewayTable('ledger_jobs');
+      for (const row of this.db.all('SELECT * FROM ledger_jobs WHERE origin_session_id = ?', originSessionId)) {
+        const job = rowToRecord(spec, row) as unknown as LedgerJob;
+        if (job.asyncTodoId === todoId || job.asyncTodoQueueId === todoId) return true;
+        if (Array.isArray(job.steps) && job.steps.some(step => step?.asyncTodoId === todoId)) return true;
+      }
+      return false;
+    });
+  }
+
   findEventsByJob(jobId: string): LedgerEvent[] {
     return runStorage(() => {
     const spec = gatewayTable('ledger_events');

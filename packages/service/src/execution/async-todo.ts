@@ -88,19 +88,47 @@ export const todoAdvancePolicySchema = z.enum([
 ]);
 export type TodoAdvancePolicy = z.infer<typeof todoAdvancePolicySchema>;
 
-export const todoWakePolicySchema = z.object({
+/**
+ * One field of the wake policy, before defaults. Kept separate so the *input* patch schema below can
+ * stay genuinely partial: in Zod 4 `.partial()` on a defaulted field still fills the default, which
+ * would make an "omitted key" indistinguishable from "reset to the default" and silently erase a
+ * recorded policy on every edit.
+ */
+const wakePolicyFields = {
   /** Wake scope; affects notification aggregation only, never Job/Step state. */
-  scope: z.enum(['on_each', 'on_wave_all', 'on_failure_only']).default('on_each'),
+  scope: z.enum(['on_each', 'on_wave_all', 'on_failure_only']),
   /** Attach a Snapshot to the terminal notification; the terminal notification itself always ships. */
-  notifyOnTerminal: z.boolean().default(true),
+  notifyOnTerminal: z.boolean(),
   /** Extra silent nudge for `coordinator` mode; affects the Watchdog only, never a gate. */
-  nudgeWhenIdle: z.boolean().default(true),
+  nudgeWhenIdle: z.boolean(),
   /** Single quiet grace period; never shorter than one normal host turn. */
-  quietGraceMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000).default(120_000),
+  quietGraceMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000),
   /** Maximum nudges inside one quiet epoch. */
-  maxNudges: z.number().int().min(0).max(10).default(3),
+  maxNudges: z.number().int().min(0).max(10),
+};
+
+/** The resolved (stored) wake policy: every field has a value. */
+export const todoWakePolicySchema = z.object({
+  scope: wakePolicyFields.scope.default('on_each'),
+  notifyOnTerminal: wakePolicyFields.notifyOnTerminal.default(true),
+  nudgeWhenIdle: wakePolicyFields.nudgeWhenIdle.default(true),
+  quietGraceMs: wakePolicyFields.quietGraceMs.default(120_000),
+  maxNudges: wakePolicyFields.maxNudges.default(3),
 }).strict();
 export type TodoWakePolicy = z.infer<typeof todoWakePolicySchema>;
+
+/**
+ * The *input* shape: only the keys the caller actually sent. An edit merges this over the recorded
+ * policy, so omitting a key preserves it instead of resetting it.
+ */
+export const todoWakePolicyPatchSchema = z.object({
+  scope: wakePolicyFields.scope.optional(),
+  notifyOnTerminal: wakePolicyFields.notifyOnTerminal.optional(),
+  nudgeWhenIdle: wakePolicyFields.nudgeWhenIdle.optional(),
+  quietGraceMs: wakePolicyFields.quietGraceMs.optional(),
+  maxNudges: wakePolicyFields.maxNudges.optional(),
+}).strict();
+export type TodoWakePolicyPatch = z.infer<typeof todoWakePolicyPatchSchema>;
 
 export const todoAcceptanceSpecSchema = z.object({
   /** Human/coach readable definition of done; never decorative — a value or a goal-derived one. */
@@ -122,7 +150,7 @@ export const todoItemInputSchema = z.object({
   gates: todoGatesSchema.default({}),
   acceptance: todoAcceptanceSpecSchema.optional(),
   atomicTaskId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,127}$/).optional(),
-  wakePolicy: todoWakePolicySchema.partial().optional(),
+  wakePolicy: todoWakePolicyPatchSchema.optional(),
   waveId: id.optional(),
   replacesTodoId: id.optional(),
   order: z.number().int().min(0).max(1_000_000).optional(),
@@ -432,26 +460,30 @@ function dependencyAccepted(board: AsyncTodoBoard, todo: TodoItem): boolean {
  * The four-state projection (§3.3). Pure by construction: it reads the todo, the board and a Job fact
  * lookup, and returns a lifecycle value. Precedence, in the documented order:
  *
- *   1. an explicit terminal fact (`terminalReason` / `terminalAt`) wins;
- *   2. `blocked_human` for a pending process request or a human-blocked Step;
- *   3. `terminal` once the contract's latest verdict is `accepted` and no bound Job is unfinished;
+ *   1. `blocked_human` for a pending process request or a human-blocked Step;
+ *   2. `active` while ANY bound Job is unfinished — §3.3 rule 2 is absolute: a todo with a live bound
+ *      Job can never be reported `terminal`, even if a stale `terminalReason`/`terminalAt` or an old
+ *      accepted review is still on the record (those facts describe the past, not the running contract);
+ *   3. `terminal` for an explicit terminal fact, or once the contract's latest verdict is `accepted`
+ *      with no bound Job unfinished;
  *   4. `blocked_human` for a `person` contract whose finished Job waits on the person's decision;
  *   5. `parked_waiting` while a dependency is not accepted yet;
- *   6. `active` — dispatched and running, awaiting acceptance, or dispatchable (deps satisfied).
+ *   6. `active` — awaiting acceptance, or dispatchable (deps satisfied).
  *
  * It must never be fed back into dispatch or gating: it is a display projection over facts.
  */
 export function projectTodoLifecycle(todo: TodoItem, board: AsyncTodoBoard, jobLookup: TodoJobLookup): TodoLifecycle {
-  if (todo.terminalReason !== undefined || todo.terminalAt !== undefined) return 'terminal';
   const factsList = todo.jobs
     .filter(link => link.active)
     .map(link => jobLookup(link.jobId))
     .filter((facts): facts is TodoJobFacts => facts !== undefined);
   if (factsList.some(facts => facts.executionStatus === 'input_required' || facts.executionStatus === 'auth_required')) return 'blocked_human';
   if (factsList.some(hasHumanBlockingStep)) return 'blocked_human';
-  const unfinished = factsList.some(facts => !jobIsFinished(facts));
-  if (latestReviewStatus(todo) === 'accepted' && !unfinished) return 'terminal';
-  if (todo.advancePolicy === 'person' && factsList.length > 0 && !unfinished) return 'blocked_human';
+  // A live bound Job outranks every terminal-looking fact: the contract demonstrably is not over yet.
+  if (factsList.some(facts => !jobIsFinished(facts))) return 'active';
+  if (todo.terminalReason !== undefined || todo.terminalAt !== undefined) return 'terminal';
+  if (latestReviewStatus(todo) === 'accepted') return 'terminal';
+  if (todo.advancePolicy === 'person' && factsList.length > 0) return 'blocked_human';
   if (!dependencyAccepted(board, todo)) return 'parked_waiting';
   return 'active';
 }

@@ -86,6 +86,17 @@ export interface LedgerBackend {
   findAttempt(attemptId: string): LedgerAttempt | undefined;
   findAttemptsByJob(jobId: string): LedgerAttempt[];
   findEventsByJob(jobId: string): LedgerEvent[];
+  /**
+   * Point query across BOTH hot and cold `ledger_jobs` rows: does any historical job of this origin
+   * still reference `todoId` (as `asyncTodoId`, `asyncTodoQueueId` or a step's `asyncTodoId`)?
+   *
+   * The Async Todo id namespace must never be re-purposed: once a todo id reached a job, its history
+   * belongs to it for good. The in-memory scan alone cannot answer this after the job was archived, and
+   * the tombstone FIFO intentionally forgets old deletes — so this cold-aware lookup is what keeps a
+   * custom id from being revived with a different goal. Optional so an alternative backend can omit it
+   * (the ledger then falls back to its JSON cold archive source).
+   */
+  hasJobReferencingAsyncTodo?(originSessionId: string, todoId: string): boolean;
   findAttemptByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined;
   /**
    * Atomically move one cold job's jobs/attempts/events back to the hot partition (assigning fresh
