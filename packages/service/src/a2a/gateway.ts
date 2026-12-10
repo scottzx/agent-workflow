@@ -2577,8 +2577,10 @@ export class RemoteAgentGateway {
       const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
       hasPendingProcessRequest = Boolean(attempt && this.activePendingProcessRequests(jobId, attempt.attemptId, attempt.executionStatus, Date.now(), false).length > 0);
       reviewStatus = view.businessAcceptance?.reviewStatus;
-      // The cold/archived path applies the SAME queue convergence guard as the hot fast path.
-      if (view.asyncTodoQueueId) {
+      // The cold/archived path applies the SAME queue convergence guard as the hot fast path — and only
+      // for a COMPLETED queue. A cold `failed` / `canceled` / `rejected` queue job must still fall
+      // through to the `blocked` convergence below instead of being parked in `running` forever (M1).
+      if (executionStatus === 'completed' && view.asyncTodoQueueId) {
         const binding = view.queueDelivery;
         if (!binding || binding.businessAcceptanceRecorded !== true) return;
         if (reviewStatus !== 'accepted' || view.businessAcceptance?.attemptId !== binding.attemptId
@@ -6129,16 +6131,19 @@ export class RemoteAgentGateway {
     }
     if (method === 'execution_review') {
       const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
-      // §5.4 item 4 acceptance boundary, scoped to Async Todo jobs (a traditional job keeps its exact
-      // historical contract): a caller can never claim to be a person over RPC, and a vertical queue is
-      // reviewed per item through `async_todo_review`, never through the shared single-result acceptance.
-      if (this.isAsyncTodoJobId(originSessionId, jobId)) {
-        if (review.decidedBy.kind === 'person') {
-          throw new TicketError('execution_review cannot claim decidedBy.kind="person" over RPC for an Async Todo job; only the workbench page or its trusted relay records a person decision', 'forbidden');
-        }
+      // §5.4 item 4 acceptance boundary: NO caller may claim to be a person over RPC — for every job,
+      // Async Todo or not (exactly like `step_decide`). The workbench page / trusted relay records person.
+      if (review.decidedBy.kind === 'person') {
+        throw new TicketError('execution_review cannot claim decidedBy.kind="person" over RPC; only the workbench page or its trusted relay records a person decision', 'forbidden');
       }
-      if (this.isAsyncTodoJobId(originSessionId, jobId)) {
-        throw new TicketError('execution_review is refused for an Async Todo job; review each queue item through async_todo_review (workbench /acceptance writes the whole-contract acceptance)', 'conflict');
+      if (review.decidedBy.via !== undefined) {
+        throw new TicketError('execution_review cannot claim decidedBy.via over RPC; only the workbench page or its trusted relay records via="page"|"relay"', 'forbidden');
+      }
+      // A VERTICAL QUEUE job (asyncTodoQueueId) is reviewed per item through `async_todo_review`; the
+      // shared single-result acceptance would bypass `TodoItem.reviews`. A HORIZONTAL single-Todo job
+      // (only `asyncTodoId`) keeps the ordinary coach acceptance path (M3).
+      if (this.isAsyncTodoQueueJobId(originSessionId, jobId)) {
+        throw new TicketError('execution_review is refused for a vertical Async Todo queue job; review each queue item through async_todo_review (workbench /acceptance writes the whole-contract acceptance)', 'conflict');
       }
       const recorded = this.ledger.acceptance(originSessionId, jobId, review);
       if (review.reviewStatus === 'accepted') continueByConvention(this.ledger, originSessionId, jobId);
@@ -7069,6 +7074,10 @@ export class RemoteAgentGateway {
   /** Is this ledger job an Async Todo job? Read-only lookup; an unknown job answers `false`. */
   private isAsyncTodoJobId(originSessionId: string, jobId: string): boolean {
     try { return isAsyncTodoJob(this.ledger.get(originSessionId, jobId)); } catch { return false; }
+  }
+  /** Is this ledger job a VERTICAL queue job (`asyncTodoQueueId`)? An unknown job answers `false`. */
+  private isAsyncTodoQueueJobId(originSessionId: string, jobId: string): boolean {
+    try { return Boolean(this.ledger.get(originSessionId, jobId).asyncTodoQueueId); } catch { return false; }
   }
   /** Convert a validated RPC actor into a step decider (kind stays coach/application on /invoke). */
   private stepDecider(actor: z.output<typeof actorSchema>): StepDecider {

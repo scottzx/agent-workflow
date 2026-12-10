@@ -13,7 +13,7 @@ import {
   type CompanionSessionRef, type CompanionSessionRole, type JobCompanionSessions,
   type StepAction, type StepDefinition, type StepGatesConfig, type StepRecord, type StepTransitionResult,
 } from './step-orchestration.js';
-import type { StepWorkflow } from '../rsi/engine.js';
+import { stepWorkflowSchema, type StepWorkflow } from '../rsi/engine.js';
 import {
   applyQueueContractChange, buildLockedTailRecords, type CompiledAsyncTodoQueue,
 } from './async-todo-compiler.js';
@@ -415,7 +415,7 @@ export interface AsyncTodoQueueTailInput {
   expectedBoardRevision: number;
   append?: CompiledAsyncTodoQueue;
   remove?: readonly string[];
-  update?: readonly { todoId: string; goal?: string; gates?: StepGatesConfig }[];
+  update?: readonly { todoId: string; goal?: string; gates?: Partial<StepGatesConfig> }[];
   now?: string;
 }
 
@@ -1998,16 +1998,19 @@ export class JobLedger {
         const step = job.steps[index]!;
         const workflowIndex = workflowSteps.findIndex(item => item.id === step.stepId);
         if (workflowIndex < 0) throw new AsyncTodoError('conflict', `Step '${step.stepId}' is missing from the frozen workflow`);
+        const todo = Object.hasOwn(board.items, patch.todoId) ? board.items[patch.todoId] : undefined;
+        const advancePolicy = todo?.advancePolicy ?? 'coordinator';
+        // S2: normalize ONCE here, so the Todo board, the StepRecord and the frozen workflow step all
+        // carry the same explicit boolean `humanGate` (never `undefined`).
+        const gates = patch.gates !== undefined ? normalizeTodoGates(patch.gates, advancePolicy) : undefined;
         const next = applyQueueContractChange(workflowSteps[workflowIndex]!, step, {
           ...(patch.goal !== undefined ? { goal: patch.goal } : {}),
-          ...(patch.gates !== undefined ? { gates: patch.gates } : {}),
-        }, timestamp);
+          ...(gates !== undefined ? { gates } : {}),
+        }, advancePolicy, timestamp);
         workflowSteps[workflowIndex] = next.workflowStep;
         job.steps[index] = next.step;
-        const todo = Object.hasOwn(board.items, patch.todoId) ? board.items[patch.todoId] : undefined;
         if (todo) {
-          const gates = patch.gates ?? todo.gates;
-          todo.gates = { ...gates, humanGate: gates.humanGate };
+          todo.gates = next.step.gates;
           if (patch.goal !== undefined) todo.goal = patch.goal;
           todo.contractRevision += 1;
           todo.contractDigest = computeTodoContractDigest({
@@ -2051,9 +2054,26 @@ export class JobLedger {
           todo.updatedAt = timestamp;
         }
       }
-      job.steps = job.steps.filter(step => !removedStepIds.has(step.stepId));
-      const keptWorkflowSteps = workflowSteps.filter(step => !removedStepIds.has(step.id));
-      job.stepWorkflow = { ...job.stepWorkflow, steps: keptWorkflowSteps };
+      const keptSteps = job.steps.filter(step => !removedStepIds.has(step.stepId));
+      let keptWorkflowSteps = workflowSteps.filter(step => !removedStepIds.has(step.id));
+      if (removedStepIds.size > 0) {
+        // S1: removing an item from the middle of the locked tail leaves a hole in the linear chain.
+        // Re-link every later item to its NEW immediate predecessor on BOTH lists so the queue stays a
+        // valid phase-1 chain (and `job.stepWorkflow` still parses against `stepWorkflowSchema`).
+        job.steps = keptSteps.map((step, index) => ({
+          ...step, dependsOn: index === 0 ? [] : [keptSteps[index - 1]!.stepId], updatedAt: timestamp,
+        }));
+        keptWorkflowSteps = keptWorkflowSteps.map((step, index) => {
+          const { dependsOn: _stale, ...rest } = step;
+          return index === 0 ? rest : { ...rest, dependsOn: [keptWorkflowSteps[index - 1]!.id] };
+        });
+      } else {
+        job.steps = keptSteps;
+      }
+      const nextWorkflow: StepWorkflow = { ...job.stepWorkflow, steps: keptWorkflowSteps };
+      // Fail closed if the re-linked declaration is not a valid linear workflow.
+      stepWorkflowSchema.parse(nextWorkflow);
+      job.stepWorkflow = nextWorkflow;
       // `currentStepId` is untouched: a tail append can never move the running/checking item.
       job.queueRevision = (job.queueRevision ?? 1) + 1;
       // Events AFTER the revision check, so a conflict writes nothing at all.

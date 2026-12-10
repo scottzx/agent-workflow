@@ -31,6 +31,7 @@ import {
 import { StepOrchestrationError, type FrozenStepArtifact } from '../src/execution/step-orchestration.js';
 import { projectTraceTopology } from '../src/execution/topology-telemetry.js';
 import { buildGatewayServiceManifest, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { stepWorkflowSchema } from '../src/rsi/engine.js';
 
 const ORIGIN = 'root';
 const TOKEN = 'prb-workbench-token-0123456789abcdef0123456789abcdef';
@@ -491,11 +492,21 @@ test('A20/A21/A22: a locked tail append double-writes both step lists under a du
   const boardNow = ledger.getAsyncTodoBoard(ORIGIN)!;
   ledger.appendAsyncTodoQueueTail(ORIGIN, jobId, {
     expectedJobVersion: editable.jobVersion, expectedBoardRevision: boardNow.boardRevision,
-    update: [{ todoId: 'd', goal: '新的尾部目标' }], remove: ['c'],
+    // S2: a gates patch that OMITS humanGate must still persist an explicit boolean.
+    update: [{ todoId: 'd', goal: '新的尾部目标', gates: {} }], remove: ['c'],
   });
   const tailAfter = ledger.get(ORIGIN, jobId);
   assert.deepEqual(tailAfter.steps!.map(step => step.stepId), [stepA, stepB, todoStepId('d')]);
   assert.equal(tailAfter.steps![2]!.goal, '新的尾部目标');
+  // S1: removing the middle locked item re-links the surviving tail to its NEW predecessor on BOTH lists.
+  assert.deepEqual(tailAfter.steps![2]!.dependsOn, [stepB], 'the surviving tail step is re-linked on job.steps');
+  assert.deepEqual(tailAfter.stepWorkflow!.steps[2]!.dependsOn, [stepB], 'and on job.stepWorkflow.steps');
+  assert.doesNotThrow(() => stepWorkflowSchema.parse(tailAfter.stepWorkflow!), 'the re-linked workflow is still a valid linear chain');
+  // S2: explicit boolean humanGate everywhere, never `undefined`.
+  assert.equal(typeof tailAfter.steps![2]!.gates.humanGate, 'boolean');
+  assert.equal(tailAfter.steps![2]!.gates.humanGate, false);
+  assert.equal(tailAfter.stepWorkflow!.steps[2]!.gates?.humanGate, false);
+  assert.equal(ledger.getAsyncTodo(ORIGIN, 'd')!.gates.humanGate, false);
   assert.equal(ledger.getAsyncTodo(ORIGIN, 'c'), undefined, 'the removed tail todo is gone');
   assert.ok(ledger.getAsyncTodoBoard(ORIGIN)!.tombstones?.c, 'a removed tail todo leaves a tombstone');
 
@@ -527,6 +538,108 @@ test('A20/A21/A22: a locked tail append double-writes both step lists under a du
     append: compileAsyncTodosToStepWorkflow(normalizeQueueTodoInputs([todoInput('z')]), { previousStepId: terminal.steps!.at(-1)!.stepId }),
   }), /is terminal/);
   assert.equal(compiled.workflow.steps.length, 3);
+});
+
+// -------------------------------------------------------------------------------------------------
+// M1 — the COLD (archived) Case convergence path
+// -------------------------------------------------------------------------------------------------
+test('M1: a cold failed/canceled queue job converges to Case blocked; a cold completed one stays running', async t => {
+  const f = await gatewayFixture(t);
+  const gateway = f.gateway;
+  const ledger = gateway.ledger;
+  const caseId = (await gateway.invoke('case_open', { originSessionId: ORIGIN, goal: '冷档队列收敛' }) as { caseId: string }).caseId;
+  const statuses = ['failed', 'canceled', 'rejected', 'completed'] as const;
+  const jobIds = statuses.map(status => `cold-${status}`);
+  const nodes: Record<string, string> = {};
+  for (const jobId of jobIds) {
+    // The append route projects every node's job, so the nodes are created FIRST and bound to their
+    // archived job ids afterwards (a cold job is only resolvable from the archive below).
+    const appended = await gateway.invoke('case_node_append', { originSessionId: ORIGIN, caseId, action: 'continue', brief: `冷档 ${jobId}` }) as { graph?: { nodes: Record<string, { nodeId: string }> } };
+    // The freshly appended node is the LAST entry of the projected node map (creation order).
+    nodes[jobId] = Object.values(appended.graph!.nodes).at(-1)!.nodeId;
+  }
+  ledger.updateCase(ORIGIN, caseId, record => {
+    for (const jobId of jobIds) record.graph!.nodes[nodes[jobId]!]!.jobId = jobId;
+  });
+  const nowIso = new Date().toISOString();
+  const coldJobs: Record<string, LedgerJob> = {};
+  for (const [index, status] of statuses.entries()) {
+    const jobId = jobIds[index]!;
+    const attemptId = `attempt-${jobId}`;
+    coldJobs[jobId] = {
+      sourceId: ledger.sourceId, jobId, originSessionId: ORIGIN, accessScopeRef: ORIGIN, originKind: 'session', originRef: ORIGIN,
+      targetId: 'legacy:host', currentAttemptId: attemptId, executionStatus: status, inFlightAttemptIds: [], unresolvedAttemptIds: [],
+      jobVersion: 1, createdAt: null, updatedAt: nowIso, provenance: 'native', caseId,
+      asyncTodoQueueId: 'queue-cold', queueRevision: 1,
+      // A completed queue has an aggregate delivery that nobody accepted yet; a failed one has none.
+      ...(status === 'completed' ? { queueDelivery: { deliverySeq: 1, transitionKey: 'cold-key', attemptId,
+        resultRevision: `queue-${jobId}-d1`, resultDigest: 'c'.repeat(64), businessAcceptanceRecorded: false } } : {}),
+    };
+  }
+  ledger.updateCase(ORIGIN, caseId, record => {
+    for (const nodeId of Object.values(nodes)) record.graph!.nodes[nodeId]!.status = 'running';
+  });
+  // The whole batch now lives ONLY in the cold archive: the hot state has none of these jobs.
+  ledger.setArchivedLedgerSource(() => ({ jobs: coldJobs, attempts: {}, events: [] }));
+  const reconcile = (jobId: string) => (gateway as unknown as { reconcileCaseNodeForJob: (origin: string, id: string) => void })
+    .reconcileCaseNodeForJob(ORIGIN, jobId);
+  const nodeStatus = (jobId: string) => ledger.findCase(ORIGIN, caseId)!.graph!.nodes[nodes[jobId]!]!.status;
+
+  for (const status of ['failed', 'canceled', 'rejected'] as const) {
+    reconcile(`cold-${status}`);
+    assert.equal(nodeStatus(`cold-${status}`), 'blocked', `a cold ${status} queue job must converge to blocked, never stay running`);
+  }
+  reconcile('cold-completed');
+  assert.equal(nodeStatus('cold-completed'), 'running', 'a cold completed queue with no whole-contract acceptance stays running');
+});
+
+// -------------------------------------------------------------------------------------------------
+// M2 / M3 — `execution_review` at the RPC boundary
+// -------------------------------------------------------------------------------------------------
+test('M2/M3: execution_review refuses a self-reported person everywhere but keeps coach acceptance', async t => {
+  const f = await gatewayFixture(t);
+  const ledger = f.gateway.ledger;
+  const completeAttempt = (jobId: string, attemptId: string) => {
+    ledger.markDispatching(attemptId);
+    ledger.accept(attemptId, { taskId: `task-${jobId}` });
+    ledger.observe(attemptId, { executionStatus: 'completed', resultAvailable: true, resultRevision: 'r1', resultDigest: 'a'.repeat(64) });
+  };
+  const reviewParams = (jobId: string, attemptId: string, decidedBy: Record<string, unknown>) => ({
+    originSessionId: ORIGIN, jobId, attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+    reviewStatus: 'accepted', decidedBy,
+  });
+
+  // (a) A TRADITIONAL non-Todo job: a self-reported person (or a page `via`) is 403; coach works.
+  const traditional = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  completeAttempt(traditional.job.jobId, traditional.attempt.attemptId);
+  const traditionalPerson = await f.invoke('execution_review', reviewParams(traditional.job.jobId, traditional.attempt.attemptId, { kind: 'person' }));
+  assert.equal(traditionalPerson.status, 403, JSON.stringify(traditionalPerson.body));
+  assert.match(String(traditionalPerson.body?.message), /person/);
+  const traditionalVia = await f.invoke('execution_review', reviewParams(traditional.job.jobId, traditional.attempt.attemptId, { kind: 'coach', via: 'page' }));
+  assert.equal(traditionalVia.status, 403, 'a caller may never claim the page/relay channel either');
+  const traditionalCoach = await f.invoke('execution_review', reviewParams(traditional.job.jobId, traditional.attempt.attemptId, { kind: 'coach', agent: 'magpie' }));
+  assert.equal(traditionalCoach.status, 200, JSON.stringify(traditionalCoach.body));
+  assert.equal(traditionalCoach.body.reviewStatus, 'accepted');
+
+  // (b) A HORIZONTAL single-Todo job (only `asyncTodoId`): person 403, coach acceptance allowed.
+  const horizontal = seedHorizontalTodo(ledger, { todoId: 'h-review', title: '横向验收', goal: '完成横向验收' });
+  const horizontalAttemptId = ledger.get(ORIGIN, horizontal.jobId).currentAttemptId;
+  completeAttempt(horizontal.jobId, horizontalAttemptId);
+  const horizontalPerson = await f.invoke('execution_review', reviewParams(horizontal.jobId, horizontalAttemptId, { kind: 'person' }));
+  assert.equal(horizontalPerson.status, 403, JSON.stringify(horizontalPerson.body));
+  const horizontalCoach = await f.invoke('execution_review', reviewParams(horizontal.jobId, horizontalAttemptId, { kind: 'coach' }));
+  assert.equal(horizontalCoach.status, 200, JSON.stringify(horizontalCoach.body));
+  assert.equal(horizontalCoach.body.reviewStatus, 'accepted');
+
+  // (c) A VERTICAL queue job is refused outright (per item reviews only), and person is refused first.
+  const queue = seedQueue(ledger, [todoInput('rq1'), todoInput('rq2')], { queueId: 'queue-review' });
+  await advanceStepJob(ledger, new FakeAdapter(), ORIGIN, queue.jobId);
+  const queueView = ledger.get(ORIGIN, queue.jobId);
+  const queuePerson = await f.invoke('execution_review', reviewParams(queue.jobId, queueView.currentAttemptId, { kind: 'person' }));
+  assert.equal(queuePerson.status, 403);
+  const queueCoach = await f.invoke('execution_review', reviewParams(queue.jobId, queueView.currentAttemptId, { kind: 'coach' }));
+  assert.equal(queueCoach.status, 400, JSON.stringify(queueCoach.body));
+  assert.match(String(queueCoach.body?.error), /async_todo_review/);
 });
 
 // -------------------------------------------------------------------------------------------------

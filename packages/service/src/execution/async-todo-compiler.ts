@@ -26,6 +26,7 @@ import {
 } from './async-todo.js';
 import { loadAtomicTaskSpec, type AtomicTaskFreeze } from './atomic-task.js';
 import type { StepDefinition, StepGatesConfig, StepRecord, StepSubmitMode } from './step-orchestration.js';
+import type { TodoAdvancePolicy } from './async-todo.js';
 import { stepWorkflowSchema, type StepWorkflow, type StepWorkflowStep } from '../rsi/engine.js';
 
 /** A queue is 1..50 items on the private path (§7.3 acceptance: N=1..50 deterministic compilation). */
@@ -354,12 +355,15 @@ export function buildLockedTailRecords(
 export function applyQueueContractChange(
   workflowStep: StepWorkflowStep,
   step: StepRecord,
-  patch: { goal?: string; gates?: StepGatesConfig },
+  patch: { goal?: string; gates?: Partial<StepGatesConfig> },
+  advancePolicy: TodoAdvancePolicy,
   nowIso: string,
 ): { workflowStep: StepWorkflowStep; step: StepRecord } {
-  const gates = patch.gates
-    ? { ...patch.gates, humanGate: patch.gates.humanGate }
-    : step.gates;
+  // S2: a contract patch goes through the SAME normalization as the initial compile, so the persisted
+  // `humanGate` is ALWAYS an explicit boolean — an omitted key must never be written as `undefined`.
+  const gates: StepGatesConfig = patch.gates
+    ? normalizeTodoGates(patch.gates, advancePolicy)
+    : normalizeTodoGates(step.gates, advancePolicy);
   const goal = patch.goal ?? workflowStep.goal;
   return {
     workflowStep: {
