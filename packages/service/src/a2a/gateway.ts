@@ -105,7 +105,7 @@ import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverab
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
 import {
   ASYNC_TODO_EVENT_JOB_PREFIX, AsyncTodoError, asyncTodoBoardJobId, buildTodoSnapshot, clipCodePoints, computeTodoCandidateSignature,
-  isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema, todoJobFactsOf, todoLifecycleSchema, todoSnapshotReadiness,
+  isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema, todoJobFactsOf, todoLifecycleSchema, todoLiveLifecycle, todoSnapshotReadiness,
   todoWaveDedupeKey, todoWaveMembers, todoWaveTerminalStatus, asyncTodoNudgeMessageId, asyncTodoWaveMessageId,
   type AsyncTodoBoard, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
 } from '../execution/async-todo.js';
@@ -7037,7 +7037,18 @@ export class RemoteAgentGateway {
       }
       const job = next.jobs[jobId];
       if (!job) continue;
-      this.emitTaskUpdate(job, next.attempts[job.currentAttemptId], next.acceptances[jobId]?.at(-1));
+      const attempt = next.attempts[job.currentAttemptId];
+      this.emitTaskUpdate(job, attempt, next.acceptances[jobId]?.at(-1));
+      // PR-D Round 2 CR M1-3: a bound Job's own progress IS a Todo-board fact (lifecycle/readiness move
+      // with it), and the board revision does not move for a Job-side write. Publish a compact
+      // `todo_updated` for that origin so the page refreshes; the frame still passes the same
+      // `workbenchAllowedOrigins()` gate, and the Watchdog's own nudge writes never reach this path.
+      if (isAsyncTodoJob(job)) {
+        const boundTodoId = job.asyncTodoId ?? (job.steps ?? []).find(step => typeof step.asyncTodoId === 'string')?.asyncTodoId;
+        this.emitAsyncTodoUpdate(next, job.originSessionId,
+          { ...(boundTodoId !== undefined ? { todoId: boundTodoId } : {}), jobId: job.jobId },
+          `job:${job.jobId}:${job.executionStatus}:${attempt?.result?.resultRevision ?? ''}:${attempt?.result?.resultDigest ?? ''}`);
+      }
     }
   }
 
@@ -7054,14 +7065,17 @@ export class RemoteAgentGateway {
    * The payload is ids, lifecycle/readiness and counts only: no goal body, no prompt, no credential.
    * The Watchdog's own nudge write-back never appends a board event, so it can never reach this method.
    */
-  private emitAsyncTodoUpdate(next: LedgerState, originSessionId: string, hint?: { todoId?: string; jobId?: string }): void {
+  private emitAsyncTodoUpdate(next: LedgerState, originSessionId: string, hint?: { todoId?: string; jobId?: string },
+    dedupeSuffix?: string): void {
     const allowed = this.workbenchAllowedOrigins();
     if (allowed !== undefined && !allowed.has(originSessionId)) return;
     const boards = next.asyncTodos;
     const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
     if (!board || board.originSessionId !== originSessionId) return;
     const boardJobId = asyncTodoBoardJobId(originSessionId);
-    const signature = `${board.boardRevision}`;
+    // A board write is deduped by its revision; a Job-driven hint additionally names the exact Job fact
+    // that moved, so two different Job transitions inside one board revision still both reach the page.
+    const signature = dedupeSuffix === undefined ? `${board.boardRevision}` : `${board.boardRevision}|${dedupeSuffix}`;
     if (this.taskUpdateSignatures.get(boardJobId) === signature) return;
     this.taskUpdateSignatures.set(boardJobId, signature);
     const counts = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
@@ -7596,10 +7610,18 @@ export class RemoteAgentGateway {
     const board = this.ledger.getAsyncTodoBoard(originSessionId);
     if (!board) return;
     const lookup = this.ledger.asyncTodoFactsLookup(originSessionId);
+    // M1 (Round 2 CR): the lifecycle is re-projected HERE from live Job facts. The board's stored value is
+    // a cache that a Job-side write may legitimately lag, and trusting it would turn a `person` gate or an
+    // `input_required` Job into an `awaiting_acceptance` nudge.
+    const lifecycles = new Map(Object.values(board.items)
+      .map(todo => [todo.todoId, todoLiveLifecycle(todo, board, lookup)] as const));
+    // M1 (Round 2 CR): a person/human wait of ANY todo in this origin suppresses the idle nudge outright —
+    // an extra layer on top of §4.4 precondition 4 (which only sees Step/pending-request facts).
+    if ([...lifecycles.values()].some(lifecycle => lifecycle === 'blocked_human')) return;
     // 5) At least one todo a person or the coach could act on now, whose policy still allows a nudge.
     //    (An omitted `nudgeWhenIdle` is the recorded default `true`; an explicit `false` opts out.)
     const candidates = Object.values(board.items).filter(todo => {
-      if (todo.lifecycle !== 'active') return false;
+      if (lifecycles.get(todo.todoId) !== 'active') return false;
       const readiness = todoSnapshotReadiness(todo, board, lookup);
       return (readiness === 'dispatchable' || readiness === 'awaiting_acceptance') && todo.wakePolicy.nudgeWhenIdle !== false;
     });
@@ -7608,16 +7630,9 @@ export class RemoteAgentGateway {
     // 8) The strictest budget of the candidates governs the shared board counter.
     const maxNudges = Math.min(...candidates.map(todo => todo.wakePolicy.maxNudges));
     if (maxNudges <= 0) return;
+    // An OPEN breaker is final for this epoch: no new nudge and no replay, until real activity moves on.
     if (board.watchdog.circuitOpen === true) return;
-    if (board.watchdog.nudgesInEpoch >= maxNudges) return;
     const nowMs = this.now();
-    // 6) BOTH quiet clocks: the board's own last real change AND the last nudge of this origin.
-    const quietFor = nowMs - Date.parse(board.updatedAt);
-    if (!Number.isFinite(quietFor) || quietFor < quietGraceMs) return;
-    if (board.watchdog.lastNudgeAt !== undefined) {
-      const sinceNudge = nowMs - Date.parse(board.watchdog.lastNudgeAt);
-      if (!Number.isFinite(sinceNudge) || sinceNudge < quietGraceMs) return;
-    }
     // 3) Nothing of this origin is running: no live Job status, no in-flight or unresolved attempt. A
     //    `completed`-but-not-yet-accepted Job is deliberately NOT "running" (A23).
     const runningStatuses = new Set(['submitted', 'working', 'input_required', 'auth_required']);
@@ -7639,40 +7654,88 @@ export class RemoteAgentGateway {
     const head = this.sessions.ownerQueueHeadState(originSessionId, nowMs);
     if (head.blocked) return;
     // 7) Everything above is an OBSERVED fact of this process; no host-idle RPC is invented (A25).
+    // S1 (Round 2 CR): a slot claimed but never enqueued (a crash between the two writes) is healed FIRST —
+    // and BEFORE the budget/quiet gates, because it re-sends an ALREADY-claimed slot rather than spending
+    // a new one. Checking the budget first would make `maxNudges = 1` lose that nudge permanently.
+    if (this.replayPendingAsyncTodoNudge(originSessionId, board, lookup)) return;
+    // 6) BOTH quiet clocks: the board's own last real CHANGE and the last nudge of this origin. (The
+    // replay above uses its slot's frozen time, so it never waits for this gate.)
+    const quietFor = nowMs - Date.parse(board.updatedAt);
+    if (!Number.isFinite(quietFor) || quietFor < quietGraceMs) return;
+    if (board.watchdog.lastNudgeAt !== undefined) {
+      const sinceNudge = nowMs - Date.parse(board.watchdog.lastNudgeAt);
+      if (!Number.isFinite(sinceNudge) || sinceNudge < quietGraceMs) return;
+    }
+    if (board.watchdog.nudgesInEpoch >= maxNudges) return;
     const epoch = board.watchdog.epoch;
     const nudgeIndex = board.watchdog.nudgesInEpoch + 1;
     const signature = computeTodoCandidateSignature(board, lookup);
     const generatedAt = new Date(nowMs).toISOString();
-    const snapshot = buildTodoSnapshot(board, lookup);
-    const text = [
-      `[Async Todo 轻推 · board r${board.boardRevision}]`,
+    const messageId = asyncTodoNudgeMessageId(this.ledger.sourceId, originSessionId, epoch, signature, nudgeIndex);
+    const text = this.asyncTodoNudgeText(board.boardRevision, buildTodoSnapshot(board, lookup));
+    const textSha256 = createHash('sha256').update(text, 'utf8').digest('hex');
+    // The slot claim is the ONLY place `nudgesInEpoch` may move; a stale epoch or an occupied slot with
+    // different bytes means "do not send", never "send anyway" (A24: the breaker opens for the epoch).
+    const claim = this.ledger.recordAsyncTodoNudge(originSessionId, {
+      epoch, nudgeIndex, boardRevision: board.boardRevision, generatedAt, textSha256, signature, messageId,
+    });
+    if (claim.outcome !== 'recorded' && claim.outcome !== 'duplicate') return;
+    this.enqueueAsyncTodoNudge(originSessionId, messageId, board.boardRevision, text);
+  }
+
+  /** The ONE nudge body. A replay calls it with the FROZEN revision/snapshot so the bytes are identical. */
+  private asyncTodoNudgeText(boardRevision: number, snapshot: TodoSnapshot): string {
+    return [
+      `[Async Todo 轻推 · board r${boardRevision}]`,
       '主会话此刻没有在跑的任务、没有待人工项，且有可推进的待办；本条只是提醒，不会自动派单。',
       '请先调用 todo_list / todo_get 获取真源，再决定派单或验收。',
       '',
       ...formatTodoSnapshotBlock(snapshot),
     ].join('\n');
-    const textSha256 = createHash('sha256').update(text, 'utf8').digest('hex');
-    // The slot claim is the ONLY place `nudgesInEpoch` may move; a stale epoch or an occupied slot with
-    // different bytes means "do not send", never "send anyway" (A24: the breaker opens for the epoch).
-    const claim = this.ledger.recordAsyncTodoNudge(originSessionId, {
-      epoch, nudgeIndex, boardRevision: board.boardRevision, generatedAt, textSha256, signature,
-    });
-    if (claim.outcome !== 'recorded' && claim.outcome !== 'duplicate') return;
+  }
+
+  /** Enqueue one nudge; a reused id with different bytes opens the epoch breaker instead of retrying. */
+  private enqueueAsyncTodoNudge(originSessionId: string, messageId: string, boardRevision: number, text: string): void {
     try {
       this.sessions.enqueue({
-        originSessionId,
-        messageId: asyncTodoNudgeMessageId(this.ledger.sourceId, originSessionId, epoch, signature, nudgeIndex),
-        mode: 'queue',
-        notice: { form: 'notice', summary: `Async Todo 轻推 · board r${board.boardRevision}`.slice(0, 240) },
+        originSessionId, messageId, mode: 'queue',
+        notice: { form: 'notice', summary: `Async Todo 轻推 · board r${boardRevision}`.slice(0, 240) },
         text,
       });
     } catch (error) {
-      // A reused id with different bytes is exactly the §4.4 conflict: open the breaker instead of
-      // retrying every tick, and wait for real business activity to start the next epoch.
       if (/already used for different content/i.test(error instanceof Error ? error.message : String(error))) {
         this.ledger.openAsyncTodoWatchdogCircuit(originSessionId);
       }
     }
+  }
+
+  /**
+   * Heal a nudge slot that was CLAIMED but never delivered (Round 2 CR S1).
+   *
+   * The slot is written before `enqueue()`, so a crash in between leaves a slot whose `messageId` is not
+   * in the delivery store. The next pass rebuilds the EXACT bytes the slot froze (`boardRevision` +
+   * `generatedAt`) and re-sends them under the same id, which is what keeps `maxNudges` a promise rather
+   * than a lottery. Any drift inside the epoch (a different board revision, or a different body for the
+   * same frozen inputs) fails closed: the breaker opens and no new wake is invented.
+   */
+  private replayPendingAsyncTodoNudge(originSessionId: string, board: AsyncTodoBoard,
+    lookup: ReturnType<JobLedger['asyncTodoFactsLookup']>): boolean {
+    const nudgeIndex = board.watchdog.nudgesInEpoch;
+    if (nudgeIndex < 1) return false;
+    const slotKey = `${board.watchdog.epoch}:${nudgeIndex}`;
+    const slot = Object.hasOwn(board.watchdog.nudgeSlots, slotKey) ? board.watchdog.nudgeSlots[slotKey] : undefined;
+    if (!slot?.messageId || this.sessions.hasDelivery(originSessionId, slot.messageId)) return false;
+    if (slot.boardRevision !== board.boardRevision) {
+      this.ledger.openAsyncTodoWatchdogCircuit(originSessionId);
+      return true;
+    }
+    const text = this.asyncTodoNudgeText(slot.boardRevision, buildTodoSnapshot(board, lookup, { generatedAt: slot.generatedAt }));
+    if (createHash('sha256').update(text, 'utf8').digest('hex') !== slot.textSha256) {
+      this.ledger.openAsyncTodoWatchdogCircuit(originSessionId);
+      return true;
+    }
+    this.enqueueAsyncTodoNudge(originSessionId, slot.messageId, slot.boardRevision, text);
+    return true;
   }
 
   /**

@@ -1340,7 +1340,13 @@ export interface AcpSessionTimeline {
 // ---------------------------------------------------------------------------------------------
 
 export type AcpTodoLifecycle = 'active' | 'parked_waiting' | 'blocked_human' | 'terminal';
-export type AcpTodoReadiness = 'waiting_dependency' | 'dispatchable' | 'awaiting_acceptance' | 'human' | 'done';
+/**
+ * The REST readiness vocabulary. `in_progress` (a bound Job is running) and `waiting_input` (the Job
+ * waits on the host's own input/auth) are the two states the compact wake frame collapses; neither is
+ * ever rendered as 「可派单」.
+ */
+export type AcpTodoReadiness = 'waiting_dependency' | 'dispatchable' | 'awaiting_acceptance' | 'human' | 'done'
+    | 'in_progress' | 'waiting_input';
 
 export interface AcpTodoStep {
     stepId: string;

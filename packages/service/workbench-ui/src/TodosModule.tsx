@@ -37,6 +37,8 @@ export function todoReadinessLabel(readiness: AcpTodoReadiness): string {
         awaiting_acceptance: text('待验收', 'Awaiting acceptance'),
         human: text('需人工放行', 'Person gate'),
         done: text('已完成', 'Done'),
+        in_progress: text('执行中', 'Running'),
+        waiting_input: text('等待宿主输入', 'Waiting on host input'),
     }[readiness];
 }
 

@@ -1450,9 +1450,12 @@ export class JobLedger {
    */
   asyncTodoFactsLookup(originSessionId: string): TodoJobLookup {
     return (jobId: string) => {
-      const job = Object.hasOwn(this.state.jobs, jobId) ? this.state.jobs[jobId] : undefined;
-      if (!job || job.originSessionId !== originSessionId) return undefined;
-      return todoJobFactsOf(job);
+      const hot = Object.hasOwn(this.state.jobs, jobId) ? this.state.jobs[jobId] : undefined;
+      // A propagated Job is HISTORY, not an unanswerable fact: read the cold archive (or the SQLite cold
+      // partition) before reporting "unknown", otherwise a settled wave would look unknown forever
+      // (Round 2 CR S2). `externalJob()` answers a missing id cheaply and never rehydrates.
+      const job = hot ?? this.externalJob(jobId);
+      return job && job.originSessionId === originSessionId ? todoJobFactsOf(job) : undefined;
     };
   }
 
@@ -1987,9 +1990,9 @@ export class JobLedger {
    *   - `recorded`: the slot was written, `nudgesInEpoch` moved to `nudgeIndex`, `lastNudgeAt` stamped.
    */
   recordAsyncTodoNudge(originSessionId: string, input: {
-    epoch: number; nudgeIndex: number; boardRevision: number; generatedAt: string; textSha256: string; signature: string;
+    epoch: number; nudgeIndex: number; boardRevision: number; generatedAt: string; textSha256: string; signature: string; messageId: string;
   }): { outcome: 'recorded' | 'duplicate' | 'conflict' | 'stale'; epoch: number; nudgesInEpoch: number; circuitOpen: boolean } {
-    nonempty(originSessionId, 'originSessionId');
+    nonempty(originSessionId, 'originSessionId'); nonempty(input.messageId, 'messageId');
     if (!Number.isSafeInteger(input.nudgeIndex) || input.nudgeIndex < 1) throw new AsyncTodoError('invalid', 'nudgeIndex must be a positive integer');
     if (!/^[a-f0-9]{64}$/.test(input.textSha256)) throw new AsyncTodoError('invalid', 'textSha256 must be a SHA-256 hex digest');
     if (Number.isNaN(Date.parse(input.generatedAt))) throw new AsyncTodoError('invalid', 'generatedAt must be a timestamp');
@@ -2007,14 +2010,18 @@ export class JobLedger {
       const slotKey = asyncTodoNudgeSlotKey(watchdog.epoch, input.nudgeIndex);
       const existing = Object.hasOwn(watchdog.nudgeSlots, slotKey) ? watchdog.nudgeSlots[slotKey] : undefined;
       if (existing) {
+        // A byte-identical slot is the same nudge: the caller may heal a lost delivery idempotently.
         if (existing.textSha256 === input.textSha256 && existing.boardRevision === input.boardRevision
-          && existing.generatedAt === input.generatedAt) {
+          && existing.generatedAt === input.generatedAt && (existing.messageId ?? input.messageId) === input.messageId) {
           return { outcome: 'duplicate' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: false };
         }
         watchdog.circuitOpen = true;
         return { outcome: 'conflict' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: true };
       }
-      watchdog.nudgeSlots[slotKey] = { boardRevision: input.boardRevision, generatedAt: input.generatedAt, textSha256: input.textSha256 };
+      watchdog.nudgeSlots[slotKey] = {
+        boardRevision: input.boardRevision, generatedAt: input.generatedAt,
+        textSha256: input.textSha256, messageId: input.messageId,
+      };
       watchdog.nudgesInEpoch = Math.max(watchdog.nudgesInEpoch, input.nudgeIndex);
       watchdog.lastNudgeAt = input.generatedAt;
       watchdog.lastSignature = input.signature;
@@ -2639,12 +2646,32 @@ export class JobLedger {
     }
     job.inFlightAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'accepted' && !terminal.has(attempt.executionStatus)).map(attempt => attempt.attemptId);
     job.unresolvedAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'submission_unknown' || attempt.executionStatus === 'unknown').map(attempt => attempt.attemptId);
-    // §4.4: a REAL status change of an origin's bound Job is business activity, so it starts a new quiet
-    // epoch (and with it a fresh nudge budget). Progress-only events that leave the status untouched do
-    // not, so the circuit breaker cannot be reset by a chatty executor.
-    if (previousStatus !== job.executionStatus && jobHasAsyncTodoBinding(job)) {
-      this.touchAsyncTodoQuietEpoch(state, job.originSessionId, job.updatedAt);
-    }
+    // §4.4 + PR-D Round 2 CR M1: a REAL status change of an origin's bound Job is business activity.
+    // Inside THIS mutation we re-project the four-state lifecycle from the fresh facts, so a `person` gate
+    // or an `input_required` Job is never left looking dispatchable on the board, and `recompute` also
+    // starts a new quiet epoch (re-arming the nudge budget and clearing an open breaker). Progress-only
+    // events that leave the status untouched are ignored, so a chatty executor can never reset the
+    // breaker. `board.updatedAt`/`boardRevision` are deliberately NOT touched: this is a cache refresh,
+    // not a board write. A RESULT-only change cannot be seen here (the attempt was already mutated in
+    // place before the event), so `observe()`/`accept()` report it themselves — see
+    // {@link noteAsyncTodoJobFactsChanged}.
+    if (previousStatus === job.executionStatus) return;
+    this.noteAsyncTodoJobFactsChanged(state, job);
+  }
+
+  /**
+   * Re-project one origin's Todo board after a Job-side fact moved, inside the CALLER'S mutation
+   * (§4.4 / PR-D Round 2 CR M1+S3).
+   *
+   * Idempotent and cheap when nothing is bound. The re-projection can only lower or raise the cached
+   * `lifecycle`/`terminalReason` from live facts; it never dispatches, never writes a board event and
+   * never touches `board.updatedAt`, so it cannot look like a plan change to a reader.
+   */
+  private noteAsyncTodoJobFactsChanged(state: LedgerState, job: LedgerJob): void {
+    if (!jobHasAsyncTodoBinding(job)) return;
+    const board = this.asyncTodoBoardIn(state, job.originSessionId);
+    if (!board) return;
+    this.recomputeAsyncTodoLifecycles(state, board, job.updatedAt);
   }
   private checkRef(state: LedgerState, origin: string, ref: JobRef, name: string): LedgerJob {
     if (ref.sourceId !== state.sourceId) throw new Error(`${name} must use the same ledger source`);
@@ -2901,9 +2928,19 @@ export class JobLedger {
           if (backendRunRef[key] !== undefined && canonical(backendRunRef[key]) !== canonical(value)) throw new Error('Backend run reference cannot be replaced');
         }
       }
+      const previousStatus = attempt.executionStatus;
+      const previousResultRevision = attempt.result?.resultRevision;
+      const previousResultDigest = attempt.result?.resultDigest;
       attempt.backendRunRef = { ...attempt.backendRunRef, ...clone(backendRunRef) }; attempt.submissionStatus = 'accepted';
       this.applyObservation(attempt, { ...observation, executionStatus: observation.executionStatus ?? (attempt.executionStatus === 'not_started' ? 'submitted' : attempt.executionStatus) });
-      this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.accepted', { backendRunRef: attempt.backendRunRef, ...(attempt.routing ? { routing: attempt.routing } : {}) }); return attempt;
+      this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.accepted', { backendRunRef: attempt.backendRunRef, ...(attempt.routing ? { routing: attempt.routing } : {}) });
+      // S3: the status signal is `refresh()`'s job; a result-only change has to be reported from here,
+      // because the attempt record was already updated in place before the event ran.
+      if (attempt.executionStatus === previousStatus
+        && (attempt.result?.resultRevision !== previousResultRevision || attempt.result?.resultDigest !== previousResultDigest)) {
+        this.noteAsyncTodoJobFactsChanged(state, state.jobs[attempt.jobId]!);
+      }
+      return attempt;
     });
   }
   knownNotSubmitted(attemptId: string, input: { executionStatus: 'failed' | 'rejected' | 'canceled'; diagnostic?: string }): LedgerAttempt {
@@ -3015,10 +3052,17 @@ export class JobLedger {
       const live = this.attempt(state, attemptId);
       const previous = clone(live);
       this.applyObservation(live, input);
+      const statusChanged = previous.executionStatus !== live.executionStatus;
+      const resultChanged = previous.result?.resultRevision !== live.result?.resultRevision
+        || previous.result?.resultDigest !== live.result?.resultDigest;
       this.event(state, state.jobs[live.jobId]!, attemptId,
-        conflict ? 'attempt.observation_conflict' : previous.executionStatus !== live.executionStatus ? 'attempt.state_changed' : 'attempt.result_updated',
+        conflict ? 'attempt.observation_conflict' : statusChanged ? 'attempt.state_changed' : 'attempt.result_updated',
         live.result?.resultRevision && previous.result?.resultRevision !== live.result.resultRevision
           ? { resultRevision: live.result.resultRevision, resultDigest: live.result.resultDigest, previousResultRevision: previous.result?.resultRevision } : undefined);
+      // S3 (Round 2 CR): a NEW result version is real business activity even when the status stays
+      // `completed`. `refresh()` cannot observe it (the attempt was already updated in place), so the
+      // re-projection and the quiet-epoch advance happen here, in the same mutation.
+      if (resultChanged && !statusChanged) this.noteAsyncTodoJobFactsChanged(state, state.jobs[live.jobId]!);
       return live;
     });
     return { attempt, persisted: true };

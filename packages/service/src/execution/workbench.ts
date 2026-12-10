@@ -14,8 +14,8 @@ import { factSatisfied, type FactOperator } from './externals.js';
 import type { BlockedReason, CompanionSessionRole, GateStage, JobCompanionSessions, StepRecord, StepStatus } from './step-orchestration.js';
 import type { AtomicTaskGate, AtomicTaskOutcome, AtomicTaskReceipt, PublishedNextStep } from './atomic-task.js';
 import {
-  clipCodePoints, redactTodoText, todoJobFactsOf, todoSnapshotReadiness,
-  type AsyncTodoBoard, type TodoItem, type TodoJobLookup, type TodoLifecycle,
+  clipCodePoints, projectTodoLifecycle, redactTodoText, todoJobFactsOf, todoJobIsFinished, todoLiveLifecycle, todoSnapshotReadiness,
+  type AsyncTodoBoard, type TodoItem, type TodoJobFacts, type TodoJobLookup, type TodoLifecycle,
 } from './async-todo.js';
 
 export interface WorkbenchServiceInfo {
@@ -739,6 +739,15 @@ export interface WorkbenchTodoJobRow {
   taskHref: string;
 }
 
+/**
+ * The REST view's readiness vocabulary: the wake frame's five values PLUS the two states a wake frame
+ * deliberately collapses (`in_progress` = a bound Job is running, `waiting_input` = the Job waits on the
+ * host's own input/auth). The workbench is free to say more than the 12KiB Snapshot; what matters is that
+ * NEITHER vocabulary ever calls a running or human-blocked todo `dispatchable`.
+ */
+export type WorkbenchTodoReadiness = 'waiting_dependency' | 'dispatchable' | 'awaiting_acceptance' | 'human' | 'done'
+  | 'in_progress' | 'waiting_input';
+
 export interface WorkbenchTodoRow {
   todoId: string;
   originSessionId: string;
@@ -746,7 +755,7 @@ export interface WorkbenchTodoRow {
   goalPreview: string;
   caseId?: string;
   lifecycle: TodoLifecycle;
-  readiness: 'waiting_dependency' | 'dispatchable' | 'awaiting_acceptance' | 'human' | 'done';
+  readiness: WorkbenchTodoReadiness;
   advancePolicy: string;
   submitMode: string;
   dependsOn: string[];
@@ -823,17 +832,38 @@ function todoJobRow(ledger: LedgerState, originSessionId: string, link: TodoItem
   };
 }
 
+/**
+ * The readiness of one todo for the READ view (Round 2 CR M1).
+ *
+ * It re-projects the lifecycle from CURRENT Job facts — the board's stored value is a cache that a
+ * Job-side write may lag one round behind — and then adds the two states the compact wake vocabulary
+ * has no word for. The one thing it may never return for a running or human-blocked todo is
+ * `dispatchable`.
+ */
+export function workbenchTodoReadiness(todo: TodoItem, board: AsyncTodoBoard, lookup: TodoJobLookup,
+  lifecycle: TodoLifecycle = todoLiveLifecycle(todo, board, lookup)): WorkbenchTodoReadiness {
+  const facts: TodoJobFacts[] = todo.jobs
+    .filter(link => link.active)
+    .map(link => lookup(link.jobId))
+    .filter((item): item is TodoJobFacts => item !== undefined);
+  if (facts.some(item => item.executionStatus === 'input_required' || item.executionStatus === 'auth_required')) return 'waiting_input';
+  const readiness = todoSnapshotReadiness(todo, board, lookup);
+  if (readiness === 'waiting_dependency' && lifecycle === 'active' && facts.some(item => !todoJobIsFinished(item))) return 'in_progress';
+  return readiness;
+}
+
 /** The read-only row of ONE todo. Every text field is redacted and clipped; nothing else is exposed. */
 function projectWorkbenchTodoRow(ledger: LedgerState, board: AsyncTodoBoard, todo: TodoItem): WorkbenchTodoRow {
   const lookup = workbenchTodoJobLookup(ledger, board.originSessionId);
+  const lifecycle = todoLiveLifecycle(todo, board, lookup);
   return {
     todoId: todo.todoId,
     originSessionId: todo.originSessionId,
     title: todoPreview(todo.title, WORKBENCH_TODO_TITLE_CHARS),
     goalPreview: todoPreview(todo.goal, WORKBENCH_TODO_GOAL_PREVIEW_CHARS),
     ...(todo.caseId !== undefined ? { caseId: todo.caseId } : {}),
-    lifecycle: todo.lifecycle,
-    readiness: todoSnapshotReadiness(todo, board, lookup),
+    lifecycle,
+    readiness: workbenchTodoReadiness(todo, board, lookup, lifecycle),
     advancePolicy: todo.advancePolicy,
     submitMode: todo.submitMode,
     dependsOn: [...todo.dependsOn],

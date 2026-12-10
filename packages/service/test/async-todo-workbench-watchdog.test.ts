@@ -16,11 +16,14 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import {
-  asyncTodoBoardJobId, asyncTodoNudgeMessageId, asyncTodoNudgeSlotKey,
+  asyncTodoBoardJobId, asyncTodoNudgeMessageId, asyncTodoNudgeSlotKey, projectTodoLifecycle,
+  todoItemInputSchema, todoSnapshotReadiness, todoWaveDedupeKey, todoWaveTerminalStatus,
 } from '../src/execution/async-todo.js';
-import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
+import { JobLedger, type LedgerJob, type LedgerState } from '../src/execution/ledger.js';
 import { SessionDelivery, type SessionDeliveryStore } from '../src/a2a/session-delivery.js';
 import { WorkbenchEventHub } from '../src/a2a/workbench-events.js';
+import { SqliteGatewayStorage } from '../src/a2a/gateway-storage-sqlite.js';
+import { workbenchTodoReadiness } from '../src/execution/workbench.js';
 
 const TOKEN = '{{SECRET_2bf3xh4d}}';
 const ORIGIN = 'coach-a';
@@ -214,7 +217,7 @@ function bindJob(f: Fixture, todoId: string, origin = ORIGIN): BoundJob {
  * accepts the backend run, later calls are ordinary observations (a second `markDispatching` would be
  * refused, exactly as in production).
  */
-function setJobStatus(f: Fixture, bound: BoundJob, executionStatus: 'working' | 'completed' | 'failed' | 'canceled' | 'unknown') {
+function setJobStatus(f: Fixture, bound: BoundJob, executionStatus: 'working' | 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown') {
   const attempt = f.ledger.getAttempt(bound.attemptId);
   if (attempt.submissionStatus === 'prepared') {
     f.ledger.markDispatching(bound.attemptId);
@@ -525,7 +528,7 @@ test('A24/A26: the same slot with different bytes opens the epoch breaker, and n
   // Reusing the exact slot with DIFFERENT bytes is the conflict §4.4/A24 describes.
   const conflict = f.ledger.recordAsyncTodoNudge(ORIGIN, {
     epoch, nudgeIndex: 1, boardRevision: board.boardRevision, generatedAt: new Date(f.clock.value).toISOString(),
-    textSha256: 'a'.repeat(64), signature: 'other-signature',
+    textSha256: 'a'.repeat(64), signature: 'other-signature', messageId: 'async-todo:other',
   });
   assert.equal(conflict.outcome, 'conflict');
   assert.equal(conflict.circuitOpen, true);
@@ -737,4 +740,247 @@ test('A36: PR-D adds no public method; /manifest stays exactly 251,804 bytes', a
   assert.ok(bytes <= 251_808);
   assert.equal(raw.includes('async_todo'), false);
   assert.equal(raw.includes('workbench/todos'), false);
+});
+
+// =================================================================================================
+// 6. PR-D Round 2 CR — live lifecycle projection, crash-window replay, cold archive, epoch arming
+// =================================================================================================
+
+/**
+ * Drive one VERTICAL queue job of one `advancePolicy:'person'` todo to "every step passed, nobody has
+ * written the whole-contract acceptance yet" — the A43 window. A person approves the single step, which
+ * finalizes the aggregate delivery and folds the job to `completed` while
+ * `queueDelivery.businessAcceptanceRecorded` stays `false`.
+ */
+function seedPersonQueueWindow(f: Fixture, todoId: string): { jobId: string; stepId: string } {
+  const stepId = `qstep-${todoId}`;
+  const input = todoItemInputSchema.parse({ todoId, title: `队列 ${todoId}`, goal: SECRET_GOAL, advancePolicy: 'person' });
+  const prepared = f.ledger.prepare({
+    originSessionId: ORIGIN, title: `queue ${todoId}`,
+    targetSnapshot: { targetId: 'fixture-target', provider: 'a2a' }, input: { prompt: 'queue' },
+    stepDefinitions: [{ stepId, title: '队列第一步', asyncTodoId: todoId, gates: { humanGate: true } }],
+    asyncTodoQueue: { contracts: [{ input, stepId }] },
+  });
+  f.ledger.transitionJobStep(ORIGIN, prepared.job.jobId, stepId, {
+    type: 'submit', resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+    frozenArtifacts: [{ path: 'out.md', digest: 'b'.repeat(64) }],
+  });
+  f.ledger.transitionJobStep(ORIGIN, prepared.job.jobId, stepId, {
+    type: 'approve', decidedBy: { kind: 'person', id: 'local-owner' }, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+  });
+  return { jobId: prepared.job.jobId, stepId };
+}
+
+const todoRow = async (f: Fixture, todoId: string, origin = ORIGIN) =>
+  (await f.request(`/workbench/todos/${todoId}?originSessionId=${origin}`)).json() as
+  Promise<{ lifecycle: string; readiness: string; jobs: { jobId: string; executionStatus?: string }[] }>;
+
+test('M1: a person-gated todo whose Job finished is blocked_human — not nudged, and the page is told', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await seedTodo(f, 'todo-person', { advancePolicy: 'person' });
+  const bound = bindJob(f, 'todo-person');
+  // Accept the backend run in `working`, then finish it through `observe` — NO board write in between.
+  // The stream is opened AFTER `working`, so the frame asserted below is the one this transition emits.
+  setJobStatus(f, bound, 'working');
+  const stream = await openEvents(f.base, `?originSessionId=${ORIGIN}&includeSnapshot=0`);
+  setJobStatus(f, bound, 'completed');
+
+  // 1) The REST read re-projects the lifecycle from live facts: a person gate beats "awaiting acceptance".
+  const row = await todoRow(f, 'todo-person');
+  assert.equal(row.lifecycle, 'blocked_human', 'a person gate must never read as a plain awaiting_acceptance');
+  assert.equal(row.readiness, 'human');
+
+  // 2) SSE: the Job's own progress publishes a compact todo_updated for its origin.
+  const frame = await stream.waitForEvent('todo_updated');
+  assert.equal(frame.data.originSessionId, ORIGIN);
+  assert.equal(frame.data.todoId, 'todo-person');
+  assert.equal(frame.data.lifecycle, 'blocked_human');
+  assert.equal(frame.data.readiness, 'human');
+  stream.close();
+
+  // 3) Watchdog: a human-gated todo is a §4.4 "pending human item", so the origin is never nudged.
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'a wait-for-person is not an idle nudge candidate');
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 0);
+});
+
+test('M1: a running / input-blocked Job is never reported dispatchable', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await seedTodo(f, 'todo-run2');
+  const bound = bindJob(f, 'todo-run2');
+  setJobStatus(f, bound, 'working');
+  const running = await todoRow(f, 'todo-run2');
+  assert.notEqual(running.readiness, 'dispatchable', 'a running Job owns this todo');
+  assert.equal(running.readiness, 'in_progress');
+  assert.equal(running.lifecycle, 'active');
+
+  // `input_required` means the host waits on the person/input: a human gate, not "ready to dispatch".
+  f.ledger.observe(bound.attemptId, { executionStatus: 'input_required' });
+  const blocked = await todoRow(f, 'todo-run2');
+  assert.notEqual(blocked.readiness, 'dispatchable');
+  assert.equal(blocked.readiness, 'waiting_input');
+  assert.equal(blocked.lifecycle, 'blocked_human');
+
+  // And the Watchdog agrees: a blocked-human origin is suppressed even when nothing is "running".
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0);
+});
+
+test('M1 (A43): a queue that passed every step but awaits the person is blocked_human and never nudged', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  const { jobId } = seedPersonQueueWindow(f, 'todo-q43');
+  const view = f.ledger.getAsyncTodo(ORIGIN, 'todo-q43')!;
+  assert.equal(view.jobs[0]!.jobId, jobId);
+  assert.equal(f.ledger.readonlyState().jobs[jobId]!.executionStatus, 'completed', 'every step passed and folded');
+
+  const row = await todoRow(f, 'todo-q43');
+  assert.equal(row.lifecycle, 'blocked_human', 'the A43 window waits on the person, not on the coach');
+  assert.equal(row.readiness, 'human');
+
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'the A43 window must never be nudged');
+});
+
+test('S1: a claimed-but-undelivered nudge slot is re-sent with its frozen bytes, not burnt', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  // `maxNudges = 1` is the boundary the CR names: the budget is ALREADY spent by the claim, so a replay
+  // that ran after the budget check would lose this wake forever.
+  await seedTodo(f, 'todo-crash', { wakePolicy: { maxNudges: 1 } });
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  const first = asyncTodoDeliveries(f) as unknown as { messageId: string }[];
+  assert.equal(first.length, 1);
+  const claimed = first[0]!;
+  const epoch = f.board()!.watchdog.epoch;
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 1);
+
+  // Simulate the crash window: the slot is on disk but the message never reached the host queue.
+  assert.equal(f.store.deleteDelivery(ORIGIN, claimed.messageId), true);
+  assert.equal(asyncTodoDeliveries(f).length, 0);
+
+  // The next pass must heal THAT slot (same id, same frozen bytes) instead of spending slot 2.
+  f.clock.value += GRACE * 10;
+  await f.reconcile();
+  const healed = asyncTodoDeliveries(f) as unknown as { messageId: string }[];
+  assert.equal(healed.length, 1, 'the lost nudge is re-sent');
+  assert.equal(healed[0]!.messageId, claimed.messageId, 'replayed under the SAME deterministic id');
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 1, 'healing must not burn a second nudge slot');
+  assert.equal(f.board()!.watchdog.epoch, epoch);
+  await eventually(() => deliveredBodies(f).filter(body => body.includes('Async Todo 轻推')).length === 2,
+    'the healed nudge really reached the host');
+  const [before, after] = deliveredBodies(f).filter(body => body.includes('Async Todo 轻推'));
+  assert.equal(after, before, 'the replay rebuilds byte-identical text from the frozen slot');
+});
+
+test('S2: a cold-archived wave member settles as completed, and rejected keeps its own dedupe label', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  for (const todoId of ['todo-cold1', 'todo-cold2']) {
+    await seedTodo(f, todoId, { waveId: 'cold-wave', wakePolicy: { scope: 'on_wave_all' } });
+  }
+  const jobs = new Map(['todo-cold1', 'todo-cold2'].map(todoId => [todoId, bindJob(f, todoId)]));
+  setJobStatus(f, jobs.get('todo-cold1')!, 'completed');
+  setJobStatus(f, jobs.get('todo-cold2')!, 'completed');
+
+  // Propagate both terminal Jobs to the cold archive, then drop them from hot state.
+  const plan = f.ledger.planColdArchive(new Date(Date.now() + 3_600_000).toISOString());
+  assert.equal(plan.jobIds.length, 2, 'both completed Jobs left the hot ledger');
+  f.ledger.setArchivedLedgerSource(() => plan);
+  f.ledger.commitColdArchive(plan.jobIds);
+
+  await f.reconcile();
+  const settlements = f.board()!.waveSettlements ?? {};
+  const expected = todoWaveDedupeKey('wave:cold-wave', [...jobs.values()].map(job => ({ jobId: job.jobId, terminalStatus: 'completed' })));
+  assert.equal(Object.hasOwn(settlements, expected), true,
+    'an archived completed Job must settle as completed, never as unknown');
+  await eventually(() => deliveredBodies(f).some(body => body.includes('completed')), 'the wave wake names completed');
+
+  // `rejected` is terminal for the wave AND keeps its own label, so it can never reuse a `failed` digest.
+  assert.equal(todoWaveTerminalStatus({ jobId: 'j', executionStatus: 'rejected' }), 'rejected');
+  assert.equal(todoWaveTerminalStatus({ jobId: 'j', executionStatus: 'failed' }), 'failed');
+  assert.notEqual(todoWaveDedupeKey('wave:x', [{ jobId: 'j', terminalStatus: 'rejected' }]),
+    todoWaveDedupeKey('wave:x', [{ jobId: 'j', terminalStatus: 'failed' }]));
+
+  const rejected = await fixture(t);
+  await bindOwner(rejected);
+  for (const todoId of ['todo-r1', 'todo-r2']) {
+    await seedTodo(rejected, todoId, { waveId: 'rej-wave', wakePolicy: { scope: 'on_wave_all' } });
+  }
+  setJobStatus(rejected, bindJob(rejected, 'todo-r1'), 'completed');
+  setJobStatus(rejected, bindJob(rejected, 'todo-r2'), 'rejected');
+  await rejected.reconcile();
+  assert.equal(asyncTodoDeliveries(rejected).length, 1, 'a rejected member still settles its wave');
+  await eventually(() => deliveredBodies(rejected).some(body => body.includes('rejected')), 'the wake names rejected');
+});
+
+test('S3: a result-only change re-projects the lifecycle and re-arms the quiet epoch', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await seedTodo(f, 'todo-result');
+  const bound = bindJob(f, 'todo-result');
+  setJobStatus(f, bound, 'completed');
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1);
+  // Open the breaker and spend the budget, then prove a RESULT change re-arms both.
+  f.ledger.openAsyncTodoWatchdogCircuit(ORIGIN);
+  assert.equal(f.board()!.watchdog.circuitOpen, true);
+  const epochBefore = f.board()!.watchdog.epoch;
+
+  // The status stays `completed`; only the result version/digest move.
+  f.ledger.observe(bound.attemptId, {
+    executionStatus: 'completed', resultSummary: '第二版结果', resultRevision: 'r2', resultDigest: 'c'.repeat(64),
+  });
+  const board = f.board()!;
+  assert.ok(board.watchdog.epoch > epochBefore, 'a new result version opens a new quiet epoch');
+  assert.equal(board.watchdog.nudgesInEpoch, 0);
+  assert.equal(board.watchdog.circuitOpen, false);
+  assert.deepEqual(board.watchdog.nudgeSlots, {});
+  f.clock.value += GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 2, 'the re-armed epoch may nudge again');
+});
+
+test('A26/S3: SQLite preserves nudgeSlots, nudgesInEpoch and waveSettlements across a restart', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'prd-sqlite-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const initialState: LedgerState = {
+    version: 1, sourceId: 'source-prd-sqlite', jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1, acceptances: {},
+  };
+  const first = new SqliteGatewayStorage(directory);
+  const ledger = new JobLedger(initialState, () => { /* in-memory observer */ }, first.ledgerBackend);
+  ledger.upsertAsyncTodos(ORIGIN, [todoItemInputSchema.parse({ todoId: 'todo-s', title: 'S', goal: 'G' })]);
+  const board = ledger.getAsyncTodoBoard(ORIGIN)!;
+  const epoch = board.watchdog.epoch;
+  const claim = ledger.recordAsyncTodoNudge(ORIGIN, {
+    epoch, nudgeIndex: 1, boardRevision: board.boardRevision, generatedAt: new Date().toISOString(),
+    textSha256: 'd'.repeat(64), signature: 'sig-sqlite', messageId: 'async-todo:sqlite-1',
+  });
+  assert.equal(claim.outcome, 'recorded');
+  ledger.settleAsyncTodoWave(ORIGIN, {
+    waveKey: 'wave:sqlite', dedupeKey: 'wave:sqlite#digest', jobIds: ['job-1'],
+    terminalStatuses: { 'job-1': 'completed' }, settledAt: new Date().toISOString(),
+  });
+  const expected = ledger.getAsyncTodoBoard(ORIGIN)!;
+  first.close();
+
+  const second = new SqliteGatewayStorage(directory);
+  try {
+    const loaded = second.loadHotState().ledger as LedgerState;
+    const restored = loaded.asyncTodos![ORIGIN]!;
+    assert.equal(restored.watchdog.epoch, expected.watchdog.epoch);
+    assert.equal(restored.watchdog.nudgesInEpoch, expected.watchdog.nudgesInEpoch, 'maxNudges survives a restart');
+    assert.deepEqual(restored.watchdog.nudgeSlots, expected.watchdog.nudgeSlots);
+    assert.equal(restored.watchdog.nudgeSlots[`${epoch}:1`]!.messageId, 'async-todo:sqlite-1');
+    assert.deepEqual(restored.waveSettlements, expected.waveSettlements, 'settled waves survive a restart');
+  } finally {
+    second.close();
+  }
 });

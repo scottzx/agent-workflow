@@ -304,8 +304,13 @@ export interface AsyncTodoWatchdogState {
   lastNudgeAt?: string;
   nudgesInEpoch: number;
   lastSignature?: string;
-  /** Composite key `${epoch}:${nudgeIndex}` → the version, time and byte digest frozen at enqueue. */
-  nudgeSlots: Record<string, { boardRevision: number; generatedAt: string; textSha256: string }>;
+  /**
+   * Composite key `${epoch}:${nudgeIndex}` → the version, time, byte digest AND `messageId` frozen at
+   * claim time. The `messageId` is what makes a crash between the claim and the enqueue healable: the
+   * next scan recognises an un-delivered slot and re-sends exactly those bytes instead of burning the
+   * budget (§4.4, Round 2 CR S1). Boards written before that field simply have no replayable slot.
+   */
+  nudgeSlots: Record<string, { boardRevision: number; generatedAt: string; textSha256: string; messageId?: string }>;
   /** A same-slot content conflict opened the breaker: no further nudge until a NEW epoch begins. */
   circuitOpen?: boolean;
 }
@@ -464,6 +469,8 @@ const UNFINISHED_JOB_STATUSES = new Set<ExecutionStatus>(['not_started', 'submit
 const HUMAN_BLOCKING_STEP_STATUSES = new Set<StepStatus>(['awaiting_approval', 'blocked']);
 
 const jobIsFinished = (facts: TodoJobFacts | undefined): boolean => facts === undefined || !UNFINISHED_JOB_STATUSES.has(facts.executionStatus);
+/** Public form of the "is this Job still running?" rule, so read-side projections share ONE definition. */
+export const todoJobIsFinished = jobIsFinished;
 
 /** True when a step of this job is waiting on a person (approval or a blocked step). */
 function hasHumanBlockingStep(facts: TodoJobFacts): boolean {
@@ -654,16 +661,47 @@ export function clipCodePoints(text: string, max: number): string {
   return max <= 1 ? '…' : `${points.slice(0, max - 1).join('')}…`;
 }
 
-/** The readiness a snapshot shows for one todo: a projection of persisted facts, never a new state. */
+/**
+ * The lifecycle a READER should use for one todo: the live projection when the todo owns a Job, the
+ * stored projection otherwise.
+ *
+ * A Job-side write (status/result) can leave the board's cached `lifecycle` one step behind, and both the
+ * REST row and the wake frame must reflect the live fact immediately (Round 2 CR M1). A todo with NO
+ * Job has no such fact to lag: its stored projection was settled by a board write that already ran, and
+ * re-deriving it would invent dependency/person states from an empty fact set.
+ */
+export function todoLiveLifecycle(todo: TodoItem, board: AsyncTodoBoard, jobLookup: TodoJobLookup): TodoLifecycle {
+  return todo.jobs.length > 0 ? projectTodoLifecycle(todo, board, jobLookup) : todo.lifecycle;
+}
+
+/**
+ * The readiness a snapshot shows for one todo: a projection of CURRENT facts, never a new state.
+ *
+ * Two corrections are deliberate (PR-D Round 2 CR M1):
+ *   - the lifecycle is re-projected here from the live Job facts instead of trusting the board's cached
+ *     `todo.lifecycle`. A `person` todo whose Job just finished is therefore `human`, not
+ *     `awaiting_acceptance`, even when the scheduler has not rewritten the board yet — a stale cache must
+ *     never turn a wait-for-person into a nudge-able wake; and
+ *   - a Job that is still `not_started`/`submitted`/`working` is NEVER reported `dispatchable`: it is
+ *     busy, so the honest compact-vocabulary answer is "not actionable yet" (`waiting_dependency`).
+ *     `input_required`/`auth_required` already surface as `human` through the `blocked_human` lifecycle.
+ *
+ * The 5-value vocabulary is the wake frame's fixed contract (`formatTodoSnapshotBlock()` in
+ * `notices.ts` is total over it); the richer `in_progress`/`waiting_input` distinction lives on the
+ * workbench REST projection (`workbench.ts`), which is free to say more without widening this frame.
+ */
 export function todoSnapshotReadiness(todo: TodoItem, board: AsyncTodoBoard, jobLookup: TodoJobLookup): TodoSnapshotItem['readiness'] {
-  if (todo.lifecycle === 'blocked_human') return 'human';
-  if (todo.lifecycle === 'terminal') return 'done';
-  if (todo.lifecycle === 'parked_waiting') return 'waiting_dependency';
+  const lifecycle = todoLiveLifecycle(todo, board, jobLookup);
+  if (lifecycle === 'blocked_human') return 'human';
+  if (lifecycle === 'terminal') return 'done';
+  if (lifecycle === 'parked_waiting') return 'waiting_dependency';
   const activeFacts = todo.jobs
     .filter(link => link.active)
     .map(link => jobLookup(link.jobId))
     .filter((facts): facts is TodoJobFacts => facts !== undefined);
-  if (activeFacts.length > 0 && activeFacts.every(jobIsFinished) && latestReviewStatus(todo) !== 'accepted') return 'awaiting_acceptance';
+  // A bound Job still running owns this todo: an idle-nudge or a dispatch hint would both be wrong.
+  if (activeFacts.some(facts => !jobIsFinished(facts))) return 'waiting_dependency';
+  if (activeFacts.length > 0 && latestReviewStatus(todo) !== 'accepted') return 'awaiting_acceptance';
   if (!dependencyAccepted(board, todo)) return 'waiting_dependency';
   return 'dispatchable';
 }
@@ -738,8 +776,11 @@ export function buildTodoSnapshot(board: AsyncTodoBoard, jobLookup: TodoJobLooku
   const maxItems = Math.max(1, options.maxItems ?? TODO_SNAPSHOT_MAX_ITEMS);
   const maxBytes = Math.max(1, options.maxBytes ?? TODO_SNAPSHOT_MAX_BYTES);
   const all = Object.values(board.items);
+  // Every row and every total uses the SAME live lifecycle projection, so a snapshot can never report a
+  // `blocked_human` todo as `active` just because the board's cached projection lagged one write behind.
+  const lifecycles = new Map(all.map(todo => [todo.todoId, todoLiveLifecycle(todo, board, jobLookup)]));
   const totals: Record<TodoLifecycle, number> = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
-  for (const todo of all) totals[todo.lifecycle] += 1;
+  for (const lifecycle of lifecycles.values()) totals[lifecycle] += 1;
   const rank = new Map<string, number>(TODO_SNAPSHOT_READINESS_ORDER.map((readiness, index) => [readiness, index]));
   const ordered = all.map(todo => ({ todo, readiness: todoSnapshotReadiness(todo, board, jobLookup) }))
     .sort((a, b) => (rank.get(a.readiness)! - rank.get(b.readiness)!)
@@ -755,7 +796,7 @@ export function buildTodoSnapshot(board: AsyncTodoBoard, jobLookup: TodoJobLooku
       todoId: todo.todoId,
       title: clipCodePoints(redactTodoText(todo.title), TODO_SNAPSHOT_TITLE_CODEPOINTS),
       goalPreview: clipCodePoints(redactTodoText(todo.goal), TODO_SNAPSHOT_GOAL_CODEPOINTS),
-      lifecycle: todo.lifecycle,
+      lifecycle: lifecycles.get(todo.todoId) ?? todo.lifecycle,
       advancePolicy: todo.advancePolicy,
       readiness,
       ...(bound ? { jobId: bound.link.jobId } : {}),
@@ -815,17 +856,24 @@ export function todoWaveMembers(board: AsyncTodoBoard, waveKey: string): TodoIte
 /**
  * A wave member's terminal group, or `undefined` while it is still running.
  *
- * `completed | failed | canceled | unknown` are the four groups §4.2 names. `rejected` is folded into
- * the `failed` group ON PURPOSE: it is a durable terminal refusal, and leaving it unsettled would keep
- * a whole wave permanently silent — exactly what §4.2 forbids. A Job that is no longer readable
- * (archived, i.e. `facts === undefined`) counts as `unknown`, never as "still running".
+ * `completed | failed | canceled | unknown` are the four groups §4.2 names, and `rejected` is a fifth
+ * TERMINAL group of its own (Round 2 CR S2): it must settle the wave (a durable refusal cannot keep a
+ * whole wave silent forever), yet it keeps its own label so the dedupe digest differs from `failed` —
+ * otherwise a member moving `failed → rejected` would look like an already-settled set and never wake.
+ * A Job nobody can resolve counts as `unknown`, never as "still running".
  */
-export function todoWaveTerminalStatus(facts: TodoJobFacts | undefined): 'completed' | 'failed' | 'canceled' | 'unknown' | undefined {
+export function todoWaveTerminalStatus(facts: TodoJobFacts | undefined): 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown' | undefined {
+  // A record nobody can resolve is `unknown`, which still SETTLES the wave (never permanent silence).
+  // `ledger.asyncTodoFactsLookup()` consults the cold archive first, so a merely-archived Job reports its
+  // real terminal status instead of falling into this branch.
   if (facts === undefined) return 'unknown';
   switch (facts.executionStatus) {
+    // A cancelled/refused round is TERMINAL for the wave. `rejected` keeps its own label instead of being
+    // folded into `failed` (Round 2 CR S2): the dedupe digest must distinguish the two, or a member that
+    // moves from `failed` to `rejected` would silently reuse a settled set and never wake again.
     case 'completed': return 'completed';
-    case 'failed':
-    case 'rejected': return 'failed';
+    case 'failed': return 'failed';
+    case 'rejected': return 'rejected';
     case 'canceled': return 'canceled';
     case 'unknown': return 'unknown';
     default: return undefined;
