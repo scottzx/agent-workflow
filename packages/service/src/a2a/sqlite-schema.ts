@@ -24,6 +24,7 @@
  * these tables at runtime.
  */
 import type { GatewaySqliteDatabase } from './sqlite-db.js';
+import type { AsyncTodoBoard } from '../execution/async-todo.js';
 
 export const SQLITE_SCHEMA_VERSION = 1;
 
@@ -156,6 +157,19 @@ export const GATEWAY_TABLES: TableSpec[] = [
     name: 'ledger_facts', kind: 'array', pk: ['fact_id'], ordinal: true,
     columns: [{ name: 'fact_id', type: 'TEXT', field: 'factId', notNull: true }],
   },
+  {
+    // Async Todo boards (PR-A), one row per origin session. `hotCold: false` on purpose: v1 has no
+    // cold consumer, so the generated DDL must not grow `partition`/`archived_at`. The row envelope
+    // (`boardRevision` / `updatedAt` columns over a `board_json` blob) is described by
+    // {@link asyncTodoBoardRow}; a mutation writes only the origins it actually changed.
+    name: 'ledger_async_todos', kind: 'map', pk: ['origin_session_id'], mapKeyColumn: 'origin_session_id', hotCold: false,
+    columns: [
+      { name: 'origin_session_id', type: 'TEXT', external: true, notNull: true },
+      { name: 'board_revision', type: 'INTEGER', field: 'boardRevision' },
+      { name: 'updated_at', type: 'TEXT', field: 'updatedAt' },
+      { name: 'board_json', type: 'TEXT', field: 'board_json', codec: 'json' },
+    ],
+  },
 
   // ----- gateway wrapper state -------------------------------------------------------------------
   {
@@ -240,6 +254,35 @@ export function noticeIdOf(record: Record<string, unknown>): SqlValue {
   const notice = record.notice as { noticeId?: unknown; id?: unknown } | undefined;
   const id = notice?.noticeId ?? notice?.id;
   return typeof id === 'string' ? id : null;
+}
+
+/**
+ * The stored envelope of one `ledger_async_todos` row: the queryable revision/timestamp columns plus
+ * the board itself in `board_json`. The origin key comes from the external map key, so it is repeated
+ * here only so the residual `extra_json` of a hand-written row stays readable.
+ */
+export interface AsyncTodoBoardRow {
+  originSessionId: string;
+  boardRevision: number;
+  updatedAt: string;
+  board_json: AsyncTodoBoard;
+}
+
+/** Wrap one board for row encoding. */
+export function asyncTodoBoardRow(originSessionId: string, board: AsyncTodoBoard): AsyncTodoBoardRow {
+  return { originSessionId, boardRevision: board.boardRevision, updatedAt: board.updatedAt, board_json: board };
+}
+
+/** Unwrap one stored row back to its board; a row without `board_json` is corrupt, not an empty board. */
+export function asyncTodoBoardOf(record: Record<string, unknown>): AsyncTodoBoard {
+  const board = record.board_json;
+  if (!board || typeof board !== 'object') throw new Error('ledger_async_todos row has no board_json');
+  const decoded = board as AsyncTodoBoard;
+  const key = typeof record.originSessionId === 'string' ? record.originSessionId : undefined;
+  if (key !== undefined && decoded.originSessionId !== key) {
+    throw new Error(`ledger_async_todos row origin mismatch: key ${key} vs board ${String(decoded.originSessionId)}`);
+  }
+  return decoded;
 }
 
 const TABLE_BY_NAME = new Map(GATEWAY_TABLES.map(spec => [spec.name, spec]));

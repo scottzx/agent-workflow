@@ -161,6 +161,14 @@ export interface StepRecord {
   startedAt?: string;
   passedAt?: string;
   updatedAt: string;
+  /**
+   * This step's own goal text (Async Todo v1, PR-A schema only): the progressive-disclosure prompt
+   * loads THIS text for the current step and never the remaining queue. Populated by the PR-B
+   * compiler; absent on every step written before it or seeded from a plain workflow.
+   */
+  goal?: string;
+  /** The Async Todo this step belongs to (vertical queue item); the state machine never reads it. */
+  asyncTodoId?: string;
 }
 
 /** The minimal shape `isMultiStepJob` needs; keeps callers free of a full `LedgerJob` import. */
@@ -175,6 +183,13 @@ export interface StepDefinition {
   dependsOn?: string[];
   submitMode?: StepSubmitMode;
   gates?: Partial<StepGatesConfig> | null;
+  /**
+   * The goal text for THIS step (Async Todo v1, PR-A schema only). Declared here so the PR-B compiler
+   * can emit it without changing this state machine; nothing in the transition rules reads it.
+   */
+  goal?: string;
+  /** The Async Todo this definition compiles from; copied onto the StepRecord by the PR-B compiler. */
+  asyncTodoId?: string;
 }
 
 export interface StepSubmitAction {

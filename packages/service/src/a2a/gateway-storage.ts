@@ -22,6 +22,7 @@ import type { ArtifactSpace } from '../execution/spaces.js';
 import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
+import type { AsyncTodoBoard } from '../execution/async-todo.js';
 import type { TelemetryEdgeFilter, TopologyEdge } from '../execution/topology-telemetry.js';
 
 export type GatewayStorageKind = 'json' | 'sqlite';
@@ -63,6 +64,10 @@ export interface LedgerDelta {
   receipts: CaseReceipt[];
   factsChanged: boolean;
   facts: CaseFact[];
+  /** True when this mutation touched at least one origin's Async Todo board (PR-A). */
+  asyncTodosChanged: boolean;
+  /** Only the boards whose origin key actually changed (a subset), so a small edit writes one row. */
+  asyncTodos: Record<string, AsyncTodoBoard>;
 }
 
 /**

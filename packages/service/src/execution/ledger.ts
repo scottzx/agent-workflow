@@ -14,6 +14,31 @@ import {
   type StepAction, type StepDefinition, type StepRecord, type StepTransitionResult,
 } from './step-orchestration.js';
 import type { StepWorkflow } from '../rsi/engine.js';
+import {
+  AsyncTodoError,
+  MAX_NON_TOMBSTONE_TODOS,
+  MAX_TOMBSTONES,
+  RESERVED_SYSTEM_TODO_ID_RE,
+  assertTodoDependencyGraph,
+  asyncTodoBoardJobId,
+  computeTodoContractDigest,
+  normalizeTodoGates,
+  projectTodoLifecycle,
+  todoJobFactsOf,
+  todoUpdateItemInputSchema,
+  todoWakePolicySchema,
+  type AsyncTodoBoard,
+  type QueueDeliveryBinding,
+  type TodoAcceptanceSpec,
+  type TodoContractFields,
+  type TodoItem,
+  type TodoItemInput,
+  type TodoItemView,
+  type TodoJobFacts,
+  type TodoJobLink,
+  type TodoLifecycle,
+  type TodoUpdateItemInput,
+} from './async-todo.js';
 import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
 import { hostCostUsd } from '../a2a/result-metadata.js';
 import type { AcceptanceLock, MountedSkill } from '../roles/skill-pack.js';
@@ -139,6 +164,12 @@ export interface LedgerAttempt {
    * before it existed, and on rounds whose host reported nothing — never a fabricated zero.
    */
   metrics?: AttemptMetrics;
+  /**
+   * Async Todo attribution for this round (PR-A): the todo whose contract this work belongs to, so
+   * events and notifications trace back to the plan without a second lookup table. Absent on every
+   * non-Todo attempt and on records written before it existed.
+   */
+  asyncTodoId?: string;
 }
 /**
  * Which workflow a job was seeded from, frozen at prepare time. `source: 'file'` names a first-class
@@ -192,6 +223,21 @@ export interface LedgerJob {
    * re-routed or continued task inherits its upstream trace. A continue never rewrites it.
    */
   traceId?: string;
+  /**
+   * Async Todo binding (PR-A). A horizontal single-todo job carries `asyncTodoId`; a vertical queue job
+   * carries `asyncTodoQueueId` and its per-step todos live on `steps[].asyncTodoId`, so one job is
+   * never forced to bind two todos. Either field marks the job as an Async Todo job.
+   */
+  asyncTodoId?: string;
+  asyncTodoQueueId?: string;
+  /** The dynamic queue-tail contract version; absent on a horizontal single-todo job. */
+  queueRevision?: number;
+  /**
+   * The aggregate delivery of a vertical queue job: the single persistent source of truth for the
+   * delivery sequence, the dedicated `queue_delivery` attempt and whether the whole-contract
+   * `BusinessAcceptance` was already recorded. Never persisted on the todo board.
+   */
+  queueDelivery?: QueueDeliveryBinding;
 }
 export interface LedgerEvent {
   eventId: string; sourceId: string; sequence: number; jobId: string; attemptId?: string;
@@ -214,6 +260,11 @@ export interface LedgerState {
   receipts?: CaseReceipt[];
   /** External facts. The platform stores the number; it does not judge it. */
   facts?: CaseFact[];
+  /**
+   * Session-level Async Todo boards, keyed by `originSessionId` (PR-A). Absent in state written before
+   * the Todo ledger existed, and read as an empty collection then — no historical file is rewritten.
+   */
+  asyncTodos?: Record<string, AsyncTodoBoard>;
 }
 export interface LedgerPrepareInput {
   originSessionId: string; targetSnapshot: LedgerTargetSnapshot; input: unknown; clientRequestId?: string;
@@ -285,6 +336,33 @@ export interface LedgerJobSummary {
   traceId?: string;
 }
 
+/** Options for one Async Todo batch write (PR-A). */
+export interface AsyncTodoUpsertOptions {
+  /** Optimistic CAS against `board.boardRevision`; a mismatch rejects the whole batch with 409. */
+  expectedBoardRevision?: number;
+  /** Idempotency key: a replay returns the recorded revision and never advances the board again. */
+  clientRequestId?: string;
+  now?: string;
+}
+export interface AsyncTodoUpsertResult {
+  boardRevision: number;
+  items: TodoItem[];
+  /** True when an idempotent replay answered this call instead of a new write. */
+  replayed: boolean;
+}
+export interface AsyncTodoBindOptions {
+  stepId?: string;
+  /** Optimistic CAS against `todo.todoRevision`. */
+  expectedTodoRevision?: number;
+  now?: string;
+}
+export interface AsyncTodoFilter {
+  lifecycle?: TodoLifecycle;
+  caseId?: string;
+  limit?: number;
+  offset?: number;
+}
+
 const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
 /**
  * Write-once timing anchors (PR-T1). Every provided anchor is applied with `??=` so the FIRST
@@ -347,6 +425,9 @@ function mergeAttemptMetrics(attempt: LedgerAttempt, patch: AttemptMetrics): boo
 const failedExecutionStatuses = new Set<ExecutionStatus>(['failed', 'canceled', 'rejected']);
 const statuses = new Set<ExecutionStatus>(['not_started', 'submitted', 'working', 'input_required', 'auth_required', 'completed', 'failed', 'canceled', 'rejected', 'unknown']);
 const clone = <T>(value: T): T => structuredClone(value);
+/** Flatten Zod issues into one deterministic, path-qualified message (never a serialized error object). */
+const describeIssues = (issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }>): string =>
+  issues.map(issue => `${issue.path.map(String).join('.') || '<root>'}: ${issue.message}`).join('; ');
 /** Structural equality for plain ledger records (stable-ordered JSON of internally-built objects). */
 const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 /** Own-property test: prototype names such as `constructor` must never masquerade as stored records. */
@@ -523,6 +604,7 @@ class LedgerOverlay {
   private readonly acceptances: CowMap<BusinessAcceptance[]>;
   private readonly tickets: CowMap<Ticket>;
   private readonly cases: CowMap<CaseRecord>;
+  private readonly asyncTodos: CowMap<AsyncTodoBoard>;
   private readonly events: EventLogOverlay;
   private readonly jobsProxy: Record<string, LedgerJob>;
   private readonly attemptsProxy: Record<string, LedgerAttempt>;
@@ -530,6 +612,7 @@ class LedgerOverlay {
   private readonly acceptancesProxy: Record<string, BusinessAcceptance[]>;
   private readonly ticketsProxy: Record<string, Ticket>;
   private readonly casesProxy: Record<string, CaseRecord>;
+  private readonly asyncTodosProxy: Record<string, AsyncTodoBoard>;
   private readonly arrayValues = new Map<ArrayField, unknown[]>();
   private readonly scalars: { version: LedgerState['version']; sourceId: string; nextSequence: number };
 
@@ -540,6 +623,7 @@ class LedgerOverlay {
     this.acceptances = new CowMap(liveState.acceptances);
     this.tickets = new CowMap(liveState.tickets ?? {});
     this.cases = new CowMap(liveState.cases ?? {});
+    this.asyncTodos = new CowMap(liveState.asyncTodos ?? {});
     this.events = new EventLogOverlay(liveState.events);
     this.jobsProxy = cowMapProxy(this.jobs);
     this.attemptsProxy = cowMapProxy(this.attempts);
@@ -547,6 +631,7 @@ class LedgerOverlay {
     this.acceptancesProxy = cowMapProxy(this.acceptances);
     this.ticketsProxy = cowMapProxy(this.tickets);
     this.casesProxy = cowMapProxy(this.cases);
+    this.asyncTodosProxy = cowMapProxy(this.asyncTodos);
     this.scalars = { version: liveState.version, sourceId: liveState.sourceId, nextSequence: liveState.nextSequence };
     this.facade = this.buildFacade();
   }
@@ -557,7 +642,7 @@ class LedgerOverlay {
       set: (_target, prop, value) => { this.write(prop, value); return true; },
       has: (_target, prop) => typeof prop === 'string',
       ownKeys: () => ['version', 'sourceId', 'jobs', 'attempts', 'requests', 'events', 'nextSequence',
-        'acceptances', 'tickets', 'handoffs', 'conventions', 'artifactSpaces', 'cases', 'receipts', 'facts'],
+        'acceptances', 'tickets', 'handoffs', 'conventions', 'artifactSpaces', 'cases', 'receipts', 'facts', 'asyncTodos'],
       getOwnPropertyDescriptor: (_target, prop) => {
         if (typeof prop === 'string') return { configurable: true, enumerable: true, writable: true, value: this.read(prop) };
         return undefined;
@@ -577,6 +662,7 @@ class LedgerOverlay {
       case 'acceptances': return this.acceptancesProxy;
       case 'tickets': return this.ticketsProxy;
       case 'cases': return this.casesProxy;
+      case 'asyncTodos': return this.asyncTodosProxy;
       case 'events': return this.events;
       case 'handoffs': case 'conventions': case 'artifactSpaces': case 'receipts': case 'facts':
         return this.arrayValue(prop);
@@ -593,10 +679,21 @@ class LedgerOverlay {
       case 'events': this.events.replaceWith(value as LedgerEvent[]); return;
       case 'handoffs': case 'conventions': case 'artifactSpaces': case 'receipts': case 'facts':
         this.arrayValues.set(prop, value as unknown[]); return;
+      case 'asyncTodos':
+        // A whole-map assignment replaces the visible boards, so a caller that swaps the collection
+        // cannot be silently ignored (the default branch below would drop it).
+        this.replaceAsyncTodos(value as Record<string, AsyncTodoBoard>); return;
       default:
         // Maps are mutated through their proxy, never reassigned wholesale; ignore any stray write.
         return;
     }
+  }
+
+  /** Replace the visible board map in place (used only by a whole-collection write). */
+  private replaceAsyncTodos(next: Record<string, AsyncTodoBoard>): void {
+    const incoming = next && typeof next === 'object' ? next : {};
+    for (const key of this.asyncTodos.ownKeys()) if (!owns(incoming, key)) this.asyncTodos.delete(key);
+    for (const [key, board] of Object.entries(incoming)) this.asyncTodos.set(key, board);
   }
 
   private arrayValue(name: ArrayField): unknown[] | undefined {
@@ -635,6 +732,24 @@ class LedgerOverlay {
 
   peekJob(jobId: string): LedgerJob | undefined { return this.jobs.peek(jobId); }
 
+  /**
+   * Every job visible to this mutation **without cloning** untouched records. `Object.values(facade
+   * .jobs)` would clone each job into the overlay and turn one small write into a whole-ledger write,
+   * so any scan (e.g. "is this todoId already referenced by a job?") must go through this.
+   */
+  peekAllJobs(): LedgerJob[] {
+    const removed = new Set(this.jobs.removedKeys());
+    const output: LedgerJob[] = [];
+    const seen = new Set<string>();
+    for (const jobId of Object.keys(this.liveState.jobs)) {
+      if (removed.has(jobId)) continue;
+      const job = this.jobs.peek(jobId);
+      if (job) { output.push(job); seen.add(jobId); }
+    }
+    for (const [jobId, job] of this.jobs.changedEntries()) if (!seen.has(jobId) && !removed.has(jobId)) output.push(job);
+    return output;
+  }
+
   /** Build the incremental delta from exactly the records this mutation touched. */
   buildDelta(rehydratedEventIds?: Set<string>): LedgerDelta {
     const live = this.liveState;
@@ -667,6 +782,12 @@ class LedgerOverlay {
       const previous = owns(liveCases, key) ? liveCases[key] : undefined;
       if (!previous || !sameJson(previous, record)) cases[key] = record;
     }
+    const liveAsyncTodos = live.asyncTodos ?? {};
+    const asyncTodos: Record<string, AsyncTodoBoard> = {};
+    for (const [key, board] of this.asyncTodos.changedEntries()) {
+      const previous = owns(liveAsyncTodos, key) ? liveAsyncTodos[key] : undefined;
+      if (!previous || !sameJson(previous, board)) asyncTodos[key] = board;
+    }
     const arrayDelta = (name: ArrayField): { changed: boolean; value: unknown[] } => {
       const value = this.arrayValues.get(name);
       if (value === undefined) return { changed: false, value: [] };
@@ -687,6 +808,7 @@ class LedgerOverlay {
       casesChanged: Object.keys(cases).length > 0, cases,
       receiptsChanged: receipts.changed, receipts: receipts.value as CaseReceipt[],
       factsChanged: facts.changed, facts: facts.value as CaseFact[],
+      asyncTodosChanged: Object.keys(asyncTodos).length > 0, asyncTodos,
     };
   }
 
@@ -713,6 +835,11 @@ class LedgerOverlay {
     for (const [key, list] of this.acceptances.changedEntries()) state.acceptances[key] = list;
     if (this.tickets.changedEntries().length) { state.tickets ??= {}; for (const [key, ticket] of this.tickets.changedEntries()) state.tickets[key] = ticket; }
     if (this.cases.changedEntries().length) { state.cases ??= {}; for (const [key, record] of this.cases.changedEntries()) state.cases[key] = record; }
+    if (this.asyncTodos.changedEntries().length || this.asyncTodos.removedKeys().length) {
+      state.asyncTodos ??= {};
+      for (const key of this.asyncTodos.removedKeys()) delete state.asyncTodos[key];
+      for (const [key, board] of this.asyncTodos.changedEntries()) state.asyncTodos[key] = board;
+    }
     for (const name of ARRAY_FIELDS) if (this.arrayValues.has(name)) (state as unknown as Record<string, unknown>)[name] = this.arrayValues.get(name);
     if (this.events.replacedEvents) state.events = this.events.replacedEvents;
     else if (this.events.appendedEvents.length) state.events.push(...this.events.appendedEvents);
@@ -756,10 +883,11 @@ export class JobLedger {
         || !Number.isSafeInteger(initial.nextSequence) || !initial.acceptances) throw new Error('Invalid execution ledger state');
       this.state = { ...clone(initial), tickets: clone(initial.tickets ?? {}), handoffs: clone(initial.handoffs ?? []),
         conventions: clone(initial.conventions ?? []), artifactSpaces: clone(initial.artifactSpaces ?? []),
-        cases: clone(initial.cases ?? {}), receipts: clone(initial.receipts ?? []), facts: clone(initial.facts ?? []) };
+        cases: clone(initial.cases ?? {}), receipts: clone(initial.receipts ?? []), facts: clone(initial.facts ?? []),
+        asyncTodos: clone(initial.asyncTodos ?? {}) };
     } else {
       this.state = { version: 1, sourceId: randomUUID(), jobs: {}, attempts: {}, requests: {}, events: [], nextSequence: 1, acceptances: {}, tickets: {},
-        handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [] };
+        handoffs: [], conventions: [], artifactSpaces: [], cases: {}, receipts: [], facts: [], asyncTodos: {} };
     }
     for (const [attemptId, attempt] of Object.entries(this.state.attempts)) this.indexAttempt(attempt.jobId, attemptId);
   }
@@ -993,6 +1121,375 @@ export class JobLedger {
       return { steps: structuredClone(job.steps), blocked: exceeded, attemptCount: step.attemptCount };
     });
   }
+
+  // -----------------------------------------------------------------------------------------------
+  // Async Todo ledger (PR-A): the plan is durable here; execution state stays on Job/Step.
+  //
+  // Every write below runs inside ONE synchronous `mutate()`: the board revision is re-read from the
+  // in-memory overlay, compared, and only then written, so JSON and SQLite share exactly one CAS path
+  // (no conditional UPDATE, no read-await-write window). A conflict throws and discards the whole
+  // overlay, so no partially applied batch can reach either backend.
+  // -----------------------------------------------------------------------------------------------
+
+  /** One origin's board, created on demand inside the caller's mutation. */
+  private asyncTodoBoard(state: LedgerState, originSessionId: string, timestamp: string): AsyncTodoBoard {
+    const boards = state.asyncTodos ??= {};
+    const existing = Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    if (existing) return existing;
+    const created: AsyncTodoBoard = {
+      schemaVersion: 1, originSessionId, boardRevision: 0, items: {}, orderCounter: 0, todoIdSeq: 0,
+      tombstones: {}, watchdog: { epoch: 0, nudgesInEpoch: 0, nudgeSlots: {} },
+      createdAt: timestamp, updatedAt: timestamp,
+    };
+    boards[originSessionId] = created;
+    return created;
+  }
+
+  /** Job facts for the pure projection, read without cloning (an absent/archived job counts as finished). */
+  private asyncTodoJobFacts(state: LedgerState): (jobId: string) => TodoJobFacts | undefined {
+    return (jobId: string): TodoJobFacts | undefined => {
+      const job = this.peekJob(state, jobId);
+      return job ? todoJobFactsOf(job) : undefined;
+    };
+  }
+
+  private asyncTodoJobFinished(state: LedgerState, jobId: string): boolean {
+    const job = this.peekJob(state, jobId);
+    // An archived job only survives as a terminal fact, so a missing record is finished, not running.
+    return job === undefined || terminal.has(job.executionStatus);
+  }
+
+  private asyncTodoHasUnfinishedJob(state: LedgerState, todo: Pick<TodoItem, 'jobs'>): boolean {
+    return todo.jobs.some(link => link.active && !this.asyncTodoJobFinished(state, link.jobId));
+  }
+
+  /** Recompute the four-state projection for every item of one board (facts only; never the reverse). */
+  private recomputeAsyncTodoLifecycles(state: LedgerState, board: AsyncTodoBoard): void {
+    const lookup = this.asyncTodoJobFacts(state);
+    for (const todo of Object.values(board.items)) todo.lifecycle = projectTodoLifecycle(todo, board, lookup);
+  }
+
+  /** Append one board event under the reserved pseudo-job id, keeping the ledger's monotonic sequence. */
+  private appendAsyncTodoEvent(state: LedgerState, board: AsyncTodoBoard, type: string, data: Record<string, unknown>): void {
+    state.events.push({
+      eventId: randomUUID(), sourceId: state.sourceId, sequence: state.nextSequence++,
+      jobId: asyncTodoBoardJobId(board.originSessionId), jobVersion: board.boardRevision, type, observedAt: board.updatedAt,
+      data: clone({ originSessionId: board.originSessionId, boardRevision: board.boardRevision, ...data }),
+    });
+  }
+
+  /** A retried `clientRequestId` must return the recorded result instead of advancing the board again. */
+  private findAsyncTodoReplay(state: LedgerState, originSessionId: string, clientRequestId: string): { boardRevision: number; todoIds: string[] } | undefined {
+    const jobId = asyncTodoBoardJobId(originSessionId);
+    const events = state.events.filter(event => event.jobId === jobId && event.type === 'async_todo.upserted');
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const data = events[index]?.data as { clientRequestId?: unknown; boardRevision?: unknown; todoIds?: unknown } | undefined;
+      if (data?.clientRequestId !== clientRequestId) continue;
+      return {
+        boardRevision: Number(data.boardRevision ?? 0),
+        todoIds: Array.isArray(data.todoIds) ? data.todoIds.filter((value): value is string => typeof value === 'string') : [],
+      };
+    }
+    return undefined;
+  }
+
+  /** Validate the whole batch's capacity BEFORE writing anything; a board never truncates after a write. */
+  private assertAsyncTodoCapacity(board: AsyncTodoBoard, inputs: readonly TodoUpdateItemInput[]): void {
+    let count = Object.keys(board.items).length;
+    const creates = new Set<string>();
+    for (const input of inputs) {
+      if ('delete' in input) { if (Object.hasOwn(board.items, input.todoId)) count -= 1; continue; }
+      if (input.todoId !== undefined && Object.hasOwn(board.items, input.todoId)) continue;
+      const key = input.todoId ?? `#${creates.size}`;
+      if (creates.has(key)) throw new AsyncTodoError('invalid', `todoId ${key} appears twice in one batch`);
+      creates.add(key);
+    }
+    count += creates.size;
+    if (count > MAX_NON_TOMBSTONE_TODOS) {
+      throw new AsyncTodoError('limit', `An origin holds at most ${MAX_NON_TOMBSTONE_TODOS} todos; this batch would reach ${count}`);
+    }
+  }
+
+  /** A system-issued id is monotonic: `++todoIdSeq` can never collide with a live item or a tombstone. */
+  private issueAsyncTodoId(board: AsyncTodoBoard): string {
+    for (;;) {
+      board.todoIdSeq += 1;
+      const candidate = `todo-${board.todoIdSeq}`;
+      if (!Object.hasOwn(board.items, candidate) && !(board.tombstones && Object.hasOwn(board.tombstones, candidate))) return candidate;
+    }
+  }
+
+  /** Keep at most {@link MAX_TOMBSTONES} tombstones, evicting the earliest `deletedAt` first (FIFO). */
+  private trimAsyncTodoTombstones(board: AsyncTodoBoard): void {
+    const entries = Object.entries(board.tombstones ?? {});
+    if (entries.length <= MAX_TOMBSTONES) return;
+    entries.sort((a, b) => (a[1].deletedAt === b[1].deletedAt
+      ? (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+      : (a[1].deletedAt < b[1].deletedAt ? -1 : 1)));
+    board.tombstones = Object.fromEntries(entries.slice(entries.length - MAX_TOMBSTONES));
+  }
+
+  /** A todo id may never be re-purposed once a job or step referenced it (history stays attached). */
+  private asyncTodoIdReferencedByJob(state: LedgerState, todoId: string): boolean {
+    for (const job of this.peekAllJobs(state)) {
+      if (job.asyncTodoId === todoId || job.asyncTodoQueueId === todoId) return true;
+      if (job.steps?.some(step => step.asyncTodoId === todoId)) return true;
+    }
+    return false;
+  }
+
+  /** The contract body of one input, used for the frozen digest. */
+  private asyncTodoContractOf(input: TodoItemInput, todoId: string, originSessionId: string,
+    gates: TodoItem['gates'], acceptance: TodoAcceptanceSpec): TodoContractFields {
+    return {
+      todoId, originSessionId, title: input.title, goal: input.goal,
+      ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+      dependsOn: input.dependsOn, advancePolicy: input.advancePolicy, submitMode: input.submitMode,
+      gates, acceptance, ...(input.atomicTaskId !== undefined ? { atomicTaskId: input.atomicTaskId } : {}),
+    };
+  }
+
+  /** An omitted acceptance spec is derived from the goal (§3.5), never left empty. */
+  private asyncTodoAcceptanceOf(input: TodoItemInput): TodoAcceptanceSpec {
+    if (input.acceptance) return { criteria: [...input.acceptance.criteria],
+      ...(input.acceptance.requiredArtifacts ? { requiredArtifacts: [...input.acceptance.requiredArtifacts] } : {}),
+      allowHumanOverride: input.acceptance.allowHumanOverride === true };
+    const derived = input.goal.length > 2000 ? input.goal.slice(0, 2000) : input.goal;
+    return { criteria: [derived], allowHumanOverride: false };
+  }
+
+  /** Apply one create or update; returns the todo id it touched. */
+  private writeAsyncTodo(state: LedgerState, board: AsyncTodoBoard, input: TodoItemInput, timestamp: string): string {
+    const existing = input.todoId !== undefined && Object.hasOwn(board.items, input.todoId) ? board.items[input.todoId] : undefined;
+    if (input.todoId !== undefined && !existing) {
+      // The system namespace is reserved for gateway-issued ids; an existing `todo-<seq>` stays editable
+      // and deletable, which is why this check lives here instead of a global schema refine.
+      if (RESERVED_SYSTEM_TODO_ID_RE.test(input.todoId)) {
+        throw new AsyncTodoError('invalid', `todoId ${input.todoId} is in the gateway-reserved /^todo-[0-9]+$/ namespace; omit todoId to have the gateway issue one`);
+      }
+      if (board.tombstones && Object.hasOwn(board.tombstones, input.todoId)) {
+        throw new AsyncTodoError('conflict', `todoId ${input.todoId} was deleted and can never be reused`);
+      }
+      if (this.asyncTodoIdReferencedByJob(state, input.todoId)) {
+        throw new AsyncTodoError('conflict', `todoId ${input.todoId} is already referenced by a historical job or step`);
+      }
+    }
+    const todoId = existing ? existing.todoId : (input.todoId ?? this.issueAsyncTodoId(board));
+    const gates = normalizeTodoGates(input.gates, input.advancePolicy);
+    const acceptance = this.asyncTodoAcceptanceOf(input);
+    const wakePolicy = todoWakePolicySchema.parse(input.wakePolicy ?? {});
+    const digest = computeTodoContractDigest(this.asyncTodoContractOf(input, todoId, board.originSessionId, gates, acceptance));
+    if (existing) {
+      const contractChanged = digest !== existing.contractDigest;
+      if (contractChanged && (existing.terminalReason !== undefined || existing.terminalAt !== undefined)) {
+        throw new AsyncTodoError('conflict', `Todo ${todoId} is terminal; its contract is immutable — create a new todo with replacesTodoId`);
+      }
+      if (contractChanged && this.asyncTodoHasUnfinishedJob(state, existing)) {
+        throw new AsyncTodoError('conflict', `Todo ${todoId} is dispatched to an unfinished job; its goal/gates/acceptance are frozen — create a new todo with replacesTodoId`);
+      }
+      const updated: TodoItem = {
+        todoId, originSessionId: board.originSessionId, title: input.title, goal: input.goal,
+        ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+        dependsOn: [...input.dependsOn],
+        ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
+        ...(input.replacesTodoId !== undefined ? { replacesTodoId: input.replacesTodoId } : {}),
+        advancePolicy: input.advancePolicy, submitMode: input.submitMode, gates, acceptance,
+        ...(input.atomicTaskId !== undefined ? { atomicTaskId: input.atomicTaskId } : {}),
+        contractRevision: existing.contractRevision + (contractChanged ? 1 : 0), contractDigest: digest,
+        lifecycle: existing.lifecycle,
+        ...(existing.terminalReason !== undefined ? { terminalReason: existing.terminalReason } : {}),
+        jobs: existing.jobs, reviews: existing.reviews,
+        order: input.order ?? existing.order, wakePolicy,
+        todoRevision: existing.todoRevision + 1, createdAt: existing.createdAt, updatedAt: timestamp,
+        ...(existing.terminalAt !== undefined ? { terminalAt: existing.terminalAt } : {}),
+      };
+      board.items[todoId] = updated;
+      return todoId;
+    }
+    const created: TodoItem = {
+      todoId, originSessionId: board.originSessionId, title: input.title, goal: input.goal,
+      ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+      dependsOn: [...input.dependsOn],
+      ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
+      ...(input.replacesTodoId !== undefined ? { replacesTodoId: input.replacesTodoId } : {}),
+      advancePolicy: input.advancePolicy, submitMode: input.submitMode, gates, acceptance,
+      ...(input.atomicTaskId !== undefined ? { atomicTaskId: input.atomicTaskId } : {}),
+      contractRevision: 1, contractDigest: digest, lifecycle: 'active',
+      jobs: [], reviews: [],
+      order: input.order ?? (board.orderCounter += 1), wakePolicy,
+      todoRevision: 1, createdAt: timestamp, updatedAt: timestamp,
+    };
+    board.items[todoId] = created;
+    return todoId;
+  }
+
+  /** Soft-delete one todo; an unfinished bound job refuses it (409), terminal history stays readable. */
+  private deleteAsyncTodo(state: LedgerState, board: AsyncTodoBoard, todoId: string, timestamp: string): string {
+    const existing = Object.hasOwn(board.items, todoId) ? board.items[todoId] : undefined;
+    if (!existing) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
+    if (this.asyncTodoHasUnfinishedJob(state, existing)) {
+      throw new AsyncTodoError('conflict', `Todo ${todoId} still has an unfinished bound job; finish or cancel it before deleting`);
+    }
+    delete board.items[todoId];
+    const tombstones = board.tombstones ??= {};
+    tombstones[todoId] = { todoId, deletedAt: timestamp };
+    this.trimAsyncTodoTombstones(board);
+    return todoId;
+  }
+
+  /**
+   * Create / edit / soft-delete a batch of todos in one synchronous transaction.
+   *
+   * Order is deliberate: idempotent replay first (a retry carries the OLD expected revision and must
+   * not look stale), then the CAS comparison, then an all-or-nothing capacity check, then the writes.
+   * Any rejection throws and the overlay is discarded: no half batch, no bumped revision, no event.
+   */
+  upsertAsyncTodos(originSessionId: string, items: readonly TodoUpdateItemInput[], options: AsyncTodoUpsertOptions = {}): AsyncTodoUpsertResult {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Array.isArray(items) || items.length === 0) throw new AsyncTodoError('invalid', 'async todo upsert requires at least one item');
+    if (items.length > 50) throw new AsyncTodoError('invalid', `async todo upsert accepts at most 50 items per batch (got ${items.length})`);
+    if (options.clientRequestId !== undefined) nonempty(options.clientRequestId, 'clientRequestId');
+    const parsed = items.map((item, index) => {
+      const result = todoUpdateItemInputSchema.safeParse(item);
+      if (!result.success) throw new AsyncTodoError('invalid', `todo item ${index}: ${describeIssues(result.error.issues)}`);
+      return result.data;
+    });
+    const timestamp = options.now ?? now();
+    return this.mutate(state => {
+      const board = this.asyncTodoBoard(state, originSessionId, timestamp);
+      if (options.clientRequestId !== undefined) {
+        const replayed = this.findAsyncTodoReplay(state, originSessionId, options.clientRequestId);
+        if (replayed) {
+          return {
+            boardRevision: replayed.boardRevision,
+            items: replayed.todoIds.filter(todoId => Object.hasOwn(board.items, todoId)).map(todoId => clone(board.items[todoId]!)),
+            replayed: true,
+          };
+        }
+      }
+      if (options.expectedBoardRevision !== undefined && options.expectedBoardRevision !== board.boardRevision) {
+        throw new AsyncTodoError('conflict', `Board revision conflict: expected ${options.expectedBoardRevision}, found ${board.boardRevision}`);
+      }
+      this.assertAsyncTodoCapacity(board, parsed);
+      const touched: string[] = [];
+      for (const input of parsed) {
+        touched.push('delete' in input
+          ? this.deleteAsyncTodo(state, board, input.todoId, timestamp)
+          : this.writeAsyncTodo(state, board, input, timestamp));
+      }
+      assertTodoDependencyGraph(board.items);
+      this.recomputeAsyncTodoLifecycles(state, board);
+      board.boardRevision += 1;
+      board.updatedAt = timestamp;
+      const todoIds = [...new Set(touched)];
+      this.appendAsyncTodoEvent(state, board, 'async_todo.upserted', {
+        kind: 'async_todo.upserted', todoIds,
+        ...(options.clientRequestId !== undefined ? { clientRequestId: options.clientRequestId } : {}),
+      });
+      return {
+        boardRevision: board.boardRevision,
+        items: todoIds.filter(todoId => Object.hasOwn(board.items, todoId)).map(todoId => clone(board.items[todoId]!)),
+        replayed: false,
+      };
+    });
+  }
+
+  /**
+   * Bind a job that already exists to a todo, in the same transaction as `LedgerJob.asyncTodoId`.
+   * A todo accepts one active link, and one job accepts one todo: both directions are checked here,
+   * so two concurrent dispatchers cannot both win (the loser sees the first binding and gets 409).
+   */
+  bindJobToAsyncTodo(originSessionId: string, todoId: string, jobId: string, options: AsyncTodoBindOptions = {}): TodoItem {
+    nonempty(originSessionId, 'originSessionId'); nonempty(todoId, 'todoId'); nonempty(jobId, 'jobId');
+    const timestamp = options.now ?? now();
+    return this.mutate(state => {
+      const boards = state.asyncTodos;
+      const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+      if (!board) throw new AsyncTodoError('not_found', 'No async todo board for this origin');
+      const todo = Object.hasOwn(board.items, todoId) ? board.items[todoId] : undefined;
+      if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
+      if (options.expectedTodoRevision !== undefined && options.expectedTodoRevision !== todo.todoRevision) {
+        throw new AsyncTodoError('conflict', `Todo revision conflict: expected ${options.expectedTodoRevision}, found ${todo.todoRevision}`);
+      }
+      const job = this.job(state, originSessionId, jobId);
+      const boundTodoId = job.asyncTodoId ?? job.asyncTodoQueueId;
+      if (boundTodoId !== undefined && boundTodoId !== todoId) {
+        throw new AsyncTodoError('conflict', `Job ${jobId} is already bound to async todo ${boundTodoId}`);
+      }
+      for (const other of Object.values(board.items)) {
+        if (other.todoId === todoId) continue;
+        if (other.jobs.some(link => link.jobId === jobId && link.active)) {
+          throw new AsyncTodoError('conflict', `Job ${jobId} is already linked to async todo ${other.todoId}`);
+        }
+      }
+      const currentLink = todo.jobs.find(link => link.jobId === jobId);
+      const otherActive = todo.jobs.find(link => link.active && link.jobId !== jobId && !this.asyncTodoJobFinished(state, link.jobId));
+      if (otherActive) throw new AsyncTodoError('conflict', `Todo ${todoId} is already bound to unfinished job ${otherActive.jobId}`);
+      if (currentLink?.active === true && job.asyncTodoId === todoId) {
+        // Re-binding the same pair is idempotent: refresh the projected facts, never duplicate the link.
+        if (job.currentAttemptId) currentLink.lastAttemptId = job.currentAttemptId;
+        currentLink.lastExecutionStatus = job.executionStatus;
+        return clone(todo);
+      }
+      const link: TodoJobLink = {
+        jobId, active: true, ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
+        boundAt: timestamp, ...(job.currentAttemptId ? { lastAttemptId: job.currentAttemptId } : {}),
+        lastExecutionStatus: job.executionStatus,
+      };
+      todo.jobs = currentLink ? todo.jobs.map(item => (item.jobId === jobId ? link : item)) : [...todo.jobs, link];
+      job.asyncTodoId = todoId;
+      todo.todoRevision += 1;
+      todo.updatedAt = timestamp;
+      this.recomputeAsyncTodoLifecycles(state, board);
+      board.boardRevision += 1;
+      board.updatedAt = timestamp;
+      this.appendAsyncTodoEvent(state, board, 'async_todo.job_bound', {
+        kind: 'async_todo.job_bound', todoId, jobId, ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
+      });
+      return clone(todo);
+    });
+  }
+
+  /** One origin's board (a clone; callers cannot mutate the live ledger through it). */
+  getAsyncTodoBoard(originSessionId: string): AsyncTodoBoard | undefined {
+    const boards = this.state.asyncTodos;
+    if (!boards || !Object.hasOwn(boards, originSessionId)) return undefined;
+    return clone(boards[originSessionId]!);
+  }
+
+  /** One todo with its links projected as {@link TodoItemView} (queueDelivery read live from the job). */
+  getAsyncTodo(originSessionId: string, todoId: string): TodoItemView | undefined {
+    const boards = this.state.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    const todo = board && Object.hasOwn(board.items, todoId) ? board.items[todoId] : undefined;
+    return todo ? this.projectAsyncTodoView(todo) : undefined;
+  }
+
+  /** Ordered, filtered, bounded list of one origin's todos (order, then todoId for a stable tie-break). */
+  listAsyncTodos(originSessionId: string, filter: AsyncTodoFilter = {}): TodoItemView[] {
+    const boards = this.state.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    if (!board) return [];
+    const offset = Number.isSafeInteger(filter.offset) && filter.offset! > 0 ? filter.offset! : 0;
+    const limit = Number.isSafeInteger(filter.limit) && filter.limit! > 0 ? Math.min(filter.limit!, MAX_NON_TOMBSTONE_TODOS) : MAX_NON_TOMBSTONE_TODOS;
+    return Object.values(board.items)
+      .filter(todo => (filter.lifecycle === undefined || todo.lifecycle === filter.lifecycle)
+        && (filter.caseId === undefined || todo.caseId === filter.caseId))
+      .sort((a, b) => (a.order === b.order ? (a.todoId < b.todoId ? -1 : a.todoId > b.todoId ? 1 : 0) : a.order - b.order))
+      .slice(offset, offset + limit)
+      .map(todo => this.projectAsyncTodoView(todo));
+  }
+
+  private projectAsyncTodoView(todo: TodoItem): TodoItemView {
+    return {
+      ...clone(todo),
+      jobs: todo.jobs.map(link => {
+        const job = this.hotJob(link.jobId) ?? this.externalJob(link.jobId);
+        return { ...clone(link), ...(job?.queueDelivery ? { queueDelivery: clone(job.queueDelivery) } : {}) };
+      }),
+    };
+  }
+
   /** Notify the post-commit observer exactly once per committed mutation; a throwing observer is contained. */
   private commitObserver(): void {
     const observer = this.options.onCommit;
@@ -1043,6 +1540,12 @@ export class JobLedger {
     const overlay = this.overlayOf.get(state as object);
     if (overlay) return overlay.peekAllAttempts();
     return Object.values(state.attempts);
+  }
+  /** Every job visible to the current mutation without cloning untouched records (Async Todo scans). */
+  private peekAllJobs(state: LedgerState): LedgerJob[] {
+    const overlay = this.overlayOf.get(state as object);
+    if (overlay) return overlay.peekAllJobs();
+    return Object.values(state.jobs);
   }
   private peekJob(state: LedgerState, jobId: string): LedgerJob | undefined {
     const overlay = this.overlayOf.get(state as object);
@@ -1421,6 +1924,12 @@ export class JobLedger {
     return Object.values(this.state.jobs).filter(job => job.originSessionId === originSessionId).map(job => this.get(originSessionId, job.jobId));
   }
   events(originSessionId: string, jobId?: string, afterSequence = 0): LedgerEvent[] {
+    // The Todo board owns its events under a reserved pseudo-job id (never a real Job). It is not in
+    // `jobs`, so without this branch its audit trail would be invisible to the origin-scoped reader.
+    const boardJobId = asyncTodoBoardJobId(originSessionId);
+    if (jobId === boardJobId) {
+      return clone(this.state.events.filter(event => event.jobId === boardJobId && event.sequence > afterSequence));
+    }
     const hotJob = jobId ? this.hotJob(jobId) : undefined;
     // SQLite mode: a cold job's events are answered by the backend point query, never by loading the
     // whole cold partition into memory.
@@ -1435,6 +1944,7 @@ export class JobLedger {
     const pool = jobId && archived ? [...this.state.events, ...archived.events] : this.state.events;
     return clone(pool.filter(event => event.sequence > afterSequence && (!jobId || event.jobId === jobId)
       && (this.hotJob(event.jobId)?.originSessionId === originSessionId
+        || event.jobId === boardJobId
         || (archived && Object.hasOwn(archived.jobs, event.jobId) && archived.jobs[event.jobId]?.originSessionId === originSessionId))));
   }
   findByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined {

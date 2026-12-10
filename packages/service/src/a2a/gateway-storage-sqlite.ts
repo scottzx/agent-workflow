@@ -25,8 +25,8 @@ import type { StatementSync } from 'node:sqlite';
 import { openGatewaySqlite, GATEWAY_SQLITE_FILENAME, type GatewaySqliteDatabase } from './sqlite-db.js';
 import { migrateJsonStateToSqlite } from './sqlite-migration.js';
 import {
-  SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, buildRowValues, canonicalInsertColumns, gatewayTable, getMeta, insertSql,
-  noticeIdOf, rowMapKey, rowToRecord, setMeta, type SqlValue,
+  SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, asyncTodoBoardOf, asyncTodoBoardRow, buildRowValues, canonicalInsertColumns,
+  createTableSql, gatewayTable, getMeta, insertSql, noticeIdOf, rowMapKey, rowToRecord, setMeta, type SqlValue,
 } from './sqlite-schema.js';
 import type {
   BusinessAcceptance, LedgerAttempt, LedgerEvent, LedgerJob, LedgerState, RequestRecord,
@@ -36,6 +36,7 @@ import type { ArtifactSpace } from '../execution/spaces.js';
 import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
+import type { AsyncTodoBoard } from '../execution/async-todo.js';
 import { sanitizeTopologyEdge, type TelemetryEdgeFilter, type TopologyEdge } from '../execution/topology-telemetry.js';
 import type {
   ColdArchiveBatch, ColdLedgerJobInfo, GatewayStorage, GatewayWrapperState, HideArchivedSessionsResult, LedgerBackend, LedgerDelta,
@@ -161,6 +162,15 @@ export class SqliteLedgerBackend implements LedgerBackend {
     }
     if (delta.receiptsChanged) this.replaceArray('ledger_receipts', delta.receipts as unknown as Array<Record<string, unknown>>);
     if (delta.factsChanged) this.replaceArray('ledger_facts', delta.facts as unknown as Array<Record<string, unknown>>);
+    // Async Todo boards: only the origins this mutation touched are upserted (one row each), never the
+    // whole board map. The board itself travels in `board_json`; the key is the external map key.
+    if (delta.asyncTodosChanged) {
+      const spec = gatewayTable('ledger_async_todos');
+      const statement = this.stmt(insertSql(spec));
+      Object.entries(delta.asyncTodos).forEach(([originSessionId, board], index) => statement.run(
+        ...buildRowValues(spec, asyncTodoBoardRow(originSessionId, board) as unknown as Record<string, unknown>, { externalKey: originSessionId, ord: index }),
+      ));
+    }
 
     // 5) Meta: source id, monotonically hot next sequence, and the runtime-write marker export relies on.
     setMeta(db, 'ledger_source_id', delta.sourceId);
@@ -503,7 +513,30 @@ export class SqliteGatewayStorage implements GatewayStorage {
       cases: this.readAllMap('ledger_cases') as Record<string, CaseRecord>,
       receipts: this.readAllArray('ledger_receipts') as CaseReceipt[],
       facts: this.readAllArray('ledger_facts') as CaseFact[],
+      asyncTodos: this.readAsyncTodoBoards(),
     };
+  }
+
+  /**
+   * Read every Async Todo board. A database written before PR-A has no `ledger_async_todos` table at
+   * all: create it in place (same schema, `IF NOT EXISTS`, no version bump) and read it as empty so an
+   * old `gateway.sqlite` upgrades without a migration step and without losing anything.
+   */
+  private readAsyncTodoBoards(): Record<string, AsyncTodoBoard> {
+    const spec = gatewayTable('ledger_async_todos');
+    if (!this.tableExists('ledger_async_todos')) {
+      this.db.exec(createTableSql(spec));
+      return {};
+    }
+    const output: Record<string, AsyncTodoBoard> = {};
+    for (const row of this.db.all('SELECT * FROM ledger_async_todos ORDER BY ord')) {
+      output[rowMapKey(spec, row)] = asyncTodoBoardOf(rowToRecord(spec, row));
+    }
+    return output;
+  }
+
+  private tableExists(name: string): boolean {
+    return Boolean(this.db.get("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?", name));
   }
 
   private readMapOfArrays(table: string, hotJobIds: Set<string>): Record<string, unknown[]> {
