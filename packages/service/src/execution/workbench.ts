@@ -91,7 +91,9 @@ export interface AcpTaskDetail extends AcpTaskSummary {
 export interface WorkbenchSource { ledger: LedgerState; runs: readonly PptDeliveryRun[]; reviews: readonly HumanReviewRequest[];
   reportRuns?: readonly ReportReviewRun[]; processRequests?: readonly ProcessRequest[]; actorId: string; allowedOrigins?: readonly string[]; now?: number;
   /** On-demand Stage 1 atomic task outcome lookup, invoked only when projecting a single task detail (`GET /workbench/tasks/:jobId`). */
-  atomicTaskOutcome?: (attemptId: string, executionStatus: string) => AtomicTaskOutcome | undefined; }
+  atomicTaskOutcome?: (attemptId: string, executionStatus: string) => AtomicTaskOutcome | undefined;
+  /** Optional hot+cold Todo job facts lookup (defaults to hot `ledger.jobs` when omitted by unit tests). */
+  todoJobLookup?: (originSessionId: string) => TodoJobLookup; }
 export type { AgentDraft, AgentRelease, WorkbenchAgentRow };
 export interface WorkbenchSnapshot { sourceId: string; tasks: AcpTaskSummary[]; details: Record<string, AcpTaskDetail> }
 export interface WorkbenchListQuery { filter?: 'all' | 'pending' | 'working' | 'failed'; limit?: number; offset?: number }
@@ -786,10 +788,11 @@ export interface WorkbenchTodoDetail extends WorkbenchTodoRow {
   boardRevision: number;
 }
 
-/** The `jobId` → facts lookup the pure Todo projections need, built from one ledger state. */
-function workbenchTodoJobLookup(ledger: LedgerState, originSessionId: string): TodoJobLookup {
+/** The `jobId` → facts lookup the pure Todo projections need, consulting cold archive when wired. */
+function workbenchTodoJobLookup(source: WorkbenchSource, originSessionId: string): TodoJobLookup {
+  if (source.todoJobLookup) return source.todoJobLookup(originSessionId);
   return (jobId: string) => {
-    const job = Object.hasOwn(ledger.jobs, jobId) ? ledger.jobs[jobId] : undefined;
+    const job = Object.hasOwn(source.ledger.jobs, jobId) ? source.ledger.jobs[jobId] : undefined;
     return !job || job.originSessionId !== originSessionId ? undefined : todoJobFactsOf(job);
   };
 }
@@ -853,9 +856,9 @@ export function workbenchTodoReadiness(todo: TodoItem, board: AsyncTodoBoard, lo
 }
 
 /** The read-only row of ONE todo. Every text field is redacted and clipped; nothing else is exposed. */
-function projectWorkbenchTodoRow(ledger: LedgerState, board: AsyncTodoBoard, todo: TodoItem): WorkbenchTodoRow {
-  const lookup = workbenchTodoJobLookup(ledger, board.originSessionId);
-  const lifecycle = todoLiveLifecycle(todo, board, lookup);
+function projectWorkbenchTodoRow(source: WorkbenchSource, board: AsyncTodoBoard, todo: TodoItem,
+  lookup: TodoJobLookup = workbenchTodoJobLookup(source, board.originSessionId),
+  lifecycle: TodoLifecycle = todoLiveLifecycle(todo, board, lookup)): WorkbenchTodoRow {
   return {
     todoId: todo.todoId,
     originSessionId: todo.originSessionId,
@@ -877,7 +880,7 @@ function projectWorkbenchTodoRow(ledger: LedgerState, board: AsyncTodoBoard, tod
     ...(todo.terminalReason !== undefined ? { terminalReason: todo.terminalReason } : {}),
     wake: { scope: todo.wakePolicy.scope, notifyOnTerminal: todo.wakePolicy.notifyOnTerminal, nudgeWhenIdle: todo.wakePolicy.nudgeWhenIdle },
     ...(todo.reviews.length ? { latestReviewStatus: todo.reviews[todo.reviews.length - 1]!.reviewStatus } : {}),
-    jobs: todo.jobs.map(link => todoJobRow(ledger, board.originSessionId, link)),
+    jobs: todo.jobs.map(link => todoJobRow(source.ledger, board.originSessionId, link)),
   };
 }
 
@@ -903,15 +906,17 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
   const counts: Record<TodoLifecycle, number> = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
   const boards = source.ledger.asyncTodos ?? {};
   const origins = visibleTodoOrigins(source, query.originSessionId);
-  const scoped: { board: AsyncTodoBoard; todo: TodoItem }[] = [];
+  const scoped: { board: AsyncTodoBoard; todo: TodoItem; lookup: TodoJobLookup; lifecycle: TodoLifecycle }[] = [];
   for (const origin of origins) {
     const board = boards[origin];
     if (!board) continue;
+    const lookup = workbenchTodoJobLookup(source, origin);
     for (const todo of Object.values(board.items)) {
       if (query.caseId !== undefined && todo.caseId !== query.caseId) continue;
-      counts[todo.lifecycle] += 1;
-      if (query.lifecycle !== undefined && todo.lifecycle !== query.lifecycle) continue;
-      scoped.push({ board, todo });
+      const lifecycle = todoLiveLifecycle(todo, board, lookup);
+      counts[lifecycle] += 1;
+      if (query.lifecycle !== undefined && lifecycle !== query.lifecycle) continue;
+      scoped.push({ board, todo, lookup, lifecycle });
     }
   }
   scoped.sort((a, b) => (a.todo.originSessionId === b.todo.originSessionId
@@ -927,7 +932,7 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
     offset,
     limit,
     counts,
-    items: scoped.slice(offset, offset + limit).map(entry => projectWorkbenchTodoRow(source.ledger, entry.board, entry.todo)),
+    items: scoped.slice(offset, offset + limit).map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle)),
   };
 }
 
@@ -944,7 +949,7 @@ export function getWorkbenchTodo(source: WorkbenchSource, todoId: string, origin
     if (!board || !Object.hasOwn(board.items, todoId)) continue;
     const todo = board.items[todoId];
     if (!todo) continue;
-    return { ...projectWorkbenchTodoRow(source.ledger, board, todo), boardRevision: board.boardRevision };
+    return { ...projectWorkbenchTodoRow(source, board, todo), boardRevision: board.boardRevision };
   }
   return undefined;
 }

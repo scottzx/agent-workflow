@@ -6930,7 +6930,8 @@ export class RemoteAgentGateway {
       atomicTaskOutcome: (attemptId: string, executionStatus: string) => {
         const raw = this.state.jobs.find(item => item.attemptId === attemptId);
         return this.atomicTaskOutcomeOf(raw, executionStatus, raw?.task ? Task.fromJSON(raw.task) : undefined);
-      } };
+      },
+      todoJobLookup: (originSessionId: string) => this.ledger.asyncTodoFactsLookup(originSessionId) };
   }
   private workbench<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.workbenchQueue.then(operation);
