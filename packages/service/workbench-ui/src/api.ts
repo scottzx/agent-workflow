@@ -25,6 +25,8 @@ import type {
     AcpTraceTopology,
     AcpSessionSpectrum,
     AcpSessionTimeline,
+    AcpTodoDetail,
+    AcpTodoList,
 } from './types.js';
 
 /** The page talks only to its own gateway. The login cookie never leaves this origin. */
@@ -207,6 +209,31 @@ export const acpTelemetryService = {
      */
     sessionTimeline: (sessionId: string): Promise<AcpSessionTimeline> =>
         call(`/telemetry/sessions/${encodeURIComponent(sessionId)}/timeline`),
+};
+
+/**
+ * PR-D: the read-only Async Todo view. Two GETs and nothing else — there is deliberately no `upsert`,
+ * no `dispatch` and no `review` here, because a plan edit belongs to the private Layer B RPC and a
+ * person's release belongs to the task step routes. A missing write method is the strongest guarantee
+ * that this panel can never mutate a board.
+ */
+export const acpTodoService = {
+    list(query: { originSessionId?: string; lifecycle?: string; caseId?: string; limit?: number; offset?: number } = {}): Promise<AcpTodoList> {
+        const params = new URLSearchParams();
+        if (query.originSessionId) params.set('originSessionId', query.originSessionId);
+        if (query.lifecycle) params.set('lifecycle', query.lifecycle);
+        if (query.caseId) params.set('caseId', query.caseId);
+        if (query.limit !== undefined) params.set('limit', String(query.limit));
+        if (query.offset !== undefined) params.set('offset', String(query.offset));
+        const search = params.toString();
+        return call(`/todos${search ? `?${search}` : ''}`);
+    },
+    get: (todoId: string, originSessionId?: string): Promise<AcpTodoDetail> => {
+        const params = new URLSearchParams();
+        if (originSessionId) params.set('originSessionId', originSessionId);
+        const search = params.toString();
+        return call(`/todos/${encodeURIComponent(todoId)}${search ? `?${search}` : ''}`);
+    },
 };
 
 export const acpTaskService = {

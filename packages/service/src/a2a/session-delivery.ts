@@ -61,7 +61,7 @@ export function formatMergedBatchText(batch: readonly MergeBatchEntry[]): string
   ].join('\n\n');
 }
 /** Message ID namespaces owned by durable task notifications; callers must never queue into them. */
-export const RESERVED_MESSAGE_ID_PREFIXES = ['a2a-notice:', 'execution-notice:', 'process-request:', 'sub-notice:'] as const;
+export const RESERVED_MESSAGE_ID_PREFIXES = ['a2a-notice:', 'execution-notice:', 'process-request:', 'sub-notice:', 'async-todo:'] as const;
 export function isReservedMessageId(messageId: string): boolean {
   return RESERVED_MESSAGE_ID_PREFIXES.some(prefix => messageId.startsWith(prefix));
 }
@@ -888,6 +888,42 @@ export class SessionDelivery {
     if (!head || (head.status !== 'rejected' && head.status !== 'unknown')) return undefined;
     return { status: head.status, ...(head.error ? { error: head.error } : {}) };
   }
+  /**
+   * The REAL head of one owner FIFO and whether a new owner message could be pushed past it (§4.4, A24).
+   *
+   * The head is the first row the pump would consider (`status !== 'accepted' && !processedAt`); an
+   * `accepted` or already-processed historical row never blocks. `blockedHeadError()` only knows two of
+   * the four suppress states (`rejected` / `unknown`), so the Watchdog must not use it alone: a
+   * `dispatching` head is a host call in flight, and an UNDUE `retrying` head is a scheduled retry that
+   * a new message would have to wait behind. A DUE retry is pushable — the pump is about to consume it.
+   *
+   * Pure read: it never mutates the queue, never advances a retry and never touches storage health.
+   */
+  ownerQueueHeadState(originSessionId: string, nowMs: number): {
+    blocked: boolean;
+    status?: SessionDeliveryStatus;
+    reason?: 'dispatching' | 'retrying' | 'unknown' | 'rejected';
+    nextAttemptAt?: string;
+    error?: string;
+  } {
+    // `accepted` rows are already admitted and a processed row is history: neither is a queue head.
+    const head = this.store.listDeliveriesByOrigin(originSessionId).find(entry => entry.status !== 'accepted' && !entry.processedAt);
+    if (!head) return { blocked: false };
+    const detail = { status: head.status, ...(head.nextAttemptAt ? { nextAttemptAt: head.nextAttemptAt } : {}), ...(head.error ? { error: head.error } : {}) };
+    if (head.status === 'dispatching') return { blocked: true, reason: 'dispatching', ...detail };
+    if (head.status === 'unknown') return { blocked: true, reason: 'unknown', ...detail };
+    if (head.status === 'rejected') return { blocked: true, reason: 'rejected', ...detail };
+    if (head.status === 'retrying') {
+      const due = head.nextAttemptAt === undefined ? 0 : Date.parse(head.nextAttemptAt);
+      // An unparseable/absent schedule is treated as DUE: the pump's own rule decides, and a Watchdog
+      // may never suppress on a fact it cannot read.
+      if (Number.isFinite(due) && due > nowMs) return { blocked: true, reason: 'retrying', ...detail };
+      return { blocked: false, ...detail };
+    }
+    // `pending`: the ordinary case — nothing is ahead of a new message but an unclaimed row.
+    return { blocked: false, ...detail };
+  }
+
   /**
    * Delete one just-enqueued record that the host explicitly rejected, so a failed cross-session send
    * leaves no dirty delivery (and no `blockedTargets`/`blockedOrigins`). Guarded on the exact

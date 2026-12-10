@@ -24,7 +24,7 @@ import { A2AAutomation, automationConfigSchema, createAutomationServer } from '.
 import { sessionHostSchema } from './session-hosts.js';
 import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
-import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
+import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
 import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
@@ -89,7 +89,8 @@ import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
-import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, type AcpTaskSummary, type WorkbenchListQuery } from '../execution/workbench.js';
+import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
+  WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
@@ -103,8 +104,10 @@ import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverab
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
 import {
-  AsyncTodoError, buildTodoSnapshot, clipCodePoints, isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema,
-  type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
+  ASYNC_TODO_EVENT_JOB_PREFIX, AsyncTodoError, asyncTodoBoardJobId, buildTodoSnapshot, clipCodePoints, computeTodoCandidateSignature,
+  isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema, todoJobFactsOf, todoLifecycleSchema, todoSnapshotReadiness,
+  todoWaveDedupeKey, todoWaveMembers, todoWaveTerminalStatus, asyncTodoNudgeMessageId, asyncTodoWaveMessageId,
+  type AsyncTodoBoard, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
 } from '../execution/async-todo.js';
 import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
 import {
@@ -5753,6 +5756,11 @@ export class RemoteAgentGateway {
           }
         }
       }, phaseTimeoutMs);
+      // PR-D: the Async Todo Watchdog. It sits AFTER `advanceStepJobs`/`enqueueNotices` (so every
+      // terminal Job fact and every queued owner notice is already visible) and BEFORE
+      // `reconcileSessions` (so a nudge it queues is drained by the same round). It never gates the
+      // phases around it: a throw is contained by `runReconcilePhase` like any other phase.
+      await this.runReconcilePhase('asyncTodoWatchdog', () => this.reconcileAsyncTodoWatchdog(), phaseTimeoutMs);
       await this.runReconcilePhase('expireProcessRequests', () => {
         if (!this.sessions.healthy) return;
         const nowMs = this.now();
@@ -6999,15 +7007,89 @@ export class RemoteAgentGateway {
     }
     if (latest <= this.lastPublishedSequence) return;
     const changed = new Set<string>();
+    // §6.5: the Todo board owns its events under a reserved pseudo-`jobId` (`async-todo:<origin>`), which
+    // is NOT in `next.jobs`. It is recognised FIRST and published from `next.asyncTodos[origin]`, so the
+    // ordinary branch below keeps its `if (!next.jobs[jobId]) continue` guard untouched.
+    const boardHints = new Map<string, { todoId?: string; jobId?: string }>();
     for (let index = events.length - 1; index >= 0 && events[index]!.sequence > this.lastPublishedSequence; index -= 1) {
-      changed.add(events[index]!.jobId);
+      const event = events[index]!;
+      changed.add(event.jobId);
+      if (!event.jobId.startsWith(ASYNC_TODO_EVENT_JOB_PREFIX)) continue;
+      const origin = event.jobId.slice(ASYNC_TODO_EVENT_JOB_PREFIX.length);
+      if (!origin) continue;
+      const hint = boardHints.get(origin) ?? {};
+      const data = event.data && typeof event.data === 'object'
+        ? event.data as { todoId?: unknown; todoIds?: unknown; jobId?: unknown } : undefined;
+      // A batch upsert names `todoIds`; a single-todo event names `todoId`. Only an unambiguous single
+      // target is projected, so a batch never makes the frame look like it describes one todo.
+      if (hint.todoId === undefined && typeof data?.todoId === 'string') hint.todoId = data.todoId;
+      if (hint.todoId === undefined && Array.isArray(data?.todoIds) && data.todoIds.length === 1
+        && typeof data.todoIds[0] === 'string') hint.todoId = data.todoIds[0] as string;
+      if (hint.jobId === undefined && typeof data?.jobId === 'string') hint.jobId = data.jobId;
+      boardHints.set(origin, hint);
     }
     this.lastPublishedSequence = latest;
     for (const jobId of changed) {
+      const boardOrigin = jobId.startsWith(ASYNC_TODO_EVENT_JOB_PREFIX) ? jobId.slice(ASYNC_TODO_EVENT_JOB_PREFIX.length) : undefined;
+      if (boardOrigin !== undefined) {
+        this.emitAsyncTodoUpdate(next, boardOrigin, boardHints.get(boardOrigin));
+        continue;
+      }
       const job = next.jobs[jobId];
       if (!job) continue;
       this.emitTaskUpdate(job, next.attempts[job.currentAttemptId], next.acceptances[jobId]?.at(-1));
     }
+  }
+
+  /**
+   * Publish ONE `todo_updated` frame for an origin's board revision (§6.5, A30/A31).
+   *
+   * Three gates, in this order:
+   *   1. the origin's OWN allow-list decision — re-read here instead of trusting any stale annotation,
+   *      and `allowedOrigins: []` therefore publishes NOTHING (a hidden origin is never widened by an
+   *      allowed ancestor);
+   *   2. an existing board whose key really is that origin (the pseudo prefix is parsed, then verified);
+   *   3. a per-revision signature, so a burst of board writes cannot emit the same frame twice.
+   *
+   * The payload is ids, lifecycle/readiness and counts only: no goal body, no prompt, no credential.
+   * The Watchdog's own nudge write-back never appends a board event, so it can never reach this method.
+   */
+  private emitAsyncTodoUpdate(next: LedgerState, originSessionId: string, hint?: { todoId?: string; jobId?: string }): void {
+    const allowed = this.workbenchAllowedOrigins();
+    if (allowed !== undefined && !allowed.has(originSessionId)) return;
+    const boards = next.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    if (!board || board.originSessionId !== originSessionId) return;
+    const boardJobId = asyncTodoBoardJobId(originSessionId);
+    const signature = `${board.boardRevision}`;
+    if (this.taskUpdateSignatures.get(boardJobId) === signature) return;
+    this.taskUpdateSignatures.set(boardJobId, signature);
+    const counts = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
+    for (const todo of Object.values(board.items)) counts[todo.lifecycle] += 1;
+    const todo = hint?.todoId !== undefined && Object.hasOwn(board.items, hint.todoId) ? board.items[hint.todoId] : undefined;
+    try {
+      this.workbenchEvents.publish({
+        name: 'todo_updated',
+        jobId: boardJobId,
+        originSessionId,
+        data: {
+          originSessionId, boardRevision: board.boardRevision, total: Object.keys(board.items).length, counts,
+          ...(todo ? {
+            todoId: todo.todoId, lifecycle: todo.lifecycle,
+            readiness: todoSnapshotReadiness(todo, board, this.asyncTodoFactsLookupOf(next, originSessionId)),
+          } : {}),
+          ...(todo?.jobs.length ? { jobId: todo.jobs[todo.jobs.length - 1]!.jobId } : hint?.jobId !== undefined ? { jobId: hint.jobId } : {}),
+        },
+      });
+    } catch { /* a frame is best-effort and must never change a durable decision */ }
+  }
+
+  /** The Job-fact lookup a projection over an UNCOMMITTED-next state needs (publish path only). */
+  private asyncTodoFactsLookupOf(state: LedgerState, originSessionId: string): (jobId: string) => ReturnType<typeof todoJobFactsOf> | undefined {
+    return (jobId: string) => {
+      const job = Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
+      return !job || job.originSessionId !== originSessionId ? undefined : todoJobFactsOf(job);
+    };
   }
   /** Publish one job's current facts unless the last published signature already described them. */
   private emitTaskUpdate(job: LedgerJob, attempt: LedgerAttempt | undefined, acceptance: BusinessAcceptance | undefined): void {
@@ -7413,6 +7495,186 @@ export class RemoteAgentGateway {
     }).length;
     return { cursor: this.workbenchEvents.cursor, serverTime: new Date(now).toISOString(), activeTaskCount, pendingApprovalCount };
   }
+  /**
+   * The Async Todo Watchdog (§4.4, A23–A26). ONE pass over every origin's board, doing two independent
+   * jobs per origin:
+   *
+   *   1. `on_wave_all` settlement: a wave whose members are ALL terminal wakes exactly once per terminal
+   *      set, and a wave containing a `failed`/`canceled`/`unknown` member still settles (silence is a bug);
+   *   2. an idle nudge: only when every §4.4 precondition holds at once.
+   *
+   * It NEVER changes a Todo lifecycle, never dispatches, never calls a host "is it idle?" RPC (there is
+   * none — A25), and never trusts an absence of observations as proof of host idleness: it only reads
+   * facts this process owns (board, bound Jobs/attempts, pending human work, the real owner FIFO head).
+   */
+  private async reconcileAsyncTodoWatchdog(): Promise<void> {
+    if (this.closed) return;
+    let boards: Record<string, AsyncTodoBoard> | undefined;
+    try { boards = this.ledger.readonlyState().asyncTodos; } catch { return; }
+    if (!boards) return;
+    for (const originSessionId of Object.keys(boards)) {
+      if (this.closed) break;
+      // Each origin is isolated: one broken board must never stop another origin's wake-up.
+      try { this.settleAsyncTodoWaves(originSessionId); }
+      catch (error) { console.error(`[a2a-gateway] async todo wave settlement failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
+      try { this.maybeNudgeAsyncTodoBoard(originSessionId); }
+      catch (error) { console.error(`[a2a-gateway] async todo watchdog nudge failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+  }
+
+  /**
+   * Settle every `on_wave_all` wave of one origin whose members are ALL terminal (§4.2, A26).
+   *
+   * The wake is a `queue` notice to the OWNER with a redacted Snapshot, and its `messageId` is derived
+   * from the dedupe key, so the same terminal set can never wake twice — while a member reaching a
+   * different terminal status produces a new key and therefore one genuine new wake.
+   */
+  private settleAsyncTodoWaves(originSessionId: string): void {
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    if (!board) return;
+    const waves = new Map<string, ReturnType<typeof todoWaveMembers>>();
+    for (const todo of Object.values(board.items)) {
+      if (todo.wakePolicy.scope !== 'on_wave_all' || todo.waveKey === undefined || todo.jobs.length === 0) continue;
+      waves.set(todo.waveKey, todoWaveMembers(board, todo.waveKey));
+    }
+    if (!waves.size) return;
+    const lookup = this.ledger.asyncTodoFactsLookup(originSessionId);
+    for (const [waveKey, members] of waves) {
+      if (members.length === 0) continue;
+      const settled: { todoId: string; jobId: string; terminalStatus: string }[] = [];
+      let complete = true;
+      for (const todo of members) {
+        const link = todo.jobs.find(candidate => candidate.active) ?? todo.jobs[todo.jobs.length - 1];
+        const terminalStatus = link ? todoWaveTerminalStatus(lookup(link.jobId)) : undefined;
+        if (link === undefined || terminalStatus === undefined) { complete = false; break; }
+        settled.push({ todoId: todo.todoId, jobId: link.jobId, terminalStatus });
+      }
+      if (!complete) continue;
+      const dedupeKey = todoWaveDedupeKey(waveKey, settled);
+      if (board.waveSettlements !== undefined && Object.hasOwn(board.waveSettlements, dedupeKey)) continue;
+      // Without a healthy store or a bound owner there is nobody to wake: the settlement stays UNSETTLED,
+      // so it is retried on the next pass instead of being silently marked as delivered.
+      if (!this.sessions.healthy || !this.sessions.hasBinding(originSessionId)) continue;
+      const messageId = asyncTodoWaveMessageId(this.ledger.sourceId, originSessionId, dedupeKey);
+      const settledAt = new Date(this.now()).toISOString();
+      if (!this.sessions.hasDelivery(originSessionId, messageId)) {
+        const snapshot = buildTodoSnapshot(board, lookup);
+        const summaryStatuses = [...new Set(settled.map(member => member.terminalStatus))].sort().join('/');
+        const text = [
+          `[Async Todo 波次结算 · ${waveKey}]`,
+          `波次成员共 ${settled.length} 项，终态：${summaryStatuses}（失败、取消与待核实同样结算，不会永久静默）。`,
+          '请先调用 todo_list / todo_get 获取真源，再逐项验收；本提醒不会自动派单，也不会替你验收。',
+          '',
+          ...formatTodoSnapshotBlock(snapshot),
+        ].join('\n');
+        this.sessions.enqueue({
+          originSessionId, messageId, mode: 'queue',
+          notice: { form: 'notice', summary: `Async Todo 波次结算 · ${settled.length} 项（${summaryStatuses}）`.slice(0, 240) },
+          text,
+        });
+      }
+      this.ledger.settleAsyncTodoWave(originSessionId, {
+        waveKey, dedupeKey,
+        jobIds: settled.map(member => member.jobId),
+        terminalStatuses: Object.fromEntries(settled.map(member => [member.jobId, member.terminalStatus])),
+        settledAt,
+      });
+    }
+  }
+
+  /**
+   * The idle nudge of one origin (§4.4). ALL eight preconditions must hold; the ordering is chosen so
+   * the cheapest and most decisive facts are read first and the ledger is written LAST.
+   *
+   * On a nudge: one `queue` notice for the whole origin (never one per todo) with a redacted Snapshot,
+   * a deterministic `messageId`, and a persisted `${epoch}:${nudgeIndex}` slot. NOTHING here touches
+   * `board.updatedAt`/`boardRevision` — a nudge that refreshed the quiet clock would silence itself.
+   */
+  private maybeNudgeAsyncTodoBoard(originSessionId: string): void {
+    // 1) A bound owner session on healthy storage; otherwise there is nothing to nudge.
+    if (!this.sessions.healthy || !this.sessions.hasBinding(originSessionId)) return;
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    if (!board) return;
+    const lookup = this.ledger.asyncTodoFactsLookup(originSessionId);
+    // 5) At least one todo a person or the coach could act on now, whose policy still allows a nudge.
+    //    (An omitted `nudgeWhenIdle` is the recorded default `true`; an explicit `false` opts out.)
+    const candidates = Object.values(board.items).filter(todo => {
+      if (todo.lifecycle !== 'active') return false;
+      const readiness = todoSnapshotReadiness(todo, board, lookup);
+      return (readiness === 'dispatchable' || readiness === 'awaiting_acceptance') && todo.wakePolicy.nudgeWhenIdle !== false;
+    });
+    if (candidates.length === 0) return;
+    const quietGraceMs = Math.max(...candidates.map(todo => todo.wakePolicy.quietGraceMs));
+    // 8) The strictest budget of the candidates governs the shared board counter.
+    const maxNudges = Math.min(...candidates.map(todo => todo.wakePolicy.maxNudges));
+    if (maxNudges <= 0) return;
+    if (board.watchdog.circuitOpen === true) return;
+    if (board.watchdog.nudgesInEpoch >= maxNudges) return;
+    const nowMs = this.now();
+    // 6) BOTH quiet clocks: the board's own last real change AND the last nudge of this origin.
+    const quietFor = nowMs - Date.parse(board.updatedAt);
+    if (!Number.isFinite(quietFor) || quietFor < quietGraceMs) return;
+    if (board.watchdog.lastNudgeAt !== undefined) {
+      const sinceNudge = nowMs - Date.parse(board.watchdog.lastNudgeAt);
+      if (!Number.isFinite(sinceNudge) || sinceNudge < quietGraceMs) return;
+    }
+    // 3) Nothing of this origin is running: no live Job status, no in-flight or unresolved attempt. A
+    //    `completed`-but-not-yet-accepted Job is deliberately NOT "running" (A23).
+    const runningStatuses = new Set(['submitted', 'working', 'input_required', 'auth_required']);
+    // A clone-free read of the live state: the Watchdog must never pay a full `ledger.list()` clone here.
+    let jobs: LedgerJob[];
+    try { jobs = Object.values(this.ledger.readonlyState().jobs).filter(job => job.originSessionId === originSessionId); } catch { return; }
+    if (jobs.some(job => runningStatuses.has(job.executionStatus))) return;
+    if (jobs.some(job => job.inFlightAttemptIds.length > 0 || job.unresolvedAttemptIds.length > 0)) return;
+    // 4) No pending human work: no awaiting-approval or blocked Step anywhere in the origin.
+    if (jobs.some(job => (job.steps ?? []).some(step => step.status === 'awaiting_approval' || step.status === 'blocked'))) return;
+    const jobIds = new Set(jobs.map(job => job.jobId));
+    const pendingRequest = (this.state.processRequests ?? []).some(request => {
+      if (!jobIds.has(request.jobId)) return false;
+      try { return projectProcessRequest(request, nowMs).status === 'pending'; } catch { return false; }
+    });
+    if (pendingRequest) return;
+    // 2) The REAL FIFO head is pushable: `dispatching`, an UNDUE `retrying`, `unknown` and `rejected`
+    //    all suppress (only `blockedHeadError()`'s two states would be too narrow — A24).
+    const head = this.sessions.ownerQueueHeadState(originSessionId, nowMs);
+    if (head.blocked) return;
+    // 7) Everything above is an OBSERVED fact of this process; no host-idle RPC is invented (A25).
+    const epoch = board.watchdog.epoch;
+    const nudgeIndex = board.watchdog.nudgesInEpoch + 1;
+    const signature = computeTodoCandidateSignature(board, lookup);
+    const generatedAt = new Date(nowMs).toISOString();
+    const snapshot = buildTodoSnapshot(board, lookup);
+    const text = [
+      `[Async Todo 轻推 · board r${board.boardRevision}]`,
+      '主会话此刻没有在跑的任务、没有待人工项，且有可推进的待办；本条只是提醒，不会自动派单。',
+      '请先调用 todo_list / todo_get 获取真源，再决定派单或验收。',
+      '',
+      ...formatTodoSnapshotBlock(snapshot),
+    ].join('\n');
+    const textSha256 = createHash('sha256').update(text, 'utf8').digest('hex');
+    // The slot claim is the ONLY place `nudgesInEpoch` may move; a stale epoch or an occupied slot with
+    // different bytes means "do not send", never "send anyway" (A24: the breaker opens for the epoch).
+    const claim = this.ledger.recordAsyncTodoNudge(originSessionId, {
+      epoch, nudgeIndex, boardRevision: board.boardRevision, generatedAt, textSha256, signature,
+    });
+    if (claim.outcome !== 'recorded' && claim.outcome !== 'duplicate') return;
+    try {
+      this.sessions.enqueue({
+        originSessionId,
+        messageId: asyncTodoNudgeMessageId(this.ledger.sourceId, originSessionId, epoch, signature, nudgeIndex),
+        mode: 'queue',
+        notice: { form: 'notice', summary: `Async Todo 轻推 · board r${board.boardRevision}`.slice(0, 240) },
+        text,
+      });
+    } catch (error) {
+      // A reused id with different bytes is exactly the §4.4 conflict: open the breaker instead of
+      // retrying every tick, and wait for real business activity to start the next epoch.
+      if (/already used for different content/i.test(error instanceof Error ? error.message : String(error))) {
+        this.ledger.openAsyncTodoWatchdogCircuit(originSessionId);
+      }
+    }
+  }
+
   /**
    * Project roots that may hold `.1agents/workflows`. The caller's own working directory wins (a task in
    * an isolated worktree reads that worktree's workflow), then the configured project root, and the
@@ -7920,6 +8182,16 @@ export class RemoteAgentGateway {
     });
   }
   workbenchTask(jobId: string) { return projectWorkbenchTask(this.workbenchSource(), jobId); }
+  /**
+   * `GET /workbench/todos`: the read-only Todo page of the allowed origins (§6.5). The whitelist is
+   * applied inside the projection, so `allowedOrigins: []` is an empty page, never every board.
+   */
+  workbenchTodoList(query: WorkbenchTodoQuery = {}) { return listWorkbenchTodos(this.workbenchSource(), query); }
+  /**
+   * `GET /workbench/todos/:todoId`: one read-only row, or `undefined` — which the route renders as 404
+   * for a hidden origin, a foreign todo and an absent todo alike (no existence leak).
+   */
+  workbenchTodo(todoId: string, originSessionId?: string) { return getWorkbenchTodo(this.workbenchSource(), todoId, originSessionId); }
   /**
    * PR-T1: the read-only topology projection of one trace — jobs, attempts, their immutable timing, the
    * recorded edges, the concurrency groups, the shape and each session's role profile.
@@ -9797,6 +10069,44 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             originSessionId: z.string().min(1).max(512).optional(),
             limit: z.coerce.number().int().min(1).max(200).optional(), offset: z.coerce.number().int().min(0).optional() }).strict().parse(Object.fromEntries(url.searchParams));
           return reply(200, gateway.workbenchList(query));
+        }
+        // ---------------------------------------------------------------------------------------
+        // PR-D read-only Todo view (§6.5, §7.5). Same authentication and cross-origin guard as every
+        // other `/workbench/*` read, and BOTH routes apply `workbenchAllowedOrigins()` FIRST: a
+        // configured empty allow-list answers an empty page (and a 404 for a detail) — never "all
+        // origins". No browser WRITE route is added: Todo plan edits stay on the private Layer B RPC,
+        // and a person's release still goes through the existing step decide/recover and
+        // process-request answer routes.
+        // ---------------------------------------------------------------------------------------
+        if (pathname === '/workbench/todos' || /^\/workbench\/todos\/[^/]+$/.test(pathname)) {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          try {
+            if (pathname === '/workbench/todos') {
+              // Strict query: an unknown key, a bogus lifecycle and an out-of-range bound are all 400,
+              // never a silent clamp that would make a caller believe it saw the whole board.
+              const query = z.object({
+                originSessionId: z.string().min(1).max(512).optional(),
+                lifecycle: todoLifecycleSchema.optional(),
+                caseId: z.string().min(1).max(512).optional(),
+                limit: z.coerce.number().int().min(1).max(WORKBENCH_TODO_LIMIT_MAX).optional(),
+                offset: z.coerce.number().int().min(0).optional(),
+              }).strict().parse(Object.fromEntries(url.searchParams));
+              return reply(200, gateway.workbenchTodoList(query));
+            }
+            const query = z.object({ originSessionId: z.string().min(1).max(512).optional() })
+              .strict().parse(Object.fromEntries(url.searchParams));
+            let todoId: string;
+            try { todoId = decodeURIComponent(pathname.slice('/workbench/todos/'.length)); }
+            catch { return json(res, 400, { error: 'invalid_todo_id', message: 'todoId is not valid percent-encoding' }); }
+            // A hidden origin, a todo owned by another origin and a todo that never existed are ONE
+            // answer: 404. The route must not be usable to probe what lives outside the allow-list.
+            const view = gateway.workbenchTodo(todoId, query.originSessionId);
+            if (!view) return json(res, 404, { error: 'not_found', message: 'No async todo in the authorized scope' });
+            return reply(200, view);
+          } catch (error) {
+            if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
+            throw error;
+          }
         }
         // ---------------------------------------------------------------------------------------
         // Step-1 read-only SSE stream. Same authentication as every other `/workbench/*` route (bearer

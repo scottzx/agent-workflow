@@ -21,10 +21,13 @@ import {
   AsyncTodoError,
   MAX_NON_TOMBSTONE_TODOS,
   MAX_TOMBSTONES,
+  MAX_WAVE_SETTLEMENTS,
   RESERVED_SYSTEM_TODO_ID_RE,
   assertTodoDependencyGraph,
   asyncTodoBoardJobId,
+  asyncTodoNudgeSlotKey,
   computeTodoContractDigest,
+  frozenTodoWaveKey,
   isAsyncTodoJob,
   latestReviewStatus,
   normalizeTodoGates,
@@ -251,6 +254,12 @@ export interface LedgerJob {
 export interface LedgerEvent {
   eventId: string; sourceId: string; sequence: number; jobId: string; attemptId?: string;
   jobVersion: number; type: string; observedAt: string; data?: unknown;
+  /**
+   * Set by `events()` on an event that belongs to an origin's Todo BOARD, not to a real Job: its
+   * `jobId` is the reserved `async-todo:<originSessionId>` pseudo id. Consumers must never treat that
+   * id as a task id. It is a read-side marker only — the persisted event bytes never carry it.
+   */
+  kind?: 'todo';
 }
 export interface RequestRecord { digest: string; jobId: string; attemptId: string }
 export interface LedgerState {
@@ -479,6 +488,11 @@ export interface AsyncTodoQueueTailResult {
 const jobReferencesAsyncTodo = (job: Pick<LedgerJob, 'asyncTodoId' | 'asyncTodoQueueId' | 'steps'>, todoId: string): boolean =>
   job.asyncTodoId === todoId || job.asyncTodoQueueId === todoId
   || (Array.isArray(job.steps) && job.steps.some(step => step?.asyncTodoId === todoId));
+
+/** Does this job participate in ANY Async Todo contract (horizontal single or vertical queue)? */
+const jobHasAsyncTodoBinding = (job: Pick<LedgerJob, 'asyncTodoId' | 'asyncTodoQueueId' | 'steps'>): boolean =>
+  Boolean(job.asyncTodoId || job.asyncTodoQueueId)
+  || (Array.isArray(job.steps) && job.steps.some(step => typeof step?.asyncTodoId === 'string'));
 
 const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
 /**
@@ -1450,7 +1464,7 @@ export class JobLedger {
    * projection can only return `terminal` from an explicit terminal fact or from a latest `accepted`
    * verdict, so a missing reason is unambiguously `accepted`; the timestamp anchors it once.
    */
-  private recomputeAsyncTodoLifecycles(state: LedgerState, board: AsyncTodoBoard): void {
+  private recomputeAsyncTodoLifecycles(state: LedgerState, board: AsyncTodoBoard, timestamp?: string): void {
     const lookup = this.asyncTodoJobFacts(state);
     for (const todo of Object.values(board.items)) {
       const lifecycle = projectTodoLifecycle(todo, board, lookup);
@@ -1460,6 +1474,10 @@ export class JobLedger {
         todo.terminalAt ??= todo.updatedAt;
       }
     }
+    // §4.4: everyTodo write that reaches here (upsert / delete / bind / review / tail / dispatch) is REAL
+    // business activity, so it opens a new quiet epoch INSIDE this same transaction. The Watchdog's own
+    // nudge write-back never calls this, which is what keeps `maxNudges` from being reset by itself.
+    if (timestamp !== undefined) this.touchAsyncTodoQuietEpoch(state, board.originSessionId, timestamp);
   }
 
   /** Append one board event under the reserved pseudo-job id, keeping the ledger's monotonic sequence. */
@@ -1761,7 +1779,7 @@ export class JobLedger {
       }
       assertTodoDependencyGraph(board.items);
       if (changed) {
-        this.recomputeAsyncTodoLifecycles(state, board);
+        this.recomputeAsyncTodoLifecycles(state, board, timestamp);
         board.boardRevision += 1;
         board.updatedAt = timestamp;
       }
@@ -1807,7 +1825,7 @@ export class JobLedger {
       // A delete may not orphan a dependency: the remaining board must still be a valid DAG (same rule
       // `upsertAsyncTodos()` applies to a batch that contains a delete).
       assertTodoDependencyGraph(board.items);
-      this.recomputeAsyncTodoLifecycles(state, board);
+      this.recomputeAsyncTodoLifecycles(state, board, timestamp);
       board.boardRevision += 1;
       board.updatedAt = timestamp;
       this.appendAsyncTodoEvent(state, board, 'async_todo.deleted', {
@@ -1878,7 +1896,7 @@ export class JobLedger {
         if (nextStepId !== undefined) currentLink.stepId = nextStepId;
         todo.todoRevision += 1;
         todo.updatedAt = timestamp;
-        this.recomputeAsyncTodoLifecycles(state, board);
+        this.recomputeAsyncTodoLifecycles(state, board, timestamp);
         board.boardRevision += 1;
         board.updatedAt = timestamp;
         this.appendAsyncTodoEvent(state, board, 'async_todo.job_rebound', {
@@ -1886,6 +1904,9 @@ export class JobLedger {
         }, timestamp);
         return clone(todo);
       }
+      // Binding IS the dispatch of this todo: freeze its `on_wave_all` wave membership in the same write,
+      // so the settlement scan and the Job binding can never disagree about who belongs to a wave.
+      this.freezeAsyncTodoWaveKey(todo);
       const link: TodoJobLink = {
         jobId, active: true, ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
         boundAt: timestamp, ...(job.currentAttemptId ? { lastAttemptId: job.currentAttemptId } : {}),
@@ -1895,13 +1916,154 @@ export class JobLedger {
       job.asyncTodoId = todoId;
       todo.todoRevision += 1;
       todo.updatedAt = timestamp;
-      this.recomputeAsyncTodoLifecycles(state, board);
+      this.recomputeAsyncTodoLifecycles(state, board, timestamp);
       board.boardRevision += 1;
       board.updatedAt = timestamp;
       this.appendAsyncTodoEvent(state, board, 'async_todo.job_bound', {
         kind: 'async_todo.job_bound', todoId, jobId, ...(options.stepId !== undefined ? { stepId: options.stepId } : {}),
       }, timestamp);
       return clone(todo);
+    });
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // PR-D: the Async Todo Watchdog's durable facts (§4.4, A24–A26).
+  //
+  // These writes are deliberately NOT board mutations: a nudge must not bump `boardRevision` or
+  // `board.updatedAt` (that would refresh the quiet clock the Watchdog itself reads and silence it
+  // forever), and it must not append an `async_todo.*` event (that would publish an SSE `todo_updated`
+  // frame as noise). They still go through `mutate()`, so JSON and SQLite agree byte for byte and a
+  // restart resumes the same epoch, the same slots and the same counter.
+  // -----------------------------------------------------------------------------------------------
+
+  /** The mutable board of one origin, or `undefined` when the origin never wrote a todo. */
+  private asyncTodoBoardIn(state: LedgerState, originSessionId: string): AsyncTodoBoard | undefined {
+    const boards = state.asyncTodos;
+    return boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+  }
+
+  /**
+   * Start a NEW quiet epoch (§4.4). Called inside the SAME `mutate()` as the business change it
+   * describes, so the epoch advance and the change land atomically: a crash can never leave the new
+   * epoch's empty slot table beside the old epoch's counter.
+   *
+   * `board.updatedAt` is intentionally not touched here — a real caller already moved it, and the
+   * Watchdog's own write-backs must never move it.
+   */
+  private touchAsyncTodoQuietEpoch(state: LedgerState, originSessionId: string, timestamp: string): void {
+    const board = this.asyncTodoBoardIn(state, originSessionId);
+    if (!board) return;
+    const watchdog = board.watchdog;
+    watchdog.epoch += 1;
+    watchdog.quietSince = timestamp;
+    watchdog.nudgesInEpoch = 0;
+    watchdog.nudgeSlots = {};
+    // `delete`, never `= undefined`: an own property holding `undefined` survives a structured clone but
+    // not a JSON round trip, and the board must remain byte-identical across both backends.
+    delete watchdog.lastSignature;
+    watchdog.circuitOpen = false;
+  }
+
+  /**
+   * Freeze the wave membership of ONE dispatched `on_wave_all` todo (§4.2).
+   *
+   * Idempotent: a re-bind or a second dispatch pass never moves an already frozen wave. A todo whose
+   * policy is not `on_wave_all` keeps no wave key at all, so the settlement scan cannot see it.
+   */
+  private freezeAsyncTodoWaveKey(todo: TodoItem): void {
+    if (todo.wakePolicy.scope !== 'on_wave_all' || todo.waveKey !== undefined) return;
+    todo.waveKey = frozenTodoWaveKey(todo);
+  }
+
+  /**
+   * Freeze one nudge slot BEFORE its message is enqueued (§4.4/A26).
+   *
+   * Outcomes:
+   *   - `stale`: real activity already opened a NEW epoch after the Watchdog read the board, so this
+   *     nudge describes a world that no longer exists — the caller must not enqueue;
+   *   - `conflict`: this exact `${epoch}:${nudgeIndex}` slot already holds different bytes, so the
+   *     breaker opens for the whole epoch and no further nudge is attempted (A24);
+   *   - `duplicate`: the identical slot already existed; a lost delivery may be healed idempotently;
+   *   - `recorded`: the slot was written, `nudgesInEpoch` moved to `nudgeIndex`, `lastNudgeAt` stamped.
+   */
+  recordAsyncTodoNudge(originSessionId: string, input: {
+    epoch: number; nudgeIndex: number; boardRevision: number; generatedAt: string; textSha256: string; signature: string;
+  }): { outcome: 'recorded' | 'duplicate' | 'conflict' | 'stale'; epoch: number; nudgesInEpoch: number; circuitOpen: boolean } {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isSafeInteger(input.nudgeIndex) || input.nudgeIndex < 1) throw new AsyncTodoError('invalid', 'nudgeIndex must be a positive integer');
+    if (!/^[a-f0-9]{64}$/.test(input.textSha256)) throw new AsyncTodoError('invalid', 'textSha256 must be a SHA-256 hex digest');
+    if (Number.isNaN(Date.parse(input.generatedAt))) throw new AsyncTodoError('invalid', 'generatedAt must be a timestamp');
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board) throw new AsyncTodoError('not_found', 'No async todo board for this origin');
+      const watchdog = board.watchdog;
+      if (watchdog.epoch !== input.epoch) {
+        return { outcome: 'stale' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: watchdog.circuitOpen === true };
+      }
+      // An open breaker stays closed until real business activity opens the next epoch.
+      if (watchdog.circuitOpen === true) {
+        return { outcome: 'conflict' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: true };
+      }
+      const slotKey = asyncTodoNudgeSlotKey(watchdog.epoch, input.nudgeIndex);
+      const existing = Object.hasOwn(watchdog.nudgeSlots, slotKey) ? watchdog.nudgeSlots[slotKey] : undefined;
+      if (existing) {
+        if (existing.textSha256 === input.textSha256 && existing.boardRevision === input.boardRevision
+          && existing.generatedAt === input.generatedAt) {
+          return { outcome: 'duplicate' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: false };
+        }
+        watchdog.circuitOpen = true;
+        return { outcome: 'conflict' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: true };
+      }
+      watchdog.nudgeSlots[slotKey] = { boardRevision: input.boardRevision, generatedAt: input.generatedAt, textSha256: input.textSha256 };
+      watchdog.nudgesInEpoch = Math.max(watchdog.nudgesInEpoch, input.nudgeIndex);
+      watchdog.lastNudgeAt = input.generatedAt;
+      watchdog.lastSignature = input.signature;
+      watchdog.quietSince ??= input.generatedAt;
+      return { outcome: 'recorded' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: false };
+    });
+  }
+
+  /**
+   * Open the nudge breaker for the CURRENT epoch (§4.4/A24).
+   *
+   * Used when the deterministic `messageId` of a nudge collides with different bytes — a fact the slot
+   * table cannot see on its own. The breaker is per epoch, so the very next REAL business activity
+   * clears it along with the slots and the counter.
+   */
+  openAsyncTodoWatchdogCircuit(originSessionId: string): boolean {
+    nonempty(originSessionId, 'originSessionId');
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board) return false;
+      if (board.watchdog.circuitOpen === true) return false;
+      board.watchdog.circuitOpen = true;
+      return true;
+    });
+  }
+
+  /**
+   * Record ONE settled `on_wave_all` wave together with its dedupe key (§4.2/A26).
+   *
+   * `alreadySettled` means this exact terminal set was woken before and must not wake again; a member
+   * reaching a different terminal status produces a different `dedupeKey`, which is a genuinely new
+   * fact and therefore wakes once more. The key ring is bounded like every other Todo-side map.
+   */
+  settleAsyncTodoWave(originSessionId: string, input: {
+    waveKey: string; dedupeKey: string; jobIds: readonly string[]; terminalStatuses: Readonly<Record<string, string>>; settledAt: string;
+  }): { settled: boolean; alreadySettled: boolean } {
+    nonempty(originSessionId, 'originSessionId'); nonempty(input.waveKey, 'waveKey'); nonempty(input.dedupeKey, 'dedupeKey');
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board) throw new AsyncTodoError('not_found', 'No async todo board for this origin');
+      const settlements = board.waveSettlements ??= {};
+      if (Object.hasOwn(settlements, input.dedupeKey)) return { settled: false, alreadySettled: true };
+      settlements[input.dedupeKey] = input.settledAt;
+      const entries = Object.entries(settlements);
+      if (entries.length > MAX_WAVE_SETTLEMENTS) {
+        entries.sort((a, b) => (a[1] === b[1] ? (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : (a[1] < b[1] ? -1 : 1)));
+        board.waveSettlements = Object.fromEntries(entries.slice(entries.length - MAX_WAVE_SETTLEMENTS));
+      }
+      return { settled: true, alreadySettled: false };
     });
   }
 
@@ -2020,7 +2182,7 @@ export class JobLedger {
           });
         }
       }
-      this.recomputeAsyncTodoLifecycles(state, board);
+      this.recomputeAsyncTodoLifecycles(state, board, timestamp);
       board.boardRevision += 1;
       board.updatedAt = timestamp;
       return { review: clone(review), ...(acceptance ? { acceptance } : {}), awaitingPerson };
@@ -2061,7 +2223,7 @@ export class JobLedger {
       const acceptance = this.writeQueueAcceptance(state, job, binding, {
         reviewStatus: 'accepted', ...(input.note ? { note: input.note } : {}), decidedBy: input.decidedBy, timestamp,
       });
-      this.recomputeAsyncTodoLifecycles(state, board);
+      this.recomputeAsyncTodoLifecycles(state, board, timestamp);
       board.boardRevision += 1;
       board.updatedAt = timestamp;
       return acceptance;
@@ -2128,7 +2290,7 @@ export class JobLedger {
         resultDigest: input.resultDigest, reviewStatus: input.reviewStatus, ...(input.note ? { note: input.note } : {}),
         decidedBy: clone(input.decidedBy), recordedAt: timestamp };
       (state.acceptances[input.jobId] ??= []).push(record);
-      this.recomputeAsyncTodoLifecycles(state, board);
+      this.recomputeAsyncTodoLifecycles(state, board, timestamp);
       board.boardRevision += 1;
       board.updatedAt = timestamp;
       this.appendAsyncTodoEvent(state, board, 'async_todo.reviewed', {
@@ -2276,6 +2438,9 @@ export class JobLedger {
         for (const contract of append.todos) {
           if (Object.hasOwn(board.items, contract.todoId)) throw new AsyncTodoError('conflict', `Todo ${contract.todoId} already exists on the board; a queued todo id is never reused`);
           this.writeAsyncTodo(state, board, contract.input as unknown as Record<string, unknown>, contract.input, timestamp);
+          // An appended `on_wave_all` member joins the wave it declares; the key is frozen right here,
+          // beside the rest of the append, so the settlement scan sees a consistent membership.
+          this.freezeAsyncTodoWaveKey(board.items[contract.todoId]!);
         }
         for (const record of records) {
           if (job.steps.some(step => step.stepId === record.stepId)) throw new AsyncTodoError('conflict', `Step ${record.stepId} already exists on queue job ${jobId}`);
@@ -2317,7 +2482,7 @@ export class JobLedger {
       for (const todoId of removedTodoIds) this.event(state, job, undefined, 'step.removed', { todoId });
       for (const todoId of updatedTodoIds) this.event(state, job, undefined, 'step.contract_changed', { todoId });
       for (const todoId of appendedTodoIds) this.event(state, job, undefined, 'step.appended', { todoId });
-      this.recomputeAsyncTodoLifecycles(state, board);
+      this.recomputeAsyncTodoLifecycles(state, board, timestamp);
       board.boardRevision += 1;
       board.updatedAt = timestamp;
       this.appendAsyncTodoEvent(state, board, 'async_todo.queue_tail_changed', {
@@ -2459,6 +2624,7 @@ export class JobLedger {
     this.refresh(state, job);
   }
   private refresh(state: LedgerState, job: LedgerJob): void {
+    const previousStatus = job.executionStatus;
     const attempts = this.attemptsOf(state, job.jobId);
     const current = attempts.find(attempt => attempt.attemptId === job.currentAttemptId);
     // A multi-step job folds its execution status up from its steps (single-step pass != whole-job done);
@@ -2473,6 +2639,12 @@ export class JobLedger {
     }
     job.inFlightAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'accepted' && !terminal.has(attempt.executionStatus)).map(attempt => attempt.attemptId);
     job.unresolvedAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'submission_unknown' || attempt.executionStatus === 'unknown').map(attempt => attempt.attemptId);
+    // §4.4: a REAL status change of an origin's bound Job is business activity, so it starts a new quiet
+    // epoch (and with it a fresh nudge budget). Progress-only events that leave the status untouched do
+    // not, so the circuit breaker cannot be reset by a chatty executor.
+    if (previousStatus !== job.executionStatus && jobHasAsyncTodoBinding(job)) {
+      this.touchAsyncTodoQuietEpoch(state, job.originSessionId, job.updatedAt);
+    }
   }
   private checkRef(state: LedgerState, origin: string, ref: JobRef, name: string): LedgerJob {
     if (ref.sourceId !== state.sourceId) throw new Error(`${name} must use the same ledger source`);
@@ -2671,12 +2843,15 @@ export class JobLedger {
         // The other half of the same transaction: durable Todo -> Job links, one board revision, one event.
         for (const entry of queuePlan.entries) {
           const todo = queuePlan.board.items[entry.todoId]!;
+          // §4.2: an `on_wave_all` member's wave is FROZEN here, in the dispatch transaction, so the
+          // settlement scan can never be confused by a later `dependsOn`/`waveId` edit.
+          this.freezeAsyncTodoWaveKey(todo);
           todo.jobs = [{ jobId: job.jobId, active: true, stepId: entry.stepId, boundAt: timestamp,
             lastAttemptId: attempt.attemptId, lastExecutionStatus: job.executionStatus }];
           todo.todoRevision += 1;
           todo.updatedAt = timestamp;
         }
-        this.recomputeAsyncTodoLifecycles(state, queuePlan.board);
+        this.recomputeAsyncTodoLifecycles(state, queuePlan.board, timestamp);
         queuePlan.board.boardRevision += 1;
         queuePlan.board.updatedAt = timestamp;
         this.appendAsyncTodoEvent(state, queuePlan.board, 'async_todo.queue_bound', {
@@ -2686,11 +2861,12 @@ export class JobLedger {
       }
       if (singlePlan) {
         const todo = singlePlan.board.items[singlePlan.todoId]!;
+        this.freezeAsyncTodoWaveKey(todo);
         todo.jobs = [{ jobId: job.jobId, active: true, stepId: singlePlan.stepId, boundAt: timestamp,
           lastAttemptId: attempt.attemptId, lastExecutionStatus: job.executionStatus }];
         todo.todoRevision += 1;
         todo.updatedAt = timestamp;
-        this.recomputeAsyncTodoLifecycles(state, singlePlan.board);
+        this.recomputeAsyncTodoLifecycles(state, singlePlan.board, timestamp);
         singlePlan.board.boardRevision += 1;
         singlePlan.board.updatedAt = timestamp;
         this.appendAsyncTodoEvent(state, singlePlan.board, 'async_todo.dispatched', {
@@ -2912,8 +3088,13 @@ export class JobLedger {
     // The Todo board owns its events under a reserved pseudo-job id (never a real Job). It is not in
     // `jobs`, so without this branch its audit trail would be invisible to the origin-scoped reader.
     const boardJobId = asyncTodoBoardJobId(originSessionId);
+    // §6.5: an origin-scoped read (no real `jobId`) includes this origin's board events, and marks them
+    // `kind:'todo'` so no consumer can mistake the pseudo id for a task id. A query naming a REAL job
+    // still answers only that job's events, exactly as before.
+    const markBoardEvents = (events: LedgerEvent[]): LedgerEvent[] =>
+      events.map(event => (event.jobId === boardJobId ? { ...event, kind: 'todo' as const } : event));
     if (jobId === boardJobId) {
-      return clone(this.state.events.filter(event => event.jobId === boardJobId && event.sequence > afterSequence));
+      return markBoardEvents(clone(this.state.events.filter(event => event.jobId === boardJobId && event.sequence > afterSequence)));
     }
     const hotJob = jobId ? this.hotJob(jobId) : undefined;
     // SQLite mode: a cold job's events are answered by the backend point query, never by loading the
@@ -2927,10 +3108,10 @@ export class JobLedger {
     const job = hotJob ?? (jobId && archived && Object.hasOwn(archived.jobs, jobId) ? archived.jobs[jobId] : undefined);
     if (jobId && (!job || job.originSessionId !== originSessionId)) throw new Error('Job not found in origin scope');
     const pool = jobId && archived ? [...this.state.events, ...archived.events] : this.state.events;
-    return clone(pool.filter(event => event.sequence > afterSequence && (!jobId || event.jobId === jobId)
+    return markBoardEvents(clone(pool.filter(event => event.sequence > afterSequence && (!jobId || event.jobId === jobId)
       && (this.hotJob(event.jobId)?.originSessionId === originSessionId
         || event.jobId === boardJobId
-        || (archived && Object.hasOwn(archived.jobs, event.jobId) && archived.jobs[event.jobId]?.originSessionId === originSessionId))));
+        || (archived && Object.hasOwn(archived.jobs, event.jobId) && archived.jobs[event.jobId]?.originSessionId === originSessionId)))));
   }
   findByBackend(originSessionId: string, ref: { remote?: string; taskId?: string; flowRunId?: string }): { job: LedgerJob; attempt: LedgerAttempt } | undefined {
     if (!ref.taskId && !ref.flowRunId) throw new Error('Backend lookup requires a run ID');

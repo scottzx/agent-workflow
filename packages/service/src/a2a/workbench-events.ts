@@ -7,8 +7,9 @@
  *    client sends `afterEventId` (or `Last-Event-ID`) and gets exactly the events it missed; if its
  *    cursor was already evicted it gets ONE `resync_required` frame instead of a silent gap.
  * 2. The live SSE streams. Every frame is filtered by `originSessionId` / `jobId` BEFORE it is
- *    written, and an event also matches a filter by its ancestor origin sessions, so a top-level
- *    coach sees a question asked three delegation hops below it.
+ *    written. The subscription scope also matches an event that names the caller as a delegation
+ *    ANCESTOR (so a top-level coach sees a question asked three hops below it), but the configured
+ *    allow-list never widens that way: it is judged ONLY by the event's own `originSessionId`.
  * 3. The connection budget and the heartbeat. The heartbeat is a single `unref()`-ed interval for
  *    the whole hub, and `close()` ends every stream and clears it, so a gateway shutdown (and a
  *    test process) leaves no dangling handle behind.
@@ -27,7 +28,12 @@ export const WORKBENCH_EVENT_HEARTBEAT_MS = 15_000;
 /** A result preview is a one-line hint, never the result text itself. */
 export const WORKBENCH_EVENT_PREVIEW_MAX_CHARS = 240;
 
-export type WorkbenchEventName = 'task_updated' | 'process_request' | 'process_request_resolved';
+/**
+ * The frame vocabulary. `todo_updated` describes ONE Async Todo board revision (never a real Job): its
+ * `jobId` is the reserved `async-todo:<originSessionId>` pseudo id, and its payload carries ids plus
+ * lifecycle/readiness and counts — never a goal body, a prompt or a credential.
+ */
+export type WorkbenchEventName = 'task_updated' | 'process_request' | 'process_request_resolved' | 'todo_updated';
 
 /** What a publisher hands the hub; `eventId` and `at` are assigned by the hub. */
 export interface WorkbenchEventInput {
@@ -57,10 +63,13 @@ export interface WorkbenchEventFilter {
   originSessionId?: string;
   jobId?: string;
   /**
-   * The workbench's configured origin whitelist (exactly the set `workbenchSource()` uses). When it is
-   * present and non-empty an event is only delivered when its own origin — or one of its delegation
-   * ancestors — is allowed. A subscription that names a disallowed origin therefore receives nothing,
-   * and its snapshot counts are zero.
+   * The workbench's configured origin allow-list (exactly the set `workbenchSource()` /
+   * `workbenchAllowedOrigins()` uses). CONFIGURED MEANS RESTRICTING: any set — including an EMPTY one —
+   * limits the view, so `allowedOrigins: []` hides every event instead of meaning "no restriction".
+   *
+   * It is judged ONLY by the EVENT'S OWN `originSessionId`; a delegation ancestor is never consulted,
+   * because an allowed root must not re-expose a hidden child. A subscription that names a disallowed
+   * origin therefore receives nothing, and its snapshot counts are zero.
    */
   allowedOrigins?: ReadonlySet<string>;
 }

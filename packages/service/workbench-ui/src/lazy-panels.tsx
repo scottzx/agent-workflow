@@ -4,6 +4,11 @@ import { LazyView, preload, preloadProps } from './LazyView';
 
 const loadPreview = () => import('./Preview');
 const loadTicket = () => import('./TicketPanel');
+/** PR-D: the read-only Async Todo tab. It is its own chunk, exactly like the other top-level modules. */
+const loadTodos = () => import('./TodosModule');
+
+export const preloadTodos = () => preload('module:todos', loadTodos);
+export const todosHover = preloadProps('module:todos', loadTodos);
 
 export const preloadPreview = () => preload('preview', loadPreview);
 export const preloadTicket = () => preload('ticket-panel', loadTicket);
@@ -67,6 +72,18 @@ export function LazyMicroDag(props: { nodes: AcpWorkflowNode[] }) {
     return (
         <LazyView cacheKey="ticket-panel" load={loadTicket} lines={4}>
             {mod => <mod.MicroDag {...props} />}
+        </LazyView>
+    );
+}
+
+/**
+ * PR-D: the `#acp/todos` pane. It loads on first open like every other module chunk, and its typed
+ * props are declared here so the shell cannot pass a write callback it does not have.
+ */
+export function LazyTodosModule(props: { refreshKey?: number }) {
+    return (
+        <LazyView cacheKey="module:todos" load={loadTodos} lines={8}>
+            {mod => <mod.TodosModule refreshKey={props.refreshKey} />}
         </LazyView>
     );
 }

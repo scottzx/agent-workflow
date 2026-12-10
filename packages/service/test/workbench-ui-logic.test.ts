@@ -27,6 +27,8 @@ test('a module hash names its tab, including detail and drawer hashes', () => {
     assert.equal(moduleFromHash('#acp/cases'), 'cases');
     assert.equal(moduleFromHash('#acp/tasks'), 'tasks');
     assert.equal(moduleFromHash('#acp/agents'), 'agents');
+    // PR-D: the read-only Todo view is its own tab with its own hash.
+    assert.equal(moduleFromHash('#acp/todos'), 'todos');
     // A task or case detail belongs to its module: opening one must not change the pressed tab.
     assert.equal(moduleFromHash('#acp/tasks/job-1?mode=drawer'), 'tasks');
     assert.equal(moduleFromHash('#acp/tasks/job-1?review=rev-1'), 'tasks');
@@ -43,6 +45,38 @@ test('every module round-trips through the hash a tab click writes', () => {
         const hash = hashForModule(module);
         assert.equal(hash, `#acp/${module}`);
         assert.equal(moduleFromHash(hash), module);
+    }
+});
+
+test('the todos tab owns one hash, a round trip and no write surface', async () => {
+    assert.ok(modules.includes('todos'));
+    assert.equal(hashForModule('todos'), '#acp/todos');
+    assert.equal(moduleFromHash('#acp/todos'), 'todos');
+    // Look-alikes keep the current tab instead of guessing.
+    assert.equal(moduleFromHash('#acp/todos-old'), undefined);
+    assert.equal(moduleFromHash('#acp/todo'), undefined);
+    assert.equal(moduleFromHash('#other/todos'), undefined);
+
+    // The module's read-only contract: one SSE path, the four lifecycle filters, and label helpers that
+    // never echo a raw enum value to the reader.
+    const spec = new URL('../workbench-ui/src/TodosModule.tsx', import.meta.url).href;
+    const todos = await import(spec) as {
+        TODO_EVENT_STREAM_PATH: string;
+        TODO_LIFECYCLE_FILTERS: readonly string[];
+        todoLifecycleLabel(value: string): string;
+        todoReadinessLabel(value: string): string;
+    };
+    assert.equal(todos.TODO_EVENT_STREAM_PATH, '/workbench/ui/api/events?includeSnapshot=0');
+    assert.deepEqual([...todos.TODO_LIFECYCLE_FILTERS], ['all', 'active', 'parked_waiting', 'blocked_human', 'terminal']);
+    for (const lifecycle of ['active', 'parked_waiting', 'blocked_human', 'terminal']) {
+        const label = todos.todoLifecycleLabel(lifecycle);
+        assert.ok(label.length > 0);
+        assert.notEqual(label, lifecycle, `${lifecycle} must read as a label, not the raw enum`);
+    }
+    for (const readiness of ['waiting_dependency', 'dispatchable', 'awaiting_acceptance', 'human', 'done']) {
+        const label = todos.todoReadinessLabel(readiness);
+        assert.ok(label.length > 0);
+        assert.notEqual(label, readiness);
     }
 });
 
@@ -148,8 +182,9 @@ function workflowRecord(overrides: Partial<WorkflowRecord> & { workflowId: strin
 
 test('workflows is a top-level module with its own hash, including a deep link to one workflow', () => {
     assert.ok(modules.includes('workflows'));
-    // PR-T3 adds `telemetry` as a sibling top-level module; the order is the tab order.
-    assert.deepEqual([...modules], ['approvals', 'cases', 'tasks', 'workflows', 'agents', 'telemetry']);
+    // PR-T3 adds `telemetry` as a sibling top-level module; PR-D adds `todos` right after the approval
+    // queue, because both answer "what is waiting for me now". The array IS the tab order.
+    assert.deepEqual([...modules], ['approvals', 'todos', 'cases', 'tasks', 'workflows', 'agents', 'telemetry']);
     assert.equal(moduleFromHash('#acp/workflows'), 'workflows');
     assert.equal(moduleFromHash('#acp/workflows/pr-delivery'), 'workflows');
     // The workflow tab is a sibling of the others, not a detail of the task list.

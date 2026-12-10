@@ -1331,3 +1331,76 @@ export interface AcpSessionTimeline {
     /** PR-T10: which host's log served this timeline (`dsh`, `claude`, `codex`, `antigravity`, `grok`). */
     provider?: string;
 }
+
+// ---------------------------------------------------------------------------------------------
+// PR-D: the read-only Async Todo view (`GET /workbench/todos`, §6.5/§7.5).
+//
+// The page renders a PLAN plus the native Job/Step facts behind it. Nothing here can carry a prompt,
+// a tool argument or a host credential: the gateway already replaced the goal with a redacted preview.
+// ---------------------------------------------------------------------------------------------
+
+export type AcpTodoLifecycle = 'active' | 'parked_waiting' | 'blocked_human' | 'terminal';
+export type AcpTodoReadiness = 'waiting_dependency' | 'dispatchable' | 'awaiting_acceptance' | 'human' | 'done';
+
+export interface AcpTodoStep {
+    stepId: string;
+    title?: string;
+    status: string;
+    asyncTodoId?: string;
+}
+
+/** One bound Job, as native execution facts — never re-derived from the Todo lifecycle. */
+export interface AcpTodoJob {
+    jobId: string;
+    active: boolean;
+    stepId?: string;
+    boundAt: string;
+    lastAttemptId?: string;
+    executionStatus?: string;
+    currentStepId?: string;
+    currentStepTitle?: string;
+    stepIndex?: number;
+    stepTotal?: number;
+    steps: AcpTodoStep[];
+    /** The hash that opens this Job on the task tab. */
+    taskHref: string;
+}
+
+export interface AcpTodoRow {
+    todoId: string;
+    originSessionId: string;
+    title: string;
+    goalPreview: string;
+    caseId?: string;
+    lifecycle: AcpTodoLifecycle;
+    readiness: AcpTodoReadiness;
+    advancePolicy: string;
+    submitMode: string;
+    dependsOn: string[];
+    waveId?: string;
+    waveKey?: string;
+    order: number;
+    todoRevision: number;
+    contractRevision: number;
+    createdAt: string;
+    updatedAt: string;
+    terminalReason?: string;
+    wake: { scope: string; notifyOnTerminal: boolean; nudgeWhenIdle: boolean };
+    latestReviewStatus?: string;
+    jobs: AcpTodoJob[];
+}
+
+/** `GET /workbench/todos`. `counts` describes the scoped set before the lifecycle filter. */
+export interface AcpTodoList {
+    originSessionId?: string;
+    boardRevision: number;
+    total: number;
+    offset: number;
+    limit: number;
+    counts: Record<AcpTodoLifecycle, number>;
+    items: AcpTodoRow[];
+}
+
+export interface AcpTodoDetail extends AcpTodoRow {
+    boardRevision: number;
+}

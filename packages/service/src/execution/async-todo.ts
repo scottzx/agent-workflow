@@ -31,6 +31,8 @@ import type { StepGatesConfig, StepStatus, StepSubmitMode } from './step-orchest
 export const MAX_NON_TOMBSTONE_TODOS = 200;
 /** Soft-delete tombstones kept per origin; beyond this the earliest `deletedAt` is evicted first. */
 export const MAX_TOMBSTONES = 100;
+/** `on_wave_all` settlement keys kept per origin; beyond this the earliest settlement is evicted first. */
+export const MAX_WAVE_SETTLEMENTS = 200;
 /** The gateway-issued id namespace (`todo-<seq>`); never valid for a caller-supplied NEW todo. */
 export const RESERVED_SYSTEM_TODO_ID_RE = /^todo-[0-9]+$/;
 
@@ -233,6 +235,12 @@ export interface TodoItem {
   caseId?: string;
   dependsOn: string[];
   waveId?: string;
+  /**
+   * The wave a dispatched `wakePolicy.scope='on_wave_all'` todo belongs to, frozen at dispatch (§4.2).
+   * `waveId` when declared, else the normalized sorted `dependsOn` layer key. Never re-derived later:
+   * an edit may not move a running todo into another wave.
+   */
+  waveKey?: string;
   replacesTodoId?: string;
   advancePolicy: TodoAdvancePolicy;
   submitMode: StepSubmitMode;
@@ -272,17 +280,34 @@ export interface AsyncTodoBoard {
   /** Soft-delete tombstones, capped at {@link MAX_TOMBSTONES} (earliest `deletedAt` evicted first). */
   tombstones?: Record<string, { todoId: string; deletedAt: string }>;
   /** The Watchdog's durable quiet epoch and circuit state; never held only in process memory. */
-  watchdog: {
-    epoch: number;
-    quietSince?: string;
-    lastNudgeAt?: string;
-    nudgesInEpoch: number;
-    lastSignature?: string;
-    /** Composite key `${epoch}:${nudgeIndex}` → the version, time and byte digest frozen at enqueue. */
-    nudgeSlots: Record<string, { boardRevision: number; generatedAt: string; textSha256: string }>;
-  };
+  watchdog: AsyncTodoWatchdogState;
+  /**
+   * `on_wave_all` settlements already woken, keyed by {@link todoWaveDedupeKey} → `settledAt`. A board
+   * never re-wakes the same terminal set, while a member reaching a new terminal status produces a new
+   * key and therefore a new wake (§4.2). Bounded to {@link MAX_WAVE_SETTLEMENTS} (earliest first).
+   */
+  waveSettlements?: Record<string, string>;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * The persisted Watchdog state of one board (§4.4). Everything here survives a restart, because the
+ * circuit breaker is a promise to the reader: `maxNudges` is never reset by a process that merely
+ * started again. `boardRevision`/`updatedAt` are deliberately NOT part of it — a nudge must not move
+ * the quiet clock, or the Watchdog would silence itself forever by refreshing the very time it reads.
+ */
+export interface AsyncTodoWatchdogState {
+  /** Advanced by REAL business activity only (todo write/delete/dispatch/review, bound Job status). */
+  epoch: number;
+  quietSince?: string;
+  lastNudgeAt?: string;
+  nudgesInEpoch: number;
+  lastSignature?: string;
+  /** Composite key `${epoch}:${nudgeIndex}` → the version, time and byte digest frozen at enqueue. */
+  nudgeSlots: Record<string, { boardRevision: number; generatedAt: string; textSha256: string }>;
+  /** A same-slot content conflict opened the breaker: no further nudge until a NEW epoch begins. */
+  circuitOpen?: boolean;
 }
 
 export interface TodoSnapshotItem {
@@ -756,4 +781,106 @@ export function buildTodoSnapshot(board: AsyncTodoBoard, jobLookup: TodoJobLooku
     if (todoSnapshotBytes(snapshot) <= maxBytes || items.length === 0) return snapshot;
     items.pop();
   }
+}
+
+// -------------------------------------------------------------------------------------------------
+// PR-D: the Async Todo Watchdog facts and the `on_wave_all` wave contract (§4.2, §4.4, A23–A26).
+//
+// Everything below is PURE. `ledger.ts` owns durability (epoch/slot/settlement writes) and
+// `gateway.ts` owns the reconcile phase; neither may invent a second rule here. The one invariant that
+// matters most: a Watchdog nudge is derived from facts this process can observe (board, bound Jobs,
+// real FIFO head), never from a fabricated host-idle probe (A25).
+// -------------------------------------------------------------------------------------------------
+
+/**
+ * The frozen wave key of one dispatched `on_wave_all` todo (§4.2).
+ *
+ * `waveId` wins when the caller declared one; otherwise the wave is the dependency LAYER, and the
+ * normalized sorted `dependsOn` list is that layer's identity (a re-ordered `dependsOn` is the same
+ * layer, a different set is a different layer).
+ */
+export function frozenTodoWaveKey(todo: Pick<TodoItem, 'waveId' | 'dependsOn'>): string {
+  if (todo.waveId !== undefined) return `wave:${todo.waveId}`;
+  const layer = [...new Set(todo.dependsOn)].sort();
+  return `depends:${layer.join('|')}`;
+}
+
+/** Every dispatched member of one wave: a todo whose frozen `waveKey` matches and that owns a Job. */
+export function todoWaveMembers(board: AsyncTodoBoard, waveKey: string): TodoItem[] {
+  return Object.values(board.items)
+    .filter(todo => todo.waveKey === waveKey && todo.jobs.length > 0)
+    .sort((a, b) => (a.order - b.order) || (a.todoId < b.todoId ? -1 : a.todoId > b.todoId ? 1 : 0));
+}
+
+/**
+ * A wave member's terminal group, or `undefined` while it is still running.
+ *
+ * `completed | failed | canceled | unknown` are the four groups §4.2 names. `rejected` is folded into
+ * the `failed` group ON PURPOSE: it is a durable terminal refusal, and leaving it unsettled would keep
+ * a whole wave permanently silent — exactly what §4.2 forbids. A Job that is no longer readable
+ * (archived, i.e. `facts === undefined`) counts as `unknown`, never as "still running".
+ */
+export function todoWaveTerminalStatus(facts: TodoJobFacts | undefined): 'completed' | 'failed' | 'canceled' | 'unknown' | undefined {
+  if (facts === undefined) return 'unknown';
+  switch (facts.executionStatus) {
+    case 'completed': return 'completed';
+    case 'failed':
+    case 'rejected': return 'failed';
+    case 'canceled': return 'canceled';
+    case 'unknown': return 'unknown';
+    default: return undefined;
+  }
+}
+
+/**
+ * The dedupe key of one settled wave: `waveKey` + `sha256` of the SORTED `jobId:terminalStatus` set.
+ *
+ * A replay of the same terminal set therefore reproduces the key (no second wake), while any member
+ * reaching a DIFFERENT terminal status produces a new key (a real new fact deserves a real new wake).
+ */
+export function todoWaveDedupeKey(waveKey: string, members: readonly { jobId: string; terminalStatus: string }[]): string {
+  const pairs = [...members].map(member => `${member.jobId}:${member.terminalStatus}`).sort();
+  return `${waveKey}#${createHash('sha256').update(pairs.join('\n')).digest('hex')}`;
+}
+
+/**
+ * The business-fact signature of one board for the Watchdog (§4.4).
+ *
+ * It hashes ONLY facts a reader would act on: per todo the id, lifecycle, snapshot readiness and the
+ * bound Job's execution status. `boardRevision`, timestamps and the `watchdog` block are excluded, so
+ * the Watchdog's own write-back can never change its own candidate signature.
+ */
+export function computeTodoCandidateSignature(board: AsyncTodoBoard, jobLookup: TodoJobLookup): string {
+  const rows = Object.values(board.items)
+    .map(todo => {
+      const bound = todo.jobs.find(link => link.active) ?? todo.jobs[todo.jobs.length - 1];
+      const facts = bound ? jobLookup(bound.jobId) : undefined;
+      return [todo.todoId, todo.lifecycle, todoSnapshotReadiness(todo, board, jobLookup),
+        bound?.jobId ?? '', facts?.executionStatus ?? 'absent'].join('|');
+    })
+    .sort();
+  return createHash('sha256').update(rows.join('\n')).digest('hex');
+}
+
+/** The composite key that fixes ONE nudge slot inside one quiet epoch (`${epoch}:${nudgeIndex}`). */
+export function asyncTodoNudgeSlotKey(epoch: number, nudgeIndex: number): string {
+  return `${epoch}:${nudgeIndex}`;
+}
+
+/**
+ * The deterministic `messageId` of one nudge (§4.4). Every input is a stable fact, so the same slot
+ * always produces the same id — which is what makes a post-restart replay idempotent instead of a
+ * duplicate wake, and what makes a DIFFERENT body under the same id a detectable conflict (A24).
+ */
+export function asyncTodoNudgeMessageId(sourceId: string, originSessionId: string, epoch: number, signature: string, nudgeIndex: number): string {
+  const digest = createHash('sha256')
+    .update([sourceId, originSessionId, String(epoch), signature, String(nudgeIndex)].join('\n'))
+    .digest('hex');
+  return `async-todo:${digest}`;
+}
+
+/** The wave-settlement counterpart of {@link asyncTodoNudgeMessageId}: deterministic per terminal set. */
+export function asyncTodoWaveMessageId(sourceId: string, originSessionId: string, dedupeKey: string): string {
+  const digest = createHash('sha256').update([sourceId, originSessionId, 'wave', dedupeKey].join('\n')).digest('hex');
+  return `async-todo:${digest}`;
 }

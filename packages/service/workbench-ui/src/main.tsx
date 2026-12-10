@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { acpTaskService, loginRequired, session } from './api';
 import { countUnread, postApprovalsState } from './approvals-sync';
 import { LazyView, preloadProps, Skeleton } from './LazyView';
+import { LazyTodosModule, preloadTodos } from './lazy-panels';
 import { executionLabels, navigateCase, navigateWorkflow, taskDepth } from './model';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
 import { hashForModule, moduleFromHash, type AcpModule } from './routing';
@@ -47,9 +48,11 @@ const loadAgents = () => import('./AgentModule');
 const loadTelemetry = () => import('./TelemetryModule');
 const loadTaskDetail = () => import('./TaskDetail');
 
-function TabIcon({ name }: { name: 'approvals' | 'cases' | 'tasks' | 'workflows' | 'agents' | 'telemetry' }) {
+function TabIcon({ name }: { name: 'approvals' | 'todos' | 'cases' | 'tasks' | 'workflows' | 'agents' | 'telemetry' }) {
     const paths = {
         approvals: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
+        // A checklist: three rows, the first two ticked.
+        todos: 'M4 6h4v4H4zM4 14h4v4H4zM11 8h9M11 16h9',
         cases: 'M3 7h5l2 2h11v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
         tasks: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01',
         workflows: 'M5 5h5v5H5zM14 14h5v5h-5zM10 7.5h2a2 2 0 0 1 2 2v4.5',
@@ -242,6 +245,10 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                             <span>{text('待审批', 'Approvals')}</span>
                             {!!approvals?.totalPending && <span class="acp-tab-count">{approvals.totalPending}</span>}
                         </button>
+                        <button type="button" aria-pressed={module === 'todos'} {...preloadProps('module:todos', preloadTodos)} onClick={() => openModule('todos')}>
+                            <TabIcon name="todos" />
+                            <span>{text('待办', 'Todos')}</span>
+                        </button>
                         <button
                             type="button"
                             aria-pressed={module === 'workflows'}
@@ -343,6 +350,8 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                 <LazyView cacheKey="module:cases" load={loadCases} lines={8}>
                     {mod => <mod.CaseModule refreshKey={refreshKey} />}
                 </LazyView>
+            ) : module === 'todos' ? (
+                <LazyTodosModule refreshKey={refreshKey} />
             ) : (
                 <>
                     <nav class="acp-workbench-views" aria-label={text('任务视图', 'Task views')}>
