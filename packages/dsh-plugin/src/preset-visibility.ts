@@ -13,6 +13,8 @@ import { dirname, join } from 'node:path';
 export interface PresetEntry {
   id: string;
   label: string;
+  /** Service-owned Agent type; profile aliases keep their underlying type. */
+  type?: string;
 }
 
 const AGENT_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
@@ -51,7 +53,7 @@ export function presetCatalog(
 ): Array<PresetEntry & { hidden: boolean }> {
   const hiddenSet = new Set(hidden);
   return presets
-    .map(preset => ({ id: preset.id, label: preset.label, hidden: hiddenSet.has(preset.id) }))
+    .map(preset => ({ id: preset.id, label: preset.label, ...(preset.type !== undefined ? { type: preset.type } : {}), hidden: hiddenSet.has(preset.id) }))
     .sort((left, right) => left.label.localeCompare(right.label));
 }
 

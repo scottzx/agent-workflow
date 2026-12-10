@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { acpTaskService, loginRequired, session } from './api';
 import { countUnread, postApprovalsState } from './approvals-sync';
 import { LazyView, preloadProps, Skeleton } from './LazyView';
+import { LazyTodosModule, preloadTodos } from './lazy-panels';
 import { executionLabels, navigateCase, navigateWorkflow, taskDepth } from './model';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
 import { hashForModule, moduleFromHash, type AcpModule } from './routing';
@@ -30,19 +31,34 @@ import {
 const filters: AcpTaskFilter[] = ['all', 'pending', 'working', 'failed'];
 const emptyCounts = { all: 0, pending: 0, working: 0, failed: 0 };
 const PAGE_SIZE = 20;
+
+/**
+ * PR-T18: a top-level tab swap replaces the whole pane. On a phone the previous pane's scroll offset
+ * would otherwise carry over, landing the reader in the middle of a list they never scrolled to.
+ * Guarded so the shell stays importable where there is no DOM.
+ */
+function resetScroll() {
+    if (typeof window === 'undefined' || typeof window.scrollTo !== 'function') return;
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+}
 const loadApprovals = () => import('./ApprovalsModule');
 const loadCases = () => import('./CaseModule');
 const loadWorkflows = () => import('./WorkflowsModule');
 const loadAgents = () => import('./AgentModule');
+const loadTelemetry = () => import('./TelemetryModule');
 const loadTaskDetail = () => import('./TaskDetail');
 
-function TabIcon({ name }: { name: 'approvals' | 'cases' | 'tasks' | 'workflows' | 'agents' }) {
+function TabIcon({ name }: { name: 'approvals' | 'todos' | 'cases' | 'tasks' | 'workflows' | 'agents' | 'telemetry' }) {
     const paths = {
         approvals: 'M9 11l3 3L22 4M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11',
+        // A checklist: three rows, the first two ticked.
+        todos: 'M4 6h4v4H4zM4 14h4v4H4zM11 8h9M11 16h9',
         cases: 'M3 7h5l2 2h11v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
         tasks: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01',
         workflows: 'M5 5h5v5H5zM14 14h5v5h-5zM10 7.5h2a2 2 0 0 1 2 2v4.5',
         agents: 'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8',
+        // A fan-out: one origin on the left, two children on the right, joined by two hops.
+        telemetry: 'M4 12h4M8 12l6-5M8 12l6 5M14 7h6M14 17h6M14 7h.01M14 17h.01',
     };
     return (
         <svg class="acp-tab-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -100,8 +116,9 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const route = useRoute();
     const explicitModule = moduleFromHash(location.hash);
     const landed = useRef(explicitModule !== undefined);
-    // Approvals lead when something is waiting and the page was opened without a hash.
-    const [module, setModule] = useState<AcpModule>(explicitModule ?? 'cases');
+    // Approvals lead when something is waiting and the page was opened without a hash;
+    // otherwise land directly on the session-first collaboration view (PR-T16).
+    const [module, setModule] = useState<AcpModule>(explicitModule ?? 'telemetry');
     const [approvals, setApprovals] = useState<AcpApprovals | null>(null);
     const [seenTick, setSeenTick] = useState(0);
     const [filter, setFilter] = useState<AcpTaskFilter>('all');
@@ -109,6 +126,9 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const [refreshKey, setRefreshKey] = useState(0);
     const filterRef = useRef(filter);
     filterRef.current = filter;
+    /** The module currently painted, readable from the hash listener without re-subscribing. */
+    const moduleRef = useRef(module);
+    moduleRef.current = module;
     const list = useChunkedList<AcpTaskSummary>({
         active: module === 'tasks',
         refreshKey,
@@ -127,6 +147,9 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     /** A top-level tab is a hash route: clicking it writes the hash, and the hash is what the tab follows. */
     const openModule = useCallback((next: AcpModule) => {
         landed.current = true;
+        // CR R1 (S3): only a real module change resets the scroll position. Re-tapping the already
+        // active tab must leave the reader where they are, matching `switchTab` in TelemetryModule.
+        if (moduleRef.current !== next) resetScroll();
         setModule(next);
         if (moduleFromHash(location.hash) !== next) location.hash = hashForModule(next);
     }, []);
@@ -135,10 +158,11 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     useEffect(() => {
         const sync = () => {
             const next = moduleFromHash(location.hash);
-            if (next) {
-                landed.current = true;
-                setModule(next);
-            }
+            if (!next) return;
+            landed.current = true;
+            // Back/forward is a navigation too: the arriving pane starts at its own top (PR-T18).
+            if (moduleRef.current !== next) resetScroll();
+            setModule(next);
         };
         window.addEventListener('hashchange', sync);
         return () => window.removeEventListener('hashchange', sync);
@@ -207,18 +231,23 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                 <div class="acp-workbench-title">
                     <h1>{text('任务工作台', 'Task workbench')}</h1>
                     <nav class="acp-module-switch" aria-label={text('工作台模块', 'Workbench modules')}>
+                        <button
+                            type="button"
+                            aria-pressed={module === 'telemetry'}
+                            {...preloadProps('module:telemetry', loadTelemetry)}
+                            onClick={() => openModule('telemetry')}
+                        >
+                            <TabIcon name="telemetry" />
+                            <span>{text('会话与协作', 'Sessions')}</span>
+                        </button>
                         <button type="button" aria-pressed={module === 'approvals'} {...preloadProps('module:approvals', loadApprovals)} onClick={() => openModule('approvals')}>
                             <TabIcon name="approvals" />
                             <span>{text('待审批', 'Approvals')}</span>
                             {!!approvals?.totalPending && <span class="acp-tab-count">{approvals.totalPending}</span>}
                         </button>
-                        <button type="button" aria-pressed={module === 'cases'} {...preloadProps('module:cases', loadCases)} onClick={() => openModule('cases')}>
-                            <TabIcon name="cases" />
-                            <span>{text('事情', 'Cases')}</span>
-                        </button>
-                        <button type="button" aria-pressed={module === 'tasks'} {...preloadProps('module:task-detail', loadTaskDetail)} onClick={() => openModule('tasks')}>
-                            <TabIcon name="tasks" />
-                            <span>{text('任务', 'Tasks')}</span>
+                        <button type="button" aria-pressed={module === 'todos'} {...preloadProps('module:todos', preloadTodos)} onClick={() => openModule('todos')}>
+                            <TabIcon name="todos" />
+                            <span>{text('待办', 'Todos')}</span>
                         </button>
                         <button
                             type="button"
@@ -313,10 +342,16 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                         />
                     )}
                 </LazyView>
+            ) : module === 'telemetry' ? (
+                <LazyView cacheKey="module:telemetry" load={loadTelemetry} lines={8}>
+                    {mod => <mod.TelemetryModule refreshKey={refreshKey} />}
+                </LazyView>
             ) : module === 'cases' ? (
                 <LazyView cacheKey="module:cases" load={loadCases} lines={8}>
                     {mod => <mod.CaseModule refreshKey={refreshKey} />}
                 </LazyView>
+            ) : module === 'todos' ? (
+                <LazyTodosModule refreshKey={refreshKey} />
             ) : (
                 <>
                     <nav class="acp-workbench-views" aria-label={text('任务视图', 'Task views')}>

@@ -71,12 +71,16 @@ function printUnifiedHelp(binName: string) {
   a2a invoke <method>                     Invoke local remote-agent tools (JSON params on stdin)
   rsi run --role <dir> --case <id> ...    Run a role case: executor, program checks, send failures back
   rsi eval-cr --role <dir> [--results <file>] [--json]   Score L3 golden CR evals; exit 1 unless promotion-ready
-  session send --to <sessionId> <text...>  Queue one cross-session message (msg_from_session_id) on the target session
+  session send --to <sessionId> <text...>  Queue a cross-session message with an optional reply expectation
+  session reply --reply-to <messageId> <text...>  Reply by message id; destination and thread are resolved automatically
+  session inbox [--pending-only]          List cross-session message threads and reply state
   ticket show|events|proposal --job <id>  Read a job's task ticket and its events, or settle a proposal
   process list|answer --job <id>          Read a job's process requests, or answer one as the coach or a person
   mcp [--url <url>] [--agent <name>]      Start lightweight A2A approval & task-ticket MCP server (stdio)
   trail --job <id>                        One task's record: who asked, what ran, who approved, what came out, who read it
   dsh archive --days <n> [--dry-run]     Archive DSH sessions that have been silent for n days (manual; no timer)
+  skill status|install|uninstall          Sync the bundled acp-service skill to every agent's global skills dir
+  task schema|validate                    Offline authoritative task.json/receipt schema and task-package validation
   serve [options]                         Start DreamMate Network ACP runtime daemon (HTTP + WS)`;
 
   help = help.replace(/^Commands:/m, serverCommands);
@@ -223,6 +227,14 @@ async function main() {
     await runPresetsCli(rawArgs.slice(1));
     return;
   }
+  // `acp-service skill ...` is the multi-agent global sync subcommand. The legacy flag form
+  // (`acp-service --skill ...`, handled below by `skillflag`) keeps its exact behavior: this branch
+  // only matches the subcommand position, never the flag.
+  if (rawArgs[0] === 'skill') {
+    const { runSkillCli } = await import('./skill.js');
+    await runSkillCli(rawArgs.slice(1));
+    return;
+  }
   if (rawArgs.includes('--skill')) {
     const { maybeHandleSkillflag } = await import('skillflag');
     const packageRoot = path.dirname(require.resolve('@1agents/acp-service/package.json'));
@@ -270,6 +282,12 @@ async function main() {
   if (rawArgs[0] === 'dsh') {
     const { runDshArchiveCli } = await import('./dsh.js');
     await runDshArchiveCli(rawArgs.slice(1));
+    return;
+  }
+  // `acp-service task schema|validate` — offline authoring/validation for Stage-1 atomic task packages.
+  if (rawArgs[0] === 'task') {
+    const { runTaskCli } = await import('./task.js');
+    await runTaskCli(rawArgs.slice(1));
     return;
   }
   const isServe = rawArgs[0] === 'serve' || rawArgs[0] === 'run';

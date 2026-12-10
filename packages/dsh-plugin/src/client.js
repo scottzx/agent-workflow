@@ -17,6 +17,7 @@ import { registerRowConfigPanels } from './row-config-panel.js';
 import { acpToolDefinition } from './acp-tool-definition.js';
 import { installAcpToolCards } from './acp-tool-cards.js';
 import { registerMagpieQuota } from './magpie-quota-client.js';
+import { installAcpFileLinks } from './acp-file-links.js';
 
 export const inject = ['slots', 'sessions', 'commandUi', 'remote', 'remote.pluginManager', 'remote.session', 'locale', 'conversation', 'uiConversation'];
 
@@ -56,6 +57,7 @@ const dictionaries = {
     searchEmpty: '没有匹配的模型。',
     emptyModels: '暂无可用模型',
     emptyEfforts: '当前模型未提供推理等级。',
+    fileOpenError: '无法打开文件：{path}',
   },
   en: {
     model: 'Model',
@@ -92,6 +94,7 @@ const dictionaries = {
     searchEmpty: 'No matching models.',
     emptyModels: 'No models available.',
     emptyEfforts: 'This model provides no reasoning effort levels.',
+    fileOpenError: 'Could not open file: {path}',
   },
 };
 
@@ -126,6 +129,32 @@ export function apply(ctx) {
   installAcpToolCards(ctx);
   ctx.effect(() => ctx.locale.register('oneagentsAcp', dictionaries));
   const t = ctx.locale.bind('oneagentsAcp');
+  const antigravityPresets = new Set();
+  let catalogGeneration = 0;
+  let catalogDisposed = false;
+  const refreshAntigravityPresets = () => {
+    const generation = ++catalogGeneration;
+    return fetch('/api/1agents-acp/presets', { credentials: 'same-origin' })
+      .then(response => response.ok ? response.json() : { agents: [] })
+      .then(body => {
+        if (catalogDisposed || generation !== catalogGeneration) return;
+        antigravityPresets.clear();
+        for (const entry of Array.isArray(body?.agents) ? body.agents : []) {
+          if (entry?.type === 'antigravity' && typeof entry.id === 'string') antigravityPresets.add(entry.id);
+        }
+      })
+      .catch(() => {
+        if (!catalogDisposed && generation === catalogGeneration) antigravityPresets.clear();
+      });
+  };
+  void refreshAntigravityPresets();
+  const catalogPoll = setInterval(() => { void refreshAntigravityPresets(); }, 60_000);
+  ctx.effect(() => () => { catalogDisposed = true; clearInterval(catalogPoll); });
+  const disposeFileLinks = installAcpFileLinks(ctx, {
+    isAntigravityPreset: preset => antigravityPresets.has(String(preset).slice('oneagents-acp-'.length)),
+    onError: path => window.alert(t('fileOpenError', { path })),
+  });
+  if (disposeFileLinks) ctx.effect(() => disposeFileLinks);
   const catalogStore = createModelCatalogStore(ctx);
   const native = new Map();
   const pending = new Map();
@@ -220,9 +249,13 @@ export function apply(ctx) {
   const reset = () => {
     selectedPresets.clear();
     catalogStore.resetGeneration();
+    void refreshAntigravityPresets();
     for (const id of new Set([...native.keys(), ...pending.keys(), ...blockedSessions, ...listeners.keys()])) invalidate(id);
   };
-  ctx.remote.$on('agent-preset/selected', (sessionId, agentPreset) => invalidate(sessionId, agentPreset));
+  ctx.remote.$on('agent-preset/selected', (sessionId, agentPreset) => {
+    invalidate(sessionId, agentPreset);
+    void refreshAntigravityPresets();
+  });
   ctx.on('connection/reset', reset);
 
   function ModelControls({ sessionId, locked, available, resolveText, renderSlot }) {

@@ -112,7 +112,7 @@ test('workbench list and detail are scoped pure projections without private exec
   assert.equal(detail.description, 'private-prompt-must-not-leak', 'the prompt is the task description'); assert.ok(!encoded.includes('private-input-must-not-leak'), 'other input fields stay private');
   assert.ok(!encoded.includes(token)); assert.ok(!encoded.includes(hidden.jobId));
   assert.equal((await f.request(`/workbench/tasks/${hidden.jobId}`)).status, 404);
-  assert.equal((await f.request('/workbench/tasks?originSessionId=private-root')).status, 400);
+  assert.equal((await f.request('/workbench/tasks?unknownQuery=private-root')).status, 400);
   assert.deepEqual(f.gateway.ledger.snapshot(), before); assert.equal(f.kicks, 0);
 });
 
@@ -219,17 +219,23 @@ test('process requests register once, answer once, and expire instead of accepti
   assert.equal(JSON.stringify(pending).includes('secret-prompt'), false);
   assert.equal(JSON.stringify(pending).includes(token), false);
   const answer = { clientRequestId: 'wb-1', outcome: 'accepted', answers: { 'Choose targets': ['A', 'B'] } };
-  const answered = await f.request(`${path}/prc-1/answers`, post(answer));
+  // A plain workbench bearer can never decide a question: even an omitted `decidedBy` is refused by the
+  // human-only backstop, so the answer route is 403 exactly like a forged person claim.
+  const refused = await f.request(`${path}/prc-1/answers`, post(answer));
+  assert.equal(refused.status, 403);
+  assert.equal((await refused.json() as any).error, 'forbidden');
+  const answered = await f.request(`${path}/prc-1/answers`, relayed(answer));
   assert.equal(answered.status, 200);
   const detail = await answered.json() as any;
   assert.equal(detail.executionStatus, 'working');
   assert.equal(detail.pendingProcessRequestId, undefined);
   assert.equal(detail.processRequests[0].status, 'answered');
   assert.equal(detail.processRequests[0].canAnswer, false);
+  assert.equal(detail.processRequests[0].answer.decidedBy.kind, 'person', 'the page relay records a person decision');
   assert.deepEqual(detail.processRequests[0].answer.answers, answer.answers);
-  const replay = await (await f.request(`${path}/prc-1/answers`, post(answer))).json() as any;
+  const replay = await (await f.request(`${path}/prc-1/answers`, relayed(answer))).json() as any;
   assert.equal(replay.processRequests[0].answer.at, detail.processRequests[0].answer.at);
-  assert.equal((await f.request(`${path}/prc-1/answers`, post({ ...answer, clientRequestId: 'wb-2' }))).status, 409);
+  assert.equal((await f.request(`${path}/prc-1/answers`, relayed({ ...answer, clientRequestId: 'wb-2' }))).status, 409);
   const second = { ...body, requestId: 'prc-2', kind: 'plan', questions: undefined, planContent: 'Read the project' };
   assert.equal((await f.request(path, post(second))).status, 200);
   const internals = f.gateway as any;

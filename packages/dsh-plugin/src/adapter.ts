@@ -39,6 +39,12 @@ import { acpFromProcessView, type ProcessQuestionInput, type ProcessRequestClien
 import { steerApprovalRejectionNote } from './native-approvals.js';
 import { AgentSessionSettings, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
 import { isForwardableSource, selectPromptInput, sourceOf } from './prompt-input.js';
+import {
+  collectDurableUserMessages,
+  materializePromptText,
+  type DshAttachmentStoreLike,
+  type DshFsPathMapperLike,
+} from './prompt-attachments.js';
 import type { AcpMcpSessionContext } from './mcp-registry.js';
 
 // Owned by dsh-sandbox-policy, which this plugin does not link: the last logged sandbox/mode switch, or null.
@@ -182,7 +188,7 @@ export class AcpAdapter implements LlmAdapter {
   providerInfo(provider: string) { return { id: provider, name: 'ACP Agents' }; }
   providerRetryPolicy() { return { mode: 'normal' as const, maxRetries: 0, retryableCodes: [], initialDelayMs: 1000, maxDelayMs: 1000, jitterRatio: 0 }; }
   imageRequestPricing() { return undefined; }
-  /** DSH 0.2.1 requires this. ACP Agents take text only, so keep the base class's untouched image target. */
+  /** Keep DSH's normalized image dimensions untouched; uploaded images are staged to `/tmp` for ACP Agents. */
   imageRequestTarget(_provider: string, _model: string, image: { width: number; height: number; bytes: number }) {
     return { width: image.width, height: image.height, maxBytes: image.bytes };
   }
@@ -191,7 +197,7 @@ export class AcpAdapter implements LlmAdapter {
   }
   async resolveModel(provider: string, model: string) {
     if (!this.config.agents.includes(model)) throw new Error(`ACP Agent is not configured: ${model}`);
-    return { provider, id: model, name: `ACP · ${model}`, inputModalities: ['text' as const] };
+    return { provider, id: model, name: `ACP · ${model}`, inputModalities: ['text' as const, 'image' as const] };
   }
   async prepareCall(provider: string, model: string) { return { model: await this.resolveModel(provider, model), stream: (o: GenerateOptions) => this.stream(o) }; }
   async dispose() {
@@ -839,7 +845,11 @@ export class AcpAdapter implements LlmAdapter {
         waitAbort.abort();
         const outcome = typeof winner.value.outcome === 'string' ? winner.value.outcome : fallback;
         const answers = winner.value.answers as Record<string, string | string[]> | undefined;
-        void this.reportProcess(binding.jobId, opened.requestId, outcome, answers, outcome === 'cancelled' || outcome === 'abandoned' ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`);
+        const closed = outcome === 'cancelled' || outcome === 'abandoned';
+        // A real click in the DSH desktop UI is a person decision relayed for its page. Cancel/abandon
+        // fallbacks are cleanup, not an answer, so they never claim to be a person.
+        void this.reportProcess(binding.jobId, opened.requestId, outcome, answers,
+          closed ? `dsh-cancel:${opened.requestId}` : `dsh-ui:${opened.requestId}`, closed ? undefined : { asPerson: true });
         return { value: winner.value, requestId: opened.requestId };
       }
       child.abort();
@@ -854,8 +864,10 @@ export class AcpAdapter implements LlmAdapter {
       throw error;
     } finally { signal.removeEventListener('abort', stop); }
   }
-  private reportProcess(jobId: string, requestId: string, outcome: string, answers?: Record<string, string | string[]>, clientRequestId?: string): Promise<void> {
-    return this.processRequests!.report({ jobId, requestId, clientRequestId: clientRequestId ?? `dsh-ui:${requestId}`, outcome, ...(answers ? { answers } : {}) }).catch(() => {});
+  private reportProcess(jobId: string, requestId: string, outcome: string, answers?: Record<string, string | string[]>,
+    clientRequestId?: string, options?: { asPerson?: boolean }): Promise<void> {
+    return this.processRequests!.report({ jobId, requestId, clientRequestId: clientRequestId ?? `dsh-ui:${requestId}`, outcome,
+      ...(answers ? { answers } : {}), ...(options?.asPerson ? { asPerson: true } : {}) }).catch(() => {});
   }
   private async run(agent: Agent, options: GenerateOptions, signal: AbortSignal, queue: Queue<StreamChunk>): Promise<void> {
     const cwd = agent.session.header.cwd;
@@ -873,7 +885,21 @@ export class AcpAdapter implements LlmAdapter {
       return;
     }
     const input = selection.input;
-    const text = selection.text;
+    const hostService = <T>(serviceName: string): T | undefined => {
+      const getter = (this.ctx as unknown as { get?: (key: string) => unknown } | undefined)?.get;
+      if (typeof getter === 'function') return getter.call(this.ctx, serviceName) as T | undefined;
+      return (this.ctx as Record<string, unknown> | undefined)?.[serviceName] as T | undefined;
+    };
+    const durableMessages = collectDurableUserMessages(
+      agent.session as unknown as { snapshotEvents?: () => readonly { type?: unknown; data?: unknown }[] } | undefined,
+      input,
+    );
+    const text = await materializePromptText(selection, {
+      attachments: hostService<DshAttachmentStoreLike>('attachments'),
+      fs: hostService<DshFsPathMapperLike>('fs'),
+      durableMessages,
+      signal,
+    });
     const requestId = 'dsh-' + createHash('sha256').update(JSON.stringify([agent.id, input.map(m => m.id)])).digest('hex');
     const endpoint = new URL(`/agents/${encodeURIComponent(options.model)}`, this.config.serviceUrl); endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
     let binding = this.state.get(agent.id);

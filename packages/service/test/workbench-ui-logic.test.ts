@@ -27,6 +27,8 @@ test('a module hash names its tab, including detail and drawer hashes', () => {
     assert.equal(moduleFromHash('#acp/cases'), 'cases');
     assert.equal(moduleFromHash('#acp/tasks'), 'tasks');
     assert.equal(moduleFromHash('#acp/agents'), 'agents');
+    // PR-D: the read-only Todo view is its own tab with its own hash.
+    assert.equal(moduleFromHash('#acp/todos'), 'todos');
     // A task or case detail belongs to its module: opening one must not change the pressed tab.
     assert.equal(moduleFromHash('#acp/tasks/job-1?mode=drawer'), 'tasks');
     assert.equal(moduleFromHash('#acp/tasks/job-1?review=rev-1'), 'tasks');
@@ -43,6 +45,38 @@ test('every module round-trips through the hash a tab click writes', () => {
         const hash = hashForModule(module);
         assert.equal(hash, `#acp/${module}`);
         assert.equal(moduleFromHash(hash), module);
+    }
+});
+
+test('the todos tab owns one hash, a round trip and no write surface', async () => {
+    assert.ok(modules.includes('todos'));
+    assert.equal(hashForModule('todos'), '#acp/todos');
+    assert.equal(moduleFromHash('#acp/todos'), 'todos');
+    // Look-alikes keep the current tab instead of guessing.
+    assert.equal(moduleFromHash('#acp/todos-old'), undefined);
+    assert.equal(moduleFromHash('#acp/todo'), undefined);
+    assert.equal(moduleFromHash('#other/todos'), undefined);
+
+    // The module's read-only contract: one SSE path, the four lifecycle filters, and label helpers that
+    // never echo a raw enum value to the reader.
+    const spec = new URL('../workbench-ui/src/TodosModule.tsx', import.meta.url).href;
+    const todos = await import(spec) as {
+        TODO_EVENT_STREAM_PATH: string;
+        TODO_LIFECYCLE_FILTERS: readonly string[];
+        todoLifecycleLabel(value: string): string;
+        todoReadinessLabel(value: string): string;
+    };
+    assert.equal(todos.TODO_EVENT_STREAM_PATH, '/workbench/ui/api/events?includeSnapshot=0');
+    assert.deepEqual([...todos.TODO_LIFECYCLE_FILTERS], ['all', 'active', 'parked_waiting', 'blocked_human', 'terminal']);
+    for (const lifecycle of ['active', 'parked_waiting', 'blocked_human', 'terminal']) {
+        const label = todos.todoLifecycleLabel(lifecycle);
+        assert.ok(label.length > 0);
+        assert.notEqual(label, lifecycle, `${lifecycle} must read as a label, not the raw enum`);
+    }
+    for (const readiness of ['waiting_dependency', 'dispatchable', 'awaiting_acceptance', 'human', 'done']) {
+        const label = todos.todoReadinessLabel(readiness);
+        assert.ok(label.length > 0);
+        assert.notEqual(label, readiness);
     }
 });
 
@@ -148,7 +182,9 @@ function workflowRecord(overrides: Partial<WorkflowRecord> & { workflowId: strin
 
 test('workflows is a top-level module with its own hash, including a deep link to one workflow', () => {
     assert.ok(modules.includes('workflows'));
-    assert.deepEqual([...modules], ['approvals', 'cases', 'tasks', 'workflows', 'agents']);
+    // PR-T3 adds `telemetry` as a sibling top-level module; PR-D adds `todos` right after the approval
+    // queue, because both answer "what is waiting for me now". The array IS the tab order.
+    assert.deepEqual([...modules], ['approvals', 'todos', 'cases', 'tasks', 'workflows', 'agents', 'telemetry']);
     assert.equal(moduleFromHash('#acp/workflows'), 'workflows');
     assert.equal(moduleFromHash('#acp/workflows/pr-delivery'), 'workflows');
     // The workflow tab is a sibling of the others, not a detail of the task list.
@@ -275,4 +311,112 @@ test('workflow failures explain the three real cases instead of echoing a raw st
     assert.match(generic, /Workflow version store is unreadable/);
     assert.doesNotMatch(generic, /409/);
     assert.match(workflowErrorMessage(undefined, 'en'), /failed/);
+});
+
+
+/** The structural shape of the phone master/detail reducer, typed here so the test needs no JSX config. */
+interface SessionFrameT { sessionId: string; title?: string; workspaceLabel?: string }
+type SessionViewActionT =
+    | { kind: 'list' }
+    | { kind: 'root'; frame: SessionFrameT }
+    | { kind: 'drill'; frame: SessionFrameT }
+    | { kind: 'pop'; index: number };
+interface SessionViewStateT { frames: SessionFrameT[]; listOpen: boolean }
+interface SessionViewModuleT {
+    initialSessionView: SessionViewStateT;
+    reduceSessionView(state: SessionViewStateT, action: SessionViewActionT): SessionViewStateT;
+    sessionViewResetsScroll(state: SessionViewStateT, action: SessionViewActionT): boolean;
+    scrollPageToTop(): void;
+}
+
+// ---------------------------------------------------------------------------------------------
+// PR-T18: the phone master/detail switch. The reducer is the only place the "which half is on
+// screen" decision lives, so it is tested as a state machine rather than through a DOM.
+// ---------------------------------------------------------------------------------------------
+
+test('session view reducer: back to the list, drill down, breadcrumb pop and re-select each land exactly once', async () => {
+    const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
+    const { reduceSessionView, initialSessionView } = await import(spec) as SessionViewModuleT;
+
+    // Opening the module: nothing selected, list visible.
+    assert.deepEqual(initialSessionView, { frames: [], listOpen: false });
+
+    const listed = reduceSessionView(initialSessionView, { kind: 'list' });
+    assert.equal(listed.listOpen, true);
+
+    const rooted = reduceSessionView(listed, { kind: 'root', frame: { sessionId: 'session-a', title: '总管 A' } });
+    assert.deepEqual(rooted, { frames: [{ sessionId: 'session-a', title: '总管 A' }], listOpen: false });
+
+    const drilled = reduceSessionView(rooted, { kind: 'drill', frame: { sessionId: 'session-b', title: '子会话 B' } });
+    assert.deepEqual(drilled.frames.map(frame => frame.sessionId), ['session-a', 'session-b']);
+    assert.equal(drilled.listOpen, false, 'drilling closes the list');
+
+    // A breadcrumb pop trims the stack and stays on the tree.
+    const popped = reduceSessionView(drilled, { kind: 'pop', index: 0 });
+    assert.deepEqual(popped.frames.map(frame => frame.sessionId), ['session-a']);
+
+    // Re-selecting a root from the list REPLACES the stack: a stale drill-down can never survive it.
+    const reselected = reduceSessionView(drilled, { kind: 'root', frame: { sessionId: 'session-c' } });
+    assert.deepEqual(reselected.frames.map(frame => frame.sessionId), ['session-c']);
+
+    // Going back keeps the frames, so re-opening the same session does not reload its timeline.
+    const back = reduceSessionView(drilled, { kind: 'list' });
+    assert.deepEqual(back.frames.map(frame => frame.sessionId), ['session-a', 'session-b']);
+});
+
+test('CR R1 M1/S1: only a real screen change resets scroll — a real pop does, every no-op does not', async () => {
+    const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
+    const { reduceSessionView, sessionViewResetsScroll } = await import(spec) as SessionViewModuleT;
+
+    const view = { frames: [{ sessionId: 'a' }, { sessionId: 'b' }], listOpen: false };
+
+    // A breadcrumb pop onto an ancestor really swaps the tree, so it must start at the top again.
+    // (The pre-CR `action.kind !== 'pop'` predicate returned false here and left the reader mid-tree.)
+    assert.notEqual(reduceSessionView(view, { kind: 'pop', index: 0 }), view);
+    assert.equal(sessionViewResetsScroll(view, { kind: 'pop', index: 0 }), true, 'a real pop resets scroll');
+
+    // No-ops: the reducer returns the same object, and no scroll reset may fire.
+    const noops: Array<[SessionViewStateT, SessionViewActionT, string]> = [
+        [view, { kind: 'pop', index: 1 }, 'popping the current frame'],
+        [view, { kind: 'pop', index: 9 }, 'an out-of-range pop'],
+        [view, { kind: 'pop', index: -1 }, 'a negative pop index'],
+        [view, { kind: 'drill', frame: { sessionId: 'b' } }, 're-drilling the current session'],
+        [{ ...view, listOpen: true }, { kind: 'list' }, 'listing while already listing'],
+        [{ frames: [{ sessionId: 'a' }], listOpen: false }, { kind: 'root', frame: { sessionId: 'a' } }, 're-picking the root already shown'],
+    ];
+    for (const [state, action, label] of noops) {
+        assert.equal(reduceSessionView(state, action), state, `${label} returns the same object`);
+        assert.equal(sessionViewResetsScroll(state, action), false, `${label} must not reset scroll`);
+    }
+
+    // Re-rooting on an ancestor truncates the stack — a different tree, so it is a real change.
+    assert.notEqual(reduceSessionView(view, { kind: 'root', frame: { sessionId: 'a' } }), view);
+    assert.equal(sessionViewResetsScroll(view, { kind: 'root', frame: { sessionId: 'a' } }), true, 're-rooting resets scroll');
+
+    // Real changes reset, whatever their kind.
+    assert.equal(sessionViewResetsScroll({ frames: [], listOpen: false }, { kind: 'list' }), true);
+    assert.equal(sessionViewResetsScroll({ frames: [], listOpen: true }, { kind: 'root', frame: { sessionId: 'x' } }), true);
+    assert.equal(sessionViewResetsScroll({ frames: [{ sessionId: 'a' }], listOpen: false }, { kind: 'drill', frame: { sessionId: 'x' } }), true);
+    assert.equal(sessionViewResetsScroll(view, { kind: 'root', frame: { sessionId: 'z' } }), true);
+});
+
+test('CR R1 S5: drilling while the list is open closes the list AND pushes the child frame', async () => {
+    const spec = new URL('../workbench-ui/src/TelemetryModule.tsx', import.meta.url).href;
+    const { reduceSessionView, sessionViewResetsScroll } = await import(spec) as SessionViewModuleT;
+
+    // The list is open on a phone with an existing trunk; a drill from a branch capsule must both
+    // close the list and push the child — the one branch the old same-session guard could swallow.
+    const listed: SessionViewStateT = { frames: [{ sessionId: 'a', title: '总管 A' }], listOpen: true };
+    const drilled = reduceSessionView(listed, { kind: 'drill', frame: { sessionId: 'b', title: '子会话 B' } });
+    assert.equal(drilled.listOpen, false, 'drilling closes the list');
+    assert.deepEqual(drilled.frames.map(frame => frame.sessionId), ['a', 'b'], 'and pushes the child frame');
+    assert.equal(sessionViewResetsScroll(listed, { kind: 'drill', frame: { sessionId: 'b' } }), true, 'that is a real screen change');
+
+    // Even re-drilling the session that is already the trunk is a real change when the list covers it:
+    // the reader moves from list to tree, so the list must close and the scroll must reset — but the
+    // crumb must NOT be duplicated, or the breadcrumb would show the same session twice.
+    const reDrillTrunk = reduceSessionView(listed, { kind: 'drill', frame: { sessionId: 'a' } });
+    assert.equal(reDrillTrunk.listOpen, false, 'the list closes');
+    assert.deepEqual(reDrillTrunk.frames.map(frame => frame.sessionId), ['a'], 'no duplicate crumb is pushed');
+    assert.equal(sessionViewResetsScroll(listed, { kind: 'drill', frame: { sessionId: 'a' } }), true);
 });

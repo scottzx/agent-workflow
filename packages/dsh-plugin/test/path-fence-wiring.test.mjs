@@ -307,6 +307,74 @@ test('host config and preflight task directories merge into the A2A fence with m
   assert.ok(resolved.protectedProjectRoots.includes(realpathSync(extraProtected)));
 });
 
+test('P1: input.preflight.readOnlyPaths grants ONLY read access, never a write', { skip: !gitAvailable }, async (t) => {
+  const repo = gitFixture(t);
+  const host = await mountFencedHost(t);
+  // A directory and a regular file OUTSIDE the workspace, both really existing.
+  const readDir = join(repo.base, 'shared-notes');
+  const readFile = join(repo.base, 'shared-notes', 'brief.md');
+  mkdirSync(readDir);
+  writeFileSync(readFile, '# brief\n');
+
+  const backend = new DshA2ABackend(host.ctx);
+  const target = await backend.prepare({ cwd: repo.worktree, preflight: { readOnlyPaths: [readDir, readFile] } });
+  const session = host.sessions.get(target.sessionId);
+  const fence = resolveEffectiveSessionFence(host.ctx, session);
+
+  const dirGrant = fence.extraRoots.find((root) => root.path === realpathSync(readDir));
+  assert.equal(dirGrant?.access, 'ro', 'a declared read-only directory is granted ro');
+  assert.equal(dirGrant?.source, 'delegation');
+  // A declared regular file is granted AS ITSELF, never widened to a sibling-bearing directory.
+  assert.equal(fence.extraRoots.find((root) => root.path === realpathSync(readFile))?.access, 'ro', 'the file itself is granted ro');
+  // No `rw` ever appears for a readOnlyPaths entry.
+  for (const path of [realpathSync(readDir), realpathSync(readFile)]) {
+    assert.notEqual(fence.extraRoots.find((root) => root.path === path)?.access, 'rw');
+  }
+
+  // A file whose PARENT is NOT separately declared must NOT widen access to that parent directory
+  // (which would expose sibling files such as `.env`).
+  const loneDir = join(repo.base, 'lone-notes');
+  const loneFile = join(loneDir, 'secret-free.md');
+  mkdirSync(loneDir);
+  writeFileSync(loneFile, '# lone\n');
+  const host1b = await mountFencedHost(t);
+  const target1b = await new DshA2ABackend(host1b.ctx)
+    .prepare({ cwd: repo.worktree, preflight: { readOnlyPaths: [loneFile] } });
+  const fence1b = resolveEffectiveSessionFence(host1b.ctx, host1b.sessions.get(target1b.sessionId));
+  assert.equal(fence1b.extraRoots.find((root) => root.path === realpathSync(loneFile))?.access, 'ro',
+    'the lone file itself is granted ro');
+  assert.equal(fence1b.extraRoots.some((root) => root.path === realpathSync(loneDir)), false,
+    'the lone file is not widened to its parent directory (grantRoot)');
+  assert.equal(fence1b.allowedExtraRoots.some((path) => realpathSync(path) === realpathSync(loneDir)), false,
+    'the lone file is not widened to its parent directory (allowedExtraRoots)');
+
+  // 1A: reads are allowed, writes are not.
+  const policy = strictPolicy(host, session, repo.worktree);
+  assert.equal(decide(policy, repo.worktree, 'read', readFile).allowed, true, 'the declared read path is readable');
+  assert.equal(decide(policy, repo.worktree, 'write', readFile).allowed, false, 'the declared read path is NOT writable');
+
+  // A sensitive entry fails the whole admission closed: never a silent drop, never a broad grant.
+  const host2 = await mountFencedHost(t);
+  await assert.rejects(
+    new DshA2ABackend(host2.ctx).prepare({ cwd: repo.worktree, preflight: { readOnlyPaths: [join(homedir(), '.ssh')] } }),
+    /sensitive-path blacklist|does not exist/,
+  );
+
+  // A host-config PROTECTED root declared as a read-only path must not leak into the fence at all:
+  // neither `grantRoot` (extraRoots) nor the pre-approved allowlist (allowedExtraRoots).
+  const protectedSibling = join(repo.base, 'protected-notes');
+  mkdirSync(protectedSibling);
+  const host3 = await mountFencedHost(t);
+  const backend3 = new DshA2ABackend(host3.ctx, undefined, undefined, { protectedProjectRoots: [protectedSibling] });
+  const target3 = await backend3.prepare({ cwd: repo.worktree, preflight: { readOnlyPaths: [protectedSibling] } });
+  const fence3 = resolveEffectiveSessionFence(host3.ctx, host3.sessions.get(target3.sessionId));
+  const canonicalProtected = realpathSync(protectedSibling);
+  assert.equal(fence3.extraRoots.some((root) => root.path === canonicalProtected), false,
+    'a protected root is never granted');
+  assert.equal(fence3.allowedExtraRoots.some((path) => realpathSync(path) === canonicalProtected), false,
+    'a protected root never enters allowedExtraRoots');
+});
+
 test('ordinary personal sessions stay standard and keep the tool fence transparent', { skip: !gitAvailable }, async (t) => {
   const repo = gitFixture(t);
   const host = await mountFencedHost(t);

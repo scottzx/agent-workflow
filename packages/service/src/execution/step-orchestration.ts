@@ -161,6 +161,14 @@ export interface StepRecord {
   startedAt?: string;
   passedAt?: string;
   updatedAt: string;
+  /**
+   * This step's own goal text (Async Todo v1, PR-A schema only): the progressive-disclosure prompt
+   * loads THIS text for the current step and never the remaining queue. Populated by the PR-B
+   * compiler; absent on every step written before it or seeded from a plain workflow.
+   */
+  goal?: string;
+  /** The Async Todo this step belongs to (vertical queue item); the state machine never reads it. */
+  asyncTodoId?: string;
 }
 
 /** The minimal shape `isMultiStepJob` needs; keeps callers free of a full `LedgerJob` import. */
@@ -175,6 +183,13 @@ export interface StepDefinition {
   dependsOn?: string[];
   submitMode?: StepSubmitMode;
   gates?: Partial<StepGatesConfig> | null;
+  /**
+   * The goal text for THIS step (Async Todo v1, PR-A schema only). Declared here so the PR-B compiler
+   * can emit it without changing this state machine; nothing in the transition rules reads it.
+   */
+  goal?: string;
+  /** The Async Todo this definition compiles from; copied onto the StepRecord by the PR-B compiler. */
+  asyncTodoId?: string;
 }
 
 export interface StepSubmitAction {
@@ -190,6 +205,12 @@ export interface StepGatePassAction {
   resultRevision?: string;
   resultDigest?: string;
   frozenArtifacts?: FrozenStepArtifact[];
+  /**
+   * Async Todo v1: a gate that ran but is NOT required (`required:false`) may be released as an
+   * `observe` warning instead of a bounce. The driver only sets this after the gateway itself really
+   * executed a FROZEN, integrity-verified gate and got `ok:false`; a worker claim never reaches here.
+   */
+  warning?: string;
 }
 export interface StepGateBounceAction { type: 'gate_bounce'; stage?: GateStage; note?: string }
 export interface StepSessionLostAction { type: 'session_lost'; role: CompanionSessionRole; detail?: string }
@@ -338,10 +359,28 @@ export function initializeSteps(definitions: readonly StepDefinition[], nowIso: 
       qaRevisionCount: 0,
       rubricBounceCount: 0,
       gateReceipts: {},
+      // Async Todo v1: the compiler's per-step goal / queue item travel onto the record so a restart
+      // re-reads the disclosure contract from the ledger alone. Absent on every pre-PR-B step.
+      ...(definition.goal !== undefined ? { goal: definition.goal } : {}),
+      ...(definition.asyncTodoId !== undefined ? { asyncTodoId: definition.asyncTodoId } : {}),
       ...(first ? { startedAt: nowIso } : {}),
       updatedAt: nowIso,
     } satisfies StepRecord;
   });
+}
+
+/**
+ * Caller-supplied state-machine guards (Async Todo v1, §5.4). The ledger derives both values from the
+ * JOB's Async Todo markers and the bound Todo contract, so every entry point (workbench page, `/invoke`,
+ * `recoverBlockedStep()`) goes through the same rules with no internal bypass.
+ *
+ * Defaults are `false`, which is exactly the pre-v1 behaviour for a traditional multi-step job.
+ */
+export interface StepTransitionOptions {
+  /** `approve` / `recover_takeover_pass` must be decided by a real person (page / relay). */
+  requirePersonForApproval?: boolean;
+  /** The bound Todo's `acceptance.allowHumanOverride`: a person may skip a configured, unpassed gate. */
+  allowHumanOverride?: boolean;
 }
 
 /**
@@ -356,7 +395,10 @@ export function transitionStep(
   stepId: string,
   action: StepAction,
   nowIso: string = new Date().toISOString(),
+  options: StepTransitionOptions = {},
 ): StepTransitionResult {
+  const requirePerson = options.requirePersonForApproval === true;
+  const allowHumanOverride = options.allowHumanOverride === true;
   if (!Array.isArray(steps) || steps.length === 0) throw new StepOrchestrationError('Cannot transition an empty step list');
   const copy = structuredClone(steps) as StepRecord[];
   const index = copy.findIndex(step => step.stepId === stepId);
@@ -468,8 +510,14 @@ export function transitionStep(
       if (action.stage && action.stage !== stage) throw new StepOrchestrationError(`gate_pass stage mismatch: expected '${stage}', got '${action.stage}'`);
       assignCandidate(action.resultRevision, action.resultDigest);
       if (action.frozenArtifacts !== undefined) step.frozenArtifacts = structuredClone(action.frozenArtifacts);
-      step.gateReceipts[stage] = { stage, outcome: 'pass', observedAt: nowIso, ...(action.note ? { note: action.note } : {}) };
-      return advanceAfterGate(stage, {});
+      if (action.warning !== undefined) {
+        // A NOT-required gate that really ran and failed: the release is recorded as a warning receipt,
+        // so the audit trail shows the gate was observed and NOT silently dropped.
+        step.gateReceipts[stage] = { stage, outcome: 'warning', observedAt: nowIso, note: action.warning };
+      } else {
+        step.gateReceipts[stage] = { stage, outcome: 'pass', observedAt: nowIso, ...(action.note ? { note: action.note } : {}) };
+      }
+      return advanceAfterGate(stage, action.warning !== undefined ? { gateWarning: true, note: action.warning } : {});
     }
     case 'gate_bounce': {
       if (from !== 'checking' || !step.gateStage) throw new StepOrchestrationError(`gate_bounce is only legal from checking with a gate stage (step '${stepId}' is ${from})`);
@@ -530,6 +578,9 @@ export function transitionStep(
     case 'approve': {
       if (from !== 'awaiting_approval') throw new StepOrchestrationError(`approve is only legal from awaiting_approval (step '${stepId}' is ${from})`);
       if (!action.decidedBy) throw new StepOrchestrationError('approve requires decidedBy');
+      if (requirePerson && action.decidedBy.kind !== 'person') {
+        throw new StepOrchestrationError(`step '${stepId}' belongs to an Async Todo contract: approve requires a person decision (coach/application can never pass a human gate)`);
+      }
       if (!action.resultRevision || !action.resultDigest) throw new StepOrchestrationError('approve requires resultRevision and resultDigest');
       if (step.resultRevision !== action.resultRevision || step.resultDigest !== action.resultDigest) {
         throw new StepOrchestrationError(`approve does not match the candidate result revision/digest for step '${stepId}'`);
@@ -597,15 +648,40 @@ export function transitionStep(
     case 'recover_takeover_pass': {
       if (from !== 'blocked') throw new StepOrchestrationError(`recover_takeover_pass is only legal from blocked (step '${stepId}' is ${from})`);
       if (!action.decidedBy) throw new StepOrchestrationError('recover_takeover_pass requires decidedBy');
+      if (requirePerson && action.decidedBy.kind !== 'person') {
+        throw new StepOrchestrationError(`step '${stepId}' belongs to an Async Todo contract: recover_takeover_pass requires a person decision (coach/application can never take over)`);
+      }
       if (!action.resultRevision || !action.resultDigest) throw new StepOrchestrationError('recover_takeover_pass requires resultRevision and resultDigest');
       if (!action.frozenArtifacts || !action.frozenArtifacts.length) throw new StepOrchestrationError('recover_takeover_pass requires frozenArtifacts');
+      // Async Todo v1 (§5.4 item 2): a configured auto gate that never passed may only be skipped by a
+      // person whose Todo contract explicitly allows it. Without the override the takeover is refused;
+      // with it, the skip itself is written into the human audit receipt.
+      const skippedGates: string[] = [];
+      for (const stage of ['script', 'checklist'] as const) {
+        if (step.gates[stage] === undefined) continue;
+        const receipt = step.gateReceipts[stage];
+        if (receipt?.outcome === 'pass') continue;
+        // The gate-skip rule is an Async Todo contract rule: `requirePersonForApproval` is the ONLY marker
+        // the ledger sets for such a job. A traditional multi-step job keeps its historical takeover.
+        if (!requirePerson) continue;
+        if (!allowHumanOverride) {
+          throw new StepOrchestrationError(
+            `recover_takeover_pass refused: step '${stepId}' has a configured '${stage}' gate that did not pass (${receipt?.outcome ?? 'not_run'}), and this Todo does not allow a human override`,
+          );
+        }
+        skippedGates.push(`${stage}:${receipt?.outcome ?? 'not_run'}`);
+      }
+      if (skippedGates.length && action.decidedBy.kind !== 'person') {
+        throw new StepOrchestrationError(`recover_takeover_pass may skip a configured gate only for a person decision (step '${stepId}')`);
+      }
       clearBlocked(step);
       step.decidedBy = { ...action.decidedBy };
       step.resultRevision = action.resultRevision;
       step.resultDigest = action.resultDigest;
       step.frozenArtifacts = structuredClone(action.frozenArtifacts);
-      step.gateReceipts.human = { decidedBy: { ...action.decidedBy }, outcome: 'takeover_passed', observedAt: nowIso, ...(action.note ? { note: action.note } : {}) };
-      return finalizePass({ decidedBy: action.decidedBy, takeover: true });
+      const auditNote = [action.note?.trim(), skippedGates.length ? `跳过门禁：${skippedGates.join('、')}` : ''].filter(Boolean).join('；');
+      step.gateReceipts.human = { decidedBy: { ...action.decidedBy }, outcome: 'takeover_passed', observedAt: nowIso, ...(auditNote ? { note: auditNote } : {}) };
+      return finalizePass({ decidedBy: action.decidedBy, takeover: true, ...(skippedGates.length ? { skippedGates } : {}) });
     }
     case 'cancel': {
       if (from === 'passed') throw new StepOrchestrationError('A passed step cannot be canceled');

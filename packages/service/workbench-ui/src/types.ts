@@ -579,6 +579,139 @@ export interface AcpCaseDetail extends AcpCaseSummary {
     inbox: AcpInboxItem[];
 }
 
+/** One immutable runtime-DAG node, enriched by the gateway with live execution/review facts. */
+export interface AcpCaseDagNode {
+    nodeId: string;
+    title?: string;
+    brief: string;
+    dependsOn: string[];
+    action: 'continue' | 'handoff';
+    sessionSlot: string;
+    targetId?: string;
+    roleId?: string;
+    jobId?: string;
+    replacesJobId?: string;
+    autonomy: 'manual' | 'propose' | 'auto';
+    hasAutoGate?: boolean;
+    riskLevel?: 'low' | 'medium' | 'high';
+    returnToSlot?: string;
+    cycleKey?: string;
+    status: 'pending' | 'running' | 'awaiting_route' | 'passed' | 'blocked' | 'canceled';
+    frozenArtifacts?: unknown[];
+    gateSummary?: string;
+    createdAt: string;
+    updatedAt: string;
+    executionStatus?: string;
+    reviewStatus?: 'pending' | 'accepted' | 'changes_requested' | string;
+    pendingApprovalId?: string | null;
+}
+
+export interface AcpCaseDagEdge {
+    edgeId: string;
+    fromNodeId: string;
+    toNodeId: string;
+    action: 'continue' | 'handoff';
+    autonomy: 'manual' | 'propose' | 'auto';
+    returnToSlot?: string;
+    createdAt: string;
+}
+
+export interface AcpCaseRouteProposal {
+    proposalId: string;
+    fromNodeId: string;
+    action: 'continue' | 'handoff';
+    targetId?: string;
+    roleId?: string;
+    sessionSlot: string;
+    returnToSlot?: string;
+    brief: string;
+    title?: string;
+    requestedAutonomy: 'manual' | 'propose' | 'auto';
+    effectiveAutonomy: 'propose' | 'manual';
+    downgradeReason?: string;
+    requiresPerson?: boolean;
+    riskLevel?: 'low' | 'medium' | 'high';
+    status: 'pending' | 'approved' | 'rejected';
+    createdNodeId?: string;
+    decidedBy?: AcpCaseActor;
+    decisionNote?: string;
+    createdAt: string;
+    updatedAt: string;
+}
+
+export interface AcpCaseGraph {
+    caseId: string;
+    goal: string;
+    title?: string;
+    graphVersion: number;
+    lastEventSeq: number;
+    activeNodeIds: string[];
+    pendingRouteProposalCount: number;
+    externalRef?: { ticketId?: string; mandateId?: string; delegatorId?: string };
+    mandateEnvelope?: {
+        allowedTargets?: string[];
+        writeScope?: { ownedPaths?: string[]; forbiddenPaths?: string[] };
+        maxCycles?: number;
+        allowAutoHandoff?: boolean;
+        maxRisk?: 'low' | 'medium' | 'high';
+    };
+    maxCycles: number;
+    cycleCounts: Record<string, number>;
+    sessionSlots: Record<string, { jobId?: string; sessionId?: string; targetId?: string; updatedAt: string }>;
+    edges: AcpCaseDagEdge[];
+    proposals: AcpCaseRouteProposal[];
+    nodes: AcpCaseDagNode[];
+}
+
+export interface AcpCaseWorkflowDefinition {
+    schemaVersion: 2;
+    id?: string;
+    version?: string;
+    name?: string;
+    description?: string;
+    sessions?: Partial<Record<AcpCompanionRole, { roleId?: string; routingProfile?: string; blind?: boolean; rubricPath?: string; provider?: string; model?: string }>>;
+    steps: Array<{
+        id: string;
+        title: string;
+        dependsOn?: string[];
+        submitMode?: 'turn_end' | 'ticket_submit';
+        promptTemplate?: string;
+        injectArtifactsFrom?: string[];
+        requiredArtifacts?: string[];
+        gates?: AcpStepGates;
+    }>;
+}
+
+export interface AcpCaseWorkflowExport {
+    workflow: AcpCaseWorkflowDefinition;
+    json: string;
+    digest: string;
+    lifecycle: 'trial';
+    suggestedPath: string;
+    summary: {
+        exportedFromCaseId: string;
+        sourceGraphVersion: number;
+        exportedNodeIds: string[];
+        downgradedEdgeCount: number;
+        allHumanGated: true;
+        linearizedFromBranching: boolean;
+        droppedInjections: { stepId: string; nodeIds: string[] }[];
+        skippedNodeIds: string[];
+    };
+}
+
+export interface AcpCaseRouteDecisionInput {
+    decision: 'approve' | 'reject';
+    note?: string;
+    briefOverride?: string;
+}
+
+export interface AcpCaseWorkflowExportInput {
+    workflowId: string;
+    name?: string;
+    description?: string;
+}
+
 export interface AcpCaseList {
     items: AcpCaseSummary[];
     total: number;
@@ -810,6 +943,8 @@ export interface AcpWorkflowVersionEntry {
     createdAt: string;
     createdBy: AcpWorkflowVersionActor;
     evidence?: string;
+    reproduceEvidence?: string;
+    reproduceEvidenceDigest?: string;
     /** The exact file bytes at snapshot time; the version store re-checks its digest on every load. */
     content: string;
 }
@@ -864,4 +999,414 @@ export interface AcpWorkflowRelatedJob {
 export interface AcpWorkflowDetail {
     workflow: AcpWorkflowRecord;
     relatedJobs: AcpWorkflowRelatedJob[];
+}
+
+// -------------------------------------------------------------------------------------------------
+// PR-T3 read-only telemetry (the /workbench/telemetry/* routes)
+//
+// These mirror `TraceSummary` / `TraceTopologyProjection` / `SessionSpectrum` from
+// `src/execution/topology-telemetry.ts`. The page never recomputes a number: it renders what the
+// gateway projected. Every optional field means "the host did not report it" — never zero.
+// -------------------------------------------------------------------------------------------------
+
+export type AcpTraceShape = 'single_hop' | 'sequential' | 'parallel_fanout' | 'rework_loop' | 'hybrid_dag';
+export type AcpTopologyEdgeKind = 'decompose' | 'return_to_router' | 'reroute' | 'handoff' | 'cross_session_msg' | 'review_of';
+export type AcpTopologyConfidence = 'explicit' | 'inferred';
+
+/** One row of `GET /workbench/telemetry/traces`. */
+export interface AcpTraceSummary {
+    traceId: string;
+    startedAt?: string;
+    endedAt?: string;
+    traceWallMs?: number;
+    jobs: number;
+    attempts: number;
+    maxConcurrency: number;
+    shape: AcpTraceShape;
+    /** Child execution ms per wall-clock ms. */
+    parallelSpeedup?: number;
+    /** Child spend per wall-clock ms, in USD/ms. */
+    costSpeedup?: number;
+    totalTokens: number;
+    totalCostUsd?: number;
+    sessions: number;
+    openAttempts: number;
+    lastEdgeAt?: string;
+    /** Display enrichment (PR-T7). Optional so older gateways / tests without it keep working. */
+    title?: string;
+    workspacePath?: string;
+    workspaceLabel?: string;
+    mergedWorktreeCount?: number;
+    coordinatorSessionId?: string;
+    coordinatorSessionTitle?: string;
+    sessionTitles?: Record<string, string>;
+}
+
+export interface AcpTraceList {
+    traces: AcpTraceSummary[];
+    /** How many traces the gateway knows about, including the ones beyond `limit`. */
+    total: number;
+    limit: number;
+}
+
+/** The six-segment clock of one attempt, in ms. Absent means "no anchor", never zero. */
+export interface AcpAttemptDurations {
+    queueMs?: number;
+    executionMs?: number;
+    humanWaitMs: number;
+    noticeDeliveryMs?: number;
+    noticeAckMs?: number;
+    totalMs?: number;
+}
+
+export interface AcpAttemptTiming {
+    preparedAt: string;
+    dispatchedAt?: string;
+    workingStartedAt?: string;
+    terminalAt?: string;
+    noticeDeliveredAt?: string;
+    noticeAckedAt?: string;
+    humanWaitMs?: number;
+}
+
+/** Authoritative host usage for one round (PR-T2). Absent when the host measured nothing. */
+export interface AcpAttemptMetrics {
+    tokens?: number;
+    cachedTokens?: number;
+    outputTokens?: number;
+    costUsd?: number;
+    maxConcurrency?: number;
+    sampledAt?: string;
+}
+
+export interface AcpTraceAttemptNode {
+    attemptId: string;
+    executionStatus: string;
+    submissionStatus: string;
+    sessionId?: string;
+    previousAttemptId?: string;
+    timing?: AcpAttemptTiming;
+    durations: AcpAttemptDurations;
+    metrics?: AcpAttemptMetrics;
+}
+
+export interface AcpTraceJobNode {
+    jobId: string;
+    traceId: string;
+    originSessionId: string;
+    executionStatus: string;
+    targetId: string;
+    title?: string;
+    parentJobId?: string;
+    createdAt?: string;
+    updatedAt: string;
+    attempts: AcpTraceAttemptNode[];
+}
+
+export interface AcpTopologyEdge {
+    edgeId: string;
+    traceId: string;
+    kind: AcpTopologyEdgeKind;
+    confidence: AcpTopologyConfidence;
+    fromSessionId?: string;
+    fromJobId?: string;
+    fromAttemptId?: string;
+    toSessionId?: string;
+    toJobId?: string;
+    toAttemptId?: string;
+    noticeId?: string;
+    messageId?: string;
+    handoffId?: string;
+    latencyMs?: number;
+    recordedAt: string;
+}
+
+export interface AcpConcurrencyGroup {
+    key: string;
+    scope: 'origin' | 'parent';
+    jobIds: string[];
+    startMs: number;
+    endMs: number;
+    maxConcurrency: number;
+}
+
+export interface AcpTraceTimingSummary {
+    jobs: number;
+    attempts: number;
+    earliestPreparedAt?: string;
+    latestTerminalAt?: string;
+    traceWallMs?: number;
+    queueMs: number;
+    executionMs: number;
+    humanWaitMs: number;
+    noticeDeliveryMs: number;
+    noticeAckMs: number;
+    openAttempts: number;
+}
+
+export interface AcpSessionRoleProfile {
+    sessionId: string;
+    executedAttempts: number;
+    executedMs: number;
+    executedTokens: number;
+    executedCostUsd?: number;
+    routedOutCount: number;
+    delegatedMs: number;
+    delegatedCostUsd?: number;
+    routerRatio: number;
+    /** Display enrichment (PR-T7). Optional. */
+    sessionTitle?: string;
+    workspacePath?: string;
+    workspaceLabel?: string;
+}
+
+/** `GET /workbench/telemetry/traces/:traceId` — the same projection the in-process API returns. */
+export interface AcpTraceTopology {
+    traceId: string;
+    nodes: AcpTraceJobNode[];
+    edges: AcpTopologyEdge[];
+    concurrencyGroups: AcpConcurrencyGroup[];
+    maxConcurrency: number;
+    shape: AcpTraceShape;
+    parallelSpeedup?: number;
+    costSpeedup?: number;
+    totalCostUsd?: number;
+    totalTokens: number;
+    timingSummary: AcpTraceTimingSummary;
+    sessionProfiles: AcpSessionRoleProfile[];
+    /** Display enrichment (PR-T7). Optional. */
+    title?: string;
+    workspacePath?: string;
+    workspaceLabel?: string;
+    mergedWorktreeCount?: number;
+    coordinatorSessionId?: string;
+    coordinatorSessionTitle?: string;
+    sessionTitles?: Record<string, string>;
+}
+
+/** One session in the cross-trace spectrum. */
+export interface AcpSessionSpectrumEntry {
+    sessionId: string;
+    traces: number;
+    executedAttempts: number;
+    executedMs: number;
+    executedTokens: number;
+    executedCostUsd?: number;
+    routedOutCount: number;
+    delegatedMs: number;
+    delegatedCostUsd?: number;
+    routerRatio: number;
+    lastSeenAt?: string;
+    /** Display enrichment (PR-T7). Optional. */
+    sessionTitle?: string;
+    workspacePath?: string;
+    workspaceLabel?: string;
+}
+
+export interface AcpSessionSpectrumTotals {
+    sessions: number;
+    executedAttempts: number;
+    executedMs: number;
+    executedTokens: number;
+    executedCostUsd?: number;
+    routedOutCount: number;
+    delegatedMs: number;
+    delegatedCostUsd?: number;
+    routerRatio: number;
+}
+
+/** `GET /workbench/telemetry/sessions`. */
+export interface AcpSessionSpectrum {
+    sessions: AcpSessionSpectrumEntry[];
+    totals: AcpSessionSpectrumTotals;
+    traces: number;
+    traceIds: string[];
+    limit: number;
+    availableTraces: number;
+}
+
+// -------------------------------------------------------------------------------------------------
+// PR-T5 read-only coordinator-session timeline (the /workbench/telemetry/sessions/:id/timeline route)
+//
+// Mirrors `SessionTimeline` from `src/execution/session-timeline.ts`. Every counter is a count of
+// STRUCTURED journal events: no prompt body, no assistant text, no tool arguments and no tool result
+// can reach these fields, because the gateway parser never reads them.
+// -------------------------------------------------------------------------------------------------
+
+export type AcpTimelineFailureReason =
+    | 'timeout' | 'cancelled' | 'rejected' | 'auth' | 'quota' | 'permission' | 'rate_limit' | 'budget' | 'unknown';
+
+export type AcpTimelineGateKind = 'review' | 'acceptance' | 'approval' | 'workflow';
+export type AcpTimelineGateStatus = 'passed' | 'rejected' | 'pending' | 'none';
+
+export interface AcpTimelineGate {
+    status: AcpTimelineGateStatus;
+    kinds: AcpTimelineGateKind[];
+    reviewRounds?: number;
+    attempts?: number;
+}
+
+/** One A2A job a turn dispatched, as the ledger records it. `title` is caller-supplied text. */
+export interface AcpTimelineJob {
+    jobId: string;
+    traceId: string;
+    title?: string;
+    executionStatus: string;
+    createdAt?: string;
+    /** PR-T9: the sub-task session the job ran in (clicking a branch drills down to it). */
+    childSessionId?: string;
+    /** PR-T9: which branch class this sub-task is, for coloring. */
+    branchKind?: 'dispatch' | 'review' | 'rework';
+    /** PR-T9: measured sub-task runtime in ms. */
+    durationMs?: number;
+    /** PR-T9: the trunk turn this sub-task's receipt was anchored to. */
+    returnTurn?: number;
+    /** PR-T13: bounded failure reason enum for failed/canceled/rejected orphan branches. */
+    failureReason?: AcpTimelineFailureReason;
+    /** PR-T13: authoritative 1ACP gate summary derived from ledger & telemetry. */
+    gate?: AcpTimelineGate;
+}
+
+/** One cross-session message anchored to a turn (PR-T9). Never carries message content. */
+export interface AcpTimelineMessage {
+    messageId: string;
+    direction: 'out' | 'in';
+    peerSessionId: string;
+    peerSessionTitle?: string;
+    sentAt?: string;
+    latencyMs?: number;
+    turn?: number;
+}
+
+/** One coordinator turn: counts and the clock, nothing else. */
+export interface AcpTimelineTurn {
+    turn: number;
+    startedAt?: string;
+    endedAt?: string;
+    durationMs?: number;
+    reason?: string;
+    steps: number;
+    toolCalls: number;
+    todoUpdates: number;
+    todoCreated?: number;
+    todoUpdated?: number;
+    todoClosed?: number;
+    /** Prompt-side tokens: input + cache reads + cache writes. */
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+    dispatchedJobs: AcpTimelineJob[];
+    /** PR-T9: sub-tasks whose receipt merged back to this turn. */
+    returnedJobs?: AcpTimelineJob[];
+    /** PR-T9: cross-session messages this trunk turn anchored. */
+    crossSessionMessages?: AcpTimelineMessage[];
+}
+
+export interface AcpTimelineSummary {
+    totalTurns: number;
+    a2aTurns: number;
+    localOnlyTurns: number;
+    totalSteps: number;
+    totalToolCalls: number;
+    totalTodoUpdates: number;
+    totalTodoCreated?: number;
+    totalTodoUpdated?: number;
+    totalTodoClosed?: number;
+    totalDurationMs?: number;
+    totalTokens: number;
+}
+
+/** `GET /workbench/telemetry/sessions/:sessionId/timeline`. Fail-open: `available: false` is a normal answer. */
+export interface AcpSessionTimeline {
+    sessionId: string;
+    available: boolean;
+    reason?: string;
+    turns: AcpTimelineTurn[];
+    unmatchedJobs: AcpTimelineJob[];
+    summary: AcpTimelineSummary;
+    /** PR-T9: a human display title for this session (drill-down breadcrumb). */
+    sessionTitle?: string;
+    /** PR-T9: the canonical workspace label this session ran in. */
+    workspaceLabel?: string;
+    /** PR-T10: which host's log served this timeline (`dsh`, `claude`, `codex`, `antigravity`, `grok`). */
+    provider?: string;
+}
+
+// ---------------------------------------------------------------------------------------------
+// PR-D: the read-only Async Todo view (`GET /workbench/todos`, §6.5/§7.5).
+//
+// The page renders a PLAN plus the native Job/Step facts behind it. Nothing here can carry a prompt,
+// a tool argument or a host credential: the gateway already replaced the goal with a redacted preview.
+// ---------------------------------------------------------------------------------------------
+
+export type AcpTodoLifecycle = 'active' | 'parked_waiting' | 'blocked_human' | 'terminal';
+/**
+ * The REST readiness vocabulary. `in_progress` (a bound Job is running) and `waiting_input` (the Job
+ * waits on the host's own input/auth) are the two states the compact wake frame collapses; neither is
+ * ever rendered as 「可派单」.
+ */
+export type AcpTodoReadiness = 'waiting_dependency' | 'dispatchable' | 'awaiting_acceptance' | 'human' | 'done'
+    | 'in_progress' | 'waiting_input';
+
+export interface AcpTodoStep {
+    stepId: string;
+    title?: string;
+    status: string;
+    asyncTodoId?: string;
+}
+
+/** One bound Job, as native execution facts — never re-derived from the Todo lifecycle. */
+export interface AcpTodoJob {
+    jobId: string;
+    active: boolean;
+    stepId?: string;
+    boundAt: string;
+    lastAttemptId?: string;
+    executionStatus?: string;
+    currentStepId?: string;
+    currentStepTitle?: string;
+    stepIndex?: number;
+    stepTotal?: number;
+    steps: AcpTodoStep[];
+    /** The hash that opens this Job on the task tab. */
+    taskHref: string;
+}
+
+export interface AcpTodoRow {
+    todoId: string;
+    originSessionId: string;
+    title: string;
+    goalPreview: string;
+    caseId?: string;
+    lifecycle: AcpTodoLifecycle;
+    readiness: AcpTodoReadiness;
+    advancePolicy: string;
+    submitMode: string;
+    dependsOn: string[];
+    waveId?: string;
+    waveKey?: string;
+    order: number;
+    todoRevision: number;
+    contractRevision: number;
+    createdAt: string;
+    updatedAt: string;
+    terminalReason?: string;
+    wake: { scope: string; notifyOnTerminal: boolean; nudgeWhenIdle: boolean };
+    latestReviewStatus?: string;
+    jobs: AcpTodoJob[];
+}
+
+/** `GET /workbench/todos`. `counts` describes the scoped set before the lifecycle filter. */
+export interface AcpTodoList {
+    originSessionId?: string;
+    boardRevision: number;
+    total: number;
+    offset: number;
+    limit: number;
+    counts: Record<AcpTodoLifecycle, number>;
+    items: AcpTodoRow[];
+}
+
+export interface AcpTodoDetail extends AcpTodoRow {
+    boardRevision: number;
 }

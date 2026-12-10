@@ -67,6 +67,10 @@ test('the ACP review server publishes the default host and DSH origin', async t 
     assert.equal(env.ONEAGENTS_SESSION_HOST, 'dsh-local');
     assert.equal(env.ONEAGENTS_DSH_ORIGIN, 'http://127.0.0.1:9/');
     assert.equal(env.ONEAGENTS_REVIEW_SESSION, 'sess-7');
+    assert.equal(env.ONEAGENTS_CONVERSATION_SEND_URL, 'http://127.0.0.1:9/1agents-acp/conversation/send');
+    assert.equal(env.ONEAGENTS_CONVERSATION_REPLY_URL, 'http://127.0.0.1:9/1agents-acp/conversation/reply');
+    assert.equal(env.ONEAGENTS_CONVERSATION_INBOX_URL, 'http://127.0.0.1:9/1agents-acp/conversation/inbox');
+    assert.equal(env.ONEAGENTS_SESSION_BIND_URL, 'http://127.0.0.1:9/1agents-acp/conversation/bind');
     assert.equal(typeof env.ONEAGENTS_REVIEW_TOKEN, 'string');
     assert.notEqual(env.ONEAGENTS_REVIEW_TOKEN, '');
   } finally {

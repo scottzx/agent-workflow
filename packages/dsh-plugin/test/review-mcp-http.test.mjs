@@ -19,7 +19,7 @@ import {
 
 const ORIGIN = 'http://127.0.0.1:57020';
 const SESSION = 'sess-http-9';
-const CORE_TOOL_NAMES = ['session_identity', 'session_bind', 'conversation_send', 'role_rules_get', 'submit_to_review'];
+const CORE_TOOL_NAMES = ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get', 'submit_to_review'];
 const A2A_TOOL_NAMES = ['ticket_show', 'ticket_mark', 'ticket_self_check', 'ticket_submit', 'handoff_propose'];
 const TOOL_NAMES = [...CORE_TOOL_NAMES, ...A2A_TOOL_NAMES];
 
@@ -58,7 +58,7 @@ function invoke(handler, { method = 'POST', headers = {}, body, remoteAddress = 
 }
 
 function makeHandler(review, options = {}) {
-  const log = { ticket: [], handoff: [], role: [], conversation: [], bind: [], ...options.calls };
+  const log = { ticket: [], handoff: [], role: [], conversation: [], reply: [], inbox: [], bind: [], ...options.calls };
   const handler = review.mcpHttpHandler({
     origin: ORIGIN,
     defaultHost: 'dsh-local',
@@ -70,6 +70,8 @@ function makeHandler(review, options = {}) {
     runHandoff: async (sessionId, tool, args) => { log.handoff.push({ sessionId, tool, args }); return `handoff:${args.toTargetId}`; },
     runRoleRules: async (sessionId, args) => { log.role.push({ sessionId, args }); return JSON.stringify({ sessionId, roleId: args.roleId, phase: args.phase ?? 'all' }); },
     runConversationSend: async (sessionId, args) => { log.conversation.push({ sessionId, args }); return `conversation:${args.toSessionId}`; },
+    runConversationReply: async (sessionId, args) => { log.reply.push({ sessionId, args }); return `reply:${args.replyToMessageId}`; },
+    runConversationInbox: async (sessionId, args) => { log.inbox.push({ sessionId, args }); return JSON.stringify({ sessionId, ...args }); },
     runSessionBind: async (sessionId, args) => { log.bind.push({ sessionId, args }); return `bind:${sessionId}:${args.host ?? 'default'}`; },
     ...(options.hasA2AExecution ? { hasA2AExecution: options.hasA2AExecution } : {}),
   });
@@ -118,15 +120,31 @@ test('review MCP HTTP endpoint speaks JSON-RPC: initialize, notifications, ping,
   assert.deepEqual(discover.json, { jsonrpc: '2.0', id: 4, error: { code: -32601, message: 'Method not found: server/discover' } });
 
   const listed = await send({ jsonrpc: '2.0', id: 5, method: 'tools/list' });
-  assert.equal(listed.json.result.tools.length, 10);
+  assert.equal(listed.json.result.tools.length, 12);
   assert.deepEqual(listed.json.result.tools.map(tool => tool.name), TOOL_NAMES);
   const submitSpec = listed.json.result.tools.find(tool => tool.name === 'submit_to_review');
   assert.deepEqual(submitSpec.inputSchema.required, ['summary']);
   const roleSpec = listed.json.result.tools.find(tool => tool.name === 'role_rules_get');
   assert.deepEqual(roleSpec.inputSchema.required, ['roleId']);
   const convSpec = listed.json.result.tools.find(tool => tool.name === 'conversation_send');
-  assert.deepEqual(convSpec.inputSchema.required, ['toSessionId', 'text']);
+  assert.deepEqual(convSpec.inputSchema.required, ['text'], 'toSessionId is optional because replyToMessageId can name the destination');
+  assert.equal('replyToMessageId' in convSpec.inputSchema.properties, true);
+  assert.equal('traceId' in convSpec.inputSchema.properties, true);
   assert.equal('fromSessionId' in convSpec.inputSchema.properties, false);
+  assert.equal('fromHost' in convSpec.inputSchema.properties, false);
+  assert.deepEqual(convSpec.inputSchema.properties.expectsReply, { type: 'boolean', description: '可选：是否期待对方通过 conversation_reply 回复；默认 false。' });
+  const replySpec = listed.json.result.tools.find(tool => tool.name === 'conversation_reply');
+  assert.equal(replySpec.inputSchema.additionalProperties, false);
+  assert.deepEqual(replySpec.inputSchema.required, ['replyToMessageId', 'text']);
+  for (const forbidden of ['toSessionId', 'toHost', 'fromSessionId', 'fromHost']) {
+    assert.equal(forbidden in replySpec.inputSchema.properties, false);
+  }
+  const inboxSpec = listed.json.result.tools.find(tool => tool.name === 'conversation_inbox');
+  assert.equal(inboxSpec.inputSchema.additionalProperties, false);
+  assert.deepEqual(inboxSpec.inputSchema.required, []);
+  for (const forbidden of ['sessionId', 'host', 'fromSessionId', 'fromHost']) {
+    assert.equal(forbidden in inboxSpec.inputSchema.properties, false);
+  }
   const bindSpec = listed.json.result.tools.find(tool => tool.name === 'session_bind');
   assert.deepEqual(bindSpec.inputSchema.required, []);
   assert.equal('originSessionId' in bindSpec.inputSchema.properties, false);
@@ -185,10 +203,43 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   assert.equal(log.conversation.length, 1, 'a forged sender must not reach the handler');
   const emptyTarget = await call('conversation_send', { toSessionId: '  ', text: 'hi' });
   assert.equal(emptyTarget.json.result.isError, true);
-  assert.match(emptyTarget.json.result.content[0].text, /toSessionId is required/);
+  assert.match(emptyTarget.json.result.content[0].text, /toSessionId or replyToMessageId is required/);
   const badMode = await call('conversation_send', { toSessionId: 't', text: 'hi', mode: 'shout' });
   assert.equal(badMode.json.result.isError, true);
   assert.match(badMode.json.result.content[0].text, /invalid mode/);
+  const badExpectsReply = await call('conversation_send', { toSessionId: 't', text: 'hi', expectsReply: 'yes' });
+  assert.equal(badExpectsReply.json.result.isError, true);
+  assert.match(badExpectsReply.json.result.content[0].text, /expectsReply must be a boolean/);
+  const awaitingReply = await call('conversation_send', { toSessionId: 'target-sess', text: '请回复', expectsReply: true });
+  assert.deepEqual(log.conversation.at(-1), { sessionId: SESSION, args: { toSessionId: 'target-sess', text: '请回复', expectsReply: true } });
+
+  // conversation_reply routes from the referenced message; target/sender/host overrides never reach the handler.
+  const replied = await call('conversation_reply', { replyToMessageId: 'msg-1', text: '收到', mode: 'queue', summary: '回复摘要' });
+  assert.equal(replied.json.result.content[0].text, 'reply:msg-1');
+  assert.deepEqual(log.reply.at(-1), { sessionId: SESSION, args: { replyToMessageId: 'msg-1', text: '收到', mode: 'queue', summary: '回复摘要' } });
+  for (const key of ['toSessionId', 'toHost', 'fromSessionId', 'fromHost']) {
+    const forgedReply = await call('conversation_reply', { replyToMessageId: 'msg-1', text: 'hi', [key]: 'victim' });
+    assert.equal(forgedReply.json.result.isError, true);
+    assert.match(forgedReply.json.result.content[0].text, /not accepted/);
+  }
+  assert.equal(log.reply.length, 1, 'forged reply identities must not reach the handler');
+
+  // conversation_inbox always runs for the authenticated session, with no caller-supplied session/host.
+  const inbox = await call('conversation_inbox', { direction: 'received', pendingOnly: true, limit: 20, offset: 2 });
+  assert.deepEqual(JSON.parse(inbox.json.result.content[0].text), { sessionId: SESSION, direction: 'received', pendingOnly: true, limit: 20, offset: 2 });
+  assert.deepEqual(log.inbox.at(-1), { sessionId: SESSION, args: { direction: 'received', pendingOnly: true, limit: 20, offset: 2 } });
+  for (const key of ['sessionId', 'host', 'fromSessionId', 'fromHost']) {
+    const forgedInbox = await call('conversation_inbox', { [key]: 'victim' });
+    assert.equal(forgedInbox.json.result.isError, true);
+    assert.match(forgedInbox.json.result.content[0].text, /not accepted/);
+  }
+  const badInbox = await call('conversation_inbox', { limit: -1 });
+  assert.equal(badInbox.json.result.isError, true);
+  assert.match(badInbox.json.result.content[0].text, /limit must be an integer between 1 and 200/);
+  const oversizedInbox = await call('conversation_inbox', { limit: 201 });
+  assert.equal(oversizedInbox.json.result.isError, true);
+  assert.match(oversizedInbox.json.result.content[0].text, /limit must be an integer between 1 and 200/);
+  assert.equal(log.inbox.length, 1, 'forged or invalid inbox calls must not reach the handler');
 
   // session_bind: both ids are the authenticated session; only host is caller-supplied.
   const bound = await call('session_bind', { host: 'dsh-local' });
@@ -215,6 +266,51 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   assert.match(hostRejected.json.result.content[0].text, /gateway rejected/);
 });
 
+test('PR-T6: conversation_send({ replyToMessageId }) routes to the reply runner under the authenticated identity', async t => {
+  const { review, token } = await openReview(t);
+  const { handler, log } = makeHandler(review);
+  const call = (name, args) => invoke(handler, { headers: authHeaders(token), body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } } });
+
+  // A reply must reach runConversationReply — with the HMAC-authenticated session and the thread id —
+  // and must never be sent through runConversationSend with a missing target.
+  const replied = await call('conversation_send', {
+    replyToMessageId: 'msg-77', text: '收到，已处理', mode: 'steer', summary: '回复摘要', expectsReply: true,
+  });
+  assert.equal(replied.json.result.isError, undefined, JSON.stringify(replied.json.result));
+  assert.equal(replied.json.result.content[0].text, 'reply:msg-77');
+  assert.equal(log.conversation.length, 0, 'a reply must not go through the send runner');
+  assert.deepEqual(log.reply.at(-1), {
+    sessionId: SESSION,
+    args: { replyToMessageId: 'msg-77', text: '收到，已处理', mode: 'steer', summary: '回复摘要', expectsReply: true },
+  });
+
+  // A new message keeps the send runner and forwards traceId for cross_session_msg attribution.
+  const sent = await call('conversation_send', { toSessionId: 'target-sess', text: '新消息', traceId: 'trace-causal-9' });
+  assert.equal(sent.json.result.isError, undefined);
+  assert.equal(log.reply.length, 1);
+  assert.deepEqual(log.conversation.at(-1), {
+    sessionId: SESSION, args: { toSessionId: 'target-sess', text: '新消息', traceId: 'trace-causal-9' },
+  });
+
+  // Ambiguous routing and a reply carrying send-only causal tags are refused before any handler.
+  const ambiguous = await call('conversation_send', { toSessionId: 'target-sess', replyToMessageId: 'msg-77', text: 'x' });
+  assert.equal(ambiguous.json.result.isError, true);
+  assert.match(ambiguous.json.result.content[0].text, /either toSessionId or replyToMessageId/);
+  const replyWithTrace = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', traceId: 'trace-1' });
+  assert.equal(replyWithTrace.json.result.isError, true);
+  assert.match(replyWithTrace.json.result.content[0].text, /traceId is only accepted/);
+  // A reply derives its host from the referenced message; a caller-supplied toHost must be refused
+  // rather than silently overriding or being ignored.
+  const replyWithHost = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', toHost: 'victim' });
+  assert.equal(replyWithHost.json.result.isError, true);
+  assert.match(replyWithHost.json.result.content[0].text, /toHost is not accepted when replying/);
+  const forged = await call('conversation_send', { replyToMessageId: 'msg-77', text: 'x', fromSessionId: 'victim' });
+  assert.equal(forged.json.result.isError, true);
+  assert.match(forged.json.result.content[0].text, /fromSessionId is not accepted/);
+  assert.equal(log.conversation.length, 1, 'only the valid new message reached the send runner');
+  assert.equal(log.reply.length, 1, 'only the valid reply reached the reply runner');
+});
+
 test('tools/list hides ticket_* and handoff_propose for a non-A2A session and shows all for an A2A session', async t => {
   const { review, token } = await openReview(t);
   const send = (handler, body) => invoke(handler, { headers: authHeaders(token), body });
@@ -232,7 +328,7 @@ test('tools/list hides ticket_* and handoff_propose for a non-A2A session and sh
   assert.equal(hiddenCall.json.error, undefined, 'a hidden tool must remain a recognized tool name');
   assert.equal(hiddenCall.json.result.content[0].text, 'ticket:ticket_show');
 
-  // During an A2A execution task the full 10-tool catalogue is exposed.
+  // During an A2A execution task the full 12-tool catalogue is exposed.
   const a2a = makeHandler(review, { hasA2AExecution: () => true }).handler;
   const listedA2A = await send(a2a, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
   assert.deepEqual(listedA2A.json.result.tools.map(tool => tool.name), TOOL_NAMES);
@@ -458,7 +554,31 @@ test('review MCP HTTP endpoint handles protocol boundaries', async t => {
   assert.equal(supported.json.result.protocolVersion, '2025-11-25');
 });
 
-test('stdio review-mcp.js: conversation_send, session_bind, serverInfo name and protocol negotiation', async t => {
+test('conversation reply/inbox loopback handlers bind identity and reject forged routing', async t => {
+  const { review, token } = await openReview(t);
+  const replies = [], inboxes = [];
+  const replyHandler = review.conversationReplyHandler(async (sessionId, args) => {
+    replies.push({ sessionId, args }); return 'reply-ok';
+  });
+  const inboxHandler = review.conversationInboxHandler(async (sessionId, args) => {
+    inboxes.push({ sessionId, args }); return 'inbox-ok';
+  });
+  const post = (handler, body) => invoke(handler, { headers: authHeaders(token), body });
+
+  assert.equal((await post(replyHandler, { tool: 'conversation_reply', arguments: { replyToMessageId: 'm1', text: 'hi' } })).json.text, 'reply-ok');
+  assert.deepEqual(replies, [{ sessionId: SESSION, args: { replyToMessageId: 'm1', text: 'hi' } }]);
+  assert.equal((await post(inboxHandler, { tool: 'conversation_inbox', arguments: { pendingOnly: true } })).json.text, 'inbox-ok');
+  assert.deepEqual(inboxes, [{ sessionId: SESSION, args: { pendingOnly: true } }]);
+
+  const foreign = invoke(replyHandler, { headers: { ...authHeaders(token), origin: 'http://evil.example' }, body: {} });
+  assert.equal((await foreign).status, 403);
+  const forged = await post(replyHandler, { tool: 'conversation_reply', arguments: { replyToMessageId: 'm1', text: 'hi', toHost: 'victim' } });
+  assert.equal(forged.status, 400);
+  assert.match(forged.json.error, /not accepted/);
+  assert.equal(replies.length, 1);
+});
+
+test('stdio review-mcp.js: conversation send/reply/inbox, session_bind, serverInfo name and protocol negotiation', async t => {
   const seen = [];
   const server = createServer(async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;
@@ -474,6 +594,8 @@ test('stdio review-mcp.js: conversation_send, session_bind, serverInfo name and 
       ...process.env,
       ONEAGENTS_REVIEW_URL: `http://127.0.0.1:${port}/review`,
       ONEAGENTS_CONVERSATION_SEND_URL: `http://127.0.0.1:${port}/conversation/send`,
+      ONEAGENTS_CONVERSATION_REPLY_URL: `http://127.0.0.1:${port}/conversation/reply`,
+      ONEAGENTS_CONVERSATION_INBOX_URL: `http://127.0.0.1:${port}/conversation/inbox`,
       ONEAGENTS_SESSION_BIND_URL: `http://127.0.0.1:${port}/conversation/bind`,
       ONEAGENTS_REVIEW_SESSION: 'exec-session',
       ONEAGENTS_REVIEW_TOKEN: 'tok',
@@ -510,9 +632,16 @@ test('stdio review-mcp.js: conversation_send, session_bind, serverInfo name and 
   const listed = await ask({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
   const names = listed.result.tools.map(tool => tool.name);
   assert.ok(names.includes('conversation_send'));
+  assert.ok(names.includes('conversation_reply'));
+  assert.ok(names.includes('conversation_inbox'));
   assert.ok(names.includes('session_bind'));
   const convSpec = listed.result.tools.find(tool => tool.name === 'conversation_send');
   assert.equal('fromSessionId' in convSpec.inputSchema.properties, false);
+  const replySpec = listed.result.tools.find(tool => tool.name === 'conversation_reply');
+  assert.equal(replySpec.inputSchema.additionalProperties, false);
+  assert.deepEqual(replySpec.inputSchema.required, ['replyToMessageId', 'text']);
+  const inboxSpec = listed.result.tools.find(tool => tool.name === 'conversation_inbox');
+  assert.equal(inboxSpec.inputSchema.additionalProperties, false);
 
   const conv = await ask({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'conversation_send', arguments: { toSessionId: 'target', text: 'hi', mode: 'queue' } } });
   assert.equal(conv.result.isError, undefined);
@@ -527,10 +656,35 @@ test('stdio review-mcp.js: conversation_send, session_bind, serverInfo name and 
   assert.match(forged.result.content[0].text, /fromSessionId is not accepted/);
   assert.equal(seen.length, before);
 
-  const bind = await ask({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'session_bind', arguments: { host: 'dsh-local' } } });
+  const reply = await ask({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'conversation_reply', arguments: { replyToMessageId: 'msg-1', text: '收到', expectsReply: true } } });
+  assert.equal(reply.result.isError, undefined);
+  assert.equal(seen.at(-1).url, '/conversation/reply');
+  assert.deepEqual(seen.at(-1).body, { tool: 'conversation_reply', arguments: { replyToMessageId: 'msg-1', text: '收到', expectsReply: true } });
+  const replyOk = await ask({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'conversation_reply', arguments: { replyToMessageId: 'msg-1', text: '收到', mode: 'steer' } } });
+  assert.equal(replyOk.result.isError, undefined);
+  assert.equal(seen.at(-1).url, '/conversation/reply');
+  assert.deepEqual(seen.at(-1).body, { tool: 'conversation_reply', arguments: { replyToMessageId: 'msg-1', text: '收到', mode: 'steer' } });
+  const badExpectsReply = await ask({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'conversation_reply', arguments: { replyToMessageId: 'msg-1', text: '收到', expectsReply: 'yes' } } });
+  assert.equal(badExpectsReply.result.isError, true);
+  assert.match(badExpectsReply.result.content[0].text, /expectsReply must be a boolean/);
+  const forgedReply = await ask({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'conversation_reply', arguments: { replyToMessageId: 'msg-1', text: '收到', toSessionId: 'victim' } } });
+  assert.equal(forgedReply.result.isError, true);
+  assert.match(forgedReply.result.content[0].text, /not accepted/);
+  assert.equal(seen.length, before + 2);
+
+  const inbox = await ask({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'conversation_inbox', arguments: { direction: 'sent', pendingOnly: false, limit: 5, offset: 1 } } });
+  assert.equal(inbox.result.isError, undefined);
+  assert.equal(seen.at(-1).url, '/conversation/inbox');
+  assert.deepEqual(seen.at(-1).body, { tool: 'conversation_inbox', arguments: { direction: 'sent', pendingOnly: false, limit: 5, offset: 1 } });
+  const forgedInbox = await ask({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'conversation_inbox', arguments: { sessionId: 'victim' } } });
+  assert.equal(forgedInbox.result.isError, true);
+  assert.match(forgedInbox.result.content[0].text, /not accepted/);
+  assert.equal(seen.length, before + 3);
+
+  const bind = await ask({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'session_bind', arguments: { host: 'dsh-local' } } });
   assert.equal(bind.result.isError, undefined);
   assert.equal(seen.at(-1).url, '/conversation/bind');
   assert.deepEqual(seen.at(-1).body, { tool: 'session_bind', arguments: { host: 'dsh-local' } });
-  const forgedBind = await ask({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'session_bind', arguments: { originSessionId: 'victim' } } });
+  const forgedBind = await ask({ jsonrpc: '2.0', id: 14, method: 'tools/call', params: { name: 'session_bind', arguments: { originSessionId: 'victim' } } });
   assert.equal(forgedBind.result.isError, true);
 });

@@ -73,15 +73,49 @@ test('a user message without a forwardable source is not forwarded', () => {
   assert.throws(() => selectPromptInput(messages, noImports()), { message: 'No forwardable text prompt was supplied to the ACP plugin' });
 });
 
-test('a real user message with a non-text block still reports the text-only error', () => {
-  const messages = [assistantMessage(), { id: 'image', role: 'user', source: { kind: 'user' }, content: [{ type: 'image', data: 'AA==' }] }];
-  assert.throws(() => selectPromptInput(messages, noImports()), { message: 'This ACP plugin currently accepts text prompts only' });
+test('a real user message with durable image, inline image, or file blocks is accepted', () => {
+  const imageRef = { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png', width: 640, height: 480, bytes: 1234, name: 'shot.png' };
+  const fileRef = { attachmentId: 'sha256:' + 'b'.repeat(64), name: 'report.pdf', bytes: 4096 };
+  const messages = [
+    assistantMessage(),
+    {
+      id: 'mixed',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'image', attachment: imageRef },
+        { type: 'file', attachment: fileRef },
+        text('please inspect these'),
+      ],
+    },
+  ];
+  const selection = selectPromptInput(messages, noImports());
+  assert.equal(selection.kind, 'prompt');
+  assert.equal(selection.blocks.length, 3);
+  assert.equal(selection.blocks[0].type, 'image');
+  assert.equal(selection.blocks[1].type, 'file');
+  assert.equal(selection.text, 'please inspect these');
+
+  const inlineOnly = selectPromptInput(
+    [assistantMessage(), { id: 'inline-image', role: 'user', source: { kind: 'user' }, content: [{ type: 'image', data: 'AA==' }] }],
+    noImports(),
+  );
+  assert.equal(inlineOnly.kind, 'prompt');
+  assert.equal(inlineOnly.blocks.length, 1);
+  assert.equal(inlineOnly.text, '');
 });
 
-test('a real user message with empty content still reports the text-only error', () => {
+test('a real user message with an unsupported block type is rejected', () => {
+  for (const badBlock of [{ type: 'audio', data: 'AA==' }, { type: 'image' }, { type: 'file', attachment: { attachmentId: 'x' } }]) {
+    const messages = [assistantMessage(), { id: 'bad', role: 'user', source: { kind: 'user' }, content: [badBlock] }];
+    assert.throws(() => selectPromptInput(messages, noImports()), { message: 'This ACP plugin accepts text, image, and file prompts only' });
+  }
+});
+
+test('a real user message with empty content still reports the unsupported-block error', () => {
   for (const content of [[], undefined]) {
     const messages = [assistantMessage(), { id: 'empty', role: 'user', source: { kind: 'user' }, content }];
-    assert.throws(() => selectPromptInput(messages, noImports()), { message: 'This ACP plugin currently accepts text prompts only' });
+    assert.throws(() => selectPromptInput(messages, noImports()), { message: 'This ACP plugin accepts text, image, and file prompts only' });
   }
 });
 

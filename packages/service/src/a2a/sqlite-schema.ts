@@ -24,6 +24,7 @@
  * these tables at runtime.
  */
 import type { GatewaySqliteDatabase } from './sqlite-db.js';
+import type { AsyncTodoBoard } from '../execution/async-todo.js';
 
 export const SQLITE_SCHEMA_VERSION = 1;
 
@@ -156,6 +157,19 @@ export const GATEWAY_TABLES: TableSpec[] = [
     name: 'ledger_facts', kind: 'array', pk: ['fact_id'], ordinal: true,
     columns: [{ name: 'fact_id', type: 'TEXT', field: 'factId', notNull: true }],
   },
+  {
+    // Async Todo boards (PR-A), one row per origin session. `hotCold: false` on purpose: v1 has no
+    // cold consumer, so the generated DDL must not grow `partition`/`archived_at`. The row envelope
+    // (`boardRevision` / `updatedAt` columns over a `board_json` blob) is described by
+    // {@link asyncTodoBoardRow}; a mutation writes only the origins it actually changed.
+    name: 'ledger_async_todos', kind: 'map', pk: ['origin_session_id'], mapKeyColumn: 'origin_session_id', hotCold: false,
+    columns: [
+      { name: 'origin_session_id', type: 'TEXT', external: true, notNull: true },
+      { name: 'board_revision', type: 'INTEGER', field: 'boardRevision' },
+      { name: 'updated_at', type: 'TEXT', field: 'updatedAt' },
+      { name: 'board_json', type: 'TEXT', field: 'board_json', codec: 'json' },
+    ],
+  },
 
   // ----- gateway wrapper state -------------------------------------------------------------------
   {
@@ -240,6 +254,35 @@ export function noticeIdOf(record: Record<string, unknown>): SqlValue {
   const notice = record.notice as { noticeId?: unknown; id?: unknown } | undefined;
   const id = notice?.noticeId ?? notice?.id;
   return typeof id === 'string' ? id : null;
+}
+
+/**
+ * The stored envelope of one `ledger_async_todos` row: the queryable revision/timestamp columns plus
+ * the board itself in `board_json`. The origin key comes from the external map key, so it is repeated
+ * here only so the residual `extra_json` of a hand-written row stays readable.
+ */
+export interface AsyncTodoBoardRow {
+  originSessionId: string;
+  boardRevision: number;
+  updatedAt: string;
+  board_json: AsyncTodoBoard;
+}
+
+/** Wrap one board for row encoding. */
+export function asyncTodoBoardRow(originSessionId: string, board: AsyncTodoBoard): AsyncTodoBoardRow {
+  return { originSessionId, boardRevision: board.boardRevision, updatedAt: board.updatedAt, board_json: board };
+}
+
+/** Unwrap one stored row back to its board; a row without `board_json` is corrupt, not an empty board. */
+export function asyncTodoBoardOf(record: Record<string, unknown>): AsyncTodoBoard {
+  const board = record.board_json;
+  if (!board || typeof board !== 'object') throw new Error('ledger_async_todos row has no board_json');
+  const decoded = board as AsyncTodoBoard;
+  const key = typeof record.originSessionId === 'string' ? record.originSessionId : undefined;
+  if (key !== undefined && decoded.originSessionId !== key) {
+    throw new Error(`ledger_async_todos row origin mismatch: key ${key} vs board ${String(decoded.originSessionId)}`);
+  }
+  return decoded;
 }
 
 const TABLE_BY_NAME = new Map(GATEWAY_TABLES.map(spec => [spec.name, spec]));
@@ -446,6 +489,33 @@ export function applyGatewaySqliteSchema(db: GatewaySqliteDatabase): void {
     db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_attempts_job ON ledger_attempts (job_id, partition)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_events_job ON ledger_events (job_id, partition, ord)');
     db.exec('CREATE INDEX IF NOT EXISTS idx_ledger_jobs_origin ON ledger_jobs (origin_session_id, partition)');
+    // PR-T1: the task-topology telemetry edges. Purely additive and deliberately NOT part of
+    // `GATEWAY_TABLES`: that array drives the offline migrate/verify/export row mapping and its row
+    // counts, and the telemetry table is an independent append-only sink with no JSON counterpart to
+    // import or export. Keeping it out preserves `SQLITE_SCHEMA_VERSION = 1` and every existing
+    // migration/verification assertion, while still letting the live writer persist edges in the
+    // same database file.
+    db.exec(`CREATE TABLE IF NOT EXISTS telemetry_edges (
+  edge_id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  from_session_id TEXT,
+  from_job_id TEXT,
+  from_attempt_id TEXT,
+  to_session_id TEXT,
+  to_job_id TEXT,
+  to_attempt_id TEXT,
+  notice_id TEXT,
+  message_id TEXT,
+  handoff_id TEXT,
+  latency_ms INTEGER,
+  recorded_at TEXT NOT NULL
+) STRICT`);
+    db.exec('CREATE INDEX IF NOT EXISTS idx_telemetry_edges_trace ON telemetry_edges (trace_id, recorded_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_telemetry_edges_recorded ON telemetry_edges (recorded_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_telemetry_edges_from_job ON telemetry_edges (from_job_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_telemetry_edges_to_job ON telemetry_edges (to_job_id)');
     const current = getMeta(db, 'schema_version');
     if (current !== undefined && current !== String(SQLITE_SCHEMA_VERSION)) {
       throw new Error(`Unsupported gateway SQLite schema version: found ${current}, expected ${SQLITE_SCHEMA_VERSION}`);

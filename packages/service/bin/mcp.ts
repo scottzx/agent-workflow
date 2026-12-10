@@ -12,7 +12,8 @@ import {
 
 const USAGE = `Usage: acp-service mcp [--url URL] [--agent NAME] [--session ID]
                        [--origin-session ID] [--session-host HOST] [--host-session ID]
-                       [--project-root DIR] [--auto-bind | --no-auto-bind]
+                       [--project-root DIR] [--profile full|coordinator]
+                       [--auto-bind | --no-auto-bind]
 
 Starts the lightweight A2A approval & task-ticket MCP server on stdio
 (newline-delimited JSON-RPC 2.0), proxying to the local a2a-gateway.
@@ -25,6 +26,9 @@ Options:
   --session-host HOST    Default session host (default: $A2A_DEFAULT_SESSION_HOST)
   --host-session ID      Default host session id (default: $A2A_DEFAULT_HOST_SESSION_ID, else the origin session id)
   --project-root DIR     Fixed project root for a2a_role_rules_get (default: $A2A_PROJECT_ROOT, else the process cwd)
+  --profile NAME         full (default) exposes the a2a_* approval/ticket surface; coordinator exposes the
+                         trimmed Layer A identity tools + the 11 Layer B coordinator tools for an external
+                         main agent (env: A2A_MCP_PROFILE).
   --auto-bind            Bind that default host session before a dispatch that omits originSessionId (default)
   --no-auto-bind         Do not bind automatically
   -h, --help             Show this help message
@@ -53,6 +57,13 @@ Direct DreamMate invoke (skip search/inspect):
   methods (local role rules, no gateway round-trip):
     ${A2A_APPROVAL_MCP_SERVICE_ID}.a2a_role_rules_get`;
 
+/** `--profile` is strict: an unknown value must not silently fall back to `full`. */
+function parseProfile(value: string): 'full' | 'coordinator' {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'full' || normalized === 'coordinator') return normalized;
+  throw new Error(`--profile must be "full" or "coordinator" (got ${JSON.stringify(value)})`);
+}
+
 export async function runMcpCli(argv: string[]): Promise<void> {
   if (argv.includes('--help') || argv.includes('-h')) {
     console.log(USAGE);
@@ -70,6 +81,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
       'session-host': { type: 'string' },
       'host-session': { type: 'string' },
       'project-root': { type: 'string' },
+      profile: { type: 'string' },
       'auto-bind': { type: 'boolean' },
       'no-auto-bind': { type: 'boolean' },
     },
@@ -83,6 +95,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     ...(values['session-host'] ? { defaultSessionHost: values['session-host'] } : {}),
     ...(values['host-session'] ? { defaultHostSessionId: values['host-session'] } : {}),
     ...(values['project-root'] ? { projectRoot: values['project-root'] } : {}),
+    ...(values.profile !== undefined ? { profile: parseProfile(values.profile) } : {}),
     ...(autoBind !== undefined ? { autoBindDefaultSession: autoBind } : {}),
   });
 }

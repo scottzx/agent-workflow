@@ -25,8 +25,8 @@ import type { StatementSync } from 'node:sqlite';
 import { openGatewaySqlite, GATEWAY_SQLITE_FILENAME, type GatewaySqliteDatabase } from './sqlite-db.js';
 import { migrateJsonStateToSqlite } from './sqlite-migration.js';
 import {
-  SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, buildRowValues, canonicalInsertColumns, gatewayTable, getMeta, insertSql,
-  noticeIdOf, rowMapKey, rowToRecord, setMeta, type SqlValue,
+  SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, asyncTodoBoardOf, asyncTodoBoardRow, buildRowValues, canonicalInsertColumns,
+  createTableSql, gatewayTable, getMeta, insertSql, noticeIdOf, rowMapKey, rowToRecord, setMeta, type SqlValue,
 } from './sqlite-schema.js';
 import type {
   BusinessAcceptance, LedgerAttempt, LedgerEvent, LedgerJob, LedgerState, RequestRecord,
@@ -36,6 +36,8 @@ import type { ArtifactSpace } from '../execution/spaces.js';
 import type { CaseRecord } from '../execution/cases.js';
 import type { CaseFact, CaseReceipt } from '../execution/externals.js';
 import type { Ticket } from '../execution/ticket.js';
+import type { AsyncTodoBoard } from '../execution/async-todo.js';
+import { sanitizeTopologyEdge, type TelemetryEdgeFilter, type TopologyEdge } from '../execution/topology-telemetry.js';
 import type {
   ColdArchiveBatch, ColdLedgerJobInfo, GatewayStorage, GatewayWrapperState, HideArchivedSessionsResult, LedgerBackend, LedgerDelta,
   RestoredLedgerJob, RestoreColdJobsResult,
@@ -160,6 +162,15 @@ export class SqliteLedgerBackend implements LedgerBackend {
     }
     if (delta.receiptsChanged) this.replaceArray('ledger_receipts', delta.receipts as unknown as Array<Record<string, unknown>>);
     if (delta.factsChanged) this.replaceArray('ledger_facts', delta.facts as unknown as Array<Record<string, unknown>>);
+    // Async Todo boards: only the origins this mutation touched are upserted (one row each), never the
+    // whole board map. The board itself travels in `board_json`; the key is the external map key.
+    if (delta.asyncTodosChanged) {
+      const spec = gatewayTable('ledger_async_todos');
+      const statement = this.stmt(insertSql(spec));
+      Object.entries(delta.asyncTodos).forEach(([originSessionId, board], index) => statement.run(
+        ...buildRowValues(spec, asyncTodoBoardRow(originSessionId, board) as unknown as Record<string, unknown>, { externalKey: originSessionId, ord: index }),
+      ));
+    }
 
     // 5) Meta: source id, monotonically hot next sequence, and the runtime-write marker export relies on.
     setMeta(db, 'ledger_source_id', delta.sourceId);
@@ -222,6 +233,23 @@ export class SqliteLedgerBackend implements LedgerBackend {
     const spec = gatewayTable('ledger_attempts');
     return this.db.all('SELECT * FROM ledger_attempts WHERE job_id = ? ORDER BY ord', jobId)
       .map(row => rowToRecord(spec, row) as unknown as LedgerAttempt);
+    });
+  }
+
+  /**
+   * Cold-aware identity lookup: scan every `ledger_jobs` row of this origin, hot or cold, for a
+   * reference to `todoId`. `asyncTodoId` lives inside the job's residual JSON (there is no dedicated
+   * column and no schema change), so the row is decoded with the same codec used everywhere else.
+   */
+  hasJobReferencingAsyncTodo(originSessionId: string, todoId: string): boolean {
+    return runStorage(() => {
+      const spec = gatewayTable('ledger_jobs');
+      for (const row of this.db.all('SELECT * FROM ledger_jobs WHERE origin_session_id = ?', originSessionId)) {
+        const job = rowToRecord(spec, row) as unknown as LedgerJob;
+        if (job.asyncTodoId === todoId || job.asyncTodoQueueId === todoId) return true;
+        if (Array.isArray(job.steps) && job.steps.some(step => step?.asyncTodoId === todoId)) return true;
+      }
+      return false;
     });
   }
 
@@ -502,7 +530,30 @@ export class SqliteGatewayStorage implements GatewayStorage {
       cases: this.readAllMap('ledger_cases') as Record<string, CaseRecord>,
       receipts: this.readAllArray('ledger_receipts') as CaseReceipt[],
       facts: this.readAllArray('ledger_facts') as CaseFact[],
+      asyncTodos: this.readAsyncTodoBoards(),
     };
+  }
+
+  /**
+   * Read every Async Todo board. A database written before PR-A has no `ledger_async_todos` table at
+   * all: create it in place (same schema, `IF NOT EXISTS`, no version bump) and read it as empty so an
+   * old `gateway.sqlite` upgrades without a migration step and without losing anything.
+   */
+  private readAsyncTodoBoards(): Record<string, AsyncTodoBoard> {
+    const spec = gatewayTable('ledger_async_todos');
+    if (!this.tableExists('ledger_async_todos')) {
+      this.db.exec(createTableSql(spec));
+      return {};
+    }
+    const output: Record<string, AsyncTodoBoard> = {};
+    for (const row of this.db.all('SELECT * FROM ledger_async_todos ORDER BY ord')) {
+      output[rowMapKey(spec, row)] = asyncTodoBoardOf(rowToRecord(spec, row));
+    }
+    return output;
+  }
+
+  private tableExists(name: string): boolean {
+    return Boolean(this.db.get("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?", name));
   }
 
   private readMapOfArrays(table: string, hotJobIds: Set<string>): Record<string, unknown[]> {
@@ -839,6 +890,60 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const column = spec.columns.find(candidate => candidate.name === spec.mapKeyColumn);
     // External map-key columns are stored JSON-encoded; field-backed ones are stored raw.
     return column?.external ? encodeKey(key) : key;
+  }
+
+  /**
+   * PR-T1: persist one topology edge. Deliberately NOT wrapped in `runStorage()`: telemetry is a
+   * best-effort side sink, so a failure here must neither tag a storage error nor set `storageFailed`
+   * (that would flip the whole gateway to `/health` 503 over a lost diagnostic edge). Every failure is
+   * logged once, sanitized, and swallowed.
+   */
+  appendTelemetryEdge(edge: TopologyEdge): void {
+    if (this.closed) return;
+    try {
+      const clean = sanitizeTopologyEdge(edge as unknown as Record<string, unknown>);
+      this.db.run(`INSERT OR IGNORE INTO telemetry_edges (edge_id, trace_id, kind, confidence, from_session_id,
+        from_job_id, from_attempt_id, to_session_id, to_job_id, to_attempt_id, notice_id, message_id, handoff_id,
+        latency_ms, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      clean.edgeId, clean.traceId, clean.kind, clean.confidence, clean.fromSessionId ?? null,
+      clean.fromJobId ?? null, clean.fromAttemptId ?? null, clean.toSessionId ?? null, clean.toJobId ?? null,
+      clean.toAttemptId ?? null, clean.noticeId ?? null, clean.messageId ?? null, clean.handoffId ?? null,
+      clean.latencyMs ?? null, clean.recordedAt);
+    } catch (error) {
+      console.warn(`[a2a-gateway] telemetry edge not persisted: ${(error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, ' ').slice(0, 200)}`);
+    }
+  }
+
+  /** PR-T1: read topology edges, oldest first. A read failure yields `[]` rather than throwing. */
+  queryTelemetryEdges(filter: TelemetryEdgeFilter = {}): TopologyEdge[] {
+    if (this.closed) return [];
+    try {
+      const where: string[] = [];
+      const values: SqlValue[] = [];
+      if (filter.traceId !== undefined) { where.push('trace_id = ?'); values.push(filter.traceId); }
+      if (filter.jobId !== undefined) { where.push('(from_job_id = ? OR to_job_id = ?)'); values.push(filter.jobId, filter.jobId); }
+      const limit = filter.limit !== undefined && Number.isFinite(filter.limit) ? Math.max(0, Math.floor(filter.limit)) : undefined;
+      const rows = this.db.all(`SELECT * FROM telemetry_edges${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY recorded_at ASC, rowid ASC${limit === undefined ? '' : ' LIMIT ?'}`,
+        ...values, ...(limit === undefined ? [] : [limit]));
+      return rows.map(row => sanitizeTopologyEdge({
+        edgeId: String(row.edge_id), traceId: String(row.trace_id), kind: row.kind as TopologyEdge['kind'],
+        confidence: row.confidence as TopologyEdge['confidence'],
+        ...(asString(row.from_session_id) ? { fromSessionId: asString(row.from_session_id) } : {}),
+        ...(asString(row.from_job_id) ? { fromJobId: asString(row.from_job_id) } : {}),
+        ...(asString(row.from_attempt_id) ? { fromAttemptId: asString(row.from_attempt_id) } : {}),
+        ...(asString(row.to_session_id) ? { toSessionId: asString(row.to_session_id) } : {}),
+        ...(asString(row.to_job_id) ? { toJobId: asString(row.to_job_id) } : {}),
+        ...(asString(row.to_attempt_id) ? { toAttemptId: asString(row.to_attempt_id) } : {}),
+        ...(asString(row.notice_id) ? { noticeId: asString(row.notice_id) } : {}),
+        ...(asString(row.message_id) ? { messageId: asString(row.message_id) } : {}),
+        ...(asString(row.handoff_id) ? { handoffId: asString(row.handoff_id) } : {}),
+        ...(row.latency_ms === null || row.latency_ms === undefined ? {} : { latencyMs: Number(row.latency_ms) }),
+        recordedAt: String(row.recorded_at),
+      } as unknown as Record<string, unknown>));
+    } catch (error) {
+      console.warn(`[a2a-gateway] telemetry edges not readable: ${(error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, ' ').slice(0, 200)}`);
+      return [];
+    }
   }
 
   close(): void {

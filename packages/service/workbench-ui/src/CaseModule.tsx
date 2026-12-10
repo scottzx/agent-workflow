@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { acpCaseService } from './api';
 import { navigateCase, parseAcpCaseHash, snapshotUrl } from './model';
-import type { AcpCaseDetail, AcpCaseEdge, AcpCaseSummary, AcpInboxItem, AcpTaskSummary } from './types';
+import type { AcpCaseDetail, AcpCaseDagNode, AcpCaseEdge, AcpCaseGraph, AcpCaseRouteProposal, AcpCaseSummary, AcpCaseWorkflowExport, AcpInboxItem, AcpTaskSummary } from './types';
+import { layoutCaseDag, routeProposalReasonLabel, selectActiveCaseData } from './case-dag-model';
 import { Skeleton } from './LazyView';
 import { LazyArtifactDrawer, LazyArtifactItem } from './lazy-panels';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
@@ -260,7 +261,235 @@ function clip(value: string, max: number) {
     return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : value;
 }
 
-function CaseDetail({ detail, onChanged }: { detail: AcpCaseDetail; onChanged: () => void }) {
+function trialWorkflowId(caseId: string): string {
+    const safe = `case-${caseId}`.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 128);
+    return /^[a-z0-9]/.test(safe) ? safe : `case-${safe || 'trial'}`.slice(0, 128);
+}
+
+function dagStatusLabel(status: string): string {
+    const labels: Record<string, [string, string]> = {
+        pending: ['待执行', 'Pending'],
+        running: ['执行中', 'Running'],
+        awaiting_route: ['等待路线确认', 'Awaiting route review'],
+        passed: ['已通过', 'Passed'],
+        blocked: ['已阻断', 'Blocked'],
+        canceled: ['已取消', 'Canceled'],
+        not_started: ['未开始', 'Not started'],
+        working: ['执行中', 'Working'],
+        completed: ['已完成', 'Completed'],
+        failed: ['失败', 'Failed'],
+    };
+    return labels[status] ? text(...labels[status]) : status;
+}
+
+function RuntimeDagNodeCard({ node, cycle }: { node: AcpCaseDagNode; cycle?: { used: number; maxCycles: number; remaining: number } }) {
+    const action = node.action === 'continue'
+        ? text('继续当前会话', 'Continue session')
+        : text('交接到下一会话', 'Hand off to next session');
+    return (
+        <article class={`acp-case-dag-node-card is-${node.status}`}>
+            <header>
+                <code>{node.nodeId}</code>
+                <span class={`acp-case-dag-status is-${node.status}`}>{dagStatusLabel(node.status)}</span>
+            </header>
+            <strong>{node.title || node.brief}</strong>
+            <small>{action} · <code>{node.sessionSlot}</code></small>
+            <small>
+                {node.roleId ? `${text('角色', 'Role')} ${node.roleId}` : text('未指定角色', 'No role declared')}
+                {node.targetId ? ` · ${text('目标', 'Target')} ${node.targetId}` : ''}
+            </small>
+            <small>
+                {text('执行', 'Execution')}: {dagStatusLabel(node.executionStatus ?? 'not_started')}
+                {' · '}{text('验收', 'Review')}: {dagStatusLabel(node.reviewStatus ?? 'pending')}
+            </small>
+            {cycle && (
+                <span class={`acp-case-dag-cycle${cycle.remaining === 0 ? ' is-exhausted' : ''}`}>
+                    {text('回路用量', 'Cycle usage')} {cycle.used}/{cycle.maxCycles}
+                </span>
+            )}
+        </article>
+    );
+}
+
+function RouteProposalCard({ proposal, busy, onDecide }: {
+    proposal: AcpCaseRouteProposal;
+    busy: boolean;
+    onDecide: (proposal: AcpCaseRouteProposal, decision: 'approve' | 'reject', note?: string, briefOverride?: string) => void;
+}) {
+    const [note, setNote] = useState('');
+    const [briefOverride, setBriefOverride] = useState('');
+    return (
+        <article class={`acp-route-proposal-card${proposal.riskLevel === 'high' || proposal.requiresPerson ? ' is-attention' : ''}`}>
+            <header>
+                <strong>{proposal.title || proposal.brief}</strong>
+                <span class="acp-mode-label">{text('待确认路线', 'Route review')}</span>
+            </header>
+            <div class="acp-route-proposal-badges">
+                {proposal.requestedAutonomy === 'propose' && <span class="acp-kind-tag">propose</span>}
+                {proposal.riskLevel === 'high' && <span class="acp-kind-tag is-danger">{text('高风险', 'High risk')}</span>}
+                {proposal.requiresPerson && <span class="acp-kind-tag is-warning">{text('需人工确认', 'Human review required')}</span>}
+            </div>
+            <small>{routeProposalReasonLabel(proposal, language)}</small>
+            <small>
+                {proposal.fromNodeId} → {proposal.sessionSlot}
+                {proposal.targetId ? ` · ${proposal.targetId}` : ''}
+                {proposal.roleId ? ` · ${proposal.roleId}` : ''}
+            </small>
+            <p>{proposal.brief}</p>
+            <label>
+                {text('备注（可选）', 'Note (optional)')}
+                <textarea value={note} onInput={event => setNote(event.currentTarget.value)} maxLength={4000} />
+            </label>
+            <label>
+                {text('批准时替换执行说明（可选）', 'Override the brief when approving (optional)')}
+                <textarea value={briefOverride} onInput={event => setBriefOverride(event.currentTarget.value)} maxLength={4000} />
+            </label>
+            <div class="acp-review-buttons">
+                <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => onDecide(proposal, 'approve', note.trim() || undefined, briefOverride.trim() || undefined)}>
+                    {text('批准路线', 'Approve route')}
+                </button>
+                <button type="button" class="acp-button" disabled={busy} onClick={() => onDecide(proposal, 'reject', note.trim() || undefined)}>
+                    {text('拒绝路线', 'Reject route')}
+                </button>
+            </div>
+        </article>
+    );
+}
+
+function RuntimeDagPanel({ graph, graphError, onChanged }: { graph: AcpCaseGraph | null; graphError: string; onChanged: () => void }) {
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [message, setMessage] = useState('');
+    const [exporting, setExporting] = useState(false);
+    const [exportError, setExportError] = useState('');
+    const [exported, setExported] = useState<AcpCaseWorkflowExport | null>(null);
+    const [copied, setCopied] = useState(false);
+    if (graphError) {
+        return (
+            <section class="acp-detail-section acp-case-dag-panel">
+                <h3>{text('运行图', 'Runtime DAG')}</h3>
+                <p class="acp-decision-error" role="alert">{graphError}</p>
+            </section>
+        );
+    }
+    if (!graph) {
+        return (
+            <section class="acp-detail-section acp-case-dag-panel">
+                <h3>{text('运行图', 'Runtime DAG')}</h3>
+                <p class="acp-muted">{text('正在读取运行图…', 'Loading runtime DAG…')}</p>
+            </section>
+        );
+    }
+    let layout: ReturnType<typeof layoutCaseDag> | null = null;
+    let layoutError = '';
+    try {
+        layout = layoutCaseDag(graph);
+    } catch (err) {
+        layoutError = text('运行图无法显示：', 'The runtime DAG could not be displayed: ') + errorText(err);
+    }
+    if (layoutError) {
+        return (
+            <section class="acp-detail-section acp-case-dag-panel">
+                <h3>{text('运行图', 'Runtime DAG')}</h3>
+                <p class="acp-decision-error" role="alert">{layoutError}</p>
+            </section>
+        );
+    }
+    if (!layout || (!graph.nodes.length && !graph.proposals.length)) return null;
+
+    const decide = async (proposal: AcpCaseRouteProposal, decision: 'approve' | 'reject', note?: string, briefOverride?: string) => {
+        setBusy(true);
+        setError('');
+        setMessage('');
+        try {
+            await acpCaseService.decideRoute(graph.caseId, proposal.proposalId, { decision, ...(note ? { note } : {}), ...(briefOverride ? { briefOverride } : {}) });
+            setMessage(decision === 'approve' ? text('路线已批准。', 'Route approved.') : text('路线已拒绝。', 'Route rejected.'));
+            onChanged();
+        } catch (err) {
+            setError(errorText(err));
+        } finally {
+            setBusy(false);
+        }
+    };
+    const exportWorkflow = async () => {
+        setExporting(true);
+        setExportError('');
+        setCopied(false);
+        try {
+            const result = await acpCaseService.exportWorkflow(graph.caseId, { workflowId: trialWorkflowId(graph.caseId),
+                name: `${text('试跑工作流', 'Trial workflow')} · ${graph.title || graph.goal}`.slice(0, 200) });
+            setExported(result);
+        } catch (err) {
+            setExportError(errorText(err));
+        } finally {
+            setExporting(false);
+        }
+    };
+    const copyJson = async () => {
+        if (!exported) return;
+        try {
+            await navigator.clipboard.writeText(exported.json);
+            setCopied(true);
+        } catch (err) {
+            setExportError(errorText(err));
+        }
+    };
+    return (
+        <section class="acp-detail-section acp-case-dag-panel">
+            <div class="acp-case-dag-heading">
+                <div>
+                    <h3>{text('运行图', 'Runtime DAG')}</h3>
+                    <small class="acp-muted">
+                        {text('图版本', 'Graph version')} {graph.graphVersion} · {text('会话槽位', 'Session slots')} {Object.keys(layout.slotUsage).length}
+                        {' · '}{text('待确认路线', 'Pending routes')} {layout.pendingProposals.length}
+                    </small>
+                </div>
+                {layout.canExportWorkflow && (
+                    <button type="button" class="acp-button acp-primary" disabled={exporting} onClick={() => void exportWorkflow()}>
+                        {exporting ? text('正在生成草案…', 'Building preview…') : text('导出试跑工作流', 'Export trial workflow')}
+                    </button>
+                )}
+            </div>
+            {error && <p class="acp-decision-error">{error}</p>}
+            {message && <p class="acp-decision-message">{message}</p>}
+            <div class="acp-case-dag-layers">
+                {layout.layers.map(layer => (
+                    <section class="acp-case-dag-layer" key={layer.layer}>
+                        <h4>{text('第', 'Layer')} {layer.layer} {text('层', '')}</h4>
+                        <div class="acp-case-dag-nodes">
+                            {layer.nodes.map(node => <RuntimeDagNodeCard key={node.nodeId} node={node} cycle={layout.cycleUsage[node.sessionSlot]} />)}
+                        </div>
+                    </section>
+                ))}
+            </div>
+            {layout.pendingProposals.length > 0 && (
+                <div class="acp-route-proposal-list">
+                    <h4>{text('待审批路线', 'Routes awaiting review')}</h4>
+                    {layout.pendingProposals.map(proposal => (
+                        <RouteProposalCard key={proposal.proposalId} proposal={proposal} busy={busy} onDecide={(item, decision, note, briefOverride) => void decide(item, decision, note, briefOverride)} />
+                    ))}
+                </div>
+            )}
+            {exportError && <p class="acp-decision-error">{exportError}</p>}
+            {exported && (
+                <div class="acp-case-workflow-export">
+                    <p class="acp-case-workflow-notice">{text('已降级为人工关口（试跑版）', 'Downgraded to human gates (trial version)')}</p>
+                    <small><code>{exported.suggestedPath}</code></small>
+                    <small>{text('摘要', 'Digest')}: <code>{exported.digest}</code></small>
+                    {exported.summary.linearizedFromBranching && (
+                        <small>{text('分支轨迹已按确定性拓扑序线性化。', 'The branching trajectory was deterministically linearized.')}</small>
+                    )}
+                    <button type="button" class="acp-button" onClick={() => void copyJson()}>
+                        {copied ? text('已复制 JSON', 'JSON copied') : text('复制 JSON', 'Copy JSON')}
+                    </button>
+                    <pre class="acp-case-workflow-json">{exported.json}</pre>
+                </div>
+            )}
+        </section>
+    );
+}
+
+function CaseDetail({ detail, graph, graphError, onChanged }: { detail: AcpCaseDetail; graph: AcpCaseGraph | null; graphError: string; onChanged: () => void }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [message, setMessage] = useState('');
@@ -318,6 +547,7 @@ function CaseDetail({ detail, onChanged }: { detail: AcpCaseDetail; onChanged: (
             <div class="acp-detail-content">
                 {error && <p class="acp-decision-error">{error}</p>}
                 {message && <p class="acp-decision-message">{message}</p>}
+                <RuntimeDagPanel graph={graph} graphError={graphError} onChanged={onChanged} />
                 <CaseDag detail={detail} onOpenTask={jobId => navigateAcpTask({ jobId, full: false })} onOpenEdge={setFocusHandoff} />
 
                 <section class="acp-detail-section">
@@ -500,12 +730,18 @@ function CaseDetail({ detail, onChanged }: { detail: AcpCaseDetail; onChanged: (
 export function CaseModule({ refreshKey }: { refreshKey: number }) {
     const route = CaseRoute();
     const [detail, setDetail] = useState<AcpCaseDetail | null>(null);
+    const [graph, setGraph] = useState<AcpCaseGraph | null>(null);
+    const [detailRevision, setDetailRevision] = useState(0);
     const [goal, setGoal] = useState('');
     const [origin, setOrigin] = useState('');
     const [origins, setOrigins] = useState<string[]>([]);
     const [creating, setCreating] = useState(false);
     const [formError, setFormError] = useState('');
     const [detailError, setDetailError] = useState('');
+    const [graphError, setGraphError] = useState('');
+    const [errorCaseId, setErrorCaseId] = useState<string | undefined>();
+    const requestCaseId = useRef(0);
+    const loadedCaseIdRef = useRef<string | undefined>(undefined);
     const originRef = useRef('');
     originRef.current = origin;
     const list = useChunkedList<AcpCaseSummary>({
@@ -524,23 +760,49 @@ export function CaseModule({ refreshKey }: { refreshKey: number }) {
     const sentinel = useLoadMoreSentinel(list.items.length < list.total, list.items.length, list.loadMore);
 
     useEffect(() => {
-        if (!route.caseId) {
+        const requestedCaseId = route.caseId;
+        const caseChanged = loadedCaseIdRef.current !== requestedCaseId;
+        loadedCaseIdRef.current = requestedCaseId;
+        const request = ++requestCaseId.current;
+        let cancelled = false;
+        const isCurrent = () => !cancelled && requestCaseId.current === request;
+        if (caseChanged || !requestedCaseId) {
             setDetail(null);
-            return;
+            setGraph(null);
+            setDetailError('');
+            setGraphError('');
         }
-        let live = true;
-        void acpCaseService
-            .get(route.caseId)
+        setErrorCaseId(requestedCaseId);
+        if (!requestedCaseId) return () => { cancelled = true; };
+
+        void acpCaseService.get(requestedCaseId)
             .then(next => {
-                if (!live) return;
-                setDetail(next);
-                setDetailError('');
+                if (isCurrent()) {
+                    setDetailError('');
+                    setDetail(next);
+                }
             })
-            .catch(err => live && setDetailError(errorText(err)));
+            .catch(err => {
+                if (isCurrent()) setDetailError(errorText(err));
+            });
+        void acpCaseService.graph(requestedCaseId)
+            .then(nextGraph => {
+                if (isCurrent()) {
+                    setGraphError('');
+                    setGraph(nextGraph);
+                }
+            })
+            .catch(err => {
+                if (isCurrent()) setGraphError(errorText(err));
+            });
         return () => {
-            live = false;
+            cancelled = true;
         };
-    }, [route.caseId, refreshKey]);
+    }, [route.caseId, refreshKey, detailRevision]);
+
+    const { detail: activeDetail, graph: activeGraph } = selectActiveCaseData(route.caseId, detail, graph);
+    const activeDetailError = errorCaseId === route.caseId ? detailError : '';
+    const activeGraphError = errorCaseId === route.caseId ? graphError : '';
 
     const open = async () => {
         if (!goal.trim() || !origin) return;
@@ -670,11 +932,11 @@ export function CaseModule({ refreshKey }: { refreshKey: number }) {
             </div>
             {route.caseId && (
                 <div class="acp-case-panel">
-                    {detailError && <ErrorState title={text('事情读取失败', 'Could not load cases')} message={detailError} />}
-                    {detail ? (
-                        <CaseDetail detail={detail} onChanged={() => list.reload()} />
+                    {activeDetailError && <ErrorState title={text('事情读取失败', 'Could not load case')} message={activeDetailError} />}
+                    {activeDetail ? (
+                        <CaseDetail key={activeDetail.caseId} detail={activeDetail} graph={activeGraph} graphError={activeGraphError} onChanged={() => { list.reload(); setDetailRevision(value => value + 1); }} />
                     ) : (
-                        !detailError && <EmptyState title={text('读取这件事', 'Reading the case')} />
+                        !activeDetailError && <EmptyState title={text('读取这件事', 'Reading the case')} />
                     )}
                 </div>
             )}

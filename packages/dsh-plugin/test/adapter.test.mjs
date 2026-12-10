@@ -931,14 +931,52 @@ test('a step with no forwardable new message reports the missing prompt, not the
   assert.equal(f.prompts.length, 0);
 });
 
-test('a real user message with non-text content still fails as text-only', { timeout: 5000 }, async t => {
+test('resolveModel advertises image input so DSH admits uploaded images for ACP presets', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const resolved = await f.adapter.resolveModel('1agents-acp', 'codex');
+  assert.deepEqual(resolved.inputModalities, ['text', 'image']);
+});
+
+test('a real user message with an unsupported block type is rejected', { timeout: 5000 }, async t => {
   const f = await fixture(t);
   await assert.rejects(collect(f.adapter, { ...f.options('unused'), messages: [
     { id: 'assistant-1', role: 'assistant', content: [{ type: 'text', text: 'Native reply' }] },
-    { id: 'image-message', role: 'user', source: { kind: 'user' }, content: [{ type: 'image', data: 'AA==' }] },
-  ] }), { message: 'This ACP plugin currently accepts text prompts only' });
+    { id: 'audio-message', role: 'user', source: { kind: 'user' }, content: [{ type: 'audio', data: 'AA==' }] },
+  ] }), { message: 'This ACP plugin accepts text, image, and file prompts only' });
   assert.deepEqual(f.counts(), { creations: 0, executions: 0, permissions: 0 });
   assert.equal(f.prompts.length, 0);
+});
+
+test('a user message with an image block stages it into tmp and forwards the path as text', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+  const prevDir = process.env.DSH_ACP_ATTACHMENT_TMPDIR;
+  const stageDir = mkdtempSync(join(tmpdir(), 'dsh-acp-adapter-img-'));
+  process.env.DSH_ACP_ATTACHMENT_TMPDIR = stageDir;
+  t.after(() => {
+    if (prevDir === undefined) delete process.env.DSH_ACP_ATTACHMENT_TMPDIR;
+    else process.env.DSH_ACP_ATTACHMENT_TMPDIR = prevDir;
+    rmSync(stageDir, { recursive: true, force: true });
+  });
+  await collect(f.adapter, { ...f.options('unused'), messages: [
+    { id: 'assistant-1', role: 'assistant', content: [{ type: 'text', text: 'Native reply' }] },
+    {
+      id: 'image-message',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [
+        { type: 'image', data: pngBytes.toString('base64'), mediaType: 'image/png', name: 'ui.png' },
+        { type: 'text', text: 'describe this screenshot' },
+      ],
+    },
+  ] });
+  assert.equal(f.counts().executions, 1);
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.prompts[0].length, 1);
+  assert.equal(f.prompts[0][0].type, 'text');
+  assert.ok(f.prompts[0][0].text.includes(stageDir));
+  assert.ok(f.prompts[0][0].text.includes('ui.png'));
+  assert.ok(f.prompts[0][0].text.endsWith('describe this screenshot'));
 });
 
 test('native commands, models and modes are discovered before prompting and stay session-local', async t => {

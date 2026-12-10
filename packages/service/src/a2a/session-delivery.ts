@@ -19,21 +19,39 @@ const textDigest = (text: string): string => createHash('sha256').update(text, '
 export interface MergeBatchEntry {
   messageId: string;
   fromSessionId?: string;
+  fromHost?: string;
+  expectsReply?: boolean;
+  replyToMessageId?: string;
+  threadId?: string;
   notice?: SessionNoticeMeta;
   createdAt: string;
   text: string;
 }
+/** Minimal recipient-facing metadata: only the public id and a plain reply instruction. */
+export function formatSessionMessageMetadata(message: Pick<MergeBatchEntry, 'messageId' | 'expectsReply'>): string {
+  const lines = [`msg_id: ${message.messageId}`];
+  if (message.expectsReply !== undefined) lines.push(message.expectsReply ? '请回复。' : '无需回复。');
+  return lines.join('\n');
+}
+/** Bounded single-line body preview for inbox rows; full admitted bodies stay dropped. */
+export function messagePreview(text: string): string {
+  return Array.from(text.replace(/\s+/g, ' ').trim()).slice(0, 240).join('');
+}
 /**
  * Frame a queue batch as numbered Chinese segments. The real UTF-8 size of this output is the only
- * merge budget check: attribution fields (`msg_from_session_id`, message IDs) can be hundreds of
+ * merge budget check: attribution fields (`来自: <sessionId>`, message IDs) can be hundreds of
  * bytes each, so an estimate would let an over-limit body through.
  */
 export function formatMergedBatchText(batch: readonly MergeBatchEntry[]): string {
   const segments = batch.map((entry, index) => {
     const source = entry.fromSessionId
-      ? `msg_from_session_id: ${entry.fromSessionId}${entry.notice ? `（系统通知: ${entry.messageId}）` : ''}`
+      ? `来自: ${entry.fromSessionId}`
       : entry.notice ? `系统通知: ${entry.messageId}` : `系统消息: ${entry.messageId}`;
-    return [`[第 ${index + 1}/${batch.length} 条]`, `来源: ${source}`, `时间: ${entry.createdAt}`, '', entry.text].join('\n');
+    // Reply entries still need their own msg_id even when no reply expectation is set.
+    const metadata = entry.fromSessionId || entry.expectsReply !== undefined || entry.replyToMessageId
+      ? formatSessionMessageMetadata(entry)
+      : '';
+    return [`[第 ${index + 1}/${batch.length} 条]`, source, ...(metadata ? [metadata] : []), '', entry.text].join('\n');
   });
   return [
     `[队列合并 · 共 ${batch.length} 条消息]`,
@@ -43,20 +61,39 @@ export function formatMergedBatchText(batch: readonly MergeBatchEntry[]): string
   ].join('\n\n');
 }
 /** Message ID namespaces owned by durable task notifications; callers must never queue into them. */
-export const RESERVED_MESSAGE_ID_PREFIXES = ['a2a-notice:', 'execution-notice:', 'process-request:', 'sub-notice:'] as const;
+export const RESERVED_MESSAGE_ID_PREFIXES = ['a2a-notice:', 'execution-notice:', 'process-request:', 'sub-notice:', 'async-todo:'] as const;
 export function isReservedMessageId(messageId: string): boolean {
   return RESERVED_MESSAGE_ID_PREFIXES.some(prefix => messageId.startsWith(prefix));
 }
 export const sessionOriginSchema = z.object({ originSessionId: id }).strict();
 export const sessionBindSchema = sessionOriginSchema.extend({ host: id, sessionId: id }).strict();
 export const sessionMessageSchema = sessionOriginSchema.extend({ messageId: id }).strict();
-export const sessionSendSchema = sessionMessageSchema.extend({
+/** Internal enqueue contract used by cross-session send/reply; never exposed by `session_send`. */
+export const sessionEnqueueSchema = sessionMessageSchema.extend({
   /** Sender identity shown to the receiving session; older gateways omit it. */
+  fromSessionId: id.optional(),
+  /** Sender host alias, persisted so a reply needs no caller-supplied destination. */
+  fromHost: id.optional(),
+  text: z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim())),
+  mode: deliveryModeSchema.optional(),
+  notice: sessionNoticeSchema.optional(),
+  /** Advisory reply expectation; absent is equivalent to false for old records. */
+  expectsReply: z.boolean().optional(),
+  /** Parent message for a reply; roots omit it. */
+  replyToMessageId: id.optional(),
+  /** Root conversation id. Roots normally use their own messageId. */
+  threadId: id.optional(),
+  /** Optional inbox preview; defaults to a bounded preview of the delivered body. */
+  preview: z.string().max(240).optional(),
+  /** Optional L0 `MessageCorrelation` tags; older saved deliveries simply do not have them. */
+  correlation: messageCorrelationSchema.optional(),
+}).strict();
+/** Public `session_send` contract. Reply/thread fields are deliberately rejected here. */
+export const sessionSendSchema = sessionMessageSchema.extend({
   fromSessionId: id.optional(),
   text: z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim())),
   mode: deliveryModeSchema.optional(),
   notice: sessionNoticeSchema.optional(),
-  /** Optional L0 `MessageCorrelation` tags; older saved deliveries simply do not have them. */
   correlation: messageCorrelationSchema.optional(),
 }).strict();
 export const sessionResolveSchema = sessionMessageSchema.extend({ accepted: z.boolean(), note: id, hostReceiptId: id.optional() }).strict();
@@ -96,9 +133,14 @@ export interface SessionDeliverySummary {
 export interface SessionDeliveryReceipt extends SessionBinding {
   messageId: string;
   fromSessionId?: string;
+  fromHost?: string;
   mode?: SessionDeliveryMode;
   notice?: SessionNoticeMeta;
   correlation?: MessageCorrelation;
+  expectsReply?: boolean;
+  replyToMessageId?: string;
+  threadId?: string;
+  preview?: string;
   status: SessionDeliveryStatus;
   attempts: number;
   updatedAt: string;
@@ -118,8 +160,9 @@ const requireBodyOrDigest = (value: { text: string; textSha256?: string }, ctx: 
   if (!(value.text && value.text.trim()) && !value.textSha256) ctx.addIssue({ code: 'custom', path: ['text'], message: 'A stored delivery needs its text or a textSha256 digest' });
 };
 const deliverySchema = bindingSchema.extend({
-  messageId: id, fromSessionId: id.optional(), text: storedTextSchema, mode: deliveryModeSchema.optional(), notice: sessionNoticeSchema.optional(),
-  correlation: messageCorrelationSchema.optional(),
+  messageId: id, fromSessionId: id.optional(), fromHost: id.optional(), text: storedTextSchema, mode: deliveryModeSchema.optional(), notice: sessionNoticeSchema.optional(),
+  correlation: messageCorrelationSchema.optional(), expectsReply: z.boolean().optional(), replyToMessageId: id.optional(), threadId: id.optional(),
+  preview: z.string().max(240).optional(),
   status: deliveryStatusSchema,
   attempts: z.number().int().nonnegative(), updatedAt: id,
   nextAttemptAt: id.optional(), hostReceiptId: id.optional(), error: id.optional(),
@@ -134,10 +177,15 @@ const targetDeliverySchema = z.object({
   hostFingerprint: id,
   messageId: id,
   fromSessionId: id.optional(),
+  fromHost: id.optional(),
   text: storedTextSchema,
   mode: deliveryModeSchema.optional(),
   notice: sessionNoticeSchema.optional(),
   correlation: messageCorrelationSchema.optional(),
+  expectsReply: z.boolean().optional(),
+  replyToMessageId: id.optional(),
+  threadId: id.optional(),
+  preview: z.string().max(240).optional(),
   status: deliveryStatusSchema,
   attempts: z.number().int().nonnegative(),
   createdAt: id,
@@ -168,9 +216,14 @@ export interface TargetDeliveryReceipt {
   sessionId: string;
   messageId: string;
   fromSessionId?: string;
+  fromHost?: string;
   mode?: SessionDeliveryMode;
   notice?: SessionNoticeMeta;
   correlation?: MessageCorrelation;
+  expectsReply?: boolean;
+  replyToMessageId?: string;
+  threadId?: string;
+  preview?: string;
   status: SessionDeliveryStatus;
   attempts: number;
   createdAt: string;
@@ -187,10 +240,59 @@ export interface TargetEnqueueInput {
   sessionId: string;
   messageId: string;
   fromSessionId?: string;
+  fromHost?: string;
   text: string;
   mode?: SessionDeliveryMode;
   notice?: SessionNoticeMeta;
   correlation?: MessageCorrelation;
+  expectsReply?: boolean;
+  replyToMessageId?: string;
+  threadId?: string;
+  preview?: string;
+}
+
+export type SessionMessageReplyState = 'awaiting_reply' | 'replied' | 'no_reply_expected' | 'replied_unexpectedly';
+export interface SessionMessageThreadSummary {
+  messageId: string;
+  lastMessageId: string;
+  threadId: string;
+  direction: 'sent' | 'received';
+  fromSessionId: string;
+  fromHost?: string;
+  toSessionId: string;
+  toHost: string;
+  createdAt: string;
+  updatedAt: string;
+  expectsReply: boolean;
+  pending: boolean;
+  deliveryStatus: SessionDeliveryStatus;
+  replyState: SessionMessageReplyState;
+  replyCount: number;
+  firstReplyAt?: string;
+  lastReplyAt?: string;
+  closedAt?: string;
+  summary?: string;
+  preview?: string;
+}
+export interface SessionMessageInboxResult {
+  items: SessionMessageThreadSummary[];
+  total: number;
+  hasMore: boolean;
+}
+export interface SessionMessageInboxInput {
+  sessionId: string;
+  host?: string;
+  direction?: 'all' | 'sent' | 'received';
+  pendingOnly?: boolean;
+  limit?: number;
+  offset?: number;
+}
+export interface ResolvedSessionMessageReply {
+  parentMessageId: string;
+  threadId: string;
+  toHost: string;
+  toSessionId: string;
+  parentCorrelation?: MessageCorrelation;
 }
 
 /**
@@ -276,6 +378,8 @@ function targetReceipt(delivery: TargetDelivery): TargetDeliveryReceipt {
   const { text, textSha256, hostFingerprint, ...view } = delivery;
   return { ...view };
 }
+const noticeSummary = (notice: SessionNoticeMeta | undefined): string | undefined =>
+  notice?.form === 'notice' ? notice.summary : undefined;
 
 function emptyCounts(): SessionDeliveryCounts {
   return { total: 0, pending: 0, dispatching: 0, retrying: 0, accepted: 0, unknown: 0, rejected: 0 };
@@ -431,6 +535,20 @@ export interface SessionDeliveryOptions {
   dbPath?: string;
 }
 
+/**
+ * One entry of a batch the host just accepted. `updatedAt` is the exact moment the batch was durably
+ * marked `accepted`, which is what telemetry records as `noticeDeliveredAt` — not a later poll.
+ */
+export interface AcceptedDeliveryEntry {
+  originSessionId: string;
+  messageId: string;
+  updatedAt: string;
+  fromSessionId?: string;
+  correlation?: MessageCorrelation;
+}
+/** Best-effort observer of an admitted batch. It must never throw into the delivery pump. */
+export type OnEntriesAccepted = (entries: readonly AcceptedDeliveryEntry[]) => void;
+
 const requireFromHere = createRequire(import.meta.url);
 type SqliteSessionDeliveryModule = typeof import('./session-delivery-sqlite.js');
 let cachedSqliteModule: SqliteSessionDeliveryModule | undefined;
@@ -451,6 +569,8 @@ export class SessionDelivery {
   private pumping?: Promise<void>;
   private repump = false;
   private closed = false;
+  /** Optional post-admission observer (telemetry). Registered after construction; never required. */
+  private onEntriesAccepted?: OnEntriesAccepted;
 
   constructor(directory: string, private readonly hosts: Record<string, SessionHost>, options: SessionDeliveryOptions = {}) {
     if ((options.storageBackend ?? 'json') === 'sqlite') {
@@ -460,6 +580,9 @@ export class SessionDelivery {
       this.store = new JsonSessionDeliveryStore(directory);
     }
   }
+
+  /** Register the post-admission observer. Optional and idempotent; a later call replaces the callback. */
+  setOnEntriesAccepted(callback: OnEntriesAccepted | undefined): void { this.onEntriesAccepted = callback; }
 
   get healthy(): boolean { return this.store.healthy; }
   private requireWritable(): void {
@@ -496,10 +619,12 @@ export class SessionDelivery {
     this.store.upsertBinding(binding);
     const { hostFingerprint, ...view } = binding; return view;
   }
-  enqueue(input: z.output<typeof sessionSendSchema>): SessionDeliveryReceipt {
+  enqueue(input: z.output<typeof sessionEnqueueSchema>): SessionDeliveryReceipt {
     this.requireWritable();
+    if (input.fromHost && !this.hosts[input.fromHost]) throw new Error('Unknown sender session host');
     // An empty `correlation: {}` names no context; store it as absent so the file and the receipt agree.
     const correlation = normalizeCorrelation(input.correlation);
+    const preview = input.preview;
     const previous = this.store.findDelivery(input.originSessionId, input.messageId);
     if (previous) {
       const sameNotice = JSON.stringify(previous.notice ?? null) === JSON.stringify(input.notice ?? null);
@@ -508,7 +633,10 @@ export class SessionDelivery {
       // Once admitted, the body is dropped and only its digest remains; compare against that when present.
       const sameBody = previous.textSha256 ? previous.textSha256 === textDigest(input.text) : previous.text === input.text;
       if (!sameBody || (previous.mode ?? 'queue') !== (input.mode ?? 'queue') || !sameNotice || !sameCorrelation
-        || previous.fromSessionId !== input.fromSessionId) {
+        || previous.fromSessionId !== input.fromSessionId || previous.fromHost !== input.fromHost
+        || (previous.expectsReply ?? false) !== (input.expectsReply ?? false)
+        || previous.replyToMessageId !== input.replyToMessageId || previous.threadId !== input.threadId
+        || (previous.preview !== undefined && preview !== undefined && previous.preview !== preview)) {
         throw new Error('Message ID was already used for different content');
       }
       return receipt(previous);
@@ -520,10 +648,15 @@ export class SessionDelivery {
       ...binding,
       messageId: input.messageId,
       ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+      ...(input.fromHost ? { fromHost: input.fromHost } : {}),
       text: input.text,
       ...(input.mode ? { mode: input.mode } : {}),
       ...(input.notice ? { notice: input.notice } : {}),
       ...(correlation ? { correlation } : {}),
+      ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
+      ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(preview ? { preview } : {}),
       createdAt: now,
       updatedAt: now,
       attempts: 0,
@@ -559,10 +692,12 @@ export class SessionDelivery {
     if (!targetKey || targetKey.length > 1200) throw new Error('Invalid subscription target key');
     const host = this.hosts[input.host];
     if (!host) throw new Error('Unknown session host');
+    if (input.fromHost && !this.hosts[input.fromHost]) throw new Error('Unknown sender session host');
     if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
-    const text = sessionSendSchema.shape.text.parse(input.text);
+    const text = sessionEnqueueSchema.shape.text.parse(input.text);
     // Same rule as enqueue(): an empty correlation object is no context, so it is stored as absent.
     const correlation = normalizeCorrelation(input.correlation);
+    const preview = input.preview;
     const previous = this.store.findTargetDelivery(targetKey, input.messageId);
     if (previous) {
       const sameNotice = JSON.stringify(previous.notice ?? null) === JSON.stringify(input.notice ?? null);
@@ -570,7 +705,10 @@ export class SessionDelivery {
       const sameBody = previous.textSha256 ? previous.textSha256 === textDigest(text) : previous.text === text;
       if (!sameBody || (previous.mode ?? 'queue') !== (input.mode ?? 'queue') || !sameNotice || !sameCorrelation
         || previous.host !== input.host || previous.sessionId !== input.sessionId
-        || previous.fromSessionId !== input.fromSessionId) {
+        || previous.fromSessionId !== input.fromSessionId || previous.fromHost !== input.fromHost
+        || (previous.expectsReply ?? false) !== (input.expectsReply ?? false)
+        || previous.replyToMessageId !== input.replyToMessageId || previous.threadId !== input.threadId
+        || (previous.preview !== undefined && preview !== undefined && previous.preview !== preview)) {
         throw new Error('Message ID was already used for different content');
       }
       return targetReceipt(previous);
@@ -583,10 +721,15 @@ export class SessionDelivery {
       hostFingerprint: fingerprint(host),
       messageId: input.messageId,
       ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+      ...(input.fromHost ? { fromHost: input.fromHost } : {}),
       text,
       ...(input.mode ? { mode: input.mode } : {}),
       ...(input.notice ? { notice: input.notice } : {}),
       ...(correlation ? { correlation } : {}),
+      ...(input.expectsReply !== undefined ? { expectsReply: input.expectsReply } : {}),
+      ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(preview ? { preview } : {}),
       createdAt: now,
       updatedAt: now,
       attempts: 0,
@@ -601,6 +744,137 @@ export class SessionDelivery {
     if (!delivery) throw new Error('Delivery not found for this subscription target');
     return targetReceipt(delivery);
   }
+  /** Resolve a reply solely from the public message id and the authenticated recipient identity. */
+  resolveReply(input: { replyToMessageId: string; fromSessionId: string; host?: string }): ResolvedSessionMessageReply {
+    this.requireWritable();
+    const records: (Delivery | TargetDelivery)[] = [
+      ...this.store.listActiveDeliveries(),
+      ...this.store.listActiveTargetDeliveries(),
+    ];
+    const matches = [...new Map(records
+      .filter(record => record.messageId === input.replyToMessageId
+        && record.fromSessionId !== undefined
+        && record.sessionId === input.fromSessionId
+        && (!input.host || record.host === input.host))
+      .sort((a, b) => Number(b.status === 'accepted') - Number(a.status === 'accepted'))
+      .map(record => [JSON.stringify([record.host, record.sessionId, record.messageId]), record] as const)).values()];
+    if (matches.length === 0) throw new Error('Reply target message was not found for this recipient session');
+    if (matches.length > 1) throw new Error('Reply target message id is ambiguous across session hosts');
+    const parent = matches[0]!;
+    if (parent.status !== 'accepted') throw new Error('Reply target message has not been accepted by the host yet');
+    if (!parent.fromSessionId) throw new Error('Reply target message has no sender identity');
+    const inferredHosts = this.hostsForSession(parent.fromSessionId);
+    const toHost = parent.fromHost ?? (inferredHosts.length === 1 ? inferredHosts[0] : undefined);
+    if (!toHost) throw new Error('Cannot resolve a unique sender host for reply target message');
+    const target = this.resolveTarget({ host: toHost, sessionId: parent.fromSessionId });
+    const threadId = parent.threadId ?? parent.messageId;
+    return {
+      parentMessageId: parent.messageId,
+      threadId,
+      toHost: target.host,
+      toSessionId: target.sessionId,
+      ...(parent.correlation ? { parentCorrelation: parent.correlation } : {}),
+    };
+  }
+  /** Thread view derived from accepted reply deliveries, so failed admissions never count as replies. */
+  inbox(input: SessionMessageInboxInput): SessionMessageInboxResult {
+    this.requireWritable();
+    const direction = input.direction ?? 'all';
+    const limit = input.limit ?? 50;
+    const offset = input.offset ?? 0;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('Inbox limit must be an integer between 1 and 200');
+    if (!Number.isInteger(offset) || offset < 0) throw new Error('Inbox offset must be a non-negative integer');
+    const records: (Delivery | TargetDelivery)[] = [
+      ...this.store.listActiveDeliveries(),
+      ...this.store.listActiveTargetDeliveries(),
+    ];
+    const byMessageId = new Map<string, (Delivery | TargetDelivery)[]>();
+    for (const record of records) {
+      if (!record.fromSessionId) continue;
+      const list = byMessageId.get(record.messageId) ?? [];
+      list.push(record);
+      byMessageId.set(record.messageId, list);
+    }
+    const parentForReply = (reply: Delivery | TargetDelivery): Delivery | TargetDelivery | undefined =>
+      (byMessageId.get(reply.replyToMessageId ?? '') ?? [])
+        .filter(parent => reply.fromSessionId === parent.sessionId && reply.sessionId === parent.fromSessionId
+          && (!parent.fromHost || reply.host === parent.fromHost)
+          && (!reply.fromHost || reply.fromHost === parent.host))
+        .sort((a, b) => Number(b.status === 'accepted') - Number(a.status === 'accepted'))[0];
+    const validReplies = records.filter(record => {
+      if (!record.replyToMessageId || record.status !== 'accepted' || !record.fromSessionId) return false;
+      return parentForReply(record) !== undefined;
+    });
+    const repliesByThread = new Map<string, (Delivery | TargetDelivery)[]>();
+    for (const reply of validReplies) {
+      const threadId = reply.threadId ?? reply.replyToMessageId!;
+      const list = repliesByThread.get(threadId) ?? [];
+      list.push(reply);
+      repliesByThread.set(threadId, list);
+    }
+    const rootByThread = new Map<string, Delivery | TargetDelivery>();
+    for (const record of records) {
+      if (!record.fromSessionId || record.replyToMessageId) continue;
+      const threadId = record.threadId ?? record.messageId;
+      const rootKey = JSON.stringify([threadId, record.fromSessionId, record.sessionId, record.host]);
+      const previous = rootByThread.get(rootKey);
+      if (!previous || (previous.status !== 'accepted' && record.status === 'accepted')) rootByThread.set(rootKey, record);
+    }
+    const roots = [...rootByThread.values()];
+    const items: SessionMessageThreadSummary[] = [];
+    for (const root of roots) {
+      const threadId = root.threadId ?? root.messageId;
+      const threadRecords = [root, ...(repliesByThread.get(threadId) ?? [])]
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const involved = threadRecords.filter(record =>
+        (record.fromSessionId === input.sessionId && (!input.host || record.fromHost === input.host))
+        || (record.sessionId === input.sessionId && (!input.host || record.host === input.host)));
+      const latest = involved.at(-1);
+      if (!latest) continue;
+      const latestDirection: 'sent' | 'received' = latest.sessionId === input.sessionId ? 'received' : 'sent';
+      if (direction !== 'all' && direction !== latestDirection) continue;
+      const replies = repliesByThread.get(threadId) ?? [];
+      const replyToLatest = replies.find(reply => reply.replyToMessageId === latest.messageId);
+      const expectsReply = latest.expectsReply ?? false;
+      const pending = latestDirection === 'received' && latest.status === 'accepted' && expectsReply && !replyToLatest;
+      if (input.pendingOnly && !pending) continue;
+      const replyTimes = replies.map(reply => reply.updatedAt).sort();
+      const firstReplyAt = replyTimes[0];
+      const lastReplyAt = replyTimes.at(-1);
+      const replyState: SessionMessageReplyState = expectsReply && !replyToLatest
+        ? 'awaiting_reply'
+        : replyToLatest
+          ? (expectsReply ? 'replied' : 'replied_unexpectedly')
+          : latest.replyToMessageId
+            ? ((root.expectsReply ?? false) ? 'replied' : 'replied_unexpectedly')
+            : 'no_reply_expected';
+      items.push({
+        messageId: root.messageId,
+        lastMessageId: latest.messageId,
+        threadId,
+        direction: latestDirection,
+        fromSessionId: root.fromSessionId!,
+        ...(root.fromHost ? { fromHost: root.fromHost } : {}),
+        toSessionId: root.sessionId,
+        toHost: root.host,
+        createdAt: root.createdAt,
+        updatedAt: latest.updatedAt,
+        expectsReply,
+        pending,
+        deliveryStatus: latest.status,
+        replyState,
+        replyCount: replies.length,
+        ...(firstReplyAt ? { firstReplyAt } : {}),
+        ...(lastReplyAt ? { lastReplyAt } : {}),
+        ...(lastReplyAt && !pending && latestDirection === 'received' ? { closedAt: lastReplyAt } : {}),
+        ...(noticeSummary(latest.notice) ? { summary: noticeSummary(latest.notice) } : {}),
+        ...(latest.preview ? { preview: latest.preview } : {}),
+      });
+    }
+    items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.messageId.localeCompare(a.messageId));
+    const page = items.slice(offset, offset + limit);
+    return { items: page, total: items.length, hasMore: offset + page.length < items.length };
+  }
   /**
    * The blocking reason at the head of one FIFO, if any. The head is the first message the pump would
    * consider (`status !== 'accepted' && !processedAt`); only a `rejected` or `unknown` head blocks the
@@ -614,6 +888,42 @@ export class SessionDelivery {
     if (!head || (head.status !== 'rejected' && head.status !== 'unknown')) return undefined;
     return { status: head.status, ...(head.error ? { error: head.error } : {}) };
   }
+  /**
+   * The REAL head of one owner FIFO and whether a new owner message could be pushed past it (§4.4, A24).
+   *
+   * The head is the first row the pump would consider (`status !== 'accepted' && !processedAt`); an
+   * `accepted` or already-processed historical row never blocks. `blockedHeadError()` only knows two of
+   * the four suppress states (`rejected` / `unknown`), so the Watchdog must not use it alone: a
+   * `dispatching` head is a host call in flight, and an UNDUE `retrying` head is a scheduled retry that
+   * a new message would have to wait behind. A DUE retry is pushable — the pump is about to consume it.
+   *
+   * Pure read: it never mutates the queue, never advances a retry and never touches storage health.
+   */
+  ownerQueueHeadState(originSessionId: string, nowMs: number): {
+    blocked: boolean;
+    status?: SessionDeliveryStatus;
+    reason?: 'dispatching' | 'retrying' | 'unknown' | 'rejected';
+    nextAttemptAt?: string;
+    error?: string;
+  } {
+    // `accepted` rows are already admitted and a processed row is history: neither is a queue head.
+    const head = this.store.listDeliveriesByOrigin(originSessionId).find(entry => entry.status !== 'accepted' && !entry.processedAt);
+    if (!head) return { blocked: false };
+    const detail = { status: head.status, ...(head.nextAttemptAt ? { nextAttemptAt: head.nextAttemptAt } : {}), ...(head.error ? { error: head.error } : {}) };
+    if (head.status === 'dispatching') return { blocked: true, reason: 'dispatching', ...detail };
+    if (head.status === 'unknown') return { blocked: true, reason: 'unknown', ...detail };
+    if (head.status === 'rejected') return { blocked: true, reason: 'rejected', ...detail };
+    if (head.status === 'retrying') {
+      const due = head.nextAttemptAt === undefined ? 0 : Date.parse(head.nextAttemptAt);
+      // An unparseable/absent schedule is treated as DUE: the pump's own rule decides, and a Watchdog
+      // may never suppress on a fact it cannot read.
+      if (Number.isFinite(due) && due > nowMs) return { blocked: true, reason: 'retrying', ...detail };
+      return { blocked: false, ...detail };
+    }
+    // `pending`: the ordinary case — nothing is ahead of a new message but an unclaimed row.
+    return { blocked: false, ...detail };
+  }
+
   /**
    * Delete one just-enqueued record that the host explicitly rejected, so a failed cross-session send
    * leaves no dirty delivery (and no `blockedTargets`/`blockedOrigins`). Guarded on the exact
@@ -800,6 +1110,13 @@ export class SessionDelivery {
         ...(mode === 'steer' ? { mode } : {}),
         ...(notice ? { notice } : {}),
         ...(batch.length === 1 && batch[0]!.fromSessionId ? { fromSessionId: batch[0]!.fromSessionId } : {}),
+        ...(batch.length === 1 && batch[0]!.fromHost ? { fromHost: batch[0]!.fromHost } : {}),
+        ...(batch.length === 1 && batch[0]!.fromSessionId ? {
+          logicalMessageId: batch[0]!.messageId,
+          threadId: batch[0]!.threadId ?? batch[0]!.messageId,
+          ...(batch[0]!.expectsReply !== undefined ? { expectsReply: batch[0]!.expectsReply } : {}),
+          ...(batch[0]!.replyToMessageId ? { replyToMessageId: batch[0]!.replyToMessageId } : {}),
+        } : {}),
         // A merged segment carries several contexts, so only a single message can name one honestly.
         ...(batch.length === 1 && batch[0]!.correlation ? { correlation: batch[0]!.correlation } : {}),
       }, this.controller.signal);
@@ -838,6 +1155,26 @@ export class SessionDelivery {
         if (entry.text) { entry.textSha256 = textDigest(entry.text); entry.text = ''; }
       }
     });
+    // Only AFTER the batch is durably `accepted` may telemetry learn the delivery moment. A callback that
+    // throws must not undo an admission the host already granted, so it is isolated here.
+    this.notifyAccepted(batch, kind, updatedAt);
+  }
+  /** Fan the accepted batch out to the optional observer, isolated from the delivery pump. */
+  private notifyAccepted(batch: readonly (Delivery | TargetDelivery)[], kind: 'owner' | 'target', updatedAt: string): void {
+    const callback = this.onEntriesAccepted;
+    // Owner FIFOs are the only ones that carry an origin session; a subscriber target has no origin.
+    if (!callback || kind !== 'owner') return;
+    try {
+      callback(batch.map(entry => ({
+        originSessionId: (entry as Delivery).originSessionId,
+        messageId: entry.messageId,
+        updatedAt,
+        ...(entry.fromSessionId ? { fromSessionId: entry.fromSessionId } : {}),
+        ...(entry.correlation ? { correlation: entry.correlation } : {}),
+      })));
+    } catch (error) {
+      console.warn(`[session-delivery] accepted-entry observer failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   async reconcile(): Promise<void> {
     if (this.closed || !this.store.healthy) return;

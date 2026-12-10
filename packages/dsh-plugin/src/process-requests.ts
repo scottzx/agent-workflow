@@ -54,10 +54,12 @@ export function acpFromProcessView(kind: 'question' | 'plan' | 'permission', vie
 export interface ProcessRequestClient {
   open(input: ProcessRequestOpenInput): Promise<{ requestId: string; deadlineAt: string; status: string }>;
   wait(input: { jobId: string; requestId: string; signal: AbortSignal }): Promise<ProcessRequestView>;
-  report(input: { jobId: string; requestId: string; clientRequestId: string; outcome: string; answers?: Record<string, string | string[]> }): Promise<void>;
+  report(input: { jobId: string; requestId: string; clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>;
+    /** Marks a decision the user made in the DSH desktop UI, relayed for its page. Never set on cancel/abandon fallbacks. */
+    asPerson?: boolean }): Promise<void>;
 }
 
-export function createWorkbenchProcessClient(options: { url: string; token?: string; pollMs?: number; openTimeoutMs?: number }): ProcessRequestClient {
+export function createWorkbenchProcessClient(options: { url: string; token?: string; pollMs?: number; openTimeoutMs?: number; pageRelaySecret?: string }): ProcessRequestClient {
   const url = new URL(options.url);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('a2a.workbench.url must be an HTTP(S) URL without credentials');
   const origin = url.origin;
@@ -89,8 +91,13 @@ export function createWorkbenchProcessClient(options: { url: string; token?: str
       }
     },
     async report(input) {
+      const pageRelaySecret = input.asPerson === true ? options.pageRelaySecret?.trim() : undefined;
+      // A person decision made in the DSH desktop UI travels for its page, so only that evidence carries
+      // the relay header. A cancel/abandon fallback (no `asPerson`) stays an ordinary bearer report and
+      // can never forge a human answer to a question.
+      const reportHeaders = pageRelaySecret ? { ...headers, 'X-Workbench-Page-Relay': pageRelaySecret } : headers;
       const response = await fetch(endpoint(`/workbench/tasks/${encodeURIComponent(input.jobId)}/process-requests/${encodeURIComponent(input.requestId)}/answers`), {
-        method: 'POST', headers, signal: AbortSignal.timeout(5_000),
+        method: 'POST', headers: reportHeaders, signal: AbortSignal.timeout(5_000),
         body: JSON.stringify({ clientRequestId: input.clientRequestId, outcome: input.outcome, ...(input.answers ? { answers: input.answers } : {}) }),
       });
       if (response.status === 409) return;

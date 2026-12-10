@@ -384,6 +384,47 @@ test('a correlated delivery writes the L0 MessageCorrelation into message.source
   assert.deepEqual(plain.followed[0].source, { kind: NOTICE_SOURCE_KIND, form: 'relay', rpcId: 'plain-relay-1' });
 });
 
+test('cross-session message metadata reaches source and survives host-side queue merging', async t => {
+  const { agent, steered, state, ctx } = noticeContext(t);
+  const base = await startServer(t, ctx);
+  const post = body => fetch(`${base}${SESSION_DELIVER_PATH}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+
+  assert.equal((await post(deliveryEnvelope('msg-host-1', {
+    mode: 'steer', form: 'notice', text: '问题正文', summary: '需要回复',
+    fromSessionId: 'sender-a', fromHost: 'dsh-a', logicalMessageId: 'public-1', threadId: 'public-1', expectsReply: true,
+  }))).status, 200);
+  assert.equal(steered.length, 1);
+  assert.equal(steered[0].source.logicalMessageId, 'public-1');
+  assert.equal(steered[0].source.threadId, 'public-1');
+  assert.equal(steered[0].source.expectsReply, true);
+  assert.deepEqual(steered[0].source.messages, [{
+    logicalMessageId: 'public-1', threadId: 'public-1', fromSessionId: 'sender-a', fromHost: 'dsh-a', expectsReply: true,
+  }]);
+
+  assert.equal((await post(deliveryEnvelope('msg-host-2', {
+    mode: 'queue', form: 'notice', text: '队列消息一', summary: '消息一',
+    fromSessionId: 'sender-a', fromHost: 'dsh-a', logicalMessageId: 'public-2', threadId: 'public-2', expectsReply: false,
+  }))).status, 200);
+  assert.equal((await post(deliveryEnvelope('msg-host-3', {
+    mode: 'queue', form: 'notice', text: '队列消息二', summary: '消息二',
+    fromSessionId: 'sender-b', fromHost: 'dsh-b', logicalMessageId: 'public-3', threadId: 'public-2', replyToMessageId: 'public-2', expectsReply: false,
+  }))).status, 200);
+  assert.equal(agent.inbox.nextTurn.length, 1);
+  assert.equal(state.replaced.length, 1);
+  const merged = agent.inbox.nextTurn[0];
+  assert.deepEqual(merged.source.messages.map(message => message.logicalMessageId), ['public-2', 'public-3']);
+  assert.equal(merged.source.messages[1].replyToMessageId, 'public-2');
+  assert.match(textOf(merged), /队列消息一/);
+  assert.match(textOf(merged), /队列消息二/);
+
+  const invalid = await post(deliveryEnvelope('msg-host-bad', {
+    mode: 'steer', form: 'notice', text: '坏消息', summary: '坏消息', logicalMessageId: 'bad\nid',
+  }));
+  assert.equal(invalid.status, 400);
+});
+
 test('an invalid correlation is rejected with 400 before the delivery reaches the agent', async t => {
   const { agent, followed, steered, ctx } = noticeContext(t);
   const base = await startServer(t, ctx);

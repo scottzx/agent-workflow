@@ -8,7 +8,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
-import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
 import { modelSelectionOf } from './preset-route.js';
@@ -528,6 +528,67 @@ export function resultOf(reason: TurnEndReason, text: string, finalAnswerExpecte
   }
 }
 
+/**
+ * Sum the provider usage DSH itself recorded for one turn (PR-T2).
+ *
+ * DSH stamps `usage` on the committed `assistant/message` of a completed attempt, and only there: the
+ * live `assistant/attempt` frames carry no usage, and a retried step commits another billed attempt.
+ * So this folds every `assistant/message` of the turn, which is exactly the set of model calls the
+ * provider billed for it — no heuristic, no estimate, no second tokenizer.
+ *
+ * `tokens` is the prompt side (uncached input + cache read + cache write) and `cachedTokens` its cache
+ * read subset; `outputTokens` is the response side. A bucket is only summed when every contributing
+ * attempt reported it, so a partial sample never masquerades as a complete one. An unusable sample
+ * contributes nothing at all rather than a zero.
+ *
+ * Concurrency is deliberately NOT sampled here. A DSH turn runs its steps one after another — a step
+ * starts only after the previous one closed — so "peak open steps" can only ever be 1 and would be a
+ * constant dressed up as a measurement. `A2AHostUsage.maxConcurrency` / `AttemptMetrics.maxConcurrency`
+ * stay as optional reserved fields for a host that genuinely runs overlapping calls; the trace-level
+ * concurrency the workbench shows comes from PR-T1's attempt-interval projection, which is unaffected.
+ *
+ * @param events The session's committed events, read at the turn's own end.
+ * @param turn The turn this A2A request owns.
+ * @returns The authoritative usage, or `undefined` when the host recorded none.
+ */
+export function hostUsageOf(events: readonly unknown[], turn: number | undefined): A2AHostUsage | undefined {
+  if (turn === undefined) return undefined;
+  interface Sample { tokens: number; cachedTokens?: number; outputTokens: number }
+  const samples: Sample[] = [];
+  const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  for (const raw of events) {
+    const event = raw as { type?: unknown; data?: Record<string, unknown> } | undefined;
+    const data = event?.data;
+    if (!data || data.turn !== turn) continue;
+    if (event?.type !== 'assistant/message') continue;
+    const usage = data.usage as Record<string, unknown> | undefined;
+    if (!usage || typeof usage !== 'object') continue;
+    const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = usage as {
+      inputTokens?: unknown; outputTokens?: unknown; cacheReadTokens?: unknown; cacheWriteTokens?: unknown;
+    };
+    // DSH's own rule: an attempt whose input or output count is unusable cannot be summed exactly.
+    if (!isCount(inputTokens) || !isCount(outputTokens)) continue;
+    if (cacheReadTokens !== undefined && !isCount(cacheReadTokens)) continue;
+    if (cacheWriteTokens !== undefined && !isCount(cacheWriteTokens)) continue;
+    const cacheRead = cacheReadTokens as number | undefined, cacheWrite = cacheWriteTokens as number | undefined;
+    const prompt = inputTokens + (cacheRead ?? 0) + (cacheWrite ?? 0);
+    if (!Number.isSafeInteger(prompt)) continue;
+    samples.push({ tokens: prompt, outputTokens, ...(cacheRead === undefined ? {} : { cachedTokens: cacheRead }) });
+  }
+  if (samples.length === 0) return undefined;
+  let tokens = 0, outputTokens = 0, cachedTokens = 0, allCached = true;
+  for (const sample of samples) {
+    tokens += sample.tokens; outputTokens += sample.outputTokens;
+    if (sample.cachedTokens === undefined) allCached = false; else cachedTokens += sample.cachedTokens;
+    if (!Number.isSafeInteger(tokens) || !Number.isSafeInteger(outputTokens)) return undefined;
+  }
+  return {
+    tokens, outputTokens,
+    ...(allCached && Number.isSafeInteger(cachedTokens) ? { cachedTokens } : {}),
+    sampledAt: new Date().toISOString(),
+  };
+}
+
 /** Read durable ACP metadata, leaving ordinary DSH messages compatible. */
 function answerOf(content: readonly ContentBlock[], turn: number): { text: string; authoritative: boolean; phased: boolean } {
   const blocks = content.filter(part => part.type === 'text') as (ContentBlock & {
@@ -966,12 +1027,25 @@ export class DshA2ABackend implements A2ABackend {
     // Declared task directories are pre-approved for non-escalating read-only 3A
     // requests; an admission allowlist should not require a human for plain reads.
     // The previous turn's pre-approvals are carried forward too.
+    // P1: `input.preflight.readOnlyPaths` are owner-declared READ-ONLY host paths. Each is canonicalised
+    // and kept AS DECLARED — a regular file is NOT widened to its containing directory, because
+    // `grantRoot`/`assertSafeExtraRoot` already accepts a single file path and widening would expose its
+    // siblings (e.g. `.env`). A read-only root may join the pre-approved allowlist ONLY after it clears
+    // the host-path blacklist and every protected root; this list can never grant a write.
+    const readOnlyPathRoots = new Set<string>();
+    for (const declared of input.preflight?.readOnlyPaths ?? []) {
+      if (typeof declared !== 'string' || declared.length === 0) continue;
+      readOnlyPathRoots.add(canonicalMaybe(declared));
+    }
+    const grantableReadOnlyRoots = [...readOnlyPathRoots]
+      .filter((path) => isGrantableExtraRoot(path) && !protectedRoots.some((root) => underOrEqual(path, root)));
     const allowedExtraRoots = [...new Set([
       ...(existing.allowedExtraRoots ?? []).map((path) => canonicalMaybe(path)),
       ...[preflight.jobDirectory, preflight.artifactSpace, preflight.rolePublication]
         .filter((path): path is string => typeof path === 'string'),
       ...(input.preflight?.allowedDirectories ?? []).map((path) => canonicalMaybe(path)),
       ...(this.pathFenceOptions.allowedExtraRoots ?? []).map((path) => canonicalMaybe(path)),
+      ...grantableReadOnlyRoots,
     ])];
     try {
       setBoundary.call(host, agent.session, {
@@ -1000,6 +1074,10 @@ export class DshA2ABackend implements A2ABackend {
       ...[preflight.jobDirectory, preflight.artifactSpace, preflight.rolePublication]
         .filter((path): path is string => typeof path === 'string')
         .map((path) => ({ path, access: 'rw' as const, source: 'delegation' as const, reason: 'A2A task directory' })),
+      // P1: owner-declared `readOnlyPaths` are ALWAYS `ro` and always a delegation grant; only the
+      // already-filtered grantable set is used, so a blacklisted/protected path never even becomes a
+      // grant candidate and can never be widened to `rw`.
+      ...grantableReadOnlyRoots.map((path) => ({ path, access: 'ro' as const, source: 'delegation' as const, reason: 'A2A read-only path' })),
     ])
       // A `read-only` session must NEVER hold a writable grant: every candidate,
       // including the worktree `.git` and the declared task directories, is
@@ -1121,6 +1199,9 @@ export class DshA2ABackend implements A2ABackend {
    */
   async run(target: A2ATarget, prompt: string, options: { requestId: string; signal: AbortSignal; beforeStart?: (signal?: AbortSignal) => Promise<void>; onCapacity?: (pending: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number } | undefined) => void; execution?: A2AExecutionRef }): Promise<A2ARunResult> {
     options.signal.throwIfAborted();
+    // S2: a request identity may be retried after a canceled or failed turn that had already recorded
+    // a sample. Drop any leftover first, so this turn can never be credited with another turn's usage.
+    clearHostUsage(options.requestId);
     const queuedAbort = Promise.withResolvers<A2ARunResult>();
     const abort = (): void => { queuedAbort.reject(options.signal.reason); };
     options.signal.addEventListener('abort', abort, { once: true });
@@ -1169,7 +1250,24 @@ export class DshA2ABackend implements A2ABackend {
       let diagnostic;
       try { diagnostic = this.diagnostics?.find(agent.id, options.requestId, turn, start?.seq); }
       catch { /* A stopping storage provider cannot supply durable diagnostics. */ }
-      settle(resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure));
+      // PR-T2/PR-T4: the host's own usage for this turn reaches the result-metadata builder by TWO
+      // independent paths.
+      //
+      //   a) DIRECT — attached to the returned `A2ARunResult.usage`. This is the primary channel: it
+      //      cannot be split by module identity, so it still works when a hot-reloaded DSH process
+      //      holds two instances of the plugin while `executor.js` reads a third.
+      //   b) SIDE CHANNEL — `recordHostUsage`, kept for older executors that only know the slot. The
+      //      slot now lives on `globalThis[Symbol.for(...)]`, so even that path is shared process-wide.
+      //
+      // Sampling stays fail-open: a host without the events, a throwing snapshot or an unusable sample
+      // records nothing and the task still settles with `usage` absent — never a fabricated zero.
+      let usage: A2AHostUsage | undefined;
+      try { usage = hostUsageOf(agent.session.snapshotEvents(), turn); }
+      catch { usage = undefined; }
+      try { recordHostUsage(options.requestId, usage); }
+      catch { /* telemetry must never block the business result */ }
+      settle({ ...resultOf(reason, text, finalAnswerExpected, options.requestId, diagnostic, turnFailure),
+        ...(usage ? { usage } : {}) });
     };
     const cancel = (): void => {
       if (settled) return;

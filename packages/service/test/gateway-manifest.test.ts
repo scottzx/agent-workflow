@@ -360,6 +360,8 @@ test('the manifest satisfies the installed L0 0.10.0 service.schema.json and sta
 
   // Every core method declares a real top-level returns object; no schema uses a reference.
   assert.deepEqual(CORE_RETURNS_METHODS.filter(name => !manifest.methods![name]?.returns), []);
+  assert.deepEqual(Object.keys(manifest.methods!).filter(name => name.startsWith('session_message_') && !manifest.methods![name]?.returns), [],
+    'every public session_message_* method must declare returns');
   assert.deepEqual(CORE_RETURNS_METHODS.filter(name => (manifest.methods![name]?.returns as { type?: unknown }).type !== 'object'), []);
   assert.deepEqual(schemaReferences(manifest.methods), [], 'parameters and returns must not use $ref/$defs');
   assert.deepEqual(CORE_RETURNS_METHODS.filter(name => !Object.hasOwn(TICKET_RETURNS, name)),
@@ -407,10 +409,18 @@ test('every core cross-repository RPC returns a value its declared returns schem
   assert.equal(bindingStatus.bound, true);
   assert.equal(typeof bindingStatus.deliveries.total, 'number');
 
-  const crossSession = await invoke('session_message_send', { fromSessionId: 'other-coach', toSessionId: 'owner-session', text: 'handing over' });
+  const crossSession = await invoke('session_message_send', { fromSessionId: 'other-coach', fromHost: 'dsh', toSessionId: 'owner-session', text: 'handing over', expectsReply: true });
   expectReturns('session_message_send', crossSession);
   assert.equal(crossSession.queuedOn, 'owner');
   assert.equal(crossSession.mode, 'queue');
+  const crossSessionReply = await invoke('session_message_reply', {
+    fromSessionId: 'owner-session', fromHost: 'dsh', replyToMessageId: crossSession.messageId, text: 'acknowledged',
+  });
+  expectReturns('session_message_reply', crossSessionReply);
+  assert.equal(crossSessionReply.threadId, crossSession.threadId);
+  const messageInbox = await invoke('session_message_inbox', { sessionId: 'other-coach', host: 'dsh', direction: 'received' });
+  expectReturns('session_message_inbox', messageInbox);
+  assert.equal(messageInbox.items[0].replyState, 'replied');
 
   // Force one rejected session delivery so `session_delivery_resolve` is also runtime-reconciled.
   await invoke('session_send', { originSessionId: origin, messageId: 'msg-reject', text: 'FORCE_REJECT delivery' });

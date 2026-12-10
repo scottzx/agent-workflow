@@ -106,6 +106,47 @@
 
 preset 必须在执行宿主真实可用，且与目标宿主类型匹配：`oneagents-acp-*`（外部 ACP Agent）仅适用于挂载 `@1agents/acp-service` DSH 插件的宿主（`DshA2ABackend`）；独立 `@1agents/dsh-a2a`（`HeadlessDshBackend`）宿主仅支持 `standard`（或省略 `agentPreset`）与宿主 profile 预配置模型，传 `oneagents-acp-*` 会报 `PRESET_UNSUPPORTED`，传请求级 `provider`/`model` 会报 `MODEL_SELECTION_UNSUPPORTED`（独立纯 DSH 宿主不走 ACP 是为了避免维护两套消息通知体系、简化系统保障长期稳健性；早期同时支持 DSH 与 ACP 为过渡策略，现明确收紧先确保 `standard` 跑通，后续再视情况评估是否放开 ACP）。要用普通 DSH 时显式选 `standard`。临时任务无需新建角色或复制技能。若需复用宿主已配置的网络角色，可显式传 `input.roleId`，仍不能自定义 profile、网络地址或缓存根。兼容旧客户端可使用 `remote_agent_spawn`，见 [A2A](a2a.md#远端任务工具)。
 
+## 原子任务包与离线校验（Stage 1）
+
+一个原子任务包放在 `<projectRoot>/.1agents/tasks/<atomicTaskId>/`，至少含 `task.json` 与 `SKILL.md`，可选 rubric 文件。`execution_submit` 传 `input.atomicTaskId` 即可，网关在派单前用与离线 CLI **完全相同**的加载器校验，并把规格 **冻结** 进账本；之后只读冻结副本，任务包中途被改也不影响本任务的门禁与下一步。
+
+`task.json` 是 `.strict()` 契约，未知字段直接拒绝。字段约束：
+
+| 字段 | 约束 |
+| --- | --- |
+| `schemaVersion` / `kind` | 固定 `1` / `atomic_task` |
+| `id` / `version` | `id` 必填且与目录名一致（`^[a-z0-9][a-z0-9._-]{0,127}$`）；`version` 必填 |
+| `skillPath` | 相对路径，默认 `SKILL.md`，必须真实存在且不得逃出任务包 |
+| `inputs` / `outputs` | 可选端口数组，每项 `{name, path?, required?, description?}`，`path` 为相对路径 |
+| `gates.script` | 可选 `{runner, required?}`；声明后网关在轮次 `completed` 时**实测** `runner`，以实测结果签发权威回执 |
+| `gates.rubric` | 可选 `{path, enforcement?("observe"\|"block"), threshold?}`，`threshold` 在 0–1 |
+| `suggestedNextSteps` | 最多 3 条 `{taskId, when, afterGate?, inputsHint?}`；与旧别名 `nextSteps` 二选一，不能同时出现 |
+
+**离线命令（与网关同一校验）：**
+
+```bash
+# 权威 Schema 与最小合法样例（--json 输出纯 JSON：{ taskSchema, receiptSchema, examples }）
+acp-service task schema
+acp-service task schema --json
+
+# 两种等价写法，退出码 0 = 合法（打印 id/version/digest/taskDir/门禁摘要）；1 = 非法（清晰字段错误，无堆栈）
+acp-service task validate <projectRoot> <atomicTaskId>
+acp-service task validate <projectRoot>/.1agents/tasks/<atomicTaskId>
+```
+
+**`atomicTaskReceipt` 权威回执**（worker 写回，`.strict()`）：
+
+```json
+{ "schemaVersion": 1, "atomicTaskId": "deck-polish", "ok": true,
+  "checks": [{ "id": "layout", "ok": true, "detail": "grid verified" }] }
+```
+
+回执三通道按此顺序读取：`metadata.1agents.result.atomicTaskReceipt` → `<jobDirectory>/atomic-task-receipt.json`（realpath 校验且 ≤64 KiB）→ 最终答复末尾最后一个合法 ` ```json ` 块。声明了 `gates.script.runner` 的任务，网关会把**实测**回执写入 `<jobDirectory>/atomic-task-receipt.json`，worker 在正文里伪造 `ok:true` **不能**覆盖网关实测的 `ok:false`。`suggestedNextSteps` 永远由网关按冻结规格、且仅在 `completed && 回执 ok` 时下发；回执里自带的 `nextSteps`/`suggestedNextSteps` 会被丢弃。
+
+**受控只读路径 `input.readOnlyPaths`**：需要让任务读取工作区之外的主机路径时，传 `input.readOnlyPaths: ["/abs/dir", "/abs/file.md"]`（1–32 条、绝对路径、真实存在）。网关在 `ledger.prepare` 之前 fail-closed 校验（realpath + 敏感路径黑名单：`/`、`/etc`、`/System`、`/Library`、`/usr`、`/bin`、`/sbin`、docker/containerd socket、`$HOME` 根与其祖先、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.config/1agents`、`~/.1agents` 的 config/state/acp-profiles/certs 等），通过后作为宿主的 **只读** 授权（`ro`，绝不下发 `rw`）并随账本继承到 `execution_continue`。任一非法条目会让整单在 `ledger.prepare` 之前失败，零孤儿派单。**宿主只读放行生效于 DSH 插件宿主（`DshA2ABackend`，经 `applyPathFence` 授予 `ro`）；独立 `@1agents/dsh-a2a`（`HeadlessDshBackend`）只做 preflight 校验，不落 OS 层只读围栏。** 常规文件只按声明路径授予自身 `ro`，不会扩权到其父目录。
+
+`outputs[].path`（如 `articles/{{slug}}.md`）会被自动推导为 `resultContract.allowedOutputRoots`（工作区内相对目录），避免正式产物只落在工作区被误判为 `artifact-outside-job-directory`。`{{<name>}}` 形式的前缀从 `input.<name>` 解析；解析不到或解析出不安全值时不授予宽泛根。
+
 ## 账本、通知与处理
 
 提交参数共同使用 `originSessionId/targetId/input`，建议稳定 `clientRequestId`；返回后保存 `sourceId/jobId/attemptId` 及可用的 `remote/taskId/contextId/sessionId`，立即结束本轮。受理未知不自动换编号重派。父子任务用 `parentJobRef:{sourceId,jobId}` 和可选 `parentAttemptId/purpose/resultRevision/replacesJobRef` 关联，不另造“外层任务”术语。交给另一个角色用下面的交接，不用 `execution_continue` 换目标。

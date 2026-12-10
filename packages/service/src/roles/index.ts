@@ -2,6 +2,9 @@ export { loadRoleSkills, syncRoleSkills, linkClaudeSkills, roleSkillProfileSchem
   type RoleSkillProfile, type RoleSkillsLoad } from './skills.js';
 export { projectRoleToWorktree, validateSkillFrontmatter, AGENTS_LOCAL_GENERATED_HEADER, agentsLocalGeneratedHeader,
   type WorktreeProjection, type WorktreeProjectionSkill } from './worktree-projection.js';
+export { skillManifestSchema, resolveSkillPackGraph, materializeSkillPack, formatSkillPointerHeader, computeAcceptanceLock,
+  type SkillManifest, type SkillPackKind, type MountedSkill, type SkillPackGraphSkill, type SkillPackGraph,
+  type AcceptanceLock, type SkillPackMaterializeResult } from './skill-pack.js';
 export { assertAllowedRoleProjectPath, assertSafeRoleId, readRoleRules, resolveProjectRootFromCwd, readRoleRulesOptionsSchema,
   roleRoutingSchema, roleRulesPhaseSchema, type RoleRouting, type RoleRules, type RoleRulesPhase } from './role-rules.js';
 export { ASSET_KINDS, ASSET_LIFECYCLES, assetKindSchema, assetLifecycleSchema, assetDependencySchema, assetRecordSchema,

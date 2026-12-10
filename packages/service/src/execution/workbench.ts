@@ -12,6 +12,11 @@ import { describeTaskDevelopment, projectWorkbenchAgents, type AgentDraft, type 
 import type { Handoff, HandoffConvention, LegalNext } from './handoff.js';
 import { factSatisfied, type FactOperator } from './externals.js';
 import type { BlockedReason, CompanionSessionRole, GateStage, JobCompanionSessions, StepRecord, StepStatus } from './step-orchestration.js';
+import type { AtomicTaskGate, AtomicTaskOutcome, AtomicTaskReceipt, PublishedNextStep } from './atomic-task.js';
+import {
+  clipCodePoints, projectTodoLifecycle, redactTodoText, todoJobFactsOf, todoJobIsFinished, todoLiveLifecycle, todoSnapshotReadiness,
+  type AsyncTodoBoard, type TodoItem, type TodoJobFacts, type TodoJobLookup, type TodoLifecycle,
+} from './async-todo.js';
 
 export interface WorkbenchServiceInfo {
   kind: 'a2a' | 'gateway_workflow' | 'activepieces' | 'unknown';
@@ -76,9 +81,19 @@ export interface AcpTaskDetail extends AcpTaskSummary {
   workflowRun?: { nodes: unknown[] };
   /** Full multi-step orchestration state (steps, gate receipts, frozen artifacts, 3 companion sessions). Absent on single-step legacy jobs. */
   stepOrchestration?: { currentStepId?: string; steps: StepRecord[]; sessions?: JobCompanionSessions };
+  /** Stage 1 atomic task receipt (only present on jobs dispatched with `input.atomicTaskId`). */
+  atomicTaskReceipt?: AtomicTaskReceipt;
+  /** Authoritative Stage 1 gate verdict (only present on jobs dispatched with `input.atomicTaskId`). */
+  atomicTaskGate?: AtomicTaskGate;
+  /** Progressive-disclosure next steps, populated only when the atomic task completed with gate passed. */
+  suggestedNextSteps?: PublishedNextStep[];
 }
 export interface WorkbenchSource { ledger: LedgerState; runs: readonly PptDeliveryRun[]; reviews: readonly HumanReviewRequest[];
-  reportRuns?: readonly ReportReviewRun[]; processRequests?: readonly ProcessRequest[]; actorId: string; allowedOrigins?: readonly string[]; now?: number }
+  reportRuns?: readonly ReportReviewRun[]; processRequests?: readonly ProcessRequest[]; actorId: string; allowedOrigins?: readonly string[]; now?: number;
+  /** On-demand Stage 1 atomic task outcome lookup, invoked only when projecting a single task detail (`GET /workbench/tasks/:jobId`). */
+  atomicTaskOutcome?: (attemptId: string, executionStatus: string) => AtomicTaskOutcome | undefined;
+  /** Optional hot+cold Todo job facts lookup (defaults to hot `ledger.jobs` when omitted by unit tests). */
+  todoJobLookup?: (originSessionId: string) => TodoJobLookup; }
 export type { AgentDraft, AgentRelease, WorkbenchAgentRow };
 export interface WorkbenchSnapshot { sourceId: string; tasks: AcpTaskSummary[]; details: Record<string, AcpTaskDetail> }
 export interface WorkbenchListQuery { filter?: 'all' | 'pending' | 'working' | 'failed'; limit?: number; offset?: number }
@@ -540,9 +555,13 @@ function buildTaskDetail(job: LedgerJob, ctx: DetailContext): AcpTaskDetail {
   const description = typeof asked?.prompt === 'string' && asked.prompt.trim() ? asked.prompt.slice(0, 20_000) : undefined;
   const ticket = ledger.tickets?.[job.jobId];
   const workflowRun = workflowRunOf(ticket);
+  const currentAttempt = ledger.attempts[job.currentAttemptId];
+  const atomicOutcome = source.atomicTaskOutcome?.(job.currentAttemptId, currentAttempt?.executionStatus ?? job.executionStatus);
   return { ...summaries.get(job.jobId)!, ...(description ? { description } : {}), attempts, children, ancestors, ...(next.length ? { legalNext: next } : {}),
-    progress: progress(job, run, index.reviewsByJob.get(job.jobId) ?? [], ledger.attempts[job.currentAttemptId], now),
+    progress: progress(job, run, index.reviewsByJob.get(job.jobId) ?? [], currentAttempt, now),
     ...(ticket ? { ticket: structuredClone(ticket) } : {}), ...(workflowRun ? { workflowRun } : {}),
+    ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: structuredClone(atomicOutcome.atomicTaskReceipt) } : {}),
+    ...(atomicOutcome ? { atomicTaskGate: structuredClone(atomicOutcome.gate), suggestedNextSteps: structuredClone(atomicOutcome.suggestedNextSteps) } : {}),
     processRequests: (source.processRequests ?? []).filter(request => request.jobId === job.jobId || children.some(child => child.jobId === request.jobId)).map(request => {
       const projected = projectProcessRequest(request, now);
       const owner = ledger.jobs[request.jobId];
@@ -671,4 +690,266 @@ export function getWorkbenchTask(snapshot: WorkbenchSnapshot, jobId: string): Ac
   const detail = Object.hasOwn(snapshot.details, jobId) ? snapshot.details[jobId] : undefined;
   if (!detail) throw new Error('Task not found in authorized scope');
   return structuredClone(detail);
+}
+
+// -------------------------------------------------------------------------------------------------
+// PR-D: the read-only Todo view of the workbench (`GET /workbench/todos[/:todoId]`, §6.5, §7.5).
+//
+// The board is a PLAN, so this projection is deliberately poorer than the private RPC: it names the
+// todo, its lifecycle/readiness (both pure projections of facts) and the native Job/Step state behind
+// it — and nothing that could carry a secret. `goal` is replaced by a redacted, clipped preview;
+// acceptance criteria, artifacts, prompts, tool arguments and host credentials never appear at all.
+// Origin scoping uses the SAME polarity as every other workbench read: a CONFIGURED allow-list (even an
+// empty one) restricts, so `allowedOrigins: []` answers an empty list and a detail 404 — never "all".
+// -------------------------------------------------------------------------------------------------
+
+/** One page of the read-only Todo list; counts describe the whole scoped set, not the page. */
+export const WORKBENCH_TODO_LIMIT_MAX = 200;
+export const WORKBENCH_TODO_LIMIT_DEFAULT = 50;
+/** A preview is a hint for a row, never the stored text: the full goal stays behind the private RPC. */
+export const WORKBENCH_TODO_GOAL_PREVIEW_CHARS = 240;
+export const WORKBENCH_TODO_TITLE_CHARS = 200;
+
+export interface WorkbenchTodoQuery {
+  originSessionId?: string;
+  lifecycle?: TodoLifecycle;
+  caseId?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface WorkbenchTodoStepRow {
+  stepId: string;
+  title?: string;
+  status: string;
+  asyncTodoId?: string;
+}
+
+/** One bound Job of a todo, as NATIVE execution facts (never re-derived from the Todo lifecycle). */
+export interface WorkbenchTodoJobRow {
+  jobId: string;
+  active: boolean;
+  stepId?: string;
+  boundAt: string;
+  lastAttemptId?: string;
+  executionStatus?: string;
+  currentStepId?: string;
+  currentStepTitle?: string;
+  stepIndex?: number;
+  stepTotal?: number;
+  steps: WorkbenchTodoStepRow[];
+  taskHref: string;
+}
+
+/**
+ * The REST view's readiness vocabulary: the wake frame's five values PLUS the two states a wake frame
+ * deliberately collapses (`in_progress` = a bound Job is running, `waiting_input` = the Job waits on the
+ * host's own input/auth). The workbench is free to say more than the 12KiB Snapshot; what matters is that
+ * NEITHER vocabulary ever calls a running or human-blocked todo `dispatchable`.
+ */
+export type WorkbenchTodoReadiness = 'waiting_dependency' | 'dispatchable' | 'awaiting_acceptance' | 'human' | 'done'
+  | 'in_progress' | 'waiting_input';
+
+export interface WorkbenchTodoRow {
+  todoId: string;
+  originSessionId: string;
+  title: string;
+  goalPreview: string;
+  caseId?: string;
+  lifecycle: TodoLifecycle;
+  readiness: WorkbenchTodoReadiness;
+  advancePolicy: string;
+  submitMode: string;
+  dependsOn: string[];
+  waveId?: string;
+  waveKey?: string;
+  order: number;
+  todoRevision: number;
+  contractRevision: number;
+  createdAt: string;
+  updatedAt: string;
+  terminalReason?: string;
+  wake: { scope: string; notifyOnTerminal: boolean; nudgeWhenIdle: boolean };
+  latestReviewStatus?: string;
+  jobs: WorkbenchTodoJobRow[];
+}
+
+export interface WorkbenchTodoList {
+  originSessionId?: string;
+  boardRevision: number;
+  total: number;
+  offset: number;
+  limit: number;
+  counts: Record<TodoLifecycle, number>;
+  items: WorkbenchTodoRow[];
+}
+
+export interface WorkbenchTodoDetail extends WorkbenchTodoRow {
+  boardRevision: number;
+}
+
+/** The `jobId` → facts lookup the pure Todo projections need, consulting cold archive when wired. */
+function workbenchTodoJobLookup(source: WorkbenchSource, originSessionId: string): TodoJobLookup {
+  if (source.todoJobLookup) return source.todoJobLookup(originSessionId);
+  return (jobId: string) => {
+    const job = Object.hasOwn(source.ledger.jobs, jobId) ? source.ledger.jobs[jobId] : undefined;
+    return !job || job.originSessionId !== originSessionId ? undefined : todoJobFactsOf(job);
+  };
+}
+
+/** Redact, then clip: a budget applied first could cut a secret in half and leave its tail visible. */
+function todoPreview(value: string, max: number): string {
+  return clipCodePoints(redactTodoText(value), max);
+}
+
+function todoJobRow(ledger: LedgerState, originSessionId: string, link: TodoItem['jobs'][number]): WorkbenchTodoJobRow {
+  const job = Object.hasOwn(ledger.jobs, link.jobId) ? ledger.jobs[link.jobId] : undefined;
+  // A cold/archived job is still reported, but only through the link's own recorded facts.
+  const owned = job && job.originSessionId === originSessionId ? job : undefined;
+  // A compiled step title is derived from the todo goal, so it is redacted and clipped exactly like the
+  // preview: the read-only board must never be the weaker path for a secret that reached a step title.
+  const steps = (owned?.steps ?? []).map(step => ({
+    stepId: step.stepId,
+    ...(step.title ? { title: todoPreview(step.title, WORKBENCH_TODO_TITLE_CHARS) } : {}),
+    status: step.status,
+    ...(step.asyncTodoId ? { asyncTodoId: step.asyncTodoId } : {}),
+  }));
+  const currentStepId = owned?.currentStepId;
+  const currentIndex = currentStepId ? steps.findIndex(step => step.stepId === currentStepId) : -1;
+  // The Job's own status wins; a link whose job moved cold still reports what it last recorded.
+  const executionStatus = owned?.executionStatus ?? link.lastExecutionStatus;
+  return {
+    jobId: link.jobId,
+    active: link.active,
+    ...(link.stepId ? { stepId: link.stepId } : {}),
+    boundAt: link.boundAt,
+    ...(link.lastAttemptId ? { lastAttemptId: link.lastAttemptId } : {}),
+    ...(executionStatus !== undefined ? { executionStatus } : {}),
+    ...(currentStepId ? { currentStepId } : {}),
+    ...(currentIndex >= 0 && steps.length ? {
+      currentStepTitle: steps[currentIndex]!.title ?? steps[currentIndex]!.stepId,
+      stepIndex: currentIndex + 1, stepTotal: steps.length,
+    } : {}),
+    steps,
+    taskHref: `#acp/tasks/${encodeURIComponent(link.jobId)}`,
+  };
+}
+
+/**
+ * The readiness of one todo for the READ view (Round 2 CR M1).
+ *
+ * It re-projects the lifecycle from CURRENT Job facts — the board's stored value is a cache that a
+ * Job-side write may lag one round behind — and then adds the two states the compact wake vocabulary
+ * has no word for. The one thing it may never return for a running or human-blocked todo is
+ * `dispatchable`.
+ */
+export function workbenchTodoReadiness(todo: TodoItem, board: AsyncTodoBoard, lookup: TodoJobLookup,
+  lifecycle: TodoLifecycle = todoLiveLifecycle(todo, board, lookup)): WorkbenchTodoReadiness {
+  const facts: TodoJobFacts[] = todo.jobs
+    .filter(link => link.active)
+    .map(link => lookup(link.jobId))
+    .filter((item): item is TodoJobFacts => item !== undefined);
+  if (facts.some(item => item.executionStatus === 'input_required' || item.executionStatus === 'auth_required')) return 'waiting_input';
+  const readiness = todoSnapshotReadiness(todo, board, lookup);
+  if (readiness === 'waiting_dependency' && lifecycle === 'active' && facts.some(item => !todoJobIsFinished(item))) return 'in_progress';
+  return readiness;
+}
+
+/** The read-only row of ONE todo. Every text field is redacted and clipped; nothing else is exposed. */
+function projectWorkbenchTodoRow(source: WorkbenchSource, board: AsyncTodoBoard, todo: TodoItem,
+  lookup: TodoJobLookup = workbenchTodoJobLookup(source, board.originSessionId),
+  lifecycle: TodoLifecycle = todoLiveLifecycle(todo, board, lookup)): WorkbenchTodoRow {
+  return {
+    todoId: todo.todoId,
+    originSessionId: todo.originSessionId,
+    title: todoPreview(todo.title, WORKBENCH_TODO_TITLE_CHARS),
+    goalPreview: todoPreview(todo.goal, WORKBENCH_TODO_GOAL_PREVIEW_CHARS),
+    ...(todo.caseId !== undefined ? { caseId: todo.caseId } : {}),
+    lifecycle,
+    readiness: workbenchTodoReadiness(todo, board, lookup, lifecycle),
+    advancePolicy: todo.advancePolicy,
+    submitMode: todo.submitMode,
+    dependsOn: [...todo.dependsOn],
+    ...(todo.waveId !== undefined ? { waveId: todo.waveId } : {}),
+    ...(todo.waveKey !== undefined ? { waveKey: todo.waveKey } : {}),
+    order: todo.order,
+    todoRevision: todo.todoRevision,
+    contractRevision: todo.contractRevision,
+    createdAt: todo.createdAt,
+    updatedAt: todo.updatedAt,
+    ...(todo.terminalReason !== undefined ? { terminalReason: todo.terminalReason } : {}),
+    wake: { scope: todo.wakePolicy.scope, notifyOnTerminal: todo.wakePolicy.notifyOnTerminal, nudgeWhenIdle: todo.wakePolicy.nudgeWhenIdle },
+    ...(todo.reviews.length ? { latestReviewStatus: todo.reviews[todo.reviews.length - 1]!.reviewStatus } : {}),
+    jobs: todo.jobs.map(link => todoJobRow(source.ledger, board.originSessionId, link)),
+  };
+}
+
+/** The origins the caller's allow-list actually exposes, in a deterministic order. */
+function visibleTodoOrigins(source: WorkbenchSource, originSessionId?: string): string[] {
+  const allowed = source.allowedOrigins ? new Set(source.allowedOrigins) : undefined;
+  const boards = source.ledger.asyncTodos ?? {};
+  const candidates = originSessionId !== undefined ? [originSessionId] : Object.keys(boards).sort();
+  return candidates.filter(origin => (allowed === undefined || allowed.has(origin)) && Object.hasOwn(boards, origin));
+}
+
+/**
+ * `GET /workbench/todos`: one page of the scoped, filtered Todo rows.
+ *
+ * An unauthorized or unknown `originSessionId` answers an EMPTY page with a zero revision — never a
+ * fallback to every board. `counts` describes the scoped set BEFORE the lifecycle filter (so a UI can
+ * offer "3 blocked, 5 dispatchable" while showing one lifecycle), and always respects `caseId`.
+ */
+export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodoQuery = {}): WorkbenchTodoList {
+  const offset = Number.isSafeInteger(query.offset) && (query.offset ?? 0) > 0 ? query.offset! : 0;
+  const limit = Number.isSafeInteger(query.limit) && (query.limit ?? 0) > 0
+    ? Math.min(query.limit!, WORKBENCH_TODO_LIMIT_MAX) : WORKBENCH_TODO_LIMIT_DEFAULT;
+  const counts: Record<TodoLifecycle, number> = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
+  const boards = source.ledger.asyncTodos ?? {};
+  const origins = visibleTodoOrigins(source, query.originSessionId);
+  const scoped: { board: AsyncTodoBoard; todo: TodoItem; lookup: TodoJobLookup; lifecycle: TodoLifecycle }[] = [];
+  for (const origin of origins) {
+    const board = boards[origin];
+    if (!board) continue;
+    const lookup = workbenchTodoJobLookup(source, origin);
+    for (const todo of Object.values(board.items)) {
+      if (query.caseId !== undefined && todo.caseId !== query.caseId) continue;
+      const lifecycle = todoLiveLifecycle(todo, board, lookup);
+      counts[lifecycle] += 1;
+      if (query.lifecycle !== undefined && lifecycle !== query.lifecycle) continue;
+      scoped.push({ board, todo, lookup, lifecycle });
+    }
+  }
+  scoped.sort((a, b) => (a.todo.originSessionId === b.todo.originSessionId
+    ? (a.todo.order === b.todo.order
+      ? (a.todo.todoId < b.todo.todoId ? -1 : a.todo.todoId > b.todo.todoId ? 1 : 0)
+      : a.todo.order - b.todo.order)
+    : (a.todo.originSessionId < b.todo.originSessionId ? -1 : 1)));
+  const boardRevision = origins.reduce((max, origin) => Math.max(max, boards[origin]?.boardRevision ?? 0), 0);
+  return {
+    ...(query.originSessionId !== undefined ? { originSessionId: query.originSessionId } : {}),
+    boardRevision,
+    total: scoped.length,
+    offset,
+    limit,
+    counts,
+    items: scoped.slice(offset, offset + limit).map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle)),
+  };
+}
+
+/**
+ * `GET /workbench/todos/:todoId`: one row, or `undefined` for EVERY negative answer.
+ *
+ * A hidden origin, a todo that lives in another origin and a todo that does not exist are deliberately
+ * indistinguishable (404), so the route cannot be used to probe what exists elsewhere (§6.5).
+ */
+export function getWorkbenchTodo(source: WorkbenchSource, todoId: string, originSessionId?: string): WorkbenchTodoDetail | undefined {
+  const boards = source.ledger.asyncTodos ?? {};
+  for (const origin of visibleTodoOrigins(source, originSessionId)) {
+    const board = boards[origin];
+    if (!board || !Object.hasOwn(board.items, todoId)) continue;
+    const todo = board.items[todoId];
+    if (!todo) continue;
+    return { ...projectWorkbenchTodoRow(source, board, todo), boardRevision: board.boardRevision };
+  }
+  return undefined;
 }

@@ -66,6 +66,36 @@ export function verifyDependencies(dependencyRoot, manifest) {
     return { name, installedName: installed.name, version: installed.version, range };
   });
 }
+/**
+ * Verify every runtime dependency declared by `manifest` against an ordered list of `node_modules`
+ * roots (nested package `node_modules` first, then hoisted profile `node_modules`), matching Node's
+ * module resolution order. Fails closed if any declared dependency is missing or resolves to a
+ * semver-incompatible version (e.g., hoisted 0.5.0 when ^0.10.0 is required).
+ */
+export function verifyResolvedDependencies(searchRoots, manifest) {
+  const roots = searchRoots.filter(Boolean).map(p => resolve(p));
+  return Object.entries(manifest.dependencies ?? {}).sort().map(([name, range]) => {
+    let foundRoot;
+    let pkgJsonPath;
+    for (const root of roots) {
+      const candidate = join(root, name, 'package.json');
+      if (existsSync(candidate)) {
+        foundRoot = root;
+        pkgJsonPath = candidate;
+        break;
+      }
+    }
+    assert.ok(pkgJsonPath, `Missing declared dependency ${name} (required ${range}) in profile node_modules`);
+    const installed = json(pkgJsonPath);
+    const expectedName = range.startsWith('npm:') ? range.slice(4, range.lastIndexOf('@')) : name;
+    assert.equal(installed.name, expectedName, `Wrong dependency alias: ${name}`);
+    assert.ok(
+      versionSatisfies(installed.version, range),
+      `Dependency ${name}@${installed.version} (from ${foundRoot}) does not satisfy ${range}`,
+    );
+    return { name, installedName: installed.name, version: installed.version, range, resolvedFrom: foundRoot };
+  });
+}
 export function verifyInstalledPackage(packageDirectory) {
   const manifest = json(join(packageDirectory, 'package.json'));
   assert.equal(manifest.name, ownPackage);
@@ -421,8 +451,9 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
   const backupTarball = join(packagesDir, `.${releaseTarball.filename}.bak-${txId}`);
   const backupPackageDir = join(scopeDir, `.acp-service-bak-${txId}`);
 
-  // Phase 1: non-destructive staging and strict manifest/version/inventory validation.
+  // Phase 1: non-destructive staging and strict manifest/version/inventory/dependency validation.
   let stagedPackageDir;
+  let resolvedDependencies;
   try {
     cpSync(releaseTarball.archivePath, stagedTarball, { dereference: false });
     assert.equal(sha256(readFileSync(stagedTarball)), releaseTarball.sha256, 'Staged release tarball checksum mismatch');
@@ -435,6 +466,13 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
     fileInventory(stagedPackageDir); // Reject external symlinks or unsupported filesystem entries.
     const packedManifest = verifyInstalledPackage(stagedPackageDir);
     assert.equal(packedManifest.version, releaseTarball.version, `Tarball package.json version ${packedManifest.version} does not match expected ${releaseTarball.version}`);
+    // Validate that every runtime dependency declared by the new tarball resolves to a compatible
+    // version in the desktop profile's resolution chain (existing nested node_modules -> profile node_modules)
+    // BEFORE swapping the live slot, preventing silent runtime import failures after restart.
+    resolvedDependencies = verifyResolvedDependencies(
+      [join(targetPackageDir, 'node_modules'), join(desktopProfileDir, 'node_modules')],
+      packedManifest,
+    );
   } catch (error) {
     rmSync(stagedTarball, { force: true });
     rmSync(stageExtractDir, { recursive: true, force: true });
@@ -490,6 +528,7 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
     tarballPath: targetTarball,
     packageDirectory: targetPackageDir,
     preservedNestedNodeModules: nestedModulesMoved,
+    resolvedDependencies,
   };
 }
 

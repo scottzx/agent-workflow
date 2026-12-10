@@ -23,9 +23,10 @@ import path from 'node:path';
 import { GATEWAY_SQLITE_FILENAME, openGatewaySqlite, type GatewaySqliteDatabase } from './sqlite-db.js';
 import { parseSessionDeliveryState } from './session-delivery.js';
 import {
-  GATEWAY_TABLES, SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, buildRowValues, gatewayTable, getMeta, insertSql, rowMapKey,
-  rowToRecord, setMeta, type SqlValue, type TableSpec,
+  GATEWAY_TABLES, SQLITE_SCHEMA_VERSION, applyGatewaySqliteSchema, asyncTodoBoardOf, asyncTodoBoardRow, buildRowValues,
+  gatewayTable, getMeta, insertSql, rowMapKey, rowToRecord, setMeta, type SqlValue, type TableSpec,
 } from './sqlite-schema.js';
+import type { AsyncTodoBoard } from '../execution/async-todo.js';
 
 // ---------------------------------------------------------------------------------------------
 // Public types
@@ -296,6 +297,16 @@ function importLedger(db: GatewaySqliteDatabase, ledger: Record<string, any>, ar
   if (ledger.cases) insertMap(db, 'ledger_cases', ledger.cases, archivedAt);
   if (ledger.receipts) insertArray(db, 'ledger_receipts', ledger.receipts, archivedAt);
   if (ledger.facts) insertArray(db, 'ledger_facts', ledger.facts, archivedAt);
+  if (ledger.asyncTodos) insertAsyncTodoBoards(db, ledger.asyncTodos as Record<string, AsyncTodoBoard>);
+}
+
+/** Async Todo boards travel as one row per origin with the board in `board_json` (PR-A). */
+function insertAsyncTodoBoards(db: GatewaySqliteDatabase, boards: Record<string, AsyncTodoBoard>): void {
+  const spec = gatewayTable('ledger_async_todos');
+  const statement = db.prepare(insertSql(spec));
+  Object.entries(boards).forEach(([originSessionId, board], index) => statement.run(
+    ...buildRowValues(spec, asyncTodoBoardRow(originSessionId, board) as unknown as Record<string, unknown>, { externalKey: originSessionId, ord: index }),
+  ));
 }
 
 function importArchive(db: GatewaySqliteDatabase, archive: Record<string, any>): void {
@@ -450,6 +461,7 @@ function expectedTableCounts(source: SourceData): Record<string, number> {
     ledger_cases: keys(ledger?.cases),
     ledger_receipts: len(ledger?.receipts),
     ledger_facts: len(ledger?.facts),
+    ledger_async_todos: keys(ledger?.asyncTodos),
     subscriptions: len(source.gateway.subscriptions),
     artifact_space_refusals: keys(source.gateway.artifactSpaceRefusals),
     session_bindings: len(source.session?.bindings),
@@ -500,10 +512,7 @@ function invariantsFromSource(source: SourceData): InvariantDigests {
 
 function tableCounts(db: GatewaySqliteDatabase): Record<string, number> {
   const counts: Record<string, number> = {};
-  for (const spec of GATEWAY_TABLES) {
-    const row = db.get(`SELECT COUNT(*) AS c FROM ${spec.name}`);
-    counts[spec.name] = Number(row?.c ?? 0);
-  }
+  for (const spec of GATEWAY_TABLES) counts[spec.name] = countRows(db, spec.name);
   return counts;
 }
 
@@ -919,16 +928,36 @@ function parseMetaJson<T>(db: GatewaySqliteDatabase, key: string, fallback: T): 
   try { return JSON.parse(raw) as T; } catch { return fallback; }
 }
 
-/** Rows in a table, optionally limited to the hot or cold partition. */
+/**
+ * Rows in a table, optionally limited to the hot or cold partition. A table added by a later PR is
+ * simply absent from an older database and counts as zero rows (its JSON source had none either),
+ * so `verify`/`export` stay readable against pre-existing databases instead of failing closed on a
+ * missing table that was never part of them.
+ */
 function countRows(db: GatewaySqliteDatabase, table: string, partition?: 'hot' | 'cold'): number {
+  if (!tableExists(db, table)) return 0;
   const where = partition === 'hot' ? ' WHERE archived_at IS NULL' : partition === 'cold' ? ' WHERE archived_at IS NOT NULL' : '';
   return Number((db.get(`SELECT COUNT(*) AS c FROM ${table}${where}`)?.c as number | bigint | undefined) ?? 0);
+}
+
+function tableExists(db: GatewaySqliteDatabase, table: string): boolean {
+  return Boolean(db.get("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?", table));
+}
+
+/** Async Todo boards, unwrapped from their `board_json` row envelope. */
+function readAsyncTodoBoards(db: GatewaySqliteDatabase): Record<string, AsyncTodoBoard> {
+  const spec = gatewayTable('ledger_async_todos');
+  const output: Record<string, AsyncTodoBoard> = {};
+  if (!tableExists(db, spec.name)) return output;
+  for (const row of db.all(`SELECT * FROM ${spec.name} ORDER BY ord`)) output[rowMapKey(spec, row)] = asyncTodoBoardOf(rowToRecord(spec, row));
+  return output;
 }
 
 /** Optional ledger collections, restored only when non-empty so a live export does not add phantom keys. */
 const LEDGER_OPTIONAL_TABLES: Array<[string, string]> = [
   ['tickets', 'ledger_tickets'], ['handoffs', 'ledger_handoffs'], ['conventions', 'ledger_conventions'],
   ['artifactSpaces', 'ledger_artifact_spaces'], ['cases', 'ledger_cases'], ['receipts', 'ledger_receipts'], ['facts', 'ledger_facts'],
+  ['asyncTodos', 'ledger_async_todos'],
 ];
 
 function buildLedgerHot(db: GatewaySqliteDatabase, requests: RequestBuckets, live: boolean): Record<string, unknown> {
@@ -952,6 +981,7 @@ function buildLedgerHot(db: GatewaySqliteDatabase, requests: RequestBuckets, liv
     cases: () => readMapRecords(db, 'ledger_cases'),
     receipts: () => readArrayRecords(db, 'ledger_receipts'),
     facts: () => readArrayRecords(db, 'ledger_facts'),
+    asyncTodos: () => readAsyncTodoBoards(db),
   };
   const ledger: Record<string, unknown> = {};
   for (const key of presentKeys) {

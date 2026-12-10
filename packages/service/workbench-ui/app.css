@@ -421,10 +421,54 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-agent-facts { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
 .acp-agent-facts div { display: grid; }
 
+/* Living runtime DAG and route-review cards. Desktop base rules intentionally precede the first
+   mobile breakpoint so the single-column phone layout below wins by source order. */
+.acp-case-dag-panel { display: grid; gap: 14px; }
+.acp-case-dag-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.acp-case-dag-heading h3, .acp-case-dag-layer h4, .acp-route-proposal-list h4 { margin: 0; }
+.acp-case-dag-heading small { display: block; margin-top: 4px; }
+.acp-case-dag-layers { display: grid; gap: 14px; }
+.acp-case-dag-layer { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-panel); }
+.acp-case-dag-layer h4 { color: var(--text-secondary); font-size: 12px; font-weight: 500; }
+.acp-case-dag-nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.acp-case-dag-node-card { display: grid; gap: 5px; min-width: 0; padding: 10px 11px; border: 1px solid var(--border-color); border-left: 3px solid var(--text-muted); border-radius: var(--radius-control); background: var(--bg-card); }
+.acp-case-dag-node-card.is-passed { border-left-color: var(--success); }
+.acp-case-dag-node-card.is-running { border-left-color: var(--accent); }
+.acp-case-dag-node-card.is-awaiting_route { border-left-color: var(--warning); }
+.acp-case-dag-node-card.is-blocked { border-left-color: var(--danger); }
+.acp-case-dag-node-card header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.acp-case-dag-node-card code { overflow-wrap: anywhere; }
+.acp-case-dag-node-card small { color: var(--text-secondary); line-height: 1.45; }
+.acp-case-dag-status { flex: none; padding: 0 6px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 10.5px; }
+.acp-case-dag-status.is-passed { background: var(--success-bg); color: var(--success); }
+.acp-case-dag-status.is-running { background: var(--accent-bg); color: var(--accent); }
+.acp-case-dag-status.is-awaiting_route { background: var(--warning-bg); color: var(--warning); }
+.acp-case-dag-status.is-blocked { background: var(--danger-bg); color: var(--danger); }
+.acp-case-dag-cycle { justify-self: start; padding: 0 7px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.acp-case-dag-cycle.is-exhausted { background: var(--danger-bg); color: var(--danger); }
+.acp-route-proposal-list { display: grid; gap: 10px; }
+.acp-route-proposal-card { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-card); }
+.acp-route-proposal-card.is-attention { border-color: var(--warning); box-shadow: inset 3px 0 0 var(--warning); }
+.acp-route-proposal-card header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.acp-route-proposal-card p { margin: 0; color: var(--text-secondary); line-height: 1.55; }
+.acp-route-proposal-card label { display: grid; gap: 4px; color: var(--text-secondary); font-size: 12px; }
+.acp-route-proposal-card textarea { min-height: 54px; resize: vertical; }
+.acp-route-proposal-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.acp-route-proposal-badges .is-danger { background: var(--danger-bg); color: var(--danger); }
+.acp-route-proposal-badges .is-warning { background: var(--warning-bg); color: var(--warning); }
+.acp-case-workflow-export { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-color); border-radius: var(--radius); background: var(--bg-panel); }
+.acp-case-workflow-notice { margin: 0; color: var(--warning); font-weight: 500; }
+.acp-case-workflow-export small { overflow-wrap: anywhere; }
+.acp-case-workflow-export .acp-button { justify-self: start; }
+.acp-case-workflow-json { max-height: 360px; margin: 0; padding: 10px; overflow: auto; border-radius: var(--radius-control); background: var(--bg-card); color: var(--text-main); font-size: 11px; line-height: 1.5; white-space: pre; }
+
 @media (max-width: 768px) {
   .acp-workbench { padding: 16px; }
   .has-detail .acp-workbench-body, .acp-agent-layout, .acp-workflow-layout { grid-template-columns: minmax(0, 1fr); }
   .has-detail .acp-workbench-table { display: none; }
+  .acp-case-dag-heading { flex-direction: column; }
+  .acp-case-dag-nodes { grid-template-columns: minmax(0, 1fr); }
+  .acp-route-proposal-card header { flex-direction: column; }
 }
 .acp-status-tool_blocked { background: var(--danger-bg); color: var(--danger); }
 /* Accepted is completed plus the origin session's sign-off: same colour, an ink hairline marks the difference. */
@@ -442,16 +486,20 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-workbench:not(.is-full-detail) > * { flex-shrink: 0; }
 .acp-workbench:not(.is-full-detail) > .acp-approvals,
 .acp-workbench:not(.is-full-detail) > .acp-agent-module,
-.acp-workbench:not(.is-full-detail) > .acp-workflow-module { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.acp-workbench:not(.is-full-detail) > .acp-workflow-module,
+.acp-workbench:not(.is-full-detail) > .acp-telemetry-module { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .acp-workbench:not(.is-full-detail) > .acp-approvals > *,
 .acp-workbench:not(.is-full-detail) > .acp-agent-module > *,
-.acp-workbench:not(.is-full-detail) > .acp-workflow-module > * { flex-shrink: 0; }
+.acp-workbench:not(.is-full-detail) > .acp-workflow-module > *,
+.acp-workbench:not(.is-full-detail) > .acp-telemetry-module > * { flex-shrink: 0; }
 .acp-workbench:not(.is-full-detail) .acp-workbench-body,
 .acp-workbench:not(.is-full-detail) .acp-approvals-split,
 .acp-workbench:not(.is-full-detail) .acp-agent-layout,
-.acp-workbench:not(.is-full-detail) .acp-workflow-layout { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-layout,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-layout { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
 .acp-workbench:not(.is-full-detail) .acp-agent-layout,
-.acp-workbench:not(.is-full-detail) .acp-workflow-layout { margin-top: 0; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-layout,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-layout { margin-top: 0; }
 .acp-workbench:not(.is-full-detail) .acp-workbench-table,
 .acp-workbench:not(.is-full-detail) .acp-detail,
 .acp-workbench:not(.is-full-detail) .acp-approval-queue,
@@ -459,12 +507,17 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-workbench:not(.is-full-detail) .acp-agent-list,
 .acp-workbench:not(.is-full-detail) .acp-agent-detail,
 .acp-workbench:not(.is-full-detail) .acp-workflow-list,
-.acp-workbench:not(.is-full-detail) .acp-workflow-detail { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-detail,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-list,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane { min-height: 0; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+.acp-workbench:not(.is-full-detail) .acp-telemetry-spectrum { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .acp-workbench:not(.is-full-detail) .acp-agent-detail,
-.acp-workbench:not(.is-full-detail) .acp-workflow-detail { grid-column: 2; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-detail,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane { grid-column: 2; }
 .acp-workbench:not(.is-full-detail) .acp-approval-queue,
 .acp-workbench:not(.is-full-detail) .acp-agent-list,
-.acp-workbench:not(.is-full-detail) .acp-workflow-list { overflow-x: hidden; }
+.acp-workbench:not(.is-full-detail) .acp-workflow-list,
+.acp-workbench:not(.is-full-detail) .acp-telemetry-list { overflow-x: hidden; }
 /* Agent markdown sits on the section's text edge. The file-preview CSS is appended after this file, so the
    doubled class is what wins over its .fp-md padding and margins rather than source order. */
 .fp-md.acp-md { padding: 0; }
@@ -916,6 +969,28 @@ tbody tr:last-child td { border-bottom: 0; }
 
 .acp-load-sentinel { height: 1px; }
 .acp-backbar { display: none; }
+/* PR-T18: the back bar's right-hand side. It names where the reader is on a phone; on desktop the bar
+   stays hidden, so these rules cost nothing there. */
+.acp-backbar-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.acp-backbar-title strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-main);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.acp-backbar-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 
 .acp-ticket-card,
 .acp-mobile-card {
@@ -982,7 +1057,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-dag-swatch.is-cached { width: 14px; height: 14px; border: 1px solid var(--accent); border-radius: 4px; background: var(--accent-bg); }
 
 @media (max-width: 768px) {
-  .acp-workbench { padding: 0 12px calc(72px + env(safe-area-inset-bottom)); }
+  /* The 4-cell bottom nav is fixed: the page reserves its height plus the home-indicator inset, so the
+     last card never hides under the bar. */
+  .acp-workbench { padding: 0 12px calc(84px + env(safe-area-inset-bottom)); }
   .acp-workbench-header {
     min-height: 52px;
     margin: 0 -12px 14px;
@@ -1076,28 +1153,38 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-agent-layout.is-showing-detail .acp-agent-list { display: none; }
   .acp-workflow-layout:not(.is-showing-detail) .acp-workflow-detail { display: none; }
   .acp-workflow-layout.is-showing-detail .acp-workflow-list { display: none; }
+  .acp-telemetry-layout:not(.is-showing-detail) .acp-telemetry-detail-pane { display: none; }
+  .acp-telemetry-layout.is-showing-detail .acp-telemetry-list { display: none; }
   .acp-sticky-actions { bottom: calc(64px + env(safe-area-inset-bottom)); }
   .acp-workbench:not(.is-full-detail) { height: auto; display: block; overflow: visible; }
   .acp-workbench:not(.is-full-detail) > .acp-approvals,
   .acp-workbench:not(.is-full-detail) > .acp-agent-module,
-  .acp-workbench:not(.is-full-detail) > .acp-workflow-module { display: block; flex: none; }
+  .acp-workbench:not(.is-full-detail) > .acp-workflow-module,
+  .acp-workbench:not(.is-full-detail) > .acp-telemetry-module { display: block; flex: none; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-body,
   .acp-workbench:not(.is-full-detail) .acp-approvals-split,
   .acp-workbench:not(.is-full-detail) .acp-agent-layout,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-layout { flex: none; grid-template-rows: auto; align-items: start; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-layout,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-layout { flex: none; grid-template-rows: auto; align-items: start; }
   .acp-workbench:not(.is-full-detail) .acp-agent-layout,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-layout { margin-top: 12px; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-layout,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-layout { margin-top: 12px; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-table,
   .acp-workbench:not(.is-full-detail) .acp-detail,
   .acp-workbench:not(.is-full-detail) .acp-approval-detail,
   .acp-workbench:not(.is-full-detail) .acp-agent-detail,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-detail { overflow-y: visible; overscroll-behavior: auto; max-height: none; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-detail,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-list,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-spectrum { overflow-y: visible; overscroll-behavior: auto; max-height: none; }
   .acp-workbench:not(.is-full-detail) .acp-agent-detail,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-detail { grid-column: auto; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-detail,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane { grid-column: auto; }
   .acp-workbench:not(.is-full-detail) .acp-workbench-table { overflow-x: visible; }
   .acp-workbench:not(.is-full-detail) .acp-approval-queue,
   .acp-workbench:not(.is-full-detail) .acp-agent-list,
-  .acp-workbench:not(.is-full-detail) .acp-workflow-list { overflow: hidden; overscroll-behavior: auto; }
+  .acp-workbench:not(.is-full-detail) .acp-workflow-list,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-list { overflow: hidden; overscroll-behavior: auto; }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -1225,4 +1312,951 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-workflow-detail { padding: 8px 12px 16px; }
   .acp-workflow-job { grid-template-columns: minmax(0, 1fr); }
   .acp-workflow-job > * { overflow-wrap: anywhere; }
+}
+
+/* ---- PR-T3 telemetry: read-only topology and role spectrum. Same surfaces as workflows, one extra bar primitive. ---- */
+.acp-telemetry-module { display: grid; gap: 0; align-content: start; }
+.acp-telemetry-layout { display: grid; grid-template-columns: minmax(260px, 360px) minmax(0, 1fr); gap: 16px; margin-top: 12px; }
+.acp-telemetry-list {
+  display: grid;
+  gap: 0;
+  align-content: start;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+}
+.acp-telemetry-shape-filter { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--divider); }
+.acp-telemetry-shape-filter button {
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.acp-telemetry-shape-filter button[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+.acp-telemetry-shape-filter button span { margin-left: 5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.acp-telemetry-trace {
+  display: grid;
+  gap: 4px;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--divider);
+  background: none;
+  color: var(--text-main);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.acp-telemetry-trace:last-child { border-bottom: 0; }
+.acp-telemetry-trace:hover { background: var(--bg-panel); }
+.acp-telemetry-trace.is-selected { background: var(--accent-bg); }
+.acp-telemetry-trace-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.acp-telemetry-trace-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
+.acp-telemetry-trace-meta { color: var(--text-muted); font-size: 11.5px; }
+.acp-telemetry-trace-facts { display: flex; flex-wrap: wrap; gap: 2px 10px; color: var(--text-secondary); font-size: 11.5px; }
+.acp-telemetry-shape { flex: 0 0 auto; padding: 0 7px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 11px; white-space: nowrap; }
+.acp-telemetry-shape.is-parallel_fanout { background: var(--accent-bg); color: var(--accent); }
+.acp-telemetry-shape.is-rework_loop { background: var(--warning-bg); color: var(--warning); }
+.acp-telemetry-shape.is-hybrid_dag { background: var(--success-bg); color: var(--success); }
+.acp-telemetry-open { color: var(--accent); font-size: 11px; white-space: nowrap; }
+.acp-telemetry-detail-pane { min-width: 0; }
+.acp-telemetry-detail, .acp-telemetry-spectrum { display: grid; gap: 14px; align-content: start; min-width: 0; }
+.acp-telemetry-detail-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.acp-telemetry-detail-head h3 { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.acp-telemetry-metrics, .acp-telemetry-node-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px 16px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.acp-telemetry-node-facts { padding: 8px 0 0; border: 0; border-radius: 0; background: none; }
+.acp-telemetry-metric { display: grid; gap: 1px; min-width: 0; }
+.acp-telemetry-metric dt { color: var(--text-muted); font-size: 11px; }
+.acp-telemetry-metric dd { margin: 0; font-size: 12.5px; color: var(--text-main); overflow-wrap: anywhere; }
+.acp-telemetry-bar { display: flex; height: 8px; overflow: hidden; border-radius: 999px; background: var(--bg-panel); }
+.acp-telemetry-bar-seg { min-width: 1px; }
+.acp-telemetry-bar-seg.is-queue { background: var(--text-muted); }
+.acp-telemetry-bar-seg.is-execution { background: var(--accent); }
+.acp-telemetry-bar-seg.is-humanWait { background: var(--warning); }
+.acp-telemetry-bar-seg.is-noticeDelivery { background: var(--success); }
+.acp-telemetry-bar-seg.is-noticeAck { background: color-mix(in srgb, var(--success) 55%, var(--bg-panel)); }
+.acp-telemetry-segments { display: grid; gap: 2px; margin: 6px 0 0; padding: 0; list-style: none; }
+.acp-telemetry-segments li { display: flex; justify-content: space-between; gap: 12px; color: var(--text-secondary); font-size: 11.5px; }
+.acp-telemetry-segments li.is-absent { color: var(--text-muted); }
+.acp-telemetry-split { display: flex; height: 7px; overflow: hidden; border-radius: 999px; background: var(--bg-panel); }
+.acp-telemetry-split .is-self { background: var(--accent); }
+.acp-telemetry-split .is-routed { background: var(--warning); }
+.acp-telemetry-split-legend { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 4px; color: var(--text-muted); font-size: 11px; }
+.acp-telemetry-split-legend .is-self { color: var(--accent); }
+.acp-telemetry-split-legend .is-routed { color: var(--warning); }
+.acp-telemetry-node-list, .acp-telemetry-sessions, .acp-telemetry-edges, .acp-telemetry-groups ul { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.acp-telemetry-node, .acp-telemetry-session, .acp-telemetry-edge, .acp-telemetry-groups li {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+}
+.acp-telemetry-node > header, .acp-telemetry-session > header, .acp-telemetry-attempt > header {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.acp-telemetry-node > header strong, .acp-telemetry-session > header strong { min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.acp-telemetry-attempts { display: grid; gap: 10px; margin: 0; padding: 0 0 0 12px; list-style: none; border-left: 1px solid var(--divider); }
+.acp-telemetry-attempt { display: grid; gap: 6px; min-width: 0; }
+.acp-telemetry-attempt code, .acp-telemetry-edge code { color: var(--text-secondary); font-family: var(--font-mono); font-size: 11.5px; overflow-wrap: anywhere; }
+.acp-telemetry-edge { grid-template-columns: max-content max-content minmax(0, 1fr) max-content max-content; align-items: baseline; gap: 4px 10px; }
+.acp-telemetry-edge.is-inferred { border-style: dashed; }
+.acp-telemetry-edge-kind { font-size: 12.5px; color: var(--text-main); font-weight: 500; white-space: nowrap; }
+.acp-telemetry-edge-confidence { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.acp-telemetry-edge-ends { display: flex; align-items: baseline; gap: 6px; min-width: 0; color: var(--text-muted); }
+.acp-telemetry-edge-latency { color: var(--text-secondary); font-size: 11.5px; white-space: nowrap; }
+.acp-telemetry-groups li { grid-template-columns: max-content minmax(0, 1fr) max-content; align-items: baseline; gap: 10px; }
+.acp-telemetry-groups code { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.acp-telemetry-ratio { margin-left: auto; padding: 0 8px; border-radius: 999px; background: var(--bg-panel); color: var(--text-secondary); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.acp-telemetry-ratio.is-heavy { background: var(--warning-bg); color: var(--warning); }
+.acp-telemetry-ratio.is-pure { background: var(--accent-bg); color: var(--accent); }
+.acp-telemetry-session.is-heavy { border-color: color-mix(in srgb, var(--warning) 40%, var(--border-color)); }
+.acp-telemetry-session.is-pure { border-color: color-mix(in srgb, var(--accent) 40%, var(--border-color)); }
+.acp-telemetry-nodes h4, .acp-telemetry-edges-section h4, .acp-telemetry-sessions-section h4, .acp-telemetry-groups h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text-main); }
+
+/* PR-T4: the read-only 2D DAG of one trace. Every coordinate is computed in telemetry-model.ts; this
+   block only decides colour, weight and scroll behaviour, so the picture and the geometry cannot drift. */
+.acp-telemetry-dag-section h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text-main); }
+.acp-telemetry-dag-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  overscroll-behavior-x: contain;
+  /* The graph scrolls sideways on its own, with momentum, and never drags the page with it (PR-T18). */
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  padding: 4px;
+}
+.acp-telemetry-dag { display: block; max-width: none; height: auto; font-family: inherit; }
+.acp-telemetry-dag-arrowhead { fill: var(--text-muted); }
+.acp-telemetry-dag-band {
+  fill: color-mix(in srgb, var(--accent) 9%, transparent);
+  stroke: color-mix(in srgb, var(--accent) 32%, transparent);
+  stroke-dasharray: 4 3;
+}
+.acp-telemetry-dag-band-label { fill: var(--text-muted); font-size: 10px; }
+.acp-telemetry-dag-link { fill: none; stroke-width: 1.6; }
+.acp-telemetry-dag-edge.is-inferred .acp-telemetry-dag-link { stroke-dasharray: 5 4; }
+.acp-telemetry-dag-edge.is-decompose .acp-telemetry-dag-link { stroke: var(--accent); }
+.acp-telemetry-dag-edge.is-review .acp-telemetry-dag-link { stroke: var(--success); }
+.acp-telemetry-dag-edge.is-reroute .acp-telemetry-dag-link { stroke: var(--warning); }
+.acp-telemetry-dag-edge.is-handoff .acp-telemetry-dag-link { stroke: color-mix(in srgb, var(--accent) 60%, var(--success)); }
+.acp-telemetry-dag-edge.is-return .acp-telemetry-dag-link { stroke: var(--text-muted); }
+.acp-telemetry-dag-edge.is-message .acp-telemetry-dag-link { stroke: var(--text-secondary); }
+/* A backward hop's latency label sits on its own curve. The halo (paint-order + a panel-coloured stroke
+   painted UNDER the glyphs) keeps it readable over the line in both themes, without a background rect. */
+.acp-telemetry-dag-edge-label {
+  fill: var(--text-muted);
+  font-size: 10px;
+  text-anchor: middle;
+  paint-order: stroke;
+  stroke: var(--bg-panel);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+.acp-telemetry-dag-node { cursor: pointer; }
+.acp-telemetry-dag-box {
+  fill: var(--bg-card);
+  stroke: var(--border-color);
+  stroke-width: 1.2;
+  transition: stroke 120ms ease, fill 120ms ease;
+}
+.acp-telemetry-dag-node:hover .acp-telemetry-dag-box { stroke: var(--accent); }
+.acp-telemetry-dag-node.is-selected .acp-telemetry-dag-box {
+  stroke: var(--accent);
+  stroke-width: 2.2;
+  fill: var(--accent-bg);
+}
+.acp-telemetry-dag-node:focus-visible { outline: none; }
+.acp-telemetry-dag-node:focus-visible .acp-telemetry-dag-box { stroke: var(--accent); stroke-dasharray: 4 2; }
+.acp-telemetry-dag-node.is-failed .acp-telemetry-dag-box { stroke: color-mix(in srgb, var(--danger, #d33) 55%, var(--border-color)); }
+.acp-telemetry-dag-node.is-working .acp-telemetry-dag-box { stroke: color-mix(in srgb, var(--accent) 55%, var(--border-color)); }
+.acp-telemetry-dag-node-label { fill: var(--text-main); font-size: 12px; font-weight: 600; }
+.acp-telemetry-dag-node-sub { fill: var(--text-muted); font-size: 10.5px; }
+.acp-telemetry-dag-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; padding: 0; list-style: none; color: var(--text-muted); font-size: 11px; }
+.acp-telemetry-dag-legend li { display: flex; align-items: center; gap: 5px; }
+.acp-telemetry-dag-swatch { width: 14px; height: 0; border-top: 2px solid var(--text-muted); }
+.acp-telemetry-dag-swatch.is-decompose { border-color: var(--accent); }
+.acp-telemetry-dag-swatch.is-review { border-color: var(--success); }
+.acp-telemetry-dag-swatch.is-reroute { border-color: var(--warning); }
+.acp-telemetry-dag-swatch.is-handoff { border-color: color-mix(in srgb, var(--accent) 60%, var(--success)); }
+.acp-telemetry-dag-swatch.is-return { border-color: var(--text-muted); }
+.acp-telemetry-dag-swatch.is-message { border-color: var(--text-secondary); }
+.acp-telemetry-dag-swatch.is-inferred { border-top-style: dashed; }
+.acp-telemetry-node-select { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.acp-telemetry-node-select:hover strong { color: var(--accent); }
+.acp-telemetry-node.is-selected { border-color: var(--accent); background: var(--accent-bg); }
+
+/* -----------------------------------------------------------------------------------------------
+   PR-T5: the coordinator ("总管 PM") root box and its dispatch fan-out.
+
+   The synthetic root must be distinguishable from a Worker task box WITHOUT relying on colour alone:
+   it is dashed, it carries a PM badge, and its fill is a tint rather than the card background. The
+   dispatch hop is a light dashed line so it reads as "this session started these", not as a recorded
+   ledger edge (those are solid unless they are `inferred`).
+   ----------------------------------------------------------------------------------------------- */
+.acp-telemetry-dag-node.is-coordinator .acp-telemetry-dag-box {
+  fill: var(--accent-bg);
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  stroke-dasharray: 7 4;
+}
+.acp-telemetry-dag-node.is-coordinator .acp-telemetry-dag-node-label { fill: var(--accent); }
+.acp-telemetry-dag-node.is-coordinator.is-selected .acp-telemetry-dag-box { stroke-width: 2.6; }
+.acp-telemetry-dag-badge { fill: var(--accent); stroke: none; }
+.acp-telemetry-dag-badge-label { fill: var(--bg-card); font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; }
+.acp-telemetry-dag-edge.is-dispatch .acp-telemetry-dag-link {
+  stroke: var(--accent);
+  stroke-width: 1.2;
+  stroke-dasharray: 4 4;
+  opacity: 0.7;
+}
+.acp-telemetry-dag-swatch.is-coordinator { border-top-style: dashed; border-color: var(--accent); }
+
+/* -----------------------------------------------------------------------------------------------
+   PR-T6: the `peer_session` collaborator box.
+
+   A collaborator session is neither a Worker task (solid card) nor the PM root (accent tint + PM
+   badge). It is deliberately the lightest box in the picture: no fill, a thin secondary-colour
+   dotted stroke and a MSG badge, so it reads as "a session this trace talked to" instead of as work
+   the trace performed. Dotted + MSG also keeps it distinguishable without relying on colour.
+   ----------------------------------------------------------------------------------------------- */
+.acp-telemetry-dag-node.is-peer .acp-telemetry-dag-box {
+  fill: none;
+  stroke: var(--text-secondary);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+.acp-telemetry-dag-node.is-peer .acp-telemetry-dag-node-label { fill: var(--text-secondary); font-weight: 500; }
+.acp-telemetry-dag-node.is-peer .acp-telemetry-dag-node-sub { fill: var(--text-muted); }
+.acp-telemetry-dag-node.is-peer.is-selected .acp-telemetry-dag-box { stroke-width: 2.2; }
+.acp-telemetry-dag-node.is-peer .acp-telemetry-dag-badge { fill: var(--text-secondary); }
+.acp-telemetry-dag-swatch.is-peer { border-top-style: dotted; border-top-width: 2px; border-color: var(--text-secondary); }
+
+/* -----------------------------------------------------------------------------------------------
+   PR-T5: the coordinator-session turn timeline block (Trace detail + role spectrum).
+   ----------------------------------------------------------------------------------------------- */
+.acp-telemetry-timeline { display: grid; gap: 8px; min-width: 0; }
+.acp-telemetry-timeline h4 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-main); }
+.acp-timeline-session { margin: 0; font-size: 11.5px; overflow-wrap: anywhere; }
+.acp-timeline-session code { font-family: var(--font-mono); }
+.acp-timeline-summary { margin: 0; }
+.acp-timeline-turns { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.acp-timeline-turn {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-card);
+  min-width: 0;
+}
+.acp-timeline-turn.is-a2a { border-left: 3px solid var(--accent); }
+.acp-timeline-turn.is-local { border-left: 3px solid var(--border-color); }
+.acp-timeline-turn > header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.acp-timeline-turn > header strong { font-size: 12.5px; }
+.acp-timeline-turn-facts { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--text-secondary); font-size: 11.5px; }
+.acp-timeline-turn-jobs { display: flex; flex-wrap: wrap; gap: 5px; }
+.acp-timeline-job {
+  padding: 1px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-main);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.acp-timeline-job:hover { border-color: var(--accent); color: var(--accent); }
+.acp-timeline-unmatched { display: grid; gap: 4px; margin-top: 4px; padding: 8px 10px;
+  border: 1px dashed var(--border-color); border-radius: var(--radius-small); }
+.acp-timeline-unmatched h5 { margin: 0; font-size: 12px; }
+.acp-timeline-unmatched p { margin: 0; font-size: 11.5px; }
+.acp-timeline-unmatched ul { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.acp-timeline-unmatched li { display: flex; align-items: center; gap: 5px; }
+.acp-telemetry-session-select { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; min-width: 0; }
+.acp-telemetry-session-select:hover strong { color: var(--accent); }
+.acp-telemetry-session.is-selected { border-color: var(--accent); background: var(--accent-bg); }
+.acp-agent-note.is-warning { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, var(--border-color)); }
+
+@media (max-width: 768px) {
+  .acp-telemetry-layout { grid-template-columns: minmax(0, 1fr); }
+  .acp-telemetry-edge { grid-template-columns: minmax(0, 1fr); }
+  .acp-telemetry-groups li { grid-template-columns: minmax(0, 1fr); }
+  /* On a narrow screen the graph stays scrollable rather than shrinking its text into illegibility. */
+  .acp-telemetry-dag-scroll { padding: 2px; }
+}
+
+/* ------------------------------------------------------------------------------------------- */
+/* PR-T7: workspace grouping & readable-titles. Every string rendered here is a JSX text node,  */
+/* never markup.                                                                                */
+/* ------------------------------------------------------------------------------------------- */
+.acp-telemetry-workspace-tag {
+  flex: 0 0 auto;
+  display: inline-block;
+  max-width: 16ch;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.acp-telemetry-trace-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acp-telemetry-trace-id { color: var(--text-muted); font-size: 10px; font-family: var(--font-mono); }
+.acp-telemetry-workspace-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--divider);
+}
+.acp-telemetry-workspace-capsule {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  background: none;
+  color: var(--text-main);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.acp-telemetry-workspace-capsule[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-bg);
+}
+.acp-telemetry-workspace-capsule .acp-nums { color: var(--text-muted); font-size: 11px; }
+.acp-telemetry-workspace-capsule-label { max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acp-telemetry-workspace-group { display: grid; gap: 0; }
+.acp-telemetry-workspace-group + .acp-telemetry-workspace-group { border-top: 1px solid var(--divider); }
+.acp-telemetry-workspace-group-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.acp-telemetry-workspace-group-head small { margin-left: auto; color: var(--text-muted); font-weight: 400; text-transform: none; letter-spacing: normal; overflow-wrap: anywhere; }
+.acp-telemetry-detail-head {
+  display: grid;
+  gap: 4px;
+  align-items: start;
+  justify-content: start;
+}
+.acp-telemetry-detail-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.acp-telemetry-detail-title { margin: 0; font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
+.acp-telemetry-detail-sub { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.acp-telemetry-detail-sub code {
+  display: inline-block;
+  max-width: 60ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.acp-timeline-session strong { color: var(--text-main); font-weight: 600; }
+.acp-telemetry-session-select strong { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.acp-telemetry-session-select small { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+.acp-telemetry-session > header strong small { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+
+/* -----------------------------------------------------------------------------------------------
+ * PR-T9: vertical Git Branch Tree (the coordinator timeline as a commit graph).
+ * Clean, modern commit-graph styling. Branch tones map to the timeline's semantic classes:
+ * dispatch=blue, review=green, rework=orange, cross-session=purple/gray, merge=trunk dot.
+ * ---------------------------------------------------------------------------------------------- */
+.acp-bt-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.acp-bt-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.acp-bt-title strong { color: var(--text-main); font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.acp-bt-title code { font-family: var(--font-mono); font-size: 10.5px; }
+
+.acp-bt-legend { display: flex; gap: 14px; flex-wrap: wrap; margin: 0; padding: 0; list-style: none; align-items: center; }
+.acp-bt-legend li { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-muted); }
+.acp-bt-swatch { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.acp-bt-swatch-group { display: inline-flex; align-items: center; gap: 3px; }
+.acp-bt-swatch.is-dispatch { background: #2563eb; }
+.acp-bt-swatch.is-review { background: #16a34a; }
+.acp-bt-swatch.is-rework { background: #ea580c; }
+.acp-bt-swatch.is-message { background: #7c3aed; }
+.acp-bt-swatch.is-merge { background: var(--text-main); }
+.acp-bt-swatch.is-p0 { background: #2563eb; }
+.acp-bt-swatch.is-p1 { background: #16a34a; }
+.acp-bt-swatch.is-p2 { background: #ea580c; }
+.acp-bt-swatch.is-p3 { background: #7c3aed; }
+.acp-bt-swatch.is-p4 { background: #0891b2; }
+.acp-bt-swatch.is-p5 { background: #db2777; }
+.acp-bt-swatch.is-p6 { background: #a16207; }
+.acp-bt-swatch.is-p7 { background: #4f46e5; }
+.acp-bt-swatch-x { display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; font-size: 11px; font-weight: 700; color: #dc2626; line-height: 1; }
+.acp-bt-gate-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); padding: 4px 8px; background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: var(--radius-small); }
+.acp-bt-gate-bar strong { color: var(--text-main); }
+.acp-bt-gate-stat.is-passed { color: #15803d; }
+.acp-bt-gate-stat.is-pending { color: #b45309; }
+.acp-bt-gate-stat.is-none { color: var(--text-muted); }
+
+/* Breadcrumb reference frame. */
+.acp-bt-crumbs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 8px 10px; margin: 0 0 4px;
+  background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: var(--radius); }
+.acp-bt-crumb { display: flex; align-items: center; gap: 4px; }
+.acp-bt-crumb-btn {
+  appearance: none; background: transparent; border: 0; padding: 1px 4px; cursor: pointer;
+  color: var(--accent); font-size: 11.5px; border-radius: var(--radius-small);
+}
+.acp-bt-crumb-btn:hover { text-decoration: underline; }
+.acp-bt-crumb.is-current .acp-bt-crumb-btn { color: var(--text-main); font-weight: 600; cursor: default; }
+.acp-bt-crumb.is-current .acp-bt-crumb-btn:hover { text-decoration: none; }
+.acp-bt-crumb-sep { color: var(--text-muted); }
+.acp-bt-crumb.is-root .acp-bt-crumb-btn { color: var(--text-main); font-weight: 600; }
+
+/* Tree: each row is a 2-column grid [gutter | body] so the per-row SVG is exactly the row's height. */
+.acp-bt-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; }
+.acp-bt-row {
+  display: grid;
+  align-items: stretch;
+  gap: 0;
+  margin: 0;
+  /* NO border on the row itself: a 1px rule here would cut a 1px notch into the gutter rail at every
+     row boundary. The divider lives on the body column instead, so the graph stays seam-free. */
+}
+.acp-bt-row-body { min-width: 0; padding: 0 0 var(--space-2) 0; border-bottom: 1px solid var(--divider); }
+.acp-bt-row:last-child .acp-bt-row-body { border-bottom: 0; }
+/* The cell is the positioning context; the SVG is absolutely sized to it, so `height="100%"` is a
+   real length (not the 150px SVG default) and the graph always matches the row's true height. */
+.acp-bt-row-gutter-cell { position: relative; min-width: 0; }
+.acp-bt-row-gutter { display: block; position: absolute; inset: 0; overflow: visible; }
+
+/* Strokes: PR-T12 colors branches by session/task identity (`p0`..`p7`) so fork & merge pair visually. */
+.acp-bt-rail.is-p0, .acp-bt-arc.is-p0, .acp-bt-dot.is-p0, .acp-bt-branch.is-p0, .acp-bt-branch-dot.is-p0, .acp-bt-merge.is-p0, .acp-bt-swimlane-pill.is-p0 { --bt-color: #2563eb; }
+.acp-bt-rail.is-p1, .acp-bt-arc.is-p1, .acp-bt-dot.is-p1, .acp-bt-branch.is-p1, .acp-bt-branch-dot.is-p1, .acp-bt-merge.is-p1, .acp-bt-swimlane-pill.is-p1 { --bt-color: #16a34a; }
+.acp-bt-rail.is-p2, .acp-bt-arc.is-p2, .acp-bt-dot.is-p2, .acp-bt-branch.is-p2, .acp-bt-branch-dot.is-p2, .acp-bt-merge.is-p2, .acp-bt-swimlane-pill.is-p2 { --bt-color: #ea580c; }
+.acp-bt-rail.is-p3, .acp-bt-arc.is-p3, .acp-bt-dot.is-p3, .acp-bt-branch.is-p3, .acp-bt-branch-dot.is-p3, .acp-bt-merge.is-p3, .acp-bt-swimlane-pill.is-p3 { --bt-color: #7c3aed; }
+.acp-bt-rail.is-p4, .acp-bt-arc.is-p4, .acp-bt-dot.is-p4, .acp-bt-branch.is-p4, .acp-bt-branch-dot.is-p4, .acp-bt-merge.is-p4, .acp-bt-swimlane-pill.is-p4 { --bt-color: #0891b2; }
+.acp-bt-rail.is-p5, .acp-bt-arc.is-p5, .acp-bt-dot.is-p5, .acp-bt-branch.is-p5, .acp-bt-branch-dot.is-p5, .acp-bt-merge.is-p5, .acp-bt-swimlane-pill.is-p5 { --bt-color: #db2777; }
+.acp-bt-rail.is-p6, .acp-bt-arc.is-p6, .acp-bt-dot.is-p6, .acp-bt-branch.is-p6, .acp-bt-branch-dot.is-p6, .acp-bt-merge.is-p6, .acp-bt-swimlane-pill.is-p6 { --bt-color: #a16207; }
+.acp-bt-rail.is-p7, .acp-bt-arc.is-p7, .acp-bt-dot.is-p7, .acp-bt-branch.is-p7, .acp-bt-branch-dot.is-p7, .acp-bt-merge.is-p7, .acp-bt-swimlane-pill.is-p7 { --bt-color: #4f46e5; }
+.acp-bt-trunk { stroke: var(--text-main); stroke-width: 2; stroke-linecap: round; }
+.acp-bt-rail { stroke: var(--bt-color, #2563eb); stroke-width: 2; stroke-linecap: round; fill: none; }
+.acp-bt-arc { stroke: var(--bt-color, #2563eb); stroke-width: 2; stroke-linecap: round; }
+.acp-bt-rail.is-orphan, .acp-bt-arc.is-orphan { stroke-dasharray: 4 3; opacity: 0.75; }
+.acp-bt-orphan-halo { fill: var(--bg-card); stroke: #dc2626; stroke-width: 1.4; }
+.acp-bt-orphan-x { stroke: #dc2626; stroke-width: 1.8; stroke-linecap: round; }
+.acp-bt-rail.is-dispatch, .acp-bt-arc.is-dispatch { stroke: #2563eb; }
+.acp-bt-rail.is-review, .acp-bt-arc.is-review { stroke: #16a34a; }
+.acp-bt-rail.is-rework, .acp-bt-arc.is-rework { stroke: #ea580c; }
+.acp-bt-rail.is-message, .acp-bt-arc.is-message { stroke: #7c3aed; }
+.acp-bt-dot { fill: var(--bt-color, #2563eb); }
+.acp-bt-dot.is-dispatch { fill: #2563eb; }
+.acp-bt-dot.is-review { fill: #16a34a; }
+.acp-bt-dot.is-rework { fill: #ea580c; }
+.acp-bt-dot.is-message { fill: #7c3aed; }
+.acp-bt-dot.is-open { fill: var(--bg-card); stroke: var(--bt-color, #2563eb); stroke-width: 2; }
+.acp-bt-dot.is-open.is-dispatch { stroke: #2563eb; }
+.acp-bt-dot.is-open.is-review { stroke: #16a34a; }
+.acp-bt-dot.is-open.is-rework { stroke: #ea580c; }
+.acp-bt-dot.is-open.is-message { stroke: #7c3aed; }
+.acp-bt-dot.is-trunk { fill: var(--bg-card); stroke: var(--text-main); stroke-width: 1.8; }
+.acp-bt-dot.is-trunk.is-active { fill: var(--text-main); stroke: var(--text-main); }
+
+/* A single turn row. */
+.acp-bt-turn { display: flex; flex-direction: column; gap: 3px; padding-top: 4px; }
+.acp-bt-turn-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-height: 28px; }
+.acp-bt-turn-no { color: var(--text-main); font-weight: 600; font-size: 12px; }
+.acp-bt-duration { color: var(--text-muted); font-size: 11px; }
+.acp-bt-turn-facts { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); }
+.acp-bt-turn-facts span { white-space: nowrap; }
+
+/* Collapsed local-run row. */
+.acp-bt-turn-collapsed { display: flex; align-items: center; gap: 12px; padding-top: 4px; min-height: 28px; }
+.acp-bt-expand { appearance: none; background: transparent; border: 0; padding: 2px 6px; cursor: pointer;
+  display: flex; align-items: center; gap: 6px; color: var(--text-main); font-size: 12px; border-radius: var(--radius-small); }
+.acp-bt-expand:hover { background: var(--bg-panel); }
+.acp-bt-expand-toggle { color: var(--text-muted); font-size: 10px; }
+.acp-bt-unfold { appearance: none; background: var(--accent-bg); border: 1px solid var(--accent); cursor: pointer;
+  color: var(--accent); font-size: 10.5px; padding: 1px 8px; border-radius: var(--radius-control); margin-left: auto; }
+.acp-bt-unfold:hover { opacity: 0.85; }
+
+/* Branch capsule. */
+.acp-bt-branch-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.acp-bt-branch {
+  appearance: none; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--bt-color, var(--border-color)) 40%, var(--border-color));
+  background: var(--bg-card); color: var(--text-main);
+  padding: 2px 8px; border-radius: 20px; font-size: 11px; max-width: 100%;
+}
+.acp-bt-branch:hover { border-color: var(--bt-color, var(--accent)); }
+.acp-bt-branch.is-orphan { border-style: dashed; border-color: rgba(220, 38, 38, 0.55); background: rgba(220, 38, 38, 0.04); }
+.acp-bt-branch.is-orphan:hover { border-color: #dc2626; }
+.acp-bt-fail-tag { font-size: 10px; font-weight: 600; color: #b91c1c; background: rgba(220, 38, 38, 0.12); padding: 0 5px; border-radius: 4px; flex-shrink: 0; white-space: nowrap; }
+.acp-bt-gate-pill { font-size: 10px; font-weight: 500; padding: 0 5px; border-radius: 4px; flex-shrink: 0; white-space: nowrap; }
+.acp-bt-gate-pill.is-passed { color: #15803d; background: rgba(22, 163, 74, 0.12); }
+.acp-bt-gate-pill.is-rejected { color: #b91c1c; background: rgba(220, 38, 38, 0.12); }
+.acp-bt-gate-pill.is-pending { color: #b45309; background: rgba(234, 88, 12, 0.12); }
+.acp-bt-gate-pill.is-none { color: var(--text-muted); border: 1px dashed var(--border-color); background: transparent; }
+.acp-bt-branch-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; background: var(--bt-color, #2563eb); }
+.acp-bt-branch-dot.is-dispatch { background: #2563eb; }
+.acp-bt-branch-dot.is-review { background: #16a34a; }
+.acp-bt-branch-dot.is-rework { background: #ea580c; }
+.acp-bt-branch-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
+.acp-bt-branch-kind { font-size: 10px; color: var(--text-muted); padding: 0 4px; border-radius: 4px; background: var(--bg-panel); flex-shrink: 0; white-space: nowrap; }
+.acp-bt-branch-turn { color: var(--text-muted); font-size: 10.5px; }
+.acp-bt-branch-dur { color: var(--text-muted); font-size: 10.5px; }
+.acp-bt-branch-drill { color: var(--accent); font-size: 10.5px; }
+
+/* Merge badge. */
+.acp-bt-merge-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.acp-bt-merge {
+  appearance: none; display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+  border: 1px dashed color-mix(in srgb, var(--bt-color, var(--border-color)) 55%, var(--border-color));
+  background: var(--bg-panel); color: var(--text-secondary);
+  padding: 1px 7px; border-radius: var(--radius-small); font-size: 11px;
+}
+.acp-bt-merge:hover { border-color: var(--bt-color, var(--accent)); color: var(--accent); }
+.acp-bt-merge.is-dispatch { border-color: rgba(37, 99, 235, 0.4); }
+.acp-bt-merge.is-review { border-color: rgba(22, 163, 74, 0.4); }
+.acp-bt-merge.is-rework { border-color: rgba(234, 88, 12, 0.4); }
+.acp-bt-merge-arrow { color: var(--bt-color, var(--text-muted)); font-weight: 600; }
+
+/* PR-T14: deterministic causal-trace swimlane filter bar. */
+.acp-bt-swimlanes {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  margin: 0 0 10px; padding: 6px 10px;
+  background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: var(--radius-small);
+}
+.acp-bt-swimlanes-label { font-size: 11px; color: var(--text-muted); font-weight: 600; flex-shrink: 0; }
+.acp-bt-swimlane-pill {
+  appearance: none; display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+  border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-secondary);
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; line-height: 1.4;
+}
+.acp-bt-swimlane-pill:hover { border-color: var(--bt-color, var(--accent)); color: var(--text-main); }
+.acp-bt-swimlane-pill[aria-pressed="true"] {
+  border-color: var(--bt-color, var(--accent));
+  background: color-mix(in srgb, var(--bt-color, var(--accent)) 14%, var(--bg-card));
+  color: var(--text-main); font-weight: 600;
+}
+.acp-bt-swimlane-count {
+  font-size: 10px; padding: 0 4px; border-radius: 999px;
+  background: var(--bg-panel); color: var(--text-muted);
+}
+.acp-bt-swimlane-turns { font-size: 10px; color: var(--text-muted); }
+
+/* PR-T16: collapsible trace details. */
+.acp-telemetry-details {
+  margin-top: 12px; border: 1px solid var(--border-color); border-radius: var(--radius-small);
+  background: var(--bg-panel); padding: 8px 12px;
+}
+.acp-telemetry-details > summary {
+  cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-secondary); user-select: none;
+}
+.acp-telemetry-details[open] > summary { margin-bottom: 10px; color: var(--text-main); }
+
+/* PR-T16: compact dropdown toolbar, collapsible legend & directional cross-session messages. */
+.acp-bt-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  margin: 0 0 10px; padding: 6px 10px;
+  background: var(--bg-panel); border: 1px solid var(--border-color); border-radius: var(--radius-small);
+}
+.acp-bt-select-wrap {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); font-weight: 600;
+}
+.acp-bt-select {
+  max-width: 260px; height: 26px; padding: 0 8px;
+  border: 1px solid var(--border-color); border-radius: var(--radius-small);
+  background: var(--bg-card); color: var(--text-main); font: inherit; font-size: 11.5px; font-weight: 500;
+  cursor: pointer;
+}
+.acp-bt-select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.acp-bt-legend-details { margin-left: auto; font-size: 11px; color: var(--text-muted); }
+.acp-bt-legend-details > summary { cursor: pointer; user-select: none; list-style: none; font-weight: 600; }
+.acp-bt-legend-details > summary::after { content: ' ▾'; }
+.acp-bt-legend-details[open] > summary::after { content: ' ▴'; }
+.acp-bt-legend-details .acp-bt-legend { margin: 6px 0 0; }
+.acp-bt-swatch.is-msg-out { background: #7c3aed; }
+.acp-bt-swatch.is-msg-in { background: #0d9488; }
+.acp-bt-msg-arrow-svg { stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.acp-bt-msg-arrow-svg.is-out { stroke: #7c3aed; }
+.acp-bt-msg-arrow-svg.is-in { stroke: #0d9488; }
+
+/* Cross-session message. */
+.acp-bt-msg-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.acp-bt-msg {
+  appearance: none; display: inline-flex; align-items: center; gap: 5px; cursor: pointer;
+  border: 1px solid transparent; padding: 2px 8px; border-radius: var(--radius-small); font-size: 11px;
+}
+.acp-bt-msg.is-out { background: rgba(124, 58, 237, 0.09); color: #6d28d9; border-color: rgba(124, 58, 237, 0.22); }
+.acp-bt-msg.is-out:hover { border-color: rgba(124, 58, 237, 0.6); }
+.acp-bt-msg.is-in { background: rgba(13, 148, 136, 0.1); color: #0f766e; border-color: rgba(13, 148, 136, 0.25); }
+.acp-bt-msg.is-in:hover { border-color: rgba(13, 148, 136, 0.6); }
+.acp-bt-msg-dir { font-weight: 600; }
+@media (prefers-color-scheme: dark) {
+  .acp-bt-msg.is-out { color: #c4b5fd; background: rgba(124, 58, 237, 0.18); border-color: rgba(167, 139, 250, 0.35); }
+  .acp-bt-msg.is-in { color: #5eead4; background: rgba(20, 184, 166, 0.16); border-color: rgba(45, 212, 191, 0.35); }
+  .acp-bt-msg-arrow-svg.is-out { stroke: #a78bfa; }
+  .acp-bt-msg-arrow-svg.is-in { stroke: #2dd4bf; }
+  .acp-bt-branch-turn, .acp-bt-branch-dur { color: var(--text-muted); }
+  .acp-bt-swatch.is-p6 { background: #eab308; }
+  .acp-bt-swatch.is-p7 { background: #818cf8; }
+  .acp-bt-rail.is-p6, .acp-bt-arc.is-p6, .acp-bt-dot.is-p6, .acp-bt-branch.is-p6, .acp-bt-branch-dot.is-p6, .acp-bt-merge.is-p6, .acp-bt-swimlane-pill.is-p6 { --bt-color: #eab308; }
+  .acp-bt-rail.is-p7, .acp-bt-arc.is-p7, .acp-bt-dot.is-p7, .acp-bt-branch.is-p7, .acp-bt-branch-dot.is-p7, .acp-bt-merge.is-p7, .acp-bt-swimlane-pill.is-p7 { --bt-color: #818cf8; }
+  .acp-bt-orphan-halo { stroke: #f87171; }
+  .acp-bt-orphan-x, .acp-bt-swatch-x { stroke: #f87171; color: #f87171; }
+  .acp-bt-fail-tag, .acp-bt-gate-pill.is-rejected { color: #fca5a5; background: rgba(239, 68, 68, 0.18); }
+  .acp-bt-gate-pill.is-passed, .acp-bt-gate-stat.is-passed { color: #4ade80; }
+  .acp-bt-gate-pill.is-passed { background: rgba(34, 197, 94, 0.16); }
+  .acp-bt-gate-pill.is-pending, .acp-bt-gate-stat.is-pending { color: #fbbf24; }
+  .acp-bt-gate-pill.is-pending { background: rgba(245, 158, 11, 0.16); }
+}
+
+/* ------------------------------------------------------------------------------------------------
+   PR-T18: H5 / phone pass (<= 768px, tuned against 375 / 390 / 430 px).
+
+   Everything here is scoped to the phone breakpoint, so the desktop two-column layouts above keep
+   their geometry. The three problems this block solves, in order:
+
+   1. horizontal bleed — a long sessionId / traceId / branch title used to widen the page, because a
+      nowrap `code` inside a flex row has an automatic minimum size larger than the screen;
+   2. cramped touch targets — filter selects, toolbar summaries and branch capsules were 26–28px tall,
+      below the 40px a thumb needs;
+   3. iOS zoom — a form control under 16px makes Safari zoom the whole page on focus.
+
+   Only variables defined in `:root` are used, so light and dark themes both resolve.
+   ------------------------------------------------------------------------------------------------ */
+@media (max-width: 768px) {
+  /* --- 1. zero horizontal overflow ------------------------------------------------------------ */
+  /* `overflow-x: clip` contains a stray wide child without creating a scroll container: `hidden` here
+     would also lock vertical scrolling in some iOS versions, `clip` cannot. */
+  html, body { max-width: 100%; overflow-x: clip; }
+  .acp-workbench, .acp-telemetry-module, .acp-telemetry-layout, .acp-telemetry-list,
+  .acp-telemetry-detail-pane, .acp-telemetry-detail, .acp-telemetry-spectrum, .acp-telemetry-timeline {
+    min-width: 0;
+    max-width: 100%;
+  }
+  /* A grid container's implicit column is `auto`, i.e. max-content: one long id inside would size the
+     whole track to 412px on a 375px screen. Pinning the phone-level grid containers to
+     `minmax(0, 1fr)` is what actually keeps the column inside the viewport — `overflow-x: clip` alone
+     would only hide the bleed. */
+  .acp-telemetry-detail, .acp-telemetry-timeline, .acp-telemetry-layout,
+  .acp-telemetry-session, .acp-telemetry-node {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  /* A flex/grid item's automatic minimum is its content width; `min-width: 0` is what lets long ids
+     wrap or ellipsize instead of pushing the page wider than the viewport. */
+  .acp-telemetry-detail-title-row, .acp-telemetry-detail-sub, .acp-telemetry-detail-sub code,
+  .acp-telemetry-session > header, .acp-telemetry-session-select,
+  .acp-bt-head, .acp-bt-title, .acp-bt-row-body, .acp-bt-turn, .acp-bt-turn-head {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .acp-telemetry-detail-sub code {
+    display: block;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-all;
+  }
+  .acp-telemetry-detail-title { font-size: 16px; line-height: 1.35; }
+  .acp-telemetry-trace-head strong, .acp-telemetry-trace-title { white-space: normal; overflow-wrap: anywhere; }
+
+  /* --- 2. scroll & sticky behaviour ---------------------------------------------------------- */
+  /* The page scrolls vertically as one document on a phone; nothing inside may lock it.
+     The `:not(.is-full-detail)` prefix repeats the desktop selector's specificity on purpose: a bare
+     `.acp-telemetry-spectrum { overflow: visible }` loses to the desktop `overflow: hidden`, and a
+     remaining `overflow-x: hidden` re-computes `overflow-y: visible` to `auto` — which would make the
+     spectrum an inner scroll container and leave the sticky back bar behind on scroll. */
+  .acp-workbench:not(.is-full-detail) .acp-workbench-body,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-layout,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-list,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-spectrum,
+  .acp-workbench:not(.is-full-detail) .acp-telemetry-detail,
+  .acp-telemetry-module, .acp-telemetry-detail, .acp-telemetry-spectrum {
+    overflow: visible;
+  }
+  .acp-backbar {
+    align-items: center;
+    gap: 8px;
+    /* `top: 0` is correct because the workbench header is NOT sticky: it scrolls away with the
+       document, and on a phone it is a 52px bar that leaves the viewport entirely. The bar's own
+       `border-bottom` (declared in the base mobile block) is the only hairline — a box-shadow here
+       would draw a second 1px line right under it. */
+    top: 0;
+    padding: 6px 12px;
+    min-height: 44px;
+    touch-action: manipulation;
+  }
+  .acp-backbar .acp-button {
+    /* One line, never two: a wrapped "← 返回会话列表" doubles the bar's height on a 375px screen. */
+    flex: 0 0 auto;
+    white-space: nowrap;
+    min-height: 40px;
+    padding: 8px 14px;
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+  /* The telemetry detail pane has no horizontal padding of its own, so the bar needs no bleed. */
+  .acp-telemetry-detail .acp-backbar { margin: 0 0 8px; }
+  /* The bottom nav is fixed and opaque; content clears it (see `.acp-workbench` padding above). */
+  .acp-module-switch { padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+  .acp-sticky-actions { bottom: calc(68px + env(safe-area-inset-bottom)); }
+
+  /* --- 3. filter toolbar & form controls ----------------------------------------------------- */
+  /* A stacked toolbar: each control owns a full-width row, so a long chain name never squeezes the
+     select into a 90px slot. */
+  .acp-bt-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .acp-bt-select-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    font-size: 12px;
+    width: 100%;
+  }
+  .acp-bt-select {
+    width: 100%;
+    max-width: 100%;
+    min-height: 40px;
+    /* 16px is the iOS Safari threshold: anything smaller zooms the page on focus. */
+    font-size: 16px;
+    height: auto;
+    padding: 8px 10px;
+  }
+  .acp-bt-legend-details {
+    margin-left: 0;
+    width: 100%;
+    border-top: 1px solid var(--divider);
+    padding-top: 6px;
+  }
+  .acp-bt-legend-details > summary {
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    font-size: 12px;
+  }
+  .acp-bt-legend { gap: 8px 14px; }
+  .acp-bt-legend li { font-size: 11.5px; }
+  /* Search fields, the segmented view switch and the workspace capsules all get a thumb-sized row. */
+  .acp-workflow-search { padding: 10px 12px; gap: 6px; font-size: 12.5px; }
+  .acp-workflow-search input { min-height: 40px; font-size: 16px; }
+  .acp-workbench-views {
+    width: 100%;
+    padding: 4px;
+    gap: 4px;
+    border-radius: 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .acp-workbench-views button { min-height: 40px; padding: 8px 12px; font-size: 13px; }
+  .acp-telemetry-workspace-filter {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  .acp-telemetry-workspace-filter::-webkit-scrollbar { display: none; }
+  .acp-telemetry-workspace-capsule {
+    flex: 0 0 auto;
+    min-height: 40px;
+    padding: 6px 12px;
+    font-size: 13px;
+    touch-action: manipulation;
+  }
+  .acp-telemetry-shape-filter { gap: 6px; }
+  /* The chain row itself is one big button: it keeps `touch-action` for the whole tap area. */
+  .acp-telemetry-trace { touch-action: manipulation; }
+  .acp-telemetry-shape-filter button {
+    min-height: 40px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    touch-action: manipulation;
+  }
+  .acp-telemetry-details > summary,
+  .acp-telemetry-details .acp-telemetry-metrics { min-width: 0; }
+  .acp-telemetry-details > summary {
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+  }
+
+  /* --- 4. session cards --------------------------------------------------------------------- */
+  /* The whole card header is the tap target: the title button stretches over it, the workspace tag
+     stays a tag instead of being pushed into a one-character column. */
+  .acp-telemetry-sessions { gap: 8px; }
+  .acp-telemetry-session { padding: 10px 12px; gap: 6px; min-width: 0; }
+  .acp-telemetry-session > header {
+    align-items: flex-start;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .acp-telemetry-session-select {
+    display: grid;
+    gap: 2px;
+    flex: 1 1 100%;
+    width: 100%;
+    min-height: 40px;
+    padding: 2px 0;
+    touch-action: manipulation;
+  }
+  .acp-telemetry-session-select strong,
+  .acp-telemetry-session > header strong {
+    /* At most two lines of title, then an ellipsis: a long title must not push the workspace tag into
+       a vertical stack of single characters. */
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font-size: 13.5px;
+    line-height: 1.4;
+  }
+  .acp-telemetry-session > header strong small {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+  .acp-telemetry-workspace-tag { max-width: 100%; }
+  .acp-telemetry-ratio { margin-left: 0; }
+  .acp-telemetry-node-facts, .acp-telemetry-metrics {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .acp-telemetry-metrics { padding: 10px; }
+
+  /* --- 5. branch tree rows ------------------------------------------------------------------ */
+  /* The gutter is a fixed pixel column; the body keeps the rest. Tightening the row padding is what
+     buys the reading column its width back on a 375px screen. */
+  .acp-bt-rows { gap: 0; }
+  .acp-bt-row { max-width: 100%; }
+  .acp-bt-row-body { padding-bottom: 6px; }
+  .acp-bt-turn { padding-top: 2px; gap: 2px; }
+  .acp-bt-turn-head { gap: 6px; min-height: 24px; }
+  .acp-bt-turn-facts { gap: 4px 10px; }
+  .acp-bt-turn-collapsed { gap: 6px; min-height: 32px; flex-wrap: wrap; }
+  .acp-bt-expand { min-height: 32px; padding: 4px 6px; }
+  .acp-bt-unfold { min-height: 32px; padding: 4px 10px; font-size: 11.5px; margin-left: 0; }
+  .acp-bt-branch-row, .acp-bt-merge-row, .acp-bt-msg-row {
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  /* Capsules may wrap their own label on a very narrow screen instead of forcing a horizontal scroll.
+     `text-align: left` matters: a `<button>` centres by default, which floats a wrapped title under
+     the branch dot instead of reading as one left-aligned line. */
+  .acp-bt-branch, .acp-bt-merge, .acp-bt-msg {
+    max-width: 100%;
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    line-height: 1.35;
+    flex-wrap: wrap;
+    align-items: center;
+    text-align: left;
+    touch-action: manipulation;
+  }
+  /* The dot keeps its 8px cell; the title takes the rest of the line, so the two stay on one row and
+     only the metadata below wraps. */
+  .acp-bt-branch-title {
+    max-width: 100%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+    flex: 1 1 calc(100% - 18px);
+    min-width: 0;
+  }
+  /* The merge label shares the first line with its dot and arrow, then wraps below on its own. */
+  .acp-bt-merge-title { flex: 1 1 calc(100% - 40px); min-width: 0; overflow-wrap: anywhere; }
+  /* Gate state, turn range, duration and the drill hint each keep their own line when they do not fit. */
+  .acp-bt-gate-pill { flex: 0 1 auto; }
+  .acp-bt-merge-arrow, .acp-bt-msg-arrow { flex: 0 0 auto; }
+  .acp-bt-merge { flex: 1 1 100%; }
+  .acp-bt-msg { flex: 1 1 100%; }
+  .acp-bt-msg-text { min-width: 0; overflow-wrap: anywhere; }
+  .acp-bt-gate-pill, .acp-bt-fail-tag, .acp-bt-branch-kind {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+  }
+  .acp-bt-branch-turn, .acp-bt-branch-dur, .acp-bt-branch-drill { white-space: nowrap; }
+  .acp-bt-crumbs { padding: 6px 8px; gap: 2px; }
+  .acp-bt-crumb { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+  .acp-bt-crumb-btn {
+    min-height: 32px;
+    padding: 4px 6px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+    text-align: left;
+    touch-action: manipulation;
+  }
+  /* The DAG keeps its own horizontal scroll with momentum; it must not stretch the page. */
+  .acp-telemetry-dag-scroll { max-width: 100%; }
+  .acp-telemetry-dag { max-width: none; }
+
+  /* --- 6. task cards in the legacy task list ------------------------------------------------- */
+  .acp-mobile-cards { padding: 8px; gap: 8px; }
+  .acp-mobile-card { padding: 12px; }
+  .acp-mobile-card-head strong {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* 375px and narrower: the tightest gutter still has to leave a readable body column. */
+@media (max-width: 400px) {
+  .acp-telemetry-detail-title { font-size: 15px; }
+  .acp-bt-branch, .acp-bt-merge, .acp-bt-msg { font-size: 11px; padding: 6px 8px; }
+  .acp-bt-turn-facts { gap: 4px 8px; font-size: 10.5px; }
+  .acp-telemetry-workspace-capsule { padding: 6px 10px; font-size: 12.5px; }
+}
+
+/* Narrow-screen tidy-up for the branch capsules: the extra spans get the same wrapping rules as their
+   parent, so a long gate detail or merge title never widens the row. */
+@media (max-width: 768px) {
+  .acp-bt-gate-detail, .acp-bt-merge-title, .acp-bt-merge-turn { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .acp-bt-branch-title { order: 0; }
 }

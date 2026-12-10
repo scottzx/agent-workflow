@@ -1,9 +1,9 @@
 /** Host-side admission checks; never starts an agent or invokes a shell. */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, realpathSync, statSync } from 'node:fs';
 import { access, lstat, mkdir, open, realpath, stat, unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -47,12 +47,132 @@ export function sandboxViolation(profile: SandboxProfile): string | undefined {
   return undefined;
 }
 
+// --------------------------------------------------------------------------------------------
+// Controlled `readOnlyPaths`: every path is canonicalised, must really exist, and must clear the
+// same sensitive-path blacklist the DSH host path-fence applies to `grantRoot`. Nothing here can
+// widen a task to a write: the only access ever granted from this list is `ro` on the host.
+// --------------------------------------------------------------------------------------------
+
+/** Absolute system roots that may never be handed to a task, even read-only.
+ *
+ * Aligned with `@1agents/dsh-path-fence` `systemSensitiveRules()`, which is the authority the host
+ * enforces at `grantRoot`. Bare `/var` is deliberately NOT listed: macOS keeps user temp dirs under
+ * `/var/folders/...`, and blocking the whole tree would make a legitimate read-only temp grant
+ * impossible. The sensitive *subpaths* (`/var/run/docker.sock`, containerd) stay refused.
+ */
+const READ_ONLY_UNGRANTABLE_SUBTREE_ROOTS = [
+  '/etc', '/private/etc', '/System', '/Library', '/usr', '/bin', '/sbin',
+  '/var/run/docker.sock', '/run/docker.sock', '/var/run/containerd',
+];
+/** Ancestor roots (and `$HOME` itself): ungrantable when they are an ancestor of the home directory. */
+const READ_ONLY_UNGRANTABLE_ANCESTOR_ROOTS = ['/', '/Users', '/home', '/root'];
+/** Home-relative credential stores: refused at or under the leaf, AND when the candidate is an ancestor
+ * of the leaf (so `~/.1agents` itself is refused while `~/.1agents/artifacts` stays grantable). */
+const READ_ONLY_UNGRANTABLE_HOME_SUFFIXES = [
+  '.ssh', '.aws', '.gnupg', '.docker', '.kube', '.git-credentials', '.dsh', '.dsh/.credentials.yaml',
+  '.config/1agents', '.1agents/acp-profiles', '.1agents/certs', '.1agents/config', '.1agents/state',
+  '.config/gh', '.config/gcloud', 'Library/Keychains',
+];
+
+function withinPath(root: string, candidate: string): boolean {
+  const tail = relative(root, candidate);
+  return tail === '' || (!tail.startsWith(`..${sep}`) && tail !== '..' && !isAbsolute(tail));
+}
+
+/** True when `candidate` (already canonical) is a home root, an ancestor of one, or a sensitive leaf. */
+function readOnlyPathRefused(candidate: string): boolean {
+  // Protect EVERY home spelling, exactly like `@1agents/dsh-path-fence` `homeDirs()`: the passwd
+  // database home (`os.userInfo().homedir`) is independent of `$HOME`, so an ACP profile that rewrites
+  // `HOME` (e.g. `~/.1agents/acp-profiles/agy2`) must not hide the real home from this blacklist.
+  const homes: string[] = [];
+  try {
+    const passwdHome = userInfo().homedir;
+    if (typeof passwdHome === 'string' && passwdHome.length > 0) homes.push(passwdHome);
+  } catch { /* no passwd entry; fall through to the other spellings */ }
+  try { homes.push(homedir()); } catch { /* ignore */ }
+  const envHome = process.env.HOME;
+  if (typeof envHome === 'string' && envHome && !homes.includes(envHome)) homes.push(envHome);
+  const canonicalHomes = homes.map(home => (home ? realpathSyncSafe(home) : home)).filter((home): home is string => Boolean(home));
+  for (const home of canonicalHomes) {
+    if (candidate === home) return true;
+    if (withinPath(candidate, home)) return true; // an ancestor of the home directory
+  }
+  for (const root of READ_ONLY_UNGRANTABLE_ANCESTOR_ROOTS) {
+    if (candidate === root || withinPath(candidate, root)) return true;
+  }
+  for (const root of READ_ONLY_UNGRANTABLE_SUBTREE_ROOTS) {
+    const canonicalRoot = realpathSyncSafe(root) ?? root;
+    if (withinPath(canonicalRoot, candidate)) return true;
+  }
+  for (const home of canonicalHomes) {
+    for (const suffix of READ_ONLY_UNGRANTABLE_HOME_SUFFIXES) {
+      const leaf = join(home, suffix);
+      // The leaf may itself be a symlink (e.g. a profile-local `~/.ssh` -> the real home's `.ssh`),
+      // so check BOTH the lexical leaf AND its canonical target.
+      const leafTarget = realpathSyncSafe(leaf);
+      const leafTargets = leafTarget !== undefined && leafTarget !== leaf ? [leaf, leafTarget] : [leaf];
+      for (const target of leafTargets) {
+        if (withinPath(target, candidate)) return true; // at or under the sensitive leaf
+        if (withinPath(candidate, target)) return true; // an ancestor of the sensitive leaf
+      }
+    }
+  }
+  return false;
+}
+
+/** `realpath` that returns `undefined` instead of throwing. */
+function realpathSyncSafe(candidate: string): string | undefined {
+  try { return statSync(candidate, { throwIfNoEntry: false }) ? realpathSync(candidate) : undefined; }
+  catch { return undefined; }
+}
+
+/**
+ * Validate the caller-declared `readOnlyPaths`: a non-empty absolute path array (≤32), free of NUL and
+ * `..` segments, where every target really exists (a directory or a regular file) and clears the
+ * sensitive-path blacklist. Returns the canonical `realpath` list. Throws a single clear error on the
+ * first offending entry so a bad request fails closed before any dispatch.
+ */
+export async function validateReadOnlyPaths(paths: unknown): Promise<string[]> {
+  const parsed = z.array(absolutePath).min(1).max(32).safeParse(paths);
+  if (!parsed.success) {
+    throw new Error(`input.readOnlyPaths must be a non-empty array of up to 32 absolute paths: ${parsed.error.issues
+      .map(issue => `${issue.path.join('.') || '<root>'}: ${issue.message}`).join('; ')}`);
+  }
+  const out: string[] = [];
+  for (const declared of parsed.data) {
+    if (declared.split(/[\\/]/).includes('..')) {
+      throw new Error(`input.readOnlyPaths entry may not contain a ".." segment: ${declared}`);
+    }
+    let canonical: string;
+    try { canonical = await realpath(declared); }
+    catch { throw new Error(`input.readOnlyPaths entry does not exist: ${declared}`); }
+    const info = await stat(canonical);
+    if (!info.isDirectory() && !info.isFile()) {
+      throw new Error(`input.readOnlyPaths entry must be a directory or a regular file: ${declared}`);
+    }
+    if (readOnlyPathRefused(canonical)) {
+      throw new Error(`input.readOnlyPaths entry is on the sensitive-path blacklist: ${declared}`);
+    }
+    await access(canonical, constants.R_OK);
+    if (!out.includes(canonical)) out.push(canonical);
+    if (out.length > 32) throw new Error('input.readOnlyPaths may not exceed 32 entries after canonicalisation');
+  }
+  return out;
+}
+
 export const a2aPreflightRequirementsSchema = z.object({
   allowedDirectories: z.array(absolutePath).min(1).max(100).optional(),
   jobDirectory: absolutePath.optional(),
   artifactSpace: absolutePath.optional(),
   rolePublication: absolutePath.optional(),
   requiredFiles: z.array(absolutePath).max(64).optional(),
+  /**
+   * Extra host paths the task may READ but never write. Validated by {@link validateReadOnlyPaths}
+   * (realpath + sensitive-path blacklist) and granted read-only on the host. This key is accepted by the
+   * host-side preflight parser; the public `/manifest` argument schemas omit it (see gateway.ts) so the
+   * published byte budget is unaffected.
+   */
+  readOnlyPaths: z.array(absolutePath).min(1).max(32).optional(),
   python: z.object({ executable: absolutePath, modules: z.array(pythonModule).max(32) }).strict().optional(),
   node: z.object({ executable: absolutePath, modules: z.array(nodeModule).max(32).optional(), moduleRoot: absolutePath.optional() }).strict().optional(),
   /** The sandbox this target runs in, when it runs commands. */
@@ -190,6 +310,12 @@ export async function runA2APreflight(raw: A2APreflightInput): Promise<A2APrefli
     const handle = await open(actual, 'r');
     await handle.close();
     return actual;
+  });
+  // Every declared read-only path must really exist and clear the sensitive-path blacklist; this is the
+  // same admission the gateway performs before `ledger.prepare`, re-checked here for direct host callers.
+  if (input.readOnlyPaths) await check('readOnlyPaths', async () => {
+    const canonical = await validateReadOnlyPaths(input.readOnlyPaths);
+    return canonical.join(', ');
   });
   if (input.sandbox) await check('sandbox', async () => {
     const violation = sandboxViolation(input.sandbox!);

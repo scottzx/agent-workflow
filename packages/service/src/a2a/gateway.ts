@@ -1,7 +1,7 @@
 /** Main-agent tools backed by standard A2A, with a durable completion inbox. */
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, constants as fsConstants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -10,6 +10,7 @@ import { CancelTaskRequest, GetTaskRequest, SendMessageRequest, Task } from '@a2
 import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client } from '@a2a-js/sdk/client';
 import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-node/client';
 import { z } from 'zod';
+import type { DelegationRecord, SessionTrajectory } from '@1agents/session-reader';
 import type { LifecycleMode } from '@1agents/dreammate-network';
 import { FileA2AStore } from './store.js';
 import { createGatewayStorage, type GatewayStorage, type GatewayWrapperState, type ColdLedgerJobInfo } from './gateway-storage.js';
@@ -17,17 +18,16 @@ import {
   computeHideSessionJobIds, computeRestoreSessionJobIds, isLocalDshOrigin, isLoopbackEndpointUrl, scanDshSessionDirs,
   type SessionArchiveContext, type SessionArchiveJob, type SessionArchiveScanStats,
 } from './session-archive-scanner.js';
-import { attachMethodReturns } from './method-returns.js';
-import { STEP_RETURNS } from './method-returns.js';
+import { attachMethodReturns, CASE_RETURNS, STEP_RETURNS } from './method-returns.js';
 import { A2ADispatchRejectedError } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
-import { isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
+import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
-import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
+import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
-import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema } from './preflight.js';
+import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
 import { a2aResultContractSchema, type A2AResultContract, type A2AResultMetadata } from './result-metadata.js';
 import { ARTIFACT_CONTENT_LIMIT } from './artifact-content.js';
 import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, snapshotInstructions, spaceInstructions, type DeliveryMode } from './job-directory.js';
@@ -39,20 +39,59 @@ import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
 import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '../execution/targets.js';
 import { ProjectRoleDiscovery, DISCOVERY_METHODS, projectDiscoveryConfigSchema } from '../execution/project-discovery.js';
-import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, type JobLookupContext } from '../execution/exemplar.js';
+import { ExemplarStore, EXEMPLAR_METHODS, exemplarConfigSchema, loadInProcessTrajectory, sanitizeDelegations, type GateEvidenceCaptureContext, type JobLookupContext } from '../execution/exemplar.js';
+import {
+  buildGateEvidencePacket, formatGateEvidenceMarkdown,
+  type GateEvidenceFacts, type GateEvidencePacket,
+} from '../execution/gate-evidence.js';
 import { deliveryProgress, deliveryException } from '../execution/delivery-progress.js';
-import { JobLedger, latestTimestampMs, type AttemptRoutingRecord, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
+import {
+  ATOMIC_TASK_ID_PATTERN, ATOMIC_TASK_RECEIPT_FILE, atomicTaskFreezeSchema, atomicTaskInstructions,
+  collectAtomicTaskReceipt, deriveAtomicTaskAllowedOutputRoots, loadAtomicTaskSpec,
+  resolveAtomicTaskOutcome, runAtomicTaskScriptGate,
+  type AtomicTaskFreeze, type AtomicTaskOutcome, type AtomicTaskReceipt,
+} from '../execution/atomic-task.js';
+import { JobLedger, latestTimestampMs, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
+import {
+  aggregateSessionSpectrum, causedByInputSchema, compareTraceSummaryRecency, makeEdgeId,
+  projectTraceTopology as projectTraceTopologyView, RoutingReturnTracker,
+  sanitizeTopologyEdge, summarizeSessionSpectrum, summarizeTraceTopology, TelemetryEdgeStore, telemetryTraceIdSchema,
+  type CausedByInput, type SessionSpectrumInput, type TelemetryEdgeFilter, type TopologyEdge, type TopologyEdgeKind,
+  type TraceSummary, type TraceTopologyProjection,
+} from '../execution/topology-telemetry.js';
 import { projectDelegationMirror } from '../execution/delegation-mirror.js';
+import {
+  buildSessionTimeline, isValidSessionId, readDshSessionMetadata, resolveCanonicalWorkspace,
+  sessionMetadataIsCached,
+  type SessionTimeline, type SessionTimelineGate, type SessionTimelineMetadata, type TimelineBranchKind,
+  type TimelineFailureReason, type TimelineGateKind, type TimelineGateStatus, type TimelineJobInput,
+  type TimelineMessageInput,
+} from '../execution/session-timeline.js';
 import { continueByConvention, decideHandoff, HANDOFF_METHODS, invokeHandoff, offerConvention, proposeByFact, type Handoff, type HandoffSnapshot } from '../execution/handoff.js';
+import {
+  bareSessionId, buildSessionHandoffPacket, formatSessionHandoffMarkdown, resolveSessionHandoffId,
+  sessionIdCandidates, SESSION_HANDOFF_MAX_JOBS, SESSION_HANDOFF_MAX_TURNS, SESSION_HANDOFF_MIN_JOBS,
+  SESSION_HANDOFF_MIN_TURNS,
+  type SessionHandoffApprovalFacts, type SessionHandoffApprovalItem, type SessionHandoffInboxMessage,
+  type SessionHandoffJobFacts, type SessionHandoffPacket,
+} from '../execution/session-handoff.js';
 import { rolePublicationDirectory } from '../execution/spaces.js';
-import { caseOpenSchema, CaseError, openCase, projectCase, requireCase } from '../execution/cases.js';
+import { caseOpenSchema, CaseError, openCase, projectCase, requireCase, type CaseRecord } from '../execution/cases.js';
+import { exportCaseGraphToTrialWorkflow } from '../execution/case-workflow-export.js';
+import {
+  appendCaseNode, caseAutonomyModeSchema, caseGraphFor, caseRiskLevelSchema, caseRouteActionSchema,
+  createCaseRouteProposal, decideCaseRouteProposal, CaseDagError,
+  type CaseDagNode, type CaseGraphState, type CaseRouteProposal,
+} from '../execution/case-dag.js';
 import { factRecordSchema, factSatisfied, receiptRecordSchema, recordFact, recordReceipt } from '../execution/externals.js';
 import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
-import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
+import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
-import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, type WorkbenchListQuery } from '../execution/workbench.js';
+import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
+  WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
+import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
@@ -65,13 +104,27 @@ import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverab
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
 import {
+  ASYNC_TODO_EVENT_JOB_PREFIX, AsyncTodoError, asyncTodoBoardJobId, buildTodoSnapshot, clipCodePoints, computeTodoCandidateSignature,
+  isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema, todoJobFactsOf, todoLifecycleSchema, todoLiveLifecycle, todoSnapshotReadiness,
+  todoWaveDedupeKey, todoWaveMembers, todoWaveTerminalStatus, asyncTodoNudgeMessageId, asyncTodoWaveMessageId,
+  type AsyncTodoBoard, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
+} from '../execution/async-todo.js';
+import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
+import {
+  compileAsyncTodosToStepWorkflow, normalizeQueueTodoInputs, prefreezeAtomicTaskPackages,
+  type CompiledAsyncTodoQueue,
+} from '../execution/async-todo-compiler.js';
+import {
   advanceStepJob, decideStepApproval, prepareStepWorkflow, recoverBlockedStep, rollbackStepTo, runDefaultScriptGate, normalizeSafeHttpUrl,
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
   type ScriptCheckRunnerResult, type StepDecision, type StepRecovery,
 } from '../execution/step-driver.js';
 import { StepOrchestrationError, type FrozenStepArtifact, type StepDecider } from '../execution/step-orchestration.js';
+import { createChecklistScriptRunner } from '../execution/step-script-runner.js';
 
-import { assertSafeRoleId, assetLifecycleSchema, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle } from '../roles/index.js';
+import { assertSafeRoleId, assetLifecycleSchema, computeAcceptanceLock, formatSkillPointerHeader, materializeSkillPack,
+  resolveSkillPackGraph, roleAssetLifecycleDirectory, verifyRoleFormalLifecycle, type AcceptanceLock, type MountedSkill,
+  type SkillPackGraph } from '../roles/index.js';
 import { enqueueAcceptedProposal, isSafeBacklogRoleId } from '../rsi/backlog.js';
 import {
   assertCrossModelFamily,
@@ -118,6 +171,29 @@ const configSchema = z.object({
   projectDiscovery: projectDiscoveryConfigSchema.optional(),
   exemplar: exemplarConfigSchema.optional(),
   pollIntervalMs: z.number().int().min(50).max(60_000).default(3000),
+  /**
+   * Hard upper bound for ONE phase of `reconcile()`. A phase that never settles is abandoned after this
+   * window (the work itself is not killable, but the round stops waiting for it) so a stuck probe, refresh
+   * or cancellation can never pin `this.reconciling` and starve the notification/delivery phases behind it.
+   * The physical session-archive scan gets `Math.max(this, 60_000)` because it walks real directories.
+   */
+  reconcilePhaseTimeoutMs: z.number().int().min(50).max(10 * 60_000).default(30_000),
+  /**
+   * Hard upper bound for ONE job's remote pull inside `refresh()`: the transport handshake plus `getTask`.
+   *
+   * Deliberately independent of `reconcilePhaseTimeoutMs`. A single dead remote could otherwise burn the whole
+   * `refreshJobs` phase budget and starve its sibling jobs, while the pull itself stayed pending forever: the
+   * `this.refreshing` entry would keep handing the same zombie promise to every later round (the 324-timeout
+   * incident), and a hung `createFromUrl` would poison every later request to that remote. On expiry the pull is
+   * aborted at the socket, a still-unresolved client promise is evicted, and the job backs off as `failed`.
+   */
+  refreshTimeoutMs: z.number().int().min(50).max(10 * 60_000).default(15_000),
+  /**
+   * Staleness threshold for the `/health` reconcile watchdog. Omitted, it derives from the poll cadence:
+   * `Math.max(60_000, pollIntervalMs * 10)`. Exceeding it while a round is in flight (or after the last
+   * completed round) reports `reconcile.status: "degraded"` instead of a silent `ok`.
+   */
+  reconcileStallThresholdMs: z.number().int().min(1_000).max(24 * 60 * 60_000).optional(),
   /** Upper bound for the in-memory exponential backoff applied to a stuck or failing non-terminal job. */
   refreshMaxBackoffMs: z.number().int().min(50).max(24 * 60 * 60_000).default(5 * 60_000),
   /**
@@ -170,6 +246,19 @@ const configSchema = z.object({
     sessionsArchiveDir: z.string().min(1).refine(value => path.isAbsolute(value) && !value.includes('\0'), 'sessionsArchiveDir must be an absolute path').optional(),
     intervalMs: z.number().int().min(1000).max(30 * 24 * 60 * 60 * 1000).default(24 * 60 * 60 * 1000),
   }).strict().optional(),
+  /**
+   * PR-T5/T10: optional override for where the read-only coordinator-session timeline route looks for
+   * session journals.
+   *
+   * When omitted, `@1agents/session-reader` performs its all-host search (DSH hot store, DSH cold
+   * archive, Claude Code, Codex, Antigravity, Grok). An explicit `sessionsDir` (config or a test)
+   * restricts lookup to that single DSH root so tests never touch the host's real journals.
+   */
+  sessionTimeline: z.object({
+    sessionsDir: z.string().min(1).refine(value => path.isAbsolute(value) && !value.includes('\0'), 'sessionsDir must be an absolute path').optional(),
+    /** Hard cap on the decompressed journal this route will parse; a larger file is reported, not read. */
+    maxBytes: z.number().int().min(1024).max(256 * 1024 * 1024).default(64 * 1024 * 1024),
+  }).strict().optional(),
   sessionLifecycle: z.object({
     persistentIdleTtlSeconds: z.number().int().min(0).max(30 * 24 * 60 * 60).default(600),
     idleScanIntervalMs: z.number().int().min(50).max(10 * 60_000).default(60_000),
@@ -198,50 +287,84 @@ const actorSchema = z.object({ kind: z.enum(['person', 'coach']), id: string.opt
 const taskFields = { ...originFields, remote: string, taskId: string };
 const prompt = z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim()), 'Prompt must contain text');
 const notifySessionsSchema = z.array(notifySubscriptionInputSchema).max(32).optional();
+// `readOnlyPaths` is an accepted host-preflight requirement, but the PUBLIC `/manifest` argument schemas
+// must stay byte-identical (a hard published-byte budget). The exposed variants omit it; the open
+// `input` record of `execution_submit`/`execution_continue` is where a caller actually declares it.
+const exposedPreflightRequirementsSchema = a2aPreflightRequirementsSchema.omit({ readOnlyPaths: true });
+const exposedPreflightInputSchema = a2aPreflightInputSchema.omit({ readOnlyPaths: true });
 const spawnSchema = z.object({ ...originFields, remote: string, prompt,
   cwd: string.refine(value => path.posix.isAbsolute(value), 'cwd must be an absolute remote path'),
   agentPreset: string.optional(), notificationTarget: string.optional(), title: string.optional(),
   roleId: string.optional(),
-  preflight: a2aPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(),
+  preflight: exposedPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(),
   deliveryMode: deliveryModeSchema.optional(),
   clientRequestId: string.optional(), lifecycle: sessionLifecycleSchema.optional(),
   provider: string.optional(), model: string.optional(), reasoning: reasoningSchema.optional(), initiatedBy: actorSchema.optional(),
   notifySessions: notifySessionsSchema,
 }).strict();
-const preflightSchema = a2aPreflightInputSchema.extend({ ...originFields, remote: string }).strict();
+const preflightSchema = exposedPreflightInputSchema.extend({ ...originFields, remote: string }).strict();
 const modelCatalogQuerySchema = z.object({ ...originFields, remote: string }).strict();
 const taskSchema = z.object(taskFields).strict();
-const messageSchema = z.object({ ...taskFields, prompt, initiatedBy: actorSchema.optional(), clientRequestId: string.optional(), roleId: string.optional(), preflight: a2aPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(), lifecycle: sessionLifecycleSchema.optional(), autoResume: z.boolean().optional(), provider: string.optional(), model: string.optional(), reasoning: reasoningSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
+const messageSchema = z.object({ ...taskFields, prompt, initiatedBy: actorSchema.optional(), clientRequestId: string.optional(), roleId: string.optional(), preflight: exposedPreflightRequirementsSchema.optional(), resultContract: a2aResultContractSchema.optional(), lifecycle: sessionLifecycleSchema.optional(), autoResume: z.boolean().optional(), provider: string.optional(), model: string.optional(), reasoning: reasoningSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
 const closeSchema = z.object({ ...originFields, remote: string, taskId: string.optional(), contextId: string.optional(), sessionId: string.optional(), mode: z.enum(['close', 'delete']).optional(), force: z.boolean().optional(), clientRequestId: string.optional() }).strict();
 const sessionsSchema = z.object({}).strict();
 const inboxSchema = z.object(originFields).strict();
 const ackSchema = z.object({ ...originFields, noticeId: string }).strict();
-/** Cross-session message: the sender must name itself, and the receiving session sees msg_from_session_id. */
+/** Cross-session message: the sender must name itself; routing metadata stays in the gateway ledger. */
 const sessionDeliveryModeSchema = z.enum(SESSION_DELIVERY_MODES);
+const publicSessionMessageId = z.string().trim().min(1).max(512).refine(value => !/[\u0000-\u001f\u007f]/.test(value), 'message ids must not contain control characters');
 const sessionMessageSendSchema = z.object({
-  fromSessionId: string,
-  toSessionId: string,
-  toHost: string.optional(),
-  messageId: string.optional(),
+  fromSessionId: publicSessionMessageId,
+  fromHost: publicSessionMessageId.optional(),
+  toSessionId: publicSessionMessageId,
+  toHost: publicSessionMessageId.optional(),
+  messageId: publicSessionMessageId.optional(),
   text: z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim()), 'message text must contain text'),
   mode: sessionDeliveryModeSchema.optional(),
   summary: z.string().trim().min(1).max(240).optional(),
+  /** Advisory reply expectation carried to the recipient and inbox statistics. */
+  expectsReply: z.boolean().optional(),
   /** Optional L0 `MessageCorrelation` tags carried to the DSH host envelope; unknown keys are rejected. */
   correlation: messageCorrelationSchema.optional(),
+  /**
+   * PR-T1 gateway-side causal tags. They are parsed and STRIPPED at the gateway boundary — they never
+   * reach `session-delivery` or the L0 host envelope, and `messageCorrelationSchema` stays untouched.
+   */
+  traceId: telemetryTraceIdSchema.optional(),
+  causedBy: causedByInputSchema.optional(),
+}).strict();
+const sessionMessageReplySchema = z.object({
+  fromSessionId: publicSessionMessageId,
+  fromHost: publicSessionMessageId.optional(),
+  replyToMessageId: publicSessionMessageId,
+  messageId: publicSessionMessageId.optional(),
+  text: z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim()), 'message text must contain text'),
+  mode: sessionDeliveryModeSchema.optional(),
+  summary: z.string().trim().min(1).max(240).optional(),
+  expectsReply: z.boolean().optional(),
+}).strict();
+const sessionMessageInboxSchema = z.object({
+  sessionId: publicSessionMessageId,
+  host: publicSessionMessageId.optional(),
+  direction: z.enum(['all', 'sent', 'received']).optional(),
+  pendingOnly: z.boolean().optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+  offset: z.number().int().min(0).optional(),
 }).strict();
 // `projectRoot` is an explicit scope, so an empty string must be refused rather than silently
 // degrading to the gateway's multi-root discovery (see `workflowRoots`'s isolated branch).
 const workflowProjectRoot = z.string().trim().min(1).optional();
 const workflowListSchema = z.object({ originSessionId: string.optional(), projectRoot: workflowProjectRoot }).strict();
 const workflowGetSchema = z.object({ originSessionId: string.optional(), projectRoot: workflowProjectRoot, workflowId: string }).strict();
-/** Promote needs only the evidence line: the workflow bytes are read from disk and anchored by digest. */
-const workflowPromoteSchema = z.object({ evidence: z.string().trim().max(2000).optional() }).strict();
+/** Promote accepts the legacy evidence line and the flywheel's clean-context reproduction evidence. */
+const workflowPromoteSchema = z.object({ evidence: z.string().trim().max(2000).optional(),
+  reproduceEvidence: z.string().trim().max(4000).optional() }).strict();
 /** Rollback moves the formal pointer to a stored snapshot; the reason is mandatory audit text. */
 const workflowRollbackSchema = z.object({ targetDigest: z.string().regex(/^[a-f0-9]{64}$/), reason: z.string().trim().min(1).max(2000) }).strict();
 const executionSubmitSchema = z.object({ ...originFields, targetId: string, input: z.record(z.string(), z.unknown()),
   clientRequestId: string.optional(), title: string.optional(), parentJobRef: z.object({ sourceId: string, jobId: string }).strict().optional(),
   parentAttemptId: string.optional(), purpose: string.optional(), resultRevision: string.optional(), caseId: string.optional(),
-  handoffId: string.optional(),
+  caseGoal: z.string().trim().min(1).max(4000).optional(), handoffId: string.optional(),
   replacesJobRef: z.object({ sourceId: string, jobId: string }).strict().optional(), initiatedBy: actorSchema.optional(),
   notifySessions: notifySessionsSchema }).strict();
 const executionJobSchema = z.object({ ...originFields, jobId: string }).strict();
@@ -304,10 +427,125 @@ const executionEventsSchema = z.object({ ...originFields, jobId: string.optional
   limit: z.number().int().min(1).max(500).default(100) }).strict();
 const executionReviewSchema = executionJobSchema.extend({ attemptId: string, resultRevision: string, resultDigest: string,
   reviewStatus: z.enum(['pending', 'accepted', 'changes_requested']), note: string.optional(), decidedBy: actorSchema }).strict();
+// -------------------------------------------------------------------------------------------------
+// Async Todo private RPCs (PR-C, §6.1). They are dispatched ONLY by their own `invokeMethod()` branches:
+// none of them is added to REMOTE_AGENT_METHODS / capabilities / the manifest, so the published byte
+// budget cannot move by a single byte (A36).
+// -------------------------------------------------------------------------------------------------
+/** `stepWorkflowSchema` caps one step goal at 4000 characters; the supplement must fit inside that. */
+const STEP_GOAL_MAX_CODEPOINTS = 4000;
+const asyncTodoItemId = z.string().trim().min(1).max(512);
+/** `async_todo_upsert`: 1..50 items of the `todo_update` union (goal edits and `{todoId, delete:true}`). */
+const asyncTodoUpsertSchema = z.object({ ...originFields,
+  items: z.array(z.unknown()).min(1).max(50),
+  expectedBoardRevision: z.number().int().min(0).optional(),
+  clientRequestId: string.optional(),
+  /** Optional audit identity; it may name a coach, never a person (§6.1 permission column). */
+  decidedBy: actorSchema.optional(),
+}).strict();
+const asyncTodoListSchema = z.object({ ...originFields,
+  lifecycle: z.enum(['active', 'parked_waiting', 'blocked_human', 'terminal']).optional(),
+  caseId: asyncTodoItemId.optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+  offset: z.number().int().min(0).default(0),
+}).strict();
+const asyncTodoGetSchema = z.object({ ...originFields, todoId: asyncTodoItemId }).strict();
+const asyncTodoDeleteSchema = z.object({ ...originFields, todoId: asyncTodoItemId,
+  expectedBoardRevision: z.number().int().min(0).optional() }).strict();
+/**
+ * `async_todo_dispatch` has exactly four mutually exclusive shapes, checked in one refinement so the
+ * caller gets a 400 before any target resolution could create a Job:
+ *   - `todoId`      an existing board todo (single, horizontal);
+ *   - `todo`        one inline todo (single, horizontal, requires an explicit stable `todoId`);
+ *   - `todos`       2..50 inline todos (vertical queue);
+ *   - `todoIds`     2..50 existing board todos (vertical queue).
+ */
+const asyncTodoDispatchSchema = z.object({ ...originFields,
+  todoId: asyncTodoItemId.optional(),
+  todo: todoItemInputSchema.optional(),
+  todos: z.array(todoItemInputSchema).min(2).max(50).optional(),
+  todoIds: z.array(asyncTodoItemId).min(2).max(50).optional(),
+  targetId: string,
+  cwd: z.string().trim().max(4096).optional(),
+  agentPreset: z.string().trim().max(512).optional(),
+  sandboxMode: z.enum(['read-only']).optional(),
+  readOnlyPaths: z.array(z.string()).max(64).optional(),
+  deliveryMode: deliveryModeSchema.optional(),
+  routingRoleId: z.string().trim().max(512).optional(),
+  routingSlot: z.enum(['worker', 'reviewer']).optional(),
+  peerJobId: z.string().trim().max(512).optional(),
+  title: z.string().trim().max(512).optional(),
+  purpose: z.string().trim().max(512).optional(),
+  /** Only the INLINE `todo` form may carry it; a board todo already froze its own atomic task id. */
+  atomicTaskId: z.string().trim().max(512).optional(),
+  replacesJobId: z.string().trim().max(512).optional(),
+  expectedBoardRevision: z.number().int().min(0).optional(),
+  expectedTodoRevision: z.number().int().min(0).optional(),
+  /**
+   * §6.2: optional batch-level context. The instruction of a Todo dispatch is each item's `goal`; this is
+   * a supplement that is appended to every compiled step goal (≤4000 code points, so it can never crowd
+   * out the per-step contract).
+   */
+  prompt: z.string().trim().max(4000).optional(),
+  clientRequestId: string.optional(),
+  initiatedBy: actorSchema.optional(),
+  /** Read-only subscribers of the new job; validated and attached by `submitExecution` itself. */
+  notifySessions: notifySessionsSchema,
+}).strict().superRefine((value, ctx) => {
+  const shapes = [value.todoId, value.todo, value.todos, value.todoIds].filter(shape => shape !== undefined).length;
+  if (shapes !== 1) {
+    ctx.addIssue({ code: 'custom', message: 'async_todo_dispatch accepts exactly one of todoId, todo, todos, todoIds', path: ['todoId'] });
+  }
+  if (value.expectedTodoRevision !== undefined && (value.todo !== undefined || value.todos !== undefined || value.todoIds !== undefined)) {
+    ctx.addIssue({ code: 'custom', message: 'expectedTodoRevision is only meaningful when dispatching one existing todoId', path: ['expectedTodoRevision'] });
+  }
+});
+/** `async_todo_review`: one coach verdict on one item of one job. */
+const asyncTodoReviewSchema = z.object({ ...originFields,
+  todoId: asyncTodoItemId,
+  jobId: string,
+  reviewStatus: z.enum(['accepted', 'changes_requested']),
+  note: string.optional(),
+  attemptId: string.optional(),
+  resultRevision: string.optional(),
+  resultDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  decidedBy: actorSchema.optional(),
+}).strict();
 const workbenchContinueSchema = z.object({ prompt: string }).strict();
 const workbenchAcceptSchema = z.object({ note: string.optional() }).strict();
 const executionUnwatchSchema = executionJobSchema.extend({ reason: string }).strict();
 const caseGetSchema = z.object({ originSessionId: string, caseId: string }).strict();
+const caseGraphGetSchema = caseGetSchema;
+const caseWorkflowExportSchema = z.object({ workflowId: z.string(),
+  name: z.string().trim().min(1).max(200).optional(), description: z.string().max(2000).optional() }).strict();
+const caseGraphExportWorkflowSchema = caseGetSchema.extend(caseWorkflowExportSchema.shape).strict();
+const caseNodeAppendSchema = z.object({
+  ...originFields, caseId: string, nodeId: string.optional(), fromNodeId: string.optional(),
+  dependsOn: z.array(string).max(200).optional(), action: caseRouteActionSchema,
+  sessionSlot: z.string().trim().min(1).max(128).optional(), returnToSlot: z.string().trim().min(1).max(128).optional(),
+  targetId: string.optional(), roleId: string.optional(), jobId: string.optional(), replacesJobId: string.optional(),
+  title: z.string().trim().min(1).max(200).optional(), brief: z.string().trim().min(1).max(4000),
+  autonomy: caseAutonomyModeSchema.optional(), hasAutoGate: z.boolean().optional(), riskLevel: caseRiskLevelSchema.optional(),
+  cycleKey: z.string().trim().min(1).max(128).optional(), dispatch: z.boolean().optional(),
+  input: z.record(z.string(), z.unknown()).optional(), clientRequestId: string.optional(), initiatedBy: actorSchema.optional(),
+}).strict();
+const caseRouteProposeSchema = z.object({
+  ...originFields, caseId: string, fromNodeId: string, action: caseRouteActionSchema,
+  sessionSlot: z.string().trim().min(1).max(128).optional(), returnToSlot: z.string().trim().min(1).max(128).optional(),
+  targetId: string.optional(), roleId: string.optional(), title: z.string().trim().min(1).max(200).optional(),
+  brief: z.string().trim().min(1).max(4000), requestedAutonomy: caseAutonomyModeSchema.optional(), riskLevel: caseRiskLevelSchema.optional(),
+}).strict();
+const caseRouteDecideSchema = z.object({
+  ...originFields, caseId: string, proposalId: string, decision: z.enum(['approve', 'reject']), decidedBy: actorSchema,
+  note: z.string().trim().max(4000).optional(), briefOverride: z.string().trim().min(1).max(4000).optional(),
+  dispatch: z.boolean().optional(), input: z.record(z.string(), z.unknown()).optional(), clientRequestId: string.optional(),
+}).strict();
+/** Page/relay decisions never accept an actor claim; the gateway injects the configured reviewer. */
+const workbenchCaseRouteDecideSchema = z.object({
+  decision: z.enum(['approve', 'reject']), note: z.string().trim().max(4000).optional(),
+  briefOverride: z.string().trim().min(1).max(4000).optional(), dispatch: z.boolean().optional(),
+  input: z.record(z.string(), z.unknown()).optional(), clientRequestId: string.optional(),
+}).strict();
 /** The coach answers an executor's process request: the same answer as the workbench page, naming who decided and why. */
 const processAnswerSchema = executionJobSchema.extend({ requestId: string, clientRequestId: string,
   outcome: z.enum(['accepted', 'cancelled', 'approved', 'rejected', 'abandoned']), answers: processRequestAnswerSchema.shape.answers, note: string.optional(), stopTask: z.literal(true).optional(),
@@ -338,6 +576,121 @@ function takeLifecycleModeInput(input: Record<string, unknown>): { mode?: Lifecy
 }
 
 /**
+ * `input.sandboxMode` is the caller's own request for a host-enforced read-only sandbox. Like
+ * `input.lifecycleMode` it is a gateway-side dispatch constraint: it is validated here (only the ONE
+ * narrowing value exists), stripped from the forwarded input so an older host never sees it, and
+ * re-applied as `metadata['1agents'].sandboxMode` by `sendWithRoute`. Any other value fails closed
+ * BEFORE `ledger.prepare`, so a widening request can never leave an orphan attempt.
+ */
+function takeSandboxModeInput(input: Record<string, unknown>): { rest: Record<string, unknown>; sandboxMode?: 'read-only' } {
+  if (input.sandboxMode === undefined) return { rest: input };
+  if (input.sandboxMode !== 'read-only') {
+    const received = JSON.stringify(input.sandboxMode) ?? String(input.sandboxMode);
+    throw new Error(`input.sandboxMode must be "read-only" (got ${received}); the sandbox can only be narrowed`);
+  }
+  const { sandboxMode: _notForwarded, ...rest } = input;
+  return { rest, sandboxMode: 'read-only' };
+}
+
+/**
+ * `input.atomicTaskId` names a Stage-1 task package at `<cwd>/.1agents/tasks/<id>/task.json`.
+ * The id is syntax-checked here and the package itself is loaded by the caller BEFORE `ledger.prepare`.
+ *
+ * `input.atomicTask` is the FREEZE the gateway itself wrote into the ledger input. It is an INTERNAL
+ * channel only: EVERY caller-supplied `input.atomicTask` is refused unconditionally — on
+ * `execution_submit` because it would be a forged contract, and on `execution_continue` because the
+ * inherited freeze travels through `options.inheritedAtomicTask`, never through caller input. That is
+ * what keeps a continue round from replacing (or inventing) the package it was dispatched with.
+ * Neither field is ever dispatched.
+ */
+function takeAtomicTaskInput(input: Record<string, unknown>): { rest: Record<string, unknown>; atomicTaskId?: string } {
+  if (Object.prototype.hasOwnProperty.call(input, 'atomicTask')) {
+    throw new Error('input.atomicTask is a gateway-frozen contract and must not be supplied by the caller');
+  }
+  const atomicTaskId = input.atomicTaskId;
+  if (atomicTaskId === undefined) return { rest: input };
+  if (typeof atomicTaskId !== 'string' || !ATOMIC_TASK_ID_PATTERN.test(atomicTaskId.trim())) {
+    throw new Error(`input.atomicTaskId must match ${ATOMIC_TASK_ID_PATTERN} (got ${JSON.stringify(atomicTaskId)})`);
+  }
+  const { atomicTaskId: _id, ...rest } = input;
+  return { rest, atomicTaskId: atomicTaskId.trim() };
+}
+
+/**
+ * `input.readOnlyPaths` is a caller's request to give the task READ-ONLY access to extra host paths.
+ * It is validated here (a non-empty absolute array, each entry canonicalised and cleared against the
+ * sensitive-path blacklist by {@link validateReadOnlyPaths}) BEFORE `ledger.prepare`, so an invalid or
+ * sensitive entry leaves ZERO orphan attempts. The list is stripped from the forwarded input and
+ * re-applied as `metadata['1agents'].preflight.readOnlyPaths` by `sendWithRoute`, so the host grants it
+ * `ro` only and a task can never widen itself to a write through this field.
+ */
+async function takeReadOnlyPathsInput(input: Record<string, unknown>): Promise<{
+  rest: Record<string, unknown>; readOnlyPaths?: string[];
+}> {
+  if (input.readOnlyPaths === undefined) return { rest: input };
+  const readOnlyPaths = await validateReadOnlyPaths(input.readOnlyPaths);
+  const { readOnlyPaths: _paths, ...rest } = input;
+  return { rest, readOnlyPaths };
+}
+
+/**
+ * Split the FROZEN atomic task out of a *stored* attempt input (trusted ledger bytes) before it is
+ * merged with caller input. Only this internal path may name `atomicTask`; a stored value that no
+ * longer validates is refused instead of silently continuing without the frozen gate.
+ */
+function takeStoredAtomicTask(input: Record<string, unknown>): {
+  rest: Record<string, unknown>; atomicTask?: AtomicTaskFreeze;
+} {
+  if (input.atomicTask === undefined) return { rest: input };
+  const parsed = atomicTaskFreezeSchema.safeParse(input.atomicTask);
+  if (!parsed.success) throw new Error('The stored atomic task freeze is invalid; refusing to continue this job');
+  const { atomicTask: _frozen, ...rest } = input;
+  return { rest, atomicTask: parsed.data };
+}
+
+/**
+ * A continue round can only INHERIT the contract it was dispatched under. Checked at the
+ * `execution_continue` entry, BEFORE the merge with `attempt.input`, so a forged copy can never be
+ * re-merged into the next attempt: naming `atomicTask` is refused outright, and `atomicTaskId` may
+ * only repeat the frozen id (a non-atomic job can never be upgraded into an atomic task).
+ */
+function assertContinueAtomicTaskInput(callerInput: Record<string, unknown>, inherited: AtomicTaskFreeze | undefined): void {
+  if (Object.prototype.hasOwnProperty.call(callerInput, 'atomicTask')) {
+    throw new Error('input.atomicTask is a gateway-frozen contract and must not be supplied on execution_continue');
+  }
+  const requested = callerInput.atomicTaskId;
+  if (requested === undefined) return;
+  if (!inherited) {
+    throw new Error('input.atomicTaskId cannot be introduced on execution_continue: the job was not dispatched as an atomic task');
+  }
+  const normalized = typeof requested === 'string' ? requested.trim() : requested;
+  if (normalized !== inherited.spec.id) {
+    throw new Error(`input.atomicTaskId "${String(requested)}" does not match the frozen atomic task "${inherited.spec.id}"`);
+  }
+}
+
+/** The four fields only the gateway may write into a step workflow (§5.2 item 4). */
+const GATEWAY_OWNED_STEP_FIELDS = ['atomicTask', 'atomicTaskFreeze', 'scriptGate', 'atomicTaskId'] as const;
+
+/**
+ * Reject EVERY caller-supplied gateway-owned atomic field, wherever it hides. `atomicTaskId` is allowed
+ * only on the Todo path (the compiler writes it); on a raw `stepWorkflow` the caller may never name the
+ * frozen contract at all. A caller trying to smuggle a freeze into `steps[]` gets a 400 and zero jobs.
+ */
+function assertNoCallerAtomicContract(workflow: unknown): void {
+  const visit = (node: unknown, label: string): void => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+    const record = node as Record<string, unknown>;
+    for (const field of GATEWAY_OWNED_STEP_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(record, field)) continue;
+      throw new Error(`input.stepWorkflow${label}.${field} is a gateway-frozen atomic task contract and must not be supplied by the caller`);
+    }
+    if (Array.isArray(record.steps)) record.steps.forEach((step, index) => visit(step, `${label}.steps[${index}]`));
+  };
+  visit(workflow, '');
+}
+
+/**
  * Split a v2 step workflow (and its prompt runtime) out of `input.input` before dispatch, so the whole
  * workflow and any later step's instructions are NEVER forwarded to the remote executor — only the Step-1
  * progressive-disclosure prompt is. The caller validates + turns it into that prompt before `ledger.prepare`.
@@ -346,6 +699,10 @@ function takeStepWorkflowInput(input: Record<string, unknown>): {
   rest: Record<string, unknown>; workflow?: unknown; runtime?: { roleDir?: string; cwd?: string; basePrompt?: string };
 } {
   if (input.stepWorkflow === undefined) return { rest: input };
+  // §5.2 item 4 / A9: the atomic contract is a GATEWAY-FROZEN fact. A caller-supplied freeze — hidden
+  // at the top level or inside ANY `steps[]` entry — is refused outright (400), never stripped, so a
+  // forged `scriptGate` can never reach the ledger as if the gateway had measured it.
+  assertNoCallerAtomicContract(input.stepWorkflow);
   const { stepWorkflow, stepRuntime, ...rest } = input;
   const runtime = stepRuntime && typeof stepRuntime === 'object' && !Array.isArray(stepRuntime)
     ? stepRuntime as { roleDir?: string; cwd?: string; basePrompt?: string } : undefined;
@@ -372,11 +729,142 @@ function takeWorkflowIdInput(input: Record<string, unknown>): { rest: Record<str
   return { rest, ...(typeof workflowId === 'string' ? { workflowId } : {}), ...(typeof workflowDigest === 'string' ? { workflowDigest } : {}) };
 }
 
+/**
+ * Publish the Case RPC shape without repeating size-only Zod annotations for every string/array field.
+ * The original strict schemas still enforce all lengths and record-key rules at the invoke boundary.
+ */
+function caseMethodParameters(schema: z.ZodType): Record<string, unknown> {
+  const compact = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    const record = value as Record<string, unknown>;
+    for (const key of ['minLength', 'maxLength', 'maxItems', 'propertyNames']) delete record[key];
+    if (Array.isArray(record.enum)) delete record.type;
+    if (record.additionalProperties && typeof record.additionalProperties === 'object'
+      && !Array.isArray(record.additionalProperties) && Object.keys(record.additionalProperties).length === 0) {
+      delete record.additionalProperties;
+    }
+    for (const child of Object.values(record)) compact(child);
+  };
+  const parameters = z.toJSONSchema(schema) as Record<string, unknown>;
+  compact(parameters);
+  return parameters;
+}
+
+const SKILL_NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const PROJECTION_INPUT_LIMIT = 256 * 1024;
+const skillPackInputSchema = z.object({
+  skills: z.array(z.string().regex(SKILL_NAME_PATTERN)).min(1).max(1000),
+  sourceDirs: z.array(z.string().trim().min(1).max(4096).refine(value => !value.includes('\0'), 'sourceDirs cannot contain NUL')).min(1).max(32).optional(),
+}).strict();
+const acceptanceInputSchema = z.object({
+  checklistRef: z.string().trim().min(1).max(4096).optional(),
+  rubricRef: z.string().trim().min(1).max(4096).optional(),
+}).strict();
+
+function assertProjectionInputBytes(value: unknown, label: string): void {
+  if (Buffer.byteLength(JSON.stringify(value), 'utf8') > PROJECTION_INPUT_LIMIT) {
+    throw new Error(`${label} must not exceed ${PROJECTION_INPUT_LIMIT} bytes`);
+  }
+}
+
+/** Gateway-only projection inputs: validate and strip them before target/host dispatch. */
+function takeSkillPackInput(input: Record<string, unknown>): { rest: Record<string, unknown>; skillPack?: z.output<typeof skillPackInputSchema> } {
+  if (input.skillPack === undefined) return { rest: input };
+  const skillPack = skillPackInputSchema.parse(input.skillPack);
+  assertProjectionInputBytes(skillPack, 'input.skillPack');
+  const { skillPack: _notForwarded, ...rest } = input;
+  return { rest, skillPack };
+}
+
+function takeAcceptanceInput(input: Record<string, unknown>): { rest: Record<string, unknown>; acceptance?: z.output<typeof acceptanceInputSchema> } {
+  if (input.acceptance === undefined) return { rest: input };
+  const acceptance = acceptanceInputSchema.parse(input.acceptance);
+  assertProjectionInputBytes(acceptance, 'input.acceptance');
+  const { acceptance: _notForwarded, ...rest } = input;
+  return { rest, acceptance };
+}
+
+/**
+ * PR-T1: split the gateway-private causal tags out of `input.input` before ANY other validation, so a
+ * malformed `traceId`/`causedBy` fails closed BEFORE `ledger.prepare` (zero orphan jobs) and the tags
+ * are never forwarded to the remote host or persisted into the attempt's forwarded input.
+ */
+function takeTelemetryInput(input: Record<string, unknown>): { rest: Record<string, unknown>; traceId?: string; causedBy?: CausedByInput } {
+  if (input.traceId === undefined && input.causedBy === undefined) return { rest: input };
+  const { traceId, causedBy, ...rest } = input;
+  const parsedTrace = traceId === undefined ? undefined : telemetryTraceIdSchema.parse(traceId);
+  const parsedCausedBy = causedBy === undefined ? undefined : causedByInputSchema.parse(causedBy);
+  return { rest, ...(parsedTrace !== undefined ? { traceId: parsedTrace } : {}),
+    ...(parsedCausedBy !== undefined ? { causedBy: parsedCausedBy } : {}) };
+}
+
+function isPathInside(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+/** A canonical spelling of a path: `realpath` when it exists, otherwise a lexical `resolve`. */
+function canonicalPathSafe(value: string): string {
+  try { return realpathSync(value); } catch { return path.resolve(value); }
+}
+
+/**
+ * Whether two host paths denote the SAME location. The previous round records the HOST-reported
+ * (canonical) `cwd`, while a continue resolves the caller's own spelling, so a symlinked/relative
+ * equivalent — or one side being absent — must not be mistaken for a changed cwd.
+ */
+function sameCanonicalPath(a: string | undefined, b: string | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a === '' || b === '') return false;
+  return canonicalPathSafe(a) === canonicalPathSafe(b);
+}
+
+/**
+ * A stable key for a worker-tree SOURCE path, for deduplicating `mergedWorktreeCount`.
+ *
+ * The point is that two distinct worktrees folding into one main workspace must count as TWO, while
+ * two spellings of the SAME worktree (`<root>///x` vs `<root>/x`) must count as ONE. We normalize
+ * trailing separators (keeping the filesystem root `/` intact) and let the OS path normalization handle
+ * `.`/`..`; we do NOT realpath here because a DELETED historical worktree has no target to resolve.
+ */
+function normalizedWorktreeKey(cwd: string): string {
+  if (typeof cwd !== 'string' || cwd.length === 0) return cwd;
+  const normalized = path.normalize(cwd);
+  let value = normalized.length > 1 ? normalized.replace(/[\\/]+$/, '') : normalized;
+  return value;
+}
+
+/** Realpath admission must precede every projection write, not just the later host preflight. */
+async function admittedCwd(cwd: string, allowedDirectories?: readonly string[]): Promise<string> {
+  const cwdReal = await realpath(path.resolve(cwd));
+  if (!(await stat(cwdReal)).isDirectory()) throw new Error('Execution cwd must point to a directory');
+  if (!allowedDirectories?.length) return cwdReal;
+  const allowedReal: string[] = [];
+  for (const directory of allowedDirectories) {
+    const real = await realpath(path.resolve(directory)).catch(() => { throw new Error(`Allowed root must already exist and be a directory: ${directory}`); });
+    if (!await stat(real).then(info => info.isDirectory()).catch(() => false)) throw new Error(`Allowed root must already exist and be a directory: ${directory}`);
+    allowedReal.push(real);
+  }
+  if (!allowedReal.some(root => isPathInside(root, cwdReal))) {
+    throw new Error('Execution cwd is outside allowedDirectories after realpath resolution (including symlink escapes)');
+  }
+  return cwdReal;
+}
+
+function sameAcceptanceRefs(left: AcceptanceLock, right: Pick<AcceptanceLock, 'checklistRef' | 'rubricRef'>): boolean {
+  return left.checklistRef === right.checklistRef && left.rubricRef === right.rubricRef;
+}
+
+function sameAcceptanceLock(left: AcceptanceLock, right: AcceptanceLock): boolean {
+  return left.checklistRef === right.checklistRef && left.checklistDigest === right.checklistDigest
+    && left.rubricRef === right.rubricRef && left.rubricDigest === right.rubricDigest;
+}
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
   ...EXEMPLAR_METHODS,
-  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
+  execution_submit: { description: '向已登记目标提交任务；派发前持久保存jobId/attemptId和幂等请求。固定角色不接受cwd/preset覆盖。临时报告可用input.reportReview:{fileName}，机器文件检查与人工最终通过后父任务才完成。支持 input.routingSlot("worker"|"reviewer") 与 input.routingRoleId（或 roleId）自动读取 .1agents/roles/<roleId>/routing.json v2（或显式 input.routingFallback），并在派单边界自动回退及按 input.peerJobId 校验异模型族硬约束。可选 caseGoal 在全部预检通过后幂等开户并自动绑定 caseId（与显式 caseId 的 goal 冲突会 fail-closed）。可选 notifySessions 登记该任务或所属 case 的只读订阅。可选 input.lifecycleMode("trial"|"formal") 是网关侧治理参数，不转发给远端宿主：非该二值在落账前拒绝；formal 要求实际运行角色通过 formal 快照只读核验（或目标本身已发布 formal），否则 fail-closed；DelegationMirror.lifecycle_mode 优先投影调用方声明值，未声明时回退目标登记的 development.channel。', parameters: z.toJSONSchema(executionSubmitSchema) },
   execution_continue: { description: '同任务显式继续或返工，新建执行轮次；旧终态不重新打开，受理未知/关闭时禁止新派发。沿用既有 lifecycleMode，传入不同档位会被拒绝（跨档位须用 replacesJobRef 开新任务）。PPT仅重试验收用input:{recoveryMode:"review_only",reviewTargetId,sourceSnapshotDirectory?}，复用冻结成稿，不派制作。', parameters: z.toJSONSchema(executionContinueSchema) },
   execution_cancel: { description: '持久关闭任务并取消执行；PPT交付默认级联全部子任务，通用任务可显式cascade=true。未知受理或失联保留未决状态，确认全部停止后才完成关闭。', parameters: z.toJSONSchema(executionCancelSchema) },
   execution_get: { description: '读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。', parameters: z.toJSONSchema(executionGetSchema) },
@@ -397,8 +885,13 @@ const EXECUTION_METHODS = attachMethodReturns({
   execution_pending_approvals: { description: '跨任务汇总当前待审批的 A2A 过程请求（工具权限/计划/提问）、待裁决的任务单改进提议与活跃任务单；支持按 originSessionId 或 jobId 过滤。', parameters: z.toJSONSchema(executionPendingApprovalsSchema) },
   execution_inbox: { description: '读取领域交付任务的完成/需决策通知；旧A2A收件箱保持原合同。', parameters: z.toJSONSchema(inboxSchema) },
   execution_ack: { description: '确认已处理领域交付通知，不修改业务验收或执行状态。', parameters: z.toJSONSchema(ackSchema) },
-  case_open: { description: '开一件事：写下目标，登记进账本。之后 handoff_space、handoff_offer 和带 caseId 的提交都只能引用已存在的一件事，不会隐式创建。可选 notifySessions 登记 case 级订阅，之后该 case 的新任务与交接自动继承。', parameters: z.toJSONSchema(caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict()) },
-  case_get: { description: '读取一件事：目标、共享产物空间、其下的任务、交接、约定和待确认。不派单，不决定。', parameters: z.toJSONSchema(caseGetSchema) },
+  case_open: { description: 'Open or reopen a case.', parameters: caseMethodParameters(caseOpenSchema.extend({ notifySessions: notifySessionsSchema }).strict()), returns: CASE_RETURNS.case_open },
+  case_get: { description: 'Read one case.', parameters: caseMethodParameters(caseGetSchema) },
+  case_graph_get: { description: 'Read runtime DAG.', parameters: caseMethodParameters(caseGraphGetSchema), returns: CASE_RETURNS.case_graph_get },
+  case_graph_export_workflow: { description: 'Preview a human-gated trial workflow from passed nodes; read-only.', parameters: caseMethodParameters(caseGraphExportWorkflowSchema), returns: CASE_RETURNS.case_graph_export_workflow },
+  case_node_append: { description: 'Append node or route proposal.', parameters: caseMethodParameters(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
+  case_route_propose: { description: 'Propose a route.', parameters: caseMethodParameters(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
+  case_route_decide: { description: 'Coach route decision; people use the workbench.', parameters: caseMethodParameters(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
   ...TICKET_METHODS,
   ...HANDOFF_METHODS,
 });
@@ -418,7 +911,9 @@ export const REMOTE_AGENT_METHODS = attachMethodReturns({
   remote_agent_ack: { description: '确认主会话已处理指定通知。noticeId 稳定，重复确认安全。', parameters: z.toJSONSchema(ackSchema) },
   session_bind: { description: '将主会话绑定到配置的 Codex 或 DSH 宿主及其已有会话 ID。同一归属不可静默换目标；在派任务前绑定可自动接收其完成通知。', parameters: z.toJSONSchema(sessionBindSchema) },
   session_send: { description: '向已绑定的主会话可靠投递消息。messageId 是稳定幂等键；立即返回持久投递回执，通过 session_delivery_get 查询。accepted 仅表示宿主已接收入队。', parameters: z.toJSONSchema(sessionSendSchema) },
-  session_message_send: { description: '跨会话留言：fromSessionId 必填，正文自动带 msg_from_session_id 让接收方看见发件方。目标已绑定时入该归属队列，与 A2A 任务通知在同一 FIFO 内自动合并为一次宿主投递；未绑定时直接入目标队列，无需接收方先 bind。messageId 是稳定幂等键，a2a-notice:/execution-notice:/process-request: 前缀保留给任务通知。', parameters: z.toJSONSchema(sessionMessageSendSchema) },
+  session_message_send: { description: '留言：带 msg_id、回复要求；发件人/宿主/threadId 后台保存，回复时解析。', parameters: caseMethodParameters(sessionMessageSendSchema) },
+  session_message_reply: { description: '按消息 ID 回复：校验接收方，解析发件人/宿主/threadId；拒绝目标参数，支持 expectsReply。', parameters: caseMethodParameters(sessionMessageReplySchema) },
+  session_message_inbox: { description: '查询线程；pendingOnly 仅看需回复且未获回复的消息。', parameters: caseMethodParameters(sessionMessageInboxSchema) },
   session_delivery_get: { description: '查询本主会话的消息投递状态。unknown 必须先核实宿主是否已接收，不能盲目重发。', parameters: z.toJSONSchema(sessionMessageSchema) },
   session_delivery_resolve: { description: '核实 unknown 或处理 rejected 投递并记录依据。accepted=true 表示已确认入队；false 仅用于已证实未入队且已处理阻碍后释放重试。note 必填，不等于任务业务处理确认。', parameters: z.toJSONSchema(sessionResolveSchema) },
   session_binding_get: { description: '只读查询主会话是否已绑定宿主，以及该归属的投递计数和是否阻塞。不返回宿主凭据、hostFingerprint 或消息正文。unknown 或 rejected 大于 0 时 blocked 为 true。', parameters: z.toJSONSchema(sessionOriginSchema) },
@@ -452,6 +947,13 @@ interface Job {
   deliveryMode?: DeliveryMode;
   /** Actual selected route & fallback trail recorded at dispatch acceptance. */
   routing?: AttemptRoutingRecord;
+  /**
+   * The gateway's OWN measured `AtomicTaskReceipt` for a task whose script gate froze as
+   * `runnableAtSubmit: true`. Stored in gateway state (JSON `gateway.json` / SQLite `a2a_jobs`), which
+   * the worker cannot write, so it is the sole authority for that round's gate verdict. Persisting it
+   * also makes a restart idempotent: the gate is never measured twice.
+   */
+  gatewayAtomicTaskReceipt?: AtomicTaskReceipt;
 }
 
 export class WorkbenchArtifactError extends Error {
@@ -476,8 +978,57 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   /** A shared space or role directory the host refused for a job; the task ran without it. */
   artifactSpaceRefusals?: Record<string, { at: string; path: string; reason: string }> }
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
+/**
+ * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
+ * (`failed` / `canceled` / `unknown`), so a notice path that only holds the wire state must translate
+ * before it decides anything — never compare the two vocabularies directly.
+ */
+function ledgerStatusOfWireState(state: string): string {
+  if (state === 'TASK_STATE_COMPLETED') return 'completed';
+  if (state === 'TASK_STATE_CANCELED') return 'canceled';
+  if (state === 'TASK_STATE_REJECTED') return 'rejected';
+  if (state === 'TASK_STATE_FAILED') return 'failed';
+  return 'unknown';
+}
 /** Terminal ledger execution statuses (the wire `TASK_STATE_*` set above is for wrapper tasks). */
 const ledgerTerminalStatuses = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
+/**
+ * The compact fact set a `task_updated` frame describes. Two writes with the same signature are
+ * indistinguishable to a reader, so a heartbeat/timestamp-only mutation publishes nothing.
+ */
+function taskUpdateSignature(job: LedgerJob, attempt: LedgerAttempt | undefined,
+  acceptance: BusinessAcceptance | undefined, receipt: AtomicTaskReceipt | undefined): string {
+  const steps = job.steps?.map(step => `${step.stepId}:${step.status}:${step.resultRevision ?? ''}`).join(',') ?? '';
+  return [job.executionStatus, job.currentAttemptId, job.title ?? '', job.resultRevision ?? '',
+    attempt?.executionStatus ?? '', attempt?.submissionStatus ?? '', attempt?.phase ?? '',
+    attempt?.result?.observedAt ?? '', attempt?.result?.resultDigest ?? '', String(attempt?.result?.resultSummary?.length ?? 0),
+    acceptance?.reviewStatus ?? '', acceptance?.recordedAt ?? '',
+    receipt ? `${receipt.atomicTaskId}:${receipt.ok}` : '', steps].join('\u0000');
+}
+/**
+ * A `process_request` detail is person-facing approval context, so it is trimmed to one line AND
+ * stripped of the common credential shapes before it ever enters an SSE frame.
+ */
+function redactEventText(value: string, max = 240): string {
+  const redacted = value
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[redacted]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,})/g, '[redacted]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{8,})/g, '[redacted]')
+    .replace(/\b(xox[baprs]-[A-Za-z0-9-]{8,})/g, '[redacted]')
+    .replace(/\b(AKIA[0-9A-Z]{12,})/g, '[redacted]')
+    .replace(/\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g, '[redacted]');
+  const single = redacted.replace(/\s+/g, ' ').trim();
+  return single.length <= max ? single : `${single.slice(0, max - 1)}…`;
+}
+/** One line, bounded: a result preview is a hint that the result changed, never the result text. */
+function workbenchPreview(value: string): string {
+  const single = value.replace(/\s+/g, ' ').trim();
+  return single.length <= WORKBENCH_EVENT_PREVIEW_MAX_CHARS
+    ? single
+    : `${single.slice(0, WORKBENCH_EVENT_PREVIEW_MAX_CHARS - 1)}…`;
+}
+/** P0.5: how far a process request bubbles up, and how deep a parent may aggregate. Also the cycle guard. */
+const PROCESS_REQUEST_MAX_DELEGATION_HOPS = 16;
 const actionable = new Set([...terminal, 'TASK_STATE_INPUT_REQUIRED', 'TASK_STATE_AUTH_REQUIRED']);
 const wire = (task: Task): Record<string, any> => Task.toJSON(task) as Record<string, any>;
 const taskState = (job: Job): string => wire(Task.fromJSON(job.task)).status?.state ?? 'TASK_STATE_UNSPECIFIED';
@@ -563,6 +1114,30 @@ function requestedDeliveryMode(field: unknown, declared: DeliveryMode | undefine
 const ARCHIVE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 /** Short window within which repeated save() calls collapse into one atomic write (well under 500 ms). */
 const SAVE_COALESCE_MS = 200;
+/** One `reconcile()` phase may warn at most this often, so a permanently failing phase cannot flood the log. */
+const RECONCILE_ERROR_LOG_INTERVAL_MS = 60_000;
+/** Raised by the per-phase watchdog; the phase's own work is left running, only the wait is abandoned. */
+class ReconcilePhaseTimeout extends Error {
+  constructor(readonly phase: string, readonly timeoutMs: number) {
+    super(`reconcile phase ${phase} did not settle within ${timeoutMs}ms`);
+    this.name = 'ReconcilePhaseTimeout';
+  }
+}
+/**
+ * `reconcile()` rounds in a row ONE phase may time out before `/health` reports `degraded`.
+ *
+ * A single abandoned phase is a blip; the same phase hitting its watchdog round after round (the 324-timeout
+ * incident) means the work is hung, even though every round still "completes" and so never looks stalled.
+ */
+const RECONCILE_DEGRADED_CONSECUTIVE_TIMEOUTS = 3;
+
+/** Raised when ONE job's remote pull exceeds `refreshTimeoutMs`; unlike a phase, that pull is actively aborted. */
+class RefreshTimeoutError extends Error {
+  constructor(readonly remote: string, readonly taskId: string, readonly timeoutMs: number) {
+    super(`refresh for ${remote}/${taskId} did not settle within ${timeoutMs}ms`);
+    this.name = 'RefreshTimeoutError';
+  }
+}
 
 export class RemoteAgentGateway {
   readonly config: Config;
@@ -603,12 +1178,42 @@ export class RemoteAgentGateway {
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly automaticCloseStopped = new Set<string>();
   private readonly now: () => number;
+  /**
+   * Optional, injectable observer for a rejected `/invoke` (P1). It is handed the SAME redacted audit
+   * record the gateway logs, never the raw params/prompt/header, so a unit test can assert on it without
+   * the gateway exposing anything sensitive. Default: no-op.
+   */
+  readonly onInvokeRejected?: (audit: {
+    status: 400; method: string; originSessionId?: string; kind: string;
+    issues?: { path: string; code: string }[];
+  }) => void;
   private idleScannedAt = Number.NEGATIVE_INFINITY;
   /** taskId and status timestamp of INPUT_REQUIRED turns already warned about. */
   private readonly inputRequiredAlerts = new Map<string, { sessionId?: string; contextId: string; since: string }>();
   private closeFailures = 0;
   private reconciling?: Promise<void>;
+  /** Watchdog bookkeeping for the background main loop; all times are `this.now()` milliseconds. */
+  private reconcileStartedAt?: number;
+  private lastReconcileCompletedAt?: string;
+  private lastReconcileDurationMs?: number;
+  private lastReconcileError?: { phase: string; message: string; at: string };
+  private reconcileTimeouts = 0;
+  private reconcileFailures = 0;
+  /** Consecutive watchdog hits per phase; cleared the moment that phase settles again (see `runReconcilePhase`). */
+  private readonly consecutivePhaseTimeouts = new Map<string, number>();
+  /** Last throttled warn per phase, so one permanently broken phase cannot flood the log. */
+  private readonly reconcileErrorLoggedAt = new Map<string, number>();
   private workbenchQueue: Promise<void> = Promise.resolve();
+  /**
+   * Step-1 read-only SSE event centre (`GET /workbench/events`). It is owned by the gateway process,
+   * so every ledger mutation and every process-request write can publish a compact frame without an
+   * extra poll. `serveA2AGateway` closes it as part of its own shutdown.
+   */
+  readonly workbenchEvents: WorkbenchEventHub;
+  /** Highest ledger event sequence already turned into a `task_updated` frame. */
+  private lastPublishedSequence = 0;
+  /** Last published signature per job, so a timing-only mutation publishes nothing. */
+  private readonly taskUpdateSignatures = new Map<string, string>();
   /** Immutable, digest-anchored workflow version history; the formal pointer is a person's decision only. */
   private readonly workflowVersions: WorkflowVersionStore;
   private readonly timer: NodeJS.Timeout;
@@ -620,10 +1225,34 @@ export class RemoteAgentGateway {
   private readonly storage: GatewayStorage;
   /** In SQLite mode the ledger's hot state loaded from `gateway.sqlite`; unused for JSON. */
   private readonly initialLedgerState?: LedgerState;
-
-  constructor(input: A2AGatewayConfig, options: { now?: () => number } = {}) {
+  /** PR-T1: append-only topology edge sink (JSONL by default, the SQLite table when that backend is on). */
+  private readonly telemetry: TelemetryEdgeStore;
+  /** PR-T1: bounded "notice came back, not yet re-dispatched" window that makes the router loop visible. */
+  private readonly routingReturns = new RoutingReturnTracker();
+  /** PR-T17: short-lived, revision-keyed cache + in-flight coalescing shared by `/traces` and `/sessions`. */
+  private readonly telemetryPageCache = new Map<string, { expiresAt: number; value: TelemetryProjectionPage }>();
+  private readonly telemetryPageInFlight = new Map<string, Promise<TelemetryProjectionPage>>();
+  /**
+   * PR-T17: monotonic revision counter bumped by EVERY accepted edge append (see the constructor,
+   * where it wraps `telemetry.append` itself) so a direct store write cannot leave the page cache
+   * serving a projection built from an edge set the caller has already changed.
+   */
+  private telemetryEdgeEpoch = 0;
+  /**
+   * PR-T17: bumped by the hot-record moves that bypass `ledger.mutate` — cold archiving, session-archive
+   * hiding and rehydration. Those add or remove jobs/attempts WITHOUT recording a job event, so
+   * `nextSequence`/`events.length` alone would not see them and the page cache would keep listing a job
+   * that has just been archived (or miss one that has just been restored).
+   */
+  private telemetryLedgerEpoch = 0;
+  constructor(input: A2AGatewayConfig, options: { now?: () => number;
+    /** SSE hub tuning for `GET /workbench/events`; production uses the documented defaults. */
+    workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
+    onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
+    this.workbenchEvents = new WorkbenchEventHub({ ...(options.workbenchEvents ?? {}), now: this.now });
+    if (options.onInvokeRejected) this.onInvokeRejected = options.onInvokeRejected;
     if (!path.isAbsolute(this.config.stateDirectory)) throw new Error('stateDirectory must be absolute');
     mkdirSync(this.config.stateDirectory, { recursive: true, mode: 0o700 });
     // Reuse the A2A store's tested single-owner lease, in a separate empty
@@ -661,13 +1290,46 @@ export class RemoteAgentGateway {
       this.targets.ensureLegacyRemotes();
       this.agents = new AgentRegistry(this.config.stateDirectory);
       this.exemplars = new ExemplarStore({ stateDirectory: this.config.stateDirectory, config: this.config.exemplar });
+      // PR-T1: telemetry shares the unified database when SQLite is the backend; otherwise it is a
+      // separate append-only JSONL file. Either way it never participates in `storage.healthy`.
+      this.telemetry = new TelemetryEdgeStore({
+        stateDirectory: this.config.stateDirectory,
+        ...(this.storage.kind === 'sqlite' && this.storage.appendTelemetryEdge && this.storage.queryTelemetryEdges
+          ? { sqliteStore: { appendEdge: (edge: TopologyEdge) => this.storage.appendTelemetryEdge!(edge),
+            queryEdges: (filter?: TelemetryEdgeFilter) => this.storage.queryTelemetryEdges!(filter) } }
+          : {}),
+      });
+      // PR-T17: the edge epoch must count EVERY append, not only the ones this class routes through
+      // `recordEdge`. Tests and in-process tooling call `gateway.telemetry.append(...)` directly, and a
+      // cache keyed on the ledger alone would then keep serving a page projected from the old edge set.
+      // Wrapping the store's own method is the only place that cannot be bypassed.
+      const appendEdge = this.telemetry.append.bind(this.telemetry);
+      this.telemetry.append = (edge: Parameters<TelemetryEdgeStore['append']>[0]): boolean => {
+        const written = appendEdge(edge);
+        // A duplicate `edgeId` changes nothing, so it must not move the revision.
+        if (written) this.telemetryEdgeEpoch += 1;
+        return written;
+      };
+      // The delivery pump reports the exact instant a batch became `accepted`, which is the only honest
+      // source for `noticeDeliveredAt` (a later poll would measure the poll, not the delivery).
+      this.sessions.setOnEntriesAccepted(entries => this.recordNoticeDeliveries(entries));
       const ledgerBackend = this.storage.ledgerBackend;
-      this.ledger = new JobLedger(this.storage.kind === 'sqlite' ? this.initialLedgerState : this.state.ledger, next => {
+      const initialLedgerState = this.storage.kind === 'sqlite' ? this.initialLedgerState : this.state.ledger;
+      this.ledger = new JobLedger(initialLedgerState, next => {
         // JSON mode: route ledger mutations through the same coalesced writer as the rest of gateway.json.
         // SQLite mode: the backend already persisted the delta; only the in-memory mirror needs updating.
         this.state.version = 2;
         if (this.storage.kind === 'json') { this.state.ledger = next; this.save(); }
-      }, ledgerBackend);
+      }, ledgerBackend, {
+        // M2: the SSE publisher runs on BOTH backends (JSON persist and the SQLite transaction commit).
+        // It is a post-commit observer: a rolled-back mutation never publishes, and an observer error can
+        // never fail a ledger write (the ledger contains it).
+        onCommit: state => this.publishTaskUpdates(state),
+      });
+      // Baseline: history that predates this process is not replayed as if it just happened; a fresh
+      // client gets the snapshot instead.
+      const initialEvents = initialLedgerState?.events ?? [];
+      this.lastPublishedSequence = initialEvents.length ? initialEvents[initialEvents.length - 1]!.sequence : 0;
       if (this.storage.kind === 'json') {
         // Historical lookups (execution_get / remote_agent_get) pass through to terminal records moved cold.
         this.ledger.setArchivedLedgerSource(() => {
@@ -730,9 +1392,13 @@ export class RemoteAgentGateway {
       }
     }
     catch (error) { void this.projectDiscovery?.close().catch(() => {}); try { this.storage.close(); } catch { /* best effort */ } this.lease.close(); throw error; }
-    this.timer = setInterval(() => { void this.reconcile().catch(() => {}); }, this.config.pollIntervalMs);
+    this.timer = setInterval(() => {
+      // Never silently swallow a failed round: `logReconcileError` is throttled per phase, so a persistent
+      // fault is visible in the log without writing one line per poll tick.
+      void this.reconcile().catch(error => this.logReconcileError('reconcile', error instanceof Error ? error.message : String(error)));
+    }, this.config.pollIntervalMs);
     this.timer.unref();
-    void this.reconcile().catch(() => {});
+    void this.reconcile().catch(error => this.logReconcileError('reconcile', error instanceof Error ? error.message : String(error)));
   }
 
   /** Load the initial in-memory state (hot only) from the configured backend with the historical validation. */
@@ -777,6 +1443,217 @@ export class RemoteAgentGateway {
     return { job, ...(cwd ? { cwd } : {}), ...(jobDirectory ? { jobDirectory } : {}) };
   }
 
+  // -----------------------------------------------------------------------------------------------
+  // PR-D1: read-only dual-source evidence (redacted trajectory + authoritative gate facts).
+  //
+  // Everything below READS. No ledger mutation, no `flush()`, no telemetry append, no model call: the
+  // same facts always project the same packet, which is what makes the frozen copy replayable.
+  // -----------------------------------------------------------------------------------------------
+
+  /**
+   * The jobs a gate-evidence packet should cover, plus how many the scan cap itself dropped.
+   *
+   * `job` scope is the root job plus its causal neighbourhood (same `traceId`, anything that replaced
+   * it, and every delegation the trajectory named). `session` scope is every job whose
+   * `originSessionId` — or whose executor `backendRunRef.sessionId` — is one of the session's own
+   * spellings, matched through the PR-T19 normalization set so `session-<uuid>` and `<uuid>` agree.
+   *
+   * CR-S1: `scanTruncatedJobs` reports the rows `GATE_EVIDENCE_MAX_SCANNED_JOBS` dropped, so the packet
+   * can state the TRUE scope instead of only what this bounded scan materialized.
+   */
+  private gateEvidenceJobsFor(input: {
+    kind: 'job' | 'session';
+    jobId?: string;
+    sessionId?: string;
+    delegationJobIds?: ReadonlySet<string>;
+  }): { jobs: LedgerJobView[]; scanTruncatedJobs: number } {
+    let state: LedgerState;
+    try { state = this.ledger.readonlyState(); } catch { return { jobs: [], scanTruncatedJobs: 0 }; }
+    const allJobs = state.jobs;
+    const selected = new Set<string>();
+    if (input.kind === 'job') {
+      const root = input.jobId ? allJobs[input.jobId] : undefined;
+      if (!root) return { jobs: [], scanTruncatedJobs: 0 };
+      const rootTrace = root.traceId ?? root.jobId;
+      selected.add(root.jobId);
+      for (const job of Object.values(allJobs)) {
+        if ((job.traceId ?? job.jobId) === rootTrace) selected.add(job.jobId);
+        // A rework job names the job it replaces; keep the superseded round in view.
+        if (job.replacesJobRef?.jobId === root.jobId) selected.add(job.jobId);
+      }
+      const replaced = root.replacesJobRef?.jobId;
+      if (replaced && allJobs[replaced]) selected.add(replaced);
+    } else {
+      const candidates = new Set(sessionIdCandidates(input.sessionId ?? ''));
+      if (candidates.size > 0) {
+        const attemptsByJob = new Map<string, string[]>();
+        for (const attempt of Object.values(state.attempts)) {
+          const sessionId = attempt.backendRunRef?.sessionId;
+          if (typeof sessionId !== 'string' || !sessionId) continue;
+          const bucket = attemptsByJob.get(attempt.jobId) ?? [];
+          bucket.push(sessionId);
+          attemptsByJob.set(attempt.jobId, bucket);
+        }
+        for (const job of Object.values(allJobs)) {
+          if (candidates.has(job.originSessionId)
+            || (attemptsByJob.get(job.jobId) ?? []).some(id => candidates.has(id))) {
+            selected.add(job.jobId);
+          }
+        }
+      }
+    }
+    // A delegation the trajectory recorded is evidence even when the session match missed it.
+    for (const jobId of input.delegationJobIds ?? []) if (allJobs[jobId]) selected.add(jobId);
+    const scanned = [...selected]
+      .map(jobId => allJobs[jobId]!)
+      .sort((a, b) => (a.updatedAt === b.updatedAt ? (a.jobId < b.jobId ? -1 : 1) : (a.updatedAt < b.updatedAt ? 1 : -1)))
+      .slice(0, GATE_EVIDENCE_MAX_SCANNED_JOBS);
+    const views: LedgerJobView[] = [];
+    let unmaterialized = 0;
+    for (const job of scanned) {
+      try { views.push(this.ledger.get(job.originSessionId, job.jobId)); } catch {
+        // CR-R2 S1: a cold or foreign row is not evidence, but it IS still in scope. Counting it as
+        // truncated keeps `jobs.length + truncatedJobs` equal to the real scoped count, which is what
+        // `gate-evidence.ts` documents — silently dropping it would understate the scope.
+        unmaterialized += 1;
+      }
+    }
+    return {
+      jobs: views,
+      scanTruncatedJobs: Math.max(0, selected.size - scanned.length) + unmaterialized,
+    };
+  }
+
+  /** Read the ledger + telemetry + tickets + approvals side of the dual-source join. */
+  private gateEvidenceFacts(input: {
+    scope: GateEvidenceFacts['scope'];
+    jobId?: string;
+    sessionId?: string;
+    trajectoryDelegations?: DelegationRecord[];
+  }): GateEvidenceFacts {
+    const delegationJobIds = new Set(
+      (input.trajectoryDelegations ?? [])
+        .map(record => record.jobId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    const { jobs, scanTruncatedJobs } = this.gateEvidenceJobsFor({
+      kind: input.scope.kind,
+      ...(input.jobId ? { jobId: input.jobId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      delegationJobIds,
+    });
+    const jobIds = new Set(jobs.map(job => job.jobId));
+    // Edges are read PER TRACE (bounded) rather than by scanning the whole store into memory.
+    const edges: TopologyEdge[] = [];
+    const seenEdges = new Set<string>();
+    for (const traceId of [...new Set(jobs.map(job => job.traceId ?? job.jobId))].sort().slice(0, GATE_EVIDENCE_MAX_TRACES)) {
+      for (const edge of this.telemetry.query({ traceId })) {
+        if (seenEdges.has(edge.edgeId)) continue;
+        seenEdges.add(edge.edgeId);
+        edges.push(edge);
+      }
+    }
+    const tickets: Record<string, Ticket> = {};
+    let stateTickets: Record<string, Ticket> | undefined;
+    try { stateTickets = this.ledger.readonlyState().tickets; } catch { stateTickets = undefined; }
+    for (const [jobId, ticket] of Object.entries(stateTickets ?? {})) {
+      if (jobIds.has(jobId)) tickets[jobId] = ticket;
+    }
+    const sessionCandidates = new Set(input.sessionId ? sessionIdCandidates(input.sessionId) : []);
+    const processRequests = (this.state.processRequests ?? []).filter(request =>
+      jobIds.has(request.jobId) || (sessionCandidates.size > 0 && sessionCandidates.has(request.sessionId)));
+    return {
+      scope: input.scope,
+      jobs,
+      edges,
+      tickets,
+      processRequests,
+      ...(scanTruncatedJobs > 0 ? { scanTruncatedJobs } : {}),
+      ...(input.trajectoryDelegations && input.trajectoryDelegations.length > 0
+        ? { trajectoryDelegations: input.trajectoryDelegations }
+        : {}),
+    };
+  }
+
+  /**
+   * The `exemplar_capture` collector: freeze the gate facts that belong to the exemplar's own source.
+   *
+   * Returns `undefined` when the source has no ledger facts at all (nothing honest to freeze); the
+   * store then records `gate_evidence_unavailable` and the pack is written exactly as before.
+   */
+  private collectExemplarGateEvidence(context: GateEvidenceCaptureContext): GateEvidencePacket | undefined {
+    try {
+      if (context.sourceKind === 'job') {
+        if (!context.jobId) return undefined;
+        const facts = this.gateEvidenceFacts({
+          scope: { kind: 'job', rootJobId: context.jobId },
+          jobId: context.jobId,
+          ...(context.trajectoryDelegations ? { trajectoryDelegations: context.trajectoryDelegations } : {}),
+        });
+        if (facts.jobs.length === 0) return undefined;
+        return buildGateEvidencePacket(facts);
+      }
+      if (!context.sessionId) return undefined;
+      const facts = this.gateEvidenceFacts({
+        scope: { kind: 'session', rootSessionId: context.sessionId },
+        sessionId: context.sessionId,
+        ...(context.trajectoryDelegations ? { trajectoryDelegations: context.trajectoryDelegations } : {}),
+      });
+      if (facts.jobs.length === 0 && facts.processRequests.length === 0) return undefined;
+      return buildGateEvidencePacket(facts);
+    } catch {
+      // Fail-open: a gate read may never block freezing a useful exemplar.
+      return undefined;
+    }
+  }
+
+  /**
+   * PR-D1: the read-only dual-source evidence of one session.
+   *
+   * Source one is the reader's redacted trajectory (in process, `@1agents/session-reader`); source two
+   * is this gateway's authoritative ledger projection. The trajectory's own `delegations` are joined
+   * 1:1 against the ledger so a caller can see what the transcript claimed versus what was recorded.
+   *
+   * Read-only by contract: no ledger write, no telemetry append, no `flush()`. Fail-open on the
+   * trajectory side (a missing/oversized/corrupt journal answers `trajectoryUnavailableReason`), and
+   * the gate side still answers from the ledger.
+   */
+  async workbenchSessionDistillEvidence(
+    sessionId: string,
+    options: { includeTrajectory?: boolean; trajectoryView?: 'brief' | 'full' } = {},
+  ): Promise<SessionDistillEvidence> {
+    const view = options.trajectoryView ?? 'brief';
+    let trajectory: SessionTrajectory | undefined;
+    let trajectoryUnavailableReason: string | undefined;
+    if (options.includeTrajectory !== false) {
+      const outcome = await loadInProcessTrajectory(sessionId, {
+        view,
+        maxChars: view === 'full' ? DISTILL_TRAJECTORY_FULL_MAX_CHARS : DISTILL_TRAJECTORY_BRIEF_MAX_CHARS,
+        // Forward the directory ONLY when the operator configured one. Left unset, the reader performs
+        // its own all-host + cold-archive search — a default DSH directory here would silently hide
+        // every other host the reader supports (the PR-T10 invariant).
+        ...(this.config.sessionTimeline?.sessionsDir
+          ? { sessionsDirectory: this.config.sessionTimeline.sessionsDir }
+          : {}),
+      });
+      if (outcome.status === 'captured') trajectory = outcome.trajectory;
+      else trajectoryUnavailableReason = outcome.reason;
+    }
+    const facts = this.gateEvidenceFacts({
+      scope: { kind: 'session', rootSessionId: sessionId },
+      sessionId,
+      ...(trajectory?.delegations ? { trajectoryDelegations: trajectory.delegations } : {}),
+    });
+    return {
+      schemaVersion: 1,
+      sessionId,
+      ...(trajectory ? { trajectory: projectDistillTrajectory(trajectory) } : {}),
+      ...(trajectoryUnavailableReason ? { trajectoryUnavailableReason } : {}),
+      ...(options.includeTrajectory === false ? { trajectorySkipped: true as const } : {}),
+      gateEvidence: buildGateEvidencePacket(facts),
+    };
+  }
+
   /**
    * Mark the state dirty and schedule one atomic write soon. Repeated saves within the same window (a poll
    * pass, a burst of callbacks) collapse into a single `JSON.stringify` + fsync, so a 14 MB ledger is not
@@ -804,6 +1681,420 @@ export class RemoteAgentGateway {
   }
   /** Fail-closed storage health for `/health`; false once an outermost SQL transaction failed. */
   get storageHealthy(): boolean { return this.storage.healthy; }
+
+  // -----------------------------------------------------------------------------------------------
+  // PR-T1: task topology & routing telemetry.
+  //
+  // Every helper below is fail-open by construction: telemetry records what already happened, so a
+  // write failure must never abort a dispatch, a notice delivery or a review decision. Edges are built
+  // from identifiers and clocks only — never from prompt text, tool arguments or credentials.
+  // -----------------------------------------------------------------------------------------------
+
+  /** Append one edge, isolated: a telemetry fault never propagates into the business path. */
+  private recordEdge(edge: Parameters<TelemetryEdgeStore['append']>[0]): void {
+    // The store's wrapped `append` owns the revision bump (it also covers direct callers), so this
+    // helper must not bump a second time.
+    try { this.telemetry.append(edge); } catch { /* TelemetryEdgeStore already swallows; belt and braces. */ }
+  }
+
+  /**
+   * Build one sanitized edge. The identity parts make the `edgeId` deterministic, so recording the same
+   * hop twice (a retried delivery, a repeated ack) yields one stored edge. Returns `undefined` instead of
+   * throwing when the input cannot form a valid edge.
+   */
+  private edgeOf(kind: TopologyEdgeKind, confidence: 'explicit' | 'inferred', input: {
+    traceId: string;
+    fromSessionId?: string; fromJobId?: string; fromAttemptId?: string;
+    toSessionId?: string; toJobId?: string; toAttemptId?: string;
+    noticeId?: string; messageId?: string; handoffId?: string;
+    latencyMs?: number; recordedAt?: string;
+    identity?: Array<string | number | undefined | null>;
+  }): TopologyEdge | undefined {
+    try {
+      const { identity, recordedAt, ...fields } = input;
+      const edgeId = makeEdgeId(kind, confidence, input.traceId, ...(identity ?? [input.fromJobId, input.fromAttemptId,
+        input.toJobId, input.toAttemptId, input.noticeId, input.messageId, input.handoffId]));
+      return sanitizeTopologyEdge({ ...fields, kind, confidence, edgeId, recordedAt: recordedAt ?? new Date(this.now()).toISOString() });
+    } catch { return undefined; }
+  }
+
+  /** The trace a job belongs to; jobs written before PR-T1 root their own trace. */
+  private traceOfJob(jobId: string): string | undefined {
+    try {
+      const summary = this.ledger.getJobSummary(jobId);
+      return summary ? summary.traceId ?? summary.jobId : undefined;
+    } catch { return undefined; }
+  }
+
+  /** Session ids that actually executed one job (executor backend session first). */
+  private executorSessionsOf(jobId: string): string[] {
+    const sessions = new Set<string>();
+    try {
+      const job = this.ledger.readonlyState().jobs[jobId];
+      const attempts = this.ledger.readonlyState().attempts;
+      for (const attempt of Object.values(attempts)) {
+        if (attempt.jobId !== jobId) continue;
+        const session = attempt.backendRunRef?.sessionId ?? job?.sessions?.[attempt.sessionRole ?? 'executor']?.sessionId
+          ?? job?.sessions?.executor?.sessionId;
+        if (session) sessions.add(session);
+      }
+      if (job?.sessions?.executor?.sessionId) sessions.add(job.sessions.executor.sessionId);
+    } catch { /* a read failure just means "no known executor session". */ }
+    return [...sessions];
+  }
+
+  /**
+   * Resolve a notice id to the task facts behind it, across both notice families. Used by the explicit
+   * `causedBy.noticeIds` path and by delivery/ack telemetry.
+   */
+  private noticeFactsOf(noticeId: string): { jobId: string; attemptId: string; originSessionId: string;
+    fromSessionId?: string; createdAt: string } | undefined {
+    const execution = this.state.executionNotices?.find(notice => notice.noticeId === noticeId);
+    if (execution) {
+      // The executor session is what makes a `return_to_router` hop directional: without it the
+      // `from` side of an execution-notice return would be unknown and the edge could not be built.
+      const fromSessionId = this.ledger.findAttemptReadonly(execution.attemptId)?.backendRunRef?.sessionId
+        ?? this.executorSessionsOf(execution.jobId)[0];
+      return { jobId: execution.jobId, attemptId: execution.attemptId, originSessionId: execution.originSessionId,
+        ...(fromSessionId ? { fromSessionId } : {}), createdAt: execution.createdAt };
+    }
+    const record = this.state.notices.find(item => item.notice.noticeId === noticeId);
+    if (!record) return undefined;
+    const wrapper = this.state.jobs.find(job => job.originSessionId === record.notice.originSessionId && job.taskId === record.notice.taskId);
+    const attemptId = wrapper?.attemptId;
+    const jobId = wrapper?.ledgerJobId;
+    if (!attemptId || !jobId) return undefined;
+    const attempt = this.ledger.findAttemptReadonly(attemptId);
+    return { jobId, attemptId, originSessionId: record.notice.originSessionId,
+      ...(attempt?.backendRunRef?.sessionId ? { fromSessionId: attempt.backendRunRef.sessionId } : {}),
+      createdAt: record.notice.createdAt };
+  }
+
+  /**
+   * A message was durably admitted to a host queue. Only the reserved task-notice namespaces matter
+   * here: they are the return hop of a task back to its router.
+   */
+  private recordNoticeDeliveries(entries: readonly { originSessionId: string; messageId: string; updatedAt: string; fromSessionId?: string }[]): void {
+    try {
+      for (const entry of entries) {
+        const noticeId = entry.messageId.startsWith('a2a-notice:') ? entry.messageId.slice('a2a-notice:'.length)
+          : entry.messageId.startsWith('execution-notice:') ? entry.messageId.slice('execution-notice:'.length) : undefined;
+        if (!noticeId) continue;
+        const facts = this.noticeFactsOf(noticeId);
+        if (!facts) continue;
+        this.ledger.recordAttemptTiming(facts.attemptId, { noticeDeliveredAt: entry.updatedAt });
+        const traceId = this.traceOfJob(facts.jobId) ?? facts.jobId;
+        const createdMs = Date.parse(facts.createdAt), deliveredMs = Date.parse(entry.updatedAt);
+        const edge = this.edgeOf('return_to_router', 'explicit', {
+          traceId, fromJobId: facts.jobId, fromAttemptId: facts.attemptId,
+          ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}),
+          toSessionId: entry.originSessionId, noticeId,
+          ...(Number.isFinite(createdMs) && Number.isFinite(deliveredMs) ? { latencyMs: Math.max(0, deliveredMs - createdMs) } : {}),
+          identity: ['delivered', noticeId],
+        });
+        if (edge) this.recordEdge(edge);
+        const caseId = this.caseOfJob(facts.jobId);
+        this.routingReturns.recordReturn({ originSessionId: entry.originSessionId, traceId, jobId: facts.jobId,
+          attemptId: facts.attemptId, noticeId, ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}),
+          ...(caseId ? { caseId } : {}), deliveredAt: entry.updatedAt });
+      }
+    } catch { /* notice telemetry is best-effort; the durable notice itself is unaffected. */ }
+  }
+
+  /**
+   * Record the acknowledgement half of a return hop: the trace clock gets `noticeAckedAt` once, the
+   * return window re-anchors on the ack, and — if no delivery ever produced a `return_to_router` edge
+   * (an inbox poll without a bound session) — that edge is back-filled. The deterministic `edgeId`
+   * makes the back-fill a no-op when the delivery path already wrote it.
+   */
+  private recordNoticeAck(originSessionId: string, noticeId: string, ackedAt: string): void {
+    try {
+      const facts = this.noticeFactsOf(noticeId);
+      if (!facts) return;
+      this.ledger.recordAttemptTiming(facts.attemptId, { noticeAckedAt: ackedAt });
+      const traceId = this.traceOfJob(facts.jobId) ?? facts.jobId;
+      const createdMs = Date.parse(facts.createdAt), ackedMs = Date.parse(ackedAt);
+      const edge = this.edgeOf('return_to_router', 'explicit', { traceId, fromJobId: facts.jobId, fromAttemptId: facts.attemptId,
+        ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}), toSessionId: originSessionId, noticeId,
+        ...(Number.isFinite(createdMs) && Number.isFinite(ackedMs) ? { latencyMs: Math.max(0, ackedMs - createdMs) } : {}),
+        identity: ['delivered', noticeId] });
+      if (edge) this.recordEdge(edge);
+      const existing = this.routingReturns.peekNotice(originSessionId, noticeId);
+      const caseId = this.caseOfJob(facts.jobId);
+      this.routingReturns.recordReturn({ originSessionId, traceId, jobId: facts.jobId, attemptId: facts.attemptId, noticeId,
+        ...(facts.fromSessionId ? { fromSessionId: facts.fromSessionId } : {}), ...(caseId ? { caseId } : {}),
+        ...(existing?.deliveredAt ? { deliveredAt: existing.deliveredAt } : {}), ackedAt });
+    } catch { /* ack telemetry is best-effort; the durable ack above already landed. */ }
+  }
+
+  /**
+   * May `sessionId` name `jobId` as a causal upstream? Only the job's own origin session or a session
+   * that actually executed one of its attempts may. Without this check any caller could forge a
+   * `causedBy.jobId` and splice its task into — or pollute — another tenant's trace.
+   */
+  private canReferenceJob(sessionId: string, jobId: string): boolean {
+    try {
+      const summary = this.ledger.getJobSummary(jobId);
+      if (!summary) return false;
+      if (summary.originSessionId === sessionId) return true;
+      return this.executorSessionsOf(jobId).includes(sessionId);
+    } catch { return false; }
+  }
+
+  /**
+   * The explicit half of the two-track attribution: turn `input.traceId` / `input.causedBy` plus the
+   * caller-declared structural references into the edges a new attempt should carry. Purely read-only:
+   * nothing is consumed here, so a later validation failure leaves the return window untouched.
+   *
+   * DIRECTION RULE (dispatch-side edges): every edge produced here describes "the submitting session
+   * routed work out", so `fromSessionId` is the submitting session and `toSessionId` is deliberately
+   * OMITTED. The destination session is resolved at projection time from the attempt that ends up
+   * running the work (`attemptOwner.get(toAttemptId)`); writing `toSessionId = originSessionId` here
+   * would wrongly claim the dispatcher is also the executor.
+   */
+  private resolveExplicitCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
+    parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
+    replacesJobRef?: { sourceId: string; jobId: string };
+  }): { traceId?: string; edges: TopologyEdge[]; noticeIds: string[]; replacesHit: boolean;
+    anchors: Array<{ jobId: string; attemptId?: string;
+    fromSessionId?: string; noticeId?: string; anchorMs?: number; traceId?: string }> } {
+    const edges: TopologyEdge[] = [];
+    const noticeIds: string[] = [];
+    /**
+     * Whether `replacesJobRef` actually resolved to a task this session may reference. The caller needs
+     * that distinction: a ref that resolved is an explicit cause and wins outright, while a ref that did
+     * not (another tenant's task, or a task that does not exist) must NOT suppress the ordinary Case /
+     * session / return-window plan — that fallback is what keeps a `caseId + replacesJobRef` dispatch
+     * inside its own Case instead of silently rooting an unrelated new trace with zero edges.
+     */
+    let replacesHit = false;
+    const anchors: Array<{ jobId: string; attemptId?: string; fromSessionId?: string; noticeId?: string; anchorMs?: number; traceId?: string }> = [];
+    let traceId = input.traceId;
+    const nowMs = this.now();
+    const dispatcher = input.originSessionId;
+
+    // 1) `causedBy.jobIds` / `causedBy.noticeIds`: the caller names its upstream task(s) explicitly.
+    for (const jobId of input.causedBy?.jobIds ?? []) {
+      // An id the caller may not reference (another tenant's job, or a job that does not exist) simply
+      // resolves to nothing: it never fabricates an edge and never splices traces across origins.
+      if (!this.canReferenceJob(dispatcher, jobId)) continue;
+      const upstream = this.ledger.getJobSummary(jobId);
+      if (!upstream) continue;
+      const upstreamTrace = upstream.traceId ?? upstream.jobId;
+      traceId ??= upstreamTrace;
+      anchors.push({ jobId, attemptId: upstream.currentAttemptId, traceId: upstreamTrace });
+      const edge = this.edgeOf('reroute', 'explicit', { traceId: upstreamTrace, fromJobId: jobId,
+        fromAttemptId: upstream.currentAttemptId, fromSessionId: dispatcher,
+        identity: ['causedBy-job', jobId] });
+      if (edge) edges.push(edge);
+    }
+    for (const noticeId of input.causedBy?.noticeIds ?? []) {
+      // The return tracker is already scoped by origin, so a hit there is inherently this tenant's.
+      const known = this.routingReturns.peekNotice(dispatcher, noticeId);
+      const facts = known ? undefined : this.noticeFactsOf(noticeId);
+      // A raw notice lookup is global: refuse one that belongs to another origin's task.
+      if (!known && facts && facts.originSessionId !== dispatcher) continue;
+      const upstreamJobId = known?.jobId ?? facts?.jobId;
+      const upstreamAttemptId = known?.attemptId ?? facts?.attemptId;
+      if (!upstreamJobId || !upstreamAttemptId) continue;
+      const upstreamTrace = known?.traceId ?? this.traceOfJob(upstreamJobId) ?? upstreamJobId;
+      traceId ??= upstreamTrace;
+      const anchorMs = known?.anchorMs ?? (facts ? Date.parse(facts.createdAt) : undefined);
+      const upstreamSession = known?.fromSessionId ?? facts?.fromSessionId;
+      noticeIds.push(noticeId);
+      anchors.push({ jobId: upstreamJobId, attemptId: upstreamAttemptId, ...(upstreamSession ? { fromSessionId: upstreamSession } : {}),
+        noticeId, ...(anchorMs !== undefined && Number.isFinite(anchorMs) ? { anchorMs } : {}), traceId: upstreamTrace });
+      const edge = this.edgeOf('reroute', 'explicit', { traceId: upstreamTrace, fromJobId: upstreamJobId,
+        fromAttemptId: upstreamAttemptId, fromSessionId: dispatcher, noticeId,
+        ...(anchorMs !== undefined && Number.isFinite(anchorMs) ? { latencyMs: Math.max(0, nowMs - anchorMs) } : {}),
+        identity: ['causedBy-notice', noticeId] });
+      if (edge) edges.push(edge);
+    }
+
+    // 2) `parentJobRef`: a decomposition hop from the parent task into this new child.
+    if (input.parentJobRef) {
+      const parent = this.ledger.getJobSummary(input.parentJobRef.jobId);
+      const parentTrace = parent?.traceId ?? input.parentJobRef.jobId;
+      traceId ??= parentTrace;
+      anchors.push({ jobId: input.parentJobRef.jobId, ...(input.parentAttemptId ? { attemptId: input.parentAttemptId } : {}), traceId: parentTrace });
+      const edge = this.edgeOf('decompose', 'explicit', { traceId: parentTrace, fromJobId: input.parentJobRef.jobId,
+        ...(input.parentAttemptId ? { fromAttemptId: input.parentAttemptId } : {}), fromSessionId: dispatcher,
+        identity: ['parent', input.parentJobRef.jobId] });
+      if (edge) edges.push(edge);
+    }
+
+    // 3) `peerJobId`: a review of another task's output.
+    if (input.peerJobId && this.canReferenceJob(dispatcher, input.peerJobId)) {
+      const peer = this.ledger.getJobSummary(input.peerJobId);
+      if (peer && peer.originSessionId === dispatcher) {
+        const peerTrace = peer.traceId ?? peer.jobId;
+        traceId ??= peerTrace;
+        anchors.push({ jobId: peer.jobId, attemptId: peer.currentAttemptId, traceId: peerTrace });
+        const edge = this.edgeOf('review_of', 'explicit', { traceId: peerTrace, fromJobId: peer.jobId,
+          fromAttemptId: peer.currentAttemptId, fromSessionId: dispatcher,
+          identity: ['peer', peer.jobId] });
+        if (edge) edges.push(edge);
+      }
+    }
+
+    // 4) `handoffId`: an explicit baton pass. It is its own kind, so a handoff that also carries a
+    //    parent ref keeps both meanings instead of silently collapsing one into the other.
+    if (input.handoffId) {
+      const handoff = (() => { try { return this.ledger.findHandoff(dispatcher, input.handoffId!); } catch { return undefined; } })();
+      if (handoff) {
+        const handoffTrace = this.traceOfJob(handoff.fromJobId) ?? handoff.fromJobId;
+        traceId ??= handoffTrace;
+        anchors.push({ jobId: handoff.fromJobId, attemptId: handoff.fromAttemptId, traceId: handoffTrace });
+        const edge = this.edgeOf('handoff', 'explicit', { traceId: handoffTrace, fromJobId: handoff.fromJobId,
+          fromAttemptId: handoff.fromAttemptId, fromSessionId: dispatcher, handoffId: input.handoffId,
+          identity: ['handoff', input.handoffId] });
+        if (edge) edges.push(edge);
+      }
+    }
+    // 5) `replacesJobRef`: a cross-tier rework. The new task REPLACES an existing one, which is the
+    //    strongest structural statement a caller can make about its upstream: the replaced task is
+    //    literally what this one exists instead of. It therefore inherits that task's trace and records
+    //    its own explicit hop, exactly like `parentJobRef` does for a decomposition.
+    //
+    //    Without this step the gateway treated the ref as an explicit cause for the "no inference"
+    //    guard while resolving nothing from it, so a cross-tier rework arrived with `traceId` absent and
+    //    zero in-edges: the replaced task and its replacement were two unrelated stories.
+    if (input.replacesJobRef) {
+      // Tenant isolation is the same rule as `causedBy.jobIds`: only the replaced task's own origin or a
+      // session that really executed it may splice into its trace. The ledger itself is stricter still
+      // (it re-checks the sourceId and origin scope in `prepare`), so this only decides telemetry.
+      if (this.canReferenceJob(dispatcher, input.replacesJobRef.jobId)) {
+        const replaced = this.ledger.getJobSummary(input.replacesJobRef.jobId);
+        if (replaced) {
+          const replacedTrace = replaced.traceId ?? replaced.jobId;
+          traceId ??= replacedTrace;
+          replacesHit = true;
+          anchors.push({ jobId: replaced.jobId, attemptId: replaced.currentAttemptId, traceId: replacedTrace });
+          const edge = this.edgeOf('reroute', 'explicit', { traceId: replacedTrace, fromJobId: replaced.jobId,
+            fromAttemptId: replaced.currentAttemptId, fromSessionId: dispatcher,
+            identity: ['replaces-job', replaced.jobId] });
+          if (edge) edges.push(edge);
+        }
+      }
+    }
+    return { ...(traceId ? { traceId } : {}), edges, noticeIds, replacesHit, anchors };
+  }
+
+  /**
+   * The inferred half: which task in this ledger most recently ran *as* `originSessionId`? A child
+   * submitted by a session that a parent task dispatched to is a decomposition hop, derived from the
+   * ledger alone — no extra caller input required.
+   */
+  private deriveSessionCausality(originSessionId: string, excludeJobId?: string): { jobId: string; attemptId: string;
+    traceId: string; createdAt: string } | undefined {
+    let best: { jobId: string; attemptId: string; traceId: string; createdAt: string } | undefined;
+    try {
+      const state = this.ledger.readonlyState();
+      for (const attempt of Object.values(state.attempts)) {
+        if (attempt.jobId === excludeJobId) continue;
+        const job = state.jobs[attempt.jobId];
+        if (!job) continue;
+        const session = attempt.backendRunRef?.sessionId ?? job.sessions?.[attempt.sessionRole ?? 'executor']?.sessionId
+          ?? job.sessions?.executor?.sessionId;
+        if (session !== originSessionId) continue;
+        const createdAt = attempt.createdAt ?? job.createdAt ?? job.updatedAt;
+        if (!best || String(createdAt) > best.createdAt) {
+          best = { jobId: job.jobId, attemptId: attempt.attemptId, traceId: job.traceId ?? job.jobId, createdAt: String(createdAt) };
+        }
+      }
+    } catch { return undefined; }
+    return best;
+  }
+
+  /**
+   * The trace an explicit Case already owns: the trace of its FIRST root task, in creation order.
+   *
+   * A Case is one causal story, so every later task in it joins that story instead of inheriting
+   * whatever the router happened to be doing a moment ago. A root task (no `parentJobRef`) wins over an
+   * earlier-delegated one, because the root is what opened the Case. Returns `undefined` when the Case
+   * has no job yet — the signal that this dispatch OPENS the Case and must therefore root a new trace.
+   */
+  private caseTraceAnchor(originSessionId: string, caseId: string): string | undefined {
+    try {
+      let root: LedgerJob | undefined, earliest: LedgerJob | undefined;
+      for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+        if (job.originSessionId !== originSessionId || job.caseId !== caseId) continue;
+        if (!earliest || String(job.createdAt ?? '') < String(earliest.createdAt ?? '')) earliest = job;
+        if (job.parentJobRef) continue;
+        if (!root || String(job.createdAt ?? '') < String(root.createdAt ?? '')) root = job;
+      }
+      const anchor = root ?? earliest;
+      return anchor ? anchor.traceId ?? anchor.jobId : undefined;
+    } catch { return undefined; }
+  }
+
+  /** The Case a job belongs to, read straight off the hot ledger without cloning it. */
+  private caseOfJob(jobId: string): string | undefined {
+    try { return this.ledger.readonlyState().jobs[jobId]?.caseId; } catch { return undefined; }
+  }
+
+  /**
+   * Plan the causal identity and edges of a NEW task without mutating anything. PR-T14 records ONLY
+   * deterministic causal facts — never guessed return-window splices. Order matters:
+   *   1. explicit `causedBy` / `traceId` (the caller knows best),
+   *   2. explicit structural refs (`parentJobRef`, `peerJobId`, `handoffId`, `replacesJobRef`),
+   *   3. an explicit `caseId` (PR-T4): the Case owns one trace,
+   *   4. session-derived decomposition (a task that literally ran as this origin session),
+   *   5. otherwise this job roots a brand-new trace (`traceId = jobId`).
+   * Nothing is consumed or written here: the caller commits only after `ledger.prepare` succeeded, so a
+   * failed dispatch leaves state intact and produces no dangling edge.
+   */
+  private planDispatchCausality(input: { originSessionId: string; traceId?: string; causedBy?: CausedByInput;
+    parentJobRef?: { sourceId: string; jobId: string }; parentAttemptId?: string; peerJobId?: string; handoffId?: string;
+    caseId?: string; replacesJobRef?: { sourceId: string; jobId: string }; excludeJobId?: string; jobId?: string }): { traceId?: string; edges: TopologyEdge[]; consumeNoticeIds: string[] } {
+    const explicit = this.resolveExplicitCausality(input);
+    const edges = [...explicit.edges];
+    const consumeNoticeIds = [...explicit.noticeIds];
+    let traceId = explicit.traceId;
+    const explicitHit = explicit.edges.length > 0 || Boolean(input.traceId) || explicit.replacesHit;
+    if (!explicitHit) {
+      const caseTrace = input.caseId === undefined ? undefined : this.caseTraceAnchor(input.originSessionId, input.caseId);
+      if (input.caseId !== undefined && caseTrace === undefined) {
+        return { edges, consumeNoticeIds };
+      }
+      if (caseTrace !== undefined) {
+        traceId ??= caseTrace;
+        const derived = this.deriveSessionCausality(input.originSessionId, input.excludeJobId ?? input.jobId);
+        if (derived && derived.traceId === caseTrace) {
+          const edge = this.edgeOf('decompose', 'explicit', { traceId: derived.traceId, fromJobId: derived.jobId,
+            fromAttemptId: derived.attemptId, fromSessionId: input.originSessionId,
+            identity: ['session', derived.attemptId] });
+          if (edge) edges.push(edge);
+        }
+        return { ...(traceId ? { traceId } : {}), edges, consumeNoticeIds };
+      }
+      const derived = this.deriveSessionCausality(input.originSessionId, input.excludeJobId ?? input.jobId);
+      if (derived) {
+        traceId ??= derived.traceId;
+        const edge = this.edgeOf('decompose', 'explicit', { traceId: derived.traceId, fromJobId: derived.jobId,
+          fromAttemptId: derived.attemptId, fromSessionId: input.originSessionId,
+          identity: ['session', derived.attemptId] });
+        if (edge) edges.push(edge);
+      }
+    }
+    return { ...(traceId ? { traceId } : {}), edges, consumeNoticeIds };
+  }
+
+  /** Record the planned edges and consume the return window — ONLY after a durable `ledger.prepare`. */
+  private commitDispatchCausality(originSessionId: string, plan: { traceId?: string; edges: TopologyEdge[]; consumeNoticeIds: string[] },
+    target: { jobId: string; attemptId: string }): void {
+    try {
+      for (const edge of plan.edges) {
+        const bound = edge.toJobId === undefined && edge.toAttemptId === undefined
+          ? { ...edge, toJobId: target.jobId, toAttemptId: target.attemptId } : edge;
+        // The bound edge gets a fresh identity including the new task, so two children of one return
+        // notice are two edges (a fan-out), not one de-duplicated hop.
+        this.recordEdge(sanitizeTopologyEdge({ ...bound, edgeId: makeEdgeId(bound.edgeId, 'bound', target.jobId, target.attemptId) }));
+      }
+      if (plan.consumeNoticeIds.length) this.routingReturns.markConsumed(originSessionId, plan.consumeNoticeIds, this.now());
+    } catch { /* telemetry must never fail a prepared dispatch. */ }
+  }
+
   /** Read the cold archive through an mtime+size cache so misses never re-parse the whole multi-MB file. */
   private readArchive(): any | undefined {
     try {
@@ -920,14 +2211,264 @@ export class RemoteAgentGateway {
       roleId: resolved.target.binding.roleId, binding: resolved.target.binding, remote: resolved.remote, endpoint: resolved.endpoint, cwd: resolved.cwd,
       agentPreset: resolved.agentPreset, capabilities: resolved.target.capabilities };
   }
-  /** Active, unexpired process requests waiting on the current round (empty once the round is terminal). */
-  private activePendingProcessRequests(jobId: string, attemptId: string, executionStatus: string, now = Date.now()): ProcessRequest[] {
-    if (['completed', 'failed', 'canceled', 'rejected'].includes(executionStatus)) return [];
+  /** Active, unexpired process requests waiting on the current round (empty once the round is terminal by default). */
+  private activePendingProcessRequests(jobId: string, attemptId: string, executionStatus: string, now = Date.now(), respectTerminalStatus = true): ProcessRequest[] {
+    if (respectTerminalStatus && ledgerTerminalStatuses.has(executionStatus as ExecutionStatus)) return [];
     return (this.state.processRequests ?? [])
       .filter(item => item.jobId === jobId && item.attemptId === attemptId)
       .map(item => projectProcessRequest(item, now))
       .filter(item => item.status === 'pending')
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  /**
+   * P0.5 — every attempt that really ran AS some session, indexed once. This is the same fact
+   * `deriveSessionCausality` reads: the session a round was dispatched to (`backendRunRef.sessionId`,
+   * then the companion-session map). Building it once keeps an ancestor walk or a subtree BFS O(jobs +
+   * attempts) instead of O(jobs × attempts).
+   */
+  private sessionRunsBySession(state: LedgerState): Map<string, { jobId: string; attemptId: string; createdAt: string }[]> {
+    const runs = new Map<string, { jobId: string; attemptId: string; createdAt: string }[]>();
+    for (const attempt of Object.values(state.attempts)) {
+      const job = state.jobs[attempt.jobId];
+      if (!job) continue;
+      const session = attempt.backendRunRef?.sessionId ?? job.sessions?.[attempt.sessionRole ?? 'executor']?.sessionId
+        ?? job.sessions?.executor?.sessionId;
+      if (!session) continue;
+      const entry = { jobId: job.jobId, attemptId: attempt.attemptId,
+        createdAt: String(attempt.createdAt ?? job.createdAt ?? job.updatedAt ?? '') };
+      const bucket = runs.get(session);
+      if (bucket) bucket.push(entry); else runs.set(session, [entry]);
+    }
+    return runs;
+  }
+  /**
+   * P0.5 — the deterministic structural parent of one job, using exactly TWO edges:
+   *
+   *   1. a SAME-SOURCE `parentJobRef` (a ref naming another source is never followed, so a corrupt or
+   *      hostile ref cannot leak another tenant's job into this subtree);
+   *   2. the session-derived delegation hop: the most recent attempt that ran AS this job's
+   *      `originSessionId` and started no later than this job. This is how a real multi-tenant chain
+   *      looks — `parentJobRef` is deliberately restricted to one origin at prepare time, while a
+   *      parent dispatches its child FROM the session it owns, so the child's origin session is the
+   *      parent's executor session.
+   *
+   * A valid same-source `parentJobRef` wins; otherwise the session-derived parent is used.
+   */
+  private structuralParentOf(state: LedgerState, job: LedgerJob,
+    runs: Map<string, { jobId: string; attemptId: string; createdAt: string }[]>): LedgerJob | undefined {
+    const ref = job.parentJobRef;
+    if (ref && ref.sourceId === state.sourceId) {
+      const parent = state.jobs[ref.jobId];
+      if (parent && parent.jobId !== job.jobId) return parent;
+    }
+    const boundary = String(job.createdAt ?? '');
+    let best: { jobId: string; attemptId: string; createdAt: string } | undefined;
+    for (const run of runs.get(job.originSessionId) ?? []) {
+      if (run.jobId === job.jobId || run.createdAt > boundary) continue;
+      if (!best || run.createdAt > best.createdAt || (run.createdAt === best.createdAt && run.attemptId > best.attemptId)) best = run;
+    }
+    return best ? state.jobs[best.jobId] : undefined;
+  }
+  /**
+   * P0.5 — the ancestor chain of a job, nearest parent first. Follows both structural edges above.
+   * Cycle-safe (`seen`) and depth-capped (`PROCESS_REQUEST_MAX_DELEGATION_HOPS`): a corrupt or
+   * adversarial loop can never hang a request, and a missing parent ends the walk.
+   */
+  private ancestorJobsOf(jobId: string): LedgerJob[] {
+    let state: LedgerState;
+    try { state = this.ledger.readonlyState(); } catch { return []; }
+    const first = state.jobs[jobId];
+    if (!first) return [];
+    const runs = this.sessionRunsBySession(state);
+    const chain: LedgerJob[] = [], seen = new Set<string>([jobId]);
+    let current: LedgerJob | undefined = first;
+    while (chain.length < PROCESS_REQUEST_MAX_DELEGATION_HOPS) {
+      const parent: LedgerJob | undefined = current ? this.structuralParentOf(state, current, runs) : undefined;
+      if (!parent || seen.has(parent.jobId)) break;
+      seen.add(parent.jobId);
+      chain.push(parent);
+      current = parent;
+    }
+    return chain;
+  }
+  /**
+   * P0.5 — every job hanging under `rootJobId` through EITHER structural edge: a same-source
+   * `parentJobRef`, or a session-derived hop whose deterministic parent resolves to the current job.
+   * One pass builds the child index, so a deep chain costs O(jobs + attempts) once, not O(depth·jobs).
+   * Cycle-safe and depth-capped.
+   */
+  private descendantJobsOf(rootJobId: string): LedgerJob[] {
+    let state: LedgerState;
+    try { state = this.ledger.readonlyState(); } catch { return []; }
+    const runs = this.sessionRunsBySession(state);
+    const childrenOf = new Map<string, LedgerJob[]>();
+    for (const job of Object.values(state.jobs)) {
+      if (job.jobId === rootJobId) continue;
+      const parent = this.structuralParentOf(state, job, runs);
+      if (!parent) continue;
+      const bucket = childrenOf.get(parent.jobId);
+      if (bucket) bucket.push(job); else childrenOf.set(parent.jobId, [job]);
+    }
+    const found: LedgerJob[] = [], seen = new Set<string>([rootJobId]);
+    let level = [rootJobId];
+    for (let depth = 0; depth < PROCESS_REQUEST_MAX_DELEGATION_HOPS && level.length; depth++) {
+      const next: string[] = [];
+      for (const parentId of level) {
+        for (const child of childrenOf.get(parentId) ?? []) {
+          if (seen.has(child.jobId)) continue;
+          seen.add(child.jobId);
+          found.push(child);
+          next.push(child.jobId);
+        }
+      }
+      level = next;
+    }
+    return found;
+  }
+  /**
+   * P0.5 — active pending requests on the task AND its whole delegation subtree, newest first. A leaf
+   * `question` must reach the top-level parent, so it is never buried under a deep child session.
+   */
+  private subtreePendingProcessRequests(rootJobId: string, now = Date.now()): ProcessRequest[] {
+    let jobs: LedgerState['jobs'];
+    try { jobs = this.ledger.readonlyState().jobs; } catch { return []; }
+    const scope = new Set<string>([rootJobId, ...this.descendantJobsOf(rootJobId).map(job => job.jobId)]);
+    return (this.state.processRequests ?? [])
+      .filter(item => scope.has(item.jobId))
+      .map(item => projectProcessRequest(item, now))
+      .filter(item => {
+        if (item.status !== 'pending') return false;
+        const owner = jobs[item.jobId];
+        return Boolean(owner && owner.currentAttemptId === item.attemptId && !ledgerTerminalStatuses.has(owner.executionStatus));
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  /**
+   * P0.5 — the task's own process requests plus those of every descendant job, newest first, one row per
+   * `requestId`. Each row keeps its ORIGINAL `requestId` and names `sourceJobId`, so an external consumer
+   * can POST `/workbench/tasks/:sourceJobId/process-requests/:requestId/answers` without guessing.
+   */
+  private processRequestsInSubtree(jobId: string): (ProcessRequest & { canAnswer: boolean; sourceJobId: string })[] {
+    const rows = new Map<string, ProcessRequest & { canAnswer: boolean }>();
+    // The workbench projection already answers for this job and its DIRECT children with the exact
+    // `canAnswer` rule the page uses; deeper descendants are added below with the same rule.
+    for (const request of this.workbenchTask(jobId).processRequests) rows.set(request.requestId, request);
+    let jobs: LedgerState['jobs'];
+    try { jobs = this.ledger.readonlyState().jobs; } catch { jobs = {}; }
+    const descendants = new Set(this.descendantJobsOf(jobId).map(job => job.jobId));
+    for (const request of this.state.processRequests ?? []) {
+      if (rows.has(request.requestId) || !descendants.has(request.jobId)) continue;
+      const owner = jobs[request.jobId];
+      const projected = projectProcessRequest(request);
+      rows.set(request.requestId, { ...projected,
+        canAnswer: projected.status === 'pending' && Boolean(owner) && owner!.currentAttemptId === request.attemptId
+          && !ledgerTerminalStatuses.has(owner!.executionStatus) });
+    }
+    return [...rows.values()]
+      .map(request => ({ ...request, sourceJobId: request.jobId }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || (a.requestId < b.requestId ? -1 : a.requestId > b.requestId ? 1 : 0));
+  }
+  /**
+   * The frozen atomic-task contract of one attempt, re-validated on every read: a dirty stored row must
+   * never break a view or a notice. Only a job dispatched with `input.atomicTaskId` has one.
+   */
+  private atomicTaskFreezeOf(attemptId: string | undefined): AtomicTaskFreeze | undefined {
+    if (!attemptId) return undefined;
+    let input: unknown;
+    try { input = this.ledger.getAttempt(attemptId).input; } catch { return undefined; }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+    const parsed = atomicTaskFreezeSchema.safeParse((input as { atomicTask?: unknown }).atomicTask);
+    return parsed.success ? parsed.data : undefined;
+  }
+  /** The default job directory of a wrapper job (`<cwd>/.1agents/jobs/<ledgerJobId>`). */
+  private atomicJobDirectoryOf(job: { cwd?: string; ledgerJobId?: string }): string | undefined {
+    return job.cwd && job.ledgerJobId ? resolveDefaultJobDirectory(job.cwd, job.ledgerJobId) : undefined;
+  }
+  /**
+   * Resolve what this round may publish: the parsed receipt (if any) and the next steps derived from the
+   * PRE-DISPATCH frozen spec, gated on `completed && receipt.ok`. `undefined` for a non-atomic job, so
+   * every existing caller keeps its exact shape.
+   */
+  /**
+   * Resolve what this round may publish.
+   *
+   * For a task whose gate froze as `runnableAtSubmit: true`, ONLY the gateway's own measured
+   * `job.gatewayAtomicTaskReceipt` (stored in gateway state the worker cannot write) is authoritative —
+   * a worker can never influence it through result metadata, the job-directory receipt file or its final
+   * text, and an unmeasured round is fail-closed (`passed: false`, no disclosure). Every other atomic
+   * task keeps the legacy three-channel `collectAtomicTaskReceipt` path.
+   */
+  private atomicTaskOutcomeOf(job: Job | undefined, executionStatus: string, task: Task | undefined): AtomicTaskOutcome | undefined {
+    const frozen = this.atomicTaskFreezeOf(job?.attemptId);
+    if (!frozen) return undefined;
+    if (frozen.scriptGate?.runnableAtSubmit === true) {
+      const receipt = job?.gatewayAtomicTaskReceipt;
+      if (!receipt) {
+        return { suggestedNextSteps: [], gate: { required: true, passed: false, reason: 'script gate not measured yet' } };
+      }
+      return resolveAtomicTaskOutcome(frozen, executionStatus, receipt);
+    }
+    const resultMetadata = task ? (task.metadata?.['1agents'] as { result?: unknown } | undefined)?.result : undefined;
+    const jobDirectory = job ? this.atomicJobDirectoryOf(job) : undefined;
+    const receipt = collectAtomicTaskReceipt({ metadata: resultMetadata, ...(jobDirectory ? { jobDirectory } : {}),
+      resultText: task ? resultText(task) : '', atomicTaskId: frozen.spec.id });
+    return resolveAtomicTaskOutcome(frozen, executionStatus, receipt);
+  }
+  /** In-flight gate measurements, keyed by attemptId, so one round measures the gate exactly once. */
+  private readonly atomicGateInFlight = new Map<string, Promise<AtomicTaskReceipt>>();
+  /**
+   * Measure a runnable script gate ONCE per attempt and persist the authoritative receipt on the
+   * gateway-owned wrapper job (`job.gatewayAtomicTaskReceipt`, in gateway state the worker cannot
+   * write). Concurrent callers share one promise; a task with no runnable gate, a non-completed round or
+   * an already-measured receipt is a no-op, so a restart never re-runs the script.
+   */
+  private async ensureAtomicTaskScriptGate(job: Job, task: Task): Promise<void> {
+    if (!job.attemptId || job.gatewayAtomicTaskReceipt) return;
+    if ((wire(task).status?.state ?? 'TASK_STATE_UNSPECIFIED') !== 'TASK_STATE_COMPLETED') return;
+    const frozen = this.atomicTaskFreezeOf(job.attemptId);
+    if (frozen?.scriptGate?.runnableAtSubmit !== true) return;
+    const key = job.attemptId;
+    const inFlight = this.atomicGateInFlight.get(key);
+    if (inFlight) { await inFlight.catch(() => undefined); return; }
+    const promise = this.measureAtomicTaskScriptGate(job, frozen);
+    this.atomicGateInFlight.set(key, promise);
+    try { await promise; } finally { this.atomicGateInFlight.delete(key); }
+  }
+  private async measureAtomicTaskScriptGate(job: Job, frozen: AtomicTaskFreeze): Promise<AtomicTaskReceipt> {
+    let attemptInput: unknown, artifacts: unknown;
+    try {
+      const attempt = this.ledger.getAttempt(job.attemptId!);
+      attemptInput = attempt.input;
+      artifacts = attempt.result?.resultArtifacts;
+    } catch { attemptInput = undefined; artifacts = undefined; }
+    const jobDirectory = this.atomicJobDirectoryOf(job);
+    let receipt: AtomicTaskReceipt;
+    try {
+      receipt = await runAtomicTaskScriptGate({
+        frozenSpec: frozen,
+        cwd: job.cwd ?? '',
+        ...(jobDirectory !== undefined ? { jobDirectory } : {}),
+        ...(attemptInput !== undefined ? { inputs: attemptInput } : {}),
+        ...(artifacts !== undefined ? { artifacts } : {}),
+        executionStatus: 'completed',
+      });
+    } catch (error) {
+      receipt = { schemaVersion: 1 as const, atomicTaskId: frozen.spec.id, ok: false,
+        checks: [{ id: 'gate', ok: false, detail: error instanceof Error ? error.message : 'gate runner failed' }] };
+    }
+    // The gateway-owned field is the ONLY authority for a runnable gate; persisting it also makes a
+    // restart idempotent (the gate is never measured twice).
+    job.gatewayAtomicTaskReceipt = receipt;
+    this.save();
+    if (job.attemptId) this.publishTaskUpdateForAttempt(job.attemptId);
+    // Best-effort informational copy for operators. It is NEVER read back for an authoritative decision.
+    if (jobDirectory) {
+      try {
+        mkdirSync(jobDirectory, { recursive: true, mode: 0o700 });
+        writeFileSync(path.join(jobDirectory, ATOMIC_TASK_RECEIPT_FILE), JSON.stringify(receipt, null, 2), { mode: 0o600 });
+      } catch { /* best effort */ }
+    }
+    return receipt;
   }
   private ledgerView(originSessionId: string, jobId: string, options?: { delegationMirror?: boolean }) {
     const view = this.ledger.get(originSessionId, jobId);
@@ -935,13 +2476,25 @@ export class RemoteAgentGateway {
     const raw = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
     const delivery = this.state.pptDeliveries?.runs[attempt.attemptId] as PptDeliveryRun | undefined;
     const report = this.state.reportReviews?.[attempt.attemptId];
-    const pendingRequests = this.activePendingProcessRequests(view.jobId, attempt.attemptId, attempt.executionStatus);
+    // P0.5: the top-level parent sees a pending question/permission from ANY depth of its delegation
+    // subtree, not only its own round. A single-level task reads exactly what it did before.
+    const pendingRequests = this.subtreePendingProcessRequests(view.jobId);
     const latestPending = pendingRequests[0];
+    // SHOULD-1: `canAnswer` is about the OWNER of the pending request, not the task the reader asked
+    // about. Read the owner's current attempt and terminal state exactly like `processRequestsInSubtree`,
+    // so a deep child row is answerable here iff it is answerable on its own route.
+    let ownerJob: LedgerJob | undefined;
+    try { ownerJob = latestPending ? this.ledger.readonlyState().jobs[latestPending.jobId] : undefined; } catch { ownerJob = undefined; }
+    // Only a job dispatched with `input.atomicTaskId` publishes these two keys; every other view is byte
+    // for byte what it was before this feature existed.
+    const atomicOutcome = this.atomicTaskOutcomeOf(raw, attempt.executionStatus,
+      raw ? Task.fromJSON(raw.task) : undefined);
     const canAnswerLatest = Boolean(
       latestPending
       && latestPending.status === 'pending'
-      && latestPending.attemptId === attempt.attemptId
-      && !['completed', 'failed', 'canceled', 'rejected'].includes(attempt.executionStatus),
+      && ownerJob
+      && ownerJob.currentAttemptId === latestPending.attemptId
+      && !ledgerTerminalStatuses.has(ownerJob.executionStatus),
     );
     return { ...view, ...(delivery ? { deliveryProgress: deliveryProgress(delivery) } : {}),
       ...(this.state.artifactSpaceRefusals?.[jobId] ? { artifactSpaceRefusal: this.state.artifactSpaceRefusals[jobId] } : {}),
@@ -952,11 +2505,248 @@ export class RemoteAgentGateway {
       resultSummary: view.result?.resultSummary, artifactLinks: view.result?.artifactLinks ?? [],
       resultDigest: view.result?.resultDigest, resultRevision: view.result?.resultRevision ?? view.resultRevision,
       pendingProcessRequestCount: pendingRequests.length,
-      ...(latestPending ? { pendingApprovalId: latestPending.requestId, pendingProcessRequest: { ...structuredClone(latestPending), canAnswer: canAnswerLatest } } : {}),
+      // `sourceJobId` names the task that really waits, so a top-level reader can answer on the child's
+      // own route (`/workbench/tasks/:sourceJobId/process-requests/:requestId/answers`).
+      ...(latestPending ? { pendingApprovalId: latestPending.requestId,
+        pendingProcessRequest: { ...structuredClone(latestPending), canAnswer: canAnswerLatest, sourceJobId: latestPending.jobId } } : {}),
+      ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
+      // The authoritative gate verdict travels with the view so a coordinator can see "required but not
+      // passed" without re-deriving it from a worker-authored receipt.
+      ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
+      ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
       ...(options?.delegationMirror ? { delegationMirror: this.delegationMirrorOf(view, attempt, raw?.taskId, latestPending?.requestId) } : {}),
       ...(raw ? { remote: raw.remote, taskId: raw.taskId, contextId: raw.contextId,
         sessionId: Task.fromJSON(raw.task).metadata?.['1agents']?.sessionId,
         resultMetadata: Task.fromJSON(raw.task).metadata?.['1agents']?.result } : {}) };
+  }
+  /** Complete Case Runtime DAG projection, enriched with live ledger/approval facts. */
+  private caseGraphView(record: CaseRecord) {
+    const graph = caseGraphFor(record);
+    const jobs = new Map(Object.values(this.ledger.readonlyState().jobs)
+      .filter(job => job.originSessionId === record.originSessionId && job.caseId === record.caseId)
+      .map(job => [job.jobId, job]));
+    const nodes = graph.nodeOrder.map(nodeId => {
+      const node = graph.nodes[nodeId]!;
+      const job = node.jobId ? this.ledger.get(record.originSessionId, node.jobId) : undefined;
+      const attempt = job?.attempts.find(item => item.attemptId === job.currentAttemptId);
+      const pendingApprovalId = job && attempt
+        ? this.activePendingProcessRequests(job.jobId, attempt.attemptId, attempt.executionStatus)[0]?.requestId : undefined;
+      return { ...node, executionStatus: job?.executionStatus ?? 'not_started',
+        reviewStatus: job?.businessAcceptance?.reviewStatus ?? 'pending', pendingApprovalId: pendingApprovalId ?? null,
+        ...(job ? { job } : {}) };
+    }).map(({ job: _job, ...node }) => node);
+    const events = this.ledger.readonlyState().events;
+    let lastEventSeq = 0;
+    for (const event of events) {
+      const data = event.data && typeof event.data === 'object' ? event.data as { caseId?: unknown; originSessionId?: unknown } : undefined;
+      const sameOriginCaseEvent = data?.originSessionId === record.originSessionId
+        && (data.caseId === record.caseId || event.jobId === 'case:' + record.caseId);
+      if ((jobs.has(event.jobId) || sameOriginCaseEvent) && event.sequence > lastEventSeq) lastEventSeq = event.sequence;
+    }
+    return {
+      caseId: record.caseId, goal: record.goal, title: record.title, graphVersion: graph.graphVersion,
+      lastEventSeq,
+      activeNodeIds: graph.nodeOrder.filter(nodeId => ['pending', 'running', 'awaiting_route'].includes(graph.nodes[nodeId]!.status)),
+      pendingRouteProposalCount: graph.proposals.filter(proposal => proposal.status === 'pending').length,
+      externalRef: record.externalRef, mandateEnvelope: record.mandateEnvelope, maxCycles: graph.maxCycles,
+      cycleCounts: graph.cycleCounts, sessionSlots: graph.sessionSlots, edges: graph.edges, proposals: graph.proposals, nodes,
+    };
+  }
+  /** Resolve and validate the whole dispatch request BEFORE appending a node or preparing a job. */
+  private validateCaseDispatch(originSessionId: string, record: CaseRecord, graph: CaseGraphState, node: CaseDagNode, input?: Record<string, unknown>): string {
+    if (!node.targetId || input === undefined) throw new CaseDagError('invalid', 'dispatch requires targetId and input');
+    if (node.action === 'continue') {
+      const jobId = node.jobId ?? (node.sessionSlot ? graph.sessionSlots[node.sessionSlot]?.jobId : undefined);
+      if (!jobId) throw new CaseDagError('invalid', 'continue dispatch requires a job bound to the node or session slot');
+      const job = this.ledger.get(originSessionId, jobId);
+      if (job.caseId !== record.caseId) throw new CaseDagError('invalid', 'Continue job does not belong to this case');
+      if (node.targetId && node.targetId !== job.targetId) throw new CaseDagError('invalid', 'Continue target must match the bound job');
+      this.targets.resolve(job.targetId, input);
+      return jobId;
+    }
+    if (!record.mandateEnvelope?.allowedTargets || !record.mandateEnvelope.allowedTargets.includes(node.targetId)) {
+      // Mandate scope is an authority boundary even for a manually approved dispatch.
+      throw new CaseDagError('forbidden', 'Dispatch target is outside the case mandateEnvelope');
+    }
+    this.targets.resolve(node.targetId, input);
+    return '';
+  }
+  private async dispatchCaseNode(originSessionId: string, caseId: string, node: CaseDagNode,
+    input: Record<string, unknown>, clientRequestId?: string, initiatedBy?: z.output<typeof actorSchema>) {
+    const submitted = node.action === 'continue'
+      ? await this.invoke('execution_continue', { originSessionId, jobId: node.jobId, input, clientRequestId, initiatedBy })
+      : await this.submitExecution({ originSessionId, caseId, targetId: node.targetId!, title: node.title ?? node.brief,
+        input, clientRequestId, initiatedBy });
+    const view = submitted as { jobId?: string; sessionId?: string; error?: unknown; executionStatus?: string };
+    const terminalFailure = view.executionStatus && ['rejected', 'failed', 'canceled', 'unknown'].includes(view.executionStatus)
+      ? view.executionStatus : undefined;
+    const error = view.error !== undefined
+      ? typeof view.error === 'string' ? view.error : view.error && typeof view.error === 'object'
+        && typeof (view.error as { message?: unknown }).message === 'string' ? (view.error as { message: string }).message
+        : JSON.stringify(view.error)
+      : terminalFailure;
+    return { ...(view.jobId ? { jobId: view.jobId } : {}), ...(view.sessionId ? { sessionId: view.sessionId } : {}),
+      ...(error !== undefined ? { error } : {}) };
+  }
+  /** Bind only an accepted dispatch. Rejections, failures and exceptions leave a blocked diagnostic node. */
+  private async dispatchAndBindCaseNode(originSessionId: string, caseId: string, node: CaseDagNode,
+    input: Record<string, unknown>, clientRequestId?: string, initiatedBy?: z.output<typeof actorSchema>): Promise<{ record: CaseRecord; error?: string }> {
+    let dispatched: Awaited<ReturnType<RemoteAgentGateway['dispatchCaseNode']>>;
+    try { dispatched = await this.dispatchCaseNode(originSessionId, caseId, node, input, clientRequestId, initiatedBy); }
+    catch (error) {
+      return this.blockCaseNodeAfterDispatch(originSessionId, caseId, node.nodeId, node.sessionSlot,
+        error instanceof Error ? error.message : 'Case dispatch failed');
+    }
+    if (dispatched.error !== undefined || !dispatched.jobId) {
+      return this.blockCaseNodeAfterDispatch(originSessionId, caseId, node.nodeId, node.sessionSlot,
+        dispatched.error ?? 'Case dispatch returned no jobId', dispatched.jobId);
+    }
+    const updated = this.ledger.updateCase(originSessionId, caseId, next => {
+      const current = next.graph!.nodes[node.nodeId]!;
+      current.jobId = dispatched.jobId; current.status = 'running'; current.updatedAt = new Date().toISOString();
+      next.graph!.sessionSlots[node.sessionSlot] = { ...next.graph!.sessionSlots[node.sessionSlot], jobId: dispatched.jobId,
+        ...(dispatched.sessionId ? { sessionId: dispatched.sessionId } : {}), updatedAt: current.updatedAt };
+    }, { eventType: 'case.node_dispatched', data: { nodeId: node.nodeId, jobId: dispatched.jobId } });
+    return { record: updated };
+  }
+  private blockCaseNodeAfterDispatch(originSessionId: string, caseId: string, nodeId: string, sessionSlot: string, error: string, failedJobId?: string) {
+    const updated = this.ledger.updateCase(originSessionId, caseId, next => {
+      const node = next.graph!.nodes[nodeId]!;
+      node.status = 'blocked'; node.gateSummary = error; node.updatedAt = new Date().toISOString();
+      // A failed job id is diagnostic-only in the ledger; never bind it to the node or reusable slot.
+      // Dispatch never established a remote execution binding: keep the node/slot free of a jobId so a
+      // retry cannot inherit a failed execution or pollute the reusable session slot.
+      if (failedJobId && node.jobId === failedJobId) delete node.jobId;
+      const binding = next.graph!.sessionSlots[sessionSlot];
+      if (!binding?.jobId || binding.jobId === failedJobId) delete next.graph!.sessionSlots[sessionSlot];
+    }, { eventType: 'case.node_dispatch_blocked', data: { nodeId, error } });
+    return { record: updated, error };
+  }
+  /**
+   * Reconcile Case DAG nodes bound to a job once that job reaches a terminal state. Passed nodes are
+   * immutable once frozen; only currently `running` nodes transition to `passed` or `blocked`.
+   */
+  private reconcileCaseNodeForJob(originSessionId: string, jobId: string): void {
+    const state = this.ledger.readonlyState();
+    const hotJob = Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
+    let executionStatus: ExecutionStatus, caseId: string, steps: LedgerJob['steps'];
+    let hasPendingProcessRequest = false, reviewStatus: BusinessAcceptance['reviewStatus'] | undefined;
+    if (hotJob) {
+      // O(1) hot-state fast path: no ledger.get(), attempt/children scan or structuredClone on the
+      // reconcile() tick. Non-terminal jobs are the common case and must not allocate a Job view.
+      if (hotJob.originSessionId !== originSessionId || !hotJob.caseId) return;
+      if (!ledgerTerminalStatuses.has(hotJob.executionStatus)) return;
+      executionStatus = hotJob.executionStatus;
+      caseId = hotJob.caseId;
+      steps = hotJob.steps;
+      if (executionStatus === 'completed') {
+        if (steps?.length && steps.some(step => step.status !== 'passed')) return;
+        const attempt = Object.hasOwn(state.attempts, hotJob.currentAttemptId) ? state.attempts[hotJob.currentAttemptId] : undefined;
+        // A durable pending request still gates DAG convergence even if the attempt row has since folded.
+        if (attempt && this.activePendingProcessRequests(jobId, attempt.attemptId, attempt.executionStatus, Date.now(), false).length > 0) return;
+        // Match ledger.get()'s current-round acceptance projection without cloning the history.
+        const history = Object.hasOwn(state.acceptances, jobId) ? state.acceptances[jobId]! : [];
+        let acceptance: BusinessAcceptance | undefined;
+        if (attempt?.executionStatus === 'completed' && attempt.result?.resultAvailable) {
+          for (let index = history.length - 1; index >= 0; index -= 1) {
+            const item = history[index]!;
+            if (item.attemptId === attempt.attemptId && item.resultRevision === attempt.result.resultRevision
+              && item.resultDigest === attempt.result.resultDigest) { acceptance = item; break; }
+          }
+        }
+        // Async Todo v1 (§5.1 item 6): a vertical queue Case node converges to `passed` ONLY after the
+        // aggregate delivery exists AND the unique whole-contract acceptance for THAT exact
+        // attempt/revision/digest was written as `accepted`. The just-completed zero-review window, a
+        // returned contract, and a `person` queue awaiting human final acceptance all stay `running`.
+        if (hotJob.asyncTodoQueueId) {
+          const binding = hotJob.queueDelivery;
+          if (!binding || binding.businessAcceptanceRecorded !== true) return;
+          if (!acceptance || acceptance.reviewStatus !== 'accepted'
+            || acceptance.attemptId !== binding.attemptId || acceptance.resultRevision !== binding.resultRevision
+            || acceptance.resultDigest !== binding.resultDigest) return;
+        }
+        if (acceptance?.reviewStatus === 'changes_requested') return;
+        reviewStatus = acceptance?.reviewStatus;
+      }
+    } else {
+      // Historical terminal jobs may live only in the cold SQLite partition/JSON archive. Keep the
+      // original safe fallback so their bound Case nodes can still converge after restart/archive.
+      let view: ReturnType<JobLedger['get']>;
+      try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
+      if (!view.caseId) return;
+      executionStatus = view.executionStatus;
+      caseId = view.caseId;
+      steps = view.steps;
+      const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+      hasPendingProcessRequest = Boolean(attempt && this.activePendingProcessRequests(jobId, attempt.attemptId, attempt.executionStatus, Date.now(), false).length > 0);
+      reviewStatus = view.businessAcceptance?.reviewStatus;
+      // The cold/archived path applies the SAME queue convergence guard as the hot fast path — and only
+      // for a COMPLETED queue. A cold `failed` / `canceled` / `rejected` queue job must still fall
+      // through to the `blocked` convergence below instead of being parked in `running` forever (M1).
+      if (executionStatus === 'completed' && view.asyncTodoQueueId) {
+        const binding = view.queueDelivery;
+        if (!binding || binding.businessAcceptanceRecorded !== true) return;
+        if (reviewStatus !== 'accepted' || view.businessAcceptance?.attemptId !== binding.attemptId
+          || view.businessAcceptance?.resultRevision !== binding.resultRevision
+          || view.businessAcceptance?.resultDigest !== binding.resultDigest) return;
+      }
+    }
+    if (executionStatus === 'completed' && (hasPendingProcessRequest || reviewStatus === 'changes_requested')) return;
+    let record: CaseRecord;
+    try { record = requireCase(this.ledger, originSessionId, caseId); } catch { return; }
+    if (!record.graph) return;
+    const runningNodeIds = record.graph.nodeOrder.filter(nodeId => {
+      const node = record.graph!.nodes[nodeId];
+      return node?.jobId === jobId && node.status === 'running';
+    });
+    if (!runningNodeIds.length) return;
+    let targetStatus: 'passed' | 'blocked' | undefined;
+    if (executionStatus === 'completed') {
+      if (steps?.length && steps.some(step => step.status !== 'passed')) return;
+      targetStatus = 'passed';
+    } else if (executionStatus === 'failed' || executionStatus === 'canceled' || executionStatus === 'rejected') {
+      targetStatus = 'blocked';
+    } else return;
+    const now = new Date().toISOString();
+    this.ledger.updateCase(originSessionId, caseId, next => {
+      for (const nodeId of runningNodeIds) {
+        const node = next.graph?.nodes[nodeId];
+        if (!node || node.status !== 'running' || node.jobId !== jobId) continue;
+        // Unlike blockCaseNodeAfterDispatch(), this is a post-dispatch execution failure/cancel/rejection:
+        // the job really entered the ledger. Keep its jobId on the node for audit, Workbench links and
+        // deliberate manual re-dispatch; only a never-bound dispatch failure clears the node/slot jobId.
+        node.status = targetStatus;
+        if (targetStatus === 'blocked' && !node.gateSummary) node.gateSummary = executionStatus;
+        node.updatedAt = now;
+      }
+    }, {
+      eventType: targetStatus === 'passed' ? 'case.node_passed' : 'case.node_blocked',
+      data: { nodeIds: runningNodeIds, jobId, executionStatus },
+    });
+  }
+  /** One Case node's reconciliation failure must never abort the owner update or the rest of a tick. */
+  private safeReconcileCaseNodeForJob(originSessionId: string, jobId: string): void {
+    try { this.reconcileCaseNodeForJob(originSessionId, jobId); }
+    catch (error) { console.error(`[a2a-gateway] case node reconcile failed for job ${jobId}: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  /** Catch up any running Case DAG node whose bound job has already reached a terminal ledger state. */
+  private reconcileCaseNodesForTerminalJobs(): void {
+    if (!this.storage.healthy) return;
+    const state = this.ledger.readonlyState();
+    const cases = Object.values(state.cases ?? {});
+    for (const record of cases) {
+      if (!record.graph) continue;
+      const seenJobs = new Set<string>();
+      for (const nodeId of record.graph.nodeOrder) {
+        const node = record.graph.nodes[nodeId];
+        if (node?.status === 'running' && node.jobId && !seenJobs.has(node.jobId)) {
+          seenJobs.add(node.jobId);
+          const hotJob = Object.hasOwn(state.jobs, node.jobId) ? state.jobs[node.jobId] : undefined;
+          if (hotJob && !ledgerTerminalStatuses.has(hotJob.executionStatus)) continue;
+          this.safeReconcileCaseNodeForJob(record.originSessionId, node.jobId);
+        }
+      }
+    }
   }
   /**
    * The read-only L0 `DelegationMirror` of one job. Purely derived: it reads the ledger, the job's ticket
@@ -1075,10 +2865,17 @@ export class RemoteAgentGateway {
     event: SubscriberNotice['event']; eventKey: string; status: string; title?: string; summary?: string;
     artifacts?: SubscriberNotice['artifacts']; handoff?: SubscriberNotice['handoff']; processRequest?: SubscriberNotice['processRequest'];
     error?: SubscriberNotice['error'];
-  }): void {
+    /** P0.5: names the task that opened the request when this copy is an ancestor bubble-up. */
+    sourceJobId?: string;
+  }, seen: Set<string> = new Set()): void {
     if (!this.sessions.healthy) return;
     const matches = (this.state.subscriptions ?? []).filter(sub => {
-      if (sub.originSessionId !== input.originSessionId || !sub.events.includes(input.event)) return false;
+      // P0.5: the resolution event belongs to the same subscription family as the request it closes, so a
+      // consumer that asked for `process_request` also receives `process_request_resolved` (and can clear
+      // its card). The stored event vocabulary itself is unchanged.
+      const subscribes = (sub.events as readonly string[]).includes(input.event)
+        || (input.event === 'process_request_resolved' && sub.events.includes('process_request'));
+      if (sub.originSessionId !== input.originSessionId || !subscribes) return false;
       const jobMatch = Boolean(input.jobId && sub.scope === 'job' && sub.jobId === input.jobId);
       const caseMatch = Boolean(input.caseId && sub.scope === 'case' && sub.caseId === input.caseId);
       if (!jobMatch && !caseMatch) return false;
@@ -1092,7 +2889,6 @@ export class RemoteAgentGateway {
       const status = this.sessions.getBindingStatus(input.originSessionId);
       if (status.binding) owner = { host: status.binding.host, sessionId: status.binding.sessionId };
     } catch { return; }
-    const seen = new Set<string>();
     for (const sub of matches) {
       try {
         const resolved = this.sessions.resolveTarget(sub.target);
@@ -1111,6 +2907,7 @@ export class RemoteAgentGateway {
           ...(input.artifacts?.length ? { artifacts: input.artifacts } : {}),
           ...(input.handoff ? { handoff: input.handoff } : {}),
           ...(input.processRequest ? { processRequest: input.processRequest } : {}),
+          ...(input.sourceJobId ? { sourceJobId: input.sourceJobId } : {}),
           ...(input.error ? { error: input.error } : {}),
         };
         this.sessions.enqueueTarget({
@@ -1147,11 +2944,373 @@ export class RemoteAgentGateway {
     if (actionable.has(state)) this.fanoutSubscribers({ ...base, event: 'terminal', eventKey: `terminal:${attemptId}:${status}`, status,
       ...(failure ? { error: noticeErrorSummary(failure) } : {}) });
   }
-  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown } = {}) {
+  /** Resolve skill sources only inside the task cwd or the host-configured project root, including realpath checks. */
+  private async skillPackSourceRoots(cwd: string, sourceDirs?: string[]): Promise<string[]> {
+    const cwdReal = await realpath(path.resolve(cwd));
+    const allowed = [cwdReal];
+    const allowedLexical = [path.resolve(cwd)];
+    const configuredRoot = this.config.workbench?.projectRoot;
+    if (configuredRoot) {
+      allowedLexical.push(path.resolve(configuredRoot));
+      const projectReal = await realpath(path.resolve(configuredRoot)).catch(() => undefined);
+      if (projectReal && !allowed.includes(projectReal)) allowed.push(projectReal);
+    }
+    const roots: string[] = [];
+    for (const sourceDir of sourceDirs ?? [cwdReal]) {
+      const lexical = path.isAbsolute(sourceDir) ? path.resolve(sourceDir) : path.resolve(cwdReal, sourceDir);
+      if (!allowedLexical.some(root => isPathInside(root, lexical)) && !allowed.some(root => isPathInside(root, lexical))) {
+        throw new Error(`Skill source directory escapes the allowed project roots: ${sourceDir}`);
+      }
+      let real: string;
+      try { real = await realpath(lexical); }
+      catch { throw new Error(`Skill source directory does not exist: ${sourceDir}`); }
+      if (!allowed.some(root => isPathInside(root, real))) throw new Error(`Skill source directory escapes through a symlink: ${sourceDir}`);
+      const info = await lstat(real);
+      if (!info.isDirectory()) throw new Error(`Skill source root is not a directory: ${sourceDir}`);
+      if (!roots.includes(real)) roots.push(real);
+    }
+    return roots;
+  }
+
+  // ===============================================================================================
+  // Async Todo private RPC implementations (PR-C, §4.1/§6.1).
+  //
+  // These are NOT Layer B tools and are NOT public gateway methods: no key is added to
+  // REMOTE_AGENT_METHODS and nothing here is serialized into the manifest. `originSessionId` is a
+  // required argument of every call (the loopback `/invoke` carries no caller identity), and a todo of
+  // another origin answers 404 — never a silent cross-origin read.
+  // ===============================================================================================
+
+  /**
+   * Reject an RPC that tries to claim provenance only a person may have (§6.1 permission column).
+   * `person` and `via` both fail closed with `TicketError('forbidden')` → HTTP 403, exactly like
+   * `execution_review` and `step_decide`. The workbench page (or its authenticated relay) is the only
+   * channel that may write those claims.
+   */
+  private assertAsyncTodoCoachClaim(actor: { kind?: string; via?: string } | undefined, method: string): void {
+    if (actor?.kind === 'person') {
+      throw new TicketError(`${method} cannot claim decidedBy.kind="person" over RPC; only the workbench page or its trusted relay records a person decision`, 'forbidden');
+    }
+    if (actor?.via !== undefined) {
+      throw new TicketError(`${method} cannot claim decidedBy.via over RPC; only the workbench page or its trusted relay records via="page"|"relay"`, 'forbidden');
+    }
+  }
+
+  /** The board revision a caller must CAS against next; 0 when the origin never wrote a board. */
+  private asyncTodoBoardRevision(originSessionId: string): number {
+    return this.ledger.getAsyncTodoBoard(originSessionId)?.boardRevision ?? 0;
+  }
+
+  /**
+   * Project ONE todo together with its bound Jobs' NATIVE facts and acceptance history (§6.1).
+   *
+   * The plan never restates execution state: `executionStatus`, the steps and the acceptance records are
+   * read live from the ledger, so a client cannot mistake `TodoItem.lifecycle` for a Job status.
+   */
+  private asyncTodoProjection(originSessionId: string, todo: TodoItemView): Record<string, unknown> {
+    const jobs = todo.jobs.map(link => {
+      let view: LedgerJobView | undefined;
+      try { view = this.ledger.get(originSessionId, link.jobId); } catch { view = undefined; }
+      if (!view) return { ...link };
+      const history = (view.acceptanceHistory ?? []).slice(-20).map(record => ({
+        attemptId: record.attemptId, resultRevision: record.resultRevision, resultDigest: record.resultDigest,
+        reviewStatus: record.reviewStatus, recordedAt: record.recordedAt,
+        ...(record.decidedBy ? { decidedBy: record.decidedBy } : {}), ...(record.note ? { note: record.note } : {}),
+      }));
+      return {
+        ...link,
+        executionStatus: view.executionStatus,
+        ...(view.currentStepId !== undefined ? { currentStepId: view.currentStepId } : {}),
+        steps: (view.steps ?? []).map(step => ({ stepId: step.stepId, title: step.title, status: step.status,
+          ...(step.asyncTodoId ? { asyncTodoId: step.asyncTodoId } : {}) })),
+        acceptanceHistory: history,
+        ...(history.length ? { latestAcceptance: history[history.length - 1] } : {}),
+      };
+    });
+    return { ...todo, jobs };
+  }
+
+  /** `async_todo_list`: one page of the origin's todo summaries plus the board revision and total. */
+  private asyncTodoList(input: z.output<typeof asyncTodoListSchema>): Record<string, unknown> {
+    const filter = {
+      ...(input.lifecycle !== undefined ? { lifecycle: input.lifecycle } : {}),
+      ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+    };
+    const total = this.ledger.countAsyncTodos(input.originSessionId, filter);
+    const page = this.ledger.listAsyncTodos(input.originSessionId, { ...filter, limit: input.limit, offset: input.offset });
+    const items = page.map(todo => this.asyncTodoProjection(input.originSessionId, todo));
+    return { boardRevision: this.asyncTodoBoardRevision(input.originSessionId), total, offset: input.offset, limit: input.limit, items };
+  }
+
+  /** `async_todo_get`: one todo (native Job/Step state and acceptance history included) or 404. */
+  private asyncTodoGet(originSessionId: string, todoId: string): Record<string, unknown> {
+    const todo = this.ledger.getAsyncTodo(originSessionId, todoId);
+    if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
+    return { boardRevision: this.asyncTodoBoardRevision(originSessionId), item: this.asyncTodoProjection(originSessionId, todo) };
+  }
+
+  /**
+   * The latest `boardRevision` of one origin, for a 409 answer (public: read by the HTTP layer).
+   */
+  latestAsyncTodoBoardRevision(originSessionId: string): number | undefined {
+    try { return this.ledger.getAsyncTodoBoard(originSessionId)?.boardRevision; } catch { return undefined; }
+  }
+
+  /**
+   * The wakeup frame of one Job's OWNER notice, or `undefined` when nothing is bound / the policy says no
+   * (§4.2, §4.3). Only the owner notice ever calls this: `fanoutSubscribers()` builds its own payload and
+   * never receives the snapshot, so a subscriber copy can never leak the owner's plan (A27).
+   *
+   * Two policy gates, in this order:
+   *   - `notifyOnTerminal === false` on ANY bound todo suppresses the snapshot (the terminal notice itself
+   *     still ships — the snapshot is an addition, never a replacement);
+   *   - `scope === 'on_failure_only'` attaches it ONLY for `failed` / `canceled` / `unknown`, exactly the
+   *     §4.2 set. A `rejected` job is a refusal, not a failure, and must not borrow this wake.
+   * `on_wave_all` attaches on every bound terminal here; the wave SETTLEMENT wake is the Watchdog's job
+   * (PR-D) and this method never fakes one.
+   */
+  private asyncTodoSnapshotForJob(originSessionId: string, jobId: string | undefined, terminalStatus: string): TodoSnapshot | undefined {
+    if (!jobId) return undefined;
+    let bindings: ReturnType<JobLedger['todoBindingsOfJob']>;
+    try { bindings = this.ledger.todoBindingsOfJob(originSessionId, jobId); } catch { return undefined; }
+    if (!bindings.length) return undefined;
+    if (bindings.some(binding => binding.wakePolicy.notifyOnTerminal === false)) return undefined;
+    const failureOnlyWake = terminalStatus === 'failed' || terminalStatus === 'canceled' || terminalStatus === 'unknown';
+    if (!bindings.some(binding => binding.wakePolicy.scope !== 'on_failure_only' || failureOnlyWake)) return undefined;
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    if (!board) return undefined;
+    return buildTodoSnapshot(board, this.ledger.asyncTodoFactsLookup(originSessionId), { generatedAt: new Date().toISOString() });
+  }
+
+  /**
+   * The dependency gate of a dispatch batch (§4.1 rule 5, A4).
+   *
+   * "Accepted" is required for every dependency that lives OUTSIDE the batch. Inside the batch the rule is
+   * ORDER, not membership: the compiled chain is linear in the declared order, so item `i` may only depend
+   * on an item that is strictly EARLIER (`index < i`). Treating "same batch" as "already satisfied" was a
+   * real hole — a single inline todo could name itself, and `todoIds: ['b','a']` (with `b` depending on
+   * `a`) would compile `b` into step 1 and run it before its own dependency. Both are 400 here, before any
+   * target resolution or `ledger.prepare`, so no Job is created.
+   */
+  private assertAsyncTodoDependenciesAccepted(originSessionId: string, contracts: readonly TodoItemInput[]): void {
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    const position = new Map<string, number>();
+    contracts.forEach((contract, index) => {
+      if (contract.todoId !== undefined && !position.has(contract.todoId)) position.set(contract.todoId, index);
+    });
+    contracts.forEach((contract, index) => {
+      for (const dependency of contract.dependsOn) {
+        if (dependency === contract.todoId) {
+          throw new AsyncTodoError('invalid', `Todo ${contract.todoId ?? index} cannot depend on itself`);
+        }
+        const dependencyIndex = position.get(dependency);
+        if (dependencyIndex !== undefined) {
+          // Same batch: only an EARLIER item may be a predecessor of this one.
+          if (dependencyIndex > index) {
+            throw new AsyncTodoError('invalid', `Todo ${contract.todoId} depends on ${dependency}, which is declared later in this batch; a vertical queue compiles in the declared order`);
+          }
+          continue;
+        }
+        const target = board && Object.hasOwn(board.items, dependency) ? board.items[dependency] : undefined;
+        if (!target) throw new AsyncTodoError('invalid', `Todo ${contract.todoId} depends on unknown todo ${dependency}`);
+        if (target.terminalReason !== 'accepted') {
+          throw new AsyncTodoError('conflict', `Todo ${contract.todoId} waits on ${dependency}, which is not accepted yet (terminalReason=${target.terminalReason ?? 'none'})`);
+        }
+      }
+    });
+  }
+
+  /**
+   * `async_todo_dispatch` (§4.1, §6.1): resolve the requested shape into Todo contracts, then reuse
+   * `submitExecution()` verbatim so every preflight, routing decision, capacity check and the idempotent
+   * `clientRequestId` replay stay identical to `execution_submit`.
+   *
+   * The Todo ⇄ Job binding is written by `ledger.prepare()` in the SAME transaction that creates the
+   * Job/Attempt/steps, so there is no window where a todo claims a Job that does not exist, and two
+   * concurrent dispatchers of one todo cannot both win (A2).
+   */
+  private async dispatchAsyncTodo(input: z.output<typeof asyncTodoDispatchSchema>): Promise<unknown> {
+    this.assertAsyncTodoCoachClaim(input.initiatedBy, 'async_todo_dispatch');
+    const originSessionId = input.originSessionId;
+    // The queue forms require an explicit stable todoId per item: the step id (and every later review
+    // reference) is derived from it BEFORE `ledger.prepare`, exactly like `input.todos` on execution_submit.
+    let contracts: TodoItemInput[];
+    let expectedTodoRevision: number | undefined;
+    if (input.todoIds !== undefined) {
+      const seen = new Set<string>();
+      contracts = input.todoIds.map(todoId => {
+        if (seen.has(todoId)) throw new AsyncTodoError('invalid', `Duplicate todoId in one dispatch: ${todoId}`);
+        seen.add(todoId);
+        const todo = this.ledger.getAsyncTodo(originSessionId, todoId);
+        if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
+        return todoDispatchInputOf(todo);
+      });
+    } else if (input.todoId !== undefined) {
+      const todo = this.ledger.getAsyncTodo(originSessionId, input.todoId);
+      if (!todo) throw new AsyncTodoError('not_found', `No async todo ${input.todoId} in origin scope`);
+      expectedTodoRevision = input.expectedTodoRevision;
+      if (input.atomicTaskId !== undefined && input.atomicTaskId !== todo.atomicTaskId) {
+        throw new AsyncTodoError('invalid', `Todo ${input.todoId} already froze atomicTaskId=${todo.atomicTaskId ?? 'none'}; its contract cannot change at dispatch`);
+      }
+      contracts = [todoDispatchInputOf(todo)];
+    } else if (input.todo !== undefined) {
+      if (input.todo.todoId === undefined) {
+        throw new AsyncTodoError('invalid', 'An inline todo requires an explicit stable todoId (create it with todo_update first to have the gateway issue todo-<seq>)');
+      }
+      const declared = input.todo.atomicTaskId;
+      if (input.atomicTaskId !== undefined && declared !== undefined && input.atomicTaskId !== declared) {
+        throw new AsyncTodoError('invalid', `atomicTaskId ${input.atomicTaskId} conflicts with the todo's own atomicTaskId ${declared}`);
+      }
+      contracts = [{ ...input.todo, ...(input.atomicTaskId !== undefined && declared === undefined ? { atomicTaskId: input.atomicTaskId } : {}) }];
+    } else {
+      contracts = normalizeQueueTodoInputs(input.todos ?? [], { minItems: 2 });
+    }
+    this.assertAsyncTodoDependenciesAccepted(originSessionId, contracts);
+    const single = contracts.length === 1;
+    const first = contracts[0]!;
+    let replacesJobRef: { sourceId: string; jobId: string } | undefined;
+    if (input.replacesJobId !== undefined) {
+      // The replaced Job must belong to THIS origin: a cross-origin ref would silently point at nothing.
+      this.ledger.get(originSessionId, input.replacesJobId);
+      replacesJobRef = { sourceId: this.ledger.sourceId, jobId: input.replacesJobId };
+    }
+    const submitInput: Record<string, unknown> = {
+      prompt: first.goal,
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+      ...(input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),
+      ...(input.sandboxMode !== undefined ? { sandboxMode: input.sandboxMode } : {}),
+      ...(input.readOnlyPaths !== undefined ? { readOnlyPaths: input.readOnlyPaths } : {}),
+      ...(input.routingRoleId !== undefined ? { routingRoleId: input.routingRoleId } : {}),
+      ...(input.routingSlot !== undefined ? { routingSlot: input.routingSlot } : {}),
+      ...(input.peerJobId !== undefined ? { peerJobId: input.peerJobId } : {}),
+    };
+    const view = await this.submitExecution({
+      originSessionId, targetId: input.targetId, input: submitInput,
+      clientRequestId: input.clientRequestId ?? `async-todo:${randomUUID()}`,
+      title: input.title ?? (single ? first.title : `${first.title} 等 ${contracts.length} 项`),
+      ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
+      ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
+      ...(input.initiatedBy !== undefined ? { initiatedBy: input.initiatedBy } : {}),
+      ...(input.notifySessions !== undefined ? { notifySessions: input.notifySessions } : {}),
+      ...(replacesJobRef ? { replacesJobRef } : {}),
+    }, {
+      asyncTodo: {
+        contracts,
+        ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+        ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
+        ...(expectedTodoRevision !== undefined ? { expectedTodoRevision } : {}),
+      },
+    });
+    const jobId = view.jobId;
+    const ledgerView = this.ledger.get(originSessionId, jobId);
+    const todoBindings = (ledgerView.steps ?? [])
+      .filter(step => step.asyncTodoId !== undefined)
+      .map(step => ({ todoId: step.asyncTodoId!, jobId, stepId: step.stepId }));
+    return { ...view, todoBindings, boardRevision: this.asyncTodoBoardRevision(originSessionId) };
+  }
+
+  /** `async_todo_review`: one coach verdict, routed by the Job's own binding (§6.1). */
+  private async asyncTodoReview(input: z.output<typeof asyncTodoReviewSchema>): Promise<unknown> {
+    this.assertAsyncTodoCoachClaim(input.decidedBy, 'async_todo_review');
+    const originSessionId = input.originSessionId;
+    const decidedBy = input.decidedBy ?? { kind: 'coach' as const };
+    let view: LedgerJobView;
+    try { view = this.ledger.get(originSessionId, input.jobId); }
+    catch { throw new AsyncTodoError('not_found', `No job ${input.jobId} in origin scope`); }
+    if (view.asyncTodoQueueId) {
+      // A VERTICAL queue: per-item verdicts only. The ledger writes the unique whole-contract
+      // `BusinessAcceptance` itself — `changes_requested` immediately, `accepted` only when EVERY item is
+      // accepted AND no item owns a `person` exit.
+      const result: AsyncTodoQueueReviewResult = this.ledger.reviewAsyncTodoQueueItem(originSessionId, input.jobId, {
+        todoId: input.todoId, reviewStatus: input.reviewStatus,
+        ...(input.note !== undefined ? { note: input.note } : {}),
+        decidedBy,
+        ...(input.attemptId !== undefined ? { attemptId: input.attemptId } : {}),
+        ...(input.resultRevision !== undefined ? { resultRevision: input.resultRevision } : {}),
+        ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
+      });
+      this.flush();
+      // A `person` item freezes the whole contract at `blocked_human`: the coach's verdict IS recorded,
+      // but the whole-contract acceptance belongs to the authenticated workbench (A43).
+      if (result.awaitingPerson) {
+        return { ...result, blockedHuman: true, awaitingPerson: true,
+          hint: '队列含 advancePolicy=person 的 Todo：逐项 review 已记录，整单验收必须由工作台 person 写入。' };
+      }
+      return { ...result, awaitingPerson: false };
+    }
+    if (view.asyncTodoId === undefined) {
+      throw new AsyncTodoError('not_found', `Job ${input.jobId} is not bound to any async todo; use execution_review for a traditional job`);
+    }
+    if (view.asyncTodoId !== input.todoId) {
+      throw new AsyncTodoError('conflict', `Job ${input.jobId} is bound to todo ${view.asyncTodoId}, not ${input.todoId}`);
+    }
+    // A HORIZONTAL single-todo job keeps the ordinary coach acceptance semantics; the missing bound
+    // round facts are filled from the current completed attempt, exactly like `task_review` does.
+    const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    const attemptId = input.attemptId ?? view.currentAttemptId;
+    const resultRevision = input.resultRevision ?? attempt?.result?.resultRevision ?? view.resultRevision;
+    const resultDigest = input.resultDigest ?? attempt?.result?.resultDigest;
+    if (!attemptId || !resultRevision || !resultDigest) {
+      throw new AsyncTodoError('invalid', 'async_todo_review needs attemptId/resultRevision/resultDigest (they could not be derived from the current round)');
+    }
+    const result = this.ledger.reviewAsyncTodoJob(originSessionId, {
+      todoId: input.todoId, jobId: input.jobId, reviewStatus: input.reviewStatus,
+      ...(input.note !== undefined ? { note: input.note } : {}),
+      attemptId, resultRevision, resultDigest, decidedBy,
+    });
+    if (input.reviewStatus === 'accepted') continueByConvention(this.ledger, originSessionId, input.jobId);
+    this.flush();
+    return { review: result.review, acceptance: result.acceptance, awaitingPerson: false };
+  }
+
+  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze;
+    /** PR-C internal channel: the already-normalized Async Todo contracts of an `async_todo_dispatch`. */
+    asyncTodo?: { contracts: readonly TodoItemInput[]; prompt?: string; expectedBoardRevision?: number; expectedTodoRevision?: number } } = {}) {
     // Read `input.lifecycleMode` once and drop it from the forwarded input: it is a governance gate,
     // not a dispatch parameter, and an older host would reject the unknown metadata key.
     const lifecycleInput = takeLifecycleModeInput(input.input);
     input = { ...input, input: lifecycleInput.rest };
+    // `input.sandboxMode` and `input.atomicTaskId` are the P0 dispatch constraints: validated and
+    // stripped before anything else, so an invalid value leaves zero orphan attempts. A caller-supplied
+    // `input.atomicTask` is NEVER read here: the inherited freeze arrives through the internal
+    // `options.inheritedAtomicTask` channel, so a continue round cannot forge or replace one.
+    const sandboxInput = takeSandboxModeInput(input.input);
+    input = { ...input, input: sandboxInput.rest };
+    const atomicTaskInput = takeAtomicTaskInput(input.input);
+    input = { ...input, input: atomicTaskInput.rest };
+    // P1: `input.readOnlyPaths` is a request for extra READ-ONLY host access. It is validated
+    // (realpath + sensitive-path blacklist) and stripped here, BEFORE `ledger.prepare`, so an invalid
+    // entry leaves zero orphan attempts. The list is re-applied as host preflight metadata below.
+    const readOnlyPathsInput = await takeReadOnlyPathsInput(input.input);
+    input = { ...input, input: readOnlyPathsInput.rest };
+    const inheritedAtomicTask = options.inheritedAtomicTask;
+    if (inheritedAtomicTask !== undefined && !options.jobId) {
+      throw new Error('inheritedAtomicTask is an internal continuation channel and requires an existing jobId');
+    }
+    if (options.jobId && atomicTaskInput.atomicTaskId !== undefined) {
+      // A continue inherits its contract; it can neither introduce one on a non-atomic job nor swap it.
+      if (!inheritedAtomicTask) {
+        throw new Error('input.atomicTaskId cannot be introduced on execution_continue: the job was not dispatched as an atomic task');
+      }
+      if (inheritedAtomicTask.spec.id !== atomicTaskInput.atomicTaskId) {
+        throw new Error(`input.atomicTaskId "${atomicTaskInput.atomicTaskId}" does not match the frozen atomic task "${inheritedAtomicTask.spec.id}"`);
+      }
+    }
+    // Skill projection and acceptance are gateway-side contracts. They stay in the ledger input for
+    // continue inheritance/idempotency, but are stripped from the host-facing input below.
+    const skillPackInput = takeSkillPackInput(input.input);
+    input = { ...input, input: skillPackInput.rest };
+    const acceptanceInput = takeAcceptanceInput(input.input);
+    input = { ...input, input: acceptanceInput.rest };
+    // PR-T1: the gateway-private causal tags are parsed and stripped BEFORE any other validation, so a
+    // malformed traceId/causedBy fails closed with zero orphan attempts and never reaches the host.
+    const telemetryInput = takeTelemetryInput(input.input);
+    input = { ...input, input: telemetryInput.rest };
+    const projectionDigestFields = {
+      ...(skillPackInput.skillPack !== undefined ? { skillPack: skillPackInput.skillPack } : {}),
+      ...(acceptanceInput.acceptance !== undefined ? { acceptance: acceptanceInput.acceptance } : {}),
+    };
+    assertProjectionInputBytes(projectionDigestFields, 'input.skillPack/input.acceptance');
     // Pull a v2 step workflow out of the forwarded input: only its Step-1 prompt is ever dispatched.
     let stepExtract = takeStepWorkflowInput(input.input);
     input = { ...input, input: stepExtract.rest };
@@ -1165,6 +3324,58 @@ export class RemoteAgentGateway {
     if (workflowInput.workflowId !== undefined && stepExtract.workflow !== undefined) {
       throw new Error('input.workflowId and input.stepWorkflow are mutually exclusive; pass exactly one');
     }
+    // Async Todo v1: `input.todos` is a SUPERVISOR-DECLARED plan, never a workflow. It is parsed and
+    // stripped here (never forwarded to a host), then compiled + whole-batch pre-frozen below — BEFORE
+    // `ledger.prepare`, so a bad item leaves zero orphan Jobs/Attempts.
+    const todosRaw = input.input.todos;
+    let queueTodos: TodoItemInput[] | undefined;
+    if (todosRaw !== undefined) {
+      if (options.jobId) throw new Error('input.todos is only accepted on execution_submit; a running queue appends through its own CAS');
+      if (stepExtract.workflow !== undefined || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined) {
+        throw new Error('input.todos and input.stepWorkflow/input.workflowId are mutually exclusive; pass exactly one');
+      }
+      if (atomicTaskInput.atomicTaskId !== undefined) {
+        throw new Error('input.todos and input.atomicTaskId are mutually exclusive; set atomicTaskId on each todo instead');
+      }
+      queueTodos = normalizeQueueTodoInputs(Array.isArray(todosRaw) ? todosRaw : [todosRaw]);
+      const { todos: _todos, ...rest } = input.input;
+      input = { ...input, input: rest };
+    }
+    // PR-C: an `async_todo_dispatch` hands its ALREADY-normalized contracts in through an internal option.
+    // One contract compiles to ONE step (so the native gates still run for a horizontal single todo);
+    // 2..50 contracts reuse the PR-B queue path unchanged. The option is gateway-internal and can never
+    // be combined with a caller-declared plan, so `execution_submit`'s public behavior is untouched.
+    const asyncTodoContracts = options.asyncTodo?.contracts;
+    if (asyncTodoContracts !== undefined) {
+      if (queueTodos !== undefined || stepExtract.workflow !== undefined || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined) {
+        throw new Error('asyncTodoDispatch cannot be combined with input.todos/input.stepWorkflow/input.workflowId');
+      }
+      if (atomicTaskInput.atomicTaskId !== undefined) {
+        throw new Error('asyncTodoDispatch carries its atomic task on the todo, never as a job-level input.atomicTaskId');
+      }
+    }
+    const singleTodo = asyncTodoContracts !== undefined && asyncTodoContracts.length === 1 ? asyncTodoContracts[0] : undefined;
+    if (asyncTodoContracts !== undefined && asyncTodoContracts.length > 1) queueTodos = [...asyncTodoContracts];
+    /**
+     * §6.2 supplementary context: a Todo dispatch's instruction is each item's `goal`, so a batch-level
+     * `prompt` is folded into EVERY compiled step goal instead of being silently dropped (it cannot ride on
+     * `stepRuntime.basePrompt`, which the compiler only uses when a step has no goal). The todo board's own
+     * `goal`/`contractDigest` stay untouched — only the derived step prompt changes.
+     */
+    const appendAsyncTodoPrompt = (workflow: { steps: { goal?: string; promptTemplate?: string }[] }): void => {
+      const supplement = options.asyncTodo?.prompt;
+      if (!supplement) return;
+      const header = '\n\n【批次补充上下文】\n';
+      for (const step of workflow.steps) {
+        const base = step.goal ?? step.promptTemplate ?? '';
+        // `stepWorkflowSchema` caps a step goal at 4000 characters, and the frozen workflow is re-parsed
+        // on a later append/reload — so the supplement is bounded to the REMAINING room and the per-step
+        // contract always wins. An over-long goal would make the persisted workflow invalid later.
+        const room = STEP_GOAL_MAX_CODEPOINTS - Array.from(base).length - Array.from(header).length;
+        if (room <= 16) continue;
+        step.goal = `${base}${header}${clipCodePoints(supplement, room)}`;
+      }
+    };
     if (input.handoffId) {
       const handoff = this.ledger.findHandoff(input.originSessionId, input.handoffId);
       if (!handoff || handoff.status === 'rejected' || handoff.status === 'proposed') throw new Error('Handoff must be accepted before it opens a job');
@@ -1187,27 +3398,69 @@ export class RemoteAgentGateway {
         parentJobRef: { sourceId: this.ledger.sourceId, jobId: handoff.fromJobId }, parentAttemptId: handoff.fromAttemptId,
         ...(frozen.length ? { input: { ...input.input, handoffSnapshot: snapshot } } : {}) };
     }
-    // A task may only join a thing that exists; it never creates one by naming it.
-    if (input.caseId) requireCase(this.ledger, input.originSessionId, input.caseId);
+    // A goal-only submission has a stable identity, so retries reach the same replay key and Case even
+    // before the first Case has been opened. Existing explicitly opened cases with that goal are reused.
+    if (input.caseGoal !== undefined && !input.caseId) {
+      const existing = this.ledger.casesFor(input.originSessionId).find(record => record.goal === input.caseGoal);
+      const generated = `case-${createHash('sha256').update(`${input.originSessionId}\u0000${input.caseGoal}`).digest('hex')}`;
+      input = { ...input, caseId: existing?.caseId ?? generated };
+    }
+    // Without a goal, naming a case still only joins an existing one. With a goal, verify conflicts now
+    // but defer the actual openCase write until every dispatch/lifecycle/routing precondition has passed.
+    if (input.caseId && input.caseGoal === undefined) requireCase(this.ledger, input.originSessionId, input.caseId);
+    if (input.caseId && input.caseGoal !== undefined) {
+      const existing = this.ledger.findCase(input.originSessionId, input.caseId);
+      if (existing && existing.goal !== input.caseGoal) throw new CaseError('conflict', 'This case already exists with another goal');
+    }
     // Reject the whole notifySessions batch before prepare, so a bad subscriber cannot persist an orphan request id.
     this.validateSubscriptions(input.originSessionId, input.notifySessions, {
       scope: 'job', jobId: options.jobId, caseId: input.caseId, pendingJob: !options.jobId,
+      pendingCase: input.caseGoal !== undefined,
     });
-    // The lifecycle mode AND the step workflow/runtime are part of what the caller asked for, even though
-    // they are never dispatched: two requests that differ only by tier — or by stepWorkflow — must not look
-    // like one idempotent request. Re-add the stripped fields so replay/prepare see a digest over them.
+    // The lifecycle mode, projection/acceptance contracts AND the step workflow/runtime are part of what
+    // the caller asked for, even though they are never dispatched: two requests that differ only by one of
+    // these fields must not look like one idempotent request. Re-add the stripped fields so replay/prepare
+    // see a digest over them.
     const hadStepInput = stepExtract.workflow !== undefined || stepExtract.runtime !== undefined
-      || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined;
+      || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined
+      || queueTodos !== undefined
+      || Object.keys(projectionDigestFields).length > 0;
     const stepDigestFields = {
       ...(stepExtract.workflow !== undefined ? { stepWorkflow: stepExtract.workflow } : {}),
       ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
       ...(workflowInput.workflowId !== undefined ? { workflowId: workflowInput.workflowId } : {}),
       ...(workflowInput.workflowDigest !== undefined ? { workflowDigest: workflowInput.workflowDigest } : {}),
+      // The declared plan IS part of what the caller asked for: two submits that differ only by their
+      // todos (or by one goal) are different requests, never one idempotent replay.
+      ...(queueTodos !== undefined ? { todos: queueTodos } : {}),
+      // The declared todo contract IS part of what the caller asked for: two dispatches that differ only
+      // by one goal must never be treated as one idempotent request under the same clientRequestId.
+      ...(asyncTodoContracts !== undefined ? { asyncTodoContracts } : {}),
+      ...(options.asyncTodo?.prompt !== undefined ? { asyncTodoPrompt: options.asyncTodo.prompt } : {}),
+      ...projectionDigestFields,
     };
+    const telemetryDigestFields = {
+      ...(telemetryInput.traceId !== undefined ? { traceId: telemetryInput.traceId } : {}),
+      ...(telemetryInput.causedBy !== undefined ? { causedBy: telemetryInput.causedBy } : {}),
+    };
+    const hadTelemetryInput = Object.keys(telemetryDigestFields).length > 0;
+    // The sandbox constraint and the named atomic task are part of what the caller asked for, even
+    // though neither is forwarded: two requests that differ only by one of them must NOT be treated as
+    // one idempotent request (and the second one must be refused under the same clientRequestId).
+    const dispatchDigestFields = {
+      ...(sandboxInput.sandboxMode !== undefined ? { sandboxMode: sandboxInput.sandboxMode } : {}),
+      ...(atomicTaskInput.atomicTaskId !== undefined ? { atomicTaskId: atomicTaskInput.atomicTaskId } : {}),
+      // The read-only path set is part of what the caller asked for: two requests that differ only by
+      // one entry must not look like one idempotent request.
+      ...(readOnlyPathsInput.readOnlyPaths !== undefined ? { readOnlyPaths: readOnlyPathsInput.readOnlyPaths } : {}),
+    };
+    const hadDispatchInput = Object.keys(dispatchDigestFields).length > 0;
     const requestDigestInput = options.requestDigestInput
-      ?? (hadStepInput
-        ? { ...input.input, ...stepDigestFields, ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
-        : (lifecycleInput.mode !== undefined ? { ...lifecycleInput.rest, lifecycleMode: lifecycleInput.mode } : undefined));
+      ?? (hadStepInput || hadTelemetryInput || hadDispatchInput
+        ? { ...input.input, ...stepDigestFields, ...telemetryDigestFields, ...dispatchDigestFields, ...(input.caseGoal !== undefined ? { caseGoal: input.caseGoal } : {}), ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
+        : (lifecycleInput.mode !== undefined || input.caseGoal !== undefined || hadDispatchInput
+          ? { ...lifecycleInput.rest, ...dispatchDigestFields, ...(input.caseGoal !== undefined ? { caseGoal: input.caseGoal } : {}), ...(lifecycleInput.mode !== undefined ? { lifecycleMode: lifecycleInput.mode } : {}) }
+          : undefined));
     const replay = this.ledger.replay({ ...input, requestDigestInput, jobId: options.jobId, operation: options.jobId ? 'continue' : 'submit', targetSnapshot: { targetId: input.targetId } });
     if (replay) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: replay.job.jobId, caseId: replay.job.caseId ?? input.caseId });
@@ -1215,27 +3468,101 @@ export class RemoteAgentGateway {
     }
     this.assertDispatchOpen(input.originSessionId, options.jobId ?? input.parentJobRef?.jobId);
     const resolved = this.targets.resolve(input.targetId, input.input);
+    const continuingJob = options.jobId ? this.ledger.get(input.originSessionId, options.jobId) : undefined;
+    // Admit the canonical cwd before source roots, acceptance reads, skill materialization or ledger.prepare.
+    // targets.ts only performs lexical admission, so a symlink must be resolved here as well. Generic A2A
+    // dispatches without a projection contract keep their existing host-preflight path.
+    const requestPreflight = resolved.input.preflight === undefined
+      ? undefined : a2aPreflightRequirementsSchema.parse(resolved.input.preflight);
+    const admittedDirectories = resolved.target.binding.allowedDirectories ?? requestPreflight?.allowedDirectories;
+    const projectionCwd = resolved.cwd && (skillPackInput.skillPack !== undefined || acceptanceInput.acceptance !== undefined)
+      ? await admittedCwd(resolved.cwd, admittedDirectories)
+      : undefined;
+    // A named atomic task is loaded and fully validated here, BEFORE `ledger.prepare`: a path escape, a
+    // symlinked package, a missing/invalid/mismatched task.json or a bad rubric must all leave zero
+    // orphan attempts. The parsed spec is what every later round reads — never the file again.
+    let atomicTask: AtomicTaskFreeze | undefined;
+    if (inheritedAtomicTask !== undefined || atomicTaskInput.atomicTaskId !== undefined) {
+      if (inheritedAtomicTask) {
+        // A continue round reuses the exact object frozen before the FIRST dispatch: the package on disk
+        // is never re-read, so editing (or deleting) it between rounds cannot change this job's contract.
+        atomicTask = inheritedAtomicTask;
+      } else {
+        if (!resolved.cwd) throw new Error('input.atomicTaskId requires an execution cwd');
+        const canonicalCwd = projectionCwd ?? await admittedCwd(resolved.cwd, admittedDirectories);
+        atomicTask = await loadAtomicTaskSpec(canonicalCwd, atomicTaskInput.atomicTaskId!);
+      }
+      // A named atomic task IS the instruction: an omitted prompt falls back to its title, so the round
+      // cannot fail after `ledger.prepare` merely because the caller relied on the package's text.
+      if (typeof resolved.input.prompt !== 'string' || !resolved.input.prompt.trim()) {
+        resolved.input.prompt = atomicTask.spec.title ?? atomicTask.spec.summary ?? `执行原子任务 ${atomicTask.spec.id}`;
+      }
+    }
+    // Persisted with the attempt so a restart (JSON or SQLite) restores the same frozen contract, and
+    // so `execution_get`/the terminal notice can resolve the receipt without re-reading the package.
+    const dispatchLedgerFields = {
+      ...(sandboxInput.sandboxMode !== undefined ? { sandboxMode: sandboxInput.sandboxMode } : {}),
+      ...(atomicTask ? { atomicTask } : {}),
+      // Persist the validated read-only roots with the attempt so `execution_continue` inherits them and
+      // a restart restores the same read boundary instead of silently dropping it.
+      ...(readOnlyPathsInput.readOnlyPaths !== undefined ? { readOnlyPaths: readOnlyPathsInput.readOnlyPaths } : {}),
+    };
+    // All source-bound projection checks happen before ledger.prepare. A bad skill graph, unsafe source
+    // root, invalid acceptance file or continue acceptance conflict therefore leaves zero orphan attempts.
+    let skillGraph: SkillPackGraph | undefined;
+    if (skillPackInput.skillPack !== undefined) {
+      if (!projectionCwd) throw new Error('input.skillPack requires an execution cwd');
+      const sourceRoots = await this.skillPackSourceRoots(projectionCwd, skillPackInput.skillPack.sourceDirs);
+      skillGraph = await resolveSkillPackGraph({ skillNames: skillPackInput.skillPack.skills, sourceRoots });
+    }
+    let acceptanceLock: AcceptanceLock | undefined;
+    const acceptanceSupplied = options.acceptanceSupplied ?? acceptanceInput.acceptance !== undefined;
+    if (acceptanceInput.acceptance !== undefined && (!options.jobId || acceptanceSupplied)) {
+      if (!projectionCwd) throw new Error('input.acceptance requires an execution cwd');
+      if (continuingJob?.acceptanceLock && !sameAcceptanceRefs(continuingJob.acceptanceLock, acceptanceInput.acceptance)) {
+        throw new Error('input.acceptance conflicts with the job acceptanceLock; acceptance is frozen on execution_submit');
+      }
+      const computed = await computeAcceptanceLock({ cwd: projectionCwd, ...acceptanceInput.acceptance });
+      if (continuingJob?.acceptanceLock) {
+        if (!sameAcceptanceLock(continuingJob.acceptanceLock, computed)) {
+          throw new Error('Frozen acceptance file changed on disk since execution_submit');
+        }
+        acceptanceLock = continuingJob.acceptanceLock;
+      } else acceptanceLock = computed;
+    } else if (continuingJob?.acceptanceLock) acceptanceLock = continuingJob.acceptanceLock;
     // Validate + build the Step-1 progressive-disclosure prompt BEFORE `ledger.prepare`, so an invalid
     // workflow (cycle / fan-out / `..` promptTemplate escape / missing template) fails closed with 0 orphans.
     let stepPlan: ReturnType<typeof prepareStepWorkflow> | undefined;
     let workflowRef: { workflowId?: string; version?: string; digest: string; source: 'file' | 'inline' } | undefined;
+    let trustedFileRoleId: string | undefined;
     if (workflowInput.workflowId !== undefined && !options.jobId) {
-      // Resolve the asset from the caller's working directory first, then the configured project, so a
-      // worktree task reads the workflow of the repository it is actually running in.
-      const roots = this.workflowRoots([resolved.cwd]);
+      // Workflow assets may authorize a checklist role only when they come from a host-trusted root.
+      // The caller's cwd is an untrusted worktree and must never contribute a workflow or role source.
+      const trustedRoots = [resolved.target.binding.cwd, this.config.workbench?.projectRoot]
+        .filter((value): value is string => typeof value === 'string' && value.trim().length > 0);
+      const roots = trustedRoots.length ? this.workflowRoots(trustedRoots, { isolated: true }) : [];
       const record = await readWorkflow(roots, workflowInput.workflowId, this.workflowVersions);
       if (workflowInput.workflowDigest !== undefined && workflowInput.workflowDigest !== record.digest) {
         throw new Error(`input.workflowDigest does not match ${record.relativePath} (expected ${record.digest}, got ${workflowInput.workflowDigest})`);
       }
       // The parsed snapshot is what the job freezes; later edits to the file cannot reach this job.
       stepExtract = { ...stepExtract, workflow: record.workflow };
+      trustedFileRoleId = record.workflow.sessions?.executor?.roleId;
       workflowRef = { workflowId: record.workflowId, ...(record.version ? { version: record.version } : {}), digest: record.digest, source: 'file' };
     }
     if (stepExtract.workflow !== undefined && !options.jobId) {
-      const explicitRoleId = typeof input.input.roleId === 'string' ? input.input.roleId : undefined;
-      const roleId = resolved.target.binding.roleId ?? explicitRoleId;
-      const derivedRoleDir = stepExtract.runtime?.roleDir
-        ?? (roleId && resolved.cwd ? path.join(resolved.cwd, '.1agents', 'roles', roleId) : undefined);
+      // Checklist sources are host-trusted role packages, never caller-selected directories. Inline
+      // workflows may name roles for routing, but only a target binding or a host-root workflow asset can
+      // authorize the executor's checklist role.
+      const trustedRoleId = resolved.target.binding.roleId ?? trustedFileRoleId;
+      if (trustedRoleId) assertSafeRoleId(trustedRoleId);
+      const trustedRoleRoot = resolved.target.binding.cwd ?? this.config.workbench?.projectRoot;
+      const derivedRoleDir = trustedRoleId && trustedRoleRoot
+        ? path.join(trustedRoleRoot, '.1agents', 'roles', trustedRoleId) : undefined;
+      const suppliedRoleDir = stepExtract.runtime?.roleDir;
+      if (suppliedRoleDir && (!derivedRoleDir || path.resolve(trustedRoleRoot!, suppliedRoleDir) !== path.resolve(derivedRoleDir))) {
+        throw new Error('input.stepRuntime.roleDir must resolve to the trusted executor role directory');
+      }
       stepPlan = prepareStepWorkflow({
         stepWorkflow: stepExtract.workflow,
         ...(derivedRoleDir ? { roleDir: derivedRoleDir } : {}),
@@ -1259,8 +3586,50 @@ export class RemoteAgentGateway {
     } else if (stepExtract.workflow !== undefined && options.jobId) {
       throw new Error('input.stepWorkflow is only accepted on execution_submit, not on execution_continue');
     }
-    if (options.previous && (options.previous.remote !== resolved.remote || (options.previous.remoteEndpoint && options.previous.remoteEndpoint !== resolved.endpoint) || options.previous.cwd !== resolved.cwd || options.previous.agentPreset !== resolved.agentPreset)) {
-      throw new RemoteAgentError('SESSION_CONFLICT', 'Continue must preserve the original remote, cwd and preset');
+    // Async Todo v1 (§5.1/§5.2): compile the supervisor-declared queue and PRE-FREEZE every atomic
+    // package with the ONE Job-level cwd, all BEFORE `ledger.prepare`. A schema/dependency/package
+    // failure therefore throws here and leaves zero Jobs and zero Attempts behind.
+    let compiledQueue: CompiledAsyncTodoQueue | undefined;
+    if (queueTodos) {
+      const targetCwd = resolved.cwd ?? resolved.target.binding.cwd;
+      if (!targetCwd) throw new Error('input.todos requires an execution cwd');
+      const canonicalQueueCwd = await admittedCwd(targetCwd, admittedDirectories);
+      const freezes = await prefreezeAtomicTaskPackages(queueTodos, { cwd: canonicalQueueCwd });
+      compiledQueue = compileAsyncTodosToStepWorkflow(queueTodos, { freezes, cwd: canonicalQueueCwd });
+      appendAsyncTodoPrompt(compiledQueue.workflow);
+      stepPlan = prepareStepWorkflow({ stepWorkflow: compiledQueue.workflow, cwd: canonicalQueueCwd, basePrompt: '' });
+      workflowRef = { digest: inlineWorkflowDigest(compiledQueue.workflow), source: 'inline' };
+      // Only the Step-1 progressive-disclosure prompt reaches the remote executor.
+      resolved.input.prompt = stepPlan.step1Prompt;
+    }
+    // PR-C: the HORIZONTAL single-todo dispatch compiles through the SAME pure compiler as a queue item, so
+    // its gates/acceptance/atomic freeze are identical to a one-item queue. It is frozen before
+    // `ledger.prepare`, so a bad package or an inconsistent gate contract leaves zero Jobs and no binding.
+    let singleTodoStepId: string | undefined;
+    if (singleTodo) {
+      const singleCwd = resolved.cwd ?? resolved.target.binding.cwd;
+      if (!singleCwd) throw new Error('async_todo_dispatch requires an execution cwd');
+      const canonicalSingleCwd = await admittedCwd(singleCwd, admittedDirectories);
+      const freezes = await prefreezeAtomicTaskPackages([singleTodo], { cwd: canonicalSingleCwd });
+      const compiledSingle = compileAsyncTodosToStepWorkflow([singleTodo], { freezes, cwd: canonicalSingleCwd });
+      appendAsyncTodoPrompt(compiledSingle.workflow);
+      stepPlan = prepareStepWorkflow({ stepWorkflow: compiledSingle.workflow, cwd: canonicalSingleCwd, basePrompt: '' });
+      workflowRef = { digest: inlineWorkflowDigest(compiledSingle.workflow), source: 'inline' };
+      singleTodoStepId = compiledSingle.todos[0]!.stepId;
+      resolved.input.prompt = stepPlan.step1Prompt;
+    }
+    if (options.previous) {
+      // P1: a continue may OMIT `cwd`/`agentPreset` — it inherits them from the frozen attempt snapshot.
+      // The previous cwd is the HOST-reported (already canonical) path, while the resolved cwd is the
+      // caller's own spelling, so an omitted/echoed cwd must compare canonically, not byte-for-byte.
+      const endpointConflict = Boolean(options.previous.remoteEndpoint && options.previous.remoteEndpoint !== resolved.endpoint);
+      const cwdConflict = !sameCanonicalPath(options.previous.cwd, resolved.cwd);
+      // S6: a continue must not silently switch the execution environment. If the previous round had no
+      // preset, supplying a NEW one is a change (only omit/inherit or an identical value is allowed).
+      const presetConflict = options.previous.agentPreset !== resolved.agentPreset;
+      if (options.previous.remote !== resolved.remote || endpointConflict || cwdConflict || presetConflict) {
+        throw new RemoteAgentError('SESSION_CONFLICT', 'Continue must preserve the original remote, cwd and preset');
+      }
     }
     const reportRequest = input.input.reportReview;
     if (reportRequest !== undefined && (options.jobId || resolved.target.kind !== 'agent_host' || !this.config.reportReview || !this.config.workbench)) throw new Error('Report review requires a new temporary agent_host task and configured report/workbench policy');
@@ -1273,6 +3642,9 @@ export class RemoteAgentGateway {
       ? z.enum(['worker', 'reviewer']).parse(preFields.routingSlot)
       : undefined;
     const preExplicitPeerJobId = preFields.peerJobId !== undefined ? string.parse(preFields.peerJobId) : undefined;
+    // The peer this dispatch declares, whichever shape declared it. `routingFallback.peerJobId` is an
+    // equally authoritative peer declaration and must reach causal attribution as a `review_of` edge.
+    let resolvedPeerJobId: string | undefined = preExplicitPeerJobId;
     const preExplicitRoutingRole = preFields.routingRoleId !== undefined ? string.parse(preFields.routingRoleId) : undefined;
     // A pinned provider/model route and a routing slot are two different routing decisions: honouring one
     // and silently dropping the other would report a route that never ran. Conflicts fail closed here,
@@ -1325,6 +3697,7 @@ export class RemoteAgentGateway {
       const declaresReadOnly = fallbackCandidates.some(candidate => candidate.readOnly === true);
       const peerJobLookupId = parsedFallback.peerJobId ?? preExplicitPeerJobId
         ?? (declaresReadOnly ? input.parentJobRef?.jobId : undefined);
+      if (parsedFallback.peerJobId !== undefined) resolvedPeerJobId = parsedFallback.peerJobId;
       if (peerJobLookupId) {
         const recordedPeer = this.resolvePeerActualEndpoint(input.originSessionId, peerJobLookupId, true)!;
         // The ledger record is the authority. A caller-declared peerActualEndpoint must not hide a
@@ -1421,8 +3794,73 @@ export class RemoteAgentGateway {
       await this.assertFormalLifecycleAdmissible({ resolved, ...(development ? { development } : {}), declared: resolved.input });
     }
     const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
-    const prepared = this.ledger.prepare({ ...input, ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
-      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}), requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
+    let mountedSkills: Record<string, MountedSkill> | undefined;
+    let skillPointerHeader = '';
+    if (skillGraph) {
+      if (!projectionCwd) throw new Error('input.skillPack requires an execution cwd');
+      const materialized = await materializeSkillPack({ cwd: projectionCwd, graph: skillGraph, requireGitAnchor: true });
+      mountedSkills = materialized.mountedSkills;
+      if (!continuingJob?.mountedSkills) skillPointerHeader = formatSkillPointerHeader({ mode: 'initial', skills: skillGraph.skills });
+      else {
+        const deltaSkills = [...materialized.mounted, ...materialized.updated];
+        skillPointerHeader = formatSkillPointerHeader({
+          mode: 'delta', skills: deltaSkills, mountedSkills: continuingJob.mountedSkills, removed: materialized.removed,
+        });
+      }
+      if (typeof resolved.input.prompt !== 'string' || Buffer.byteLength(skillPointerHeader + resolved.input.prompt, 'utf8') > 256 * 1024) {
+        throw new Error('Skill pointer header would exceed the 256 KiB prompt limit');
+      }
+    }
+    // PR-T1: resolve the causal identity BEFORE `ledger.prepare` (pure reads only). The return window is
+    // consumed and the edges are written only after the prepare is durably committed, so a dispatch that
+    // fails validation leaves the window intact and never records an edge pointing at a job that never existed.
+    const causalityPlan = options.jobId
+      ? (() => {
+        const continuingTrace = continuingJob ? continuingJob.traceId ?? continuingJob.jobId : undefined;
+        const explicit = this.resolveExplicitCausality({ originSessionId: input.originSessionId,
+          ...(telemetryInput.traceId ? { traceId: telemetryInput.traceId } : {}),
+          ...(telemetryInput.causedBy ? { causedBy: telemetryInput.causedBy } : {}) });
+        if (explicit.edges.length) {
+          // A continue belongs to ITS job's trace: force every explicit edge onto that trace so a
+          // `causedBy` naming another trace cannot drag this round out of its own history.
+          const edges = continuingTrace
+            ? explicit.edges.map(edge => (edge.traceId === continuingTrace ? edge
+              : sanitizeTopologyEdge({ ...edge, traceId: continuingTrace, edgeId: makeEdgeId(edge.edgeId, 'continue-trace', continuingTrace) })))
+            : explicit.edges;
+          return { traceId: continuingTrace, edges, consumeNoticeIds: explicit.noticeIds };
+        }
+        // PR-T14: a continue without explicit `causedBy` writes its own explicit rework edge below;
+        // never fabricate guessed return-window `inferred` edges.
+        return { traceId: continuingTrace, edges: [], consumeNoticeIds: [] };
+      })()
+      : this.planDispatchCausality({ originSessionId: input.originSessionId,
+        ...(telemetryInput.traceId ? { traceId: telemetryInput.traceId } : {}),
+        ...(telemetryInput.causedBy ? { causedBy: telemetryInput.causedBy } : {}),
+        ...(input.parentJobRef ? { parentJobRef: input.parentJobRef } : {}),
+        ...(input.parentAttemptId ? { parentAttemptId: input.parentAttemptId } : {}),
+        // `routingFallback.peerJobId` is a peer declaration too: it must produce the same `review_of`
+        // edge a bare `peerJobId` would, otherwise the declared review relationship vanishes.
+        ...(resolvedPeerJobId ? { peerJobId: resolvedPeerJobId } : {}),
+        ...(input.caseId ? { caseId: input.caseId } : {}),
+        ...(input.replacesJobRef ? { replacesJobRef: input.replacesJobRef } : {}),
+        ...(input.handoffId ? { handoffId: input.handoffId } : {}) });
+    // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
+    // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.
+    const prepared = this.ledger.prepare({ ...input, input: { ...input.input, ...projectionDigestFields, ...dispatchLedgerFields },
+      ...(input.caseGoal !== undefined ? { autoCase: { goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}) } } : {}),
+      ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
+      stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}),
+      // The queue binding is part of the SAME transaction as the Job/Attempt/steps (todo links included).
+      ...(compiledQueue ? { asyncTodoQueue: { contracts: compiledQueue.todos.map(todo => ({ input: todo.input, stepId: todo.stepId })),
+      ...(options.asyncTodo?.expectedBoardRevision !== undefined ? { expectedBoardRevision: options.asyncTodo.expectedBoardRevision } : {}) } } : {}),
+      // The horizontal binding is written by the SAME transaction that creates the Job/Attempt/steps.
+      ...(singleTodo && singleTodoStepId ? { asyncTodoSingle: { input: singleTodo, raw: singleTodo as unknown as Record<string, unknown>, stepId: singleTodoStepId,
+      ...(options.asyncTodo?.expectedBoardRevision !== undefined ? { expectedBoardRevision: options.asyncTodo.expectedBoardRevision } : {}),
+      ...(options.asyncTodo?.expectedTodoRevision !== undefined ? { expectedTodoRevision: options.asyncTodo.expectedTodoRevision } : {}) } } : {}),
+      ...(mountedSkills ? { mountedSkills } : {}), ...(acceptanceLock ? { acceptanceLock } : {}),
+      // A NEW job freezes the resolved trace; a continue keeps whatever the job already has.
+      ...(!options.jobId && causalityPlan.traceId ? { traceId: causalityPlan.traceId } : {}),
+      requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
     if (prepared.idempotent) {
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: prepared.job.jobId, caseId: prepared.job.caseId ?? input.caseId });
@@ -1430,6 +3868,25 @@ export class RemoteAgentGateway {
       return this.ledgerView(input.originSessionId, prepared.job.jobId);
     }
     const { job, attempt } = prepared;
+    // Durable prepare succeeded: now the causal edges are true and the return window may be consumed.
+    this.commitDispatchCausality(input.originSessionId, causalityPlan, { jobId: job.jobId, attemptId: attempt.attemptId });
+    if (options.jobId) {
+      // Same-task rework loop: even a plain `previousAttemptId` continue is a hop from the prior round to
+      // this one, and the trace shape must be able to see the loop rather than a flat sequence. When the
+      // return window already produced that hop (the router woke on this job's own notice), those edges ARE
+      // the loop — adding a second, notice-less twin would double-count one rework round.
+      const alreadyRecorded = causalityPlan.edges.some(edge => edge.kind === 'reroute'
+        && (edge.fromJobId ?? job.jobId) === job.jobId);
+      if (!alreadyRecorded) {
+        const reworkTrace = job.traceId ?? job.jobId;
+        const rework = this.edgeOf('reroute', 'explicit', { traceId: reworkTrace, fromJobId: job.jobId,
+          ...(attempt.previousAttemptId ? { fromAttemptId: attempt.previousAttemptId } : {}),
+          toJobId: job.jobId, toAttemptId: attempt.attemptId,
+          fromSessionId: input.originSessionId,
+          identity: ['continue', attempt.attemptId] });
+        if (rework) this.recordEdge(rework);
+      }
+    }
     this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: job.jobId, caseId: job.caseId ?? input.caseId });
     if (input.handoffId) this.noteHandoffTaken(input.originSessionId, input.handoffId, job.jobId);
     // The last hop's failure, kept at function scope so the outer failure path can report it even when the
@@ -1492,6 +3949,21 @@ export class RemoteAgentGateway {
       // The directory stays inside cwd; .gitignore keeps it out of git status. none and workspace_git do not
       // invent one; an explicit jobDirectory or manifest is kept. The host creates a default directory at preflight.
       const located = resolved.cwd ? resolveDefaultJobDirectory(resolved.cwd, job.jobId) : undefined;
+      // An atomic task's prompt section names the frozen package and the exact receipt location; the
+      // job directory is where this round is expected to write it (read-only rounds use result metadata
+      // or the final text instead, which the receipt collector also accepts).
+      const atomicJobDirectory = atomicTask ? located : undefined;
+      const atomicPromptSection = atomicTask
+        ? `\n\n${atomicTaskInstructions(atomicTask.spec, atomicTask.taskDir, atomicJobDirectory)}` : '';
+      // P1: an atomic task's declared `outputs[].path` derives extra `allowedOutputRoots` (relative inside
+      // `cwd`) so a finished piece of work that legitimately lands next to the job directory is not refused
+      // as `artifact-outside-job-directory`. Merged into every hop's result contract below.
+      const atomicOutputRoots = atomicTask && resolved.cwd
+        ? deriveAtomicTaskAllowedOutputRoots(atomicTask.spec, resolved.input as Record<string, unknown> | undefined)
+        : undefined;
+      // A caller-declared `input.sandboxMode: "read-only"` narrows the whole dispatch, including every
+      // routing hop, exactly like a read-only routing candidate does.
+      const requestedReadOnly = sandboxInput.sandboxMode === 'read-only';
       // Every hop of a routing slot carries its own delivery mode: the instructions, the result contract, the
       // manifest path and the recorded `routing.selected.deliveryMode` must describe the candidate that ran.
       let admittedSpaces: Pick<z.output<typeof a2aPreflightRequirementsSchema>, 'artifactSpace' | 'rolePublication'> = {};
@@ -1502,8 +3974,16 @@ export class RemoteAgentGateway {
         const hopArtifacts = wantsDirectory && !declaredResult?.artifactManifestPath && !declaredRequirements?.jobDirectory && located
           ? { directory: located, manifest: path.posix.join(located, `manifest-${attempt.attemptId}.json`) } : undefined;
         const includeMode = hopMode !== 'artifacts' || explicitMode || preRoutingPolicy !== undefined;
+        const baseOptions = declaredResult ?? { jobId: job.jobId };
+        const mergedRoots = atomicOutputRoots?.length
+          ? Array.from(new Set([...(declaredResult?.allowedOutputRoots ?? []), ...atomicOutputRoots])).slice(0, 32)
+          : undefined;
         const base: A2AResultContract | undefined = !declaredResult && !includeMode ? undefined
-          : { ...(declaredResult ?? { jobId: job.jobId }), ...(includeMode ? { deliveryMode: hopMode } : {}) };
+          : {
+            ...baseOptions,
+            ...(includeMode ? { deliveryMode: hopMode } : {}),
+            ...(mergedRoots ? { allowedOutputRoots: mergedRoots } : {}),
+          };
         const hopRequirements = sandboxed === undefined && hopArtifacts === undefined && Object.keys(admittedSpaces).length === 0 ? undefined
           : { ...sandboxed, ...(hopArtifacts ? { jobDirectory: hopArtifacts.directory } : {}), ...admittedSpaces };
         return { mode: hopMode, artifacts: hopArtifacts, requirements: hopRequirements,
@@ -1581,22 +4061,38 @@ export class RemoteAgentGateway {
       const lifecycle = this.jobLifecycle(fields.lifecycle, options.previous?.lifecycle);
 
       const sendWithRoute = async (routeProvider: string | undefined, routeModel: string | undefined, messageId: string, hop: typeof dispatchHop, readOnly?: boolean) => {
+        // Either source narrows the sandbox; `effectiveReadOnly` is what the host is actually told.
+        const effectiveReadOnly = readOnly === true || requestedReadOnly;
+        // A read-only ROUTE keeps its own wording even when the caller also asked for read-only: the
+        // review-route context must not be replaced by the generic sandbox line.
+        const readOnlyConstraint = effectiveReadOnly
+          ? (readOnly === true
+            ? '\n\n[Routing constraint: read-only review route; do not modify repository files, commit, or push.]'
+            : '\n\n[Sandbox constraint: read-only; do not modify repository files, commit, or push.]')
+          : '';
         const res = await client.sendMessage(SendMessageRequest.fromJSON({ message: { messageId, role: 'ROLE_USER',
-          ...(options.previous ? { contextId: options.previous.contextId } : {}), parts: [{ text: prompt.parse(fields.prompt)
+          ...(options.previous ? { contextId: options.previous.contextId } : {}), parts: [{ text: skillPointerHeader + (skillPointerHeader ? '\n' : '') + prompt.parse(fields.prompt)
             + deliveryInstructions(hop.mode, hop.artifacts?.directory, hop.artifacts?.manifest ?? hop.resultContract?.artifactManifestPath)
             + spaceInstructions({ originSessionId: input.originSessionId, jobId: job.jobId, attemptId: attempt.attemptId, caseId: job.caseId,
               artifactSpace: hop.requirements?.artifactSpace, rolePublication: hop.requirements?.rolePublication, deliveryMode: hop.mode, hasTicket })
             + snapshotInstructions(input.input?.handoffSnapshot)
-            + (readOnly ? '\n\n[Routing constraint: read-only review route; do not modify repository files, commit, or push.]' : '') }] },
+            + atomicPromptSection
+            + readOnlyConstraint }] },
           metadata: { '1agents': { ...(!options.previous ? { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
             ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) } : {}),
             ...(explicitRole ? { roleId: explicitRole } : !options.previous && boundRole ? { roleId: boundRole } : {}),
-            ...(hop.requirements ? { preflight: hop.requirements } : {}), ...(hop.resultContract ? { resultContract: hop.resultContract } : {}),
+            // A caller-declared `input.readOnlyPaths` (or one inherited from the previous attempt) travels
+            // as host preflight metadata; the host grants each canonical path `ro` and never a write.
+            ...(hop.requirements || readOnlyPathsInput.readOnlyPaths ? { preflight: {
+              ...(hop.requirements ?? {}),
+              ...(readOnlyPathsInput.readOnlyPaths ? { readOnlyPaths: readOnlyPathsInput.readOnlyPaths } : {}),
+            } } : {}), ...(hop.resultContract ? { resultContract: hop.resultContract } : {}),
             ...(routeProvider && routeModel ? { provider: routeProvider, model: routeModel } : {}),
             ...(reasoning !== undefined && routeProvider && routeModel ? { reasoning } : {}),
-            // A read-only routing candidate (e.g. routing.json's `readOnly: true` reviewer slot) must not
-            // rely on the prompt asking nicely: the host is told to enforce an OS-level read-only sandbox.
-            ...(readOnly === true ? { sandboxMode: 'read-only' } : {}),
+            // A read-only routing candidate (e.g. routing.json's `readOnly: true` reviewer slot) or a
+            // caller-declared `input.sandboxMode` must not rely on the prompt asking nicely: the host is
+            // told to enforce an OS-level read-only sandbox.
+            ...(effectiveReadOnly ? { sandboxMode: 'read-only' } : {}),
             execution: { jobId: job.jobId, attemptId: attempt.attemptId } } },
           configuration: { returnImmediately: true, ...(this.config.callback ? { taskPushNotificationConfig: { url: this.config.callback.url,
             authentication: { scheme: 'Bearer', credentials: this.config.callback.token } } } : {}) } }), this.auth(resolved.remote));
@@ -1676,7 +4172,10 @@ export class RemoteAgentGateway {
           } else {
             // A pre-Task rejection is a deterministic "not submitted"; every other throw (socket hang up,
             // HTTP 5xx without an explicit rejection receipt, timeout, ...) leaves acceptance genuinely unknown.
-            if (!(dispatchError instanceof A2ADispatchRejectedError)) hadAmbiguousDispatch = true;
+            if (!(dispatchError instanceof A2ADispatchRejectedError)) {
+              hadAmbiguousDispatch = true;
+              this.invalidateTargetTransport(resolved.remote, resolved.endpoint, resolved.connection.connectionId, resolved.connectionVersion);
+            }
             const trigger = classifyFallbackTrigger(dispatchError, allowedTriggers);
             if (!trigger) throw dispatchError;
             lastError = dispatchError;
@@ -1694,7 +4193,10 @@ export class RemoteAgentGateway {
           remoteTaskAccepted = true;
         } catch (error) {
           // Same rule as the fallback loop: only a non-rejection throw is an uncertain transport outcome.
-          if (!(error instanceof A2ADispatchRejectedError)) hadAmbiguousDispatch = true;
+          if (!(error instanceof A2ADispatchRejectedError)) {
+            hadAmbiguousDispatch = true;
+            this.invalidateTargetTransport(resolved.remote, resolved.endpoint, resolved.connection.connectionId, resolved.connectionVersion);
+          }
           throw error;
         }
       }
@@ -1736,6 +4238,11 @@ export class RemoteAgentGateway {
         // No hop was ever in doubt: a terminal failure receipt proves the remote ran and failed; otherwise the
         // request was refused before a Task existed. Neither outcome may be reported as `submission_unknown`.
         this.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: sawTerminalCandidateFailure ? 'failed' : 'rejected', diagnostic });
+      // After an ambiguous transport failure (e.g. host restarted or plugin unloaded → 404/405), kick an
+      // async forced read-only re-probe so stale "ready" health flips to unavailable once the probe settles.
+      if (hadAmbiguousDispatch && !this.closed) {
+        void this.probeTarget(resolved.target.targetId, { force: true }).catch(() => {});
+      }
       // The caller-facing error stays the raw failure message; the audit labels live on the ledger diagnostic.
       return { ...this.ledgerView(input.originSessionId, job.jobId), error: message };
     }
@@ -2330,7 +4837,7 @@ export class RemoteAgentGateway {
         this.state.reportReviews = remainingReportRuns;
         this.state.processRequests = remainingProcessRequests;
         this.state.executionNotices = remainingExecutionNotices;
-        if (ledgerPlan.jobIds.length) this.ledger.discardHotRecords(ledgerPlan.jobIds);
+        if (ledgerPlan.jobIds.length) { this.ledger.discardHotRecords(ledgerPlan.jobIds); this.telemetryLedgerEpoch += 1; }
         this.dirty = true;
       } else {
       try {
@@ -2368,7 +4875,7 @@ export class RemoteAgentGateway {
       this.state.reportReviews = remainingReportRuns;
       this.state.processRequests = remainingProcessRequests;
       this.state.executionNotices = remainingExecutionNotices;
-      if (ledgerPlan.jobIds.length) this.ledger.commitColdArchive(ledgerPlan.jobIds); else this.save();
+      if (ledgerPlan.jobIds.length) { this.ledger.commitColdArchive(ledgerPlan.jobIds); this.telemetryLedgerEpoch += 1; } else this.save();
       }
     }
     // Archiving is a durable checkpoint: make the trimmed hot state (and any pending write) hit disk now.
@@ -2376,18 +4883,61 @@ export class RemoteAgentGateway {
     return archivedCount;
   }
 
-  private async probeTarget(targetId: string) {
+  private invalidateTargetTransport(remote: string, endpoint: string | undefined, connectionId: string, connectionVersion: number): void {
+    const configured = this.config.remotes[remote];
+    const resolvedUrl = endpoint ?? configured?.url;
+    if (resolvedUrl) this.clients.delete(`${remote}:${resolvedUrl}`);
+    this.probeCards.delete(`${connectionId}:${connectionVersion}`);
+  }
+
+  /**
+   * Perform a real HTTP Agent Card resolution against the remote origin.
+   * `@a2a-js/sdk`'s `client.getAgentCard()` returns its in-memory `this.agentCard` without touching the
+   * network when `extendedAgentCard` is unset, so reusing `this.clients` would mask a downed host forever.
+   */
+  private async fetchLiveAgentCard(remote: string, pinnedEndpoint?: string, timeoutMs = 5_000) {
+    const configured = this.config.remotes[remote];
+    if (!configured) throw new Error(`Unknown remote: ${remote}`);
+    const config = { ...configured, url: pinnedEndpoint ?? configured.url };
+    const clientKey = `${remote}:${config.url}`;
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (this.closed) throw new Error('Gateway is closed');
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.origin !== new URL(config.url).origin) throw new Error('Agent Card endpoint must use the configured remote origin');
+      const controller = new AbortController();
+      this.controllers.add(controller);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(init?.signal ? [init.signal] : [])]);
+      try {
+        return await fetch(input, { ...init, signal, redirect: 'error' });
+      } finally {
+        this.controllers.delete(controller);
+      }
+    };
+    try {
+      return await new DefaultAgentCardResolver({ fetchImpl }).resolve(config.url);
+    } catch (error) {
+      this.clients.delete(clientKey);
+      throw error;
+    }
+  }
+
+  private async probeTarget(targetId: string, options: { force?: boolean } = {}) {
     const target = this.targets.getTarget(targetId), connection = this.targets.getConnection(target.connectionId);
     if (!target.enabled || !connection.enabled || target.kind === 'workflow') return this.targets.invoke('execution_target_probe', { targetId });
     const checkedAt = new Date().toISOString(), baseTtl = connection.probePolicy?.ttlMs ?? 60_000;
+    const timeoutMs = connection.probePolicy?.timeoutMs ?? 5_000;
     const checkedScope = ['agent_card']; let connectionStatus: 'reachable' | 'unreachable' = 'reachable';
     let targetStatus: 'ready' | 'misconfigured' | 'unavailable' = 'ready'; let reasonCode: string | undefined;
     try {
       const key = `${connection.connectionId}:${connection.connectionVersion}`;
-      let probe = this.probeCards.get(key);
+      let probe = options.force ? undefined : this.probeCards.get(key);
       if (!probe || probe.until <= Date.now()) {
-        const result = this.client(connection.remote, connection.endpoint).then(client => client.getAgentCard(this.auth(connection.remote)));
-        probe = { until: Date.now() + baseTtl, result }; this.probeCards.set(key, probe);
+        const result = this.fetchLiveAgentCard(connection.remote, connection.endpoint, timeoutMs);
+        probe = { until: Date.now() + baseTtl, result };
+        this.probeCards.set(key, probe);
+        // Never pin a rejected probe for `baseTtl`; explicit re-probes must observe recovery immediately,
+        // while automatic `reconcile()` backoff is governed by `health.validUntil` below.
+        void result.catch(() => { if (this.probeCards.get(key) === probe) this.probeCards.delete(key); });
       }
       await probe.result;
       if (target.binding.cwd) {
@@ -2504,6 +5054,21 @@ export class RemoteAgentGateway {
     // A gate belongs to the person it names; the page may not decide it for someone else.
     const reviewer = this.gateReviewer('acceptance');
     if (reviewer !== this.config.workbench!.reviewerId) throw new Error(`这道验收关口的负责人是 ${reviewer}。`);
+    // §5.1 item 6: a vertical queue job never writes the shared acceptance(). It goes through the queue's
+    // dedicated whole-contract mutation, which requires EVERY item review to be `accepted` first and
+    // refuses a second acceptance for the same aggregate revision.
+    const queueJob = this.ledger.get(task.originSessionId, jobId);
+    if (queueJob.asyncTodoQueueId) {
+      this.ledger.acceptAsyncTodoQueueJob(task.originSessionId, jobId, {
+        decidedBy: { kind: 'person', id: reviewer, via }, ...(note ? { note } : {}),
+        attemptId: task.currentAttemptId,
+      });
+      continueByConvention(this.ledger, task.originSessionId, jobId);
+      this.noticeDecision(task.title ?? jobId, `验收通过（${via === 'page' ? '网关页面' : '宿主转发'}）`,
+        queueJob.queueDelivery?.resultRevision, queueJob.queueDelivery?.resultDigest);
+      this.flush();
+      return this.workbenchTask(jobId);
+    }
     const result = this.ledger.getAttempt(task.currentAttemptId).result!;
     this.ledger.acceptance(task.originSessionId, jobId, { attemptId: task.currentAttemptId, resultRevision: result.resultRevision!, resultDigest: result.resultDigest!,
       reviewStatus: 'accepted', ...(note ? { note } : {}), decidedBy: { kind: 'person', id: reviewer, via } });
@@ -2673,9 +5238,24 @@ export class RemoteAgentGateway {
   private resultObservation(task: Task): LedgerObservation {
     const metadata = task.metadata?.['1agents']?.result as A2AResultMetadata | undefined;
     const failure = failureOf(task);
+    // PR-T2: the execution host's authoritative usage travels in the result metadata. Map it onto the
+    // ledger's attempt metrics verbatim — the gateway associates and projects, it never estimates. An
+    // absent sample stays absent, so `executedTokens` is 0 only when the host really reported nothing.
+    const usage = metadata?.usage;
+    const metrics: AttemptMetrics | undefined = usage
+      ? {
+        ...(usage.tokens !== undefined ? { tokens: usage.tokens } : {}),
+        ...(usage.cachedTokens !== undefined ? { cachedTokens: usage.cachedTokens } : {}),
+        ...(usage.outputTokens !== undefined ? { outputTokens: usage.outputTokens } : {}),
+        ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {}),
+        ...(usage.maxConcurrency !== undefined ? { maxConcurrency: usage.maxConcurrency } : {}),
+        ...(usage.sampledAt !== undefined ? { sampledAt: usage.sampledAt } : {}),
+      }
+      : undefined;
     return { executionStatus: this.standardState(wire(task).status?.state), providerState: wire(task).status?.state,
       resultSummary: resultText(task), artifactLinks: artifactLinks(task),
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
+      ...(metrics && Object.keys(metrics).length > 0 ? { metrics } : {}),
       ...(failure ? { error: failure } : {}) };
   }
   private accept(task: Task, fields: Omit<Job, 'task' | 'taskId' | 'contextId' | 'checkedAt'>): Job {
@@ -2706,22 +5286,45 @@ export class RemoteAgentGateway {
     // A job that has just entered a terminal state has nothing left to back off for.
     if (terminal.has(state)) this.refreshBackoff.delete(this.jobRefreshKey(job));
     const stepIncomplete = this.stepJobIncomplete(job);
+    /** A newly persisted, owner-bound notice that must be queued on the main path, not left to `reconcile()`. */
+    let immediateDelivery: { notice: RemoteAgentNotice; deliveryId: string } | undefined;
     if (actionable.has(state) && !stepIncomplete) {
       const reason = state === 'TASK_STATE_CANCELED' && job.attemptId ? this.state.executionCancellations?.[job.attemptId]?.reason : undefined;
       const failure = failureOf(task);
+      // An atomic task's terminal notice carries its gate verdict and gated next steps. Both come from
+      // the frozen pre-dispatch spec, never from the worker's own text.
+      const atomicOutcome = this.atomicTaskOutcomeOf(job, this.standardState(state), task);
       const noticeId = createHash('sha256').update(JSON.stringify([job.remote, job.taskId, state, task.status?.timestamp])).digest('hex');
-      if (!this.state.notices.some(value => value.notice.noticeId === noticeId)) { this.state.notices.push({
-        ...(this.sessions.hasBinding(job.originSessionId) ? { sessionDeliveryId: `a2a-notice:${noticeId}` } : { target: job.notificationTarget }),
-        notice: { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
+      const deliveryId = `a2a-notice:${noticeId}`;
+      const ownerBound = this.sessions.hasBinding(job.originSessionId);
+      if (!this.state.notices.some(value => value.notice.noticeId === noticeId)) {
+        const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, ledgerStatusOfWireState(state));
+        const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
           cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
           ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
-          ...(failure ? { error: noticeErrorSummary(failure) } : {}), createdAt: new Date().toISOString() } }); dirty = true; }
+          ...(atomicOutcome?.atomicTaskReceipt ? { atomicTaskReceipt: atomicOutcome.atomicTaskReceipt } : {}),
+          // The gate verdict is the gateway's own conclusion (execution status + frozen spec), so the
+          // notice can never render "门禁：通过" for a failed round that merely carries `ok: true` in text.
+          ...(atomicOutcome ? { atomicTaskGate: atomicOutcome.gate } : {}),
+          ...(atomicOutcome ? { suggestedNextSteps: atomicOutcome.suggestedNextSteps } : {}),
+          ...(failure ? { error: noticeErrorSummary(failure) } : {}), ...(singleStepSnapshot ? { asyncTodoSnapshot: singleStepSnapshot } : {}),
+          createdAt: new Date().toISOString() };
+        this.state.notices.push({
+          ...(ownerBound ? { sessionDeliveryId: deliveryId } : { target: job.notificationTarget }),
+          notice,
+        });
+        // Main-path decoupling: a bound owner is served here and now. `reconcile()` stays the backfill path for
+        // every other record, but a stalled background loop can no longer strand a finished single-step task.
+        if (ownerBound) immediateDelivery = { notice, deliveryId };
+        dirty = true;
+      }
     }
     if (job.attemptId) {
       const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}) };
       if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
         { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed);
       else this.ledger.observe(job.attemptId, observed);
+      if (job.ledgerJobId) this.safeReconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
     }
     // Persist the wrapper job row whenever it changed. Two independent gaps make an unconditional save necessary:
     // the task snapshot can change without any core attempt fact changing (so `observe` skipped its write), and in
@@ -2729,6 +5332,22 @@ export class RemoteAgentGateway {
     // would otherwise be skipped and a restart could roll the job back to the pre-poll snapshot. A redundant JSON
     // save() is a coalesced no-op.
     if (dirty) this.save();
+    // Push the just-persisted notice to a bound owner WITHOUT waiting for the background main loop. The
+    // `hasDelivery` guard keeps a repeated poll from replacing already-admitted queue text; the durable notice
+    // record plus `reconcile()` stay as the retry/backfill path if this immediate attempt fails.
+    if (immediateDelivery && this.sessions.healthy && this.sessions.hasBinding(job.originSessionId)) {
+      try {
+        if (!this.sessions.hasDelivery(job.originSessionId, immediateDelivery.deliveryId)) {
+          this.sessions.enqueue({
+            originSessionId: job.originSessionId,
+            messageId: immediateDelivery.deliveryId,
+            notice: { form: 'notice', summary: formatNoticeSummary(immediateDelivery.notice) },
+            text: formatNotice(immediateDelivery.notice),
+          });
+        }
+      } catch { /* the durable notice is already in state.notices; reconcile() backfills it */ }
+      void this.sessions.reconcile().catch(() => {});
+    }
     if (oneShotShouldClose(job.lifecycle, state, this.taskAcknowledged(job, state))) this.releaseOneShot(job);
     try { this.notifyTaskSubscribers(job, task); } catch { /* subscriber fan-out must not block the owner */ }
   }
@@ -2757,13 +5376,22 @@ export class RemoteAgentGateway {
     if (!view.steps?.length) return;
     const status = view.executionStatus;
     if (!['completed', 'canceled', 'failed', 'rejected'].includes(status)) return;
-    const noticeId = createHash('sha256').update(JSON.stringify(['step-job-terminal', this.ledger.sourceId, jobId, status])).digest('hex');
+    // Async Todo v1: a vertical queue's terminal notice is bound to its AGGREGATE delivery revision, so
+    // a person rollback → re-run (d1 → d2) produces a fresh notice while a traditional multi-step job
+    // keeps its historical `['step-job-terminal', sourceId, jobId, status]` identity byte for byte.
+    const noticeKey = view.queueDelivery
+      ? ['step-job-terminal', this.ledger.sourceId, jobId, status, view.queueDelivery.resultRevision]
+      : ['step-job-terminal', this.ledger.sourceId, jobId, status];
+    const noticeId = createHash('sha256').update(JSON.stringify(noticeKey)).digest('hex');
     if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return;
     const raw = this.state.jobs.find(item => item.ledgerJobId === jobId);
     const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
     const snap = attempt?.targetSnapshot as { remote?: unknown; cwd?: unknown } | undefined;
     const result = status === 'completed' ? '全部步骤已通过' : status === 'canceled' ? '任务已中止' : '任务失败';
     const taskStateValue = status === 'completed' ? 'TASK_STATE_COMPLETED' : status === 'canceled' ? 'TASK_STATE_CANCELED' : 'TASK_STATE_FAILED';
+    // Async Todo v1 (§4.2/§4.3): an OWNER terminal notice of a bound Job may carry the board snapshot,
+    // gated by the bound todos' `wakePolicy`. The subscriber copies below never receive it (A27).
+    const asyncTodoSnapshot = this.asyncTodoSnapshotForJob(originSessionId, jobId, status);
     const notice: RemoteAgentNotice = {
       noticeId, originSessionId,
       remote: raw?.remote ?? String(snap?.remote ?? ''),
@@ -2772,7 +5400,7 @@ export class RemoteAgentGateway {
       cwd: raw?.cwd ?? String(snap?.cwd ?? ''),
       ...(raw?.agentPreset ? { agentPreset: raw.agentPreset } : {}),
       ...(view.title ? { title: view.title } : {}),
-      state: taskStateValue, result, createdAt: new Date().toISOString(),
+      state: taskStateValue, result, ...(asyncTodoSnapshot ? { asyncTodoSnapshot } : {}), createdAt: new Date().toISOString(),
     };
     // Same delivery fallback as the single-step `update()` path: a bound owner gets a SessionDelivery id,
     // otherwise fall back to the wrapper job's legacy webhook `notificationTarget`.
@@ -2780,13 +5408,19 @@ export class RemoteAgentGateway {
     this.state.notices.push({ ...(ownerBound ? { sessionDeliveryId: `a2a-notice:${noticeId}` } : (raw?.notificationTarget ? { target: raw.notificationTarget } : {})), notice });
     this.save();
     if (this.sessions.healthy && this.sessions.hasBinding(originSessionId)) {
-      try { this.sessions.enqueue({ originSessionId, messageId: `a2a-notice:${noticeId}`, notice: { form: 'notice', summary: formatNoticeSummary(notice) }, text: formatNotice(notice) }); }
-      catch { /* durable notice is already in state.notices; reconcile drains it */ }
+      try {
+        if (!this.sessions.hasDelivery(originSessionId, `a2a-notice:${noticeId}`)) {
+          this.sessions.enqueue({ originSessionId, messageId: `a2a-notice:${noticeId}`, notice: { form: 'notice', summary: formatNoticeSummary(notice) }, text: formatNotice(notice) });
+        }
+      } catch { /* durable notice is already in state.notices; reconcile drains it */ }
+      // Same main-path rule as `update()`: enqueueing must not wait for the background reconcile loop.
+      void this.sessions.reconcile().catch(() => {});
     }
     try {
       this.fanoutSubscribers({ originSessionId, jobId, ...(view.caseId ? { caseId: view.caseId } : {}), ...(view.purpose ? { purpose: view.purpose } : {}),
         targetId: view.targetId, event: 'terminal', eventKey: `step-terminal:${jobId}:${status}`, status, ...(view.title ? { title: view.title } : {}), summary: result });
     } catch { /* subscriber fan-out must never break the terminal emission */ }
+    this.safeReconcileCaseNodeForJob(originSessionId, jobId);
     this.flush();
   }
   /**
@@ -2819,19 +5453,78 @@ export class RemoteAgentGateway {
   private jobRefreshKey(job: Job): string { return `${job.remote}:${job.taskId}`; }
   /** An explicit read (execution_get / remote_agent_get / remote_agent_message) clears a job's polling backoff. */
   private resetRefreshBackoff(job: Job): void { this.refreshBackoff.delete(this.jobRefreshKey(job)); }
+  /**
+   * Race ONE job's remote pull (transport handshake + `getTask`) against `refreshTimeoutMs`.
+   *
+   * A reconcile phase only stops WAITING for stuck work; a per-job pull is different, because its promise is
+   * cached in `this.refreshing` and reused by every later round. It is therefore cut for real: the controller is
+   * registered in `this.controllers` (so `gateway.close()` aborts it too), `controller.abort(...)` breaks the
+   * underlying fetch/socket immediately, and `onTimeout` may evict transport state that the abort cannot reach.
+   * The pull's late rejection is observed and dropped, so a timeout never surfaces as an unhandled rejection.
+   */
+  private async runWithRefreshTimeout<T>(job: Job, work: (signal: AbortSignal) => Promise<T>,
+    onTimeout?: (error: RefreshTimeoutError) => void): Promise<T> {
+    const timeoutMs = this.config.refreshTimeoutMs;
+    const controller = new AbortController();
+    this.controllers.add(controller);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const pending = work(controller.signal);
+      void pending.catch(() => undefined);
+      const guard = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = new RefreshTimeoutError(job.remote, job.taskId, timeoutMs);
+          controller.abort(error);
+          try { onTimeout?.(error); } catch { /* eviction bookkeeping must never mask the timeout itself */ }
+          reject(error);
+        }, timeoutMs);
+        timer.unref?.();
+      });
+      return await Promise.race([pending, guard]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      this.controllers.delete(controller);
+    }
+  }
+
   private async refresh(job: Job): Promise<'progress' | 'unchanged' | 'failed'> {
     const key = `${job.remote}:${job.taskId}`;
     const previous = this.refreshing.get(key);
     if (previous) return previous;
     const signature = (item: Job): string => `${taskState(item)}|${(item.task as { status?: { timestamp?: string } } | undefined)?.status?.timestamp ?? ''}|${item.stale ? 1 : 0}`;
     const before = signature(job);
+    // Exactly the key `client()` caches under, so a hung transport handshake can be evicted by identity below.
+    const clientKey = `${job.remote}:${job.remoteEndpoint ?? this.config.remotes[job.remote]?.url}`;
     const pending = (async (): Promise<'progress' | 'unchanged' | 'failed'> => {
+      let clientPromise: Promise<Client> | undefined;
+      let transportSettled = false;
       try {
-        const client = await this.client(job.remote, job.remoteEndpoint);
-        this.update(job, await client.getTask(GetTaskRequest.fromJSON({ id: job.taskId }), this.auth(job.remote)));
+        const fresh = await this.runWithRefreshTimeout(job, signal => {
+          clientPromise = this.client(job.remote, job.remoteEndpoint);
+          void clientPromise.then(() => { transportSettled = true; }, () => { transportSettled = true; });
+          return clientPromise.then(client => {
+            if (signal.aborted) return Promise.reject(signal.reason ?? new RefreshTimeoutError(job.remote, job.taskId, this.config.refreshTimeoutMs));
+            return client.getTask(GetTaskRequest.fromJSON({ id: job.taskId }), { ...this.auth(job.remote), signal });
+          });
+        }, () => {
+          // The handshake itself never resolved (`createFromUrl` hangs before any request exists), so no signal
+          // reached the network. Evict the still-pending client promise, or every later refresh of this remote
+          // would await the same zombie transport forever.
+          if (clientPromise && !transportSettled && this.clients.get(clientKey) === clientPromise) this.clients.delete(clientKey);
+        });
+        // Measure a runnable script gate BEFORE `update()` renders the terminal notice, so the notice and
+        // the ledger view carry the gateway's own verdict immediately (one measurement per attempt). It has its
+        // own `execFile` timeout, so it stays outside the pull's `refreshTimeoutMs` budget.
+        await this.ensureAtomicTaskScriptGate(job, fresh);
+        this.update(job, fresh);
         return before === signature(job) ? 'unchanged' : 'progress';
-      } catch {
+      } catch (error) {
         job.stale = true;
+        if (error instanceof RefreshTimeoutError) {
+          // Throttled and content-free: only the remote, the task id and the budget, never a prompt/token/secret.
+          this.logReconcileError('refreshJobs',
+            `job pull for ${error.remote}/${error.taskId} did not settle within ${error.timeoutMs}ms; aborted at the socket and backing off`, { timeout: true });
+        }
         if (job.attemptId) this.ledger.observe(job.attemptId, { stale: true });
         // Always persist: in SQLite mode the ledger write above only touches the ledger tables, so `a2a_jobs` must
         // still be told that `job.stale === true`, which a restart has to preserve.
@@ -2840,7 +5533,8 @@ export class RemoteAgentGateway {
       }
     })();
     this.refreshing.set(key, pending);
-    try { return await pending; } finally { this.refreshing.delete(key); }
+    // Exact identity: a later round may already own a fresh entry for this key, and it must not be deleted here.
+    try { return await pending; } finally { if (this.refreshing.get(key) === pending) this.refreshing.delete(key); }
   }
   /**
    * Refresh one non-terminal job through an in-memory exponential backoff.
@@ -2948,96 +5642,108 @@ export class RemoteAgentGateway {
   async reconcile(): Promise<void> {
     if (this.closed) return;
     if (this.reconciling) return this.reconciling;
+    const startedAt = this.now();
+    this.reconcileStartedAt = startedAt;
+    const phaseTimeoutMs = this.config.reconcilePhaseTimeoutMs;
     const pending = (async () => {
-      await Promise.allSettled(this.targets.listTargets().filter(target => target.enabled && target.kind !== 'workflow' && !this.targets.getHealth(target.targetId))
-        .map(target => this.probeTarget(target.targetId)));
-      await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
-      this.pruneRefreshBackoff();
+      // Every phase below is isolated: a throw OR a promise that never settles is recorded and then abandoned,
+      // and the phases after it still run. Notification backfill and session delivery are deliberately near the
+      // end, so a stuck probe/refresh/cancellation can never starve them again (the 1.1.29 silent standstill).
+      await this.runReconcilePhase('probeTargets', () => Promise.allSettled(this.targets.listTargets()
+        .filter(target => target.enabled && target.kind !== 'workflow' && !this.targets.getHealth(target.targetId))
+        .map(target => this.probeTarget(target.targetId))), phaseTimeoutMs);
+      await this.runReconcilePhase('refreshJobs', async () => {
+        await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
+        this.pruneRefreshBackoff();
+      }, phaseTimeoutMs);
       // Converge zombie `submission_unknown` attempts that provably never reached a remote Task before any
       // consumer drives the job again, so the active view and the later session-archive scan see a terminal job.
-      if (this.storage.healthy) this.convergeZombieUnknownAttempts();
+      await this.runReconcilePhase('convergeZombieUnknown', () => {
+        if (this.storage.healthy) this.convergeZombieUnknownAttempts();
+      }, phaseTimeoutMs);
       // Resume the step funnel for every active multi-step job whose current executor turn has finished.
       // The ledger is the only state: a restart simply re-runs this loop from `job.steps[]`.
-      for (const row of this.ledger.listActiveStepJobs()) {
-        if (this.closed) break;
-        try {
-          const view = this.ledger.get(row.originSessionId, row.jobId);
-          if (view.inFlightAttemptIds.length) continue; // a companion/executor turn is still running
-          const current = view.attempts.find(attempt => attempt.attemptId === view.currentAttemptId);
-          // Adopt the finished executor turn's session so the next step continues the SAME session.
-          if (current?.sessionRole === 'executor' && current.backendRunRef?.sessionId
-              && view.steps?.some(step => step.status === 'running') && !view.sessions?.executor?.sessionId) {
-            this.ledger.updateCompanionSession(row.originSessionId, row.jobId, 'executor',
-              { status: 'active', sessionId: String(current.backendRunRef.sessionId), backendRunRef: current.backendRunRef });
+      await this.runReconcilePhase('advanceStepJobs', async () => {
+        for (const row of this.ledger.listActiveStepJobs()) {
+          if (this.closed) break;
+          try {
+            const view = this.ledger.get(row.originSessionId, row.jobId);
+            if (view.inFlightAttemptIds.length) continue; // a companion/executor turn is still running
+            const current = view.attempts.find(attempt => attempt.attemptId === view.currentAttemptId);
+            // Adopt the finished executor turn's session so the next step continues the SAME session.
+            if (current?.sessionRole === 'executor' && current.backendRunRef?.sessionId
+                && view.steps?.some(step => step.status === 'running') && !view.sessions?.executor?.sessionId) {
+              this.ledger.updateCompanionSession(row.originSessionId, row.jobId, 'executor',
+                { status: 'active', sessionId: String(current.backendRunRef.sessionId), backendRunRef: current.backendRunRef });
+            }
+            await advanceStepJob(this.ledger, this.stepAdapter(), row.originSessionId, row.jobId);
+            this.emitStepJobProgressIfActive(row.originSessionId, row.jobId);
+            this.emitStepJobTerminalNoticeIfReady(row.originSessionId, row.jobId);
+          } catch (error) {
+            console.error(`[a2a-gateway] step advance failed for job ${row.jobId}: ${error instanceof Error ? error.message : String(error)}`);
           }
-          await advanceStepJob(this.ledger, this.stepAdapter(), row.originSessionId, row.jobId);
-          this.emitStepJobProgressIfActive(row.originSessionId, row.jobId);
-          this.emitStepJobTerminalNoticeIfReady(row.originSessionId, row.jobId);
-        } catch (error) {
-          console.error(`[a2a-gateway] step advance failed for job ${row.jobId}: ${error instanceof Error ? error.message : String(error)}`);
         }
-      }
-      // A step job that has folded to a terminal status emits its integer-job notice exactly once here.
-      for (const job of Object.values(this.ledger.readonlyState().jobs)) {
-        if (!job.steps?.length) continue;
-        if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
-        this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
-      }
-      for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
-        if (cancellation.status !== 'completed') await this.reconcileCancellation(cancellation);
-      }
-      for (const run of Object.values(this.state.pptDeliveries.runs) as PptDeliveryRun[]) {
-        if (this.closed) break;
-        if (run.cancellationRequestedAt && run.executionStatus !== 'canceled') continue;
-        if (run.executionStatus === 'working' || run.parentUpdatePending || run.humanReviews?.some(review => review.resume?.status === 'pending')) {
-          try { await this.advanceDelivery(run); }
-          catch (error) { run.diagnostics.push(error instanceof Error ? error.message : 'Delivery reconciliation failed'); this.save(); }
+        // A step job that has folded to a terminal status emits its integer-job notice exactly once here.
+        for (const job of Object.values(this.ledger.readonlyState().jobs)) {
+          if (!job.steps?.length) continue;
+          if (!['completed', 'canceled', 'failed', 'rejected'].includes(job.executionStatus)) continue;
+          this.emitStepJobTerminalNoticeIfReady(job.originSessionId, job.jobId);
         }
-        if (run.executionStatus !== 'working' && !run.parentUpdatePending) this.executionNotice(run,
-          run.resultSummary ?? this.ledgerView(run.originSessionId, run.jobId).resultSummary ?? run.diagnostics.at(-1) ?? 'PPT delivery requires attention', run.validation?.artifacts ?? []);
-      }
-      for (const run of Object.values(this.state.reportReviews ?? {})) {
-        if (this.closed) break;
-        if (this.state.executionCancellations?.[run.attemptId]) continue;
-        const terminalNoticeId = ['completed', 'failed', 'canceled'].includes(run.executionStatus)
-          ? createHash('sha256').update(JSON.stringify([run.sourceId, run.jobId, run.attemptId, reportRevision(run), run.executionStatus])).digest('hex')
-          : undefined;
-        const needsTerminalNotice = terminalNoticeId && !this.state.executionNotices?.some(notice => notice.noticeId === terminalNoticeId);
-        if (run.executionStatus === 'working' || run.humanReviews.some(review => review.resume?.status === 'pending') || needsTerminalNotice) {
-          try { await this.advanceReport(run); }
-          catch (error) {
-            const summary = `报告协调器等待处理：${error instanceof Error ? error.message : 'unknown error'}`;
-            if (run.resultSummary !== summary) {
-              run.resultSummary = summary;
-              this.save();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileCaseNodes', () => this.reconcileCaseNodesForTerminalJobs(), phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileCancellations', async () => {
+        for (const cancellation of Object.values(this.state.executionCancellations ?? {})) {
+          if (cancellation.status !== 'completed') await this.reconcileCancellation(cancellation);
+        }
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('advancePptDeliveries', async () => {
+        for (const run of Object.values(this.state.pptDeliveries.runs) as PptDeliveryRun[]) {
+          if (this.closed) break;
+          if (run.cancellationRequestedAt && run.executionStatus !== 'canceled') continue;
+          if (run.executionStatus === 'working' || run.parentUpdatePending || run.humanReviews?.some(review => review.resume?.status === 'pending')) {
+            try { await this.advanceDelivery(run); }
+            catch (error) { run.diagnostics.push(error instanceof Error ? error.message : 'Delivery reconciliation failed'); this.save(); }
+          }
+          if (run.executionStatus !== 'working' && !run.parentUpdatePending) this.executionNotice(run,
+            run.resultSummary ?? this.ledgerView(run.originSessionId, run.jobId).resultSummary ?? run.diagnostics.at(-1) ?? 'PPT delivery requires attention', run.validation?.artifacts ?? []);
+        }
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('advanceReportReviews', async () => {
+        for (const run of Object.values(this.state.reportReviews ?? {})) {
+          if (this.closed) break;
+          if (this.state.executionCancellations?.[run.attemptId]) continue;
+          const terminalNoticeId = ['completed', 'failed', 'canceled'].includes(run.executionStatus)
+            ? createHash('sha256').update(JSON.stringify([run.sourceId, run.jobId, run.attemptId, reportRevision(run), run.executionStatus])).digest('hex')
+            : undefined;
+          const needsTerminalNotice = terminalNoticeId && !this.state.executionNotices?.some(notice => notice.noticeId === terminalNoticeId);
+          if (run.executionStatus === 'working' || run.humanReviews.some(review => review.resume?.status === 'pending') || needsTerminalNotice) {
+            try { await this.advanceReport(run); }
+            catch (error) {
+              const summary = `报告协调器等待处理：${error instanceof Error ? error.message : 'unknown error'}`;
+              if (run.resultSummary !== summary) {
+                run.resultSummary = summary;
+                this.save();
+              }
             }
           }
         }
-      }
-      // The persisted notice owns its route. Later bindings must not double-deliver old webhooks.
-      if (this.sessions.healthy) for (const record of this.state.notices) {
-        if (!record.sessionDeliveryId) continue;
-        if (record.acknowledged) { this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId); continue; }
-        const notice = record.notice;
-        // Keep already-persisted queue text immutable across notification format upgrades.
-        if (this.sessions.hasDelivery(notice.originSessionId, record.sessionDeliveryId)) continue;
-        this.sessions.enqueue({
-          originSessionId: notice.originSessionId,
-          messageId: record.sessionDeliveryId,
-          notice: { form: 'notice', summary: formatNoticeSummary(notice) },
-          text: formatNotice(notice),
-        });
-      }
-      if (this.sessions.healthy) {
-        const nowMs = this.now();
-        for (const req of this.state.processRequests ?? []) {
-          if (req.status !== 'pending' || Date.parse(req.deadlineAt) > nowMs) continue;
-          const origin = this.ledger.originOf(req.jobId);
-          if (origin) this.sessions.acknowledgeProcessRequest(origin, req.requestId);
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('enqueueNotices', () => {
+        if (!this.sessions.healthy) return;
+        // The persisted notice owns its route. Later bindings must not double-deliver old webhooks.
+        for (const record of this.state.notices) {
+          if (!record.sessionDeliveryId) continue;
+          if (record.acknowledged) { this.sessions.acknowledgeNotice(record.notice.originSessionId, record.notice.noticeId); continue; }
+          const notice = record.notice;
+          // Keep already-persisted queue text immutable across notification format upgrades.
+          if (this.sessions.hasDelivery(notice.originSessionId, record.sessionDeliveryId)) continue;
+          this.sessions.enqueue({
+            originSessionId: notice.originSessionId,
+            messageId: record.sessionDeliveryId,
+            notice: { form: 'notice', summary: formatNoticeSummary(notice) },
+            text: formatNotice(notice),
+          });
         }
-      }
-      if (this.sessions.healthy) await this.sessions.reconcile();
-      if (this.sessions.healthy) {
         for (const notice of this.state.executionNotices ?? []) {
           if (!notice.processedAt && this.sessions.hasBinding(notice.originSessionId) && !this.sessions.hasDelivery(notice.originSessionId, notice.messageId)) {
             const summary = `A2A交付通知 · ${notice.executionStatus}（${notice.jobId}）`.slice(0, 120);
@@ -3049,34 +5755,147 @@ export class RemoteAgentGateway {
             });
           }
         }
-        await this.sessions.reconcile();
-      }
-      await Promise.allSettled(this.state.notices.filter(record => record.target && !record.delivered && !record.acknowledged).map(record => this.deliver(record)));
-      for (const job of this.state.jobs) {
-        if (this.closed) break;
-        if (oneShotShouldClose(job.lifecycle, taskState(job), this.taskAcknowledged(job, taskState(job)))) this.releaseOneShot(job);
-      }
-      await this.reconcileIdleSessions();
-      await this.automation?.reconcileAcknowledgements();
-      if (this.storage.kind === 'json') {
-        // JSON backend keeps the historical wall-clock retention archive.
-        if (this.now() - this.lastArchivedAt >= 24 * 60 * 60 * 1000) {
-          this.archiveColdState();
+      }, phaseTimeoutMs);
+      // PR-D: the Async Todo Watchdog. It sits AFTER `advanceStepJobs`/`enqueueNotices` (so every
+      // terminal Job fact and every queued owner notice is already visible) and BEFORE
+      // `reconcileSessions` (so a nudge it queues is drained by the same round). It never gates the
+      // phases around it: a throw is contained by `runReconcilePhase` like any other phase.
+      await this.runReconcilePhase('asyncTodoWatchdog', () => this.reconcileAsyncTodoWatchdog(), phaseTimeoutMs);
+      await this.runReconcilePhase('expireProcessRequests', () => {
+        if (!this.sessions.healthy) return;
+        const nowMs = this.now();
+        for (const req of this.state.processRequests ?? []) {
+          if (req.status !== 'pending' || Date.parse(req.deadlineAt) > nowMs) continue;
+          const origin = this.ledger.originOf(req.jobId);
+          if (origin) this.sessions.acknowledgeProcessRequest(origin, req.requestId);
         }
-      } else if (this.config.sessionArchiveScan?.enabled !== false) {
-        // SQLite backend: retire the day-based cold archive; instead run the physical DSH session-archive
-        // scan on its own interval (immediately on first reconcile, then once per `intervalMs`). The scan is
-        // fail-safe and serialized; a skipped/failed round advances `lastSessionArchiveScanAt` so it can
-        // never hot-loop against an unreadable directory, and it never throws into the main reconcile.
-        // A disabled scan short-circuits here so the throttle branch is never re-entered every tick.
-        const intervalMs = this.config.sessionArchiveScan?.intervalMs ?? 24 * 60 * 60 * 1000;
-        if (this.lastSessionArchiveScanAt === 0 || this.now() - this.lastSessionArchiveScanAt >= intervalMs) {
-          await this.scanArchivedSessions();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileSessions', async () => {
+        if (this.sessions.healthy) await this.sessions.reconcile();
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('deliverWebhooks', () => Promise.allSettled(this.state.notices
+        .filter(record => record.target && !record.delivered && !record.acknowledged).map(record => this.deliver(record))), phaseTimeoutMs);
+      await this.runReconcilePhase('releaseOneShots', () => {
+        for (const job of this.state.jobs) {
+          if (this.closed) break;
+          if (oneShotShouldClose(job.lifecycle, taskState(job), this.taskAcknowledged(job, taskState(job)))) this.releaseOneShot(job);
         }
-      }
+      }, phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileIdleSessions', () => this.reconcileIdleSessions(), phaseTimeoutMs);
+      await this.runReconcilePhase('reconcileAutomationAcks', () => this.automation?.reconcileAcknowledgements(), phaseTimeoutMs);
+      // The physical scan walks real directories, so it keeps the larger floor the operator-facing budget implies.
+      await this.runReconcilePhase('archiveOrScanSessions', () => this.reconcileRetention(), Math.max(phaseTimeoutMs, 60_000));
     })();
     this.reconciling = pending;
-    try { await pending; } finally { this.reconciling = undefined; }
+    try { await pending; } finally {
+      const finishedAt = this.now();
+      this.lastReconcileCompletedAt = new Date(finishedAt).toISOString();
+      this.lastReconcileDurationMs = Math.max(0, finishedAt - startedAt);
+      this.reconcileStartedAt = undefined;
+      this.reconciling = undefined;
+    }
+  }
+
+  /**
+   * Run ONE reconcile phase under an independent try/catch and a clearable timeout race.
+   *
+   * Promise work is not cancellable, but the ROUND stops waiting for it: a never-settling phase is abandoned
+   * after `timeoutMs` and the next phase starts. Late rejections are swallowed so a timed-out phase can never
+   * surface as an unhandled rejection, and the timer is cleared/unref'd so it leaks neither a handle nor a
+   * reason to keep the process alive.
+   */
+  private async runReconcilePhase(phase: string, run: () => unknown | Promise<unknown>, timeoutMs: number): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const work = Promise.resolve().then(run).then(() => undefined);
+    // A timed-out phase may settle later; that late outcome must be observed and dropped, never rethrown.
+    void work.catch(() => undefined);
+    const guard = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new ReconcilePhaseTimeout(phase, timeoutMs)), timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      await Promise.race([work, guard]);
+      // The phase settled (even with a result nobody read): it is not hung, so any timeout streak is over.
+      this.consecutivePhaseTimeouts.delete(phase);
+    } catch (error) {
+      if (error instanceof ReconcilePhaseTimeout) {
+        this.reconcileTimeouts += 1;
+        this.consecutivePhaseTimeouts.set(phase, (this.consecutivePhaseTimeouts.get(phase) ?? 0) + 1);
+        this.logReconcileError(phase, `phase did not settle within ${timeoutMs}ms; continuing with the remaining phases`, { timeout: true });
+      } else {
+        this.reconcileFailures += 1;
+        // A thrown phase DID settle: it is broken, not hung, and must not accumulate a degradation streak.
+        this.consecutivePhaseTimeouts.delete(phase);
+        this.logReconcileError(phase, error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** Derived staleness threshold for the watchdog; an explicit config value wins. */
+  private reconcileStallThresholdMs(): number {
+    return this.config.reconcileStallThresholdMs ?? Math.max(60_000, this.config.pollIntervalMs * 10);
+  }
+
+  /** Record the latest reconcile fault and warn at most once per phase per minute. */
+  private logReconcileError(phase: string, message: string, options: { timeout?: boolean } = {}): void {
+    const now = this.now();
+    this.lastReconcileError = { phase, message, at: new Date(now).toISOString() };
+    const last = this.reconcileErrorLoggedAt.get(phase);
+    if (last !== undefined && now - last < RECONCILE_ERROR_LOG_INTERVAL_MS) return;
+    this.reconcileErrorLoggedAt.set(phase, now);
+    console.warn(`[a2a-gateway] ${new Date(now).toISOString()} reconcile ${options.timeout ? 'phase timeout' : 'error'} (${phase}): ${message}`);
+  }
+
+  /**
+   * Compact, content-free reconcile watchdog view for `GET /health`. `stalled` is true when the current round
+   * has been in flight longer than the threshold, or when the last completed round is older than it. Before the
+   * first round completes only the in-flight age counts, so a gateway that is still starting up never lies.
+   *
+   * `consecutiveTimeouts` is the longest current timeout streak of any single phase. A round that abandons the
+   * same hung phase and then "completes" its remaining phases is NOT stalled by the clock, yet the main loop is
+   * effectively dead for that work; `RECONCILE_DEGRADED_CONSECUTIVE_TIMEOUTS` of those in a row degrade too.
+   */
+  reconcileHealth(): { status: 'ok' | 'degraded'; lastCompletedAt: string | null; inFlightMs: number; stalled: boolean;
+    timeouts: number; failures: number; consecutiveTimeouts: number;
+    lastError: { phase: string; message: string; at: string } | null } {
+    const now = this.now();
+    const threshold = this.reconcileStallThresholdMs();
+    const inFlightMs = this.reconcileStartedAt !== undefined ? Math.max(0, now - this.reconcileStartedAt) : 0;
+    const sinceCompletion = this.lastReconcileCompletedAt !== undefined ? now - Date.parse(this.lastReconcileCompletedAt) : undefined;
+    const stalled = !this.closed && (inFlightMs >= threshold || (sinceCompletion !== undefined && sinceCompletion >= threshold));
+    let consecutiveTimeouts = 0;
+    for (const count of this.consecutivePhaseTimeouts.values()) consecutiveTimeouts = Math.max(consecutiveTimeouts, count);
+    const degraded = !this.closed && (stalled || consecutiveTimeouts >= RECONCILE_DEGRADED_CONSECUTIVE_TIMEOUTS);
+    return {
+      status: degraded ? 'degraded' : 'ok',
+      lastCompletedAt: this.lastReconcileCompletedAt ?? null,
+      inFlightMs,
+      stalled,
+      timeouts: this.reconcileTimeouts,
+      failures: this.reconcileFailures,
+      consecutiveTimeouts,
+      lastError: this.lastReconcileError ?? null,
+    };
+  }
+
+  /** Background retention: the JSON wall-clock archive, or the SQLite physical DSH session-archive scan. */
+  private async reconcileRetention(): Promise<void> {
+    if (this.storage.kind === 'json') {
+      // JSON backend keeps the historical wall-clock retention archive.
+      if (this.now() - this.lastArchivedAt >= 24 * 60 * 60 * 1000) this.archiveColdState();
+      return;
+    }
+    // SQLite backend: retire the day-based cold archive; instead run the physical DSH session-archive scan on
+    // its own interval (immediately on first reconcile, then once per `intervalMs`). The scan is fail-safe and
+    // serialized; a skipped/failed round advances `lastSessionArchiveScanAt` so it can never hot-loop against an
+    // unreadable directory, and it never throws into the main reconcile.
+    if (this.config.sessionArchiveScan?.enabled === false) return;
+    const intervalMs = this.config.sessionArchiveScan?.intervalMs ?? 24 * 60 * 60 * 1000;
+    if (this.lastSessionArchiveScanAt === 0 || this.now() - this.lastSessionArchiveScanAt >= intervalMs) {
+      await this.scanArchivedSessions();
+    }
   }
 
   /**
@@ -3138,6 +5957,7 @@ export class RemoteAgentGateway {
         stats.hiddenWrapperJobs = result.hiddenWrapperJobs;
         // Only after the durable move: drop the hot copies from memory and persist the trimmed wrapper list.
         this.ledger.discardHotRecords(hideIds);
+        this.telemetryLedgerEpoch += 1;
         this.state.jobs = this.state.jobs.filter(job => !(job.ledgerJobId && hideIds.has(job.ledgerJobId)));
         this.dirty = true;
         this.flush();
@@ -3158,7 +5978,7 @@ export class RemoteAgentGateway {
     if (restoreIds.size && this.storage.restoreColdJobs) {
       try {
         const restored = this.storage.restoreColdJobs([...restoreIds]);
-        if (restored.ledger.length) this.ledger.applyRehydratedRecords(restored.ledger);
+        if (restored.ledger.length) { this.ledger.applyRehydratedRecords(restored.ledger); this.telemetryLedgerEpoch += 1; }
         if (restored.wrapperJobs.length) this.state.jobs.push(...(restored.wrapperJobs as Job[]));
         stats.restoredLedgerJobs = restored.ledger.length;
         stats.restoredWrapperJobs = restored.wrapperJobs.length;
@@ -3246,6 +6066,10 @@ export class RemoteAgentGateway {
    * instead of leaving a `pending`/`rejected` record that blocks `/health`.
    */
   private async sessionMessageSend(input: z.output<typeof sessionMessageSendSchema>) {
+    // PR-T1: the causal tags are gateway-private. They are consumed here and NEVER forwarded into the
+    // delivery queue or the L0 host envelope (`messageCorrelationSchema` stays frozen).
+    const { traceId: inputTraceId, causedBy: inputCausedBy, ...deliveryInput } = input;
+    input = deliveryInput as z.output<typeof sessionMessageSendSchema>;
     const { fromSessionId, toSessionId } = input;
     const messageId = input.messageId ?? `session-msg:${randomUUID()}`;
     if (isReservedMessageId(messageId)) {
@@ -3264,12 +6088,17 @@ export class RemoteAgentGateway {
     // An explicit host must exist and a Codex target must be a thread UUID.
     this.sessions.resolveTarget({ host: toHost, sessionId: toSessionId });
     const mode = input.mode ?? 'queue';
-    const text = `[跨会话留言]\nmsg_from_session_id: ${fromSessionId}\n---\n${input.text}`;
+    const expectsReply = input.expectsReply ?? false;
+    const threadId = `session-thread:${createHash('sha256').update(JSON.stringify([
+      fromSessionId, input.fromHost ?? null, toHost, toSessionId, messageId,
+    ])).digest('hex')}`;
+    const metadata = formatSessionMessageMetadata({ messageId, expectsReply });
+    const text = `[跨会话留言]\n${metadata}\n---\n${input.text}`;
     // The wrapper is part of the delivered body; refuse before enqueue when it no longer fits the host limit.
     if (Buffer.byteLength(text, 'utf8') > 256 * 1024) {
-      throw new Error('Cross-session message exceeds the 256 KiB host delivery limit after adding msg_from_session_id');
+      throw new Error('Cross-session message exceeds the 256 KiB host delivery limit after adding message metadata');
     }
-    const rawSummary = input.summary ?? `来自 ${fromSessionId} 的留言`;
+    const rawSummary = input.summary ?? `来自 ${fromSessionId} 的留言（${expectsReply ? '需要回复' : '无需回复'}）`;
     const summary = rawSummary.length <= 240 ? rawSummary : `${rawSummary.slice(0, 239)}…`;
     const notice = { form: 'notice' as const, summary };
     const owner = this.sessions.originForTarget(toHost, toSessionId);
@@ -3277,6 +6106,7 @@ export class RemoteAgentGateway {
     const kind = owner ? 'owner' as const : 'target' as const;
     const scopeId = owner ?? targetKey;
     const correlation = normalizeCorrelation(input.correlation);
+    const preview = messagePreview(input.text);
     const existed = owner
       ? this.sessions.hasDelivery(owner, messageId)
       : this.sessions.hasTargetDelivery(targetKey, messageId);
@@ -3288,10 +6118,12 @@ export class RemoteAgentGateway {
       }
     }
     if (owner) {
-      this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId, notice,
+      this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId,
+        ...(input.fromHost ? { fromHost: input.fromHost } : {}), expectsReply, threadId, preview, notice,
         ...(correlation ? { correlation } : {}) });
     } else {
-      this.sessions.enqueueTarget({ targetKey, host: toHost, sessionId: toSessionId, messageId, text, mode, fromSessionId, notice,
+      this.sessions.enqueueTarget({ targetKey, host: toHost, sessionId: toSessionId, messageId, text, mode, fromSessionId,
+        ...(input.fromHost ? { fromHost: input.fromHost } : {}), expectsReply, threadId, preview, notice,
         ...(correlation ? { correlation } : {}) });
     }
     // Wait only for `this.sessions.reconcile()` — the serial, shared delivery pump (no duplicate sends) —
@@ -3317,7 +6149,141 @@ export class RemoteAgentGateway {
         throw new Error(`Cannot deliver cross-session message to ${toHost}/${toSessionId}: ${blocked.error ?? 'DSH rejected the session message.'}`);
       }
     }
-    return { messageId, fromSessionId, toHost, toSessionId, mode, status: latest.status, queuedOn: kind,
+    // PR-T1: only a message the host did not refuse becomes a causal hop. A pure chat message with no
+    // resolvable task context is left out of the graph instead of being forced into a fake trace.
+    this.recordCrossSessionMessage({ fromSessionId, toSessionId, messageId,
+      ...(inputTraceId ? { traceId: inputTraceId } : {}), ...(inputCausedBy ? { causedBy: inputCausedBy } : {}),
+      ...(correlation?.job_id ? { correlationJobId: correlation.job_id } : {}) });
+    return { messageId, fromSessionId, ...(input.fromHost ? { fromHost: input.fromHost } : {}), toHost, toSessionId, mode,
+      expectsReply, threadId, status: latest.status, queuedOn: kind,
+      ...(correlation ? { correlation } : {}), receipt: latest };
+  }
+  /**
+   * Record a `cross_session_msg` edge when — and only when — the message has a resolvable causal
+   * context: an explicit trace, explicit `causedBy`, a correlation job, a recent return, or a task this
+   * sender is currently executing. Unrelated chat stays out of the topology graph.
+   */
+  private recordCrossSessionMessage(input: { fromSessionId: string; toSessionId: string; messageId: string;
+    traceId?: string; causedBy?: CausedByInput; correlationJobId?: string }): void {
+    try {
+      const explicit = this.resolveExplicitCausality({ originSessionId: input.fromSessionId,
+        ...(input.traceId ? { traceId: input.traceId } : {}), ...(input.causedBy ? { causedBy: input.causedBy } : {}) });
+      let traceId = explicit.traceId;
+      let fromJobId: string | undefined;
+      let fromAttemptId: string | undefined;
+      let confidence: 'explicit' | 'inferred' = explicit.edges.length || input.traceId ? 'explicit' : 'inferred';
+      let noticeId: string | undefined;
+      let latencyMs: number | undefined;
+      const nowMs = this.now();
+      // Carry the resolved upstream anchor onto the message edge: an explicit `causedBy` already found
+      // the task behind this message, and re-deriving it would lose that precise attribution.
+      const anchor = explicit.anchors[0];
+      if (anchor) {
+        fromJobId ??= anchor.jobId;
+        fromAttemptId ??= anchor.attemptId;
+        noticeId ??= anchor.noticeId;
+        if (anchor.anchorMs !== undefined && Number.isFinite(anchor.anchorMs)) latencyMs ??= Math.max(0, nowMs - anchor.anchorMs);
+      }
+      if (input.correlationJobId && this.canReferenceJob(input.fromSessionId, input.correlationJobId)) {
+        const job = this.ledger.getJobSummary(input.correlationJobId);
+        if (job) {
+          traceId ??= job.traceId ?? job.jobId;
+          fromJobId ??= job.jobId;
+          fromAttemptId ??= job.currentAttemptId;
+          // A correlation tag the sender is genuinely entitled to is an explicit claim, not a guess.
+          if (!explicit.edges.length && !input.traceId) confidence = 'explicit';
+        }
+      }
+      if (!traceId) {
+        const returns = this.routingReturns.peekForDispatch(input.fromSessionId, nowMs);
+        if (returns.length) {
+          const entry = returns[0]!;
+          traceId = entry.traceId;
+          fromJobId = entry.jobId;
+          fromAttemptId = entry.attemptId;
+          noticeId = entry.noticeId;
+          latencyMs = Math.max(0, nowMs - entry.anchorMs);
+          confidence = 'inferred';
+        }
+      }
+      if (!traceId) {
+        const executing = this.deriveSessionCausality(input.fromSessionId);
+        if (executing) { traceId = executing.traceId; fromJobId = executing.jobId; fromAttemptId = executing.attemptId; confidence = 'inferred'; }
+      }
+      // No task context at all: a pure message is not a topology hop.
+      if (!traceId) return;
+      const edge = this.edgeOf('cross_session_msg', confidence, { traceId, fromSessionId: input.fromSessionId,
+        toSessionId: input.toSessionId, messageId: input.messageId,
+        ...(fromJobId ? { fromJobId } : {}), ...(fromAttemptId ? { fromAttemptId } : {}),
+        ...(noticeId ? { noticeId } : {}), ...(latencyMs !== undefined ? { latencyMs } : {}),
+        identity: ['message', input.messageId] });
+      if (edge) this.recordEdge(edge);
+    } catch { /* message telemetry is best-effort; the delivery already succeeded. */ }
+  }
+  /** Reply to a received message by id; the destination and thread are derived, never caller-supplied. */
+  private async sessionMessageReply(input: z.output<typeof sessionMessageReplySchema>) {
+    const { fromSessionId, replyToMessageId } = input;
+    const messageId = input.messageId ?? `session-msg:${randomUUID()}`;
+    if (isReservedMessageId(messageId)) {
+      throw new Error(`The ${RESERVED_MESSAGE_ID_PREFIXES.join(', ')} message ID namespaces are reserved for task notifications`);
+    }
+    const senderHosts = this.sessions.hostsForSession(fromSessionId);
+    const fromHost = input.fromHost ?? (senderHosts.length === 1 ? senderHosts[0] : undefined);
+    if (!fromHost) throw new Error('Cannot resolve a unique sender host for cross-session reply');
+    const resolved = this.sessions.resolveReply({ replyToMessageId, fromSessionId, host: fromHost });
+    const correlation = resolved.parentCorrelation;
+    const mode = input.mode ?? 'queue';
+    const expectsReply = input.expectsReply ?? false;
+    const metadata = formatSessionMessageMetadata({ messageId, expectsReply });
+    const text = `[跨会话回复]\n${metadata}\n---\n${input.text}`;
+    if (Buffer.byteLength(text, 'utf8') > 256 * 1024) {
+      throw new Error('Cross-session reply exceeds the 256 KiB host delivery limit after adding reply metadata');
+    }
+    const rawSummary = input.summary ?? `回复消息 ${replyToMessageId}`;
+    const summary = rawSummary.length <= 240 ? rawSummary : `${rawSummary.slice(0, 239)}…`;
+    const notice = { form: 'notice' as const, summary };
+    const owner = this.sessions.originForTarget(resolved.toHost, resolved.toSessionId);
+    const targetKey = `session-msg:${resolved.toHost}:${resolved.toSessionId}`;
+    const kind = owner ? 'owner' as const : 'target' as const;
+    const scopeId = owner ?? targetKey;
+    const preview = messagePreview(input.text);
+    const existed = owner
+      ? this.sessions.hasDelivery(owner, messageId)
+      : this.sessions.hasTargetDelivery(targetKey, messageId);
+    if (!existed) {
+      const blocked = this.sessions.blockedHeadError(kind, scopeId);
+      if (blocked?.status === 'rejected') {
+        throw new Error(`Cannot deliver cross-session reply to ${resolved.toHost}/${resolved.toSessionId}: target queue is blocked by a rejected delivery (${blocked.error ?? 'rejected'})`);
+      }
+    }
+    if (owner) {
+      this.sessions.enqueue({ originSessionId: owner, messageId, text, mode, fromSessionId, fromHost,
+        expectsReply, replyToMessageId, threadId: resolved.threadId, preview, notice,
+        ...(correlation ? { correlation } : {}) });
+    } else {
+      this.sessions.enqueueTarget({ targetKey, host: resolved.toHost, sessionId: resolved.toSessionId, messageId, text, mode,
+        fromSessionId, fromHost, expectsReply, replyToMessageId, threadId: resolved.threadId, preview, notice,
+        ...(correlation ? { correlation } : {}) });
+    }
+    await this.sessions.reconcile();
+    const latest = owner
+      ? this.sessions.get({ originSessionId: owner, messageId })
+      : this.sessions.getTarget({ targetKey, messageId });
+    if (latest.status === 'rejected') {
+      if (!existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
+      throw new Error(`Cannot deliver cross-session reply to ${resolved.toHost}/${resolved.toSessionId}: ${latest.error ?? 'DSH rejected the session message.'}`);
+    }
+    if (latest.status === 'pending') {
+      const blocked = this.sessions.blockedHeadError(kind, scopeId);
+      if (blocked?.status === 'rejected') {
+        if (!existed) this.sessions.discardPendingDelivery(kind, scopeId, messageId);
+        throw new Error(`Cannot deliver cross-session reply to ${resolved.toHost}/${resolved.toSessionId}: ${blocked.error ?? 'rejected'}`);
+      }
+    }
+    this.recordCrossSessionMessage({ fromSessionId, toSessionId: resolved.toSessionId, messageId,
+      ...(correlation?.job_id ? { correlationJobId: correlation.job_id } : {}) });
+    return { messageId, fromSessionId, fromHost, toHost: resolved.toHost, toSessionId: resolved.toSessionId,
+      replyToMessageId, threadId: resolved.threadId, expectsReply, mode, status: latest.status, queuedOn: kind,
       ...(correlation ? { correlation } : {}), receipt: latest };
   }
   async invoke(method: string, params: unknown): Promise<unknown> {
@@ -3340,10 +6306,15 @@ export class RemoteAgentGateway {
     if (Object.hasOwn(EXEMPLAR_METHODS, method)) {
       if (method === 'exemplar_get') return this.exemplars.get(params);
       if (method === 'exemplar_list') return this.exemplars.list(params);
-      return this.exemplars.capture(params, (originSessionId, jobId) => this.lookupJobForExemplar(originSessionId, jobId));
+      // PR-D1: freeze the authoritative gate facts next to the trajectory. The collector only READS.
+      return this.exemplars.capture(
+        params,
+        (originSessionId, jobId) => this.lookupJobForExemplar(originSessionId, jobId),
+        context => this.collectExemplarGateEvidence(context),
+      );
     }
     if (Object.hasOwn(TARGET_METHODS, method)) {
-      if (method === 'execution_target_probe') return this.probeTarget(z.object({ targetId: string }).strict().parse(params).targetId);
+      if (method === 'execution_target_probe') return this.probeTarget(z.object({ targetId: string }).strict().parse(params).targetId, { force: true });
       return this.targets.invoke(method, params);
     }
     if (method === 'execution_submit') return this.submitExecution(executionSubmitSchema.parse(params));
@@ -3368,8 +6339,119 @@ export class RemoteAgentGateway {
     if (method === 'case_get') {
       const input = caseGetSchema.parse(params);
       const record = projectCase(this.ledger, input.originSessionId, input.caseId);
-      if (!record) throw new Error('No such case');
+      if (!record) throw new CaseError('not_found', 'No such case');
       return record;
+    }
+    if (method === 'case_graph_get') {
+      const input = caseGraphGetSchema.parse(params);
+      return this.caseGraphView(requireCase(this.ledger, input.originSessionId, input.caseId));
+    }
+    if (method === 'case_graph_export_workflow') {
+      const input = caseGraphExportWorkflowSchema.parse(params);
+      const record = requireCase(this.ledger, input.originSessionId, input.caseId);
+      return exportCaseGraphToTrialWorkflow({ caseRecord: record, workflowId: input.workflowId,
+        ...(input.name ? { name: input.name } : {}), ...(input.description ? { description: input.description } : {}) });
+    }
+    if (method === 'case_node_append') {
+      const input = caseNodeAppendSchema.parse(params);
+      const record = requireCase(this.ledger, input.originSessionId, input.caseId);
+      const graph = caseGraphFor(record);
+      const fromNodeId = input.fromNodeId;
+      const requestedAutonomy = input.autonomy ?? 'manual';
+      if (requestedAutonomy !== 'manual' && !fromNodeId) throw new CaseDagError('invalid', `${requestedAutonomy} routing requires a source node`);
+      if (fromNodeId && !Object.hasOwn(graph.nodes, fromNodeId)) throw new CaseDagError('not_found', `Unknown source node: ${fromNodeId}`);
+      const source = fromNodeId ? graph.nodes[fromNodeId] : undefined;
+      const sessionSlot = input.sessionSlot ?? source?.sessionSlot ?? 'executor';
+      const requestKey = input.clientRequestId && !input.nodeId
+        ? createHash('sha256').update(`case-node:${input.originSessionId}:${input.caseId}:${input.clientRequestId}`).digest('hex').slice(0, 32)
+        : undefined;
+      const nodeId = input.nodeId ?? (requestKey ? `node-${requestKey}` : `node-${randomUUID()}`);
+      const proposalId = requestKey ? `proposal-${requestKey}` : `proposal-${randomUUID()}`;
+      if (requestKey) {
+        const existingNode = Object.hasOwn(graph.nodes, nodeId) ? graph.nodes[nodeId] : undefined;
+        if (existingNode) {
+          const view = this.caseGraphView(record);
+          return { node: view.nodes.find(node => node.nodeId === nodeId), graph: view };
+        }
+        const existingProposal = graph.proposals.find(proposal => proposal.proposalId === proposalId);
+        if (existingProposal) return { proposal: structuredClone(existingProposal), graph: this.caseGraphView(record) };
+      }
+      if (Object.hasOwn(graph.nodes, nodeId)) throw new CaseDagError('conflict', `Node ${nodeId} already exists`);
+      const boundJob = input.jobId ? this.ledger.get(input.originSessionId, input.jobId) : undefined;
+      if (boundJob && boundJob.caseId !== input.caseId) throw new CaseDagError('invalid', 'Job does not belong to this case');
+      const rootRisk = input.riskLevel ?? 'medium';
+      const riskRank = { low: 0, medium: 1, high: 2 };
+      if (!fromNodeId && input.targetId !== undefined && (rootRisk === 'high'
+        || (record.mandateEnvelope?.maxRisk && riskRank[rootRisk] > riskRank[record.mandateEnvelope.maxRisk])
+        || (record.mandateEnvelope?.allowedTargets && !record.mandateEnvelope.allowedTargets.includes(input.targetId)))) {
+        throw new CaseDagError('forbidden', 'Unsafe root nodes require a person-approved route proposal');
+      }
+      const candidate: CaseDagNode = { nodeId, brief: input.brief, dependsOn: [], action: input.action, sessionSlot,
+        targetId: input.targetId, jobId: input.jobId, returnToSlot: input.returnToSlot, cycleKey: input.cycleKey,
+        autonomy: requestedAutonomy, hasAutoGate: input.hasAutoGate, riskLevel: input.riskLevel,
+        status: 'pending', createdAt: '', updatedAt: '' };
+      const preview = fromNodeId ? createCaseRouteProposal(graph, { proposalId, fromNodeId, action: input.action,
+        sessionSlot, returnToSlot: input.returnToSlot, targetId: input.targetId, roleId: input.roleId,
+        title: input.title, brief: input.brief, requestedAutonomy, riskLevel: input.riskLevel }, record.mandateEnvelope) : undefined;
+      const proposalRequired = requestedAutonomy === 'propose' || Boolean(preview?.proposal.requiresPerson)
+        || (requestedAutonomy === 'auto' && !preview?.autoEligible);
+      if (!fromNodeId && proposalRequired) throw new CaseDagError('forbidden', 'Unsafe root nodes require a person-approved route proposal');
+      // A request that will become a proposal must not be rejected merely because it carried dispatch fields.
+      if (input.dispatch && !proposalRequired) this.validateCaseDispatch(input.originSessionId, record, graph, candidate, input.input);
+      let appended: CaseDagNode | undefined;
+      let proposal: CaseRouteProposal | undefined;
+      let updated = this.ledger.updateCase(input.originSessionId, input.caseId, next => {
+        let current = caseGraphFor(next);
+        if (!next.graph) next.graph = current;
+        if (proposalRequired) {
+          const created = createCaseRouteProposal(current, { proposalId, fromNodeId: fromNodeId!, action: input.action,
+            sessionSlot, returnToSlot: input.returnToSlot, targetId: input.targetId, roleId: input.roleId,
+            title: input.title, brief: input.brief, requestedAutonomy, riskLevel: input.riskLevel }, next.mandateEnvelope);
+          current = created.graph; proposal = created.proposal; next.graph = current; return;
+        }
+        current = appendCaseNode(current, { ...candidate, nodeId, fromNodeId, title: input.title, brief: input.brief,
+          dependsOn: [...new Set([...(fromNodeId ? [fromNodeId] : []), ...(input.dependsOn ?? [])])],
+          roleId: input.roleId, replacesJobId: input.replacesJobId, autonomy: requestedAutonomy,
+          hasAutoGate: input.hasAutoGate, riskLevel: input.riskLevel, returnToSlot: input.returnToSlot, cycleKey: input.cycleKey });
+        if (boundJob) {
+          const sessionId = boundJob.attempts.find(item => item.attemptId === boundJob.currentAttemptId)?.backendRunRef?.sessionId;
+          current.sessionSlots[sessionSlot] = { ...current.sessionSlots[sessionSlot], jobId: boundJob.jobId,
+            ...(sessionId ? { sessionId } : {}), updatedAt: new Date().toISOString() };
+        }
+        next.graph = current; appended = current.nodes[nodeId];
+      }, { eventType: proposalRequired ? 'case.route_downgraded' : 'case.node_appended' });
+      let dispatchError: string | undefined;
+      if (input.dispatch && appended && appended.status !== 'blocked') {
+        const dispatchNode = { ...appended, jobId: appended.jobId ?? updated.graph?.sessionSlots[sessionSlot]?.jobId };
+        const outcome = await this.dispatchAndBindCaseNode(input.originSessionId, input.caseId, dispatchNode,
+          input.input!, input.clientRequestId, input.initiatedBy);
+        updated = outcome.record; dispatchError = outcome.error;
+      }
+      return { ...(appended ? { node: this.caseGraphView(updated).nodes.find(node => node.nodeId === nodeId) } : {}),
+        ...(proposal ? { proposal: structuredClone(proposal) } : {}), ...(dispatchError ? { error: dispatchError } : {}),
+        graph: this.caseGraphView(updated) };
+    }
+    if (method === 'case_route_propose') {
+      const input = caseRouteProposeSchema.parse(params);
+      let created: ReturnType<typeof createCaseRouteProposal> | undefined;
+      const updated = this.ledger.updateCase(input.originSessionId, input.caseId, next => {
+        const current = caseGraphFor(next);
+        const source = current.nodes[input.fromNodeId];
+        if (!source) throw new CaseDagError('not_found', `Unknown source node: ${input.fromNodeId}`);
+        created = createCaseRouteProposal(current, { proposalId: `proposal-${randomUUID()}`, fromNodeId: input.fromNodeId,
+          action: input.action, sessionSlot: input.sessionSlot ?? source.sessionSlot, returnToSlot: input.returnToSlot,
+          targetId: input.targetId, roleId: input.roleId, title: input.title, brief: input.brief,
+          requestedAutonomy: input.requestedAutonomy, riskLevel: input.riskLevel }, next.mandateEnvelope);
+        next.graph = created.graph;
+      }, { eventType: 'case.route_proposed' });
+      return { proposal: structuredClone(created!.proposal), autoEligible: created!.autoEligible, graph: this.caseGraphView(updated) };
+    }
+    if (method === 'case_route_decide') {
+      const input = caseRouteDecideSchema.parse(params);
+      // /invoke is an agent channel: it may act as coach, never as a person or claim page/relay provenance.
+      if (input.decidedBy.kind === 'person') throw new CaseDagError('forbidden', 'case_route_decide cannot claim decidedBy.kind="person" over RPC; use the workbench case route decision page');
+      if (input.decidedBy.via !== undefined) throw new CaseDagError('forbidden', 'case_route_decide cannot claim decidedBy.via over RPC; only the workbench page records via="page"|"relay"');
+      return this.decideCaseRoute(input);
     }
     if (method === 'execution_continue') {
       const input = executionContinueSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
@@ -3377,12 +6459,24 @@ export class RemoteAgentGateway {
       if (input.input.workflowId !== undefined || input.input.workflowDigest !== undefined) {
         throw new Error('input.workflowId is only accepted on execution_submit, not on execution_continue');
       }
-      const continueInput = { ...input.input, ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}) };
+      // The atomic contract is frozen too. Split the stored freeze out of the previous attempt BEFORE the
+      // caller's input is merged with it, validate the caller's own atomic fields here (not later, not
+      // after a replay lookup), and pass the freeze down the INTERNAL `inheritedAtomicTask` channel.
+      // A forged `input.atomicTask` therefore never reaches `submitExecution`, is refused with zero
+      // orphan attempts, and can never overwrite the inherited contract.
+      const attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
+      const storedAtomicTask = takeStoredAtomicTask(attempt.input as Record<string, unknown>);
+      assertContinueAtomicTaskInput(input.input, storedAtomicTask.atomicTask);
+      // P1: an explicit `undefined` must not mask an inherited value during the merge below, so drop
+      // every undefined-valued key before merging the caller input over the stored attempt input.
+      const continueInput = Object.fromEntries(Object.entries({
+        ...input.input,
+        ...(input.deliveryMode !== undefined ? { deliveryMode: input.deliveryMode } : {}),
+      }).filter(([, value]) => value !== undefined)) as Record<string, unknown>;
       const replay = this.ledger.replay({ originSessionId: input.originSessionId, jobId: job.jobId,
         operation: 'continue', title: job.title, targetSnapshot: { targetId: job.targetId },
         input: continueInput, requestDigestInput: continueInput, clientRequestId: input.clientRequestId });
       if (replay) return { ...this.ledgerView(input.originSessionId, job.jobId), attemptId: replay.attempt.attemptId, requestedAttempt: replay.attempt };
-      const attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
       if (job.unresolvedAttemptIds.length) throw new Error('Job has submission_unknown or unresolved attempts; reconcile before continuing');
       if (this.state.reportReviews?.[attempt.attemptId]) throw new Error('Report workflow continues only through its version-bound human review');
       const delivery = this.state.pptDeliveries.runs[attempt.attemptId];
@@ -3401,15 +6495,16 @@ export class RemoteAgentGateway {
           const reviewer = this.targets.resolve(recoveryInput.reviewTargetId, { prompt: 'Independent review recovery preflight' });
           if (reviewer.target.binding.driver === 'ppt_delivery') throw new Error('Independent reviewer must be an A2A execution target');
         }
-        const current = this.targets.resolve(job.targetId, attempt.input as Record<string, unknown>);
+        const current = this.targets.resolve(job.targetId, storedAtomicTask.rest);
         if (!current.target.capabilities?.continue) throw new Error('PPT target does not enable checkpoint continuation');
         const snapshot = attempt.targetSnapshot;
         if (current.remote !== snapshot.remote || current.endpoint !== snapshot.endpoint || current.cwd !== snapshot.cwd
             || current.agentPreset !== snapshot.agentPreset || current.target.binding.roleId !== snapshot.roleId
             || current.target.binding.driver !== 'ppt_delivery') throw new Error('PPT checkpoint recovery cannot change its host or role');
         return this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
-          input: attempt.input as Record<string, unknown>, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
-          { jobId: job.jobId, deliveryRecovery: delivery, deliveryRecoveryInput: recoveryInput, requestDigestInput: input.input });
+          input: storedAtomicTask.rest, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
+          { jobId: job.jobId, deliveryRecovery: delivery, deliveryRecoveryInput: recoveryInput, requestDigestInput: input.input, acceptanceSupplied: false,
+            ...(storedAtomicTask.atomicTask ? { inheritedAtomicTask: storedAtomicTask.atomicTask } : {}) });
       }
       const previous = this.state.jobs.find(item => item.attemptId === attempt.attemptId)
         ?? [...job.attempts].reverse().map(a => this.state.jobs.find(item => item.attemptId === a.attemptId)).find(Boolean);
@@ -3421,8 +6516,21 @@ export class RemoteAgentGateway {
       const current = this.ledger.get(input.originSessionId, job.jobId);
       if (current.attempts.some(item => current.inFlightAttemptIds.includes(item.attemptId) && item.executionStatus !== 'input_required'))
         throw new Error('Job still has a running round; wait for it to end or cancel it before continuing');
+      // P1: after merging, a continue round that omits `cwd`/`agentPreset` inherits the round's context
+      // from the attempt snapshot (or the previous wrapper job) instead of dropping it — unless the
+      // target itself pins `cwd` or a fixed role/preset.
+      const continueMerged = { ...storedAtomicTask.rest, ...continueInput };
+      const continueTarget = this.targets.resolve(job.targetId, continueMerged);
+      const cwdFallback = typeof attempt.targetSnapshot?.cwd === 'string' ? attempt.targetSnapshot.cwd : previous?.cwd;
+      const presetFallback = typeof attempt.targetSnapshot?.agentPreset === 'string' ? attempt.targetSnapshot.agentPreset : previous?.agentPreset;
+      const continueDefaults: Record<string, unknown> = {
+        ...(continueTarget.cwd === undefined && continueTarget.target.binding.cwd === undefined && typeof cwdFallback === 'string' ? { cwd: cwdFallback } : {}),
+        ...(continueTarget.agentPreset === undefined && continueTarget.target.binding.agentPreset === undefined && typeof presetFallback === 'string' ? { agentPreset: presetFallback } : {}),
+      };
       const submitted = await this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
-        input: { ...(attempt.input as Record<string, unknown>), ...continueInput }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy }, { jobId: job.jobId, ...(previous ? { previous } : {}), requestDigestInput: continueInput });
+        input: { ...continueMerged, ...continueDefaults }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
+        { jobId: job.jobId, ...(previous ? { previous } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined,
+          ...(storedAtomicTask.atomicTask ? { inheritedAtomicTask: storedAtomicTask.atomicTask } : {}) });
       reopenForContinue(this.ledger, input.originSessionId, job.jobId);
       return submitted;
     }
@@ -3451,6 +6559,9 @@ export class RemoteAgentGateway {
       // RPC must never claim to be a person, nor claim a page/relay `via`; both only come from the workbench page.
       if (input.decidedBy.kind === 'person') throw new TicketError('step_decide cannot claim decidedBy.kind="person" over RPC; human step decisions must use the workbench page (decideWorkbenchStep)', 'forbidden');
       if (input.decidedBy.via !== undefined) throw new TicketError('step_decide cannot claim decidedBy.via over RPC; only the workbench page records via="page"|"relay"', 'forbidden');
+      if (input.decision === 'approve' && this.isAsyncTodoJobId(input.originSessionId, input.jobId)) {
+        throw new TicketError('step_decide(approve) is refused over RPC for every Async Todo job; a person must approve on the workbench page (or its trusted relay)', 'forbidden');
+      }
       await decideStepApproval(this.ledger, this.stepAdapter(), input.originSessionId, input.jobId, input.stepId, {
         action: input.decision, decidedBy: this.stepDecider(input.decidedBy),
         ...(input.resultRevision ? { resultRevision: input.resultRevision } : {}),
@@ -3465,6 +6576,9 @@ export class RemoteAgentGateway {
       const input = stepRecoverSchema.parse(params);
       if (input.decidedBy.kind === 'person') throw new TicketError('step_recover cannot claim decidedBy.kind="person" over RPC; human recovery must use the workbench page (recoverWorkbenchStep)', 'forbidden');
       if (input.decidedBy.via !== undefined) throw new TicketError('step_recover cannot claim decidedBy.via over RPC; only the workbench page records via="page"|"relay"', 'forbidden');
+      if (input.action === 'takeover_pass' && this.isAsyncTodoJobId(input.originSessionId, input.jobId)) {
+        throw new TicketError('step_recover(takeover_pass) is refused over RPC for every Async Todo job (whatever allowHumanOverride says); only the workbench page or its trusted relay may take over', 'forbidden');
+      }
       await recoverBlockedStep(this.ledger, this.stepAdapter(), input.originSessionId, input.jobId, input.stepId, {
         action: input.action, decidedBy: this.stepDecider(input.decidedBy),
         ...(input.role ? { role: input.role } : {}),
@@ -3482,8 +6596,55 @@ export class RemoteAgentGateway {
       stepRollbackSchema.parse(params);
       throw new TicketError('step_rollback 只能经认证工作台页面（rollbackWorkbenchStep）以 person 身份执行；/invoke 一律拒绝', 'forbidden');
     }
+    // ---------------------------------------------------------------------------------------------
+    // Async Todo PRIVATE branches (PR-C). They are reached only by name here: none of them is a key of
+    // REMOTE_AGENT_METHODS / TARGET_METHODS / DISCOVERY_METHODS / EXEMPLAR_METHODS / TICKET_METHODS /
+    // HANDOFF_METHODS, so none is published in capabilities, methods or the manifest (A36).
+    // ---------------------------------------------------------------------------------------------
+    if (method === 'async_todo_upsert') {
+      const input = asyncTodoUpsertSchema.parse(params);
+      this.assertAsyncTodoCoachClaim(input.decidedBy, 'async_todo_upsert');
+      const result = this.ledger.upsertAsyncTodos(input.originSessionId, input.items as TodoUpdateItemInput[], {
+        ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
+        ...(input.clientRequestId !== undefined ? { clientRequestId: input.clientRequestId } : {}),
+        ...(input.decidedBy !== undefined ? { decidedBy: input.decidedBy } : {}),
+      });
+      // A board write is durable before the caller sees it: a replayed revision must be readable now.
+      this.flush();
+      return result;
+    }
+    if (method === 'async_todo_list') return this.asyncTodoList(asyncTodoListSchema.parse(params));
+    if (method === 'async_todo_get') {
+      const input = asyncTodoGetSchema.parse(params);
+      return this.asyncTodoGet(input.originSessionId, input.todoId);
+    }
+    if (method === 'async_todo_delete') {
+      const input = asyncTodoDeleteSchema.parse(params);
+      const deleted = this.ledger.softDeleteAsyncTodo(input.originSessionId, input.todoId, {
+        ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
+      });
+      this.flush();
+      return { boardRevision: deleted.boardRevision, todoId: input.todoId, deleted: true,
+        item: this.asyncTodoProjection(input.originSessionId, deleted.item) };
+    }
+    if (method === 'async_todo_dispatch') return this.dispatchAsyncTodo(asyncTodoDispatchSchema.parse(params));
+    if (method === 'async_todo_review') return this.asyncTodoReview(asyncTodoReviewSchema.parse(params));
     if (method === 'execution_review') {
       const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
+      // §5.4 item 4 acceptance boundary: NO caller may claim to be a person over RPC — for every job,
+      // Async Todo or not (exactly like `step_decide`). The workbench page / trusted relay records person.
+      if (review.decidedBy.kind === 'person') {
+        throw new TicketError('execution_review cannot claim decidedBy.kind="person" over RPC; only the workbench page or its trusted relay records a person decision', 'forbidden');
+      }
+      if (review.decidedBy.via !== undefined) {
+        throw new TicketError('execution_review cannot claim decidedBy.via over RPC; only the workbench page or its trusted relay records via="page"|"relay"', 'forbidden');
+      }
+      // A VERTICAL QUEUE job (asyncTodoQueueId) is reviewed per item through `async_todo_review`; the
+      // shared single-result acceptance would bypass `TodoItem.reviews`. A HORIZONTAL single-Todo job
+      // (only `asyncTodoId`) keeps the ordinary coach acceptance path (M3).
+      if (this.isAsyncTodoQueueJobId(originSessionId, jobId)) {
+        throw new TicketError('execution_review is refused for a vertical Async Todo queue job; review each queue item through async_todo_review (workbench /acceptance writes the whole-contract acceptance)', 'conflict');
+      }
       const recorded = this.ledger.acceptance(originSessionId, jobId, review);
       if (review.reviewStatus === 'accepted') continueByConvention(this.ledger, originSessionId, jobId);
       // A business acceptance/return is a durable decision: land it before the caller sees the result.
@@ -3535,7 +6696,9 @@ export class RemoteAgentGateway {
     if (method === 'execution_process_requests') {
       const input = executionJobSchema.parse(params);
       this.ledger.get(input.originSessionId, input.jobId);
-      return { requests: this.workbenchTask(input.jobId).processRequests };
+      // P0.5: a parent reads its whole delegation subtree, newest first, each row keeping its own
+      // `requestId` and naming `sourceJobId` (the child that opened it).
+      return { requests: this.processRequestsInSubtree(input.jobId) };
     }
     if (method === 'execution_process_answer') {
       const { originSessionId, jobId, requestId, ...answer } = processAnswerSchema.parse(params);
@@ -3545,6 +6708,11 @@ export class RemoteAgentGateway {
         throw new ProcessRequestError('forbidden', 'execution_process_answer cannot claim decidedBy.kind="person"; human approvals must use the workbench page or page relay');
       }
       this.ledger.get(originSessionId, jobId);
+      // P0.5 §5.4 hard backstop: a `question` is a person-only decision. This entry can never BE the
+      // workbench page (a `person` claim is refused just above), so every question answer that arrives
+      // here is refused — coach, anonymous and any future agent caller alike.
+      const stored = (this.state.processRequests ?? []).find(item => item.requestId === requestId && item.jobId === jobId);
+      if (stored?.kind === 'question') throw new ProcessRequestError('forbidden', QUESTION_REQUIRES_PERSON);
       return (await this.answerProcessRequest(jobId, requestId, answer)).processRequests.find(request => request.requestId === requestId);
     }
     if (method === 'execution_pending_approvals') {
@@ -3560,6 +6728,9 @@ export class RemoteAgentGateway {
       if (!notice) throw new Error('Execution notice not found in origin scope');
       notice.processedAt ??= new Date().toISOString(); this.save();
       this.sessions.acknowledgeMessage(input.originSessionId, notice.messageId);
+      // PR-T1: an ack is the second half of the return hop. The trace clock records it once, and the
+      // return window re-anchors on it so a router that wakes on the ack inherits the same trace.
+      this.recordNoticeAck(notice.originSessionId, notice.noticeId, notice.processedAt);
       // An ack is a durable fact: land it before the caller sees success.
       this.flush();
       return { acknowledged: true, noticeId: notice.noticeId, processedAt: notice.processedAt };
@@ -3579,10 +6750,17 @@ export class RemoteAgentGateway {
         throw new Error(`The ${RESERVED_MESSAGE_ID_PREFIXES.join(', ')} message ID namespaces are reserved for task notifications`);
       }
       const result = this.sessions.enqueue(input);
+      // PR-T1: a sender-named, non-reserved message is a cross-session hop when it has task context.
+      if (input.fromSessionId) {
+        this.recordCrossSessionMessage({ fromSessionId: input.fromSessionId, toSessionId: input.originSessionId,
+          messageId: input.messageId, ...(input.correlation?.job_id ? { correlationJobId: input.correlation.job_id } : {}) });
+      }
       void this.reconcile().catch(() => {});
       return result;
     }
     if (method === 'session_message_send') return this.sessionMessageSend(sessionMessageSendSchema.parse(params));
+    if (method === 'session_message_reply') return this.sessionMessageReply(sessionMessageReplySchema.parse(params));
+    if (method === 'session_message_inbox') return this.sessions.inbox(sessionMessageInboxSchema.parse(params));
     if (method === 'session_delivery_get') return this.sessions.get(sessionMessageSchema.parse(params));
     if (method === 'session_delivery_resolve') {
       const result = this.sessions.resolve(sessionResolveSchema.parse(params));
@@ -3680,6 +6858,8 @@ export class RemoteAgentGateway {
       if (!notice) throw new Error('Notice not found for this origin session');
       notice.acknowledged = true; this.save();
       this.sessions.acknowledgeNotice(input.originSessionId, input.noticeId);
+      // PR-T1: mirror the execution-notice ack into the trace clock + return window.
+      this.recordNoticeAck(input.originSessionId, input.noticeId, new Date(this.now()).toISOString());
       const acked = this.state.jobs.find(item => item.originSessionId === input.originSessionId && item.taskId === notice.notice.taskId);
       if (acked && oneShotShouldClose(acked.lifecycle, notice.notice.state, true)) this.releaseOneShot(acked);
       // An ack is a durable fact: land it before the caller sees success.
@@ -3699,6 +6879,39 @@ export class RemoteAgentGateway {
     }
     throw new Error(`Unknown method: ${method}`);
   }
+  /** Shared route decision state machine for the coach RPC and the person-only workbench page. */
+  private async decideCaseRoute(input: z.output<typeof caseRouteDecideSchema>) {
+    const record = requireCase(this.ledger, input.originSessionId, input.caseId);
+    const graph = caseGraphFor(record);
+    const pending = graph.proposals.find(proposal => proposal.proposalId === input.proposalId);
+    if (!pending) throw new CaseDagError('not_found', `Unknown route proposal: ${input.proposalId}`);
+    if (input.dispatch && input.decision === 'reject') throw new CaseDagError('invalid', 'reject cannot dispatch');
+    if (input.dispatch) {
+      const source = graph.nodes[pending.fromNodeId];
+      const candidate: CaseDagNode = { nodeId: `node-${pending.proposalId}`, brief: input.briefOverride ?? pending.brief,
+        dependsOn: [pending.fromNodeId], action: pending.action, sessionSlot: pending.sessionSlot, targetId: pending.targetId,
+        riskLevel: pending.riskLevel, autonomy: pending.effectiveAutonomy, status: 'pending', createdAt: '', updatedAt: '' };
+      this.validateCaseDispatch(input.originSessionId, record, graph, { ...candidate, hasAutoGate: source?.hasAutoGate }, input.input);
+    }
+    let decided: ReturnType<typeof decideCaseRouteProposal> | undefined;
+    let updated = this.ledger.updateCase(input.originSessionId, input.caseId, next => {
+      next.graph ??= caseGraphFor(next);
+      decided = decideCaseRouteProposal(next.graph, { proposalId: input.proposalId, decision: input.decision,
+        decidedBy: input.decidedBy, note: input.note, briefOverride: input.briefOverride,
+        mandateEnvelope: record.mandateEnvelope });
+      next.graph = decided.graph;
+    }, { eventType: `case.route_${input.decision === 'approve' ? 'approved' : 'rejected'}` });
+    let dispatchError: string | undefined;
+    if (input.dispatch && decided?.node && decided.node.status !== 'blocked') {
+      const node = { ...decided.node, jobId: decided.node.jobId ?? updated.graph?.sessionSlots[decided.node.sessionSlot]?.jobId };
+      const outcome = await this.dispatchAndBindCaseNode(input.originSessionId, input.caseId, node, input.input!, input.clientRequestId);
+      updated = outcome.record; dispatchError = outcome.error;
+    }
+    const graphView = this.caseGraphView(updated);
+    return { proposal: structuredClone(decided!.proposal),
+      ...(decided!.node ? { node: graphView.nodes.find(item => item.nodeId === decided!.node!.nodeId) } : {}),
+      ...(dispatchError ? { error: dispatchError } : {}), graph: graphView };
+  }
   /** Push events are hints. GetTask remains authoritative, including after missed callbacks. */
   async receivePush(event: unknown): Promise<void> {
     const value = z.object({ task: z.object({ id: string }).passthrough().optional(), statusUpdate: z.object({ taskId: string }).passthrough().optional(),
@@ -3713,7 +6926,12 @@ export class RemoteAgentGateway {
     const runs = Object.values(this.state.pptDeliveries.runs) as PptDeliveryRun[];
     const reportRuns = Object.values(this.state.reportReviews ?? {});
     return { ledger: this.ledger.readonlyState(), runs, reportRuns, reviews: [...runs.flatMap(run => run.humanReviews ?? []), ...reportRuns.flatMap(run => run.humanReviews)],
-      processRequests: this.state.processRequests ?? [], actorId: config.reviewerId, ...(config.allowedOrigins ? { allowedOrigins: config.allowedOrigins } : {}) };
+      processRequests: this.state.processRequests ?? [], actorId: config.reviewerId, ...(config.allowedOrigins ? { allowedOrigins: config.allowedOrigins } : {}),
+      atomicTaskOutcome: (attemptId: string, executionStatus: string) => {
+        const raw = this.state.jobs.find(item => item.attemptId === attemptId);
+        return this.atomicTaskOutcomeOf(raw, executionStatus, raw?.task ? Task.fromJSON(raw.task) : undefined);
+      },
+      todoJobLookup: (originSessionId: string) => this.ledger.asyncTodoFactsLookup(originSessionId) };
   }
   private workbench<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.workbenchQueue.then(operation);
@@ -3733,8 +6951,253 @@ export class RemoteAgentGateway {
     this.save();
     // A process request (open/answer/expire) is a strong-persistence approval fact: land it before returning.
     this.flush();
+    // Step-1: the SSE stream learns about the card (and its resolution) without polling. Published
+    // AFTER the durable write so a frame can never describe a request that did not land.
+    this.publishProcessRequestEvent(request, index < 0);
   }
-  workbenchList(query: WorkbenchListQuery = {}) { return listWorkbenchTasksFromSource(this.workbenchSource(), query); }
+  /**
+   * Emit `process_request` when a request is opened and `process_request_resolved` when it is
+   * answered, cancelled or expired. The ancestor origin sessions travel with the frame so a top-level
+   * coach filters a multi-hop child's card correctly.
+   */
+  private publishProcessRequestEvent(request: ProcessRequest, opened: boolean): void {
+    try {
+      const job = this.ledger.readonlyState().jobs[request.jobId];
+      if (!job) return;
+      const ancestorOriginSessionIds = [...new Set(this.ancestorJobsOf(request.jobId).map(item => item.originSessionId))];
+      const shared = { originSessionId: job.originSessionId, ancestorOriginSessionIds,
+        jobId: request.jobId, sourceJobId: request.jobId };
+      if (opened && request.status === 'pending') {
+        const first = request.questions?.[0];
+        this.workbenchEvents.publish({
+          name: 'process_request', jobId: request.jobId, originSessionId: job.originSessionId,
+          ancestorOriginSessionIds, sourceJobId: request.jobId,
+          data: { ...shared, attemptId: request.attemptId, requestId: request.requestId, kind: request.kind,
+            escalation: request.escalation === true, toolTitle: request.toolTitle ?? '',
+            ...(request.toolDetail ? { toolDetail: redactEventText(request.toolDetail) } : {}),
+            ...(first ? { question: first.question, ...(first.options?.length ? { options: first.options } : {}) } : {}),
+            deadlineAt: request.deadlineAt },
+        });
+        return;
+      }
+      if (request.status === 'pending') return;
+      const decidedByKind = request.answer?.decidedBy?.kind;
+      this.workbenchEvents.publish({
+        name: 'process_request_resolved', jobId: request.jobId, originSessionId: job.originSessionId,
+        ancestorOriginSessionIds, sourceJobId: request.jobId,
+        data: { ...shared, requestId: request.requestId, kind: request.kind, status: request.status,
+          outcome: request.answer?.outcome ?? request.status, ...(decidedByKind ? { decidedByKind } : {}) },
+      });
+    } catch { /* a frame is best-effort and must never change a durable decision */ }
+  }
+  /**
+   * Emit `task_updated` for the jobs a committed ledger write actually touched. Instead of scanning the
+   * whole ledger, it walks only the ledger events appended since the last commit and publishes each
+   * distinct job: creation, status change, result update, gate receipt and business acceptance all
+   * append an event, so the incremental path sees exactly the same facts with O(new events) cost.
+   */
+  private publishTaskUpdates(next: LedgerState): void {
+    if (this.closed) return;
+    const events = next.events ?? [];
+    const latest = events.length ? events[events.length - 1]!.sequence : 0;
+    // No client has ever opened the stream: remember the watermark so the first real subscriber starts
+    // from "now" instead of replaying the whole ledger history.
+    if (!this.workbenchEvents.active) {
+      if (latest > this.lastPublishedSequence) this.lastPublishedSequence = latest;
+      return;
+    }
+    if (latest <= this.lastPublishedSequence) return;
+    const changed = new Set<string>();
+    // §6.5: the Todo board owns its events under a reserved pseudo-`jobId` (`async-todo:<origin>`), which
+    // is NOT in `next.jobs`. It is recognised FIRST and published from `next.asyncTodos[origin]`, so the
+    // ordinary branch below keeps its `if (!next.jobs[jobId]) continue` guard untouched.
+    const boardHints = new Map<string, { todoId?: string; jobId?: string }>();
+    for (let index = events.length - 1; index >= 0 && events[index]!.sequence > this.lastPublishedSequence; index -= 1) {
+      const event = events[index]!;
+      changed.add(event.jobId);
+      if (!event.jobId.startsWith(ASYNC_TODO_EVENT_JOB_PREFIX)) continue;
+      const origin = event.jobId.slice(ASYNC_TODO_EVENT_JOB_PREFIX.length);
+      if (!origin) continue;
+      const hint = boardHints.get(origin) ?? {};
+      const data = event.data && typeof event.data === 'object'
+        ? event.data as { todoId?: unknown; todoIds?: unknown; jobId?: unknown } : undefined;
+      // A batch upsert names `todoIds`; a single-todo event names `todoId`. Only an unambiguous single
+      // target is projected, so a batch never makes the frame look like it describes one todo.
+      if (hint.todoId === undefined && typeof data?.todoId === 'string') hint.todoId = data.todoId;
+      if (hint.todoId === undefined && Array.isArray(data?.todoIds) && data.todoIds.length === 1
+        && typeof data.todoIds[0] === 'string') hint.todoId = data.todoIds[0] as string;
+      if (hint.jobId === undefined && typeof data?.jobId === 'string') hint.jobId = data.jobId;
+      boardHints.set(origin, hint);
+    }
+    this.lastPublishedSequence = latest;
+    for (const jobId of changed) {
+      const boardOrigin = jobId.startsWith(ASYNC_TODO_EVENT_JOB_PREFIX) ? jobId.slice(ASYNC_TODO_EVENT_JOB_PREFIX.length) : undefined;
+      if (boardOrigin !== undefined) {
+        this.emitAsyncTodoUpdate(next, boardOrigin, boardHints.get(boardOrigin));
+        continue;
+      }
+      const job = next.jobs[jobId];
+      if (!job) continue;
+      const attempt = next.attempts[job.currentAttemptId];
+      this.emitTaskUpdate(job, attempt, next.acceptances[jobId]?.at(-1));
+      // PR-D Round 2 CR M1-3: a bound Job's own progress IS a Todo-board fact (lifecycle/readiness move
+      // with it), and the board revision does not move for a Job-side write. Publish a compact
+      // `todo_updated` for that origin so the page refreshes; the frame still passes the same
+      // `workbenchAllowedOrigins()` gate, and the Watchdog's own nudge writes never reach this path.
+      if (isAsyncTodoJob(job)) {
+        const boundTodoId = job.asyncTodoId ?? (job.steps ?? []).find(step => typeof step.asyncTodoId === 'string')?.asyncTodoId;
+        this.emitAsyncTodoUpdate(next, job.originSessionId,
+          { ...(boundTodoId !== undefined ? { todoId: boundTodoId } : {}), jobId: job.jobId },
+          `job:${job.jobId}:${job.executionStatus}:${attempt?.result?.resultRevision ?? ''}:${attempt?.result?.resultDigest ?? ''}`);
+      }
+    }
+  }
+
+  /**
+   * Publish ONE `todo_updated` frame for an origin's board revision (§6.5, A30/A31).
+   *
+   * Three gates, in this order:
+   *   1. the origin's OWN allow-list decision — re-read here instead of trusting any stale annotation,
+   *      and `allowedOrigins: []` therefore publishes NOTHING (a hidden origin is never widened by an
+   *      allowed ancestor);
+   *   2. an existing board whose key really is that origin (the pseudo prefix is parsed, then verified);
+   *   3. a per-revision signature, so a burst of board writes cannot emit the same frame twice.
+   *
+   * The payload is ids, lifecycle/readiness and counts only: no goal body, no prompt, no credential.
+   * The Watchdog's own nudge write-back never appends a board event, so it can never reach this method.
+   */
+  private emitAsyncTodoUpdate(next: LedgerState, originSessionId: string, hint?: { todoId?: string; jobId?: string },
+    dedupeSuffix?: string): void {
+    const allowed = this.workbenchAllowedOrigins();
+    if (allowed !== undefined && !allowed.has(originSessionId)) return;
+    const boards = next.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    if (!board || board.originSessionId !== originSessionId) return;
+    const boardJobId = asyncTodoBoardJobId(originSessionId);
+    // A board write is deduped by its revision; a Job-driven hint additionally names the exact Job fact
+    // that moved, so two different Job transitions inside one board revision still both reach the page.
+    const signature = dedupeSuffix === undefined ? `${board.boardRevision}` : `${board.boardRevision}|${dedupeSuffix}`;
+    if (this.taskUpdateSignatures.get(boardJobId) === signature) return;
+    this.taskUpdateSignatures.set(boardJobId, signature);
+    const counts = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
+    for (const todo of Object.values(board.items)) counts[todo.lifecycle] += 1;
+    const todo = hint?.todoId !== undefined && Object.hasOwn(board.items, hint.todoId) ? board.items[hint.todoId] : undefined;
+    try {
+      this.workbenchEvents.publish({
+        name: 'todo_updated',
+        jobId: boardJobId,
+        originSessionId,
+        data: {
+          originSessionId, boardRevision: board.boardRevision, total: Object.keys(board.items).length, counts,
+          ...(todo ? {
+            todoId: todo.todoId, lifecycle: todo.lifecycle,
+            readiness: todoSnapshotReadiness(todo, board, this.asyncTodoFactsLookupOf(next, originSessionId)),
+          } : {}),
+          ...(todo?.jobs.length ? { jobId: todo.jobs[todo.jobs.length - 1]!.jobId } : hint?.jobId !== undefined ? { jobId: hint.jobId } : {}),
+        },
+      });
+    } catch { /* a frame is best-effort and must never change a durable decision */ }
+  }
+
+  /** The Job-fact lookup a projection over an UNCOMMITTED-next state needs (publish path only). */
+  private asyncTodoFactsLookupOf(state: LedgerState, originSessionId: string): (jobId: string) => ReturnType<typeof todoJobFactsOf> | undefined {
+    return (jobId: string) => {
+      const job = Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
+      return !job || job.originSessionId !== originSessionId ? undefined : todoJobFactsOf(job);
+    };
+  }
+  /** Publish one job's current facts unless the last published signature already described them. */
+  private emitTaskUpdate(job: LedgerJob, attempt: LedgerAttempt | undefined, acceptance: BusinessAcceptance | undefined): void {
+    const receipt = this.gatewayJobFor(job.currentAttemptId)?.gatewayAtomicTaskReceipt;
+    const signature = taskUpdateSignature(job, attempt, acceptance, receipt);
+    if (this.taskUpdateSignatures.get(job.jobId) === signature) return;
+    this.taskUpdateSignatures.set(job.jobId, signature);
+    try { this.publishTaskUpdate(job, attempt, receipt); } catch { /* never fail a ledger write for a frame */ }
+  }
+  /**
+   * The gateway-owned atomic gate receipt is written OUTSIDE the ledger (it is gateway state the worker
+   * cannot write), so its readiness is pushed explicitly: a coordinator learns "the gate is measured"
+   * immediately, without waiting for the next ledger mutation.
+   */
+  private publishTaskUpdateForAttempt(attemptId: string): void {
+    if (this.closed || !this.workbenchEvents.active) return;
+    try {
+      const state = this.ledger.readonlyState();
+      const job = Object.values(state.jobs).find(item => item.currentAttemptId === attemptId);
+      if (!job) return;
+      this.emitTaskUpdate(job, state.attempts[attemptId], state.acceptances[job.jobId]?.at(-1));
+    } catch { /* best effort: a frame must never affect the gate decision */ }
+  }
+  /** One compact, secret-free `task_updated` frame: no prompt, no token, only a short result preview. */
+  private publishTaskUpdate(job: LedgerJob, attempt: LedgerAttempt | undefined, receipt: AtomicTaskReceipt | undefined): void {
+    let frozen: AtomicTaskFreeze | undefined;
+    try { frozen = this.atomicTaskFreezeOf(job.currentAttemptId); } catch { frozen = undefined; }
+    const outcome = frozen ? resolveAtomicTaskOutcome(frozen, job.executionStatus, receipt) : undefined;
+    let pendingProcessRequestCount = 0;
+    try { pendingProcessRequestCount = this.subtreePendingProcessRequests(job.jobId).length; } catch { pendingProcessRequestCount = 0; }
+    const summary = attempt?.result?.resultSummary;
+    this.workbenchEvents.publish({
+      name: 'task_updated', jobId: job.jobId, originSessionId: job.originSessionId,
+      data: {
+        originSessionId: job.originSessionId,
+        jobId: job.jobId,
+        attemptId: job.currentAttemptId,
+        title: job.title ?? '',
+        executionStatus: job.executionStatus,
+        targetId: job.targetId,
+        traceId: job.traceId ?? job.jobId,
+        pendingProcessRequestCount,
+        ...(frozen ? { atomicTaskId: frozen.spec.id } : {}),
+        ...(outcome ? { atomicTaskGate: outcome.gate, suggestedNextStepCount: outcome.suggestedNextSteps.length } : {}),
+        ...(summary ? { resultSummaryPreview: workbenchPreview(summary) } : {}),
+      },
+    });
+  }
+  /** The gateway's own wrapper job for one attempt (it holds the gateway-measured atomic gate receipt). */
+  private gatewayJobFor(attemptId: string) { return this.state.jobs.find(item => item.attemptId === attemptId); }
+  workbenchList(query: WorkbenchListQuery & { originSessionId?: string } = {}) {
+    const { originSessionId, ...rest } = query;
+    if (!originSessionId) return listWorkbenchTasksFromSource(this.workbenchSource(), rest);
+    // PR-Step1: an origin-scoped list still counts exactly. Each filter is paged through the same
+    // projection, then narrowed to the requested origin, so `total`/`counts` describe the SCOPED set.
+    const filter = rest.filter ?? 'all';
+    const offset = Math.max(0, Math.trunc(rest.offset ?? 0));
+    const limit = Math.min(200, Math.max(1, Math.trunc(rest.limit ?? 50)));
+    const counts = { all: 0, pending: 0, working: 0, failed: 0 };
+    let matches: AcpTaskSummary[] = [];
+    for (const kind of ['all', 'pending', 'working', 'failed'] as const) {
+      const scoped = this.scopedWorkbenchTasks(originSessionId, kind);
+      counts[kind] = scoped.length;
+      if (kind === filter) matches = scoped;
+    }
+    return { items: matches.slice(offset, offset + limit), total: matches.length, counts, offset, limit };
+  }
+  /** Every visible task owned by exactly this origin session, across all pages of one filter. */
+  private scopedWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed'): AcpTaskSummary[] {
+    const source = this.workbenchSource(), matches: AcpTaskSummary[] = [];
+    let offset = 0;
+    for (;;) {
+      const page = listWorkbenchTasksFromSource(source, { filter, limit: 200, offset });
+      for (const item of page.items) if (item.originSessionId === originSessionId) matches.push(item);
+      offset += page.items.length;
+      if (page.items.length === 0 || offset >= page.total) break;
+    }
+    return matches;
+  }
+  /**
+   * The job ids a coach's own origin may act on: jobs it owns, plus every job whose delegation ancestor
+   * chain contains it. This is the same structural chain the process-request bubble-up walks.
+   */
+  private workbenchOriginJobIds(originSessionId: string): Set<string> {
+    let state: LedgerState;
+    try { state = this.ledger.readonlyState(); } catch { return new Set(); }
+    const ids = new Set<string>();
+    for (const job of Object.values(state.jobs)) {
+      if (job.originSessionId === originSessionId) { ids.add(job.jobId); continue; }
+      if (this.ancestorJobsOf(job.jobId).some(ancestor => ancestor.originSessionId === originSessionId)) ids.add(job.jobId);
+    }
+    return ids;
+  }
   /** Cross-task summary of pending process requests, open ticket proposals and active tickets. */
   pendingApprovals(input: { originSessionId?: string; jobId?: string; includeResolved?: boolean; limit?: number } = {}) {
     const now = Date.now();
@@ -3826,6 +7289,19 @@ export class RemoteAgentGateway {
     const found = projectWorkbenchCase(this.workbenchSource(), caseId, originSessionId);
     return { ...structuredClone(found), reviewers: this.gateReviewers() };
   }
+  /** Complete runtime DAG for the same authorized case scope as the detail page. Read-only. */
+  workbenchCaseGraph(caseId: string) {
+    const scope = this.workbenchCase(caseId);
+    return this.caseGraphView(requireCase(this.ledger, scope.originSessionId, caseId));
+  }
+  /** Preview a safe trial workflow without writing a workflow asset or changing the case. */
+  exportWorkbenchCaseWorkflow(caseId: string, input: unknown) {
+    const scope = this.workbenchCase(caseId);
+    const parsed = caseWorkflowExportSchema.parse(input);
+    const record = requireCase(this.ledger, scope.originSessionId, caseId);
+    return exportCaseGraphToTrialWorkflow({ caseRecord: record, workflowId: parsed.workflowId,
+      ...(parsed.name ? { name: parsed.name } : {}), ...(parsed.description ? { description: parsed.description } : {}) });
+  }
   /** Open a thing from the page. The page's reviewer is its creator. */
   openWorkbenchCase(input: unknown) {
     return this.workbench(async () => {
@@ -3870,6 +7346,21 @@ export class RemoteAgentGateway {
         `${decision.decision === 'accept' ? '已接受' : '已拒绝'}交给 ${handoff.toTargetId}（${via === 'page' ? '网关页面' : '宿主转发'}）`,
         handoff.artifactRevision, handoff.artifactDigest);
       return { handoff: decided, case: this.workbenchCase(caseId) };
+    });
+  }
+  /**
+   * Approve or reject a case route as the configured person. The body cannot claim an actor or provenance;
+   * both are injected here after the page/relay gate and reviewer ownership checks.
+   */
+  async decideWorkbenchCaseRoute(caseId: string, proposalId: string, input: unknown, via: 'page' | 'relay' = 'page') {
+    return this.workbench(async () => {
+      const config = this.config.workbench!;
+      const scope = this.workbenchCase(caseId);
+      const reviewer = this.gateReviewer('handoff');
+      if (reviewer !== config.reviewerId) throw new Error(`这道路线关口的负责人是 ${reviewer}。`);
+      const parsed = workbenchCaseRouteDecideSchema.parse(input);
+      return this.decideCaseRoute({ originSessionId: scope.originSessionId, caseId, proposalId, ...parsed,
+        decidedBy: { kind: 'person', id: reviewer, via } });
     });
   }
   /** Record that these bytes went out through a channel. Only a caller holding a credential may write this. */
@@ -3978,7 +7469,276 @@ export class RemoteAgentGateway {
     return this.workbench(async () => ({ release: this.agents.publish(agentId, input), ...this.workbenchAgents() }));
   }
   /** The four gates a person still has to clear. `summary` drops the rows and keeps the counts. */
-  workbenchApprovals() { return projectApprovals(this.workbenchSource()); }
+  workbenchApprovals(originSessionId?: string) {
+    if (!originSessionId) return projectApprovals(this.workbenchSource());
+    return projectApprovals(this.workbenchSource(), { jobIds: this.workbenchOriginJobIds(originSessionId) });
+  }
+  /**
+   * The counts a fresh `GET /workbench/events` client starts from. Scoped by origin when the stream
+   * asked for one, and computed from the same in-memory projections every other read uses.
+   */
+  /**
+   * The ONE allowed-origin set every Step-1 read uses. Polarity is copied verbatim from
+   * `workbench.ts` / `approvals-view.ts` / `case-view.ts`: a CONFIGURED list (even `[]`) restricts the
+   * view, so `allowedOrigins: []` hides every origin instead of meaning "no restriction".
+   */
+  workbenchAllowedOrigins(): ReadonlySet<string> | undefined {
+    const configured = this.config.workbench?.allowedOrigins;
+    return configured !== undefined ? new Set(configured) : undefined;
+  }
+  workbenchEventSnapshot(originSessionId?: string) {
+    const now = this.now();
+    // The snapshot obeys the SAME whitelist as the REST projections: a hidden origin contributes no
+    // counts, and a subscription that names a disallowed origin sees an empty stream (0/0).
+    const allowed = this.workbenchAllowedOrigins();
+    let jobs: LedgerJob[] = [];
+    try {
+      const all = Object.values(this.ledger.readonlyState().jobs);
+      const visible = allowed ? all.filter(job => allowed.has(job.originSessionId)) : all;
+      if (originSessionId === undefined) jobs = visible;
+      else if (allowed && !allowed.has(originSessionId)) jobs = [];
+      else {
+        const scope = this.workbenchOriginJobIds(originSessionId);
+        jobs = visible.filter(job => scope.has(job.jobId));
+      }
+    } catch { jobs = []; }
+    const activeTaskCount = jobs.filter(job => !ledgerTerminalStatuses.has(job.executionStatus)).length;
+    const jobIds = new Set(jobs.map(job => job.jobId));
+    const pendingApprovalCount = (this.state.processRequests ?? []).filter(request => {
+      if (!jobIds.has(request.jobId)) return false;
+      try { return projectProcessRequest(request, now).status === 'pending'; } catch { return false; }
+    }).length;
+    return { cursor: this.workbenchEvents.cursor, serverTime: new Date(now).toISOString(), activeTaskCount, pendingApprovalCount };
+  }
+  /**
+   * The Async Todo Watchdog (§4.4, A23–A26). ONE pass over every origin's board, doing two independent
+   * jobs per origin:
+   *
+   *   1. `on_wave_all` settlement: a wave whose members are ALL terminal wakes exactly once per terminal
+   *      set, and a wave containing a `failed`/`canceled`/`unknown` member still settles (silence is a bug);
+   *   2. an idle nudge: only when every §4.4 precondition holds at once.
+   *
+   * It NEVER changes a Todo lifecycle, never dispatches, never calls a host "is it idle?" RPC (there is
+   * none — A25), and never trusts an absence of observations as proof of host idleness: it only reads
+   * facts this process owns (board, bound Jobs/attempts, pending human work, the real owner FIFO head).
+   */
+  private async reconcileAsyncTodoWatchdog(): Promise<void> {
+    if (this.closed) return;
+    let boards: Record<string, AsyncTodoBoard> | undefined;
+    try { boards = this.ledger.readonlyState().asyncTodos; } catch { return; }
+    if (!boards) return;
+    for (const originSessionId of Object.keys(boards)) {
+      if (this.closed) break;
+      // Each origin is isolated: one broken board must never stop another origin's wake-up.
+      try { this.settleAsyncTodoWaves(originSessionId); }
+      catch (error) { console.error(`[a2a-gateway] async todo wave settlement failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
+      try { this.maybeNudgeAsyncTodoBoard(originSessionId); }
+      catch (error) { console.error(`[a2a-gateway] async todo watchdog nudge failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
+    }
+  }
+
+  /**
+   * Settle every `on_wave_all` wave of one origin whose members are ALL terminal (§4.2, A26).
+   *
+   * The wake is a `queue` notice to the OWNER with a redacted Snapshot, and its `messageId` is derived
+   * from the dedupe key, so the same terminal set can never wake twice — while a member reaching a
+   * different terminal status produces a new key and therefore one genuine new wake.
+   */
+  private settleAsyncTodoWaves(originSessionId: string): void {
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    if (!board) return;
+    const waves = new Map<string, ReturnType<typeof todoWaveMembers>>();
+    for (const todo of Object.values(board.items)) {
+      if (todo.wakePolicy.scope !== 'on_wave_all' || todo.waveKey === undefined || todo.jobs.length === 0) continue;
+      waves.set(todo.waveKey, todoWaveMembers(board, todo.waveKey));
+    }
+    if (!waves.size) return;
+    const lookup = this.ledger.asyncTodoFactsLookup(originSessionId);
+    for (const [waveKey, members] of waves) {
+      if (members.length === 0) continue;
+      const settled: { todoId: string; jobId: string; terminalStatus: string }[] = [];
+      let complete = true;
+      for (const todo of members) {
+        const link = todo.jobs.find(candidate => candidate.active) ?? todo.jobs[todo.jobs.length - 1];
+        const terminalStatus = link ? todoWaveTerminalStatus(lookup(link.jobId)) : undefined;
+        if (link === undefined || terminalStatus === undefined) { complete = false; break; }
+        settled.push({ todoId: todo.todoId, jobId: link.jobId, terminalStatus });
+      }
+      if (!complete) continue;
+      const dedupeKey = todoWaveDedupeKey(waveKey, settled);
+      if (board.waveSettlements !== undefined && Object.hasOwn(board.waveSettlements, dedupeKey)) continue;
+      // Without a healthy store or a bound owner there is nobody to wake: the settlement stays UNSETTLED,
+      // so it is retried on the next pass instead of being silently marked as delivered.
+      if (!this.sessions.healthy || !this.sessions.hasBinding(originSessionId)) continue;
+      const messageId = asyncTodoWaveMessageId(this.ledger.sourceId, originSessionId, dedupeKey);
+      const settledAt = new Date(this.now()).toISOString();
+      if (!this.sessions.hasDelivery(originSessionId, messageId)) {
+        const snapshot = buildTodoSnapshot(board, lookup);
+        const summaryStatuses = [...new Set(settled.map(member => member.terminalStatus))].sort().join('/');
+        const text = [
+          `[Async Todo 波次结算 · ${waveKey}]`,
+          `波次成员共 ${settled.length} 项，终态：${summaryStatuses}（失败、取消与待核实同样结算，不会永久静默）。`,
+          '请先调用 todo_list / todo_get 获取真源，再逐项验收；本提醒不会自动派单，也不会替你验收。',
+          '',
+          ...formatTodoSnapshotBlock(snapshot),
+        ].join('\n');
+        this.sessions.enqueue({
+          originSessionId, messageId, mode: 'queue',
+          notice: { form: 'notice', summary: `Async Todo 波次结算 · ${settled.length} 项（${summaryStatuses}）`.slice(0, 240) },
+          text,
+        });
+      }
+      this.ledger.settleAsyncTodoWave(originSessionId, {
+        waveKey, dedupeKey,
+        jobIds: settled.map(member => member.jobId),
+        terminalStatuses: Object.fromEntries(settled.map(member => [member.jobId, member.terminalStatus])),
+        settledAt,
+      });
+    }
+  }
+
+  /**
+   * The idle nudge of one origin (§4.4). ALL eight preconditions must hold; the ordering is chosen so
+   * the cheapest and most decisive facts are read first and the ledger is written LAST.
+   *
+   * On a nudge: one `queue` notice for the whole origin (never one per todo) with a redacted Snapshot,
+   * a deterministic `messageId`, and a persisted `${epoch}:${nudgeIndex}` slot. NOTHING here touches
+   * `board.updatedAt`/`boardRevision` — a nudge that refreshed the quiet clock would silence itself.
+   */
+  private maybeNudgeAsyncTodoBoard(originSessionId: string): void {
+    // 1) A bound owner session on healthy storage; otherwise there is nothing to nudge.
+    if (!this.sessions.healthy || !this.sessions.hasBinding(originSessionId)) return;
+    const board = this.ledger.getAsyncTodoBoard(originSessionId);
+    if (!board) return;
+    const lookup = this.ledger.asyncTodoFactsLookup(originSessionId);
+    // M1 (Round 2 CR): the lifecycle is re-projected HERE from live Job facts. The board's stored value is
+    // a cache that a Job-side write may legitimately lag, and trusting it would turn a `person` gate or an
+    // `input_required` Job into an `awaiting_acceptance` nudge.
+    const lifecycles = new Map(Object.values(board.items)
+      .map(todo => [todo.todoId, todoLiveLifecycle(todo, board, lookup)] as const));
+    // M1 (Round 2 CR): a person/human wait of ANY todo in this origin suppresses the idle nudge outright —
+    // an extra layer on top of §4.4 precondition 4 (which only sees Step/pending-request facts).
+    if ([...lifecycles.values()].some(lifecycle => lifecycle === 'blocked_human')) return;
+    // 5) At least one todo a person or the coach could act on now, whose policy still allows a nudge.
+    //    (An omitted `nudgeWhenIdle` is the recorded default `true`; an explicit `false` opts out.)
+    const candidates = Object.values(board.items).filter(todo => {
+      if (lifecycles.get(todo.todoId) !== 'active') return false;
+      const readiness = todoSnapshotReadiness(todo, board, lookup);
+      return (readiness === 'dispatchable' || readiness === 'awaiting_acceptance') && todo.wakePolicy.nudgeWhenIdle !== false;
+    });
+    if (candidates.length === 0) return;
+    const quietGraceMs = Math.max(...candidates.map(todo => todo.wakePolicy.quietGraceMs));
+    // 8) The strictest budget of the candidates governs the shared board counter.
+    const maxNudges = Math.min(...candidates.map(todo => todo.wakePolicy.maxNudges));
+    if (maxNudges <= 0) return;
+    // An OPEN breaker is final for this epoch: no new nudge and no replay, until real activity moves on.
+    if (board.watchdog.circuitOpen === true) return;
+    const nowMs = this.now();
+    // 3) Nothing of this origin is running: no live Job status, no in-flight or unresolved attempt. A
+    //    `completed`-but-not-yet-accepted Job is deliberately NOT "running" (A23).
+    const runningStatuses = new Set(['submitted', 'working', 'input_required', 'auth_required']);
+    // A clone-free read of the live state: the Watchdog must never pay a full `ledger.list()` clone here.
+    let jobs: LedgerJob[];
+    try { jobs = Object.values(this.ledger.readonlyState().jobs).filter(job => job.originSessionId === originSessionId); } catch { return; }
+    if (jobs.some(job => runningStatuses.has(job.executionStatus))) return;
+    if (jobs.some(job => job.inFlightAttemptIds.length > 0 || job.unresolvedAttemptIds.length > 0)) return;
+    // 4) No pending human work: no awaiting-approval or blocked Step anywhere in the origin.
+    if (jobs.some(job => (job.steps ?? []).some(step => step.status === 'awaiting_approval' || step.status === 'blocked'))) return;
+    const jobIds = new Set(jobs.map(job => job.jobId));
+    const pendingRequest = (this.state.processRequests ?? []).some(request => {
+      if (!jobIds.has(request.jobId)) return false;
+      try { return projectProcessRequest(request, nowMs).status === 'pending'; } catch { return false; }
+    });
+    if (pendingRequest) return;
+    // 2) The REAL FIFO head is pushable: `dispatching`, an UNDUE `retrying`, `unknown` and `rejected`
+    //    all suppress (only `blockedHeadError()`'s two states would be too narrow — A24).
+    const head = this.sessions.ownerQueueHeadState(originSessionId, nowMs);
+    if (head.blocked) return;
+    // 7) Everything above is an OBSERVED fact of this process; no host-idle RPC is invented (A25).
+    // S1 (Round 2 CR): a slot claimed but never enqueued (a crash between the two writes) is healed FIRST —
+    // and BEFORE the budget/quiet gates, because it re-sends an ALREADY-claimed slot rather than spending
+    // a new one. Checking the budget first would make `maxNudges = 1` lose that nudge permanently.
+    if (this.replayPendingAsyncTodoNudge(originSessionId, board, lookup)) return;
+    // 6) BOTH quiet clocks: the board's own last real CHANGE and the last nudge of this origin. (The
+    // replay above uses its slot's frozen time, so it never waits for this gate.)
+    const quietFor = nowMs - Date.parse(board.updatedAt);
+    if (!Number.isFinite(quietFor) || quietFor < quietGraceMs) return;
+    if (board.watchdog.lastNudgeAt !== undefined) {
+      const sinceNudge = nowMs - Date.parse(board.watchdog.lastNudgeAt);
+      if (!Number.isFinite(sinceNudge) || sinceNudge < quietGraceMs) return;
+    }
+    if (board.watchdog.nudgesInEpoch >= maxNudges) return;
+    const epoch = board.watchdog.epoch;
+    const nudgeIndex = board.watchdog.nudgesInEpoch + 1;
+    const signature = computeTodoCandidateSignature(board, lookup);
+    const generatedAt = new Date(nowMs).toISOString();
+    const messageId = asyncTodoNudgeMessageId(this.ledger.sourceId, originSessionId, epoch, signature, nudgeIndex);
+    const text = this.asyncTodoNudgeText(board.boardRevision, buildTodoSnapshot(board, lookup));
+    const textSha256 = createHash('sha256').update(text, 'utf8').digest('hex');
+    // The slot claim is the ONLY place `nudgesInEpoch` may move; a stale epoch or an occupied slot with
+    // different bytes means "do not send", never "send anyway" (A24: the breaker opens for the epoch).
+    const claim = this.ledger.recordAsyncTodoNudge(originSessionId, {
+      epoch, nudgeIndex, boardRevision: board.boardRevision, generatedAt, textSha256, signature, messageId,
+    });
+    if (claim.outcome !== 'recorded' && claim.outcome !== 'duplicate') return;
+    this.enqueueAsyncTodoNudge(originSessionId, messageId, board.boardRevision, text);
+  }
+
+  /** The ONE nudge body. A replay calls it with the FROZEN revision/snapshot so the bytes are identical. */
+  private asyncTodoNudgeText(boardRevision: number, snapshot: TodoSnapshot): string {
+    return [
+      `[Async Todo 轻推 · board r${boardRevision}]`,
+      '主会话此刻没有在跑的任务、没有待人工项，且有可推进的待办；本条只是提醒，不会自动派单。',
+      '请先调用 todo_list / todo_get 获取真源，再决定派单或验收。',
+      '',
+      ...formatTodoSnapshotBlock(snapshot),
+    ].join('\n');
+  }
+
+  /** Enqueue one nudge; a reused id with different bytes opens the epoch breaker instead of retrying. */
+  private enqueueAsyncTodoNudge(originSessionId: string, messageId: string, boardRevision: number, text: string): void {
+    try {
+      this.sessions.enqueue({
+        originSessionId, messageId, mode: 'queue',
+        notice: { form: 'notice', summary: `Async Todo 轻推 · board r${boardRevision}`.slice(0, 240) },
+        text,
+      });
+    } catch (error) {
+      if (/already used for different content/i.test(error instanceof Error ? error.message : String(error))) {
+        this.ledger.openAsyncTodoWatchdogCircuit(originSessionId);
+      }
+    }
+  }
+
+  /**
+   * Heal a nudge slot that was CLAIMED but never delivered (Round 2 CR S1).
+   *
+   * The slot is written before `enqueue()`, so a crash in between leaves a slot whose `messageId` is not
+   * in the delivery store. The next pass rebuilds the EXACT bytes the slot froze (`boardRevision` +
+   * `generatedAt`) and re-sends them under the same id, which is what keeps `maxNudges` a promise rather
+   * than a lottery. Any drift inside the epoch (a different board revision, or a different body for the
+   * same frozen inputs) fails closed: the breaker opens and no new wake is invented.
+   */
+  private replayPendingAsyncTodoNudge(originSessionId: string, board: AsyncTodoBoard,
+    lookup: ReturnType<JobLedger['asyncTodoFactsLookup']>): boolean {
+    const nudgeIndex = board.watchdog.nudgesInEpoch;
+    if (nudgeIndex < 1) return false;
+    const slotKey = `${board.watchdog.epoch}:${nudgeIndex}`;
+    const slot = Object.hasOwn(board.watchdog.nudgeSlots, slotKey) ? board.watchdog.nudgeSlots[slotKey] : undefined;
+    if (!slot?.messageId || this.sessions.hasDelivery(originSessionId, slot.messageId)) return false;
+    if (slot.boardRevision !== board.boardRevision) {
+      this.ledger.openAsyncTodoWatchdogCircuit(originSessionId);
+      return true;
+    }
+    const text = this.asyncTodoNudgeText(slot.boardRevision, buildTodoSnapshot(board, lookup, { generatedAt: slot.generatedAt }));
+    if (createHash('sha256').update(text, 'utf8').digest('hex') !== slot.textSha256) {
+      this.ledger.openAsyncTodoWatchdogCircuit(originSessionId);
+      return true;
+    }
+    this.enqueueAsyncTodoNudge(originSessionId, slot.messageId, slot.boardRevision, text);
+    return true;
+  }
+
   /**
    * Project roots that may hold `.1agents/workflows`. The caller's own working directory wins (a task in
    * an isolated worktree reads that worktree's workflow), then the configured project root, and the
@@ -4040,6 +7800,7 @@ export class RemoteAgentGateway {
     await this.workflowVersions.promoteFormal(source, {
       decidedBy: { kind: 'person', id: this.config.workbench!.reviewerId, via },
       ...(parsed.evidence ? { evidence: parsed.evidence } : {}),
+      ...(parsed.reproduceEvidence ? { reproduceEvidence: parsed.reproduceEvidence } : {}),
     });
     return this.workbenchWorkflow(workflowId);
   }
@@ -4104,6 +7865,13 @@ export class RemoteAgentGateway {
       return { ticket, task: this.workbenchTask(jobId) };
     });
   }
+  /** Host-owned checklist roots; the task's caller-supplied cwd is deliberately absent. */
+  private trustedChecklistRoots(jobId: string): string[] {
+    const job = this.ledger.readonlyState().jobs[jobId];
+    const target = job ? this.targets.getTarget(job.targetId) : undefined;
+    return [...new Set([target?.binding?.cwd, this.config.workbench?.projectRoot]
+      .filter((value): value is string => typeof value === 'string' && value.trim().length > 0))];
+  }
   /**
    * The gateway's real step adapter. Companion-session turns dispatch over the same A2A transport the job
    * itself uses; deterministic script gates run against the local filesystem. `flush` lands every durable
@@ -4112,9 +7880,22 @@ export class RemoteAgentGateway {
   private stepAdapter(): StepDriverAdapter {
     return {
       runRoleTurn: (input) => this.dispatchStepCompanionTurn(input),
-      runScriptGate: (input) => runDefaultScriptGate({ ...input, ...(this.config.stepScriptRunner ? { runner: this.config.stepScriptRunner } : {}) }),
+      runScriptGate: (input) => runDefaultScriptGate({ ...input,
+        runner: this.config.stepScriptRunner ?? createChecklistScriptRunner({ trustedRoots: (gateInput) => this.trustedChecklistRoots(gateInput.jobId) }) }),
+      // The frozen package gate is measured HERE, by the gateway, from the pre-dispatch freeze only.
+      runAtomicTaskGate: async input => runAtomicTaskScriptGate({
+        frozenSpec: input.frozenSpec, cwd: input.cwd ?? '', executionStatus: 'completed',
+      }),
       flush: () => { this.flush(); },
     };
+  }
+  /** Is this ledger job an Async Todo job? Read-only lookup; an unknown job answers `false`. */
+  private isAsyncTodoJobId(originSessionId: string, jobId: string): boolean {
+    try { return isAsyncTodoJob(this.ledger.get(originSessionId, jobId)); } catch { return false; }
+  }
+  /** Is this ledger job a VERTICAL queue job (`asyncTodoQueueId`)? An unknown job answers `false`. */
+  private isAsyncTodoQueueJobId(originSessionId: string, jobId: string): boolean {
+    try { return Boolean(this.ledger.get(originSessionId, jobId).asyncTodoQueueId); } catch { return false; }
   }
   /** Convert a validated RPC actor into a step decider (kind stays coach/application on /invoke). */
   private stepDecider(actor: z.output<typeof actorSchema>): StepDecider {
@@ -4153,6 +7934,14 @@ export class RemoteAgentGateway {
       return { status: 'failed', error: `companion slot '${input.role}' must declare provider and model together (got ${slotProvider === undefined ? 'model only' : 'provider only'})` };
     }
     const slotRoleId = typeof slotConfig?.roleId === 'string' && slotConfig.roleId.trim() ? slotConfig.roleId : undefined;
+    const rawRoutingProfile = slotConfig?.routingProfile;
+    if (rawRoutingProfile !== undefined && rawRoutingProfile !== 'worker' && rawRoutingProfile !== 'reviewer') {
+      return { status: 'failed', error: `companion slot '${input.role}' has invalid routingProfile` };
+    }
+    const slotRoutingProfile = rawRoutingProfile as 'worker' | 'reviewer' | undefined;
+    if (slotRoutingProfile && (slotProvider !== undefined || slotModel !== undefined)) {
+      return { status: 'failed', error: `companion slot '${input.role}' routingProfile conflicts with provider/model` };
+    }
     const pairedRoute = (provider: unknown, model: unknown): { provider: string; model: string } | undefined =>
       typeof provider === 'string' && provider.trim() && typeof model === 'string' && model.trim() ? { provider, model } : undefined;
     const slotRoute = slotProvider && slotModel ? { provider: slotProvider, model: slotModel } : undefined;
@@ -4175,14 +7964,81 @@ export class RemoteAgentGateway {
     } catch (error) {
       return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
     }
-    // Final bound pair: the slot pair, else field-by-field `baseInput ?? target.binding` merged into a pair.
-    const route = slotRoute ?? pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model);
+    // A profile slot is resolved from the frozen role package, never from an arbitrary caller path.
+    let slotRouting: RoutingSlotV2 | undefined;
+    let peerActualEndpoint: RoutingEndpoint | undefined;
+    if (slotRoutingProfile) {
+      if (!slotRoleId || !resolved.cwd) return { status: 'failed', error: 'routingProfile requires a slot roleId and cwd' };
+      try { assertSafeRoleId(slotRoleId); }
+      catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+      if (isAcpAgentPreset(resolved.agentPreset)) return { status: 'failed', error: 'routingProfile applies only to standard presets' };
+      try {
+        // routing.json authorizes a model route and its family, so it is host policy rather than task
+        // data. Never resolve it from resolved.cwd: a caller-owned worktree could forge the family and
+        // bypass the reviewer/executor cross-model invariant.
+        let rolesRoot: string | undefined;
+        for (const trustedRoot of [resolved.target.binding.cwd, this.config.workbench?.projectRoot]) {
+          if (typeof trustedRoot !== 'string' || !trustedRoot.trim()) continue;
+          try { rolesRoot = await realpath(path.join(trustedRoot, '.1agents', 'roles')); break; }
+          catch { /* Try the next host-owned root; caller cwd is deliberately not a candidate. */ }
+        }
+        if (!rolesRoot) throw new Error('routingProfile requires a host-trusted .1agents/roles directory');
+        const routingPath = path.join(rolesRoot, slotRoleId, 'routing.json');
+        const info = await lstat(routingPath);
+        if (!info.isFile() || info.isSymbolicLink()) throw new Error('routing.json must be a regular non-symlink file');
+        const realRoutingPath = await realpath(routingPath);
+        const rel = path.relative(path.join(rolesRoot, slotRoleId), realRoutingPath);
+        if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) throw new Error('routing.json escapes its role directory');
+        slotRouting = normalizeRoleRouting(JSON.parse(await readFile(realRoutingPath, 'utf8')))[slotRoutingProfile];
+      } catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+      const candidates = [slotRouting.primary, ...slotRouting.fallbacks];
+      if (slotRoutingProfile === 'reviewer' || candidates.some(candidate => candidate.readOnly === true)) {
+        const workerAttempt = [...job.attempts].reverse().find(attempt => attempt.operation === 'submit' || attempt.sessionRole === 'executor');
+        const actual = workerAttempt?.routing?.selected;
+        const workerInput = workerAttempt?.input as Record<string, unknown> | undefined;
+        if (actual) {
+          try {
+            peerActualEndpoint = { provider: actual.provider, model: actual.model, deliveryMode: deliveryModeSchema.parse(actual.deliveryMode ?? 'workspace_git'),
+              ...(actual.readOnly !== undefined ? { readOnly: actual.readOnly } : {}), ...(actual.family ? { family: actual.family } : {}) };
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            return { status: 'failed', error: `Executor attempt has an invalid recorded deliveryMode: ${detail}` };
+          }
+        } else if (workerInput && typeof workerInput.provider === 'string' && typeof workerInput.model === 'string') {
+          try {
+            peerActualEndpoint = { provider: workerInput.provider, model: workerInput.model, deliveryMode: deliveryModeSchema.parse(workerInput.deliveryMode ?? 'workspace_git') };
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            return { status: 'failed', error: `Executor attempt has an invalid recorded deliveryMode: ${detail}` };
+          }
+        }
+        if (!peerActualEndpoint) return { status: 'failed', error: 'routingProfile reviewer requires a recorded actual executor route' };
+        try { selectDispatchCandidate({ slot: slotRouting, attemptedKeys: new Set(), peerActualEndpoint }); }
+        catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+      }
+    }
+    // Resolve the first profile candidate before prepare so the attempt's declared route matches the route
+    // actually sent. Fallback hops are additionally frozen in routing.selected after a Task is accepted.
+    let initialProfileRoute: RoutingEndpoint | undefined;
+    if (slotRouting) {
+      try { initialProfileRoute = selectDispatchCandidate({ slot: slotRouting, attemptedKeys: new Set(),
+        ...(peerActualEndpoint ? { peerActualEndpoint } : {}) }).endpoint; }
+      catch (error) { return { status: 'failed', error: error instanceof Error ? error.message : String(error) }; }
+    }
+    // Final bound pair: the slot pair, else the selected profile candidate, else field-by-field base/binding.
+    // With no routingProfile this is exactly the legacy slotRoute ?? baseRoute behavior.
+    const route = slotRoute ?? (initialProfileRoute
+      ? pairedRoute(initialProfileRoute.provider, initialProfileRoute.model)
+      : pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model));
+    const readOnly = slotRoutingProfile === 'reviewer' || Boolean(slotRouting && ([slotRouting.primary, ...slotRouting.fallbacks].some(candidate => candidate.readOnly === true)
+      || (input.role === 'checker' && (slotConfig?.blind ?? true))));
+    const dispatchPrompt = readOnly ? input.prompt + '\n\n[Routing constraint: this turn must run read-only; do not modify repository files, commit, or push.]' : input.prompt;
     let prepared;
     try {
       prepared = this.ledger.prepare({
         originSessionId: input.originSessionId, jobId: input.jobId, targetSnapshot: this.targetSnapshot(resolved), operation: 'step_turn',
         input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
-          ...(route ? { provider: route.provider, model: route.model } : {}), prompt: input.prompt },
+          ...(route ? { provider: route.provider, model: route.model } : {}), prompt: dispatchPrompt },
         stepId: input.stepId, sessionRole: input.role, stepAttemptIndex: step?.attemptCount ?? 1,
       });
     } catch (error) {
@@ -4193,25 +8049,68 @@ export class RemoteAgentGateway {
     const contextId = input.resetSession ? undefined : (input.role === 'executor'
       ? (job.sessions?.executor?.backendRunRef?.contextId as string | undefined) ?? (currentAttempt?.backendRunRef?.contextId as string | undefined)
       : (job.sessions?.[input.role]?.backendRunRef?.contextId as string | undefined));
-    const routingRecord: AttemptRoutingRecord | undefined = route
+    let routingRecord: AttemptRoutingRecord | undefined = route
       ? { selected: { provider: route.provider, model: route.model }, fallbacks: [], elapsedMs: 0 }
       : undefined;
     try {
       const client = await this.client(resolved.remote, resolved.endpoint);
       this.ledger.markDispatching(prepared.attempt.attemptId);
       this.flush();
-      const task = await client.sendMessage(SendMessageRequest.fromJSON({
-        message: { messageId: randomUUID(), role: 'ROLE_USER', ...(contextId ? { contextId } : {}), parts: [{ text: input.prompt }] },
-        metadata: { '1agents': { ...(contextId ? {} : { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
-          ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) }),
-          // Only an explicitly configured slot `roleId` is a host role; the companion slot name is not.
-          ...(slotRoleId ? { roleId: slotRoleId } : {}),
-          ...(route ? { provider: route.provider, model: route.model } : {}),
-          // A blind cross-review never needs write access; tell the host to sandbox it read-only.
-          ...(input.role === 'checker' && (slotConfig?.blind ?? true) ? { sandboxMode: 'read-only' as const } : {}),
-          execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
-        configuration: { returnImmediately: true },
-      }), this.auth(resolved.remote));
+      const dispatchStartedAt = this.now();
+      const attemptedKeys = new Set<string>();
+      const fallbackEvents: NonNullable<AttemptRoutingRecord['fallbacks']> = [];
+      let task: Task | undefined;
+      let selectedRoute: RoutingEndpoint | undefined;
+      let lastError: unknown;
+      for (;;) {
+        const routingSlot = slotRouting;
+        let candidateProvider = route?.provider, candidateModel = route?.model;
+        if (routingSlot) {
+          let picked: ReturnType<typeof selectDispatchCandidate>;
+          try { picked = selectDispatchCandidate({ slot: routingSlot, attemptedKeys, ...(peerActualEndpoint ? { peerActualEndpoint } : {}) }); }
+          catch (error) { lastError = error; break; }
+          const candidate = picked.endpoint;
+          candidateProvider = candidate.provider; candidateModel = candidate.model;
+          attemptedKeys.add(endpointKey(candidate));
+          selectedRoute = candidate;
+        }
+        try {
+          const candidateTask = await client.sendMessage(SendMessageRequest.fromJSON({
+            message: { messageId: randomUUID(), role: 'ROLE_USER', ...(contextId ? { contextId } : {}), parts: [{ text: dispatchPrompt }] },
+            metadata: { '1agents': { ...(contextId ? {} : { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
+              ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) }),
+              ...(slotRoleId ? { roleId: slotRoleId } : {}),
+              ...(candidateProvider && candidateModel ? { provider: candidateProvider, model: candidateModel } : {}),
+              // Preserve the legacy blind-checker sandbox even when no routingProfile is declared.
+              ...(readOnly || (input.role === 'checker' && (slotConfig?.blind ?? true)) ? { sandboxMode: 'read-only' as const } : {}),
+              execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
+            configuration: { returnImmediately: true },
+          }), this.auth(resolved.remote));
+          if (!('id' in candidateTask)) throw new Error('Remote did not return an A2A Task');
+          const dispatchFailure = failureOf(candidateTask);
+          const trigger = routingSlot && dispatchFailure ? classifyFallbackTrigger(dispatchFailure, routingSlot.fallbackOn) : undefined;
+          if (!trigger) { task = candidateTask; break; }
+          lastError = new Error(`Dispatch failed on ${candidateProvider}/${candidateModel} (${trigger}): ${dispatchFailure?.message ?? 'rejected'}`);
+          const elapsedMs = this.now() - dispatchStartedAt;
+          if (!routingSlot || elapsedMs > routingSlot.maxFallbackDurationMs) throw lastError;
+          try {
+            const next = selectDispatchCandidate({ slot: routingSlot, attemptedKeys, ...(peerActualEndpoint ? { peerActualEndpoint } : {}) });
+            fallbackEvents.push({ from: `${candidateProvider}/${candidateModel}`, to: `${next.endpoint.provider}/${next.endpoint.model}`, trigger, elapsedMs });
+          } catch (error) { lastError = error; break; }
+        } catch (error) {
+          const trigger = routingSlot ? classifyFallbackTrigger(error, routingSlot.fallbackOn) : undefined;
+          if (!trigger || !routingSlot) throw error;
+          lastError = error;
+          const elapsedMs = this.now() - dispatchStartedAt;
+          if (elapsedMs > routingSlot.maxFallbackDurationMs) throw error;
+          try {
+            const next = selectDispatchCandidate({ slot: routingSlot, attemptedKeys, ...(peerActualEndpoint ? { peerActualEndpoint } : {}) });
+            fallbackEvents.push({ from: `${candidateProvider}/${candidateModel}`, to: `${next.endpoint.provider}/${next.endpoint.model}`, trigger, elapsedMs });
+          } catch (nextError) { lastError = nextError; break; }
+        }
+      }
+      if (!task) throw lastError ?? new Error('Routing fallback failed without accepted task');
+      if (slotRouting && selectedRoute) routingRecord = { selected: { ...selectedRoute, deliveryMode: selectedRoute.deliveryMode }, fallbacks: fallbackEvents, elapsedMs: this.now() - dispatchStartedAt };
       if (!('id' in task)) throw new Error('Remote did not return an A2A Task');
       const meta = (task.metadata?.['1agents'] ?? {}) as { sessionId?: string };
       const backendRunRef = { provider: 'a2a', remote: resolved.remote, taskId: task.id,
@@ -4285,16 +8184,34 @@ export class RemoteAgentGateway {
       const scope = this.workbenchTask(jobId);
       const parsed = workbenchStepDecideSchema.parse(input);
       const reviewer = this.config.workbench!.reviewerId;
+      // PR-T1: how long this step sat in `awaiting_approval` before a person decided it. Read BEFORE the
+      // decision mutates the step, so the wait is measured against the real waiting start.
+      // `startedAt` is when the step began RUNNING, not when it started waiting for a person. The
+      // human-wait interval only exists while the step is actually `awaiting_approval`, so its anchor
+      // is the step's `updatedAt` (the transition into that status), and it is undefined otherwise.
+      const awaitingStep = scope.stepOrchestration?.steps.find(step => step.stepId === stepId);
+      const awaitingSince = awaitingStep?.status === 'awaiting_approval' ? awaitingStep.updatedAt : undefined;
       await decideStepApproval(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, {
         action: parsed.decision, decidedBy: { kind: 'person', id: reviewer, via },
         ...(parsed.resultRevision ? { resultRevision: parsed.resultRevision } : {}),
         ...(parsed.resultDigest ? { resultDigest: parsed.resultDigest } : {}),
         ...(parsed.note ? { note: parsed.note } : {}) });
+      this.recordHumanWait(scope.currentAttemptId, awaitingSince);
       this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
       this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
       this.flush();
       return this.workbenchTask(jobId);
     });
+  }
+  /** Accumulate a person-blocked interval onto one attempt, ignoring anything that is not a real wait. */
+  private recordHumanWait(attemptId: string | undefined, since: string | undefined): void {
+    if (!attemptId || !since) return;
+    try {
+      const waitedMs = this.now() - Date.parse(since);
+      if (Number.isFinite(waitedMs) && waitedMs > 0) {
+        this.ledger.recordAttemptTiming(attemptId, { addHumanWaitMs: Math.max(0, Math.round(waitedMs)) });
+      }
+    } catch { /* human-wait telemetry is best-effort. */ }
   }
   /** Workbench page: one of the three blocked-step recovery actions as a person. */
   async recoverWorkbenchStep(jobId: string, stepId: string, input: unknown, via: 'page' | 'relay') {
@@ -4329,6 +8246,947 @@ export class RemoteAgentGateway {
     });
   }
   workbenchTask(jobId: string) { return projectWorkbenchTask(this.workbenchSource(), jobId); }
+  /**
+   * `GET /workbench/todos`: the read-only Todo page of the allowed origins (§6.5). The whitelist is
+   * applied inside the projection, so `allowedOrigins: []` is an empty page, never every board.
+   */
+  workbenchTodoList(query: WorkbenchTodoQuery = {}) { return listWorkbenchTodos(this.workbenchSource(), query); }
+  /**
+   * `GET /workbench/todos/:todoId`: one read-only row, or `undefined` — which the route renders as 404
+   * for a hidden origin, a foreign todo and an absent todo alike (no existence leak).
+   */
+  workbenchTodo(todoId: string, originSessionId?: string) { return getWorkbenchTodo(this.workbenchSource(), todoId, originSessionId); }
+  /**
+   * PR-T1: the read-only topology projection of one trace — jobs, attempts, their immutable timing, the
+   * recorded edges, the concurrency groups, the shape and each session's role profile.
+   *
+   * This is a pure read: it never mutates the ledger, never writes telemetry and never touches storage
+   * health. PR-T3's `/workbench/telemetry/*` HTTP routes reuse exactly this method, so the numbers the
+   * UI shows and the numbers the tests assert come from one implementation.
+   */
+  async projectTraceTopology(traceId: string): Promise<TraceTopologyProjection> {
+    return this.projectTraceTopologyWithEdges(traceId, this.telemetry.query({ traceId }), inactiveColdReadBudget());
+  }
+  /**
+   * The projection body, with the trace's edges supplied by the caller.
+   *
+   * Splitting this out is what lets the list/spectrum routes read the edge store ONCE for the whole
+   * request and hand each trace its own slice, instead of issuing one filtered query per trace
+   * (O(limit × total edges) reads). A single-trace caller passes exactly what the filtered query
+   * returned, so both paths project the same input.
+   */
+  private async projectTraceTopologyWithEdges(
+    traceId: string,
+    edges: readonly TopologyEdge[],
+    coldBudget: TelemetryColdReadBudget,
+    pageIndex?: {
+      jobsByTrace: ReadonlyMap<string, LedgerJob[]>;
+      attemptsByJob: ReadonlyMap<string, LedgerAttempt[]>;
+      workspaceCache: Map<string, ReturnType<typeof resolveCanonicalWorkspace>>;
+    },
+  ): Promise<TraceTopologyProjection> {
+    const state = this.ledger.readonlyState();
+    const jobs: LedgerJob[] = [];
+    const attempts: LedgerAttempt[] = [];
+    if (pageIndex) {
+      for (const job of pageIndex.jobsByTrace.get(traceId) ?? []) {
+        jobs.push(job);
+        const list = pageIndex.attemptsByJob.get(job.jobId);
+        if (list) attempts.push(...list);
+      }
+    } else {
+      for (const job of Object.values(state.jobs)) {
+        if ((job.traceId ?? job.jobId) !== traceId) continue;
+        jobs.push(job);
+        for (const attempt of Object.values(state.attempts)) if (attempt.jobId === job.jobId) attempts.push(attempt);
+      }
+    }
+    // A cold job can still belong to the trace: the archive/backend is the read-only fallback.
+    const coldJobIds = new Set<string>();
+    for (const edge of edges) {
+      for (const jobId of [edge.fromJobId, edge.toJobId]) if (jobId && !state.jobs[jobId]) coldJobIds.add(jobId);
+    }
+    for (const jobId of coldJobIds) {
+      let summary: ReturnType<JobLedger['getJobSummary']>;
+      try { summary = this.ledger.getJobSummary(jobId); } catch { summary = undefined; }
+      if (!summary || (summary.traceId ?? summary.jobId) !== traceId) continue;
+      jobs.push({ sourceId: this.ledger.sourceId, jobId: summary.jobId, originSessionId: summary.originSessionId,
+        accessScopeRef: summary.originSessionId, originKind: 'session', originRef: summary.originSessionId,
+        targetId: summary.targetId, currentAttemptId: summary.currentAttemptId, executionStatus: summary.executionStatus,
+        inFlightAttemptIds: [], unresolvedAttemptIds: [], jobVersion: 0, createdAt: null, updatedAt: summary.updatedAt,
+        provenance: 'native', ...(summary.title ? { title: summary.title } : {}),
+        ...(summary.traceId ? { traceId: summary.traceId } : {}) } satisfies LedgerJob);
+      const archived = this.ledger.findAttemptReadonly(summary.currentAttemptId);
+      if (archived && archived.jobId === summary.jobId) attempts.push(archived);
+    }
+    return this.enrichTraceTopology(
+      projectTraceTopologyView({ traceId, jobs, attempts, edges: [...edges] }),
+      jobs, attempts, coldBudget, pageIndex?.workspaceCache,
+    );
+  }
+  /**
+   * PR-T7: attach display enrichment (workspace grouping, titles) to one projection.
+   *
+   * The pure projection has no session journal and no case store, so the workspace/title facts are
+   * resolved here and mounted on the projection as OPTIONAL fields. `summarizeTraceTopology` then copies
+   * them onto the list row, and `aggregateSessionSpectrum` pulls the per-session title/workspace from the
+   * enriched `sessionProfiles`. Every read is fail-open: a missing journal, an unknown session or a
+   * missing job case yields the fallback (ids / no group), never a throw.
+   */
+  private async enrichTraceTopology(
+    projection: TraceTopologyProjection,
+    jobs: readonly LedgerJob[],
+    attempts: readonly LedgerAttempt[],
+    coldBudget: TelemetryColdReadBudget,
+    workspaceCache?: Map<string, ReturnType<typeof resolveCanonicalWorkspace>>,
+  ): Promise<TraceTopologyProjection> {
+    // PR-T10: an explicit `sessionsDir` is forwarded ONLY when configured. Passing a default directory
+    // here would pin `@1agents/session-reader` to that one DSH root and hide every other host it knows
+    // (DSH cold archive, Claude Code, Codex, Antigravity, Grok).
+    const sessionsDir = this.config.sessionTimeline?.sessionsDir;
+    // ---- coordinator session ----------------------------------------------------------------
+    // Same deterministic choice the UI panel makes: most work routed out, then highest coordination
+    // share, then id order. Falls back to the earliest root job's origin when there is no profile.
+    const coordinator = ((): string | undefined => {
+      const profiles = [...projection.sessionProfiles]
+        .sort((a, b) => b.routedOutCount - a.routedOutCount || b.routerRatio - a.routerRatio
+          || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
+      if (profiles.length > 0) return profiles[0]!.sessionId;
+      const rootJob = [...jobs].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId))[0];
+      return rootJob?.originSessionId;
+    })();
+
+    // ---- candidate cwds, in priority order --------------------------------------------------
+    // Read metadata through a request-scoped cold-read gate: the list/spectrum page caps cold (not-yet
+    // cached) session-log reads, so more than a handshake of session logs is never decompressed per
+    // request. Warm (cached) sessions pass through freely; the single-trace detail route does NOT
+    // activate the budget and always reads in full. The gate is threaded through as a value, never as
+    // instance state, so concurrent requests cannot spend each other's budget (PR-T10).
+    const readMeta = (sessionId: string): Promise<SessionTimelineMetadata> => this.readSessionMetadataGated(sessionId, sessionsDir, coldBudget);
+    const coordinatorMeta = coordinator === undefined ? {} : await readMeta(coordinator);
+    const cwdOfJob = (job: LedgerJob): string | undefined => {
+      const attempt = attempts.find(item => item.jobId === job.jobId);
+      const snap = attempt?.targetSnapshot && typeof attempt.targetSnapshot.cwd === 'string' ? attempt.targetSnapshot.cwd : undefined;
+      const inputCwd = attempt?.input && typeof (attempt.input as { cwd?: unknown } | null)?.cwd === 'string'
+        ? (attempt.input as { cwd: string }).cwd : undefined;
+      return job.stepRuntime?.cwd ?? snap ?? inputCwd;
+    };
+    // Priority 1: the coordinator session's own DSH `cwd`; then each root job's cwd; then the rest.
+    const rootJobs = [...jobs].filter(job => !job.parentJobRef)
+      .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId));
+    const nonRoot = jobs.filter(job => job.parentJobRef !== undefined)
+      .sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || a.jobId.localeCompare(b.jobId));
+    const candidates: string[] = [];
+    if (coordinatorMeta?.cwd) candidates.push(coordinatorMeta.cwd);
+    for (const job of rootJobs) { const cwd = cwdOfJob(job); if (cwd) candidates.push(cwd); }
+    for (const job of nonRoot) { const cwd = cwdOfJob(job); if (cwd) candidates.push(cwd); }
+
+    // ---- workspace resolution ----------------------------------------------------------------
+    // Resolve every candidate cwd; the FIRST resolvable workspace wins as the trace's group. Any
+    // DISTINCT source worktree folded into that chosen workspace counts toward `mergedWorktreeCount`
+    // (deduped by the NORMALIZED SOURCE cwd, so many distinct worktrees never collapse to one).
+    let workspacePath: string | undefined, workspaceLabel: string | undefined;
+    let mergedWorktreeCount = 0;
+    const foldedWorktrees = new Set<string>();
+    for (const cwd of candidates) {
+      let workspace = workspaceCache?.get(cwd);
+      if (!workspace) {
+        workspace = resolveCanonicalWorkspace(cwd);
+        workspaceCache?.set(cwd, workspace);
+      }
+      if (!workspace.workspacePath) continue;
+      if (workspacePath === undefined) {
+        workspacePath = workspace.workspacePath;
+        workspaceLabel = workspace.workspaceLabel ?? workspace.workspacePath;
+      }
+      if (workspace.isWorktree && workspace.workspacePath === workspacePath) {
+        foldedWorktrees.add(normalizedWorktreeKey(cwd));
+      }
+    }
+    mergedWorktreeCount = foldedWorktrees.size;
+    // PR-T10: the reader already folds the coordinator's `cwd` onto its main workspace with pure fs. That
+    // answer is used ONLY when the candidate fold above produced nothing — it must never add or remove a
+    // candidate, because `mergedWorktreeCount` counts the DISTINCT source worktrees folded into the chosen
+    // workspace and would change if the candidate list did.
+    if (workspacePath === undefined && coordinatorMeta.workspacePath) {
+      workspacePath = coordinatorMeta.workspacePath;
+      workspaceLabel = coordinatorMeta.workspaceLabel ?? coordinatorMeta.workspacePath;
+    }
+
+    // ---- title -------------------------------------------------------------------------------
+    // Priority: (1) the trace's Case title, (2) earliest root job's title, (3) coordinator session title.
+    let title: string | undefined;
+    const caseJob = jobs.find(job => job.caseId !== undefined);
+    if (caseJob?.caseId) {
+      try {
+        const record = projectCase(this.ledger, caseJob.originSessionId, caseJob.caseId);
+        if (record?.title) title = record.title;
+      } catch { /* ignored */ }
+    }
+    if (title === undefined) {
+      const titledRoot = rootJobs.find(job => job.title) ?? [...jobs].find(job => job.title);
+      if (titledRoot?.title) title = titledRoot.title;
+    }
+    if (title === undefined && coordinatorMeta?.title) title = coordinatorMeta.title;
+
+    // ---- session titles ----------------------------------------------------------------------
+    // The coordinator session, every peer/collaborator touched by a `cross_session_msg` edge, and every
+    // job's origin session: keep only the ones with a non-empty title.
+    const sessionsToTitle = new Set<string>();
+    if (coordinator) sessionsToTitle.add(coordinator);
+    for (const edge of projection.edges) {
+      if (edge.kind === 'cross_session_msg') {
+        if (edge.fromSessionId) sessionsToTitle.add(edge.fromSessionId);
+        if (edge.toSessionId) sessionsToTitle.add(edge.toSessionId);
+      }
+    }
+    for (const job of jobs) if (job.originSessionId) sessionsToTitle.add(job.originSessionId);
+    const sessionTitles: Record<string, string> = {};
+    for (const sessionId of sessionsToTitle) {
+      const meta = sessionId === coordinator ? coordinatorMeta : await readMeta(sessionId);
+      if (meta.title) sessionTitles[sessionId] = meta.title;
+    }
+
+    // ---- per-session workspace on the profiles (so the spectrum row is not a bare id) ---------
+    // Attribute each candidate cwd to the session that owns the job it came from, FIRST write wins and
+    // empty keys are never stored. A single cwd→session pass (one `cwdOfJob` per job) replaces the
+    // previous per-candidate linear scan of every job.
+    const sessionCwd = new Map<string, string>();
+    for (const job of jobs) {
+      if (!job.originSessionId) continue;
+      const cwd = cwdOfJob(job);
+      if (cwd) sessionCwd.set(job.originSessionId, sessionCwd.get(job.originSessionId) ?? cwd);
+    }
+    if (coordinatorMeta?.cwd && coordinator) sessionCwd.set(coordinator, sessionCwd.get(coordinator) ?? coordinatorMeta.cwd);
+    const workspaceBySession = new Map<string, { workspacePath: string; workspaceLabel: string }>();
+    for (const [sessionId, cwd] of sessionCwd) {
+      if (!sessionId) continue;
+      // PR-T17: same request-level workspace cache as the candidate fold above. Resolving a cwd costs a
+      // pure-fs walk; a page with many sessions sharing one repo must not repeat it per session.
+      let workspace = workspaceCache?.get(cwd);
+      if (!workspace) {
+        workspace = resolveCanonicalWorkspace(cwd);
+        workspaceCache?.set(cwd, workspace);
+      }
+      if (!workspace.workspacePath) continue;
+      if (!workspaceBySession.has(sessionId)) {
+        workspaceBySession.set(sessionId, {
+          workspacePath: workspace.workspacePath,
+          workspaceLabel: workspace.workspaceLabel ?? workspace.workspacePath,
+        });
+      }
+    }
+    const sessionProfiles = projection.sessionProfiles.map(profile => {
+      const enriched: (typeof profile) & { sessionTitle?: string; workspacePath?: string; workspaceLabel?: string } = { ...profile };
+      const ws = workspaceBySession.get(profile.sessionId);
+      if (ws) { enriched.workspacePath = ws.workspacePath; enriched.workspaceLabel = ws.workspaceLabel; }
+      const sessionTitle = sessionTitles[profile.sessionId];
+      if (sessionTitle) enriched.sessionTitle = sessionTitle;
+      return enriched;
+    });
+
+    return {
+      ...projection,
+      sessionProfiles,
+      ...(title === undefined ? {} : { title }),
+      ...(workspacePath === undefined ? {} : { workspacePath }),
+      ...(workspaceLabel === undefined ? {} : { workspaceLabel }),
+      ...(mergedWorktreeCount > 0 ? { mergedWorktreeCount } : {}),
+      ...(coordinator === undefined ? {} : { coordinatorSessionId: coordinator }),
+      ...(coordinatorMeta?.title === undefined ? {} : { coordinatorSessionTitle: coordinatorMeta.title }),
+      ...(Object.keys(sessionTitles).length > 0 ? { sessionTitles } : {}),
+    };
+  }
+  /**
+   * PR-T3: every trace the gateway currently knows about, newest activity first, as list rows.
+   *
+   * "Knows about" is the union of two read-only sources: the ledger's live jobs and the telemetry
+   * edges, because an edge-only trace (all of whose jobs were archived) still has a topology worth
+   * opening. The trace identity of a job is `traceId ?? jobId`, exactly the rule
+   * {@link projectTraceTopology} uses, so the list can never name a trace the detail route 404s on.
+   *
+   * Each row is a {@link summarizeTraceTopology} of the same projection the detail route returns: no
+   * number here is computed a second way. The limit bounds how many traces are PROJECTED (each one
+   * reads its own edges), so a large ledger cannot turn one list request into unbounded work.
+   */
+  async workbenchTelemetryTraces(query: { limit?: number } = {}) {
+    const page = await this.telemetryProjectionPage(query);
+    return { traces: page.summaries, total: page.total, limit: page.limit };
+  }
+  /**
+   * PR-T17: O(1) revision fingerprint for the projection page.
+   *
+   * The page reads three mutable sources — the hot ledger, the edge store, and the case store (a case
+   * title outranks the root job's) — so the key is built from the counters those three keep:
+   *
+   *   - `nextSequence` / `events.length` move on every ledger event, which is exactly the write set that
+   *     can change a row (prepare, status transition, timing back-fill, rework, case update);
+   *   - `telemetryEdgeEpoch` moves on every ACCEPTED edge append, including one written straight to the
+   *     store instead of through {@link recordEdge};
+   *   - the case count and newest case `updatedAt` cover a case write that records no job event;
+   *   - `limit` decides which traces are projected at all, so two page sizes are two pages.
+   *
+   * Deliberately NOT a full `Object.values(state.jobs)` scan: that would put the O(N) cost back into
+   * every warm read, which is the work this cache exists to avoid.
+   */
+  private telemetryPageCacheKey(limit: number): string {
+    const state = this.ledger.readonlyState();
+    const cases = Object.values(state.cases ?? {});
+    let maxCaseUpdated = '';
+    for (const record of cases) {
+      const u = String(record.updatedAt ?? '');
+      if (u > maxCaseUpdated) maxCaseUpdated = u;
+    }
+    return [limit, this.telemetryEdgeEpoch, this.telemetryLedgerEpoch, state.nextSequence, state.events.length,
+      cases.length, maxCaseUpdated].join('|');
+  }
+
+  /**
+   * The projection page behind both list routes, memoized per revision.
+   *
+   * The cached value is never handed out directly: a caller may sort, annotate or otherwise mutate the
+   * arrays it receives, and a shared object would then poison every later request inside the TTL. Each
+   * caller gets its own deep-enough copy of the (limit-bounded) page.
+   */
+  private async telemetryProjectionPage(query: { limit?: number }): Promise<TelemetryProjectionPage> {
+    const limit = Math.min(TELEMETRY_TRACE_LIST_MAX, Math.max(1, Math.trunc(query.limit ?? TELEMETRY_TRACE_LIST_DEFAULT)));
+    const nowMs = this.now();
+    const cacheKey = this.telemetryPageCacheKey(limit);
+    const cached = this.telemetryPageCache.get(cacheKey);
+    if (cached && cached.expiresAt > nowMs) {
+      // Refresh the LRU position: eviction below drops the least RECENTLY used entry, not the oldest one.
+      this.telemetryPageCache.delete(cacheKey);
+      this.telemetryPageCache.set(cacheKey, cached);
+      return cloneTelemetryProjectionPage(cached.value);
+    }
+    if (cached) this.telemetryPageCache.delete(cacheKey);
+    const pending = this.telemetryPageInFlight.get(cacheKey);
+    // A coalesced waiter shares the computation but never the result object.
+    if (pending) return cloneTelemetryProjectionPage(await pending);
+
+    const task = (async () => {
+      // ONE edge read for the whole request.
+      const edgesByTrace = groupEdgesByTrace(this.telemetry.query({}));
+      const activity = this.telemetryTraceActivity(edgesByTrace);
+      const total = activity.size;
+      const ranked = [...activity.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, limit);
+      // PR-T17: pre-index jobsByTrace and attemptsByJob once in O(jobs + attempts) instead of rescanning
+      // the full ledger inside every trace projection, and share a workspace resolution cache across the page.
+      const state = this.ledger.readonlyState();
+      const jobsByTrace = new Map<string, LedgerJob[]>();
+      for (const job of Object.values(state.jobs)) {
+        const key = job.traceId ?? job.jobId;
+        const bucket = jobsByTrace.get(key);
+        if (bucket) bucket.push(job);
+        else jobsByTrace.set(key, [job]);
+      }
+      const attemptsByJob = new Map<string, LedgerAttempt[]>();
+      for (const attempt of Object.values(state.attempts)) {
+        const bucket = attemptsByJob.get(attempt.jobId);
+        if (bucket) bucket.push(attempt);
+        else attemptsByJob.set(attempt.jobId, [attempt]);
+      }
+      const pageIndex = {
+        jobsByTrace,
+        attemptsByJob,
+        workspaceCache: new Map<string, ReturnType<typeof resolveCanonicalWorkspace>>(),
+      };
+      const coldBudget: TelemetryColdReadBudget = { active: true, used: 0, limit: TELEMETRY_COLD_READ_BUDGET };
+      const projected: TraceTopologyProjection[] = [];
+      for (const [traceId] of ranked) {
+        projected.push(await this.projectTraceTopologyWithEdges(traceId, edgesByTrace.get(traceId) ?? [], coldBudget, pageIndex));
+      }
+      const summaries = projected.map(summarizeTraceTopology).sort(compareTraceSummaryRecency);
+      const value: TelemetryProjectionPage = { summaries, projections: projected, total, limit };
+      this.storeTelemetryProjectionPage(cacheKey, value);
+      return value;
+    })();
+
+    this.telemetryPageInFlight.set(cacheKey, task);
+    try {
+      return cloneTelemetryProjectionPage(await task);
+    } finally {
+      this.telemetryPageInFlight.delete(cacheKey);
+    }
+  }
+
+  /**
+   * Insert one page into the bounded cache, dropping expired entries first and then the least recently
+   * used one. Without the expiry sweep a burst of distinct `limit` values could evict a live page while
+   * keeping several dead ones.
+   */
+  private storeTelemetryProjectionPage(cacheKey: string, value: TelemetryProjectionPage): void {
+    const nowMs = this.now();
+    for (const [key, entry] of this.telemetryPageCache) {
+      if (entry.expiresAt <= nowMs) this.telemetryPageCache.delete(key);
+    }
+    this.telemetryPageCache.delete(cacheKey);
+    while (this.telemetryPageCache.size >= TELEMETRY_PAGE_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.telemetryPageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.telemetryPageCache.delete(oldestKey);
+    }
+    this.telemetryPageCache.set(cacheKey, { expiresAt: nowMs + TELEMETRY_PAGE_CACHE_TTL_MS, value });
+  }
+  /**
+   * PR-T3: one trace's full topology, or `undefined` when this gateway has never seen the id.
+   *
+   * Reuses {@link projectTraceTopology} verbatim, so the HTTP answer and the in-process projection are
+   * the same object shape. `undefined` (not an empty projection) is what makes the route's 404 honest:
+   * an unknown trace and a trace whose jobs all vanished are different answers.
+   */
+  async workbenchTelemetryTrace(traceId: string): Promise<TraceTopologyProjection | undefined> {
+    const id = telemetryTraceIdSchema.parse(traceId);
+    // The detail route projects exactly one trace, so its own filtered edge read IS the one read. A single
+    // detail view does NOT activate the cold-read budget: it is one explicit user action, not a fan-out.
+    const edges = this.telemetry.query({ traceId: id });
+    if (!this.telemetryTraceActivity(groupEdgesByTrace(edges)).has(id)) return undefined;
+    return this.projectTraceTopologyWithEdges(id, edges, inactiveColdReadBudget());
+  }
+  /**
+   * PR-T3: the cross-trace session role spectrum over the recent traces the list route would show.
+   *
+   * Folds each trace's `sessionProfiles` with {@link aggregateSessionSpectrum}, so a session's numbers
+   * are sums of the per-trace projections and `routerRatio` is recomputed from the summed durations
+   * rather than averaged over traces. Read-only like the rest of the family.
+   */
+  async workbenchTelemetrySessions(query: { limit?: number } = {}) {
+    const page = await this.telemetryProjectionPage(query);
+    const summaryById = new Map(page.summaries.map(summary => [summary.traceId, summary] as const));
+    const inputs: SessionSpectrumInput[] = page.projections.map(projection => ({
+      traceId: projection.traceId,
+      // Every projection has a summary: they came from the same page.
+      summary: summaryById.get(projection.traceId)!,
+      sessionProfiles: projection.sessionProfiles,
+    }));
+    const spectrum = aggregateSessionSpectrum(inputs);
+    return { ...spectrum, totals: summarizeSessionSpectrum(spectrum), limit: page.limit, availableTraces: page.total };
+  }
+  /**
+   * Every trace id this gateway can currently answer for, mapped to its newest known activity in ms.
+   *
+   * Both sources are already fail-open: `ledger.readonlyState()` is in-memory and `telemetry.query()`
+   * degrades to `[]` on a read failure, so an unavailable telemetry sink narrows the list instead of
+   * failing the request. Identifiers and timestamps only — nothing here can carry prompt text, tool
+   * arguments or a credential.
+   *
+   * PR-T5: the ranking timestamp is the trace's own BUSINESS activity, never `job.updatedAt`.
+   *
+   * `job.updatedAt` is bumped by every ledger event on the job — including the background reconcile
+   * poll that re-observes a task which has not moved. That made the ranking a function of how often the
+   * gateway happened to poll: an old, still-open `single_hop` job whose `updatedAt` was refreshed a
+   * minute ago outranked a genuinely newer multi-hop trace, so a small `?limit` (e.g. `limit=8`) hid the
+   * newest work. It also contradicted {@link compareTraceSummaryRecency}, which orders on
+   * `endedAt → lastEdgeAt → startedAt` — the same three business anchors used here:
+   *
+   *   - per attempt, `terminalAt ?? dispatchedAt ?? preparedAt` (write-once timing anchors, so a
+   *     reconcile can never move them);
+   *   - the job's `createdAt` when it has no attempt timing at all;
+   *   - plus `edge.recordedAt`, so an edge-only trace (its jobs archived) still ranks by its hops.
+   *
+   * The value is only used to RANK ids before the projection budget is spent; the list is then sorted
+   * by `compareTraceSummaryRecency`, so the two orderings agree on every trace that has a projection.
+   */
+  private telemetryTraceActivity(edgesByTrace: ReadonlyMap<string, readonly TopologyEdge[]>): Map<string, number> {
+    const activity = new Map<string, number>();
+    const note = (traceId: string, at: number): void => {
+      if (!Number.isFinite(at)) return;
+      const current = activity.get(traceId);
+      if (current === undefined || at > current) activity.set(traceId, at);
+    };
+    const state = this.ledger.readonlyState();
+    // Newest business timestamp per job, from the attempts' write-once anchors only.
+    const jobActivity = new Map<string, number>();
+    for (const attempt of Object.values(state.attempts)) {
+      const timing = attempt.timing;
+      const at = Date.parse(timing?.terminalAt ?? timing?.dispatchedAt ?? timing?.preparedAt ?? attempt.createdAt ?? '');
+      if (!Number.isFinite(at)) continue;
+      const current = jobActivity.get(attempt.jobId);
+      if (current === undefined || at > current) jobActivity.set(attempt.jobId, at);
+    }
+    // Every live job counts even when it has no timestamp: the trace exists, so it must be listable.
+    for (const job of Object.values(state.jobs)) {
+      const traceId = job.traceId ?? job.jobId;
+      if (!activity.has(traceId)) activity.set(traceId, Number.NEGATIVE_INFINITY);
+      note(traceId, jobActivity.get(job.jobId) ?? Date.parse(job.createdAt ?? ''));
+    }
+    // An edge-only trace (its jobs archived) still belongs here; the edges are already in memory.
+    for (const [traceId, edges] of edgesByTrace) {
+      if (!activity.has(traceId)) activity.set(traceId, Number.NEGATIVE_INFINITY);
+      for (const edge of edges) note(traceId, Date.parse(edge.recordedAt));
+    }
+    return activity;
+  }
+  /**
+   * PR-T5: the read-only turn timeline of one coordinator session.
+   *
+   * Reads the session log for `sessionId` through `@1agents/session-reader` (PR-T10), keeps STRUCTURED
+   * METADATA only (turn/step numbers, usage counters, tool-call counts, todo counts) and anchors the A2A
+   * jobs this session dispatched to the turn that was running at the time. Prompt bodies, assistant text,
+   * tool arguments and tool results are never parsed, never retained and never returned — see
+   * `session-timeline.ts`.
+   *
+   * `sessionsDir` is forwarded only when the operator configured one. Left unset, the reader searches
+   * every host it supports (DSH hot store, DSH cold archive, Claude Code, Codex, Antigravity, Grok);
+   * passing a default DSH directory would silently narrow that search to one root.
+   *
+   * Fail-open by contract: an unknown session, an unreadable or oversized log, or a decompression failure
+   * answers `available: false` with a reason, never an exception. It writes nothing: no ledger mutation,
+   * no telemetry edge, no flush.
+   */
+  async workbenchSessionTimeline(sessionId: string): Promise<SessionTimeline> {
+    const config = this.config.sessionTimeline;
+    const sessionsDir = config?.sessionsDir;
+    const jobs: TimelineJobInput[] = [];
+    // Group attempts by jobId in one pass so per-job lookups are O(1) instead of O(jobs × attempts).
+    const attemptsByJob = new Map<string, LedgerAttempt[]>();
+    try {
+      const state = this.ledger.readonlyState();
+      for (const attempt of Object.values(state.attempts)) {
+        const bucket = attemptsByJob.get(attempt.jobId) ?? [];
+        bucket.push(attempt);
+        attemptsByJob.set(attempt.jobId, bucket);
+      }
+    } catch { /* a ledger read failure just means "no dispatch facts"; the journal still renders. */ }
+
+    // PR-T13: read telemetry edges once and reuse for both `review_of` gate attribution and cross-session messages.
+    let allEdges: readonly TopologyEdge[] = [];
+    try { allEdges = this.telemetry.query({}); } catch { allEdges = []; }
+    const reviewJobsByTarget = new Map<string, string[]>();
+    for (const edge of allEdges) {
+      if (edge.kind === 'review_of' && edge.fromJobId && edge.toJobId) {
+        const list = reviewJobsByTarget.get(edge.fromJobId) ?? [];
+        if (!list.includes(edge.toJobId)) list.push(edge.toJobId);
+        reviewJobsByTarget.set(edge.fromJobId, list);
+      }
+    }
+    const approvalsByJob = new Map<string, Array<{ status: string; outcome?: string }>>();
+    try {
+      for (const req of this.state.processRequests ?? []) {
+        const list = approvalsByJob.get(req.jobId) ?? [];
+        list.push({ status: req.status, outcome: req.answer?.outcome });
+        approvalsByJob.set(req.jobId, list);
+      }
+    } catch { /* fail-open */ }
+
+    const classifyFailureReason = (
+      status: string,
+      latest: LedgerAttempt | undefined,
+      durationMs: number | undefined,
+    ): TimelineFailureReason | undefined => {
+      if (status !== 'failed' && status !== 'canceled' && status !== 'rejected') return undefined;
+      const cat = latest?.error?.category;
+      if (cat === 'timeout' || cat === 'cancelled' || cat === 'auth' || cat === 'quota'
+        || cat === 'permission' || cat === 'rate_limit' || cat === 'budget') {
+        return cat;
+      }
+      const unwatchedReason = latest?.unwatched?.reason?.toLowerCase() ?? '';
+      if (unwatchedReason.includes('timeout')) return 'timeout';
+      if (unwatchedReason.includes('cancel')) return 'cancelled';
+      // 24h stale-job reaper timeout (86,400,000 ms) marks the job failed without an error.category.
+      if (status === 'failed' && durationMs !== undefined && durationMs >= 86_000_000) return 'timeout';
+      if (status === 'canceled') return 'cancelled';
+      if (status === 'rejected') return 'rejected';
+      return 'unknown';
+    };
+
+    const classifyGate = (
+      job: LedgerJob,
+      attemptBucket: LedgerAttempt[],
+      state: ReturnType<JobLedger['readonlyState']>,
+    ): SessionTimelineGate => {
+      const kinds: TimelineGateKind[] = [];
+      const reviewJobIds = reviewJobsByTarget.get(job.jobId) ?? [];
+      if (reviewJobIds.length > 0) kinds.push('review');
+      const acceptances = state.acceptances?.[job.jobId] ?? [];
+      const hasReportReview = attemptBucket.some(a => Boolean(this.state.reportReviews?.[a.attemptId]));
+      if (acceptances.length > 0 || hasReportReview) kinds.push('acceptance');
+      const approvals = approvalsByJob.get(job.jobId) ?? [];
+      if (approvals.length > 0) kinds.push('approval');
+      if (job.stepWorkflow || (job.steps && job.steps.length > 0)) kinds.push('workflow');
+
+      const attempts = attemptBucket.length > 1 ? attemptBucket.length : undefined;
+      const reviewRounds = reviewJobIds.length > 0 ? reviewJobIds.length : undefined;
+      if (kinds.length === 0) {
+        return { status: 'none', kinds, ...(attempts !== undefined ? { attempts } : {}) };
+      }
+
+      let hasPending = false;
+      let hasRejected = false;
+      let hasPassed = false;
+
+      if (acceptances.length > 0) {
+        const latestAcc = acceptances[acceptances.length - 1]!;
+        if (latestAcc.reviewStatus === 'pending') hasPending = true;
+        else if (latestAcc.reviewStatus === 'changes_requested') hasRejected = true;
+        else if (latestAcc.reviewStatus === 'accepted') hasPassed = true;
+      }
+      for (const req of approvals) {
+        if (req.status === 'pending') hasPending = true;
+        else if (req.outcome === 'rejected') hasRejected = true;
+        else if (req.outcome === 'approved') hasPassed = true;
+      }
+      if (reviewJobIds.length > 0) {
+        const reviewJobs = reviewJobIds.map(id => state.jobs[id]).filter((item): item is LedgerJob => Boolean(item));
+        if (reviewJobs.some(rj => !TERMINAL.has(rj.executionStatus))) {
+          hasPending = true;
+        } else if (reviewJobs.length > 0) {
+          const latestReview = [...reviewJobs].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))).at(-1)!;
+          if (latestReview.executionStatus === 'completed') hasPassed = true;
+          else hasRejected = true;
+        }
+      }
+      if (kinds.includes('workflow') && !hasPending && !hasRejected && !hasPassed) {
+        if (job.executionStatus === 'completed') hasPassed = true;
+        else if (job.executionStatus === 'failed' || job.executionStatus === 'rejected' || job.executionStatus === 'canceled') hasRejected = true;
+        else hasPending = true;
+      }
+
+      const status: TimelineGateStatus = hasPending ? 'pending'
+        : (hasRejected && !hasPassed) ? 'rejected'
+        : hasPassed ? 'passed'
+        : 'pending';
+      return {
+        status,
+        kinds,
+        ...(reviewRounds !== undefined ? { reviewRounds } : {}),
+        ...(attempts !== undefined ? { attempts } : {}),
+      };
+    };
+
+    const TERMINAL: ReadonlySet<string> = new Set(['completed', 'failed', 'canceled', 'rejected']);
+    const latestAttemptOf = (jobId: string, currentAttemptId?: string): LedgerAttempt | undefined => {
+      const bucket = attemptsByJob.get(jobId);
+      if (!bucket || bucket.length === 0) return undefined;
+      if (currentAttemptId) {
+        const current = bucket.find(attempt => attempt.attemptId === currentAttemptId);
+        if (current) return current;
+      }
+      return [...bucket].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) || 0)
+        .at(-1);
+    };
+    const classifyBranch = (job: LedgerJob, attemptsForJob: LedgerAttempt[]): TimelineBranchKind => {
+      // review: purpose says so, or the attempt routed to a reviewer slot. A read-only SANDBOX alone is
+      // NOT a review: a worker exploration round narrowed with `input.sandboxMode` still reads as a
+      // dispatch (or a rework), and must not be relabelled merely because it could not write.
+      for (const attempt of attemptsForJob) {
+        const inputSlot = attempt?.input && typeof attempt.input === 'object' && attempt.input !== null
+          ? (attempt.input as { routingSlot?: unknown }).routingSlot : undefined;
+        if (inputSlot === 'reviewer') return 'review';
+      }
+      // Word-boundary match: `preview`/`reviewer` substrings in an unrelated purpose must not count.
+      if (job.purpose !== undefined && /\breview\b/i.test(job.purpose)) return 'review';
+      // rework: more than one attempt, or it literally replaces a prior job.
+      if (attemptsForJob.length > 1 || job.replacesJobRef) return 'rework';
+      return 'dispatch';
+    };
+    try {
+      const state = this.ledger.readonlyState();
+      for (const job of Object.values(state.jobs)) {
+        if (job.originSessionId !== sessionId) continue;
+        const attemptBucket = attemptsByJob.get(job.jobId) ?? [];
+        const latest = latestAttemptOf(job.jobId, job.currentAttemptId);
+        const sessionLike = latest as LedgerAttempt & { sessionId?: string };
+        const childSessionId = latest?.backendRunRef?.sessionId ?? sessionLike.sessionId;
+        const terminalAt = latest?.timing?.terminalAt;
+        const noticeDeliveredAt = latest?.timing?.noticeDeliveredAt;
+        const noticeAckedAt = latest?.timing?.noticeAckedAt;
+        const terminal = TERMINAL.has(job.executionStatus);
+        // PR-T11: prefer `noticeAckedAt` (when the coordinator actually consumed the completion notice)
+        // over `noticeDeliveredAt` (when the gateway merely enqueued it). If no ack timestamp exists yet,
+        // mark `deferSameTurnReturn` so a queued notice that landed before `forkTurn` ended advances to
+        // `N+1` instead of rendering as a spurious same-turn loop.
+        const completedAt = noticeAckedAt ?? noticeDeliveredAt ?? terminalAt ?? (terminal ? (job.updatedAt ?? undefined) : undefined);
+        const deferSameTurnReturn = !noticeAckedAt && completedAt !== undefined;
+        let durationMs: number | undefined;
+        if (latest?.timing) {
+          const startText = latest.timing.dispatchedAt ?? latest.timing.preparedAt;
+          const endText = terminalAt ?? noticeDeliveredAt;
+          const startMs = Number.isFinite(Date.parse(startText)) ? Date.parse(startText) : Number.NaN;
+          const endMs = endText === undefined ? Number.NaN
+            : Number.isFinite(Date.parse(endText)) ? Date.parse(endText) : Number.NaN;
+          if (Number.isFinite(startMs) && Number.isFinite(endMs)) durationMs = Math.max(0, endMs - startMs);
+        }
+        const branchKind = classifyBranch(job, attemptBucket);
+        const failureReason = classifyFailureReason(job.executionStatus, latest, durationMs);
+        const gate = classifyGate(job, attemptBucket, state);
+        jobs.push({
+          jobId: job.jobId,
+          ...(job.traceId ? { traceId: job.traceId } : {}),
+          ...(job.title ? { title: job.title } : {}),
+          executionStatus: job.executionStatus,
+          ...(job.createdAt ? { createdAt: job.createdAt } : {}),
+          ...(childSessionId ? { childSessionId } : {}),
+          ...(completedAt ? { completedAt } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(deferSameTurnReturn ? { deferSameTurnReturn: true } : {}),
+          branchKind,
+          ...(failureReason ? { failureReason } : {}),
+          gate,
+        });
+      }
+    } catch { /* a ledger read failure just means "no dispatch facts"; the journal still renders. */ }
+
+    // ---- PR-T9: cross-session messages this session exchanged, plus peer titles.
+    // PR-T10: peer-title lookups get their own small request-local allowance (16 COLD reads), separate from
+    // the list/spectrum page budget — a single timeline row must not be able to fan out into unbounded
+    // metadata reads, and warm entries stay free.
+    const messages: TimelineMessageInput[] = [];
+    let peerColdBudget = 16;
+    try {
+      const related = allEdges.filter(edge => edge.kind === 'cross_session_msg'
+        && (edge.fromSessionId === sessionId || edge.toSessionId === sessionId));
+      // `has()` (not `get() !== undefined`) so a peer with NO title is a NEGATIVE hit: it is remembered
+      // and never re-read, while a title-less result stays distinguishable from "not looked up yet".
+      const peerTitleCache = new Map<string, string | undefined>();
+      const peerTitle = async (id: string | undefined): Promise<string | undefined> => {
+        if (!id) return undefined;
+        if (peerTitleCache.has(id)) return peerTitleCache.get(id);
+        let title: string | undefined;
+        // A WARM metadata entry costs no cold-read budget; only a genuinely cold log read is charged.
+        const cached = sessionMetadataIsCached(id, sessionsDir);
+        if (cached || peerColdBudget > 0) {
+          if (!cached) peerColdBudget -= 1;
+          title = (await readDshSessionMetadata(id, sessionsDir ? { sessionsDirectory: sessionsDir } : {})).title;
+        }
+        peerTitleCache.set(id, title);
+        return title;
+      };
+      const seen = new Set<string>();
+      for (const edge of related) {
+        // A single timeline row must never be able to fan out into an unbounded badge list.
+        if (messages.length >= WORKBENCH_TIMELINE_MAX_MESSAGES) break;
+        const outgoing = edge.fromSessionId === sessionId;
+        const peerSessionId = outgoing ? edge.toSessionId : edge.fromSessionId;
+        if (!peerSessionId) continue;
+        // Only include messages that carry a messageId (a raw edge with none is a topology artifact,
+        // not a real cross-session message the panel can route on).
+        if (!edge.messageId) continue;
+        const key = `${edge.messageId}:${String(edge.recordedAt)}:${peerSessionId}:${outgoing ? 'out' : 'in'}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const peerTitleText = await peerTitle(peerSessionId);
+        messages.push({
+          messageId: edge.messageId,
+          direction: outgoing ? 'out' : 'in',
+          peerSessionId,
+          ...(peerTitleText ? { peerSessionTitle: peerTitleText } : {}),
+          ...(edge.recordedAt ? { sentAt: edge.recordedAt } : {}),
+          ...(edge.latencyMs !== undefined ? { latencyMs: edge.latencyMs } : {}),
+        });
+      }
+    } catch { /* telemetry failure means "no cross-session messages", never a failed request. */ }
+
+    const timeline = await buildSessionTimeline({
+      sessionId,
+      jobs,
+      messages,
+      // Forward the directory ONLY when it was explicitly configured: the reader's default is an
+      // all-host search, and an explicit directory would pin it to this one DSH root.
+      ...(sessionsDir ? { sessionsDirectory: sessionsDir } : {}),
+      ...(config?.maxBytes === undefined ? {} : { maxBytes: config.maxBytes }),
+    });
+    // ---- PR-T9/T10: attach the session title & workspace label so drill-down breadcrumbs are readable.
+    // Prefer 1ACP's `resolveCanonicalWorkspace(meta.cwd)` so deleted historical worktrees collapse to the
+    // exact same `workspaceLabel` as the trace list; fall back to the reader's `workspaceLabel` when `cwd`
+    // is absent.
+    const meta = await this.readSessionMetadataGated(sessionId, sessionsDir, inactiveColdReadBudget());
+    const title = timeline.sessionTitle ?? meta.title;
+    if (title) timeline.sessionTitle = title;
+    const label = (meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined)
+      ?? meta.workspaceLabel;
+    if (label) timeline.workspaceLabel = label;
+    return timeline;
+  }
+  /** `resolveCanonicalWorkspace(cwd).workspaceLabel`, fail-open: a bad path never fails a timeline. */
+  private canonicalWorkspaceLabel(cwd: string): string | undefined {
+    try { return resolveCanonicalWorkspace(cwd).workspaceLabel || undefined; }
+    catch { return undefined; }
+  }
+  /**
+   * PR-T19: the read-only mid-flight handoff packet for one coordinator session.
+   *
+   * A session that takes over mid-task needs four facts and nothing else: where the predecessor stopped,
+   * which A2A jobs it left in flight, what a person still has to decide, and which worktree holds the
+   * uncommitted work. `session-handoff.ts` owns the projection; this method only gathers the A2A-side
+   * facts and hands them over.
+   *
+   * STRICTLY READ-ONLY. Every source below is a projection over in-memory state:
+   *   - `ledger.readonlyState()` — the live hot state, never cloned, never mutated;
+   *   - `pendingApprovals()` — a projection over `readonlyState()` plus the process-request/ticket maps;
+   *   - `sessions.inbox()` — a projection over the delivery store's own read paths. Its `requireWritable()`
+   *     guard refuses only when the store is closed or unhealthy, which is caught here and degrades to
+   *     "no inbox facts"; it never mutates and never persists.
+   * No `flush()`, no telemetry append, no `save()`, no `git` command that changes a repository.
+   *
+   * Fail-open by contract, like the timeline: an unknown session, an unreadable journal, a missing `git`
+   * binary or an unhealthy delivery store each degrade one section (or answer `available: false` with a
+   * machine reason). The packet is always returned.
+   */
+  async workbenchSessionHandoff(
+    sessionId: string,
+    options: { recentTurns?: number; recentJobs?: number; includeWorkspace?: boolean } = {},
+  ): Promise<SessionHandoffPacket> {
+    const config = this.config.sessionTimeline;
+    const sessionsDir = config?.sessionsDir;
+    // PR-T19 M3: ONE normalized identity, used by all three reads.
+    //
+    // The ledger stores whichever spelling the caller dispatched under, and the DSH directory is
+    // `session-<uuid>` while 1ACP's own `suggestedOriginSessionId` prefers that prefixed form. Matching
+    // `jobs` by a normalized set but `approvals`/`inbox` by exact equality produced a self-contradictory
+    // packet ("jobs in flight, but zero approvals and an empty inbox") for the very spelling this packet
+    // recommends. Every read below therefore matches the SAME candidate set.
+    const identity = new Set(sessionIdCandidates(sessionId));
+    const matchesSession = (value: string | undefined): boolean => {
+      if (!value) return false;
+      if (identity.has(value)) return true;
+      // `sessionIdCandidates` is total for valid ids, but a ledger row may hold any string; normalize it
+      // the same way rather than assuming the row was written in a shape we recognise.
+      return identity.has(resolveSessionHandoffId(value)) || identity.has(bareSessionId(value));
+    };
+    const jobs: SessionHandoffJobFacts[] = [];
+    // M2: an unread section must SAY it was unread. Silently returning an empty list turns "the delivery
+    // store is down" into "nothing is waiting for you", which is the one lie a takeover packet cannot
+    // afford. Each read below records its own failure; the first one wins the reason.
+    let ledgerAvailable = true;
+    let ledgerReason: string | undefined;
+    const noteUnreadable = (reason: string): void => {
+      ledgerAvailable = false;
+      ledgerReason ??= reason;
+    };
+    try {
+      const state = this.ledger.readonlyState();
+      // One pass over attempts so a job's execution cwd and child session cost O(1) each, not O(attempts).
+      const attemptsByJob = new Map<string, LedgerAttempt[]>();
+      for (const attempt of Object.values(state.attempts)) {
+        const bucket = attemptsByJob.get(attempt.jobId) ?? [];
+        bucket.push(attempt);
+        attemptsByJob.set(attempt.jobId, bucket);
+      }
+      for (const job of Object.values(state.jobs)) {
+        if (!matchesSession(job.originSessionId)) continue;
+        const bucket = attemptsByJob.get(job.jobId) ?? [];
+        const current = job.currentAttemptId ? bucket.find(attempt => attempt.attemptId === job.currentAttemptId) : undefined;
+        const latest = current ?? [...bucket].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? ''))).at(-1);
+        const snapshotCwd = latest?.targetSnapshot && typeof latest.targetSnapshot.cwd === 'string' ? latest.targetSnapshot.cwd : undefined;
+        const inputCwd = latest?.input && typeof (latest.input as { cwd?: unknown } | null)?.cwd === 'string'
+          ? (latest.input as { cwd: string }).cwd : undefined;
+        const cwd = job.stepRuntime?.cwd ?? snapshotCwd ?? inputCwd;
+        const sessionLike = latest as (LedgerAttempt & { sessionId?: string }) | undefined;
+        const childSessionId = latest?.backendRunRef?.sessionId ?? sessionLike?.sessionId;
+        const acceptance = (state.acceptances?.[job.jobId] ?? []).at(-1);
+        const gateStatus: SessionHandoffJobFacts['gateStatus'] = acceptance
+          ? acceptance.reviewStatus === 'accepted' ? 'passed'
+            : acceptance.reviewStatus === 'changes_requested' ? 'rejected' : 'pending'
+          : 'none';
+        const resultSummary = latest?.result?.resultSummary;
+        jobs.push({
+          jobId: job.jobId,
+          ...(job.title ? { title: job.title } : {}),
+          targetId: job.targetId,
+          ...(cwd ? { cwd } : {}),
+          executionStatus: job.executionStatus,
+          ...(childSessionId ? { childSessionId } : {}),
+          updatedAt: job.updatedAt,
+          ...(job.createdAt ? { createdAt: job.createdAt } : {}),
+          inFlightAttemptIds: job.inFlightAttemptIds,
+          unresolvedAttemptIds: job.unresolvedAttemptIds,
+          ...(typeof resultSummary === 'string' && resultSummary.trim() ? { resultSummary } : {}),
+          gateStatus,
+          ...(acceptance ? { reviewStatus: acceptance.reviewStatus } : {}),
+        });
+      }
+    } catch { noteUnreadable('ledger_unavailable'); }
+
+    let approvals: SessionHandoffApprovalFacts =
+      { pendingProcessRequests: 0, openTicketProposals: 0, activeTickets: 0, items: [] };
+    try {
+      // M3: one query per candidate spelling, merged and deduped. A single exact query would miss every
+      // row stored under the other spelling; the merge keeps the three counts honest.
+      const seenItems = new Set<string>();
+      const items: SessionHandoffApprovalItem[] = [];
+      let pendingProcessRequests = 0, openTicketProposals = 0, activeTickets = 0;
+      for (const candidate of identity) {
+        const queue = this.pendingApprovals({ originSessionId: candidate, includeResolved: false, limit: 50 });
+        pendingProcessRequests += queue.counts.pendingProcessRequests;
+        openTicketProposals += queue.counts.openTicketProposals;
+        activeTickets += queue.counts.activeTickets;
+        for (const item of queue.processRequests) {
+          const key = `process_request:${item.requestId}`;
+          if (seenItems.has(key)) continue;
+          seenItems.add(key);
+          items.push({ kind: 'process_request', id: item.requestId, jobId: item.jobId,
+            ...(item.title ? { title: item.title } : {}),
+            ...(item.toolTitle ?? item.planContent ?? item.questions?.[0]?.question ? { summary: item.toolTitle ?? item.planContent ?? item.questions![0]!.question } : {}) });
+        }
+        for (const item of queue.ticketProposals) {
+          const key = `ticket_proposal:${item.jobId}:${item.id}`;
+          if (seenItems.has(key)) continue;
+          seenItems.add(key);
+          items.push({ kind: 'ticket_proposal', id: item.id, jobId: item.jobId,
+            ...(item.title ? { title: item.title } : {}), ...(item.text ? { summary: item.text } : {}) });
+        }
+      }
+      approvals = { pendingProcessRequests, openTicketProposals, activeTickets, items };
+    } catch { noteUnreadable('approvals_unavailable'); }
+
+    const inbox: SessionHandoffInboxMessage[] = [];
+    try {
+      // M3 again, and `messageId` dedupes across the candidate spellings: one thread must not be counted
+      // twice just because both `session-<uuid>` and `<uuid>` were queried.
+      const seenMessages = new Set<string>();
+      for (const candidate of identity) {
+        const view = this.sessions.inbox({ sessionId: candidate, pendingOnly: true, direction: 'received', limit: 50 });
+        for (const item of view.items) {
+          if (seenMessages.has(item.messageId)) continue;
+          seenMessages.add(item.messageId);
+          inbox.push({
+            messageId: item.messageId,
+            direction: item.direction === 'received' ? 'in' : 'out',
+            peerSessionId: item.fromSessionId,
+            ...(item.summary ? { summary: item.summary } : item.preview ? { summary: item.preview } : {}),
+            expectsReply: item.expectsReply,
+            createdAt: item.createdAt,
+          });
+        }
+      }
+    } catch { noteUnreadable('inbox_unavailable'); }
+
+    return buildSessionHandoffPacket(sessionId, {
+      jobs, approvals, inbox, ledgerAvailable, ...(ledgerReason ? { ledgerReason } : {}),
+    }, {
+      // Forward the directory ONLY when it was explicitly configured. Left unset, `session-handoff.ts`
+      // searches the DSH hot store AND the cold archive through the reader's own `dshPaths()` — never a
+      // `defaultSessionsDirectory()` fallback, which would ignore `DSH_SESSIONS_DIR` and hide every
+      // cold-archived session (the PR-T10 invariant).
+      ...(sessionsDir ? { sessionsDirectory: sessionsDir } : {}),
+      ...(options.recentTurns === undefined ? {} : { recentTurns: options.recentTurns }),
+      ...(options.recentJobs === undefined ? {} : { recentJobs: options.recentJobs }),
+      ...(options.includeWorkspace === undefined ? {} : { includeWorkspace: options.includeWorkspace }),
+    });
+  }
+  /**
+   * One metadata read through a request-scoped cold-read budget (PR-T7 M3, made concurrency-safe in T10).
+   *
+   * A WARM reader-cache entry is free; a COLD read is charged once against `budget`. When the budget is
+   * spent (or inactive) the caller gets `{}` and must fall back to ids. `budget` is a value owned by one
+   * request, never gateway state, so concurrent requests cannot spend each other's allowance.
+   */
+  private async readSessionMetadataGated(
+    sessionId: string,
+    sessionsDir: string | undefined,
+    budget: TelemetryColdReadBudget,
+  ): Promise<SessionTimelineMetadata> {
+    if (budget.active && !sessionMetadataIsCached(sessionId, sessionsDir)) {
+      if (budget.used >= budget.limit) return {};
+      budget.used += 1;
+    }
+    return readDshSessionMetadata(sessionId, {
+      ...(sessionsDir ? { sessionsDirectory: sessionsDir } : {}),
+    });
+  }
   /** Read-only transcript from the stored A2A history of the job's attempts; the same scope check as the task detail. */
   workbenchChat(jobId: string, query: { limit?: number; before?: number } = {}) {
     this.workbenchTask(jobId);
@@ -4398,30 +9256,35 @@ export class RemoteAgentGateway {
         const what = created.kind === 'permission' ? `工具「${created.toolTitle}」等待批准` : created.kind === 'plan' ? '计划等待批准' : '问题等待回答';
         notifyDesktop(`任务工作台 · ${scope.title}`.slice(0, 120), `${what}，${config.requestTimeoutMinutes} 分钟内处理`.slice(0, 240), config.publicBaseUrl);
       }
-      if (config?.notifyOriginOnProcessRequest !== false && this.sessions.healthy && this.sessions.hasBinding(scope.originSessionId)) {
+      const noticePayload = {
+        originSessionId: scope.originSessionId,
+        jobId: created.jobId,
+        attemptId: created.attemptId,
+        requestId: created.requestId,
+        title: scope.title,
+        kind: created.kind,
+        ...(created.toolTitle ? { toolTitle: created.toolTitle } : {}),
+        ...(created.toolDetail ? { toolDetail: created.toolDetail } : {}),
+        ...(created.escalation ? { escalation: true } : {}),
+        ...(created.planContent ? { planContent: created.planContent } : {}),
+        ...(created.questions ? { questions: created.questions } : {}),
+        deadlineAt: created.deadlineAt,
+      };
+      const rawJob = this.state.jobs.find(item => item.attemptId === created.attemptId);
+      // The wakeup names its context: which job, which remote A2A task, and which approval is waiting,
+      // so the receiving session can tell this `steer` apart from an unrelated chat turn.
+      const correlation: MessageCorrelation = {
+        job_id: created.jobId,
+        ...(rawJob?.taskId ? { a2a_task_id: rawJob.taskId } : {}),
+        pending_approval_id: created.requestId,
+      };
+      // P0.5 §5.4: a pending question/permission bubbles up the whole delegation chain, so a leaf task
+      // never buries its human decision under a deep child session. Cycle-safe and hop-capped.
+      const ancestors = this.ancestorJobsOf(created.jobId);
+      const delegationChain = ancestors.map(item => ({ jobId: item.jobId, originSessionId: item.originSessionId }));
+      const notifyOrigins = config?.notifyOriginOnProcessRequest !== false && this.sessions.healthy;
+      if (notifyOrigins && this.sessions.hasBinding(scope.originSessionId)) {
         try {
-          const noticePayload = {
-            originSessionId: scope.originSessionId,
-            jobId: created.jobId,
-            attemptId: created.attemptId,
-            requestId: created.requestId,
-            title: scope.title,
-            kind: created.kind,
-            ...(created.toolTitle ? { toolTitle: created.toolTitle } : {}),
-            ...(created.toolDetail ? { toolDetail: created.toolDetail } : {}),
-            ...(created.escalation ? { escalation: true } : {}),
-            ...(created.planContent ? { planContent: created.planContent } : {}),
-            ...(created.questions ? { questions: created.questions } : {}),
-            deadlineAt: created.deadlineAt,
-          };
-          const rawJob = this.state.jobs.find(item => item.attemptId === created.attemptId);
-          // The wakeup names its context: which job, which remote A2A task, and which approval is waiting,
-          // so the receiving session can tell this `steer` apart from an unrelated chat turn.
-          const correlation: MessageCorrelation = {
-            job_id: created.jobId,
-            ...(rawJob?.taskId ? { a2a_task_id: rawJob.taskId } : {}),
-            pending_approval_id: created.requestId,
-          };
           this.sessions.enqueue({
             originSessionId: scope.originSessionId,
             messageId: `process-request:${created.requestId}`,
@@ -4430,17 +9293,61 @@ export class RemoteAgentGateway {
             text: formatProcessRequestNotice(noticePayload),
             correlation,
           });
-          void this.sessions.reconcile().catch(() => {});
         } catch { /* Best-effort origin wakeup must not hide the durable workbench request. */ }
       }
+      if (notifyOrigins) {
+        // One steer per DIFFERENT bound ancestor origin session: the direct parent already has one, and a
+        // chain that reuses the same origin must not be woken twice for the same request.
+        const notified = new Set([scope.originSessionId]);
+        for (const ancestor of ancestors) {
+          const origin = ancestor.originSessionId;
+          if (notified.has(origin) || !this.sessions.hasBinding(origin)) continue;
+          notified.add(origin);
+          try {
+            // Addressed TO the ancestor (its jobId is the hop target), but it names the task that
+            // actually waits (`sourceJobId`), so the answer route and the reader are never misled.
+            const ancestorPayload = { ...noticePayload, originSessionId: origin, jobId: ancestor.jobId,
+              sourceJobId: created.jobId, ancestors: delegationChain };
+            // SHOULD-2: the correlation must describe the ANCESTOR's own remote A2A task. Reusing the
+            // leaf's `a2a_task_id` here would route the receiving session to the wrong task.
+            const ancestorTaskId = this.state.jobs.find(item => item.attemptId === ancestor.currentAttemptId)?.taskId;
+            this.sessions.enqueue({
+              originSessionId: origin,
+              messageId: `process-request:${created.requestId}:ancestor:${origin}`,
+              mode: 'steer',
+              notice: { form: 'notice', summary: formatProcessRequestSummary(ancestorPayload) },
+              text: formatProcessRequestNotice(ancestorPayload),
+              correlation: { job_id: ancestor.jobId, ...(ancestorTaskId ? { a2a_task_id: ancestorTaskId } : {}),
+                pending_approval_id: created.requestId },
+            });
+          } catch { /* One unreachable ancestor must not stop the others. */ }
+        }
+        void this.sessions.reconcile().catch(() => {});
+      }
+      // Subscriber copies are deduplicated ACROSS the owner copy and every ancestor copy, so a session
+      // subscribed at two levels of the chain still receives one notice.
+      const subscriberTargets = new Set<string>();
       try {
         this.fanoutSubscribers({
           originSessionId: scope.originSessionId, jobId: created.jobId, caseId: scope.caseId, purpose: scope.purpose, targetId: scope.targetId,
           event: 'process_request', eventKey: `process:${created.requestId}`, status: created.kind, title: scope.title,
           summary: created.kind === 'permission' ? created.toolTitle : created.kind,
           processRequest: { requestId: created.requestId, kind: created.kind },
-        });
+        }, subscriberTargets);
       } catch { /* Subscriber copies are optional and must not hide the durable request. */ }
+      for (const ancestor of ancestors) {
+        try {
+          this.fanoutSubscribers({
+            originSessionId: ancestor.originSessionId, jobId: ancestor.jobId, targetId: ancestor.targetId,
+            ...(ancestor.caseId ? { caseId: ancestor.caseId } : {}), ...(ancestor.purpose ? { purpose: ancestor.purpose } : {}),
+            event: 'process_request', eventKey: `process:${created.requestId}:ancestor:${ancestor.jobId}`, status: created.kind,
+            ...(ancestor.title ? { title: ancestor.title } : {}),
+            summary: created.kind === 'permission' ? created.toolTitle : created.kind,
+            processRequest: { requestId: created.requestId, kind: created.kind },
+            sourceJobId: created.jobId,
+          }, subscriberTargets);
+        } catch { /* Each ancestor copy is independent and optional. */ }
+      }
       return created;
     });
   }
@@ -4487,8 +9394,49 @@ export class RemoteAgentGateway {
       if (!result.idempotent) {
         this.writeProcessRequest(result.request);
         if (this.sessions.healthy) try { this.sessions.acknowledgeProcessRequest(scope.originSessionId, requestId); } catch {}
+        // P0.5: a multi-hop bubble-up left the same warning in every ancestor session. Clearing only the
+        // direct parent would leave stale "waiting" cards above it, so every ancestor copy is acknowledged.
+        if (this.sessions.healthy) {
+          for (const ancestor of this.ancestorJobsOf(stored.jobId)) {
+            try { this.sessions.acknowledgeMessage(ancestor.originSessionId, `process-request:${requestId}:ancestor:${ancestor.originSessionId}`); } catch {}
+          }
+        }
+        // PR-T1: the round was blocked on a person from `createdAt` until now. That wait is not execution
+        // time, so it is accumulated and later subtracted from `executionMs`.
+        const waitedMs = Date.parse(result.request.answer?.at ?? '') - Date.parse(stored.createdAt);
+        if (Number.isFinite(waitedMs) && waitedMs > 0) {
+          this.ledger.recordAttemptTiming(stored.attemptId, { addHumanWaitMs: Math.max(0, Math.round(waitedMs)) });
+        }
       }
       const view = this.workbenchTask(jobId);
+      // P0.5: one `process_request_resolved` per real decision (an idempotent replay broadcasts nothing),
+      // fanned out to this task's subscribers AND its ancestors', so an external consumer such as the
+      // :3082 page can clear/disable the inline card the moment a person answers.
+      if (!result.idempotent) {
+        const kind = result.request.kind, outcome = result.request.answer?.outcome ?? result.request.status;
+        const decidedByKind = result.request.answer?.decidedBy?.kind;
+        const summary = `${kind} ${outcome}${decidedByKind ? ` (${decidedByKind})` : ''}`;
+        const targets = new Set<string>();
+        const emit = (scopeOf: { originSessionId: string; jobId: string; caseId?: string; purpose?: string; targetId?: string; title?: string }) => {
+          this.fanoutSubscribers({
+            originSessionId: scopeOf.originSessionId, jobId: scopeOf.jobId, targetId: scopeOf.targetId,
+            ...(scopeOf.caseId ? { caseId: scopeOf.caseId } : {}), ...(scopeOf.purpose ? { purpose: scopeOf.purpose } : {}),
+            event: 'process_request_resolved', eventKey: `process-resolved:${requestId}`, status: result.request.status,
+            ...(scopeOf.title ? { title: scopeOf.title } : {}), summary,
+            processRequest: { requestId, kind, ...(result.request.answer?.outcome ? { outcome: result.request.answer.outcome } : {}),
+              ...(decidedByKind ? { decidedByKind } : {}) },
+            sourceJobId: stored.jobId,
+          }, targets);
+        };
+        try { emit({ originSessionId: view.originSessionId, jobId, caseId: view.caseId, purpose: view.purpose, targetId: view.targetId, title: view.title }); }
+        catch { /* The decision is already durable; a subscriber copy is optional. */ }
+        for (const ancestor of this.ancestorJobsOf(stored.jobId)) {
+          try {
+            emit({ originSessionId: ancestor.originSessionId, jobId: ancestor.jobId, caseId: ancestor.caseId,
+              purpose: ancestor.purpose, targetId: ancestor.targetId, title: ancestor.title });
+          } catch { /* Each ancestor copy is independent. */ }
+        }
+      }
       if (parsed.stopTask && !result.idempotent) stop = { origin: view.originSessionId,
         reason: `人工拒绝工具调用并停止任务${stored.toolTitle ? `（${stored.toolTitle.slice(0, 200)}）` : ''}${parsed.note ? `：${parsed.note}` : ''}` };
       return view;
@@ -4707,6 +9655,9 @@ export class RemoteAgentGateway {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true; clearInterval(this.timer);
+    // Step-1: a direct `new RemoteAgentGateway(...).close()` (tests, embedded use) must also end every
+    // SSE stream, or the process keeps a live socket and a heartbeat timer forever.
+    this.workbenchEvents.close();
     // Exit is a durability boundary: persist any pending coalesced write before releasing storage. Best-effort:
     // a state directory already removed (teardown) must not turn close() into a throw.
     try { this.flush(); } catch { /* storage already gone */ }
@@ -4754,9 +9705,235 @@ function authenticated(req: IncomingMessage, token: string): boolean {
 }
 /** Publishing, review decisions and handoff decisions are a person's acts, made on the workbench page. */
 const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench\/tasks\/[^/]+\/reviews\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/continue$/, /^\/workbench\/tasks\/[^/]+\/acceptance$/,
-  /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
+  /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/cases\/[^/]+\/routes\/[^/]+\/decisions$/,
+  /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
   /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/,
   /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/];
+
+/**
+ * PR-T3 read-only telemetry routes: how many traces one request may project, and the default.
+ *
+ * Each listed trace is projected on its own (its edges are read per trace), so this is the request's
+ * work bound, not just a page size. The cap keeps a 20k-job ledger from turning one GET into 20k
+ * projections; the total count is still reported so the page can say what it did not show.
+ */
+const TELEMETRY_TRACE_LIST_MAX = 200;
+const TELEMETRY_TRACE_LIST_DEFAULT = 50;
+/** Hard cap on COLD (not-yet-cached) session-metadata reads a list/spectrum request may make. */
+const TELEMETRY_COLD_READ_BUDGET = 24;
+/** PR-T17: how many distinct revision pages the projection cache keeps, and how long each lives. */
+const TELEMETRY_PAGE_CACHE_MAX_ENTRIES = 8;
+const TELEMETRY_PAGE_CACHE_TTL_MS = 10_000;
+
+/**
+ * PR-T17: one memoized projection pass, shared by `/traces` and `/sessions`.
+ *
+ * `projections` is the exact object array both routes derive from, so the list row and the spectrum row
+ * can never be computed two different ways. Never hand a caller the cached instance: use
+ * {@link cloneTelemetryProjectionPage}.
+ */
+interface TelemetryProjectionPage {
+  summaries: TraceSummary[];
+  projections: TraceTopologyProjection[];
+  total: number;
+  limit: number;
+}
+
+/**
+ * A caller-owned copy of a cached page.
+ *
+ * `structuredClone` would throw on the projection's non-cloneable members if any were ever added, and a
+ * JSON round-trip would drop `undefined`-valued keys the contract relies on being ABSENT. Both are wrong
+ * here, so the clone is explicit: arrays are new, and every nested object/array inside a projection is
+ * copied one level deep, which is all the routes ever mutate (sorting `traces`, annotating rows).
+ */
+function cloneTelemetryProjectionPage(page: TelemetryProjectionPage): TelemetryProjectionPage {
+  return {
+    summaries: page.summaries.map(summary => ({
+      ...summary,
+      ...(summary.sessionTitles ? { sessionTitles: { ...summary.sessionTitles } } : {}),
+    })),
+    projections: page.projections.map(projection => cloneTraceTopologyProjection(projection)),
+    total: page.total,
+    limit: page.limit,
+  };
+}
+
+/** Deep-enough copy of one projection: new arrays and new plain objects at every level, no shared rows. */
+function cloneTraceTopologyProjection(projection: TraceTopologyProjection): TraceTopologyProjection {
+  return {
+    ...projection,
+    nodes: projection.nodes.map(node => ({
+      ...node,
+      attempts: node.attempts.map(attempt => ({ ...attempt, durations: { ...attempt.durations },
+        ...(attempt.timing ? { timing: { ...attempt.timing } } : {}),
+        ...(attempt.metrics ? { metrics: { ...attempt.metrics } } : {}) })),
+    })),
+    edges: projection.edges.map(edge => ({ ...edge })),
+    concurrencyGroups: projection.concurrencyGroups.map(group => ({ ...group, jobIds: [...group.jobIds] })),
+    timingSummary: { ...projection.timingSummary },
+    sessionProfiles: projection.sessionProfiles.map(profile => ({ ...profile })),
+    ...(projection.sessionTitles ? { sessionTitles: { ...projection.sessionTitles } } : {}),
+  };
+}
+
+/**
+ * One request's cold-metadata allowance (PR-T10).
+ *
+ * A plain mutable value, deliberately NOT gateway state: session metadata reads became async, so an
+ * instance-level counter would be shared by every in-flight request and two concurrent
+ * `/workbench/telemetry/traces` calls would spend — and reset — each other's budget. Each page creates
+ * its own; a single-trace detail view passes {@link inactiveColdReadBudget}.
+ */
+interface TelemetryColdReadBudget {
+  active: boolean;
+  used: number;
+  limit: number;
+}
+
+/** The "no budget" value: unlimited reads, nothing charged. Used by single-trace detail paths. */
+function inactiveColdReadBudget(): TelemetryColdReadBudget {
+  return { active: false, used: 0, limit: 0 };
+}
+/**
+ * How many cross-session messages ONE session timeline may carry.
+ *
+ * A long-lived coordinator can exchange thousands of messages with its peers; the branch tree only has
+ * room to badge a handful per row, and an unbounded list would both bloat the response and make the
+ * per-request peer-title reads unbounded. The oldest-to-newest store order is preserved, so the cap
+ * keeps the EARLIEST exchanges — the ones that shaped the session — rather than an arbitrary slice.
+ */
+const WORKBENCH_TIMELINE_MAX_MESSAGES = 200;
+
+/**
+ * PR-D1: how many scoped jobs one gate-evidence read may materialize.
+ *
+ * `LedgerJobView` clones a job's attempts and acceptance history, so an unbounded walk over a large
+ * ledger would make a diagnostic GET expensive. 120 comfortably covers a coordinator session; the
+ * packet itself keeps only the newest 40 in `jobs` and reports the rest as `truncatedJobs`.
+ */
+const GATE_EVIDENCE_MAX_SCANNED_JOBS = 120;
+/** How many distinct traces one gate-evidence read may query telemetry for. */
+const GATE_EVIDENCE_MAX_TRACES = 50;
+/** Character budgets for the in-process trajectory behind `/distill-evidence`. */
+const DISTILL_TRAJECTORY_BRIEF_MAX_CHARS = 24_000;
+const DISTILL_TRAJECTORY_FULL_MAX_CHARS = 96_000;
+
+/** One bounded, redacted trajectory for the dual-source distill route. */
+export interface DistillTrajectoryProjection {
+  schemaVersion: string;
+  view: 'handoff' | 'brief' | 'full';
+  redacted: boolean;
+  redactionCount: number;
+  session: {
+    id: string;
+    provider: string;
+    workspace?: string;
+    title?: string;
+    createdAt?: string;
+    updatedAt?: string;
+    sizeBytes?: number;
+  };
+  stats: SessionTrajectory['stats'];
+  goal: string;
+  deliverables: string[];
+  pitfalls: string[];
+  delegations: DelegationRecord[];
+  truncated: boolean;
+  charBudget: number;
+  charCount: number;
+  /** Already redacted and character-budgeted by the reader. */
+  markdown: string;
+}
+
+/** The dual-source answer: redacted trajectory + authoritative gate evidence. */
+export interface SessionDistillEvidence {
+  schemaVersion: 1;
+  sessionId: string;
+  trajectory?: DistillTrajectoryProjection;
+  /** Machine code, present only when the trajectory was requested but unreadable. */
+  trajectoryUnavailableReason?: string;
+  /** `true` when the caller asked for ledger-only evidence (`includeTrajectory=false`). */
+  trajectorySkipped?: true;
+  gateEvidence: GateEvidencePacket;
+}
+
+/**
+ * Copy the reader's trajectory into the route's bounded shape.
+ *
+ * `turns`/`steps`/`todos`/`messages`/`commits` are intentionally NOT copied: the redacted `markdown`
+ * already carries the process outline, and the structured gate facts come from the ledger, so
+ * duplicating them here would only inflate the response.
+ */
+function projectDistillTrajectory(trajectory: SessionTrajectory): DistillTrajectoryProjection {
+  const session = trajectory.session;
+  return {
+    schemaVersion: trajectory.schemaVersion,
+    view: trajectory.view,
+    redacted: trajectory.redacted,
+    redactionCount: trajectory.redactionCount,
+    session: {
+      id: session.id,
+      provider: session.provider,
+      ...(session.workspace ? { workspace: session.workspace } : {}),
+      ...(session.title ? { title: session.title } : {}),
+      ...(session.createdAt ? { createdAt: session.createdAt } : {}),
+      ...(session.updatedAt ? { updatedAt: session.updatedAt } : {}),
+      ...(session.sizeBytes === undefined ? {} : { sizeBytes: session.sizeBytes }),
+    },
+    stats: trajectory.stats,
+    goal: trajectory.goal,
+    deliverables: trajectory.deliverables,
+    pitfalls: trajectory.pitfalls,
+    // CR-M2: never echo the reader's array verbatim. The reader redacts rendered `title`/`purpose` but
+    // NOT the structured `jobId`, so a credential copied out of a tool result would otherwise reach the
+    // HTTP response (and any log in front of it). Reuse the frozen pack's ONE whitelist instead.
+    delegations: sanitizeDelegations(trajectory.delegations),
+    truncated: trajectory.truncated,
+    charBudget: trajectory.charBudget,
+    charCount: trajectory.charCount,
+    markdown: trajectory.markdown,
+  };
+}
+
+/** Render the dual-source answer as one Markdown document (trajectory first, gate evidence second). */
+export function formatSessionDistillEvidenceMarkdown(evidence: SessionDistillEvidence): string {
+  const lines: string[] = [];
+  lines.push('# 会话双源蒸馏证据', '');
+  lines.push(`- 会话：\`${evidence.sessionId}\``);
+  lines.push(`- schemaVersion：${evidence.schemaVersion}`);
+  lines.push('');
+  lines.push('## 源一：脱敏轨迹（@1agents/session-reader）', '');
+  if (evidence.trajectory) {
+    lines.push(`- view：${evidence.trajectory.view}；redacted：${evidence.trajectory.redacted ? '是' : '否'}；脱敏命中：${evidence.trajectory.redactionCount}`);
+    if (evidence.trajectory.session.title) lines.push(`- 标题：${evidence.trajectory.session.title}`);
+    if (evidence.trajectory.session.workspace) lines.push(`- 工作区：${evidence.trajectory.session.workspace}`);
+    lines.push('', evidence.trajectory.markdown, '');
+  } else if (evidence.trajectorySkipped) {
+    lines.push('_（本次未请求轨迹：`includeTrajectory=false`）_', '');
+  } else {
+    lines.push(`_（轨迹不可用：${evidence.trajectoryUnavailableReason ?? 'unknown'}）_`, '');
+  }
+  lines.push('## 源二：门禁证据（1ACP 权威账本）', '');
+  lines.push(formatGateEvidenceMarkdown(evidence.gateEvidence));
+  return lines.join('\n');
+}
+
+/**
+ * Bucket an already-read edge list by `traceId`, preserving the store's own order inside each bucket.
+ *
+ * The telemetry store returns edges oldest-first, and `projectTraceTopology` sorts by `recordedAt`
+ * anyway, so grouping must not reorder: this is a pure partition, not a second sort. One read feeds
+ * every trace in the request, which is what removes the per-trace store scan.
+ */
+function groupEdgesByTrace(edges: readonly TopologyEdge[]): Map<string, TopologyEdge[]> {
+  const byTrace = new Map<string, TopologyEdge[]>();
+  for (const edge of edges) {
+    const bucket = byTrace.get(edge.traceId);
+    if (bucket) bucket.push(edge); else byTrace.set(edge.traceId, [edge]);
+  }
+  return byTrace;
+}
 /** A workflow read/decision failure keeps its status (400/403/404/409); anything else stays a 500. */
 function workflowErrorReply(res: ServerResponse, error: unknown): void {
   if (error instanceof WorkflowError) return void json(res, error.status, { error: 'workflow_error', message: error.message });
@@ -4885,21 +10062,35 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
   };
 }
 
-export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean } = {}) {
-  const gateway = new RemoteAgentGateway(input);
+export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number;
+  /** SSE hub tuning for `GET /workbench/events`; tests pin a small budget, production keeps the defaults. */
+  workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
+  onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
+  const gateway = new RemoteAgentGateway(input, { ...(options.now ? { now: options.now } : {}),
+    ...(options.workbenchEvents ? { workbenchEvents: options.workbenchEvents } : {}),
+    ...(options.onInvokeRejected ? { onInvokeRejected: options.onInvokeRejected } : {}) });
   const workbenchUi = gateway.config.workbench ? new WorkbenchUi(gateway.config.workbench.token) : undefined;
   const callbackHealth: { state?: 'pending' | 'listening' } = {};
   // Only known after `listen()`; `GET /manifest` reports the port the socket really bound.
   let manifestPort: number | undefined;
   const server = http.createServer((req, res) => { void (async () => {
+    // P1: the catch-all below must be able to name the rejected method without ever reading raw params or
+    // a prompt. Only the method string and a derived originSessionId are captured for the redacted audit.
+    let rejectedMethod: string | undefined;
+    let rejectedOriginSessionId: string | undefined;
     try {
       if (req.method === 'GET' && req.url === '/health') {
         const slots = await gateway.capacityReport();
         const healthy = gateway.storageHealthy && gateway.sessions.healthy;
+        // The reconcile watchdog is a DEGRADATION signal, not a liveness failure: a stalled main loop reports
+        // `degraded` in the body while only unavailable storage/session delivery may flip the HTTP status to 503.
+        const reconcile = gateway.reconcileHealth();
         return json(res, healthy ? 200 : 503, {
-          status: healthy ? 'ok' : 'degraded', service: 'a2a-gateway', remotes: Object.keys(gateway.config.remotes),
+          // Degraded is the reconcile verdict too (stall OR a repeated phase timeout), not just the liveness one.
+          status: healthy && reconcile.status === 'ok' ? 'ok' : 'degraded', service: 'a2a-gateway', remotes: Object.keys(gateway.config.remotes),
           sessionDelivery: gateway.sessions.healthy ? 'ok' : 'storage-unavailable',
           ...(healthy ? {} : { storage: 'storage-unavailable' }),
+          reconcile,
           sessionDeliveryStats: gateway.sessions.summary(),
           ...(slots ? { taskSlot: slots.taskSlot, processSlot: slots.processSlot } : {}),
           sessions: gateway.lifecycleReport(),
@@ -4937,13 +10128,204 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         }
         if (req.method === 'GET' && pathname === '/workbench/tasks') {
           const query = z.object({ filter: z.enum(['all', 'pending', 'working', 'failed']).optional(),
+            // Step-1: a read-only origin scope. Present, only the tasks this origin session owns are
+            // listed; pagination and `total` describe the scoped set, never the global one.
+            originSessionId: z.string().min(1).max(512).optional(),
             limit: z.coerce.number().int().min(1).max(200).optional(), offset: z.coerce.number().int().min(0).optional() }).strict().parse(Object.fromEntries(url.searchParams));
           return reply(200, gateway.workbenchList(query));
         }
+        // ---------------------------------------------------------------------------------------
+        // PR-D read-only Todo view (§6.5, §7.5). Same authentication and cross-origin guard as every
+        // other `/workbench/*` read, and BOTH routes apply `workbenchAllowedOrigins()` FIRST: a
+        // configured empty allow-list answers an empty page (and a 404 for a detail) — never "all
+        // origins". No browser WRITE route is added: Todo plan edits stay on the private Layer B RPC,
+        // and a person's release still goes through the existing step decide/recover and
+        // process-request answer routes.
+        // ---------------------------------------------------------------------------------------
+        if (pathname === '/workbench/todos' || /^\/workbench\/todos\/[^/]+$/.test(pathname)) {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          try {
+            if (pathname === '/workbench/todos') {
+              // Strict query: an unknown key, a bogus lifecycle and an out-of-range bound are all 400,
+              // never a silent clamp that would make a caller believe it saw the whole board.
+              const query = z.object({
+                originSessionId: z.string().min(1).max(512).optional(),
+                lifecycle: todoLifecycleSchema.optional(),
+                caseId: z.string().min(1).max(512).optional(),
+                limit: z.coerce.number().int().min(1).max(WORKBENCH_TODO_LIMIT_MAX).optional(),
+                offset: z.coerce.number().int().min(0).optional(),
+              }).strict().parse(Object.fromEntries(url.searchParams));
+              return reply(200, gateway.workbenchTodoList(query));
+            }
+            const query = z.object({ originSessionId: z.string().min(1).max(512).optional() })
+              .strict().parse(Object.fromEntries(url.searchParams));
+            let todoId: string;
+            try { todoId = decodeURIComponent(pathname.slice('/workbench/todos/'.length)); }
+            catch { return json(res, 400, { error: 'invalid_todo_id', message: 'todoId is not valid percent-encoding' }); }
+            // A hidden origin, a todo owned by another origin and a todo that never existed are ONE
+            // answer: 404. The route must not be usable to probe what lives outside the allow-list.
+            const view = gateway.workbenchTodo(todoId, query.originSessionId);
+            if (!view) return json(res, 404, { error: 'not_found', message: 'No async todo in the authorized scope' });
+            return reply(200, view);
+          } catch (error) {
+            if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
+            throw error;
+          }
+        }
+        // ---------------------------------------------------------------------------------------
+        // Step-1 read-only SSE stream. Same authentication as every other `/workbench/*` route (bearer
+        // token, or the logged-in same-origin page) and the same cross-origin guard; it only READS:
+        // no ledger write, no telemetry append, no flush. The response is never ended here — the hub
+        // owns it until the client goes away or `server.close()` closes every stream.
+        // ---------------------------------------------------------------------------------------
+        if (pathname === WORKBENCH_EVENTS_PATH) {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const query = z.object({
+            originSessionId: z.string().min(1).max(512).optional(),
+            jobId: z.string().min(1).max(512).optional(),
+            // A positive-integer cursor string; a malformed one is a 400, never a silent clamp.
+            afterEventId: z.string().regex(/^[1-9][0-9]{0,15}$/).optional(),
+            includeSnapshot: z.enum(['0', '1']).optional(),
+          }).strict().parse(Object.fromEntries(url.searchParams));
+          const headerCursor = req.headers['last-event-id'];
+          const headerRaw = typeof headerCursor === 'string' ? headerCursor.trim() : '';
+          const headerValid = /^[1-9][0-9]{0,15}$/.test(headerRaw);
+          // A malformed `Last-Event-ID` is NOT silently ignored: the client's position is unknown, so
+          // the stream answers `resync_required` (reason `cursor_invalid`) and skips the replay. An
+          // explicit, valid `?afterEventId=` is authoritative and wins over the broken header.
+          const invalidHeaderCursor = query.afterEventId === undefined && headerRaw !== '' && !headerValid;
+          // An explicit query cursor wins over the reconnection header.
+          const afterEventId = query.afterEventId === undefined ? (headerValid ? Number(headerRaw) : undefined) : Number(query.afterEventId);
+          // M1: the same origin whitelist every other `/workbench/*` read uses, passed into the hub so a
+          // hidden origin can never be delivered (not even via `?jobId=` or an explicit `?originSessionId=`).
+          const allowedOrigins = gateway.workbenchAllowedOrigins();
+          const opened = gateway.workbenchEvents.open(req, res, {
+            filter: {
+              ...(query.originSessionId ? { originSessionId: query.originSessionId } : {}),
+              ...(query.jobId ? { jobId: query.jobId } : {}),
+              ...(allowedOrigins ? { allowedOrigins } : {}),
+            },
+            ...(afterEventId === undefined ? {} : { afterEventId }),
+            ...(invalidHeaderCursor ? { forceResync: true } : {}),
+            includeSnapshot: query.includeSnapshot !== '0',
+            snapshot: () => gateway.workbenchEventSnapshot(query.originSessionId),
+          });
+          if (opened === 'too_many_streams') {
+            return json(res, 503, { error: 'too_many_streams', message: 'Too many concurrent workbench event streams' });
+          }
+          if (opened === 'closed') return json(res, 503, { error: 'gateway_closing', message: 'The gateway is shutting down' });
+          return;
+        }
+        // ---------------------------------------------------------------------------------------
+        // PR-T3 read-only telemetry. Every route below is a GET, authenticated exactly like the rest
+        // of /workbench/* (bearer token, or the logged-in same-origin page), and it only READS: no
+        // ledger write, no telemetry append, no flush and no storage-health change. The projection is
+        // `projectTraceTopology`, the same function the in-process API returns.
+        // ---------------------------------------------------------------------------------------
+        if (pathname === '/workbench/telemetry/traces' || pathname.startsWith('/workbench/telemetry/traces/')
+          || pathname === '/workbench/telemetry/sessions') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const query = z.object({ limit: z.coerce.number().int().min(1).max(TELEMETRY_TRACE_LIST_MAX).optional() })
+            .strict().parse(Object.fromEntries(url.searchParams));
+          if (pathname === '/workbench/telemetry/traces') return reply(200, await gateway.workbenchTelemetryTraces(query));
+          if (pathname === '/workbench/telemetry/sessions') return reply(200, await gateway.workbenchTelemetrySessions(query));
+          const raw = pathname.slice('/workbench/telemetry/traces/'.length);
+          // One path segment only: a slash inside the id is not a trace route at all.
+          if (!raw || raw.includes('/')) return json(res, 404, { error: 'No workbench route' });
+          let traceId: string;
+          try { traceId = decodeURIComponent(raw); }
+          catch { return json(res, 400, { error: 'invalid_trace_id', message: 'traceId is not valid percent-encoding' }); }
+          let projection: TraceTopologyProjection | undefined;
+          try { projection = await gateway.workbenchTelemetryTrace(traceId); }
+          catch (error) {
+            if (error instanceof z.ZodError) return json(res, 400, { error: 'invalid_trace_id', message: 'traceId must be a printable identifier' });
+            throw error;
+          }
+          if (!projection) return json(res, 404, { error: 'trace_not_found', message: 'No telemetry trace with this id' });
+          return reply(200, projection);
+        }
+        // ---------------------------------------------------------------------------------------
+        // PR-T5 read-only coordinator-session timeline. Same credential and same read-only contract as
+        // the routes above: one GET, no ledger write, no telemetry append, no flush. An unusable
+        // sessionId is a 400 (it is a path segment, so it is validated BEFORE any filesystem access);
+        // an unknown or unreadable journal is a 200 with `available: false`, because "this session has
+        // no readable journal" is a normal answer the panel renders, not a failed request.
+        // ---------------------------------------------------------------------------------------
+        if (pathname.startsWith('/workbench/telemetry/sessions/')) {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const raw = pathname.slice('/workbench/telemetry/sessions/'.length);
+          // PR-T19: `<sessionId>/handoff` is the mid-flight handoff packet; `<sessionId>/timeline` is the
+          // turn timeline. Anything else under this prefix is not a session route at all.
+          // PR-T19: `<sessionId>/handoff` is the mid-flight handoff packet; `<sessionId>/timeline` is the
+          // turn timeline; PR-D1 adds `<sessionId>/distill-evidence` (trajectory + gate evidence).
+          // Anything else under this prefix is not a session route at all.
+          const suffix = raw.endsWith('/handoff') ? '/handoff'
+            : raw.endsWith('/timeline') ? '/timeline'
+              : raw.endsWith('/distill-evidence') ? '/distill-evidence'
+                : undefined;
+          if (!suffix) return json(res, 404, { error: 'No workbench route' });
+          const encoded = raw.slice(0, -suffix.length);
+          // Exactly one path segment, never empty: `/sessions//timeline` and `/sessions/a/b/timeline`
+          // are not session routes.
+          if (!encoded || encoded.includes('/')) return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be one path segment' });
+          let sessionId: string;
+          try { sessionId = decodeURIComponent(encoded); }
+          catch { return json(res, 400, { error: 'invalid_session_id', message: 'sessionId is not valid percent-encoding' }); }
+          if (!isValidSessionId(sessionId)) {
+            return json(res, 400, { error: 'invalid_session_id', message: 'sessionId must be a printable identifier without separators' });
+          }
+          if (suffix === '/handoff') {
+            // The handoff query is strict: an unknown key or an out-of-range bound is a 400, never a
+            // silent clamp, so a caller that asked for 50 turns learns it is not supported.
+            const query = z.object({
+              recentTurns: z.coerce.number().int().min(SESSION_HANDOFF_MIN_TURNS).max(SESSION_HANDOFF_MAX_TURNS).optional(),
+              recentJobs: z.coerce.number().int().min(SESSION_HANDOFF_MIN_JOBS).max(SESSION_HANDOFF_MAX_JOBS).optional(),
+              includeWorkspace: z.enum(['0', '1', 'true', 'false']).optional(),
+              format: z.enum(['json', 'markdown']).optional(),
+            }).strict().parse(Object.fromEntries(url.searchParams));
+            const packet = await gateway.workbenchSessionHandoff(sessionId, {
+              ...(query.recentTurns === undefined ? {} : { recentTurns: query.recentTurns }),
+              ...(query.recentJobs === undefined ? {} : { recentJobs: query.recentJobs }),
+              ...(query.includeWorkspace === undefined ? {} : { includeWorkspace: query.includeWorkspace === '1' || query.includeWorkspace === 'true' }),
+            });
+            // `format=markdown` is the copy-paste form a resuming session reads; JSON stays the default so
+            // the page and any programmatic caller keep one contract.
+            if (query.format === 'markdown') {
+              const markdown = formatSessionHandoffMarkdown(packet);
+              res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'no-store' });
+              return void res.end(markdown);
+            }
+            return reply(200, packet);
+          }
+          if (suffix === '/distill-evidence') {
+            // PR-D1. The query is strict for the same reason the handoff query is: an unknown key or an
+            // unsupported enum value is a 400, never a silent fallback to a default shape.
+            const query = z.object({
+              format: z.enum(['json', 'markdown']).optional(),
+              includeTrajectory: z.enum(['0', '1', 'true', 'false']).optional(),
+              trajectoryView: z.enum(['brief', 'full']).optional(),
+            }).strict().parse(Object.fromEntries(url.searchParams));
+            const evidence = await gateway.workbenchSessionDistillEvidence(sessionId, {
+              ...(query.includeTrajectory === undefined
+                ? {} : { includeTrajectory: query.includeTrajectory === '1' || query.includeTrajectory === 'true' }),
+              ...(query.trajectoryView === undefined ? {} : { trajectoryView: query.trajectoryView }),
+            });
+            if (query.format === 'markdown') {
+              res.writeHead(200, { 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'no-store' });
+              return void res.end(formatSessionDistillEvidenceMarkdown(evidence));
+            }
+            return reply(200, evidence);
+          }
+          if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+          return reply(200, await gateway.workbenchSessionTimeline(sessionId));
+        }
         if (pathname === '/workbench/approvals') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
-          const query = z.object({ summary: z.literal('1').optional() }).strict().parse(Object.fromEntries(url.searchParams));
-          const view = gateway.workbenchApprovals();
+          const query = z.object({ summary: z.literal('1').optional(),
+            // Step-1: only what belongs to this origin — the jobs it owns plus its whole delegation
+            // subtree (a request whose ancestor chain contains the origin counts as its own).
+            originSessionId: z.string().min(1).max(512).optional() }).strict().parse(Object.fromEntries(url.searchParams));
+          const view = gateway.workbenchApprovals(query.originSessionId);
           if (query.summary !== '1') return reply(200, view);
           const { items: _items, ...summary } = view;
           return reply(200, summary);
@@ -5002,9 +10384,18 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         if (caseRoute) {
           const caseId = decodeURIComponent(caseRoute[1]!), rest = caseRoute[2] ?? '';
           const handoffDecision = /^\/handoffs\/([^/]+)\/decisions$/.exec(rest);
+          const routeDecision = /^\/routes\/([^/]+)\/decisions$/.exec(rest);
           const handoffArtifact = /^\/handoffs\/([^/]+)\/artifacts\/([a-f0-9]{64})$/.exec(rest);
           try {
             if (rest === '' && req.method === 'GET') return reply(200, gateway.workbenchCase(caseId));
+            if (rest === '/graph' && req.method === 'GET') {
+              if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+              return reply(200, gateway.workbenchCaseGraph(caseId));
+            }
+            if (rest === '/export-workflow' && req.method === 'POST') {
+              if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+              return reply(200, gateway.exportWorkbenchCaseWorkflow(caseId, await body(req)));
+            }
             if (rest === '/conventions' && req.method === 'POST') return reply(200, await gateway.registerWorkbenchConvention(caseId, await body(req)));
             // A page writes as the person on it; a bearer call is the application holding the workbench credential.
             const writer = page ? { kind: 'person' as const, id: gateway.config.workbench!.reviewerId }
@@ -5015,6 +10406,10 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
               // Only a person on the page decides a handoff; the A2A channel may not write that a person agreed.
               if (!page && !relayedFromPage(req, gateway.config.workbench.pageRelaySecret)) return json(res, 403, { error: 'page_action_required', message: '交接的接受和拒绝只能由人在工作台页面发起。' });
               return reply(200, await gateway.decideWorkbenchHandoff(caseId, decodeURIComponent(handoffDecision[1]!), await body(req), page ? 'page' : 'relay'));
+            }
+            if (routeDecision && req.method === 'POST') {
+              // PAGE_ONLY_ROUTES admitted only the authenticated page or a verified page relay.
+              return reply(200, await gateway.decideWorkbenchCaseRoute(caseId, decodeURIComponent(routeDecision[1]!), await body(req), page ? 'page' : 'relay'));
             }
             if (handoffArtifact && req.method === 'GET') {
               if (url.search) return json(res, 404, { error: 'No workbench route' });
@@ -5028,7 +10423,10 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             return json(res, 404, { error: 'No workbench route' });
           } catch (error) {
             if (error instanceof WorkbenchArtifactError) return json(res, error.status, { error: error.code });
+            if (error instanceof WorkflowError) return json(res, error.status, { error: 'workflow_error', message: error.message });
             if (error instanceof CaseError) return json(res, error.code === 'conflict' ? 409 : error.code === 'not_found' ? 404 : 400, { error: error.code, message: error.message });
+            if (error instanceof CaseDagError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'forbidden' ? 403 : 400,
+              { error: error.code, message: error.message });
             if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
             if (error instanceof SnapshotError) return json(res, error.code === 'changed' ? 409 : 404, { error: error.code, message: error.message });
             return json(res, 404, { error: error instanceof Error ? error.message : 'Case not found' });
@@ -5193,13 +10591,51 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       // Local tools are trusted. The separate tailnet receiver below never exposes /invoke.
       if (req.headers.origin) return json(res, 403, { error: 'Browser-origin invocation is not allowed' });
       const request = z.object({ method: string.optional(), capability: string.optional(), params: z.unknown() }).parse(await body(req));
+      rejectedMethod = request.method ?? request.capability;
+      // Derive the origin session for the audit WITHOUT keeping or logging the params themselves.
+      const params = request.params;
+      rejectedOriginSessionId = params && typeof params === 'object' && !Array.isArray(params)
+        && typeof (params as { originSessionId?: unknown }).originSessionId === 'string'
+        ? (params as { originSessionId: string }).originSessionId : undefined;
       return json(res, 200, await gateway.invoke(request.method ?? request.capability ?? '', request.params));
     } catch (error) {
-      // Align /invoke with the workbench: a fail-closed permission decision is 403, not a generic 400.
+      // Align /invoke with the workbench: deterministic policy/parameter failures are 4xx, never retryable 5xx.
       if ((error instanceof ProcessRequestError || error instanceof HumanReviewError || error instanceof TicketError) && error.code === 'forbidden') {
         return json(res, 403, { error: 'forbidden', message: error.message });
       }
-      return json(res, 400, { error: error instanceof z.ZodError ? 'Invalid method parameters' : error instanceof Error ? error.message : 'Invocation failed' });
+      if (error instanceof CaseError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400,
+        { error: error.code, message: error.message });
+      // Async Todo private RPCs (PR-C): the class decides the status, and a CAS conflict answers the
+      // LATEST boardRevision so the caller can retry against the right version instead of re-reading.
+      if (error instanceof AsyncTodoError) {
+        const status = error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'limit' ? 413 : 400;
+        const boardRevision = rejectedOriginSessionId === undefined ? undefined : gateway.latestAsyncTodoBoardRevision(rejectedOriginSessionId);
+        return json(res, status, { error: error.code, message: error.message,
+          ...(status === 409 && boardRevision !== undefined ? { boardRevision } : {}) });
+      }
+      if (error instanceof CaseDagError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : error.code === 'forbidden' ? 403 : 400,
+        { error: error.code, message: error.message });
+      // P1: a deterministic 400 gets ONE redacted audit line. It names the status/method/originSessionId/
+      // kind and — for a ZodError only — `issues: [{ path, code }]`. It never carries the prompt, the raw
+      // params, a token, a secret or a header. An optional `onInvokeRejected` lets a host record it too.
+      const isZod = error instanceof z.ZodError;
+      const issues = isZod
+        ? error.issues.map(issue => ({ path: issue.path.join('.') || '<root>', code: String(issue.code) }))
+        : undefined;
+      const kind = isZod ? 'schema' : error instanceof Error ? error.name : 'unknown';
+      try {
+        // S8: bound the audit fields so a hostile request cannot flood logs with a megabyte-long method
+        // or origin id. Nothing here is derived from the prompt/params/headers.
+        const audit = { status: 400 as const,
+          method: (rejectedMethod ?? '<unknown>').slice(0, 128),
+          ...(rejectedOriginSessionId !== undefined ? { originSessionId: rejectedOriginSessionId.slice(0, 256) } : {}),
+          kind, ...(issues ? { issues } : {}) };
+        console.error(`[a2a-gateway] invoke.rejected ${JSON.stringify(audit)}`);
+        gateway.onInvokeRejected?.(audit);
+      } catch { /* auditing must never change the response */ }
+      return json(res, 400, isZod
+        ? { error: 'Invalid method parameters', ...(issues ? { issues } : {}) }
+        : { error: error instanceof Error ? error.message : 'Invocation failed' });
     } finally {
       // Workbench/bearer routes mutate state directly; persist any pending coalesced write once the request is done.
       try { gateway.flush(); } catch { /* best effort at the request boundary */ }
@@ -5297,6 +10733,9 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         callbackAbort.abort();
         // Stop the Reader before draining HTTP requests that may be awaiting a scan.
         await gateway.projectDiscovery?.close();
+        // Step-1: end every open SSE response and clear the heartbeat BEFORE `server.close()`, which
+        // would otherwise wait forever on a stream nobody closes.
+        gateway.workbenchEvents.close();
         // Stop accepting requests and drain their ledger writes while this instance
         // still owns the storage lease. Automation continuations and its admission
         // queue can outlive the gateway operation they awaited.
@@ -5307,6 +10746,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
     } };
   } catch (error) {
     callbackAbort.abort();
+    gateway.workbenchEvents.close();
     await Promise.all([stop(server), ...[...callbackServers].map(item => stop(item)), ...(automationServer ? [stop(automationServer)] : [])]);
     await gateway.close(); throw error;
   }

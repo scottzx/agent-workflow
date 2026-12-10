@@ -18,6 +18,7 @@ import type { McpServer } from '@agentclientprotocol/sdk';
 import type { A2AHostControls } from './a2a.js';
 import { HANDOFF_PATH, HANDOFF_TOOLS, type HandoffTool } from './handoff-spec.js';
 import { CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
+import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { TICKET_PATH, TICKET_TOOLS, type TicketTool } from './ticket-spec.js';
 
@@ -28,22 +29,102 @@ export const REVIEW_SUBMIT_PATH = '/1agents-acp/review-submit';
 /** The stateless Streamable HTTP JSON-RPC endpoint a HTTP-capable ACP agent connects to instead of spawning a process. */
 export const REVIEW_MCP_HTTP_PATH = '/1agents-acp/mcp';
 export const CONVERSATION_SEND_PATH = '/1agents-acp/conversation/send';
+export const CONVERSATION_REPLY_PATH = '/1agents-acp/conversation/reply';
+export const CONVERSATION_INBOX_PATH = '/1agents-acp/conversation/inbox';
 export const SESSION_BIND_PATH = '/1agents-acp/conversation/bind';
+/** The stdio fallback's loopback callback for the Layer B coordinator tools. */
+export const COORDINATOR_MCP_PATH = '/1agents-acp/coordinator';
 /** The `oneagents-conversation` server name, re-exported so callers and tests share one source. */
 export { CONVERSATION_MCP_SERVER_NAME };
 const MCP_SCRIPT = fileURLToPath(new URL('./review-mcp.js', import.meta.url));
 
 export const CONVERSATION_SEND_TOOL = 'conversation_send';
+export const CONVERSATION_REPLY_TOOL = 'conversation_reply';
+export const CONVERSATION_INBOX_TOOL = 'conversation_inbox';
 export const SESSION_BIND_TOOL = 'session_bind';
+
+export const CONVERSATION_SEND_DESCRIPTION = '跨对话统一入口：把一句话送到另一个会话（传 toSessionId），或回复一条已有留言（传 replyToMessageId）。发件方身份由当前会话自动锁定，不接受调用方传 fromSessionId/fromHost。expectsReply=true 表示希望对方回复；traceId 可选，用于网关把本次会话消息归因到跨会话因果链（仅发送新消息时使用）。';
+export const CONVERSATION_REPLY_DESCRIPTION = '回复跨会话留言（向后兼容别名，已并入 conversation_send({ replyToMessageId })）：根据 replyToMessageId 回到原发件会话。目标会话、发件方与宿主均由当前认证会话确定，不接受调用方传身份字段；expectsReply 可标记是否希望继续回复。';
+export const CONVERSATION_INBOX_DESCRIPTION = '读取当前会话的跨会话收件箱，可按方向、待处理状态与分页筛选。sessionId 与 host 由当前认证会话自动注入。';
+
+type ConversationParameter = {
+  type: 'string' | 'boolean' | 'number' | 'integer';
+  required?: boolean;
+  description: string;
+  enum?: readonly string[];
+};
+
+/** The native DSH parameter form, shared by native registration and MCP schema generation. */
+export const CONVERSATION_SEND_PARAMETERS = {
+  toSessionId: { type: 'string', description: '接收消息的会话 ID。传 replyToMessageId 时可省略。' },
+  replyToMessageId: { type: 'string', description: '可选：要回复的跨会话留言 ID；传入时自动路由到回复路径，目标由原留言确定。' },
+  text: { type: 'string', required: true, description: '留言正文。' },
+  toHost: { type: 'string', description: '可选：目标会话所在宿主。' },
+  summary: { type: 'string', description: '可选：给接收方看的摘要。' },
+  mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' },
+  messageId: { type: 'string', description: '可选：稳定幂等键。' },
+  expectsReply: { type: 'boolean', description: '可选：是否期待对方通过 conversation_reply 回复；默认 false。' },
+  traceId: { type: 'string', description: '可选：网关跨会话因果归因 traceId；仅发送新消息时使用。' },
+} as const satisfies Record<string, ConversationParameter>;
+
+export const CONVERSATION_REPLY_PARAMETERS = {
+  replyToMessageId: { type: 'string', required: true, description: '要回复的跨会话留言 ID。' },
+  text: { type: 'string', required: true, description: '回复正文。' },
+  messageId: { type: 'string', description: '可选：稳定幂等键。' },
+  mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' },
+  summary: { type: 'string', description: '可选：给原发件方看的摘要。' },
+  expectsReply: { type: 'boolean', description: '可选：是否期待对方继续回复；默认 false。' },
+} as const satisfies Record<string, ConversationParameter>;
+
+export const CONVERSATION_INBOX_PARAMETERS = {
+  direction: { type: 'string', enum: ['all', 'sent', 'received'], description: 'all（默认）、sent 或 received。' },
+  pendingOnly: { type: 'boolean', description: '仅返回待处理留言；默认 false。' },
+  limit: { type: 'integer', description: '可选：最多返回条数，范围为 1–200。' },
+  offset: { type: 'integer', description: '可选：分页偏移，必须为非负整数，默认 0。' },
+} as const satisfies Record<string, ConversationParameter>;
+
+/** Build the strict JSON Schema consumed by MCP from the same properties DSH registers. */
+function conversationInputSchema(parameters: Record<string, ConversationParameter>) {
+  const properties = Object.fromEntries(Object.entries(parameters).map(([key, value]) => {
+    const { required: _required, ...schema } = value;
+    return [key, schema];
+  }));
+  const required = Object.entries(parameters).filter(([, value]) => value.required === true).map(([key]) => key);
+  return { type: 'object', properties, required, additionalProperties: false } as const;
+}
 
 /** Cross-session message sent by `conversation_send`; the sender is always the authenticated session. */
 export interface ConversationSendArgs {
-  toSessionId: string;
+  /** Present for a new message; omitted when `replyToMessageId` routes to the reply path. */
+  toSessionId?: string;
+  /** PR-T6: reply to this message instead of starting a new thread. */
+  replyToMessageId?: string;
   text: string;
   toHost?: string;
   summary?: string;
   mode?: 'queue' | 'steer';
   messageId?: string;
+  expectsReply?: boolean;
+  /** PR-T1 causal tag forwarded to the gateway for `cross_session_msg` attribution. */
+  traceId?: string;
+}
+
+/** Reply routed from the referenced message; all routing and sender fields come from authentication. */
+export interface ConversationReplyArgs {
+  replyToMessageId: string;
+  text: string;
+  messageId?: string;
+  mode?: 'queue' | 'steer';
+  summary?: string;
+  expectsReply?: boolean;
+}
+
+/** Inbox query for the authenticated session; identity and host are never caller-supplied. */
+export interface ConversationInboxArgs {
+  direction?: 'all' | 'sent' | 'received';
+  pendingOnly?: boolean;
+  limit?: number;
+  offset?: number;
 }
 
 /** One-tap host binding via `session_bind`; origin and session ids are always the authenticated session. */
@@ -54,30 +135,127 @@ export interface SessionBindArgs {
 /**
  * Strict validator for `conversation_send`. Rejects any attempt to self-assert the sender identity
  * (`fromSessionId`) or carry unknown fields, matching the tool schema's `additionalProperties: false`.
+ *
+ * PR-T6: the entry is unified, not duplicated. Exactly one destination is required — `toSessionId` for
+ * a new message, `replyToMessageId` for a reply — and a reply cannot smuggle in a target override or a
+ * `traceId` (the gateway derives both from the referenced message).
  */
 export function conversationSendArguments(args: unknown): { ok: true; value: ConversationSendArgs } | { ok: false; error: string } {
-  if (args === undefined || args === null) return { ok: false, error: 'toSessionId and text are required' };
+  if (args === undefined || args === null) return { ok: false, error: 'toSessionId or replyToMessageId, and text, are required' };
   if (typeof args !== 'object' || Array.isArray(args)) return { ok: false, error: 'arguments must be an object' };
   const record = args as Record<string, unknown>;
   if ('fromSessionId' in record) return { ok: false, error: 'fromSessionId is not accepted; the sender identity is bound to the authenticated session' };
-  const allowed = ['toSessionId', 'text', 'toHost', 'summary', 'mode', 'messageId'];
+  if ('fromHost' in record) return { ok: false, error: 'fromHost is not accepted; the sender host is bound to the authenticated session' };
+  const allowed = ['toSessionId', 'replyToMessageId', 'text', 'toHost', 'summary', 'mode', 'messageId', 'expectsReply', 'traceId'];
   const extra = Object.keys(record).filter(key => !allowed.includes(key));
   if (extra.length) return { ok: false, error: `unexpected argument: ${extra.join(', ')}` };
   const toSessionId = typeof record.toSessionId === 'string' ? record.toSessionId.trim() : '';
-  if (!toSessionId) return { ok: false, error: 'toSessionId is required' };
+  const replyToMessageId = typeof record.replyToMessageId === 'string' ? record.replyToMessageId.trim() : '';
+  if (!toSessionId && !replyToMessageId) return { ok: false, error: 'toSessionId or replyToMessageId is required' };
+  if (toSessionId && replyToMessageId) return { ok: false, error: 'Provide either toSessionId or replyToMessageId, not both' };
   const text = typeof record.text === 'string' ? record.text : '';
   if (!text.trim()) return { ok: false, error: 'text is required' };
   if (record.mode !== undefined && record.mode !== 'queue' && record.mode !== 'steer') return { ok: false, error: 'invalid mode' };
-  for (const key of ['toHost', 'summary', 'messageId'] as const) {
+  for (const key of ['toHost', 'summary', 'messageId', 'traceId'] as const) {
     if (record[key] !== undefined && typeof record[key] !== 'string') return { ok: false, error: `${key} must be a string` };
   }
+  if (record.expectsReply !== undefined && typeof record.expectsReply !== 'boolean') return { ok: false, error: 'expectsReply must be a boolean' };
+  if (replyToMessageId) {
+    if (record.toHost !== undefined) return { ok: false, error: 'toHost is not accepted when replying; the target host comes from the referenced message' };
+    if (record.traceId !== undefined) return { ok: false, error: 'traceId is only accepted when sending a new message, not when replying' };
+  }
   return { ok: true, value: {
-    toSessionId,
+    ...(toSessionId ? { toSessionId } : {}),
+    ...(replyToMessageId ? { replyToMessageId } : {}),
     text,
     ...(typeof record.toHost === 'string' && record.toHost.trim() ? { toHost: record.toHost.trim() } : {}),
     ...(typeof record.summary === 'string' && record.summary.trim() ? { summary: record.summary } : {}),
     ...(record.mode === 'queue' || record.mode === 'steer' ? { mode: record.mode } : {}),
     ...(typeof record.messageId === 'string' && record.messageId.trim() ? { messageId: record.messageId } : {}),
+    ...(typeof record.expectsReply === 'boolean' ? { expectsReply: record.expectsReply } : {}),
+    ...(typeof record.traceId === 'string' && record.traceId.trim() ? { traceId: record.traceId } : {}),
+  } };
+}
+
+/**
+ * Route one validated `conversation_send` call (PR-T6).
+ *
+ * The tool surface has one entry, but the gateway keeps two methods: a new message goes to
+ * `session_message_send`, a reply to `session_message_reply`. Keeping the decision in one exported
+ * function means the HTTP endpoint and the stdio MCP process cannot disagree about it.
+ */
+export function conversationSendRoute(value: ConversationSendArgs):
+  { kind: 'send'; args: ConversationSendArgs } | { kind: 'reply'; args: ConversationReplyArgs } {
+  if (value.replyToMessageId !== undefined) {
+    return { kind: 'reply', args: {
+      replyToMessageId: value.replyToMessageId,
+      text: value.text,
+      ...(value.messageId !== undefined ? { messageId: value.messageId } : {}),
+      ...(value.mode !== undefined ? { mode: value.mode } : {}),
+      ...(value.summary !== undefined ? { summary: value.summary } : {}),
+      ...(value.expectsReply !== undefined ? { expectsReply: value.expectsReply } : {}),
+    } };
+  }
+  return { kind: 'send', args: value };
+}
+
+/** Strict validator for `conversation_reply`; it never accepts target, sender, or host overrides. */
+export function conversationReplyArguments(args: unknown): { ok: true; value: ConversationReplyArgs } | { ok: false; error: string } {
+  if (args === undefined || args === null) return { ok: false, error: 'replyToMessageId and text are required' };
+  if (typeof args !== 'object' || Array.isArray(args)) return { ok: false, error: 'arguments must be an object' };
+  const record = args as Record<string, unknown>;
+  for (const key of ['toSessionId', 'toHost', 'fromSessionId', 'fromHost']) {
+    if (key in record) return { ok: false, error: `${key} is not accepted; reply routing and sender identity are bound to the authenticated session and referenced message` };
+  }
+  const allowed = ['replyToMessageId', 'text', 'messageId', 'mode', 'summary', 'expectsReply'];
+  const extra = Object.keys(record).filter(key => !allowed.includes(key));
+  if (extra.length) return { ok: false, error: `unexpected argument: ${extra.join(', ')}` };
+  const replyToMessageId = typeof record.replyToMessageId === 'string' ? record.replyToMessageId.trim() : '';
+  if (!replyToMessageId) return { ok: false, error: 'replyToMessageId is required' };
+  const text = typeof record.text === 'string' ? record.text : '';
+  if (!text.trim()) return { ok: false, error: 'text is required' };
+  if (record.mode !== undefined && record.mode !== 'queue' && record.mode !== 'steer') return { ok: false, error: 'invalid mode' };
+  if (record.expectsReply !== undefined && typeof record.expectsReply !== 'boolean') return { ok: false, error: 'expectsReply must be a boolean' };
+  for (const key of ['messageId', 'summary'] as const) {
+    if (record[key] !== undefined && typeof record[key] !== 'string') return { ok: false, error: `${key} must be a string` };
+  }
+  return { ok: true, value: {
+    replyToMessageId,
+    text,
+    ...(record.mode === 'queue' || record.mode === 'steer' ? { mode: record.mode } : {}),
+    ...(typeof record.messageId === 'string' && record.messageId.trim() ? { messageId: record.messageId } : {}),
+    ...(typeof record.summary === 'string' && record.summary.trim() ? { summary: record.summary } : {}),
+    ...(typeof record.expectsReply === 'boolean' ? { expectsReply: record.expectsReply } : {}),
+  } };
+}
+
+/** Strict validator for `conversation_inbox`; session and host are always injected from authentication. */
+export function conversationInboxArguments(args: unknown): { ok: true; value: ConversationInboxArgs } | { ok: false; error: string } {
+  if (args === undefined) return { ok: true, value: {} };
+  if (args === null) return { ok: false, error: 'arguments must be an object' };
+  if (typeof args !== 'object' || Array.isArray(args)) return { ok: false, error: 'arguments must be an object' };
+  const record = args as Record<string, unknown>;
+  for (const key of ['sessionId', 'host', 'fromSessionId', 'fromHost']) {
+    if (key in record) return { ok: false, error: `${key} is not accepted; the inbox session and host are bound to the authenticated session` };
+  }
+  const extra = Object.keys(record).filter(key => !['direction', 'pendingOnly', 'limit', 'offset'].includes(key));
+  if (extra.length) return { ok: false, error: `unexpected argument: ${extra.join(', ')}` };
+  if (record.direction !== undefined && record.direction !== 'all' && record.direction !== 'sent' && record.direction !== 'received') {
+    return { ok: false, error: 'invalid direction' };
+  }
+  if (record.pendingOnly !== undefined && typeof record.pendingOnly !== 'boolean') return { ok: false, error: 'pendingOnly must be a boolean' };
+  for (const key of ['limit', 'offset'] as const) {
+    const value = record[key];
+    if (value !== undefined && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < (key === 'limit' ? 1 : 0))) {
+      return { ok: false, error: key === 'limit' ? 'limit must be an integer between 1 and 200' : 'offset must be a non-negative integer' };
+    }
+  }
+  if (typeof record.limit === 'number' && record.limit > 200) return { ok: false, error: 'limit must be an integer between 1 and 200' };
+  return { ok: true, value: {
+    ...(record.direction === 'all' || record.direction === 'sent' || record.direction === 'received' ? { direction: record.direction } : {}),
+    ...(typeof record.pendingOnly === 'boolean' ? { pendingOnly: record.pendingOnly } : {}),
+    ...(typeof record.limit === 'number' ? { limit: record.limit } : {}),
+    ...(typeof record.offset === 'number' ? { offset: record.offset } : {}),
   } };
 }
 
@@ -243,15 +421,12 @@ export const CORE_MCP_TOOLS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   { name: SESSION_BIND_TOOL, description: '一键把当前会话绑定到宿主，以便自动接收 A2A 完成通知与跨会话留言。originSessionId 与 sessionId 都由本会话自动锁定，不接受调用方传。host 省略时用默认宿主。',
     inputSchema: { type: 'object', properties: { host: { type: 'string', description: '可选：目标宿主名，省略用默认宿主。' } }, required: [], additionalProperties: false } },
-  { name: CONVERSATION_SEND_TOOL, description: '跨对话留言：把一句话送到另一个会话。发件方身份由本会话的 HMAC 鉴权自动锁定，不接受调用方传 fromSessionId。',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['toSessionId', 'text'], properties: {
-      toSessionId: { type: 'string', description: '接收消息的会话 ID。' },
-      text: { type: 'string', description: '留言正文。' },
-      toHost: { type: 'string', description: '可选：目标会话所在宿主。' },
-      summary: { type: 'string', description: '可选：给接收方看的摘要。' },
-      mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue（默认）或 steer。' },
-      messageId: { type: 'string', description: '可选：稳定幂等键。' },
-    } } },
+  { name: CONVERSATION_SEND_TOOL, description: CONVERSATION_SEND_DESCRIPTION,
+    inputSchema: conversationInputSchema(CONVERSATION_SEND_PARAMETERS) },
+  { name: CONVERSATION_REPLY_TOOL, description: CONVERSATION_REPLY_DESCRIPTION,
+    inputSchema: conversationInputSchema(CONVERSATION_REPLY_PARAMETERS) },
+  { name: CONVERSATION_INBOX_TOOL, description: CONVERSATION_INBOX_DESCRIPTION,
+    inputSchema: conversationInputSchema(CONVERSATION_INBOX_PARAMETERS) },
   { name: ROLE_RULES_TOOL.name, description: ROLE_RULES_TOOL.description,
     inputSchema: { type: 'object', properties: ROLE_RULES_TOOL.parameters, required: [...ROLE_RULES_TOOL.required], additionalProperties: false } },
   { name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
@@ -266,7 +441,7 @@ export const A2A_MCP_TOOLS = [
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })),
 ] as const;
 
-/** The full 10-tool catalogue, used for `tools/call` validation and when no A2A filter is supplied. */
+/** The full 12-tool catalogue, used for `tools/call` validation and when no A2A filter is supplied. */
 const REVIEW_MCP_TOOLS = [...CORE_MCP_TOOLS, ...A2A_MCP_TOOLS] as const;
 
 type McpContent = { content: { type: 'text'; text: string }[]; isError?: boolean };
@@ -282,10 +457,21 @@ export interface ReviewMcpHttpHandlers {
   runRoleRules?: (sessionId: string, args: { roleId: string; phase?: RoleRulesPhaseName }) => Promise<string>;
   /** Cross-session message; the sender is always the authenticated `sessionId`. */
   runConversationSend?: (sessionId: string, args: ConversationSendArgs) => Promise<string>;
+  /** Reply to a cross-session message; routing and sender are derived by the gateway. */
+  runConversationReply?: (sessionId: string, args: ConversationReplyArgs) => Promise<string>;
+  /** Inbox query for the authenticated session on its default host. */
+  runConversationInbox?: (sessionId: string, args: ConversationInboxArgs) => Promise<string>;
   /** One-tap host binding for the authenticated `sessionId`. */
   runSessionBind?: (sessionId: string, args: SessionBindArgs) => Promise<string>;
+  /**
+   * The Layer B coordinator tools, run in-process. Injected only when this host has a workbench; the
+   * 11 tools are exposed only while the session is NOT running an A2A execution task.
+   */
+  runCoordinator?: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>;
   /** Whether the session is running an A2A execution task; `false` hides the ticket/handoff tools. */
   hasA2AExecution?: (sessionId: string) => boolean;
+  /** False on hosts with inbound A2A disabled; hides and rejects the A2A-only submit tool. */
+  allowSubmit?: boolean;
 }
 
 async function hostSecret(file: string): Promise<Buffer> {
@@ -341,6 +527,9 @@ export class ReviewHandBack {
     agent?: string;
     transport?: ReviewMcpTransport;
     mcpCapabilities?: { readonly http?: boolean; readonly sse?: boolean };
+    defaultHost?: string;
+    /** Present only when this session may see the Layer B coordinator tools (not running an A2A task). */
+    coordinator?: { url: string };
   } = {}): McpServer {
     const transport = options.transport ?? normalizeTransport(process.env.ONEAGENTS_REVIEW_MCP_TRANSPORT);
     const http = transport === 'http' || (transport === 'auto' && autoUsesHttp(options));
@@ -352,19 +541,24 @@ export class ReviewHandBack {
         ] };
     }
     const node = resolveLightNode();
+    const a2aEnabled = Boolean(this.host);
+    const sessionHost = options.defaultHost?.trim() || process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
     // The caps keep even a fallback process small; ELECTRON_RUN_AS_NODE only matters for the Electron shell.
     return { name: CONVERSATION_MCP_SERVER_NAME, command: node.command,
       args: ['--max-semi-space-size=4', '--max-old-space-size=64', MCP_SCRIPT], env: [
         ...(node.electron ? [{ name: 'ELECTRON_RUN_AS_NODE', value: '1' }] : []),
-        { name: 'ONEAGENTS_REVIEW_URL', value: new URL(REVIEW_SUBMIT_PATH, origin).href },
-        { name: 'ONEAGENTS_TICKET_URL', value: new URL(TICKET_PATH, origin).href },
-        { name: 'ONEAGENTS_HANDOFF_URL', value: new URL(HANDOFF_PATH, origin).href },
+        ...(a2aEnabled ? [{ name: 'ONEAGENTS_REVIEW_URL', value: new URL(REVIEW_SUBMIT_PATH, origin).href }] : []),
+        ...(a2aEnabled ? [{ name: 'ONEAGENTS_TICKET_URL', value: new URL(TICKET_PATH, origin).href }] : []),
+        ...(a2aEnabled ? [{ name: 'ONEAGENTS_HANDOFF_URL', value: new URL(HANDOFF_PATH, origin).href }] : []),
         { name: 'ONEAGENTS_ROLE_RULES_URL', value: new URL(ROLE_RULES_PATH, origin).href },
         { name: 'ONEAGENTS_CONVERSATION_SEND_URL', value: new URL(CONVERSATION_SEND_PATH, origin).href },
+        { name: 'ONEAGENTS_CONVERSATION_REPLY_URL', value: new URL(CONVERSATION_REPLY_PATH, origin).href },
+        { name: 'ONEAGENTS_CONVERSATION_INBOX_URL', value: new URL(CONVERSATION_INBOX_PATH, origin).href },
         { name: 'ONEAGENTS_SESSION_BIND_URL', value: new URL(SESSION_BIND_PATH, origin).href },
+        ...(options.coordinator ? [{ name: 'ONEAGENTS_COORDINATOR_URL', value: options.coordinator.url }] : []),
         { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
         { name: 'ONEAGENTS_REVIEW_TOKEN', value: this.token(sessionId) },
-        { name: 'ONEAGENTS_SESSION_HOST', value: process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local' },
+        { name: 'ONEAGENTS_SESSION_HOST', value: sessionHost },
         { name: 'ONEAGENTS_DSH_ORIGIN', value: origin },
       ] };
   }
@@ -447,6 +641,37 @@ export class ReviewHandBack {
       if (call.body.tool !== CONVERSATION_SEND_TOOL) return reply(400, { error: 'Unknown conversation tool or invalid arguments' });
       const parsed = conversationSendArguments(call.body.arguments ?? {});
       if ('error' in parsed) return reply(400, { error: parsed.error });
+      // This loopback endpoint only owns the SEND runner. A reply is routed by the MCP client to the
+      // reply endpoint (same validation), so accepting one here would drop its target on the floor.
+      if (conversationSendRoute(parsed.value).kind === 'reply') {
+        return reply(400, { error: 'replyToMessageId must be sent to the conversation reply endpoint' });
+      }
+      try { reply(200, { text: await run(call.sessionId, parsed.value) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
+  /** Reply routing comes only from the authenticated session and the referenced message. */
+  conversationReplyHandler(run: (sessionId: string, args: ConversationReplyArgs) => Promise<string>) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      if (call.body.tool !== CONVERSATION_REPLY_TOOL) return reply(400, { error: 'Unknown conversation tool or invalid arguments' });
+      const parsed = conversationReplyArguments(call.body.arguments ?? {});
+      if ('error' in parsed) return reply(400, { error: parsed.error });
+      try { reply(200, { text: await run(call.sessionId, parsed.value) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
+  /** Inbox identity and host come only from the authenticated session. */
+  conversationInboxHandler(run: (sessionId: string, args: ConversationInboxArgs) => Promise<string>) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      if (call.body.tool !== CONVERSATION_INBOX_TOOL) return reply(400, { error: 'Unknown conversation tool or invalid arguments' });
+      const parsed = conversationInboxArguments(call.body.arguments ?? {});
+      if ('error' in parsed) return reply(400, { error: parsed.error });
       try { reply(200, { text: await run(call.sessionId, parsed.value) }); }
       catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
     };
@@ -464,6 +689,25 @@ export class ReviewHandBack {
       const parsed = sessionBindArguments(call.body.arguments ?? {});
       if ('error' in parsed) return reply(400, { error: parsed.error });
       try { reply(200, { text: await run(call.sessionId, parsed.value) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
+  /** The stdio fallback's Layer B coordinator tools; `run` is the same executor the native/HTTP surfaces use. */
+  coordinatorHandler(run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>,
+    options: { blocked?: (sessionId: string) => boolean } = {}) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      // M3: a session that is itself running an A2A task can never use the Layer B surface.
+      if (options.blocked?.(call.sessionId)) {
+        return reply(403, { error: 'a2a_execution_in_progress', message: 'A2A 执行中的子工位不能调用协调者工具（Layer B）' });
+      }
+      const tool = call.body.tool, args = call.body.arguments ?? {};
+      if (typeof tool !== 'string' || !COORDINATOR_TOOL_NAMES.includes(tool as never) || typeof args !== 'object' || Array.isArray(args)) {
+        return reply(400, { error: 'Unknown coordinator tool or invalid arguments' });
+      }
+      try { reply(200, { text: await run(call.sessionId, tool, args as Record<string, unknown>) }); }
       catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
     };
   }
@@ -497,15 +741,24 @@ export class ReviewHandBack {
       if (method === 'tools/list') {
         // An ordinary main session sees only the identity-anchor core; the ticket/handoff tools
         // appear only while the session is running an A2A execution task. When the host cannot
-        // tell (no callback), the full 10-tool catalogue is returned for compatibility.
+        // tell (no callback), the full 12-tool catalogue is returned for compatibility.
         const a2aToolsVisible = !handlers.hasA2AExecution || handlers.hasA2AExecution(sessionId) !== false;
-        return send({ tools: a2aToolsVisible ? REVIEW_MCP_TOOLS : CORE_MCP_TOOLS });
+        const coreTools = handlers.allowSubmit === false
+          ? CORE_MCP_TOOLS.filter(tool => tool.name !== SUBMIT_TOOL)
+          : CORE_MCP_TOOLS;
+        // Layer B coordinator tools: only when injected AND the session is NOT running an A2A task.
+        const coordinatorTools = handlers.runCoordinator && !(handlers.hasA2AExecution?.(sessionId) ?? false)
+          ? coordinatorMcpTools() : [];
+        return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools] });
       }
       if (method === 'tools/call') {
         const name = params.name;
         // Validate against the full catalogue so an old cached client that calls a hidden
         // ticket/handoff tool still gets the existing explicit error instead of a protocol fault.
-        if (typeof name !== 'string' || !REVIEW_MCP_TOOLS.some(tool => tool.name === name)) return fail(-32602, `Unknown tool: ${String(name)}`);
+        if (typeof name !== 'string'
+          || (!REVIEW_MCP_TOOLS.some(tool => tool.name === name) && !COORDINATOR_TOOL_NAMES.includes(name as never))) {
+          return fail(-32602, `Unknown tool: ${String(name)}`);
+        }
         return send(await this.callHttpTool(sessionId, name, params.arguments, { handlers, defaultHost, origin }));
       }
       return fail(-32601, `Method not found: ${method}`);
@@ -527,8 +780,30 @@ export class ReviewHandBack {
     if (name === CONVERSATION_SEND_TOOL) {
       const parsed = conversationSendArguments(rawArgs);
       if ('error' in parsed) return failure(parsed.error);
+      // PR-T6: one tool name, two gateway paths. A reply must reach the reply runner (and its
+      // authenticated `fromSessionId + fromHost`), never the send runner with a missing target.
+      const route = conversationSendRoute(parsed.value);
+      if (route.kind === 'reply') {
+        if (!handlers.runConversationReply) return failure('This MCP server was started without its DSH session binding');
+        try { return text(await handlers.runConversationReply(sessionId, route.args)); }
+        catch (error) { return failure(message(error)); }
+      }
       if (!handlers.runConversationSend) return failure('This MCP server was started without its DSH session binding');
-      try { return text(await handlers.runConversationSend(sessionId, parsed.value)); }
+      try { return text(await handlers.runConversationSend(sessionId, route.args)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (name === CONVERSATION_REPLY_TOOL) {
+      const parsed = conversationReplyArguments(rawArgs);
+      if ('error' in parsed) return failure(parsed.error);
+      if (!handlers.runConversationReply) return failure('This MCP server was started without its DSH session binding');
+      try { return text(await handlers.runConversationReply(sessionId, parsed.value)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (name === CONVERSATION_INBOX_TOOL) {
+      const parsed = conversationInboxArguments(rawArgs);
+      if ('error' in parsed) return failure(parsed.error);
+      if (!handlers.runConversationInbox) return failure('This MCP server was started without its DSH session binding');
+      try { return text(await handlers.runConversationInbox(sessionId, parsed.value)); }
       catch (error) { return failure(message(error)); }
     }
     if (name === SESSION_BIND_TOOL) {
@@ -541,6 +816,7 @@ export class ReviewHandBack {
     if (name === SUBMIT_TOOL) {
       const summary = (rawArgs as { summary?: unknown } | undefined)?.summary;
       if (typeof summary !== 'string' || !summary.trim()) return failure('summary is required');
+      if (handlers.allowSubmit === false) return failure('A2A is not enabled on this DSH host');
       try { return text(await this.submit(sessionId, summary)); }
       catch (error) { return failure(message(error)); }
     }
@@ -549,6 +825,14 @@ export class ReviewHandBack {
       if ('error' in parsed) return failure(parsed.error);
       if (!handlers.runRoleRules) return failure('This MCP server was started without its DSH session binding');
       try { return text(await handlers.runRoleRules(sessionId, parsed.value)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (COORDINATOR_TOOL_NAMES.includes(name as never)) {
+      // M3: fail closed for a session that is currently executing an A2A task; never touch the gateway.
+      if (handlers.hasA2AExecution?.(sessionId)) return failure('A2A 执行中的子工位不能调用协调者工具（Layer B）');
+      if (!handlers.runCoordinator) return failure('This MCP server was started without its DSH session binding');
+      if (rawArgs !== undefined && (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))) return failure('arguments must be an object');
+      try { return text(await handlers.runCoordinator(sessionId, name, (rawArgs ?? {}) as Record<string, unknown>)); }
       catch (error) { return failure(message(error)); }
     }
     const args = rawArgs ?? {};
