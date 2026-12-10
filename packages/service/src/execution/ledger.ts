@@ -11,9 +11,12 @@ import type { SafeErrorSummary } from '../safe-error-summary.js';
 import {
   foldStepsToExecutionStatus, initializeSteps, transitionStep,
   type CompanionSessionRef, type CompanionSessionRole, type JobCompanionSessions,
-  type StepAction, type StepDefinition, type StepRecord, type StepTransitionResult,
+  type StepAction, type StepDefinition, type StepGatesConfig, type StepRecord, type StepTransitionResult,
 } from './step-orchestration.js';
 import type { StepWorkflow } from '../rsi/engine.js';
+import {
+  applyQueueContractChange, buildLockedTailRecords, type CompiledAsyncTodoQueue,
+} from './async-todo-compiler.js';
 import {
   AsyncTodoError,
   MAX_NON_TOMBSTONE_TODOS,
@@ -22,7 +25,10 @@ import {
   assertTodoDependencyGraph,
   asyncTodoBoardJobId,
   computeTodoContractDigest,
+  isAsyncTodoJob,
+  latestReviewStatus,
   normalizeTodoGates,
+  queueDeliveryResultRevision,
   projectTodoLifecycle,
   todoJobFactsOf,
   todoUpdateItemInputSchema,
@@ -37,6 +43,7 @@ import {
   type TodoJobFacts,
   type TodoJobLink,
   type TodoLifecycle,
+  type TodoReviewRecord,
   type TodoUpdateItemInput,
 } from './async-todo.js';
 import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
@@ -297,6 +304,12 @@ export interface LedgerPrepareInput {
    * back to their own `jobId` at read time).
    */
   traceId?: string;
+  /**
+   * The vertical Async Todo queue this job is seeded from (PR-B). Every item is CREATED and BOUND to the
+   * job inside the same transaction that creates the Job/Attempt/steps, so a queue can never exist
+   * half-bound. `stepId` must equal the compiled step of that todo (the gateway compiles first).
+   */
+  asyncTodoQueue?: { queueId?: string; contracts: readonly { input: TodoItemInput; stepId: string }[] };
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
@@ -361,6 +374,58 @@ export interface AsyncTodoFilter {
   caseId?: string;
   limit?: number;
   offset?: number;
+}
+
+/** One item verdict on a vertical queue (§5.1 item 6). Never a `BusinessAcceptance` by itself. */
+export interface AsyncTodoQueueReviewInput {
+  todoId: string;
+  reviewStatus: 'accepted' | 'changes_requested';
+  note?: string;
+  decidedBy?: LedgerActor;
+  attemptId?: string;
+  resultRevision?: string;
+  resultDigest?: string;
+  now?: string;
+}
+
+export interface AsyncTodoQueueReviewResult {
+  review: TodoReviewRecord;
+  /** The unique whole-contract acceptance, when this single review completed (or returned) the contract. */
+  acceptance?: BusinessAcceptance;
+  /** True when a `person` Todo keeps the queue at `blocked_human` until the workbench decides. */
+  awaitingPerson: boolean;
+}
+
+/** The whole-contract acceptance of one queue delivery (§5.1 item 6). */
+export interface AsyncTodoQueueAcceptInput {
+  decidedBy: LedgerActor;
+  note?: string;
+  attemptId?: string;
+  resultRevision?: string;
+  resultDigest?: string;
+  now?: string;
+}
+
+/**
+ * A runtime queue-tail mutation (§5.5). `append` is compiled OUTSIDE the transaction (freezes included);
+ * the mutation itself is one synchronous CAS over BOTH revisions.
+ */
+export interface AsyncTodoQueueTailInput {
+  expectedJobVersion: number;
+  expectedBoardRevision: number;
+  append?: CompiledAsyncTodoQueue;
+  remove?: readonly string[];
+  update?: readonly { todoId: string; goal?: string; gates?: StepGatesConfig }[];
+  now?: string;
+}
+
+export interface AsyncTodoQueueTailResult {
+  jobVersion: number;
+  queueRevision: number;
+  boardRevision: number;
+  appendedTodoIds: string[];
+  removedTodoIds: string[];
+  updatedTodoIds: string[];
 }
 
 /** Does this job (hot or archived) already own the Async Todo id? */
@@ -1048,12 +1113,34 @@ export class JobLedger {
     return this.mutate(state => {
       const job = this.job(state, originSessionId, jobId);
       if (!job.steps || !job.steps.length) throw new Error('Job has no steps to transition');
-      const result = transitionStep(job.steps, stepId, action, options.now ?? now());
+      const timestamp = options.now ?? now();
+      // Async Todo v1 (§5.4 item 1): the person-only / override guards are derived HERE from the job's
+      // own markers and the bound Todo contract. No caller can pass them, so no entry point can bypass
+      // them; a traditional (non Async Todo) multi-step job keeps the historical `false`/`false`.
+      const transitionOptions = this.stepTransitionOptions(state, job, stepId);
+      const result = transitionStep(job.steps, stepId, action, timestamp, transitionOptions);
       job.steps = result.steps;
       const active = result.steps.find(step => ['running', 'checking', 'awaiting_approval', 'blocked'].includes(step.status));
       job.currentStepId = active?.stepId ?? result.steps[result.steps.length - 1]?.stepId;
-      this.event(state, job, undefined, result.eventType, result.eventData);
-      if (result.unlockedStepId) this.event(state, job, undefined, 'step.unlocked', { stepId: result.unlockedStepId });
+      const finalStepPassedEverything = Boolean(job.asyncTodoQueueId)
+        && result.eventType === 'step.passed'
+        && result.steps.every(step => step.status === 'passed');
+      if (finalStepPassedEverything) {
+        const finalStep = result.steps.find(step => step.stepId === stepId)!;
+        // 1) `step.passed` first, WITHOUT folding to `completed` (no mid-way refresh — trace order is real).
+        this.appendEvent(state, job, undefined, result.eventType, result.eventData, timestamp);
+        if (result.unlockedStepId) this.appendEvent(state, job, undefined, 'step.unlocked', { stepId: result.unlockedStepId }, timestamp);
+        // 2) the dedicated aggregate `queue_delivery` attempt + the persisted monotonic binding.
+        const binding = this.finalizeStepJobDelivery(state, job, finalStep, action, timestamp);
+        // 3) ONE event that folds the job to `completed` after the aggregate delivery is durable.
+        this.event(state, job, binding.attemptId, 'queue.delivery_finalized', {
+          deliverySeq: binding.deliverySeq, transitionKey: binding.transitionKey, attemptId: binding.attemptId,
+          resultRevision: binding.resultRevision, resultDigest: binding.resultDigest,
+        });
+      } else {
+        this.event(state, job, undefined, result.eventType, result.eventData);
+        if (result.unlockedStepId) this.event(state, job, undefined, 'step.unlocked', { stepId: result.unlockedStepId });
+      }
       // Preserve a pending human request from the current attempt unless the caller explicitly overrides it.
       const currentAttempt = Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined;
       const pending = options.hasPendingProcessRequest
@@ -1061,6 +1148,94 @@ export class JobLedger {
       job.executionStatus = foldStepsToExecutionStatus(result.steps, { hasPendingProcessRequest: pending });
       return result;
     });
+  }
+
+  /**
+   * The state-machine guards of one transition, derived from durable facts only.
+   *
+   * Every job carrying `asyncTodoId` (horizontal single Todo, including a default `coordinator` one) or
+   * `asyncTodoQueueId` (vertical queue) requires a person for `approve` / `recover_takeover_pass`, and
+   * only the bound Todo's `acceptance.allowHumanOverride` can let a person skip a configured, unpassed
+   * auto gate. Both `recoverBlockedStep()`, the workbench page and every RPC path call this method, so
+   * there is no internal bypass. A job with neither marker keeps the pre-v1 behaviour exactly.
+   */
+  private stepTransitionOptions(state: LedgerState, job: LedgerJob, stepId: string): { requirePersonForApproval: boolean; allowHumanOverride: boolean } {
+    if (!isAsyncTodoJob(job)) return { requirePersonForApproval: false, allowHumanOverride: false };
+    const todoId = job.asyncTodoId ?? job.steps?.find(step => step.stepId === stepId)?.asyncTodoId;
+    const boards = state.asyncTodos;
+    const board = boards && Object.hasOwn(boards, job.originSessionId) ? boards[job.originSessionId] : undefined;
+    const todo = todoId !== undefined && board && Object.hasOwn(board.items, todoId) ? board.items[todoId] : undefined;
+    return { requirePersonForApproval: true, allowHumanOverride: todo?.acceptance.allowHumanOverride === true };
+  }
+
+  /**
+   * Persist the ONE aggregate delivery of a vertical queue job (§5.1 item 1–4) inside the caller's
+   * mutation. It creates a dedicated `operation:'queue_delivery'` attempt that never overwrites a Step
+   * attempt, bumps the MONOTONIC `deliverySeq` (never an attempt count), and is idempotent on the
+   * final-step transition key.
+   */
+  private finalizeStepJobDelivery(state: LedgerState, job: LedgerJob, finalStep: StepRecord, action: StepAction,
+    timestamp: string): QueueDeliveryBinding {
+    const priorDeliverySeq = job.queueDelivery?.deliverySeq ?? 0;
+    const transitionKey = createHash('sha256').update(canonical({
+      jobId: job.jobId, finalStepId: finalStep.stepId, stepAttemptIndex: finalStep.attemptCount,
+      actionType: action.type, stepResultRevision: finalStep.resultRevision ?? null,
+      stepResultDigest: finalStep.resultDigest ?? null, priorDeliverySeq,
+    })).digest('hex');
+    const previous = job.queueDelivery;
+    // Exactly the same final-step transition replayed (a duplicate callback) returns the recorded binding.
+    if (previous && previous.transitionKey === transitionKey) return clone(previous);
+    const deliverySeq = priorDeliverySeq + 1;
+    const resultRevision = queueDeliveryResultRevision(job.jobId, deliverySeq);
+    // The aggregate is every passed step's frozen artifacts, deduplicated by (path, digest).
+    const artifacts: Array<{ path: string; digest: string; size?: number; mediaType?: string; url?: string }> = [];
+    const seenArtifacts = new Set<string>();
+    for (const step of job.steps ?? []) {
+      if (step.status !== 'passed') continue;
+      for (const artifact of step.frozenArtifacts ?? []) {
+        const key = `${artifact.path} ${artifact.digest}`;
+        if (seenArtifacts.has(key)) continue;
+        seenArtifacts.add(key);
+        artifacts.push(clone(artifact));
+      }
+    }
+    const artifactContent = artifacts
+      .map(artifact => `${artifact.path}:${artifact.digest}${artifact.size !== undefined ? `:${artifact.size}` : ''}`)
+      .sort().join('|');
+    const resultDigest = createHash('sha256').update(artifactContent || resultRevision).digest('hex');
+    const triggering = Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined;
+    const attemptId = randomUUID();
+    const attempt: LedgerAttempt = {
+      attemptId, jobId: job.jobId, operation: 'queue_delivery', requestDigest: transitionKey,
+      targetId: job.targetId,
+      ...(triggering?.targetConfigVersion !== undefined ? { targetConfigVersion: triggering.targetConfigVersion } : {}),
+      ...(triggering?.connectionId !== undefined ? { connectionId: triggering.connectionId } : {}),
+      ...(triggering?.connectionVersion !== undefined ? { connectionVersion: triggering.connectionVersion } : {}),
+      // The provider is COPIED from the final step's own round; the synthetic delivery never invents one.
+      provider: triggering?.provider ?? 'a2a',
+      targetSnapshot: clone(triggering?.targetSnapshot ?? { targetId: job.targetId }),
+      input: { kind: 'queue_delivery', transitionKey, deliverySeq },
+      submissionStatus: 'accepted', executionStatus: 'completed', stale: false,
+      createdAt: timestamp, updatedAt: timestamp,
+      timing: { preparedAt: timestamp, terminalAt: timestamp },
+      result: {
+        attemptId, resultRevision, resultDigest, resultAvailable: true, artifactLinks: [], observedAt: timestamp,
+        resultArtifacts: artifacts.map(artifact => ({
+          path: artifact.path, sha256: artifact.digest,
+          ...(artifact.size !== undefined ? { size: artifact.size } : {}),
+          ...(artifact.mediaType ? { mediaType: artifact.mediaType } : {}),
+        })),
+      },
+    };
+    // Deliberately absent: `backendRunRef`, `sessionRole`, `stepId`. The executor slot's contextId stays
+    // untouched so a later person rollback still resumes the SAME main session.
+    state.attempts[attemptId] = attempt;
+    const binding: QueueDeliveryBinding = {
+      deliverySeq, transitionKey, attemptId, resultRevision, resultDigest, businessAcceptanceRecorded: false,
+    };
+    job.queueDelivery = binding;
+    job.currentAttemptId = attemptId;
+    return clone(binding);
   }
   /** Create or patch one companion-session slot on a job and record the change (`session.updated`). */
   updateCompanionSession(originSessionId: string, jobId: string, role: CompanionSessionRole, patch: Partial<CompanionSessionRef>,
@@ -1566,6 +1741,339 @@ export class JobLedger {
     });
   }
 
+  // -----------------------------------------------------------------------------------------------
+  // Vertical queue acceptance (PR-B §5.1 item 6): the ONE whole-contract BusinessAcceptance.
+  // The shared `acceptance()` above is untouched: a non-queue job keeps its exact historical contract.
+  // -----------------------------------------------------------------------------------------------
+
+  /** The vertical queue job plus its finalized aggregate delivery, or a fail-closed error. */
+  private queueDeliveryJob(state: LedgerState, originSessionId: string, jobId: string):
+    { job: LedgerJob; binding: QueueDeliveryBinding; board: AsyncTodoBoard } {
+    const job = this.job(state, originSessionId, jobId);
+    if (!job.asyncTodoQueueId) throw new AsyncTodoError('invalid', `Job ${jobId} is not a vertical Async Todo queue job`);
+    const binding = job.queueDelivery;
+    if (!binding) throw new AsyncTodoError('conflict', `Job ${jobId} has no finalized aggregate delivery yet`);
+    const boards = state.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    if (!board) throw new AsyncTodoError('not_found', 'No async todo board for this origin');
+    return { job, binding, board };
+  }
+
+  /** The queue's todo ids in compiled step order (the plan order, never a board sort). */
+  private queueTodoIds(job: LedgerJob): string[] {
+    return (job.steps ?? []).map(step => step.asyncTodoId).filter((value): value is string => value !== undefined);
+  }
+
+  /** Refuse to write a second acceptance for one aggregate result revision. */
+  private assertQueueAcceptanceUnwritten(state: LedgerState, job: LedgerJob, binding: QueueDeliveryBinding): void {
+    if (binding.businessAcceptanceRecorded) {
+      throw new AsyncTodoError('conflict', `Aggregate delivery ${binding.resultRevision} already has its whole-contract acceptance`);
+    }
+    const existing = (state.acceptances[job.jobId] ?? []).find(item => item.attemptId === binding.attemptId
+      && item.resultRevision === binding.resultRevision && item.resultDigest === binding.resultDigest);
+    if (existing) {
+      binding.businessAcceptanceRecorded = true;
+      throw new AsyncTodoError('conflict', `Aggregate delivery ${binding.resultRevision} already has a ${existing.reviewStatus} acceptance`);
+    }
+  }
+
+  /** Write the unique whole-contract acceptance and flip the persisted "already recorded" flag. */
+  private writeQueueAcceptance(state: LedgerState, job: LedgerJob, binding: QueueDeliveryBinding, input: {
+    reviewStatus: 'accepted' | 'changes_requested'; note?: string; decidedBy?: LedgerActor; timestamp: string;
+  }): BusinessAcceptance {
+    this.assertQueueAcceptanceUnwritten(state, job, binding);
+    const record: BusinessAcceptance = {
+      attemptId: binding.attemptId, resultRevision: binding.resultRevision, resultDigest: binding.resultDigest,
+      reviewStatus: input.reviewStatus, recordedAt: input.timestamp,
+      ...(input.note ? { note: input.note } : {}), ...(input.decidedBy ? { decidedBy: clone(input.decidedBy) } : {}),
+    };
+    (state.acceptances[job.jobId] ??= []).push(record);
+    binding.businessAcceptanceRecorded = true;
+    this.event(state, job, binding.attemptId, 'job.acceptance_recorded', record);
+    return clone(record);
+  }
+
+  /**
+   * Record ONE item verdict of a vertical queue and apply the dual-branch whole-contract rule:
+   *
+   *   - `changes_requested` on a not-yet-accepted aggregate revision immediately writes the SINGLE
+   *     `BusinessAcceptance(changes_requested)` (its note names the `asyncTodoId`) and never opens a
+   *     convention;
+   *   - `accepted` writes the whole-contract `accepted` ONLY when every queue item's latest verdict is
+   *     `accepted` AND no queue item is `advancePolicy:'person'`. A queue containing a person item stays
+   *     at `blocked_human` for the authenticated workbench (`acceptAsyncTodoQueueJob`).
+   */
+  reviewAsyncTodoQueueItem(originSessionId: string, jobId: string, input: AsyncTodoQueueReviewInput): AsyncTodoQueueReviewResult {
+    nonempty(originSessionId, 'originSessionId'); nonempty(jobId, 'jobId'); nonempty(input.todoId, 'todoId');
+    if (input.reviewStatus !== 'accepted' && input.reviewStatus !== 'changes_requested') {
+      throw new AsyncTodoError('invalid', 'A queue item review must be accepted or changes_requested');
+    }
+    const timestamp = input.now ?? now();
+    return this.mutate(state => {
+      const { job, binding, board } = this.queueDeliveryJob(state, originSessionId, jobId);
+      if (input.attemptId !== undefined && input.attemptId !== binding.attemptId) throw new AsyncTodoError('conflict', 'Review attempt does not match the aggregate delivery attempt');
+      if (input.resultRevision !== undefined && input.resultRevision !== binding.resultRevision) throw new AsyncTodoError('conflict', 'Review result revision does not match the aggregate delivery');
+      if (input.resultDigest !== undefined && input.resultDigest !== binding.resultDigest) throw new AsyncTodoError('conflict', 'Review result digest does not match the aggregate delivery');
+      this.assertQueueAcceptanceUnwritten(state, job, binding);
+      if (!this.queueTodoIds(job).includes(input.todoId)) throw new AsyncTodoError('not_found', `Todo ${input.todoId} is not part of queue job ${jobId}`);
+      const todo = Object.hasOwn(board.items, input.todoId) ? board.items[input.todoId] : undefined;
+      if (!todo) throw new AsyncTodoError('not_found', `No async todo ${input.todoId} in origin scope`);
+      const review: TodoReviewRecord = {
+        reviewId: randomUUID(), attemptId: binding.attemptId, resultRevision: binding.resultRevision,
+        resultDigest: binding.resultDigest, reviewStatus: input.reviewStatus, recordedAt: timestamp,
+        ...(input.note ? { note: input.note } : {}), ...(input.decidedBy ? { decidedBy: clone(input.decidedBy) } : {}),
+      };
+      todo.reviews = [...todo.reviews, review];
+      todo.todoRevision += 1;
+      todo.updatedAt = timestamp;
+      this.appendAsyncTodoEvent(state, board, 'async_todo.reviewed', {
+        kind: 'async_todo.reviewed', todoId: input.todoId, jobId, reviewId: review.reviewId,
+        reviewStatus: review.reviewStatus, attemptId: binding.attemptId, resultRevision: binding.resultRevision,
+        resultDigest: binding.resultDigest,
+      }, timestamp);
+      let acceptance: BusinessAcceptance | undefined;
+      let awaitingPerson = false;
+      if (input.reviewStatus === 'changes_requested') {
+        acceptance = this.writeQueueAcceptance(state, job, binding, {
+          reviewStatus: 'changes_requested',
+          note: `${input.note ? `${input.note} ` : ''}(asyncTodoId=${input.todoId})`,
+          ...(input.decidedBy ? { decidedBy: input.decidedBy } : {}), timestamp,
+        });
+      } else {
+        const todoIds = this.queueTodoIds(job);
+        const allAccepted = todoIds.length > 0 && todoIds.every(todoId => {
+          const item = Object.hasOwn(board.items, todoId) ? board.items[todoId] : undefined;
+          return item !== undefined && latestReviewStatus(item) === 'accepted';
+        });
+        const hasPersonItem = todoIds.some(todoId => board.items[todoId]?.advancePolicy === 'person');
+        if (allAccepted && hasPersonItem) {
+          // A person's Todo can only be finalized through the authenticated workbench, never by a coach.
+          awaitingPerson = true;
+        } else if (allAccepted) {
+          acceptance = this.writeQueueAcceptance(state, job, binding, {
+            reviewStatus: 'accepted', ...(input.note ? { note: input.note } : {}),
+            ...(input.decidedBy ? { decidedBy: input.decidedBy } : {}), timestamp,
+          });
+        }
+      }
+      this.recomputeAsyncTodoLifecycles(state, board);
+      board.boardRevision += 1;
+      board.updatedAt = timestamp;
+      return { review: clone(review), ...(acceptance ? { acceptance } : {}), awaitingPerson };
+    });
+  }
+
+  /**
+   * Write the unique whole-contract `accepted` from the authenticated workbench (or its trusted relay).
+   *
+   * Preconditions (§5.1 item 6): the aggregate delivery exists and is not yet recorded, EVERY queue item's
+   * latest verdict is `accepted`, and a queue containing an `advancePolicy:'person'` item requires a
+   * real `decidedBy.kind === 'person'`. No second acceptance for the same revision is ever written.
+   */
+  acceptAsyncTodoQueueJob(originSessionId: string, jobId: string, input: AsyncTodoQueueAcceptInput): BusinessAcceptance {
+    nonempty(originSessionId, 'originSessionId'); nonempty(jobId, 'jobId');
+    if (!input.decidedBy) throw new AsyncTodoError('invalid', 'acceptAsyncTodoQueueJob requires decidedBy');
+    const timestamp = input.now ?? now();
+    return this.mutate(state => {
+      const { job, binding, board } = this.queueDeliveryJob(state, originSessionId, jobId);
+      if (input.attemptId !== undefined && input.attemptId !== binding.attemptId) throw new AsyncTodoError('conflict', 'Acceptance attempt does not match the aggregate delivery attempt');
+      if (input.resultRevision !== undefined && input.resultRevision !== binding.resultRevision) throw new AsyncTodoError('conflict', 'Acceptance result revision does not match the aggregate delivery');
+      if (input.resultDigest !== undefined && input.resultDigest !== binding.resultDigest) throw new AsyncTodoError('conflict', 'Acceptance result digest does not match the aggregate delivery');
+      this.assertQueueAcceptanceUnwritten(state, job, binding);
+      const todoIds = this.queueTodoIds(job);
+      if (!todoIds.length) throw new AsyncTodoError('invalid', `Queue job ${jobId} has no todo items`);
+      const items = todoIds.map(todoId => {
+        const todo = Object.hasOwn(board.items, todoId) ? board.items[todoId] as TodoItem : undefined;
+        if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
+        return todo;
+      });
+      const missing = items.filter(todo => latestReviewStatus(todo) !== 'accepted').map(todo => todo.todoId);
+      if (missing.length) {
+        throw new AsyncTodoError('conflict', `Every queue item must be accepted before the whole contract: ${missing.join(', ')}`);
+      }
+      if (items.some(todo => todo.advancePolicy === 'person') && input.decidedBy.kind !== 'person') {
+        throw new AsyncTodoError('invalid', 'This queue contains an advancePolicy=person todo; only an authenticated person (workbench page or trusted relay) may write the whole-contract acceptance');
+      }
+      const acceptance = this.writeQueueAcceptance(state, job, binding, {
+        reviewStatus: 'accepted', ...(input.note ? { note: input.note } : {}), decidedBy: input.decidedBy, timestamp,
+      });
+      this.recomputeAsyncTodoLifecycles(state, board);
+      board.boardRevision += 1;
+      board.updatedAt = timestamp;
+      return acceptance;
+    });
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Runtime queue tail (§5.5): async pre-check + ONE synchronous double-revision CAS.
+  // -----------------------------------------------------------------------------------------------
+
+  /**
+   * Append / update / remove the still-`locked` tail of a running vertical queue in ONE mutation.
+   *
+   * The caller has already done the async pre-check (dependency graph, linear chain, and every atomic
+   * package loaded with the Job-level cwd). This method re-reads BOTH revisions from the in-memory
+   * overlay, rejects a terminal queue or any non-tail edit, and then double-writes `job.steps` AND
+   * `job.stepWorkflow.steps` so the driver's runtime read (`resolveStepContext`) always sees both.
+   * `workflowRef.digest` is never rewritten: the append is described by new events + `queueRevision`.
+   */
+  appendAsyncTodoQueueTail(originSessionId: string, jobId: string, input: AsyncTodoQueueTailInput): AsyncTodoQueueTailResult {
+    nonempty(originSessionId, 'originSessionId'); nonempty(jobId, 'jobId');
+    if (!Number.isSafeInteger(input.expectedJobVersion) || input.expectedJobVersion < 0) throw new AsyncTodoError('invalid', 'expectedJobVersion must be a non-negative integer');
+    if (!Number.isSafeInteger(input.expectedBoardRevision) || input.expectedBoardRevision < 0) throw new AsyncTodoError('invalid', 'expectedBoardRevision must be a non-negative integer');
+    const append = input.append;
+    if (append) {
+      // The batch was compiled with the Job-level cwd + freezes OUTSIDE the transaction. Here we only
+      // re-check the structural identity a reader/append agrees on: one unique todoId per new step, and
+      // the step really belongs to that todo. Cross-batch `dependsOn` is intentionally not re-validated
+      // here (the compiled linear chain already encodes the only dependency that matters).
+      const seen = new Set<string>();
+      for (const contract of append.todos) {
+        if (!contract.todoId) throw new AsyncTodoError('invalid', 'An appended queue todo requires an explicit stable todoId');
+        if (seen.has(contract.todoId)) throw new AsyncTodoError('invalid', `Duplicate todoId in one append batch: ${contract.todoId}`);
+        seen.add(contract.todoId);
+        if (!append.workflow.steps.some(step => step.id === contract.stepId && step.asyncTodoId === contract.todoId)) {
+          throw new AsyncTodoError('invalid', `Appended todo ${contract.todoId} has no compiled step '${contract.stepId}' bound to it`);
+        }
+      }
+    }
+    if (!append && !(input.remove?.length) && !(input.update?.length)) throw new AsyncTodoError('invalid', 'A queue tail mutation must append, update or remove something');
+    const timestamp = input.now ?? now();
+    return this.mutate(state => {
+      const job = this.job(state, originSessionId, jobId);
+      if (!job.asyncTodoQueueId) throw new AsyncTodoError('invalid', `Job ${jobId} is not a vertical Async Todo queue job`);
+      if (!job.stepWorkflow || !job.steps?.length) throw new AsyncTodoError('invalid', `Job ${jobId} has no frozen workflow to append to`);
+      // Dual-revision CAS, re-read from the in-memory overlay inside this one synchronous mutation.
+      if (job.jobVersion !== input.expectedJobVersion) {
+        throw new AsyncTodoError('conflict', `Job version conflict: expected ${input.expectedJobVersion}, found ${job.jobVersion}`);
+      }
+      const boards = state.asyncTodos;
+      const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+      if (!board) throw new AsyncTodoError('not_found', 'No async todo board for this origin');
+      if (board.boardRevision !== input.expectedBoardRevision) {
+        throw new AsyncTodoError('conflict', `Board revision conflict: expected ${input.expectedBoardRevision}, found ${board.boardRevision}`);
+      }
+      // A terminal queue can only continue as a NEW contract job (a settled scan must never be widened).
+      if (terminal.has(job.executionStatus) || job.steps.every(step => step.status === 'passed' || step.status === 'canceled')) {
+        throw new AsyncTodoError('conflict', `Queue job ${jobId} is terminal; open a new contract job (optionally with replacesJobRef)`);
+      }
+      const lastUnlockedIndex = job.steps.reduce((acc, step, index) => (step.status === 'locked' ? acc : index), -1);
+      const tailIndexes = new Set<number>();
+      for (let index = lastUnlockedIndex + 1; index < job.steps.length; index += 1) tailIndexes.add(index);
+      const stepIndexOf = (todoId: string): number => job.steps!.findIndex(step => step.asyncTodoId === todoId);
+      const attempts = this.attemptsOf(state, jobId);
+      const assertLockedTail = (todoId: string, action: string): number => {
+        const index = stepIndexOf(todoId);
+        if (index < 0) throw new AsyncTodoError('not_found', `Todo ${todoId} is not part of queue job ${jobId}`);
+        if (!tailIndexes.has(index)) {
+          throw new AsyncTodoError('conflict', `Cannot ${action} todo ${todoId}: only the locked tail after the current step may change (step '${job.steps![index]!.stepId}' is ${job.steps![index]!.status})`);
+        }
+        const step = job.steps![index]!;
+        if (step.status !== 'locked') throw new AsyncTodoError('conflict', `Cannot ${action} todo ${todoId}: step '${step.stepId}' is ${step.status}`);
+        if (attempts.some(attempt => attempt.stepId === step.stepId)) throw new AsyncTodoError('conflict', `Cannot ${action} todo ${todoId}: step '${step.stepId}' already has an execution attempt`);
+        const ticket = state.tickets?.[jobId];
+        if (ticket && (ticket.items.some(item => item.stepId === step.stepId) || (ticket.selfChecks ?? []).some(check => check.stepId === step.stepId))) {
+          throw new AsyncTodoError('conflict', `Cannot ${action} todo ${todoId}: step '${step.stepId}' is referenced by the task ticket`);
+        }
+        return index;
+      };
+      const removedTodoIds: string[] = [];
+      const updatedTodoIds: string[] = [];
+      const removedStepIds = new Set<string>();
+      const workflowSteps = job.stepWorkflow.steps.map(step => ({ ...step }));
+      for (const todoId of input.remove ?? []) {
+        assertLockedTail(todoId, 'remove');
+        removedTodoIds.push(todoId);
+        removedStepIds.add(job.steps[stepIndexOf(todoId)]!.stepId);
+        const todo = Object.hasOwn(board.items, todoId) ? board.items[todoId] : undefined;
+        if (todo) {
+          delete board.items[todoId];
+          const tombstones = board.tombstones ??= {};
+          tombstones[todoId] = { todoId, deletedAt: timestamp };
+          this.trimAsyncTodoTombstones(board);
+        }
+      }
+      for (const patch of input.update ?? []) {
+        const index = assertLockedTail(patch.todoId, 'update');
+        const step = job.steps[index]!;
+        const workflowIndex = workflowSteps.findIndex(item => item.id === step.stepId);
+        if (workflowIndex < 0) throw new AsyncTodoError('conflict', `Step '${step.stepId}' is missing from the frozen workflow`);
+        const next = applyQueueContractChange(workflowSteps[workflowIndex]!, step, {
+          ...(patch.goal !== undefined ? { goal: patch.goal } : {}),
+          ...(patch.gates !== undefined ? { gates: patch.gates } : {}),
+        }, timestamp);
+        workflowSteps[workflowIndex] = next.workflowStep;
+        job.steps[index] = next.step;
+        const todo = Object.hasOwn(board.items, patch.todoId) ? board.items[patch.todoId] : undefined;
+        if (todo) {
+          const gates = patch.gates ?? todo.gates;
+          todo.gates = { ...gates, humanGate: gates.humanGate };
+          if (patch.goal !== undefined) todo.goal = patch.goal;
+          todo.contractRevision += 1;
+          todo.contractDigest = computeTodoContractDigest({
+            todoId: todo.todoId, originSessionId, title: todo.title, goal: todo.goal,
+            ...(todo.caseId !== undefined ? { caseId: todo.caseId } : {}), dependsOn: todo.dependsOn,
+            advancePolicy: todo.advancePolicy, submitMode: todo.submitMode, gates: todo.gates,
+            acceptance: todo.acceptance, ...(todo.atomicTaskId !== undefined ? { atomicTaskId: todo.atomicTaskId } : {}),
+          });
+          todo.todoRevision += 1;
+          todo.updatedAt = timestamp;
+        }
+        updatedTodoIds.push(patch.todoId);
+      }
+      const appendedTodoIds: string[] = [];
+      if (append) {
+        if (removedStepIds.size) throw new AsyncTodoError('invalid', 'A single queue tail mutation cannot both remove and append (split into two CAS writes)');
+        const previousStepId = job.steps[job.steps.length - 1]?.stepId;
+        const firstAppended = append.workflow.steps[0];
+        if (!firstAppended) throw new AsyncTodoError('invalid', 'The appended batch is empty');
+        if ((firstAppended.dependsOn ?? []).length !== 1 || firstAppended.dependsOn![0] !== previousStepId) {
+          throw new AsyncTodoError('invalid', `The first appended step must depend on the current tail step '${String(previousStepId)}' (recompile with previousStepId)`);
+        }
+        const records = buildLockedTailRecords(append.workflow, timestamp);
+        // The board items are created FIRST: the job already exists, and its own new steps must not look
+        // like pre-existing history to the "a used todo id can never be reused" guard.
+        for (const contract of append.todos) {
+          if (Object.hasOwn(board.items, contract.todoId)) throw new AsyncTodoError('conflict', `Todo ${contract.todoId} already exists on the board; a queued todo id is never reused`);
+          this.writeAsyncTodo(state, board, contract.input as unknown as Record<string, unknown>, contract.input, timestamp);
+        }
+        for (const record of records) {
+          if (job.steps.some(step => step.stepId === record.stepId)) throw new AsyncTodoError('conflict', `Step ${record.stepId} already exists on queue job ${jobId}`);
+          job.steps.push(record);
+          appendedTodoIds.push(record.asyncTodoId!);
+        }
+        for (const step of append.workflow.steps) workflowSteps.push({ ...step });
+        for (const contract of append.todos) {
+          const todo = board.items[contract.todoId]!;
+          todo.jobs = [{ jobId, active: true, stepId: contract.stepId, boundAt: timestamp,
+            lastAttemptId: job.currentAttemptId, lastExecutionStatus: job.executionStatus }];
+          todo.todoRevision += 1;
+          todo.updatedAt = timestamp;
+        }
+      }
+      job.steps = job.steps.filter(step => !removedStepIds.has(step.stepId));
+      const keptWorkflowSteps = workflowSteps.filter(step => !removedStepIds.has(step.id));
+      job.stepWorkflow = { ...job.stepWorkflow, steps: keptWorkflowSteps };
+      // `currentStepId` is untouched: a tail append can never move the running/checking item.
+      job.queueRevision = (job.queueRevision ?? 1) + 1;
+      // Events AFTER the revision check, so a conflict writes nothing at all.
+      for (const todoId of removedTodoIds) this.event(state, job, undefined, 'step.removed', { todoId });
+      for (const todoId of updatedTodoIds) this.event(state, job, undefined, 'step.contract_changed', { todoId });
+      for (const todoId of appendedTodoIds) this.event(state, job, undefined, 'step.appended', { todoId });
+      this.recomputeAsyncTodoLifecycles(state, board);
+      board.boardRevision += 1;
+      board.updatedAt = timestamp;
+      this.appendAsyncTodoEvent(state, board, 'async_todo.queue_tail_changed', {
+        kind: 'async_todo.queue_tail_changed', jobId, queueRevision: job.queueRevision,
+        appended: appendedTodoIds, removed: removedTodoIds, updated: updatedTodoIds,
+      }, timestamp);
+      return {
+        jobVersion: job.jobVersion, queueRevision: job.queueRevision, boardRevision: board.boardRevision,
+        appendedTodoIds, removedTodoIds, updatedTodoIds,
+      };
+    });
+  }
+
   /** One origin's board (a clone; callers cannot mutate the live ledger through it). */
   getAsyncTodoBoard(originSessionId: string): AsyncTodoBoard | undefined {
     const boards = this.state.asyncTodos;
@@ -1678,12 +2186,20 @@ export class JobLedger {
     if (!attempt) throw new Error('Attempt not found');
     return attempt;
   }
-  private event(state: LedgerState, job: LedgerJob, attemptId: string | undefined, type: string, data?: unknown): void {
-    const timestamp = now();
+  /**
+   * Append one audit event WITHOUT folding the job status first. The Async Todo aggregate delivery needs
+   * `step.passed` to be durable strictly BEFORE the job folds to `completed` (design §5.1 item 1), so it
+   * writes the event and the dedicated `queue_delivery` attempt in one mutation and folds afterwards.
+   */
+  private appendEvent(state: LedgerState, job: LedgerJob, attemptId: string | undefined, type: string, data: unknown,
+    timestamp: string): void {
     job.jobVersion++; job.updatedAt = timestamp;
-    this.refresh(state, job);
     state.events.push({ eventId: randomUUID(), sourceId: state.sourceId, sequence: state.nextSequence++, jobId: job.jobId,
       attemptId, jobVersion: job.jobVersion, type, observedAt: timestamp, ...(data === undefined ? {} : { data: clone(data) }) });
+  }
+  private event(state: LedgerState, job: LedgerJob, attemptId: string | undefined, type: string, data?: unknown): void {
+    this.appendEvent(state, job, attemptId, type, data, now());
+    this.refresh(state, job);
   }
   private refresh(state: LedgerState, job: LedgerJob): void {
     const attempts = this.attemptsOf(state, job.jobId);
@@ -1747,6 +2263,9 @@ export class JobLedger {
         ...(parsed.createdBy ? { createdBy: parsed.createdBy } : {}), createdAt: now(), updatedAt: now() };
       input = { ...input, caseId: input.caseId ?? autoCase.caseId };
     }
+    if (input.jobId && input.asyncTodoQueue) {
+      throw new AsyncTodoError('invalid', 'asyncTodoQueue is only honoured when a NEW queue job is created; a running queue appends through appendAsyncTodoQueueTail()');
+    }
     const mountedSkills = input.mountedSkills === undefined ? undefined : validatedMountedSkills(input.mountedSkills);
     const acceptanceLock = input.acceptanceLock === undefined ? undefined : validatedAcceptanceLock(input.acceptanceLock);
     const replay = this.replay(input);
@@ -1756,6 +2275,7 @@ export class JobLedger {
       const timestamp = now();
       let job: LedgerJob;
       let seededSteps: StepRecord[] | undefined;
+      let queuePlan: { queueId: string; board: AsyncTodoBoard; entries: Array<{ input: TodoItemInput; stepId: string; todoId: string }> } | undefined;
       if (input.jobId) {
         // A continue may target a job whose terminal record already moved cold: bring it back hot first.
         this.rehydrateInto(state, input.jobId);
@@ -1783,6 +2303,29 @@ export class JobLedger {
         if (input.replacesJobRef) { this.rehydrateInto(state, input.replacesJobRef.jobId); this.checkRef(state, input.originSessionId, input.replacesJobRef, 'replacesJobRef'); }
         // Validate any seeded step list up front; a raw StepRecord[] cannot be injected past validation.
         seededSteps = input.stepDefinitions ? initializeSteps(input.stepDefinitions, timestamp) : undefined;
+        // A vertical queue's todos are CREATED here — still before the job exists in `state.jobs`, so the
+        // "an id referenced by any job history can never be reused" rule cannot reject this very job's
+        // own ids. They are bound to the job + attempt a few lines below, in the same transaction.
+        if (input.asyncTodoQueue) {
+          const queue = input.asyncTodoQueue;
+          const queueId = typeof queue.queueId === 'string' && queue.queueId.trim() ? queue.queueId.trim() : `queue-${randomUUID()}`;
+          if (!Array.isArray(queue.contracts) || queue.contracts.length === 0) throw new AsyncTodoError('invalid', 'asyncTodoQueue requires at least one todo contract');
+          const board = this.asyncTodoBoard(state, input.originSessionId, timestamp);
+          const seenIds = new Set<string>();
+          const entries: Array<{ input: TodoItemInput; stepId: string; todoId: string }> = [];
+          for (const contract of queue.contracts) {
+            const todoId = contract.input.todoId;
+            if (!todoId) throw new AsyncTodoError('invalid', 'A vertical queue todo requires an explicit stable todoId');
+            if (seenIds.has(todoId)) throw new AsyncTodoError('invalid', `Duplicate todoId in one queue: ${todoId}`);
+            seenIds.add(todoId);
+            if (!seededSteps?.some(step => step.stepId === contract.stepId && step.asyncTodoId === todoId)) {
+              throw new AsyncTodoError('invalid', `Queue todo ${todoId} has no compiled step '${contract.stepId}' bound to it`);
+            }
+            this.writeAsyncTodo(state, board, contract.input as unknown as Record<string, unknown>, contract.input, timestamp);
+            entries.push({ input: contract.input, stepId: contract.stepId, todoId });
+          }
+          queuePlan = { queueId, board, entries };
+        }
         if (autoCase) {
           const list = state.cases ??= {};
           const key = caseKey(autoCase.originSessionId, autoCase.caseId);
@@ -1805,6 +2348,7 @@ export class JobLedger {
           ...(input.workflowRef ? { workflowRef: validatedWorkflowRef(input.workflowRef) } : {}),
           ...(input.stepRuntime ? { stepRuntime: clone(input.stepRuntime) } : {}),
           ...(input.sessions ? { sessions: clone(input.sessions) } : {}),
+          ...(queuePlan ? { asyncTodoQueueId: queuePlan.queueId, queueRevision: 1 } : {}),
           ...(mountedSkills ? { mountedSkills: clone(mountedSkills) } : {}),
           ...(acceptanceLock ? { acceptanceLock: clone(acceptanceLock) } : {}) };
         // A brand-new job roots its own trace unless the caller resolved an upstream one. A continue
@@ -1828,6 +2372,23 @@ export class JobLedger {
         timing: { preparedAt: timestamp } };
       state.attempts[attempt.attemptId] = attempt; job.currentAttemptId = attempt.attemptId;
       if (requestKey) state.requests[requestKey] = { digest, jobId: job.jobId, attemptId: attempt.attemptId };
+      if (queuePlan) {
+        // The other half of the same transaction: durable Todo -> Job links, one board revision, one event.
+        for (const entry of queuePlan.entries) {
+          const todo = queuePlan.board.items[entry.todoId]!;
+          todo.jobs = [{ jobId: job.jobId, active: true, stepId: entry.stepId, boundAt: timestamp,
+            lastAttemptId: attempt.attemptId, lastExecutionStatus: job.executionStatus }];
+          todo.todoRevision += 1;
+          todo.updatedAt = timestamp;
+        }
+        this.recomputeAsyncTodoLifecycles(state, queuePlan.board);
+        queuePlan.board.boardRevision += 1;
+        queuePlan.board.updatedAt = timestamp;
+        this.appendAsyncTodoEvent(state, queuePlan.board, 'async_todo.queue_bound', {
+          kind: 'async_todo.queue_bound', queueId: queuePlan.queueId, jobId: job.jobId,
+          todoIds: queuePlan.entries.map(entry => entry.todoId), stepIds: queuePlan.entries.map(entry => entry.stepId),
+        }, timestamp);
+      }
       this.event(state, job, attempt.attemptId, input.jobId ? 'attempt.prepared' : 'job.created', { operation, ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) });
       // Keep the audit chain consistent with initializeJobSteps: a seeded first step starts running/unlocked.
       if (seededSteps) this.event(state, job, attempt.attemptId, 'step.unlocked', { stepId: job.currentStepId, index: 0 });

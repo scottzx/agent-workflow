@@ -10,6 +10,9 @@ import type { CheckResult, Ticket } from '../execution/ticket.js';
 import { pendingSelfChecks } from '../execution/ticket.js';
 import { effectiveEnforcement, type CheckEnforcement, type NormalizedChecklist, type RsiMode } from './checklist.js';
 import { worktreeConfigSchema } from './worktree.js';
+// The vertical Async Todo compiler freezes an atomic task package INTO the step it belongs to
+// (design §5.1/§5.2). The schema lives with the package loader so there is exactly one contract.
+import { atomicTaskFreezeSchema } from '../execution/atomic-task.js';
 
 const nodeSchema = z.object({
   id: z.string().min(1),
@@ -72,6 +75,21 @@ const stepSchema = z.object({
   injectArtifactsFrom: z.array(z.string().min(1)).optional(),
   requiredArtifacts: z.array(z.string().min(1)).optional(),
   gates: stepGatesSchema.optional(),
+  // --- Async Todo v1 (PR-B): the vertical queue's per-step additions. Every field is optional, so a
+  // legacy v2 workflow keeps its exact meaning and no existing file has to change.
+  /** THIS step's own goal (progressive disclosure); the compiler always sets it for a Todo step. */
+  goal: z.string().min(1).max(4000).optional(),
+  /** The queue item this step belongs to; the state machine never reads it, the prompt does. */
+  asyncTodoId: z.string().min(1).max(512).optional(),
+  /** A Stage-1 atomic task package id; only the id is ever accepted from a caller (never the freeze). */
+  atomicTaskId: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,127}$/).optional(),
+  /**
+   * The package freeze, written by the GATEWAY only after `loadAtomicTaskSpec()` validated the package
+   * BEFORE `ledger.prepare`. A caller-supplied freeze is refused at the input boundary (§5.2 item 4).
+   */
+  atomicTaskFreeze: atomicTaskFreezeSchema.optional(),
+  /** Default false: a person takeover may not skip a configured, unpassed auto gate (§5.4). */
+  allowHumanOverride: z.boolean().optional(),
 }).strict();
 
 /** A first-class workflow asset id: one path segment, so it can never leave `.1agents/workflows/`. */

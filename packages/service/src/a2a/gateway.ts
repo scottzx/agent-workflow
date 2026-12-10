@@ -102,6 +102,11 @@ import { agentNamePattern, listAgentFiles } from '../execution/agent-files.js';
 import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverable, advancePptDelivery, pptDeliveryInputSchema, pptDeliveryPolicySchema, pptDeliveryRecoveryInputSchema,
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
+import { isAsyncTodoJob, type TodoItemInput } from '../execution/async-todo.js';
+import {
+  compileAsyncTodosToStepWorkflow, normalizeQueueTodoInputs, prefreezeAtomicTaskPackages,
+  type CompiledAsyncTodoQueue,
+} from '../execution/async-todo-compiler.js';
 import {
   advanceStepJob, decideStepApproval, prepareStepWorkflow, recoverBlockedStep, rollbackStepTo, runDefaultScriptGate, normalizeSafeHttpUrl,
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
@@ -573,6 +578,27 @@ function assertContinueAtomicTaskInput(callerInput: Record<string, unknown>, inh
   }
 }
 
+/** The four fields only the gateway may write into a step workflow (§5.2 item 4). */
+const GATEWAY_OWNED_STEP_FIELDS = ['atomicTask', 'atomicTaskFreeze', 'scriptGate', 'atomicTaskId'] as const;
+
+/**
+ * Reject EVERY caller-supplied gateway-owned atomic field, wherever it hides. `atomicTaskId` is allowed
+ * only on the Todo path (the compiler writes it); on a raw `stepWorkflow` the caller may never name the
+ * frozen contract at all. A caller trying to smuggle a freeze into `steps[]` gets a 400 and zero jobs.
+ */
+function assertNoCallerAtomicContract(workflow: unknown): void {
+  const visit = (node: unknown, label: string): void => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+    const record = node as Record<string, unknown>;
+    for (const field of GATEWAY_OWNED_STEP_FIELDS) {
+      if (!Object.prototype.hasOwnProperty.call(record, field)) continue;
+      throw new Error(`input.stepWorkflow${label}.${field} is a gateway-frozen atomic task contract and must not be supplied by the caller`);
+    }
+    if (Array.isArray(record.steps)) record.steps.forEach((step, index) => visit(step, `${label}.steps[${index}]`));
+  };
+  visit(workflow, '');
+}
+
 /**
  * Split a v2 step workflow (and its prompt runtime) out of `input.input` before dispatch, so the whole
  * workflow and any later step's instructions are NEVER forwarded to the remote executor — only the Step-1
@@ -582,6 +608,10 @@ function takeStepWorkflowInput(input: Record<string, unknown>): {
   rest: Record<string, unknown>; workflow?: unknown; runtime?: { roleDir?: string; cwd?: string; basePrompt?: string };
 } {
   if (input.stepWorkflow === undefined) return { rest: input };
+  // §5.2 item 4 / A9: the atomic contract is a GATEWAY-FROZEN fact. A caller-supplied freeze — hidden
+  // at the top level or inside ANY `steps[]` entry — is refused outright (400), never stripped, so a
+  // forged `scriptGate` can never reach the ledger as if the gateway had measured it.
+  assertNoCallerAtomicContract(input.stepWorkflow);
   const { stepWorkflow, stepRuntime, ...rest } = input;
   const runtime = stepRuntime && typeof stepRuntime === 'object' && !Array.isArray(stepRuntime)
     ? stepRuntime as { roleDir?: string; cwd?: string; basePrompt?: string } : undefined;
@@ -2521,6 +2551,17 @@ export class RemoteAgentGateway {
               && item.resultDigest === attempt.result.resultDigest) { acceptance = item; break; }
           }
         }
+        // Async Todo v1 (§5.1 item 6): a vertical queue Case node converges to `passed` ONLY after the
+        // aggregate delivery exists AND the unique whole-contract acceptance for THAT exact
+        // attempt/revision/digest was written as `accepted`. The just-completed zero-review window, a
+        // returned contract, and a `person` queue awaiting human final acceptance all stay `running`.
+        if (hotJob.asyncTodoQueueId) {
+          const binding = hotJob.queueDelivery;
+          if (!binding || binding.businessAcceptanceRecorded !== true) return;
+          if (!acceptance || acceptance.reviewStatus !== 'accepted'
+            || acceptance.attemptId !== binding.attemptId || acceptance.resultRevision !== binding.resultRevision
+            || acceptance.resultDigest !== binding.resultDigest) return;
+        }
         if (acceptance?.reviewStatus === 'changes_requested') return;
         reviewStatus = acceptance?.reviewStatus;
       }
@@ -2536,6 +2577,14 @@ export class RemoteAgentGateway {
       const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
       hasPendingProcessRequest = Boolean(attempt && this.activePendingProcessRequests(jobId, attempt.attemptId, attempt.executionStatus, Date.now(), false).length > 0);
       reviewStatus = view.businessAcceptance?.reviewStatus;
+      // The cold/archived path applies the SAME queue convergence guard as the hot fast path.
+      if (view.asyncTodoQueueId) {
+        const binding = view.queueDelivery;
+        if (!binding || binding.businessAcceptanceRecorded !== true) return;
+        if (reviewStatus !== 'accepted' || view.businessAcceptance?.attemptId !== binding.attemptId
+          || view.businessAcceptance?.resultRevision !== binding.resultRevision
+          || view.businessAcceptance?.resultDigest !== binding.resultDigest) return;
+      }
     }
     if (executionStatus === 'completed' && (hasPendingProcessRequest || reviewStatus === 'changes_requested')) return;
     let record: CaseRecord;
@@ -2877,6 +2926,23 @@ export class RemoteAgentGateway {
     if (workflowInput.workflowId !== undefined && stepExtract.workflow !== undefined) {
       throw new Error('input.workflowId and input.stepWorkflow are mutually exclusive; pass exactly one');
     }
+    // Async Todo v1: `input.todos` is a SUPERVISOR-DECLARED plan, never a workflow. It is parsed and
+    // stripped here (never forwarded to a host), then compiled + whole-batch pre-frozen below — BEFORE
+    // `ledger.prepare`, so a bad item leaves zero orphan Jobs/Attempts.
+    const todosRaw = input.input.todos;
+    let queueTodos: TodoItemInput[] | undefined;
+    if (todosRaw !== undefined) {
+      if (options.jobId) throw new Error('input.todos is only accepted on execution_submit; a running queue appends through its own CAS');
+      if (stepExtract.workflow !== undefined || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined) {
+        throw new Error('input.todos and input.stepWorkflow/input.workflowId are mutually exclusive; pass exactly one');
+      }
+      if (atomicTaskInput.atomicTaskId !== undefined) {
+        throw new Error('input.todos and input.atomicTaskId are mutually exclusive; set atomicTaskId on each todo instead');
+      }
+      queueTodos = normalizeQueueTodoInputs(Array.isArray(todosRaw) ? todosRaw : [todosRaw]);
+      const { todos: _todos, ...rest } = input.input;
+      input = { ...input, input: rest };
+    }
     if (input.handoffId) {
       const handoff = this.ledger.findHandoff(input.originSessionId, input.handoffId);
       if (!handoff || handoff.status === 'rejected' || handoff.status === 'proposed') throw new Error('Handoff must be accepted before it opens a job');
@@ -2924,12 +2990,16 @@ export class RemoteAgentGateway {
     // see a digest over them.
     const hadStepInput = stepExtract.workflow !== undefined || stepExtract.runtime !== undefined
       || workflowInput.workflowId !== undefined || workflowInput.workflowDigest !== undefined
+      || queueTodos !== undefined
       || Object.keys(projectionDigestFields).length > 0;
     const stepDigestFields = {
       ...(stepExtract.workflow !== undefined ? { stepWorkflow: stepExtract.workflow } : {}),
       ...(stepExtract.runtime ? { stepRuntime: stepExtract.runtime } : {}),
       ...(workflowInput.workflowId !== undefined ? { workflowId: workflowInput.workflowId } : {}),
       ...(workflowInput.workflowDigest !== undefined ? { workflowDigest: workflowInput.workflowDigest } : {}),
+      // The declared plan IS part of what the caller asked for: two submits that differ only by their
+      // todos (or by one goal) are different requests, never one idempotent replay.
+      ...(queueTodos !== undefined ? { todos: queueTodos } : {}),
       ...projectionDigestFields,
     };
     const telemetryDigestFields = {
@@ -3078,6 +3148,21 @@ export class RemoteAgentGateway {
       resolved.input.prompt = stepPlan.step1Prompt;
     } else if (stepExtract.workflow !== undefined && options.jobId) {
       throw new Error('input.stepWorkflow is only accepted on execution_submit, not on execution_continue');
+    }
+    // Async Todo v1 (§5.1/§5.2): compile the supervisor-declared queue and PRE-FREEZE every atomic
+    // package with the ONE Job-level cwd, all BEFORE `ledger.prepare`. A schema/dependency/package
+    // failure therefore throws here and leaves zero Jobs and zero Attempts behind.
+    let compiledQueue: CompiledAsyncTodoQueue | undefined;
+    if (queueTodos) {
+      const targetCwd = resolved.cwd ?? resolved.target.binding.cwd;
+      if (!targetCwd) throw new Error('input.todos requires an execution cwd');
+      const canonicalQueueCwd = await admittedCwd(targetCwd, admittedDirectories);
+      const freezes = await prefreezeAtomicTaskPackages(queueTodos, { cwd: canonicalQueueCwd });
+      compiledQueue = compileAsyncTodosToStepWorkflow(queueTodos, { freezes, cwd: canonicalQueueCwd });
+      stepPlan = prepareStepWorkflow({ stepWorkflow: compiledQueue.workflow, cwd: canonicalQueueCwd, basePrompt: '' });
+      workflowRef = { digest: inlineWorkflowDigest(compiledQueue.workflow), source: 'inline' };
+      // Only the Step-1 progressive-disclosure prompt reaches the remote executor.
+      resolved.input.prompt = stepPlan.step1Prompt;
     }
     if (options.previous) {
       // P1: a continue may OMIT `cwd`/`agentPreset` — it inherits them from the frozen attempt snapshot.
@@ -3311,6 +3396,8 @@ export class RemoteAgentGateway {
       ...(input.caseGoal !== undefined ? { autoCase: { goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}) } } : {}),
       ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
       stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}),
+      // The queue binding is part of the SAME transaction as the Job/Attempt/steps (todo links included).
+      ...(compiledQueue ? { asyncTodoQueue: { contracts: compiledQueue.todos.map(todo => ({ input: todo.input, stepId: todo.stepId })) } } : {}),
       ...(mountedSkills ? { mountedSkills } : {}), ...(acceptanceLock ? { acceptanceLock } : {}),
       // A NEW job freezes the resolved trace; a continue keeps whatever the job already has.
       ...(!options.jobId && causalityPlan.traceId ? { traceId: causalityPlan.traceId } : {}),
@@ -4508,6 +4595,21 @@ export class RemoteAgentGateway {
     // A gate belongs to the person it names; the page may not decide it for someone else.
     const reviewer = this.gateReviewer('acceptance');
     if (reviewer !== this.config.workbench!.reviewerId) throw new Error(`这道验收关口的负责人是 ${reviewer}。`);
+    // §5.1 item 6: a vertical queue job never writes the shared acceptance(). It goes through the queue's
+    // dedicated whole-contract mutation, which requires EVERY item review to be `accepted` first and
+    // refuses a second acceptance for the same aggregate revision.
+    const queueJob = this.ledger.get(task.originSessionId, jobId);
+    if (queueJob.asyncTodoQueueId) {
+      this.ledger.acceptAsyncTodoQueueJob(task.originSessionId, jobId, {
+        decidedBy: { kind: 'person', id: reviewer, via }, ...(note ? { note } : {}),
+        attemptId: task.currentAttemptId,
+      });
+      continueByConvention(this.ledger, task.originSessionId, jobId);
+      this.noticeDecision(task.title ?? jobId, `验收通过（${via === 'page' ? '网关页面' : '宿主转发'}）`,
+        queueJob.queueDelivery?.resultRevision, queueJob.queueDelivery?.resultDigest);
+      this.flush();
+      return this.workbenchTask(jobId);
+    }
     const result = this.ledger.getAttempt(task.currentAttemptId).result!;
     this.ledger.acceptance(task.originSessionId, jobId, { attemptId: task.currentAttemptId, resultRevision: result.resultRevision!, resultDigest: result.resultDigest!,
       reviewStatus: 'accepted', ...(note ? { note } : {}), decidedBy: { kind: 'person', id: reviewer, via } });
@@ -4813,7 +4915,13 @@ export class RemoteAgentGateway {
     if (!view.steps?.length) return;
     const status = view.executionStatus;
     if (!['completed', 'canceled', 'failed', 'rejected'].includes(status)) return;
-    const noticeId = createHash('sha256').update(JSON.stringify(['step-job-terminal', this.ledger.sourceId, jobId, status])).digest('hex');
+    // Async Todo v1: a vertical queue's terminal notice is bound to its AGGREGATE delivery revision, so
+    // a person rollback → re-run (d1 → d2) produces a fresh notice while a traditional multi-step job
+    // keeps its historical `['step-job-terminal', sourceId, jobId, status]` identity byte for byte.
+    const noticeKey = view.queueDelivery
+      ? ['step-job-terminal', this.ledger.sourceId, jobId, status, view.queueDelivery.resultRevision]
+      : ['step-job-terminal', this.ledger.sourceId, jobId, status];
+    const noticeId = createHash('sha256').update(JSON.stringify(noticeKey)).digest('hex');
     if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return;
     const raw = this.state.jobs.find(item => item.ledgerJobId === jobId);
     const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
@@ -5982,6 +6090,9 @@ export class RemoteAgentGateway {
       // RPC must never claim to be a person, nor claim a page/relay `via`; both only come from the workbench page.
       if (input.decidedBy.kind === 'person') throw new TicketError('step_decide cannot claim decidedBy.kind="person" over RPC; human step decisions must use the workbench page (decideWorkbenchStep)', 'forbidden');
       if (input.decidedBy.via !== undefined) throw new TicketError('step_decide cannot claim decidedBy.via over RPC; only the workbench page records via="page"|"relay"', 'forbidden');
+      if (input.decision === 'approve' && this.isAsyncTodoJobId(input.originSessionId, input.jobId)) {
+        throw new TicketError('step_decide(approve) is refused over RPC for every Async Todo job; a person must approve on the workbench page (or its trusted relay)', 'forbidden');
+      }
       await decideStepApproval(this.ledger, this.stepAdapter(), input.originSessionId, input.jobId, input.stepId, {
         action: input.decision, decidedBy: this.stepDecider(input.decidedBy),
         ...(input.resultRevision ? { resultRevision: input.resultRevision } : {}),
@@ -5996,6 +6107,9 @@ export class RemoteAgentGateway {
       const input = stepRecoverSchema.parse(params);
       if (input.decidedBy.kind === 'person') throw new TicketError('step_recover cannot claim decidedBy.kind="person" over RPC; human recovery must use the workbench page (recoverWorkbenchStep)', 'forbidden');
       if (input.decidedBy.via !== undefined) throw new TicketError('step_recover cannot claim decidedBy.via over RPC; only the workbench page records via="page"|"relay"', 'forbidden');
+      if (input.action === 'takeover_pass' && this.isAsyncTodoJobId(input.originSessionId, input.jobId)) {
+        throw new TicketError('step_recover(takeover_pass) is refused over RPC for every Async Todo job (whatever allowHumanOverride says); only the workbench page or its trusted relay may take over', 'forbidden');
+      }
       await recoverBlockedStep(this.ledger, this.stepAdapter(), input.originSessionId, input.jobId, input.stepId, {
         action: input.action, decidedBy: this.stepDecider(input.decidedBy),
         ...(input.role ? { role: input.role } : {}),
@@ -6015,6 +6129,17 @@ export class RemoteAgentGateway {
     }
     if (method === 'execution_review') {
       const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
+      // §5.4 item 4 acceptance boundary, scoped to Async Todo jobs (a traditional job keeps its exact
+      // historical contract): a caller can never claim to be a person over RPC, and a vertical queue is
+      // reviewed per item through `async_todo_review`, never through the shared single-result acceptance.
+      if (this.isAsyncTodoJobId(originSessionId, jobId)) {
+        if (review.decidedBy.kind === 'person') {
+          throw new TicketError('execution_review cannot claim decidedBy.kind="person" over RPC for an Async Todo job; only the workbench page or its trusted relay records a person decision', 'forbidden');
+        }
+      }
+      if (this.isAsyncTodoJobId(originSessionId, jobId)) {
+        throw new TicketError('execution_review is refused for an Async Todo job; review each queue item through async_todo_review (workbench /acceptance writes the whole-contract acceptance)', 'conflict');
+      }
       const recorded = this.ledger.acceptance(originSessionId, jobId, review);
       if (review.reviewStatus === 'accepted') continueByConvention(this.ledger, originSessionId, jobId);
       // A business acceptance/return is a durable decision: land it before the caller sees the result.
@@ -6934,8 +7059,16 @@ export class RemoteAgentGateway {
       runRoleTurn: (input) => this.dispatchStepCompanionTurn(input),
       runScriptGate: (input) => runDefaultScriptGate({ ...input,
         runner: this.config.stepScriptRunner ?? createChecklistScriptRunner({ trustedRoots: (gateInput) => this.trustedChecklistRoots(gateInput.jobId) }) }),
+      // The frozen package gate is measured HERE, by the gateway, from the pre-dispatch freeze only.
+      runAtomicTaskGate: async input => runAtomicTaskScriptGate({
+        frozenSpec: input.frozenSpec, cwd: input.cwd ?? '', executionStatus: 'completed',
+      }),
       flush: () => { this.flush(); },
     };
+  }
+  /** Is this ledger job an Async Todo job? Read-only lookup; an unknown job answers `false`. */
+  private isAsyncTodoJobId(originSessionId: string, jobId: string): boolean {
+    try { return isAsyncTodoJob(this.ledger.get(originSessionId, jobId)); } catch { return false; }
   }
   /** Convert a validated RPC actor into a step decider (kind stays coach/application on /invoke). */
   private stepDecider(actor: z.output<typeof actorSchema>): StepDecider {

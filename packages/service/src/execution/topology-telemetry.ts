@@ -943,8 +943,12 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
   const { traceId } = input;
   const jobs = [...input.jobs];
   const jobById = new Map(jobs.map(job => [job.jobId, job] as const));
+  // Async Todo v1: the dedicated aggregate `queue_delivery` attempt is a DELIVERY record, not a round
+  // the model ran. Counting it would inflate `attempts`, add an unpriced cost sample and make the
+  // executor session look like it executed one more round, so it is excluded at the single source.
+  const attempts = input.attempts.filter(attempt => attempt.operation !== 'queue_delivery');
   const attemptsByJob = new Map<string, LedgerAttempt[]>();
-  for (const attempt of input.attempts) {
+  for (const attempt of attempts) {
     const list = attemptsByJob.get(attempt.jobId) ?? [];
     list.push(attempt);
     attemptsByJob.set(attempt.jobId, list);
@@ -1170,7 +1174,7 @@ export function projectTraceTopology(input: ProjectTraceInput): TraceTopologyPro
       // the job's origin session and an explicit edge describe it.
       const key = targetAttemptId ? `attempt:${targetAttemptId}`
         : edge.toJobId ? `job:${edge.toJobId}` : `notice:${edge.noticeId ?? edge.edgeId}`;
-      const attempt = targetAttemptId ? input.attempts.find(item => item.attemptId === targetAttemptId) : undefined;
+      const attempt = targetAttemptId ? attempts.find(item => item.attemptId === targetAttemptId) : undefined;
       countRouted(edge.fromSessionId, key, computeAttemptDurations(attempt?.timing).executionMs ?? 0,
         targetAttemptId === undefined ? undefined : attemptCost.get(targetAttemptId));
     }

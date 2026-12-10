@@ -26,6 +26,7 @@ import {
   type FrozenStepArtifact,
   type StepDefinition,
   type StepDecider,
+  type StepGatesConfig,
   type StepRecord,
   initializeSteps as initializeStepsImpl,
 } from './step-orchestration.js';
@@ -34,6 +35,8 @@ import type { Ticket } from './ticket.js';
 import { TicketError, pendingItems, pendingSelfChecks, unsettledMust } from './ticket.js';
 import { stepWorkflowSchema, type StepWorkflow } from '../rsi/engine.js';
 import { formatScriptGateBounceFeedback } from '../rsi/cr-two-turn.js';
+import { atomicTaskIdOfScriptCheck } from './async-todo.js';
+import type { AtomicTaskFreeze, AtomicTaskReceipt } from './atomic-task.js';
 
 // -------------------------------------------------------------------------------------------------
 // Adapter contract
@@ -97,10 +100,29 @@ export interface StepScriptGateResult {
   feedback?: string;
 }
 
+/**
+ * One trusted atomic-task gate measurement. The gateway implements this by calling
+ * `runAtomicTaskScriptGate()` against the FROZEN package — never `atomicTaskOutcomeOf()` and never a
+ * worker-reported receipt channel.
+ */
+export interface StepAtomicTaskGateInput {
+  jobId: string;
+  stepId: string;
+  atomicTaskId: string;
+  frozenSpec: AtomicTaskFreeze;
+  cwd?: string;
+  requiredArtifacts?: string[];
+}
+
 /** The injectable boundary. The gateway implements this over A2A dispatch + the filesystem. */
 export interface StepDriverAdapter {
   runRoleTurn(input: StepRoleTurnInput): Promise<StepRoleTurnResult>;
   runScriptGate(input: StepScriptGateInput): Promise<StepScriptGateResult>;
+  /**
+   * Run the FROZEN atomic-task script gate (gateway-owned measurement). Absent on a driver that never
+   * dispatches atomic tasks; the step funnel then fails closed instead of trusting anything else.
+   */
+  runAtomicTaskGate?(input: StepAtomicTaskGateInput): Promise<AtomicTaskReceipt>;
   /** Flush durable decisions (approve / recover / rollback) to disk before control returns. */
   flush?(): void | Promise<void>;
 }
@@ -226,16 +248,40 @@ export interface StepDispatchPromptInput {
   targetPrompt: string;
   requiredArtifacts?: string[];
   injectedArtifacts?: FrozenStepArtifact[];
+  /** 1-based position of this step inside a vertical Async Todo queue (progressive disclosure). */
+  stepIndex?: number;
+  stepTotal?: number;
+  /** The queue item this step belongs to; shown so the executor can name exactly what it is doing. */
+  asyncTodoId?: string;
+  /** The native gate contract of THIS step, so nobody has to guess how it will be judged. */
+  gates?: StepGatesConfig;
+}
+
+/** Render the native gate contract of one step in one line (never the later steps' gates). */
+function renderGates(gates: StepGatesConfig | undefined): string {
+  if (!gates) return '（未配置）';
+  const parts: string[] = [];
+  if (gates.script) parts.push(`script: ${gates.script.checks?.join('、') || '已配置'}`);
+  if (gates.checklist) parts.push(`checklist: ${gates.checklist.checklistRefs?.join('、') || '已配置'}`);
+  if (gates.rubric) parts.push(`rubric: ${gates.rubric.enforcement ?? 'observe'}${gates.rubric.threshold !== undefined ? `（阈值 ${gates.rubric.threshold}）` : ''}`);
+  parts.push(`humanGate: ${gates.humanGate === true}`);
+  return parts.join('；');
 }
 
 /**
  * First entry into a step: disclose ONLY this step's title, objective, required artifacts and the frozen
  * outputs of its `injectArtifactsFrom` predecessors. Nothing about a locked later step may appear here —
  * the caller simply never passes it, so physical isolation is structural, not a filter.
+ *
+ * Async Todo v1 adds the queue position (`k/N`) and the `todoId`, plus this step's own gates. It still
+ * NEVER accepts a list of later steps: there is no parameter that could carry one.
  */
 export function buildStepDispatchPrompt(input: StepDispatchPromptInput): string {
+  const queue = input.stepIndex !== undefined && input.stepTotal !== undefined
+    ? `你现在正在执行队列中的第 ${input.stepIndex}/${input.stepTotal} 项（stepId=${input.step.stepId}${input.asyncTodoId ? `，todoId=${input.asyncTodoId}` : ''}）。`
+    : `你现在正在执行当前步骤：${input.title}（stepId=${input.step.stepId}）。`;
   const lines = [
-    `你现在正在执行当前步骤：${input.title}（stepId=${input.step.stepId}）。`,
+    queue,
     '',
     '【本步目标】',
     input.targetPrompt.trim() || `完成「${input.title}」。`,
@@ -243,12 +289,39 @@ export function buildStepDispatchPrompt(input: StepDispatchPromptInput): string 
     '【本步要求的产物】',
     input.requiredArtifacts?.length ? input.requiredArtifacts.map(a => `- ${a}`).join('\n') : '（无硬性产物要求）',
     '',
+    '【本步门禁】',
+    renderGates(input.gates ?? input.step.gates),
+    '',
+    '【交卷方式】',
+    (input.step.submitMode ?? 'turn_end') === 'ticket_submit'
+      ? 'ticket_submit：先 ticket_show，逐项 ticket_self_check，处理意见后 ticket_submit。'
+      : 'turn_end：完成本步后结束本轮，由网关启动门禁。',
+    '',
     '【可用的前序冻结产物】',
     renderArtifacts(input.injectedArtifacts ?? []),
     '',
     '只完成当前这一步，然后结束本轮；后续步骤在你通过本步门禁后才会被披露。不要假设或编造任何后续步骤。',
   ];
   return lines.join('\n');
+}
+
+/**
+ * The progressive-disclosure body of ONE step, in the documented priority order (§5.3):
+ *
+ *   `step.goal` (Todo compiler, includes this step's acceptance criteria)
+ *     > `step.promptTemplate` (an existing trusted workflow)
+ *     > `stepRuntime.basePrompt` (the legacy compatibility path)
+ *
+ * A template that cannot be resolved still fails closed (it is a trusted declaration, not a fallback).
+ */
+export function stepTargetPrompt(
+  step: { goal?: string },
+  promptTemplate: string | undefined,
+  runtime: { roleDir?: string; cwd?: string; basePrompt?: string } = {},
+): string {
+  if (typeof step.goal === 'string' && step.goal.trim()) return step.goal;
+  const loaded = loadStepPromptText(promptTemplate, runtime);
+  return loaded || runtime.basePrompt || '';
 }
 
 export interface StepReworkPromptInput {
@@ -551,6 +624,9 @@ export function stepDefinitionsFromWorkflow(workflow: StepWorkflow): StepDefinit
     title: step.title,
     ...(step.dependsOn ? { dependsOn: [...step.dependsOn] } : {}),
     ...(step.submitMode ? { submitMode: step.submitMode } : {}),
+    // Async Todo v1: the per-step goal / queue item are copied onto the record; nothing else reads them.
+    ...(step.goal !== undefined ? { goal: step.goal } : {}),
+    ...(step.asyncTodoId !== undefined ? { asyncTodoId: step.asyncTodoId } : {}),
     gates: {
       ...(step.gates?.script ? { script: { ...step.gates.script } } : {}),
       ...(step.gates?.checklist ? { checklist: { ...step.gates.checklist } } : {}),
@@ -558,6 +634,16 @@ export function stepDefinitionsFromWorkflow(workflow: StepWorkflow): StepDefinit
       humanGate: step.gates?.humanGate ?? true,
     },
   }));
+}
+
+/** The native gates of one workflow step, with the SAME omitted-value rule the compiler emits explicitly. */
+function normalizeWorkflowGates(step: StepWorkflow['steps'][number]): StepGatesConfig {
+  return {
+    ...(step.gates?.script ? { script: { ...step.gates.script } } : {}),
+    ...(step.gates?.checklist ? { checklist: { ...step.gates.checklist } } : {}),
+    ...(step.gates?.rubric ? { rubric: { ...step.gates.rubric } } : {}),
+    humanGate: step.gates?.humanGate ?? true,
+  };
 }
 
 /**
@@ -574,6 +660,14 @@ export function prepareStepWorkflow(input: PrepareStepWorkflowInput): PreparedSt
   const runtime = { ...(roleDir ? { roleDir } : {}), ...(cwd ? { cwd } : {}), ...(basePrompt ? { basePrompt } : {}) };
   // Every promptTemplate must resolve safely (a structural chain check already ran inside stepWorkflowSchema).
   for (const step of workflow.steps) {
+    // An atomic task binding is only meaningful WITH the gateway's pre-dispatch freeze. A step that names
+    // an id but carries no freeze (or a freeze for another package) fails closed before any Job exists.
+    if (step.atomicTaskId !== undefined && step.atomicTaskFreeze === undefined) {
+      throw new Error(`Step '${step.id}' names atomicTaskId '${step.atomicTaskId}' without a gateway-generated atomicTaskFreeze`);
+    }
+    if (step.atomicTaskFreeze !== undefined && step.atomicTaskFreeze.spec.id !== step.atomicTaskId) {
+      throw new Error(`Step '${step.id}' has an atomicTaskFreeze for '${step.atomicTaskFreeze.spec.id}' but names '${String(step.atomicTaskId)}'`);
+    }
     if (step.promptTemplate) loadStepPromptText(step.promptTemplate, runtime);
   }
   const definitions = stepDefinitionsFromWorkflow(workflow);
@@ -584,11 +678,16 @@ export function prepareStepWorkflow(input: PrepareStepWorkflowInput): PreparedSt
     if (workflow.sessions?.[role]) sessions[role] = { status: 'idle', resetCount: 0 };
   }
   const first = workflow.steps[0]!;
-  const firstRecord = { stepId: first.id, title: first.title, gates: {} } as unknown as StepRecord;
+  const firstGates = normalizeWorkflowGates(first);
+  const firstRecord = { stepId: first.id, title: first.title, gates: firstGates,
+    submitMode: first.submitMode ?? 'turn_end' } as unknown as StepRecord;
   const step1Prompt = buildStepDispatchPrompt({
     step: firstRecord, title: first.title,
-    targetPrompt: loadStepPromptText(first.promptTemplate, runtime) || basePrompt || '',
+    targetPrompt: stepTargetPrompt(first, first.promptTemplate, { ...runtime, basePrompt: basePrompt ?? runtime.basePrompt }),
     ...(first.requiredArtifacts ? { requiredArtifacts: first.requiredArtifacts } : {}),
+    ...(first.goal !== undefined ? { stepIndex: 1, stepTotal: workflow.steps.length } : {}),
+    ...(first.asyncTodoId !== undefined ? { asyncTodoId: first.asyncTodoId } : {}),
+    gates: firstGates,
   });
   return { workflow, definitions, sessions, runtime, step1Prompt };
 }
@@ -877,6 +976,12 @@ async function doAdvance(
   throw new Error('advanceStepJob exceeded the maximum number of step iterations (possible loop)');
 }
 
+/** 1-based position of one step in the job's ordered list (undefined for an unknown id). */
+function queueIndex(job: LedgerJobView, stepId: string): number | undefined {
+  const index = (job.steps ?? []).findIndex(item => item.stepId === stepId);
+  return index >= 0 ? index + 1 : undefined;
+}
+
 async function driveExecutorTurn(
   ledger: JobLedger,
   adapter: StepDriverAdapter,
@@ -905,8 +1010,10 @@ async function driveExecutorTurn(
       ? buildReworkPrompt({ step, title: ctx.workflowStep?.title ?? step.title, feedback: feedback.get(stepId) ?? reworkFeedback(step),
         ...(required ? { requiredArtifacts: required } : {}), ...(injected.length ? { injectedArtifacts: injected } : {}) })
       : buildStepDispatchPrompt({ step, title: ctx.workflowStep?.title ?? step.title,
-        targetPrompt: loadStepPromptText(workflowStep?.promptTemplate, runtime) || runtime.basePrompt || '',
-        ...(required ? { requiredArtifacts: required } : {}), ...(injected.length ? { injectedArtifacts: injected } : {}) });
+        targetPrompt: stepTargetPrompt(step, workflowStep?.promptTemplate, runtime),
+        ...(required ? { requiredArtifacts: required } : {}), ...(injected.length ? { injectedArtifacts: injected } : {}),
+        ...(queueIndex(ctx.job, stepId) !== undefined ? { stepIndex: queueIndex(ctx.job, stepId)!, stepTotal: ctx.job.steps?.length ?? 0 } : {}),
+        ...(step.asyncTodoId ? { asyncTodoId: step.asyncTodoId } : {}), gates: step.gates });
     const sessionId = ctx.job.sessions?.executor?.sessionId;
     turn = await adapter.runRoleTurn({ jobId, originSessionId: origin, role: 'executor', stepId, prompt,
       ...(sessionId ? { sessionId } : {}), ...(runtime.cwd ? { cwd: runtime.cwd } : {}), targetId: ctx.job.targetId, ...(resetSession ? { resetSession: true } : {}) });
@@ -991,24 +1098,89 @@ async function runGateFunnel(
   const { step, runtime, workflowStep } = ctx;
   const stage = step.gateStage;
   if (stage === 'script') {
-    const checks = step.gates.script?.checks ?? [];
+    const declaredChecks = step.gates.script?.checks ?? [];
+    // An atomic-task step's script gate is a RESERVED internal check (`$atomicTask:<id>`). It is the only
+    // way a step reaches the frozen package runner, and it never reads a worker receipt channel.
+    const atomicTaskId = declaredChecks.map(atomicTaskIdOfScriptCheck).find((value): value is string => value !== undefined);
+    const checks = declaredChecks.filter(check => atomicTaskIdOfScriptCheck(check) === undefined);
     const requiredArtifacts = workflowStep?.requiredArtifacts ?? [];
+    const bounce = (note: string) => {
+      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_bounce', stage: 'script', note });
+      feedback.set(stepId, note);
+    };
+    // The deterministic artifact validation runs FIRST: a package runner is allowed to need its outputs.
     const result = await adapter.runScriptGate({ jobId, stepId, checks,
       ...(runtime.cwd ? { cwd: runtime.cwd } : {}), ...(runtime.roleDir ? { roleDir: runtime.roleDir } : {}),
       ...(requiredArtifacts.length ? { requiredArtifacts } : {}) });
-    if (result.passed) {
-      const revision = step.resultRevision ?? `step-${stepId}-r${step.attemptCount}`;
-      // Keep the script's own requiredArtifacts frozen list, and fold in any extra executor receipt (a web
-      // `url`, a richer mediaType) by digest/path so the script gate never discards a preview link.
-      const frozen = mergeFrozenArtifacts(result.artifacts, step.frozenArtifacts ?? []);
-      const digest = step.resultDigest ?? artifactsDigest(frozen.length ? frozen : result.artifacts, revision);
-      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_pass', stage: 'script', resultRevision: revision, resultDigest: digest,
-        ...(frozen.length ? { frozenArtifacts: frozen } : {}) });
-    } else {
-      const note = result.feedback ?? `脚本关口未通过（${result.failedCheck ?? 'unknown'}）`;
-      ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_bounce', stage: 'script', note });
-      feedback.set(stepId, note);
+    if (!result.passed) {
+      bounce(result.feedback ?? `脚本关口未通过（${result.failedCheck ?? 'unknown'}）`);
+      await adapter.flush?.();
+      return;
     }
+    if (atomicTaskId !== undefined) {
+      const frozen = workflowStep?.atomicTaskFreeze;
+      // A missing / mismatched freeze is a TRUST failure, never a business failure: without the gateway's
+      // own pre-dispatch freeze there is nothing to measure, so the step must not unlock.
+      if (!frozen || frozen.spec.id !== atomicTaskId) {
+        bounce(`script-gate-integrity: step '${stepId}' has no gateway-frozen atomic task '${atomicTaskId}'`);
+        await adapter.flush?.();
+        return;
+      }
+      // A package frozen as not-runnable-at-submit is NEVER executed (its script may have been created
+      // after dispatch). Like an integrity failure this is fail-closed, whatever `required` says.
+      if (frozen.scriptGate?.runnableAtSubmit !== true) {
+        bounce(`script-gate-not-runnable: atomic task '${atomicTaskId}' was not runnable at submit; refusing to execute a post-dispatch script`);
+        await adapter.flush?.();
+        return;
+      }
+      if (!adapter.runAtomicTaskGate) {
+        ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'script', detail: `no atomic task gate runner is configured for '${atomicTaskId}'` });
+        await adapter.flush?.();
+        return;
+      }
+      let receipt: AtomicTaskReceipt;
+      try {
+        receipt = await adapter.runAtomicTaskGate({ jobId, stepId, atomicTaskId, frozenSpec: frozen,
+          ...(runtime.cwd ? { cwd: runtime.cwd } : {}), ...(requiredArtifacts.length ? { requiredArtifacts } : {}) });
+      } catch (error) {
+        ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_error', stage: 'script',
+          detail: `atomic task '${atomicTaskId}' gate runner failed: ${error instanceof Error ? error.message : String(error)}` });
+        await adapter.flush?.();
+        return;
+      }
+      const integrity = receipt.checks.find(check => !check.ok && check.id === 'script-gate-integrity');
+      if (integrity) {
+        bounce(`script-gate-integrity: ${integrity.detail || `atomic task '${atomicTaskId}' gate files were modified or removed after the pre-dispatch freeze`}`);
+        await adapter.flush?.();
+        return;
+      }
+      const required = frozen.spec.gates?.script?.required !== false;
+      const revision = step.resultRevision ?? `step-${stepId}-r${step.attemptCount}`;
+      const frozenArtifacts = mergeFrozenArtifacts(result.artifacts, step.frozenArtifacts ?? []);
+      const digest = step.resultDigest ?? artifactsDigest(frozenArtifacts.length ? frozenArtifacts : result.artifacts, revision);
+      if (receipt.ok) {
+        ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_pass', stage: 'script', resultRevision: revision, resultDigest: digest,
+          ...(frozenArtifacts.length ? { frozenArtifacts } : {}) });
+      } else if (required) {
+        // The gateway itself ran the FROZEN gate and it failed: a required gate bounces exactly like a
+        // local script check. A worker's claim that it passed is never consulted.
+        bounce(`脚本关口未通过（${receipt.checks.filter(check => !check.ok).map(check => check.detail || check.id).join('；') || atomicTaskId}）`);
+      } else {
+        // required:false + a real, integrity-verified run that failed → observe warning only.
+        ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_pass', stage: 'script', resultRevision: revision, resultDigest: digest,
+          warning: `observe: atomic task '${atomicTaskId}' gate failed but is not required (${receipt.checks.filter(check => !check.ok).map(check => check.detail || check.id).join('；') || 'ok:false'})`,
+          ...(frozenArtifacts.length ? { frozenArtifacts } : {}) });
+      }
+      await adapter.flush?.();
+      return;
+    }
+    const revision = step.resultRevision ?? `step-${stepId}-r${step.attemptCount}`;
+    // Keep the script's own requiredArtifacts frozen list, and fold in any extra executor receipt (a web
+    // `url`, a richer mediaType) by digest/path so the script gate never discards a preview link.
+    const frozen = mergeFrozenArtifacts(result.artifacts, step.frozenArtifacts ?? []);
+    const digest = step.resultDigest ?? artifactsDigest(frozen.length ? frozen : result.artifacts, revision);
+    ledger.transitionJobStep(origin, jobId, stepId, { type: 'gate_pass', stage: 'script', resultRevision: revision, resultDigest: digest,
+      ...(frozen.length ? { frozenArtifacts: frozen } : {}) });
     await adapter.flush?.();
     return;
   }

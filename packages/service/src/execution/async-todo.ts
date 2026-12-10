@@ -481,9 +481,47 @@ export function projectTodoLifecycle(todo: TodoItem, board: AsyncTodoBoard, jobL
   if (factsList.some(hasHumanBlockingStep)) return 'blocked_human';
   // A live bound Job outranks every terminal-looking fact: the contract demonstrably is not over yet.
   if (factsList.some(facts => !jobIsFinished(facts))) return 'active';
+  // A vertical queue item's per-item review is NOT the whole-contract final acceptance: until the
+  // aggregate delivery's unique `BusinessAcceptance` is recorded, an accepted item is still awaiting
+  // the contract exit (and a `person` item is explicitly `blocked_human`).
+  const pendingWholeAcceptance = factsList.some(facts => facts.queueDelivery !== undefined && !facts.queueDelivery.businessAcceptanceRecorded);
   if (todo.terminalReason !== undefined || todo.terminalAt !== undefined) return 'terminal';
-  if (latestReviewStatus(todo) === 'accepted') return 'terminal';
+  if (latestReviewStatus(todo) === 'accepted' && !pendingWholeAcceptance) return 'terminal';
   if (todo.advancePolicy === 'person' && factsList.length > 0) return 'blocked_human';
   if (!dependencyAccepted(board, todo)) return 'parked_waiting';
   return 'active';
 }
+
+// -------------------------------------------------------------------------------------------------
+// PR-B shared constants and pure helpers (the vertical queue compiler / ledger / gateway all need the
+// EXACT same spellings; duplicating them is how a forged or drifting contract gets in).
+// -------------------------------------------------------------------------------------------------
+
+/** The internal reserved script-check id that bridges one step to its frozen atomic task gate. */
+export const ATOMIC_TASK_SCRIPT_CHECK_PREFIX = '$atomicTask:';
+/** `$atomicTask:<atomicTaskId>` — never a caller-supplied check id. */
+export const atomicTaskScriptCheckId = (atomicTaskId: string): string => `${ATOMIC_TASK_SCRIPT_CHECK_PREFIX}${atomicTaskId}`;
+/** The atomic task id behind a reserved script check, or `undefined` for an ordinary check. */
+export const atomicTaskIdOfScriptCheck = (check: string): string | undefined =>
+  check.startsWith(ATOMIC_TASK_SCRIPT_CHECK_PREFIX) ? check.slice(ATOMIC_TASK_SCRIPT_CHECK_PREFIX.length) || undefined : undefined;
+
+/** Vertical queue step ids: `todo-<todoId>`, hashed only when the id would exceed the step-id limit. */
+export const TODO_STEP_ID_PREFIX = 'todo-';
+export const MAX_TODO_STEP_ID_LENGTH = 128;
+/**
+ * The deterministic step id of one queue item. A long caller id is folded into a stable hash so the
+ * id stays bounded; the same todo always compiles to the same step id.
+ */
+export function todoStepId(todoId: string): string {
+  const direct = `${TODO_STEP_ID_PREFIX}${todoId}`;
+  if (direct.length <= MAX_TODO_STEP_ID_LENGTH) return direct;
+  return `${TODO_STEP_ID_PREFIX}${createHash('sha256').update(todoId).digest('hex').slice(0, 32)}`;
+}
+
+/** Is this job an Async Todo job (horizontal single todo or vertical queue)? The ONLY such marker. */
+export function isAsyncTodoJob(job: Pick<LedgerJob, 'asyncTodoId' | 'asyncTodoQueueId'>): boolean {
+  return Boolean(job.asyncTodoId || job.asyncTodoQueueId);
+}
+
+/** The persisted result revision of one aggregate queue delivery; monotonic per job, never `r1`. */
+export const queueDeliveryResultRevision = (jobId: string, deliverySeq: number): string => `queue-${jobId}-d${deliverySeq}`;
