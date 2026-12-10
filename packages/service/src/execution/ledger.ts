@@ -1263,6 +1263,17 @@ export class JobLedger {
     return false;
   }
 
+  /**
+   * Did the caller actually send this key? The Todo input schemas apply defaults (`dependsOn: []`,
+   * `gates: {}`, `advancePolicy: 'coordinator'`, `submitMode: 'turn_end'`, derived acceptance), so the
+   * parsed value alone cannot tell "omitted" from "explicitly set to the default". An update merges
+   * against the recorded todo only for the keys that were truly absent, which is why the raw item is
+   * consulted here.
+   */
+  private static provided(raw: Record<string, unknown>, key: string): boolean {
+    return raw[key] !== undefined;
+  }
+
   /** The contract body of one input, used for the frozen digest. */
   private asyncTodoContractOf(input: TodoItemInput, todoId: string, originSessionId: string,
     gates: TodoItem['gates'], acceptance: TodoAcceptanceSpec): TodoContractFields {
@@ -1293,7 +1304,8 @@ export class JobLedger {
    * recorded value instead of being silently erased. Contract fields themselves are replaced from the
    * input and guarded by the frozen-contract rule below.
    */
-  private writeAsyncTodo(state: LedgerState, board: AsyncTodoBoard, input: TodoItemInput, timestamp: string): { todoId: string; changed: boolean } {
+  private writeAsyncTodo(state: LedgerState, board: AsyncTodoBoard, raw: Record<string, unknown>, input: TodoItemInput,
+    timestamp: string): { todoId: string; changed: boolean } {
     const existing = input.todoId !== undefined && Object.hasOwn(board.items, input.todoId) ? board.items[input.todoId] : undefined;
     if (input.todoId !== undefined && !existing) {
       // The system namespace is reserved for gateway-issued ids; an existing `todo-<seq>` stays editable
@@ -1311,10 +1323,32 @@ export class JobLedger {
       }
     }
     const todoId = existing ? existing.todoId : (input.todoId ?? this.issueAsyncTodoId(board));
-    const gates = normalizeTodoGates(input.gates, input.advancePolicy);
-    const acceptance = this.asyncTodoAcceptanceOf(input);
-    const digest = computeTodoContractDigest(this.asyncTodoContractOf(input, todoId, board.originSessionId, gates, acceptance));
     if (existing) {
+      // Merge FIRST, then digest. A field the caller did not send keeps its recorded value, so re-sending
+      // `{todoId, title, goal}` reproduces the frozen contract instead of looking like an edit, and a
+      // metadata-only patch (wakePolicy/waveId/order) never trips the frozen-contract guard.
+      const provided = (key: string): boolean => JobLedger.provided(raw, key);
+      const advancePolicy = provided('advancePolicy') ? input.advancePolicy : existing.advancePolicy;
+      const submitMode = provided('submitMode') ? input.submitMode : existing.submitMode;
+      const dependsOn = provided('dependsOn') ? [...input.dependsOn] : [...existing.dependsOn];
+      const caseId = provided('caseId') ? input.caseId : existing.caseId;
+      const atomicTaskId = provided('atomicTaskId') ? input.atomicTaskId : existing.atomicTaskId;
+      const acceptance = provided('acceptance') ? this.asyncTodoAcceptanceOf(input) : existing.acceptance;
+      // An omitted gate list keeps its recorded gates; only a *derived* `humanGate` follows a policy change
+      // (§3.5), while an explicitly recorded boolean is preserved verbatim.
+      const mergedGates = provided('gates')
+        ? input.gates
+        : {
+          ...existing.gates,
+          ...(existing.gates.humanGate === (existing.advancePolicy === 'person') ? { humanGate: undefined } : {}),
+        };
+      const gates = normalizeTodoGates(mergedGates, advancePolicy);
+      const digest = computeTodoContractDigest({
+        todoId, originSessionId: board.originSessionId, title: input.title, goal: input.goal,
+        ...(caseId !== undefined ? { caseId } : {}),
+        dependsOn, advancePolicy, submitMode, gates, acceptance,
+        ...(atomicTaskId !== undefined ? { atomicTaskId } : {}),
+      });
       const contractChanged = digest !== existing.contractDigest;
       if (contractChanged) {
         // The contract freezes on dispatch and STAYS frozen: a terminal job still owns its goal, since the
@@ -1333,12 +1367,12 @@ export class JobLedger {
       const updated: TodoItem = {
         ...existing,
         title: input.title, goal: input.goal,
-        ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
-        dependsOn: [...input.dependsOn],
+        ...(caseId !== undefined ? { caseId } : {}),
+        dependsOn,
         ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
         ...(input.replacesTodoId !== undefined ? { replacesTodoId: input.replacesTodoId } : {}),
-        advancePolicy: input.advancePolicy, submitMode: input.submitMode, gates, acceptance,
-        ...(input.atomicTaskId !== undefined ? { atomicTaskId: input.atomicTaskId } : {}),
+        advancePolicy, submitMode, gates, acceptance,
+        ...(atomicTaskId !== undefined ? { atomicTaskId } : {}),
         contractRevision: existing.contractRevision + (contractChanged ? 1 : 0), contractDigest: digest,
         order: input.order ?? existing.order,
         wakePolicy: input.wakePolicy === undefined
@@ -1349,6 +1383,9 @@ export class JobLedger {
       board.items[todoId] = { ...updated, todoRevision: existing.todoRevision + 1, updatedAt: timestamp };
       return { todoId, changed: true };
     }
+    const gates = normalizeTodoGates(input.gates, input.advancePolicy);
+    const acceptance = this.asyncTodoAcceptanceOf(input);
+    const digest = computeTodoContractDigest(this.asyncTodoContractOf(input, todoId, board.originSessionId, gates, acceptance));
     const created: TodoItem = {
       todoId, originSessionId: board.originSessionId, title: input.title, goal: input.goal,
       ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
@@ -1395,10 +1432,12 @@ export class JobLedger {
     const parsed = items.map((item, index) => {
       const result = todoUpdateItemInputSchema.safeParse(item);
       if (!result.success) throw new AsyncTodoError('invalid', `todo item ${index}: ${describeIssues(result.error.issues)}`);
-      return result.data;
+      return { raw: item as Record<string, unknown>, input: result.data };
     });
     const timestamp = options.now ?? now();
-    const requestDigest = this.asyncTodoRequestDigest(originSessionId, parsed);
+    // The idempotency digest covers the FULL normalized request (defaults included), so two payloads that
+    // differ only in an omitted-vs-default key are still the same request.
+    const requestDigest = this.asyncTodoRequestDigest(originSessionId, parsed.map(entry => entry.input));
     return this.mutate(state => {
       const board = this.asyncTodoBoard(state, originSessionId, timestamp);
       if (options.clientRequestId !== undefined) {
@@ -1419,16 +1458,16 @@ export class JobLedger {
       if (options.expectedBoardRevision !== undefined && options.expectedBoardRevision !== board.boardRevision) {
         throw new AsyncTodoError('conflict', `Board revision conflict: expected ${options.expectedBoardRevision}, found ${board.boardRevision}`);
       }
-      this.assertAsyncTodoCapacity(board, parsed);
+      this.assertAsyncTodoCapacity(board, parsed.map(entry => entry.input));
       const touched: string[] = [];
       let changed = false;
-      for (const input of parsed) {
-        if ('delete' in input) {
-          touched.push(this.deleteAsyncTodo(state, board, input.todoId, timestamp));
+      for (const entry of parsed) {
+        if ('delete' in entry.input) {
+          touched.push(this.deleteAsyncTodo(state, board, entry.input.todoId, timestamp));
           changed = true;
           continue;
         }
-        const written = this.writeAsyncTodo(state, board, input, timestamp);
+        const written = this.writeAsyncTodo(state, board, entry.raw, entry.input, timestamp);
         touched.push(written.todoId);
         changed = written.changed || changed;
       }
@@ -1440,12 +1479,15 @@ export class JobLedger {
       }
       const todoIds = [...new Set(touched)];
       const resultItems = todoIds.filter(todoId => Object.hasOwn(board.items, todoId)).map(todoId => clone(board.items[todoId]!));
-      // The request record is written for every accepted batch (including a no-op edit), because it is
-      // the only durable idempotency evidence: digest + the exact result the first call returned.
-      this.appendAsyncTodoEvent(state, board, 'async_todo.upserted', {
-        kind: 'async_todo.upserted', todoIds, requestDigest, itemsSnapshot: resultItems,
-        ...(options.clientRequestId !== undefined ? { clientRequestId: options.clientRequestId } : {}),
-      }, timestamp);
+      // A request record exists for two reasons only: it audited a real change, or it is the durable
+      // idempotency evidence of a keyed call. A no-op without a `clientRequestId` writes nothing at all —
+      // no event, no consumed sequence number.
+      if (changed || options.clientRequestId !== undefined) {
+        this.appendAsyncTodoEvent(state, board, 'async_todo.upserted', {
+          kind: 'async_todo.upserted', todoIds, requestDigest, itemsSnapshot: resultItems,
+          ...(options.clientRequestId !== undefined ? { clientRequestId: options.clientRequestId } : {}),
+        }, timestamp);
+      }
       return { boardRevision: board.boardRevision, items: resultItems, replayed: false };
     });
   }

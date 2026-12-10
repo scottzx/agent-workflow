@@ -1023,3 +1023,96 @@ test('30: an idempotent re-bind only bumps the board when the projected facts re
   assert.equal(moved.items[todoId]!.jobs[0]!.lastExecutionStatus, 'working');
   assert.equal(moved.items[todoId]!.todoRevision, bound.items[todoId]!.todoRevision + 1);
 });
+
+// =================================================================================================
+// 8. Round 3 CR: the digest must be computed from the MERGED contract, not the defaulted input
+// =================================================================================================
+test('31: re-sending only {todoId,title,goal} cannot change a contract that carries caseId/atomicTaskId/dependsOn/gates/acceptance (M1/S2)', () => {
+  const { ledger } = jsonLedger();
+  const dependencyId = ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Dependency', goal: 'Dependency goal' })]).items[0]!.todoId;
+  const todoId = ledger.upsertAsyncTodos(ORIGIN, [item({
+    title: 'Rich', goal: 'Rich goal', caseId: 'case-1', atomicTaskId: 'audit.pack-1',
+    dependsOn: [dependencyId], gates: { script: { checks: ['out/report.md'] }, humanGate: true },
+    acceptance: { criteria: ['report exists'], allowHumanOverride: true },
+  })]).items[0]!.todoId;
+  const created = ledger.getAsyncTodo(ORIGIN, todoId)!;
+  assert.equal(created.caseId, 'case-1');
+  assert.equal(created.atomicTaskId, 'audit.pack-1');
+  assert.deepEqual(created.dependsOn, [dependencyId]);
+  assert.equal(created.gates.humanGate, true);
+  assert.equal(created.acceptance.allowHumanOverride, true);
+
+  const boardBefore = ledger.getAsyncTodoBoard(ORIGIN)!;
+  const sequenceBefore = ledger.snapshot().nextSequence;
+  const eventsBefore = ledger.snapshot().events.length;
+  const replay = ledger.upsertAsyncTodos(ORIGIN, [item({ todoId, title: 'Rich', goal: 'Rich goal' })]);
+
+  const after = ledger.getAsyncTodo(ORIGIN, todoId)!;
+  assert.equal(after.contractDigest, created.contractDigest, 'the merged contract is identical, so the digest is too');
+  assert.equal(after.contractRevision, created.contractRevision);
+  assert.equal(after.caseId, 'case-1', 'caseId survives an update that omits it');
+  assert.equal(after.atomicTaskId, 'audit.pack-1');
+  assert.deepEqual(after.dependsOn, [dependencyId]);
+  assert.deepEqual(after.gates, created.gates);
+  assert.deepEqual(after.acceptance, created.acceptance);
+  assert.equal(after.todoRevision, created.todoRevision, 'no revision bump for a no-op edit');
+  assert.equal(after.updatedAt, created.updatedAt);
+
+  const boardAfter = ledger.getAsyncTodoBoard(ORIGIN)!;
+  assert.equal(boardAfter.boardRevision, boardBefore.boardRevision, 'the board revision is untouched');
+  assert.equal(boardAfter.updatedAt, boardBefore.updatedAt);
+  assert.deepEqual(boardAfter.items, boardBefore.items);
+  assert.equal(replay.boardRevision, boardBefore.boardRevision);
+  // S1: a no-op without a clientRequestId appends no idle event and burns no sequence number.
+  assert.equal(ledger.snapshot().nextSequence, sequenceBefore, 'no sequence number is consumed');
+  assert.equal(ledger.snapshot().events.length, eventsBefore, 'no idle board event is appended');
+});
+
+test('32: a dispatched todo can still patch wakePolicy/waveId/order without a false 409, and keeps its contract (M1/S2)', () => {
+  const { ledger } = jsonLedger();
+  const dependencyId = ledger.upsertAsyncTodos(ORIGIN, [item({ title: 'Dependency', goal: 'Dependency goal' })]).items[0]!.todoId;
+  const todoId = ledger.upsertAsyncTodos(ORIGIN, [item({
+    title: 'Rich dispatched', goal: 'Rich goal', caseId: 'case-2', atomicTaskId: 'audit.pack-2',
+    dependsOn: [dependencyId], gates: { checklist: { checklistRefs: ['checklists/audit.json'] }, humanGate: true },
+    acceptance: { criteria: ['audit signed off'], allowHumanOverride: false },
+    waveId: 'wave-9', order: 7,
+  })]).items[0]!.todoId;
+  const job = prepareJob(ledger, 'rich job');
+  ledger.bindJobToAsyncTodo(ORIGIN, todoId, job.jobId);
+  const dispatched = ledger.getAsyncTodo(ORIGIN, todoId)!;
+  const revisionBefore = ledger.getAsyncTodoBoard(ORIGIN)!.boardRevision;
+
+  // Patch only metadata: the contract is untouched, so the frozen-contract guard must not fire.
+  const patched = ledger.upsertAsyncTodos(ORIGIN, [item({
+    todoId, title: dispatched.title, goal: dispatched.goal, wakePolicy: { maxNudges: 2 },
+  })]);
+  assert.equal(patched.boardRevision, revisionBefore + 1, 'a real metadata change bumps the revision once');
+
+  const after = ledger.getAsyncTodo(ORIGIN, todoId)!;
+  assert.equal(after.contractDigest, dispatched.contractDigest, 'the frozen contract is byte-identical');
+  assert.equal(after.contractRevision, dispatched.contractRevision);
+  assert.equal(after.caseId, 'case-2');
+  assert.equal(after.atomicTaskId, 'audit.pack-2');
+  assert.deepEqual(after.dependsOn, [dependencyId]);
+  assert.deepEqual(after.gates, dispatched.gates);
+  assert.deepEqual(after.acceptance, dispatched.acceptance);
+  assert.equal(after.waveId, 'wave-9');
+  assert.equal(after.order, 7);
+  assert.equal(after.wakePolicy.maxNudges, 2);
+  assert.equal(after.wakePolicy.scope, dispatched.wakePolicy.scope);
+
+  // An explicitly different contract field still hits the frozen-contract wall.
+  assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({
+    todoId, title: dispatched.title, goal: dispatched.goal, caseId: 'case-3',
+  })]), expectAsyncTodoError('conflict', /already dispatched/));
+  assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({
+    todoId, title: dispatched.title, goal: dispatched.goal, atomicTaskId: 'audit.pack-3',
+  })]), expectAsyncTodoError('conflict', /already dispatched/));
+  assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({
+    todoId, title: dispatched.title, goal: dispatched.goal, dependsOn: [],
+  })]), expectAsyncTodoError('conflict', /already dispatched/));
+  assert.throws(() => ledger.upsertAsyncTodos(ORIGIN, [item({
+    todoId, title: dispatched.title, goal: dispatched.goal, acceptance: { criteria: ['other'] },
+  })]), expectAsyncTodoError('conflict', /already dispatched/));
+  assert.equal(ledger.getAsyncTodo(ORIGIN, todoId)!.contractDigest, dispatched.contractDigest);
+});
