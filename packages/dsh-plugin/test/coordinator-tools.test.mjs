@@ -94,7 +94,7 @@ test('the strict validator rejects a self-asserted originSessionId and any unkno
   assert.equal(validateCoordinatorArguments('nope', {}).ok, false);
 });
 
-test('task_dispatch keeps a conditional prompt rule: traditional needs it, Todo mode must not send it', () => {
+test('task_dispatch keeps a conditional prompt rule: traditional needs it, Todo mode treats prompt as optional', () => {
   // Traditional dispatch: unchanged — `prompt` is mandatory even though it left the top-level `required`.
   assert.deepEqual(validateCoordinatorArguments('task_dispatch', { targetId: 't' }),
     { ok: false, error: 'prompt is required' });
@@ -108,8 +108,13 @@ test('task_dispatch keeps a conditional prompt rule: traditional needs it, Todo 
   // Mutual exclusion and the goal requirement.
   assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't',
     todo: { todoId: 't-1', title: 'T', goal: 'G' }, todos: [{ goal: 'x' }, { goal: 'y' }] }).ok, false);
-  assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't', prompt: 'go', todo: { todoId: 't-1', title: 'T', goal: 'G' } }).ok, false,
-    'a batch prompt is refused instead of silently dropped');
+  // S4 / §6.2: `prompt` is OPTIONAL with a Todo plan — it is batch-level context, not the instruction.
+  const withPrompt = validateCoordinatorArguments('task_dispatch', { targetId: 't', prompt: 'go', todo: { todoId: 't-1', title: 'T', goal: 'G' } });
+  assert.equal(withPrompt.ok, true, JSON.stringify(withPrompt));
+  assert.equal(withPrompt.value.prompt, 'go', 'the supplement survives validation');
+  const queueWithPrompt = validateCoordinatorArguments('task_dispatch', { targetId: 't', prompt: 'go',
+    todos: [{ todoId: 'a', goal: 'GA' }, { todoId: 'b', goal: 'GB' }] });
+  assert.equal(queueWithPrompt.ok, true, JSON.stringify(queueWithPrompt));
   assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't', todo: { todoId: 't-1', title: 'T' } }).ok, false, 'todo.goal is required');
   assert.equal(validateCoordinatorArguments('task_dispatch', { targetId: 't', todos: [{ todoId: 'a', goal: 'g' }, { todoId: 'b', title: 'B' }] }).ok, false,
     'every queue item needs a goal');
@@ -123,6 +128,14 @@ test('task_dispatch keeps a conditional prompt rule: traditional needs it, Todo 
   assert.equal(validateCoordinatorArguments('todo_update', { items: [{ title: 'T' }] }).ok, false);
   assert.equal(validateCoordinatorArguments('todo_update', { items: [{ title: 'T', goal: 'G' }] }).ok, true);
   assert.equal(validateCoordinatorArguments('todo_update', { items: [] }).ok, true, 'an empty batch is caught by the gateway, not the schema');
+  // S5: a `number` bound binds exactly like an `integer` one — `rubric.threshold` is 0..1.
+  const rubric = (threshold) => ({ items: [{ todoId: 'a', title: 'T', goal: 'G', gates: { rubric: { threshold } } }] });
+  assert.equal(validateCoordinatorArguments('todo_update', rubric(1.5)).ok, false, 'threshold > 1 is refused');
+  assert.equal(validateCoordinatorArguments('todo_update', rubric(1.5)).error, 'items[0].gates.rubric.threshold: must be <= 1');
+  assert.equal(validateCoordinatorArguments('todo_update', rubric(-0.1)).ok, false, 'threshold < 0 is refused');
+  assert.equal(validateCoordinatorArguments('todo_update', rubric(-0.1)).error, 'items[0].gates.rubric.threshold: must be >= 0');
+  assert.equal(validateCoordinatorArguments('todo_update', rubric(0.7)).ok, true);
+  assert.equal(validateCoordinatorArguments('todo_update', rubric(Number.POSITIVE_INFINITY)).ok, false, 'a non-finite number is refused');
   // A Todo plan never carries a caller originSessionId.
   assert.equal(validateCoordinatorArguments('todo_update', { items: [{ goal: 'g' }], originSessionId: 'x' }).ok, false);
 });
@@ -288,6 +301,13 @@ test('task_dispatch(todo|todos) routes to async_todo_dispatch and keeps the fixe
   assert.equal(dispatch.cwd, '/w');
   assert.deepEqual(dispatch.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-session' });
   assert.equal(gateway.calls.some(call => call.method === 'execution_submit'), false, 'the Todo path never uses execution_submit');
+
+  // S4: an optional batch prompt is forwarded verbatim as supplementary context.
+  await run(gateway, 'task_dispatch', { targetId: 'host-1', prompt: '批次补充：中文输出',
+    todo: { todoId: 'todo-2', title: 'T2', goal: 'G2' } }, ctx);
+  const withPrompt = gateway.calls.filter(call => call.method === 'async_todo_dispatch').at(-1).params;
+  assert.equal(withPrompt.prompt, '批次补充：中文输出');
+  assert.deepEqual(withPrompt.todo, { todoId: 'todo-2', title: 'T2', goal: 'G2' });
 
   // A fixed-role target still refuses a caller cwd/agentPreset.
   await run(gateway, 'task_dispatch', { targetId: 'role-1', cwd: '/w', agentPreset: 'claude', todos: [

@@ -211,8 +211,8 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
  * (including the fixed-role/fixed-cwd rule) and then calls `async_todo_dispatch`, so the whole
  * `execution_submit` preflight/routing/idempotency is reused instead of re-implemented.
  *
- * `prompt` is not forwarded: a Todo dispatch's instruction IS each item's `goal`, and the validator
- * already refused a batch that carries both.
+ * A caller `prompt` is forwarded as batch-level supplementary context (§6.2); the instruction of every
+ * dispatch is the item `goal`, and the gateway folds the supplement into the compiled step goals.
  */
 async function taskDispatchTodo(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (typeof args.parentJobId === 'string') {
@@ -230,6 +230,8 @@ async function taskDispatchTodo(gateway: CoordinatorGateway, ctx: CoordinatorCon
   for (const key of ['sandboxMode', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
     if (args[key] !== undefined) params[key] = args[key];
   }
+  // §6.2: a batch-level `prompt` is optional context, forwarded verbatim (never dropped, never required).
+  if (typeof args.prompt === 'string' && args.prompt.trim()) params.prompt = args.prompt.trim();
   // Only the INLINE single form may name an atomic task: a board todo already froze its own.
   if (typeof args.atomicTaskId === 'string' && args.todo !== undefined) params.atomicTaskId = args.atomicTaskId;
   if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();

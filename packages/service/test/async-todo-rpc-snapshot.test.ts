@@ -24,6 +24,7 @@ import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../sr
 import { AsyncTodoError, buildTodoSnapshot, redactTodoText, TODO_SNAPSHOT_MAX_BYTES, type TodoSnapshot } from '../src/execution/async-todo.js';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import { formatMergedBatchText, MAX_BATCH_BYTES } from '../src/a2a/session-delivery.js';
+import { stepWorkflowSchema } from '../src/rsi/engine.js';
 import { testCapacity } from './capacity-fixture.js';
 
 const ORIGIN = 'pr-c-owner';
@@ -359,6 +360,170 @@ test('A3: a replayed clientRequestId returns the same Job/Attempt and never adva
 });
 
 // -------------------------------------------------------------------------------------------------
+// Round 1 CR: M1 — the dispatch dependency gate is ORDERED, not membership-based
+// -------------------------------------------------------------------------------------------------
+
+test('M1: a self-dependency and a reversed todoIds order are 400 with zero Jobs', async t => {
+  const f = await fixture(t);
+  const jobs = () => Object.values(f.ledger.readonlyState().jobs).filter(job => job.originSessionId === ORIGIN);
+
+  // 1) An INLINE todo that names itself. The single form has NO in-batch predecessor, so this is a 400 —
+  //    previously it slipped through as "same batch, already satisfied" and created a self-dependent Job.
+  const selfDependent = await f.invoke('async_todo_dispatch', {
+    originSessionId: ORIGIN, targetId: 'legacy:remote', cwd: f.root,
+    todo: { todoId: 'solo', title: 'T', goal: 'G', dependsOn: ['solo'] },
+  });
+  assert.equal(selfDependent.status, 400, JSON.stringify(selfDependent.body));
+  assert.match(selfDependent.body.message, /itself/);
+  assert.equal(jobs().length, 0, 'a rejected self-dependency leaves zero Jobs');
+  assert.equal(f.ledger.getAsyncTodoBoard(ORIGIN), undefined, 'and not even a board');
+  assert.equal((await f.invoke('async_todo_get', { originSessionId: ORIGIN, todoId: 'solo' })).status, 404);
+
+  // 2) A reversed queue: `b` depends on `a`, but is declared FIRST. The compiled chain would run `b` as
+  //    step 1 before its own dependency — refused instead of silently reordered.
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [
+    { todoId: 'a', title: 'A', goal: 'GA' },
+    { todoId: 'b', title: 'B', goal: 'GB', dependsOn: ['a'] },
+  ] });
+  const reversed = await f.invoke('async_todo_dispatch', {
+    originSessionId: ORIGIN, targetId: 'legacy:remote', cwd: f.root, todoIds: ['b', 'a'],
+  });
+  assert.equal(reversed.status, 400, JSON.stringify(reversed.body));
+  assert.match(reversed.body.message, /declared later/);
+  assert.equal(jobs().length, 0, 'the reversed batch leaves zero Jobs');
+  const board = f.ledger.getAsyncTodoBoard(ORIGIN)!;
+  assert.deepEqual(board.items['a']!.jobs, [], 'and binds nothing');
+  assert.deepEqual(board.items['b']!.jobs, []);
+
+  // 3) The legal forward order compiles: `b` may depend on the item that precedes it in the batch.
+  const forward = await f.invoke('async_todo_dispatch', {
+    originSessionId: ORIGIN, targetId: 'legacy:remote', cwd: f.root, todoIds: ['a', 'b'],
+  });
+  assert.equal(forward.status, 200, JSON.stringify(forward.body));
+  assert.equal(jobs().length, 1);
+  assert.deepEqual(forward.body.todoBindings.map((binding: { todoId: string }) => binding.todoId), ['a', 'b']);
+});
+
+// -------------------------------------------------------------------------------------------------
+// Round 1 CR: M2 — one result version owns exactly one BusinessAcceptance
+// -------------------------------------------------------------------------------------------------
+
+test('M2: a horizontal todo job cannot write a second acceptance for the same result version', async t => {
+  const f = await fixture(t);
+  const review = async (todoId: string, jobId: string, reviewStatus: 'accepted' | 'changes_requested') =>
+    f.invoke('async_todo_review', { originSessionId: ORIGIN, todoId, jobId, reviewStatus, note: reviewStatus, decidedBy: { kind: 'coach' } });
+
+  // (a) changes_requested → accepted must NOT append a second record.
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('a')] });
+  const first = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'a', targetId: 'legacy:remote', cwd: f.root });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  const jobA = first.body.jobId as string;
+  assert.equal(await driveToTerminal(f, jobA), 'completed');
+  const returned = await review('a', jobA, 'changes_requested');
+  assert.equal(returned.status, 200, JSON.stringify(returned.body));
+  const afterReturn = await f.invoke('async_todo_get', { originSessionId: ORIGIN, todoId: 'a' });
+  assert.equal(afterReturn.body.item.lifecycle, 'active', 'a returned contract is not terminal');
+  assert.equal(afterReturn.body.item.terminalReason, undefined);
+  const secondAttempt = await review('a', jobA, 'accepted');
+  assert.equal(secondAttempt.status, 409, JSON.stringify(secondAttempt.body));
+  assert.match(secondAttempt.body.message, /already changes_requested/);
+  const viewA = await f.invoke('execution_get', { originSessionId: ORIGIN, jobId: jobA });
+  assert.equal(viewA.body.acceptanceHistory.length, 1, 'exactly one acceptance for the version');
+  assert.equal(viewA.body.acceptanceHistory[0].reviewStatus, 'changes_requested');
+  const stillReturned = await f.invoke('async_todo_get', { originSessionId: ORIGIN, todoId: 'a' });
+  assert.equal(stillReturned.body.item.terminalReason, undefined, 'no contradictory terminalReason appears');
+  assert.equal(stillReturned.body.item.reviews.length, 1, 'and no second board review was recorded');
+
+  // (b) accepted → changes_requested must NOT overwrite the verdict either.
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('b')] });
+  const acceptedDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'b', targetId: 'legacy:remote', cwd: f.root });
+  const jobB = acceptedDispatch.body.jobId as string;
+  assert.equal(await driveToTerminal(f, jobB), 'completed');
+  assert.equal((await review('b', jobB, 'accepted')).status, 200);
+  const flip = await review('b', jobB, 'changes_requested');
+  assert.equal(flip.status, 409, JSON.stringify(flip.body));
+  const repeat = await review('b', jobB, 'accepted');
+  assert.equal(repeat.status, 409, JSON.stringify(repeat.body));
+  const viewB = await f.invoke('execution_get', { originSessionId: ORIGIN, jobId: jobB });
+  assert.equal(viewB.body.acceptanceHistory.length, 1);
+  assert.equal(viewB.body.acceptanceHistory[0].reviewStatus, 'accepted');
+  const acceptedTodo = await f.invoke('async_todo_get', { originSessionId: ORIGIN, todoId: 'b' });
+  assert.equal(acceptedTodo.body.item.lifecycle, 'terminal');
+  assert.equal(acceptedTodo.body.item.terminalReason, 'accepted', 'the terminal reason stays consistent');
+});
+
+// -------------------------------------------------------------------------------------------------
+// Round 1 CR: S3 — `on_failure_only` is exactly failed / canceled / unknown (§4.2)
+// -------------------------------------------------------------------------------------------------
+
+test('S3: on_failure_only wakes on a failed/canceled terminal and stays silent on success', { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [
+    todoItem('ok', { wakePolicy: { scope: 'on_failure_only' } }),
+    todoItem('cancel', { wakePolicy: { scope: 'on_failure_only' } }),
+  ] });
+
+  // A normally completed job must NOT carry the frame.
+  const okDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'ok', targetId: 'legacy:remote', cwd: f.root });
+  const okJob = okDispatch.body.jobId as string;
+  assert.equal(await driveToTerminal(f, okJob), 'completed');
+  assert.equal(f.notices().some(entry => entry.notice.asyncTodoSnapshot !== undefined), false,
+    'a completed terminal never borrows the on_failure_only wake');
+
+  // A canceled terminal DOES carry it.
+  const cancelDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'cancel', targetId: 'legacy:remote', cwd: f.root });
+  const cancelJob = cancelDispatch.body.jobId as string;
+  const cancelled = await f.invoke('execution_cancel', { originSessionId: ORIGIN, jobId: cancelJob });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
+  const cancelNotice = (await until(async () => {
+    await f.reconcile();
+    return f.notices().find(entry => entry.notice.asyncTodoSnapshot !== undefined);
+  }, Boolean, 'on_failure_only snapshot after cancel'))!;
+  assert.equal(cancelNotice.notice.state, 'TASK_STATE_CANCELED');
+  assert.equal(cancelNotice.notice.asyncTodoSnapshot!.boardRevision, 3, 'r3 = two upserts… one binding batch');
+});
+
+// -------------------------------------------------------------------------------------------------
+// Round 1 CR: S4 — an optional batch prompt rides along as supplementary context
+// -------------------------------------------------------------------------------------------------
+
+test('S4: a Todo dispatch accepts an optional prompt and folds it into the step context', async t => {
+  const f = await fixture(t);
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('a', { title: '实现登录页', goal: '完成登录页' })] });
+  const dispatched = await f.invoke('async_todo_dispatch', {
+    originSessionId: ORIGIN, todoId: 'a', targetId: 'legacy:remote', cwd: f.root, prompt: '批次补充：全部输出使用中文',
+  });
+  assert.equal(dispatched.status, 200, JSON.stringify(dispatched.body));
+  const run = await until(async () => f.backend.runs[0], Boolean, 'remote turn');
+  assert.ok(run!.prompt.includes('【批次补充上下文】'), 'the supplement reaches the executor');
+  assert.ok(run!.prompt.includes('批次补充：全部输出使用中文'));
+  assert.ok(run!.prompt.includes('完成登录页'), 'the per-item goal is still the instruction');
+  // The plan itself is untouched: only the DERIVED step prompt carried the supplement.
+  const todo = await f.invoke('async_todo_get', { originSessionId: ORIGIN, todoId: 'a' });
+  assert.equal(todo.body.item.goal, '完成登录页');
+  // Without a prompt the frame is absent (no empty section).
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('b')] });
+  const plain = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'b', targetId: 'legacy:remote', cwd: f.root });
+  assert.equal(plain.status, 200, JSON.stringify(plain.body));
+  // Identify the second job's own turn by its goal: job A may legitimately open a follow-up step turn,
+  // so an index-based assertion would compare the wrong run.
+  const plainRuns = await until(async () => f.backend.runs.filter(run => run.prompt.includes('完成 b')),
+    runs => runs.length > 0, 'second job turn');
+  assert.equal(plainRuns.every(run => !run.prompt.includes('【批次补充上下文】')), true,
+    'a dispatch without a prompt carries no empty supplement section');
+
+  // The frozen workflow must stay schema-valid even with the LONGEST accepted supplement: a step goal is
+  // capped at 4000 characters and the gateway re-parses the workflow on a later append/reload.
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('c', { goal: '目标'.repeat(1500) })] });
+  const longest = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'c', targetId: 'legacy:remote',
+    cwd: f.root, prompt: '补'.repeat(4000) });
+  assert.equal(longest.status, 200, JSON.stringify(longest.body));
+  const persisted = f.ledger.get(ORIGIN, longest.body.jobId as string);
+  assert.doesNotThrow(() => stepWorkflowSchema.parse(persisted.stepWorkflow), 'the frozen workflow still validates');
+  assert.ok((persisted.stepWorkflow!.steps[0]!.goal ?? '').length <= 4000);
+});
+
+// -------------------------------------------------------------------------------------------------
 // A1 / A27 — the owner wakeup frame, its sanitizer and the subscriber boundary
 // -------------------------------------------------------------------------------------------------
 
@@ -469,7 +634,7 @@ test('A28: 200 todos project into <= 12KiB with at most 20 items and an exact om
   assert.equal(over.status, 413, JSON.stringify(over.body));
 });
 
-test('A29: merged batches of snapshot notices stay under 200KiB and never cut a JSON block', async t => {
+test('A29/S2: a REAL SessionDelivery merge splits at 200KiB and never cuts a locator block', { timeout: 30000 }, async t => {
   const f = await fixture(t);
   const snapshot = buildTodoSnapshot({
     schemaVersion: 1, originSessionId: ORIGIN, boardRevision: 9, items: Object.fromEntries(Array.from({ length: 20 }, (_value, index) => [
@@ -487,15 +652,35 @@ test('A29: merged batches of snapshot notices stay under 200KiB and never cut a 
     state: 'TASK_STATE_COMPLETED', result: '完成', asyncTodoSnapshot: snapshot, createdAt: '2026-12-10T00:00:00.000Z',
   };
   const text = formatNotice(notice);
-  // A merged batch repeats that text; the merge itself stops adding entries before the byte budget.
+  // The pure merge contract first: one entry is representable, and no segment may be cut mid-JSON.
   const batch = Array.from({ length: 60 }, (_value, index) => ({ messageId: `a2a-notice:${index}`, notice: { form: 'notice' as const, summary: 's' }, createdAt: 'c', text }));
-  const merged = formatMergedBatchText(batch);
-  assert.ok(Buffer.byteLength(merged, 'utf8') > 0);
-  // The FIRST entry alone must be representable, and every entry present must end with its locator line.
-  const single = formatMergedBatchText([batch[0]!]);
-  assert.ok(Buffer.byteLength(single, 'utf8') < MAX_BATCH_BYTES);
-  assert.equal(noticeTextIntact(single), true, 'a single snapshot notice survives merging byte for byte');
-  assert.equal(noticeTextIntact(merged), true, 'no merged segment is cut mid-JSON');
+  assert.equal(noticeTextIntact(formatMergedBatchText([batch[0]!])), true);
+
+  // Then the REAL path: enqueue the same snapshot notice many times on the owner FIFO and let
+  // `SessionDelivery.reconcile()` → `collectBatch()` → `formatMergedBatchText()` deliver it to the host.
+  // `collectBatch` is what enforces `MAX_BATCH_BYTES`; the assertion below is on what the host received.
+  await f.invoke('session_bind', { originSessionId: ORIGIN, host: 'dsh', sessionId: 'owner-batch' });
+  const queued = 40;
+  for (let index = 0; index < queued; index += 1) {
+    const sent = await f.invoke('session_send', {
+      originSessionId: ORIGIN, messageId: `prc-batch-${index}`,
+      text: `${text}\n\n（批次序号 ${index}）`,
+    });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  }
+  const deliveries = await until(async () => {
+    await f.reconcile();
+    return f.host.delivered.filter(entry => entry.sessionId === 'owner-batch');
+  }, entries => entries.length > 0 && entries.reduce((total, entry) => total + 1, 0) >= 1, 'merged deliveries');
+  assert.ok(deliveries.length >= 2, `40 snapshot notices must split into several batches (got ${deliveries.length})`);
+  for (const delivery of deliveries) {
+    assert.ok(Buffer.byteLength(delivery.text, 'utf8') <= MAX_BATCH_BYTES,
+      `one merged delivery is ${Buffer.byteLength(delivery.text, 'utf8')} bytes, over MAX_BATCH_BYTES`);
+    assert.equal(noticeTextIntact(delivery.text), true, 'no merged segment is cut mid-JSON');
+  }
+  const merged = deliveries.map(entry => entry.text).join('\n');
+  assert.ok(Buffer.byteLength(merged, 'utf8') > MAX_BATCH_BYTES, 'the total really exceeded one batch');
+  assert.ok(merged.includes('[Async Todo Snapshot · board r9]'));
 });
 
 /** Every `任务定位信息：` line of a merged batch must still parse as JSON. */
@@ -560,6 +745,13 @@ test('A40: execution_review on a queue job is refused, async_todo_review is the 
 
 test('redactTodoText removes every documented shape and clipCodePoints never cuts a byte', () => {
   assert.equal(redactTodoText('deploy /Users/scott/app/main.ts then'), 'deploy <path> then');
+  // S1: the redactor is root-agnostic — any two-or-more-segment absolute path, not just a fixed list.
+  assert.equal(redactTodoText('open /Applications/Safari.app/Contents'), 'open <path>');
+  assert.equal(redactTodoText('read /data/etl/job.py'), 'read <path>');
+  assert.equal(redactTodoText('mount /srv/nfs/share'), 'mount <path>');
+  assert.equal(redactTodoText('/etc/passwd'), '<path>');
+  assert.equal(redactTodoText('relative a/b stays'), 'relative a/b stays', 'a relative path is not a host path');
+  assert.equal(redactTodoText('see https://example.com/a/b'), 'see https://example.com/a/b', 'a URL path segment is never redacted as a host path');
   assert.equal(redactTodoText('C:\\Users\\scott\\app.ts'), '<path>');
   assert.equal(redactTodoText('api_key=abcd1234 token: xyz password="p a s s" secret=s3cr3t'),
     'api_key=<redacted> token: <redacted> password=<redacted> secret=<redacted>');

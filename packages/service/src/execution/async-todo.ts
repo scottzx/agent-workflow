@@ -560,13 +560,22 @@ const TODO_CREDENTIAL_RE = [
 const TODO_KEY_VALUE_SECRET_RE = new RegExp(
   String.raw`\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|token|password|passwd|pwd|secret|authorization|signature|sig)\b`
   // The value may itself be a `Bearer <token>` pair; erasing only the scheme word would leave the token
-  // visible right after it.
-  + String.raw`(\s*[:=]\s*)("[^"]*"|'[^']*'|(?:Bearer\s+)?[^\s,;&"'}]+)`,
+  // visible right after it. A bare value runs until real punctuation, so a token containing `}`/`)`/`]`
+  // (a template or a JSON fragment) is erased WHOLE instead of leaving its tail visible.
+  + String.raw`(\s*[:=]\s*)("[^"]*"|'[^']*'|(?:Bearer\s+)?[^\s,;&]+)`,
   'gi',
 );
 
-/** Absolute POSIX paths (`/Users/...`, `/home/...`, `/etc/...`, ...) become `<path>`. */
-const TODO_POSIX_PATH_RE = /\/(?:Users|home|etc|var|tmp|private|opt|root|mnt|srv|usr|Volumes|System|Library)\b[^\s"'`)\]]*/g;
+/**
+ * Absolute POSIX paths with **two or more segments** become `<path>`.
+ *
+ * The pattern is deliberately root-agnostic (`/Applications/...`, `/data/...`, `/srv/...` are as
+ * identifying as `/Users/...`) and only matches when the slash is NOT already part of a URL or another
+ * path: the lookbehind refuses a match that starts inside `https://example.com/a/b`, a protocol-relative
+ * `//host/a`, or a Windows drive path. URL query/userinfo redaction runs BEFORE this rule, so the
+ * remaining URL text keeps its readable host and loses only its secret values.
+ */
+const TODO_POSIX_PATH_RE = /(?<![A-Za-z0-9._~%:/@\\-])\/(?:[A-Za-z0-9._~@%+-]+\/)+[A-Za-z0-9._~@%+.\-]*/g;
 /** Absolute Windows paths (`C:\...`, `\\server\share`) become `<path>` too. */
 const TODO_WINDOWS_PATH_RE = /(?:\b[A-Za-z]:\\[^\s"'`)\]]*|\\\\[^\s"'`)\]]+)/g;
 /** URL userinfo and sensitive query parameters are erased before the whole URL is kept as context. */

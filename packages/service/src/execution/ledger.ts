@@ -2107,10 +2107,14 @@ export class JobLedger {
       if (attempt.result?.resultRevision !== input.resultRevision || attempt.result?.resultDigest !== input.resultDigest) {
         throw new AsyncTodoError('conflict', 'Todo review does not match the recorded result revision and digest');
       }
-      if (input.reviewStatus === 'accepted'
-        && (state.acceptances[input.jobId] ?? []).some(record => record.reviewStatus === 'accepted'
-          && record.attemptId === input.attemptId && record.resultRevision === input.resultRevision)) {
-        throw new AsyncTodoError('conflict', `Result revision ${input.resultRevision} of job ${input.jobId} was already accepted`);
+      // §3.4 / §5.1 item 6: one aggregate result version owns AT MOST ONE `BusinessAcceptance`, whatever
+      // its verdict. Checking only an earlier `accepted` would let `changes_requested → accepted` and
+      // `accepted → changes_requested` append a second record (and re-fire `continueByConvention()`),
+      // leaving two contradictory verdicts for one version and a drifting `terminalReason`.
+      const alreadyDecided = (state.acceptances[input.jobId] ?? []).find(record => record.attemptId === input.attemptId
+        && record.resultRevision === input.resultRevision && record.resultDigest === input.resultDigest);
+      if (alreadyDecided) {
+        throw new AsyncTodoError('conflict', `Result revision ${input.resultRevision} of job ${input.jobId} was already ${alreadyDecided.reviewStatus}; a result version owns exactly one acceptance`);
       }
       const review: TodoReviewRecord = {
         reviewId: randomUUID(), attemptId: input.attemptId, resultRevision: input.resultRevision,
@@ -2610,6 +2614,10 @@ export class JobLedger {
           if (!seededSteps?.some(step => step.stepId === spec.stepId && step.asyncTodoId === written.todoId)) {
             throw new AsyncTodoError('invalid', `Todo ${written.todoId} has no compiled step '${spec.stepId}' bound to it`);
           }
+          // Defence in depth (§4.1 rule 5, A4): the gateway pre-checks the batch, but the DISPATCH write
+          // path must never be able to persist a self-dependency, a cycle or an unknown dependency either.
+          // This runs inside the same transaction, so a rejection leaves zero Jobs, Attempts and bindings.
+          assertTodoDependencyGraph(board.items);
           singlePlan = { board, todoId: written.todoId, stepId: spec.stepId };
         }
         if (autoCase) {

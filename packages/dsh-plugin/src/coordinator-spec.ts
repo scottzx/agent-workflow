@@ -159,7 +159,7 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
     name: 'task_dispatch',
     description: '派发一个新的 A2A 子任务（首次派单前自动幂等绑定当前会话到网关，落账 session_bindings）。省略 targetId 时若恰有 1 个启用的 agent_host 目标则自动选中，0 个或 >1 个则失败并提示先调 target_list。固定角色或固定 cwd 的目标不会收到 cwd/agentPreset。originSessionId 一律由当前会话注入。',
     parameters: {
-      prompt: { type: 'string', description: '任务提示词（≤256KiB）。', minLength: 1, maxLength: 262144 },
+      prompt: { type: 'string', description: '任务提示词（≤256KiB）。传统派单必填；todo/todos 模式可选，此时作为批次补充上下文（≤4000 字符）随计划一起下发给执行者。', minLength: 1, maxLength: 262144 },
       targetId: jobId('执行目标 ID；省略时自动解析唯一启用的 agent_host。'),
       title: { type: 'string', description: '任务标题；省略取 prompt 前 120 字符单行摘要。', maxLength: 512 },
       cwd: { type: 'string', description: '工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
@@ -407,9 +407,8 @@ export function validateCoordinatorArguments(name: string, args: unknown): Coord
  * so a caller gets ONE deterministic message instead of a guess:
  *
  *   - `task_dispatch`: `todo` and `todos` are mutually exclusive; without either, `prompt` is mandatory
- *     (the traditional dispatch is unchanged); with either, at least one of `todo`/`todos` must carry a
- *     `goal` per item — and a batch-level `prompt` is refused rather than silently dropped, because a
- *     Todo dispatch's instruction IS the item goal;
+ *     (the traditional dispatch is unchanged); with either, every item must carry its own `goal` and a
+ *     batch-level `prompt` is OPTIONAL extra context (§6.2) that is forwarded to the gateway, never dropped;
  *   - `todo_update`: every non-delete item needs a `goal`; a `delete:true` item accepts ONLY
  *     `{todoId, delete}` (the `TodoUpdateItemInput` delete shape), so a delete can never smuggle a goal.
  */
@@ -422,9 +421,8 @@ function contextualValidation(name: CoordinatorToolName, value: Record<string, u
       if (value.prompt === undefined) return { ok: false, error: 'prompt is required' };
       return undefined;
     }
-    if (value.prompt !== undefined) {
-      return { ok: false, error: 'prompt is not accepted with todo/todos: each Todo carries its own goal' };
-    }
+    // §6.2: with a Todo plan `prompt` is OPTIONAL — it is a batch-level supplement, not the instruction
+    // (each item's `goal` is). It must therefore never be refused here.
     if (todo !== undefined && todo.goal === undefined) return { ok: false, error: 'todo.goal is required' };
     if (todos !== undefined) {
       const missing = todos.map((item, index) => (item.goal === undefined ? index : -1)).filter(index => index >= 0);
@@ -500,6 +498,10 @@ function validateProperty(property: CoordinatorProperty, raw: unknown, path: str
   }
   if (property.type === 'number') {
     if (typeof raw !== 'number' || !Number.isFinite(raw)) return fail('must be a number');
+    // A `number` bound is as binding as an `integer` one: `rubric.threshold` (0..1) must reject 1.5 and
+    // -0.1 here, because the DSH parameter tree deliberately carries no JSON-Schema bounds.
+    if (property.minimum !== undefined && raw < property.minimum) return fail(`must be >= ${property.minimum}`);
+    if (property.maximum !== undefined && raw > property.maximum) return fail(`must be <= ${property.maximum}`);
     return { value: raw };
   }
   if (typeof raw !== 'boolean') return fail('must be a boolean');

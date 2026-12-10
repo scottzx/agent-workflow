@@ -103,7 +103,7 @@ import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverab
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
 import {
-  AsyncTodoError, buildTodoSnapshot, isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema,
+  AsyncTodoError, buildTodoSnapshot, clipCodePoints, isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema,
   type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
 } from '../execution/async-todo.js';
 import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
@@ -429,6 +429,8 @@ const executionReviewSchema = executionJobSchema.extend({ attemptId: string, res
 // none of them is added to REMOTE_AGENT_METHODS / capabilities / the manifest, so the published byte
 // budget cannot move by a single byte (A36).
 // -------------------------------------------------------------------------------------------------
+/** `stepWorkflowSchema` caps one step goal at 4000 characters; the supplement must fit inside that. */
+const STEP_GOAL_MAX_CODEPOINTS = 4000;
 const asyncTodoItemId = z.string().trim().min(1).max(512);
 /** `async_todo_upsert`: 1..50 items of the `todo_update` union (goal edits and `{todoId, delete:true}`). */
 const asyncTodoUpsertSchema = z.object({ ...originFields,
@@ -476,6 +478,12 @@ const asyncTodoDispatchSchema = z.object({ ...originFields,
   replacesJobId: z.string().trim().max(512).optional(),
   expectedBoardRevision: z.number().int().min(0).optional(),
   expectedTodoRevision: z.number().int().min(0).optional(),
+  /**
+   * §6.2: optional batch-level context. The instruction of a Todo dispatch is each item's `goal`; this is
+   * a supplement that is appended to every compiled step goal (≤4000 code points, so it can never crowd
+   * out the per-step contract).
+   */
+  prompt: z.string().trim().max(4000).optional(),
   clientRequestId: string.optional(),
   initiatedBy: actorSchema.optional(),
   /** Read-only subscribers of the new job; validated and attached by `submitExecution` itself. */
@@ -967,6 +975,18 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   /** A shared space or role directory the host refused for a job; the task ran without it. */
   artifactSpaceRefusals?: Record<string, { at: string; path: string; reason: string }> }
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
+/**
+ * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
+ * (`failed` / `canceled` / `unknown`), so a notice path that only holds the wire state must translate
+ * before it decides anything — never compare the two vocabularies directly.
+ */
+function ledgerStatusOfWireState(state: string): string {
+  if (state === 'TASK_STATE_COMPLETED') return 'completed';
+  if (state === 'TASK_STATE_CANCELED') return 'canceled';
+  if (state === 'TASK_STATE_REJECTED') return 'rejected';
+  if (state === 'TASK_STATE_FAILED') return 'failed';
+  return 'unknown';
+}
 /** Terminal ledger execution statuses (the wire `TASK_STATE_*` set above is for wrapper tasks). */
 const ledgerTerminalStatuses = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
 /**
@@ -3041,36 +3061,60 @@ export class RemoteAgentGateway {
    * Two policy gates, in this order:
    *   - `notifyOnTerminal === false` on ANY bound todo suppresses the snapshot (the terminal notice itself
    *     still ships — the snapshot is an addition, never a replacement);
-   *   - `scope === 'on_failure_only'` attaches it only for a failed/canceled/unknown terminal.
+   *   - `scope === 'on_failure_only'` attaches it ONLY for `failed` / `canceled` / `unknown`, exactly the
+   *     §4.2 set. A `rejected` job is a refusal, not a failure, and must not borrow this wake.
    * `on_wave_all` attaches on every bound terminal here; the wave SETTLEMENT wake is the Watchdog's job
    * (PR-D) and this method never fakes one.
    */
-  private asyncTodoSnapshotForJob(originSessionId: string, jobId: string | undefined, failed: boolean): TodoSnapshot | undefined {
+  private asyncTodoSnapshotForJob(originSessionId: string, jobId: string | undefined, terminalStatus: string): TodoSnapshot | undefined {
     if (!jobId) return undefined;
     let bindings: ReturnType<JobLedger['todoBindingsOfJob']>;
     try { bindings = this.ledger.todoBindingsOfJob(originSessionId, jobId); } catch { return undefined; }
     if (!bindings.length) return undefined;
     if (bindings.some(binding => binding.wakePolicy.notifyOnTerminal === false)) return undefined;
-    if (!bindings.some(binding => binding.wakePolicy.scope !== 'on_failure_only' || failed)) return undefined;
+    const failureOnlyWake = terminalStatus === 'failed' || terminalStatus === 'canceled' || terminalStatus === 'unknown';
+    if (!bindings.some(binding => binding.wakePolicy.scope !== 'on_failure_only' || failureOnlyWake)) return undefined;
     const board = this.ledger.getAsyncTodoBoard(originSessionId);
     if (!board) return undefined;
     return buildTodoSnapshot(board, this.ledger.asyncTodoFactsLookup(originSessionId), { generatedAt: new Date().toISOString() });
   }
 
-  /** Every dependency of a dispatch batch must already be `terminal && terminalReason === 'accepted'`. */
+  /**
+   * The dependency gate of a dispatch batch (§4.1 rule 5, A4).
+   *
+   * "Accepted" is required for every dependency that lives OUTSIDE the batch. Inside the batch the rule is
+   * ORDER, not membership: the compiled chain is linear in the declared order, so item `i` may only depend
+   * on an item that is strictly EARLIER (`index < i`). Treating "same batch" as "already satisfied" was a
+   * real hole — a single inline todo could name itself, and `todoIds: ['b','a']` (with `b` depending on
+   * `a`) would compile `b` into step 1 and run it before its own dependency. Both are 400 here, before any
+   * target resolution or `ledger.prepare`, so no Job is created.
+   */
   private assertAsyncTodoDependenciesAccepted(originSessionId: string, contracts: readonly TodoItemInput[]): void {
     const board = this.ledger.getAsyncTodoBoard(originSessionId);
-    const batch = new Set(contracts.map(contract => contract.todoId).filter((todoId): todoId is string => typeof todoId === 'string'));
-    for (const contract of contracts) {
+    const position = new Map<string, number>();
+    contracts.forEach((contract, index) => {
+      if (contract.todoId !== undefined && !position.has(contract.todoId)) position.set(contract.todoId, index);
+    });
+    contracts.forEach((contract, index) => {
       for (const dependency of contract.dependsOn) {
-        if (batch.has(dependency)) continue; // an intra-batch dependency is the compiler's linear-chain rule
+        if (dependency === contract.todoId) {
+          throw new AsyncTodoError('invalid', `Todo ${contract.todoId ?? index} cannot depend on itself`);
+        }
+        const dependencyIndex = position.get(dependency);
+        if (dependencyIndex !== undefined) {
+          // Same batch: only an EARLIER item may be a predecessor of this one.
+          if (dependencyIndex > index) {
+            throw new AsyncTodoError('invalid', `Todo ${contract.todoId} depends on ${dependency}, which is declared later in this batch; a vertical queue compiles in the declared order`);
+          }
+          continue;
+        }
         const target = board && Object.hasOwn(board.items, dependency) ? board.items[dependency] : undefined;
         if (!target) throw new AsyncTodoError('invalid', `Todo ${contract.todoId} depends on unknown todo ${dependency}`);
         if (target.terminalReason !== 'accepted') {
           throw new AsyncTodoError('conflict', `Todo ${contract.todoId} waits on ${dependency}, which is not accepted yet (terminalReason=${target.terminalReason ?? 'none'})`);
         }
       }
-    }
+    });
   }
 
   /**
@@ -3149,6 +3193,7 @@ export class RemoteAgentGateway {
     }, {
       asyncTodo: {
         contracts,
+        ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
         ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
         ...(expectedTodoRevision !== undefined ? { expectedTodoRevision } : {}),
       },
@@ -3217,7 +3262,7 @@ export class RemoteAgentGateway {
 
   private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze;
     /** PR-C internal channel: the already-normalized Async Todo contracts of an `async_todo_dispatch`. */
-    asyncTodo?: { contracts: readonly TodoItemInput[]; expectedBoardRevision?: number; expectedTodoRevision?: number } } = {}) {
+    asyncTodo?: { contracts: readonly TodoItemInput[]; prompt?: string; expectedBoardRevision?: number; expectedTodoRevision?: number } } = {}) {
     // Read `input.lifecycleMode` once and drop it from the forwarded input: it is a governance gate,
     // not a dispatch parameter, and an older host would reject the unknown metadata key.
     const lifecycleInput = takeLifecycleModeInput(input.input);
@@ -3308,6 +3353,26 @@ export class RemoteAgentGateway {
     }
     const singleTodo = asyncTodoContracts !== undefined && asyncTodoContracts.length === 1 ? asyncTodoContracts[0] : undefined;
     if (asyncTodoContracts !== undefined && asyncTodoContracts.length > 1) queueTodos = [...asyncTodoContracts];
+    /**
+     * §6.2 supplementary context: a Todo dispatch's instruction is each item's `goal`, so a batch-level
+     * `prompt` is folded into EVERY compiled step goal instead of being silently dropped (it cannot ride on
+     * `stepRuntime.basePrompt`, which the compiler only uses when a step has no goal). The todo board's own
+     * `goal`/`contractDigest` stay untouched — only the derived step prompt changes.
+     */
+    const appendAsyncTodoPrompt = (workflow: { steps: { goal?: string; promptTemplate?: string }[] }): void => {
+      const supplement = options.asyncTodo?.prompt;
+      if (!supplement) return;
+      const header = '\n\n【批次补充上下文】\n';
+      for (const step of workflow.steps) {
+        const base = step.goal ?? step.promptTemplate ?? '';
+        // `stepWorkflowSchema` caps a step goal at 4000 characters, and the frozen workflow is re-parsed
+        // on a later append/reload — so the supplement is bounded to the REMAINING room and the per-step
+        // contract always wins. An over-long goal would make the persisted workflow invalid later.
+        const room = STEP_GOAL_MAX_CODEPOINTS - Array.from(base).length - Array.from(header).length;
+        if (room <= 16) continue;
+        step.goal = `${base}${header}${clipCodePoints(supplement, room)}`;
+      }
+    };
     if (input.handoffId) {
       const handoff = this.ledger.findHandoff(input.originSessionId, input.handoffId);
       if (!handoff || handoff.status === 'rejected' || handoff.status === 'proposed') throw new Error('Handoff must be accepted before it opens a job');
@@ -3368,6 +3433,7 @@ export class RemoteAgentGateway {
       // The declared todo contract IS part of what the caller asked for: two dispatches that differ only
       // by one goal must never be treated as one idempotent request under the same clientRequestId.
       ...(asyncTodoContracts !== undefined ? { asyncTodoContracts } : {}),
+      ...(options.asyncTodo?.prompt !== undefined ? { asyncTodoPrompt: options.asyncTodo.prompt } : {}),
       ...projectionDigestFields,
     };
     const telemetryDigestFields = {
@@ -3527,6 +3593,7 @@ export class RemoteAgentGateway {
       const canonicalQueueCwd = await admittedCwd(targetCwd, admittedDirectories);
       const freezes = await prefreezeAtomicTaskPackages(queueTodos, { cwd: canonicalQueueCwd });
       compiledQueue = compileAsyncTodosToStepWorkflow(queueTodos, { freezes, cwd: canonicalQueueCwd });
+      appendAsyncTodoPrompt(compiledQueue.workflow);
       stepPlan = prepareStepWorkflow({ stepWorkflow: compiledQueue.workflow, cwd: canonicalQueueCwd, basePrompt: '' });
       workflowRef = { digest: inlineWorkflowDigest(compiledQueue.workflow), source: 'inline' };
       // Only the Step-1 progressive-disclosure prompt reaches the remote executor.
@@ -3542,6 +3609,7 @@ export class RemoteAgentGateway {
       const canonicalSingleCwd = await admittedCwd(singleCwd, admittedDirectories);
       const freezes = await prefreezeAtomicTaskPackages([singleTodo], { cwd: canonicalSingleCwd });
       const compiledSingle = compileAsyncTodosToStepWorkflow([singleTodo], { freezes, cwd: canonicalSingleCwd });
+      appendAsyncTodoPrompt(compiledSingle.workflow);
       stepPlan = prepareStepWorkflow({ stepWorkflow: compiledSingle.workflow, cwd: canonicalSingleCwd, basePrompt: '' });
       workflowRef = { digest: inlineWorkflowDigest(compiledSingle.workflow), source: 'inline' };
       singleTodoStepId = compiledSingle.todos[0]!.stepId;
@@ -5227,7 +5295,7 @@ export class RemoteAgentGateway {
       const deliveryId = `a2a-notice:${noticeId}`;
       const ownerBound = this.sessions.hasBinding(job.originSessionId);
       if (!this.state.notices.some(value => value.notice.noticeId === noticeId)) {
-        const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, state !== 'TASK_STATE_COMPLETED');
+        const singleStepSnapshot = this.asyncTodoSnapshotForJob(job.originSessionId, job.ledgerJobId, ledgerStatusOfWireState(state));
         const notice: RemoteAgentNotice = { noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
           cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state, result: reason ? `${reason}\n\n${resultText(task)}`.trim() : resultText(task),
           ...(artifactLinks(task).length ? { artifactLinks: artifactLinks(task) } : {}),
@@ -5320,7 +5388,7 @@ export class RemoteAgentGateway {
     const taskStateValue = status === 'completed' ? 'TASK_STATE_COMPLETED' : status === 'canceled' ? 'TASK_STATE_CANCELED' : 'TASK_STATE_FAILED';
     // Async Todo v1 (§4.2/§4.3): an OWNER terminal notice of a bound Job may carry the board snapshot,
     // gated by the bound todos' `wakePolicy`. The subscriber copies below never receive it (A27).
-    const asyncTodoSnapshot = this.asyncTodoSnapshotForJob(originSessionId, jobId, status !== 'completed');
+    const asyncTodoSnapshot = this.asyncTodoSnapshotForJob(originSessionId, jobId, status);
     const notice: RemoteAgentNotice = {
       noticeId, originSessionId,
       remote: raw?.remote ?? String(snap?.remote ?? ''),
