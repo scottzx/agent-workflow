@@ -4045,7 +4045,7 @@ export class RemoteAgentGateway {
       createdIsolation = await createManagedWorktree({ stateDirectory: this.config.stateDirectory,
         ...(this.config.worktreeRoot ? { worktreeRoot: this.config.worktreeRoot } : {}),
         originalCwd, token: randomUUID(), mergePolicy: isolationInput.isolationMerge ?? 'manual', now: this.now,
-        ...(skillGraph ? { generatedDirtyPrefixes: ['.agents/skills', '.claude/skills'] } : {}) });
+        generatedDirtyPrefixes: ['.1agents/jobs', ...(skillGraph ? ['.agents/skills', '.claude/skills'] : [])] });
       await this.rememberWorktreeIsolation(createdIsolation);
       resolved.cwd = createdIsolation.executionCwd;
     }

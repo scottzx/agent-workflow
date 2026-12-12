@@ -9,7 +9,7 @@ import { RemoteAgentGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js
 import { createA2AServer } from '../src/a2a/server.js';
 import type { A2ABackend, A2APrepareInput, A2APreflightInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 import { testCapacity } from './capacity-fixture.js';
-import { branchIsMerged, createManagedWorktree, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, resolveGitRepository } from '../src/execution/worktree-isolation.js';
+import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, resolveGitRepository } from '../src/execution/worktree-isolation.js';
 
 const exec = promisify(execFile);
 async function git(cwd: string, args: string[]): Promise<string> {
@@ -29,6 +29,13 @@ async function repo(t: TestContext) {
   await git(cwd, ['commit', '-m', 'base']);
   return { root, cwd };
 }
+
+test('host job metadata and skill projection are not treated as business dirt', () => {
+  const dirty = disallowedDirtyFiles({ generatedDirtyPrefixes: ['.1agents/jobs', '.agents/skills', '.claude/skills'] } as any, [
+    '.1agents/jobs/job/result-metadata.json', '.agents/skills/alpha/SKILL.md', '.claude/skills', 'one.txt',
+  ]);
+  assert.deepEqual(dirty, ['one.txt']);
+});
 
 test('worktree isolation refuses non-git directories', async t => {
   const { root } = await repo(t);
