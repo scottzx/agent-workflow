@@ -182,7 +182,7 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
   // A fixed-role/fixed-cwd target keeps its own binding: never override cwd or agentPreset.
   if (args.cwd !== undefined && !isFixedRole(target) && !target?.binding?.cwd) input.cwd = args.cwd;
   if (args.agentPreset !== undefined && !isFixedRole(target)) input.agentPreset = args.agentPreset;
-  for (const key of ['sandboxMode', 'atomicTaskId', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId'] as const) {
+  for (const key of ['sandboxMode', 'isolation', 'isolationMerge', 'atomicTaskId', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId'] as const) {
     if (args[key] !== undefined) input[key] = args[key];
   }
   const params: Record<string, unknown> = {
@@ -207,8 +207,11 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
     traceId: view.traceId ?? view.jobId,
     ...(view.taskId ? { taskId: view.taskId } : {}),
     ...(view.sessionId ? { sessionId: view.sessionId } : {}),
+    ...(view.isolation ? { isolation: view.isolation } : {}),
     ...(args.atomicTaskId !== undefined ? { atomicTaskId: args.atomicTaskId } : {}),
     ...(args.sandboxMode !== undefined ? { sandboxMode: args.sandboxMode } : {}),
+    ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
+    ...(args.isolationMerge !== undefined ? { isolationMergeMode: args.isolationMerge } : {}),
     ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
   };
 }
@@ -234,7 +237,7 @@ async function taskDispatchTodo(gateway: CoordinatorGateway, ctx: CoordinatorCon
   };
   if (args.cwd !== undefined && !isFixedRole(target) && !target?.binding?.cwd) params.cwd = args.cwd;
   if (args.agentPreset !== undefined && !isFixedRole(target)) params.agentPreset = args.agentPreset;
-  for (const key of ['sandboxMode', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
+  for (const key of ['sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
     if (args[key] !== undefined) params[key] = args[key];
   }
   // §6.2: a batch-level `prompt` is optional context, forwarded verbatim (never dropped, never required).
@@ -250,8 +253,11 @@ async function taskDispatchTodo(gateway: CoordinatorGateway, ctx: CoordinatorCon
     todoBindings: Array.isArray(view.todoBindings) ? view.todoBindings : [],
     ...(view.taskId ? { taskId: view.taskId } : {}),
     ...(view.sessionId ? { sessionId: view.sessionId } : {}),
+    ...(view.isolation ? { isolation: view.isolation } : {}),
     ...(args.atomicTaskId !== undefined ? { atomicTaskId: args.atomicTaskId } : {}),
     ...(args.sandboxMode !== undefined ? { sandboxMode: args.sandboxMode } : {}),
+    ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
+    ...(args.isolationMerge !== undefined ? { isolationMergeMode: args.isolationMerge } : {}),
     ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
   };
 }
@@ -287,6 +293,7 @@ async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, arg
     traceId: view.traceId ?? view.jobId, updatedAt: view.updatedAt,
     resultSummary: view.resultSummary ?? result.resultSummary ?? '',
     resultArtifacts: Array.isArray(result.resultArtifacts) ? result.resultArtifacts : (Array.isArray(view.artifactLinks) ? view.artifactLinks : []),
+    ...(view.isolation ? { isolation: view.isolation } : {}),
     ...(view.atomicTaskReceipt ? { atomicTaskReceipt: view.atomicTaskReceipt } : {}),
     ...(view.atomicTaskGate ? { atomicTaskGate: view.atomicTaskGate } : {}),
     ...(Array.isArray(view.suggestedNextSteps) ? { suggestedNextSteps: view.suggestedNextSteps } : {}),

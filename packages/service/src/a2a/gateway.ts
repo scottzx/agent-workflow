@@ -93,6 +93,7 @@ import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWor
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
+import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
@@ -168,6 +169,8 @@ const configSchema = z.object({
   callback: z.object({ host: string, port: z.number().int().min(0).max(65535), url: endpoint, token: string }).strict().optional(),
   notificationTargets: z.record(string, z.object({ url: endpoint, token: string }).strict()).default({}),
   sessionHosts: z.record(string, sessionHostSchema).default({}),
+  /** Optional root for managed isolation worktrees; defaults to <stateDirectory>/isolation-worktrees. */
+  worktreeRoot: z.string().trim().min(1).refine(value => path.isAbsolute(value), 'worktreeRoot must be absolute').optional(),
   /** Environment variable holding the SuperAgent-only token required by the HTTP capability-declare channel. */
   superagentCapabilityTokenEnv: z.string().trim().min(1).default('ONEAGENTS_SUPERAGENT_TOKEN'),
   automation: automationConfigSchema.optional(),
@@ -377,6 +380,7 @@ const executionCancelSchema = executionJobSchema.extend({ cascade: z.boolean().o
 const executionListSchema = z.object({ ...originFields, targetId: string.optional(), executionStatus: string.optional(),
   limit: z.number().int().min(1).max(200).default(50), offset: z.number().int().min(0).default(0) }).strict();
 const executionContinueSchema = executionJobSchema.extend({ input: z.record(z.string(), z.unknown()), clientRequestId: string.optional(), initiatedBy: actorSchema.optional(), deliveryMode: deliveryModeSchema.optional() }).strict();
+const isolationCleanupSchema = executionJobSchema.extend({ force: z.boolean().optional(), note: z.string().trim().max(2000).optional() }).strict();
 /** A preview link is only ever an absolute http(s) URL: no `javascript:` / `data:` / `file:` can ride the schema. */
 // S5: the schema both rejects an unsafe URL and stores the normalised `href` (control chars, userinfo, >2048
 // bytes and every non-http(s) scheme are refused by the shared `normalizeSafeHttpUrl`).
@@ -472,6 +476,8 @@ const asyncTodoDispatchSchema = z.object({ ...originFields,
   cwd: z.string().trim().max(4096).optional(),
   agentPreset: z.string().trim().max(512).optional(),
   sandboxMode: z.enum(['read-only']).optional(),
+  isolation: z.literal('worktree').optional(),
+  isolationMerge: z.enum(['ff-only']).optional(),
   readOnlyPaths: z.array(z.string()).max(64).optional(),
   deliveryMode: deliveryModeSchema.optional(),
   routingRoleId: z.string().trim().max(512).optional(),
@@ -501,6 +507,9 @@ const asyncTodoDispatchSchema = z.object({ ...originFields,
   }
   if (value.expectedTodoRevision !== undefined && (value.todo !== undefined || value.todos !== undefined || value.todoIds !== undefined)) {
     ctx.addIssue({ code: 'custom', message: 'expectedTodoRevision is only meaningful when dispatching one existing todoId', path: ['expectedTodoRevision'] });
+  }
+  if (value.isolationMerge !== undefined && value.isolation === undefined) {
+    ctx.addIssue({ code: 'custom', message: 'isolationMerge requires isolation="worktree"', path: ['isolationMerge'] });
   }
 });
 /** `async_todo_review`: one coach verdict on one item of one job. */
@@ -691,6 +700,17 @@ function assertNoCallerAtomicContract(workflow: unknown): void {
     if (Array.isArray(record.steps)) record.steps.forEach((step, index) => visit(step, `${label}.steps[${index}]`));
   };
   visit(workflow, '');
+}
+
+/** Declarative isolation is gateway policy: validate and strip it before any host-facing input is built. */
+function takeWorktreeIsolationInput(input: Record<string, unknown>): {
+  rest: Record<string, unknown>; isolation?: 'worktree'; isolationMerge?: 'ff-only';
+} {
+  const { isolation, isolationMerge, ...rest } = input;
+  if (isolation !== undefined && isolation !== 'worktree') throw new Error('input.isolation must be "worktree" when present');
+  if (isolationMerge !== undefined && isolationMerge !== 'ff-only') throw new Error('input.isolationMerge must be "ff-only" when present');
+  if (isolationMerge !== undefined && isolation === undefined) throw new Error('input.isolationMerge requires input.isolation="worktree"');
+  return { rest, ...(isolation !== undefined ? { isolation } : {}), ...(isolationMerge !== undefined ? { isolationMerge } : {}) };
 }
 
 /**
@@ -979,7 +999,9 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   /** Read-only subscribers. Absent on gateway files written before multi-session notifications. */
   subscriptions?: NotificationSubscription[];
   /** A shared space or role directory the host refused for a job; the task ran without it. */
-  artifactSpaceRefusals?: Record<string, { at: string; path: string; reason: string }> }
+  artifactSpaceRefusals?: Record<string, { at: string; path: string; reason: string }>;
+  /** Declarative git-worktree isolations, keyed by opaque token. Private gateway state, never /manifest. */
+  worktreeIsolations?: Record<string, WorktreeIsolationRecord>; }
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
 /**
  * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
@@ -1223,6 +1245,7 @@ export class RemoteAgentGateway {
   private readonly workflowVersions: WorkflowVersionStore;
   private readonly timer: NodeJS.Timeout;
   private closed = false;
+  private readonly finalizingIsolations = new Set<string>();
   /** Coalesced-write bookkeeping: `dirty` means an atomic write is pending; the timer batches saves. */
   private dirty = false;
   private flushTimer?: NodeJS.Timeout;
@@ -1409,6 +1432,7 @@ export class RemoteAgentGateway {
     }, this.config.pollIntervalMs);
     this.timer.unref();
     void this.reconcile().catch(error => this.logReconcileError('reconcile', error instanceof Error ? error.message : String(error)));
+    void this.recoverWorktreeIsolations().catch(error => this.logReconcileError('worktree-isolation-recovery', error instanceof Error ? error.message : String(error)));
   }
 
   /** Load the initial in-memory state (hot only) from the configured backend with the historical validation. */
@@ -1431,6 +1455,9 @@ export class RemoteAgentGateway {
 
   private validateState(state: State): void {
     if (![1, 2].includes(state.version) || !Array.isArray(state.jobs) || !Array.isArray(state.notices)) throw new Error('Invalid gateway state');
+    if (state.worktreeIsolations !== undefined) {
+      state.worktreeIsolations = z.record(z.string(), worktreeIsolationRecordSchema).parse(state.worktreeIsolations);
+    }
     for (const job of state.jobs) {
       string.parse(job.originSessionId); string.parse(job.remote); string.parse(job.taskId);
       if (Task.fromJSON(job.task).id !== job.taskId) throw new Error('Invalid gateway task ID');
@@ -2507,6 +2534,7 @@ export class RemoteAgentGateway {
       && !ledgerTerminalStatuses.has(ownerJob.executionStatus),
     );
     return { ...view, ...(delivery ? { deliveryProgress: deliveryProgress(delivery) } : {}),
+      ...(this.isolationViewForJob(jobId) ? { isolation: this.isolationViewForJob(jobId) } : {}),
       ...(this.state.artifactSpaceRefusals?.[jobId] ? { artifactSpaceRefusal: this.state.artifactSpaceRefusals[jobId] } : {}),
       ...(report ? { reportProgress: { stage: report.stage, phase: report.phase, reportPath: report.reportPath, fileCheck: report.fileCheck, humanReview: report.humanReviews.at(-1) } } : {}),
       ...(this.state.executionCancellations?.[attempt.attemptId] ? { cancellation: structuredClone(this.state.executionCancellations[attempt.attemptId]) } : {}), attemptId: attempt.attemptId, submissionStatus: attempt.submissionStatus,
@@ -3189,6 +3217,8 @@ export class RemoteAgentGateway {
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
       ...(input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),
       ...(input.sandboxMode !== undefined ? { sandboxMode: input.sandboxMode } : {}),
+      ...(input.isolation !== undefined ? { isolation: input.isolation } : {}),
+      ...(input.isolationMerge !== undefined ? { isolationMerge: input.isolationMerge } : {}),
       ...(input.readOnlyPaths !== undefined ? { readOnlyPaths: input.readOnlyPaths } : {}),
       ...(input.routingRoleId !== undefined ? { routingRoleId: input.routingRoleId } : {}),
       ...(input.routingSlot !== undefined ? { routingSlot: input.routingSlot } : {}),
@@ -3240,13 +3270,15 @@ export class RemoteAgentGateway {
         ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
       });
       this.flush();
+      const isolation = await this.finalizeWorktreeIsolation(originSessionId, input.jobId);
       // A `person` item freezes the whole contract at `blocked_human`: the coach's verdict IS recorded,
       // but the whole-contract acceptance belongs to the authenticated workbench (A43).
       if (result.awaitingPerson) {
         return { ...result, blockedHuman: true, awaitingPerson: true,
+          ...(isolation ? { isolation } : {}),
           hint: '队列含 advancePolicy=person 的 Todo：逐项 review 已记录，整单验收必须由工作台 person 写入。' };
       }
-      return { ...result, awaitingPerson: false };
+      return { ...result, awaitingPerson: false, ...(isolation ? { isolation } : {}) };
     }
     if (view.asyncTodoId === undefined) {
       throw new AsyncTodoError('not_found', `Job ${input.jobId} is not bound to any async todo; use execution_review for a traditional job`);
@@ -3270,7 +3302,155 @@ export class RemoteAgentGateway {
     });
     if (input.reviewStatus === 'accepted') continueByConvention(this.ledger, originSessionId, input.jobId);
     this.flush();
-    return { review: result.review, acceptance: result.acceptance, awaitingPerson: false };
+    const isolation = await this.finalizeWorktreeIsolation(originSessionId, input.jobId);
+    return { review: result.review, acceptance: result.acceptance, awaitingPerson: false, ...(isolation ? { isolation } : {}) };
+  }
+
+  private isolationRecordForJob(jobId: string): WorktreeIsolationRecord | undefined {
+    return Object.values(this.state.worktreeIsolations ?? {}).find(record => record.jobId === jobId);
+  }
+
+  private isolationViewForJob(jobId: string): WorktreeIsolationRecord | undefined {
+    const record = this.isolationRecordForJob(jobId);
+    return record ? structuredClone(record) : undefined;
+  }
+
+  private async rememberWorktreeIsolation(record: WorktreeIsolationRecord): Promise<void> {
+    this.state.worktreeIsolations ??= {};
+    this.state.worktreeIsolations[record.token] = record;
+    this.save();
+    try { this.flush(); }
+    catch (error) {
+      try { await removeManagedWorktree(record); delete this.state.worktreeIsolations[record.token]; }
+      finally { this.save(); this.flush(); }
+      throw error;
+    }
+  }
+
+  /** Called only after business acceptance. Default policy freezes the diff for a human/PM merge. */
+  private async finalizeWorktreeIsolation(originSessionId: string, jobId: string): Promise<WorktreeIsolationRecord | undefined> {
+    const record = this.isolationRecordForJob(jobId);
+    if (!record) return undefined;
+    const accepted = this.ledger.get(originSessionId, jobId).businessAcceptance?.reviewStatus === 'accepted';
+    if (!accepted) return undefined;
+    if (record.status === 'awaiting_manual_merge' || record.status === 'merged' || record.status === 'removed') return this.isolationViewForJob(jobId);
+    if (this.finalizingIsolations.has(jobId)) return this.isolationViewForJob(jobId);
+    this.finalizingIsolations.add(jobId);
+    try {
+      const inspection = await inspectManagedWorktree(record);
+      record.headCommit = inspection.headCommit;
+      record.dirty = inspection.dirty;
+      record.changedFiles = inspection.changedFiles;
+      record.diff = inspection.diff;
+      record.diffDigest = inspection.diffDigest;
+      record.diffTruncated = inspection.diffTruncated;
+      record.acceptedAt = new Date(this.now()).toISOString();
+      if (record.mergePolicy === 'ff-only') {
+        try {
+          const merged = await fastForwardManagedWorktree(record, inspection.headCommit);
+          record.headCommit = merged.mergedCommit;
+          record.status = 'merged';
+          await removeManagedWorktree(record);
+          record.status = 'removed';
+        } catch (error) {
+          record.status = 'cleanup_failed';
+          record.cleanupError = error instanceof Error ? error.message : String(error);
+        }
+      } else record.status = 'awaiting_manual_merge';
+      this.save();
+      return this.isolationViewForJob(jobId);
+    } finally { this.finalizingIsolations.delete(jobId); }
+  }
+
+  /** Explicit post-merge cleanup. `force` is for squash/cherry-pick merges and requires an audit note. */
+  private async cleanupWorktreeIsolation(originSessionId: string, jobId: string, options: { force?: boolean; note?: string } = {}): Promise<WorktreeIsolationRecord> {
+    const record = this.isolationRecordForJob(jobId);
+    if (!record) throw new Error('No worktree isolation for this job');
+    if (this.finalizingIsolations.has(jobId)) throw new Error('Worktree isolation finalization is still running');
+    const view = this.ledger.get(originSessionId, jobId);
+    if (view.inFlightAttemptIds.length > 0) throw new Error('Cannot clean a worktree while the job has a running round');
+    const currentAccepted = view.businessAcceptance?.reviewStatus === 'accepted' && view.businessAcceptance.attemptId === view.currentAttemptId;
+    if (!currentAccepted && !options.force) throw new Error('Worktree cleanup requires the current round to be accepted');
+    if (record.status === 'removed') return this.isolationViewForJob(jobId)!;
+    const inspection = await inspectManagedWorktree(record);
+    record.dirty = inspection.dirty;
+    record.changedFiles = inspection.changedFiles;
+    this.save();
+    const disallowedDirty = disallowedDirtyFiles(record, inspection.changedFiles);
+    if (disallowedDirty.length && !options.force) throw new Error(`Isolation worktree has uncommitted changes outside generated projection paths; commit or clean them before cleanup: ${disallowedDirty.join(', ')}`);
+    if (!options.force && !(await branchIsMerged(record))) {
+      throw new Error('Isolation branch is not merged into the target HEAD; merge it first or pass force with an audit note');
+    }
+    if (options.force && (!options.note || options.note.trim().length < 10)) throw new Error('Forced cleanup requires a note of at least 10 characters');
+    try {
+      await removeManagedWorktree(record);
+      record.status = 'removed';
+      record.cleanupError = undefined;
+    } catch (error) {
+      record.status = 'cleanup_failed';
+      record.cleanupError = error instanceof Error ? error.message : String(error);
+      this.save();
+      throw error;
+    }
+    this.save();
+    return this.isolationViewForJob(jobId)!;
+  }
+
+  /** Crash recovery: finish accepted isolations, retry safe cleanup, and remove pre-prepare orphan trees. */
+  private async recoverWorktreeIsolations(): Promise<void> {
+    for (const record of Object.values(this.state.worktreeIsolations ?? {})) {
+      try {
+        if (!record.jobId) {
+          const state = this.ledger.readonlyState();
+          const preparedJob = Object.values(state.jobs).find(job => Object.values(state.attempts).some(attempt => {
+            if (attempt.jobId !== job.jobId) return false;
+            const input = attempt.input as { isolationToken?: string } | undefined;
+            return input?.isolationToken === record.token;
+          }));
+          if (preparedJob) { record.jobId = preparedJob.jobId; this.save(); this.flush(); }
+          else {
+            await removeManagedWorktree(record);
+            delete this.state.worktreeIsolations![record.token];
+            this.save(); this.flush();
+            continue;
+          }
+        }
+        const origin = this.ledger.originOf(record.jobId);
+        if (!origin) continue;
+        const view = this.ledger.get(origin, record.jobId);
+        const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+        const rejectedBeforeSubmission = attempt?.submissionStatus === 'known_not_submitted'
+          && ['rejected', 'failed', 'canceled'].includes(view.executionStatus);
+        if (rejectedBeforeSubmission) {
+          await removeManagedWorktree(record);
+          record.status = 'removed';
+          record.cleanupError = undefined;
+          this.save(); this.flush();
+          continue;
+        }
+        if (view.businessAcceptance?.reviewStatus !== 'accepted') continue;
+        if (record.status === 'merged') {
+          await removeManagedWorktree(record);
+          record.status = 'removed';
+        } else if (record.status === 'active' || record.status === 'cleanup_failed') {
+          if (!existsSync(record.worktreePath)) {
+            if (await branchIsMerged(record)) {
+              await removeManagedWorktree(record);
+              record.status = 'removed';
+            } else {
+              record.status = 'cleanup_failed';
+              record.cleanupError = 'Isolation worktree is missing and its branch is not merged; manual recovery required';
+            }
+          } else await this.finalizeWorktreeIsolation(origin, record.jobId);
+        }
+        this.save(); this.flush();
+      } catch (error) {
+        record.status = 'cleanup_failed';
+        record.cleanupError = error instanceof Error ? error.message : String(error);
+        this.save();
+        try { this.flush(); } catch { /* keep the in-memory diagnostic for the next recovery pass */ }
+      }
+    }
   }
 
   private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze;
@@ -3286,6 +3466,8 @@ export class RemoteAgentGateway {
     // `options.inheritedAtomicTask` channel, so a continue round cannot forge or replace one.
     const sandboxInput = takeSandboxModeInput(input.input);
     input = { ...input, input: sandboxInput.rest };
+    const isolationInput = takeWorktreeIsolationInput(input.input);
+    input = { ...input, input: isolationInput.rest };
     const atomicTaskInput = takeAtomicTaskInput(input.input);
     input = { ...input, input: atomicTaskInput.rest };
     // P1: `input.readOnlyPaths` is a request for extra READ-ONLY host access. It is validated
@@ -3459,6 +3641,8 @@ export class RemoteAgentGateway {
     // one idempotent request (and the second one must be refused under the same clientRequestId).
     const dispatchDigestFields = {
       ...(sandboxInput.sandboxMode !== undefined ? { sandboxMode: sandboxInput.sandboxMode } : {}),
+      ...(isolationInput.isolation !== undefined ? { isolation: isolationInput.isolation } : {}),
+      ...(isolationInput.isolationMerge !== undefined ? { isolationMerge: isolationInput.isolationMerge } : {}),
       ...(atomicTaskInput.atomicTaskId !== undefined ? { atomicTaskId: atomicTaskInput.atomicTaskId } : {}),
       // The read-only path set is part of what the caller asked for: two requests that differ only by
       // one entry must not look like one idempotent request.
@@ -3477,14 +3661,17 @@ export class RemoteAgentGateway {
       return { ...this.ledgerView(input.originSessionId, replay.job.jobId), attemptId: replay.attempt.attemptId, requestedAttempt: replay.attempt };
     }
     this.assertDispatchOpen(input.originSessionId, options.jobId ?? input.parentJobRef?.jobId);
-    const resolved = this.targets.resolve(input.targetId, input.input);
+    let resolved = this.targets.resolve(input.targetId, input.input);
     const continuingJob = options.jobId ? this.ledger.get(input.originSessionId, options.jobId) : undefined;
+    const existingIsolation = options.jobId ? this.isolationRecordForJob(options.jobId) : undefined;
+    if (existingIsolation) resolved.cwd = existingIsolation.executionCwd;
     // Admit the canonical cwd before source roots, acceptance reads, skill materialization or ledger.prepare.
     // targets.ts only performs lexical admission, so a symlink must be resolved here as well. Generic A2A
     // dispatches without a projection contract keep their existing host-preflight path.
     const requestPreflight = resolved.input.preflight === undefined
       ? undefined : a2aPreflightRequirementsSchema.parse(resolved.input.preflight);
-    const admittedDirectories = resolved.target.binding.allowedDirectories ?? requestPreflight?.allowedDirectories;
+    const admittedDirectories = existingIsolation ? [existingIsolation.worktreePath]
+      : resolved.target.binding.allowedDirectories ?? requestPreflight?.allowedDirectories;
     const projectionCwd = resolved.cwd && (skillPackInput.skillPack !== undefined || acceptanceInput.acceptance !== undefined)
       ? await admittedCwd(resolved.cwd, admittedDirectories)
       : undefined;
@@ -3512,6 +3699,8 @@ export class RemoteAgentGateway {
     // so `execution_get`/the terminal notice can resolve the receipt without re-reading the package.
     const dispatchLedgerFields = {
       ...(sandboxInput.sandboxMode !== undefined ? { sandboxMode: sandboxInput.sandboxMode } : {}),
+      ...(isolationInput.isolation !== undefined ? { isolation: isolationInput.isolation } : {}),
+      ...(isolationInput.isolationMerge !== undefined ? { isolationMerge: isolationInput.isolationMerge } : {}),
       ...(atomicTask ? { atomicTask } : {}),
       // Persist the validated read-only roots with the attempt so `execution_continue` inherits them and
       // a restart restores the same read boundary instead of silently dropping it.
@@ -3806,21 +3995,6 @@ export class RemoteAgentGateway {
     const effectiveLifecycleMode = lifecycleInput.mode ?? previousLifecycleMode;
     let mountedSkills: Record<string, MountedSkill> | undefined;
     let skillPointerHeader = '';
-    if (skillGraph) {
-      if (!projectionCwd) throw new Error('input.skillPack requires an execution cwd');
-      const materialized = await materializeSkillPack({ cwd: projectionCwd, graph: skillGraph, requireGitAnchor: true });
-      mountedSkills = materialized.mountedSkills;
-      if (!continuingJob?.mountedSkills) skillPointerHeader = formatSkillPointerHeader({ mode: 'initial', skills: skillGraph.skills });
-      else {
-        const deltaSkills = [...materialized.mounted, ...materialized.updated];
-        skillPointerHeader = formatSkillPointerHeader({
-          mode: 'delta', skills: deltaSkills, mountedSkills: continuingJob.mountedSkills, removed: materialized.removed,
-        });
-      }
-      if (typeof resolved.input.prompt !== 'string' || Buffer.byteLength(skillPointerHeader + resolved.input.prompt, 'utf8') > 256 * 1024) {
-        throw new Error('Skill pointer header would exceed the 256 KiB prompt limit');
-      }
-    }
     // PR-T1: resolve the causal identity BEFORE `ledger.prepare` (pure reads only). The return window is
     // consumed and the edges are written only after the prepare is durably committed, so a dispatch that
     // fails validation leaves the window intact and never records an edge pointing at a job that never existed.
@@ -3854,9 +4028,53 @@ export class RemoteAgentGateway {
         ...(input.caseId ? { caseId: input.caseId } : {}),
         ...(input.replacesJobRef ? { replacesJobRef: input.replacesJobRef } : {}),
         ...(input.handoffId ? { handoffId: input.handoffId } : {}) });
-    // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
-    // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.
-    const prepared = this.ledger.prepare({ ...input, input: { ...input.input, ...projectionDigestFields, ...dispatchLedgerFields },
+    // Declarative worktree isolation is materialized only after every source-bound validation has passed.
+    // The host sees the linked worktree as its cwd; DSH's path fence then grants that tree rw and the main
+    // working tree remains protected. A continue reuses the original tree instead of creating a new one.
+    let createdIsolation: WorktreeIsolationRecord | undefined;
+    if (existingIsolation) {
+      if (existingIsolation.status !== 'active') throw new Error('This job\'s isolation worktree is finalized; clean it up before opening another round');
+      if (isolationInput.isolationMerge !== undefined && existingIsolation.mergePolicy !== isolationInput.isolationMerge) {
+        throw new Error('input.isolationMerge conflicts with the job\'s frozen isolation policy');
+      }
+      resolved.cwd = existingIsolation.executionCwd;
+    } else if (isolationInput.isolation === 'worktree') {
+      if (options.jobId) throw new Error('input.isolation="worktree" cannot be introduced on execution_continue');
+      const originalCwd = resolved.cwd ?? resolved.target.binding.cwd;
+      if (!originalCwd) throw new Error('input.isolation="worktree" requires an execution cwd');
+      createdIsolation = await createManagedWorktree({ stateDirectory: this.config.stateDirectory,
+        ...(this.config.worktreeRoot ? { worktreeRoot: this.config.worktreeRoot } : {}),
+        originalCwd, token: randomUUID(), mergePolicy: isolationInput.isolationMerge ?? 'manual', now: this.now,
+        ...(skillGraph ? { generatedDirtyPrefixes: ['.agents/skills', '.claude/skills'] } : {}) });
+      await this.rememberWorktreeIsolation(createdIsolation);
+      resolved.cwd = createdIsolation.executionCwd;
+    }
+    // Materialize gateway-owned projections into the SAME tree the host will execute in. For an isolated
+    // dispatch this is the temporary worktree, never the business working tree.
+    let prepared: ReturnType<JobLedger['prepare']>;
+    try {
+      if (createdIsolation && acceptanceInput.acceptance !== undefined) {
+        acceptanceLock = await computeAcceptanceLock({ cwd: resolved.cwd!, ...acceptanceInput.acceptance });
+      }
+      if (skillGraph) {
+        if (!resolved.cwd) throw new Error('input.skillPack requires an execution cwd');
+        const materialized = await materializeSkillPack({ cwd: resolved.cwd, graph: skillGraph, requireGitAnchor: true });
+        mountedSkills = materialized.mountedSkills;
+        if (!continuingJob?.mountedSkills) skillPointerHeader = formatSkillPointerHeader({ mode: 'initial', skills: skillGraph.skills });
+        else {
+          const deltaSkills = [...materialized.mounted, ...materialized.updated];
+          skillPointerHeader = formatSkillPointerHeader({
+            mode: 'delta', skills: deltaSkills, mountedSkills: continuingJob.mountedSkills, removed: materialized.removed,
+          });
+        }
+        if (typeof resolved.input.prompt !== 'string' || Buffer.byteLength(skillPointerHeader + resolved.input.prompt, 'utf8') > 256 * 1024) {
+          throw new Error('Skill pointer header would exceed the 256 KiB prompt limit');
+        }
+      }
+      // Case creation belongs to the same ledger transaction as Job/Attempt preparation. A late parent-ref
+      // or workflow validation failure therefore rolls back the Case too, leaving zero orphan records.
+      prepared = this.ledger.prepare({ ...input, input: { ...input.input, ...projectionDigestFields, ...dispatchLedgerFields,
+        ...(createdIsolation ? { isolationToken: createdIsolation.token } : {}) },
       ...(input.caseGoal !== undefined ? { autoCase: { goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}) } } : {}),
       ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
       stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}),
@@ -3872,12 +4090,36 @@ export class RemoteAgentGateway {
       ...(!options.jobId && causalityPlan.traceId ? { traceId: causalityPlan.traceId } : {}),
       requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
       operation: options.jobId ? 'continue' : 'submit' });
+    } catch (error) {
+      if (createdIsolation) {
+        try { await removeManagedWorktree(createdIsolation); delete this.state.worktreeIsolations![createdIsolation.token]; this.save(); this.flush(); }
+        catch (cleanupError) {
+          createdIsolation.status = 'cleanup_failed';
+          createdIsolation.cleanupError = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+          this.save();
+        }
+      }
+      throw error;
+    }
     if (prepared.idempotent) {
+      if (createdIsolation) {
+        try { await removeManagedWorktree(createdIsolation); delete this.state.worktreeIsolations![createdIsolation.token]; this.save(); this.flush(); }
+        catch (cleanupError) {
+          createdIsolation.status = 'cleanup_failed';
+          createdIsolation.cleanupError = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+          this.save();
+        }
+      }
       this.attachSubscriptions(input.originSessionId, input.notifySessions, { scope: 'job', jobId: prepared.job.jobId, caseId: prepared.job.caseId ?? input.caseId });
       if (input.handoffId) this.noteHandoffTaken(input.originSessionId, input.handoffId, prepared.job.jobId);
       return this.ledgerView(input.originSessionId, prepared.job.jobId);
     }
     const { job, attempt } = prepared;
+    if (createdIsolation) {
+      createdIsolation.jobId = job.jobId;
+      this.save();
+      this.flush();
+    }
     // Durable prepare succeeded: now the causal edges are true and the return window may be consumed.
     this.commitDispatchCausality(input.originSessionId, causalityPlan, { jobId: job.jobId, attemptId: attempt.attemptId });
     if (options.jobId) {
@@ -3948,7 +4190,10 @@ export class RemoteAgentGateway {
       if ((provider === undefined) !== (model === undefined)) throw new Error('provider and model must be passed together');
       if (provider && isAcpAgentPreset(resolved.agentPreset)) throw new Error('provider and model apply only to standard presets; oneagents-acp-* presets switch models through session/set_config_option');
       const preflight = fields.preflight === undefined ? undefined : a2aPreflightRequirementsSchema.parse(fields.preflight);
-      const declaredRequirements = resolved.directoryPolicy ? { ...preflight, allowedDirectories: resolved.directoryPolicy.allowedDirectories } : preflight;
+      const activeIsolation = existingIsolation ?? createdIsolation;
+      const declaredRequirements = activeIsolation
+        ? { ...preflight, allowedDirectories: [activeIsolation.worktreePath] }
+        : resolved.directoryPolicy ? { ...preflight, allowedDirectories: resolved.directoryPolicy.allowedDirectories } : preflight;
       // The sandbox profile travels with the requirements: the host provisions the environment the target names.
       const sandboxed = resolved.sandbox ? { ...declaredRequirements, sandbox: resolved.sandbox } : declaredRequirements;
       const declaredContract = fields.resultContract === undefined ? undefined : a2aResultContractSchema.parse(fields.resultContract);
@@ -4252,6 +4497,14 @@ export class RemoteAgentGateway {
       // async forced read-only re-probe so stale "ready" health flips to unavailable once the probe settles.
       if (hadAmbiguousDispatch && !this.closed) {
         void this.probeTarget(resolved.target.targetId, { force: true }).catch(() => {});
+      }
+      if (createdIsolation && !hadAmbiguousDispatch && !remoteTaskAccepted) {
+        try { await removeManagedWorktree(createdIsolation); delete this.state.worktreeIsolations![createdIsolation.token]; this.save(); this.flush(); }
+        catch (cleanupError) {
+          createdIsolation.status = 'cleanup_failed';
+          createdIsolation.cleanupError = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+          this.save();
+        }
       }
       // The caller-facing error stays the raw failure message; the audit labels live on the ledger diagnostic.
       return { ...this.ledgerView(input.originSessionId, job.jobId), error: message };
@@ -5058,7 +5311,7 @@ export class RemoteAgentGateway {
     return this.workbenchTask(jobId);
   }
   /** A person marks the task's current result as read (已阅). This is the acceptance the conventions wait for. */
-  acceptWorkbenchTask(jobId: string, note?: string, via: 'page' | 'relay' = 'page') {
+  async acceptWorkbenchTask(jobId: string, note?: string, via: 'page' | 'relay' = 'page') {
     const task = this.workbenchTask(jobId);
     if (!task.canAccept) throw new Error('只有已完成、还没有结论的任务可以标记已阅。');
     // A gate belongs to the person it names; the page may not decide it for someone else.
@@ -5077,7 +5330,8 @@ export class RemoteAgentGateway {
       this.noticeDecision(task.title ?? jobId, `验收通过（${via === 'page' ? '网关页面' : '宿主转发'}）`,
         queueJob.queueDelivery?.resultRevision, queueJob.queueDelivery?.resultDigest);
       this.flush();
-      return this.workbenchTask(jobId);
+      const isolation = await this.finalizeWorktreeIsolation(task.originSessionId, jobId);
+      return { ...this.workbenchTask(jobId), ...(isolation ? { isolation } : {}) };
     }
     const result = this.ledger.getAttempt(task.currentAttemptId).result!;
     this.ledger.acceptance(task.originSessionId, jobId, { attemptId: task.currentAttemptId, resultRevision: result.resultRevision!, resultDigest: result.resultDigest!,
@@ -5088,7 +5342,8 @@ export class RemoteAgentGateway {
     this.noticeDecision(task.title ?? jobId, `验收通过（${via === 'page' ? '网关页面' : '宿主转发'}）`, result.resultRevision, result.resultDigest);
     // A human acceptance is a durable business decision: land it before the response is returned.
     this.flush();
-    return this.workbenchTask(jobId);
+    const isolation = await this.finalizeWorktreeIsolation(task.originSessionId, jobId);
+    return { ...this.workbenchTask(jobId), ...(isolation ? { isolation } : {}) };
   }
   /**
    * Tell the person a decision was written in their name.
@@ -6573,6 +6828,16 @@ export class RemoteAgentGateway {
       if (raw) { this.resetRefreshBackoff(raw); await this.refresh(raw); }
       return this.ledgerView(input.originSessionId, input.jobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined);
     }
+    // Private worktree-isolation management; intentionally absent from the public manifest.
+    if (method === 'isolation_get') {
+      const input = executionJobSchema.parse(params);
+      this.ledger.get(input.originSessionId, input.jobId);
+      return { isolation: this.isolationViewForJob(input.jobId) ?? null };
+    }
+    if (method === 'isolation_cleanup') {
+      const input = isolationCleanupSchema.parse(params);
+      return { isolation: await this.cleanupWorktreeIsolation(input.originSessionId, input.jobId, { ...(input.force !== undefined ? { force: input.force } : {}), ...(input.note !== undefined ? { note: input.note } : {}) }) };
+    }
     if (method === 'execution_cancel') {
       const input = executionCancelSchema.parse(params);
       return this.cancelExecution(input.originSessionId, input.jobId, input.cascade);
@@ -6679,10 +6944,13 @@ export class RemoteAgentGateway {
         throw new TicketError('execution_review is refused for a vertical Async Todo queue job; review each queue item through async_todo_review (workbench /acceptance writes the whole-contract acceptance)', 'conflict');
       }
       const recorded = this.ledger.acceptance(originSessionId, jobId, review);
+      // Persist the business decision BEFORE any ff-only merge can touch the target repository.
+      this.flush();
+      const isolation = review.reviewStatus === 'accepted' ? await this.finalizeWorktreeIsolation(originSessionId, jobId) : undefined;
       if (review.reviewStatus === 'accepted') continueByConvention(this.ledger, originSessionId, jobId);
       // A business acceptance/return is a durable decision: land it before the caller sees the result.
       this.flush();
-      return recorded;
+      return { ...recorded, ...(isolation ? { isolation } : {}) };
     }
     if (Object.hasOwn(HANDOFF_METHODS, method)) {
       const result = invokeHandoff(this.ledger, method, params);
@@ -10617,7 +10885,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           if (rest === '/acceptance' && req.method === 'POST') {
             const { note } = workbenchAcceptSchema.parse(await body(req));
             gateway.workbenchTask(jobId);
-            try { return reply(200, gateway.acceptWorkbenchTask(jobId, note, page ? 'page' : 'relay')); }
+            try { return reply(200, await gateway.acceptWorkbenchTask(jobId, note, page ? 'page' : 'relay')); }
             catch (error) { return json(res, 409, { error: 'accept_refused', message: error instanceof Error ? error.message : String(error) }); }
           }
           if (review && req.method === 'POST') return reply(200, await gateway.decideWorkbenchReview(jobId, decodeURIComponent(review[1]!), await body(req)));

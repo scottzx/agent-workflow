@@ -447,6 +447,43 @@ test('the coordinator profile rejects a caller originSessionId and stamps the de
   assert.equal(submit.title, '做一份汇报');
 });
 
+test('coordinator task_dispatch forwards declarative worktree isolation and rejects orphan merge policy', async () => {
+  const { calls, fetch } = fetchRecorder({
+    session_capability_get: { capabilities: { pm: true, resident: true, homeCwd: '/workspace' } },
+    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'coach-x' },
+    execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
+    execution_submit: { jobId: 'job-wt', attemptId: 'att-wt', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-wt' },
+  });
+  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test', fetch,
+    defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
+  const result = await handler.invokeTool('task_dispatch', { prompt: 'isolated', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
+  assert.equal(result.isError, undefined);
+  const submit = calls.find(call => call.method === 'execution_submit')!.params;
+  assert.deepEqual(submit.input, { prompt: 'isolated', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
+  const before = calls.length;
+  const invalid = await handler.invokeTool('task_dispatch', { prompt: 'bad', isolationMerge: 'ff-only' });
+  assert.equal(invalid.isError, true);
+  assert.match(invalid.content[0]!.text, /isolationMerge requires isolation/);
+  assert.equal(calls.length, before);
+});
+
+test('coordinator todo dispatch preserves the isolation object instead of overwriting it with the mode string', async () => {
+  const isolation = { worktreePath: '/managed/token', branch: '1acp/isolation/token', status: 'active' };
+  const { fetch } = fetchRecorder({
+    session_capability_get: { capabilities: { pm: true, resident: true, homeCwd: '/workspace' } },
+    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'coach-x' },
+    execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
+    async_todo_dispatch: { jobId: 'job-todo-wt', attemptId: 'att-todo-wt', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-todo-wt', isolation },
+  });
+  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test', fetch,
+    defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
+  const result = await handler.invokeTool('task_dispatch', { cwd: '/workspace/repo', isolation: 'worktree',
+    todo: { todoId: 'todo-1', title: 'Isolated', goal: 'do it' } });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(result.structuredContent!.isolation, isolation);
+  assert.equal(result.structuredContent!.isolationMode, 'worktree');
+});
+
 // ---------------------------------------------------------------------------------------------
 // 4. M1: the SSE surface obeys `workbench.allowedOrigins` exactly like every REST projection.
 // ---------------------------------------------------------------------------------------------
