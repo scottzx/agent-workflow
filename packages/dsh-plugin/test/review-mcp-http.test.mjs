@@ -19,7 +19,8 @@ import {
 
 const ORIGIN = 'http://127.0.0.1:57020';
 const SESSION = 'sess-http-9';
-const CORE_TOOL_NAMES = ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get', 'submit_to_review'];
+const CORE_TOOL_NAMES = ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
+  'room_create', 'room_members', 'room_post', 'room_history', 'submit_to_review'];
 const A2A_TOOL_NAMES = ['ticket_show', 'ticket_mark', 'ticket_self_check', 'ticket_submit', 'handoff_propose'];
 const TOOL_NAMES = [...CORE_TOOL_NAMES, ...A2A_TOOL_NAMES];
 
@@ -120,7 +121,7 @@ test('review MCP HTTP endpoint speaks JSON-RPC: initialize, notifications, ping,
   assert.deepEqual(discover.json, { jsonrpc: '2.0', id: 4, error: { code: -32601, message: 'Method not found: server/discover' } });
 
   const listed = await send({ jsonrpc: '2.0', id: 5, method: 'tools/list' });
-  assert.equal(listed.json.result.tools.length, 12);
+  assert.equal(listed.json.result.tools.length, TOOL_NAMES.length);
   assert.deepEqual(listed.json.result.tools.map(tool => tool.name), TOOL_NAMES);
   const submitSpec = listed.json.result.tools.find(tool => tool.name === 'submit_to_review');
   assert.deepEqual(submitSpec.inputSchema.required, ['summary']);

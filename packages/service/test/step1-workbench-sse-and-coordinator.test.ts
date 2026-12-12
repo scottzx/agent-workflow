@@ -384,12 +384,13 @@ function fetchRecorder(responses: Record<string, unknown>) {
   return { calls, fetch: fetchFn as unknown as typeof globalThis.fetch };
 }
 
-test('the coordinator profile exposes exactly 6 Layer A + 13 Layer B tools', async () => {
+test('the coordinator profile exposes exactly 10 Layer A + 13 Layer B tools', async () => {
   const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test',
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
   const listed = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
   const names = listed.result.tools.map(tool => tool.name);
-  assert.deepEqual(names, ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get', ...LAYER_B_NAMES]);
+  assert.deepEqual(names, ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
+    'room_create', 'room_members', 'room_post', 'room_history', ...LAYER_B_NAMES]);
   // The full profile is unchanged: it never lists a coordinator tool.
   const full = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test' });
   const fullNames = (await full.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } })
@@ -408,6 +409,13 @@ test('the coordinator profile exposes exactly 6 Layer A + 13 Layer B tools', asy
       assert.equal(mine.description, tool.description, `${tool.name} description`);
       assert.deepEqual(mine.inputSchema, { type: 'object', properties: tool.parameters, required: [...tool.required], additionalProperties: false },
         `${tool.name} schema must be byte-for-byte the DSH contract`);
+    }
+    const roomSpecPath = fileURLToPath(new URL('../../dsh-plugin/dist/room-tools.js', import.meta.url));
+    if (existsSync(roomSpecPath)) {
+      const roomPlugin = await import(pathToFileURL(roomSpecPath).href) as { ROOM_MCP_TOOL_DEFS: readonly { name: string; description: string; inputSchema: unknown }[] };
+      const roomNames = ['room_create', 'room_members', 'room_post', 'room_history'];
+      const oursRooms = COORDINATOR_PROFILE_TOOLS.filter(tool => roomNames.includes(tool.name));
+      assert.deepEqual(oursRooms, roomPlugin.ROOM_MCP_TOOL_DEFS, 'Layer A room schemas must match the DSH plugin');
     }
   }
 });

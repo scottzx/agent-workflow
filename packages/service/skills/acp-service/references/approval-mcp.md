@@ -143,13 +143,13 @@ dreammate-node mcp refresh mcp-a2a-approval
 - **不触碰页面强人工关口（`PAGE_ONLY_ROUTES`）**：版本化人工审核决定（PPT 脚本/报告批准）、智能体发布上线、人类交接决定仍只能在工作台页面完成。
 - **前提约束**：只有经 A2A 网关上报 `ProcessRequest` 的任务（外部 ACP 适配器或 `@1agents/dsh-a2a` 启用 `mode: "sdk"`）才会进入待审批列表；`headless --approval-policy never` 或宿主内部未上抛的子智能体不会进入网关账本。
 
-## `--profile=coordinator`：外部 ACP 主理直连的精简工具面（Layer A 6 + Layer B 11）
+## `--profile=coordinator`：外部 ACP 主理直连的精简工具面（Layer A 10 + Layer B 13）
 
-`acp-service mcp --profile=coordinator`（或环境变量 `A2A_MCP_PROFILE=coordinator`）不再暴露上面的 `a2a_*` 全量工具，而是暴露 **精简的 Layer A（6 个）+ Layer B 协调者工具（11 个）**，供 `agy2` / Codex / Claude 等外部独立 ACP 主理开箱直连，语义与 DSH 插件内原生工具完全一致。`--profile` 非法值会被拒绝，默认 `full` 完全向后兼容。
+`acp-service mcp --profile=coordinator`（或环境变量 `A2A_MCP_PROFILE=coordinator`）不再暴露上面的 `a2a_*` 全量工具，而是暴露 **精简的 Layer A（10 个）+ Layer B 协调者工具（13 个）**，供 `agy2` / Codex / Claude 等外部独立 ACP 主理开箱直连，语义与 DSH 插件内原生工具完全一致。`--profile` 非法值会被拒绝，默认 `full` 完全向后兼容。
 
-**Layer A（精简会话身份与对话）**：`session_identity`、`session_bind`、`conversation_send`、`conversation_reply`、`conversation_inbox`、`role_rules_get`。
+**Layer A（精简会话身份、对话与小群）**：`session_identity`、`session_bind`、`conversation_send`、`conversation_reply`、`conversation_inbox`、`role_rules_get`、`room_create`、`room_members`、`room_post`、`room_history`。
 
-**Layer B（11 个，与 DSH 插件 `packages/dsh-plugin/src/coordinator-spec.ts` 100% 同名同契约）**：
+**Layer B（13 个，与 DSH 插件 `packages/dsh-plugin/src/coordinator-spec.ts` 100% 同名同契约）**：
 
 | 工具 | 用途 |
 | --- | --- |
@@ -164,8 +164,10 @@ dreammate-node mcp refresh mcp-a2a-approval
 | `target_list` | 组合执行目标清单 + 只读扫描 `<cwd>/.1agents/tasks/*`（坏包跳过记入 `invalidTasks`，不跟随符号链接）。 |
 | `exemplar_capture` | 收藏样板做双源蒸馏；`source.kind=dsh_session` 省略 `sessionId`/`host` 时默认当前会话/默认宿主。 |
 | `telemetry_read` | 只读 `GET /workbench/telemetry/*`（`trace`/`timeline`/`handoff`/`distill`）；需 `A2A_WORKBENCH_TOKEN`；`format=markdown` 仅 `handoff`/`distill`。 |
+| `todo_list` | 列出当前主会话的异步 Todo、原生 Job/Step 状态与验收状态。 |
+| `todo_update` | 在当前会话创建、修改或删除未解锁 Todo；`expectedBoardRevision` 冲突返回 409。 |
 
-**统一安全规则**：全部 11 个工具拒绝调用方自传 `originSessionId`（由已认证会话/默认总会话自动注入）；写操作一律以 `coach` 身份落账，绝不冒充 `person`。`task_get`/SSE 事件都不含完整 prompt / token / secret。
+**统一安全规则**：全部 13 个工具拒绝调用方自传 `originSessionId`（由已认证会话/默认总会话自动注入）；写操作一律以 `coach` 身份落账，绝不冒充 `person`。`task_get`/SSE 事件都不含完整 prompt / token / secret。
 
 ```sh
 # 外部主理直连精简协调者工具面（默认会话身份来自 A2A_DEFAULT_ORIGIN_SESSION_ID / A2A_DEFAULT_HOST_SESSION_ID）
