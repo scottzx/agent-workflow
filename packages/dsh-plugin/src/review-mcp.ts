@@ -55,9 +55,22 @@ const tools = [
   ...(handoffUrl ? HANDOFF_TOOLS.map(spec => ({ name: spec.name, description: spec.description,
     inputSchema: { type: 'object', properties: spec.parameters, required: Object.keys(spec.parameters), additionalProperties: false } })) : []),
   // Layer B coordinator tools appear only when the host injected their loopback endpoint, i.e. the
-  // session is not itself running an A2A execution task.
+  // session is not itself running an A2A execution task. tools/list additionally asks the host whether
+  // this session has a frozen PM stamp; tools/call still validates against the full catalogue.
   ...(coordinatorUrl ? coordinatorMcpTools() : []),
 ];
+
+async function visibleTools() {
+  if (!coordinatorUrl) return tools;
+  try {
+    const reply = await postJson(coordinatorUrl, { tool: '__coordinator_visibility__', arguments: {} });
+    if (reply.isError) return tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
+    const view = JSON.parse(reply.content[0]?.text ?? '{}') as { pm?: boolean };
+    return view.pm === true ? tools : tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
+  } catch {
+    return tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
+  }
+}
 
 const write = (message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
@@ -139,7 +152,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   const result = (value: unknown) => write({ jsonrpc: '2.0', id, result: value });
   if (method === 'initialize') return result({ protocolVersion: negotiateProtocolVersion(params?.protocolVersion), capabilities: { tools: {} }, serverInfo: { name: CONVERSATION_MCP_SERVER_NAME, version: '1.0.0' } });
   if (method === 'ping') return result({});
-  if (method === 'tools/list') return result({ tools });
+  if (method === 'tools/list') return void visibleTools().then(list => result({ tools: list }));
   if (method === 'tools/call') {
     if (!tools.some(tool => tool.name === params?.name)) return write({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params?.name}` } });
     return void call(params!.name!, params!.arguments).then(result);

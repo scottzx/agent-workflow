@@ -53,7 +53,7 @@ import {
 } from './review.js';
 import { ROLE_RULES_PATH, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { COORDINATOR_TOOLS, coordinatorDshParameters } from './coordinator-spec.js';
-import { runCoordinatorToolText } from './coordinator-tools.js';
+import { assertCoordinatorPm, runCoordinatorToolText } from './coordinator-tools.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
 import { HANDOFF_PATH, type HandoffTool } from './handoff-spec.js';
@@ -383,9 +383,14 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       let runConversationInbox: ((sessionId: string, args: ConversationInboxArgs) => Promise<string>) | undefined;
       let runSessionBind: ((sessionId: string, args: SessionBindArgs) => Promise<string>) | undefined;
       let runCoordinator: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
+      let coordinatorPm: ((sessionId: string) => Promise<boolean>) | undefined;
       let runRoom: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       if (workbench) {
         const gateway = createTicketGateway(workbench);
+        coordinatorPm = async (sessionId: string): Promise<boolean> => {
+          const view = await gateway.invoke('session_capability_get', { originSessionId: sessionId }) as { capabilities?: { pm?: boolean } | null };
+          return view.capabilities?.pm === true;
+        };
         runConversationSend = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_send', {
           fromSessionId: sessionId,
           fromHost: defaultHost,
@@ -447,6 +452,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           if (a2aEnabled && Boolean(currentA2AExecution(sessionId))) {
             throw new Error('A2A 执行中的子工位不能调用协调者工具（Layer B）；这些工具只对非执行中的主理会话开放。');
           }
+          await assertCoordinatorPm(gateway, sessionId);
           const cwd = await resolveSessionCwd(sessionId);
           return runCoordinatorToolText(gateway, {
             sessionId, defaultHost, ...(cwd ? { cwd } : {}),
@@ -469,7 +475,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         track(webServer.register({ kind: 'exact', path: COORDINATOR_MCP_PATH,
           handler: reviewServer.coordinatorHandler((sessionId, tool, args) => runCoordinator!(sessionId, tool, args),
             // The loopback endpoint enforces the same fail-closed guard as the native/HTTP surfaces.
-            { blocked: sessionId => a2aEnabled && Boolean(currentA2AExecution(sessionId)) }) }));
+            { blocked: sessionId => a2aEnabled && Boolean(currentA2AExecution(sessionId)), isPm: coordinatorPm! }) }));
         if (a2aEnabled) {
           for (const tool of ticketTools(gateway, defineTool)) registerTool(tool);
           for (const tool of handoffTools(gateway, defineTool)) registerTool(tool);
@@ -546,6 +552,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runConversationReply, runConversationInbox, runSessionBind, runRoom,
           // Assigned above only when a workbench gateway is configured; undefined keeps the tools hidden.
           runCoordinator,
+          coordinatorPm,
           allowSubmit: a2aEnabled,
           hasA2AExecution: id => a2aEnabled && Boolean(currentA2AExecution(id)),
         }) }));

@@ -386,7 +386,8 @@ function fetchRecorder(responses: Record<string, unknown>) {
 
 test('the coordinator profile exposes exactly 10 Layer A + 13 Layer B tools', async () => {
   const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test',
-    defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
+    defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x',
+    fetch: (async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ capabilities: { pm: true, resident: true, homeCwd: '/workspace' } }) })) as unknown as typeof fetch });
   const listed = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
   const names = listed.result.tools.map(tool => tool.name);
   assert.deepEqual(names, ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
@@ -422,6 +423,7 @@ test('the coordinator profile exposes exactly 10 Layer A + 13 Layer B tools', as
 
 test('the coordinator profile rejects a caller originSessionId and stamps the default identity', async () => {
   const { calls, fetch } = fetchRecorder({
+    session_capability_get: { capabilities: { pm: true, resident: true, homeCwd: '/workspace' } },
     session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'coach-x' },
     execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
     execution_submit: (() => ({ jobId: 'job-1', attemptId: 'att-1', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-1' })) as unknown as unknown,
@@ -438,7 +440,7 @@ test('the coordinator profile rejects a caller originSessionId and stamps the de
   const dispatched = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call',
     params: { name: 'task_dispatch', arguments: { prompt: '做一份汇报' } } }) as { result: { isError?: boolean; content: { text: string }[] } };
   assert.equal(dispatched.result.isError ?? false, false, dispatched.result.content[0].text);
-  assert.deepEqual(calls.map(call => call.method), ['session_bind', 'execution_target_list', 'execution_submit']);
+  assert.deepEqual(calls.map(call => call.method), ['session_capability_get', 'session_bind', 'execution_target_list', 'execution_submit']);
   const submit = calls.find(call => call.method === 'execution_submit')!.params;
   assert.equal(submit.originSessionId, 'coach-x');
   assert.deepEqual(submit.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'sess-x' });

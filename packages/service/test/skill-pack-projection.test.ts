@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { RemoteAgentGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { createA2AServer } from '../src/a2a/server.js';
+import type { A2AExecutionOptions } from '../src/a2a/executor.js';
 import type { A2ABackend, A2APrepareInput, A2APreflightInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 import {
   formatSkillPointerHeader, materializeSkillPack, resolveSkillPackGraph,
@@ -281,7 +282,7 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${address.port}`;
 }
 
-async function gatewayFixture(t: TestContext, overrides: Partial<A2AGatewayConfig> = {}) {
+async function gatewayFixture(t: TestContext, overrides: Partial<A2AGatewayConfig> = {}, roleSkills?: A2AExecutionOptions['roleSkills']) {
   const root = await mkdtemp(join(tmpdir(), 'skill-pack-gateway-'));
   const backend = new Backend();
   let host: Awaited<ReturnType<typeof createA2AServer>>;
@@ -290,7 +291,7 @@ async function gatewayFixture(t: TestContext, overrides: Partial<A2AGatewayConfi
     else void host.handler(req, res);
   });
   const url = await listen(server);
-  host = await createA2AServer({ backend, capacity: testCapacity(root), publicUrl: url, stateDirectory: join(root, 'host'), token: 'fixture-host-token' });
+  host = await createA2AServer({ backend, capacity: testCapacity(root), publicUrl: url, stateDirectory: join(root, 'host'), token: 'fixture-host-token', ...(roleSkills ? { roleSkills } : {}) });
   const config: A2AGatewayConfig = {
     stateDirectory: join(root, 'client'), port: 0, storageBackend: 'json',
     remotes: { local: { url, token: 'fixture-host-token' } },
@@ -383,6 +384,45 @@ test('gateway submit/continue hot-updates inherited skills, freezes acceptanceLo
   assert.equal(final.attempts.length, 2);
   assert.equal(f.backend.runs.length, 2);
   assert.equal((await gateway.invoke('execution_list', { originSessionId: 'root' }) as { jobs: unknown[] }).jobs.length, 1);
+});
+
+test('changing role on continue never rewrites the frozen acceptance lock', async t => {
+  const roleRoot = await mkdtemp(join(tmpdir(), 'role-change-'));
+  t.after(() => rm(roleRoot, { recursive: true, force: true }));
+  const profileAPath = join(roleRoot, 'profile-a.json');
+  const profileBPath = join(roleRoot, 'profile-b.json');
+  await writeFile(join(roleRoot, 'ROLE-A.md'), '# Role A\n');
+  await writeFile(join(roleRoot, 'ROLE-B.md'), '# Role B\n');
+  await writeFile(profileAPath, JSON.stringify({ id: 'role-a', version: '1', instructionsPath: 'ROLE-A.md', entrySkill: 'test', skills: [{ key: 'test', name: 'test' }] }));
+  await writeFile(profileBPath, JSON.stringify({ id: 'role-b', version: '1', instructionsPath: 'ROLE-B.md', entrySkill: 'test', skills: [{ key: 'test', name: 'test' }] }));
+  const f = await gatewayFixture(t, {}, { profiles: { 'role-a': profileAPath, 'role-b': profileBPath } });
+  const cwd = join(f.root, 'worktree');
+  await mkdir(join(cwd, '.git'), { recursive: true });
+  await mkdir(join(cwd, '.agents', 'skills', 'test'), { recursive: true });
+  await writeFile(join(cwd, '.agents', 'skills', 'test', 'SKILL.md'), '---\nname: test\ndescription: test skill\n---\n# Test\n');
+  await writeFile(join(cwd, 'CHECKLIST.md'), '# Checklist\n');
+  await writeFile(join(cwd, 'RUBRIC.md'), '# Rubric\n');
+  const gateway = f.gateway();
+  const first = await gateway.invoke('execution_submit', {
+    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'role-a-submit',
+    input: { cwd, prompt: 'initial', agentPreset: 'standard', roleId: 'role-a',
+      acceptance: { checklistRef: 'CHECKLIST.md', rubricRef: 'RUBRIC.md' } },
+  }) as any;
+  assert.equal(first.error, undefined, `role submit failed: ${first.error ?? first.diagnostic ?? 'unknown'}`);
+  await until(async () => f.backend.runs.length, count => count === 1);
+  const locked = structuredClone(first.acceptanceLock);
+  f.backend.runs[0]!.finish({ outcome: 'completed', text: 'first done' });
+  await until(() => gateway.invoke('execution_get', { originSessionId: 'root', jobId: first.jobId }) as Promise<any>, item => item.executionStatus === 'completed');
+
+  const second = await gateway.invoke('execution_continue', {
+    originSessionId: 'root', jobId: first.jobId, clientRequestId: 'role-b-continue',
+    input: { prompt: 'continue', roleId: 'role-b' },
+  }) as any;
+  assert.equal(second.error, undefined, `role continue failed: ${second.error ?? second.diagnostic ?? 'unknown'}`);
+  assert.equal(second.attempts[1].input.roleId, 'role-b');
+  assert.deepEqual(second.acceptanceLock, locked);
+  assert.equal(second.acceptanceLock.checklistRef, 'CHECKLIST.md');
+  assert.equal(second.acceptanceLock.rubricRef, 'RUBRIC.md');
 });
 
 test('gateway continue uses the initial header when the job had no prior skill mount', async t => {

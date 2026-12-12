@@ -75,6 +75,8 @@ function makeHandler(review, options = {}) {
     runConversationInbox: async (sessionId, args) => { log.inbox.push({ sessionId, args }); return JSON.stringify({ sessionId, ...args }); },
     runSessionBind: async (sessionId, args) => { log.bind.push({ sessionId, args }); return `bind:${sessionId}:${args.host ?? 'default'}`; },
     ...(options.hasA2AExecution ? { hasA2AExecution: options.hasA2AExecution } : {}),
+    ...(options.runCoordinator ? { runCoordinator: options.runCoordinator } : {}),
+    ...(options.coordinatorPm ? { coordinatorPm: options.coordinatorPm } : {}),
   });
   return { handler, log };
 }
@@ -338,6 +340,62 @@ test('tools/list hides ticket_* and handoff_propose for a non-A2A session and sh
   const legacy = makeHandler(review).handler;
   const listedLegacy = await send(legacy, { jsonrpc: '2.0', id: 4, method: 'tools/list' });
   assert.deepEqual(listedLegacy.json.result.tools.map(tool => tool.name), TOOL_NAMES);
+});
+
+test('HTTP MCP filters Layer B by the per-session PM stamp', async t => {
+  const { review, token } = await openReview(t);
+  const send = (handler, body) => invoke(handler, { headers: authHeaders(token), body });
+  const runCoordinator = async (_sessionId, tool) => `coordinator:${tool}`;
+  const nonPm = makeHandler(review, { hasA2AExecution: () => false, runCoordinator, coordinatorPm: async () => false }).handler;
+  const hidden = await send(nonPm, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal(hidden.json.result.tools.some(tool => tool.name === 'task_dispatch'), false);
+  const pm = makeHandler(review, { hasA2AExecution: () => false, runCoordinator, coordinatorPm: async () => true }).handler;
+  const shown = await send(pm, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.equal(shown.json.result.tools.some(tool => tool.name === 'task_dispatch'), true);
+  assert.equal(shown.json.result.tools.some(tool => tool.name === 'task_get'), true);
+  const failed = makeHandler(review, { hasA2AExecution: () => false, runCoordinator, coordinatorPm: async () => { throw new Error('gateway down'); } }).handler;
+  const hiddenOnFailure = await send(failed, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
+  assert.equal(hiddenOnFailure.json.result.tools.some(tool => tool.name === 'task_dispatch'), false);
+});
+
+test('stdio tools/list filters Layer B by the host PM visibility answer and fails closed', async t => {
+  let pm = false;
+  const server = createServer(async (req, res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    const parsed = JSON.parse(body);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ text: JSON.stringify(parsed.tool === '__coordinator_visibility__' ? { pm } : { ok: true }) }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../dist/review-mcp.js', import.meta.url))], {
+    env: { ...process.env, ONEAGENTS_COORDINATOR_URL: `http://127.0.0.1:${port}/coordinator`,
+      ONEAGENTS_REVIEW_SESSION: 'exec-session', ONEAGENTS_REVIEW_TOKEN: 'tok' },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = ''; child.stderr.on('data', chunk => { stderr += chunk; });
+  const lines = []; let buffer = '';
+  child.stdout.on('data', chunk => {
+    buffer += chunk;
+    let index; while ((index = buffer.indexOf('\n')) >= 0) { lines.push(buffer.slice(0, index)); buffer = buffer.slice(index + 1); }
+  });
+  t.after(() => { child.kill(); return new Promise(resolve => server.close(resolve)); });
+  const ask = async message => {
+    const before = lines.length;
+    child.stdin.write(`${JSON.stringify(message)}\n`);
+    const deadline = Date.now() + 5000;
+    while (lines.length === before) {
+      if (child.exitCode !== null) throw new Error(`review-mcp exited ${child.exitCode}: ${stderr}`);
+      if (Date.now() > deadline) throw new Error(`review-mcp timed out: ${stderr}`);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return JSON.parse(lines[before]);
+  };
+  const hidden = await ask({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  assert.equal(hidden.result.tools.some(tool => tool.name === 'task_dispatch'), false);
+  pm = true;
+  const shown = await ask({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.equal(shown.result.tools.some(tool => tool.name === 'task_dispatch'), true);
 });
 
 test('mcpServer routes only exact built-in agents to the in-process HTTP endpoint', async t => {

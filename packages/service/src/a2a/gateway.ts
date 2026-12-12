@@ -22,7 +22,7 @@ import { attachMethodReturns, CASE_RETURNS, STEP_RETURNS } from './method-return
 import { A2ADispatchRejectedError } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
-import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
+import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
 import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
@@ -168,6 +168,8 @@ const configSchema = z.object({
   callback: z.object({ host: string, port: z.number().int().min(0).max(65535), url: endpoint, token: string }).strict().optional(),
   notificationTargets: z.record(string, z.object({ url: endpoint, token: string }).strict()).default({}),
   sessionHosts: z.record(string, sessionHostSchema).default({}),
+  /** Environment variable holding the SuperAgent-only token required by the HTTP capability-declare channel. */
+  superagentCapabilityTokenEnv: z.string().trim().min(1).default('ONEAGENTS_SUPERAGENT_TOKEN'),
   automation: automationConfigSchema.optional(),
   projectDiscovery: projectDiscoveryConfigSchema.optional(),
   exemplar: exemplarConfigSchema.optional(),
@@ -6775,6 +6777,12 @@ export class RemoteAgentGateway {
       return this.modelCatalog(remote);
     }
     if (method === 'session_bind') return this.sessions.bind(sessionBindSchema.parse(params));
+    // Private SuperAgent capability channel: intentionally absent from REMOTE_AGENT_METHODS / manifest.
+    if (method === 'session_capability_declare') return this.sessions.declareCapabilities(sessionCapabilityDeclareSchema.parse(params));
+    if (method === 'session_capability_get') {
+      const { originSessionId } = sessionCapabilityGetSchema.parse(params);
+      return { originSessionId, capabilities: this.sessions.capabilitiesOf(originSessionId) ?? null };
+    }
     if (method === 'session_send') {
       const input = sessionSendSchema.parse(params);
       if (isReservedMessageId(input.messageId)) {
@@ -10691,6 +10699,13 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if (req.headers.origin) return json(res, 403, { error: 'Browser-origin invocation is not allowed' });
       const request = z.object({ method: string.optional(), capability: string.optional(), params: z.unknown() }).parse(await body(req));
       rejectedMethod = request.method ?? request.capability;
+      if (rejectedMethod === 'session_capability_declare') {
+        const expected = Buffer.from(process.env[gateway.config.superagentCapabilityTokenEnv] ?? '');
+        const supplied = Buffer.from(String(req.headers['x-1agents-superagent-token'] ?? ''));
+        if (expected.length === 0 || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+          return json(res, 403, { error: 'superagent_capability_auth_required', message: 'A valid SuperAgent capability token is required' });
+        }
+      }
       // Derive the origin session for the audit WITHOUT keeping or logging the params themselves.
       const params = request.params;
       rejectedOriginSessionId = params && typeof params === 'object' && !Array.isArray(params)
