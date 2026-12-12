@@ -21,6 +21,7 @@ import { CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
 import { ROLE_RULES_PATH, ROLE_RULES_TOOL, roleRulesArguments, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { TICKET_PATH, TICKET_TOOLS, type TicketTool } from './ticket-spec.js';
+import { ROOM_MCP_TOOL_DEFS, ROOM_TOOL_NAMES } from './room-tools.js';
 
 export const SUBMIT_TOOL = 'submit_to_review';
 export const SUBMIT_DESCRIPTION = '仅用于从 A2A 工作台接管的会话：用户明确确认成果没问题后调用，把本会话 A2A 任务的交付总结与作业目录 artifacts.json 清单中的产物重新提交回工作流，生成新的结果版本并进入业务验收。调用前先把产物写入作业目录并更新清单；用户未确认时不要调用。';
@@ -34,6 +35,8 @@ export const CONVERSATION_INBOX_PATH = '/1agents-acp/conversation/inbox';
 export const SESSION_BIND_PATH = '/1agents-acp/conversation/bind';
 /** The stdio fallback's loopback callback for the Layer B coordinator tools. */
 export const COORDINATOR_MCP_PATH = '/1agents-acp/coordinator';
+/** Layer A room tools use their own authenticated loopback endpoint for the stdio fallback. */
+export const ROOM_MCP_PATH = '/1agents-acp/rooms';
 /** The `oneagents-conversation` server name, re-exported so callers and tests share one source. */
 export { CONVERSATION_MCP_SERVER_NAME };
 const MCP_SCRIPT = fileURLToPath(new URL('./review-mcp.js', import.meta.url));
@@ -81,6 +84,33 @@ export const CONVERSATION_INBOX_PARAMETERS = {
   pendingOnly: { type: 'boolean', description: '仅返回待处理留言；默认 false。' },
   limit: { type: 'integer', description: '可选：最多返回条数，范围为 1–200。' },
   offset: { type: 'integer', description: '可选：分页偏移，必须为非负整数，默认 0。' },
+} as const satisfies Record<string, ConversationParameter>;
+
+export const ROOM_CREATE_PARAMETERS = {
+  title: { type: 'string', description: '可选群名。' },
+  members: { type: 'array', description: '可选初始成员（不含创建者），最多 15 项。', maxItems: 15,
+    items: { type: 'object', properties: { sessionId: { type: 'string' }, host: { type: 'string' } }, required: ['sessionId', 'host'], additionalProperties: false } },
+  maxAutoHops: { type: 'integer', enum: [6, 7, 8], description: '连续 agent 唤醒上限，默认 8。' },
+  clientRequestId: { type: 'string', description: '可选幂等键。' },
+} as const;
+
+export const ROOM_MEMBERS_PARAMETERS = {
+  roomId: { type: 'string', required: true, description: '房间 ID。' },
+  action: { type: 'string', required: true, enum: ['list', 'add', 'remove'], description: 'list 只读；add 加成员；remove 移出成员。' },
+  memberSessionId: { type: 'string', description: 'add/remove 的成员会话 ID。' },
+  memberHost: { type: 'string', description: 'add 时必填：成员所在宿主。' },
+} as const satisfies Record<string, ConversationParameter>;
+
+export const ROOM_POST_PARAMETERS = {
+  roomId: { type: 'string', required: true, description: '房间 ID。' },
+  text: { type: 'string', required: true, description: '正文，最多 16 KiB；用 @sessionId 唤醒成员。' },
+  messageId: { type: 'string', description: '可选幂等键。' },
+} as const satisfies Record<string, ConversationParameter>;
+
+export const ROOM_HISTORY_PARAMETERS = {
+  roomId: { type: 'string', required: true, description: '房间 ID。' },
+  limit: { type: 'integer', description: '条数，默认 50。' },
+  before: { type: 'integer', description: '只返回 seq 小于此值的消息。' },
 } as const satisfies Record<string, ConversationParameter>;
 
 /** Build the strict JSON Schema consumed by MCP from the same properties DSH registers. */
@@ -429,6 +459,10 @@ export const CORE_MCP_TOOLS = [
     inputSchema: conversationInputSchema(CONVERSATION_INBOX_PARAMETERS) },
   { name: ROLE_RULES_TOOL.name, description: ROLE_RULES_TOOL.description,
     inputSchema: { type: 'object', properties: ROLE_RULES_TOOL.parameters, required: [...ROLE_RULES_TOOL.required], additionalProperties: false } },
+  { name: 'room_create', description: ROOM_MCP_TOOL_DEFS[0].description, inputSchema: ROOM_MCP_TOOL_DEFS[0].inputSchema },
+  { name: 'room_members', description: ROOM_MCP_TOOL_DEFS[1].description, inputSchema: conversationInputSchema(ROOM_MEMBERS_PARAMETERS) },
+  { name: 'room_post', description: ROOM_MCP_TOOL_DEFS[2].description, inputSchema: conversationInputSchema(ROOM_POST_PARAMETERS) },
+  { name: 'room_history', description: ROOM_MCP_TOOL_DEFS[3].description, inputSchema: conversationInputSchema(ROOM_HISTORY_PARAMETERS) },
   { name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
     inputSchema: { type: 'object', properties: { summary: { type: 'string', description: SUMMARY_DESCRIPTION } }, required: ['summary'], additionalProperties: false } },
 ] as const;
@@ -463,6 +497,8 @@ export interface ReviewMcpHttpHandlers {
   runConversationInbox?: (sessionId: string, args: ConversationInboxArgs) => Promise<string>;
   /** One-tap host binding for the authenticated `sessionId`. */
   runSessionBind?: (sessionId: string, args: SessionBindArgs) => Promise<string>;
+  /** Layer A room primitives; the sender is always the authenticated `sessionId`. */
+  runRoom?: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>;
   /**
    * The Layer B coordinator tools, run in-process. Injected only when this host has a workbench; the
    * 11 tools are exposed only while the session is NOT running an A2A execution task.
@@ -530,6 +566,8 @@ export class ReviewHandBack {
     defaultHost?: string;
     /** Present only when this session may see the Layer B coordinator tools (not running an A2A task). */
     coordinator?: { url: string };
+    /** Layer A rooms remain available while a task runs; the URL is injected whenever the host has rooms. */
+    room?: { url: string };
   } = {}): McpServer {
     const transport = options.transport ?? normalizeTransport(process.env.ONEAGENTS_REVIEW_MCP_TRANSPORT);
     const http = transport === 'http' || (transport === 'auto' && autoUsesHttp(options));
@@ -556,6 +594,7 @@ export class ReviewHandBack {
         { name: 'ONEAGENTS_CONVERSATION_INBOX_URL', value: new URL(CONVERSATION_INBOX_PATH, origin).href },
         { name: 'ONEAGENTS_SESSION_BIND_URL', value: new URL(SESSION_BIND_PATH, origin).href },
         ...(options.coordinator ? [{ name: 'ONEAGENTS_COORDINATOR_URL', value: options.coordinator.url }] : []),
+        ...(options.room ? [{ name: 'ONEAGENTS_ROOM_URL', value: options.room.url }] : []),
         { name: 'ONEAGENTS_REVIEW_SESSION', value: sessionId },
         { name: 'ONEAGENTS_REVIEW_TOKEN', value: this.token(sessionId) },
         { name: 'ONEAGENTS_SESSION_HOST', value: sessionHost },
@@ -712,6 +751,20 @@ export class ReviewHandBack {
     };
   }
 
+  /** The stdio fallback's Layer A room tools; same authenticated session boundary as conversation send. */
+  roomHandler(run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) {
+    return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      const reply = replier(res), call = await this.authorized(req, reply);
+      if (!call) return;
+      const tool = call.body.tool, args = call.body.arguments ?? {};
+      if (typeof tool !== 'string' || !ROOM_TOOL_NAMES.includes(tool as never) || typeof args !== 'object' || Array.isArray(args)) {
+        return reply(400, { error: 'Unknown room tool or invalid arguments' });
+      }
+      try { reply(200, { text: await run(call.sessionId, tool, args as Record<string, unknown>) }); }
+      catch (error) { reply(409, { error: error instanceof Error ? error.message : String(error) }); }
+    };
+  }
+
   /**
    * Stateless Streamable HTTP JSON-RPC endpoint for HTTP-capable ACP agents. Same security contract as the
    * loopback callbacks (`authorized`): POST only, loopback, no `Origin`, per-session HMAC bearer, 96 KiB cap.
@@ -825,6 +878,11 @@ export class ReviewHandBack {
       if ('error' in parsed) return failure(parsed.error);
       if (!handlers.runRoleRules) return failure('This MCP server was started without its DSH session binding');
       try { return text(await handlers.runRoleRules(sessionId, parsed.value)); }
+      catch (error) { return failure(message(error)); }
+    }
+    if (ROOM_TOOL_NAMES.includes(name as never)) {
+      if (!handlers.runRoom) return failure('This MCP server was started without its DSH session binding');
+      try { return text(await handlers.runRoom(sessionId, name, (rawArgs ?? {}) as Record<string, unknown>)); }
       catch (error) { return failure(message(error)); }
     }
     if (COORDINATOR_TOOL_NAMES.includes(name as never)) {

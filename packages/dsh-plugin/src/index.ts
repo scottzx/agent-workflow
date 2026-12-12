@@ -18,6 +18,7 @@ import { registerNativeUserQuestions } from './native-user-questions.js';
 import type {} from '@deepseek-ai/dsh-tools';
 import type { ExecutorTicketArgs } from '@1agents/acp-service/a2a';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
+import { roomArguments, roomDshParameters, roomToolDefinitions, type RoomToolName } from './room-tools.js';
 import {
   CONVERSATION_INBOX_DESCRIPTION,
   CONVERSATION_INBOX_PARAMETERS,
@@ -35,6 +36,7 @@ import {
   REVIEW_MCP_HTTP_PATH,
   REVIEW_SUBMIT_PATH,
   ReviewHandBack,
+  ROOM_MCP_PATH,
   SESSION_BIND_PATH,
   SESSION_BIND_TOOL,
   SUBMIT_DESCRIPTION,
@@ -381,6 +383,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       let runConversationInbox: ((sessionId: string, args: ConversationInboxArgs) => Promise<string>) | undefined;
       let runSessionBind: ((sessionId: string, args: SessionBindArgs) => Promise<string>) | undefined;
       let runCoordinator: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
+      let runRoom: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       if (workbench) {
         const gateway = createTicketGateway(workbench);
         runConversationSend = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_send', {
@@ -418,6 +421,24 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           host: args.host?.trim() || defaultHost,
           sessionId,
         }));
+        runRoom = async (sessionId, tool, rawArgs) => {
+          const parsed = roomArguments(tool as RoomToolName, rawArgs);
+          if ('error' in parsed) throw new Error(parsed.error);
+          return JSON.stringify(await gateway.invoke(tool, { ...parsed.value, sessionId, host: defaultHost }));
+        };
+        for (const tool of roomToolDefinitions({ room_create: roomDshParameters('room_create'), room_members: roomDshParameters('room_members'),
+          room_post: roomDshParameters('room_post'), room_history: roomDshParameters('room_history') })) {
+          registerTool(defineTool({
+            name: tool.name, description: tool.description, parameters: tool.parameters,
+            output: { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
+              render: (_args: unknown, value: { message: string }) => [{ type: 'text' as const, text: value.message }] },
+            async execute(args: Record<string, unknown>, exec: { agent?: { id: string } }) {
+              if (!exec.agent) throw new Error(`${tool.name} requires an owning agent session`);
+              return { message: await runRoom!(exec.agent.id, tool.name, args) };
+            },
+          }));
+        }
+        track(webServer.register({ kind: 'exact', path: ROOM_MCP_PATH, handler: reviewServer.roomHandler(runRoom) }));
         // The 11 Layer B coordinator tools: one executor shared by native, HTTP and stdio surfaces.
         runCoordinator = async (sessionId: string, tool: string, args: Record<string, unknown>): Promise<string> => {
           // M3: an active A2A executor session must never reach the coordinator surface. Otherwise it
@@ -522,7 +543,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
       track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH,
         handler: reviewServer.mcpHttpHandler({
-          origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runConversationReply, runConversationInbox, runSessionBind,
+          origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runConversationReply, runConversationInbox, runSessionBind, runRoom,
           // Assigned above only when a workbench gateway is configured; undefined keeps the tools hidden.
           runCoordinator,
           allowSubmit: a2aEnabled,
@@ -537,7 +558,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           // execution task; the stdio fallback learns this because the endpoint is only injected then.
           const coordinator = runCoordinator && !(a2aEnabled && Boolean(currentA2AExecution(sessionId)))
             ? { url: new URL(COORDINATOR_MCP_PATH, origin).href } : undefined;
-          return [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost, ...(coordinator ? { coordinator } : {}) })];
+          const room = runRoom ? { url: new URL(ROOM_MCP_PATH, origin).href } : undefined;
+          return [mountedReview.mcpServer(sessionId, origin, { agent, mcpCapabilities, defaultHost, ...(coordinator ? { coordinator } : {}), ...(room ? { room } : {}) })];
         },
       }));
     }

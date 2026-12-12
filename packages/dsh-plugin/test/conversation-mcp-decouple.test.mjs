@@ -214,6 +214,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   // their per-session visibility is decided by the SuperAgent tools.restrict allowlist.
   assert.deepEqual([...f.tools.keys()].sort(), [
     'approval_answer', 'approval_list', 'conversation_inbox', 'conversation_reply', 'conversation_send', 'exemplar_capture',
+    'room_create', 'room_history', 'room_members', 'room_post',
     'session_bind', 'target_list', 'task_cancel', 'task_continue', 'task_dispatch', 'task_get', 'task_list', 'task_review', 'telemetry_read',
     'todo_list', 'todo_update',
   ]);
@@ -224,6 +225,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   const listed = await rpc(server, 'tools/list');
   assert.deepEqual(listed.result.tools.map(tool => tool.name), [
     'session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
+    'room_create', 'room_members', 'room_post', 'room_history',
     'task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review', 'approval_list', 'approval_answer',
     'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update',
   ]);
@@ -257,6 +259,15 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
     assert.equal(rejected.isError, true, `${name} must be rejected when A2A is disabled`);
   }
   assert.equal(f.gatewayCalls.length, 2, 'A2A-only tools must never reach the gateway');
+
+  const room = await call(server, 'room_create', { title: 'native room' });
+  assert.equal(room.isError, undefined);
+  assert.equal(f.gatewayCalls.at(-1).body.method, 'room_create');
+  assert.deepEqual(f.gatewayCalls.at(-1).body.params, { title: 'native room', sessionId: 'agy2-session', host: 'superagent-3082' });
+  const forgedRoom = await call(server, 'room_post', { roomId: 'room-x', text: 'hi', sessionId: 'victim', authorKind: 'person' });
+  assert.equal(forgedRoom.isError, true);
+  assert.match(forgedRoom.content[0].text, /not accepted/);
+  assert.equal(f.gatewayCalls.at(-1).body.method, 'room_create', 'forged room identity must not reach the gateway');
 });
 
 test('without a2a config ACP sessions keep identity and role rules, while gateway tools fail gracefully', async t => {
@@ -273,6 +284,7 @@ test('without a2a config ACP sessions keep identity and role rules, while gatewa
   const listed = await rpc(server, 'tools/list');
   assert.deepEqual(listed.result.tools.map(tool => tool.name), [
     'session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
+    'room_create', 'room_members', 'room_post', 'room_history',
   ]);
   assert.deepEqual(JSON.parse(text(await call(server, 'session_identity'))), {
     sessionId: 'plain-session', defaultHost: 'dsh-local', origin: f.origin,

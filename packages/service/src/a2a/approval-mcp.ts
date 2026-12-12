@@ -251,6 +251,35 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+/** Step 2 Layer A rooms. These schemas are duplicated (not imported from the plugin) to keep packages independent. */
+const ROOM_LAYER_A_TOOLS: readonly McpToolDefinition[] = [
+  { name: 'room_create', description: '创建小型多会话群聊（≤16 人，默认 2 秒防抖，agent 连续唤醒上限 8 跳）。创建者自动加入；返回 roomId。',
+    inputSchema: { type: 'object', properties: {
+      title: { type: 'string', description: '可选群名。' },
+      members: { type: 'array', description: '可选初始成员（不含创建者），最多 15 项。', maxItems: 15,
+        items: { type: 'object', properties: { sessionId: { type: 'string' }, host: { type: 'string' } }, required: ['sessionId', 'host'], additionalProperties: false } },
+      maxAutoHops: { type: 'integer', enum: [6, 7, 8], description: '连续 agent 唤醒上限，默认 8。' },
+      clientRequestId: { type: 'string', description: '可选幂等键。' },
+    }, required: [], additionalProperties: false } },
+  { name: 'room_members', description: '查看群成员或增删成员。成员硬上限 16；只有本人或创建者可移除成员。',
+    inputSchema: { type: 'object', properties: {
+      roomId: { type: 'string', description: '房间 ID（room_create 返回）。' },
+      action: { type: 'string', enum: ['list', 'add', 'remove'], description: 'list 只读；add 加成员；remove 移出成员（仅自己或创建者）。' },
+      memberSessionId: { type: 'string', description: 'add/remove 的成员会话 ID。' },
+      memberHost: { type: 'string', description: 'add 时必填：成员所在宿主。' },
+    }, required: ['roomId', 'action'], additionalProperties: false } },
+  { name: 'room_post', description: '向群聊发消息。只有 @sessionId 提及的成员被唤醒；发件人绝不回投；同窗多条消息合并为紧凑 Markdown。',
+    inputSchema: { type: 'object', properties: {
+      roomId: { type: 'string', description: '房间 ID。' }, text: { type: 'string', description: '正文，最多 16 KiB。' },
+      messageId: { type: 'string', description: '可选幂等键。' },
+    }, required: ['roomId', 'text'], additionalProperties: false } },
+  { name: 'room_history', description: '读取群聊最近消息（仅成员可调用）。返回最近 50 条，可分页。',
+    inputSchema: { type: 'object', properties: {
+      roomId: { type: 'string', description: '房间 ID。' }, limit: { type: 'integer', minimum: 1, maximum: 100, description: '条数，默认 50。' },
+      before: { type: 'integer', minimum: 1, description: '只返回 seq 小于此值的消息。' },
+    }, required: ['roomId'], additionalProperties: false } },
+];
+
 export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'a2a_target_list',
@@ -287,6 +316,7 @@ export const A2A_APPROVAL_MCP_TOOLS: readonly McpToolDefinition[] = [
     description: '查询当前 MCP 会话发出或收到的跨会话消息线程。pendingOnly=true 只返回已投递、expectsReply=true 且尚无已接受回复的线程；回复统计只计 status=accepted 的回复。',
     inputSchema: z.toJSONSchema(sessionMessageInboxArgsSchema) as Record<string, unknown>,
   },
+  ...ROOM_LAYER_A_TOOLS,
   {
     name: 'a2a_task_dispatch',
     description: '通过 MCP 发起或继续 A2A 子任务（无需直连 HTTP 端口）：① 传 targetId + (prompt 或 input) 向已登记目标/固定角色提交（execution_submit）；② 传 remote + cwd + prompt 直接向远端宿主派发（remote_agent_spawn）；③ 传 jobId + (prompt 或 input) 对已有任务继续做/打回返工（execution_continue，即原 a2a_task_continue）。自动补齐幂等 clientRequestId 并强制记录 initiatedBy 为 coach。派单后立即返回 taskId/jobId，不阻塞等待完成。',
@@ -444,13 +474,14 @@ const COORDINATOR_LAYER_A_TOOLS: readonly McpToolDefinition[] = [
       roleId: { type: 'string', description: '角色 ID。' }, phase: { type: 'string', enum: ['all', 'implement', 'review', 'gate', 'coach'], description: '阶段。' },
       projectRoot: { type: 'string', description: '项目根（可选）。' },
     }, required: ['roleId'], additionalProperties: false } },
+  ...ROOM_LAYER_A_TOOLS,
 ];
 
 export const COORDINATOR_PROFILE_TOOL_NAMES: readonly string[] = [
   ...COORDINATOR_LAYER_A_TOOLS.map(tool => tool.name), ...COORDINATOR_PROFILE_TOOL_SPECS.map(tool => tool.name),
 ];
 
-/** The `tools/list` catalogue for `--profile=coordinator`: 6 Layer A + 13 Layer B. */
+/** The `tools/list` catalogue for `--profile=coordinator`: 10 Layer A + 13 Layer B. */
 export const COORDINATOR_PROFILE_TOOLS: readonly McpToolDefinition[] = [
   ...COORDINATOR_LAYER_A_TOOLS,
   ...COORDINATOR_PROFILE_TOOL_SPECS.map(spec => ({ name: spec.name, description: spec.description,
@@ -1109,6 +1140,19 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
       default: throw new Error(`Unknown coordinator tool: ${name}`);
     }
   }
+  async function callRoom(name: string, rawArgs: unknown): Promise<McpToolCallResult> {
+    const args = rawArgs ?? {};
+    if (typeof args !== 'object' || Array.isArray(args)) throw new Error('arguments must be an object');
+    const fields = args as Record<string, unknown>;
+    const forged = Object.keys(fields).filter(key => ['sessionId', 'fromSessionId', 'host', 'fromHost', 'authorKind'].includes(key));
+    if (forged.length) throw new Error(`${forged.join(', ')} is not accepted; session identity is bound to the authenticated caller`);
+    const required: Record<string, string[]> = { room_create: [], room_members: ['roomId', 'action'], room_post: ['roomId', 'text'], room_history: ['roomId'] };
+    const missing = (required[name] ?? []).filter(key => fields[key] === undefined);
+    if (missing.length) throw new Error(`${missing.join(', ')} is required`);
+    const response = await invokeGateway(name, { ...fields, sessionId: resolveCoordinatorSession(), host: coordinatorHost() });
+    return { content: [{ type: 'text', text: JSON.stringify(response, null, 2) }],
+      ...(response && typeof response === 'object' ? { structuredContent: response as Record<string, unknown> } : {}) };
+  }
   async function callLayerA(name: string, rawArgs: unknown): Promise<McpToolCallResult> {
     if (name === 'session_identity') {
       const response = { sessionId: defaultHostSessionId ?? defaultOriginSessionId ?? '', defaultHost: coordinatorHost(), origin: gatewayOrigin };
@@ -1131,6 +1175,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     if (name === 'conversation_send') return invokeTool('a2a_session_message_send', rawArgs);
     if (name === 'conversation_reply') return invokeTool('a2a_session_message_reply', rawArgs);
     if (name === 'conversation_inbox') return invokeTool('a2a_session_message_inbox', rawArgs);
+    if (name.startsWith('room_')) return callRoom(name, rawArgs);
     return invokeTool('a2a_role_rules_get', rawArgs);
   }
   async function callCoordinatorProfile(name: string, rawArgs: unknown): Promise<McpToolCallResult> {
@@ -1251,6 +1296,14 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           }
           data = await invokeGateway('session_message_inbox', { sessionId, ...(defaultSessionHost ? { host: defaultSessionHost } : {}), ...input });
           break;
+        }
+        case 'room_create':
+        case 'room_members':
+        case 'room_post':
+        case 'room_history': {
+          const response = await callRoom(name, args);
+          // callRoom already built the MCP result; return it without the generic wrapper below.
+          return response;
         }
         case 'a2a_task_dispatch': {
           const input = taskDispatchArgsSchema.parse(args);

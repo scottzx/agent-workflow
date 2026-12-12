@@ -1,7 +1,7 @@
 ---
 name: acp-service
 version: 1.1.1
-description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通过 A2A 调用固定角色、派发临时任务、查询父子任务和执行轮次、记录业务验收及处理通知，并回投 Codex/DSH 原会话。也用于查看 A2A 工作台（会话分支、任务链、门禁覆盖、待审批、H5 移动端）与 `origin/main` 现已提供的 5 条只读工作台路由（`/traces`、`/traces/:traceId`、`/sessions`、`/sessions/:id/timeline`、`/sessions/:id/handoff`），按 routing.json 标准路由派单（routingRoleId/routingSlot）和异模型只读 CR 审查（sandboxMode read-only、peerJobId），在中途接力时取只读交接单（a2a_session_handoff），并在事后用 exemplar_capture 收藏样板做双源蒸馏（`/distill-evidence` 证据视图是需随 PR-D1 底座合入后才生效的后续路由，本版不提供）。还用于把已记录产物交给另一个角色（handoff_propose、handoff_decide、handoff_offer）、登记共享产物空间、项目/角色候选探查、目标登记、网络技能更新和一键把内置技能同步到各智能体全局目录（skill install/status/uninstall）。用户说交接、下一跳、交给另一个角色、共享产物、接力、复盘、蒸馏或 caseId 时使用。不用于无关的系统巡检或模型配置；执行中的 ACP 会话没有 handoff 工具。
+description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通过 A2A 调用固定角色、派发临时任务、查询父子任务和执行轮次、记录业务验收及处理通知，并回投 Codex/DSH 原会话。也用于小型多会话群聊（room_create/room_members/room_post/room_history）、查看 A2A 工作台（会话分支、任务链、门禁覆盖、待审批、H5 移动端）与 `origin/main` 现已提供的 5 条只读工作台路由（`/traces`、`/traces/:traceId`、`/sessions`、`/sessions/:id/timeline`、`/sessions/:id/handoff`），按 routing.json 标准路由派单（routingRoleId/routingSlot）和异模型只读 CR 审查（sandboxMode read-only、peerJobId），在中途接力时取只读交接单（a2a_session_handoff），并在事后用 exemplar_capture 收藏样板做双源蒸馏（`/distill-evidence` 证据视图是需随 PR-D1 底座合入后才生效的后续路由，本版不提供）。还用于把已记录产物交给另一个角色（handoff_propose、handoff_decide、handoff_offer）、登记共享产物空间、项目/角色候选探查、目标登记、网络技能更新和一键把内置技能同步到各智能体全局目录（skill install/status/uninstall）。用户说群聊、小群、room、交接、下一跳、交给另一个角色、共享产物、接力、复盘、蒸馏或 caseId 时使用。不用于无关的系统巡检或模型配置；执行中的 ACP 会话没有 handoff 工具。
 ---
 
 # ACP Service
@@ -26,7 +26,8 @@ description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通�
 | 把已记录产物交给另一个角色，或登记共享产物空间 | 主会话调用 `handoff_*`；接受后再 `execution_submit` 并带 `handoffId` | [交接](references/roles-and-tasks.md#交接) |
 | 把消息或 A2A 完成通知送回已存在的 Codex/DSH 主会话 | 配置 gateway `sessionHosts`，使用 `session_bind`、`session_send` 和投递查询工具 | [原会话排队投递](references/a2a.md#原会话排队投递本次新增) |
 | 发起 A2A 子任务、绑定会话、审批过程请求（工具权限/计划/提问）或处理任务单提议 | 轻量 MCP `acp-service mcp`（DreamMate `mcp-a2a-approval`，全链路 MCP 直调，跳过 search/inspect） | [派单、审批与任务单 MCP](references/approval-mcp.md) |
-| 让外部独立 ACP 主理（agy2/Codex/Claude）开箱直连精简协调者工具面 | `acp-service mcp --profile coordinator`（Layer A 6 + Layer B 11，与 DSH 原生同契约） | [派单、审批与任务单 MCP](references/approval-mcp.md) |
+| 让外部独立 ACP 主理（agy2/Codex/Claude）开箱直连精简协调者工具面 | `acp-service mcp --profile coordinator`（Layer A 10 + Layer B 13，与 DSH 原生同契约） | [派单、审批与任务单 MCP](references/approval-mcp.md) |
+| 创建小型多会话群聊、拉取成员、发消息或读历史 | `room_create` / `room_members` / `room_post` / `room_history`；SSE 用 `GET /workbench/rooms/:id/events` | [工作台与标准派单](references/workbench-and-dispatch.md#小型群聊roomstep-2) |
 | 为其他 A2A 客户端开放 DSH 能力 | DSH `a2a` 配置、Agent Card、标准 JSON-RPC/SSE | [A2A 调度与收件箱](references/a2a.md) |
 | 查看 A2A 工作台（会话分支 / 任务链 / 门禁覆盖 / 待审批 / H5 移动端）与遥测复盘 | `/workbench/ui/` 页面与其只读 `GET /workbench/telemetry/*` 接口 | [工作台与标准派单](references/workbench-and-dispatch.md) |
 | 按 routing.json 标准派单（`input.routingRoleId` + `routingSlot`），或派异模型只读 CR（`sandboxMode: "read-only"` + `peerJobId`） | `execution_submit` / `a2a_task_dispatch` 的严格参数 | [工作台与标准派单](references/workbench-and-dispatch.md) |

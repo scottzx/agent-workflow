@@ -251,3 +251,23 @@ GET /workbench/telemetry/sessions/<sessionId>/distill-evidence
 4. 轨迹正文不回流：角色包、业务卡与黄金基线只允许摘录要点与结构化字段。
 
 脱敏不等于可公开：交接单与蒸馏证据仍属内部材料，不要整段贴进对外内容或提交到公开仓库。
+
+## 小型群聊 `room`（Step 2）
+
+四个 Layer A 原语在 DSH 原生工具、HTTP MCP、stdio MCP 与 `acp-service mcp --profile coordinator` 中同名：
+
+| 工具 | 用途 |
+| --- | --- |
+| `room_create` | 建群，返回 `roomId`。创建者自动加入；初始成员最多 15 人，群成员硬上限 16。可选 `maxAutoHops: 6\|7\|8`（默认 8）。 |
+| `room_members` | `action: "list" \| "add" \| "remove"`；`add` 需要 `memberSessionId` + `memberHost`；只有本人或创建者可移除成员。 |
+| `room_post` | 发消息；正文用 `@<sessionId>` 提及成员。只有被提及的其他成员被唤醒，发件人永不回投。 |
+| `room_history` | 仅成员可读，默认最近 50 条；`limit` 最大 100，`before` 按 `seq` 向前翻页。 |
+
+四条硬边界：
+
+1. **仅 @mention 唤醒**：无提及、只 @ 自己或 @ 非成员都只落历史，不唤醒任何人。
+2. **短窗合批**：默认 2 秒防抖；同一接收者在该窗口内收到的多条提及合并为紧凑 Markdown，不发送原始 JSON。单帧按 200 KiB UTF-8 上限拆分，避免超过宿主 256 KiB 硬限制。
+3. **防机器人互 @ 熔断**：连续 agent 唤醒达到 `maxAutoHops` 后只落历史、不再唤醒；人类在工作台页面发帖会重置计数。群成员数永远不超过 16。
+4. **实时事件**：`GET /workbench/rooms/:id` 返回快照；`GET /workbench/rooms/:id/events` 返回 SSE（`snapshot`、`room_message`、`room_members`、`room_wake`、`process_request`、`process_request_resolved`）。无游标连接只拿快照；携带 `afterEventId` 或标准 `Last-Event-ID` 时精确重放，游标过期或来自重启前时返回 `resync_required`。在线态不做伪上报，`presence` 固定为 `not_tracked`，只提供真实的 `lastPostedAt`。
+
+身份边界：调用方不能传 `sessionId` / `host` / `authorKind`，由工具层注入当前认证会话。以人类身份发帖只能走工作台页面（或可信页面 relay）的 `POST /workbench/rooms/:id/posts`，Bearer 直调会被 403。房间 RPC 与 HTTP 路由都不进入公开 `/manifest`。

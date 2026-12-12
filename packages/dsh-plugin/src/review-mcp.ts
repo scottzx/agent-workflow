@@ -24,6 +24,7 @@ import { HANDOFF_TOOLS } from './handoff-spec.js';
 import { ROLE_RULES_TOOL, roleRulesArguments } from './role-rules-spec.js';
 import { TICKET_TOOLS } from './ticket-spec.js';
 import { COORDINATOR_TOOL_NAMES, coordinatorMcpTools } from './coordinator-spec.js';
+import { ROOM_TOOL_NAMES } from './room-tools.js';
 
 const url = process.env.ONEAGENTS_REVIEW_URL, ticketUrl = process.env.ONEAGENTS_TICKET_URL, handoffUrl = process.env.ONEAGENTS_HANDOFF_URL, roleRulesUrl = process.env.ONEAGENTS_ROLE_RULES_URL;
 const conversationSendUrl = process.env.ONEAGENTS_CONVERSATION_SEND_URL;
@@ -31,6 +32,7 @@ const conversationReplyUrl = process.env.ONEAGENTS_CONVERSATION_REPLY_URL;
 const conversationInboxUrl = process.env.ONEAGENTS_CONVERSATION_INBOX_URL;
 const sessionBindUrl = process.env.ONEAGENTS_SESSION_BIND_URL;
 const coordinatorUrl = process.env.ONEAGENTS_COORDINATOR_URL;
+const roomUrl = process.env.ONEAGENTS_ROOM_URL;
 const session = process.env.ONEAGENTS_REVIEW_SESSION, token = process.env.ONEAGENTS_REVIEW_TOKEN;
 const defaultHost = process.env.ONEAGENTS_SESSION_HOST?.trim() || 'dsh-local';
 const origin = process.env.ONEAGENTS_DSH_ORIGIN ?? '';
@@ -43,6 +45,7 @@ const coreTools = CORE_MCP_TOOLS.filter(tool => {
   if (tool.name === SESSION_BIND_TOOL) return Boolean(sessionBindUrl);
   if (tool.name === SUBMIT_TOOL) return Boolean(url);
   if (tool.name === 'role_rules_get') return Boolean(roleRulesUrl);
+  if (ROOM_TOOL_NAMES.includes(tool.name as never)) return Boolean(roomUrl);
   return true;
 });
 const tools = [
@@ -78,6 +81,10 @@ async function call(name: string, args: unknown): Promise<{ content: { type: 'te
       return { content: [{ type: 'text', text: 'arguments must be an object' }], isError: true };
     }
     return postJson(coordinatorUrl, { tool: name, arguments: args ?? {} });
+  }
+  if (ROOM_TOOL_NAMES.includes(name as never)) {
+    if (!roomUrl) return { content: [{ type: 'text', text: 'This MCP server was started without its DSH session binding' }], isError: true };
+    return postJson(roomUrl, { tool: name, arguments: args ?? {} });
   }
   if (name === CONVERSATION_SEND_TOOL) {
     const parsed = conversationSendArguments(args);

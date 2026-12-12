@@ -92,6 +92,7 @@ import { chatItems, pageChat } from '../execution/workbench-chat.js';
 import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
+import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
@@ -1143,6 +1144,8 @@ export class RemoteAgentGateway {
   readonly config: Config;
   readonly automation?: A2AAutomation;
   readonly sessions: SessionDelivery;
+  /** Step 2: durable small rooms. Private RPC/workbench surface; deliberately absent from the manifest. */
+  readonly rooms: RoomService;
   readonly targets: TargetDirectory;
   readonly agents: AgentRegistry;
   readonly projectDiscovery?: ProjectRoleDiscovery;
@@ -1248,6 +1251,8 @@ export class RemoteAgentGateway {
   constructor(input: A2AGatewayConfig, options: { now?: () => number;
     /** SSE hub tuning for `GET /workbench/events`; production uses the documented defaults. */
     workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
+    /** Step 2 room debounce; tests set 0, production uses 2,000 ms. */
+    roomDebounceMs?: number;
     onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
@@ -1392,6 +1397,9 @@ export class RemoteAgentGateway {
       }
     }
     catch (error) { void this.projectDiscovery?.close().catch(() => {}); try { this.storage.close(); } catch { /* best effort */ } this.lease.close(); throw error; }
+    this.rooms = new RoomService({ directory: this.config.stateDirectory, now: this.now,
+      ...(options.roomDebounceMs !== undefined ? { debounceMs: options.roomDebounceMs } : {}),
+      onWake: wakes => this.deliverRoomWakes(wakes) });
     this.timer = setInterval(() => {
       // Never silently swallow a failed round: `logReconcileError` is throttled per phase, so a persistent
       // fault is visible in the log without writing one line per poll tick.
@@ -6056,6 +6064,29 @@ export class RemoteAgentGateway {
     finally { this.controllers.delete(controller); this.delivering.delete(id); }
   }
   /**
+   * Step 2: enqueue already-coalesced room frames. This method does not reconcile inline: the existing
+   * durable session pump owns host delivery and retry, so room posts return promptly after the flush.
+   * The synthetic sender is the ROOM, never the person, which makes sender self-delivery impossible by
+   * construction in addition to the explicit recipient filter in RoomService.
+   */
+  private deliverRoomWakes(wakes: readonly RoomWake[]): void {
+    for (const wake of wakes) {
+      const owner = this.sessions.originForTarget(wake.toHost, wake.toSessionId);
+      const messageId = wake.deliveryId;
+      if (owner) {
+        this.sessions.enqueue({ originSessionId: owner, messageId, text: wake.text, mode: 'queue',
+          fromSessionId: wake.fromSessionId, fromHost: wake.fromHost,
+          notice: { form: 'notice', summary: wake.summary }, threadId: `session-room:${wake.roomId}` });
+      } else {
+        this.sessions.enqueueTarget({ targetKey: `session-msg:${wake.toHost}:${wake.toSessionId}`,
+          host: wake.toHost, sessionId: wake.toSessionId, messageId, text: wake.text, mode: 'queue',
+          fromSessionId: wake.fromSessionId, fromHost: wake.fromHost,
+          notice: { form: 'notice', summary: wake.summary }, threadId: `session-room:${wake.roomId}` });
+      }
+    }
+  }
+
+  /**
    * Send one cross-session message. Every parameter is validated before anything is persisted, so a
    * rejected call leaves no dirty delivery. A bound target joins its owner FIFO and therefore merges
    * with that session's A2A notices; an unbound target gets its own queue.
@@ -6877,6 +6908,25 @@ export class RemoteAgentGateway {
       sessionsSchema.parse(params ?? {});
       return this.capacityReport(true);
     }
+    // Step 2 rooms are PRIVATE local methods, exactly like Async Todo RPCs. They never enter
+    // REMOTE_AGENT_METHODS / capabilities / the manifest, so the published contract stays byte-stable.
+    if (method === 'room_create') {
+      const input = roomCreateSchema.parse(params);
+      const hosts = new Set(this.sessions.hostNames());
+      if (!hosts.has(input.host) || input.members?.some(member => !hosts.has(member.host))) throw new RoomError('invalid', 'Room member host is not configured');
+      return this.rooms.create(input);
+    }
+    if (method === 'room_members') {
+      const input = roomMembersSchema.parse(params);
+      if (input.action === 'add' && input.memberHost && !this.sessions.hostNames().includes(input.memberHost)) throw new RoomError('invalid', 'Room member host is not configured');
+      return this.rooms.members(input);
+    }
+    if (method === 'room_post') {
+      const input = roomPostSchema.parse(params);
+      if (input.authorKind !== 'agent') throw new RoomError('forbidden', 'A person post must use the workbench page route');
+      return this.rooms.post({ ...input, authorKind: 'agent' });
+    }
+    if (method === 'room_history') return this.rooms.history(roomHistorySchema.parse(params));
     throw new Error(`Unknown method: ${method}`);
   }
   /** Shared route decision state machine for the coach RPC and the person-only workbench page. */
@@ -6969,24 +7019,26 @@ export class RemoteAgentGateway {
         jobId: request.jobId, sourceJobId: request.jobId };
       if (opened && request.status === 'pending') {
         const first = request.questions?.[0];
+        const data = { ...shared, attemptId: request.attemptId, requestId: request.requestId, kind: request.kind,
+          escalation: request.escalation === true, toolTitle: request.toolTitle ?? '',
+          ...(request.toolDetail ? { toolDetail: redactEventText(request.toolDetail) } : {}),
+          ...(first ? { question: first.question, ...(first.options?.length ? { options: first.options } : {}) } : {}),
+          deadlineAt: request.deadlineAt };
+        this.rooms.relayProcess({ name: 'process_request', originSessionId: job.originSessionId, sessionId: request.sessionId, data });
         this.workbenchEvents.publish({
           name: 'process_request', jobId: request.jobId, originSessionId: job.originSessionId,
-          ancestorOriginSessionIds, sourceJobId: request.jobId,
-          data: { ...shared, attemptId: request.attemptId, requestId: request.requestId, kind: request.kind,
-            escalation: request.escalation === true, toolTitle: request.toolTitle ?? '',
-            ...(request.toolDetail ? { toolDetail: redactEventText(request.toolDetail) } : {}),
-            ...(first ? { question: first.question, ...(first.options?.length ? { options: first.options } : {}) } : {}),
-            deadlineAt: request.deadlineAt },
+          ancestorOriginSessionIds, sourceJobId: request.jobId, data,
         });
         return;
       }
       if (request.status === 'pending') return;
       const decidedByKind = request.answer?.decidedBy?.kind;
+      const data = { ...shared, requestId: request.requestId, kind: request.kind, status: request.status,
+        outcome: request.answer?.outcome ?? request.status, ...(decidedByKind ? { decidedByKind } : {}) };
+      this.rooms.relayProcess({ name: 'process_request_resolved', originSessionId: job.originSessionId, sessionId: request.sessionId, data });
       this.workbenchEvents.publish({
         name: 'process_request_resolved', jobId: request.jobId, originSessionId: job.originSessionId,
-        ancestorOriginSessionIds, sourceJobId: request.jobId,
-        data: { ...shared, requestId: request.requestId, kind: request.kind, status: request.status,
-          outcome: request.answer?.outcome ?? request.status, ...(decidedByKind ? { decidedByKind } : {}) },
+        ancestorOriginSessionIds, sourceJobId: request.jobId, data,
       });
     } catch { /* a frame is best-effort and must never change a durable decision */ }
   }
@@ -9658,6 +9710,7 @@ export class RemoteAgentGateway {
     // Step-1: a direct `new RemoteAgentGateway(...).close()` (tests, embedded use) must also end every
     // SSE stream, or the process keeps a live socket and a heartbeat timer forever.
     this.workbenchEvents.close();
+    this.rooms?.close();
     // Exit is a durability boundary: persist any pending coalesced write before releasing storage. Best-effort:
     // a state directory already removed (teardown) must not turn close() into a throw.
     try { this.flush(); } catch { /* storage already gone */ }
@@ -9708,7 +9761,8 @@ const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench
   /^\/workbench\/cases\/[^/]+\/handoffs\/[^/]+\/decisions$/, /^\/workbench\/cases\/[^/]+\/routes\/[^/]+\/decisions$/,
   /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
   /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/,
-  /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/];
+  /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/,
+  /^\/workbench\/rooms\/[^/]+\/posts$/];
 
 /**
  * PR-T3 read-only telemetry routes: how many traces one request may project, and the default.
@@ -10065,9 +10119,12 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
 export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number;
   /** SSE hub tuning for `GET /workbench/events`; tests pin a small budget, production keeps the defaults. */
   workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
+  /** Step 2 room debounce; tests set 0, production uses 2,000 ms. */
+  roomDebounceMs?: number;
   onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
   const gateway = new RemoteAgentGateway(input, { ...(options.now ? { now: options.now } : {}),
     ...(options.workbenchEvents ? { workbenchEvents: options.workbenchEvents } : {}),
+    ...(options.roomDebounceMs !== undefined ? { roomDebounceMs: options.roomDebounceMs } : {}),
     ...(options.onInvokeRejected ? { onInvokeRejected: options.onInvokeRejected } : {}) });
   const workbenchUi = gateway.config.workbench ? new WorkbenchUi(gateway.config.workbench.token) : undefined;
   const callbackHealth: { state?: 'pending' | 'listening' } = {};
@@ -10168,6 +10225,48 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             if (!view) return json(res, 404, { error: 'not_found', message: 'No async todo in the authorized scope' });
             return reply(200, view);
           } catch (error) {
+            if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
+            throw error;
+          }
+        }
+        // ---------------------------------------------------------------------------------------
+        // Step 2 rooms. GET is a snapshot/SSE stream; only the authenticated page (or its trusted relay)
+        // can post as a person. These are workbench routes, never /manifest methods.
+        // ---------------------------------------------------------------------------------------
+        const roomRoute = /^\/workbench\/rooms\/([^/]+)(\/events|\/posts)?$/.exec(pathname);
+        if (roomRoute) {
+          try {
+            let roomId: string;
+            try { roomId = decodeURIComponent(roomRoute[1]!); }
+            catch { return json(res, 400, { error: 'invalid_room_id', message: 'roomId is not valid percent-encoding' }); }
+            const action = roomRoute[2] ?? '';
+            if (action === '/events') {
+              if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+              const query = z.object({ afterEventId: z.string().regex(/^(0|[1-9][0-9]{0,15})$/).optional() }).strict().parse(Object.fromEntries(url.searchParams));
+              const headerRaw = typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'].trim() : '';
+              const headerValid = /^(0|[1-9][0-9]{0,15})$/.test(headerRaw);
+              const invalidHeader = query.afterEventId === undefined && headerRaw !== '' && !headerValid;
+              const afterEventId = query.afterEventId === undefined ? (headerValid ? Number(headerRaw) : undefined) : Number(query.afterEventId);
+              const opened = gateway.rooms.openEvents(req, res, roomId, afterEventId, invalidHeader);
+              if (opened === 'missing') return json(res, 404, { error: 'not_found', message: 'Room not found' });
+              if (opened === 'too_many_streams') return json(res, 503, { error: 'too_many_streams', message: 'Too many concurrent room event streams' });
+              return undefined;
+            }
+            if (action === '/posts') {
+              if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
+              if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+              const input = z.object({ sessionId: z.string().min(1).max(512), host: z.string().min(1).max(128),
+                text: z.string().min(1).max(16 * 1024), messageId: z.string().min(1).max(512).optional() }).strict().parse(await body(req));
+              return reply(200, gateway.rooms.post({ roomId, ...input, authorKind: 'person' }));
+            }
+            if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+            if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+            return reply(200, gateway.rooms.snapshot(roomId));
+          } catch (error) {
+            if (error instanceof RoomError) {
+              const status = error.code === 'not_found' ? 404 : error.code === 'forbidden' ? 403 : error.code === 'conflict' || error.code === 'full' ? 409 : 400;
+              return json(res, status, { error: error.code, message: error.message });
+            }
             if (error instanceof z.ZodError) return json(res, 400, { error: 'Invalid workbench parameters' });
             throw error;
           }
@@ -10603,6 +10702,10 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       if ((error instanceof ProcessRequestError || error instanceof HumanReviewError || error instanceof TicketError) && error.code === 'forbidden') {
         return json(res, 403, { error: 'forbidden', message: error.message });
       }
+      if (error instanceof RoomError) {
+        const status = error.code === 'not_found' ? 404 : error.code === 'forbidden' ? 403 : error.code === 'conflict' || error.code === 'full' ? 409 : 400;
+        return json(res, status, { error: error.code, message: error.message });
+      }
       if (error instanceof CaseError) return json(res, error.code === 'not_found' ? 404 : error.code === 'conflict' ? 409 : 400,
         { error: error.code, message: error.message });
       // Async Todo private RPCs (PR-C): the class decides the status, and a CAS conflict answers the
@@ -10736,6 +10839,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         // Step-1: end every open SSE response and clear the heartbeat BEFORE `server.close()`, which
         // would otherwise wait forever on a stream nobody closes.
         gateway.workbenchEvents.close();
+        gateway.rooms?.close();
         // Stop accepting requests and drain their ledger writes while this instance
         // still owns the storage lease. Automation continuations and its admission
         // queue can outlive the gateway operation they awaited.
@@ -10747,6 +10851,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
   } catch (error) {
     callbackAbort.abort();
     gateway.workbenchEvents.close();
+    gateway.rooms?.close();
     await Promise.all([stop(server), ...[...callbackServers].map(item => stop(item)), ...(automationServer ? [stop(automationServer)] : [])]);
     await gateway.close(); throw error;
   }
