@@ -94,6 +94,7 @@ import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWor
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
+import { DEFAULT_ARCHIVE_AFTER_MS, DEFAULT_DEVICE_ID, DEFAULT_SENTINEL_HITS, DEFAULT_SENTINEL_WINDOW_MS, decideWorkspace, emptyWorkspaceActivity, projectWorkspaceActivity, observeWorkspaceDispatch, WORKSPACE_DECISION_CHOICES, type WorkspaceActivitySettings, type WorkspaceActivityState, type WorkspaceDecision } from '../execution/workspace-activity.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
@@ -171,6 +172,14 @@ const configSchema = z.object({
   sessionHosts: z.record(string, sessionHostSchema).default({}),
   /** Optional root for managed isolation worktrees; defaults to <stateDirectory>/isolation-worktrees. */
   worktreeRoot: z.string().trim().min(1).refine(value => path.isAbsolute(value), 'worktreeRoot must be absolute').optional(),
+  /** Caller-supplied activity hints. Resident cwds are not a roster; SuperAgent remains the source of truth. */
+  workspaceActivity: z.object({
+    deviceId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/).default(DEFAULT_DEVICE_ID),
+    archiveAfterMs: z.number().int().positive().max(366 * 24 * 60 * 60 * 1000).default(DEFAULT_ARCHIVE_AFTER_MS),
+    sentinelWindowMs: z.number().int().positive().max(366 * 24 * 60 * 60 * 1000).default(DEFAULT_SENTINEL_WINDOW_MS),
+    sentinelHits: z.number().int().min(2).max(50).default(DEFAULT_SENTINEL_HITS),
+    residentCwds: z.array(z.string().min(1).max(4096)).max(200).default([]),
+  }).strict().optional(),
   /** Environment variable holding the SuperAgent-only token required by the HTTP capability-declare channel. */
   superagentCapabilityTokenEnv: z.string().trim().min(1).default('ONEAGENTS_SUPERAGENT_TOKEN'),
   automation: automationConfigSchema.optional(),
@@ -1001,7 +1010,9 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   /** A shared space or role directory the host refused for a job; the task ran without it. */
   artifactSpaceRefusals?: Record<string, { at: string; path: string; reason: string }>;
   /** Declarative git-worktree isolations, keyed by opaque token. Private gateway state, never /manifest. */
-  worktreeIsolations?: Record<string, WorktreeIsolationRecord>; }
+  worktreeIsolations?: Record<string, WorktreeIsolationRecord>;
+  /** Dispatch hits and persistent residency decisions. Not a resident roster. */
+  workspaceActivity?: WorkspaceActivityState; }
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
 /**
  * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
@@ -1453,10 +1464,98 @@ export class RemoteAgentGateway {
     }
   }
 
+  private workspaceSettings(): WorkspaceActivitySettings {
+    const configured = this.config.workspaceActivity;
+    return {
+      deviceId: configured?.deviceId ?? DEFAULT_DEVICE_ID,
+      archiveAfterMs: configured?.archiveAfterMs ?? DEFAULT_ARCHIVE_AFTER_MS,
+      sentinelWindowMs: configured?.sentinelWindowMs ?? DEFAULT_SENTINEL_WINDOW_MS,
+      sentinelHits: configured?.sentinelHits ?? DEFAULT_SENTINEL_HITS,
+      residentCwds: configured?.residentCwds ?? [],
+    };
+  }
+
+  private noteWorkspaceDispatch(originSessionId: string, jobId: string, cwd: string): void {
+    try {
+      const current = this.state.workspaceActivity ?? emptyWorkspaceActivity();
+      const observed = observeWorkspaceDispatch(current, this.workspaceSettings(), {
+        cwd, jobId, at: new Date(this.now()).toISOString(), decisionId: `wsd-${randomUUID()}`,
+      });
+      this.state.workspaceActivity = observed.state;
+      this.save();
+      this.flush();
+      if (!observed.opened) return;
+      this.workbenchEvents.publish({
+        name: 'workspace_decision', jobId: observed.opened.decisionId, originSessionId,
+        data: { decisionId: observed.opened.decisionId, cwd: observed.opened.cwd, deviceId: observed.opened.deviceId,
+          status: 'pending', choices: WORKSPACE_DECISION_CHOICES, triggerJobIds: observed.opened.triggerJobIds },
+      });
+    } catch (error) {
+      this.logReconcileError('workspace-activity', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  workspaceActivityView(query: { cwd?: string; residentCwds?: string[]; archiveAfterMs?: number } = {}) {
+    const jobs: Array<{ cwd?: string; updatedAt?: string }> = [];
+    try {
+      const ledger = this.ledger.readonlyState();
+      for (const job of Object.values(ledger.jobs)) {
+        const attempt = ledger.attempts[job.currentAttemptId];
+        const snapshot = attempt?.targetSnapshot as { cwd?: unknown } | undefined;
+        const input = attempt?.input as { cwd?: unknown } | undefined;
+        const cwd = typeof snapshot?.cwd === 'string' ? snapshot.cwd : typeof input?.cwd === 'string' ? input.cwd : undefined;
+        jobs.push({ ...(cwd ? { cwd } : {}), updatedAt: job.updatedAt });
+      }
+    } catch { /* an unreadable ledger projects no activity rather than failing the page */ }
+    return projectWorkspaceActivity({
+      settings: this.workspaceSettings(), jobs, residentCwds: query.residentCwds ?? [], now: this.now(),
+      ...(query.cwd ? { cwd: query.cwd } : {}), ...(query.archiveAfterMs !== undefined ? { archiveAfterMs: query.archiveAfterMs } : {}),
+    });
+  }
+
+  workspaceDecisionsView(): { decisions: WorkspaceDecision[] } {
+    return { decisions: structuredClone(this.state.workspaceActivity?.decisions ?? []) };
+  }
+
+  decideWorkspaceActivity(decisionId: string, body: unknown, via: 'page' | 'relay'): WorkspaceDecision {
+    const input = z.object({
+      choice: z.enum(WORKSPACE_DECISION_CHOICES),
+      silenceMs: z.number().int().positive().optional(),
+      note: z.string().trim().max(2000).optional(),
+    }).strict().parse(body);
+    const state = this.state.workspaceActivity ?? emptyWorkspaceActivity();
+    const decision = decideWorkspace(state, {
+      decisionId, choice: input.choice, ...(input.silenceMs !== undefined ? { silenceMs: input.silenceMs } : {}),
+      ...(input.note ? { note: input.note } : {}), now: new Date(this.now()).toISOString(),
+      decidedBy: { kind: 'person', id: this.config.workbench?.reviewerId ?? 'person', via },
+    });
+    this.state.workspaceActivity = state;
+    this.save();
+    this.flush();
+    this.workbenchEvents.publish({
+      name: 'workspace_decision', jobId: decision.decisionId, originSessionId: decision.decidedBy?.id ?? 'person',
+      data: { decisionId: decision.decisionId, cwd: decision.cwd, deviceId: decision.deviceId, status: decision.status,
+        choice: decision.choice, ...(decision.silenceUntil ? { silenceUntil: decision.silenceUntil } : {}) },
+    });
+    return structuredClone(decision);
+  }
+
   private validateState(state: State): void {
     if (![1, 2].includes(state.version) || !Array.isArray(state.jobs) || !Array.isArray(state.notices)) throw new Error('Invalid gateway state');
     if (state.worktreeIsolations !== undefined) {
       state.worktreeIsolations = z.record(z.string(), worktreeIsolationRecordSchema).parse(state.worktreeIsolations);
+    }
+    if (state.workspaceActivity !== undefined) {
+      state.workspaceActivity = z.object({
+        hits: z.record(z.string(), z.array(z.object({ at: z.string(), jobId: z.string() }).strict())),
+        decisions: z.array(z.object({
+          decisionId: z.string(), deviceId: z.string(), cwd: z.string(), key: z.string(),
+          status: z.enum(['pending', 'decided']), choice: z.enum(WORKSPACE_DECISION_CHOICES).optional(),
+          silenceUntil: z.string().optional(), note: z.string().optional(), createdAt: z.string(), decidedAt: z.string().optional(),
+          decidedBy: z.object({ kind: z.literal('person'), id: z.string(), via: z.enum(['page', 'relay']) }).strict().optional(),
+          triggerJobIds: z.array(z.string()),
+        }).strict()),
+      }).strict().parse(state.workspaceActivity);
     }
     for (const job of state.jobs) {
       string.parse(job.originSessionId); string.parse(job.remote); string.parse(job.taskId);
@@ -4115,6 +4214,7 @@ export class RemoteAgentGateway {
       return this.ledgerView(input.originSessionId, prepared.job.jobId);
     }
     const { job, attempt } = prepared;
+    if (!options.jobId && resolved.cwd) this.noteWorkspaceDispatch(input.originSessionId, job.jobId, resolved.cwd);
     if (createdIsolation) {
       createdIsolation.jobId = job.jobId;
       this.save();
@@ -10038,7 +10138,7 @@ const PAGE_ONLY_ROUTES = [/^\/workbench\/agents\/[^/]+\/publish$/, /^\/workbench
   /^\/workbench\/tasks\/[^/]+\/ticket\/proposals\/[^/]+$/,
   /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/decide$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/recover$/, /^\/workbench\/tasks\/[^/]+\/steps\/[^/]+\/rollback$/,
   /^\/workbench\/workflows\/[^/]+\/versions\/promote$/, /^\/workbench\/workflows\/[^/]+\/versions\/rollback$/,
-  /^\/workbench\/rooms\/[^/]+\/posts$/];
+  /^\/workbench\/rooms\/[^/]+\/posts$/, /^\/workbench\/activity\/decisions\/[^/]+$/];
 
 /**
  * PR-T3 read-only telemetry routes: how many traces one request may project, and the default.
@@ -10693,6 +10793,33 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           }
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
           return reply(200, await gateway.workbenchSessionTimeline(sessionId));
+        }
+        if (pathname === '/workbench/activity') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const query = z.object({
+            cwd: z.string().min(1).max(4096).optional(),
+            archiveAfterMs: z.coerce.number().int().positive().optional(),
+          }).strict().parse({
+            ...(url.searchParams.get('cwd') ? { cwd: url.searchParams.get('cwd') } : {}),
+            ...(url.searchParams.get('archiveAfterMs') ? { archiveAfterMs: url.searchParams.get('archiveAfterMs') } : {}),
+          });
+          const residentCwds = url.searchParams.getAll('residentCwd');
+          return reply(200, gateway.workspaceActivityView({ ...(query.cwd ? { cwd: query.cwd } : {}), residentCwds, ...(query.archiveAfterMs !== undefined ? { archiveAfterMs: query.archiveAfterMs } : {}) }));
+        }
+        if (pathname === '/workbench/activity/decisions' && req.method === 'GET') {
+          if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+          return reply(200, gateway.workspaceDecisionsView());
+        }
+        const activityDecision = /^\/workbench\/activity\/decisions\/([^/]+)$/.exec(pathname);
+        if (activityDecision) {
+          if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
+          if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
+          try { return reply(200, gateway.decideWorkspaceActivity(decodeURIComponent(activityDecision[1]!), await body(req), page ? 'page' : 'relay')); }
+          catch (error) {
+            const status = typeof error === 'object' && error && 'status' in error && typeof error.status === 'number' ? error.status : error instanceof z.ZodError ? 400 : 500;
+            if (status === 500) throw error;
+            return json(res, status, { error: error instanceof Error ? error.message : 'Workspace decision failed' });
+          }
         }
         if (pathname === '/workbench/approvals') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });

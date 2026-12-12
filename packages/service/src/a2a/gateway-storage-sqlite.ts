@@ -50,7 +50,7 @@ const STATE_FILES = ['gateway.json', 'gateway-archive.json', 'gateway-archived-r
 const WRAPPER_ARRAY_HOTCOLD = ['a2a_jobs', 'a2a_notices', 'execution_notices', 'process_requests'] as const;
 const WRAPPER_MAP_HOTCOLD = ['execution_cancellations', 'ppt_delivery_runs', 'report_review_runs'] as const;
 const WRAPPER_SINGLE_ARRAY = ['subscriptions'] as const;
-const WRAPPER_SINGLE_MAP = ['artifact_space_refusals', 'worktree_isolations'] as const;
+const WRAPPER_SINGLE_MAP = ['artifact_space_refusals', 'worktree_isolations', 'workspace_activity'] as const;
 
 interface StorageHooks {
   transaction<T>(fn: () => T): T;
@@ -495,6 +495,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
       subscriptions: this.readAllArray('subscriptions'),
       artifactSpaceRefusals: this.readAllMap('artifact_space_refusals'),
       worktreeIsolations: this.readAllMap('worktree_isolations'),
+      workspaceActivity: this.readAllMap('workspace_activity').state,
     };
   }
 
@@ -594,6 +595,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
     const subscriptions = (state.subscriptions ?? []) as Array<Record<string, unknown>>;
     const refusals = state.artifactSpaceRefusals ?? {};
     const isolations = state.worktreeIsolations ?? {};
+    const activity = state.workspaceActivity ? { state: state.workspaceActivity as Record<string, unknown> } : {};
     consider('a2a_jobs', jobs, () => this.replaceHotArray('a2a_jobs', jobs));
     consider('a2a_notices', notices, () => this.replaceHotArray('a2a_notices', notices));
     consider('execution_notices', executionNotices, () => this.replaceHotArray('execution_notices', executionNotices));
@@ -604,6 +606,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
     consider('subscriptions', subscriptions, () => this.replaceAllArray('subscriptions', subscriptions));
     consider('artifact_space_refusals', refusals, () => this.replaceAllMap('artifact_space_refusals', refusals));
     consider('worktree_isolations', isolations, () => this.replaceAllMap('worktree_isolations', isolations));
+    consider('workspace_activity', activity, () => this.replaceAllMap('workspace_activity', activity));
     this.transaction(() => runStorage(() => {
       for (const item of pending) item.apply();
       if (state.pptDeliveries?.version !== undefined) setMeta(this.db, 'ppt_deliveries_version', String(state.pptDeliveries.version));

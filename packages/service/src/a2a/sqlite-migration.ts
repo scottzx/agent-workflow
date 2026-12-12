@@ -336,6 +336,7 @@ function importGateway(db: GatewaySqliteDatabase, gateway: Record<string, any>):
   if (gateway.subscriptions) insertArray(db, 'subscriptions', gateway.subscriptions, null);
   if (gateway.artifactSpaceRefusals) insertMap(db, 'artifact_space_refusals', gateway.artifactSpaceRefusals, null);
   if (gateway.worktreeIsolations) insertMap(db, 'worktree_isolations', gateway.worktreeIsolations, null);
+  if (gateway.workspaceActivity) insertMap(db, 'workspace_activity', { state: gateway.workspaceActivity }, null);
   if (gateway.ledger) importLedger(db, gateway.ledger, null, true);
 }
 
@@ -466,6 +467,7 @@ function expectedTableCounts(source: SourceData): Record<string, number> {
     subscriptions: len(source.gateway.subscriptions),
     artifact_space_refusals: keys(source.gateway.artifactSpaceRefusals),
     worktree_isolations: keys(source.gateway.worktreeIsolations),
+    workspace_activity: source.gateway.workspaceActivity ? 1 : 0,
     session_bindings: len(source.session?.bindings),
     session_deliveries: len(source.session?.deliveries),
     session_target_deliveries: len(source.session?.targetDeliveries),
@@ -1036,7 +1038,8 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
       ] as Array<[string, string]>).filter(([, table]) => countRows(db, table, 'hot') > 0).map(([key]) => key),
       ...(countRows(db, 'subscriptions') > 0 ? ['subscriptions'] : []),
       ...(countRows(db, 'artifact_space_refusals') > 0 ? ['artifactSpaceRefusals'] : []),
-      ...(countRows(db, 'worktree_isolations') > 0 ? ['worktreeIsolations'] : [])]
+      ...(countRows(db, 'worktree_isolations') > 0 ? ['worktreeIsolations'] : []),
+      ...(countRows(db, 'workspace_activity') > 0 ? ['workspaceActivity'] : [])]
     : parseMetaJson<string[]>(db, 'gateway_present_keys', ['version', 'jobs', 'notices']);
   const builders: Record<string, () => unknown> = {
     version: () => Number(getMeta(db, 'gateway_version') ?? 2),
@@ -1056,6 +1059,7 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
     subscriptions: () => readArrayRecords(db, 'subscriptions'),
     artifactSpaceRefusals: () => readMapRecords(db, 'artifact_space_refusals'),
     worktreeIsolations: () => readMapRecords(db, 'worktree_isolations'),
+    workspaceActivity: () => readMapRecords(db, 'workspace_activity').state,
   };
   const gateway: Record<string, unknown> = {};
   for (const key of presentKeys) {
