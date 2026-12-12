@@ -40,6 +40,13 @@ function compact(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/** Fail closed unless SuperAgent froze a PM stamp for this authenticated session. */
+export async function assertCoordinatorPm(gateway: CoordinatorGateway, sessionId: string): Promise<void> {
+  const view = compact(await gateway.invoke('session_capability_get', { originSessionId: sessionId }));
+  const capabilities = compact(view.capabilities);
+  if (capabilities.pm !== true) throw new Error('PM stamp required: Layer B coordinator tools are only available to declared PM sessions');
+}
+
 /** Bind the calling session once, before the first dispatch. A failure is surfaced, never swallowed. */
 async function ensureBound(gateway: CoordinatorGateway, ctx: CoordinatorContext): Promise<void> {
   const key = `${ctx.sessionId}\u0000${ctx.defaultHost}`;

@@ -504,6 +504,8 @@ export interface ReviewMcpHttpHandlers {
    * 11 tools are exposed only while the session is NOT running an A2A execution task.
    */
   runCoordinator?: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>;
+  /** Per-session PM visibility for Layer B tools/list; execute is independently guarded by runCoordinator. */
+  coordinatorPm?: (sessionId: string) => Promise<boolean>;
   /** Whether the session is running an A2A execution task; `false` hides the ticket/handoff tools. */
   hasA2AExecution?: (sessionId: string) => boolean;
   /** False on hosts with inbound A2A disabled; hides and rejects the A2A-only submit tool. */
@@ -734,10 +736,13 @@ export class ReviewHandBack {
 
   /** The stdio fallback's Layer B coordinator tools; `run` is the same executor the native/HTTP surfaces use. */
   coordinatorHandler(run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>,
-    options: { blocked?: (sessionId: string) => boolean } = {}) {
+    options: { blocked?: (sessionId: string) => boolean; isPm?: (sessionId: string) => Promise<boolean> } = {}) {
     return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
       const reply = replier(res), call = await this.authorized(req, reply);
       if (!call) return;
+      if (call.body.tool === '__coordinator_visibility__') {
+        return reply(200, { text: JSON.stringify({ pm: (await options.isPm?.(call.sessionId)) === true }) });
+      }
       // M3: a session that is itself running an A2A task can never use the Layer B surface.
       if (options.blocked?.(call.sessionId)) {
         return reply(403, { error: 'a2a_execution_in_progress', message: 'A2A 执行中的子工位不能调用协调者工具（Layer B）' });
@@ -800,8 +805,12 @@ export class ReviewHandBack {
           ? CORE_MCP_TOOLS.filter(tool => tool.name !== SUBMIT_TOOL)
           : CORE_MCP_TOOLS;
         // Layer B coordinator tools: only when injected AND the session is NOT running an A2A task.
-        const coordinatorTools = handlers.runCoordinator && !(handlers.hasA2AExecution?.(sessionId) ?? false)
-          ? coordinatorMcpTools() : [];
+        let coordinatorVisible = false;
+        if (handlers.runCoordinator && !(handlers.hasA2AExecution?.(sessionId) ?? false)) {
+          try { coordinatorVisible = handlers.coordinatorPm ? await handlers.coordinatorPm(sessionId) : false; }
+          catch { coordinatorVisible = false; }
+        }
+        const coordinatorTools = coordinatorVisible ? coordinatorMcpTools() : [];
         return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools] });
       }
       if (method === 'tools/call') {

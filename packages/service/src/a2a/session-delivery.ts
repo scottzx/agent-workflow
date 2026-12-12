@@ -67,6 +67,17 @@ export function isReservedMessageId(messageId: string): boolean {
 }
 export const sessionOriginSchema = z.object({ originSessionId: id }).strict();
 export const sessionBindSchema = sessionOriginSchema.extend({ host: id, sessionId: id }).strict();
+export const sessionCapabilitySchema = z.object({
+  pm: z.boolean(),
+  resident: z.boolean(),
+  homeCwd: z.string().trim().min(1).max(4096),
+}).strict();
+export const sessionCapabilityDeclareSchema = sessionOriginSchema.extend({
+  host: id,
+  sessionId: id,
+  capabilities: sessionCapabilitySchema,
+}).strict();
+export const sessionCapabilityGetSchema = sessionOriginSchema.strict();
 export const sessionMessageSchema = sessionOriginSchema.extend({ messageId: id }).strict();
 /** Internal enqueue contract used by cross-session send/reply; never exposed by `session_send`. */
 export const sessionEnqueueSchema = sessionMessageSchema.extend({
@@ -98,13 +109,18 @@ export const sessionSendSchema = sessionMessageSchema.extend({
 }).strict();
 export const sessionResolveSchema = sessionMessageSchema.extend({ accepted: z.boolean(), note: id, hostReceiptId: id.optional() }).strict();
 
+export interface SessionCapabilities { pm: boolean; resident: boolean; homeCwd: string }
 export interface SessionBinding {
   originSessionId: string;
   host: string;
   sessionId: string;
   createdAt: string;
 }
-export interface StoredBinding extends SessionBinding { hostFingerprint: string }
+export interface StoredBinding extends SessionBinding {
+  hostFingerprint: string;
+  /** Private PM/role stamp declared by SuperAgent; never part of the public session_bind contract. */
+  capabilities?: SessionCapabilities;
+}
 export type SessionDeliveryStatus = 'pending' | 'dispatching' | 'retrying' | 'accepted' | 'unknown' | 'rejected';
 export interface SessionDeliveryCounts {
   total: number;
@@ -153,6 +169,7 @@ export interface SessionDeliveryReceipt extends SessionBinding {
 export interface Delivery extends SessionDeliveryReceipt { text: string; textSha256?: string; hostFingerprint: string }
 const deliveryStatusSchema = z.enum(['pending', 'dispatching', 'retrying', 'accepted', 'unknown', 'rejected']);
 const bindingSchema = sessionBindSchema.extend({ createdAt: id, hostFingerprint: id }).strict();
+const storedBindingSchema = bindingSchema.extend({ capabilities: sessionCapabilitySchema.optional() }).strict();
 /** The stored body may be emptied once a delivery is admitted; its 64-byte digest then carries identity. */
 const storedTextSchema = z.string().max(256 * 1024);
 const textIdentity = z.object({ textSha256: z.string().regex(/^[a-f0-9]{64}$/).optional() });
@@ -204,7 +221,7 @@ const targetDeliverySchema = z.object({
  */
 export const sessionDeliveryStateSchema = z.object({
   version: z.literal(1),
-  bindings: z.array(bindingSchema),
+  bindings: z.array(storedBindingSchema),
   deliveries: z.array(deliverySchema),
   targetDeliveries: z.array(targetDeliverySchema).optional(),
 }).strict();
@@ -369,6 +386,10 @@ export function normalizeLoadedSessionDeliveryState(state: SessionDeliveryState)
 function fingerprint(host: SessionHost): string {
   const { headers, timeoutMs, ...locator } = host as SessionHost & { headers?: unknown; timeoutMs?: number };
   return createHash('sha256').update(JSON.stringify(Object.fromEntries(Object.entries(locator).sort(([a], [b]) => a.localeCompare(b))))).digest('hex');
+}
+function publicBinding(binding: StoredBinding): SessionBinding {
+  const { hostFingerprint: _hostFingerprint, capabilities: _capabilities, ...view } = binding;
+  return view;
 }
 function receipt(delivery: Delivery): SessionDeliveryReceipt {
   const { text, textSha256, hostFingerprint, ...view } = delivery;
@@ -613,11 +634,37 @@ export class SessionDelivery {
     const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
     if (previous) {
       if (previous.host !== input.host || previous.sessionId !== input.sessionId || previous.hostFingerprint !== fingerprint(host)) throw new Error('Origin session is already bound to a different host or session');
-      const { hostFingerprint, ...view } = previous; return { ...view };
+      return publicBinding(previous);
     }
     const binding: StoredBinding = { ...input, hostFingerprint: fingerprint(host), createdAt: new Date().toISOString() };
     this.store.upsertBinding(binding);
-    const { hostFingerprint, ...view } = binding; return view;
+    return publicBinding(binding);
+  }
+
+  /** Freeze the SuperAgent-issued PM/role stamp. Private RPC only; never added to /manifest. */
+  declareCapabilities(input: z.output<typeof sessionCapabilityDeclareSchema>): { originSessionId: string; capabilities: SessionCapabilities } {
+    this.requireWritable();
+    const host = this.hosts[input.host];
+    if (!host) throw new Error('Unknown session host');
+    if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
+    const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
+    if (previous && (previous.host !== input.host || previous.sessionId !== input.sessionId || previous.hostFingerprint !== fingerprint(host))) {
+      throw new Error('Origin session is already bound to a different host or session');
+    }
+    if (previous?.capabilities && JSON.stringify(previous.capabilities) !== JSON.stringify(input.capabilities)) {
+      throw new Error('Session capabilities are frozen; a different declaration requires a new session binding');
+    }
+    const binding: StoredBinding = previous
+      ? { ...previous, capabilities: input.capabilities }
+      : { originSessionId: input.originSessionId, host: input.host, sessionId: input.sessionId,
+        hostFingerprint: fingerprint(host), createdAt: new Date().toISOString(), capabilities: input.capabilities };
+    this.store.upsertBinding(binding);
+    return { originSessionId: input.originSessionId, capabilities: binding.capabilities! };
+  }
+
+  capabilitiesOf(originSessionId: string): SessionCapabilities | undefined {
+    const binding = this.store.loadBindings().find(value => value.originSessionId === originSessionId);
+    return binding?.capabilities ? { ...binding.capabilities } : undefined;
   }
   enqueue(input: z.output<typeof sessionEnqueueSchema>): SessionDeliveryReceipt {
     this.requireWritable();
@@ -964,7 +1011,7 @@ export class SessionDelivery {
     const deliveries = tally(this.store.listDeliveriesByOrigin(originSessionId));
     const blocked = deliveries.unknown > 0 || deliveries.rejected > 0;
     if (!stored) return { originSessionId, bound: false, deliveries, blocked };
-    const { hostFingerprint, ...binding } = stored;
+    const { hostFingerprint: _hostFingerprint, capabilities: _capabilities, ...binding } = stored;
     return { originSessionId, bound: true, binding, deliveries, blocked };
   }
   /** Backend-computed counters for /health. The SQLite backend answers in O(1); a storage failure stays on `healthy`. */

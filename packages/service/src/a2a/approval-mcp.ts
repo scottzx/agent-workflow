@@ -819,6 +819,12 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     if (!id) throw new Error('coordinator 工具需要绑定的会话身份：请设置 A2A_DEFAULT_ORIGIN_SESSION_ID 或 A2A_DEFAULT_HOST_SESSION_ID');
     return id;
   };
+  const coordinatorIsPm = async (): Promise<boolean> => {
+    try {
+      const view = await invokeGateway('session_capability_get', { originSessionId: resolveCoordinatorSession() }) as { capabilities?: { pm?: boolean } | null };
+      return view.capabilities?.pm === true;
+    } catch { return false; }
+  };
   const scanCoordinatorAtomicTasks = async (cwd: string) => {
     const atomicTasks: Array<Record<string, unknown>> = [], invalidTasks: Array<{ taskDir: string; error: string }> = [];
     let base: string;
@@ -1183,6 +1189,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
       if (COORDINATOR_LAYER_A_TOOLS.some(tool => tool.name === name)) return await callLayerA(name, rawArgs);
       const validated = validateCoordinatorProfileArguments(name, rawArgs);
       if ('error' in validated) return { content: [{ type: 'text', text: validated.error }], isError: true };
+      if (!(await coordinatorIsPm())) return { content: [{ type: 'text', text: 'PM stamp required: Layer B coordinator tools are only available to declared PM sessions' }], isError: true };
       const data = await runCoordinatorData(name, validated.value, resolveCoordinatorSession());
       const isObject = Boolean(data && typeof data === 'object' && !Array.isArray(data));
       return { content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }],
@@ -1647,8 +1654,14 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
       };
     }
     if (method === 'ping') return { jsonrpc: '2.0', id: reqId, result: {} };
-    if (method === 'tools/list') return { jsonrpc: '2.0', id: reqId,
-      result: { tools: profile === 'coordinator' ? COORDINATOR_PROFILE_TOOLS : A2A_APPROVAL_MCP_TOOLS } };
+    if (method === 'tools/list') {
+      const catalogue = profile === 'coordinator' ? COORDINATOR_PROFILE_TOOLS : A2A_APPROVAL_MCP_TOOLS;
+      const layerBNames = new Set(COORDINATOR_PROFILE_TOOL_SPECS.map(tool => tool.name));
+      const tools = profile === 'coordinator' && !(await coordinatorIsPm())
+        ? catalogue.filter(tool => !layerBNames.has(tool.name))
+        : catalogue;
+      return { jsonrpc: '2.0', id: reqId, result: { tools } };
+    }
     if (method === 'tools/call') {
       const toolName = typeof params?.name === 'string' ? params.name : '';
       const catalogue = profile === 'coordinator' ? COORDINATOR_PROFILE_TOOLS : A2A_APPROVAL_MCP_TOOLS;

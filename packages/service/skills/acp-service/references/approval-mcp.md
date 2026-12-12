@@ -169,6 +169,20 @@ dreammate-node mcp refresh mcp-a2a-approval
 
 **统一安全规则**：全部 13 个工具拒绝调用方自传 `originSessionId`（由已认证会话/默认总会话自动注入）；写操作一律以 `coach` 身份落账，绝不冒充 `person`。`task_get`/SSE 事件都不含完整 prompt / token / secret。
 
+### PM 戳（阶段 1）
+
+Layer B 的 `tools/list` 与 `tools/call` 都要求当前会话已有 SuperAgent 冻结的 PM 戳；无戳或 `pm: false` 时列表不展示 Layer B，调用返回 `PM stamp required`。原生 DSH 工具由 SuperAgent 的 `tools.restrict` 负责不注入，1ACP 原生执行器与三层 MCP 执行器再做 403/fail-closed 双保险。
+
+PM 戳走**私有 RPC**，不进入 `/manifest`。HTTP `/invoke` 调用 `session_capability_declare` 时必须携带 SuperAgent 专属令牌（默认从 `ONEAGENTS_SUPERAGENT_TOKEN` 读取，以 `X-1agents-SuperAgent-Token` 请求头提交）；未配置或令牌不匹配返回 403。进程内 `gateway.invoke` 属于受信管理接口。
+
+```json
+{"method":"session_capability_declare","params":{"originSessionId":"<sessionId>","host":"dsh-superagent","sessionId":"<sessionId>","capabilities":{"pm":true,"resident":true,"homeCwd":"/absolute/project"}}}
+```
+
+- `session_capability_get({ originSessionId })` 返回 `{ originSessionId, capabilities: { pm, resident, homeCwd } | null }`。
+- 声明会**不可变冻结**在会话绑定记录中，重启保留；相同值可幂等重放，不同值拒绝。公共 `session_bind` 的请求与返回契约保持不变，不暴露 `capabilities`。
+- 1ACP 不从 prompt、目录名或模型自述推断 PM；只有持 SuperAgent 令牌的声明能授予 Layer B 能力。
+
 ```sh
 # 外部主理直连精简协调者工具面（默认会话身份来自 A2A_DEFAULT_ORIGIN_SESSION_ID / A2A_DEFAULT_HOST_SESSION_ID）
 acp-service mcp --url http://127.0.0.1:36814 --profile coordinator \

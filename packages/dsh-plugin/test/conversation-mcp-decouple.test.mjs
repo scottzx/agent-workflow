@@ -51,7 +51,7 @@ async function readJson(req) {
   return JSON.parse(body || '{}');
 }
 
-async function fixture(t, mode) {
+async function fixture(t, mode, pm = false) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-conversation-decouple-'));
   const gatewayCalls = [];
   const gateway = createServer(async (req, res) => {
@@ -63,7 +63,10 @@ async function fixture(t, mode) {
     const body = await readJson(req);
     gatewayCalls.push({ body, authorization: req.headers.authorization });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, ...body.params }));
+    const result = body.method === 'session_capability_get'
+      ? { ok: true, capabilities: pm ? { pm: true, resident: true, homeCwd: repoRoot } : null }
+      : { ok: true, ...body.params };
+    res.end(JSON.stringify(result));
   });
   const gatewayOrigin = await listen(gateway);
 
@@ -226,9 +229,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   assert.deepEqual(listed.result.tools.map(tool => tool.name), [
     'session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
     'room_create', 'room_members', 'room_post', 'room_history',
-    'task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review', 'approval_list', 'approval_answer',
-    'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update',
-  ]);
+  ], 'non-PM sessions must not see Layer B coordinator tools');
 
   const identity = await call(server, 'session_identity');
   assert.deepEqual(JSON.parse(text(identity)), {
@@ -246,8 +247,8 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   const forged = await call(server, 'conversation_send', { toSessionId: 'target-session', text: 'forged', fromSessionId: 'victim' });
   assert.equal(forged.isError, true);
   assert.match(forged.content[0].text, /fromSessionId is not accepted/);
-  assert.equal(f.gatewayCalls.length, 2, 'forged sender must not reach the gateway');
-  assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_bind', 'session_message_send']);
+  assert.equal(f.gatewayCalls.length, 3, 'forged sender must not reach the gateway');
+  assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_capability_get', 'session_bind', 'session_message_send']);
   assert.ok(f.gatewayCalls.every(entry => typeof entry.authorization === 'string' && entry.authorization.startsWith('Bearer ')));
 
   for (const [name, args] of [
@@ -258,7 +259,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
     const rejected = await call(server, name, args);
     assert.equal(rejected.isError, true, `${name} must be rejected when A2A is disabled`);
   }
-  assert.equal(f.gatewayCalls.length, 2, 'A2A-only tools must never reach the gateway');
+  assert.equal(f.gatewayCalls.length, 3, 'A2A-only tools must never reach the gateway');
 
   const room = await call(server, 'room_create', { title: 'native room' });
   assert.equal(room.isError, undefined);
@@ -268,6 +269,27 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   assert.equal(forgedRoom.isError, true);
   assert.match(forgedRoom.content[0].text, /not accepted/);
   assert.equal(f.gatewayCalls.at(-1).body.method, 'room_create', 'forged room identity must not reach the gateway');
+
+  const beforeDenied = f.gatewayCalls.length;
+  const deniedCoordinator = await call(server, 'task_get', { jobId: 'job-x' });
+  assert.equal(deniedCoordinator.isError, true);
+  assert.match(deniedCoordinator.content[0].text, /PM stamp required/);
+  assert.equal(f.gatewayCalls.length, beforeDenied + 1);
+  assert.equal(f.gatewayCalls.at(-1).body.method, 'session_capability_get');
+  await assert.rejects(f.tools.get('task_get').execute({ jobId: 'job-native' }, { agent: { id: 'agy2-session' } }), /PM stamp required/);
+  assert.equal(f.gatewayCalls.at(-1).body.method, 'session_capability_get', 'native non-PM execute stops before task access');
+});
+
+test('a declared PM sees and executes Layer B coordinator tools', async t => {
+  const f = await fixture(t, 'a2a.disabled', true);
+  const server = await conversationServer(f);
+  const listed = await rpc(server, 'tools/list');
+  assert.equal(listed.result.tools.some(tool => tool.name === 'task_dispatch'), true);
+  assert.equal(listed.result.tools.some(tool => tool.name === 'task_get'), true);
+  const allowed = await call(server, 'task_get', { jobId: 'job-pm' });
+  assert.equal(allowed.isError, undefined);
+  assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_capability_get', 'session_capability_get', 'execution_get']);
+  assert.equal(f.gatewayCalls.at(-1).body.params.originSessionId, 'agy2-session');
 });
 
 test('without a2a config ACP sessions keep identity and role rules, while gateway tools fail gracefully', async t => {
