@@ -165,6 +165,8 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       cwd: { type: 'string', description: '工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'ACP agent preset；固定角色目标不要传。', maxLength: 512 },
       sandboxMode: { type: 'string', enum: ['read-only'], description: '只读沙箱（沙箱只能收紧）。' },
+      isolation: { type: 'string', enum: ['worktree'], description: '声明式隔离写：网关创建临时 git worktree，宿主仅向该树开放 rw。' },
+      isolationMerge: { type: 'string', enum: ['ff-only'], description: '仅显式指定时允许验收后快进合并；默认返回 worktree + diff 由人/PM 显式 merge。' },
       atomicTaskId: { type: 'string', description: 'Stage-1 原子任务包 ID（<cwd>/.1agents/tasks/<id>/task.json）。', maxLength: 512 },
       readOnlyPaths: stringArray('额外只读宿主路径。'),
       deliveryMode: { type: 'string', enum: ['none', 'artifacts', 'workspace_files', 'workspace_git'], description: '交付方式。' },
@@ -414,6 +416,7 @@ export function validateCoordinatorArguments(name: string, args: unknown): Coord
  */
 function contextualValidation(name: CoordinatorToolName, value: Record<string, unknown>): CoordinatorValidation | undefined {
   if (name === 'task_dispatch') {
+    if (value.isolationMerge !== undefined && value.isolation === undefined) return { ok: false, error: 'isolationMerge requires isolation="worktree"' };
     const todo = value.todo as Record<string, unknown> | undefined;
     const todos = value.todos as Record<string, unknown>[] | undefined;
     if (todo !== undefined && todos !== undefined) return { ok: false, error: 'pass either todo or todos, not both' };

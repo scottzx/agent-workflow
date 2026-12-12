@@ -214,6 +214,10 @@ export const GATEWAY_TABLES: TableSpec[] = [
     name: 'artifact_space_refusals', kind: 'map', pk: ['refusal_key'], mapKeyColumn: 'refusal_key',
     columns: [{ name: 'refusal_key', type: 'TEXT', external: true, notNull: true }],
   },
+  {
+    name: 'worktree_isolations', kind: 'map', pk: ['isolation_key'], mapKeyColumn: 'isolation_key',
+    columns: [{ name: 'isolation_key', type: 'TEXT', external: true, notNull: true }],
+  },
 
   // ----- session delivery (host-owned conversation queues) ---------------------------------------
   {

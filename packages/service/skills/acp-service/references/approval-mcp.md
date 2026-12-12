@@ -183,6 +183,24 @@ PM 戳走**私有 RPC**，不进入 `/manifest`。HTTP `/invoke` 调用 `session
 - 声明会**不可变冻结**在会话绑定记录中，重启保留；相同值可幂等重放，不同值拒绝。公共 `session_bind` 的请求与返回契约保持不变，不暴露 `capabilities`。
 - 1ACP 不从 prompt、目录名或模型自述推断 PM；只有持 SuperAgent 令牌的声明能授予 Layer B 能力。
 
+### 声明式隔离写（PR-1b）
+
+`task_dispatch` 与 `execution_submit` 支持：
+
+```json
+{"isolation":"worktree","isolationMerge":"ff-only"}
+```
+
+- `isolation` 只接受 `"worktree"`；`isolationMerge` 只接受 `"ff-only"`，且不能脱离 `isolation` 单独出现。
+- PM 仍只传正常业务 `cwd`。网关验证它是 git 工作目录后，在受管根（默认 `<stateDirectory>/isolation-worktrees`，可用 `worktreeRoot` 覆盖）创建临时分支与 worktree；宿主收到的 `cwd` / `allowedDirectories` 只指向该临时树，主工作树不开放写。
+- 非 git 目录直接失败，不降级直写；非法参数在创建 Job 前失败。
+- `accepted` 前绝不合并。默认策略在验收后返回 `isolation.worktreePath`、`branch`、`diff`、`diffDigest`，状态为 `awaiting_manual_merge`；人/PM 显式 merge 后调用私有 `isolation_cleanup({ originSessionId, jobId })` 清理。
+- 仅显式 `isolationMerge:"ff-only"` 时，验收后由网关快进合并并自动清理；目标工作树不干净、隔离树有未提交改动或无法快进时保留现场并返回 `cleanup_failed`。
+- `isolation_cleanup` 默认要求分支已合入目标 HEAD，且隔离树没有未提交改动；squash/cherry-pick 或明确丢弃场景可传 `force:true` + 至少 10 字 `note`。清理路径被限定在受管根内，绝不删除业务主目录。
+- 隔离元数据在 JSON/SQLite 中均持久化；重启可恢复未完成隔离，并依据 ledger 中的 `isolationToken` 认领 prepare 后崩溃的 Job。dirty 隔离树会返回 `dirty` / `changedFiles`，未清理前不会静默丢弃；仅 `.agents/skills` / `.claude/skills` 这类网关生成投影可作为 generated dirty 保留，不被误判为业务未提交改动。
+- `ff-only` 固定合并验收时检查到的 `headCommit` SHA，不会合并检查后被后台推进的新提交。`continue` 只允许 `active` 隔离树；验收后需先按契约 merge/cleanup，再开新任务。
+- `execution_get` / `task_get` 会返回 `isolation` 状态；`isolation_get` 可单独读取。两个 RPC 均为私有能力，不进入 `/manifest`。
+
 ```sh
 # 外部主理直连精简协调者工具面（默认会话身份来自 A2A_DEFAULT_ORIGIN_SESSION_ID / A2A_DEFAULT_HOST_SESSION_ID）
 acp-service mcp --url http://127.0.0.1:36814 --profile coordinator \
