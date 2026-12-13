@@ -73,6 +73,7 @@ async function started(t: TestContext, workspaceActivity?: A2AGatewayConfig['wor
   const config: A2AGatewayConfig = {
     stateDirectory: join(root, 'gateway'), port: 0, storageBackend: 'json', pollIntervalMs: 60_000,
     remotes: { local: { url, token: 'token-token-token-token' } },
+    sessionHosts: { 'dsh-local': { kind: 'dsh', url: 'http://127.0.0.1:9', timeoutMs: 100 } },
     workbench: { reviewerId: 'scott', pageRelaySecret: 'r'.repeat(32), token: 'w'.repeat(16) },
     ...(workspaceActivity ? { workspaceActivity } : {}),
   };
@@ -80,6 +81,19 @@ async function started(t: TestContext, workspaceActivity?: A2AGatewayConfig['wor
   t.after(async () => { await served.close(); await host.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
   return { cwd, served, root };
 }
+
+test('persistent resident capability suppresses sentinel decisions for its home cwd', async t => {
+  const { cwd, served } = await started(t, { sentinelWindowMs: DAY, sentinelHits: 3, residentCwds: [] });
+  served.gateway.sessions.declareCapabilities({
+    originSessionId: 'resident-pm', host: 'dsh-local', sessionId: 'resident-pm',
+    capabilities: { pm: true, resident: true, homeCwd: cwd },
+  });
+  for (const name of ['one', 'two', 'three']) {
+    await served.gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local', clientRequestId: `resident-${name}`, input: { cwd, prompt: name, agentPreset: 'standard' } });
+  }
+  assert.equal(served.gateway.workspaceDecisionsView().decisions.length, 0);
+  assert.equal(served.gateway.workbenchEvents.snapshotBuffer().some(event => event.name === 'workspace_decision'), false);
+});
 
 test('gateway opens one decision on the third dispatch, survives restart, and keeps manifest unchanged', async t => {
   const { cwd, served, root } = await started(t, { sentinelWindowMs: DAY, sentinelHits: 3, residentCwds: [] });

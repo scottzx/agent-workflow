@@ -1538,7 +1538,7 @@ export class RemoteAgentGateway {
       archiveAfterMs: configured?.archiveAfterMs ?? DEFAULT_ARCHIVE_AFTER_MS,
       sentinelWindowMs: configured?.sentinelWindowMs ?? DEFAULT_SENTINEL_WINDOW_MS,
       sentinelHits: configured?.sentinelHits ?? DEFAULT_SENTINEL_HITS,
-      residentCwds: configured?.residentCwds ?? [],
+      residentCwds: [...new Set([...(configured?.residentCwds ?? []), ...this.sessions.residentHomeCwds()])],
     };
   }
 

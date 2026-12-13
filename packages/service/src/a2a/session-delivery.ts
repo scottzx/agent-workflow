@@ -666,6 +666,12 @@ export class SessionDelivery {
     const binding = this.store.loadBindings().find(value => value.originSessionId === originSessionId);
     return binding?.capabilities ? { ...binding.capabilities } : undefined;
   }
+
+  /** Private sentinel input: canonicalizable home directories declared resident by SuperAgent. */
+  residentHomeCwds(): string[] {
+    return this.store.loadBindings().flatMap(binding => binding.capabilities?.resident === true && binding.capabilities.homeCwd
+      ? [binding.capabilities.homeCwd] : []);
+  }
   enqueue(input: z.output<typeof sessionEnqueueSchema>): SessionDeliveryReceipt {
     this.requireWritable();
     if (input.fromHost && !this.hosts[input.fromHost]) throw new Error('Unknown sender session host');
