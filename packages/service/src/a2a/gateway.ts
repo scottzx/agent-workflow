@@ -94,7 +94,8 @@ import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWor
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
-import { DEFAULT_ARCHIVE_AFTER_MS, DEFAULT_DEVICE_ID, DEFAULT_SENTINEL_HITS, DEFAULT_SENTINEL_WINDOW_MS, decideWorkspace, emptyWorkspaceActivity, projectWorkspaceActivity, observeWorkspaceDispatch, WORKSPACE_DECISION_CHOICES, type WorkspaceActivitySettings, type WorkspaceActivityState, type WorkspaceDecision } from '../execution/workspace-activity.js';
+import { DEFAULT_ARCHIVE_AFTER_MS, DEFAULT_DEVICE_ID, DEFAULT_SENTINEL_HITS, DEFAULT_SENTINEL_WINDOW_MS, canonicalWorkspacePath, decideWorkspace, emptyWorkspaceActivity, projectWorkspaceActivity, observeWorkspaceDispatch, WORKSPACE_DECISION_CHOICES, type WorkspaceActivitySettings, type WorkspaceActivityState, type WorkspaceDecision } from '../execution/workspace-activity.js';
+import { DEFAULT_DOWNGRADE_AFTER_FIRST_PASS, emptyTaskHealth, observeTaskHealth, projectBirth, type TaskHealthState } from '../execution/workspace-memory.js';
 import { projectWorkbenchCase, projectWorkbenchCaseList } from '../execution/case-view.js';
 import { projectApprovals } from '../execution/approvals-view.js';
 import { discoverProjectRoots, readRoleRsi, RoleRsiError } from '../execution/role-rsi.js';
@@ -180,6 +181,8 @@ const configSchema = z.object({
     sentinelHits: z.number().int().min(2).max(50).default(DEFAULT_SENTINEL_HITS),
     residentCwds: z.array(z.string().min(1).max(4096)).max(200).default([]),
   }).strict().optional(),
+  /** Threshold for the downgrade suggestion. 1acp never changes the model or task.json itself. */
+  taskHealth: z.object({ downgradeAfterFirstPass: z.number().int().min(2).max(100).default(DEFAULT_DOWNGRADE_AFTER_FIRST_PASS) }).strict().optional(),
   /** Environment variable holding the SuperAgent-only token required by the HTTP capability-declare channel. */
   superagentCapabilityTokenEnv: z.string().trim().min(1).default('ONEAGENTS_SUPERAGENT_TOKEN'),
   automation: automationConfigSchema.optional(),
@@ -1012,7 +1015,9 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   /** Declarative git-worktree isolations, keyed by opaque token. Private gateway state, never /manifest. */
   worktreeIsolations?: Record<string, WorktreeIsolationRecord>;
   /** Dispatch hits and persistent residency decisions. Not a resident roster. */
-  workspaceActivity?: WorkspaceActivityState; }
+  workspaceActivity?: WorkspaceActivityState;
+  /** Atomic-task gate streaks. Suggestions only; never a model or task.json mutation. */
+  taskHealth?: TaskHealthState; }
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
 /**
  * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
@@ -1464,6 +1469,56 @@ export class RemoteAgentGateway {
     }
   }
 
+  private noteTaskHealth(attemptId: string, atomicTaskId: string, cwd: string, passed: boolean, jobId?: string): void {
+    if (!attemptId || !atomicTaskId || !cwd) return;
+    try {
+      const observed = observeTaskHealth(this.state.taskHealth ?? emptyTaskHealth(), {
+        attemptId, atomicTaskId, cwd, passed, at: new Date(this.now()).toISOString(),
+        downgradeAfterFirstPass: this.config.taskHealth?.downgradeAfterFirstPass ?? DEFAULT_DOWNGRADE_AFTER_FIRST_PASS,
+      });
+      this.state.taskHealth = observed.state;
+      this.save();
+      if (!observed.suggestion) return;
+      this.workbenchEvents.publish({
+        name: 'task_health', jobId: jobId ?? attemptId, originSessionId: 'task-health',
+        data: { suggestion: observed.suggestion, atomicTaskId, cwd: observed.record.cwd, firstPass: observed.record.firstPass,
+          consecutiveFailures: observed.record.consecutiveFailures },
+      });
+    } catch (error) {
+      this.logReconcileError('task-health', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  workspaceBirthView(cwd: string, limit = 4) {
+    const jobs: Array<{ jobId: string; cwd?: string; executionStatus: string; updatedAt?: string; title?: string; traceId?: string; resultDigest?: string; artifacts?: unknown[] }> = [];
+    try {
+      const ledger = this.ledger.readonlyState();
+      for (const job of Object.values(ledger.jobs)) {
+        const attempt = ledger.attempts[job.currentAttemptId];
+        const snapshot = attempt?.targetSnapshot as { cwd?: unknown } | undefined;
+        const input = attempt?.input as { cwd?: unknown } | undefined;
+        const jobCwd = typeof snapshot?.cwd === 'string' ? snapshot.cwd : typeof input?.cwd === 'string' ? input.cwd : undefined;
+        const artifacts = attempt?.result?.resultArtifacts ?? attempt?.result?.artifactLinks;
+        jobs.push({
+          jobId: job.jobId, executionStatus: job.executionStatus, ...(job.updatedAt ? { updatedAt: job.updatedAt } : {}),
+          ...(jobCwd ? { cwd: jobCwd } : {}), ...(job.title ? { title: job.title } : {}), traceId: job.traceId ?? job.jobId,
+          ...(attempt?.result?.resultDigest ? { resultDigest: attempt.result.resultDigest } : {}),
+          ...(Array.isArray(artifacts) ? { artifacts } : {}),
+        });
+      }
+    } catch { /* an unreadable ledger returns an empty birth view */ }
+    return projectBirth({ cwd, limit, jobs });
+  }
+
+  workspaceTaskHealthView(query: { cwd?: string; atomicTaskId?: string } = {}) {
+    const records = Object.values(this.state.taskHealth?.records ?? {}).filter(record => {
+      if (query.atomicTaskId && record.atomicTaskId !== query.atomicTaskId) return false;
+      if (query.cwd && record.cwd !== canonicalWorkspacePath(query.cwd)) return false;
+      return true;
+    });
+    return { downgradeAfterFirstPass: this.config.taskHealth?.downgradeAfterFirstPass ?? DEFAULT_DOWNGRADE_AFTER_FIRST_PASS, records };
+  }
+
   private workspaceSettings(): WorkspaceActivitySettings {
     const configured = this.config.workspaceActivity;
     return {
@@ -1544,6 +1599,12 @@ export class RemoteAgentGateway {
     if (![1, 2].includes(state.version) || !Array.isArray(state.jobs) || !Array.isArray(state.notices)) throw new Error('Invalid gateway state');
     if (state.worktreeIsolations !== undefined) {
       state.worktreeIsolations = z.record(z.string(), worktreeIsolationRecordSchema).parse(state.worktreeIsolations);
+    }
+    if (state.taskHealth !== undefined) {
+      state.taskHealth = z.object({
+        records: z.record(z.string(), z.object({ atomicTaskId: z.string(), cwd: z.string(), key: z.string(), firstPass: z.number().int().nonnegative(), consecutiveFailures: z.number().int().nonnegative(), updatedAt: z.string() }).strict()),
+        observedAttempts: z.record(z.string(), z.object({ passed: z.boolean() }).strict()),
+      }).strict().parse(state.taskHealth);
     }
     if (state.workspaceActivity !== undefined) {
       state.workspaceActivity = z.object({
@@ -2596,6 +2657,7 @@ export class RemoteAgentGateway {
     // restart idempotent (the gate is never measured twice).
     job.gatewayAtomicTaskReceipt = receipt;
     this.save();
+    if (job.attemptId) this.noteTaskHealth(job.attemptId, frozen.spec.id, job.cwd ?? '', receipt.ok, job.ledgerJobId);
     if (job.attemptId) this.publishTaskUpdateForAttempt(job.attemptId);
     // Best-effort informational copy for operators. It is NEVER read back for an authoritative decision.
     if (jobDirectory) {
@@ -7561,6 +7623,9 @@ export class RemoteAgentGateway {
     let frozen: AtomicTaskFreeze | undefined;
     try { frozen = this.atomicTaskFreezeOf(job.currentAttemptId); } catch { frozen = undefined; }
     const outcome = frozen ? resolveAtomicTaskOutcome(frozen, job.executionStatus, receipt) : undefined;
+    if (frozen && outcome?.gate.required && outcome.gate.reason !== 'script gate not measured yet') {
+      this.noteTaskHealth(job.currentAttemptId, frozen.spec.id, this.gatewayJobFor(job.currentAttemptId)?.cwd ?? '', outcome.gate.passed === true, job.jobId);
+    }
     let pendingProcessRequestCount = 0;
     try { pendingProcessRequestCount = this.subtreePendingProcessRequests(job.jobId).length; } catch { pendingProcessRequestCount = 0; }
     const summary = attempt?.result?.resultSummary;
@@ -10793,6 +10858,21 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
           }
           if (url.search) return json(res, 400, { error: 'Invalid workbench parameters' });
           return reply(200, await gateway.workbenchSessionTimeline(sessionId));
+        }
+        if (pathname === '/workbench/birth') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const query = z.object({ cwd: z.string().min(1).max(4096), limit: z.coerce.number().int().min(1).max(4).default(4) }).strict().parse({
+            cwd: url.searchParams.get('cwd'), ...(url.searchParams.get('limit') ? { limit: url.searchParams.get('limit') } : {}),
+          });
+          return reply(200, gateway.workspaceBirthView(query.cwd, query.limit));
+        }
+        if (pathname === '/workbench/task-health') {
+          if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });
+          const query = z.object({ cwd: z.string().min(1).max(4096).optional(), atomicTaskId: z.string().min(1).max(512).optional() }).strict().parse({
+            ...(url.searchParams.get('cwd') ? { cwd: url.searchParams.get('cwd') } : {}),
+            ...(url.searchParams.get('atomicTaskId') ? { atomicTaskId: url.searchParams.get('atomicTaskId') } : {}),
+          });
+          return reply(200, gateway.workspaceTaskHealthView(query));
         }
         if (pathname === '/workbench/activity') {
           if (req.method !== 'GET') return json(res, 405, { error: 'Method not allowed' });

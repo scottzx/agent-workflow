@@ -120,6 +120,7 @@ export interface GatewayWrapperState {
   artifactSpaceRefusals?: Record<string, unknown>;
   worktreeIsolations?: Record<string, unknown>;
   workspaceActivity?: unknown;
+  taskHealth?: unknown;
 }
 
 /**

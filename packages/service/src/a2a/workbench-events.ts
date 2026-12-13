@@ -33,7 +33,7 @@ export const WORKBENCH_EVENT_PREVIEW_MAX_CHARS = 240;
  * `jobId` is the reserved `async-todo:<originSessionId>` pseudo id, and its payload carries ids plus
  * lifecycle/readiness and counts — never a goal body, a prompt or a credential.
  */
-export type WorkbenchEventName = 'task_updated' | 'process_request' | 'process_request_resolved' | 'todo_updated' | 'workspace_decision';
+export type WorkbenchEventName = 'task_updated' | 'process_request' | 'process_request_resolved' | 'todo_updated' | 'workspace_decision' | 'task_health';
 
 /** What a publisher hands the hub; `eventId` and `at` are assigned by the hub. */
 export interface WorkbenchEventInput {

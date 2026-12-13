@@ -337,6 +337,7 @@ function importGateway(db: GatewaySqliteDatabase, gateway: Record<string, any>):
   if (gateway.artifactSpaceRefusals) insertMap(db, 'artifact_space_refusals', gateway.artifactSpaceRefusals, null);
   if (gateway.worktreeIsolations) insertMap(db, 'worktree_isolations', gateway.worktreeIsolations, null);
   if (gateway.workspaceActivity) insertMap(db, 'workspace_activity', { state: gateway.workspaceActivity }, null);
+  if (gateway.taskHealth) insertMap(db, 'task_health', { state: gateway.taskHealth }, null);
   if (gateway.ledger) importLedger(db, gateway.ledger, null, true);
 }
 
@@ -468,6 +469,7 @@ function expectedTableCounts(source: SourceData): Record<string, number> {
     artifact_space_refusals: keys(source.gateway.artifactSpaceRefusals),
     worktree_isolations: keys(source.gateway.worktreeIsolations),
     workspace_activity: source.gateway.workspaceActivity ? 1 : 0,
+    task_health: source.gateway.taskHealth ? 1 : 0,
     session_bindings: len(source.session?.bindings),
     session_deliveries: len(source.session?.deliveries),
     session_target_deliveries: len(source.session?.targetDeliveries),
@@ -1039,7 +1041,8 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
       ...(countRows(db, 'subscriptions') > 0 ? ['subscriptions'] : []),
       ...(countRows(db, 'artifact_space_refusals') > 0 ? ['artifactSpaceRefusals'] : []),
       ...(countRows(db, 'worktree_isolations') > 0 ? ['worktreeIsolations'] : []),
-      ...(countRows(db, 'workspace_activity') > 0 ? ['workspaceActivity'] : [])]
+      ...(countRows(db, 'workspace_activity') > 0 ? ['workspaceActivity'] : []),
+      ...(countRows(db, 'task_health') > 0 ? ['taskHealth'] : [])]
     : parseMetaJson<string[]>(db, 'gateway_present_keys', ['version', 'jobs', 'notices']);
   const builders: Record<string, () => unknown> = {
     version: () => Number(getMeta(db, 'gateway_version') ?? 2),
@@ -1060,6 +1063,7 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
     artifactSpaceRefusals: () => readMapRecords(db, 'artifact_space_refusals'),
     worktreeIsolations: () => readMapRecords(db, 'worktree_isolations'),
     workspaceActivity: () => readMapRecords(db, 'workspace_activity').state,
+    taskHealth: () => readMapRecords(db, 'task_health').state,
   };
   const gateway: Record<string, unknown> = {};
   for (const key of presentKeys) {

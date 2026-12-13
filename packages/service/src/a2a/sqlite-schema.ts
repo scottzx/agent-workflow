@@ -222,6 +222,10 @@ export const GATEWAY_TABLES: TableSpec[] = [
     name: 'workspace_activity', kind: 'map', pk: ['activity_key'], mapKeyColumn: 'activity_key',
     columns: [{ name: 'activity_key', type: 'TEXT', external: true, notNull: true }],
   },
+  {
+    name: 'task_health', kind: 'map', pk: ['health_key'], mapKeyColumn: 'health_key',
+    columns: [{ name: 'health_key', type: 'TEXT', external: true, notNull: true }],
+  },
 
   // ----- session delivery (host-owned conversation queues) ---------------------------------------
   {
