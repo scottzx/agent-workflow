@@ -1489,6 +1489,18 @@ export class RemoteAgentGateway {
     }
   }
 
+  /** Map a live or already-removed managed worktree back to the caller's business cwd. */
+  private businessCwdOf(cwd: string): string {
+    const resolved = path.resolve(cwd);
+    for (const record of Object.values(this.state.worktreeIsolations ?? {})) {
+      for (const candidate of [record.worktreePath, record.executionCwd]) {
+        const root = path.resolve(candidate);
+        if (resolved === root || resolved.startsWith(root + path.sep)) return record.originalCwd;
+      }
+    }
+    return cwd;
+  }
+
   workspaceBirthView(cwd: string, limit = 4) {
     const jobs: Array<{ jobId: string; cwd?: string; executionStatus: string; updatedAt?: string; title?: string; traceId?: string; resultDigest?: string; artifacts?: unknown[] }> = [];
     try {
@@ -1497,7 +1509,7 @@ export class RemoteAgentGateway {
         const attempt = ledger.attempts[job.currentAttemptId];
         const snapshot = attempt?.targetSnapshot as { cwd?: unknown } | undefined;
         const input = attempt?.input as { cwd?: unknown } | undefined;
-        const jobCwd = typeof snapshot?.cwd === 'string' ? snapshot.cwd : typeof input?.cwd === 'string' ? input.cwd : undefined;
+        const jobCwd = typeof snapshot?.cwd === 'string' ? this.businessCwdOf(snapshot.cwd) : typeof input?.cwd === 'string' ? this.businessCwdOf(input.cwd) : undefined;
         const artifacts = attempt?.result?.resultArtifacts ?? attempt?.result?.artifactLinks;
         jobs.push({
           jobId: job.jobId, executionStatus: job.executionStatus, ...(job.updatedAt ? { updatedAt: job.updatedAt } : {}),
@@ -1558,7 +1570,7 @@ export class RemoteAgentGateway {
         const attempt = ledger.attempts[job.currentAttemptId];
         const snapshot = attempt?.targetSnapshot as { cwd?: unknown } | undefined;
         const input = attempt?.input as { cwd?: unknown } | undefined;
-        const cwd = typeof snapshot?.cwd === 'string' ? snapshot.cwd : typeof input?.cwd === 'string' ? input.cwd : undefined;
+        const cwd = typeof snapshot?.cwd === 'string' ? this.businessCwdOf(snapshot.cwd) : typeof input?.cwd === 'string' ? this.businessCwdOf(input.cwd) : undefined;
         jobs.push({ ...(cwd ? { cwd } : {}), updatedAt: job.updatedAt });
       }
     } catch { /* an unreadable ledger projects no activity rather than failing the page */ }

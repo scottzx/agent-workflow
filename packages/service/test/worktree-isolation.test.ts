@@ -4,12 +4,13 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { RemoteAgentGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { createA2AServer } from '../src/a2a/server.js';
 import type { A2ABackend, A2APrepareInput, A2APreflightInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 import { testCapacity } from './capacity-fixture.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, resolveGitRepository } from '../src/execution/worktree-isolation.js';
+import { canonicalWorkspacePath } from '../src/execution/workspace-activity.js';
 
 const exec = promisify(execFile);
 async function git(cwd: string, args: string[]): Promise<string> {
@@ -154,7 +155,7 @@ test('gateway rejects illegal isolation and non-git cwd before creating jobs', a
   assert.deepEqual((await gateway.invoke('execution_list', { originSessionId: 'pm' }) as any).jobs, []);
 });
 
-test('two parallel worktree writes stay isolated and default acceptance returns a diff for manual merge', async t => {
+test('two parallel worktree writes stay isolated and activity collapses their cleaned paths to the business cwd', async t => {
   const { root, cwd, backend, gateway } = await gatewayFixture(t);
   const submit = (name: string) => gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
     clientRequestId: name, input: { cwd, prompt: name, agentPreset: 'standard', isolation: 'worktree' } }) as Promise<any>;
@@ -190,6 +191,9 @@ test('two parallel worktree writes stay isolated and default acceptance returns 
   await gateway.invoke('isolation_cleanup', { originSessionId: 'pm', jobId: two.jobId });
   assert.match(await readFile(join(cwd, 'one.txt'), 'utf8'), /one/);
   assert.match(await readFile(join(cwd, 'two.txt'), 'utf8'), /two/);
+  const activity = gateway.workspaceActivityView();
+  assert.deepEqual(activity.items.map(item => item.cwd), [canonicalWorkspacePath(cwd)]);
+  assert.equal(activity.items.some(item => item.cwd.includes(`${sep}managed${sep}`)), false);
 });
 
 test('ff-only isolation merges and removes the temporary tree automatically after acceptance', async t => {
