@@ -119,6 +119,7 @@ export interface GatewayWrapperState {
   subscriptions?: unknown[];
   artifactSpaceRefusals?: Record<string, unknown>;
   worktreeIsolations?: Record<string, unknown>;
+  workspaceActivity?: unknown;
 }
 
 /**

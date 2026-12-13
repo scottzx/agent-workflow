@@ -218,6 +218,10 @@ export const GATEWAY_TABLES: TableSpec[] = [
     name: 'worktree_isolations', kind: 'map', pk: ['isolation_key'], mapKeyColumn: 'isolation_key',
     columns: [{ name: 'isolation_key', type: 'TEXT', external: true, notNull: true }],
   },
+  {
+    name: 'workspace_activity', kind: 'map', pk: ['activity_key'], mapKeyColumn: 'activity_key',
+    columns: [{ name: 'activity_key', type: 'TEXT', external: true, notNull: true }],
+  },
 
   // ----- session delivery (host-owned conversation queues) ---------------------------------------
   {
