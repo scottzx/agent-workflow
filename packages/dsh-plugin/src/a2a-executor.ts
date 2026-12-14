@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
-import type { SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
+import type { SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
 import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
@@ -1383,4 +1383,93 @@ export class DshA2ABackend implements A2ABackend {
     if ('error' in resolved) throw resolved.error;
     return resolved.agent;
   }
+}
+
+/**
+ * Extract the final assistant answer for a completed human-authored turn in an A2A-managed DSH session.
+ * Returns undefined when the turn was dispatched by A2A (`rpcId` starting with `a2a-`), was not initiated
+ * by a human user (`source.kind === 'user'`), or produced no non-empty assistant text.
+ */
+export function extractManualRecoverySummary(events: readonly SessionEvent[], turn: number): string | undefined {
+  let startIndex = -1;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev?.type === 'turn/start' && ev.data.turn === turn) { startIndex = i; break; }
+  }
+  let humanInitiated = false;
+  let a2aInitiated = false;
+  let text = '';
+  let authoritativeAnswer = false;
+  let finalAnswerExpected = false;
+  for (let i = Math.max(0, startIndex); i < events.length; i++) {
+    const ev = events[i];
+    if (!ev) continue;
+    if (startIndex >= 0 && i > startIndex && ev.type === 'turn/start') break;
+    if (ev.type === 'user/message') {
+      const source = (ev.data as { source?: { kind?: unknown; rpcId?: unknown } }).source;
+      if (source?.kind === 'user') {
+        if (typeof source.rpcId === 'string' && source.rpcId.startsWith('a2a-')) a2aInitiated = true;
+        else humanInitiated = true;
+      }
+    } else if (ev.type === 'assistant/message' && ev.data.turn === turn) {
+      const next = answerOf(ev.data.message.content, turn);
+      if (next.authoritative) { text = next.text; authoritativeAnswer = true; finalAnswerExpected = true; }
+      else if (!authoritativeAnswer && next.phased) { text = next.text; finalAnswerExpected = true; }
+      else if (!finalAnswerExpected && next.text.length > 0) text = next.text;
+    } else if (ev.type === 'turn/end' && ev.data.turn === turn) {
+      break;
+    }
+  }
+  if (!humanInitiated || a2aInitiated) return undefined;
+  const trimmed = text.trim();
+  return trimmed ? trimmed.slice(0, 60_000) : undefined;
+}
+
+export interface ManualRecoveryObserverDeps {
+  getHost: () => { sessionTask: (sessionId: string) => { state: string; running: boolean } | undefined } | undefined;
+  recoverFailed: (sessionId: string, summary: string) => Promise<unknown>;
+  hasActiveA2AExecution?: (sessionId: string) => boolean;
+}
+
+/**
+ * Observe `session/event` on the DSH host: when a human manually retries a failed A2A child session and
+ * the turn completes with a non-empty answer, automatically sync the result back to the A2A task and
+ * trigger gateway refresh / parent notification.
+ */
+export function installA2AManualRecoveryObserver(ctx: Context, deps: ManualRecoveryObserverDeps): () => void {
+  const handled = new Set<string>();
+  const inFlight = new Set<string>();
+  return ctx.on('session/event', (session, event) => {
+    if (event.type !== 'turn/end') return;
+    if (event.data.reason?.kind !== 'completed') return;
+    const host = deps.getHost();
+    if (!host) return;
+    const sessionId = session.id;
+    if (deps.hasActiveA2AExecution?.(sessionId)) return;
+    const turn = event.data.turn;
+    const key = `${sessionId}:${turn}`;
+    if (handled.has(key) || inFlight.has(key)) return;
+    let info: { state: string; running: boolean } | undefined;
+    try { info = host.sessionTask(sessionId); } catch { return; }
+    if (!info || info.running || info.state !== 'TASK_STATE_FAILED') return;
+    let events: readonly SessionEvent[];
+    try { events = session.snapshotEvents(); } catch { return; }
+    const summary = extractManualRecoverySummary(events, turn);
+    if (!summary) return;
+    inFlight.add(key);
+    void deps.recoverFailed(sessionId, summary)
+      .then(() => {
+        handled.add(key);
+        if (handled.size > 512) {
+          const oldest = handled.values().next().value;
+          if (oldest !== undefined) handled.delete(oldest);
+        }
+      })
+      .catch(error => {
+        console.warn(`oneagents-acp: auto-sync failed for manually retried A2A session ${sessionId} (turn ${turn}):`, error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        inFlight.delete(key);
+      });
+  });
 }

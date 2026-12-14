@@ -635,6 +635,11 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         delete: sessionId => adapter.deleteSession(sessionId),
         status: sessionId => adapter.sessionStatus(sessionId),
       }, host => { mountedReview.host = host; mountedHost.current = host; }, false);
+      track(installA2AManualRecoveryObserver(ctx, {
+        getHost: () => mountedHost.current,
+        recoverFailed: (sessionId, summary) => mountedReview.recoverFailed(sessionId, summary),
+        hasActiveA2AExecution: sessionId => Boolean(currentA2AExecution(sessionId)),
+      }));
     }
     // One effect, disposed as a single awaited chain. Sibling ctx.effect() calls run
     // concurrently on fiber unload and can release a DirectoryLease while the next

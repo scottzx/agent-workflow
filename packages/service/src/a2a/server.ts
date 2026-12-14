@@ -192,7 +192,7 @@ export async function createA2AServer(options: A2AServerOptions): Promise<{
   /** All local DSH sessions that have run A2A tasks on this host. */
   listSessions: () => { sessionIds: string[]; runningSessionIds: string[] };
   /** Hand a taken-over session's result back to the workflow as a new completed snapshot. */
-  resubmit: (input: { sessionId: string; summary: string }) => Promise<A2AResubmission>;
+  resubmit: (input: { sessionId: string; summary: string; allowFailedRecovery?: boolean }) => Promise<A2AResubmission>;
   /** `read-only` when another live instance owns the state directory. */
   mode: 'read-write' | 'read-only';
   close: () => Promise<void>;

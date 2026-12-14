@@ -349,6 +349,10 @@ export interface LedgerObservation {
   error?: SafeErrorSummary;
   /** Authoritative host usage for this round (PR-T2). Merged field-by-field, never downgraded. */
   metrics?: AttemptMetrics;
+  /** Backfill the execution-host session ID when acceptance happened before the backend created/reported a session. */
+  backendSessionId?: string;
+  /** Trusted host-side recovery of a failed round after a person manually retried the child session to completion. */
+  allowManualRecovery?: boolean;
 }
 export interface LegacyLedgerRecord {
   originSessionId: string; remote: string; taskId: string; contextId?: string; sessionId?: string;
@@ -2969,10 +2973,20 @@ export class JobLedger {
     if (input.executionStatus !== undefined) {
       if (!statuses.has(input.executionStatus)) throw new Error('Unknown execution status');
       const previous = attempt.executionStatus, next = input.executionStatus;
-      if (terminal.has(previous) && next !== previous || previous === 'working' && ['not_started', 'submitted'].includes(next)
+      const manualRecovery = Boolean(input.allowManualRecovery && previous === 'failed' && next === 'completed');
+      if ((!manualRecovery && terminal.has(previous) && next !== previous) || previous === 'working' && ['not_started', 'submitted'].includes(next)
         || previous !== 'not_started' && next === 'not_started') {
         attempt.diagnostic = `Conflicting execution observation: ${previous} -> ${next}`; conflict = true;
-      } else attempt.executionStatus = next;
+      } else {
+        attempt.executionStatus = next;
+        if (manualRecovery && input.diagnostic === undefined) delete attempt.diagnostic;
+      }
+    }
+    if (input.backendSessionId !== undefined && !conflict) {
+      const sessionId = input.backendSessionId.trim();
+      if (sessionId && (!attempt.backendRunRef?.sessionId || !attempt.backendRunRef.sessionId.trim())) {
+        attempt.backendRunRef = { ...(attempt.backendRunRef ?? {}), sessionId };
+      }
     }
     if (input.providerState !== undefined && !conflict) attempt.providerState = input.providerState;
     if (input.phase !== undefined && !conflict) attempt.phase = input.phase;
@@ -3029,6 +3043,7 @@ export class JobLedger {
   private observationFacts(item: LedgerAttempt) {
     return { status: item.executionStatus, providerState: item.providerState, phase: item.phase, stale: item.stale,
       diagnostic: item.diagnostic, error: item.error, timing: item.timing, metrics: item.metrics,
+      backendSessionId: item.backendRunRef?.sessionId,
       result: item.result ? { ...item.result, observedAt: undefined } : undefined };
   }
   observe(attemptId: string, input: LedgerObservation): { attempt: LedgerAttempt; persisted: boolean } {

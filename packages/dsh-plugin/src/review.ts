@@ -537,18 +537,35 @@ export class ReviewHandBack {
   async submit(sessionId: string, summary: string): Promise<string> {
     if (!this.host) throw new Error('A2A is not enabled on this DSH host');
     const result = await this.host.resubmit({ sessionId, summary });
-    let refreshed = false;
-    if (this.workbench && result.jobId) {
-      // A webhook may already be on its way; this read only makes the new revision visible at once.
-      const headers: Record<string, string> = this.workbench.token?.trim() ? { Authorization: `Bearer ${this.workbench.token}` } : {};
-      try {
-        const response = await fetch(new URL(`/workbench/tasks/${encodeURIComponent(result.jobId)}/refresh`, new URL(this.workbench.url).origin),
-          { method: 'POST', headers, signal: AbortSignal.timeout(10_000) });
-        await response.body?.cancel(); refreshed = response.ok;
-      } catch { /* The stored snapshot stays authoritative. */ }
-    }
+    const refreshed = await this.refreshWorkbenchJob(result.jobId);
     return `已提交回工作流：任务 ${result.jobId ?? result.taskId} 生成新的结果版本，等待业务验收；作业目录清单中的 ${result.artifacts.length} 个产物已重新校验 sha256。`
       + (refreshed ? '' : '工作台会在网关收到回调后更新。');
+  }
+
+  /**
+   * Auto-sync a failed A2A child session back to the A2A task and workbench after a human manually
+   * retried it to completion in DSH. Trusted host-side recovery only.
+   */
+  async recoverFailed(sessionId: string, summary: string): ReturnType<A2AHostControls['resubmit']> {
+    if (!this.host) throw new Error('A2A is not enabled on this DSH host');
+    const result = await this.host.resubmit({ sessionId, summary, allowFailedRecovery: true });
+    await this.refreshWorkbenchJob(result.jobId);
+    return result;
+  }
+
+  private async refreshWorkbenchJob(jobId: string | undefined): Promise<boolean> {
+    if (!this.workbench || !jobId) return false;
+    // A webhook may already be on its way; this read only makes the new revision visible at once.
+    const headers: Record<string, string> = this.workbench.token?.trim() ? { Authorization: `Bearer ${this.workbench.token}` } : {};
+    try {
+      const response = await fetch(new URL(`/workbench/tasks/${encodeURIComponent(jobId)}/refresh`, new URL(this.workbench.url).origin),
+        { method: 'POST', headers, signal: AbortSignal.timeout(10_000) });
+      await response.body?.cancel();
+      return response.ok;
+    } catch {
+      /* The stored snapshot stays authoritative. */
+      return false;
+    }
   }
 
   private token(sessionId: string): string { return createHmac('sha256', this.secret).update(sessionId).digest('base64url'); }

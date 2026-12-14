@@ -68,14 +68,16 @@ export function a2aListSessions(deps: Pick<Deps, 'store' | 'executor'>): { sessi
   return { sessionIds, runningSessionIds };
 }
 
-export async function resubmitA2ASession(deps: Deps, input: { sessionId: string; summary: string }): Promise<A2AResubmission> {
+export async function resubmitA2ASession(deps: Deps, input: { sessionId: string; summary: string; allowFailedRecovery?: boolean }): Promise<A2AResubmission> {
   const summary = input.summary.trim();
   if (!summary || Buffer.byteLength(summary) > SUMMARY_LIMIT) throw new A2AResubmitError('INVALID_SUMMARY', 'summary must be non-empty text of at most 64 KiB');
   const context = hostContext();
   const task = deps.store.latestTaskForSession(input.sessionId, context);
   if (!task) throw new A2AResubmitError('NOT_A2A_SESSION', 'This session did not run an A2A workbench task');
   if (deps.executor.isRunning(task.id)) throw new A2AResubmitError('TASK_RUNNING', 'The A2A turn is still running; submit after it ends');
-  if (!resubmittable.has(task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED)) {
+  const currentState = task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED;
+  const recoveringFailed = Boolean(input.allowFailedRecovery && currentState === TaskState.TASK_STATE_FAILED);
+  if (!recoveringFailed && !resubmittable.has(currentState)) {
     throw new A2AResubmitError('TASK_NOT_RESUBMITTABLE', 'Only a completed task or one awaiting input can be handed back; dispatch a failed or canceled task again from the workbench');
   }
   const previous = meta(task), target = deps.store.loadTarget(task.contextId, context);
@@ -104,7 +106,17 @@ export async function resubmitA2ASession(deps: Deps, input: { sessionId: string;
       parts: verified.map(artifact => ({ content: { $case: 'url' as const, value: artifact.url! }, mediaType: artifact.mediaType ?? 'application/octet-stream',
         filename: '', metadata: { sha256: artifact.sha256, size: artifact.size } })), metadata: { verifiedBy: '1agents/a2a-host' }, extensions: [] }] : []),
   ];
-  next.metadata = { ...task.metadata, '1agents': { ...previous, result, manualSubmissions: (previous.manualSubmissions ?? 0) + 1 } };
+  const { error: _previousError, ...restPrevious } = previous;
+  next.metadata = {
+    ...task.metadata,
+    '1agents': {
+      ...restPrevious,
+      sessionId: typeof previous.sessionId === 'string' && previous.sessionId ? previous.sessionId : input.sessionId,
+      result,
+      manualSubmissions: (previous.manualSubmissions ?? 0) + 1,
+      ...(recoveringFailed ? { manualRecovery: true } : {}),
+    },
+  };
   await deps.store.taskStore.save(next, context);
   // A webhook failure leaves the stored snapshot authoritative; the gateway also reads it on refresh.
   void deps.push({ payload: { $case: 'task', value: next } }, context, next).catch(() => {});

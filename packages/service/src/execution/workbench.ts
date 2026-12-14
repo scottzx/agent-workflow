@@ -93,7 +93,9 @@ export interface WorkbenchSource { ledger: LedgerState; runs: readonly PptDelive
   /** On-demand Stage 1 atomic task outcome lookup, invoked only when projecting a single task detail (`GET /workbench/tasks/:jobId`). */
   atomicTaskOutcome?: (attemptId: string, executionStatus: string) => AtomicTaskOutcome | undefined;
   /** Optional hot+cold Todo job facts lookup (defaults to hot `ledger.jobs` when omitted by unit tests). */
-  todoJobLookup?: (originSessionId: string) => TodoJobLookup; }
+  todoJobLookup?: (originSessionId: string) => TodoJobLookup;
+  /** Optional fallback lookup for an attempt's backend session ID when `backendRunRef.sessionId` was not recorded at accept time. */
+  backendSessionIdForAttempt?: (attemptId: string) => string | undefined; }
 export type { AgentDraft, AgentRelease, WorkbenchAgentRow };
 export interface WorkbenchSnapshot { sourceId: string; tasks: AcpTaskSummary[]; details: Record<string, AcpTaskDetail> }
 export interface WorkbenchListQuery { filter?: 'all' | 'pending' | 'working' | 'failed'; limit?: number; offset?: number }
@@ -330,7 +332,7 @@ function workflowRunOf(ticket: Ticket | undefined): { nodes: unknown[] } | undef
   } catch { return; }
 }
 
-function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: readonly HumanReviewRequest[], ledger: LedgerState, actorId: string, requests: readonly ProcessRequest[], now: number): AcpTaskSummary {
+function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: readonly HumanReviewRequest[], ledger: LedgerState, actorId: string, requests: readonly ProcessRequest[], now: number, backendSessionIdForAttempt?: (attemptId: string) => string | undefined): AcpTaskSummary {
   const attempt = ledger.attempts[job.currentAttemptId], review = latestReview(reviews, job), pending = review?.status === 'pending' && !terminal.has(job.executionStatus) && (!run || !terminal.has(run.executionStatus));
   const pendingRequest = terminal.has(job.executionStatus) ? undefined : pendingProcessRequest(requests, job, now);
   const awaitingResume = review?.resume?.status === 'pending' && !terminal.has(job.executionStatus);
@@ -352,7 +354,7 @@ function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: reado
   const pendingHandoff = (ledger.handoffs ?? []).find(item => item.fromJobId === job.jobId && item.status === 'proposed');
   const ticketSummary = summarizeTicket(ledger.tickets?.[job.jobId]);
   const backendTaskId = metadataText(attempt?.backendRunRef?.taskId);
-  const backendSessionId = metadataText(attempt?.backendRunRef?.sessionId);
+  const backendSessionId = metadataText(attempt?.backendRunRef?.sessionId) ?? metadataText(backendSessionIdForAttempt?.(job.currentAttemptId));
   return { sourceId: job.sourceId, jobId: job.jobId, title: job.title ?? `${purposeNames[job.purpose ?? ''] ?? '执行任务'} ${job.jobId.slice(0, 8)}`,
     channel: development.channel, ...(development.agentId ? { agentId: development.agentId, agentName: development.name, agentPhase: development.phase } : {}),
     originSessionId: job.originSessionId, ...(job.caseId ? { caseId: job.caseId } : {}), ...(job.parentJobRef ? { parentJobRef: job.parentJobRef } : {}), ...(job.parentAttemptId ? { parentAttemptId: job.parentAttemptId } : {}),
@@ -472,7 +474,7 @@ function projectSummaryMap(source: WorkbenchSource, index: WorkbenchIndex, now: 
   const summaries = new Map<string, AcpTaskSummary>();
   for (const job of index.jobs) {
     summaries.set(job.jobId, summary(job, index.runsByJobAttempt.get(attemptKey(job.jobId, job.currentAttemptId)),
-      index.reviewsByJob.get(job.jobId) ?? [], source.ledger, source.actorId, index.processRequestsByJob.get(job.jobId) ?? [], now));
+      index.reviewsByJob.get(job.jobId) ?? [], source.ledger, source.actorId, index.processRequestsByJob.get(job.jobId) ?? [], now, source.backendSessionIdForAttempt));
   }
   bubbleProcessWait(summaries, index.childrenByParent);
   applyReportSummaryOverrides(source, summaries);
@@ -676,7 +678,7 @@ export function projectWorkbenchTask(source: WorkbenchSource, jobId: string): Ac
   const summaries = new Map<string, AcpTaskSummary>();
   for (const job of componentJobs(index, jobId)) {
     summaries.set(job.jobId, summary(job, index.runsByJobAttempt.get(attemptKey(job.jobId, job.currentAttemptId)),
-      index.reviewsByJob.get(job.jobId) ?? [], ledger, actorId, index.processRequestsByJob.get(job.jobId) ?? [], now));
+      index.reviewsByJob.get(job.jobId) ?? [], ledger, actorId, index.processRequestsByJob.get(job.jobId) ?? [], now, source.backendSessionIdForAttempt));
   }
   bubbleProcessWait(summaries, index.childrenByParent);
   applyReportSummaryOverrides(source, summaries);

@@ -5690,8 +5690,12 @@ export class RemoteAgentGateway {
       state: taskState(job), result: resultText(task), artifactLinks: artifactLinks(task), checkedAt: job.checkedAt, stale: Boolean(job.stale) };
   }
   private resultObservation(task: Task): LedgerObservation {
-    const metadata = task.metadata?.['1agents']?.result as A2AResultMetadata | undefined;
+    const meta = task.metadata?.['1agents'] as { result?: A2AResultMetadata; manualRecovery?: unknown; sessionId?: unknown } | undefined;
+    const metadata = meta?.result;
     const failure = failureOf(task);
+    const state = wire(task).status?.state;
+    const backendSessionId = typeof meta?.sessionId === 'string' && meta.sessionId.trim() ? meta.sessionId.trim() : undefined;
+    const allowManualRecovery = meta?.manualRecovery === true && state === 'TASK_STATE_COMPLETED';
     // PR-T2: the execution host's authoritative usage travels in the result metadata. Map it onto the
     // ledger's attempt metrics verbatim — the gateway associates and projects, it never estimates. An
     // absent sample stays absent, so `executedTokens` is 0 only when the host really reported nothing.
@@ -5706,10 +5710,12 @@ export class RemoteAgentGateway {
         ...(usage.sampledAt !== undefined ? { sampledAt: usage.sampledAt } : {}),
       }
       : undefined;
-    return { executionStatus: this.standardState(wire(task).status?.state), providerState: wire(task).status?.state,
+    return { executionStatus: this.standardState(state), providerState: state,
       resultSummary: resultText(task), artifactLinks: artifactLinks(task),
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
       ...(metrics && Object.keys(metrics).length > 0 ? { metrics } : {}),
+      ...(backendSessionId ? { backendSessionId } : {}),
+      ...(allowManualRecovery ? { allowManualRecovery: true } : {}),
       ...(failure ? { error: failure } : {}) };
   }
   private accept(task: Task, fields: Omit<Job, 'task' | 'taskId' | 'contextId' | 'checkedAt'>): Job {
@@ -5774,9 +5780,10 @@ export class RemoteAgentGateway {
       }
     }
     if (job.attemptId) {
-      const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}) };
+      const observed = { ...this.resultObservation(task), stale: false, ...(job.routing ? { routing: job.routing } : {}),
+        ...(job.sessionId ? { backendSessionId: job.sessionId } : {}) };
       if (this.ledger.getAttempt(job.attemptId).submissionStatus !== 'accepted') this.ledger.accept(job.attemptId,
-        { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: task.metadata?.['1agents']?.sessionId }, observed);
+        { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: job.sessionId ?? task.metadata?.['1agents']?.sessionId }, observed);
       else this.ledger.observe(job.attemptId, observed);
       if (job.ledgerJobId) this.safeReconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
     }
@@ -7529,12 +7536,15 @@ export class RemoteAgentGateway {
     if (!config) throw new Error('Workbench is not configured');
     const runs = Object.values(this.state.pptDeliveries.runs) as PptDeliveryRun[];
     const reportRuns = Object.values(this.state.reportReviews ?? {});
+    const sessionByAttempt = new Map<string, string>();
+    for (const raw of this.state.jobs) if (raw.attemptId && raw.sessionId) sessionByAttempt.set(raw.attemptId, raw.sessionId);
     return { ledger: this.ledger.readonlyState(), runs, reportRuns, reviews: [...runs.flatMap(run => run.humanReviews ?? []), ...reportRuns.flatMap(run => run.humanReviews)],
       processRequests: this.state.processRequests ?? [], actorId: config.reviewerId, ...(config.allowedOrigins ? { allowedOrigins: config.allowedOrigins } : {}),
       atomicTaskOutcome: (attemptId: string, executionStatus: string) => {
         const raw = this.state.jobs.find(item => item.attemptId === attemptId);
         return this.atomicTaskOutcomeOf(raw, executionStatus, raw?.task ? Task.fromJSON(raw.task) : undefined);
       },
+      backendSessionIdForAttempt: (attemptId: string) => sessionByAttempt.get(attemptId),
       todoJobLookup: (originSessionId: string) => this.ledger.asyncTodoFactsLookup(originSessionId) };
   }
   private workbench<T>(operation: () => Promise<T>): Promise<T> {
