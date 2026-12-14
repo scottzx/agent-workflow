@@ -71,6 +71,8 @@ docs/
   - [role-network-skills-20261022.md](design/role-network-skills-20261022.md)
   - [device-capacity-queue-20261023.md](design/device-capacity-queue-20261023.md)
   - [wechat-stock-replenishment-plan-20261022.md](design/wechat-stock-replenishment-plan-20261022.md)
+- **harness 验证与评测基线**：
+  - [stepfun-benchmarks-1acp-harness-validation-20261210.md](design/stepfun-benchmarks-1acp-harness-validation-20261210.md) — StepFun 训练/评测基准对 1acp harness 建设的验证映射：外部方法学（同条件复现、双模式基准、轨迹级奖励校准、多维指标、外部 harness 裁决）→ 本仓三面验证层的实测缺口与落地清单
 
 ### 4. 知识层、缺陷复盘与市场验收
 - **知识层与演化台账**：[docs/solutions/README.md](solutions/README.md) · [docs/solutions/backlog.jsonl](solutions/backlog.jsonl)
