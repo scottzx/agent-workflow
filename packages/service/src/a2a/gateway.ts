@@ -8651,25 +8651,52 @@ export class RemoteAgentGateway {
       : pairedRoute(baseProvider ?? resolved.target.binding.provider, baseModel ?? resolved.target.binding.model));
     const readOnly = slotRoutingProfile === 'reviewer' || Boolean(slotRouting && ([slotRouting.primary, ...slotRouting.fallbacks].some(candidate => candidate.readOnly === true)
       || (input.role === 'checker' && (slotConfig?.blind ?? true))));
-    const dispatchPrompt = readOnly ? input.prompt + '\n\n[Routing constraint: this turn must run read-only; do not modify repository files, commit, or push.]' : input.prompt;
+    const baseA2aJob = baseAttempt ? this.state.jobs.find(item => item.attemptId === baseAttempt.attemptId) : undefined;
+    const baseDeclaredResult = baseInput.resultContract && typeof baseInput.resultContract === 'object'
+      ? baseInput.resultContract as A2AResultContract : undefined;
+    const rawExecutorMode = input.role === 'executor' && !readOnly
+      ? (baseInput.deliveryMode ?? baseDeclaredResult?.deliveryMode ?? baseAttempt?.routing?.selected?.deliveryMode ?? baseA2aJob?.deliveryMode)
+      : undefined;
+    const executorDeliveryMode = rawExecutorMode !== undefined ? deliveryModeSchema.safeParse(rawExecutorMode).data : undefined;
+    const baseDispatchPrompt = readOnly ? input.prompt + '\n\n[Routing constraint: this turn must run read-only; do not modify repository files, commit, or push.]' : input.prompt;
     let prepared;
     try {
       prepared = this.ledger.prepare({
         originSessionId: input.originSessionId, jobId: input.jobId, targetSnapshot: this.targetSnapshot(resolved), operation: 'step_turn',
         input: { ...(resolved.cwd ? { cwd: resolved.cwd } : {}), ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
-          ...(route ? { provider: route.provider, model: route.model } : {}), prompt: dispatchPrompt },
+          ...(route ? { provider: route.provider, model: route.model } : {}),
+          ...(executorDeliveryMode ? { deliveryMode: executorDeliveryMode } : {}),
+          prompt: baseDispatchPrompt },
         stepId: input.stepId, sessionRole: input.role, stepAttemptIndex: step?.attemptCount ?? 1,
       });
     } catch (error) {
       return { status: 'failed', error: error instanceof Error ? error.message : String(error) };
     }
+    const wantsStepJobDirectory = Boolean(
+      resolved.cwd && (executorDeliveryMode === 'artifacts' || executorDeliveryMode === 'workspace_files'),
+    );
+    const stepJobDirectory = wantsStepJobDirectory && resolved.cwd
+      ? resolveDefaultJobDirectory(resolved.cwd, job.jobId) : undefined;
+    const stepManifestPath = stepJobDirectory
+      ? path.posix.join(stepJobDirectory, `manifest-${prepared.attempt.attemptId}.json`) : undefined;
+    const stepResultContract: A2AResultContract | undefined = executorDeliveryMode
+      ? {
+        ...(baseDeclaredResult ? { ...baseDeclaredResult } : { jobId: job.jobId }),
+        jobId: job.jobId,
+        deliveryMode: executorDeliveryMode,
+        ...(stepManifestPath ? { artifactManifestPath: stepManifestPath } : {}),
+      }
+      : undefined;
+    const dispatchPrompt = executorDeliveryMode
+      ? baseDispatchPrompt + deliveryInstructions(executorDeliveryMode, stepJobDirectory, stepManifestPath)
+      : baseDispatchPrompt;
     // Which context (if any) resumes the same companion session. A reset asks for a genuinely NEW session,
     // so it must never fall back to the dead attempt's contextId.
     const contextId = input.resetSession ? undefined : (input.role === 'executor'
       ? (job.sessions?.executor?.backendRunRef?.contextId as string | undefined) ?? (currentAttempt?.backendRunRef?.contextId as string | undefined)
       : (job.sessions?.[input.role]?.backendRunRef?.contextId as string | undefined));
     let routingRecord: AttemptRoutingRecord | undefined = route
-      ? { selected: { provider: route.provider, model: route.model }, fallbacks: [], elapsedMs: 0 }
+      ? { selected: { provider: route.provider, model: route.model, ...(executorDeliveryMode ? { deliveryMode: executorDeliveryMode } : {}) }, fallbacks: [], elapsedMs: 0 }
       : undefined;
     try {
       const client = await this.client(resolved.remote, resolved.endpoint);
@@ -8699,6 +8726,8 @@ export class RemoteAgentGateway {
             metadata: { '1agents': { ...(contextId ? {} : { cwd: resolved.cwd, ...(resolved.agentPreset ? { agentPreset: resolved.agentPreset } : {}),
               ...(resolved.target.binding.agentFile ? { agentFile: resolved.target.binding.agentFile } : {}) }),
               ...(slotRoleId ? { roleId: slotRoleId } : {}),
+              ...(stepJobDirectory ? { preflight: { jobDirectory: stepJobDirectory } } : {}),
+              ...(stepResultContract ? { resultContract: stepResultContract } : {}),
               ...(candidateProvider && candidateModel ? { provider: candidateProvider, model: candidateModel } : {}),
               // Preserve the legacy blind-checker sandbox even when no routingProfile is declared.
               ...(readOnly || (input.role === 'checker' && (slotConfig?.blind ?? true)) ? { sandboxMode: 'read-only' as const } : {}),
@@ -8740,7 +8769,9 @@ export class RemoteAgentGateway {
       // `ledgerJobId` with a step list), so accepting it never emits a duplicate per-step notice.
       this.accept(task, { remote: resolved.remote, remoteEndpoint: resolved.endpoint, originSessionId: input.originSessionId,
         cwd: resolved.cwd!, agentPreset: resolved.agentPreset, title: job.title, ledgerJobId: job.jobId,
-        attemptId: prepared.attempt.attemptId, ...(routingRecord ? { routing: routingRecord } : {}) });
+        attemptId: prepared.attempt.attemptId,
+        ...(executorDeliveryMode ? { deliveryMode: executorDeliveryMode } : {}),
+        ...(routingRecord ? { routing: routingRecord } : {}) });
       const initialState = taskStateOf(task);
       if (failedStates.has(initialState)) {
         return { status: 'failed', error: resultText(task) || `remote ${input.role} turn ${initialState}`,

@@ -865,13 +865,61 @@ export function mergeFrozenArtifacts(base: readonly FrozenStepArtifact[], extra:
     const match = merged.find(item => item.digest === candidate.digest || item.path === candidate.path);
     if (match) {
       if (!match.url && candidate.url) match.url = candidate.url;
-      if (match.size === undefined && candidate.size !== undefined) match.size = candidate.size;
+      if (match.size === undefined && candidate.size !== undefined && match.digest === candidate.digest) match.size = candidate.size;
       if (!match.mediaType && candidate.mediaType) match.mediaType = candidate.mediaType;
       continue;
     }
     merged.push({ ...candidate });
   }
   return merged;
+}
+
+/**
+ * Defense-in-depth for executor rework turns: when an executor modifies an already-frozen local file in-place
+ * without re-reporting it in `turn.artifacts`, re-hash the regular file on disk (strictly inside `cwd`, never
+ * following symlinks) so downstream `checker`/`evaluator` gates never receive a stale digest from Round 1.
+ * Missing or remote paths are left untouched so remote hosts and unit mocks stay unaffected.
+ */
+function refreshLocalFrozenArtifacts(
+  artifacts: readonly FrozenStepArtifact[],
+  freshPaths: ReadonlySet<string>,
+  cwd?: string,
+): FrozenStepArtifact[] {
+  if (!cwd) return artifacts.map(item => ({ ...item }));
+  let realBase: string;
+  try { realBase = realpathSync(cwd); }
+  catch { return artifacts.map(item => ({ ...item })); }
+  return artifacts.map(item => {
+    if (item.url || freshPaths.has(item.path)) return { ...item };
+    const target = path.isAbsolute(item.path) ? path.resolve(item.path) : path.resolve(cwd, item.path);
+    const rel = path.relative(cwd, target);
+    if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return { ...item };
+    try {
+      const linkStat = lstatSync(target);
+      if (linkStat.isSymbolicLink()) return { ...item };
+      const real = realpathSync(target);
+      const realRel = path.relative(realBase, real);
+      if (realRel === '..' || realRel.startsWith(`..${path.sep}`) || path.isAbsolute(realRel)) return { ...item };
+      const stat = statSync(real);
+      if (!stat.isFile()) return { ...item };
+      const fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+      try {
+        const hasher = createHash('sha256');
+        const chunk = Buffer.alloc(HASH_CHUNK_BYTES);
+        let position = 0;
+        for (;;) {
+          const bytesRead = readSync(fd, chunk, 0, chunk.length, position);
+          if (bytesRead <= 0) break;
+          hasher.update(chunk.subarray(0, bytesRead));
+          position += bytesRead;
+        }
+        if (position !== stat.size) return { ...item };
+        return { ...item, digest: hasher.digest('hex'), size: position };
+      } finally { closeSync(fd); }
+    } catch {
+      return { ...item };
+    }
+  });
 }
 
 /** Map a finished attempt's stored receipts back into frozen artifacts (restart-safe reconcile path). */
@@ -1055,8 +1103,24 @@ async function driveExecutorTurn(
   // turn_end (or a submitted ticket): capture the candidate and open the gate funnel.
   ctx = resolveStepContext(ledger, origin, jobId, stepId);
   const revision = turn.candidateRevision ?? existing?.result?.resultRevision ?? ctx.step.resultRevision ?? `step-${stepId}-r${ctx.step.attemptCount}`;
-  const artifacts = turn.artifacts ?? ctx.step.frozenArtifacts;
-  const digest = turn.candidateDigest ?? existing?.result?.resultDigest ?? ctx.step.resultDigest
+  const priorArtifacts = ctx.step.frozenArtifacts;
+  const freshPaths = new Set((turn.artifacts ?? []).map(item => item.path));
+  const mergedArtifacts = turn.artifacts?.length
+    ? mergeFrozenArtifacts(turn.artifacts, priorArtifacts ?? [])
+    : (priorArtifacts ? priorArtifacts.map(item => ({ ...item })) : undefined);
+  const artifacts = mergedArtifacts && ctx.step.attemptCount > 1
+    ? refreshLocalFrozenArtifacts(mergedArtifacts, freshPaths, ctx.runtime.cwd)
+    : mergedArtifacts;
+  const artifactsChanged = Boolean(
+    artifacts && priorArtifacts && (
+      artifacts.length !== priorArtifacts.length
+      || artifacts.some((item, index) => item.path !== priorArtifacts[index]?.path
+        || item.digest !== priorArtifacts[index]?.digest
+        || item.size !== priorArtifacts[index]?.size)
+    ),
+  );
+  const digest = turn.candidateDigest ?? existing?.result?.resultDigest
+    ?? (artifactsChanged ? artifactsDigest(artifacts, turn.outputText ?? turn.summary ?? revision) : ctx.step.resultDigest)
     ?? artifactsDigest(artifacts, turn.outputText ?? turn.summary ?? revision);
   ledger.transitionJobStep(origin, jobId, stepId, { type: 'submit', resultRevision: revision, resultDigest: digest, ...(artifacts ? { frozenArtifacts: artifacts } : {}) });
   await adapter.flush?.();

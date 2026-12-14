@@ -16,7 +16,7 @@ import test from 'node:test';
 import { Task } from '@a2a-js/sdk';
 import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
 import {
-  advanceStepJob, prepareStepWorkflow, buildStepDispatchPrompt, buildCheckerPrompt, artifactsDigest, normalizeSafeHttpUrl,
+  advanceStepJob, prepareStepWorkflow, buildStepDispatchPrompt, buildCheckerPrompt, artifactsDigest, mergeFrozenArtifacts, normalizeSafeHttpUrl,
   type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult, type StepScriptGateInput, type StepScriptGateResult,
 } from '../src/execution/step-driver.js';
 import { projectApprovals } from '../src/execution/approvals-view.js';
@@ -1565,5 +1565,163 @@ test('S2 previewability: digest / safe url / registered preview path all count f
   assert.equal(hasPreviewableArtifact([{ digest: 'x' }, { path: 'a.mp4' }], new Set(['a.mp4'])), true);
   assert.equal(hasPreviewableArtifact([{ digest: 'x' }], new Set()), false);
   assert.equal(hasPreviewableArtifact([], new Set(['a.mp4'])), false);
+});
+
+test('rework step_turn inherits deliveryMode & manifest resultContract for executor, never for read-only checker', async (t) => {
+  const gateway = await remoteFixture(t);
+  const sent: any[] = [];
+  (gateway as any).client = async () => ({
+    sendMessage: async (req: any) => {
+      sent.push(req);
+      const id = `task-delivery-${sent.length}`;
+      return Task.fromJSON({ id, contextId: `ctx-delivery-${sent.length}`, status: { state: 'TASK_STATE_COMPLETED' },
+        history: [{ messageId: `m-${sent.length}`, role: 'ROLE_AGENT', parts: [{ text: 'done' }] }],
+        metadata: { '1agents': { sessionId: `sess-${sent.length}` } } });
+    },
+    getTask: async () => { throw new Error('unused'); },
+  });
+  const cwd = mkdtempSync(join(tmpdir(), 'step-delivery-inherit-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const plan = prepareStepWorkflow({
+    stepWorkflow: {
+      schemaVersion: 2,
+      sessions: { checker: { blind: true } },
+      steps: [{ id: 's1', title: '步一', gates: { checklist: { checklistRefs: ['c1'], maxRevisions: 2 }, humanGate: false } }],
+    },
+    cwd,
+  });
+  const prepared = gateway.ledger.prepare({
+    originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:fixture' },
+    input: { cwd, provider: 'magpie', model: 'group/work', prompt: 'initial' },
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
+    stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  const jobId = prepared.job.jobId;
+  // Mirror real submitExecution: the initial a2a_job records deliveryMode='workspace_files' even when ledger_attempts.input omits it.
+  (gateway as any).state.jobs.push({
+    taskId: 'task-init-1', contextId: 'ctx-init-1', remote: 'fixture', remoteEndpoint: 'http://127.0.0.1:1/',
+    originSessionId: ORIGIN, cwd, title: 'init', ledgerJobId: jobId, attemptId: prepared.attempt.attemptId,
+    deliveryMode: 'workspace_files', task: { id: 'task-init-1', contextId: 'ctx-init-1', status: { state: 'TASK_STATE_COMPLETED' } },
+    checkedAt: new Date().toISOString(),
+  });
+
+  // 1. Executor rework step_turn MUST inherit deliveryMode='workspace_files', fresh manifest-<attemptId>.json, jobDirectory, and deliveryInstructions.
+  const execRes = await (gateway as any).dispatchStepCompanionTurn({
+    originSessionId: ORIGIN, jobId, role: 'executor', stepId: 's1', prompt: '请根据评审意见修改配图', targetId: 'legacy:fixture',
+  });
+  assert.equal(execRes.status, 'completed', JSON.stringify(execRes));
+  const execReq = sent[0];
+  const execMeta = execReq.metadata['1agents'];
+  const execAttemptId = execMeta.execution.attemptId;
+  assert.equal(execMeta.resultContract?.deliveryMode, 'workspace_files');
+  assert.equal(execMeta.resultContract?.jobId, jobId);
+  assert.equal(execMeta.resultContract?.artifactManifestPath, `${cwd}/.1agents/jobs/${jobId}/manifest-${execAttemptId}.json`);
+  assert.equal(execMeta.preflight?.jobDirectory, `${cwd}/.1agents/jobs/${jobId}`);
+  assert.match(JSON.stringify(execReq.message.parts), new RegExp(`manifest-${execAttemptId}\\.json`));
+  const execA2aJob = (gateway as any).state.jobs.find((item: any) => item.attemptId === execAttemptId);
+  assert.equal(execA2aJob?.deliveryMode, 'workspace_files');
+
+  // 2. Blind read-only checker step_turn MUST NOT inherit writable deliveryMode or jobDirectory.
+  const checkRes = await (gateway as any).dispatchStepCompanionTurn({
+    originSessionId: ORIGIN, jobId, role: 'checker', stepId: 's1', prompt: '复核产物', targetId: 'legacy:fixture',
+  });
+  assert.equal(checkRes.status, 'completed', JSON.stringify(checkRes));
+  const checkMeta = sent[1].metadata['1agents'];
+  assert.equal(checkMeta.sandboxMode, 'read-only');
+  assert.equal(checkMeta.resultContract, undefined);
+  assert.equal(checkMeta.preflight, undefined);
+});
+
+test('checklist rework refreshes step.frozenArtifacts both from new turn.artifacts and via local disk re-hash fallback', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'step-rework-freeze-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const fileA = join(cwd, 'a.png');
+  const fileB = join(cwd, 'b.png');
+  const sha = (buf: string) => createHash('sha256').update(buf).digest('hex');
+
+  writeFileSync(fileA, 'v1-image-a');
+  writeFileSync(fileB, 'v1-image-b');
+  const aV1 = sha('v1-image-a');
+  const bV1 = sha('v1-image-b');
+
+  // mergeFrozenArtifacts must never copy stale size from extra when digest changed for the same path.
+  const mergedNoSize = mergeFrozenArtifacts(
+    [{ path: fileA, digest: sha('v2-image-a-longer') }],
+    [{ path: fileA, digest: aV1, size: 10, mediaType: 'image/png' }],
+  );
+  assert.equal(mergedNoSize[0]?.digest, sha('v2-image-a-longer'));
+  assert.equal(mergedNoSize[0]?.size, undefined, 'must not copy stale size onto a new digest');
+  assert.equal(mergedNoSize[0]?.mediaType, 'image/png');
+
+  const plan = prepareStepWorkflow({
+    stepWorkflow: {
+      schemaVersion: 2,
+      sessions: { checker: { blind: true } },
+      steps: [{ id: 's1', title: '定稿', gates: { checklist: { checklistRefs: ['c1'], maxRevisions: 2 }, humanGate: false } }],
+    },
+    cwd,
+  });
+  const ledger = new JobLedger(undefined, () => { /* in-memory */ });
+  const { job } = ledger.prepare({
+    originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: { cwd, prompt: 'init' },
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
+    stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  // Round 1 submit completes with v1 digests for fileA and fileB.
+  ledger.markDispatching(job.currentAttemptId!);
+  ledger.accept(job.currentAttemptId!, { provider: 'a2a', remote: 'x', taskId: 'r1-task' }, {
+    executionStatus: 'completed',
+    resultSummary: 'r1 done',
+    resultArtifacts: [
+      { path: fileA, sha256: aV1, size: Buffer.byteLength('v1-image-a'), mediaType: 'image/png' },
+      { path: fileB, sha256: bV1, size: Buffer.byteLength('v1-image-b'), mediaType: 'image/png' },
+    ],
+  });
+
+  const checkerPrompts: string[] = [];
+  let execCalls = 0;
+  let checkCalls = 0;
+  const adapter: StepDriverAdapter = {
+    runRoleTurn: async (input: StepRoleTurnInput): Promise<StepRoleTurnResult> => {
+      if (input.role === 'checker') {
+        checkCalls += 1;
+        checkerPrompts.push(input.prompt);
+        if (checkCalls === 1) {
+          return { status: 'completed', sessionId: 'chk-1', outputText: 'VERDICT: REVISE\n请重绘 a.png 和 b.png' };
+        }
+        return { status: 'completed', sessionId: 'chk-1', outputText: 'VERDICT: PASS\n两张配图 digest 与磁盘一致' };
+      }
+      execCalls += 1;
+      // Rework round: executor updates BOTH files on disk, reports ONLY fileA in turn.artifacts,
+      // and leaves fileB modified in-place on disk without listing it in turn.artifacts.
+      writeFileSync(fileA, 'v2-image-a-updated');
+      writeFileSync(fileB, 'v2-image-b-updated-in-place');
+      return {
+        status: 'completed',
+        sessionId: 'exe-1',
+        outputText: 'reworked both images',
+        artifacts: [{ path: fileA, digest: sha('v2-image-a-updated'), size: Buffer.byteLength('v2-image-a-updated'), mediaType: 'image/png' }],
+      };
+    },
+    runScriptGate: async () => ({ passed: true, artifacts: [] }),
+  };
+
+  await advanceStepJob(ledger, adapter, ORIGIN, job.jobId);
+  assert.equal(execCalls, 1, 'executor ran one rework turn after checker REVISE');
+  assert.equal(checkCalls, 2, 'checker ran round 1 (REVISE) and round 2 (PASS)');
+  const finalJob = ledger.get(ORIGIN, job.jobId);
+  const step = finalJob.steps![0]!;
+  assert.equal(step.status, 'passed');
+  const frozenA = step.frozenArtifacts?.find(a => a.path === fileA);
+  const frozenB = step.frozenArtifacts?.find(a => a.path === fileB);
+  assert.equal(frozenA?.digest, sha('v2-image-a-updated'), 'fileA refreshed from turn.artifacts');
+  assert.equal(frozenA?.size, Buffer.byteLength('v2-image-a-updated'));
+  assert.equal(frozenB?.digest, sha('v2-image-b-updated-in-place'), 'fileB refreshed from local disk fallback');
+  assert.equal(frozenB?.size, Buffer.byteLength('v2-image-b-updated-in-place'));
+  // Round 2 checker prompt must receive BOTH new digests and NEITHER old digest!
+  assert.match(checkerPrompts[1]!, new RegExp(sha('v2-image-a-updated').slice(0, 12)));
+  assert.match(checkerPrompts[1]!, new RegExp(sha('v2-image-b-updated-in-place').slice(0, 12)));
+  assert.doesNotMatch(checkerPrompts[1]!, new RegExp(aV1.slice(0, 12)));
+  assert.doesNotMatch(checkerPrompts[1]!, new RegExp(bV1.slice(0, 12)));
 });
 
