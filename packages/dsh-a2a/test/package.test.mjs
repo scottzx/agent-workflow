@@ -31,7 +31,7 @@ test('built exports and CLI load without a DSH Host or ACP plugin', async () => 
     if (name === './package.json' || !target.endsWith('.js')) continue;
     const exports = await import(new URL(target, root).href);
     // Host services this plugin row needs; it must not depend on the ACP plugin.
-    if (name === '.') assert.deepEqual(exports.inject, ['webServer', 'connection']);
+    if (name === '.') assert.deepEqual(exports.inject, ['webServer', 'connection', 'connection.authentication']);
   }
   const cli = spawnSync(process.execPath, [fileURLToPath(new URL(manifest.bin['dsh-a2a'], root)), '--help'], { encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stderr);

@@ -9,10 +9,12 @@ import { join } from 'node:path';
 import { dshSkillsDirectory, installAcpSkill, packagedSkillDirectory, packagedVersion } from './install-skill.js';
 
 export const name = 'oneagents-dsh-a2a';
-// `webServer` hosts the workbench page on the GUI origin; `connection` admits the
-// owner's browser to it. Without the declaration Cordis may apply this bundle
-// before those services exist, which is what produced a blank workbench panel.
-export const inject = ['webServer', 'connection'];
+// `webServer` hosts the workbench page on the GUI origin; `connection` and
+// `connection.authentication` (required by DSH 0.3.0-rc.2+ to call `connection.admit`)
+// admit the owner's browser to it. Without the declaration Cordis may apply this
+// bundle before those services exist, which produced a blank workbench panel or
+// rejected admission on DSH 0.3.
+export const inject = ['webServer', 'connection', 'connection.authentication'];
 
 /** Resolve `workbench` credentials from the gateway config file, as the standalone listener does. */
 async function resolveWorkbench(workbench, workbenchConfigFile) {

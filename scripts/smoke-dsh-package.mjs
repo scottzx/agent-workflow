@@ -68,6 +68,8 @@ try {
   assert.equal(api.name, plugin.name);
   assert.deepEqual(api.inject, plugin.inject);
   for (const name of api.inject) ctx.provide(name, {});
+  // DSH 0.3.0-rc.2+ requires `connection.authentication` to call `connection.admit`.
+  ctx.provide('connection.authentication', {});
   ctx.set('llm', { registerAdapter: () => () => {} });
   // The plugin registers its submit_to_review tool through the host tools service.
   ctx.set('tools', { register: () => () => {} });
