@@ -231,6 +231,16 @@ function envelope(value: RecordValue): RecordValue {
   const { event: _event, ...fields } = value;
   return { [NS]: fields };
 }
+function mapAvailableCommands(commands: RecordValue[]) {
+  return commands.map((c: RecordValue) => ({
+    name: c.name,
+    description: c.description || '',
+    ...(c.hasInput ? { input: { hint: c.inputHint || 'Arguments' } } : {}),
+  }));
+}
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
 function updateFor(event: RecordValue, toolUpdate = false): SessionUpdate | undefined {
   const common = { _meta: envelope(event) };
   switch (event.event) {
@@ -245,7 +255,21 @@ function updateFor(event: RecordValue, toolUpdate = false): SessionUpdate | unde
       ...(event.rawOutput !== undefined ? { rawOutput: event.rawOutput } : event.text ? { rawOutput: event.text } : {}),
       ...(event.content !== undefined ? { content: event.content } : event.text ? { content: [{ type: 'content' as const, content: { type: 'text' as const, text: event.text } }] } : {}) };
     case 'mode_changed': return { ...common, sessionUpdate: 'current_mode_update', currentModeId: event.payload.currentModeId };
-    case 'available_commands_update': return { ...common, sessionUpdate: 'available_commands_update', availableCommands: event.payload.availableCommands.map((c: RecordValue) => ({ name: c.name, description: c.description || '', ...(c.hasInput ? { input: { hint: c.inputHint || 'Arguments' } } : {}) })) };
+    case 'available_commands_update': return { ...common, sessionUpdate: 'available_commands_update', availableCommands: mapAvailableCommands(event.payload.availableCommands) };
+    case 'usage': {
+      const payload = event.payload;
+      if (!payload || !isNonNegativeInteger(payload.used) || !isNonNegativeInteger(payload.size)) return undefined;
+      const cost = payload.cost && typeof payload.cost.amount === 'number' && Number.isFinite(payload.cost.amount) && typeof payload.cost.currency === 'string' && payload.cost.currency
+        ? { amount: payload.cost.amount, currency: payload.cost.currency }
+        : undefined;
+      return {
+        _meta: { ...common._meta, ...(payload.breakdown && typeof payload.breakdown === 'object' ? { usage: payload.breakdown } : {}) },
+        sessionUpdate: 'usage_update',
+        used: payload.used,
+        size: payload.size,
+        ...(cost ? { cost } : {}),
+      };
+    }
     case 'plan': return { ...common, sessionUpdate: 'plan', entries: event.entries || event.payload?.entries || [] };
     default: return undefined;
   }
@@ -355,6 +379,7 @@ export function attachAcpConnection(ws: WebSocket, req?: IncomingMessage, backen
     }
     else if (event.event === 'session_meta') {
       if (event.payload.configOptions) notify('session/update', { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: configOptions(event.payload) } });
+      if (Array.isArray(event.payload.availableCommands)) notify('session/update', { sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: mapAvailableCommands(event.payload.availableCommands) } });
       if (extensions) notify(`${EXT}session/meta`, { ...event, event: undefined });
     } else if (extensions && event.type !== 'sessions_list' && !['session_ready', 'done'].includes(event.event) && (!summary || !['turn_state', 'turn_sync', 'background_task', 'usage'].includes(event.event))) {
       const { event: name, type, ...params } = event;
@@ -514,7 +539,7 @@ export function attachAcpConnection(ws: WebSocket, req?: IncomingMessage, backen
         const tCmds = performance.now();
         notify('session/update', { sessionId: id, update: {
           sessionUpdate: 'available_commands_update',
-          availableCommands: status.availableCommands.map((c: RecordValue) => ({ name: c.name, description: c.description || '', ...(c.hasInput ? { input: { hint: c.inputHint || 'Arguments' } } : {}) })),
+          availableCommands: mapAvailableCommands(status.availableCommands),
         } });
         await readWhileActive(output);
         commandsNotifyMs = performance.now() - tCmds;

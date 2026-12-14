@@ -236,6 +236,18 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           res.end(JSON.stringify({ agents: presetCatalog(presets, hiddenAgents) }));
           return;
         }
+        if (url.pathname === '/api/1agents-acp/usage' && req.method === 'GET') {
+          const id = url.searchParams.get('id');
+          if (!id || id.length > 256) throw new Error('Session id required');
+          const resolved = await ctx.sessionController.resolveAgent(id as SessionId);
+          if ('error' in resolved) throw resolved.error;
+          const abort = new AbortController();
+          req.once('close', () => { if (!res.writableEnded) abort.abort(); });
+          const report = await adapter.usage(resolved.agent, abort.signal);
+          res.statusCode = !report.supported ? 404 : report.ok ? 200 : report.error?.includes('not installed') ? 503 : 502;
+          res.end(JSON.stringify(report));
+          return;
+        }
         if (url.pathname !== '/api/1agents-acp/session' || !['GET', 'POST'].includes(req.method!)) { res.statusCode = 404; res.end('{}'); return; }
         const id = url.searchParams.get('id');
         if (!id || id.length > 256) throw new Error('Session id required');

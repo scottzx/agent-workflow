@@ -79,6 +79,35 @@ export function validateSessionPolicies(policies: SessionPolicy[] = []): Session
     seen.add(key); return normalized;
   });
 }
+export interface SessionUsageSnapshot {
+  used: number;
+  size: number;
+  cost?: { amount: number; currency: string };
+  breakdown?: Record<string, unknown>;
+}
+export interface AgentUsageWindow {
+  name: string;
+  scope?: string;
+  seconds?: number | null;
+  usedPct?: number;
+  remainingPct?: number;
+  resetsAt?: string | null;
+}
+export interface AgentUsageReport {
+  supported: boolean;
+  ok: boolean;
+  agent: string;
+  type: string;
+  source?: string;
+  status?: string;
+  plan?: string;
+  balance?: number | null;
+  credits?: number | string | null;
+  retrievedAt?: string;
+  windows?: AgentUsageWindow[];
+  formatted?: string;
+  error?: string;
+}
 export interface Capabilities {
   agent: string;
   writable?: boolean;
@@ -86,6 +115,7 @@ export interface Capabilities {
   commands: AvailableCommand[];
   configOptions: SessionConfigOption[];
   modes?: SessionModeState;
+  usage?: SessionUsageSnapshot;
 }
 type Link = Awaited<ReturnType<typeof connect>>;
 /** A failed remote close must keep its identity until the host explicitly recovers it. */
@@ -248,6 +278,37 @@ export class AcpAdapter implements LlmAdapter {
     }
     return capabilities;
   }
+  async usage(agent: Agent, signal?: AbortSignal): Promise<AgentUsageReport> {
+    const name = this.agentName(agent);
+    if (!name) throw new Error('This session is not bound to an ACP Agent');
+    const report = await this.fetchAgentUsage(name, signal);
+    if (!report) throw new Error('ACP service usage endpoint is unavailable');
+    return report;
+  }
+  private async fetchAgentUsage(agentName: string, signal?: AbortSignal): Promise<AgentUsageReport | undefined> {
+    const endpoint = new URL(`/agents/${encodeURIComponent(agentName)}/usage`, this.config.serviceUrl);
+    const timeout = AbortSignal.timeout(15_000);
+    const combined = signal
+      ? AbortSignal.any([this.lifetime.signal, signal, timeout])
+      : AbortSignal.any([this.lifetime.signal, timeout]);
+    let response: Response;
+    try {
+      response = await fetch(endpoint, { headers: { accept: 'application/json' }, signal: combined });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return undefined;
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      return undefined;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
+    const record = body as Record<string, unknown>;
+    if (typeof record.supported !== 'boolean') return undefined;
+    return record as unknown as AgentUsageReport;
+  }
   /** Import native history without prompting; callers persist the returned service identity before creating DSH history.
    * @param name Configured ACP registry identifier.
    * @param cwd Existing original working directory.
@@ -293,13 +354,15 @@ export class AcpAdapter implements LlmAdapter {
     const disposers: (() => void)[] = [];
     this.commandDisposers.set(agent.id, disposers);
     for (const command of commands) {
+      // Normalize optional leading slashes advertised by some ACP adapters.
+      const name = command.name.replace(/^\/+/, '');
       // /model is the client picker over the Agent's advertised model options.
-      if (command.name === 'model' || !/^[a-z][a-z0-9_-]*$/.test(command.name)) continue;
+      if (name === 'model' || !/^[a-z][a-z0-9_-]*$/.test(name)) continue;
       disposers.push(scope.commands.register({
-        name: command.name, description: command.description || `ACP /${command.name}`,
+        name, description: command.description || `ACP /${name}`,
         ...(command.input ? { input: { hint: command.input.hint || 'Arguments' } } : {}),
         handler: ({ rawInput }) => {
-          agent.followup({ id: randomUUID() as MessageId, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `/${command.name}${rawInput}` }] });
+          agent.followup({ id: randomUUID() as MessageId, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `/${name}${rawInput}` }] });
           return { kind: 'success' };
         },
       }));
@@ -417,6 +480,19 @@ export class AcpAdapter implements LlmAdapter {
             this.publishCommands(agent, update.availableCommands);
           } else if (update.sessionUpdate === 'config_option_update') capabilities.configOptions = update.configOptions;
           else if (update.sessionUpdate === 'current_mode_update' && capabilities.modes) capabilities.modes.currentModeId = update.currentModeId;
+          else if (update.sessionUpdate === 'usage_update') {
+            const breakdown = update._meta && typeof update._meta === 'object' && !Array.isArray(update._meta)
+              && typeof (update._meta as Record<string, unknown>).usage === 'object'
+              && (update._meta as Record<string, unknown>).usage !== null
+              ? (update._meta as Record<string, unknown>).usage as Record<string, unknown>
+              : undefined;
+            capabilities.usage = {
+              used: update.used,
+              size: update.size,
+              ...(update.cost ? { cost: update.cost } : {}),
+              ...(breakdown ? { breakdown } : {}),
+            };
+          }
           this.output.get(agent.id)?.(update);
         },
         permission: (p, s) => this.permission(agent, p, interactionSignal(s)),
@@ -1033,6 +1109,19 @@ export class AcpAdapter implements LlmAdapter {
     const cancel = () => { if (binding?.sessionId) void active?.rpc.notify('session/cancel', { sessionId: binding.sessionId }).catch(() => {}); };
     signal.addEventListener('abort', cancel, { once: true });
     try {
+      if (/^\/(?:usage|quota)\s*$/i.test(promptText.trim())) {
+        const usageReport = await this.fetchAgentUsage(options.model, signal);
+        signal.throwIfAborted();
+        if (usageReport?.supported) {
+          const reply = usageReport.formatted
+            || (usageReport.error ? `查询配额失败：${usageReport.error}` : '未获取到配额数据。');
+          emit('text', reply, { messagePhase: 'final_answer' });
+          endBlock();
+          mirrorOutcome = 'completed';
+          queue.push({ type: 'finish', reason: { kind: 'stop' } });
+          return;
+        }
+      }
       if (this.diagnostics) await save(async () => {
         const turnStartSeq = boundary?.openTurnStartSeq;
         if (turnStartSeq == null) throw new Error('ACP diagnostic turn boundary is unavailable');

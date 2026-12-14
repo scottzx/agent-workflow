@@ -2,6 +2,7 @@
 import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AcpModelSelect,
+  formatCopy,
   getModelCommandIcon,
   installModelSelectStyles,
 } from './model-select.js';
@@ -53,6 +54,15 @@ const dictionaries = {
     emptyModels: '暂无可用模型',
     emptyEfforts: '当前模型未提供推理等级。',
     fileOpenError: '无法打开文件：{path}',
+    usage: '配额用量',
+    usageDescription: '查看 Antigravity 账号配额消耗与重置时间',
+    usagePlan: '套餐',
+    usageCredits: 'AI Credits',
+    usageRemaining: '剩余 {pct}%',
+    usageUsed: '已用 {pct}%',
+    usageResets: '重置：{time}',
+    usageEmpty: '暂无配额窗口数据',
+    usageUnavailable: '当前会话不支持本地 /usage 查询',
   },
   en: {
     model: 'Model',
@@ -90,6 +100,15 @@ const dictionaries = {
     emptyModels: 'No models available.',
     emptyEfforts: 'This model provides no reasoning effort levels.',
     fileOpenError: 'Could not open file: {path}',
+    usage: 'Usage',
+    usageDescription: 'View Antigravity account quota consumption and reset times',
+    usagePlan: 'Plan',
+    usageCredits: 'AI Credits',
+    usageRemaining: '{pct}% left',
+    usageUsed: '{pct}% used',
+    usageResets: 'Resets: {time}',
+    usageEmpty: 'No quota windows reported',
+    usageUnavailable: 'Local /usage is not supported for this session',
   },
 };
 
@@ -109,6 +128,34 @@ async function acpRequest(sessionId, change, signal) {
   const value = await response.json();
   if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
   return value;
+}
+
+async function acpUsageRequest(sessionId, signal) {
+  const response = await fetch(`/api/1agents-acp/usage?id=${encodeURIComponent(sessionId)}`, {
+    credentials: 'same-origin',
+    ...(signal ? { signal } : {}),
+  });
+  const value = await response.json();
+  if (!response.ok || value.ok === false) throw new Error(value.error || `HTTP ${response.status}`);
+  return value;
+}
+
+function formatUsageResetTime(resetsAt) {
+  if (!resetsAt) return '';
+  const parsed = Date.parse(resetsAt);
+  if (!Number.isFinite(parsed)) return String(resetsAt);
+  const diffMs = parsed - Date.now();
+  const iso = new Date(parsed).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC');
+  if (diffMs <= 0) return iso;
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  const parts = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0 && days === 0) parts.push(`${minutes}m`);
+  return parts.length > 0 ? `${parts.join(' ')} (${iso})` : iso;
 }
 
 export function apply(ctx) {
@@ -167,6 +214,7 @@ export function apply(ctx) {
     return selected;
   };
   const isAcp = id => String(presetOf(id) ?? '').startsWith('oneagents-acp-');
+  const isAntigravity = id => isAcp(id) && antigravityPresets.has(String(presetOf(id)).slice('oneagents-acp-'.length));
   // One composer block per session: an ACP connection reason wins over a running A2A turn.
   const acpBlocks = new Map();
   const a2aBlocks = new Map();
@@ -337,6 +385,50 @@ export function apply(ctx) {
       available: ctx.sessions.subagentAddress(sessionId) === undefined,
     }),
   }, ModelControls));
+
+  ctx.effect(() => ctx.commandUi.register({
+    name: 'usage',
+    label: () => t('usage'),
+    description: () => t('usageDescription'),
+    available: session => ctx.sessions.subagentAddress(session.sessionId) === undefined && isAntigravity(session.sessionId),
+    ui: {
+      kind: 'popupSelect',
+      options: async ({ sessionId }) => {
+        if (!isAntigravity(sessionId)) throw new Error(t('usageUnavailable'));
+        const report = await acpUsageRequest(sessionId);
+        const rows = [];
+        if (report.plan) {
+          rows.push({ id: 'plan', label: `${t('usagePlan')}: ${report.plan}`, detail: report.agent || '' });
+        }
+        for (let i = 0; i < (Array.isArray(report.windows) ? report.windows.length : 0); i++) {
+          const win = report.windows[i];
+          const label = win.scope ? `${win.name} (${win.scope})` : win.name;
+          const parts = [];
+          if (typeof win.remainingPct === 'number') parts.push(formatCopy(t, 'usageRemaining', { pct: win.remainingPct }));
+          if (typeof win.usedPct === 'number') parts.push(formatCopy(t, 'usageUsed', { pct: win.usedPct }));
+          const reset = formatUsageResetTime(win.resetsAt);
+          if (reset) parts.push(formatCopy(t, 'usageResets', { time: reset }));
+          rows.push({ id: `window-${i}`, label, detail: parts.join(' · ') });
+        }
+        if (report.credits !== undefined && report.credits !== null) {
+          rows.push({ id: 'credits', label: t('usageCredits'), detail: String(report.credits) });
+        } else if (report.balance !== undefined && report.balance !== null) {
+          rows.push({ id: 'balance', label: t('usageCredits'), detail: String(report.balance) });
+        }
+        if (rows.length === 0 && typeof report.formatted === 'string' && report.formatted.trim()) {
+          const lines = report.formatted.trim().split(/\r?\n/).filter(Boolean).slice(0, 12);
+          for (let i = 0; i < lines.length; i++) {
+            rows.push({ id: `line-${i}`, label: lines[i] });
+          }
+        }
+        if (rows.length === 0) {
+          rows.push({ id: 'empty', label: t('usageEmpty'), detail: report.agent || '' });
+        }
+        return rows;
+      },
+      onSelect: async () => {},
+    },
+  }));
 
   const modelCommandIcon = getModelCommandIcon();
   ctx.effect(() => ctx.commandUi.register({

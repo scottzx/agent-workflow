@@ -10,6 +10,7 @@
 import http from 'node:http';
 import { discoverAgents } from './catalog.js';
 import { loadAgentProfilesSafe } from './agent-profiles.js';
+import { queryAgentUsage, type AgentUsageReport, type QueryAgentUsageOptions } from './agent-usage.js';
 import type { AddressInfo } from 'node:net';
 import { nodeIdentity } from '@1agents/dreammate-node';
 import { reportAndHoldRegistration } from '@1agents/dreammate-node/client';
@@ -31,10 +32,16 @@ const json = (res: http.ServerResponse, status: number, body: unknown): void => 
   res.end(payload);
 };
 
-export function createAcpServer(): {
+export interface CreateAcpServerOptions {
+  /** Injected for tests; overrides the native CLI usage query handler. */
+  queryUsage?: (agentId: string, options?: QueryAgentUsageOptions) => Promise<AgentUsageReport>;
+}
+
+export function createAcpServer(options: CreateAcpServerOptions = {}): {
   server: http.Server;
   bridge: ReturnType<typeof attachBridgeServer>;
 } {
+  const queryUsage = options.queryUsage ?? queryAgentUsage;
   const server = http.createServer((req, res) => {
     void (async () => {
       try {
@@ -44,6 +51,28 @@ export function createAcpServer(): {
           res.setHeader('Cache-Control', 'no-store');
           const { profiles } = loadAgentProfilesSafe();
           return json(res, 200, { agents: discoverAgents({ profiles }).map(({ path: _path, ...agent }) => agent) });
+        }
+        const usageMatch = req.method === 'GET' ? pathname.match(/^\/agents\/([^/]+)\/usage$/) : null;
+        if (usageMatch) {
+          res.setHeader('Cache-Control', 'no-store');
+          let agentName: string;
+          try {
+            agentName = decodeURIComponent(usageMatch[1]);
+          } catch {
+            return json(res, 400, { error: 'Invalid Agent name' });
+          }
+          if (!/^[a-zA-Z0-9_-]+$/.test(agentName)) {
+            return json(res, 400, { error: 'Invalid Agent name' });
+          }
+          const abort = new AbortController();
+          req.once('close', () => {
+            if (!res.writableEnded) abort.abort();
+          });
+          const report = await queryUsage(agentName, { signal: abort.signal });
+          if (!report.supported) return json(res, 404, report);
+          if (report.ok) return json(res, 200, report);
+          const status = report.error?.includes('not installed') ? 503 : 502;
+          return json(res, status, report);
         }
         const identity = await nodeIdentity();
 

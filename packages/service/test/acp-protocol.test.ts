@@ -527,3 +527,47 @@ test('a capacity refusal reaches the client with its reason and occupancy', asyn
   assert.equal(error?.message, 'ACP capacity is full: 8 of 8 process slots are in use. Archive or close an ACP session, then retry.');
   assert.deepEqual(error?.data, { used: 8, limit: 8, hardLimit: 12, availableSlots: 0 });
 });
+
+test('out-of-turn session_meta forwards available_commands_update over session/update', async t => {
+  const f = await fixture(t);
+  const a = await f.connect();
+  const { sessionId } = await a.connection.agent.request('session/new', { cwd: '/tmp', mcpServers: [] });
+  const live = f.sessions.get(sessionId);
+  live.ws.send(JSON.stringify({
+    event: 'session_meta',
+    sessionId,
+    payload: {
+      availableCommands: [{ name: 'compact', description: 'Compact context', hasInput: false }],
+    },
+  }));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const cmdUpdate = a.updates.find(u => u.update?.sessionUpdate === 'available_commands_update');
+  assert.deepEqual(cmdUpdate?.update, {
+    sessionUpdate: 'available_commands_update',
+    availableCommands: [{ name: 'compact', description: 'Compact context' }],
+  });
+});
+
+test('usage events with valid used/size forward standard ACP usage_update', async t => {
+  const f = await fixture(t);
+  const a = await f.connect();
+  const { sessionId } = await a.connection.agent.request('session/new', { cwd: '/tmp', mcpServers: [] });
+  const live = f.sessions.get(sessionId);
+  live.ws.send(JSON.stringify({
+    event: 'usage',
+    sessionId,
+    payload: {
+      used: 1200,
+      size: 200000,
+      cost: { amount: 0.05, currency: 'USD' },
+      breakdown: { inputTokens: 800, outputTokens: 400 },
+    },
+  }));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  const usageUpdate = a.updates.find(u => u.update?.sessionUpdate === 'usage_update')?.update;
+  assert.ok(usageUpdate && usageUpdate.sessionUpdate === 'usage_update');
+  assert.equal(usageUpdate.used, 1200);
+  assert.equal(usageUpdate.size, 200000);
+  assert.deepEqual(usageUpdate.cost, { amount: 0.05, currency: 'USD' });
+  assert.deepEqual(usageUpdate._meta?.usage, { inputTokens: 800, outputTokens: 400 });
+});

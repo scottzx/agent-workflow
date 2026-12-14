@@ -609,3 +609,40 @@ test("unified client mounts A2A Workbench sidebar panel when /workbench/ui/api/s
     assert.equal(slots.has("main:oneagents-a2a-workbench"), false);
   }
 });
+
+test('the bundled client registers /usage only for Antigravity presets and renders quota windows', async () => {
+  const f = mount('oneagents-acp-agy2', true, undefined, async url => {
+    if (url === '/api/1agents-acp/usage?id=main') {
+      return {
+        ok: true,
+        json: async () => ({
+          supported: true,
+          ok: true,
+          agent: 'agy2',
+          type: 'antigravity',
+          plan: 'pro',
+          windows: [
+            { name: '5-hour', scope: 'gemini', usedPct: 25, remainingPct: 75, resetsAt: '2026-12-13T18:00:00Z' },
+          ],
+          credits: 500,
+        }),
+      };
+    }
+    return { ok: true, json: async () => f.native };
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const usageCmd = f.commands.get('usage');
+  assert.ok(usageCmd, 'usage command registered');
+  assert.equal(usageCmd.available({ sessionId: 'main' }), true);
+  f.setPreset('other', 'oneagents-acp-grok-build');
+  assert.equal(usageCmd.available({ sessionId: 'other' }), false);
+  f.setPreset('std', 'standard');
+  assert.equal(usageCmd.available({ sessionId: 'std' }), false);
+
+  const rows = await usageCmd.ui.options({ sessionId: 'main' });
+  assert.equal(rows.some(r => r.id === 'plan' && r.label.includes('pro')), true);
+  assert.equal(rows.some(r => r.id === 'window-0' && r.label === '5-hour (gemini)'), true);
+  assert.equal(rows.some(r => r.id === 'credits' && r.detail === '500'), true);
+  await usageCmd.ui.onSelect(rows[0], { sessionId: 'main' });
+  f.dispose();
+});
