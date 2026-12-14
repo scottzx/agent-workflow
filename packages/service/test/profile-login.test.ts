@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { keychainPayload, loginProfileWithRefreshToken } from '../src/profile-login.js';
+import { keychainPayload, loginProfileWithRefreshToken, oauthClientsFromEnv } from '../src/profile-login.js';
 
 const HOME = mkdtempSync(join(tmpdir(), 'acp-profile-login-'));
 
@@ -39,6 +39,7 @@ test('a valid refresh token is exchanged and written into the profile keychain',
     home: HOME,
     id: 'agy2',
     refreshToken: '1//old',
+    oauthClients: [{ id: 'test-client.apps.googleusercontent.com', secret: 'test-secret' }],
     keychainPassword: () => 'secret',
     run: args => { calls.push(args); return ''; },
     fetchImpl: (async () => new Response(JSON.stringify({
@@ -65,8 +66,40 @@ test('an invalid_grant explains the browser fallback instead of blaming the netw
     home: HOME,
     id: 'agy3',
     refreshToken: '1//dead',
+    oauthClients: [{ id: 'test-client.apps.googleusercontent.com', secret: 'test-secret' }],
     keychainPassword: () => 'secret',
     run: () => '',
     fetchImpl: (async () => new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 })) as typeof fetch,
   }), /invalid_grant/);
+});
+
+test('the OAuth clients come from ACP_OAUTH_CLIENTS, never from the source tree', () => {
+  assert.deepEqual(oauthClientsFromEnv({}), []);
+  assert.deepEqual(
+    oauthClientsFromEnv({ ACP_OAUTH_CLIENTS: JSON.stringify([{ id: 'a.apps.googleusercontent.com', secret: 's1' }]) }),
+    [{ id: 'a.apps.googleusercontent.com', secret: 's1' }],
+  );
+  assert.throws(() => oauthClientsFromEnv({ ACP_OAUTH_CLIENTS: 'not json' }), /JSON array/);
+  assert.throws(() => oauthClientsFromEnv({ ACP_OAUTH_CLIENTS: '[]' }), /at least one/);
+  assert.throws(() => oauthClientsFromEnv({ ACP_OAUTH_CLIENTS: '[{"id":"only-id"}]' }), /at least one/);
+});
+
+test('a login without ACP_OAUTH_CLIENTS fails closed before any network call', async () => {
+  const previous = process.env.ACP_OAUTH_CLIENTS;
+  delete process.env.ACP_OAUTH_CLIENTS;
+  try {
+    let called = false;
+    await assert.rejects(loginProfileWithRefreshToken({
+      home: HOME,
+      id: 'agy4',
+      refreshToken: '1//x',
+      keychainPassword: () => 'secret',
+      run: () => '',
+      fetchImpl: (async () => { called = true; return new Response('{}', { status: 200 }); }) as typeof fetch,
+    }), /ACP_OAUTH_CLIENTS/);
+    assert.equal(called, false, 'no OAuth request may be attempted without a configured client');
+  } finally {
+    if (previous === undefined) delete process.env.ACP_OAUTH_CLIENTS;
+    else process.env.ACP_OAUTH_CLIENTS = previous;
+  }
 });
