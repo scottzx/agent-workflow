@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "roleId": "acp-deployer",
+  "self_check": [
+    "No unrelated uncommitted files in git status were reverted, cleaned, or modified",
+    "All required package builds, embeds, and verify-package-build.mjs exited 0",
+    "Release tarball path and SHA-256 are recorded in the job directory report",
+    "No secrets, tokens, or credentials appear in reports or command outputs"
+  ]
+}

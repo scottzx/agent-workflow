@@ -1,0 +1,12 @@
+{
+  "id": "acp-deployer",
+  "version": "1.0.0",
+  "instructionsPath": "ROLE.md",
+  "skills": [
+    {
+      "key": "acp-deployer",
+      "name": "acp-deployer"
+    }
+  ],
+  "entrySkill": "acp-deployer"
+}
