@@ -1,0 +1,4 @@
+[submodule "media/promo-film"]
+	path = media/promo-film
+	url = https://github.com/scottzx/agent-workflow-film.git
+	branch = main
