@@ -196,7 +196,8 @@ async function fixture(t) {
       return { accepted: true };
     },
   };
-  const host = { sessionController: controller };
+  const modelController = {};
+  const host = { sessionController: controller, modelController };
   const backend = new DshA2ABackend(host, diagnostics);
   t.after(async () => { await ctx.fiber.dispose(); await rm(cwd, { recursive: true, force: true }); });
   return {
@@ -204,7 +205,7 @@ async function fixture(t) {
       const id = await diagnostics.begin(identity({ sessionId: agent.id, turn, requestIds: [requestId] }));
       await diagnostics.submitted(id); await diagnostics.settle(id, error);
     },
-    cwd, backend, ctx, agents, pending, cancels, prompts, creates, controller, admitted,
+    cwd, backend, ctx, agents, pending, cancels, prompts, creates, controller, modelController, admitted,
     get listenerCount() { return activeListeners; },
     get createCount() { return createCount; }, get resolveCount() { return resolveCount; },
     set promptBehavior(value) { promptBehavior = value; },
@@ -243,7 +244,7 @@ function modelHost(f, groups = [{ id: 'deepseek', name: 'DeepSeek', models: [{ i
   const { create, prompt } = f.controller;
   f.controller.create = async request => { calls.push('create'); return create(request); };
   f.controller.prompt = async (request, signal) => { calls.push('prompt'); return prompt(request, signal); };
-  f.controller.modelCatalog = async () => { calls.push('catalog'); return { default: { provider: 'minimax-cn', model: 'MiniMax-M3.1-Flash' }, routableProviders: groups.map(group => group.id), groups, failures: [] }; };
+  f.modelController.catalog = async () => { calls.push('catalog'); return { default: { provider: 'minimax-cn', model: 'MiniMax-M3.1-Flash' }, routableProviders: groups.map(group => group.id), groups, failures: [] }; };
   f.controller.selectModel = async request => { calls.push('select'); selections.push(request); return { selected: { provider: request.provider, model: request.model } }; };
   return { calls, selections };
 }

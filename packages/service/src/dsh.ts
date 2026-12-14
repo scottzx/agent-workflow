@@ -3,7 +3,7 @@
  * The published runtime entry is vendor/dsh/package-entry.js (static ESM). This module
  * remains the type-level package root used by dist/src/package.d.ts. */
 export const name = 'oneagents-acp';
-export const inject = ['llm', 'agents', 'approval', 'userQuestions', 'commands', 'sessionProjections', 'webServer', 'sessionController', 'agentPresets', 'sessions', 'sessionPersistence', 'workspaceRegistry', 'tools', 'connection'];
+export const inject = ['llm', 'agents', 'approval', 'userQuestions', 'commands', 'sessionProjections', 'webServer', 'sessionController', 'modelController', 'agentPresets', 'sessions', 'sessionPersistence', 'workspaceRegistry', 'tools', 'connection'];
 
 /** Keep the service API usable without loading plugin code or DSH declarations.
  * The fully typed plugin entry is available from /dsh. */

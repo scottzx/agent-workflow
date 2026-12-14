@@ -18,11 +18,13 @@ async function makeBackend(t, { models, catalogThrows } = {}) {
     session: { id: 'session-1', header: { cwd, agentPreset: 'standard' } },
     model: { select: selection => selectCalls.push(selection) },
   };
-  const controller = {
-    modelCatalog: async () => {
+  const modelController = {
+    catalog: async () => {
       if (catalogThrows) throw new Error('catalog unavailable');
       return { default: { provider: 'default-provider', model: 'default-model' }, groups: [{ id: 'deepseek', name: 'DeepSeek', models }], failures: [] };
     },
+  };
+  const controller = {
     create: async request => ({ sessionId: 'session-1', agentPreset: request.agentPreset }),
     resolveAgent: async id => (id === 'session-1' ? { agent } : { error: new Error('unavailable') }),
     selectModel: async request => {
@@ -31,7 +33,7 @@ async function makeBackend(t, { models, catalogThrows } = {}) {
         ...(request.reasoningEffort ? { reasoningEffort: request.reasoningEffort } : {}) } };
     },
   };
-  const ctx = { sessionController: controller, llm: { resolveCallConfig: async () => {} }, get: () => undefined };
+  const ctx = { sessionController: controller, modelController, llm: { resolveCallConfig: async () => {} }, get: () => undefined };
   return { backend: new DshA2ABackend(ctx), cwd, selections, selectCalls, agent };
 }
 

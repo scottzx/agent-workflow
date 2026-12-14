@@ -1,5 +1,3 @@
-- id: ui-model-selection
-  disabled: true
 - insert:
     - id: oneagents-acp
       name: '@1agents/acp-service'

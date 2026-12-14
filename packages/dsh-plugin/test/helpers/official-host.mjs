@@ -34,6 +34,7 @@ export async function officialHost(directory, serviceUrl, onTurnEnd) {
   for (const name of ['approval', 'userQuestions', 'workspaceRegistry']) ctx.provide(name, {});
   ctx.provide('commands', { register: () => () => {} });
   ctx.provide('agentPresets', { register: async () => () => {} });
+  ctx.provide('modelController', { catalog: async () => ({ default: { provider: '1agents-acp', model: 'codex' }, routableProviders: [], groups: [], failures: [] }) });
   let nextSession = 0;
   // The controller fixture delegates task creation and input to actual Agents;
   // the error path, native process, host loop, transport and task store are real.

@@ -672,7 +672,7 @@ export class DshA2ABackend implements A2ABackend {
 
   /** Standard routes currently advertised by this host. Does not create a session. */
   async modelCatalog() {
-    return projectModelCatalog(await this.ctx.sessionController.modelCatalog());
+    return projectModelCatalog(await this.ctx.modelController.catalog());
   }
 
   /**
@@ -682,9 +682,9 @@ export class DshA2ABackend implements A2ABackend {
   async checkRouteAvailability(input: { provider?: string; model?: string; agentPreset?: string; signal?: AbortSignal }): Promise<void> {
     if (input.signal?.aborted) return;
     if (!input.provider || !input.model || input.agentPreset?.startsWith('oneagents-acp-')) return;
-    if (typeof this.ctx.sessionController?.modelCatalog !== 'function') return;
+    if (typeof this.ctx.modelController?.catalog !== 'function') return;
     let raw: unknown;
-    try { raw = await this.ctx.sessionController.modelCatalog(); } catch { return; }
+    try { raw = await this.ctx.modelController.catalog(); } catch { return; }
     if (input.signal?.aborted) return;
     if (!raw || typeof raw !== 'object') return;
     const record = raw as { failures?: unknown; value?: { failures?: unknown } };
@@ -1142,7 +1142,7 @@ export class DshA2ABackend implements A2ABackend {
     if (agentPreset?.startsWith('oneagents-acp-')) throw sessionError('MODEL_SELECTION_UNSUPPORTED', 'provider and model apply only to standard presets');
     const requested: ModelRoute = { provider: input.provider!, model: input.model! };
     let catalog: unknown;
-    try { catalog = await this.ctx.sessionController.modelCatalog(); }
+    try { catalog = await this.ctx.modelController.catalog(); }
     catch { catalog = undefined; }
     signal?.throwIfAborted();
     const groups = modelGroups(catalog);

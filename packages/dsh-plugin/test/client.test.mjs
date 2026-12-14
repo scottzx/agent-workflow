@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 function mount(preset, writable = true, assistantChildren, customFetch, reactHooks = {}, overrides = {}) {
   let client, command;
+  const commands = new Map();
   const remoteHandlers = new Map();
   const localHandlers = new Map();
   const documentListeners = new Map();
@@ -56,14 +57,21 @@ function mount(preset, writable = true, assistantChildren, customFetch, reactHoo
       binding: id => ({ session: { projections: { faceOf: name => ({ subscribe: () => () => {}, getSnapshot: () => name === "modelSelection" ? overrides.modelSelection?.(id) : (presets.get(id) ?? preset) }) } } }), subagentAddress: id => overrides.subagentAddress?.(id),
     },
     sidebarRight: { openResource: overrides.openResource ?? ((...args) => openedResources.push(args)) },
-    remote: { $on: (name, handler) => remoteHandlers.set(name, handler), session: {
-      modelCatalog: async () => overrides.modelCatalog ? overrides.modelCatalog() : ({ ok: true, value: { groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'dsh-model', name: 'DSH model' }] }] } }),
-      selectModel: async value => { calls.push(value); return overrides.selectModel ? overrides.selectModel(value) : { ok: true }; },
-    } },
-    commandUi: { register: value => { command = value; } },
+    remote: {
+      $on: (name, handler) => remoteHandlers.set(name, handler),
+      models: {
+        catalog: async () => overrides.modelCatalog ? overrides.modelCatalog() : ({ ok: true, value: { groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'dsh-model', name: 'DSH model' }] }] } }),
+      },
+      session: {
+        selectModel: async value => { calls.push(value); return overrides.selectModel ? overrides.selectModel(value) : { ok: true }; },
+      },
+    },
+    commandUi: { register: value => { commands.set(value.name, value); if (value.name === 'acp-model') command = value; } },
   };
+  assert.equal(client.inject.includes('remote.models'), false, 'client leaves DSH model catalog to native ui-model-selection');
+  assert.equal(client.inject.includes('remote.session'), false, 'client leaves DSH session model selection to native ui-model-selection');
   client.apply(ctx);
-  return { command, calls, slots, blocks, native, nativeAssistant, nativeBash, openedResources, alerts, documentListenerCount: () => documentListeners.size,
+  return { command, commands, calls, slots, blocks, native, nativeAssistant, nativeBash, openedResources, alerts, documentListenerCount: () => documentListeners.size,
     emitDocumentClick: (href, options = {}) => {
       let prevented = false;
       documentListeners.get('click')?.({ button: 0, defaultPrevented: false, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
@@ -125,9 +133,11 @@ test('the bundled client shows a visible error when the Sidebar cannot open a fi
   f.dispose();
 });
 
-test('/model in ACP sessions uses native grouped options and forwards the native config id', async () => {
-  const { command, calls } = mount('oneagents-acp-codex');
+test('/acp-model in ACP sessions uses native grouped options and forwards the native config id', async () => {
+  const { command, commands, calls } = mount('oneagents-acp-codex');
+  assert.equal(commands.has('model'), false, 'native /model must remain owned by ui-model-selection');
   const context = { sessionId: 'acp-session' };
+  assert.equal(command.available(context), true);
   assert.equal(command.description(), 'description');
   const options = await command.ui.options(context);
   assert.equal(options[0].label, 'Native B');
@@ -136,14 +146,13 @@ test('/model in ACP sessions uses native grouped options and forwards the native
   assert.deepEqual(JSON.parse(calls[1][1].body), { configId: 'native-model', value: 'b' });
 });
 
-test('/model in standard sessions keeps the ordinary DSH selection API', async () => {
-  const { command, calls } = mount('standard');
+test('standard sessions leave /model and conversation.input.model to native ui-model-selection', async () => {
+  const { command, commands, slots } = mount('standard');
+  assert.equal(commands.has('model'), false);
+  assert.equal(slots.has('conversation.input.model'), false);
   const context = { sessionId: 'dsh-session' };
-  assert.equal(command.description(), 'description');
-  const options = await command.ui.options(context);
-  assert.equal(options[0].label, 'DSH model');
-  await command.ui.onSelect(options[0], context);
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ sessionId: 'dsh-session', provider: 'deepseek', model: 'dsh-model' }]);
+  assert.equal(command.available(context), false);
+  assert.equal((await command.ui.options(context)).length, 0);
 });
 
 
@@ -180,7 +189,8 @@ test('standard selection clears ACP loading before the projection catches up', a
   f.emitRemote('agent-preset/selected', context.sessionId, 'standard');
   assert.equal(f.blocks.get(context.sessionId), undefined);
   f.setPreset(context.sessionId, 'standard');
-  assert.equal((await f.command.ui.options(context))[0].label, 'DSH model');
+  assert.equal(f.command.available(context), false);
+  assert.equal((await f.command.ui.options(context)).length, 0);
   f.dispose();
 });
 
@@ -225,7 +235,7 @@ test('a late ACP success cannot restore writer contention in standard mode', asy
   resolveFetch({ ok: true, json: async () => f.native });
   assert.equal((await loading).length, 0);
   assert.equal(f.blocks.get(context.sessionId), undefined);
-  assert.equal((await f.command.ui.options(context))[0].label, 'DSH model');
+  assert.equal((await f.command.ui.options(context)).length, 0);
   f.dispose();
 });
 
@@ -241,7 +251,7 @@ for (const outcome of ['success', 'failure']) test('a late ACP configuration ' +
   settle(outcome === 'success' ? { ok: true, json: async () => f.native } : new Error('old configuration failed'));
   await updating;
   assert.equal(f.blocks.get(context.sessionId), undefined);
-  assert.equal((await f.command.ui.options(context))[0].label, 'DSH model');
+  assert.equal((await f.command.ui.options(context)).length, 0);
   f.dispose();
 });
 
@@ -296,7 +306,7 @@ test('configuration busy clears after a same-mode reconnect without showing the 
   const f = mount('oneagents-acp-codex', true, undefined, async (_url, options) =>
     options.method === 'POST' ? response : { ok: true, json: async () => f.native }, renderer.hooks);
   const context = { sessionId: 'reconnect-controls' };
-  const component = f.slots.get('conversation.input.model').component;
+  const component = f.slots.get('conversation.input.right').component;
   const render = () => renderer.render(component, context);
   await f.command.ui.options(context);
   const updating = render().props.onConfigure('native-model', 'b');
@@ -320,7 +330,7 @@ test('a previous mode configuration cannot clear a newer configuration busy stat
     return { ok: true, json: async () => f.native };
   }, renderer.hooks);
   const context = { sessionId: 'switch-controls' };
-  const component = f.slots.get('conversation.input.model').component;
+  const component = f.slots.get('conversation.input.right').component;
   const render = () => renderer.render(component, context);
   await f.command.ui.options(context);
   const first = render().props.onConfigure('native-model', 'b');
@@ -364,164 +374,22 @@ function textOf(node) {
   return "";
 }
 
-test("conversation.input.model declares official label and options child slots", () => {
+test("conversation.input.right mounts ACP controls without touching native conversation.input.model", () => {
   const f = mount("standard");
-  const entry = f.slots.get("conversation.input.model");
-  assert.deepEqual(JSON.parse(JSON.stringify(entry.options.children)), {
-    "conversation.input.model.label": { kind: "single", scope: "session", inline: true },
-    "conversation.input.model.options": { kind: "list", scope: "session" },
-  });
+  assert.equal(f.slots.has("conversation.input.model"), false);
+  const entry = f.slots.get("conversation.input.right");
+  assert.equal(entry.options.id, "oneagents-acp-model");
   assert.equal(entry.options.inject("s1").available, true);
+  const hooks = hookRenderer();
+  const std = mount("standard", true, undefined, undefined, hooks.hooks);
+  const stdEntry = std.slots.get("conversation.input.right");
+  assert.equal(hooks.render(stdEntry.component, { ...stdEntry.options.inject("s1"), locked: false }), null);
+  std.dispose();
   f.dispose();
 
-  const sub = mount("standard", true, undefined, undefined, {}, { subagentAddress: () => ({ id: "sub" }) });
-  assert.equal(sub.slots.get("conversation.input.model").options.inject("s2").available, false);
+  const sub = mount("oneagents-acp-codex", true, undefined, undefined, {}, { subagentAddress: () => ({ id: "sub" }) });
+  assert.equal(sub.slots.get("conversation.input.right").options.inject("s2").available, false);
   sub.dispose();
-});
-
-test("standard DSH session renders official capsule trigger, two-level popover, badges, and model.options slot", async () => {
-  const outer = hookRenderer();
-  const inner = hookRenderer();
-  let activeHooks = outer.hooks;
-  const catalogValue = {
-    default: { provider: "deepseek-account", model: "routing-group" },
-    groups: [
-      { id: "third-party", name: "Third Party", models: [{ id: "tp-1", name: "TP Model" }] },
-      {
-        id: "deepseek-account",
-        name: "Account",
-        models: [
-          {
-            id: "routing-group",
-            name: "routing group",
-            badge: { tone: "neutral", text: { zh: "平价", en: "Economy" } },
-            reasoning: { efforts: [{ id: "low", name: "Low" }, { id: "high", name: "High" }] },
-          },
-        ],
-      },
-    ],
-  };
-  let selectResult = { ok: true };
-  const labelSlots = [];
-  let optionsOwner = null;
-  const reactHooks = {
-    Fragment: Symbol.for("react.fragment"),
-    useState: init => activeHooks.useState(init),
-    useRef: init => activeHooks.useRef(init),
-    useSyncExternalStore: (sub, snap) => activeHooks.useSyncExternalStore(sub, snap),
-    useEffect: (fn, deps) => activeHooks.useEffect(fn, deps),
-    useLayoutEffect: (fn, deps) => activeHooks.useEffect(fn, deps),
-    useId: () => ":r1:",
-    useMemo: fn => fn(),
-  };
-  const f = mount("standard", true, undefined, undefined, reactHooks, {
-    modelCatalog: async () => ({ ok: true, value: catalogValue }),
-    modelSelection: () => ({ next: undefined }),
-    selectModel: async () => selectResult,
-  });
-  const entry = f.slots.get("conversation.input.model");
-  const injected = entry.options.inject("dsh-1");
-  const renderSlot = (name, owner, opts) => {
-    if (name === "conversation.input.model.label") {
-      labelSlots.push(owner);
-      return opts.fallback;
-    }
-    if (name === "conversation.input.model.options") {
-      optionsOwner = owner;
-      return { type: "team-toggle", props: { locked: owner.locked }, children: ["启用智能体团队协作"] };
-    }
-    return null;
-  };
-  const outerTree = entry.component({ ...injected, locked: false, renderSlot });
-  const StandardSelect = outerTree.type;
-  assert.equal(typeof StandardSelect, "function");
-
-  // Render StandardModelSelect with its own hook state; trigger initial catalog load.
-  const renderStandard = (extraProps = {}) => {
-    const prev = activeHooks;
-    activeHooks = inner.hooks;
-    try {
-      let tree;
-      const proxy = props => {
-        tree = StandardSelect(props);
-        return { children: [tree] };
-      };
-      return inner.render(proxy, { ...outerTree.props, ...extraProps });
-    } finally {
-      activeHooks = prev;
-    }
-  };
-
-  renderStandard();
-  await new Promise(resolve => setImmediate(resolve));
-
-  // Trigger shows badge ("平价"), model name ("routing group"), and effort ("effortDefault").
-  let tree = renderStandard();
-  const trigger = findNodes(tree, n => n.type === "button" && n.props?.className === "oacp-ms-trigger")[0];
-  assert.ok(trigger, "capsule trigger button should render");
-  assert.equal(trigger.props["aria-expanded"], false);
-  const triggerText = textOf(trigger);
-  assert.ok(triggerText.includes("平价"), "trigger should include localized model badge");
-  assert.ok(triggerText.includes("routing group"), "trigger should include model name");
-  assert.ok(triggerText.includes("effortDefault"), "trigger should include effort label");
-  assert.equal(labelSlots[labelSlots.length - 1].placement, "trigger");
-
-  // Open root popover menu.
-  trigger.props.onClick();
-  tree = renderStandard();
-  const menu = findNodes(tree, n => n.props?.className === "oacp-ms-menu")[0];
-  assert.ok(menu, "popover menu should render when open");
-  assert.equal(menu.props.role, "menu");
-  const cells = findNodes(menu, n => n.type === "button" && n.props?.className === "oacp-ms-cell");
-  assert.equal(cells.length, 2, "root pane should have Model and Reasoning Effort rows");
-  assert.ok(textOf(menu).includes("启用智能体团队协作"), "conversation.input.model.options child slot should mount inside root pane");
-  assert.equal(optionsOwner.locked, false);
-
-  // Drill into effort pane and choose High.
-  cells[1].props.onClick();
-  tree = renderStandard();
-  const effortButtons = findNodes(tree, n => n.type === "button" && n.props?.role === "menuitemradio");
-  assert.deepEqual(effortButtons.map(b => textOf(b)), ["effortDefault", "Low", "High"]);
-  effortButtons[2].props.onClick();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(JSON.parse(JSON.stringify(f.calls)), [
-    { sessionId: "dsh-1", provider: "deepseek-account", model: "routing-group", reasoningEffort: "high" },
-  ]);
-
-  // Reopen root pane, drill into model pane, verify provider ordering (deepseek-account first) and select third-party model.
-  tree = renderStandard();
-  findNodes(tree, n => n.type === "button" && n.props?.className === "oacp-ms-trigger")[0].props.onClick();
-  tree = renderStandard();
-  findNodes(tree, n => n.type === "button" && n.props?.className === "oacp-ms-cell")[0].props.onClick();
-  tree = renderStandard();
-  const modelButtons = findNodes(tree, n => n.type === "button" && n.props?.role === "menuitemradio");
-  assert.equal(modelButtons.length, 2);
-  assert.ok(textOf(modelButtons[0]).includes("routing group"), "deepseek-account should be ordered first");
-  assert.ok(textOf(modelButtons[1]).includes("TP Model"));
-
-  // Failed selection surfaces writer-held toast.
-  selectResult = { ok: false, error: { code: "session/writer-held", message: "busy" } };
-  modelButtons[1].props.onClick();
-  await new Promise(resolve => setImmediate(resolve));
-  tree = renderStandard();
-  const toasts = findNodes(tree, n => typeof n.props?.text === "string" && typeof n.props?.onDone === "function");
-  assert.ok(toasts.some(a => a.props.text.includes("errorSessionInUse")));
-
-  // Options slot reportFailure and dismiss work as expected.
-  findNodes(tree, n => n.type === "button" && n.props?.className === "oacp-ms-trigger")[0].props.onClick();
-  tree = renderStandard();
-  findNodes(tree, n => n.type === "button" && n.props?.className === "oacp-ms-trigger")[0].props.onClick();
-  tree = renderStandard();
-  assert.ok(optionsOwner);
-  optionsOwner.reportFailure("team error");
-  optionsOwner.dismiss();
-  tree = renderStandard();
-  assert.equal(findNodes(tree, n => n.props?.className === "oacp-ms-menu").length, 0);
-  assert.ok(findNodes(tree, n => typeof n.props?.text === "string" && typeof n.props?.onDone === "function").some(a => a.props.text.includes("team error")));
-
-  // Subagent session renders null.
-  assert.equal(entry.component({ ...injected, available: false, locked: false, renderSlot }), null);
-  f.dispose();
 });
 
 test("ACP external Agent session renders official capsule trigger and two-level popover for model, thought_level, and mode", async () => {
@@ -591,7 +459,7 @@ test("ACP external Agent session renders official capsule trigger and two-level 
     return { ok: true, json: async () => structuredClone(antigravityCaps) };
   }, reactHooks);
 
-  const entry = f.slots.get("conversation.input.model");
+  const entry = f.slots.get("conversation.input.right");
   const injected = entry.options.inject("acp-1");
   await f.command.ui.options({ sessionId: "acp-1" });
 
@@ -718,7 +586,7 @@ test("unified client mounts A2A Workbench sidebar panel when /workbench/ui/api/s
         },
       },
       sessions: { binding: () => ({ session: { projections: { faceOf: () => ({ subscribe: () => () => {}, getSnapshot: () => "standard" }) } } }), subagentAddress: () => undefined },
-      remote: { $on: () => {}, session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }), selectModel: async () => ({ ok: true }) } },
+      remote: { $on: () => {}, models: { catalog: async () => ({ ok: true, value: { groups: [] } }) }, session: { selectModel: async () => ({ ok: true }) } },
       commandUi: { register: () => {} },
       uiWorkspace: { openSession: id => opened.push(id) },
     };

@@ -164,7 +164,8 @@ test('unified client registers plugins.row.config panels for both oneagents-acp 
       $on: () => {},
       $mount: async contrib => { mounted.push(contrib); return () => {}; },
       acpRowConfig: { read: async () => ({ ok: true, writable: true, effective: {} }), save: async () => ({ ok: true, writable: true, effective: {} }) },
-      session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }), selectModel: async () => ({ ok: true }) },
+      models: { catalog: async () => ({ ok: true, value: { groups: [] } }) },
+      session: { selectModel: async () => ({ ok: true }) },
     },
     commandUi: { register: () => {} },
   };

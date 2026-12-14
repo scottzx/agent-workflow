@@ -42,7 +42,7 @@ assert.equal(a2aRow.disabled, true);
 const pathFenceRow = rows.find(value => value.id === 'oneagents-path-fence');
 assert.equal(pathFenceRow.name, '@1agents/acp-service/path-fence');
 assert.ok(!pathFenceRow.disabled, 'the path-fence row must be enabled by default');
-assert.ok(patch.some(value => value.id === 'ui-model-selection' && value.disabled));
+assert.ok(!patch.some(value => value.id === 'ui-model-selection' && value.disabled), 'native ui-model-selection must remain enabled');
 
 // Activate the installed package root through DSH's real Cordis Loader.
 const listener = createServer();

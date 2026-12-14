@@ -765,7 +765,7 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
       binding: () => ({ session: { projections: { faceOf: () => ({ subscribe: () => () => {}, getSnapshot: () => 'standard' }) } } }),
       subagentAddress: () => undefined,
     },
-    remote: { $on: () => {}, session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }), selectModel: async () => ({ ok: true }) } },
+    remote: { $on: () => {}, models: { catalog: async () => ({ ok: true, value: { groups: [] } }) }, session: { selectModel: async () => ({ ok: true }) } },
     commandUi: {
       register: def => {
         commands.set(def.name, def);

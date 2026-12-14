@@ -108,7 +108,7 @@ test('workbench icon badge follows the approvals summary poll and a same-origin 
     },
     conversation: { blocks: { set: () => {} } },
     sessions: { binding: () => ({ session: { projections: { faceOf: () => ({ subscribe: () => () => {}, getSnapshot: () => 'standard' }) } } }), subagentAddress: () => undefined },
-    remote: { $on: () => {}, session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }), selectModel: async () => ({ ok: true }) } },
+    remote: { $on: () => {}, models: { catalog: async () => ({ ok: true, value: { groups: [] } }) }, session: { selectModel: async () => ({ ok: true }) } },
     commandUi: { register: () => {} },
     uiWorkspace: { openSession: () => {} },
   };
@@ -250,7 +250,7 @@ test('workbench sidebar recovers after hot-enabling oneagents-dsh-a2a and unmoun
     },
     conversation: { blocks: { set: () => {} } },
     sessions: { binding: () => ({ session: { projections: { faceOf: () => ({ subscribe: () => () => {}, getSnapshot: () => 'standard' }) } } }), subagentAddress: () => undefined },
-    remote: { $on: () => {}, session: { modelCatalog: async () => ({ ok: true, value: { groups: [] } }), selectModel: async () => ({ ok: true }) } },
+    remote: { $on: () => {}, models: { catalog: async () => ({ ok: true, value: { groups: [] } }) }, session: { selectModel: async () => ({ ok: true }) } },
     commandUi: { register: () => {} },
     uiWorkspace: { openSession: () => {} },
   };

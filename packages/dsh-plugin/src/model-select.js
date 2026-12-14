@@ -482,6 +482,9 @@ const MODEL_SELECT_CSS = `
   line-height: 16px;
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
 }
+[data-slot="conversation.input.right"]:has([data-oneagents-acp-controls="acp"]) + [data-slot="conversation.input.model"] {
+  display: none !important;
+}
 `;
 
 export function installModelSelectStyles(ctx) {
@@ -517,7 +520,7 @@ export function createModelCatalogStore(ctx) {
     if (inflight !== undefined) return inflight;
     const currentGen = generation;
     setSnapshot({ ...snapshot, status: 'loading', error: null });
-    const operation = ctx.remote.session.modelCatalog().then(response => {
+    const operation = ctx.remote.models.catalog().then(response => {
       if (!response.ok) throw new Error(`${response.error.code ? `${response.error.code}: ` : ''}${response.error.message}`);
       if (!disposed && currentGen === generation) {
         for (const group of response.value.groups ?? []) {

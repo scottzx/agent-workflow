@@ -16,7 +16,9 @@ function currentDsh(cwd) {
     sessionController: {
       resolveAgent: async id => id === 'stored' ? { agent } : { error: new Error(`session "${id}" not found`) },
       selectModel: async request => { controllerSelections.push(request); defaults.push(request); return { selected: request }; },
-      modelCatalog: async () => ({ groups: [{ id: 'minimax-cn', models: [{ id: 'MiniMax-M3.1-Flash' }] }] }),
+    },
+    modelController: {
+      catalog: async () => ({ groups: [{ id: 'minimax-cn', models: [{ id: 'MiniMax-M3.1-Flash' }] }] }),
     },
     llm: { resolveCallConfig: async value => value },
     get: name => name === 'sessionQuery' ? {
@@ -51,7 +53,7 @@ test('DshA2ABackend.checkRouteAvailability rejects failing or quota-exhausted pr
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-route-avail-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const f = currentDsh(cwd);
-  f.ctx.sessionController.modelCatalog = async () => ({
+  f.ctx.modelController.catalog = async () => ({
     default: { provider: 'magpie', model: 'group/daily-choice' },
     groups: [{ id: 'magpie', name: 'Magpie', models: [{ id: 'group/daily-choice', name: 'Daily' }] }],
     failures: [
@@ -60,6 +62,9 @@ test('DshA2ABackend.checkRouteAvailability rejects failing or quota-exhausted pr
     ],
   });
   const backend = new DshA2ABackend(f.ctx);
+  const catalog = await backend.modelCatalog();
+  assert.equal(catalog.default.model, 'group/daily-choice');
+  assert.deepEqual(catalog.failures, [{ id: 'broken', name: 'Broken' }, { id: 'grok-upstream', name: 'Grok' }]);
   await backend.checkRouteAvailability({ provider: 'magpie', model: 'group/daily-choice', agentPreset: 'standard' });
   await assert.rejects(
     backend.checkRouteAvailability({ provider: 'broken', model: 'any-model', agentPreset: 'standard' }),
@@ -104,7 +109,7 @@ test('a routing group is recorded even when exact model resolution rejects it', 
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-current-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const f = currentDsh(cwd);
-  f.ctx.sessionController.modelCatalog = async () => ({
+  f.ctx.modelController.catalog = async () => ({
     default: { provider: 'magpie', model: 'group/daily-choice' },
     groups: [{ id: 'magpie', models: [{ id: 'group/daily-choice', name: '平价 · routing group' }, { id: 'group/work', name: '主力 · routing group' }] }],
   });
@@ -121,7 +126,7 @@ test('the host default route is accepted when the catalog cannot enumerate it', 
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-current-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const f = currentDsh(cwd);
-  f.ctx.sessionController.modelCatalog = async () => { throw new Error('catalog.groups is not iterable'); };
+  f.ctx.modelController.catalog = async () => { throw new Error('catalog.groups is not iterable'); };
   f.ctx.agentDefaultModel = { currentSelection: () => ({ provider: 'magpie', model: 'group/daily-choice' }) };
   f.ctx.llm.resolveCallConfig = async () => { throw new Error('exact model lookup failed'); };
   const backend = new DshA2ABackend(f.ctx);

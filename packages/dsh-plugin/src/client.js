@@ -1,14 +1,9 @@
-/** Browser controls for native ACP configuration and ordinary DSH models. */
+/** Browser controls for native ACP configuration; ordinary DSH models use native ui-model-selection. */
 import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AcpModelSelect,
-  StandardModelSelect,
-  createModelCatalogStore,
-  formatCopy,
   getModelCommandIcon,
   installModelSelectStyles,
-  orderModelProviders,
-  resolveLocalizedText,
 } from './model-select.js';
 import { registerWorkbenchPanel } from './workbench-panel.js';
 import { createA2ASidebarVisibility } from './a2a-sidebar-visibility.js';
@@ -19,7 +14,7 @@ import { installAcpToolCards } from './acp-tool-cards.js';
 import { registerMagpieQuota } from './magpie-quota-client.js';
 import { installAcpFileLinks } from './acp-file-links.js';
 
-export const inject = ['slots', 'sessions', 'commandUi', 'remote', 'remote.pluginManager', 'remote.session', 'locale', 'conversation', 'uiConversation'];
+export const inject = ['slots', 'sessions', 'commandUi', 'remote', 'remote.pluginManager', 'locale', 'conversation', 'uiConversation'];
 
 const dictionaries = {
   zh: {
@@ -155,7 +150,6 @@ export function apply(ctx) {
     onError: path => window.alert(t('fileOpenError', { path })),
   });
   if (disposeFileLinks) ctx.effect(() => disposeFileLinks);
-  const catalogStore = createModelCatalogStore(ctx);
   const native = new Map();
   const pending = new Map();
   const listeners = new Map();
@@ -248,7 +242,6 @@ export function apply(ctx) {
   };
   const reset = () => {
     selectedPresets.clear();
-    catalogStore.resetGeneration();
     void refreshAntigravityPresets();
     for (const id of new Set([...native.keys(), ...pending.keys(), ...blockedSessions, ...listeners.keys()])) invalidate(id);
   };
@@ -258,12 +251,10 @@ export function apply(ctx) {
   });
   ctx.on('connection/reset', reset);
 
-  function ModelControls({ sessionId, locked, available, resolveText, renderSlot }) {
+  function ModelControls({ sessionId, locked, available }) {
     const binding = ctx.sessions.binding(sessionId);
     const preset = binding.session.projections.faceOf('agentPreset');
-    const selection = binding.session.projections.faceOf('modelSelection');
     const presetId = useSyncExternalStore(fn => preset.subscribe(fn), () => preset.getSnapshot());
-    const projected = useSyncExternalStore(fn => selection.subscribe(fn), () => selection.getSnapshot());
     const capabilities = useSyncExternalStore(fn => {
       let set = listeners.get(sessionId);
       if (!set) listeners.set(sessionId, set = new Set());
@@ -321,24 +312,7 @@ export function apply(ctx) {
       finally { if (operation === changeSequence.current) setBusy(false); }
     };
 
-    if (!external) {
-      if (available === false) return null;
-      return h(StandardModelSelect, {
-        sessionId,
-        locked,
-        projected,
-        catalogStore,
-        selectModel: next => ctx.remote.session.selectModel({
-          sessionId,
-          provider: next.provider,
-          model: next.model,
-          ...(next.reasoningEffort === undefined ? {} : { reasoningEffort: next.reasoningEffort }),
-        }),
-        resolveText: resolveText ?? (text => resolveLocalizedText(ctx.locale, text)),
-        renderSlot,
-        t,
-      });
-    }
+    if (!external || available === false) return null;
 
     return h(AcpModelSelect, {
       sessionId,
@@ -355,26 +329,22 @@ export function apply(ctx) {
     });
   }
 
-  ctx.slots.inject('conversation.input.model', () => ctx.slots.register({
-    name: 'conversation.input.model',
-    children: {
-      'conversation.input.model.label': { kind: 'single', scope: 'session', inline: true },
-      'conversation.input.model.options': { kind: 'list', scope: 'session' },
-    },
+  ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
+    name: 'conversation.input.right',
+    id: 'oneagents-acp-model',
     inject: sessionId => ({
       sessionId,
       available: ctx.sessions.subagentAddress(sessionId) === undefined,
-      resolveText: text => resolveLocalizedText(ctx.locale, text),
     }),
   }, ModelControls));
 
   const modelCommandIcon = getModelCommandIcon();
   ctx.effect(() => ctx.commandUi.register({
-    name: 'model',
+    name: 'acp-model',
     label: () => t('model'),
     description: () => t('description'),
     ...(modelCommandIcon ? { icon: modelCommandIcon } : {}),
-    available: session => ctx.sessions.subagentAddress(session.sessionId) === undefined,
+    available: session => ctx.sessions.subagentAddress(session.sessionId) === undefined && isAcp(session.sessionId),
     ui: {
       kind: 'popupSelect',
       searchMode: 'fuzzy-label',
@@ -384,65 +354,17 @@ export function apply(ctx) {
         noResults: t('searchEmpty'),
       }),
       options: async ({ sessionId }) => {
-        if (isAcp(sessionId)) {
-          const capabilities = await load(sessionId);
-          if (!capabilities) return [];
-          const model = capabilities.configOptions.find(option => option.category === 'model' || option.id === 'model');
-          if (!model) throw new Error(t('unsupported'));
-          return choices(model).map(option => ({ id: JSON.stringify([model.id, option.value]), label: option.name, detail: option.description, active: option.value === model.currentValue }));
-        }
-        const value = await catalogStore.load();
-        const projected = ctx.sessions.binding(sessionId)?.session.projections.faceOf('modelSelection').getSnapshot();
-        const current = projected?.next ?? value.default;
-        const accountName = t('providerAccount');
-        const rows = [];
-        for (const group of orderModelProviders(value.groups ?? [])) {
-          const groupLabel = group.id === 'deepseek-account' ? accountName : group.name;
-          for (const model of group.models ?? []) {
-            rows.push({
-              id: JSON.stringify([group.id, model.id]),
-              label: model.name,
-              detail: groupLabel,
-              group: { name: group.id, label: groupLabel },
-              ...(current?.provider === group.id && current?.model === model.id ? { active: true } : {}),
-            });
-          }
-        }
-        for (const failure of value.failures ?? []) {
-          rows.push({
-            id: `failure/${failure.id}`,
-            label: failure.id === 'deepseek-account' ? accountName : failure.name,
-            detail: formatCopy(t, 'optionLoadError', { message: failure.message }),
-          });
-        }
-        return rows;
+        if (!isAcp(sessionId)) return [];
+        const capabilities = await load(sessionId);
+        if (!capabilities) return [];
+        const model = capabilities.configOptions.find(option => option.category === 'model' || option.id === 'model');
+        if (!model) throw new Error(t('unsupported'));
+        return choices(model).map(option => ({ id: JSON.stringify([model.id, option.value]), label: option.name, detail: option.description, active: option.value === model.currentValue }));
       },
       onSelect: async (option, { sessionId }) => {
-        if (!isAcp(sessionId) && String(option.id).startsWith('failure/')) {
-          throw new Error('this provider\'s catalog failed to load — pick a model from a loaded group');
-        }
+        if (!isAcp(sessionId)) return;
         const [key, value] = JSON.parse(option.id);
-        if (isAcp(sessionId)) await configure(sessionId, key, value);
-        else {
-          const catalog = catalogStore.getSnapshot().value;
-          const projected = ctx.sessions.binding(sessionId)?.session.projections.faceOf('modelSelection').getSnapshot();
-          const current = projected?.next ?? catalog?.default;
-          const matched = catalog?.groups?.find(g => g.id === key)?.models?.find(m => m.id === value);
-          const sameRoute = current?.provider === key && current?.model === value;
-          const reasoningEffort = sameRoute
-            ? current?.reasoningEffort ?? matched?.reasoning?.defaultEffort
-            : matched?.reasoning?.defaultEffort;
-          const result = await ctx.remote.session.selectModel({
-            sessionId,
-            provider: key,
-            model: value,
-            ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-          });
-          if (!result.ok) {
-            if (result.error?.code === 'session/writer-held') throw new Error(t('errorSessionInUse'));
-            throw new Error(result.error?.message ?? 'failed to select model');
-          }
-        }
+        await configure(sessionId, key, value);
       },
     },
   }));
