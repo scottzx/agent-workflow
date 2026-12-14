@@ -1,0 +1,3 @@
+#!/usr/bin/env sh
+# Block commits that would reintroduce a Google OAuth client credential.
+node scripts/check-oauth-secrets.mjs || exit 1

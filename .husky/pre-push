@@ -1,0 +1,3 @@
+#!/usr/bin/env sh
+# Re-check the whole tracked tree before anything leaves this machine.
+node scripts/check-oauth-secrets.mjs --all || exit 1
