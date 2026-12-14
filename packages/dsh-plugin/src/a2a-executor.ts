@@ -8,6 +8,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
+import type {} from '@deepseek-ai/dsh-api-settings-controller';
 import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';

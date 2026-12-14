@@ -48,6 +48,7 @@ declare module '@deepseek-ai/dsh-session' {
   export type TurnEndReason = any;
 }
 declare module '@deepseek-ai/dsh-api-session-controller' { export type SessionRequestId = string; }
+declare module '@deepseek-ai/dsh-api-settings-controller' {}
 declare module '@deepseek-ai/dsh-agent' {
   import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm';
   /**

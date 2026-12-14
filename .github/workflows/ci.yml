@@ -247,7 +247,7 @@ jobs:
     timeout-minutes: 15
     env:
       # dsh-v0.2.1-rc.2, the version the plugin is deployed on; 0.2.0-rc.1 has no ctx.tools.register.
-      DSH_REF: 687f282e8625c6b8d11ff58211a90524be2e4317
+      DSH_REF: 3c8592f5417a5cb74e52832ac656260f3a3b58ee
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
