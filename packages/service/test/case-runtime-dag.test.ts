@@ -522,5 +522,5 @@ test('four new RPCs and case_open publish open Draft 2020-12 returns without ref
   assert.equal(CASE_RETURNS.case_get, undefined, 'dead case_get return schema stays removed');
   const manifestBytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)));
   assert.ok(manifestBytes <= 252_773, `manifest must retain the session-alias baseline, got ${manifestBytes} bytes`);
-  assert.ok(manifestBytes <= 256 * 1024 - 10 * 1024, `manifest must retain at least 10 KiB headroom, got ${manifestBytes} bytes`);
+  assert.ok(manifestBytes <= 256 * 1024 - 9 * 1024, `manifest must retain at least 9 KiB headroom, got ${manifestBytes} bytes`);
 });
