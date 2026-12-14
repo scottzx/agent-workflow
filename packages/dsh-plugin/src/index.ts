@@ -414,9 +414,12 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       const registerTool = (tool: unknown) => {
         if (typeof tools?.register === 'function') track(tools.register(tool));
       };
-      track(webServer.register({ kind: 'exact', path: ROLE_RULES_PATH, handler: reviewServer.roleRulesHandler(runRoleRules) }));
+      // DSH 0.3.0-rc.2+ defaults `webServer.register` auth to `'required'` (DSH browser login).
+      // All `reviewServer` loopback endpoints authenticate callers via per-session HMAC Bearer
+      // tokens in `reviewServer.authorized(...)`, so opt out of the host browser cookie gate.
+      track(webServer.register({ kind: 'exact', path: ROLE_RULES_PATH, auth: 'anonymous', handler: reviewServer.roleRulesHandler(runRoleRules) }));
       if (a2aEnabled) {
-        track(webServer.register({ kind: 'exact', path: REVIEW_SUBMIT_PATH, handler: reviewServer.handler }));
+        track(webServer.register({ kind: 'exact', path: REVIEW_SUBMIT_PATH, auth: 'anonymous', handler: reviewServer.handler }));
         registerTool(defineTool({
           name: SUBMIT_TOOL, description: SUBMIT_DESCRIPTION,
           parameters: { summary: { type: 'string', required: true, description: SUMMARY_DESCRIPTION } },
@@ -498,7 +501,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
             },
           }));
         }
-        track(webServer.register({ kind: 'exact', path: ROOM_MCP_PATH, handler: reviewServer.roomHandler(runRoom) }));
+        track(webServer.register({ kind: 'exact', path: ROOM_MCP_PATH, auth: 'anonymous', handler: reviewServer.roomHandler(runRoom) }));
         // The 11 Layer B coordinator tools: one executor shared by native, HTTP and stdio surfaces.
         runCoordinator = async (sessionId: string, tool: string, args: Record<string, unknown>): Promise<string> => {
           // M3: an active A2A executor session must never reach the coordinator surface. Otherwise it
@@ -527,7 +530,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
             },
           }));
         }
-        track(webServer.register({ kind: 'exact', path: COORDINATOR_MCP_PATH,
+        track(webServer.register({ kind: 'exact', path: COORDINATOR_MCP_PATH, auth: 'anonymous',
           handler: reviewServer.coordinatorHandler((sessionId, tool, args) => runCoordinator!(sessionId, tool, args),
             // The loopback endpoint enforces the same fail-closed guard as the native/HTTP surfaces.
             { blocked: sessionId => a2aEnabled && Boolean(currentA2AExecution(sessionId)), isPm: coordinatorPm! }) }));
@@ -536,8 +539,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           for (const tool of handoffTools(gateway, defineTool)) registerTool(tool);
           runTicket = (sessionId, tool, args) => runTicketTool(gateway, sessionId, tool, args as ExecutorTicketArgs, 'mcp');
           runHandoff = (sessionId, tool, args) => runHandoffTool(gateway, sessionId, tool, args, 'mcp');
-          track(webServer.register({ kind: 'exact', path: TICKET_PATH, handler: reviewServer.ticketHandler(runTicket) }));
-          track(webServer.register({ kind: 'exact', path: HANDOFF_PATH, handler: reviewServer.handoffHandler(runHandoff) }));
+          track(webServer.register({ kind: 'exact', path: TICKET_PATH, auth: 'anonymous', handler: reviewServer.ticketHandler(runTicket) }));
+          track(webServer.register({ kind: 'exact', path: HANDOFF_PATH, auth: 'anonymous', handler: reviewServer.handoffHandler(runHandoff) }));
         }
         // Native `standard` DSH sessions get the same identity-anchor tools, bound from `exec.agent.id`.
         registerTool(defineTool({
@@ -596,13 +599,13 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
             return { message: await runSessionBind!(exec.agent.id, { ...(args.host ? { host: args.host } : {}) }) };
           },
         }));
-        track(webServer.register({ kind: 'exact', path: CONVERSATION_SEND_PATH, handler: reviewServer.conversationSendHandler(runConversationSend) }));
-        track(webServer.register({ kind: 'exact', path: CONVERSATION_REPLY_PATH, handler: reviewServer.conversationReplyHandler(runConversationReply) }));
-        track(webServer.register({ kind: 'exact', path: CONVERSATION_INBOX_PATH, handler: reviewServer.conversationInboxHandler(runConversationInbox) }));
-        track(webServer.register({ kind: 'exact', path: SESSION_BIND_PATH, handler: reviewServer.sessionBindHandler(runSessionBind) }));
+        track(webServer.register({ kind: 'exact', path: CONVERSATION_SEND_PATH, auth: 'anonymous', handler: reviewServer.conversationSendHandler(runConversationSend) }));
+        track(webServer.register({ kind: 'exact', path: CONVERSATION_REPLY_PATH, auth: 'anonymous', handler: reviewServer.conversationReplyHandler(runConversationReply) }));
+        track(webServer.register({ kind: 'exact', path: CONVERSATION_INBOX_PATH, auth: 'anonymous', handler: reviewServer.conversationInboxHandler(runConversationInbox) }));
+        track(webServer.register({ kind: 'exact', path: SESSION_BIND_PATH, auth: 'anonymous', handler: reviewServer.sessionBindHandler(runSessionBind) }));
       }
       // HTTP-capable ACP agents (agy/claude/codex and their profiles) connect here without spawning review-mcp.js.
-      track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH,
+      track(webServer.register({ kind: 'exact', path: REVIEW_MCP_HTTP_PATH, auth: 'anonymous',
         handler: reviewServer.mcpHttpHandler({
           origin, defaultHost, runTicket, runHandoff, runRoleRules, runConversationSend, runConversationReply, runConversationInbox, runSessionBind, runRoom,
           // Assigned above only when a workbench gateway is configured; undefined keeps the tools hidden.

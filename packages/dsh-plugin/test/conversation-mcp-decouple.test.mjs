@@ -376,3 +376,36 @@ test('enabled A2A retains inbound routes and native A2A tools alongside conversa
   assert.ok(listed.result.tools.some(tool => tool.name === 'submit_to_review'));
   assert.ok(listed.result.tools.some(tool => tool.name === 'session_identity'));
 });
+
+test('DSH 0.3 webServer routes mark self-authenticated A2A/HMAC endpoints anonymous and keep host auth on /api/1agents-acp', async t => {
+  const f = await fixture(t, 'enabled');
+  const byPath = new Map(f.routes.map(route => [route.path, route]));
+  assert.equal(byPath.get('/api/1agents-acp')?.auth, undefined, '/api/1agents-acp must keep default host auth');
+  const anonymousPaths = [
+    '/.well-known/agent-card.json',
+    '/a2a',
+    '/a2a/preflight',
+    '/a2a/model-catalog',
+    '/a2a/sessions/close',
+    '/a2a/sessions/status',
+    '/a2a/sessions/delete',
+    '/a2a/artifacts/content',
+    '/1agents-acp/role-rules',
+    '/1agents-acp/review-submit',
+    '/1agents-acp/rooms',
+    '/1agents-acp/coordinator',
+    '/1agents-acp/ticket',
+    '/1agents-acp/handoff',
+    '/1agents-acp/conversation/send',
+    '/1agents-acp/conversation/reply',
+    '/1agents-acp/conversation/inbox',
+    '/1agents-acp/conversation/bind',
+    '/1agents-acp/mcp',
+  ];
+  for (const path of anonymousPaths) {
+    const route = byPath.get(path);
+    assert.ok(route, `expected route ${path} to be registered`);
+    assert.equal(route.auth, 'anonymous', `${path} must opt out of DSH browser cookie auth`);
+  }
+  assert.equal(f.routes.length, anonymousPaths.length + 1, 'every registered route must be explicitly accounted for');
+});

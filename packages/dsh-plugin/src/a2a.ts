@@ -109,14 +109,18 @@ export async function mountDshA2A(ctx: Context, options: DshA2AOptions, stateDir
     };
     const failures: unknown[] = [];
     try {
-      routes.push(ctx.webServer.register({ kind: 'exact', path: '/.well-known/agent-card.json', handler: server.cardHandler }));
-      routes.push(ctx.webServer.register({ kind: 'exact', path: server.path, handler: server.handler }));
-      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/preflight`, handler: server.handler }));
-      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/model-catalog`, handler: server.handler }));
-      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/close`, handler: server.handler }));
-      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/status`, handler: server.handler }));
-      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/delete`, handler: server.handler }));
-      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/artifacts/content`, handler: server.handler }));
+      // DSH 0.3.0-rc.2+ defaults `webServer.register` auth to `'required'` (DSH browser login).
+      // A2A endpoints enforce their own Bearer token (`server.handler`) or serve public discovery
+      // (`/.well-known/agent-card.json`), so register them with `auth: 'anonymous'` to bypass the
+      // host browser cookie gate.
+      routes.push(ctx.webServer.register({ kind: 'exact', path: '/.well-known/agent-card.json', auth: 'anonymous', handler: server.cardHandler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: server.path, auth: 'anonymous', handler: server.handler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/preflight`, auth: 'anonymous', handler: server.handler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/model-catalog`, auth: 'anonymous', handler: server.handler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/close`, auth: 'anonymous', handler: server.handler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/status`, auth: 'anonymous', handler: server.handler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/sessions/delete`, auth: 'anonymous', handler: server.handler }));
+      routes.push(ctx.webServer.register({ kind: 'exact', path: `${server.path}/artifacts/content`, auth: 'anonymous', handler: server.handler }));
       expose?.({ sessionTask: server.sessionTask, taskSession: server.taskSession, listSessions: server.listSessions, resubmit: server.resubmit });
     } catch (error) {
       failures.push(error);
