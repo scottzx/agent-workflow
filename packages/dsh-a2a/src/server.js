@@ -12,7 +12,10 @@ const PORT_ATTEMPTS = 32;
 
 export async function startA2AService(config = {}) {
   const { host = '127.0.0.1', port = 3080, runtime = {}, workbench, tokenEnv = 'DSH_A2A_TOKEN', tokenFile, workbenchConfigFile, token: configuredToken, stateDirectory = join(homedir(), '.1agents', 'state', 'dsh-a2a'), publicUrl = `http://${host}:${port}`, ...options } = config;
-  let token = configuredToken ?? process.env[tokenEnv];
+  const envToken = process.env[tokenEnv];
+  let token = typeof configuredToken === 'string' && configuredToken.trim()
+    ? configuredToken
+    : (typeof envToken === 'string' && envToken.trim() ? envToken : undefined);
   if (!token && tokenFile) {
     const fileInfo = await stat(tokenFile);
     if ((fileInfo.mode & 0o077) !== 0) throw new Error('A2A token file must not be accessible by group or other users');
@@ -20,15 +23,18 @@ export async function startA2AService(config = {}) {
     token = file.trim();
     if (!token || Buffer.byteLength(file) > 4096) throw new Error('A2A token file is empty or exceeds 4096 bytes');
   }
+  // Fail closed before allocating a backend or binding a listening socket.
+  if (!token?.trim()) throw new Error('A2A requires a bearer token');
+  const resolvedWorkbench = workbench ? { ...workbench } : undefined;
   if (workbenchConfigFile) {
     const fileInfo = await stat(workbenchConfigFile);
     if ((fileInfo.mode & 0o077) !== 0) throw new Error('Workbench config file must not be accessible by group or other users');
     const gateway = JSON.parse(await readFile(workbenchConfigFile, 'utf8'));
-    if (workbench?.url) workbench.token = gateway.workbench?.token;
-    if (workbench) workbench.pageRelaySecret ??= gateway.workbench?.pageRelaySecret;
+    if (resolvedWorkbench?.url) resolvedWorkbench.token = gateway.workbench?.token;
+    if (resolvedWorkbench) resolvedWorkbench.pageRelaySecret ??= gateway.workbench?.pageRelaySecret;
   }
-  const backend = new HeadlessDshBackend({ ...runtime, workbench, directory: join(stateDirectory, 'sessions') });
-  const workbenchHandler = createWorkbench(workbench, token);
+  const backend = new HeadlessDshBackend({ ...runtime, workbench: resolvedWorkbench, directory: join(stateDirectory, 'sessions') });
+  const workbenchHandler = createWorkbench(resolvedWorkbench, token);
   let a2a;
   const server = createServer((req, res) => { void (async () => {
     const url = new URL(req.url ?? '/', 'http://localhost'), path = url.pathname;

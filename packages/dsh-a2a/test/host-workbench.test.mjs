@@ -307,6 +307,78 @@ test('apply keeps the workbench page when another instance owns the A2A storage'
   assert.ok(logged.some(line => line.includes('stateDirectory')), 'the message must name the fix');
 });
 
+test('apply keeps the workbench page and activates when no bearer token is configured', async () => {
+  const { apply } = await import('../dist/index.js');
+  const tokenEnv = 'DSH_A2A_TEST_MISSING_TOKEN_ENV';
+  delete process.env[tokenEnv];
+
+  const registered = [];
+  const logged = [];
+  const ctx = {
+    effect: fn => fn(),
+    webServer: { register: route => { registered.push(route); return () => {}; } },
+    connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+  };
+  const originalError = console.error;
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    await apply(ctx, {
+      host: '127.0.0.1',
+      port: 3080,
+      publicUrl: 'http://127.0.0.1:3080',
+      tokenEnv,
+    });
+  } finally { console.error = originalError; }
+
+  assert.deepEqual(registered.map(r => r.path), ['/workbench/ui'],
+    'enabling the plugin without a bearer token must still mount /workbench/ui');
+  assert.ok(logged.some(line => line.includes('A2A listener skipped') && line.includes('no bearer token')),
+    'the skip reason must be logged');
+  assert.ok(logged.some(line => line.includes(tokenEnv) && line.includes('tokenFile') && line.includes('port: false')),
+    'the diagnostic must name the env var, tokenFile, and workbench-only port: false');
+});
+
+test('apply still rejects when hostWorkbench is false and no bearer token is configured', async () => {
+  const { apply } = await import('../dist/index.js');
+  const tokenEnv = 'DSH_A2A_TEST_MISSING_TOKEN_ENV';
+  delete process.env[tokenEnv];
+
+  const ctx = {
+    effect: fn => fn(),
+    webServer: { register: () => () => {} },
+    connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+  };
+  await assert.rejects(
+    apply(ctx, { hostWorkbench: false, port: 0, tokenEnv }),
+    /A2A requires a bearer token/,
+  );
+});
+
+test('apply still rejects when an explicitly configured tokenFile has unsafe permissions', async t => {
+  const { apply } = await import('../dist/index.js');
+  const { chmod, mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const tokenEnv = 'DSH_A2A_TEST_MISSING_TOKEN_ENV';
+  delete process.env[tokenEnv];
+
+  const dir = await mkdtemp(join(tmpdir(), 'a2a-bad-token-file-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const tokenFile = join(dir, 'a2a.token');
+  await writeFile(tokenFile, 'secret-token\n', { mode: 0o644 });
+  await chmod(tokenFile, 0o644);
+
+  const ctx = {
+    effect: fn => fn(),
+    webServer: { register: () => () => {} },
+    connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+  };
+  await assert.rejects(
+    apply(ctx, { hostWorkbench: true, port: 0, tokenEnv, tokenFile }),
+    /must not be accessible/,
+  );
+});
+
 // --- DSH Desktop / embedded workbench write admission -------------------------------
 
 test('host workbench admits DSH Desktop loopback iframe writes with a host Origin and non-simple body', async t => {
@@ -774,5 +846,63 @@ test('host workbench 403 log reports csrf booleans/originKind and never leaks th
   assert.equal(payload.originKind, 'https');
   assert.ok(!joined.includes(forged), 'the forged CSRF value must never be logged');
   assert.ok(!joined.includes(realToken), 'the real CSRF token must never be logged');
+});
+
+test('host workbench admits loopback DSH Desktop owner requests carrying host Authorization without requiring a workbench token', async t => {
+  const { origin: gatewayOrigin, seen } = await gateway(t);
+  const desktopSecret = 'Bearer desktop-host-session-token';
+  const handler = createHostWorkbench({
+    workbench: { url: gatewayOrigin, token: 'gateway-private', pageRelaySecret: 'relay-private' },
+    admit: async req => req.headers.authorization === desktopSecret
+      ? { peer: { principal: { kind: 'owner' } } }
+      : { rejection: 401 },
+  });
+  const origin = await listen(t, handler);
+  const port = new URL(origin).port;
+
+  // 1. Electron desktop loopback request carrying DSH's own Authorization header gets a
+  //    token-free session and a CSRF token without tripping the standalone agent guard.
+  const sessionRes = await rawRequest(port, `${WORKBENCH_UI_PATH}/api/session`, {
+    headers: { Authorization: desktopSecret },
+  });
+  assert.equal(sessionRes.status, 200);
+  assert.deepEqual(sessionRes.json(), { authenticated: true, loginRequired: false });
+  const csrf = sessionRes.headers['x-workbench-csrf'];
+  assert.ok(typeof csrf === 'string' && csrf.length >= 32, 'must issue CSRF token for admitted desktop owner');
+
+  // 2. Subsequent CSRF-protected write from the embedded workbench succeeds and relays gateway creds.
+  const writeRes = await rawRequest(port, `${WORKBENCH_UI_PATH}/api/tasks/job-1/answer`, {
+    method: 'POST',
+    headers: { Authorization: desktopSecret, 'X-Workbench-Csrf': csrf, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ answer: 'approved' }),
+  });
+  assert.equal(writeRes.status, 200);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].authorization, 'Bearer gateway-private');
+  assert.equal(seen[0].relay, 'relay-private');
+
+  // 3. Wrong/leaked bearer token is still rejected by host admission (401).
+  const wrongToken = await rawRequest(port, `${WORKBENCH_UI_PATH}/api/session`, {
+    headers: { Authorization: 'Bearer leaked-gateway-token' },
+  });
+  assert.equal(wrongToken.status, 401);
+  assert.equal(wrongToken.headers['x-workbench-csrf'], undefined);
+
+  // 4. Explicit agent/CLI headers are still rejected even with a valid desktop host Authorization.
+  for (const agentHeaders of [
+    { Authorization: desktopSecret, 'x-oneagents-origin': 'mcp' },
+    { Authorization: desktopSecret, 'x-oneagents-session-id': 'sess-1' },
+  ]) {
+    const blocked = await rawRequest(port, `${WORKBENCH_UI_PATH}/api/session`, { headers: agentHeaders });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.json().error, 'browser_action_required');
+  }
+
+  // 5. Non-loopback host carrying Authorization stays rejected even if admit succeeds.
+  const nonLoopback = await rawRequest(port, `${WORKBENCH_UI_PATH}/api/session`, {
+    headers: { Host: '192.168.1.10:3080', Authorization: desktopSecret },
+  });
+  assert.equal(nonLoopback.status, 403);
+  assert.equal(nonLoopback.json().error, 'browser_action_required');
 });
 

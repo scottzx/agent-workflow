@@ -300,17 +300,29 @@ export function createHostWorkbench(options = {}) {
     }
 
     // The host's browser login is the workbench login: no separate token in the page.
+    let hostAdmitted = false;
     if (options.admit) {
-      const admission = options.admit(req);
+      const admission = await options.admit(req);
       if (admission && 'rejection' in admission) {
         return json(res, admission.rejection, { error: admission.rejection === 401 ? 'login_required' : 'forbidden' });
       }
       const principal = admission?.peer?.principal;
       if (principal && principal.kind !== 'owner') return json(res, 403, { error: 'forbidden' });
+      hostAdmitted = true;
     }
     const route = pathname.slice(API.length);
     // Agents and tools use the bearer API, never the person's browser session.
-    if (isAgentRequest(req)) {
+    // On a loopback DSH Desktop host, Electron's local proxy authenticates the owner's
+    // window with DSH's own Authorization header (already verified by `options.admit`);
+    // allow that host-admitted loopback header while still blocking explicit agent/CLI
+    // headers and any unverified, duplicate, or non-loopback Authorization header.
+    const hostAuthAllowed = hostAdmitted
+      && isLoopbackHost(req.headers?.host)
+      && !Array.isArray(req.headers?.authorization);
+    const blockedAsAgent = hostAuthAllowed
+      ? isAgentRequest({ headers: { ...req.headers, authorization: undefined } })
+      : isAgentRequest(req);
+    if (blockedAsAgent) {
       return json(res, 403, { error: 'browser_action_required', message: '代理和工具请使用带令牌的工作台接口，不要通过页面会话提交。' });
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') {

@@ -92,6 +92,35 @@ test('a listen error other than a taken port still fails before the store is acq
   await recovered.close();
 });
 
+test('startA2AService rejects missing bearer token before binding and falls back from blank env to tokenFile', async t => {
+  const f = await fixture(t);
+  const tokenEnv = 'DSH_A2A_TEST_BLANK_ENV';
+  const previous = process.env[tokenEnv];
+  process.env[tokenEnv] = '   ';
+  t.after(() => {
+    if (previous === undefined) delete process.env[tokenEnv];
+    else process.env[tokenEnv] = previous;
+  });
+
+  // Fails before port validation/binding when no bearer token is resolved.
+  await assert.rejects(startA2AService({
+    port: 70_000, tokenEnv, stateDirectory: join(f.dir, 'no-token'), runtime: f.runtime,
+  }), /A2A requires a bearer token/);
+
+  const tokenFile = join(f.dir, 'a2a.token');
+  await writeFile(tokenFile, 'file-bearer-token\n', { mode: 0o600 });
+  const service = await startA2AService({
+    port: 0, publicUrl: 'http://127.0.0.1:3080', tokenEnv, tokenFile,
+    stateDirectory: join(f.dir, 'file-token-state'), runtime: f.runtime,
+  });
+  try {
+    const origin = `http://127.0.0.1:${service.server.address().port}`;
+    assert.equal((await fetch(`${origin}/a2a`, { method: 'POST' })).status, 401);
+  } finally {
+    await service.close();
+  }
+});
+
 test('standalone A2A rejects oneagents-acp-* preset and provider/model with clear error codes and no false queuing message', async t => {
   const f = await fixture(t);
   const service = await startA2AService({

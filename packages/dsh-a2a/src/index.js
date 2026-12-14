@@ -66,11 +66,23 @@ export async function apply(ctx, config = {}) {
       // A2A storage admits one writer. A second DSH instance (another profile, or a
       // desktop and a web host at once) reaches this point; the workbench page this
       // plugin already mounted stays usable, so only the standalone listener is lost.
-      if (!isStorageBusy(error)) throw error;
-      const owner = await storageOwner(serviceConfig.stateDirectory);
-      console.error(`[dsh-a2a] A2A listener skipped: storage is held by pid ${owner ?? 'another process'}. `
-        + 'Set a distinct stateDirectory for this profile to run its own listener.');
-      return () => {};
+      if (isStorageBusy(error)) {
+        const owner = await storageOwner(serviceConfig.stateDirectory);
+        console.error(`[dsh-a2a] A2A listener skipped: storage is held by pid ${owner ?? 'another process'}. `
+          + 'Set a distinct stateDirectory for this profile to run its own listener.');
+        return () => {};
+      }
+      // Enabling the row from DSH Plugin Manager inherits the bundle defaults before
+      // any bearer token or `port: false` is configured. Keep the host `/workbench/ui`
+      // active (and the row config UI writable) while refusing to open an
+      // unauthenticated standalone A2A listener.
+      if (enableHost && isMissingBearerToken(error)) {
+        const tokenEnv = serviceConfig.tokenEnv ?? 'DSH_A2A_TOKEN';
+        console.error(`[dsh-a2a] A2A listener skipped: no bearer token configured. `
+          + `Set ${tokenEnv} or tokenFile to enable standalone A2A listening, or set port: false for workbench-only mode.`);
+        return () => {};
+      }
+      throw error;
     }
   });
 }
@@ -78,6 +90,11 @@ export async function apply(ctx, config = {}) {
 /** The shared A2A store reports a lost lease with this exact message. */
 function isStorageBusy(error) {
   return error instanceof Error && error.message === 'A2A storage directory is already in use by another instance';
+}
+
+/** Standalone A2A server fails closed with this exact message when no token is configured. */
+function isMissingBearerToken(error) {
+  return error instanceof Error && error.message === 'A2A requires a bearer token';
 }
 
 /** Best-effort owner pid for the diagnostic; the lock layout is the store's own. */
