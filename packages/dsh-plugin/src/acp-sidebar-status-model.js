@@ -10,6 +10,8 @@ import { classifyTaskStatus } from './a2a-subagent-model.js';
 export const ACP_ROW_LEADING_ID = 'oneagents-acp-row-icon';
 export const ACP_ROW_BRIDGE_ID = 'oneagents-acp-row-bridge';
 export const ACP_ROW_HOVER_ID = 'oneagents-acp-row-hover';
+/** Session-header identity: engine logo only, no "ACP · Name" words. */
+export const ACP_HEADER_LOGO_ID = 'oneagents-acp-header-logo';
 
 export const OVERRIDE_ATTR = 'data-oneagents-acp-override';
 export const ICON_ATTR = 'data-oneagents-acp-icon';

@@ -8,7 +8,7 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react';
 import { createA2ASidebarVisibility } from './a2a-sidebar-visibility.js';
-import { mountA2ASubagentHeader } from './a2a-subagent-ui.js';
+import { mountA2ASubagentHeader, openSessionSafe } from './a2a-subagent-ui.js';
 
 export const WORKBENCH_PANEL = 'oneagents-a2a-workbench';
 
@@ -88,7 +88,7 @@ export function registerWorkbenchPanel(ctx, options = {}) {
         if (event.origin !== location.origin || event.source !== frame.current?.contentWindow) return;
         const { type, sessionId } = event.data ?? {};
         if (type === '1agents:open-session' && typeof sessionId === 'string' && sessionId) {
-          ctx.uiWorkspace?.openSession?.(sessionId);
+          void openSessionSafe(ctx, sessionId);
         }
       };
       window.addEventListener('message', onMessage);

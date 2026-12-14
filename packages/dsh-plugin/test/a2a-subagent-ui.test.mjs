@@ -3,7 +3,13 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createA2ASidebarVisibility, HIDE_A2A_STORAGE_KEY } from '../src/a2a-sidebar-visibility.js';
-import { classifyTaskStatus, orderOriginTasks, resolveAncestorChain } from '../src/a2a-subagent-model.js';
+import {
+  classifyTaskStatus,
+  collectReachableOriginTasks,
+  mapTaskToPanelStatus,
+  orderOriginTasks,
+  resolveAncestorChain,
+} from '../src/a2a-subagent-model.js';
 
 /**
  * Minimal React-like hook renderer supporting nested function components (per-instance hook state)
@@ -907,6 +913,9 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
   let tree = hooks.render(HeaderComp, { sessionId: 'parent-1' }, 'header');
   const trigger = findNodes(tree, n => n.props?.['data-a2a-tasks-trigger'] !== undefined)[0];
   assert.ok(trigger);
+  const triggerLabel = findNodes(trigger, n => n.props?.className === 'oacp-a2a-label')[0];
+  assert.equal(textOf(triggerLabel), 'triggerLabel', 'header chip keeps the words for the accessible name only');
+  assert.ok(findNodes(trigger, n => n.props?.className === 'oacp-a2a-count').length === 1, 'header chip shows the count');
   trigger.props.onClick();
   tree = hooks.render(HeaderComp, { sessionId: 'parent-1' }, 'header');
 
@@ -998,4 +1007,286 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
   assert.equal(slots.has('conversation.session.header.lineage:oneagents-a2a-lineage'), false);
   assert.equal(commands.has('a2a-sessions'), false);
   assert.equal(sessionList.getSnapshot().byId['child-local-1'].origin, undefined, 'dispose restores ordinary session origin');
+});
+
+test('DSH 0.3 model helpers map 7 panel statuses and flatten nested reachable tasks with ancestors', () => {
+  assert.equal(mapTaskToPanelStatus({ displayStatus: 'working', executionStatus: 'working' }), 'running');
+  assert.equal(mapTaskToPanelStatus({ displayStatus: 'resuming', executionStatus: 'working' }), 'running');
+  assert.equal(mapTaskToPanelStatus({ displayStatus: 'submitted', executionStatus: 'submitted' }), 'waiting');
+  assert.equal(mapTaskToPanelStatus({ displayStatus: 'awaiting_human', executionStatus: 'working' }), 'attention');
+  assert.equal(mapTaskToPanelStatus({ pendingProcessRequestId: 'pr-1', displayStatus: 'working' }), 'attention');
+  assert.equal(mapTaskToPanelStatus({ displayStatus: 'completed', executionStatus: 'completed' }), 'done');
+  assert.equal(mapTaskToPanelStatus({ displayStatus: 'failed', executionStatus: 'failed' }), 'failed');
+  assert.equal(mapTaskToPanelStatus({ displayStatus: 'canceled', executionStatus: 'canceled' }), 'canceled');
+  assert.equal(mapTaskToPanelStatus({ displayStatus: 'other' }), 'inactive');
+
+  const tasks = [
+    { jobId: 'j-1', title: '一级任务', originSessionId: 'root-1', backendSessionId: 'child-1' },
+    { jobId: 'j-1-sub', title: '同会话嵌套子任务', originSessionId: 'root-1', parentJobRef: { jobId: 'j-1' } },
+    { jobId: 'j-2', title: '跨会话二级任务', originSessionId: 'child-1', backendSessionId: 'grand-1' },
+    { jobId: 'j-other', title: '无关任务', originSessionId: 'other-root' },
+  ];
+  const reachable = collectReachableOriginTasks(tasks, 'root-1');
+  assert.deepEqual(
+    reachable.map(entry => ({ id: entry.task.jobId, ancestors: entry.ancestors })),
+    [
+      { id: 'j-1', ancestors: [] },
+      { id: 'j-1-sub', ancestors: ['一级任务'] },
+      { id: 'j-2', ancestors: ['一级任务'] },
+    ],
+  );
+});
+
+test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent parity and refreshes stale blank projections before openSession', async () => {
+  const hooks = hookRenderer();
+  const fakeDom = createFakeDom();
+  const storage = fakeStorage();
+  const slots = new Map();
+  const cleanups = [];
+  const openedSessions = [];
+  const refreshedProjections = [];
+  const openedResources = [];
+  let sessionRefreshCount = 0;
+  let failOpenOnce = true;
+
+  const byId = {
+    'parent-1': { id: 'parent-1', displayTitle: '主协调会话', blank: false },
+    'child-blank': { id: 'child-blank', displayTitle: 'iOS 安装任务', blank: true },
+    'grand-1': { id: 'grand-1', displayTitle: '二级子任务', blank: false },
+  };
+  let listSnap = { byId };
+  const listListeners = new Set();
+  const sessionList = {
+    getSnapshot: () => listSnap,
+    subscribe: fn => { listListeners.add(fn); return () => listListeners.delete(fn); },
+    set: next => {
+      listSnap = next;
+      for (const fn of [...listListeners]) fn();
+    },
+  };
+
+  let registeredActivity;
+  const sessionPanelActivities = {
+    register: provider => {
+      registeredActivity = provider;
+      return () => { registeredActivity = undefined; };
+    },
+  };
+
+  const sidebarRight = {
+    openResource: (address, options) => {
+      openedResources.push({ address, options });
+    },
+  };
+
+  const tasks = [
+    {
+      jobId: 'job-local-failed',
+      title: 'iOS 安装任务',
+      originSessionId: 'parent-1',
+      backendTaskId: 'task-local-1',
+      backendSessionId: 'child-blank',
+      displayStatus: 'failed',
+      executionStatus: 'failed',
+      progressSummary: '权限请求超时',
+      createdAt: '2026-12-14T10:00:00.000Z',
+      updatedAt: '2026-12-14T10:05:00.000Z',
+      execution: { roleId: 'ios-builder' },
+    },
+    {
+      jobId: 'job-nested-working',
+      title: '二级子任务',
+      originSessionId: 'child-blank',
+      backendTaskId: 'task-nested-1',
+      backendSessionId: 'grand-1',
+      displayStatus: 'working',
+      executionStatus: 'working',
+      createdAt: '2026-12-14T10:06:00.000Z',
+      updatedAt: '2026-12-14T10:06:30.000Z',
+    },
+    {
+      jobId: 'job-remote',
+      title: '远端构建',
+      originSessionId: 'parent-1',
+      backendTaskId: 'task-remote-1',
+      displayStatus: 'awaiting_human',
+      executionStatus: 'working',
+      pendingProcessRequestId: 'pr-1',
+      progressSummary: '等待批准命令',
+      createdAt: '2026-12-14T10:01:00.000Z',
+      updatedAt: '2026-12-14T10:07:00.000Z',
+      execution: { service: 'macmini' },
+    },
+  ];
+
+  const fetchMock = async url => {
+    const u = String(url);
+    if (u === '/workbench/ui/api/session') return { ok: true, json: async () => ({ available: true }) };
+    if (u === '/workbench/ui/api/dsh/sessions') return { ok: true, json: async () => ({ available: true, sessionIds: ['child-blank', 'grand-1'], runningSessionIds: ['grand-1'] }) };
+    if (u.startsWith('/workbench/ui/api/tasks')) return { ok: true, json: async () => ({ items: tasks, total: tasks.length }) };
+    if (u === '/workbench/ui/api/approvals/summary') return { ok: true, json: async () => ({ pendingCount: 1, unreadCount: 0, byKind: { process_request: 1 } }) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const bundle = readFileSync(process.env.ACP_CLIENT_BUNDLE ?? new URL('../dist/client.js', import.meta.url), 'utf8');
+  let client;
+  runInNewContext(bundle, {
+    AbortController,
+    localStorage: storage,
+    MutationObserver: fakeDom.MutationObserver,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    location: { origin: 'http://127.0.0.1:53928' },
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      __ModuleLoader__: {
+        load: mod => {
+          client = mod.factory(id => {
+            if (id === 'react') {
+              return {
+                createElement: (type, props, ...children) => ({ type, props, children }),
+                ...hooks.hooks,
+              };
+            }
+            if (id === 'react-dom') {
+              return {
+                createPortal: (node, container) => ({ __portal: true, container, node }),
+              };
+            }
+            throw new Error(`unexpected module ${id}`);
+          });
+        },
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    document: fakeDom.document,
+    fetch: fetchMock,
+  });
+  const localeDicts = new Map();
+  const ctx = {
+    effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); },
+    on: () => () => {},
+    get: name => (name === 'sidebarRight' ? sidebarRight : name === 'sessionPanelActivities' ? sessionPanelActivities : undefined),
+    inject(deps, fn) {
+      if (deps.includes('sessionPanelActivities')) {
+        fn({
+          sessionPanelActivities,
+          get: name => (name === 'sessionPanelActivities' ? sessionPanelActivities : undefined),
+          effect: e => { const c = e(); if (typeof c === 'function') cleanups.push(c); },
+        });
+        return () => {};
+      }
+      fn(ctx);
+      return () => {};
+    },
+    locale: {
+      register: (ns, dicts) => {
+        localeDicts.set(ns, dicts?.zh ?? {});
+        return () => localeDicts.delete(ns);
+      },
+      bind: ns => key => localeDicts.get(ns)?.[key] ?? key,
+      getSnapshot: () => ({ revision: 1 }),
+      subscribe: () => () => {},
+    },
+    slots: {
+      inject: (_name, register) => register(),
+      register: (meta, component) => {
+        const key = `${meta.name}:${meta.key ?? meta.id ?? 'default'}`;
+        slots.set(key, { meta, component });
+        return () => slots.delete(key);
+      },
+      entries: key => (key === 'conversation.chat.node'
+        ? [{ options: { key: 'assistant-step', priority: 0 }, locale: 'conversation', inject: () => ({ hooks: { presentation: {} } }), component: () => null }]
+        : []),
+      get: () => [],
+    },
+    sessions: {
+      list: sessionList,
+      binding: () => ({ session: { projections: { faceOf: () => ({ getSnapshot: () => undefined, subscribe: () => () => {} }) } } }),
+      refresh: async () => { sessionRefreshCount += 1; },
+      refreshProjections: async id => {
+        refreshedProjections.push(id);
+        if (byId[id]) byId[id] = { ...byId[id], blank: false };
+      },
+    },
+    uiWorkspace: {
+      openSession: id => {
+        if (failOpenOnce && id === 'child-blank') {
+          failOpenOnce = false;
+          throw new Error(`sessions.retain: unknown session ${id}`);
+        }
+        openedSessions.push(id);
+      },
+    },
+    sidebarRight,
+    sessionPanelActivities,
+    layout: { selectPanel: () => {} },
+    commandUi: { register: () => () => {} },
+    remote: { $on: () => () => {}, session: {}, models: {}, pluginManager: {} },
+    conversation: { blocks: { set: () => {} } },
+    uiConversation: { events: { register: () => {} } },
+  };
+
+  client.apply(ctx);
+  await new Promise(resolve => setTimeout(resolve, 35));
+
+  // 1. Session Panel activity provider registered with order 210, keyed icon & keyed item actions.
+  assert.ok(registeredActivity, 'sessionPanelActivities.register must be invoked in DSH 0.3');
+  assert.equal(registeredActivity.id, 'a2a-tasks');
+  assert.equal(registeredActivity.order, 210);
+  assert.ok(slots.has('conversation.session.panel.activity.icon:a2a-tasks'));
+  assert.ok(slots.has('conversation.session.panel.activity.item.actions:a2a-tasks'));
+
+  // 2. Snapshot stability (React useSyncExternalStore invariant) and rich item projection.
+  const store = registeredActivity.observe('parent-1');
+  const snap1 = store.getSnapshot();
+  const snap2 = store.getSnapshot();
+  assert.strictEqual(snap1, snap2, 'repeated getSnapshot calls must return the same array reference');
+  assert.equal(snap1.length, 3);
+
+  const localItem = snap1.find(item => item.id === 'job-local-failed');
+  const nestedItem = snap1.find(item => item.id === 'job-nested-working');
+  const remoteItem = snap1.find(item => item.id === 'job-remote');
+  assert.equal(localItem.status, 'failed');
+  assert.equal(nestedItem.status, 'running');
+  assert.equal(remoteItem.status, 'attention');
+  assert.ok(nestedItem.details.description.some(line => line.includes('iOS 安装任务')), 'nested task hover description carries ancestor breadcrumb');
+  assert.ok(localItem.details.description.some(line => line.includes('权限请求超时')), 'failed task hover description carries progress/failure summary');
+
+  // 3. Clicking local blank task refreshes projection, recovers from transient unknown-session error, and opens session.
+  await localItem.action.onClick();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(refreshedProjections.includes('child-blank'), 'blank session projection refreshed before openSession');
+  assert.equal(sessionRefreshCount, 1, 'retried sessions.refresh() after transient unknown-session throw');
+  assert.deepEqual(openedSessions, ['child-blank']);
+
+  // 4. Keyed RowActions opens local session in DSH 0.3 right sidebar (`subagentchat`) and returns null for remote.
+  const RowActions = slots.get('conversation.session.panel.activity.item.actions:a2a-tasks').component;
+  let dismissed = 0;
+  const localActionsTree = hooks.render(RowActions, { itemId: 'job-local-failed', status: 'failed', dismissOverlay: () => { dismissed += 1; } }, 'row-local');
+  const asideBtn = findNodes(localActionsTree, n => n.props?.['data-a2a-open-aside'] === 'child-blank')[0];
+  assert.ok(asideBtn, 'local task renders right-sidebar button matching native SubagentRowActions');
+  await asideBtn.props.onClick({ stopPropagation: () => {} });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(JSON.parse(JSON.stringify(openedResources)), [{
+    address: 'dsh-resource://subagentchat/session/child-blank',
+    options: { kind: 'subagentchat', preferNewPane: true },
+  }]);
+  assert.equal(dismissed, 1);
+
+  const remoteActionsTree = hooks.render(RowActions, { itemId: 'job-remote', status: 'attention', dismissOverlay: () => {} }, 'row-remote');
+  assert.equal(remoteActionsTree, null, 'remote task returns null in RowActions just like external subagents');
+
+  // 5. Legacy header count pill is suppressed when DSH 0.3 Session Panel is active (avoiding duplicate header entry).
+  const HeaderComp = slots.get('conversation.session.header.actions:oneagents-a2a-tasks').component;
+  const headerTree = hooks.render(HeaderComp, { sessionId: 'parent-1' }, 'header-v03');
+  assert.equal(headerTree, null, 'legacy header dropdown pill is hidden when sessionPanelActivities is mounted');
+
+  hooks.unmount();
+  for (const cleanup of cleanups.reverse()) cleanup();
+  assert.equal(registeredActivity, undefined);
 });

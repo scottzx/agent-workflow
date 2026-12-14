@@ -1,6 +1,8 @@
 /** Pure status classification, task-tree ordering, and lineage helpers for A2A subagent UI. */
 
 const ACTIVE_STATUSES = new Set(['working', 'submitted', 'not_started', 'resuming']);
+const RUNNING_STATUSES = new Set(['working', 'resuming']);
+const WAITING_STATUSES = new Set(['submitted', 'not_started']);
 const PENDING_STATUSES = new Set(['awaiting_human', 'changes_requested']);
 const FAILED_STATUSES = new Set(['failed', 'rejected', 'tool_blocked', 'unwatched', 'unknown', 'auth_required', 'input_required']);
 
@@ -20,6 +22,106 @@ export function classifyTaskStatus(task) {
     return 'failed';
   }
   return 'idle';
+}
+
+/**
+ * Map a workbench task summary onto DSH 0.3 Session Panel's exact 7-state activity vocabulary
+ * (`running` | `attention` | `waiting` | `done` | `failed` | `canceled` | `inactive`).
+ */
+export function mapTaskToPanelStatus(task) {
+  if (!task || typeof task !== 'object') return 'inactive';
+  if (task.pendingReviewId || task.pendingProcessRequestId || task.pendingHandoffId || PENDING_STATUSES.has(task.displayStatus)) {
+    return 'attention';
+  }
+  if (RUNNING_STATUSES.has(task.displayStatus) || RUNNING_STATUSES.has(task.executionStatus)) {
+    return 'running';
+  }
+  if (WAITING_STATUSES.has(task.displayStatus) || WAITING_STATUSES.has(task.executionStatus)) {
+    return 'waiting';
+  }
+  if (task.displayStatus === 'completed' || task.executionStatus === 'completed') {
+    return 'done';
+  }
+  if (FAILED_STATUSES.has(task.displayStatus) || FAILED_STATUSES.has(task.executionStatus)) {
+    return 'failed';
+  }
+  if (task.displayStatus === 'canceled' || task.executionStatus === 'canceled') {
+    return 'canceled';
+  }
+  return 'inactive';
+}
+
+/**
+ * Collect all A2A tasks reachable from `rootSessionId`, flattening nested child jobs
+ * (via `parentJobRef.jobId` or child `originSessionId === parent.backendSessionId`)
+ * with ancestor title breadcrumbs, mirroring DSH 0.3 native `subagentActivities`.
+ *
+ * @param {readonly any[]} tasks
+ * @param {string} rootSessionId
+ * @returns {{ task: any; ancestors: string[] }[]}
+ */
+export function collectReachableOriginTasks(tasks, rootSessionId) {
+  if (!Array.isArray(tasks) || tasks.length === 0 || typeof rootSessionId !== 'string' || !rootSessionId) {
+    return [];
+  }
+  const byJobId = new Map();
+  const byOrigin = new Map();
+  const childrenByParentJob = new Map();
+  for (const task of tasks) {
+    if (!task || typeof task !== 'object' || typeof task.jobId !== 'string' || !task.jobId) continue;
+    byJobId.set(task.jobId, task);
+    if (typeof task.originSessionId === 'string' && task.originSessionId) {
+      let bucket = byOrigin.get(task.originSessionId);
+      if (!bucket) byOrigin.set(task.originSessionId, bucket = []);
+      bucket.push(task);
+    }
+    const parentJobId = task.parentJobRef?.jobId;
+    if (typeof parentJobId === 'string' && parentJobId && parentJobId !== task.jobId) {
+      let kids = childrenByParentJob.get(parentJobId);
+      if (!kids) childrenByParentJob.set(parentJobId, kids = []);
+      kids.push(task);
+    }
+  }
+
+  const results = [];
+  const visitedJobs = new Set();
+  const visitedSessions = new Set([rootSessionId]);
+
+  const visitTask = (task, ancestors) => {
+    if (!task || visitedJobs.has(task.jobId)) return;
+    visitedJobs.add(task.jobId);
+    results.push({ task, ancestors });
+
+    const label = task.title || task.jobId;
+    const nextAncestors = [...ancestors, label];
+
+    for (const childJob of childrenByParentJob.get(task.jobId) ?? []) {
+      visitTask(childJob, nextAncestors);
+    }
+    const childSessionId = task.backendSessionId;
+    if (typeof childSessionId === 'string' && childSessionId && !visitedSessions.has(childSessionId)) {
+      visitedSessions.add(childSessionId);
+      visitSession(childSessionId, nextAncestors);
+    }
+  };
+
+  const visitSession = (sessionId, ancestors) => {
+    const direct = byOrigin.get(sessionId) ?? [];
+    const directIds = new Set(direct.map(item => item.jobId));
+    for (const task of direct) {
+      const parentJobId = task.parentJobRef?.jobId;
+      // Defer nested jobs whose parent lives in the same origin session so they carry the parent breadcrumb.
+      if (parentJobId && parentJobId !== task.jobId && directIds.has(parentJobId)) continue;
+      visitTask(task, ancestors);
+    }
+    // Guard against cyclic `parentJobRef` references within the same session.
+    for (const task of direct) {
+      if (!visitedJobs.has(task.jobId)) visitTask(task, ancestors);
+    }
+  };
+
+  visitSession(rootSessionId, []);
+  return results;
 }
 
 /** Order tasks with pending/working first, then newest updatedAt; indent nested children under their parent. */

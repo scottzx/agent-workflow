@@ -22,6 +22,7 @@
  */
 import { createElement as h, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import {
+  ACP_HEADER_LOGO_ID,
   ACP_ROW_BRIDGE_ID,
   ACP_ROW_HOVER_ID,
   ACP_ROW_LEADING_ID,
@@ -36,6 +37,7 @@ import {
 } from './acp-sidebar-status-model.js';
 
 export {
+  ACP_HEADER_LOGO_ID,
   ACP_ROW_BRIDGE_ID,
   ACP_ROW_HOVER_ID,
   ACP_ROW_LEADING_ID,
@@ -118,6 +120,18 @@ const STYLES = `
   .oacp-spinner-arc { animation: none; stroke-dasharray: 20 150; stroke-dashoffset: -3; }
 }
 [${OVERRIDE_ATTR}] > [data-state] { display: none !important; }
+.oacp-header-logo {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; flex: none;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.oacp-header-logo > svg { width: 16px; height: 16px; display: block; flex: none; }
+/* The host preset chip repeats a generic glyph plus "ACP · Name". Once the
+   real engine mark is mounted, that chip is only an accessible leftover. */
+[data-slot="conversation.session.header.actions"]:has([data-oneagents-header-logo]) > span:not([data-oneagents-header-logo]) {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .oacp-row-hover {
   --oacp-badge-ring: var(--dsw-alias-hovercard-bg, #1f2024);
   display: flex; align-items: center; gap: 6px;
@@ -519,8 +533,22 @@ export function mountAcpSidebarStatus(ctx, a2aVisibility, options = {}) {
   }
 
   const cleanups = [];
-  const registerSlot = (slotName, id, order, component) => {
-    const reg = () => ctx.slots?.register?.({ name: slotName, id, order }, component);
+  function AcpHeaderLogo({ sessionId }) {
+    useSyncExternalStore(controller.subscribe, controller.getVersion);
+    const facts = controller.getSessionFacts(sessionId);
+    if (!facts?.engine?.isAcp) return null;
+    const title = `ACP · ${facts.engine.label}`;
+    return h('span', {
+      className: 'oacp-header-logo',
+      'data-oneagents-header-logo': facts.engine.id,
+      role: 'img',
+      'aria-label': title,
+      title,
+    }, h(EngineGlyph, { engineId: facts.engine.id }));
+  }
+
+  const registerSlot = (slotName, id, order, component, extra) => {
+    const reg = () => ctx.slots?.register?.({ name: slotName, id, order, ...extra }, component);
     if (typeof ctx.slots?.inject === 'function') {
       const dispose = ctx.slots.inject(slotName, reg);
       if (typeof dispose === 'function') cleanups.push(dispose);
@@ -533,6 +561,9 @@ export function mountAcpSidebarStatus(ctx, a2aVisibility, options = {}) {
   registerSlot('sidebar.session.row.leading', ACP_ROW_LEADING_ID, 0, AcpRowLeadingIcon);
   registerSlot('sidebar.session.row.trailing', ACP_ROW_BRIDGE_ID, 100, AcpRowSlotBridge);
   registerSlot('sidebar.session.row.hover', ACP_ROW_HOVER_ID, 10, AcpRowHoverSummary);
+  registerSlot('conversation.session.header.actions', ACP_HEADER_LOGO_ID, 10, AcpHeaderLogo, {
+    inject: sessionId => ({ sessionId }),
+  });
 
   let disposed = false;
   return () => {

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import {
+  ACP_HEADER_LOGO_ID,
   ACP_ROW_BRIDGE_ID,
   ACP_ROW_HOVER_ID,
   ACP_ROW_LEADING_ID,
@@ -287,6 +288,14 @@ function findNodes(node, predicate, out = []) {
   if (node.children !== undefined) findNodes(node.children, predicate, out);
   return out;
 }
+
+test('session header shows the ACP engine logo and clips the host name chip', () => {
+  assert.equal(ACP_HEADER_LOGO_ID, 'oneagents-acp-header-logo');
+  const source = readFileSync(new URL('../src/acp-sidebar-status.js', import.meta.url), 'utf8');
+  assert.match(source, /conversation\.session\.header\.actions', ACP_HEADER_LOGO_ID/);
+  assert.match(source, /if \(!facts\?\.engine\?\.isAcp\) return null/);
+  assert.match(source, /:has\(\[data-oneagents-header-logo\]\) > span:not\(\[data-oneagents-header-logo\]\)/);
+});
 
 test('resolveSessionEngine recognizes mainstream ACP engines, multi-account aliases, native DeepSeek, and generic ACP fallback', () => {
   assert.deepEqual(resolveSessionEngine('oneagents-acp-claude'), { id: 'claude', label: 'Claude', isAcp: true });
