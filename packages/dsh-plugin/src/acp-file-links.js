@@ -5,8 +5,8 @@
  *
  * The listener is capture-phase and component-independent: the Host exposes no
  * whole-chat wrapper slot. It handles only plain left clicks on file URLs while
- * the main Conversation is an Antigravity-backed ACP session; every other click
- * is left untouched.
+ * the main Conversation uses an ACP Agent that authors file URLs (currently
+ * Antigravity and Pi); every other click is left untouched.
  */
 
 /** Parse a local file URL and the line fragment DSH understands. */
@@ -61,10 +61,11 @@ function mainSession(ctx) {
  * Install the ACP-only file-link bridge.
  * @returns {(() => void) | undefined} listener disposer
  */
-export function installAcpFileLinks(ctx, { onError, isAntigravityPreset } = {}) {
+export function installAcpFileLinks(ctx, { onError, isFileLinkPreset, isAntigravityPreset } = {}) {
+  const allowsFileLink = isFileLinkPreset ?? isAntigravityPreset;
   const sidebar = ctx.get?.('sidebarRight') ?? ctx.sidebarRight;
   const doc = typeof document === 'undefined' ? undefined : document;
-  if (typeof doc?.addEventListener !== 'function' || typeof sidebar?.openResource !== 'function' || typeof isAntigravityPreset !== 'function') return undefined;
+  if (typeof doc?.addEventListener !== 'function' || typeof sidebar?.openResource !== 'function' || typeof allowsFileLink !== 'function') return undefined;
 
   const reportError = (path, error) => {
     try {
@@ -83,7 +84,7 @@ export function installAcpFileLinks(ctx, { onError, isAntigravityPreset } = {}) 
     if (!session?.id) return;
     const sessions = ctx.get?.('sessions') ?? ctx.sessions;
     const preset = sessions?.binding?.(session.id)?.session?.projections?.faceOf('agentPreset')?.getSnapshot();
-    if (!String(preset ?? '').startsWith('oneagents-acp-') || !isAntigravityPreset(preset)) return;
+    if (!String(preset ?? '').startsWith('oneagents-acp-') || !allowsFileLink(preset)) return;
 
     event.preventDefault();
     const address = sessionFileAddress(session.id, session.cwd, target.path);

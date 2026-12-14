@@ -211,6 +211,14 @@ export class AcpAdapter implements LlmAdapter {
   private readonly sessionSettings: AgentSessionSettings;
   /** MCP servers offered when a session is created or restored, aggregated from built-in and plugin providers. */
   mcpServersFor?: (context: AcpMcpSessionContext) => McpServer[] | Promise<McpServer[]>;
+  /** Optional hook notified whenever a DSH session binds/restores an ACP & native agent session ID. */
+  onSessionBound?: (info: {
+    dshSessionId: string;
+    agent: string;
+    acpSessionId?: string;
+    agentSessionId?: string;
+    nativeSessionId?: string;
+  }) => void;
   constructor(private ctx: Context, private config: Config, private readonly diagnostics?: DiagnosticLog, private readonly processRequests?: ProcessRequestClient) {
     this.state = new State(config.stateDirectory);
     this.sessionSettings = new AgentSessionSettings(config.stateDirectory);
@@ -560,12 +568,29 @@ export class AcpAdapter implements LlmAdapter {
         const tStateSave = performance.now();
         if (createdBinding) this.state.save(agent.id, createdBinding);
         const stateSaveMs = performance.now() - tStateSave;
+        const acpSessionId = binding?.sessionId ?? createdBinding?.sessionId;
+        const resultMeta = (result as { _meta?: Record<string, unknown> })?._meta;
+        const oneagentsMeta = resultMeta && typeof resultMeta['1agents'] === 'object' && resultMeta['1agents'] !== null
+          ? resultMeta['1agents'] as Record<string, unknown>
+          : undefined;
+        const agentSessionId = typeof oneagentsMeta?.agentSessionId === 'string' && oneagentsMeta.agentSessionId.trim()
+          ? oneagentsMeta.agentSessionId.trim()
+          : undefined;
+        try {
+          this.onSessionBound?.({
+            dshSessionId: agent.id,
+            agent: name,
+            ...(acpSessionId ? { acpSessionId } : {}),
+            ...(agentSessionId ? { agentSessionId } : {}),
+            ...(binding?.imported?.nativeSessionId ? { nativeSessionId: binding.imported.nativeSessionId } : {}),
+          });
+        } catch { /* best-effort: alias registration must never break session attachment */ }
         void link.closed.then(() => { if (this.links.get(agent.id) === operation) this.links.delete(agent.id); });
         emitAdapterTiming('dsh.open_connection', {
           method: restoreMethod ?? 'session/new',
           agent: name,
           dsh_session: agent.id,
-          acp_session: binding?.sessionId ?? createdBinding?.sessionId,
+          acp_session: acpSessionId,
           mcp_count: mcpServers.length,
           total_ms: performance.now() - openStartedAt,
           ws_connect_init_ms: wsConnectInitMs,

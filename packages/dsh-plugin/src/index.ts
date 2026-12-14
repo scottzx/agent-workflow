@@ -11,6 +11,7 @@ import { discoverPresets } from './discovery.js';
 import { NativeSessions } from './imports.js';
 import { acquireService, resolveServiceOptions, type ServiceOptions } from './service-process.js';
 import { mountDshA2A, resolveA2AWorkbench, type A2AHostRef, type DshA2AOptions } from './a2a.js';
+import { installA2AManualRecoveryObserver } from './a2a-executor.js';
 import { createWorkbenchProcessClient } from './process-requests.js';
 import { selectAcpRoute } from './preset-route.js';
 import { registerNativeApprovals } from './native-approvals.js';
@@ -56,6 +57,7 @@ import { COORDINATOR_TOOLS, coordinatorDshParameters } from './coordinator-spec.
 import { assertCoordinatorPm, runCoordinatorToolText } from './coordinator-tools.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
+import { writePiMcpBridgeDescriptor } from './pi-mcp-bridge.js';
 import { HANDOFF_PATH, type HandoffTool } from './handoff-spec.js';
 import { syncGlobalAcpService } from './sync-global.js';
 import { handoffTools } from './handoff-tools.js';
@@ -190,6 +192,25 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
     const processRequests = workbench ? createWorkbenchProcessClient(workbench) : undefined;
     const adapter = new AcpAdapter(ctx, config, diagnostics, processRequests);
     disposeAdapter = async () => { await adapter.dispose(); };
+    const sessionBoundHandlers: Array<NonNullable<AcpAdapter['onSessionBound']>> = [];
+    adapter.onSessionBound = info => {
+      for (const handler of sessionBoundHandlers) {
+        try { handler(info); } catch { /* best-effort */ }
+      }
+    };
+    const gateway = workbench ? createTicketGateway(workbench) : undefined;
+    if (gateway) {
+      sessionBoundHandlers.push(info => {
+        const aliases = [...new Set([info.agentSessionId, info.acpSessionId, info.nativeSessionId]
+          .filter((id): id is string => typeof id === 'string' && id.length > 0 && id !== info.dshSessionId))];
+        if (aliases.length === 0) return;
+        void gateway.invoke('session_alias_register', {
+          originSessionId: info.dshSessionId,
+          aliases,
+          agent: info.agent,
+        }).catch(() => undefined);
+      });
+    }
     const track = (dispose: unknown) => { if (typeof dispose === 'function') stops.push(dispose as Stop); };
     const mcpRegistry = new AcpMcpServerRegistry();
     adapter.mcpServersFor = context => mcpRegistry.resolveAll(context);
@@ -350,6 +371,29 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       const origin = typeof port === 'number' && Number.isSafeInteger(port) && port > 0
         ? `${protocol}//127.0.0.1:${port}`
         : 'http://127.0.0.1';
+      sessionBoundHandlers.push(info => {
+        if (!info.agentSessionId) return;
+        const spec = reviewServer.mcpServer(info.dshSessionId, origin, {
+          transport: 'http',
+          agent: info.agent,
+          defaultHost,
+        });
+        if (!('url' in spec) || typeof spec.url !== 'string') return;
+        const headers: Record<string, string> = {};
+        if (Array.isArray(spec.headers)) {
+          for (const entry of spec.headers) {
+            if (entry && typeof entry.name === 'string' && typeof entry.value === 'string') {
+              headers[entry.name] = entry.value;
+            }
+          }
+        }
+        writePiMcpBridgeDescriptor({
+          agentSessionId: info.agentSessionId,
+          dshSessionId: info.dshSessionId,
+          url: spec.url,
+          headers,
+        });
+      });
       const runRoleRules = (sessionId: string, args: { roleId: string; phase?: RoleRulesPhaseName }) => readSessionRoleRules({
         sessionId,
         roleId: args.roleId,
@@ -397,8 +441,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       let runCoordinator: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       let coordinatorPm: ((sessionId: string) => Promise<boolean>) | undefined;
       let runRoom: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
-      if (workbench) {
-        const gateway = createTicketGateway(workbench);
+      if (gateway) {
         coordinatorPm = async (sessionId: string): Promise<boolean> => {
           const view = await gateway.invoke('session_capability_get', { originSessionId: sessionId }) as { capabilities?: { pm?: boolean } | null };
           return view.capabilities?.pm === true;

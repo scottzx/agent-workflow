@@ -226,6 +226,13 @@ export const GATEWAY_TABLES: TableSpec[] = [
     name: 'task_health', kind: 'map', pk: ['health_key'], mapKeyColumn: 'health_key',
     columns: [{ name: 'health_key', type: 'TEXT', external: true, notNull: true }],
   },
+  {
+    name: 'session_aliases', kind: 'map', pk: ['alias_id'], mapKeyColumn: 'alias_id',
+    columns: [
+      { name: 'alias_id', type: 'TEXT', external: true, notNull: true },
+      { name: 'origin_session_id', type: 'TEXT', field: 'originSessionId', notNull: true },
+    ],
+  },
 
   // ----- session delivery (host-owned conversation queues) ---------------------------------------
   {

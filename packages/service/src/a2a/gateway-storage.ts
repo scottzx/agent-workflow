@@ -121,6 +121,7 @@ export interface GatewayWrapperState {
   worktreeIsolations?: Record<string, unknown>;
   workspaceActivity?: unknown;
   taskHealth?: unknown;
+  sessionAliases?: Record<string, unknown>;
 }
 
 /**

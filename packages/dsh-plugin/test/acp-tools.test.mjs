@@ -79,6 +79,14 @@ test('remote arguments reach the host rows in the shape those rows read', () => 
     toolArguments({ rawInput: { target_file: '/tmp/grok.ts', limit: 20 } }),
     { target_file: '/tmp/grok.ts', limit: 20, file_path: '/tmp/grok.ts' },
   );
+  assert.deepEqual(
+    toolArguments({ rawInput: { path: '00-项目总索引.md', offset: 1, limit: 120 } }),
+    { path: '00-项目总索引.md', offset: 1, limit: 120, file_path: '00-项目总索引.md' },
+  );
+  assert.deepEqual(
+    toolArguments({ rawInput: { path: '/tmp/a.md', file_path: '/tmp/explicit.md' } }),
+    { path: '/tmp/a.md', file_path: '/tmp/explicit.md' },
+  );
   assert.equal(toolName({ kind: 'execute' }), 'bash');
   assert.equal(toolName({ kind: 'read' }), 'read');
   assert.equal(toolName({ kind: 'delete' }), '');

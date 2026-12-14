@@ -188,6 +188,10 @@ export function toolArguments(tool) {
       file_path: input.target_file,
     };
   }
+  // Pi reports the file as lowercase `path`; DSH read/edit cards only open `file_path`.
+  if (typeof input.path === 'string' && input.path !== '' && typeof input.file_path !== 'string') {
+    return { ...input, file_path: input.path };
+  }
   if (typeof input.Url === 'string') return { url: input.Url };
   if (typeof input.Query === 'string') return { query: input.Query };
   if (Array.isArray(input.todos) || Array.isArray(input.steps)) {

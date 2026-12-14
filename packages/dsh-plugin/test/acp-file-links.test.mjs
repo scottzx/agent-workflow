@@ -45,7 +45,7 @@ function fixture({ preset = 'oneagents-acp-agy2', rows, cwd = '/work', onError, 
   const ctx = { get: name => services.get(name) };
   const dispose = installAcpFileLinks(ctx, {
     onError,
-    isAntigravityPreset: id => id === 'oneagents-acp-antigravity' || id === 'oneagents-acp-agy2',
+    isFileLinkPreset: id => id === 'oneagents-acp-antigravity' || id === 'oneagents-acp-agy2' || id === 'oneagents-acp-pi',
   });
   return {
     opened,
@@ -94,6 +94,12 @@ test('the bridge leaves standard sessions, external links and modified clicks al
     assert.equal(standard.click('file:///work/a.md'), false);
     assert.deepEqual(standard.opened, []);
   } finally { standard.dispose?.(); standard.restore(); }
+
+  const pi = fixture({ preset: 'oneagents-acp-pi' });
+  try {
+    assert.equal(pi.click('file:///work/README.md'), true);
+    assert.deepEqual(pi.opened, [['dsh-resource://file/session/main/README.md']]);
+  } finally { pi.dispose?.(); pi.restore(); }
 
   const grok = fixture({ preset: 'oneagents-acp-grok-build' });
   try {

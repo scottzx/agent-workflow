@@ -171,29 +171,36 @@ export function apply(ctx) {
   installAcpToolCards(ctx);
   ctx.effect(() => ctx.locale.register('oneagentsAcp', dictionaries));
   const t = ctx.locale.bind('oneagentsAcp');
+  const fileLinkPresets = new Set();
   const antigravityPresets = new Set();
+  const fileLinkTypes = new Set(['antigravity', 'pi']);
   let catalogGeneration = 0;
   let catalogDisposed = false;
-  const refreshAntigravityPresets = () => {
+  const refreshFileLinkPresets = () => {
     const generation = ++catalogGeneration;
     return fetch('/api/1agents-acp/presets', { credentials: 'same-origin' })
       .then(response => response.ok ? response.json() : { agents: [] })
       .then(body => {
         if (catalogDisposed || generation !== catalogGeneration) return;
+        fileLinkPresets.clear();
         antigravityPresets.clear();
         for (const entry of Array.isArray(body?.agents) ? body.agents : []) {
+          if (fileLinkTypes.has(entry?.type) && typeof entry.id === 'string') fileLinkPresets.add(entry.id);
           if (entry?.type === 'antigravity' && typeof entry.id === 'string') antigravityPresets.add(entry.id);
         }
       })
       .catch(() => {
-        if (!catalogDisposed && generation === catalogGeneration) antigravityPresets.clear();
+        if (!catalogDisposed && generation === catalogGeneration) {
+          fileLinkPresets.clear();
+          antigravityPresets.clear();
+        }
       });
   };
-  void refreshAntigravityPresets();
-  const catalogPoll = setInterval(() => { void refreshAntigravityPresets(); }, 60_000);
+  void refreshFileLinkPresets();
+  const catalogPoll = setInterval(() => { void refreshFileLinkPresets(); }, 60_000);
   ctx.effect(() => () => { catalogDisposed = true; clearInterval(catalogPoll); });
   const disposeFileLinks = installAcpFileLinks(ctx, {
-    isAntigravityPreset: preset => antigravityPresets.has(String(preset).slice('oneagents-acp-'.length)),
+    isFileLinkPreset: preset => fileLinkPresets.has(String(preset).slice('oneagents-acp-'.length)),
     onError: path => window.alert(t('fileOpenError', { path })),
   });
   if (disposeFileLinks) ctx.effect(() => disposeFileLinks);
@@ -290,12 +297,12 @@ export function apply(ctx) {
   };
   const reset = () => {
     selectedPresets.clear();
-    void refreshAntigravityPresets();
+    void refreshFileLinkPresets();
     for (const id of new Set([...native.keys(), ...pending.keys(), ...blockedSessions, ...listeners.keys()])) invalidate(id);
   };
   ctx.remote.$on('agent-preset/selected', (sessionId, agentPreset) => {
     invalidate(sessionId, agentPreset);
-    void refreshAntigravityPresets();
+    void refreshFileLinkPresets();
   });
   ctx.on('connection/reset', reset);
 

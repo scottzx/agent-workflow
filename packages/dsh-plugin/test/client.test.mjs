@@ -36,6 +36,7 @@ function mount(preset, writable = true, assistantChildren, customFetch, reactHoo
         return { ok: true, json: async () => ({ agents: [
           { id: 'antigravity', label: 'Antigravity', type: 'antigravity' },
           { id: 'agy2', label: 'Antigravity · 账号2', type: 'antigravity' },
+          { id: 'pi', label: 'Pi', type: 'pi' },
           { id: 'grok-build', label: 'Grok', type: 'grok-build' },
         ] }) };
       }
@@ -93,6 +94,16 @@ test('the bundled client bridges Antigravity file URLs to the Sidebar and remove
   f.dispose();
   assert.equal(f.documentListenerCount(), 0);
   assert.equal(f.emitDocumentClick('file:///work/docs/a%20b.md'), false);
+});
+
+test('the bundled client bridges Pi file URLs the same way as Antigravity', async () => {
+  const f = mount('oneagents-acp-pi');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.emitDocumentClick('file:///work/README.md'), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.openedResources)), [[
+    'dsh-resource://file/session/main/README.md',
+  ]]);
+  f.dispose();
 });
 
 test('the bundled client leaves Grok file URLs untouched', async () => {

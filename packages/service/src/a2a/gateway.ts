@@ -895,6 +895,15 @@ function sameAcceptanceLock(left: AcceptanceLock, right: AcceptanceLock): boolea
     && left.rubricRef === right.rubricRef && left.rubricDigest === right.rubricDigest;
 }
 
+const sessionAliasRegisterSchema = z.object({
+  originSessionId: string,
+  aliases: z.array(string).min(1).max(32),
+  agent: string.optional(),
+}).strict();
+const sessionAliasResolveSchema = z.object({
+  sessionId: string,
+}).strict();
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -952,6 +961,8 @@ export const REMOTE_AGENT_METHODS = attachMethodReturns({
   session_delivery_get: { description: '查询本主会话的消息投递状态。unknown 必须先核实宿主是否已接收，不能盲目重发。', parameters: z.toJSONSchema(sessionMessageSchema) },
   session_delivery_resolve: { description: '核实 unknown 或处理 rejected 投递并记录依据。accepted=true 表示已确认入队；false 仅用于已证实未入队且已处理阻碍后释放重试。note 必填，不等于任务业务处理确认。', parameters: z.toJSONSchema(sessionResolveSchema) },
   session_binding_get: { description: '只读查询主会话是否已绑定宿主，以及该归属的投递计数和是否阻塞。不返回宿主凭据、hostFingerprint 或消息正文。unknown 或 rejected 大于 0 时 blocked 为 true。', parameters: z.toJSONSchema(sessionOriginSchema) },
+  session_alias_register: { description: '在网关侧登记底层代理/ACP 会话 ID 到宿主规范主会话 ID（如 DSH sessionId）的别名映射；后续调用方误传底层原生会话 ID 作为 originSessionId 时，网关会自动归一到规范主会话 ID。', parameters: z.toJSONSchema(sessionAliasRegisterSchema) },
+  session_alias_resolve: { description: '只读解析任意会话 ID 是否命中网关侧别名映射，返回规范 originSessionId。', parameters: z.toJSONSchema(sessionAliasResolveSchema) },
   notification_subscribe: { description: '为主归属登记一个任务级或 case 级只读订阅。省略 events 时按角色给默认事件：coordinator 含进度/终态/交接，downstream 含终态/交接，observer 仅终态；process_request 必须显式列入。默认 mode 为 queue。默认不推送给主归属会话自身；如需让主归属（originSessionId 绑定的会话）也收到自己任务的订阅推送，显式设置 includeOwner: true。同一归属不可把 originSessionId 改成数组。', parameters: z.toJSONSchema(notificationSubscribeSchema) },
   notification_unsubscribe: { description: '按 subscriptionId 取消本主归属的一条订阅。不影响主归属绑定，也不删除已经入队的通知。', parameters: z.toJSONSchema(notificationUnsubscribeSchema) },
   notification_subscriptions: { description: '只读列出本主归属的订阅。可按 jobId 或 caseId 过滤。不返回宿主凭据或消息正文。', parameters: z.toJSONSchema(notificationListSchema) },
@@ -1017,7 +1028,11 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   /** Dispatch hits and persistent residency decisions. Not a resident roster. */
   workspaceActivity?: WorkspaceActivityState;
   /** Atomic-task gate streaks. Suggestions only; never a model or task.json mutation. */
-  taskHealth?: TaskHealthState; }
+  taskHealth?: TaskHealthState;
+  /** Gateway-side alias map from native/ACP session IDs (e.g. PI_SESSION_ID) to canonical host originSessionId. */
+  sessionAliases?: Record<string, SessionAliasRecord>;
+}
+interface SessionAliasRecord { originSessionId: string; agent?: string; updatedAt: string }
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
 /**
  * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
@@ -6760,7 +6775,89 @@ export class RemoteAgentGateway {
       if (this.dirty) { try { this.flush(); } catch { /* keep pending; the coalescing timer retries */ } }
     }
   }
+  private resolveOriginSessionId(sessionId: string): string {
+    const aliases = this.state.sessionAliases;
+    if (!aliases) return sessionId;
+    let current = sessionId;
+    const visited = new Set<string>([current]);
+    for (let depth = 0; depth < 8; depth += 1) {
+      const next = aliases[current]?.originSessionId;
+      if (!next || next === current || visited.has(next)) break;
+      visited.add(next);
+      current = next;
+    }
+    return current;
+  }
+
+  private registerSessionAliases(input: z.output<typeof sessionAliasRegisterSchema>): {
+    originSessionId: string;
+    registered: string[];
+    skipped: string[];
+  } {
+    const canonicalOrigin = this.resolveOriginSessionId(input.originSessionId);
+    const map = this.state.sessionAliases ?? (this.state.sessionAliases = {});
+    const nowIso = new Date(this.now()).toISOString();
+    const registered: string[] = [];
+    const skipped: string[] = [];
+    let changed = false;
+    for (const rawAlias of new Set(input.aliases)) {
+      if (rawAlias === canonicalOrigin || this.resolveOriginSessionId(canonicalOrigin) === rawAlias) {
+        skipped.push(rawAlias);
+        continue;
+      }
+      const existing = map[rawAlias];
+      if (existing && existing.originSessionId === canonicalOrigin && (input.agent === undefined || existing.agent === input.agent)) {
+        registered.push(rawAlias);
+        continue;
+      }
+      map[rawAlias] = {
+        originSessionId: canonicalOrigin,
+        ...(input.agent ? { agent: input.agent } : existing?.agent ? { agent: existing.agent } : {}),
+        updatedAt: nowIso,
+      };
+      registered.push(rawAlias);
+      changed = true;
+    }
+    if (changed) {
+      this.dirty = true;
+      this.flush();
+    }
+    return { originSessionId: canonicalOrigin, registered, skipped };
+  }
+
+  private canonicalizeSessionParams(method: string, params: unknown): unknown {
+    if (method === 'session_alias_register' || method === 'session_alias_resolve') return params;
+    if (!params || typeof params !== 'object' || Array.isArray(params)) return params;
+    const aliases = this.state.sessionAliases;
+    if (!aliases || Object.keys(aliases).length === 0) return params;
+    const record = params as Record<string, unknown>;
+    let next: Record<string, unknown> | undefined;
+    if (typeof record.originSessionId === 'string') {
+      const canonical = this.resolveOriginSessionId(record.originSessionId);
+      if (canonical !== record.originSessionId) {
+        next = { ...record, originSessionId: canonical };
+        if (method === 'session_bind' && record.sessionId === record.originSessionId) {
+          next.sessionId = canonical;
+        }
+      }
+    }
+    if ((method === 'session_message_send' || method === 'session_message_reply') && typeof record.fromSessionId === 'string') {
+      const canonicalFrom = this.resolveOriginSessionId(record.fromSessionId);
+      if (canonicalFrom !== record.fromSessionId) {
+        next = { ...(next ?? record), fromSessionId: canonicalFrom };
+      }
+    }
+    if (method === 'session_message_inbox' && typeof record.sessionId === 'string') {
+      const canonicalSession = this.resolveOriginSessionId(record.sessionId);
+      if (canonicalSession !== record.sessionId) {
+        next = { ...(next ?? record), sessionId: canonicalSession };
+      }
+    }
+    return next ?? params;
+  }
+
   private async invokeMethod(method: string, params: unknown): Promise<unknown> {
+    params = this.canonicalizeSessionParams(method, params);
     if (Object.hasOwn(DISCOVERY_METHODS, method)) {
       if (!this.projectDiscovery) throw new Error('Project discovery is disabled; configure projectDiscovery in the trusted gateway configuration');
       return this.projectDiscovery.invoke(method, params);
@@ -7249,6 +7346,13 @@ export class RemoteAgentGateway {
       return result;
     }
     if (method === 'session_binding_get') return this.sessions.getBindingStatus(sessionOriginSchema.parse(params).originSessionId);
+    if (method === 'session_alias_register') return this.registerSessionAliases(sessionAliasRegisterSchema.parse(params));
+    if (method === 'session_alias_resolve') {
+      const { sessionId } = sessionAliasResolveSchema.parse(params);
+      const originSessionId = this.resolveOriginSessionId(sessionId);
+      const record = this.state.sessionAliases?.[sessionId];
+      return { sessionId, originSessionId, aliased: originSessionId !== sessionId, ...(record?.agent ? { agent: record.agent } : {}) };
+    }
     if (method === 'notification_subscribe') {
       const input = notificationSubscribeSchema.parse(params);
       this.attachSubscriptions(input.originSessionId, [input], { scope: input.scope, jobId: input.jobId, caseId: input.caseId });

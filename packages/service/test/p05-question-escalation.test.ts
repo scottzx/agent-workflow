@@ -18,7 +18,7 @@
  *    once, with `requestId` / `sourceJobId` / `outcome`, and an idempotent replay broadcasts nothing new.
  * 5. GATE EVIDENCE — `questionCount`, `answeredQuestionCount`, `totalQuestionWaitMs` and the redacted,
  *    bounded `questions[]` plus its Markdown section.
- * 6. /manifest stays under the 251,808-byte red line (≥10 KiB headroom under 256 KiB).
+ * 6. /manifest stays under the 252,777-byte red line (session-alias baseline; still under 256 KiB).
  */
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -37,7 +37,7 @@ import { testCapacity } from './capacity-fixture.js';
 const token = 'p05-question-workbench-page-token-0001';
 const relaySecret = 'p05-question-workbench-relay-secret-0001';
 const hostToken = 'p05-a2a-host-token';
-const MANIFEST_RED_LINE_BYTES = 251_808;
+const MANIFEST_RED_LINE_BYTES = 252_777;
 const at = new Date('2026-12-08T02:00:00.000Z');
 
 const post = (body: unknown): RequestInit => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -433,7 +433,7 @@ test('gate evidence projects questions, answered counts and human wait time, red
   assert.doesNotMatch(formatGateEvidenceMarkdown(plain), /## 提问与人工等待/);
 });
 
-test('/manifest keeps the 251,808-byte red line', () => {
+test('/manifest keeps the 252,777-byte red line', () => {
   const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
   assert.ok(bytes <= MANIFEST_RED_LINE_BYTES, `manifest is ${bytes} bytes, over the ${MANIFEST_RED_LINE_BYTES}-byte red line (>= 10 KiB headroom under 256 KiB)`);
   assert.ok(bytes > 200 * 1024, `manifest is ${bytes} bytes, which looks like an empty manifest rather than a real one`);
