@@ -4,7 +4,7 @@ import { createServer, type IncomingHttpHeaders, type Server, type ServerRespons
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { deliverSessionMessage, SessionDeliveryError, sessionHostSchema } from '../src/a2a/session-hosts.js';
+import { deliverSessionMessage, isBareUuid, normalizeSessionIdForHost, SessionDeliveryError, sessionHostSchema } from '../src/a2a/session-hosts.js';
 
 const threadId = '11111111-1111-4111-8111-111111111111';
 const receiptId = '22222222-2222-4222-8222-222222222222';
@@ -92,6 +92,21 @@ test('hostId is an optional stable logical identity accepted on both host branch
     }
     assert.equal(sessionHostSchema.safeParse({ ...base, hostId: 'a'.repeat(256) }).success, true);
   }
+});
+
+test('normalizeSessionIdForHost prefixes only DSH bare UUIDs and leaves every other form untouched', () => {
+  const bare = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const dsh = sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' });
+  const codex = sessionHostSchema.parse({ kind: 'codex' });
+  assert.equal(isBareUuid(bare), true);
+  assert.equal(isBareUuid(`session-${bare}`), false);
+  assert.equal(isBareUuid('sess'), false);
+  assert.equal(normalizeSessionIdForHost(dsh, bare), `session-${bare}`);
+  assert.equal(normalizeSessionIdForHost(dsh, `session-${bare}`), `session-${bare}`, 'an already canonical id is idempotent, never double-prefixed');
+  assert.equal(normalizeSessionIdForHost(dsh, 'sess'), 'sess');
+  assert.equal(normalizeSessionIdForHost(dsh, 'remote-session-1'), 'remote-session-1');
+  assert.equal(normalizeSessionIdForHost(codex, bare), bare, 'a Codex host uses the bare thread UUID and must never get a session- prefix');
+  assert.equal(normalizeSessionIdForHost(dsh, bare.toUpperCase()), `session-${bare.toUpperCase()}`, 'UUID matching is case-insensitive');
 });
 
 test('Codex preserves the exact message and passes remote auth by environment variable name without a shell', cliOptions, async t => {

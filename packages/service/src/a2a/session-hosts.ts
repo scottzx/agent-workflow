@@ -127,6 +127,18 @@ const messageSchema = z.object({
 });
 const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const uuidPattern = new RegExp(`^${uuid}$`, 'i');
+/** True for a bare UUID (the form DSH callers often pass), never for `session-<uuid>` or a custom id. */
+export function isBareUuid(sessionId: string): boolean {
+  return uuidPattern.test(sessionId);
+}
+/**
+ * DSH session ids are `session-<uuid>`. Only a DSH host that receives a bare UUID needs the
+ * `session-` prefix: Codex uses bare thread UUIDs, and already-prefixed or non-UUID ids pass
+ * through unchanged (so the transform is idempotent and never yields `session-session-...`).
+ */
+export function normalizeSessionIdForHost(host: SessionHost, sessionId: string): string {
+  return host.kind === 'dsh' && isBareUuid(sessionId) ? `session-${sessionId}` : sessionId;
+}
 const queuedPattern = new RegExp(`^Queued message (${uuid}) for thread (${uuid})\\.?$`, 'i');
 const maxReplyBytes = 64 * 1024;
 function startupFailure(error: unknown): SessionDeliveryError {

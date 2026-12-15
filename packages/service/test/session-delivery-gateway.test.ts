@@ -489,3 +489,100 @@ test('session_host_migrate is a private /invoke RPC that re-pumps the released q
   assert.equal(prompts.length, 1);
   assert.equal(prompts[0].payload.args.request.sessionId, binding.sessionId);
 });
+
+test('DSH bare UUID session ids normalize across session_bind, session_message_send and session_message_reply', { timeout: 15000 }, async t => {
+  const f = await fixture(t), gateway = f.gateway();
+  const a = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const b = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+  const c = 'f0e1d2c3-b4a5-4968-8776-655443322110';
+  const canonicalA = `session-${a}`;
+  const canonicalB = `session-${b}`;
+  const boundA = await gateway.invoke('session_bind', { originSessionId: 'synthetic-dsh-a', host: 'dsh', sessionId: a }) as any;
+  assert.equal(boundA.sessionId, canonicalA);
+  assert.equal((await gateway.invoke('session_bind', { originSessionId: 'synthetic-dsh-a', host: 'dsh', sessionId: canonicalA }) as any).sessionId, canonicalA);
+  assert.equal((await gateway.invoke('session_bind', { originSessionId: 'synthetic-dsh-a', host: 'dsh', sessionId: a }) as any).sessionId, canonicalA);
+  await gateway.invoke('session_bind', { originSessionId: 'synthetic-dsh-b', host: 'dsh', sessionId: b });
+  await gateway.invoke('session_bind', { originSessionId: 'synthetic-dsh-plain', host: 'dsh', sessionId: 'plain-session' });
+
+  const sent = await gateway.invoke('session_message_send', {
+    fromSessionId: a, fromHost: 'dsh', toSessionId: b, messageId: 'bare-1', text: 'hello dsh', expectsReply: true,
+  }) as any;
+  assert.equal(sent.toSessionId, canonicalB, 'a bare toSessionId is returned as the canonical DSH id');
+  assert.equal(sent.fromSessionId, canonicalA);
+  assert.equal(sent.toHost, 'dsh');
+  assert.equal(sent.status, 'accepted');
+  assert.equal(f.dsh.requests.length, 1);
+  assert.equal(f.dsh.requests[0]!.body.payload.args.request.sessionId, canonicalB);
+
+  const reply = await gateway.invoke('session_message_reply', {
+    fromSessionId: b, fromHost: 'dsh', replyToMessageId: 'bare-1', messageId: 'bare-reply-1', text: 'answer from dsh',
+  }) as any;
+  assert.equal(reply.fromSessionId, canonicalB);
+  assert.equal(reply.toSessionId, canonicalA, 'a reply to a bare UUID sender is normalized to the canonical DSH id');
+  assert.equal(reply.toHost, 'dsh');
+  assert.equal(reply.status, 'accepted');
+  assert.equal(f.dsh.requests.length, 2);
+  assert.equal(f.dsh.requests[1]!.body.payload.args.request.sessionId, canonicalA);
+
+  const sentUnbound = await gateway.invoke('session_message_send', {
+    fromSessionId: a, fromHost: 'dsh', toSessionId: c, toHost: 'dsh', messageId: 'bare-unbound-1', text: 'hello unbound target',
+  }) as any;
+  assert.equal(sentUnbound.queuedOn, 'target');
+  assert.equal(sentUnbound.toSessionId, `session-${c}`);
+  assert.equal(sentUnbound.status, 'accepted');
+  assert.equal(f.dsh.requests.length, 3);
+  assert.equal(f.dsh.requests[2]!.body.payload.args.request.sessionId, `session-${c}`);
+
+  const sentPlain = await gateway.invoke('session_message_send', {
+    fromSessionId: a, fromHost: 'dsh', toSessionId: 'plain-session', toHost: 'dsh', messageId: 'plain-send-1', text: 'plain id stays',
+  }) as any;
+  assert.equal(sentPlain.toSessionId, 'plain-session');
+  assert.equal(sentPlain.status, 'accepted');
+});
+
+test('Codex bare UUID ids stay bare while cross-host DSH delivery and reply route correctly', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const codexUuid = '11111111-1111-4111-8111-111111111111';
+  const dshBare = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const callsFile = join(f.root, 'synthetic-codex-calls.jsonl');
+  const executable = join(f.root, 'synthetic-codex-bare.mjs');
+  await writeFile(executable, `#!${process.execPath}\nimport { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nconsole.log('Queued message 22222222-2222-4222-8222-222222222222 for thread ${codexUuid}.');\n`, { mode: 0o700 });
+  const config: GatewayConfig = { ...f.config, sessionHosts: { ...(f.config.sessionHosts as any), codex: { kind: 'codex', executable, timeoutMs: 2000 } } };
+  const gateway = f.gateway(config);
+
+  await gateway.invoke('session_bind', { originSessionId: 'synthetic-codex-origin', host: 'codex', sessionId: codexUuid });
+  assert.equal(gateway.sessions.getBindingStatus('synthetic-codex-origin').binding?.sessionId, codexUuid, 'codex binds the bare UUID as-is');
+  await gateway.invoke('session_bind', { originSessionId: 'synthetic-dsh-origin', host: 'dsh', sessionId: dshBare });
+  assert.equal(gateway.sessions.getBindingStatus('synthetic-dsh-origin').binding?.sessionId, `session-${dshBare}`);
+
+  const sent = await gateway.invoke('session_message_send', {
+    fromSessionId: codexUuid, fromHost: 'codex', toSessionId: dshBare, toHost: 'dsh', messageId: 'codex-to-dsh-1', text: 'cross host message',
+  }) as any;
+  assert.equal(sent.fromSessionId, codexUuid, 'a Codex fromSessionId must never get the session- prefix');
+  assert.equal(sent.toSessionId, `session-${dshBare}`);
+  assert.equal(sent.status, 'accepted');
+  assert.equal(f.dsh.requests.length, 1);
+  assert.equal(f.dsh.requests[0]!.body.payload.args.request.sessionId, `session-${dshBare}`);
+
+  const reply = await gateway.invoke('session_message_reply', {
+    fromSessionId: dshBare, fromHost: 'dsh', replyToMessageId: 'codex-to-dsh-1', messageId: 'dsh-to-codex-1', text: 'reply to codex',
+  }) as any;
+  assert.equal(reply.toHost, 'codex');
+  assert.equal(reply.toSessionId, codexUuid, 'the reply routes back to the Codex bare UUID thread');
+  assert.equal(reply.fromSessionId, `session-${dshBare}`);
+  assert.equal(reply.status, 'accepted');
+  const callsAfterReply = (await readFile(callsFile, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as string[]);
+  assert.equal(callsAfterReply.length, 1);
+  assert.ok(callsAfterReply[0]!.includes(`--thread=${codexUuid}`));
+  assert.equal(callsAfterReply[0]!.some(arg => arg.includes(`session-${codexUuid}`)), false);
+
+  const toCodex = await gateway.invoke('session_message_send', {
+    fromSessionId: dshBare, fromHost: 'dsh', toSessionId: codexUuid, toHost: 'codex', messageId: 'dsh-to-codex-2', text: 'send to codex bare uuid',
+  }) as any;
+  assert.equal(toCodex.toSessionId, codexUuid);
+  assert.equal(toCodex.toHost, 'codex');
+  assert.equal(toCodex.status, 'accepted');
+  const callsAfterSend = (await readFile(callsFile, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as string[]);
+  assert.equal(callsAfterSend.length, 2);
+  assert.ok(callsAfterSend[1]!.includes(`--thread=${codexUuid}`));
+});

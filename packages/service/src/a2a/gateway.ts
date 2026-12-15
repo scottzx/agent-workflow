@@ -6554,7 +6554,7 @@ export class RemoteAgentGateway {
     // delivery queue or the L0 host envelope (`messageCorrelationSchema` stays frozen).
     const { traceId: inputTraceId, causedBy: inputCausedBy, ...deliveryInput } = input;
     input = deliveryInput as z.output<typeof sessionMessageSendSchema>;
-    const { fromSessionId, toSessionId } = input;
+    let { fromSessionId, toSessionId } = input;
     const messageId = input.messageId ?? `session-msg:${randomUUID()}`;
     if (isReservedMessageId(messageId)) {
       throw new Error(`The ${RESERVED_MESSAGE_ID_PREFIXES.join(', ')} message ID namespaces are reserved for task notifications`);
@@ -6569,8 +6569,13 @@ export class RemoteAgentGateway {
       ?? boundHosts[0]
       ?? (hosts.includes('dsh-local') ? 'dsh-local' : hosts.length === 1 ? hosts[0] : undefined);
     if (!toHost) throw new Error('Cannot resolve a unique session host for toSessionId; pass toHost');
-    // An explicit host must exist and a Codex target must be a thread UUID.
-    this.sessions.resolveTarget({ host: toHost, sessionId: toSessionId });
+    // An explicit host must exist and a Codex target must be a thread UUID. A DSH host takes the
+    // canonical `session-<uuid>`: normalize before every derived identity below (threadId, owner,
+    // targetKey, summary and the enqueued/delivered target).
+    toSessionId = this.sessions.resolveTarget({ host: toHost, sessionId: toSessionId }).sessionId;
+    const senderHosts = this.sessions.hostsForSession(fromSessionId);
+    const senderHost = input.fromHost ?? (senderHosts.length === 1 ? senderHosts[0] : undefined);
+    if (senderHost) fromSessionId = this.sessions.normalizeSessionId(senderHost, fromSessionId);
     const mode = input.mode ?? 'queue';
     const expectsReply = input.expectsReply ?? false;
     const threadId = `session-thread:${createHash('sha256').update(JSON.stringify([
@@ -6708,7 +6713,8 @@ export class RemoteAgentGateway {
   }
   /** Reply to a received message by id; the destination and thread are derived, never caller-supplied. */
   private async sessionMessageReply(input: z.output<typeof sessionMessageReplySchema>) {
-    const { fromSessionId, replyToMessageId } = input;
+    let { fromSessionId } = input;
+    const { replyToMessageId } = input;
     const messageId = input.messageId ?? `session-msg:${randomUUID()}`;
     if (isReservedMessageId(messageId)) {
       throw new Error(`The ${RESERVED_MESSAGE_ID_PREFIXES.join(', ')} message ID namespaces are reserved for task notifications`);
@@ -6716,6 +6722,7 @@ export class RemoteAgentGateway {
     const senderHosts = this.sessions.hostsForSession(fromSessionId);
     const fromHost = input.fromHost ?? (senderHosts.length === 1 ? senderHosts[0] : undefined);
     if (!fromHost) throw new Error('Cannot resolve a unique sender host for cross-session reply');
+    if (this.sessions.hostKind(fromHost) === 'dsh') fromSessionId = this.sessions.normalizeSessionId(fromHost, fromSessionId);
     const resolved = this.sessions.resolveReply({ replyToMessageId, fromSessionId, host: fromHost });
     const correlation = resolved.parentCorrelation;
     const mode = input.mode ?? 'queue';

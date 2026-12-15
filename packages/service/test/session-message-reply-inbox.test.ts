@@ -438,3 +438,43 @@ test('session reply and inbox CLI commands call the expected gateway methods', a
   assert.equal(calls[1]!.params.sessionId, 'receiver');
   assert.equal(calls[1]!.params.pendingOnly, true);
 });
+
+test('session_message_inbox accepts a bare DSH UUID session id and finds the canonical thread', async t => {
+  const { gateway } = await gatewayFixture(t);
+  const bare = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const canonical = `session-${bare}`;
+  await gateway.invoke('session_bind', { originSessionId: 'dsh-bare-origin', host: 'dsh', sessionId: bare });
+  await gateway.invoke('session_message_send', {
+    fromSessionId: 'session-a', fromHost: 'dsh', toSessionId: bare, toHost: 'dsh',
+    messageId: 'bare-inbox-root', text: 'hello inbox', expectsReply: true,
+  });
+  const withHost = await gateway.invoke('session_message_inbox', { sessionId: bare, host: 'dsh', direction: 'received' }) as any;
+  assert.equal(withHost.total, 1);
+  assert.equal(withHost.items[0].toSessionId, canonical);
+  assert.equal(withHost.items[0].replyState, 'awaiting_reply');
+  const inferred = await gateway.invoke('session_message_inbox', { sessionId: bare }) as any;
+  assert.equal(inferred.total, 1);
+  const canonicalInbox = await gateway.invoke('session_message_inbox', { sessionId: canonical, host: 'dsh' }) as any;
+  assert.equal(canonicalInbox.total, 1);
+});
+
+test('a DSH bare UUID sender can reply by message id and the reply routes to its canonical session', async t => {
+  const { gateway, host } = await gatewayFixture(t);
+  const a = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const b = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+  await gateway.invoke('session_bind', { originSessionId: 'bare-origin-a', host: 'dsh', sessionId: a });
+  await gateway.invoke('session_bind', { originSessionId: 'bare-origin-b', host: 'dsh', sessionId: b });
+  const sent = await gateway.invoke('session_message_send', {
+    fromSessionId: a, fromHost: 'dsh', toSessionId: b, toHost: 'dsh', messageId: 'bare-reply-root', text: 'question', expectsReply: true,
+  }) as any;
+  assert.equal(sent.fromSessionId, `session-${a}`);
+  assert.equal(sent.toSessionId, `session-${b}`);
+  const reply = await gateway.invoke('session_message_reply', {
+    fromSessionId: b, replyToMessageId: 'bare-reply-root', messageId: 'bare-reply-1', text: 'answer',
+  }) as any;
+  assert.equal(reply.fromSessionId, `session-${b}`);
+  assert.equal(reply.toSessionId, `session-${a}`);
+  assert.equal(reply.toHost, 'dsh');
+  assert.equal(reply.status, 'accepted');
+  assert.equal(host.calls.at(-1)!.sessionId, `session-${a}`);
+});
