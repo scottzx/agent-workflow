@@ -159,7 +159,8 @@ type SessionInspection = { meta: { id: string; cwd?: string; agentPreset?: strin
  * Current DSH dropped sessionController.inspect, so this observes the stored header through sessionQuery instead.
  */
 export async function inspectSession(ctx: Context, sessionId: SessionId): Promise<SessionInspection> {
-  if (typeof ctx.sessionController.inspect === 'function') return ctx.sessionController.inspect(sessionId);
+  const legacyInspect = (ctx.sessionController as unknown as { inspect?: (id: SessionId) => Promise<SessionInspection> }).inspect;
+  if (typeof legacyInspect === 'function') return legacyInspect.call(ctx.sessionController, sessionId);
   const live = ctx.sessions?.get?.(sessionId);
   if (live?.header) return { meta: { id: live.header.id, cwd: live.header.cwd, agentPreset: live.header.agentPreset } };
   const query = ctx.get('sessionQuery');

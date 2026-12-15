@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
-import SessionStore from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
 import { DshA2ABackend } from '../dist/a2a-executor.js';
 import { diagnosticsFixture, identity } from './helpers/diagnostics.mjs';
@@ -126,6 +127,7 @@ async function fixture(t) {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), 'dsh-a2a-executor-')));
   const { diagnostics } = await diagnosticsFixture(t, join(cwd, 'diagnostics'));
   const ctx = new Context();
+  await ctx.plugin(PersistedSessionData);
   await ctx.plugin(SessionStore);
   const agents = new Map(), pending = new Map(), cancels = [], prompts = [], creates = [];
   const admitted = Promise.withResolvers();
@@ -180,7 +182,10 @@ async function fixture(t) {
         if (!existing.startedTurn) return { sessionId: existing.id, agentPreset: existing.session.header.agentPreset };
       }
       createCount++;
-      const session = ctx.sessions.create(`dsh-a2a-${createCount}`, { meta: { cwd: request.cwd, agentPreset: request.agentPreset ?? 'default-preset' } });
+      const data = await ctx.sessionData.create(`dsh-a2a-${createCount}`, { meta: { cwd: request.cwd, agentPreset: request.agentPreset ?? 'default-preset' } });
+      const session = ctx.sessions.prepare(data, { mode: 'create' });
+      ctx.sessions.enter(session);
+      ctx.sessions.announce(session);
       const agent = makeAgent(session);
       return { sessionId: agent.id, agentPreset: agent.session.header.agentPreset };
     },
@@ -839,7 +844,7 @@ test('official DSH loop preserves lifecycle and cannot authenticate provider-sha
   let notifyHang = () => started.resolve();
   const cwd = await realpath(await mkdtemp(join(tmpdir(), 'dsh-a2a-real-loop-')));
   t.after(async () => { await ctx.fiber.dispose(); await rm(cwd, { recursive: true, force: true }); });
-  for (const plugin of [LlmRuntime, SessionStore, SessionProjections, SystemPrompt, Tools, Agents]) await ctx.plugin(plugin);
+  for (const plugin of [LlmRuntime, PersistedSessionData, SessionStore, SessionProjections, SystemPrompt, Tools, Agents]) await ctx.plugin(plugin);
   await ctx.plugin(AgentLoop, { agents: [] });
   class KeylessAdapter extends LlmAdapter {
     async resolveModel(provider, model) { return { provider, id: model, name: model }; }

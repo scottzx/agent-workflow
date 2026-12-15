@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agent as acpAgent, RequestError } from '@agentclientprotocol/sdk';
 import { WebSocketServer } from 'ws';
-import { Session } from '@deepseek-ai/dsh-session';
+import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session';
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data';
+import { Session } from '@deepseek-ai/dsh-session-store';
 import { NativeSessions } from '../dist/imports.js';
 import { AcpAdapter } from '../dist/adapter.js';
 import { State } from '../dist/state.js';
@@ -64,10 +66,10 @@ async function fixture(t) {
   let creates = 0;
   const makeAgent = session => ({ id: session.id, session, ctx: { inject: async (_deps, apply) => { apply({ commands: { register: () => () => {} }, effect: () => {} }); return { dispose: async () => {} }; } } });
   const ctx = {
-    sessions: { prepare: (id, options) => Session.create(id, options.seed) },
     agents: { get: id => live.get(id), create: async options => {
       if (flags.createFailure) throw new Error('Local create failed');
-      const session = Session.create(options.sessionId, options.seed, { version: 4, id: options.sessionId, createdAt: 1, isSeeded: false, delegationDepth: 0, ...options.meta });
+      const log = checkSessionLog(options.sessionId, buildSessionHeader(options.sessionId, options.meta), options.seed, undefined, 'snapshot');
+      const session = Session.fromData(new ArraySessionData(log, {}), { mode: 'create' });
       await options.setup({});
       const agent = makeAgent(session); live.set(agent.id, agent); stored.set(agent.id, session); creates++; return { agent };
     } },

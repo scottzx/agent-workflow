@@ -53,9 +53,9 @@ test('native ACP failure crosses the real service, Loader plugin, DSH loop and d
   const requireHost = createRequire(join(process.env.DSH_SOURCE, 'packages/core/agent-loop/package.json'));
   const requireRetry = createRequire(join(process.env.DSH_SOURCE, 'packages/llm/llm-retry/package.json'));
   const load = name => import(pathToFileURL(requireHost.resolve(name)).href);
-  const [{ default: Llm }, { default: Sessions, Session }, { default: Projections }, { default: SystemPrompt },
+  const [{ default: Llm }, { checkSessionLog }, { default: Sessions, Session }, { ArraySessionData }, { default: PersistedSessionData }, { default: Projections }, { default: SystemPrompt },
     { default: Tools }, { default: Agents }, { default: AgentLoop }, LlmRetry, { agentPresetProjectionDefinition }] = await Promise.all([
-    load('@deepseek-ai/dsh-llm'), load('@deepseek-ai/dsh-session'), load('@deepseek-ai/dsh-session-projection'),
+    load('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-session'), import('@deepseek-ai/dsh-session-store'), import('@deepseek-ai/dsh-session-data'), import('@deepseek-ai/dsh-session-data-persisted'), load('@deepseek-ai/dsh-session-projection'),
     load('@deepseek-ai/dsh-system-prompt'), load('@deepseek-ai/dsh-tools'), load('@deepseek-ai/dsh-agent'),
     load('@deepseek-ai/dsh-agent-loop'), import(pathToFileURL(requireRetry.resolve('@deepseek-ai/dsh-llm-retry')).href), import('@deepseek-ai/dsh-agent-preset-registry'),
   ]);
@@ -79,10 +79,11 @@ test('native ACP failure crosses the real service, Loader plugin, DSH loop and d
   for (const plugin of [Llm, Sessions, Projections, SystemPrompt, Tools, Agents]) await ctx.plugin(plugin);
   ctx.sessionProjections.register(agentPresetProjectionDefinition);
   await ctx.plugin(JsonlPersistence, { root: join(directory, 'sessions'), compression: 'none' });
+  await ctx.plugin(PersistedSessionData);
   await ctx.plugin(AgentLoop, { agents: [] });
   await ctx.plugin(LlmRetry, {});
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 });
-  for (const name of ['approval', 'userQuestions', 'workspaceRegistry']) ctx.provide(name, {});
+  for (const name of ['approval', 'userQuestions', 'workspaceRegistry', 'connection']) ctx.provide(name, {});
   ctx.provide('commands', { register: () => () => {} });
   ctx.provide('agentPresets', { register: async () => () => {} });
   ctx.provide('modelController', { catalog: async () => ({ default: { provider: '1agents-acp', model: 'codex' }, routableProviders: [], groups: [], failures: [] }) });
@@ -231,7 +232,7 @@ test('native ACP failure crosses the real service, Loader plugin, DSH loop and d
     try {
       const stored = await handle.read();
       assert.deepEqual(stored.events.findLast(event => event.type === 'turn/end').data.reason, reason);
-      const replay = Session.create(agent.id, stored.events);
+      const replay = Session.fromData(new ArraySessionData(checkSessionLog(agent.id, stored.header, stored.events, undefined, 'snapshot'), ctx.sessionData), { mode: 'restore' });
       assert.deepEqual(replay.snapshotEvents().findLast(event => event.type === 'turn/end').data.reason, reason);
     } finally { await handle.close(); }
   }

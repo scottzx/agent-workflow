@@ -6,7 +6,7 @@ const checkout = process.argv[2];
 if (!checkout) throw new Error('Usage: node scripts/link-dsh-types.mjs /absolute/path/DSH');
 const root = resolve(checkout);
 const needed = new Set([
-  'dsh-llm', 'dsh-agent', 'dsh-session', 'dsh-user-approval', 'dsh-user-questions', 'dsh-commands',
+  'dsh-llm', 'dsh-agent', 'dsh-session', 'dsh-session-store', 'dsh-session-data', 'dsh-session-data-persisted', 'dsh-user-approval', 'dsh-user-questions', 'dsh-commands',
   'dsh-host-webserver', 'dsh-api-session-controller', 'dsh-api-settings-controller', 'dsh-session-projection', 'dsh-agent-preset-registry',
   'dsh-workspace', 'dsh-session-persistence', 'dsh-storage', 'dsh-storage-domain', 'dsh-storage-json',
   'dsh-tools', 'dsh-client-connection', 'dsh-util-values', 'dsh-client-ui-conversation', 'dsh-client-ui-chat',

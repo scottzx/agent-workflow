@@ -51,6 +51,13 @@ import type { AcpMcpSessionContext } from './mcp-registry.js';
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionStateMap { sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access' | null }
 }
+
+type TurnBoundaryState = { openTurnStartSeq: number | null; lastStepStartSeq?: number | null; lastTurn: number };
+function turnBoundaryOf(ctx: Context, session: Agent['session']): TurnBoundaryState | undefined {
+  const agents = ctx.agents as unknown as { turnBoundaryOf?: (s: Agent['session']) => TurnBoundaryState } | undefined;
+  if (typeof agents?.turnBoundaryOf === 'function') return agents.turnBoundaryOf(session);
+  return ctx.sessionProjections?.stateOf?.(session, 'turnBoundary') as TurnBoundaryState | undefined;
+}
 export interface SessionPolicy {
   /** Exact workspace and ACP registry name; no global or wildcard policy. */
   cwd: string;
@@ -228,7 +235,7 @@ export class AcpAdapter implements LlmAdapter {
   imageRequestPricing() { return undefined; }
   /** Keep DSH's normalized image dimensions untouched; uploaded images are staged to `/tmp` for ACP Agents. */
   imageRequestTarget(_provider: string, _model: string, image: { width: number; height: number; bytes: number }) {
-    return { width: image.width, height: image.height, maxBytes: image.bytes };
+    return { width: image.width, height: image.height, maxImageBytes: image.bytes, imageTargetBytes: image.bytes };
   }
   async listModels(provider: string): Promise<LlmModelInfo[]> {
     return [];
@@ -429,7 +436,7 @@ export class AcpAdapter implements LlmAdapter {
     let binding = this.state.get(agent.id);
     if (binding && 'initializationCleanupPending' in binding) throw new Error(recoveryMessage);
     if (binding && (binding.agent !== name || binding.cwd !== cwd || binding.endpoint !== endpoint.href)) {
-      const boundary = this.ctx.sessionProjections.stateOf(agent.session, 'turnBoundary');
+      const boundary = turnBoundaryOf(this.ctx, agent.session);
       const previousEndpoint = new URL(`/agents/${encodeURIComponent(binding.agent)}`, this.config.serviceUrl);
       previousEndpoint.protocol = endpoint.protocol;
       if (binding.imported || !boundary || boundary.openTurnStartSeq !== null || boundary.lastTurn > 0
@@ -989,7 +996,7 @@ export class AcpAdapter implements LlmAdapter {
     const hostService = <T>(serviceName: string): T | undefined => {
       const getter = (this.ctx as unknown as { get?: (key: string) => unknown } | undefined)?.get;
       if (typeof getter === 'function') return getter.call(this.ctx, serviceName) as T | undefined;
-      return (this.ctx as Record<string, unknown> | undefined)?.[serviceName] as T | undefined;
+      return (this.ctx as unknown as Record<string, unknown> | undefined)?.[serviceName] as T | undefined;
     };
     const durableMessages = collectDurableUserMessages(
       agent.session as unknown as { snapshotEvents?: () => readonly { type?: unknown; data?: unknown }[] } | undefined,
@@ -1031,7 +1038,7 @@ export class AcpAdapter implements LlmAdapter {
         && isAskQuestionTool(t) && t.status !== 'completed' && t.status !== 'failed'
         && !answeredAskIds.has(t.toolCallId),
     );
-    const boundary = this.ctx.sessionProjections.stateOf(agent.session, 'turnBoundary');
+    const boundary = turnBoundaryOf(this.ctx, agent.session);
     const stepStart = boundary?.lastStepStartSeq == null ? undefined : agent.session.eventAt(boundary.lastStepStartSeq);
     const turn = boundary?.lastTurn ?? 0;
     const step = stepStart?.type === 'step/start' ? stepStart.data.step : 0;

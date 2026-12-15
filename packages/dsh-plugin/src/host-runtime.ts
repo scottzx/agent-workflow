@@ -12,6 +12,9 @@ const require = createRequire(import.meta.url);
 
 export interface DshToolsModule { defineTool: (...args: any[]) => any }
 export interface DshLlmModule { LlmError: new (...args: any[]) => Error }
+export interface DshSessionModule {
+  checkSessionLog: (id: any, header: any, seed: any, inheritedEventCount: any, mode: 'snapshot' | 'restore') => any;
+}
 export interface DshStorageModule {
   Context: new (...args: any[]) => any;
   Storage: any;
@@ -25,6 +28,8 @@ let toolsModule: DshToolsModule | undefined;
 let toolsPromise: Promise<DshToolsModule> | undefined;
 let llmModule: DshLlmModule | undefined;
 let llmPromise: Promise<DshLlmModule> | undefined;
+let sessionModule: DshSessionModule | undefined;
+let sessionPromise: Promise<DshSessionModule> | undefined;
 let storagePromise: Promise<DshStorageModule> | undefined;
 
 /** Async load used by plugin startup. Shares the instance a sync caller already cached. */
@@ -52,6 +57,13 @@ export function loadDshLlm(): Promise<DshLlmModule> {
     .then(mod => { llmModule = mod as DshLlmModule; return llmModule; })
     // A failed load must not stay cached: the next mount has to be able to try again.
     .catch((error: unknown) => { llmPromise = undefined; throw error; });
+}
+
+export function loadDshSession(): Promise<DshSessionModule> {
+  if (sessionModule) return Promise.resolve(sessionModule);
+  return sessionPromise ??= import('@deepseek-ai/dsh-session')
+    .then(mod => { sessionModule = mod as DshSessionModule; return sessionModule; })
+    .catch((error: unknown) => { sessionPromise = undefined; throw error; });
 }
 
 /** Storage packages used only while opening the diagnostics domain. */

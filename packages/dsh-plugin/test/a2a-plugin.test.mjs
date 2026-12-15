@@ -96,10 +96,10 @@ test('unloading live A2A cancels active and waiting tasks, drains the real DSH t
   const loadHost = name => import(pathToFileURL(loopRequire.resolve(name)).href);
   const serviceRequire = createRequire(createRequire(import.meta.url).resolve('@1agents/acp-service/package.json'));
   const loadSdk = name => import(pathToFileURL(serviceRequire.resolve(name)).href);
-  const [{ default: LlmRuntime, LlmAdapter, createUserMessage }, { default: Sessions }, { default: Projections },
+  const [{ default: LlmRuntime, LlmAdapter, createUserMessage }, { default: Sessions }, { default: PersistedSessionData }, { default: Projections },
     { default: SystemPrompt }, { default: Tools }, { default: Agents }, { default: AgentLoop }, { default: WebServer },
     { SendMessageRequest, TaskState }, { ClientFactory }, { ServerCallContext }] = await Promise.all([
-    loadHost('@deepseek-ai/dsh-llm'), loadHost('@deepseek-ai/dsh-session'), loadHost('@deepseek-ai/dsh-session-projection'),
+    loadHost('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-session-store'), import('@deepseek-ai/dsh-session-data-persisted'), loadHost('@deepseek-ai/dsh-session-projection'),
     loadHost('@deepseek-ai/dsh-system-prompt'), loadHost('@deepseek-ai/dsh-tools'), loadHost('@deepseek-ai/dsh-agent'),
     loadHost('@deepseek-ai/dsh-agent-loop'),
     import(pathToFileURL(createRequire(join(process.env.DSH_SOURCE, 'packages/client/modules/package.json')).resolve('@deepseek-ai/dsh-host-webserver')).href),
@@ -108,7 +108,7 @@ test('unloading live A2A cancels active and waiting tasks, drains the real DSH t
   const ctx = new Context(), started = Promise.withResolvers(), directory = await mkdtemp(join(tmpdir(), 'dsh-a2a-live-plugin-'));
   const stateDirectory = join(directory, 'a2a');
   t.after(async () => { await ctx.fiber.dispose(); await rm(directory, { recursive: true, force: true }); });
-  for (const plugin of [LlmRuntime, Sessions, Projections, SystemPrompt, Tools, Agents]) await ctx.plugin(plugin);
+  for (const plugin of [LlmRuntime, PersistedSessionData, Sessions, Projections, SystemPrompt, Tools, Agents]) await ctx.plugin(plugin);
   await ctx.plugin(AgentLoop, { agents: [] });
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 });
   let requests = 0;

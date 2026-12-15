@@ -8,6 +8,7 @@ import type {} from '@deepseek-ai/dsh-workspace';
 import type {} from '@deepseek-ai/dsh-session-persistence';
 import { AcpAdapter, type Config } from './adapter.js';
 import { discoverPresets } from './discovery.js';
+import { loadDshSession } from './host-runtime.js';
 import { State, hasActiveWriter } from './state.js';
 
 /** Whether a provider is enabled and advertised by the configured service. */
@@ -109,8 +110,9 @@ export class NativeSessions {
     const header = live?.session.header ?? existing?.header;
     if (header && (!binding || header.cwd !== cwd || header.agentPreset !== preset)) throw new Error('DSH session identity is already in use');
     if (!header) {
-      // Use DSH's validation before contacting the native Agent. No session is published here.
-      this.ctx.sessions.prepare(id, { seed: input.events, meta: { cwd, agentPreset: preset } });
+      // Use DSH's seed validator before contacting the native Agent. No session is published here.
+      const { checkSessionLog } = await loadDshSession();
+      checkSessionLog(id, undefined, input.events, undefined, 'snapshot');
       await this.ctx.agentPresets.resolve(preset);
     }
     let blocked = false;
