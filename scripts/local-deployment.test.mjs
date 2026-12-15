@@ -4,11 +4,12 @@ import test from 'node:test';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateStage, assertRestartTargetAllowed, assertServiceUptimePreserved, checkGatewayDrain, DEFAULT_ACP_SERVICE_URL, DEFAULT_GATEWAY_URL, fileInventory, inventoryHash, parseCliArgs, PROTECTED_DAEMON_LABELS, resolveReleaseTarball, rollbackActivation, sha256, sourceFiles, stageRelease, syncDesktopProfile, verifyDependencies, verifyInstalledPackage, verifyLiveCssSync, verifyRelease, verifyResolvedDependencies, verifyStage, versionSatisfies } from './local-deployment.mjs';
+import { activateStage, assertRestartTargetAllowed, assertServiceUptimePreserved, captureRelease, checkGatewayDrain, DEFAULT_ACP_SERVICE_URL, DEFAULT_GATEWAY_URL, fileInventory, inventoryHash, materializeDependencyRoot, parseCliArgs, PROTECTED_DAEMON_LABELS, resolveReleaseTarball, rollbackActivation, sha256, sourceFiles, stageRelease, syncDesktopProfile, verifyDependencies, verifyInstalledPackage, verifyLiveCssSync, verifyRelease, verifyResolvedDependencies, verifyStage, versionSatisfies } from './local-deployment.mjs';
+import { expectedDshA2AFiles, expectedDshFiles, expectedDshPathFenceFiles, expectedRuntimeFiles, flowOriginal } from './package-embed.mjs';
 const sourceManifest = JSON.parse(readFileSync(new URL('../packages/service/package.json', import.meta.url), 'utf8'));
 const save = (path, value) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, value); };
 const saveJSON = (path, value) => save(path, JSON.stringify(value));
@@ -736,4 +737,392 @@ test('CLI entry runs through a symlinked script path instead of silently exiting
   const { stdout } = await execFileAsync(process.execPath, [linkPath, 'check-drain', '--gateway-url', url, '--strict'], { encoding: 'utf8' });
   assert.ok(stdout.trim().length > 0, 'symlinked CLI must produce output instead of silently exiting 0');
   assert.equal(JSON.parse(stdout).drained, true);
+});
+
+// --- PR Batch 3 (P1-2): pnpm virtual-store dependency materialization ---
+
+function pnpmDependencyFixture(t) {
+  const workspace = mkdtempSync(join(tmpdir(), '1acp-pnpm-dependency-test-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const virtualStore = join(workspace, 'node_modules', '.pnpm');
+  const dependencyRoot = join(workspace, 'packages', 'service', 'node_modules');
+  const storePackage = (entry, name, version, extra = {}) => {
+    const containerModules = join(virtualStore, entry, 'node_modules');
+    const directory = join(containerModules, ...name.split('/'));
+    saveJSON(join(directory, 'package.json'), { name, version, ...extra });
+    save(join(directory, 'index.js'), `module.exports = ${JSON.stringify(`${name}@${version}`)};\n`);
+    return { directory, containerModules };
+  };
+  const link = (linkPath, target) => { mkdirSync(dirname(linkPath), { recursive: true }); symlinkSync(relative(dirname(linkPath), target), linkPath); };
+
+  const sdk = storePackage('@agentclientprotocol+sdk@1.9.0', '@agentclientprotocol/sdk', '1.9.0');
+  const sessionReader = storePackage('@1agents+session-reader@0.12.13', '@1agents/session-reader', '0.12.13', {
+    dependencies: { '@1agents/artifact-index': '^0.2.0', '@1agents/chat-ui': '^0.1.0' },
+    optionalDependencies: { '@1agents/optional-missing': '^1.0.0' },
+  });
+  const artifactIndex = storePackage('@1agents+artifact-index@0.2.0', '@1agents/artifact-index', '0.2.0', {
+    dependencies: { '@1agents/chat-ui': '^0.1.0' },
+  });
+  const chatUi = storePackage('@1agents+chat-ui@0.1.0', '@1agents/chat-ui', '0.1.0');
+  const chatUiConflict = storePackage('@1agents+chat-ui@0.2.0', '@1agents/chat-ui', '0.2.0');
+  const conflictParent = storePackage('conflict-parent@1.0.0', 'conflict-parent', '1.0.0', {
+    dependencies: { '@1agents/chat-ui': '^0.2.0' },
+  });
+  const cycleA = storePackage('cycle-a@1.0.0', 'cycle-a', '1.0.0', { dependencies: { 'cycle-b': '^1.0.0' } });
+  const cycleB = storePackage('cycle-b@1.0.0', 'cycle-b', '1.0.0', { dependencies: { 'cycle-a': '^1.0.0' } });
+  save(join(sessionReader.directory, '.env'), 'TOP_SECRET=1\n');
+  save(join(sessionReader.directory, 'credentials.json'), '{"token":"leak"}\n');
+  save(join(sessionReader.directory, 'node_modules', 'leak', 'index.js'), 'leak\n');
+
+  link(join(dependencyRoot, '@1agents', 'acp-runtime-sdk'), sdk.directory);
+  link(join(dependencyRoot, '@1agents', 'session-reader'), sessionReader.directory);
+  link(join(dependencyRoot, 'conflict-parent'), conflictParent.directory);
+  link(join(dependencyRoot, 'cycle-a'), cycleA.directory);
+  // pnpm stores each package's dependencies as sibling symlinks in .pnpm/<entry>/node_modules.
+  link(join(sessionReader.containerModules, '@1agents', 'artifact-index'), artifactIndex.directory);
+  link(join(sessionReader.containerModules, '@1agents', 'chat-ui'), chatUi.directory);
+  link(join(artifactIndex.containerModules, '@1agents', 'chat-ui'), chatUi.directory);
+  link(join(conflictParent.containerModules, '@1agents', 'chat-ui'), chatUiConflict.directory);
+  link(join(cycleA.containerModules, 'cycle-b'), cycleB.directory);
+  link(join(cycleB.containerModules, 'cycle-a'), cycleA.directory);
+
+  return {
+    workspace, dependencyRoot, virtualStore, storePackage, link,
+    manifest: { dependencies: {
+      '@1agents/acp-runtime-sdk': 'npm:@agentclientprotocol/sdk@^1.9.0',
+      '@1agents/session-reader': '^0.12.13',
+      'conflict-parent': '^1.0.0',
+      'cycle-a': '^1.0.0',
+    } },
+  };
+}
+
+test('materializeDependencyRoot materializes pnpm virtual-store symlinks, transitive deps, nested conflicts and cycles', t => {
+  const f = pnpmDependencyFixture(t);
+  const destination = join(f.workspace, 'materialized');
+  const result = materializeDependencyRoot({ dependencyRoot: f.dependencyRoot, destination, manifest: f.manifest, virtualStoreRoot: f.virtualStore });
+  assert.equal(result.mode, 'materialize');
+  assert.ok(result.materialized >= 8, `expected all dependency instances to be materialized, got ${result.materialized}`);
+  const pkg = path => JSON.parse(readFileSync(join(destination, path, 'package.json'), 'utf8'));
+  assert.equal(pkg('@1agents/acp-runtime-sdk').name, '@agentclientprotocol/sdk');
+  assert.equal(pkg('@1agents/session-reader').version, '0.12.13');
+  assert.equal(pkg('@1agents/artifact-index').version, '0.2.0');
+  assert.equal(pkg('@1agents/chat-ui').version, '0.1.0');
+  assert.equal(pkg('conflict-parent/node_modules/@1agents/chat-ui').version, '0.2.0');
+  assert.equal(pkg('cycle-a').version, '1.0.0');
+  assert.equal(pkg('cycle-b').version, '1.0.0');
+  assert.equal(existsSync(join(destination, '@1agents/optional-missing')), false);
+  assert.equal(existsSync(join(destination, '@1agents/session-reader/.env')), false);
+  assert.equal(existsSync(join(destination, '@1agents/session-reader/credentials.json')), false);
+  assert.equal(existsSync(join(destination, '@1agents/session-reader/node_modules')), false);
+  assert.match(readFileSync(join(destination, '@1agents/artifact-index/index.js'), 'utf8'), /@1agents\/artifact-index@0\.2\.0/);
+
+  const inventory = fileInventory(destination);
+  assert.equal(inventory.filter(entry => entry.kind === 'symlink').length, 0, 'materialized mirror must not leave any symlink behind');
+  assert.ok(inventory.some(entry => entry.path === '@1agents/artifact-index/package.json'));
+  assert.ok(inventory.some(entry => entry.path === 'conflict-parent/node_modules/@1agents/chat-ui/package.json'));
+  const direct = verifyDependencies(destination, f.manifest);
+  assert.deepEqual(direct.map(entry => entry.name), Object.keys(f.manifest.dependencies).sort());
+  assert.equal(direct.find(entry => entry.name === '@1agents/acp-runtime-sdk').installedName, '@agentclientprotocol/sdk');
+});
+
+test('materializeDependencyRoot rejects symlinks outside dependencyRoot or the pnpm virtual store', t => {
+  const f = pnpmDependencyFixture(t);
+  const externalFile = join(f.workspace, 'outside-secret.txt');
+  save(externalFile, 'top secret outside the allowed roots\n');
+  symlinkSync('/etc/passwd', join(f.dependencyRoot, 'evil-absolute'));
+  symlinkSync(externalFile, join(f.dependencyRoot, 'evil-relative'));
+  symlinkSync(join(f.workspace, 'does-not-exist'), join(f.dependencyRoot, 'evil-dangling'));
+  for (const name of ['evil-absolute', 'evil-relative', 'evil-dangling']) {
+    const destination = join(f.workspace, `evil-destination-${name}`);
+    const manifest = { dependencies: { ...f.manifest.dependencies, [name]: '^1.0.0' } };
+    assert.throws(
+      () => materializeDependencyRoot({ dependencyRoot: f.dependencyRoot, destination, manifest, virtualStoreRoot: f.virtualStore }),
+      new RegExp(`External symlink rejected: ${name}`),
+      `${name} must fail closed`,
+    );
+  }
+
+  // A transitive link leaving the allowed roots is rejected too.
+  const badParent = f.storePackage('bad-parent@1.0.0', 'bad-parent', '1.0.0', { dependencies: { 'evil-child': '^1.0.0' } });
+  f.link(join(f.dependencyRoot, 'bad-parent'), badParent.directory);
+  f.link(join(badParent.containerModules, 'evil-child'), externalFile);
+  assert.throws(
+    () => materializeDependencyRoot({
+      dependencyRoot: f.dependencyRoot,
+      destination: join(f.workspace, 'evil-transitive-destination'),
+      manifest: { dependencies: { ...f.manifest.dependencies, 'bad-parent': '^1.0.0' } },
+      virtualStoreRoot: f.virtualStore,
+    }),
+    /External symlink rejected: evil-child/,
+  );
+});
+
+test('materializeDependencyRoot keeps the flat legacy copy behavior and external symlink rejection', t => {
+  const root = mkdtempSync(join(tmpdir(), '1acp-flat-dependency-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dependencyRoot = join(root, 'runtime-node_modules');
+  saveJSON(join(dependencyRoot, 'sample/package.json'), { name: 'sample', version: '1.3.0' });
+  save(join(dependencyRoot, 'sample/index.js'), 'module.exports = {};\n');
+  const destination = join(root, 'mirror');
+  const result = materializeDependencyRoot({ dependencyRoot, destination, manifest: { dependencies: { sample: '^1.2.3' } } });
+  assert.equal(result.mode, 'copy');
+  assert.equal(inventoryHash(fileInventory(destination)), inventoryHash(fileInventory(dependencyRoot)));
+  assert.equal(verifyDependencies(destination, { dependencies: { sample: '^1.2.3' } })[0].version, '1.3.0');
+
+  const unclean = join(root, 'flat-external');
+  saveJSON(join(unclean, 'sample/package.json'), { name: 'sample', version: '1.3.0' });
+  symlinkSync('/etc/passwd', join(unclean, 'leak'));
+  assert.throws(() => materializeDependencyRoot({ dependencyRoot: unclean, destination: join(root, 'mirror2'), manifest: { dependencies: { sample: '^1.2.3' } } }), /External symlink rejected: leak/);
+});
+
+function captureReleasePnpmFixture(t) {
+  const deps = pnpmDependencyFixture(t);
+  const root = join(deps.workspace, 'repo');
+  const manifest = JSON.parse(JSON.stringify(sourceManifest));
+  manifest.dependencies = deps.manifest.dependencies;
+  manifest.devDependencies = {};
+  manifest.scripts = {};
+  saveJSON(join(root, 'packages/service/package.json'), manifest);
+  const service = join(root, 'packages/service');
+  for (const target of Object.values(manifest.exports).flatMap(value => typeof value === 'string' ? [value] : Object.values(value))) {
+    if (target !== './package.json') save(join(service, target), 'fixture\n');
+  }
+  for (const target of Object.values(manifest.bin)) save(join(service, target), 'fixture\n');
+  for (const target of ['vendor/runtime/package.json', 'vendor/dsh/service-worker.js', 'vendor/dsh-a2a/index.js', 'vendor/dsh-a2a/cli.js', 'vendor/dsh-path-fence/index.js', 'vendor/dsh-path-fence/sandbox-provider.js', 'dist/workbench-ui/index.html', 'dist/workbench-ui/app.js']) save(join(service, target), 'fixture\n');
+  const patchText = ["- id: oneagents", "  name: '@1agents/acp-service'", "- id: oneagents-dsh-a2a", "  name: '@1agents/acp-service/dsh-a2a'", "- id: oneagents-path-fence", "  name: '@1agents/acp-service/path-fence'", ''].join('\n');
+  save(join(service, manifest.dsh.bundle.patch), patchText);
+  save(join(service, manifest.exports['./client']), 'load({id:"@1agents/acp-service"});\n');
+  save(join(service, 'README.md'), 'readme\n');
+  mkdirSync(join(service, 'skills'), { recursive: true }); save(join(service, 'skills/x.md'), 'x');
+  mkdirSync(join(service, 'dist'), { recursive: true });
+
+  const runtimeRoot = join(root, 'packages/runtime');
+  saveJSON(join(runtimeRoot, 'package.json'), { name: '@1agents/runtime', version: '0.0.1', dependencies: {} });
+  save(join(runtimeRoot, 'dist/runtime.js'), `// ${flowOriginal}\n// ${flowOriginal}\n`);
+  mkdirSync(join(runtimeRoot, 'skills'), { recursive: true }); save(join(runtimeRoot, 'skills/a.md'), 'a');
+  save(join(runtimeRoot, 'LICENSE'), 'l'); save(join(runtimeRoot, 'README.md'), 'r');
+  const plugin = join(root, 'packages/dsh-plugin');
+  saveJSON(join(plugin, 'package.json'), { name: '@1agents/dsh-acp', private: true, dependencies: {} });
+  save(join(plugin, 'dist/index.js'), 'dsh plugin');
+  save(join(plugin, 'cordis.patch.yml'), patchText); save(join(plugin, 'README.md'), 'readme'); save(join(plugin, 'LICENSE'), 'lic');
+  const a2a = join(root, 'packages/dsh-a2a');
+  saveJSON(join(a2a, 'package.json'), { name: '@1agents/dsh-a2a', private: true, dependencies: {} });
+  save(join(a2a, 'dist/index.js'), 'a2a'); save(join(a2a, 'README.md'), 'readme');
+  const pf = join(root, 'packages/dsh-path-fence');
+  saveJSON(join(pf, 'package.json'), { name: '@1agents/dsh-path-fence', private: true, dependencies: {} });
+  save(join(pf, 'dist/index.js'), 'pf'); save(join(pf, 'README.md'), 'readme');
+
+  const reqVendor = [...new Set([...Object.values(manifest.exports).flatMap(value => typeof value === 'string' ? [value] : Object.values(value)), ...Object.values(manifest.bin)].map(value => value.replace(/^\.\//, '')).filter(value => value.startsWith('vendor/')))];
+  for (const target of reqVendor) {
+    if (target.startsWith('vendor/runtime/')) { const rel = target.slice('vendor/runtime/'.length); if (!existsSync(join(runtimeRoot, rel))) save(join(runtimeRoot, rel), 'fixture\n'); }
+    else if (target.startsWith('vendor/dsh/')) { const rel = target.slice('vendor/dsh/'.length); if (!existsSync(join(plugin, 'dist', rel))) save(join(plugin, 'dist', rel), 'fixture\n'); }
+    else if (target.startsWith('vendor/dsh-a2a/')) { const rel = target.slice('vendor/dsh-a2a/'.length); if (!existsSync(join(a2a, 'dist', rel))) save(join(a2a, 'dist', rel), 'fixture\n'); }
+    else if (target.startsWith('vendor/dsh-path-fence/')) { const rel = target.slice('vendor/dsh-path-fence/'.length); if (!existsSync(join(pf, 'dist', rel))) save(join(pf, 'dist', rel), 'fixture\n'); }
+  }
+  save(join(plugin, 'dist/service-worker.js'), 'sw');
+  save(join(plugin, 'dist/client.js'), 'load({id:"@1agents/acp-service"});\n');
+  const writeMap = (directory, map) => { rmSync(directory, { recursive: true, force: true }); mkdirSync(directory, { recursive: true }); for (const [rel, content] of map) save(join(directory, rel), content); };
+  writeMap(join(service, 'vendor/runtime'), expectedRuntimeFiles(runtimeRoot));
+  writeMap(join(service, 'vendor/dsh'), expectedDshFiles(plugin));
+  writeMap(join(service, 'vendor/dsh-a2a'), expectedDshA2AFiles(a2a));
+  writeMap(join(service, 'vendor/dsh-path-fence'), expectedDshPathFenceFiles(pf));
+  for (const target of [...Object.values(manifest.exports).flatMap(value => typeof value === 'string' ? [value] : Object.values(value)), ...Object.values(manifest.bin)]) {
+    if (target !== './package.json' && !target.replace(/^\.\//, '').startsWith('vendor/') && !existsSync(join(service, target))) save(join(service, target), 'fixture\n');
+  }
+  save(join(service, manifest.exports['./client']), 'load({id:"@1agents/acp-service"});\n');
+  save(join(service, manifest.dsh.bundle.patch), patchText);
+  save(join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+  save(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
+  save(join(root, 'package.json'), JSON.stringify({ name: 'root', private: true }));
+  execFileSync('git', ['init', '--quiet'], { cwd: root });
+  execFileSync('git', ['add', '.'], { cwd: root });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-qm', 'init'], { cwd: root });
+  return { ...deps, root };
+}
+
+test('captureRelease end-to-end materializes a pnpm virtual-store dependency root into a symlink-free image', t => {
+  const f = captureReleasePnpmFixture(t);
+  const output = join(f.workspace, 'out-release');
+  const result = captureRelease({ root: f.root, output, dependencyRoot: f.dependencyRoot, virtualStoreRoot: f.virtualStore });
+  assert.equal(result.dependencies.inventory.filter(entry => entry.kind === 'symlink').length, 0);
+  assert.ok(result.dependencies.inventory.some(entry => entry.path === '@1agents/artifact-index/package.json'));
+  assert.ok(result.dependencies.inventory.some(entry => entry.path === 'conflict-parent/node_modules/@1agents/chat-ui/package.json'));
+  assert.ok(result.dependencies.direct.some(entry => entry.name === '@1agents/acp-runtime-sdk' && entry.installedName === '@agentclientprotocol/sdk'));
+  verifyRelease(output);
+  const staged = join(f.workspace, 'stage');
+  stageRelease({ release: output, target: staged });
+  assert.equal(verifyStage(staged).releaseId, result.releaseId);
+});
+
+// --- PR Batch 3 (P1-2): desktop profile package.json transaction ---
+
+test('syncDesktopProfile updates the desktop profile package.json dependency using its original path style', t => {
+  for (const [current, expectedOf] of [
+    ['file:./local/packages/1agents-acp-service-0.9.0.tgz', profile => `file:./local/packages/1agents-acp-service-1.1.1.tgz`],
+    ['file:local/packages/1agents-acp-service-0.9.0.tgz', profile => 'file:local/packages/1agents-acp-service-1.1.1.tgz'],
+    ['file:/old/absolute/1agents-acp-service-0.9.0.tgz', profile => `file:${join(profile, 'local', 'packages', '1agents-acp-service-1.1.1.tgz')}`],
+    ['^0.9.0', profile => 'file:./local/packages/1agents-acp-service-1.1.1.tgz'],
+  ]) {
+    const { root, version, profileDir } = desktopRepoFixture(t, '1.1.1');
+    buildTarballFixture(root, version, { marker: 'fresh-1.1.1' });
+    const packageJsonPath = join(profileDir, 'package.json');
+    saveJSON(packageJsonPath, { name: 'desktop-profile', private: true, dependencies: { '@1agents/acp-service': current, other: '^1.0.0' } });
+    chmodSync(packageJsonPath, 0o640);
+    const receipt = syncDesktopProfile({ root, desktopProfileDir: profileDir });
+    assert.equal(receipt.packageJsonUpdated, true);
+    assert.equal(receipt.packageJsonDependency, expectedOf(profileDir));
+    const text = readFileSync(packageJsonPath, 'utf8');
+    assert.equal(text, JSON.stringify(JSON.parse(text), null, 2) + '\n');
+    const updated = JSON.parse(text);
+    assert.equal(updated.dependencies['@1agents/acp-service'], expectedOf(profileDir));
+    assert.equal(updated.dependencies.other, '^1.0.0');
+    assert.equal(statSync(packageJsonPath).mode & 0o777, 0o640);
+    assert.deepEqual(readdirSync(profileDir).filter(name => name.startsWith('.package.json.')), []);
+  }
+
+  const { root, version, profileDir } = desktopRepoFixture(t, '1.1.1');
+  buildTarballFixture(root, version, { marker: 'fresh-1.1.1' });
+  saveJSON(join(profileDir, 'package.json'), { name: 'desktop-profile', dependencies: { other: '^1.0.0' } });
+  const unchanged = readFileSync(join(profileDir, 'package.json'));
+  const receipt = syncDesktopProfile({ root, desktopProfileDir: profileDir });
+  assert.equal(receipt.packageJsonUpdated, false);
+  assert.ok(readFileSync(join(profileDir, 'package.json')).equals(unchanged));
+});
+
+test('syncDesktopProfile refuses a symlinked desktop profile package.json without touching any file', t => {
+  const { root, version, profileDir } = desktopRepoFixture(t, '1.1.1');
+  buildTarballFixture(root, version, { marker: 'fresh-1.1.1' });
+  const external = join(root, 'external-package.json');
+  save(external, '{"dependencies":{"@1agents/acp-service":"file:./local/packages/old.tgz"}}\n');
+  symlinkSync(external, join(profileDir, 'package.json'));
+  assert.throws(() => syncDesktopProfile({ root, desktopProfileDir: profileDir }), /Refusing to update symlinked desktop profile package\.json/);
+  assert.equal(readFileSync(external, 'utf8'), '{"dependencies":{"@1agents/acp-service":"file:./local/packages/old.tgz"}}\n');
+  assert.equal(existsSync(join(profileDir, 'local')), false);
+});
+
+test('syncDesktopProfile rolls the package.json back to its exact original bytes when beforePackageSwap throws', t => {
+  const { root, version, profileDir } = desktopRepoFixture(t, '1.1.1');
+  buildTarballFixture(root, version, { marker: 'fresh-1.1.1' });
+  const existingPkg = join(profileDir, 'node_modules/@1agents/acp-service');
+  const existingTarball = join(profileDir, 'local/packages/1agents-acp-service-1.1.1.tgz');
+  save(existingTarball, 'original-tgz-bytes');
+  save(join(existingPkg, 'package.json'), JSON.stringify({ name: '@1agents/acp-service', version: '1.0.0' }));
+  save(join(existingPkg, 'dist/src/a2a/index.js'), 'original-code\n');
+  const packageJsonPath = join(profileDir, 'package.json');
+  const originalBytes = Buffer.from('{\n  "name": "desktop-profile",\n  "dependencies": {\n    "@1agents/acp-service": "file:./local/packages/1agents-acp-service-1.0.0.tgz"\n  }\n}\n');
+  writeFileSync(packageJsonPath, originalBytes);
+  chmodSync(packageJsonPath, 0o640);
+
+  assert.throws(
+    () => syncDesktopProfile({ root, desktopProfileDir: profileDir, hooks: { beforePackageSwap: () => { throw new Error('simulated swap crash'); } } }),
+    /simulated swap crash/,
+  );
+  assert.ok(readFileSync(packageJsonPath).equals(originalBytes), 'package.json must be restored byte-for-byte');
+  assert.equal(statSync(packageJsonPath).mode & 0o777, 0o640);
+  assert.equal(readFileSync(existingTarball, 'utf8'), 'original-tgz-bytes');
+  assert.equal(JSON.parse(readFileSync(join(existingPkg, 'package.json'), 'utf8')).version, '1.0.0');
+  assert.equal(readFileSync(join(existingPkg, 'dist/src/a2a/index.js'), 'utf8'), 'original-code\n');
+  assert.deepEqual(readdirSync(profileDir).filter(name => name.startsWith('.package.json.')), []);
+  assert.deepEqual(readdirSync(join(profileDir, 'local/packages')), ['1agents-acp-service-1.1.1.tgz']);
+  assert.deepEqual(readdirSync(join(profileDir, 'node_modules/@1agents')), ['acp-service']);
+});
+
+// --- PR Batch 3 (P1-2): verifyLiveCssSync authentication / 401 / 403 handling ---
+
+test('verifyLiveCssSync 401/403 errors keep the status prefix and append actionable auth hints with real flags', async () => {
+  const respond = status => async url => ({ status, async arrayBuffer() { return Buffer.from('css'); } });
+  for (const [label, status] of [['desktop', 401], ['desktop', 403], ['gateway', 401], ['gateway', 403]]) {
+    const base = { gatewayUrl: 'http://gateway.test', desktopUrl: 'http://desktop.test' };
+    const fetchImpl = label === 'desktop'
+      ? async (url, init) => (url.startsWith('http://gateway.test') ? { status: 200, async arrayBuffer() { return Buffer.from('css'); } } : { status, async arrayBuffer() { return Buffer.from('css'); } })
+      : async (url, init) => (url.startsWith('http://gateway.test') ? { status, async arrayBuffer() { return Buffer.from('css'); } } : { status: 200, async arrayBuffer() { return Buffer.from('css'); } });
+    await assert.rejects(
+      () => verifyLiveCssSync({ ...base, fetchImpl }),
+      error => {
+        assert.match(error.message, new RegExp(`Unexpected HTTP status from ${label} CSS at http://${label}.test/workbench/ui/app\\.css: ${status}`));
+        assert.match(error.message, new RegExp(`--${label}-url`));
+        assert.match(error.message, new RegExp(`--${label}-token-env`));
+        assert.match(error.message, /--skip-live-check/);
+        return true;
+      },
+      `${label} ${status}`,
+    );
+  }
+  for (const command of ['deploy', 'sync-desktop', 'verify-live-css']) {
+    assert.doesNotThrow(() => parseCliArgs([command, '--desktop-token-env', 'DSH_AUTH_TOKEN', '--gateway-token-env', 'GW_AUTH_TOKEN']));
+  }
+  assert.throws(() => parseCliArgs(['deploy', '--desktop-token', 'literal-secret']), /Unknown option --desktop-token/);
+});
+
+test('verifyLiveCssSync sends Authorization from desktopHeaders or token env without leaking the token', async t => {
+  const css = 'body { height: 100dvh; }\n';
+  const seen = [];
+  const fetchImpl = async (url, init) => { seen.push({ url, headers: init.headers ?? {} }); return { status: 200, async arrayBuffer() { return Buffer.from(css); } }; };
+  const viaHeaders = await verifyLiveCssSync({ gatewayUrl: 'http://gateway.test', desktopUrl: 'http://desktop.test', fetchImpl, desktopHeaders: { Authorization: 'Bearer header-token-value' } });
+  assert.equal(viaHeaders.matched, true);
+  assert.equal(seen.find(item => item.url.includes('desktop.test')).headers.Authorization, 'Bearer header-token-value');
+  assert.equal(JSON.stringify(viaHeaders).includes('header-token-value'), false);
+
+  const token = 'token-from-env-value-123';
+  process.env.TEST_DESKTOP_CSS_TOKEN = token;
+  t.after(() => { delete process.env.TEST_DESKTOP_CSS_TOKEN; });
+  seen.length = 0;
+  const viaEnv = await verifyLiveCssSync({ gatewayUrl: 'http://gateway.test', desktopUrl: 'http://desktop.test', fetchImpl, desktopTokenEnv: 'TEST_DESKTOP_CSS_TOKEN' });
+  assert.equal(seen.find(item => item.url.includes('desktop.test')).headers.Authorization, `Bearer ${token}`);
+  assert.equal(seen.find(item => item.url.includes('gateway.test')).headers.Authorization, undefined);
+  assert.equal(JSON.stringify(viaEnv).includes(token), false);
+
+  delete process.env.TEST_DESKTOP_CSS_TOKEN_MISSING;
+  await assert.rejects(
+    () => verifyLiveCssSync({ gatewayUrl: 'http://gateway.test', desktopUrl: 'http://desktop.test', fetchImpl, desktopTokenEnv: 'TEST_DESKTOP_CSS_TOKEN_MISSING' }),
+    error => { assert.match(error.message, /Missing environment variable TEST_DESKTOP_CSS_TOKEN_MISSING/); assert.equal(error.message.includes(token), false); return true; },
+  );
+  await assert.rejects(
+    () => verifyLiveCssSync({ gatewayUrl: 'http://gateway.test', desktopUrl: 'http://desktop.test', fetchImpl, desktopTokenEnv: '1BAD-NAME' }),
+    /Invalid desktop token environment variable name/,
+  );
+});
+
+test('CLI verify-live-css passes --desktop-token-env / --gateway-token-env through to authenticated fetch', async t => {
+  const css = '.acp-workbench { height: 100dvh; }\n';
+  const server = http.createServer((req, res) => {
+    if (req.url === '/workbench/ui/app.css' && req.headers.authorization === 'Bearer cli-test-token') { res.writeHead(200); res.end(css); }
+    else { res.writeHead(401); res.end('unauthorized'); }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const scriptPath = fileURLToPath(new URL('./local-deployment.mjs', import.meta.url));
+  const { stdout } = await execFileAsync(process.execPath, [scriptPath, 'verify-live-css', '--gateway-url', url, '--desktop-url', url, '--desktop-token-env', 'CLI_CSS_TEST_TOKEN', '--gateway-token-env', 'CLI_CSS_TEST_TOKEN'], { encoding: 'utf8', env: { ...process.env, CLI_CSS_TEST_TOKEN: 'cli-test-token' } });
+  assert.equal(JSON.parse(stdout).matched, true);
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [scriptPath, 'verify-live-css', '--gateway-url', url, '--desktop-url', url], { encoding: 'utf8' }),
+    error => { assert.match(error.stderr, /Unexpected HTTP status from .* 401/); assert.match(error.stderr, /--desktop-token-env/); return true; },
+  );
+});
+
+test('materializeDependencyRoot detects pnpm virtual-store symlinks when only scoped dependencies exist', t => {
+  const dir = mkdtempSync(join(tmpdir(), '1acp-scoped-only-pnpm-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const storePkg = join(dir, 'node_modules', '.pnpm', '@scope+only@1.0.0', 'node_modules', '@scope', 'only');
+  mkdirSync(storePkg, { recursive: true });
+  writeFileSync(join(storePkg, 'package.json'), JSON.stringify({ name: '@scope/only', version: '1.0.0' }));
+  writeFileSync(join(storePkg, 'index.js'), 'export const ok = true;\n');
+
+  const depRoot = join(dir, 'packages', 'service', 'node_modules');
+  mkdirSync(join(depRoot, '@scope'), { recursive: true });
+  symlinkSync(relative(join(depRoot, '@scope'), storePkg), join(depRoot, '@scope', 'only'), 'dir');
+
+  const destination = join(dir, 'materialized');
+  const res = materializeDependencyRoot({
+    dependencyRoot: depRoot,
+    destination,
+    manifest: { name: '@1agents/acp-service', dependencies: { '@scope/only': '^1.0.0' } },
+    virtualStoreRoot: join(dir, 'node_modules', '.pnpm'),
+  });
+  assert.equal(res.mode, 'materialize');
+  assert.equal(res.materialized, 1);
+  assert.equal(existsSync(join(destination, '@scope', 'only', 'index.js')), true);
+  assert.ok(fileInventory(destination).every(entry => entry.kind === 'file'));
 });
