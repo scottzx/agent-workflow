@@ -108,6 +108,17 @@ export const sessionSendSchema = sessionMessageSchema.extend({
   correlation: messageCorrelationSchema.optional(),
 }).strict();
 export const sessionResolveSchema = sessionMessageSchema.extend({ accepted: z.boolean(), note: id, hostReceiptId: id.optional() }).strict();
+/**
+ * Private ops RPC `session_host_migrate`: after the configured host entry's address changed (new
+ * port/URL, proxy switch) re-stamp every stored binding/delivery fingerprint for one host alias in
+ * a single atomic transaction. `confirm: true` is an explicit acknowledgement of the re-point.
+ */
+export const sessionHostMigrateSchema = z.object({
+  host: z.string().trim().min(1).max(512),
+  confirm: z.literal(true),
+  note: z.string().trim().min(1).max(512),
+  releaseMismatchUnknown: z.boolean().optional().default(true),
+}).strict();
 
 export interface SessionCapabilities { pm: boolean; resident: boolean; homeCwd: string }
 export interface SessionBinding {
@@ -163,6 +174,8 @@ export interface SessionDeliveryReceipt extends SessionBinding {
   nextAttemptAt?: string;
   hostReceiptId?: string;
   error?: string;
+  errorCode?: string;
+  httpStatus?: number;
   processedAt?: string;
   resolutionNote?: string;
 }
@@ -183,6 +196,7 @@ const deliverySchema = bindingSchema.extend({
   status: deliveryStatusSchema,
   attempts: z.number().int().nonnegative(), updatedAt: id,
   nextAttemptAt: id.optional(), hostReceiptId: id.optional(), error: id.optional(),
+  errorCode: id.optional(), httpStatus: z.number().int().optional(),
   processedAt: id.optional(), resolutionNote: id.optional(),
   ...textIdentity.shape,
 }).strict().superRefine(requireBodyOrDigest);
@@ -210,10 +224,25 @@ const targetDeliverySchema = z.object({
   nextAttemptAt: id.optional(),
   hostReceiptId: id.optional(),
   error: id.optional(),
+  errorCode: id.optional(),
+  httpStatus: z.number().int().optional(),
   processedAt: id.optional(),
   resolutionNote: id.optional(),
   ...textIdentity.shape,
 }).strict().superRefine(requireBodyOrDigest);
+/** One durable audit record of a controlled `session_host_migrate` (no fingerprint, URL or credential). */
+export const sessionHostMigrationSchema = z.object({
+  migrationId: id,
+  host: id,
+  updatedBindings: z.number().int().nonnegative(),
+  updatedDeliveries: z.number().int().nonnegative(),
+  updatedTargetDeliveries: z.number().int().nonnegative(),
+  releasedDeliveries: z.number().int().nonnegative(),
+  releasedTargetDeliveries: z.number().int().nonnegative(),
+  note: id,
+  migratedAt: id,
+}).strict();
+export type SessionHostMigration = z.output<typeof sessionHostMigrationSchema>;
 /**
  * The authoritative on-disk contract for `session-delivery.json`. It is exported so every other
  * consumer (the SQLite migration, the SQLite store import) validates against exactly this shape
@@ -224,9 +253,10 @@ export const sessionDeliveryStateSchema = z.object({
   bindings: z.array(storedBindingSchema),
   deliveries: z.array(deliverySchema),
   targetDeliveries: z.array(targetDeliverySchema).optional(),
+  hostMigrations: z.array(sessionHostMigrationSchema).optional(),
 }).strict();
 export type TargetDelivery = z.output<typeof targetDeliverySchema>;
-export interface SessionDeliveryState { version: 1; bindings: StoredBinding[]; deliveries: Delivery[]; targetDeliveries: TargetDelivery[] }
+export interface SessionDeliveryState { version: 1; bindings: StoredBinding[]; deliveries: Delivery[]; targetDeliveries: TargetDelivery[]; hostMigrations?: SessionHostMigration[] }
 export interface TargetDeliveryReceipt {
   targetKey: string;
   host: string;
@@ -248,6 +278,8 @@ export interface TargetDeliveryReceipt {
   nextAttemptAt?: string;
   hostReceiptId?: string;
   error?: string;
+  errorCode?: string;
+  httpStatus?: number;
   processedAt?: string;
   resolutionNote?: string;
 }
@@ -324,7 +356,8 @@ export interface ResolvedSessionMessageReply {
 export function parseSessionDeliveryState(raw: unknown): SessionDeliveryState {
   const result = sessionDeliveryStateSchema.safeParse(raw);
   if (!result.success) throw new Error(`does not match the SessionDelivery state schema: ${result.error.message}`);
-  const state: SessionDeliveryState = { version: 1, bindings: result.data.bindings, deliveries: result.data.deliveries, targetDeliveries: result.data.targetDeliveries ?? [] };
+  const state: SessionDeliveryState = { version: 1, bindings: result.data.bindings, deliveries: result.data.deliveries,
+    targetDeliveries: result.data.targetDeliveries ?? [], hostMigrations: result.data.hostMigrations ?? [] };
   const origins = new Set<string>();
   for (const binding of state.bindings) {
     if (origins.has(binding.originSessionId)) throw new Error(`duplicate binding for originSessionId ${JSON.stringify(binding.originSessionId)}`);
@@ -384,9 +417,19 @@ export function normalizeLoadedSessionDeliveryState(state: SessionDeliveryState)
 
 /** Credentials may rotate; a host alias must never silently redirect saved messages. */
 function fingerprint(host: SessionHost): string {
-  const { headers, timeoutMs, ...locator } = host as SessionHost & { headers?: unknown; timeoutMs?: number };
+  // A stable logical hostId pins the fingerprint to the host identity only: changing the entry URL,
+  // port or proxy must NOT invalidate every saved binding. Without hostId the legacy locator hash
+  // stays byte-identical (credentials/timeout/hostId are never part of it).
+  if (host.hostId !== undefined) {
+    return createHash('sha256').update(JSON.stringify({ kind: host.kind, hostId: host.hostId })).digest('hex');
+  }
+  const { headers, timeoutMs, hostId: _hostId, ...locator } = host as SessionHost & { headers?: unknown; timeoutMs?: number; hostId?: string };
   return createHash('sha256').update(JSON.stringify(Object.fromEntries(Object.entries(locator).sort(([a], [b]) => a.localeCompare(b))))).digest('hex');
 }
+/** Fixed prefix of the blocked-delivery message written when the saved host fingerprint no longer matches. */
+const HOST_FINGERPRINT_MISMATCH_ERROR = 'Saved host configuration is missing or its destination changed';
+const HOST_FINGERPRINT_MISMATCH_HINT = `${HOST_FINGERPRINT_MISMATCH_ERROR}; run session_host_migrate to migrate this host and release blocked deliveries`;
+const HOST_FINGERPRINT_CHANGED_ERROR = 'Origin session host fingerprint changed: the configured host entry no longer matches this binding; run session_host_migrate to migrate this host';
 function publicBinding(binding: StoredBinding): SessionBinding {
   const { hostFingerprint: _hostFingerprint, capabilities: _capabilities, ...view } = binding;
   return view;
@@ -446,6 +489,10 @@ export interface SessionDeliveryStore {
   updateTargetDeliveries(deliveries: readonly TargetDelivery[]): void;
   listActiveTargetDeliveries(): TargetDelivery[];
   listTargetDeliveriesByTarget(targetKey: string): TargetDelivery[];
+  /** Append one durable `session_host_migrate` audit record inside the caller's transaction. */
+  insertHostMigration(migration: SessionHostMigration): void;
+  /** Durable host-migration audit trail, oldest first. */
+  listHostMigrations(): SessionHostMigration[];
   /** Remove one owner delivery row (used only to clean up a just-admitted-then-rejected record). */
   deleteDelivery(originSessionId: string, messageId: string): boolean;
   /** Remove one subscriber/direct-target delivery row. */
@@ -466,6 +513,7 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
   private state: SessionDeliveryState;
   private storageFailed = false;
   private closed = false;
+  private txDepth = 0;
 
   constructor(directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -477,17 +525,23 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
       this.save();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      this.state = { version: 1, bindings: [], deliveries: [], targetDeliveries: [] };
+      this.state = { version: 1, bindings: [], deliveries: [], targetDeliveries: [], hostMigrations: [] };
     }
   }
 
   get healthy(): boolean { return !this.storageFailed; }
   private save(): void {
     if (this.storageFailed) throw new Error('Session delivery storage is unavailable; repair storage and restart the gateway');
+    // Inside a store transaction every write is deferred to the single atomic commit in transaction().
+    if (this.txDepth > 0) return;
     const temporary = `${this.file}.${randomUUID()}.tmp`;
-    // Old gateways reject an unknown key. Omit the subscriber queue until it is used.
-    const { targetDeliveries, ...ownerState } = this.state;
-    const payload = targetDeliveries.length ? this.state : ownerState;
+    // Old gateways reject an unknown key. Omit optional queues until they are used.
+    const { targetDeliveries, hostMigrations, ...ownerState } = this.state;
+    const payload = {
+      ...ownerState,
+      ...(targetDeliveries.length ? { targetDeliveries } : {}),
+      ...(hostMigrations && hostMigrations.length ? { hostMigrations } : {}),
+    };
     try {
       const fd = openSync(temporary, 'wx', 0o600);
       try { writeFileSync(fd, JSON.stringify(payload)); fsyncSync(fd); } finally { closeSync(fd); }
@@ -531,6 +585,11 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
   updateTargetDeliveries(): void { this.save(); }
   listActiveTargetDeliveries(): TargetDelivery[] { return this.state.targetDeliveries; }
   listTargetDeliveriesByTarget(targetKey: string): TargetDelivery[] { return this.state.targetDeliveries.filter(value => value.targetKey === targetKey); }
+  insertHostMigration(migration: SessionHostMigration): void {
+    (this.state.hostMigrations ??= []).push(migration);
+    try { this.save(); } catch (error) { this.state.hostMigrations!.pop(); throw error; }
+  }
+  listHostMigrations(): SessionHostMigration[] { return this.state.hostMigrations ?? []; }
   deleteDelivery(originSessionId: string, messageId: string): boolean {
     const index = this.state.deliveries.findIndex(value => value.originSessionId === originSessionId && value.messageId === messageId);
     if (index < 0) return false;
@@ -546,7 +605,26 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
     return true;
   }
   summaryCounts(): SessionDeliverySummary { return summaryOf(this.state.bindings, this.state.deliveries, this.state.targetDeliveries); }
-  transaction<T>(fn: () => T): T { return fn(); }
+  /**
+   * One atomic in-memory + on-disk transaction for the JSON backend: writes are deferred to a single
+   * save() at the end, and any failure (including the save) restores the complete pre-transaction
+   * state so a half-applied mutation can never survive in memory or on disk.
+   */
+  transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
+    const snapshot = structuredClone(this.state);
+    this.txDepth = 1;
+    try {
+      const result = fn();
+      this.txDepth = 0;
+      this.save();
+      return result;
+    } catch (error) {
+      this.txDepth = 0;
+      this.state = snapshot;
+      throw error;
+    }
+  }
   close(): void { this.closed = true; }
 }
 
@@ -633,7 +711,8 @@ export class SessionDelivery {
     if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
     const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
     if (previous) {
-      if (previous.host !== input.host || previous.sessionId !== input.sessionId || previous.hostFingerprint !== fingerprint(host)) throw new Error('Origin session is already bound to a different host or session');
+      if (previous.host !== input.host || previous.sessionId !== input.sessionId) throw new Error('Origin session is already bound to a different host or session');
+      if (previous.hostFingerprint !== fingerprint(host)) throw new Error(HOST_FINGERPRINT_CHANGED_ERROR);
       return publicBinding(previous);
     }
     const binding: StoredBinding = { ...input, hostFingerprint: fingerprint(host), createdAt: new Date().toISOString() };
@@ -648,8 +727,11 @@ export class SessionDelivery {
     if (!host) throw new Error('Unknown session host');
     if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
     const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
-    if (previous && (previous.host !== input.host || previous.sessionId !== input.sessionId || previous.hostFingerprint !== fingerprint(host))) {
-      throw new Error('Origin session is already bound to a different host or session');
+    if (previous) {
+      if (previous.host !== input.host || previous.sessionId !== input.sessionId) {
+        throw new Error('Origin session is already bound to a different host or session');
+      }
+      if (previous.hostFingerprint !== fingerprint(host)) throw new Error(HOST_FINGERPRINT_CHANGED_ERROR);
     }
     if (previous?.capabilities && JSON.stringify(previous.capabilities) !== JSON.stringify(input.capabilities)) {
       throw new Error('Session capabilities are frozen; a different declaration requires a new session binding');
@@ -660,6 +742,89 @@ export class SessionDelivery {
         hostFingerprint: fingerprint(host), createdAt: new Date().toISOString(), capabilities: input.capabilities };
     this.store.upsertBinding(binding);
     return { originSessionId: input.originSessionId, capabilities: binding.capabilities! };
+  }
+
+  /**
+   * Controlled host-entry migration: after a configured host alias legitimately moved (new port,
+   * URL or proxy) re-stamp every stored fingerprint for that alias in ONE atomic transaction, so
+   * blockages caused only by the fingerprint mismatch can be released again. A failure rolls back
+   * memory and disk completely. Nothing about the host credential, URL or fingerprint is returned
+   * or persisted in the audit record; only counts, the host alias, note and timestamps are kept.
+   */
+  migrateHost(input: z.output<typeof sessionHostMigrateSchema>): SessionHostMigration {
+    this.requireWritable();
+    const host = this.hosts[input.host];
+    if (!host) throw new Error('Unknown session host');
+    const nextFingerprint = fingerprint(host);
+    const release = input.releaseMismatchUnknown !== false;
+    const bindings = this.store.loadBindings().filter(binding => binding.host === input.host);
+    const deliveries = this.store.listActiveDeliveries().filter(delivery => delivery.host === input.host);
+    const targets = this.store.listActiveTargetDeliveries().filter(delivery => delivery.host === input.host);
+    const snapshots = [...bindings, ...deliveries, ...targets].map(record => ({ record: record as unknown as Record<string, unknown>, snapshot: { ...record } as Record<string, unknown> }));
+    try {
+      return this.store.transaction(() => {
+        const migratedAt = new Date().toISOString();
+        const changedBindings = bindings.filter(binding => binding.hostFingerprint !== nextFingerprint);
+        for (const binding of changedBindings) binding.hostFingerprint = nextFingerprint;
+        for (const binding of changedBindings) this.store.upsertBinding(binding);
+
+        const changedDeliveries: Delivery[] = [];
+        let releasedDeliveries = 0;
+        for (const delivery of deliveries) {
+          let changed = false;
+          if (delivery.hostFingerprint !== nextFingerprint) { delivery.hostFingerprint = nextFingerprint; changed = true; }
+          if (release && delivery.status === 'unknown' && delivery.attempts === 0
+            && delivery.error?.includes(HOST_FINGERPRINT_MISMATCH_ERROR) === true) {
+            delivery.status = 'pending';
+            delete delivery.error; delete delivery.errorCode; delete delivery.httpStatus; delete delivery.nextAttemptAt;
+            delivery.resolutionNote = input.note;
+            delivery.updatedAt = migratedAt;
+            releasedDeliveries += 1;
+            changed = true;
+          }
+          if (changed) changedDeliveries.push(delivery);
+        }
+        if (changedDeliveries.length) this.store.updateDeliveries(changedDeliveries);
+
+        const changedTargets: TargetDelivery[] = [];
+        let releasedTargetDeliveries = 0;
+        for (const delivery of targets) {
+          let changed = false;
+          if (delivery.hostFingerprint !== nextFingerprint) { delivery.hostFingerprint = nextFingerprint; changed = true; }
+          if (release && delivery.status === 'unknown' && delivery.attempts === 0
+            && delivery.error?.includes(HOST_FINGERPRINT_MISMATCH_ERROR) === true) {
+            delivery.status = 'pending';
+            delete delivery.error; delete delivery.errorCode; delete delivery.httpStatus; delete delivery.nextAttemptAt;
+            delivery.resolutionNote = input.note;
+            delivery.updatedAt = migratedAt;
+            releasedTargetDeliveries += 1;
+            changed = true;
+          }
+          if (changed) changedTargets.push(delivery);
+        }
+        if (changedTargets.length) this.store.updateTargetDeliveries(changedTargets);
+
+        const record: SessionHostMigration = {
+          migrationId: randomUUID(),
+          host: input.host,
+          updatedBindings: changedBindings.length,
+          updatedDeliveries: changedDeliveries.length,
+          updatedTargetDeliveries: changedTargets.length,
+          releasedDeliveries,
+          releasedTargetDeliveries,
+          note: input.note,
+          migratedAt,
+        };
+        this.store.insertHostMigration(record);
+        return record;
+      });
+    } catch (error) {
+      for (const { record, snapshot } of snapshots) {
+        for (const key of Object.keys(record)) if (!(key in snapshot)) delete record[key];
+        Object.assign(record, snapshot);
+      }
+      throw error;
+    }
   }
 
   capabilitiesOf(originSessionId: string): SessionCapabilities | undefined {
@@ -1036,7 +1201,7 @@ export class SessionDelivery {
       delivery.resolutionNote = input.note;
       if (input.hostReceiptId) delivery.hostReceiptId = input.hostReceiptId;
       delivery.updatedAt = new Date().toISOString();
-      delete delivery.error; delete delivery.nextAttemptAt;
+      delete delivery.error; delete delivery.errorCode; delete delivery.httpStatus; delete delivery.nextAttemptAt;
     });
     return receipt(delivery);
   }
@@ -1136,7 +1301,7 @@ export class SessionDelivery {
     const host = this.hosts[head.host];
     if (!host || fingerprint(host) !== head.hostFingerprint) {
       this.mutateAndPersist([head], kind, () => {
-        head.status = 'unknown'; head.error = 'Saved host configuration is missing or its destination changed';
+        head.status = 'unknown'; head.error = HOST_FINGERPRINT_MISMATCH_HINT;
         head.updatedAt = new Date().toISOString();
       });
       return;
@@ -1150,10 +1315,10 @@ export class SessionDelivery {
     this.mutateAndPersist(batch, kind, () => {
       for (const entry of batch) {
         entry.status = 'dispatching'; entry.attempts++; entry.updatedAt = startedAt;
-        delete entry.nextAttemptAt; delete entry.error;
+        delete entry.nextAttemptAt; delete entry.error; delete entry.errorCode; delete entry.httpStatus;
       }
     });
-    let failure: { status: SessionDeliveryStatus; error: string; retryable: boolean } | undefined;
+    let failure: { status: SessionDeliveryStatus; error: string; retryable: boolean; errorCode?: string; httpStatus?: number } | undefined;
     let result: Awaited<ReturnType<typeof deliverSessionMessage>> | undefined;
     try {
       // Host deduplication keeps the ledger scope; a merged batch hashes every message ID in order.
@@ -1174,12 +1339,18 @@ export class SessionDelivery {
         ...(batch.length === 1 && batch[0]!.correlation ? { correlation: batch[0]!.correlation } : {}),
       }, this.controller.signal);
     } catch (error) {
-      failure = error instanceof SessionDeliveryError && error.retryable && !error.outcomeUnknown
-        ? { status: 'retrying', retryable: true, error: error.message }
+      const deliveryError = error instanceof SessionDeliveryError ? error : undefined;
+      const facts = deliveryError
+        ? { ...(deliveryError.code !== undefined ? { errorCode: deliveryError.code } : {}),
+          ...(deliveryError.httpStatus !== undefined ? { httpStatus: deliveryError.httpStatus } : {}) }
+        : {};
+      failure = deliveryError && deliveryError.retryable && !deliveryError.outcomeUnknown
+        ? { status: 'retrying', retryable: true, error: deliveryError.message, ...facts }
         : {
-          status: error instanceof SessionDeliveryError && !error.outcomeUnknown ? 'rejected' : 'unknown',
+          status: deliveryError && !deliveryError.outcomeUnknown ? 'rejected' : 'unknown',
           retryable: false,
-          error: error instanceof SessionDeliveryError ? error.message : 'Host admission failed; verify delivery before retrying',
+          error: deliveryError ? deliveryError.message : 'Host admission failed; verify delivery before retrying',
+          ...facts,
         };
     }
     if (failure) {
@@ -1192,6 +1363,8 @@ export class SessionDelivery {
             entry.nextAttemptAt = new Date(Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(entry.attempts - 1, 6))).toISOString();
           }
           entry.error = failed.error;
+          if (failed.errorCode !== undefined) entry.errorCode = failed.errorCode; else delete entry.errorCode;
+          if (failed.httpStatus !== undefined) entry.httpStatus = failed.httpStatus; else delete entry.httpStatus;
           entry.updatedAt = updatedAt;
         }
       });
@@ -1202,7 +1375,7 @@ export class SessionDelivery {
     this.mutateAndPersist(batch, kind, () => {
       for (const entry of batch) {
         entry.status = 'accepted'; entry.hostReceiptId = admitted.hostReceiptId; entry.updatedAt = updatedAt;
-        delete entry.error;
+        delete entry.error; delete entry.errorCode; delete entry.httpStatus;
         // Admitted and confirmed in the host queue: the body is no longer needed for a resend. Keep only a
         // 64-byte digest so a repeat of the same messageId can still be told apart from different content.
         if (entry.text) { entry.textSha256 = textDigest(entry.text); entry.text = ''; }

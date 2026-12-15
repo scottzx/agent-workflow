@@ -21,16 +21,21 @@ const remote = value.refine(text => {
 }, 'Expected a WebSocket or Unix socket endpoint');
 const headerName = z.string().regex(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/);
 const headerValue = z.string().refine(text => !/[\r\n\0]/.test(text), 'Invalid header value');
+/** Optional stable logical identity of a host entry: a port/proxy change must not change the fingerprint. */
+const hostId = z.string().trim().min(1).max(256)
+  .refine(text => !/[\u0000-\u001f\u007f]/.test(text), 'hostId must be printable');
 
 export const sessionHostSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('codex'), executable: value.default('codex'), remote: remote.optional(),
     remoteAuthTokenEnv: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(256).optional(),
     cwd: value.refine(text => path.isAbsolute(text), 'cwd must be absolute').optional(), timeoutMs,
+    hostId: hostId.optional(),
   }).strict(),
   z.object({
     kind: z.literal('dsh'), url: httpOrigin,
     headers: z.record(headerName, headerValue).optional(), timeoutMs,
+    hostId: hostId.optional(),
   }).strict(),
 ]).superRefine((host, ctx) => {
   if (host.kind === 'codex' && host.remoteAuthTokenEnv && !host.remote) {
@@ -228,6 +233,11 @@ const dshReplySchema = z.object({
  * caller can fail closed on a hard 404 or a temporary 429/503 without host free text.
  */
 function dshRejection(status: number): SessionDeliveryError {
+  if (status === 401 || status === 403) {
+    return new SessionDeliveryError(`DSH rejected the session message (${status}): Authentication failed.`, {
+      retryable: false, outcomeUnknown: false, httpStatus: status, code: 'AUTH_FAILED',
+    });
+  }
   if (status === 404) {
     return new SessionDeliveryError('DSH rejected the session message (404): Session not found.', {
       retryable: false, outcomeUnknown: false, httpStatus: 404, code: 'SESSION_NOT_FOUND',
@@ -264,6 +274,15 @@ async function deliverDshRpc(
       signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
       body: JSON.stringify(body),
     });
+    // An authentication refusal is a definitive rejection that never reached message admission. Check
+    // it BEFORE any JSON parsing or 404 fallback so a plain-text 401/403 body can never be mistaken
+    // for an invalid receipt (`unknown`): the status alone decides the fixed AUTH_FAILED outcome.
+    if (response.status === 401 || response.status === 403) {
+      await drainDshResponse(response);
+      throw new SessionDeliveryError(`DSH rejected the session message (${response.status}): Authentication failed.`, {
+        retryable: false, outcomeUnknown: false, httpStatus: response.status, code: 'AUTH_FAILED',
+      });
+    }
     if (allowNotFoundFallback && response.status === 404) {
       const raw = await readDshReply(response);
       const parsed = dshReplySchema.safeParse(raw);
@@ -361,4 +380,16 @@ async function readDshReply(response: Response): Promise<unknown> {
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
   catch { return undefined; }
+}
+
+/** Consume a refused response body without ever copying its bytes into an error or ledger field. */
+async function drainDshResponse(response: Response): Promise<void> {
+  try {
+    if (!response.body) return;
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.byteLength;
+      if (bytes > maxReplyBytes) { await response.body.cancel(); return; }
+    }
+  } catch { /* the response body is being discarded deliberately */ }
 }

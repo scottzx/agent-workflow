@@ -6,7 +6,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { RemoteAgentGateway } from '../src/a2a/gateway.js';
+import { REMOTE_AGENT_METHODS, RemoteAgentGateway } from '../src/a2a/gateway.js';
 import { createA2AServer } from '../src/a2a/server.js';
 import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 
@@ -57,7 +57,7 @@ type RecordedRequest = { url: string; authorization?: string; body: any };
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'session-delivery-gateway-'));
   const backend = new Backend();
-  const dsh = { mode: 'accept' as 'accept' | 'reject' | 'disconnect', requests: [] as RecordedRequest[], webhooks: [] as RecordedRequest[] };
+  const dsh = { mode: 'accept' as 'accept' | 'reject' | 'disconnect' | 'auth401' | 'auth403', requests: [] as RecordedRequest[], webhooks: [] as RecordedRequest[] };
   const localHost = createServer((req, res) => {
     void (async () => {
       let raw = '';
@@ -74,6 +74,11 @@ async function fixture(t: TestContext) {
       }
       dsh.requests.push(request);
       if (dsh.mode === 'disconnect') { req.socket.destroy(); return; }
+      if (dsh.mode === 'auth401' || dsh.mode === 'auth403') {
+        res.writeHead(dsh.mode === 'auth401' ? 401 : 403, { 'Content-Type': 'text/plain' });
+        res.end('synthetic secret unauthorized detail');
+        return;
+      }
       if (dsh.mode === 'reject') {
         res.writeHead(503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ type: 'server-response', rpcId: request.body.rpcId,
@@ -383,4 +388,104 @@ test('an uncertain synthetic Codex queue result is never retried automatically a
   assert.equal((await calls()).length, 2);
   await gateway.reconcile();
   assert.equal((await calls()).length, 2);
+});
+
+test('DSH 401/403 AUTH_FAILED rejected message is not discarded and can be retried after auth is fixed', { timeout: 10000 }, async t => {
+  for (const [mode, status] of [['auth401', 401], ['auth403', 403]] as const) {
+    await t.test(mode, async t => {
+      const f = await fixture(t), gateway = f.gateway();
+      await gateway.invoke('session_bind', binding);
+      f.dsh.mode = mode;
+      const messageId = `synthetic-auth-failed-${status}`;
+      await assert.rejects(
+        gateway.invoke('session_message_send', { fromSessionId: 'synthetic-sender', toSessionId: binding.sessionId, toHost: 'dsh', messageId, text: 'synthetic auth guarded message' }),
+        /Authentication failed/,
+      );
+      const receipt = await delivery(gateway, messageId);
+      assert.equal(receipt.status, 'rejected');
+      assert.equal(receipt.errorCode, 'AUTH_FAILED');
+      assert.equal(receipt.httpStatus, status);
+      assert.match(receipt.error, /Authentication failed/);
+      assert.equal(JSON.stringify(receipt).includes('synthetic secret unauthorized detail'), false);
+      assert.equal(gateway.sessions.getBindingStatus(originSessionId).blocked, true, 'the rejected AUTH_FAILED row still blocks its queue');
+      f.dsh.mode = 'accept';
+      await gateway.invoke('session_delivery_resolve', { originSessionId, messageId, accepted: false, note: 'synthetic auth fixed' });
+      const final = await accepted(gateway, messageId);
+      assert.equal(final.status, 'accepted');
+      assert.equal(final.attempts, 2);
+      assert.equal(final.errorCode, undefined);
+      assert.equal(final.httpStatus, undefined);
+      assert.equal(f.dsh.requests.length, 2);
+    });
+  }
+});
+
+test('session_message_reply AUTH_FAILED rejected reply is not discarded and resolve can retry it', { timeout: 10000 }, async t => {
+  const f = await fixture(t), gateway = f.gateway();
+  await gateway.invoke('session_bind', binding);
+  await gateway.invoke('session_bind', { originSessionId: 'synthetic-parent-b', host: 'dsh', sessionId: 'synthetic-parent-a' });
+  const root = await gateway.invoke('session_message_send', {
+    fromSessionId: 'synthetic-parent-a', fromHost: 'dsh', toSessionId: binding.sessionId, toHost: 'dsh',
+    messageId: 'synthetic-reply-root', text: 'synthetic reply root',
+  }) as any;
+  assert.equal(root.status, 'accepted');
+  f.dsh.mode = 'auth403';
+  await assert.rejects(
+    gateway.invoke('session_message_reply', {
+      fromSessionId: binding.sessionId, fromHost: 'dsh', replyToMessageId: 'synthetic-reply-root',
+      messageId: 'synthetic-reply-auth', text: 'synthetic auth guarded reply',
+    }),
+    /Authentication failed/,
+  );
+  const reply = gateway.sessions.get({ originSessionId: 'synthetic-parent-b', messageId: 'synthetic-reply-auth' });
+  assert.equal(reply.status, 'rejected');
+  assert.equal(reply.errorCode, 'AUTH_FAILED');
+  assert.equal(reply.httpStatus, 403);
+  f.dsh.mode = 'accept';
+  await gateway.invoke('session_delivery_resolve', {
+    originSessionId: 'synthetic-parent-b', messageId: 'synthetic-reply-auth', accepted: false, note: 'synthetic auth fixed reply',
+  });
+  const final = await accepted(gateway, 'synthetic-reply-auth', 'synthetic-parent-b');
+  assert.equal(final.status, 'accepted');
+});
+
+test('session_host_migrate is a private /invoke RPC that re-pumps the released queue after a host endpoint move', { timeout: 10000 }, async t => {
+  assert.equal('session_host_migrate' in REMOTE_AGENT_METHODS, false, 'never published in REMOTE_AGENT_METHODS / /manifest');
+  const f = await fixture(t);
+  const first = f.gateway();
+  await first.invoke('session_bind', binding);
+  await first.close();
+
+  const prompts: any[] = [];
+  const movedHost = createServer((req, res) => {
+    void (async () => {
+      let raw = ''; for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      prompts.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { accepted: true } } }));
+    })().catch(() => { res.writeHead(400); res.end(); });
+  });
+  const movedUrl = await listen(movedHost);
+  t.after(() => stop(movedHost));
+  const gateway = f.gateway({
+    ...f.config,
+    sessionHosts: { ...f.config.sessionHosts, dsh: { ...(f.config.sessionHosts as any).dsh, url: movedUrl } },
+  });
+  await gateway.invoke('session_send', { originSessionId, messageId: 'synthetic-migrate-blocked', text: 'synthetic migrated text' });
+  const blocked = await until(async () => { await gateway.reconcile(); return delivery(gateway, 'synthetic-migrate-blocked'); },
+    receipt => receipt.status === 'unknown');
+  assert.match(blocked.error, /^Saved host configuration is missing or its destination changed; run session_host_migrate/);
+  assert.equal(blocked.attempts, 0);
+  await assert.rejects(gateway.invoke('session_host_migrate', { host: 'missing', confirm: true, note: 'no such host' }), /Unknown session host/);
+  await assert.rejects(gateway.invoke('session_host_migrate', { host: 'dsh', confirm: false, note: 'must confirm' }));
+  const result = await gateway.invoke('session_host_migrate', { host: 'dsh', confirm: true, note: 'synthetic host endpoint moved' }) as any;
+  assert.equal(result.releasedDeliveries, 1);
+  assert.equal(result.updatedBindings, 1);
+  assert.equal(result.updatedDeliveries, 1);
+  assert.equal(JSON.stringify(result).includes('hostFingerprint'), false);
+  const done = await accepted(gateway, 'synthetic-migrate-blocked');
+  assert.equal(done.status, 'accepted');
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].payload.args.request.sessionId, binding.sessionId);
 });

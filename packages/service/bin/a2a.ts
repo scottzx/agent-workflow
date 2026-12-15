@@ -24,11 +24,16 @@ gateway config file (chmod 600), outside tool arguments. Remote cwd is absolute.
 Methods: remote_agent_preflight, remote_agent_model_catalog, remote_agent_spawn, remote_agent_get, remote_agent_message,
          remote_agent_cancel, remote_agent_close, remote_agent_sessions, remote_agent_list, remote_agent_inbox, remote_agent_ack,
          session_bind, session_send, session_message_send, session_message_reply, session_message_inbox,
-         session_delivery_get, session_delivery_resolve,
+         session_delivery_get, session_delivery_resolve, session_host_migrate,
          execution_project_scan, execution_project_list,
          execution_discovery_config_get, execution_discovery_config_update,
          handoff_propose, handoff_decide, handoff_offer, handoff_space, handoff_get,
          case_open, case_get
+
+session_host_migrate is a private operator RPC (loopback /invoke only, not in /manifest):
+after a configured session host entry legitimately moved (new port/URL/proxy), pass
+{"host":"<alias>","confirm":true,"note":"<audit note>"} to re-stamp every stored fingerprint
+for that host alias in one transaction and release deliveries blocked by the old fingerprint.
 
 handoff_* records a ledger edge. It does not open the next job; after
 handoff_decide accepts, call execution_submit with the returned handoffId.

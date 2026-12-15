@@ -22,7 +22,7 @@ import { attachMethodReturns, CASE_RETURNS, STEP_RETURNS } from './method-return
 import { A2ADispatchRejectedError } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
-import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema } from './session-delivery.js';
+import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
 import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
@@ -6618,7 +6618,9 @@ export class RemoteAgentGateway {
       : this.sessions.getTarget({ targetKey, messageId });
     if (latest.status === 'rejected') {
       // The host explicitly refused this brand-new admission: remove it so there is zero dirty record.
-      if (!existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
+      // AUTH_FAILED is the one definitive rejection that must never be auto-discarded: the message
+      // stays in the durable queue so it can be resolved and retried after the auth is fixed.
+      if (latest.errorCode !== 'AUTH_FAILED' && !existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
       throw new Error(`Cannot deliver cross-session message to ${toHost}/${toSessionId}: ${latest.error ?? 'DSH rejected the session message.'}`);
     }
     if (latest.status === 'pending') {
@@ -6754,7 +6756,7 @@ export class RemoteAgentGateway {
       ? this.sessions.get({ originSessionId: owner, messageId })
       : this.sessions.getTarget({ targetKey, messageId });
     if (latest.status === 'rejected') {
-      if (!existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
+      if (latest.errorCode !== 'AUTH_FAILED' && !existed) this.sessions.discardRejectedDelivery(kind, scopeId, messageId);
       throw new Error(`Cannot deliver cross-session reply to ${resolved.toHost}/${resolved.toSessionId}: ${latest.error ?? 'DSH rejected the session message.'}`);
     }
     if (latest.status === 'pending') {
@@ -7325,6 +7327,13 @@ export class RemoteAgentGateway {
     if (method === 'session_bind') return this.sessions.bind(sessionBindSchema.parse(params));
     // Private SuperAgent capability channel: intentionally absent from REMOTE_AGENT_METHODS / manifest.
     if (method === 'session_capability_declare') return this.sessions.declareCapabilities(sessionCapabilityDeclareSchema.parse(params));
+    // PRIVATE ops RPC: controlled host-entry migration. Deliberately absent from REMOTE_AGENT_METHODS
+    // and the published /manifest (byte-exact snapshot); reachable only over loopback /invoke.
+    if (method === 'session_host_migrate') {
+      const result = this.sessions.migrateHost(sessionHostMigrateSchema.parse(params));
+      void this.reconcile().catch(() => {});
+      return result;
+    }
     if (method === 'session_capability_get') {
       const { originSessionId } = sessionCapabilityGetSchema.parse(params);
       return { originSessionId, capabilities: this.sessions.capabilitiesOf(originSessionId) ?? null };
