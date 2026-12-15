@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -13,6 +13,8 @@ export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const writeJSON = (path, value) => writeFileSync(path, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
 const inside = (root, path) => { const rel = relative(root, path); return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`)); };
+/** JSON-level plain object test: excludes null, arrays and non-objects. */
+const isPlainObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 const forbidden = path => /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.npmrc|\.netrc|credentials(?:\.[^/]*)?|[^/]*\.(?:key|pem))$/.test(path);
 const ownPackage = '@1agents/acp-service';
 const withoutOwnPackage = path => path !== ownPackage && !path.startsWith(`${ownPackage}/`) && !forbidden(path);
@@ -66,6 +68,187 @@ export function verifyDependencies(dependencyRoot, manifest) {
     return { name, installedName: installed.name, version: installed.version, range };
   });
 }
+const lstatOrNull = path => { try { return lstatSync(path); } catch { return null; } };
+
+/**
+ * Materialize a dependency root into a plain, inspectable directory image.
+ *
+ * A pnpm dependency root (`packages/service/node_modules`) is a web of symlinks into the pnpm
+ * virtual store (`node_modules/.pnpm/...`). `fileInventory()` intentionally rejects any symlink
+ * that leaves its root, so a raw copy cannot produce the dependency image. This helper only
+ * dereferences symlinks whose real path stays inside the real `dependencyRoot` or the real
+ * `virtualStoreRoot`; anything else (for example `/etc/passwd` or a dangling external link)
+ * still fails closed with `External symlink rejected: ...`.
+ *
+ * It walks the dependency graph from `manifest.dependencies`, materializes each package as
+ * ordinary files (skipping `forbidden` sensitive files and nested `node_modules`), follows each
+ * package's `dependencies`/`optionalDependencies`/`peerDependencies` through the pnpm container
+ * `node_modules` (and the hoisted `.pnpm/node_modules`), and nests a conflicting version under
+ * the dependent package's own `node_modules`. Required dependencies that cannot be resolved
+ * fail closed. A legacy flat dependency root (no virtual-store links) keeps the historical
+ * copy and external-symlink rejection behavior unchanged.
+ */
+export function materializeDependencyRoot({ dependencyRoot, destination, manifest, virtualStoreRoot }) {
+  dependencyRoot = resolve(dependencyRoot);
+  destination = resolve(destination);
+  assert.ok(lstatOrNull(dependencyRoot), `Missing dependency root: ${dependencyRoot}`);
+  const dependencyRootReal = realpathSync(dependencyRoot);
+
+  const locateVirtualStore = start => {
+    let dir = start;
+    while (true) {
+      const candidate = join(dir, 'node_modules', '.pnpm');
+      if (existsSync(candidate)) return realpathSync(candidate);
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  };
+  let virtualStoreReal = null;
+  if (virtualStoreRoot !== undefined && virtualStoreRoot !== null) {
+    const resolvedStore = resolve(virtualStoreRoot);
+    assert.ok(existsSync(resolvedStore), `Missing pnpm virtual store: ${resolvedStore}`);
+    virtualStoreReal = realpathSync(resolvedStore);
+  } else {
+    virtualStoreReal = locateVirtualStore(dependencyRootReal);
+  }
+  const allowedRoots = [dependencyRootReal, virtualStoreReal].filter(Boolean);
+  const rejectExternal = label => { throw new Error(`External symlink rejected: ${label}`); };
+  const resolveAllowedPath = (candidate, label) => {
+    let real;
+    try { real = realpathSync(candidate); } catch { rejectExternal(label); }
+    if (!allowedRoots.some(root => inside(root, real))) rejectExternal(label);
+    return real;
+  };
+
+  if (existsSync(destination)) assert.equal(readdirSync(destination).length, 0, `Dependency destination must be empty: ${destination}`);
+  else mkdirSync(destination, { recursive: true, mode: 0o700 });
+
+  // A flat dependency root has no symlink into the pnpm virtual store: keep the original
+  // copy-everything behavior and the original strict external-symlink rejection verbatim.
+  // Check both unscoped entries and scoped packages (`@scope/<pkg>`), because pnpm mounts scoped
+  // dependencies as symlinks inside a real `@scope` directory.
+  const isVirtualStoreLink = candidate => {
+    const info = lstatOrNull(candidate);
+    if (!info?.isSymbolicLink()) return false;
+    try { return Boolean(virtualStoreReal) && inside(virtualStoreReal, realpathSync(candidate)); } catch { return false; }
+  };
+  const hasVirtualStoreLink = Boolean(virtualStoreReal) && readdirSync(dependencyRootReal).some(name => {
+    const entryPath = join(dependencyRootReal, name);
+    if (isVirtualStoreLink(entryPath)) return true;
+    if (!name.startsWith('@')) return false;
+    const scopeInfo = lstatOrNull(entryPath);
+    if (!scopeInfo?.isDirectory() || scopeInfo.isSymbolicLink()) return false;
+    return readdirSync(entryPath).some(pkg => isVirtualStoreLink(join(entryPath, pkg)));
+  });
+  if (!hasVirtualStoreLink) {
+    fileInventory(dependencyRoot, withoutOwnPackage); // Reject external links before copying.
+    cpSync(dependencyRoot, destination, {
+      recursive: true, dereference: false, verbatimSymlinks: true,
+      filter: path => { const rel = relative(dependencyRoot, path).split(sep).join('/'); return !rel || withoutOwnPackage(rel); },
+    });
+    return { destination, mode: 'copy', materialized: 0 };
+  }
+
+  const copyDirectoryContents = (sourceDir, destDir, labelPrefix, activeDirs = new Set()) => {
+    const realSource = realpathSync(sourceDir);
+    if (activeDirs.has(realSource)) return; // Symlink loop inside a package tree: already copied.
+    activeDirs.add(realSource);
+    mkdirSync(destDir, { recursive: true });
+    for (const entry of readdirSync(sourceDir).sort()) {
+      const source = join(sourceDir, entry), target = join(destDir, entry);
+      const rel = labelPrefix ? `${labelPrefix}/${entry}` : entry;
+      if (entry === 'node_modules' || forbidden(rel)) continue; // Nested node_modules is rebuilt from the dependency graph.
+      const info = lstatSync(source);
+      if (info.isDirectory()) {
+        copyDirectoryContents(source, target, rel, activeDirs);
+      } else if (info.isSymbolicLink()) {
+        const real = resolveAllowedPath(source, rel);
+        const realInfo = statSync(real);
+        if (realInfo.isDirectory()) copyDirectoryContents(real, target, rel, activeDirs);
+        else if (realInfo.isFile()) { cpSync(real, target); chmodSync(target, realInfo.mode & 0o7777); }
+        else throw new Error(`Unsupported filesystem entry: ${rel}`);
+      } else if (info.isFile()) {
+        cpSync(source, target);
+        chmodSync(target, info.mode & 0o7777);
+      } else {
+        throw new Error(`Unsupported filesystem entry: ${rel}`);
+      }
+    }
+    activeDirs.delete(realSource);
+  };
+
+  const locations = new Map(); // destination path -> { name, sourceDir }
+  const queue = [];
+  const queued = new Set();
+  const enqueue = (destDir, name, sourceDir) => {
+    if (queued.has(destDir)) return;
+    queued.add(destDir);
+    locations.set(destDir, { name, sourceDir });
+    queue.push({ destDir, name, sourceDir });
+  };
+  const resolveCandidate = (candidate, label) => {
+    const info = lstatOrNull(candidate);
+    if (!info) return null;
+    const real = resolveAllowedPath(candidate, label);
+    return statSync(real).isDirectory() ? real : null;
+  };
+
+  // Every declared dependency name becomes a path segment under `destination`, so reject absolute
+  // names and any `..` segment before the first join. `inside()` is the final lexical backstop.
+  for (const name of Object.keys(manifest?.dependencies ?? {}).sort()) {
+    assert.ok(!isAbsolute(name) && !name.split('/').includes('..') && inside(destination, resolve(destination, name)), `Invalid dependency name: ${name}`);
+    const sourceDir = resolveCandidate(join(dependencyRootReal, name), name);
+    assert.ok(sourceDir, `Missing declared dependency ${name} in dependency root`);
+    enqueue(join(destination, name), name, sourceDir);
+  }
+
+  while (queue.length) {
+    const item = queue.shift();
+    copyDirectoryContents(item.sourceDir, item.destDir, item.name);
+    const pkg = json(join(item.sourceDir, 'package.json'));
+    const optionalNames = new Set(Object.keys(pkg.optionalDependencies ?? {}));
+    const candidateDirs = [join(item.sourceDir, 'node_modules')];
+    for (let dir = dirname(item.sourceDir); ; dir = dirname(dir)) {
+      if (basename(dir) === 'node_modules') candidateDirs.push(dir);
+      if (dirname(dir) === dir) break;
+    }
+    if (virtualStoreReal) candidateDirs.push(join(virtualStoreReal, 'node_modules'));
+    candidateDirs.push(dependencyRootReal);
+
+    for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+      for (const depName of Object.keys(pkg[field] ?? {}).sort()) {
+        if (depName === ownPackage) continue;
+        assert.ok(!isAbsolute(depName) && !depName.split('/').includes('..') && inside(destination, resolve(destination, depName)), `Invalid dependency name: ${depName}`);
+        let sourceDir = null;
+        for (const dir of candidateDirs) {
+          sourceDir = resolveCandidate(join(dir, depName), `${depName} (from ${item.name})`);
+          if (sourceDir) break;
+        }
+        if (!sourceDir) {
+          if (field === 'dependencies' && !optionalNames.has(depName)) {
+            throw new Error(`Missing required transitive dependency ${depName} for ${item.name}`);
+          }
+          continue;
+        }
+        const topDest = join(destination, depName);
+        const existing = locations.get(topDest);
+        if (!existing) { enqueue(topDest, depName, sourceDir); continue; }
+        if (existing.sourceDir === sourceDir) continue;
+        const nestedDest = join(item.destDir, 'node_modules', depName);
+        const nested = locations.get(nestedDest);
+        if (!nested) { enqueue(nestedDest, depName, sourceDir); continue; }
+        assert.equal(nested.sourceDir, sourceDir, `Conflicting versions for ${depName} in ${item.name}`);
+      }
+    }
+  }
+
+  const binDir = join(dependencyRootReal, '.bin');
+  if (existsSync(binDir) && lstatSync(binDir).isDirectory()) copyDirectoryContents(binDir, join(destination, '.bin'), '.bin');
+
+  return { destination, mode: 'materialize', materialized: locations.size };
+}
+
 /**
  * Verify every runtime dependency declared by `manifest` against an ordered list of `node_modules`
  * roots (nested package `node_modules` first, then hoisted profile `node_modules`), matching Node's
@@ -149,12 +332,14 @@ function checkedFile(release, artifact) {
 }
 
 /** Capture already-built outputs. Build/test remain explicit upstream steps, never hidden in pack. */
-export function captureRelease({ root, output, dependencyRoot }) {
+export function captureRelease({ root, output, dependencyRoot, virtualStoreRoot }) {
   root = resolve(root); output = resolve(output); dependencyRoot = resolve(dependencyRoot);
   assert.ok(!existsSync(output), 'Release output already exists; choose an immutable new directory');
   verifyPackageBuild(root);
   const sourceManifest = json(join(root, 'packages/service/package.json'));
   verifyDependencies(dependencyRoot, sourceManifest);
+  const candidateVirtualStore = resolve(virtualStoreRoot ?? join(root, 'node_modules', '.pnpm'));
+  const anchoredVirtualStore = existsSync(candidateVirtualStore) ? realpathSync(candidateVirtualStore) : undefined;
   const scratch = mkdtempSync(join(tmpdir(), '1acp-local-release-'));
   mkdirSync(output, { recursive: true, mode: 0o700 });
   try {
@@ -169,10 +354,9 @@ export function captureRelease({ root, output, dependencyRoot }) {
     const packedManifest = verifyInstalledPackage(join(unpacked, 'package'));
     validateManifest(packedManifest, sourceManifest); // pnpm resolves workspace devDependencies when packing.
     const packageInventory = fileInventory(join(unpacked, 'package'));
-    const dependenciesDirectory = join(scratch, 'dependencies'); mkdirSync(dependenciesDirectory);
-    fileInventory(dependencyRoot, withoutOwnPackage); // Reject external links before copying.
-    cpSync(dependencyRoot, dependenciesDirectory, { recursive: true, dereference: false, verbatimSymlinks: true,
-      filter: path => { const rel = relative(dependencyRoot, path).split(sep).join('/'); return !rel || withoutOwnPackage(rel); } });
+    const dependenciesDirectory = join(scratch, 'dependencies');
+    materializeDependencyRoot({ dependencyRoot, destination: dependenciesDirectory, manifest: sourceManifest,
+      ...(anchoredVirtualStore ? { virtualStoreRoot: anchoredVirtualStore } : {}) });
     const dependencyInventory = fileInventory(dependenciesDirectory);
     const dependenciesArchive = join(output, 'dependencies.tar.gz'); tarCreate(dependenciesArchive, dependenciesDirectory);
     const afterDirectory = join(scratch, 'source-after'); mkdirSync(afterDirectory);
@@ -355,9 +539,9 @@ const COMMAND_FLAGS = {
   verify: new Set(['target']),
   'verify-release': new Set(['release']),
   activate: new Set(['stage', 'target', 'receiptPath', 'mode']),
-  deploy: new Set(['env', 'root', 'base', 'dependencyRoot', 'desktopProfile', 'desktopProfileDir', 'gatewayUrl', 'desktopUrl', 'skipLiveCheck']),
-  'sync-desktop': new Set(['root', 'desktopProfileDir', 'gatewayUrl', 'desktopUrl', 'skipLiveCheck']),
-  'verify-live-css': new Set(['gatewayUrl', 'desktopUrl']),
+  deploy: new Set(['env', 'root', 'base', 'dependencyRoot', 'desktopProfile', 'desktopProfileDir', 'gatewayUrl', 'desktopUrl', 'skipLiveCheck', 'desktopTokenEnv', 'gatewayTokenEnv']),
+  'sync-desktop': new Set(['root', 'desktopProfileDir', 'gatewayUrl', 'desktopUrl', 'skipLiveCheck', 'desktopTokenEnv', 'gatewayTokenEnv']),
+  'verify-live-css': new Set(['gatewayUrl', 'desktopUrl', 'skipLiveCheck', 'desktopTokenEnv', 'gatewayTokenEnv']),
   'check-drain': new Set(['gatewayUrl', 'strict']),
   'check-acp-uptime': new Set(['serviceUrl', 'beforeUptime']),
   'check-restart-target': new Set(['label']),
@@ -425,7 +609,6 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
   const targetTarball = join(packagesDir, releaseTarball.filename);
   const targetPackageDir = join(scopeDir, 'acp-service');
 
-  const lstatOrNull = p => { try { return lstatSync(p); } catch { return null; } };
   // Fail closed before creating or moving anything if existing target is a symlink or non-directory,
   // or if its nested node_modules is a symlink that could escape desktopProfileDir.
   const existingTargetStat = lstatOrNull(targetPackageDir);
@@ -441,6 +624,36 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
   if (existingTarballStat) {
     assert.ok(!existingTarballStat.isSymbolicLink() && existingTarballStat.isFile(), `Refusing to overwrite non-regular tarball slot: ${targetTarball}`);
   }
+  // The desktop profile's own package.json may also pin the acp-service tarball. Validate it as
+  // a regular file before any mutation; a symlinked or unreadable manifest fails closed.
+  const desktopProfilePackageJsonPath = join(desktopProfileDir, 'package.json');
+  const desktopProfilePackageJsonStat = lstatOrNull(desktopProfilePackageJsonPath);
+  let desktopProfilePackageJson = null;
+  if (desktopProfilePackageJsonStat) {
+    assert.ok(!desktopProfilePackageJsonStat.isSymbolicLink(), `Refusing to update symlinked desktop profile package.json: ${desktopProfilePackageJsonPath}`);
+    assert.ok(desktopProfilePackageJsonStat.isFile(), `Expected desktop profile package.json to be a regular file: ${desktopProfilePackageJsonPath}`);
+    let parsed;
+    try { parsed = JSON.parse(readFileSync(desktopProfilePackageJsonPath, 'utf8')); }
+    catch (error) { throw new Error(`Invalid desktop profile package.json at ${desktopProfilePackageJsonPath}: ${error.message}`); }
+    // The profile manifest is authoritative for the tarball pin, so an unexpected shape must never
+    // degrade into `packageJsonUpdated: false` (that would silently leave a stale tarball reference).
+    if (!isPlainObject(parsed)) {
+      throw new Error(`Invalid desktop profile package.json at ${desktopProfilePackageJsonPath}: expected a JSON object`);
+    }
+    if (parsed.dependencies !== undefined && !isPlainObject(parsed.dependencies)) {
+      throw new Error(`Invalid desktop profile package.json dependencies at ${desktopProfilePackageJsonPath}: expected a JSON object`);
+    }
+    const dependencies = parsed.dependencies;
+    if (dependencies && Object.hasOwn(dependencies, ownPackage)) {
+      const current = dependencies[ownPackage];
+      const nextDependency = typeof current === 'string' && current.startsWith('file:./') ? `file:./local/packages/${releaseTarball.filename}`
+        : typeof current === 'string' && current.startsWith('file:local/') ? `file:local/packages/${releaseTarball.filename}`
+          : typeof current === 'string' && current.startsWith('file:/') ? `file:${targetTarball}`
+            : `file:./local/packages/${releaseTarball.filename}`;
+      dependencies[ownPackage] = nextDependency;
+      desktopProfilePackageJson = { nextText: `${JSON.stringify(parsed, null, 2)}\n`, nextDependency, mode: desktopProfilePackageJsonStat.mode & 0o7777 };
+    }
+  }
 
   mkdirSync(packagesDir, { recursive: true });
   mkdirSync(scopeDir, { recursive: true });
@@ -450,6 +663,8 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
   const stageExtractDir = join(scopeDir, `.acp-service-stage-${txId}`);
   const backupTarball = join(packagesDir, `.${releaseTarball.filename}.bak-${txId}`);
   const backupPackageDir = join(scopeDir, `.acp-service-bak-${txId}`);
+  const profilePackageJsonTemp = join(desktopProfileDir, `.package.json.tmp-${txId}`);
+  const profilePackageJsonBackup = join(desktopProfileDir, `.package.json.bak-${txId}`);
 
   // Phase 1: non-destructive staging and strict manifest/version/inventory/dependency validation.
   let stagedPackageDir;
@@ -473,19 +688,32 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
       [join(targetPackageDir, 'node_modules'), join(desktopProfileDir, 'node_modules')],
       packedManifest,
     );
+    if (desktopProfilePackageJson) {
+      writeFileSync(profilePackageJsonTemp, desktopProfilePackageJson.nextText, { mode: desktopProfilePackageJson.mode });
+      chmodSync(profilePackageJsonTemp, desktopProfilePackageJson.mode);
+    }
   } catch (error) {
     rmSync(stagedTarball, { force: true });
     rmSync(stageExtractDir, { recursive: true, force: true });
+    rmSync(profilePackageJsonTemp, { force: true });
     throw error;
   }
 
-  // Phase 2: atomic swap with reverse-order rollback on any error.
+  // Phase 2: atomic swap with strictly reverse-order rollback on any error.
   let tarballBackedUp = false, tarballSwapped = false;
-  let packageBackedUp = false, nestedModulesMoved = false;
+  let packageBackedUp = false, packageSwapped = false, nestedModulesMoved = false;
+  let packageJsonBackedUp = false, packageJsonSwapped = false;
   try {
     if (lstatOrNull(targetTarball)) { renameSync(targetTarball, backupTarball); tarballBackedUp = true; }
     renameSync(stagedTarball, targetTarball);
     tarballSwapped = true;
+
+    if (desktopProfilePackageJson) {
+      renameSync(desktopProfilePackageJsonPath, profilePackageJsonBackup);
+      packageJsonBackedUp = true;
+      renameSync(profilePackageJsonTemp, desktopProfilePackageJsonPath);
+      packageJsonSwapped = true;
+    }
 
     if (lstatOrNull(targetPackageDir)) { renameSync(targetPackageDir, backupPackageDir); packageBackedUp = true; }
     const backupNestedModules = join(backupPackageDir, 'node_modules');
@@ -496,19 +724,31 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
     }
     hooks.beforePackageSwap?.({ targetTarball, stagedPackageDir, targetPackageDir, backupPackageDir });
     renameSync(stagedPackageDir, targetPackageDir);
+    packageSwapped = true;
   } catch (error) {
     const safe = fn => { try { fn(); } catch { /* best-effort rollback step */ } };
     const stagedNestedModules = join(stagedPackageDir, 'node_modules');
+    const targetNestedModules = join(targetPackageDir, 'node_modules');
     const backupNestedModules = join(backupPackageDir, 'node_modules');
-    if (nestedModulesMoved && lstatOrNull(stagedNestedModules) && packageBackedUp) {
-      safe(() => renameSync(stagedNestedModules, backupNestedModules));
+    // Undo in the exact reverse of the forward order: nested node_modules -> package directory ->
+    // package.json -> tarball. Each step is skipped when its forward step never ran, and the
+    // preserved nested node_modules is always rescued before the swapped slot is removed.
+    if (nestedModulesMoved) {
+      const rescueFrom = packageSwapped ? targetNestedModules : stagedNestedModules;
+      if (lstatOrNull(rescueFrom)) safe(() => renameSync(rescueFrom, backupNestedModules));
     }
+    if (packageSwapped) safe(() => rmSync(targetPackageDir, { recursive: true, force: true }));
     if (packageBackedUp && lstatOrNull(backupPackageDir)) {
       safe(() => rmSync(targetPackageDir, { recursive: true, force: true }));
       safe(() => renameSync(backupPackageDir, targetPackageDir));
     }
+    if (packageJsonSwapped) safe(() => rmSync(desktopProfilePackageJsonPath, { force: true }));
+    if (packageJsonBackedUp && lstatOrNull(profilePackageJsonBackup)) safe(() => renameSync(profilePackageJsonBackup, desktopProfilePackageJsonPath));
     if (tarballSwapped) safe(() => rmSync(targetTarball, { force: true }));
     if (tarballBackedUp && lstatOrNull(backupTarball)) safe(() => renameSync(backupTarball, targetTarball));
+    // Remove every temporary artifact this transaction may have left behind. Backups are not
+    // removed here: a successful restore renames them away, and a failed restore must keep them.
+    safe(() => rmSync(profilePackageJsonTemp, { force: true }));
     safe(() => rmSync(stagedTarball, { force: true }));
     safe(() => rmSync(stageExtractDir, { recursive: true, force: true }));
     throw error;
@@ -518,6 +758,8 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
   rmSync(stageExtractDir, { recursive: true, force: true });
   if (packageBackedUp) rmSync(backupPackageDir, { recursive: true, force: true });
   if (tarballBackedUp) rmSync(backupTarball, { force: true });
+  if (packageJsonBackedUp) rmSync(profilePackageJsonBackup, { force: true });
+  rmSync(profilePackageJsonTemp, { force: true });
 
   return {
     name: releaseTarball.name,
@@ -529,7 +771,29 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
     packageDirectory: targetPackageDir,
     preservedNestedNodeModules: nestedModulesMoved,
     resolvedDependencies,
+    packageJsonUpdated: packageJsonSwapped,
+    ...(packageJsonSwapped ? { packageJsonDependency: desktopProfilePackageJson.nextDependency } : {}),
   };
+}
+
+const LIVE_CSS_TOKEN_ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Resolve optional auth headers for one live-CSS endpoint. Explicit header objects are passed
+ * through; a token environment variable name is validated and its value read from process.env
+ * (never a literal CLI token, which would show up in the process list). The resolved token is
+ * never returned in diagnostics.
+ */
+function liveCssAuthHeaders(label, headers, tokenEnv) {
+  if (headers !== undefined) assert.ok(headers && typeof headers === 'object' && !Array.isArray(headers), `${label}Headers must be a plain object`);
+  const resolved = { ...(headers ?? {}) };
+  if (tokenEnv !== undefined) {
+    assert.ok(typeof tokenEnv === 'string' && LIVE_CSS_TOKEN_ENV_NAME.test(tokenEnv), `Invalid ${label} token environment variable name: ${JSON.stringify(tokenEnv)}`);
+    const token = process.env[tokenEnv];
+    assert.ok(typeof token === 'string' && token.length > 0, `Missing environment variable ${tokenEnv} for ${label} CSS authentication`);
+    resolved.Authorization = `Bearer ${token}`;
+  }
+  return resolved;
 }
 
 /** Verify byte-for-byte equality of /workbench/ui/app.css between a2a-gateway (36814) and DSH Desktop (3470). */
@@ -539,15 +803,23 @@ export async function verifyLiveCssSync({
   cssPath = DEFAULT_LIVE_CSS_PATH,
   timeoutMs = 5000,
   fetchImpl = globalThis.fetch,
+  desktopHeaders,
+  gatewayHeaders,
+  desktopTokenEnv,
+  gatewayTokenEnv,
 } = {}) {
   assert.equal(typeof fetchImpl, 'function', 'fetch implementation is required');
+  const gatewayAuthHeaders = liveCssAuthHeaders('gateway', gatewayHeaders, gatewayTokenEnv);
+  const desktopAuthHeaders = liveCssAuthHeaders('desktop', desktopHeaders, desktopTokenEnv);
+  const authHint = label => `; authentication required (DSH 0.3+) — pass --${label}-url <auth-proxy-url>, --${label}-token-env <ENV_VAR>, or --skip-live-check`;
   const fetchAsset = async (label, baseUrl) => {
     const url = new URL(cssPath, baseUrl).href;
     let status, bytes;
     try {
-      const response = await fetchImpl(url, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+      const headers = label === 'gateway' ? gatewayAuthHeaders : desktopAuthHeaders;
+      const response = await fetchImpl(url, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs), ...(Object.keys(headers).length ? { headers } : {}) });
       status = response.status;
-      if (status !== 200) throw new Error(`Unexpected HTTP status from ${label} CSS at ${url}: ${status}`);
+      if (status !== 200) throw new Error(`Unexpected HTTP status from ${label} CSS at ${url}: ${status}${status === 401 || status === 403 ? authHint(label) : ''}`);
       bytes = Buffer.from(await response.arrayBuffer());
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
@@ -748,6 +1020,12 @@ export function parseCliArgs(argv) {
 async function main() {
   const { command, options } = parseCliArgs(process.argv.slice(2));
   const required = names => { for (const name of names) assert.ok(options[name], `Missing --${name.replace(/[A-Z]/g, c => `-${c.toLowerCase()}`)}`); };
+  const liveCssOptions = () => ({
+    ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}),
+    ...(options.desktopUrl ? { desktopUrl: options.desktopUrl } : {}),
+    ...(options.desktopTokenEnv ? { desktopTokenEnv: options.desktopTokenEnv } : {}),
+    ...(options.gatewayTokenEnv ? { gatewayTokenEnv: options.gatewayTokenEnv } : {}),
+  });
   let result;
   if (command === 'capture') { required(['root', 'output', 'dependencyRoot']); result = captureRelease(options); }
   else if (command === 'stage') { required(['release', 'target']); result = stageRelease(options); }
@@ -760,7 +1038,7 @@ async function main() {
     if (options.desktopProfile) {
       const liveCssCheck = options.skipLiveCheck
         ? { skipped: true }
-        : await verifyLiveCssSync({ ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}), ...(options.desktopUrl ? { desktopUrl: options.desktopUrl } : {}) });
+        : await verifyLiveCssSync(liveCssOptions());
       result = { ...result, liveCssCheck };
     }
   }
@@ -769,11 +1047,11 @@ async function main() {
     const desktopProfile = syncDesktopProfile({ root: options.root, ...(options.desktopProfileDir ? { desktopProfileDir: options.desktopProfileDir } : {}) });
     const liveCssCheck = options.skipLiveCheck
       ? { skipped: true }
-      : await verifyLiveCssSync({ ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}), ...(options.desktopUrl ? { desktopUrl: options.desktopUrl } : {}) });
+      : await verifyLiveCssSync(liveCssOptions());
     result = { desktopProfile, liveCssCheck };
   }
   else if (command === 'verify-live-css') {
-    result = await verifyLiveCssSync({ ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}), ...(options.desktopUrl ? { desktopUrl: options.desktopUrl } : {}) });
+    result = options.skipLiveCheck ? { skipped: true } : await verifyLiveCssSync(liveCssOptions());
   }
   else if (command === 'check-drain') {
     result = await checkGatewayDrain({ ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}) });
