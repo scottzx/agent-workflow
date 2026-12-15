@@ -807,3 +807,36 @@ test('S-4 regression: session-delivery.json with a delivery that no longer match
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('session_host_migrations round-trips through migrate -> verify -> export-json losslessly', () => {
+  const dir = makeTempDir('a2a-sqlite-hostmigrations-');
+  const outDir = makeTempDir('a2a-sqlite-hostmigrations-out-');
+  try {
+    const createdAt = iso(Date.parse('2026-12-15T00:00:00.000Z'));
+    const session = {
+      version: 1,
+      bindings: [{ originSessionId: 's1', host: 'dsh-local', sessionId: 's1', createdAt, hostFingerprint: 'fp-synthetic' }],
+      deliveries: [{
+        originSessionId: 's1', host: 'dsh-local', sessionId: 's1', createdAt, hostFingerprint: 'fp-synthetic',
+        messageId: 'msg-1', text: 'body', status: 'pending', attempts: 0, updatedAt: createdAt,
+      }],
+      hostMigrations: [{
+        migrationId: 'host-migration-1', host: 'dsh-local',
+        updatedBindings: 1, updatedDeliveries: 1, updatedTargetDeliveries: 0,
+        releasedDeliveries: 0, releasedTargetDeliveries: 0,
+        note: 'synthetic audit note', migratedAt: createdAt,
+      }],
+    };
+    writeFileSync(path.join(dir, 'gateway.json'), JSON.stringify({ version: 1, jobs: [], notices: [] }));
+    writeFileSync(path.join(dir, 'session-delivery.json'), JSON.stringify(session));
+    const report = migrateJsonStateToSqlite(dir);
+    assert.equal(report.tableCounts.session_host_migrations, 1);
+    verifySqliteState(path.join(dir, 'gateway.sqlite'), dir);
+    exportSqliteToJson(path.join(dir, 'gateway.sqlite'), outDir);
+    assert.deepEqual(readJson(path.join(outDir, 'session-delivery.json')), session,
+      'hostMigrations survives migrate, verify and export with every field intact');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});

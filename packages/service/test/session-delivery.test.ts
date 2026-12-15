@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { serveA2AGateway } from '../src/a2a/gateway.js';
-import { SessionDelivery } from '../src/a2a/session-delivery.js';
+import { SessionDelivery, sessionHostMigrateSchema } from '../src/a2a/session-delivery.js';
 import { sessionHostSchema } from '../src/a2a/session-hosts.js';
 
 test('restart requires reconciliation of dispatching admission, blocks FIFO, and preserves explicit acceptance', async t => {
@@ -52,10 +53,12 @@ test('saved bindings cannot silently redirect queued messages when an alias chan
   initial.enqueue({ originSessionId: 'parent', messageId: 'work', text: 'original work' }); await initial.close();
   const changed = new SessionDelivery(root, { host: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:2' }) });
   t.after(() => changed.close());
-  assert.throws(() => changed.bind({ originSessionId: 'parent', host: 'host', sessionId: 'original-session' }), /already bound/);
+  assert.throws(() => changed.bind({ originSessionId: 'parent', host: 'host', sessionId: 'original-session' }), /session_host_migrate/);
   await changed.reconcile();
   const receipt = changed.get({ originSessionId: 'parent', messageId: 'work' });
   assert.equal(receipt.status, 'unknown'); assert.equal(receipt.attempts, 0);
+  assert.match(receipt.error ?? '', /^Saved host configuration is missing or its destination changed/);
+  assert.match(receipt.error ?? '', /session_host_migrate/);
   await changed.close();
   // Credential rotation leaves the destination identity intact.
   const rotated = new SessionDelivery(root, { host: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1', headers: { Cookie: 'new-secret' } }) });
@@ -408,4 +411,265 @@ test('dual-backend equivalence: json and sqlite produce the same observable admi
   };
 
   assert.deepEqual(await run('sqlite'), await run('json'));
+});
+
+test('hostId makes the fingerprint stable across entry URL, timeout and credential changes; without hostId the legacy hash is unchanged', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-hostid-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const calls: string[] = [];
+  const makeHost = async (): Promise<string> => {
+    const server = createServer(async (req, res) => {
+      let raw = ''; for await (const chunk of req) raw += chunk;
+      const request = JSON.parse(raw); calls.push(request.rpcId);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: { accepted: true } } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address(); assert.ok(address && typeof address !== 'string');
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    return `http://127.0.0.1:${address.port}`;
+  };
+  const urlA = await makeHost();
+  const urlB = await makeHost();
+  const hostId = 'stable-logical-host';
+  const initial = new SessionDelivery(root, { dsh: sessionHostSchema.parse({
+    kind: 'dsh', url: urlA, hostId, timeoutMs: 1000, headers: { Authorization: 'Bearer synthetic-old-credential' },
+  }) });
+  initial.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  initial.enqueue({ originSessionId: 'parent', messageId: 'm1', text: 'first' });
+  await initial.reconcile();
+  assert.equal(initial.get({ originSessionId: 'parent', messageId: 'm1' }).status, 'accepted');
+  await initial.close();
+
+  const moved = new SessionDelivery(root, { dsh: sessionHostSchema.parse({
+    kind: 'dsh', url: urlB, hostId, timeoutMs: 9999, headers: { Authorization: 'Bearer synthetic-new-credential' },
+  }) });
+  t.after(() => moved.close());
+  assert.equal(moved.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' }).sessionId, 'sess');
+  moved.enqueue({ originSessionId: 'parent', messageId: 'm2', text: 'second' });
+  await moved.reconcile();
+  assert.equal(moved.get({ originSessionId: 'parent', messageId: 'm2' }).status, 'accepted', 'the new entry URL is used without re-binding');
+  assert.equal(calls.length, 2);
+
+  const wrongIdentity = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: urlB, hostId: 'other-logical-host' }) });
+  t.after(() => wrongIdentity.close());
+  assert.throws(() => wrongIdentity.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' }), /session_host_migrate/);
+
+  // Without hostId the old locator-only sha256 is byte-for-byte what it always was.
+  const legacyRoot = await mkdtemp(join(tmpdir(), 'session-hostid-legacy-'));
+  t.after(() => rm(legacyRoot, { recursive: true, force: true }));
+  const legacy = new SessionDelivery(legacyRoot, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: urlA }) });
+  legacy.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  await legacy.close();
+  const legacyStored = JSON.parse(await readFile(join(legacyRoot, 'session-delivery.json'), 'utf8'));
+  const legacyLocator = Object.fromEntries(Object.entries({ kind: 'dsh', url: urlA }).sort(([a], [b]) => a.localeCompare(b)));
+  assert.equal(legacyStored.bindings[0].hostFingerprint,
+    createHash('sha256').update(JSON.stringify(legacyLocator)).digest('hex'));
+});
+
+test('binding conflicts keep the original message for a different host or session and name session_host_migrate only on fingerprint change', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-mismatch-messages-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hosts = {
+    host: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }),
+    other: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }),
+  };
+  const sessions = new SessionDelivery(root, hosts);
+  t.after(() => sessions.close());
+  sessions.bind({ originSessionId: 'parent', host: 'host', sessionId: 'sess' });
+  assert.throws(() => sessions.bind({ originSessionId: 'parent', host: 'other', sessionId: 'sess' }),
+    (error: Error) => error.message === 'Origin session is already bound to a different host or session');
+  assert.throws(() => sessions.bind({ originSessionId: 'parent', host: 'host', sessionId: 'other-sess' }),
+    (error: Error) => error.message === 'Origin session is already bound to a different host or session');
+  const capabilities = { pm: true, resident: false, homeCwd: '/synthetic/project' };
+  assert.throws(() => sessions.declareCapabilities({ originSessionId: 'parent', host: 'other', sessionId: 'sess', capabilities }),
+    (error: Error) => error.message === 'Origin session is already bound to a different host or session');
+  await sessions.close();
+
+  const moved = new SessionDelivery(root, { host: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:2' }) });
+  t.after(() => moved.close());
+  assert.throws(() => moved.bind({ originSessionId: 'parent', host: 'host', sessionId: 'sess' }), /session_host_migrate/);
+  assert.throws(() => moved.declareCapabilities({ originSessionId: 'parent', host: 'host', sessionId: 'sess', capabilities }), /session_host_migrate/);
+});
+
+test('session_host_migrate re-stamps fingerprints atomically and releases only fingerprint-mismatch unknown rows (JSON)', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-host-migrate-json-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const makeHost = async (): Promise<{ url: string; calls: string[] }> => {
+    const calls: string[] = [];
+    const server = createServer(async (req, res) => {
+      let raw = ''; for await (const chunk of req) raw += chunk;
+      const request = JSON.parse(raw); calls.push(request.rpcId);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: { accepted: true } } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address(); assert.ok(address && typeof address !== 'string');
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    return { url: `http://127.0.0.1:${address.port}`, calls };
+  };
+  const oldHost = await makeHost();
+  const newHost = await makeHost();
+  const initial = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: oldHost.url, timeoutMs: 2000 }) });
+  initial.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  initial.enqueue({ originSessionId: 'parent', messageId: 'accepted-history', text: 'old accepted message' });
+  await initial.reconcile();
+  assert.equal(initial.get({ originSessionId: 'parent', messageId: 'accepted-history' }).status, 'accepted');
+  initial.enqueue({ originSessionId: 'parent', messageId: 'mismatch-blocked', text: 'blocked by the changed host destination' });
+  initial.enqueue({ originSessionId: 'parent', messageId: 'crashed-unknown', text: 'crashed during host admission' });
+  initial.enqueueTarget({ targetKey: 'sub:dsh:other-session', host: 'dsh', sessionId: 'other-session', messageId: 'target-blocked', text: 'blocked target' });
+  await initial.close();
+
+  const file = join(root, 'session-delivery.json');
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  const hint = 'Saved host configuration is missing or its destination changed; run session_host_migrate to migrate this host and release blocked deliveries';
+  for (const delivery of stored.deliveries) {
+    if (delivery.messageId === 'mismatch-blocked') { delivery.status = 'unknown'; delivery.attempts = 0; delivery.error = hint; }
+    if (delivery.messageId === 'crashed-unknown') { delivery.status = 'unknown'; delivery.attempts = 1; delivery.error = 'Gateway restarted during host admission; verify the host before resolving'; }
+  }
+  for (const delivery of stored.targetDeliveries) { delivery.status = 'unknown'; delivery.attempts = 0; delivery.error = hint; }
+  await writeFile(file, JSON.stringify(stored));
+
+  const moved = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: newHost.url, timeoutMs: 2000 }) });
+  t.after(() => moved.close());
+  assert.throws(() => moved.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' }), /session_host_migrate/);
+  const beforeUnknownHost = await readFile(file, 'utf8');
+  assert.throws(() => moved.migrateHost({ host: 'missing-host', confirm: true, note: 'no such host', releaseMismatchUnknown: true }), /Unknown session host/);
+  assert.equal(await readFile(file, 'utf8'), beforeUnknownHost, 'an unknown host alias writes no state at all');
+  assert.equal(sessionHostMigrateSchema.safeParse({ host: 'dsh', confirm: false, note: 'x' }).success, false);
+  assert.equal(sessionHostMigrateSchema.safeParse({ host: 'dsh', confirm: true, note: '' }).success, false);
+  assert.equal(sessionHostMigrateSchema.safeParse({ host: 'dsh', confirm: true, note: 'ok', extra: 1 }).success, false);
+
+  const result = moved.migrateHost({ host: 'dsh', confirm: true, note: 'host port moved to the new endpoint', releaseMismatchUnknown: true });
+  assert.equal(result.host, 'dsh');
+  assert.equal(result.updatedBindings, 1);
+  assert.equal(result.updatedDeliveries, 3);
+  assert.equal(result.releasedDeliveries, 1);
+  assert.equal(result.updatedTargetDeliveries, 1);
+  assert.equal(result.releasedTargetDeliveries, 1);
+  assert.equal(result.note, 'host port moved to the new endpoint');
+  assert.ok(result.migrationId.length > 0);
+  assert.ok(!Number.isNaN(Date.parse(result.migratedAt)));
+  const resultText = JSON.stringify(result);
+  assert.equal(resultText.includes('hostFingerprint'), false);
+  assert.equal(resultText.includes(newHost.url), false);
+  assert.equal(resultText.includes(oldHost.url), false);
+
+  const released = moved.get({ originSessionId: 'parent', messageId: 'mismatch-blocked' });
+  assert.equal(released.status, 'pending');
+  assert.equal(released.attempts, 0);
+  assert.equal(released.resolutionNote, 'host port moved to the new endpoint');
+  assert.equal('error' in released, false);
+  assert.equal('errorCode' in released, false);
+  assert.equal('httpStatus' in released, false);
+  assert.equal('nextAttemptAt' in released, false);
+  const crashed = moved.get({ originSessionId: 'parent', messageId: 'crashed-unknown' });
+  assert.equal(crashed.status, 'unknown');
+  assert.match(crashed.error ?? '', /Gateway restarted during host admission/);
+  assert.equal(moved.getTarget({ targetKey: 'sub:dsh:other-session', messageId: 'target-blocked' }).status, 'pending');
+
+  const after = JSON.parse(await readFile(file, 'utf8'));
+  for (const delivery of after.deliveries) assert.equal(delivery.hostFingerprint, after.bindings[0].hostFingerprint);
+  for (const delivery of after.targetDeliveries) assert.equal(delivery.hostFingerprint, after.bindings[0].hostFingerprint);
+  assert.deepEqual(after.hostMigrations, [result]);
+  assert.equal(JSON.stringify(after.hostMigrations).includes('hostFingerprint'), false);
+
+  await moved.reconcile();
+  assert.equal(moved.get({ originSessionId: 'parent', messageId: 'mismatch-blocked' }).status, 'accepted');
+  assert.equal(moved.get({ originSessionId: 'parent', messageId: 'crashed-unknown' }).status, 'unknown', 'a real in-flight unknown stays blocked');
+  assert.equal(newHost.calls.length, 2, 'the released owner row and the released target row both re-pump on the new endpoint');
+  assert.equal(oldHost.calls.length, 1);
+
+  const reloaded = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: newHost.url, timeoutMs: 2000 }) });
+  t.after(() => reloaded.close());
+  assert.equal(reloaded.get({ originSessionId: 'parent', messageId: 'mismatch-blocked' }).status, 'accepted');
+  assert.deepEqual((reloaded as any).store.listHostMigrations(), [result]);
+});
+
+test('session_host_migrate with releaseMismatchUnknown=false only re-stamps fingerprints', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-host-migrate-no-release-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const initial = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }) });
+  initial.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  initial.enqueue({ originSessionId: 'parent', messageId: 'blocked', text: 'blocked' });
+  await initial.close();
+  const moved = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:2' }) });
+  t.after(() => moved.close());
+  await moved.reconcile();
+  assert.equal(moved.get({ originSessionId: 'parent', messageId: 'blocked' }).status, 'unknown');
+  const result = moved.migrateHost({ host: 'dsh', confirm: true, note: 'only re-stamp', releaseMismatchUnknown: false });
+  assert.equal(result.releasedDeliveries, 0);
+  assert.equal(moved.get({ originSessionId: 'parent', messageId: 'blocked' }).status, 'unknown');
+  const after = JSON.parse(await readFile(join(root, 'session-delivery.json'), 'utf8'));
+  assert.equal(after.deliveries[0].hostFingerprint, after.bindings[0].hostFingerprint);
+});
+
+test('session_host_migrate JSON write failure rolls back memory and disk completely', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-host-migrate-rollback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const initial = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }) });
+  initial.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  initial.enqueue({ originSessionId: 'parent', messageId: 'blocked', text: 'blocked' });
+  await initial.close();
+  const moved = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:2' }) });
+  t.after(() => moved.close());
+  await moved.reconcile();
+  const store = (moved as any).store;
+  const beforeFingerprint = store.loadBindings()[0].hostFingerprint;
+  assert.equal(store.findDelivery('parent', 'blocked').status, 'unknown');
+
+  const file = join(root, 'session-delivery.json');
+  await rm(file, { force: true }); await mkdir(file);
+  assert.throws(() => moved.migrateHost({ host: 'dsh', confirm: true, note: 'write must fail', releaseMismatchUnknown: true }), /storage is unavailable/);
+  assert.equal(moved.healthy, false);
+  assert.equal(store.loadBindings()[0].hostFingerprint, beforeFingerprint, 'in-memory binding fingerprint was restored');
+  assert.equal(store.findDelivery('parent', 'blocked').status, 'unknown', 'in-memory delivery status was restored');
+  assert.equal(store.listHostMigrations().length, 0, 'no half-written audit record survived');
+});
+
+test('DSH 401 AUTH_FAILED rejected delivery is kept (not discarded), survives, and can be retried after the auth is fixed', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-auth-failed-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let authOk = false;
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const request = JSON.parse(raw);
+    if (!authOk) { res.writeHead(401, { 'Content-Type': 'text/plain' }); res.end('secret invalid bearer credential'); return; }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: { accepted: true } } }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const sessions = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: `http://127.0.0.1:${address.port}` }) });
+  t.after(() => sessions.close());
+  sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'm1', text: 'needs auth' });
+  sessions.enqueueTarget({ targetKey: 'sub:dsh:sess2', host: 'dsh', sessionId: 'sess2', messageId: 't1', text: 'target needs auth' });
+  await sessions.reconcile();
+  const rejected = sessions.get({ originSessionId: 'parent', messageId: 'm1' });
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.attempts, 1);
+  assert.equal(rejected.errorCode, 'AUTH_FAILED');
+  assert.equal(rejected.httpStatus, 401);
+  assert.equal(rejected.error, 'DSH rejected the session message (401): Authentication failed.');
+  assert.equal(JSON.stringify(rejected).includes('secret invalid bearer credential'), false);
+  const rejectedTarget = sessions.getTarget({ targetKey: 'sub:dsh:sess2', messageId: 't1' });
+  assert.equal(rejectedTarget.status, 'rejected');
+  assert.equal(rejectedTarget.errorCode, 'AUTH_FAILED');
+  assert.equal(rejectedTarget.httpStatus, 401);
+  assert.equal(sessions.summary().blockedOrigins, 1);
+  assert.equal(sessions.summary().deliveries.unknown, 0, 'an auth rejection is never merged into unknown');
+
+  authOk = true;
+  const resolved = sessions.resolve({ originSessionId: 'parent', messageId: 'm1', accepted: false, note: 'auth credentials were fixed' });
+  assert.equal(resolved.status, 'pending');
+  assert.equal('errorCode' in resolved, false);
+  assert.equal('httpStatus' in resolved, false);
+  await sessions.reconcile();
+  const accepted = sessions.get({ originSessionId: 'parent', messageId: 'm1' });
+  assert.equal(accepted.status, 'accepted');
+  assert.equal(accepted.errorCode, undefined);
+  assert.equal(accepted.httpStatus, undefined);
+  assert.equal(accepted.resolutionNote, 'auth credentials were fixed');
 });

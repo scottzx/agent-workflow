@@ -81,6 +81,19 @@ test('host configuration validates origins, credentials references and bounded d
   ]) assert.equal(sessionHostSchema.safeParse(invalid).success, false);
 });
 
+test('hostId is an optional stable logical identity accepted on both host branches and stays printable', () => {
+  for (const base of [{ kind: 'dsh', url: 'https://dsh.example/' }, { kind: 'codex' }] as const) {
+    const parsed = sessionHostSchema.parse({ ...base, hostId: '  logical-host  ' }) as { hostId?: string };
+    assert.equal(parsed.hostId, 'logical-host', 'hostId is trimmed');
+    assert.equal((sessionHostSchema.parse(base) as { hostId?: string }).hostId, undefined);
+    for (const hostId of ['', '   ', 'a'.repeat(257), 'bad\u0000id', 'line\nbreak', 7]) {
+      assert.equal(sessionHostSchema.safeParse({ ...base, hostId }).success, false,
+        `${base.kind} rejects hostId ${JSON.stringify(hostId)}`);
+    }
+    assert.equal(sessionHostSchema.safeParse({ ...base, hostId: 'a'.repeat(256) }).success, true);
+  }
+});
+
 test('Codex preserves the exact message and passes remote auth by environment variable name without a shell', cliOptions, async t => {
   const f = await fixtureCli(t, capture => `
     import { writeFileSync } from 'node:fs';
@@ -371,6 +384,44 @@ test('DSH 5xx server failures are an unknown outcome, never a definitive rejecti
       assert.doesNotMatch(error.message, /secret boom|secret/, 'the host error text must not leak');
       assert.match(error.message, new RegExp(`DSH delivery could not be confirmed \\(${status}\\)`));
       assert.equal(f.requests.length, 1, 'a 5xx is not retried in this process');
+    });
+  }
+});
+
+test('DSH plain-text 401/403 is a definitive AUTH_FAILED rejection before JSON parsing or 404 fallback', async t => {
+  for (const status of [401, 403] as const) {
+    await t.test(`plain-text ${status}`, async t => {
+      const f = await fixtureDsh(t, (_request, response) => {
+        response.writeHead(status, { 'Content-Type': 'text/plain' });
+        response.end('raw secret-auth invalid bearer token text');
+      });
+      const error = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: f.url }), input), false, false);
+      assert.equal(error.code, 'AUTH_FAILED');
+      assert.equal(error.httpStatus, status);
+      assert.equal(error.message, `DSH rejected the session message (${status}): Authentication failed.`);
+      assert.doesNotMatch(error.message, /secret-auth|invalid bearer token/i);
+    });
+    await t.test(`structured ${status} keeps the same AUTH_FAILED outcome`, async t => {
+      const f = await fixtureDsh(t, (request, response) => {
+        response.statusCode = status;
+        reply(response, request, { ok: false, error: { message: 'secret-auth', code: 'HOST_SAYS_NO' } });
+      });
+      const error = await deliveryError(deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: f.url }), input), false, false);
+      assert.equal(error.code, 'AUTH_FAILED');
+      assert.equal(error.httpStatus, status);
+      assert.doesNotMatch(error.message, /secret-auth|HOST_SAYS_NO/);
+    });
+    await t.test(`${status} on the notice route must not fall back to /api/session/prompt`, async t => {
+      const notice = { form: 'notice' as const, summary: '跨会话留言' };
+      const f = await fixtureDsh(t, (_request, response) => {
+        response.writeHead(status, { 'Content-Type': 'text/plain' });
+        response.end('no');
+      });
+      const error = await deliveryError(
+        deliverSessionMessage(sessionHostSchema.parse({ kind: 'dsh', url: f.url }), { ...input, notice }), false, false,
+      );
+      assert.equal(error.code, 'AUTH_FAILED');
+      assert.equal(f.requests.length, 1, 'the 401/403 is checked before the 404 fallback');
     });
   }
 });

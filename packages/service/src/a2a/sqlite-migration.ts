@@ -200,6 +200,7 @@ function validateSessionDelivery(raw: unknown, filePath: string): Record<string,
     const parsed = parseSessionDeliveryState(raw);
     const result: Record<string, any> = { version: 1, bindings: parsed.bindings, deliveries: parsed.deliveries };
     if (isObject(raw) && 'targetDeliveries' in raw) result.targetDeliveries = parsed.targetDeliveries;
+    if (isObject(raw) && 'hostMigrations' in raw) result.hostMigrations = parsed.hostMigrations ?? [];
     return result;
   } catch (error) {
     throw new Error(`Invalid session-delivery.json (${filePath}): ${error instanceof Error ? error.message : String(error)}`);
@@ -355,6 +356,7 @@ function importSession(db: GatewaySqliteDatabase, session: Record<string, any>, 
     : session.deliveries;
   insertArray(db, 'session_deliveries', deliveries, null);
   if (session.targetDeliveries) insertArray(db, 'session_target_deliveries', session.targetDeliveries, null);
+  if (session.hostMigrations) insertArray(db, 'session_host_migrations', session.hostMigrations, null);
 }
 
 function writeSourceMeta(db: GatewaySqliteDatabase, source: SourceData): void {
@@ -476,6 +478,7 @@ function expectedTableCounts(source: SourceData): Record<string, number> {
     session_bindings: len(source.session?.bindings),
     session_deliveries: len(source.session?.deliveries),
     session_target_deliveries: len(source.session?.targetDeliveries),
+    session_host_migrations: len(source.session?.hostMigrations),
   };
 
   const counts: Record<string, number> = {};
@@ -1082,13 +1085,15 @@ function buildGatewayJson(db: GatewaySqliteDatabase, requests: RequestBuckets, l
 function buildSessionDelivery(db: GatewaySqliteDatabase, live: boolean): Record<string, unknown> | undefined {
   if (getMeta(db, 'session_present') !== '1') return undefined;
   const presentKeys = live
-    ? ['version', 'bindings', 'deliveries', ...(countRows(db, 'session_target_deliveries') > 0 ? ['targetDeliveries'] : [])]
+    ? ['version', 'bindings', 'deliveries', ...(countRows(db, 'session_target_deliveries') > 0 ? ['targetDeliveries'] : []),
+      ...(countRows(db, 'session_host_migrations') > 0 ? ['hostMigrations'] : [])]
     : parseMetaJson<string[]>(db, 'session_present_keys', ['version', 'bindings', 'deliveries']);
   const builders: Record<string, () => unknown> = {
     version: () => 1,
     bindings: () => readArrayRecords(db, 'session_bindings'),
     deliveries: () => readArrayRecords(db, 'session_deliveries'),
     targetDeliveries: () => readArrayRecords(db, 'session_target_deliveries'),
+    hostMigrations: () => readArrayRecords(db, 'session_host_migrations'),
   };
   const session: Record<string, unknown> = {};
   for (const key of presentKeys) {

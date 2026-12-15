@@ -36,6 +36,7 @@ import {
 import {
   normalizeLoadedSessionDeliveryState, parseSessionDeliveryState,
   type Delivery, type SessionDeliveryCounts, type SessionDeliveryState, type SessionDeliveryStatus,
+  type SessionHostMigration,
   type SessionDeliveryStore, type SessionDeliverySummary, type StoredBinding, type TargetDelivery,
 } from './session-delivery.js';
 
@@ -45,7 +46,7 @@ export interface SqliteSessionDeliveryStoreOptions {
   dbPath?: string;
 }
 
-const SESSION_TABLES = ['session_bindings', 'session_deliveries', 'session_target_deliveries'] as const;
+const SESSION_TABLES = ['session_bindings', 'session_deliveries', 'session_target_deliveries', 'session_host_migrations'] as const;
 const DATABASE_FILENAME = 'session-delivery.sqlite';
 /** Meta marker proving `session-delivery.json` was already imported, so it is never re-imported. */
 const IMPORT_META_KEY = 'session_delivery_imported_at';
@@ -171,6 +172,7 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
     state.bindings.forEach((binding, index) => bindingStatement.run(...buildRowValues(bindingsSpec, binding as unknown as Record<string, unknown>, { ord: index })));
     this.insertAll('session_deliveries', state.deliveries);
     this.insertAll('session_target_deliveries', state.targetDeliveries);
+    if (state.hostMigrations?.length) this.insertAll('session_host_migrations', state.hostMigrations);
   }
 
   private insertAll(table: string, records: readonly object[]): void {
@@ -195,7 +197,9 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
         this.assertValidStatus('session_target_deliveries', record);
         return record;
       });
-    return { version: 1, bindings, deliveries, targetDeliveries };
+    const hostMigrations = this.db.all('SELECT * FROM session_host_migrations ORDER BY seq')
+      .map(row => rowToRecord(gatewayTable('session_host_migrations'), row) as unknown as SessionHostMigration);
+    return { version: 1, bindings, deliveries, targetDeliveries, hostMigrations };
   }
 
   /** Fail closed on a row whose `status` is outside the legal enum, instead of counting it into `NaN`. */
@@ -378,6 +382,15 @@ export class SqliteSessionDeliveryStore implements SessionDeliveryStore {
 
   listActiveTargetDeliveries(): TargetDelivery[] { return this.state.targetDeliveries; }
   listTargetDeliveriesByTarget(key: string): TargetDelivery[] { return this.state.targetDeliveries.filter(value => value.targetKey === key); }
+
+  insertHostMigration(migration: SessionHostMigration): void {
+    this.assertOpen();
+    try { this.insertRow('session_host_migrations', migration); } catch (error) { this.storageFailed = true; throw error; }
+    (this.state.hostMigrations ??= []).push(migration);
+    this.recordUndo(() => { const at = this.state.hostMigrations!.lastIndexOf(migration); if (at >= 0) this.state.hostMigrations!.splice(at, 1); });
+  }
+
+  listHostMigrations(): SessionHostMigration[] { return this.state.hostMigrations ?? []; }
 
   /** Delete one owner delivery row inside a transaction, keeping the O(1) counters and blocked set exact. */
   deleteDelivery(originSessionId: string, messageId: string): boolean {

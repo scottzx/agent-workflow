@@ -664,3 +664,161 @@ test('SQLite S7: an out-of-enum status row fails the restart closed instead of p
   db.close();
   assert.throws(() => new SessionDelivery(root, hosts, { storageBackend: 'sqlite' }), /invalid delivery status|Corrupt/i);
 });
+
+test('SQLite: session_host_migrate re-stamps fingerprints, releases mismatch unknown, audits and survives restart', async t => {
+  const root = await makeRoot(t);
+  const oldHost = await startHost(t);
+  const newHost = await startHost(t);
+  let sessions = new SessionDelivery(root, hostsFor(oldHost.url), { storageBackend: 'sqlite' });
+  sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'accepted-history', text: 'accepted before the move' });
+  await sessions.reconcile();
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'accepted-history' }).status, 'accepted');
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'mismatch-blocked', text: 'blocked by the changed host destination' });
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'crashed-unknown', text: 'crashed during host admission' });
+  sessions.enqueueTarget({ targetKey: 'sub:dsh:other-session', host: 'dsh', sessionId: 'other-session', messageId: 'target-blocked', text: 'blocked target' });
+  await sessions.close();
+
+  sessions = new SessionDelivery(root, hostsFor(newHost.url), { storageBackend: 'sqlite' });
+  t.after(() => sessions.close());
+  await sessions.reconcile();
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'mismatch-blocked' }).status, 'unknown');
+  assert.match(sessions.get({ originSessionId: 'parent', messageId: 'mismatch-blocked' }).error ?? '', /session_host_migrate/);
+  assert.equal(sessions.getTarget({ targetKey: 'sub:dsh:other-session', messageId: 'target-blocked' }).status, 'unknown');
+  // A real crash-in-flight unknown (attempts > 0) must never be released by the migration.
+  const store = (sessions as any).store;
+  const crashed = store.findDelivery('parent', 'crashed-unknown');
+  crashed.status = 'unknown'; crashed.attempts = 1;
+  crashed.error = 'Gateway restarted during host admission; verify the host before resolving';
+  store.updateDeliveries([crashed]);
+  assert.equal(sessions.summary().deliveries.unknown, 2);
+
+  const result = sessions.migrateHost({ host: 'dsh', confirm: true, note: 'sqlite host port moved', releaseMismatchUnknown: true });
+  assert.equal(result.host, 'dsh');
+  assert.equal(result.updatedBindings, 1);
+  assert.equal(result.updatedDeliveries, 3);
+  assert.equal(result.releasedDeliveries, 1);
+  assert.equal(result.updatedTargetDeliveries, 1);
+  assert.equal(result.releasedTargetDeliveries, 1);
+  assert.equal(result.note, 'sqlite host port moved');
+  assert.equal(JSON.stringify(result).includes('hostFingerprint'), false);
+
+  const db = openGatewaySqlite(dbPathOf(root), { readOnly: true });
+  const bindingExtra = JSON.parse(String(db.get('SELECT extra_json AS extra FROM session_bindings')!.extra));
+  const deliveryExtras = db.all('SELECT extra_json AS extra FROM session_deliveries').map(row => JSON.parse(String(row.extra)));
+  const targetExtras = db.all('SELECT extra_json AS extra FROM session_target_deliveries').map(row => JSON.parse(String(row.extra)));
+  const migrations = db.all('SELECT * FROM session_host_migrations ORDER BY seq');
+  const schemaVersion = String(db.get("SELECT value FROM meta WHERE key = 'schema_version'")!.value);
+  db.close();
+  assert.equal(schemaVersion, '1', 'the additive audit table keeps SQLITE_SCHEMA_VERSION = 1');
+  for (const extra of [...deliveryExtras, ...targetExtras]) assert.equal(extra.hostFingerprint, bindingExtra.hostFingerprint);
+  assert.equal(migrations.length, 1);
+  assert.equal(String(migrations[0]!.migration_id), result.migrationId);
+  assert.equal(String(migrations[0]!.host), 'dsh');
+
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'mismatch-blocked' }).status, 'pending');
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'crashed-unknown' }).status, 'unknown');
+  assert.equal(sessions.getTarget({ targetKey: 'sub:dsh:other-session', messageId: 'target-blocked' }).status, 'pending');
+  await sessions.reconcile();
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'mismatch-blocked' }).status, 'accepted');
+  assert.equal(sessions.getTarget({ targetKey: 'sub:dsh:other-session', messageId: 'target-blocked' }).status, 'accepted');
+  assert.equal(newHost.calls.length, 2);
+  assert.equal(oldHost.calls.length, 1);
+  assert.deepEqual(sessions.summary(), fullScan(dbPathOf(root)));
+
+  await sessions.close();
+  const restored = new SessionDelivery(root, hostsFor(newHost.url), { storageBackend: 'sqlite' });
+  t.after(() => restored.close());
+  assert.equal(restored.get({ originSessionId: 'parent', messageId: 'mismatch-blocked' }).status, 'accepted');
+  assert.deepEqual((restored as any).store.listHostMigrations(), [result]);
+});
+
+test('SQLite: session_host_migrate COMMIT failure rolls back memory, counters and DB with zero drift', async t => {
+  const root = await makeRoot(t);
+  const first = new SessionDelivery(root, hostsFor('http://127.0.0.1:1'), { storageBackend: 'sqlite' });
+  first.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  first.enqueue({ originSessionId: 'parent', messageId: 'blocked', text: 'blocked' });
+  await first.close();
+
+  const real = openGatewaySqlite(dbPathOf(root));
+  const failing = new FailingDb(real);
+  const sessions = new SessionDelivery(root, hostsFor('http://127.0.0.1:2'), { storageBackend: 'sqlite', db: failing as unknown as GatewaySqliteDatabase });
+  t.after(() => real.close());
+  t.after(() => sessions.close());
+  await sessions.reconcile();
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'blocked' }).status, 'unknown');
+  const baseline = sessions.summary();
+  const scan = fullScan(dbPathOf(root));
+  const rawStore = (sessions as any).store;
+  const beforeFingerprint = rawStore.loadBindings()[0].hostFingerprint;
+  assert.deepEqual(baseline, scan);
+  assert.equal(baseline.blockedOrigins, 1);
+
+  failing.failMode = 'commit';
+  assert.throws(() => sessions.migrateHost({ host: 'dsh', confirm: true, note: 'commit must fail', releaseMismatchUnknown: true }));
+  assert.equal(sessions.healthy, false, 'a COMMIT failure flips healthy to false');
+  assert.equal(rawStore.loadBindings()[0].hostFingerprint, beforeFingerprint, 'binding fingerprint rolled back in memory');
+  assert.equal(rawStore.findDelivery('parent', 'blocked').status, 'unknown', 'delivery status rolled back in memory');
+  assert.equal(rawStore.listHostMigrations().length, 0, 'no audit record survived the rollback');
+  assert.deepEqual(sessions.summary(), baseline, 'O(1) counters rolled back with zero drift');
+  assert.deepEqual(fullScan(dbPathOf(root)), scan, 'the DB rows did not change (COMMIT rolled back)');
+  const check = openGatewaySqlite(dbPathOf(root), { readOnly: true });
+  const count = Number((check.get('SELECT COUNT(*) AS c FROM session_host_migrations')!.c as number | bigint));
+  check.close();
+  assert.equal(count, 0);
+});
+
+test('SQLite: a DSH 401 AUTH_FAILED stays a rejected row with errorCode/httpStatus across restart and after resolve retries', async t => {
+  const root = await makeRoot(t);
+  let authOk = false;
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const request = JSON.parse(raw);
+    if (!authOk) { res.writeHead(401, { 'Content-Type': 'text/plain' }); res.end('secret invalid credential'); return; }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: { accepted: true } } }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const url = `http://127.0.0.1:${address.port}`;
+  let sessions = new SessionDelivery(root, hostsFor(url), { storageBackend: 'sqlite' });
+  sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'm1', text: 'needs auth' });
+  await sessions.reconcile();
+  const rejected = sessions.get({ originSessionId: 'parent', messageId: 'm1' });
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(rejected.errorCode, 'AUTH_FAILED');
+  assert.equal(rejected.httpStatus, 401);
+  assert.equal(sessions.summary().deliveries.unknown, 0);
+  await sessions.close();
+
+  sessions = new SessionDelivery(root, hostsFor(url), { storageBackend: 'sqlite' });
+  t.after(() => sessions.close());
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'm1' }).errorCode, 'AUTH_FAILED');
+  authOk = true;
+  const resolved = sessions.resolve({ originSessionId: 'parent', messageId: 'm1', accepted: false, note: 'credential fixed' });
+  assert.equal(resolved.status, 'pending');
+  assert.equal(resolved.errorCode, undefined);
+  await sessions.reconcile();
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'm1' }).status, 'accepted');
+});
+
+test('SQLite: one-time import from session-delivery.json preserves hostMigrations audit records across restart', async t => {
+  const root = await makeRoot(t);
+  const jsonSessions = new SessionDelivery(root, hostsFor('http://127.0.0.1:1'));
+  jsonSessions.bind({ originSessionId: 'o', host: 'dsh', sessionId: 's' });
+  await jsonSessions.close();
+
+  const movedJson = new SessionDelivery(root, hostsFor('http://127.0.0.1:2'));
+  const migration = movedJson.migrateHost({ host: 'dsh', confirm: true, note: 'pre-sqlite migration', releaseMismatchUnknown: true });
+  await movedJson.close();
+
+  const imported = new SessionDelivery(root, hostsFor('http://127.0.0.1:2'), { storageBackend: 'sqlite' });
+  assert.deepEqual((imported as any).store.listHostMigrations(), [migration]);
+  await imported.close();
+
+  const reopened = new SessionDelivery(root, hostsFor('http://127.0.0.1:2'), { storageBackend: 'sqlite' });
+  t.after(() => reopened.close());
+  assert.deepEqual((reopened as any).store.listHostMigrations(), [migration]);
+});

@@ -259,6 +259,16 @@ export const GATEWAY_TABLES: TableSpec[] = [
       { name: 'status', type: 'TEXT', field: 'status' },
     ],
   },
+  {
+    // Durable audit trail of controlled host-entry migrations. Additive at SQLITE_SCHEMA_VERSION = 1
+    // (CREATE TABLE IF NOT EXISTS), so an existing database opens without a version bump.
+    name: 'session_host_migrations', kind: 'array', pk: ['seq'], autoSeq: true,
+    columns: [
+      { name: 'migration_id', type: 'TEXT', field: 'migrationId', notNull: true },
+      { name: 'host', type: 'TEXT', field: 'host' },
+      { name: 'migrated_at', type: 'TEXT', field: 'migratedAt' },
+    ],
+  },
 ];
 
 /** A redundant column that lets read paths skip `Task.fromJSON` just to learn a job's state. */
