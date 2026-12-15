@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
+import { buildSessionHeader, checkSessionLog } from '@deepseek-ai/dsh-session';
+import { ArraySessionData } from '@deepseek-ai/dsh-session-data';
 import SessionStore from '@deepseek-ai/dsh-session-store';
 import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted';
 import { currentA2AExecution } from '@1agents/acp-service/a2a';
@@ -127,7 +129,6 @@ async function fixture(t) {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), 'dsh-a2a-executor-')));
   const { diagnostics } = await diagnosticsFixture(t, join(cwd, 'diagnostics'));
   const ctx = new Context();
-  await ctx.plugin(PersistedSessionData);
   await ctx.plugin(SessionStore);
   const agents = new Map(), pending = new Map(), cancels = [], prompts = [], creates = [];
   const admitted = Promise.withResolvers();
@@ -182,7 +183,9 @@ async function fixture(t) {
         if (!existing.startedTurn) return { sessionId: existing.id, agentPreset: existing.session.header.agentPreset };
       }
       createCount++;
-      const data = await ctx.sessionData.create(`dsh-a2a-${createCount}`, { meta: { cwd: request.cwd, agentPreset: request.agentPreset ?? 'default-preset' } });
+      const id = `dsh-a2a-${createCount}`;
+      const header = buildSessionHeader(id, { cwd: request.cwd, agentPreset: request.agentPreset ?? 'default-preset' });
+      const data = new ArraySessionData(checkSessionLog(id, header, [], undefined, 'snapshot'), {});
       const session = ctx.sessions.prepare(data, { mode: 'create' });
       ctx.sessions.enter(session);
       ctx.sessions.announce(session);
