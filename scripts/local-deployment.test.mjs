@@ -858,6 +858,90 @@ test('materializeDependencyRoot rejects symlinks outside dependencyRoot or the p
   );
 });
 
+test('materializeDependencyRoot rejects declared dependency names that would escape destination', t => {
+  const f = pnpmDependencyFixture(t);
+  for (const name of ['../escaped', '/etc', 'nested/../../escaped']) {
+    const destination = join(f.workspace, `escape-destination-${name.replace(/[^a-z]+/gi, '-')}`);
+    assert.throws(
+      () => materializeDependencyRoot({
+        dependencyRoot: f.dependencyRoot,
+        destination,
+        manifest: { dependencies: { ...f.manifest.dependencies, [name]: '^1.0.0' } },
+        virtualStoreRoot: f.virtualStore,
+      }),
+      new RegExp(`Invalid dependency name: ${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`),
+      `${name} must fail closed before any path join`,
+    );
+    assert.deepEqual(readdirSync(destination), [], 'a rejected dependency name must not materialize anything');
+  }
+
+  // The same guard applies to names reached through a package's own dependency fields.
+  const badParent = f.storePackage('escape-parent@1.0.0', 'escape-parent', '1.0.0', { dependencies: { '../escaped-transitive': '^1.0.0' } });
+  f.link(join(f.dependencyRoot, 'escape-parent'), badParent.directory);
+  assert.throws(
+    () => materializeDependencyRoot({
+      dependencyRoot: f.dependencyRoot,
+      destination: join(f.workspace, 'escape-transitive-destination'),
+      manifest: { dependencies: { ...f.manifest.dependencies, 'escape-parent': '^1.0.0' } },
+      virtualStoreRoot: f.virtualStore,
+    }),
+    /Invalid dependency name: \.\.\/escaped-transitive/,
+  );
+});
+
+test('materializeDependencyRoot ignores an external symlink that the dependency graph never references', t => {
+  const f = pnpmDependencyFixture(t);
+  // An orphan link inside the dependency root is outside the pnpm virtual store and outside the
+  // graph rooted at manifest.dependencies. Materialize mode never walks it, so it must not appear
+  // in the image and must not fail the capture either.
+  const orphanTarget = join(f.workspace, 'orphan-secret.txt');
+  save(orphanTarget, 'never referenced by the dependency graph\n');
+  symlinkSync(orphanTarget, join(f.dependencyRoot, 'orphan-external'));
+  symlinkSync('/etc/passwd', join(f.dependencyRoot, 'orphan-absolute'));
+
+  const destination = join(f.workspace, 'orphan-free-mirror');
+  const result = materializeDependencyRoot({ dependencyRoot: f.dependencyRoot, destination, manifest: f.manifest, virtualStoreRoot: f.virtualStore });
+  assert.equal(result.mode, 'materialize');
+  assert.equal(existsSync(join(destination, 'orphan-external')), false);
+  assert.equal(existsSync(join(destination, 'orphan-absolute')), false);
+  const inventory = fileInventory(destination);
+  assert.equal(inventory.filter(entry => entry.kind === 'symlink').length, 0, 'the produced mirror must contain zero symlinks');
+  assert.equal(inventory.some(entry => entry.path.includes('orphan-')), false);
+  assert.ok(inventory.some(entry => entry.path === '@1agents/session-reader/package.json'));
+});
+
+test('materializeDependencyRoot fails closed when a required transitive dependency is missing', t => {
+  const f = pnpmDependencyFixture(t);
+  // Drop @1agents/artifact-index from the virtual store and the container link that resolves it:
+  // @1agents/session-reader still declares it as a required dependency.
+  rmSync(join(f.virtualStore, '@1agents+artifact-index@0.2.0'), { recursive: true, force: true });
+  rmSync(join(f.virtualStore, '@1agents+session-reader@0.12.13', 'node_modules', '@1agents', 'artifact-index'), { force: true });
+  assert.throws(
+    () => materializeDependencyRoot({
+      dependencyRoot: f.dependencyRoot,
+      destination: join(f.workspace, 'missing-transitive-destination'),
+      manifest: f.manifest,
+      virtualStoreRoot: f.virtualStore,
+    }),
+    /Missing required transitive dependency @1agents\/artifact-index for @1agents\/session-reader/,
+  );
+
+  // A missing dependency declared only as optional stays non-fatal on an otherwise clean fixture.
+  const optionalFixture = pnpmDependencyFixture(t);
+  const optionalParent = optionalFixture.storePackage('optional-parent@1.0.0', 'optional-parent', '1.0.0', { optionalDependencies: { '@1agents/not-installed': '^0.2.0' } });
+  optionalFixture.link(join(optionalFixture.dependencyRoot, 'optional-parent'), optionalParent.directory);
+  const destination = join(optionalFixture.workspace, 'optional-only-destination');
+  const result = materializeDependencyRoot({
+    dependencyRoot: optionalFixture.dependencyRoot,
+    destination,
+    manifest: { dependencies: { ...optionalFixture.manifest.dependencies, 'optional-parent': '^1.0.0' } },
+    virtualStoreRoot: optionalFixture.virtualStore,
+  });
+  assert.equal(result.mode, 'materialize');
+  assert.equal(existsSync(join(destination, 'optional-parent/node_modules/@1agents/not-installed')), false);
+  assert.equal(existsSync(join(destination, '@1agents/not-installed')), false);
+});
+
 test('materializeDependencyRoot keeps the flat legacy copy behavior and external symlink rejection', t => {
   const root = mkdtempSync(join(tmpdir(), '1acp-flat-dependency-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -1001,6 +1085,33 @@ test('syncDesktopProfile refuses a symlinked desktop profile package.json withou
   assert.equal(existsSync(join(profileDir, 'local')), false);
 });
 
+test('syncDesktopProfile fails closed on a non-object package.json or non-object dependencies without touching any file', t => {
+  const invalidShapes = [
+    ['"just-a-string"', /Invalid desktop profile package\.json at .*expected a JSON object/],
+    ['[]', /Invalid desktop profile package\.json at .*expected a JSON object/],
+    ['null', /Invalid desktop profile package\.json at .*expected a JSON object/],
+    ['{"name":"desktop-profile","dependencies":"invalid"}', /Invalid desktop profile package\.json dependencies at .*expected a JSON object/],
+    ['{"name":"desktop-profile","dependencies":[]}', /Invalid desktop profile package\.json dependencies at .*expected a JSON object/],
+    ['{"name":"desktop-profile","dependencies":null}', /Invalid desktop profile package\.json dependencies at .*expected a JSON object/],
+    ['{"name":"desktop-profile","dependencies":42}', /Invalid desktop profile package\.json dependencies at .*expected a JSON object/],
+  ];
+  for (const [text, pattern] of invalidShapes) {
+    const { root, version, profileDir } = desktopRepoFixture(t, '1.1.1');
+    buildTarballFixture(root, version, { marker: 'fresh-1.1.1' });
+    const packageJsonPath = join(profileDir, 'package.json');
+    save(packageJsonPath, `${text}\n`);
+    const before = readFileSync(packageJsonPath);
+    assert.throws(
+      () => syncDesktopProfile({ root, desktopProfileDir: profileDir }),
+      error => { assert.match(error.message, pattern); return true; },
+      `${text} must fail closed instead of reporting packageJsonUpdated: false`,
+    );
+    assert.ok(readFileSync(packageJsonPath).equals(before), `${text} must leave package.json byte-identical`);
+    assert.deepEqual(readdirSync(profileDir).filter(name => name.startsWith('.package.json.')), [], `${text} must not leave temporary files`);
+    assert.equal(existsSync(join(profileDir, 'local')), false, `${text} must not create local/packages`);
+  }
+});
+
 test('syncDesktopProfile rolls the package.json back to its exact original bytes when beforePackageSwap throws', t => {
   const { root, version, profileDir } = desktopRepoFixture(t, '1.1.1');
   buildTarballFixture(root, version, { marker: 'fresh-1.1.1' });
@@ -1009,6 +1120,7 @@ test('syncDesktopProfile rolls the package.json back to its exact original bytes
   save(existingTarball, 'original-tgz-bytes');
   save(join(existingPkg, 'package.json'), JSON.stringify({ name: '@1agents/acp-service', version: '1.0.0' }));
   save(join(existingPkg, 'dist/src/a2a/index.js'), 'original-code\n');
+  save(join(existingPkg, 'node_modules/preserved-dep/index.js'), 'nested-dep-ok\n');
   const packageJsonPath = join(profileDir, 'package.json');
   const originalBytes = Buffer.from('{\n  "name": "desktop-profile",\n  "dependencies": {\n    "@1agents/acp-service": "file:./local/packages/1agents-acp-service-1.0.0.tgz"\n  }\n}\n');
   writeFileSync(packageJsonPath, originalBytes);
@@ -1023,6 +1135,10 @@ test('syncDesktopProfile rolls the package.json back to its exact original bytes
   assert.equal(readFileSync(existingTarball, 'utf8'), 'original-tgz-bytes');
   assert.equal(JSON.parse(readFileSync(join(existingPkg, 'package.json'), 'utf8')).version, '1.0.0');
   assert.equal(readFileSync(join(existingPkg, 'dist/src/a2a/index.js'), 'utf8'), 'original-code\n');
+  // The preserved nested node_modules must be rescued back into the restored package slot, and no
+  // staging directory may survive the reverse-order rollback.
+  assert.equal(readFileSync(join(existingPkg, 'node_modules/preserved-dep/index.js'), 'utf8'), 'nested-dep-ok\n');
+  assert.deepEqual(readdirSync(join(profileDir, 'node_modules/@1agents')).filter(name => name.startsWith('.')), []);
   assert.deepEqual(readdirSync(profileDir).filter(name => name.startsWith('.package.json.')), []);
   assert.deepEqual(readdirSync(join(profileDir, 'local/packages')), ['1agents-acp-service-1.1.1.tgz']);
   assert.deepEqual(readdirSync(join(profileDir, 'node_modules/@1agents')), ['acp-service']);
@@ -1049,10 +1165,26 @@ test('verifyLiveCssSync 401/403 errors keep the status prefix and append actiona
       `${label} ${status}`,
     );
   }
+  // Every flag named by the 401/403 hint must actually parse for every command that prints it,
+  // so the actionable text can never point at a dangling option.
+  const hintFlags = [
+    ['--desktop-url', 'http://127.0.0.1:3466', 'desktopUrl'],
+    ['--gateway-url', 'http://127.0.0.1:36814', 'gatewayUrl'],
+    ['--desktop-token-env', 'DSH_AUTH_TOKEN', 'desktopTokenEnv'],
+    ['--gateway-token-env', 'GW_AUTH_TOKEN', 'gatewayTokenEnv'],
+  ];
   for (const command of ['deploy', 'sync-desktop', 'verify-live-css']) {
-    assert.doesNotThrow(() => parseCliArgs([command, '--desktop-token-env', 'DSH_AUTH_TOKEN', '--gateway-token-env', 'GW_AUTH_TOKEN']));
+    for (const [flag, value, key] of hintFlags) {
+      const parsed = parseCliArgs([command, flag, value]);
+      assert.deepEqual(parsed.options, { [key]: value }, `${command} must accept ${flag}`);
+    }
+    const parsedSkip = parseCliArgs([command, '--skip-live-check']);
+    assert.deepEqual(parsedSkip.options, { skipLiveCheck: true }, `${command} must accept --skip-live-check`);
+    assert.doesNotThrow(() => parseCliArgs([command, ...hintFlags.flatMap(([flag, value]) => [flag, value]), '--skip-live-check']));
+    // A literal token flag would leak into the process list, so it must stay unknown.
+    assert.throws(() => parseCliArgs([command, '--desktop-token', 'literal-secret']), /Unknown option --desktop-token/);
+    assert.throws(() => parseCliArgs([command, '--gateway-token', 'literal-secret']), /Unknown option --gateway-token/);
   }
-  assert.throws(() => parseCliArgs(['deploy', '--desktop-token', 'literal-secret']), /Unknown option --desktop-token/);
 });
 
 test('verifyLiveCssSync sends Authorization from desktopHeaders or token env without leaking the token', async t => {
