@@ -4,10 +4,12 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, wr
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { z } from 'zod';
-import { deliverSessionMessage, messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, SessionDeliveryError, sessionNoticeSchema, type MessageCorrelation, type SessionDeliveryMode, type SessionHost, type SessionNoticeMeta } from './session-hosts.js';
+import { deliverSessionMessage, isBareUuid, messageCorrelationSchema, normalizeCorrelation, normalizeSessionIdForHost, SESSION_DELIVERY_MODES, SessionDeliveryError, sessionNoticeSchema, type MessageCorrelation, type SessionDeliveryMode, type SessionHost, type SessionNoticeMeta } from './session-hosts.js';
 import type { GatewaySqliteDatabase } from './sqlite-db.js';
 
 const id = z.string().trim().min(1).max(512);
+/** Names owned by Object.prototype: never a configured host alias, even if an own property was written. */
+const FORBIDDEN_HOST_ALIASES = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf']);
 /** Pinned to the L0 vocabulary; the tuple is exported by session-hosts so it cannot drift. */
 const deliveryModeSchema = z.enum(SESSION_DELIVERY_MODES);
 /** One host admission can carry several queued messages; stay well below the 256 KiB host body limit. */
@@ -693,29 +695,65 @@ export class SessionDelivery {
   hasTargetDelivery(targetKey: string, messageId: string): boolean { return this.store.findTargetDelivery(targetKey, messageId) !== undefined; }
   /** Configured host aliases, used to resolve an implicit cross-session message target. */
   hostNames(): string[] { return Object.keys(this.hosts); }
+  /**
+   * Own-property host lookup. Reserved prototype keys (`__proto__`, `constructor`, `prototype`,
+   * `toString`, `valueOf`) never resolve, even when the configured object carries an own property
+   * with that name: every call path stays fail-closed with `Unknown session host`.
+   */
+  private getHost(alias: string): SessionHost | undefined {
+    if (FORBIDDEN_HOST_ALIASES.has(alias)) return undefined;
+    return Object.hasOwn(this.hosts, alias) ? this.hosts[alias] : undefined;
+  }
+  /** Resolved kind for a configured host alias; undefined when the alias is unknown. */
+  hostKind(hostAlias: string): SessionHost['kind'] | undefined { return this.getHost(hostAlias)?.kind; }
+  /** Normalize a session id for one host alias: only a DSH host turns a bare UUID into `session-<uuid>`. */
+  normalizeSessionId(hostAlias: string, sessionId: string): string {
+    const host = this.getHost(hostAlias);
+    return host ? normalizeSessionIdForHost(host, sessionId) : sessionId;
+  }
   /** Hosts already bound to one host session, without duplicates. */
   hostsForSession(sessionId: string): string[] {
-    return [...new Set(this.store.loadBindings().filter(value => value.sessionId === sessionId).map(value => value.host))];
+    const bindings = this.store.loadBindings();
+    const hosts = new Set(bindings.filter(value => value.sessionId === sessionId).map(value => value.host));
+    // A DSH binding stores the canonical lowercase `session-<uuid>` while a caller may only hold the
+    // bare UUID. Direct matches always win; when both a bare (e.g. Codex) binding and a canonical DSH
+    // binding exist, BOTH hosts are returned so multi-host ambiguity protection refuses to guess. The
+    // lowercased comparison also catches legacy `session-<UPPER>` bindings written before lowercase.
+    if (isBareUuid(sessionId)) {
+      const canonical = `session-${sessionId.toLowerCase()}`;
+      for (const binding of bindings) {
+        if (this.getHost(binding.host)?.kind !== 'dsh') continue;
+        if (binding.sessionId !== canonical && binding.sessionId.toLowerCase() !== canonical) continue;
+        hosts.add(binding.host);
+      }
+    }
+    return [...hosts];
   }
   /** The single owner origin of one (host, session) target. Ambiguous targets have no owner FIFO. */
   originForTarget(host: string, sessionId: string): string | undefined {
+    // Compare after the same per-host normalization as bind(): a historical bare-UUID DSH binding
+    // (written before `session-<uuid>` became canonical) must still resolve to its owner FIFO.
+    const hostConfig = this.getHost(host);
+    const target = hostConfig ? normalizeSessionIdForHost(hostConfig, sessionId) : sessionId;
     const origins = [...new Set(this.store.loadBindings()
-      .filter(value => value.host === host && value.sessionId === sessionId)
+      .filter(value => value.host === host
+        && (hostConfig ? normalizeSessionIdForHost(hostConfig, value.sessionId) : value.sessionId) === target)
       .map(value => value.originSessionId))];
     return origins.length === 1 ? origins[0] : undefined;
   }
   bind(input: z.output<typeof sessionBindSchema>): SessionBinding {
     this.requireWritable();
-    const host = this.hosts[input.host];
+    const host = this.getHost(input.host);
     if (!host) throw new Error('Unknown session host');
-    if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
+    const sessionId = normalizeSessionIdForHost(host, input.sessionId);
+    if (host.kind === 'codex' && !z.uuid().safeParse(sessionId).success) throw new Error('Codex session ID must be a thread UUID');
     const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
     if (previous) {
-      if (previous.host !== input.host || previous.sessionId !== input.sessionId) throw new Error('Origin session is already bound to a different host or session');
+      if (previous.host !== input.host || previous.sessionId !== sessionId) throw new Error('Origin session is already bound to a different host or session');
       if (previous.hostFingerprint !== fingerprint(host)) throw new Error(HOST_FINGERPRINT_CHANGED_ERROR);
       return publicBinding(previous);
     }
-    const binding: StoredBinding = { ...input, hostFingerprint: fingerprint(host), createdAt: new Date().toISOString() };
+    const binding: StoredBinding = { ...input, sessionId, hostFingerprint: fingerprint(host), createdAt: new Date().toISOString() };
     this.store.upsertBinding(binding);
     return publicBinding(binding);
   }
@@ -723,12 +761,13 @@ export class SessionDelivery {
   /** Freeze the SuperAgent-issued PM/role stamp. Private RPC only; never added to /manifest. */
   declareCapabilities(input: z.output<typeof sessionCapabilityDeclareSchema>): { originSessionId: string; capabilities: SessionCapabilities } {
     this.requireWritable();
-    const host = this.hosts[input.host];
+    const host = this.getHost(input.host);
     if (!host) throw new Error('Unknown session host');
-    if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
+    const sessionId = normalizeSessionIdForHost(host, input.sessionId);
+    if (host.kind === 'codex' && !z.uuid().safeParse(sessionId).success) throw new Error('Codex session ID must be a thread UUID');
     const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
     if (previous) {
-      if (previous.host !== input.host || previous.sessionId !== input.sessionId) {
+      if (previous.host !== input.host || previous.sessionId !== sessionId) {
         throw new Error('Origin session is already bound to a different host or session');
       }
       if (previous.hostFingerprint !== fingerprint(host)) throw new Error(HOST_FINGERPRINT_CHANGED_ERROR);
@@ -738,7 +777,7 @@ export class SessionDelivery {
     }
     const binding: StoredBinding = previous
       ? { ...previous, capabilities: input.capabilities }
-      : { originSessionId: input.originSessionId, host: input.host, sessionId: input.sessionId,
+      : { originSessionId: input.originSessionId, host: input.host, sessionId,
         hostFingerprint: fingerprint(host), createdAt: new Date().toISOString(), capabilities: input.capabilities };
     this.store.upsertBinding(binding);
     return { originSessionId: input.originSessionId, capabilities: binding.capabilities! };
@@ -753,7 +792,7 @@ export class SessionDelivery {
    */
   migrateHost(input: z.output<typeof sessionHostMigrateSchema>): SessionHostMigration {
     this.requireWritable();
-    const host = this.hosts[input.host];
+    const host = this.getHost(input.host);
     if (!host) throw new Error('Unknown session host');
     const nextFingerprint = fingerprint(host);
     const release = input.releaseMismatchUnknown !== false;
@@ -839,7 +878,9 @@ export class SessionDelivery {
   }
   enqueue(input: z.output<typeof sessionEnqueueSchema>): SessionDeliveryReceipt {
     this.requireWritable();
-    if (input.fromHost && !this.hosts[input.fromHost]) throw new Error('Unknown sender session host');
+    const fromHost = input.fromHost ? this.getHost(input.fromHost) : undefined;
+    if (input.fromHost && !fromHost) throw new Error('Unknown sender session host');
+    const fromSessionId = input.fromSessionId !== undefined && fromHost ? normalizeSessionIdForHost(fromHost, input.fromSessionId) : input.fromSessionId;
     // An empty `correlation: {}` names no context; store it as absent so the file and the receipt agree.
     const correlation = normalizeCorrelation(input.correlation);
     const preview = input.preview;
@@ -851,7 +892,7 @@ export class SessionDelivery {
       // Once admitted, the body is dropped and only its digest remains; compare against that when present.
       const sameBody = previous.textSha256 ? previous.textSha256 === textDigest(input.text) : previous.text === input.text;
       if (!sameBody || (previous.mode ?? 'queue') !== (input.mode ?? 'queue') || !sameNotice || !sameCorrelation
-        || previous.fromSessionId !== input.fromSessionId || previous.fromHost !== input.fromHost
+        || previous.fromSessionId !== fromSessionId || previous.fromHost !== input.fromHost
         || (previous.expectsReply ?? false) !== (input.expectsReply ?? false)
         || previous.replyToMessageId !== input.replyToMessageId || previous.threadId !== input.threadId
         || (previous.preview !== undefined && preview !== undefined && previous.preview !== preview)) {
@@ -865,7 +906,7 @@ export class SessionDelivery {
     const delivery: Delivery = {
       ...binding,
       messageId: input.messageId,
-      ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+      ...(fromSessionId ? { fromSessionId } : {}),
       ...(input.fromHost ? { fromHost: input.fromHost } : {}),
       text: input.text,
       ...(input.mode ? { mode: input.mode } : {}),
@@ -894,24 +935,29 @@ export class SessionDelivery {
     if (byOrigin) {
       const binding = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
       if (!binding) throw new Error('Subscription origin session is not bound');
-      if (!this.hosts[binding.host]) throw new Error('Unknown session host');
-      return { host: binding.host, sessionId: binding.sessionId };
+      const host = this.getHost(binding.host);
+      if (!host) throw new Error('Unknown session host');
+      return { host: binding.host, sessionId: normalizeSessionIdForHost(host, binding.sessionId) };
     }
     if (!input.host || !input.sessionId) throw new Error('Explicit subscription target requires both host and sessionId');
-    const host = this.hosts[input.host];
+    const host = this.getHost(input.host);
     if (!host) throw new Error('Unknown session host');
-    if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
-    return { host: input.host, sessionId: input.sessionId };
+    const sessionId = normalizeSessionIdForHost(host, input.sessionId);
+    if (host.kind === 'codex' && !z.uuid().safeParse(sessionId).success) throw new Error('Codex session ID must be a thread UUID');
+    return { host: input.host, sessionId };
   }
   /** Queue one subscriber delivery on its own FIFO. A blocked target never shares the owner origin queue. */
   enqueueTarget(input: TargetEnqueueInput): TargetDeliveryReceipt {
     this.requireWritable();
     const targetKey = input.targetKey.trim();
     if (!targetKey || targetKey.length > 1200) throw new Error('Invalid subscription target key');
-    const host = this.hosts[input.host];
+    const host = this.getHost(input.host);
     if (!host) throw new Error('Unknown session host');
-    if (input.fromHost && !this.hosts[input.fromHost]) throw new Error('Unknown sender session host');
-    if (host.kind === 'codex' && !z.uuid().safeParse(input.sessionId).success) throw new Error('Codex session ID must be a thread UUID');
+    const fromHost = input.fromHost ? this.getHost(input.fromHost) : undefined;
+    if (input.fromHost && !fromHost) throw new Error('Unknown sender session host');
+    const sessionId = normalizeSessionIdForHost(host, input.sessionId);
+    const fromSessionId = input.fromSessionId !== undefined && fromHost ? normalizeSessionIdForHost(fromHost, input.fromSessionId) : input.fromSessionId;
+    if (host.kind === 'codex' && !z.uuid().safeParse(sessionId).success) throw new Error('Codex session ID must be a thread UUID');
     const text = sessionEnqueueSchema.shape.text.parse(input.text);
     // Same rule as enqueue(): an empty correlation object is no context, so it is stored as absent.
     const correlation = normalizeCorrelation(input.correlation);
@@ -922,8 +968,8 @@ export class SessionDelivery {
       const sameCorrelation = JSON.stringify(previous.correlation ?? null) === JSON.stringify(correlation ?? null);
       const sameBody = previous.textSha256 ? previous.textSha256 === textDigest(text) : previous.text === text;
       if (!sameBody || (previous.mode ?? 'queue') !== (input.mode ?? 'queue') || !sameNotice || !sameCorrelation
-        || previous.host !== input.host || previous.sessionId !== input.sessionId
-        || previous.fromSessionId !== input.fromSessionId || previous.fromHost !== input.fromHost
+        || previous.host !== input.host || previous.sessionId !== sessionId
+        || previous.fromSessionId !== fromSessionId || previous.fromHost !== input.fromHost
         || (previous.expectsReply ?? false) !== (input.expectsReply ?? false)
         || previous.replyToMessageId !== input.replyToMessageId || previous.threadId !== input.threadId
         || (previous.preview !== undefined && preview !== undefined && previous.preview !== preview)) {
@@ -935,10 +981,10 @@ export class SessionDelivery {
     const delivery: TargetDelivery = {
       targetKey,
       host: input.host,
-      sessionId: input.sessionId,
+      sessionId,
       hostFingerprint: fingerprint(host),
       messageId: input.messageId,
-      ...(input.fromSessionId ? { fromSessionId: input.fromSessionId } : {}),
+      ...(fromSessionId ? { fromSessionId } : {}),
       ...(input.fromHost ? { fromHost: input.fromHost } : {}),
       text,
       ...(input.mode ? { mode: input.mode } : {}),
@@ -965,6 +1011,15 @@ export class SessionDelivery {
   /** Resolve a reply solely from the public message id and the authenticated recipient identity. */
   resolveReply(input: { replyToMessageId: string; fromSessionId: string; host?: string }): ResolvedSessionMessageReply {
     this.requireWritable();
+    // A DSH caller may hold only the bare UUID while the stored recipient id is `session-<uuid>`.
+    let fromSessionId = input.fromSessionId;
+    if (input.host !== undefined) {
+      const host = this.getHost(input.host);
+      if (host) fromSessionId = normalizeSessionIdForHost(host, fromSessionId);
+    } else if (isBareUuid(fromSessionId)) {
+      const candidates = this.hostsForSession(fromSessionId);
+      if (candidates.length === 1) fromSessionId = this.normalizeSessionId(candidates[0]!, fromSessionId);
+    }
     const records: (Delivery | TargetDelivery)[] = [
       ...this.store.listActiveDeliveries(),
       ...this.store.listActiveTargetDeliveries(),
@@ -972,7 +1027,7 @@ export class SessionDelivery {
     const matches = [...new Map(records
       .filter(record => record.messageId === input.replyToMessageId
         && record.fromSessionId !== undefined
-        && record.sessionId === input.fromSessionId
+        && record.sessionId === fromSessionId
         && (!input.host || record.host === input.host))
       .sort((a, b) => Number(b.status === 'accepted') - Number(a.status === 'accepted'))
       .map(record => [JSON.stringify([record.host, record.sessionId, record.messageId]), record] as const)).values()];
@@ -994,6 +1049,16 @@ export class SessionDelivery {
       ...(parent.correlation ? { parentCorrelation: parent.correlation } : {}),
     };
   }
+  /** DSH callers may pass a bare UUID; resolve it to the canonical `session-<uuid>` before matching. */
+  private inboxSessionId(sessionId: string, hostAlias: string | undefined): string {
+    if (hostAlias !== undefined) {
+      const host = this.getHost(hostAlias);
+      return host ? normalizeSessionIdForHost(host, sessionId) : sessionId;
+    }
+    if (!isBareUuid(sessionId)) return sessionId;
+    const candidates = this.hostsForSession(sessionId);
+    return candidates.length === 1 ? this.normalizeSessionId(candidates[0]!, sessionId) : sessionId;
+  }
   /** Thread view derived from accepted reply deliveries, so failed admissions never count as replies. */
   inbox(input: SessionMessageInboxInput): SessionMessageInboxResult {
     this.requireWritable();
@@ -1002,6 +1067,7 @@ export class SessionDelivery {
     const offset = input.offset ?? 0;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('Inbox limit must be an integer between 1 and 200');
     if (!Number.isInteger(offset) || offset < 0) throw new Error('Inbox offset must be a non-negative integer');
+    const sessionId = this.inboxSessionId(input.sessionId, input.host);
     const records: (Delivery | TargetDelivery)[] = [
       ...this.store.listActiveDeliveries(),
       ...this.store.listActiveTargetDeliveries(),
@@ -1045,11 +1111,11 @@ export class SessionDelivery {
       const threadRecords = [root, ...(repliesByThread.get(threadId) ?? [])]
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
       const involved = threadRecords.filter(record =>
-        (record.fromSessionId === input.sessionId && (!input.host || record.fromHost === input.host))
-        || (record.sessionId === input.sessionId && (!input.host || record.host === input.host)));
+        (record.fromSessionId === sessionId && (!input.host || record.fromHost === input.host))
+        || (record.sessionId === sessionId && (!input.host || record.host === input.host)));
       const latest = involved.at(-1);
       if (!latest) continue;
-      const latestDirection: 'sent' | 'received' = latest.sessionId === input.sessionId ? 'received' : 'sent';
+      const latestDirection: 'sent' | 'received' = latest.sessionId === sessionId ? 'received' : 'sent';
       if (direction !== 'all' && direction !== latestDirection) continue;
       const replies = repliesByThread.get(threadId) ?? [];
       const replyToLatest = replies.find(reply => reply.replyToMessageId === latest.messageId);
@@ -1298,7 +1364,7 @@ export class SessionDelivery {
     // The first unresolved admission holds later messages in this FIFO only.
     if (['unknown', 'rejected', 'dispatching'].includes(head.status)) return;
     if (head.nextAttemptAt && Date.parse(head.nextAttemptAt) > Date.now()) return;
-    const host = this.hosts[head.host];
+    const host = this.getHost(head.host);
     if (!host || fingerprint(host) !== head.hostFingerprint) {
       this.mutateAndPersist([head], kind, () => {
         head.status = 'unknown'; head.error = HOST_FINGERPRINT_MISMATCH_HINT;

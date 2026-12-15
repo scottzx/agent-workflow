@@ -37,7 +37,7 @@ export { CapacityQueue } from '../capacity-queue.js';
 export type { CapacityOptions, CapacityLease, CapacitySnapshot } from '../capacity.js';
 export { SessionDelivery, formatSessionMessageMetadata, messagePreview, sessionHostMigrateSchema } from './session-delivery.js';
 export type { SessionBinding, SessionCapabilities, SessionDeliveryReceipt, SessionDeliveryStatus, SessionHostMigration, SessionMessageReplyState, SessionMessageThreadSummary, SessionMessageInboxResult, SessionMessageInboxInput, ResolvedSessionMessageReply } from './session-delivery.js';
-export { sessionHostSchema, deliverSessionMessage, messageCorrelationSchema, SessionDeliveryError } from './session-hosts.js';
+export { sessionHostSchema, deliverSessionMessage, messageCorrelationSchema, SessionDeliveryError, isBareUuid, normalizeSessionIdForHost } from './session-hosts.js';
 export type { MessageCorrelation, SessionDeliveryMode, SessionHost, SessionNoticeMeta } from './session-hosts.js';
 export { formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary } from './notices.js';
 export type { ProcessRequestNotice } from './notices.js';

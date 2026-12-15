@@ -673,3 +673,173 @@ test('DSH 401 AUTH_FAILED rejected delivery is kept (not discarded), survives, a
   assert.equal(accepted.httpStatus, undefined);
   assert.equal(accepted.resolutionNote, 'auth credentials were fixed');
 });
+
+test('prototype-key host aliases are unknown session hosts and never write a hostMigrations audit row', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-proto-host-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sessions = new SessionDelivery(root, { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }) });
+  t.after(() => sessions.close());
+  sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: 'sess' });
+  for (const host of ['__proto__', 'constructor', 'toString']) {
+    assert.throws(() => sessions.migrateHost({ host, confirm: true, note: 'synthetic prototype alias', releaseMismatchUnknown: true }),
+      (error: Error) => error.message === 'Unknown session host');
+    assert.equal(sessions.hostKind(host), undefined);
+    assert.throws(() => sessions.bind({ originSessionId: 'proto-origin', host, sessionId: 'sess' }), /Unknown session host/);
+  }
+  const stored = JSON.parse(await readFile(join(root, 'session-delivery.json'), 'utf8'));
+  assert.equal(stored.hostMigrations, undefined, 'prototype-key attempts must not write any migration audit row');
+  assert.equal((sessions as any).store.listHostMigrations().length, 0);
+});
+
+test('DSH bare UUID bind, target and sender ids normalize to session-<uuid>; non-UUID and Codex ids stay untouched', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-dsh-normalize-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const seen: string[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const request = JSON.parse(raw);
+    const item = request.payload?.args?.request;
+    seen.push(String(item?.sessionId ?? ''));
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ type: 'server-response', rpcId: request.rpcId, result: { ok: true, value: { accepted: true } } }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const hosts = { dsh: sessionHostSchema.parse({ kind: 'dsh', url: `http://127.0.0.1:${address.port}` }),
+    codex: sessionHostSchema.parse({ kind: 'codex' }) };
+  const sessions = new SessionDelivery(root, hosts);
+  t.after(() => sessions.close());
+  const bare = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const bareOther = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+  const bareFrom = 'f0e1d2c3-b4a5-4968-8776-655443322110';
+  const canonical = `session-${bare}`;
+  assert.equal(sessions.hostKind('dsh'), 'dsh');
+  assert.equal(sessions.hostKind('missing'), undefined);
+  assert.equal(sessions.normalizeSessionId('dsh', bare), canonical);
+  assert.equal(sessions.normalizeSessionId('dsh', canonical), canonical);
+  assert.equal(sessions.normalizeSessionId('dsh', 'sess'), 'sess');
+  assert.equal(sessions.normalizeSessionId('codex', bare), bare);
+  assert.equal(sessions.normalizeSessionId('missing', bare), bare);
+
+  assert.equal(sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: bare }).sessionId, canonical);
+  assert.equal(sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: canonical }).sessionId, canonical);
+  assert.equal(sessions.bind({ originSessionId: 'parent', host: 'dsh', sessionId: bare }).sessionId, canonical);
+  assert.equal(sessions.bind({ originSessionId: 'plain', host: 'dsh', sessionId: 'sess' }).sessionId, 'sess');
+
+  assert.deepEqual(sessions.resolveTarget({ host: 'dsh', sessionId: bare }), { host: 'dsh', sessionId: canonical });
+  assert.deepEqual(sessions.resolveTarget({ host: 'dsh', sessionId: canonical }), { host: 'dsh', sessionId: canonical });
+  assert.deepEqual(sessions.resolveTarget({ host: 'dsh', sessionId: 'sess' }), { host: 'dsh', sessionId: 'sess' });
+  assert.deepEqual(sessions.resolveTarget({ host: 'codex', sessionId: bare }), { host: 'codex', sessionId: bare });
+
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'm-from-dsh', text: 'from a dsh sender', fromSessionId: bareFrom, fromHost: 'dsh' });
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'm-from-dsh' }).fromSessionId, `session-${bareFrom}`);
+  sessions.enqueue({ originSessionId: 'parent', messageId: 'm-from-codex', text: 'from a codex sender', fromSessionId: bareFrom, fromHost: 'codex' });
+  assert.equal(sessions.get({ originSessionId: 'parent', messageId: 'm-from-codex' }).fromSessionId, bareFrom);
+
+  const target = sessions.enqueueTarget({ targetKey: `sub:dsh:${bareOther}`, host: 'dsh', sessionId: bareOther, messageId: 't-1', text: 'target bare' });
+  assert.equal(target.sessionId, `session-${bareOther}`);
+  await sessions.reconcile();
+  assert.ok(seen.includes(canonical), 'the bound owner delivery addresses the canonical DSH session');
+  assert.ok(seen.includes(`session-${bareOther}`), 'the unbound target delivery addresses the canonical DSH session');
+  assert.equal(seen.includes(bare), false);
+});
+
+test('hostsForSession finds a DSH binding from a bare UUID and still lists both hosts on ambiguity', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-host-lookup-bare-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sessions = new SessionDelivery(root, {
+    dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }),
+    codex: sessionHostSchema.parse({ kind: 'codex' }),
+  });
+  t.after(() => sessions.close());
+  const bare = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  sessions.bind({ originSessionId: 'dsh-origin', host: 'dsh', sessionId: bare });
+  assert.deepEqual(sessions.hostsForSession(bare), ['dsh']);
+  sessions.bind({ originSessionId: 'codex-origin', host: 'codex', sessionId: bare });
+  assert.deepEqual([...new Set(sessions.hostsForSession(bare))].sort(), ['codex', 'dsh']);
+  const codexOnly = '11111111-1111-4111-8111-111111111111';
+  sessions.bind({ originSessionId: 'codex-only', host: 'codex', sessionId: codexOnly });
+  assert.deepEqual(sessions.hostsForSession(codexOnly), ['codex']);
+  assert.deepEqual(sessions.hostsForSession(`session-${codexOnly}`), []);
+});
+
+test('an uppercase bare UUID is lowercased to session-<lowercase-uuid> for DSH while Codex keeps the exact input', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-dsh-uppercase-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sessions = new SessionDelivery(root, {
+    dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }),
+    codex: sessionHostSchema.parse({ kind: 'codex' }),
+  });
+  t.after(() => sessions.close());
+  const upper = 'D119F4DA-0B86-4CC7-8B75-082EC4B3EBF3';
+  const canonical = `session-${upper.toLowerCase()}`;
+  assert.equal(sessions.normalizeSessionId('dsh', upper), canonical);
+  assert.equal(sessions.normalizeSessionId('codex', upper), upper);
+  assert.equal(sessions.bind({ originSessionId: 'dsh-upper', host: 'dsh', sessionId: upper }).sessionId, canonical);
+  assert.deepEqual(sessions.hostsForSession(upper), ['dsh']);
+  assert.equal(sessions.bind({ originSessionId: 'codex-upper', host: 'codex', sessionId: upper }).sessionId, upper);
+  assert.deepEqual([...new Set(sessions.hostsForSession(upper))].sort(), ['codex', 'dsh']);
+});
+
+test('hostsForSession also finds a legacy uppercase session-<UPPER> DSH binding from a bare UUID', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-dsh-upper-legacy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hosts = { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }) };
+  const upper = 'D119F4DA-0B86-4CC7-8B75-082EC4B3EBF3';
+  const seed = new SessionDelivery(root, hosts);
+  seed.bind({ originSessionId: 'dsh-upper-legacy', host: 'dsh', sessionId: upper });
+  await seed.close();
+  const file = join(root, 'session-delivery.json');
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  stored.bindings[0].sessionId = `session-${upper}`;
+  await writeFile(file, JSON.stringify(stored));
+  const restored = new SessionDelivery(root, hosts); t.after(() => restored.close());
+  assert.deepEqual(restored.hostsForSession(upper), ['dsh']);
+  assert.deepEqual(restored.hostsForSession(upper.toLowerCase()), ['dsh']);
+});
+
+test('a legacy bare-UUID DSH binding survives restart and originForTarget resolves its canonical id to the same owner', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-dsh-legacy-origin-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const hosts = { dsh: sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' }) };
+  const bare = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const canonical = `session-${bare}`;
+  const seed = new SessionDelivery(root, hosts);
+  seed.bind({ originSessionId: 'legacy-owner', host: 'dsh', sessionId: bare });
+  await seed.close();
+  const file = join(root, 'session-delivery.json');
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(stored.bindings[0].sessionId, canonical);
+  stored.bindings[0].sessionId = bare;
+  await writeFile(file, JSON.stringify(stored));
+  const restored = new SessionDelivery(root, hosts); t.after(() => restored.close());
+  assert.equal(restored.getBindingStatus('legacy-owner').binding?.sessionId, bare);
+  assert.equal(restored.originForTarget('dsh', canonical), 'legacy-owner');
+  assert.equal(restored.originForTarget('dsh', bare), 'legacy-owner');
+  const receipt = restored.enqueue({ originSessionId: 'legacy-owner', messageId: 'legacy-owner-msg', text: 'legacy owner fifo' });
+  assert.equal(receipt.originSessionId, 'legacy-owner');
+  assert.equal(restored.get({ originSessionId: 'legacy-owner', messageId: 'legacy-owner-msg' }).sessionId, bare);
+});
+
+test('even own constructor/toString host properties are forbidden: getHost stays undefined and bind/migrateHost fail closed with zero writes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'session-own-proto-host-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dshHost = sessionHostSchema.parse({ kind: 'dsh', url: 'http://127.0.0.1:1' });
+  const hosts: any = { dsh: dshHost };
+  const aliases = ['__proto__', 'constructor', 'prototype', 'toString', 'valueOf'];
+  for (const alias of aliases) {
+    Object.defineProperty(hosts, alias, { value: dshHost, enumerable: true, configurable: true, writable: true });
+  }
+  const sessions = new SessionDelivery(root, hosts);
+  t.after(() => sessions.close());
+  for (const alias of aliases) {
+    assert.equal((sessions as any).getHost(alias), undefined, `${alias} never resolves`);
+    assert.equal(sessions.hostKind(alias), undefined);
+    assert.throws(() => sessions.bind({ originSessionId: `own-${alias}`, host: alias, sessionId: 'sess' }), /Unknown session host/);
+    assert.throws(() => sessions.migrateHost({ host: alias, confirm: true, note: 'synthetic own prototype alias', releaseMismatchUnknown: true }), /Unknown session host/);
+  }
+  await assert.rejects(readFile(join(root, 'session-delivery.json'), 'utf8'), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+  assert.equal((sessions as any).store.loadBindings().length, 0);
+  assert.equal((sessions as any).store.listHostMigrations().length, 0);
+});
