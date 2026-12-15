@@ -13,7 +13,7 @@ import {
   presetVisibilityFile,
   readPresetVisibility,
   writePresetVisibility,
-} from '@1agents/acp-service/preset-visibility';
+} from '../src/preset-visibility.js';
 
 interface AgentEntry {
   id: string;

@@ -340,7 +340,7 @@ export function deployEnvironment({ env, root, base = join(homedir(), '.local/sh
 
 export const DEFAULT_DESKTOP_PROFILE_DIR = join(homedir(), '.dsh/profiles/desktop');
 export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:36814';
-export const DEFAULT_DESKTOP_URL = 'http://127.0.0.1:3466';
+export const DEFAULT_DESKTOP_URL = 'http://127.0.0.1:3470';
 export const DEFAULT_ACP_SERVICE_URL = 'http://127.0.0.1:36812';
 // The shared `acp-service` daemon that serves :36812 is a long-lived, user-facing process with
 // its own uptime invariant. Gateway deployment restarts must never target it, so any label that
@@ -532,7 +532,7 @@ export function syncDesktopProfile({ root, desktopProfileDir = DEFAULT_DESKTOP_P
   };
 }
 
-/** Verify byte-for-byte equality of /workbench/ui/app.css between a2a-gateway (36814) and DSH Desktop (3466). */
+/** Verify byte-for-byte equality of /workbench/ui/app.css between a2a-gateway (36814) and DSH Desktop (3470). */
 export async function verifyLiveCssSync({
   gatewayUrl = DEFAULT_GATEWAY_URL,
   desktopUrl = DEFAULT_DESKTOP_URL,

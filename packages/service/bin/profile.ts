@@ -15,7 +15,7 @@ import { defaultAgentProfilesFile, loadAgentProfiles, profileEnvironment, type A
 import { addProfileDeclaration, defaultProfileHome, removeProfileDeclaration } from '../src/profile-admin.js';
 import { ensureProfileKeychain, profileKeychainPaths } from '../src/profile-keychain.js';
 import { loginProfileWithRefreshToken } from '../src/profile-login.js';
-import { presetVisibilityFile, readPresetVisibility, writePresetVisibility } from '@1agents/acp-service/preset-visibility';
+import { presetVisibilityFile, readPresetVisibility, writePresetVisibility } from '../src/preset-visibility.js';
 
 const SHARED_DOTFILES = ['.gitconfig', '.gitignore', '.config', '.ssh', '.npmrc', '.netrc', '.local', '.cache'];
 

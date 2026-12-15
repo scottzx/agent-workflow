@@ -93,8 +93,8 @@
       "import": "./dist/src/a2a/standalone.js"
     },
     "./preset-visibility": {
-      "types": "./vendor/dsh/preset-visibility.d.ts",
-      "import": "./vendor/dsh/preset-visibility.js"
+      "types": "./dist/src/preset-visibility.d.ts",
+      "import": "./dist/src/preset-visibility.js"
     }
   },
   "bin": {
