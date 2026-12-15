@@ -52,7 +52,8 @@ declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionStateMap { sandboxMode: 'read-only' | 'workspace-write' | 'danger-full-access' | null }
 }
 
-type TurnBoundaryState = { openTurnStartSeq: number | null; lastStepStartSeq?: number | null; lastTurn: number };
+type SessionSeqArg = Parameters<Agent['session']['eventAt']>[0];
+type TurnBoundaryState = { openTurnStartSeq: (SessionSeqArg & number) | null; lastStepStartSeq?: (SessionSeqArg & number) | null; lastTurn: number };
 function turnBoundaryOf(ctx: Context, session: Agent['session']): TurnBoundaryState | undefined {
   const agents = ctx.agents as unknown as { turnBoundaryOf?: (s: Agent['session']) => TurnBoundaryState } | undefined;
   if (typeof agents?.turnBoundaryOf === 'function') return agents.turnBoundaryOf(session);
