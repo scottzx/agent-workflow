@@ -8,6 +8,8 @@ import { deliverSessionMessage, isBareUuid, messageCorrelationSchema, normalizeC
 import type { GatewaySqliteDatabase } from './sqlite-db.js';
 
 const id = z.string().trim().min(1).max(512);
+/** Names owned by Object.prototype: never a configured host alias, even if an own property was written. */
+const FORBIDDEN_HOST_ALIASES = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf']);
 /** Pinned to the L0 vocabulary; the tuple is exported by session-hosts so it cannot drift. */
 const deliveryModeSchema = z.enum(SESSION_DELIVERY_MODES);
 /** One host admission can carry several queued messages; stay well below the 256 KiB host body limit. */
@@ -693,8 +695,13 @@ export class SessionDelivery {
   hasTargetDelivery(targetKey: string, messageId: string): boolean { return this.store.findTargetDelivery(targetKey, messageId) !== undefined; }
   /** Configured host aliases, used to resolve an implicit cross-session message target. */
   hostNames(): string[] { return Object.keys(this.hosts); }
-  /** Own-property host lookup: prototype keys (`__proto__`, `constructor`, `toString`) never resolve. */
+  /**
+   * Own-property host lookup. Reserved prototype keys (`__proto__`, `constructor`, `prototype`,
+   * `toString`, `valueOf`) never resolve, even when the configured object carries an own property
+   * with that name: every call path stays fail-closed with `Unknown session host`.
+   */
   private getHost(alias: string): SessionHost | undefined {
+    if (FORBIDDEN_HOST_ALIASES.has(alias)) return undefined;
     return Object.hasOwn(this.hosts, alias) ? this.hosts[alias] : undefined;
   }
   /** Resolved kind for a configured host alias; undefined when the alias is unknown. */
@@ -708,12 +715,15 @@ export class SessionDelivery {
   hostsForSession(sessionId: string): string[] {
     const bindings = this.store.loadBindings();
     const hosts = new Set(bindings.filter(value => value.sessionId === sessionId).map(value => value.host));
-    // A DSH binding stores the canonical `session-<uuid>` while a caller may only hold the bare UUID.
-    // Direct matches always win; when both a bare (e.g. Codex) binding and a canonical DSH binding
-    // exist, BOTH hosts are returned so the existing multi-host ambiguity protection refuses to guess.
+    // A DSH binding stores the canonical lowercase `session-<uuid>` while a caller may only hold the
+    // bare UUID. Direct matches always win; when both a bare (e.g. Codex) binding and a canonical DSH
+    // binding exist, BOTH hosts are returned so multi-host ambiguity protection refuses to guess. The
+    // lowercased comparison also catches legacy `session-<UPPER>` bindings written before lowercase.
     if (isBareUuid(sessionId)) {
+      const canonical = `session-${sessionId.toLowerCase()}`;
       for (const binding of bindings) {
-        if (binding.sessionId !== `session-${sessionId}` || this.getHost(binding.host)?.kind !== 'dsh') continue;
+        if (this.getHost(binding.host)?.kind !== 'dsh') continue;
+        if (binding.sessionId !== canonical && binding.sessionId.toLowerCase() !== canonical) continue;
         hosts.add(binding.host);
       }
     }
@@ -721,8 +731,13 @@ export class SessionDelivery {
   }
   /** The single owner origin of one (host, session) target. Ambiguous targets have no owner FIFO. */
   originForTarget(host: string, sessionId: string): string | undefined {
+    // Compare after the same per-host normalization as bind(): a historical bare-UUID DSH binding
+    // (written before `session-<uuid>` became canonical) must still resolve to its owner FIFO.
+    const hostConfig = this.getHost(host);
+    const target = hostConfig ? normalizeSessionIdForHost(hostConfig, sessionId) : sessionId;
     const origins = [...new Set(this.store.loadBindings()
-      .filter(value => value.host === host && value.sessionId === sessionId)
+      .filter(value => value.host === host
+        && (hostConfig ? normalizeSessionIdForHost(hostConfig, value.sessionId) : value.sessionId) === target)
       .map(value => value.originSessionId))];
     return origins.length === 1 ? origins[0] : undefined;
   }

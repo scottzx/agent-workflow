@@ -106,7 +106,8 @@ test('normalizeSessionIdForHost prefixes only DSH bare UUIDs and leaves every ot
   assert.equal(normalizeSessionIdForHost(dsh, 'sess'), 'sess');
   assert.equal(normalizeSessionIdForHost(dsh, 'remote-session-1'), 'remote-session-1');
   assert.equal(normalizeSessionIdForHost(codex, bare), bare, 'a Codex host uses the bare thread UUID and must never get a session- prefix');
-  assert.equal(normalizeSessionIdForHost(dsh, bare.toUpperCase()), `session-${bare.toUpperCase()}`, 'UUID matching is case-insensitive');
+  assert.equal(normalizeSessionIdForHost(dsh, bare.toUpperCase()), `session-${bare.toLowerCase()}`, 'a bare UUID matches case-insensitively and is always normalized to lowercase');
+  assert.equal(normalizeSessionIdForHost(codex, bare.toUpperCase()), bare.toUpperCase(), 'a Codex uppercase bare UUID stays exactly as passed');
 });
 
 test('Codex preserves the exact message and passes remote auth by environment variable name without a shell', cliOptions, async t => {

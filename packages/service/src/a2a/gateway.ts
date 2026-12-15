@@ -3113,7 +3113,8 @@ export class RemoteAgentGateway {
     let owner: { host: string; sessionId: string } | undefined;
     try {
       const status = this.sessions.getBindingStatus(input.originSessionId);
-      if (status.binding) owner = { host: status.binding.host, sessionId: status.binding.sessionId };
+      if (status.binding) owner = { host: status.binding.host,
+        sessionId: this.sessions.normalizeSessionId(status.binding.host, status.binding.sessionId) };
     } catch { return; }
     for (const sub of matches) {
       try {
@@ -6524,15 +6525,16 @@ export class RemoteAgentGateway {
    */
   private deliverRoomWakes(wakes: readonly RoomWake[]): void {
     for (const wake of wakes) {
-      const owner = this.sessions.originForTarget(wake.toHost, wake.toSessionId);
+      const toSessionId = this.sessions.normalizeSessionId(wake.toHost, wake.toSessionId);
+      const owner = this.sessions.originForTarget(wake.toHost, toSessionId);
       const messageId = wake.deliveryId;
       if (owner) {
         this.sessions.enqueue({ originSessionId: owner, messageId, text: wake.text, mode: 'queue',
           fromSessionId: wake.fromSessionId, fromHost: wake.fromHost,
           notice: { form: 'notice', summary: wake.summary }, threadId: `session-room:${wake.roomId}` });
       } else {
-        this.sessions.enqueueTarget({ targetKey: `session-msg:${wake.toHost}:${wake.toSessionId}`,
-          host: wake.toHost, sessionId: wake.toSessionId, messageId, text: wake.text, mode: 'queue',
+        this.sessions.enqueueTarget({ targetKey: `session-msg:${wake.toHost}:${toSessionId}`,
+          host: wake.toHost, sessionId: toSessionId, messageId, text: wake.text, mode: 'queue',
           fromSessionId: wake.fromSessionId, fromHost: wake.fromHost,
           notice: { form: 'notice', summary: wake.summary }, threadId: `session-room:${wake.roomId}` });
       }
@@ -6574,6 +6576,9 @@ export class RemoteAgentGateway {
     // targetKey, summary and the enqueued/delivered target).
     toSessionId = this.sessions.resolveTarget({ host: toHost, sessionId: toSessionId }).sessionId;
     const senderHosts = this.sessions.hostsForSession(fromSessionId);
+    if (!input.fromHost && senderHosts.length > 1) {
+      throw new Error('fromSessionId is bound to multiple session hosts; pass fromHost explicitly');
+    }
     const senderHost = input.fromHost ?? (senderHosts.length === 1 ? senderHosts[0] : undefined);
     if (senderHost) fromSessionId = this.sessions.normalizeSessionId(senderHost, fromSessionId);
     const mode = input.mode ?? 'queue';

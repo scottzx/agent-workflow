@@ -586,3 +586,121 @@ test('Codex bare UUID ids stay bare while cross-host DSH delivery and reply rout
   assert.equal(callsAfterSend.length, 2);
   assert.ok(callsAfterSend[1]!.includes(`--thread=${codexUuid}`));
 });
+
+test('a room wake to a bare UUID DSH member shares the canonical targetKey and owner FIFO with session_message_send', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const gateway = new RemoteAgentGateway(f.config, { roomDebounceMs: 0 });
+  t.after(() => gateway.close());
+  const bareBound = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const bareUnbound = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
+  const canonicalBound = `session-${bareBound}`;
+  const canonicalUnbound = `session-${bareUnbound}`;
+  await gateway.invoke('session_bind', { originSessionId: 'room-owner-origin', host: 'dsh', sessionId: bareBound });
+  const room = await gateway.invoke('room_create', {
+    sessionId: 'room-sender', host: 'dsh',
+    members: [{ sessionId: bareBound, host: 'dsh' }, { sessionId: bareUnbound, host: 'dsh' }],
+  }) as any;
+  await gateway.invoke('room_post', {
+    sessionId: 'room-sender', host: 'dsh', roomId: room.roomId,
+    text: `@${bareBound} @${bareUnbound} please review`,
+  });
+  const summary = gateway.sessions.summary();
+  assert.equal(summary.deliveries.total, 1, 'the bound bare UUID member joins its owner FIFO');
+  assert.equal(summary.subscriberDeliveries.total, 1, 'the unbound bare UUID member gets one canonical target delivery');
+  const ownerDeliveries = (gateway.sessions as any).store.listDeliveriesByOrigin('room-owner-origin');
+  assert.equal(ownerDeliveries.length, 1);
+  assert.match(ownerDeliveries[0].messageId, /^room-wake:/);
+  assert.equal(ownerDeliveries[0].sessionId, canonicalBound);
+  const targets = (gateway.sessions as any).store.listActiveTargetDeliveries();
+  const wakeTarget = targets.find((item: any) => String(item.messageId).startsWith('room-wake:'));
+  assert.ok(wakeTarget, 'one room-wake target delivery exists');
+  assert.equal(wakeTarget.targetKey, `session-msg:dsh:${canonicalUnbound}`);
+  assert.equal(wakeTarget.sessionId, canonicalUnbound);
+  const sent = await gateway.invoke('session_message_send', {
+    fromSessionId: 'synthetic-sender', toSessionId: bareUnbound, toHost: 'dsh',
+    messageId: 's1-shared-target-1', text: 'same canonical FIFO',
+  }) as any;
+  assert.equal(sent.queuedOn, 'target');
+  assert.equal(sent.toSessionId, canonicalUnbound);
+  const sameTarget = (gateway.sessions as any).store.listActiveTargetDeliveries()
+    .filter((item: any) => item.targetKey === `session-msg:dsh:${canonicalUnbound}`);
+  assert.equal(sameTarget.length, 2, 'the room wake and direct send share one targetKey FIFO');
+  assert.ok(sameTarget.some((item: any) => item.messageId === 's1-shared-target-1'));
+  assert.equal([...new Set(sameTarget.map((item: any) => item.targetKey))].length, 1);
+});
+
+test('a legacy bare-UUID DSH binding after restart keeps the owner FIFO and is recognized as the fanout owner', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const bare = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  const canonical = `session-${bare}`;
+  const first = f.gateway();
+  await first.invoke('session_bind', { originSessionId: 'legacy-owner', host: 'dsh', sessionId: bare });
+  await first.close();
+  const stateFile = join(f.root, 'gateway', 'session-delivery.json');
+  const state = JSON.parse(await readFile(stateFile, 'utf8'));
+  const legacyBinding = state.bindings.find((item: any) => item.originSessionId === 'legacy-owner');
+  assert.equal(legacyBinding.sessionId, canonical);
+  legacyBinding.sessionId = bare; // historical pre-normalization shape
+  await writeFile(stateFile, JSON.stringify(state));
+
+  const gateway = f.gateway();
+  assert.equal(gateway.sessions.originForTarget('dsh', canonical), 'legacy-owner');
+  const sent = await gateway.invoke('session_message_send', {
+    fromSessionId: 'synthetic-sender', toSessionId: bare, toHost: 'dsh',
+    messageId: 'legacy-owner-fifo', text: 'legacy owner fifo',
+  }) as any;
+  assert.equal(sent.queuedOn, 'owner');
+  assert.equal(sent.toSessionId, canonical);
+  assert.equal(gateway.sessions.hasDelivery('legacy-owner', 'legacy-owner-fifo'), true);
+
+  const baseSubscription = {
+    originSessionId: 'legacy-owner', scope: 'job', jobId: 'legacy-job',
+    target: { host: 'dsh', sessionId: canonical }, events: ['terminal'], mode: 'queue', createdAt: new Date().toISOString(),
+  };
+  (gateway as any).state.subscriptions = [{ ...baseSubscription, subscriptionId: 'legacy-owner-default-sub', role: 'observer' }];
+  (gateway as any).fanoutSubscribers({
+    originSessionId: 'legacy-owner', jobId: 'legacy-job', event: 'terminal', eventKey: 'legacy-terminal-1', status: 'completed',
+  });
+  await gateway.reconcile();
+  assert.equal(gateway.sessions.summary().subscriberDeliveries.total, 0, 'the normalized owner is recognized and its default self-notice is skipped');
+
+  (gateway as any).state.subscriptions = [
+    { ...baseSubscription, subscriptionId: 'legacy-owner-default-sub2', role: 'observer' },
+    { ...baseSubscription, subscriptionId: 'legacy-owner-include-sub', role: 'coordinator', includeOwner: true },
+  ];
+  (gateway as any).fanoutSubscribers({
+    originSessionId: 'legacy-owner', jobId: 'legacy-job', event: 'terminal', eventKey: 'legacy-terminal-2', status: 'completed',
+  });
+  await gateway.reconcile();
+  assert.equal(gateway.sessions.summary().subscriberDeliveries.total, 1, 'the includeOwner subscription is not swallowed by a sibling default subscription');
+  const fanoutTarget = (gateway.sessions as any).store.listActiveTargetDeliveries().find((item: any) => item.messageId.includes('legacy-terminal-2'));
+  assert.ok(fanoutTarget, 'the includeOwner subscriber received one delivery');
+  assert.match(String(fanoutTarget.notice?.summary), /总协调人 coordinator/);
+});
+
+test('session_message_send fails closed when fromSessionId is bound to both codex and dsh, but explicit fromHost succeeds', { timeout: 15000 }, async t => {
+  const f = await fixture(t);
+  const config: GatewayConfig = { ...f.config, sessionHosts: { ...(f.config.sessionHosts as any), codex: { kind: 'codex', executable: 'codex', timeoutMs: 200 } } };
+  const gateway = f.gateway(config);
+  const shared = 'd119f4da-0b86-4cc7-8b75-082ec4b3ebf3';
+  await gateway.invoke('session_bind', { originSessionId: 'shared-codex-origin', host: 'codex', sessionId: shared });
+  await gateway.invoke('session_bind', { originSessionId: 'shared-dsh-origin', host: 'dsh', sessionId: shared });
+  assert.deepEqual([...new Set(gateway.sessions.hostsForSession(shared))].sort(), ['codex', 'dsh']);
+  const total = () => { const s = gateway.sessions.summary(); return s.deliveries.total + s.subscriberDeliveries.total; };
+  const before = total();
+  await assert.rejects(
+    gateway.invoke('session_message_send', { fromSessionId: shared, toSessionId: 's5-sink-session', toHost: 'dsh', messageId: 's5-ambiguous-1', text: 'ambiguous sender' }),
+    /fromSessionId is bound to multiple session hosts; pass fromHost explicitly/,
+  );
+  assert.equal(total(), before, 'the ambiguous sender rejection leaves zero dirty records');
+  const explicitDsh = await gateway.invoke('session_message_send', {
+    fromSessionId: shared, fromHost: 'dsh', toSessionId: 's5-sink-session', toHost: 'dsh', messageId: 's5-explicit-dsh-1', text: 'explicit dsh sender',
+  }) as any;
+  assert.equal(explicitDsh.fromSessionId, `session-${shared}`);
+  assert.equal(explicitDsh.status, 'accepted');
+  const explicitCodex = await gateway.invoke('session_message_send', {
+    fromSessionId: shared, fromHost: 'codex', toSessionId: 's5-sink-session', toHost: 'dsh', messageId: 's5-explicit-codex-1', text: 'explicit codex sender',
+  }) as any;
+  assert.equal(explicitCodex.fromSessionId, shared);
+  assert.equal(explicitCodex.status, 'accepted');
+});
