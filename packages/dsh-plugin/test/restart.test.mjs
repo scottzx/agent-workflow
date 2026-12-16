@@ -98,3 +98,68 @@ for (const mode of ['terminal-gap', 'native-pending', 'terminal-saved', 'gracefu
     t.diagnostic(JSON.stringify({ mode, state: task.status.state, error, nativeCalls: countBefore }));
   });
 }
+
+test('official DSH 0.3 webServer routes POST /api/1agents-acp/session/deliver via exact anonymous route ahead of /api/1agents-acp prefix', {
+  skip: process.env.DSH_SOURCE ? false : 'Set DSH_SOURCE to an official built DSH checkout', timeout: 30000,
+}, async t => {
+  const { officialHost } = await import('./helpers/official-host.mjs');
+  const { SESSION_DELIVER_PATH } = await import('../dist/session-notice.js');
+  const directory = await mkdtemp(join(tmpdir(), 'acp-host-deliver-route-'));
+  let host;
+  t.after(async () => {
+    await host?.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  host = await officialHost(directory, 'http://127.0.0.1:1');
+  const { sessionId } = await host.ctx.sessionController.create({ cwd: directory });
+  const deliverUrl = `${host.url}${SESSION_DELIVER_PATH}`;
+
+  // 1. Direct loopback POST without browser cookie reaches the exact anonymous handler (never falls into prefix 404).
+  const okRes = await fetch(deliverUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 'client-request',
+      rpcId: 'official-host-deliver-1',
+      method: '1agents-acp/session/deliver',
+      payload: {
+        args: {
+          request: {
+            requestId: 'official-host-deliver-1',
+            sessionId,
+            mode: 'queue',
+            form: 'relay',
+            text: 'official host exact-route delivery',
+          },
+        },
+      },
+    }),
+  });
+  assert.equal(okRes.status, 200);
+  assert.deepEqual(await okRes.json(), {
+    type: 'server-response',
+    rpcId: 'official-host-deliver-1',
+    result: { ok: true, value: { accepted: true } },
+  });
+  const agent = host.ctx.agents.get(sessionId);
+  assert.ok(agent?.inbox?.nextTurn?.some(msg => msg.id === 'official-host-deliver-1'), 'message must be queued on the target DSH session');
+
+  // 2. Proxied request on the same real DSH route is rejected with 403.
+  const proxiedRes = await fetch(deliverUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '100.88.1.2' },
+    body: JSON.stringify({
+      type: 'client-request',
+      rpcId: 'official-host-proxied-1',
+      method: '1agents-acp/session/deliver',
+      payload: { args: { request: { requestId: 'official-host-proxied-1', sessionId, mode: 'queue', form: 'relay', text: 'blocked' } } },
+    }),
+  });
+  assert.equal(proxiedRes.status, 403);
+
+  // 3. Sibling /api/1agents-acp/presets continues to be served by the prefix route.
+  const presetsRes = await fetch(`${host.url}/api/1agents-acp/presets`);
+  assert.equal(presetsRes.status, 200);
+  const presetsBody = await presetsRes.json();
+  assert.ok(Array.isArray(presetsBody.agents));
+});

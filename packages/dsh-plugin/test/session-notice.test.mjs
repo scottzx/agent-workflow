@@ -579,13 +579,15 @@ test('D: anonymous deliver route enforces POST-only, direct loopback socket/Host
   assert.equal(getRes.headers.get('allow'), 'POST');
   assert.equal((await getRes.json()).result.ok, false);
 
-  // 2. Proxy forwarding headers rejected with 403 even on loopback socket
+  // 2. Proxy forwarding headers (including tailscale-user-* prefix) rejected with 403 even on loopback socket
   for (const [headerName, headerValue] of [
     ['x-forwarded-for', '100.88.1.2'],
     ['x-forwarded-host', 'scott-mac.tailfb4720.ts.net:3082'],
     ['x-real-ip', '100.88.1.2'],
     ['forwarded', 'for=100.88.1.2'],
     ['tailscale-user-login', 'scott@example.com'],
+    ['tailscale-user-name', 'Scott'],
+    ['tailscale-user-profile-pic', 'https://example.invalid/avatar.png'],
   ]) {
     const proxied = await postTo(base, deliveryEnvelope(`proxied-${headerName}`, { mode: 'queue', form: 'relay', text: 'blocked' }), {
       [headerName]: headerValue,
@@ -602,14 +604,15 @@ test('D: anonymous deliver route enforces POST-only, direct loopback socket/Host
   assert.match((await nullOrigin.json()).result.error.message, /Cross-origin delivery is not allowed/);
 
   // 4. Direct invocation with non-loopback socket or Tailscale/external Host header fails closed with 403
-  const callSynthetic = async ({ remoteAddress, host }) => {
+  //    (and runs before the 405 method check so remote probes cannot distinguish route existence)
+  const callSynthetic = async ({ method = 'POST', remoteAddress, host, requestId = 'synthetic' }) => {
     let statusCode = 200;
     const headers = {};
     let body = '';
     const req = Object.assign((async function* () {
-      yield Buffer.from(JSON.stringify(deliveryEnvelope('synthetic', { mode: 'queue', form: 'relay', text: 'blocked' })));
+      yield Buffer.from(JSON.stringify(deliveryEnvelope(requestId, { mode: 'queue', form: 'relay', text: 'payload' })));
     })(), {
-      method: 'POST',
+      method,
       headers: host === undefined ? {} : { host },
       socket: { remoteAddress },
     });
@@ -625,6 +628,7 @@ test('D: anonymous deliver route enforces POST-only, direct loopback socket/Host
 
   for (const probe of [
     { remoteAddress: '100.88.227.56', host: '127.0.0.1:3082' },
+    { method: 'GET', remoteAddress: '100.88.227.56', host: '127.0.0.1:3082' },
     { remoteAddress: undefined, host: '127.0.0.1:3082' },
     { remoteAddress: '127.0.0.1', host: 'scott-mac.tailfb4720.ts.net:3082' },
     { remoteAddress: '127.0.0.1', host: '127.0.0.1.evil.example:3082' },
@@ -637,7 +641,8 @@ test('D: anonymous deliver route enforces POST-only, direct loopback socket/Host
     assert.match(out.body.result.error.message, /Loopback delivery only/);
   }
 
-  // 5. Nothing was delivered by any rejected attempt; valid direct localhost delivery still succeeds
+  // 5. Nothing was delivered by any rejected attempt; valid direct localhost, same-origin, and
+  //    local dsh-token-gateway (loopback Host rewrite without forwarding headers) deliveries succeed.
   assert.equal(agent.inbox.nextTurn.length, 0);
   const okRes = await fetch(`http://localhost:${address.port}${SESSION_DELIVER_PATH}`, {
     method: 'POST',
@@ -646,4 +651,18 @@ test('D: anonymous deliver route enforces POST-only, direct loopback socket/Host
   });
   assert.equal(okRes.status, 200);
   assert.equal(agent.inbox.nextTurn.length, 1);
+
+  const sameOriginRes = await postTo(base, deliveryEnvelope('same-origin-ok', { mode: 'steer', form: 'notice', summary: 'ok', text: 'same origin' }), {
+    Origin: base,
+  });
+  assert.equal(sameOriginRes.status, 200);
+  assert.equal(agent.inbox.nextStep.length, 1);
+
+  const tokenGatewayRes = await callSynthetic({
+    remoteAddress: '127.0.0.1',
+    host: '127.0.0.1:3466',
+    requestId: 'token-gateway-shape-ok',
+  });
+  assert.equal(tokenGatewayRes.statusCode, 200);
+  assert.equal(tokenGatewayRes.body.result.ok, true);
 });

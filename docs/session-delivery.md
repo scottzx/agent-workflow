@@ -41,9 +41,11 @@ Codex 的 `executable` 是运行宿主队列命令的程序；可选 `remote`、
 
 DSH 的 `url` 是宿主 HTTP(S) origin。适配器优先调用 `/api/1agents-acp/session/deliver` 写入结构化 `ContextFormed` 通知；旧版 DSH 宿主没有该路由时，降级到 `/api/session/prompt`（`mode: "queue"`/`"steer"` 和稳定 requestId）。`sessionId` 是已有 DSH 会话的 ID，可指向 UI 创建的会话。该路径使用宿主队列，无需新增 HTTP receiver。
 
+> **安全边界（DSH 0.3+）**：`/api/1agents-acp/session/deliver` 注册为独立 `exact` + `auth: 'anonymous'` 机对机路由（不要求浏览器 Cookie），但强制**直连本机回环**（socket 为 `127.0.0.1` / `::1` / `::ffff:127.0.0.1`、`Host` 为 `127.0.0.1` / `localhost` / `[::1]`，且不得携带 `forwarded` / `x-forwarded-for` / `x-forwarded-host` / `x-real-ip` / `tailscale-user-*` 等反向代理转发头）。跨机直连或经 Tailscale Serve / 反向代理转发到该端点的请求会被直接返回 `403`（网关侧归类为 `AUTH_FAILED` / `rejected`）。同属 `/api/1agents-acp/*` 的浏览器端路由（`presets` / `usage` / `session`）继续保持 DSH 默认宿主 Cookie 鉴权。
+
 宿主传输 ID 稳定派生自 `sha256([originSessionId, messageId])`，DSH requestId/rpcId 使用该派生值，避免多个 origin 使用相同 messageId 时发生宿主去重冲突。对外绑定、查询和恢复仍使用原 messageId；`hostReceiptId` 由宿主实际回执决定，不要假定它等于原 messageId。
 
-DSH `headers` 应按实际部署提供所需的 Cookie 或 Authorization。示例不意味着所有 DSH 部署都使用 Bearer；宿主登录凭据与 A2A `/a2a` 的 bearer token 不是同一用途。不要读取或展示真实 header 值来排查普通调用问题，也不要将它们放入工具参数、消息正文、receipt 或日志。Codex 远程认证值同样不能进入这些位置。
+DSH `headers` 应按实际部署提供所需的 Cookie 或 Authorization（例如经本机自动鉴权代理或回落旧版 `/api/session/prompt` 时）。示例不意味着所有 DSH 部署都使用 Bearer；宿主登录凭据与 A2A `/a2a` 的 bearer token 不是同一用途。不要读取或展示真实 header 值来排查普通调用问题，也不要将它们放入工具参数、消息正文、receipt 或日志。Codex 远程认证值同样不能进入这些位置。
 
 本次安装的 DSH Web 使用进程启动时生成的登录令牌，配置中的固定 `launchToken` 不生效。部署时通过真实启动入口登录，由宿主签发 Cookie，并仅写入受保护配置；不能从持久签名密钥自行伪造凭据。Cookie 有有效期，到期需重新通过宿主登录流程签发。API operator Cookie 另有生命周期，不应假定其跨进程有效。
 

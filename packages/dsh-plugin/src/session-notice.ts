@@ -333,14 +333,12 @@ export async function deliverSessionNotice(
 
 const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
-const PROXY_FORWARDING_HEADERS = [
+const PROXY_FORWARDING_HEADERS = new Set([
   'forwarded',
   'x-forwarded-for',
   'x-forwarded-host',
   'x-real-ip',
-  'tailscale-user-login',
-  'tailscale-user-name',
-] as const;
+]);
 
 function isLoopbackAddress(address?: string): boolean {
   return typeof address === 'string' && LOOPBACK_ADDRESSES.has(address);
@@ -360,7 +358,10 @@ function parseLoopbackHost(host?: string): string | undefined {
 }
 
 function hasProxyForwardingHeaders(headers: IncomingMessage['headers']): boolean {
-  return PROXY_FORWARDING_HEADERS.some(name => headers[name] !== undefined);
+  return Object.keys(headers).some(name => (
+    headers[name] !== undefined
+    && (PROXY_FORWARDING_HEADERS.has(name) || name.startsWith('tailscale-user-'))
+  ));
 }
 
 function rejectDelivery(res: ServerResponse, status: number, message: string, allow?: string): void {
@@ -376,10 +377,6 @@ export function createSessionDeliverHandler(ctx: Context): (req: IncomingMessage
     res.setHeader('Cache-Control', 'no-store');
     let rpcId = '';
     try {
-      if (req.method !== 'POST') {
-        rejectDelivery(res, 405, 'Method not allowed', 'POST');
-        return;
-      }
       const loopbackHost = parseLoopbackHost(req.headers.host);
       if (!isLoopbackAddress(req.socket?.remoteAddress) || !loopbackHost) {
         rejectDelivery(res, 403, 'Loopback delivery only');
@@ -387,6 +384,10 @@ export function createSessionDeliverHandler(ctx: Context): (req: IncomingMessage
       }
       if (hasProxyForwardingHeaders(req.headers)) {
         rejectDelivery(res, 403, 'Proxied delivery is not allowed');
+        return;
+      }
+      if (req.method !== 'POST') {
+        rejectDelivery(res, 405, 'Method not allowed', 'POST');
         return;
       }
       if (req.headers.origin) {
