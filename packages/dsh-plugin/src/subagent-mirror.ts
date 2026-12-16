@@ -34,7 +34,7 @@ interface ChildSessionHandle {
 interface ChildSessionLike {
   readonly id: string;
   readonly header?: { readonly id?: string; readonly createdAt?: number };
-  append(type: string, data: unknown): unknown;
+  append(type: string, data: unknown, opts?: { surfaceOp?: 'append' }): unknown;
   snapshotEvents?(fromOffset?: number): readonly unknown[];
 }
 
@@ -190,8 +190,13 @@ export class AcpSubagentMirror {
     return true;
   }
 
-  private recordChildEvent(child: MirroredChild, type: string, data: unknown): void {
-    const appended = child.session.append(type, data);
+  private recordChildEvent(
+    child: MirroredChild,
+    type: string,
+    data: unknown,
+    opts?: { surfaceOp?: 'append' },
+  ): void {
+    const appended = opts ? child.session.append(type, data, opts) : child.session.append(type, data);
     if (appended !== undefined) child.recordedEvents.push(appended);
   }
 
@@ -229,21 +234,37 @@ export class AcpSubagentMirror {
       });
       content.push(block);
     }
+    let stepOpened = false;
+    let stepClosed = false;
     try {
       this.recordChildEvent(child, 'step/start', { turn: 1, step });
-      this.recordChildEvent(child, 'assistant/message', {
-        turn: 1,
-        step,
-        message: {
-          id: `acp-sub-msg-${child.key}-${step}`,
-          role: 'assistant',
-          content,
+      stepOpened = true;
+      this.recordChildEvent(
+        child,
+        'assistant/message',
+        {
+          turn: 1,
+          step,
+          message: {
+            id: `acp-sub-msg-${child.key}-${step}`,
+            role: 'assistant',
+            content,
+          },
+          stream,
         },
-        stream,
-      });
+        { surfaceOp: 'append' },
+      );
       this.recordChildEvent(child, 'step/end', { turn: 1, step });
+      stepClosed = true;
       return true;
     } catch {
+      if (stepOpened && !stepClosed) {
+        try {
+          this.recordChildEvent(child, 'step/end', { turn: 1, step });
+        } catch {
+          // Best-effort step closure so stored v4 logs never keep an unclosed step/start.
+        }
+      }
       return false;
     }
   }
@@ -316,8 +337,8 @@ export class AcpSubagentMirror {
           ).catch(() => undefined);
         }
 
-        const pushInit = (type: string, data: unknown) => {
-          const ev = session!.append(type, data);
+        const pushInit = (type: string, data: unknown, opts?: { surfaceOp?: 'append' }) => {
+          const ev = opts ? session!.append(type, data, opts) : session!.append(type, data);
           if (ev !== undefined) recordedEvents.push(ev);
         };
         pushInit('turn/start', { turn: 1 });
@@ -328,12 +349,16 @@ export class AcpSubagentMirror {
           label,
         });
         if (info?.prompt) {
-          pushInit('user/message', {
-            id: `acp-sub-prompt-${key}`,
-            role: 'user',
-            content: [{ type: 'text', text: truncatePrompt(info.prompt) }],
-            source: { kind: 'user' },
-          });
+          pushInit(
+            'user/message',
+            {
+              id: `acp-sub-prompt-${key}`,
+              role: 'user',
+              content: [{ type: 'text', text: truncatePrompt(info.prompt) }],
+              source: { kind: 'user' },
+            },
+            { surfaceOp: 'append' },
+          );
         }
 
         appendDynamicEvent(this.parentAgent.session, 'subagent/catalog', {
