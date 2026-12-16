@@ -1,15 +1,17 @@
 /**
- * Session-level path-fence projection + subagent lineage inheritance.
+ * Session-level path-fence persistence + subagent lineage inheritance.
  *
- * The DSH `sandbox/mode` pattern is reused: the Session log is the store, a
- * `oneagents/sandbox-roots` / `oneagents/path-boundary` event is the only write
- * path, and the folded `oneagentsPathFence` projection is the read path.
- * Subagents inherit their ancestors' fence so an inner `subagent` /
- * `subagent_fork` cannot escape the parent's 1A + 2A boundary.
+ * DSH 0.3's v4 Session format rejects unknown session event types lacking
+ * `ignorable: true`, and `Session.append()` cannot set `ignorable: true`.
+ * Live fence state is therefore stored in plugin-owned atomic JSON sidecars
+ * (with in-memory caching), while read-only folding of legacy historical
+ * `oneagents/sandbox-roots` / `oneagents/path-boundary` session events is
+ * retained for compatibility. Subagents inherit their ancestors' fence so an
+ * inner `subagent` / `subagent_fork` cannot escape the parent's 1A + 2A boundary.
  *
  * @module @1agents/dsh-path-fence/session-state
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { assertSafeExtraRoot, assertSafeIsolatedTempDir, canonicalizePath } from './roots.js';
@@ -144,60 +146,38 @@ export function foldPathFenceEvents(events: readonly SessionEventLike[]): PathFe
 }
 
 /**
- * Append one grant event. The path is canonicalized and validated against the
- * high-risk host blacklist before it is logged.
- *
- * `appendGrant` is the single write path behind {@link PathFenceService.grantRoot},
- * so every grant — delegation, worktree, approval or user — is forced through
- * {@link assertSafeExtraRoot} here. A legitimate linked-worktree
- * `.git/worktrees/<name>` (and the shared `.git/{objects,refs,info,HEAD,config,
- * packed-refs}`) is not blacklisted and stays grantable; any grant of `$HOME`,
- * `/Users`, `~/.ssh`, `~/.dsh`, a system directory, etc. throws `PATH_UNSAFE`.
- *
- * @throws {PathFenceError} `PATH_UNSAFE` when the target is a protected host path.
+ * @deprecated Disabled for DSH 0.3 compatibility. `Session.append()` cannot set
+ * `ignorable: true`, so writing custom `oneagents/*` events into a v4 Session log
+ * prevents DSH 0.3 from reopening the session. Use {@link PathFenceService.grantRoot}.
  */
 export function appendGrant(
-  session: SessionLike,
-  root: { path: string; access: 'ro' | 'rw'; reason?: string; source?: RootSource; grantedBy?: string },
-): void {
-  const canonical = assertSafeExtraRoot(root.path);
-  const data: SandboxRootsEvent = {
-    op: 'grant',
-    path: canonical,
-    access: root.access,
-    source: root.source ?? 'user',
-  };
-  if (root.reason !== undefined) data.reason = root.reason;
-  if (root.grantedBy !== undefined) data.grantedBy = root.grantedBy;
-  session.append('oneagents/sandbox-roots', data);
+  _session: SessionLike,
+  _root: { path: string; access: 'ro' | 'rw'; reason?: string; source?: RootSource; grantedBy?: string },
+): never {
+  throw new Error('appendGrant is disabled on DSH 0.3 (unknown session events block reopen); use PathFenceService.grantRoot');
 }
 
-/** Append one revoke event. */
-export function appendRevoke(session: SessionLike, path: string, source?: RootSource): void {
-  const data: SandboxRootsEvent = { op: 'revoke', path: safeCanonical(path), access: 'ro', source: source ?? 'user' };
-  session.append('oneagents/sandbox-roots', data);
+/**
+ * @deprecated Disabled for DSH 0.3 compatibility. Use {@link PathFenceService.revokeRoot}.
+ */
+export function appendRevoke(_session: SessionLike, _path: string, _source?: RootSource): never {
+  throw new Error('appendRevoke is disabled on DSH 0.3 (unknown session events block reopen); use PathFenceService.revokeRoot');
 }
 
-/** Append one boundary event. */
+/**
+ * @deprecated Disabled for DSH 0.3 compatibility. Use {@link PathFenceService.setPathBoundary}.
+ */
 export function appendBoundary(
-  session: SessionLike,
-  config: {
+  _session: SessionLike,
+  _config: {
     boundary: PathBoundary;
     allowedExtraRoots?: string[];
     protectedProjectRoots?: string[];
     source?: BoundarySource;
     isolatedTempDir?: string;
   },
-): void {
-  const data: PathBoundaryEvent = { boundary: config.boundary, source: config.source ?? 'user' };
-  if (config.allowedExtraRoots !== undefined) data.allowedExtraRoots = config.allowedExtraRoots.map(safeCanonical);
-  if (config.protectedProjectRoots !== undefined) {
-    data.protectedProjectRoots = config.protectedProjectRoots.map(safeCanonical);
-  }
-  // Validate BEFORE the event is logged: an unsafe temp dir must never become
-  // recoverable session state that a later fold would trust.
-  if (config.isolatedTempDir !== undefined) data.isolatedTempDir = assertSafeIsolatedTempDir(config.isolatedTempDir);
-  session.append('oneagents/path-boundary', data);
+): never {
+  throw new Error('appendBoundary is disabled on DSH 0.3 (unknown session events block reopen); use PathFenceService.setPathBoundary');
 }
 
 /** Plugin configuration for {@link PathFenceService}. */
@@ -247,45 +227,128 @@ function resolveStateDirectory(
   return undefined;
 }
 
+function failClosedStrictState(): PathFenceState {
+  return { boundary: 'strict', extraRoots: [], allowedExtraRoots: [], protectedProjectRoots: [] };
+}
+
 function stateFileForSession(stateDirectory: string, sessionId: string): string | undefined {
   if (!sessionId || sessionId.includes('\0')) return undefined;
-  const encoded = `${encodeURIComponent(sessionId)}.json`;
+  let encoded: string;
+  try {
+    encoded = `${encodeURIComponent(sessionId)}.json`;
+  } catch {
+    // Reject lone UTF-16 surrogates instead of leaking URIError.
+    return undefined;
+  }
   const target = resolve(stateDirectory, encoded);
   const base = stateDirectory.endsWith(sep) ? stateDirectory : `${stateDirectory}${sep}`;
   if (!target.startsWith(base)) return undefined;
   return target;
 }
 
-function isValidPathFenceState(value: unknown): value is PathFenceState {
-  if (!value || typeof value !== 'object') return false;
+const VALID_ROOT_SOURCES = new Set<RootSource>(['user', 'approval', 'delegation', 'worktree']);
+
+/**
+ * Re-validate every persisted field on load — including `assertSafeExtraRoot` on every
+ * `extraRoots` entry and `assertSafeIsolatedTempDir` on `isolatedTempDir` — so a tampered
+ * or corrupted sidecar can never bypass the write-side security checks.
+ */
+function parseAndValidatePersistedState(value: unknown): PathFenceState {
+  if (!value || typeof value !== 'object') {
+    throw new Error('persisted fence state must be an object');
+  }
   const v = value as Record<string, unknown>;
-  return (v.boundary === 'standard' || v.boundary === 'strict')
-    && Array.isArray(v.extraRoots)
-    && Array.isArray(v.allowedExtraRoots)
-    && Array.isArray(v.protectedProjectRoots);
+  if (v.boundary !== 'standard' && v.boundary !== 'strict') {
+    throw new Error(`invalid persisted boundary: ${String(v.boundary)}`);
+  }
+  if (!Array.isArray(v.extraRoots) || !Array.isArray(v.allowedExtraRoots) || !Array.isArray(v.protectedProjectRoots)) {
+    throw new Error('persisted fence root lists must be arrays');
+  }
+
+  const validatedExtraRoots: FenceRoot[] = [];
+  for (const item of v.extraRoots) {
+    if (!item || typeof item !== 'object') throw new Error('persisted extraRoot must be an object');
+    const r = item as Record<string, unknown>;
+    if (typeof r.path !== 'string' || !r.path) throw new Error('persisted extraRoot.path must be a non-empty string');
+    if (r.access !== 'ro' && r.access !== 'rw') throw new Error(`invalid persisted extraRoot.access: ${String(r.access)}`);
+    if (typeof r.source !== 'string' || !VALID_ROOT_SOURCES.has(r.source as RootSource)) {
+      throw new Error(`invalid persisted extraRoot.source: ${String(r.source)}`);
+    }
+    const canonical = assertSafeExtraRoot(r.path);
+    const entry: FenceRoot = { path: keyOf(canonical), access: r.access, source: r.source as RootSource };
+    if (r.reason !== undefined) {
+      if (typeof r.reason !== 'string') throw new Error('persisted extraRoot.reason must be a string');
+      entry.reason = r.reason;
+    }
+    validatedExtraRoots.push(entry);
+  }
+
+  const allowedExtraRoots: string[] = [];
+  for (const p of v.allowedExtraRoots) {
+    if (typeof p !== 'string' || !p) throw new Error('persisted allowedExtraRoots entries must be non-empty strings');
+    allowedExtraRoots.push(safeCanonical(p));
+  }
+
+  const protectedProjectRoots: string[] = [];
+  for (const p of v.protectedProjectRoots) {
+    if (typeof p !== 'string' || !p) throw new Error('persisted protectedProjectRoots entries must be non-empty strings');
+    protectedProjectRoots.push(safeCanonical(p));
+  }
+
+  let isolatedTempDir: string | undefined;
+  if (v.isolatedTempDir !== undefined) {
+    if (typeof v.isolatedTempDir !== 'string' || !v.isolatedTempDir) {
+      throw new Error('persisted isolatedTempDir must be a non-empty string');
+    }
+    isolatedTempDir = assertSafeIsolatedTempDir(v.isolatedTempDir);
+  }
+
+  return {
+    boundary: v.boundary,
+    extraRoots: validatedExtraRoots,
+    allowedExtraRoots,
+    protectedProjectRoots,
+    ...(isolatedTempDir !== undefined ? { isolatedTempDir } : {}),
+  };
 }
 
-function readPersistedState(stateDirectory: string, sessionId: string): PathFenceState | null {
+type PersistedReadResult =
+  | { kind: 'absent' }
+  | { kind: 'ok'; state: PathFenceState }
+  | { kind: 'corrupt'; error: string };
+
+function readPersistedState(stateDirectory: string, sessionId: string): PersistedReadResult {
   const file = stateFileForSession(stateDirectory, sessionId);
-  if (!file) return null;
+  if (!file) return { kind: 'corrupt', error: 'invalid session id for sidecar path' };
+  let text: string;
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as { state?: unknown };
-    return isValidPathFenceState(raw?.state) ? raw.state : null;
-  } catch {
-    return null;
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') return { kind: 'absent' };
+    return { kind: 'corrupt', error: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const raw = JSON.parse(text) as { state?: unknown };
+    return { kind: 'ok', state: parseAndValidatePersistedState(raw?.state) };
+  } catch (error) {
+    return { kind: 'corrupt', error: error instanceof Error ? error.message : String(error) };
   }
 }
 
 function writePersistedState(stateDirectory: string, sessionId: string, state: PathFenceState): void {
   const file = stateFileForSession(stateDirectory, sessionId);
-  if (!file) return;
+  if (!file) {
+    throw new Error(`[oneagents-path-fence] refusing to persist fence state for invalid session id: ${JSON.stringify(sessionId)}`);
+  }
+  mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
-    const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
     writeFileSync(tmp, `${JSON.stringify({ version: 1, sessionId, state })}\n`, { mode: 0o600 });
     renameSync(tmp, file);
   } catch (error) {
-    console.warn(`[oneagents-path-fence] failed to persist fence state for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+    try { unlinkSync(tmp); } catch { /* Ignore cleanup failure. */ }
+    throw error;
   }
 }
 
@@ -360,9 +423,15 @@ export class PathFenceService {
       if (cached !== undefined) return cached;
       if (this.stateDirectory !== undefined && !this.diskMisses.has(session.id)) {
         const persisted = readPersistedState(this.stateDirectory, session.id);
-        if (persisted !== null) {
-          this.states.set(session.id, persisted);
-          return persisted;
+        if (persisted.kind === 'ok') {
+          this.states.set(session.id, persisted.state);
+          return persisted.state;
+        }
+        if (persisted.kind === 'corrupt') {
+          // Fail closed: an unreadable, malformed, or tampered sidecar must never
+          // silently relax the session back to `standard`.
+          console.warn(`[oneagents-path-fence] failing closed to strict for ${session.id}: ${persisted.error}`);
+          return failClosedStrictState();
         }
         this.diskMisses.add(session.id);
       }

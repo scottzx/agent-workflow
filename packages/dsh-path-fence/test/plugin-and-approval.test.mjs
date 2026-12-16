@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   PathFenceService,
   resolveEffectiveSessionFence,
+  appendGrant,
+  appendRevoke,
+  appendBoundary,
 } from '../dist/session-state.js';
 import {
   createPreExecuteFence,
@@ -874,6 +877,67 @@ test('DSH 0.3 compatibility: PathFenceService persists state outside session log
     const afterRestart = resolveEffectiveSessionFence(ctx3, legacySession);
     assert.equal(afterRestart.boundary, 'strict');
     assert.equal(afterRestart.extraRoots.length, 0);
+
+    // M2: corrupted/truncated sidecar JSON fails closed to strict with zero extra roots.
+    writeFileSync(join(stateDir, `${encodeURIComponent('sess-corrupt')}.json`), '{not-valid-json', { mode: 0o600 });
+    const corruptSession = makeSession('sess-corrupt', { cwd: ws });
+    const corruptFence = resolveEffectiveSessionFence(ctx3, corruptSession);
+    assert.equal(corruptFence.boundary, 'strict', 'corrupt sidecar must fail closed to strict');
+    assert.deepEqual(corruptFence.extraRoots, [], 'corrupt sidecar must grant zero extra roots');
+
+    // M3: tampered sidecar injecting blacklisted extraRoot (~/.ssh) or unsafe isolatedTempDir (/tmp)
+    // is rejected on load and fails closed to strict with zero extra roots.
+    const tamperedRootFile = join(stateDir, `${encodeURIComponent('sess-tampered-root')}.json`);
+    writeFileSync(tamperedRootFile, JSON.stringify({
+      version: 1,
+      sessionId: 'sess-tampered-root',
+      state: {
+        boundary: 'standard',
+        extraRoots: [{ path: join(homedir(), '.ssh'), access: 'rw', source: 'user' }],
+        allowedExtraRoots: [],
+        protectedProjectRoots: [],
+      },
+    }), { mode: 0o600 });
+    const tamperedRootFence = resolveEffectiveSessionFence(ctx3, makeSession('sess-tampered-root', { cwd: ws }));
+    assert.equal(tamperedRootFence.boundary, 'strict', 'tampered blacklisted extraRoot must fail closed to strict');
+    assert.deepEqual(tamperedRootFence.extraRoots, []);
+
+    const tamperedTmpFile = join(stateDir, `${encodeURIComponent('sess-tampered-tmp')}.json`);
+    writeFileSync(tamperedTmpFile, JSON.stringify({
+      version: 1,
+      sessionId: 'sess-tampered-tmp',
+      state: {
+        boundary: 'strict',
+        extraRoots: [],
+        allowedExtraRoots: [],
+        protectedProjectRoots: [],
+        isolatedTempDir: tmpdir(),
+      },
+    }), { mode: 0o600 });
+    const tamperedTmpFence = resolveEffectiveSessionFence(ctx3, makeSession('sess-tampered-tmp', { cwd: ws }));
+    assert.equal(tamperedTmpFence.boundary, 'strict');
+    assert.equal(tamperedTmpFence.isolatedTempDir, undefined, 'unsafe isolatedTempDir in tampered sidecar must be rejected');
+
+    // M2 write failure: unwritable stateDirectory (file blocking dir creation) throws instead of silently succeeding.
+    const blockingFile = join(base, 'not-a-directory');
+    writeFileSync(blockingFile, 'block');
+    const ctxBad = makeContext();
+    const serviceBad = new PathFenceService(ctxBad, { stateDirectory: join(blockingFile, 'sub') });
+    await serviceBad.init();
+    assert.throws(
+      () => serviceBad.setPathBoundary(makeSession('sess-write-fail', { cwd: ws }), { boundary: 'strict' }),
+      'persistence failure must throw rather than silently swallow',
+    );
+
+    // S4: lone UTF-16 surrogate sessionId fails closed on read without leaking URIError.
+    const badIdSession = makeSession('bad-\ud800-id', { cwd: ws });
+    const badIdFence = resolveEffectiveSessionFence(ctx3, badIdSession);
+    assert.equal(badIdFence.boundary, 'strict');
+
+    // S5: legacy session.append helpers throw explicitly so callers cannot poison DSH 0.3 logs.
+    assert.throws(() => appendGrant(session, { path: extra, access: 'ro' }), /DSH 0\.3/);
+    assert.throws(() => appendRevoke(session, extra), /DSH 0\.3/);
+    assert.throws(() => appendBoundary(session, { boundary: 'strict' }), /DSH 0\.3/);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

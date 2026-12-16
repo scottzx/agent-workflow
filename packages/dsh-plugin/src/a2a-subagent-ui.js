@@ -363,16 +363,18 @@ const activatedChatBindings = new WeakSet();
  */
 export function activateSessionChatView(ctx, sessionId) {
   if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
-  const getBinding = ctx.sessions?.binding;
-  const getConv = ctx.uiConversation?.binding;
-  if (typeof getBinding !== 'function' || typeof getConv !== 'function') return false;
   try {
-    const sessionBinding = getBinding.call(ctx.sessions, sessionId);
+    const sessions = readService(ctx, 'sessions');
+    const uiConversation = readService(ctx, 'uiConversation');
+    const getBinding = sessions?.binding;
+    const getConv = uiConversation?.binding;
+    if (typeof getBinding !== 'function' || typeof getConv !== 'function') return false;
+    const sessionBinding = getBinding.call(sessions, sessionId);
     if (!sessionBinding || (typeof sessionBinding !== 'object' && typeof sessionBinding !== 'function')) {
       return false;
     }
     if (activatedChatBindings.has(sessionBinding)) return true;
-    const conv = getConv.call(ctx.uiConversation, sessionBinding);
+    const conv = getConv.call(uiConversation, sessionBinding);
     const target = conv?.target?.('chat');
     if (typeof target?.subscribe !== 'function') return false;
     const unsub = target.subscribe(() => {});
@@ -397,20 +399,23 @@ function readService(ctx, name) {
   try { return ctx[name]; } catch { return undefined; }
 }
 
-function ensureSessionSummaryRegistered(ctx, sessionId) {
+function ensureSessionSummaryRegistered(ctx, sessionId, options = {}) {
   if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
-  if (typeof ctx.sessions?.handleSessionAdded !== 'function') return false;
+  const sessions = readService(ctx, 'sessions');
+  if (typeof sessions?.handleSessionAdded !== 'function') return false;
   try {
     // Register a minimal summary without `parentSessionId` so `dsh-client-sessions`
     // opens it via `{ kind: 'session', sessionId }` (ordinary session RPC, not native
     // `subagentCatalog`), while `origin: 'subagent'` keeps it out of the top-level sidebar.
-    ctx.sessions.handleSessionAdded({
+    const title = typeof options?.title === 'string' && options.title.trim() ? options.title.trim() : undefined;
+    sessions.handleSessionAdded({
       sessionId,
       updatedAt: Date.now(),
       running: false,
-      blank: false,
+      blank: options?.executed === false,
       agentAvailable: false,
       origin: 'subagent',
+      ...(title ? { title, displayTitle: title } : {}),
     });
     return true;
   } catch {
@@ -425,7 +430,7 @@ function ensureSessionSummaryRegistered(ctx, sessionId) {
  * via `sessions.handleSessionAdded` when needed, and activates DSH 0.3's `'chat'` target so
  * `ConversationMainPanel` does not stay locked on the blank "Start conversation" hero.
  */
-export async function openSessionSafe(ctx, sessionId) {
+export async function openSessionSafe(ctx, sessionId, options = {}) {
   if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
   const getSummary = () => ctx.sessions?.list?.getSnapshot?.()?.byId?.[sessionId];
   if (!getSummary() && typeof ctx.sessions?.refresh === 'function') {
@@ -446,7 +451,7 @@ export async function openSessionSafe(ctx, sessionId) {
       try { await ctx.sessions.refresh(); } catch { /* Ignore. */ }
     }
     if (!getSummary()) {
-      ensureSessionSummaryRegistered(ctx, sessionId);
+      ensureSessionSummaryRegistered(ctx, sessionId, options);
     }
     if (typeof ctx.sessions?.refreshProjections === 'function') {
       try { await ctx.sessions.refreshProjections(sessionId); } catch { /* Ignore. */ }
@@ -456,7 +461,7 @@ export async function openSessionSafe(ctx, sessionId) {
       activateSessionChatView(ctx, sessionId);
       return true;
     } catch {
-      if (ensureSessionSummaryRegistered(ctx, sessionId)) {
+      if (ensureSessionSummaryRegistered(ctx, sessionId, options)) {
         try {
           uiWorkspace.openSession(sessionId);
           activateSessionChatView(ctx, sessionId);
@@ -474,14 +479,14 @@ export async function openSessionSafe(ctx, sessionId) {
  * Open a local A2A child session inside DSH 0.3's right sidebar (`subagentchat` resource),
  * matching native SubagentRowActions (`dsh-resource://subagentchat/session/<id>`).
  */
-export async function openSessionAsideSafe(ctx, sessionId) {
+export async function openSessionAsideSafe(ctx, sessionId, options = {}) {
   if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
   const getSummary = () => ctx.sessions?.list?.getSnapshot?.()?.byId?.[sessionId];
   if (!getSummary() && typeof ctx.sessions?.refresh === 'function') {
     try { await ctx.sessions.refresh(); } catch { /* Ignore. */ }
   }
   if (!getSummary()) {
-    ensureSessionSummaryRegistered(ctx, sessionId);
+    ensureSessionSummaryRegistered(ctx, sessionId, options);
   }
   const currentSummary = getSummary();
   if ((!currentSummary || currentSummary.blank === true) && typeof ctx.sessions?.refreshProjections === 'function') {
@@ -498,7 +503,7 @@ export async function openSessionAsideSafe(ctx, sessionId) {
       return true;
     } catch { /* Fall through to main workspace open. */ }
   }
-  return openSessionSafe(ctx, sessionId);
+  return openSessionSafe(ctx, sessionId, options);
 }
 
 function relativeTime(iso, t, now = Date.now()) {
@@ -953,7 +958,8 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     const targetSessionId = await resolveLocalTaskSessionId(task);
     if (targetSessionId) {
       closeMenu();
-      const opened = await openSessionSafe(ctx, targetSessionId);
+      const executed = visibility.getSnapshot().executedSessionIds?.has(targetSessionId) ?? true;
+      const opened = await openSessionSafe(ctx, targetSessionId, { title: task?.title, executed });
       if (!opened) setNotice(t('openError'));
       return;
     }
@@ -971,7 +977,8 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   const openTaskAsideFromUi = async (task, dismissOverlay) => {
     const targetSessionId = await resolveLocalTaskSessionId(task);
     if (targetSessionId) {
-      await openSessionAsideSafe(ctx, targetSessionId);
+      const executed = visibility.getSnapshot().executedSessionIds?.has(targetSessionId) ?? true;
+      await openSessionAsideSafe(ctx, targetSessionId, { title: task?.title, executed });
       dismissOverlay?.();
       return;
     }
@@ -1442,14 +1449,16 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
   const disposers = [];
   if (typeof disposeLocale === 'function') disposers.push(disposeLocale);
 
-  // Also activate `'chat'` for any retained A2A session (e.g. opened from sidebar, URL reload,
-  // or browser back/forward) so DSH 0.3 cannot stay stuck on the blank hero view.
+  // Also activate `'chat'` ONLY for retained A2A child sessions whose task actually
+  // executed (never for ordinary or genuinely blank user sessions in `dshSessionIds`,
+  // which must keep DSH 0.3's "Start conversation" hero & agent-preset picker).
   const activateRetainedA2ASessions = () => {
     const byId = ctx.sessions?.list?.getSnapshot?.()?.byId;
     if (!byId || typeof byId !== 'object') return;
     const visSnap = visibility.getSnapshot();
-    if (!visSnap?.sessionIds || visSnap.sessionIds.size === 0) return;
-    for (const id of visSnap.sessionIds) {
+    const executedIds = visSnap?.executedSessionIds;
+    if (!executedIds || executedIds.size === 0) return;
+    for (const id of executedIds) {
       const row = byId[id];
       const retainedBy = row?.retainedBy;
       if (retainedBy && typeof retainedBy === 'object'

@@ -1122,7 +1122,7 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
   const fetchMock = async url => {
     const u = String(url);
     if (u === '/workbench/ui/api/session') return { ok: true, json: async () => ({ available: true }) };
-    if (u === '/workbench/ui/api/dsh/sessions') return { ok: true, json: async () => ({ available: true, sessionIds: ['child-blank', 'grand-1'], runningSessionIds: ['grand-1'] }) };
+    if (u === '/workbench/ui/api/dsh/sessions') return { ok: true, json: async () => ({ available: true, sessionIds: ['child-blank', 'grand-1', 'ordinary-blank'], runningSessionIds: ['grand-1'] }) };
     if (u.startsWith('/workbench/ui/api/tasks')) return { ok: true, json: async () => ({ items: tasks, total: tasks.length }) };
     if (u === '/workbench/ui/api/approvals/summary') return { ok: true, json: async () => ({ pendingCount: 1, unreadCount: 0, byKind: { process_request: 1 } }) };
     return { ok: false, status: 404, json: async () => ({}) };
@@ -1293,12 +1293,15 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
   assert.deepEqual(JSON.parse(JSON.stringify(activatedChatTargets)), [{ sessionId: 'child-blank', target: 'chat' }]);
   assert.equal(chatUnsubCount, 1, 'temporary chat target subscriber unsubscribes immediately');
 
-  // 3b. Retained A2A session opened externally (e.g. sidebar / URL reload) also auto-activates chat target.
+  // 3b. Retained executed A2A session auto-activates chat target, while a genuinely blank
+  // ordinary DSH session (even if retained and in dshSessionIds) MUST NOT activate chat target
+  // so DSH 0.3 preserves its "Start conversation" hero & agent-preset picker (M1 regression).
   const prevSnap = sessionList.getSnapshot();
   sessionList.set({
     ...prevSnap,
     byId: {
       ...prevSnap.byId,
+      'ordinary-blank': { id: 'ordinary-blank', displayTitle: '新建空白会话', blank: true, retainedBy: { mainView: 1 } },
       'grand-1': { ...prevSnap.byId['grand-1'], retainedBy: { main: 1 } },
     },
   });
@@ -1307,6 +1310,7 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
     { sessionId: 'grand-1', target: 'chat' },
   ]);
   assert.equal(chatUnsubCount, 2);
+  assert.equal(sessionList.getSnapshot().byId['ordinary-blank'].blank, true, 'ordinary blank session must stay blank');
 
   // 4. Keyed RowActions opens local session in DSH 0.3 right sidebar (`subagentchat`) and returns null for remote.
   const RowActions = slots.get('conversation.session.panel.activity.item.actions:a2a-tasks').component;

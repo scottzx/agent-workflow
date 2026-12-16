@@ -69,19 +69,11 @@ function tasksSignature(tasks) {
   ].join('\u001f')).join('\u001e');
 }
 
-const EXECUTED_TASK_STATUSES = new Set([
-  'working',
-  'completed',
-  'failed',
-  'canceled',
-  'input_required',
-  'auth_required',
-]);
-
 function hasExecutedTask(task) {
   if (!task || typeof task !== 'object') return false;
-  const status = String(task.executionStatus ?? task.displayStatus ?? '').toLowerCase();
-  return EXECUTED_TASK_STATUSES.has(status);
+  if (classifyTaskStatus(task) !== 'idle') return true;
+  const status = String(task.displayStatus ?? task.executionStatus ?? '').toLowerCase();
+  return status === 'canceled';
 }
 
 function parseTimestamp(iso) {
@@ -106,6 +98,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   let dshSessionIds = new Set();
   let dshRunningIds = new Set();
   let sessionIds = new Set();
+  let executedSessionIds = new Set();
   let runningSessionIds = new Set();
   let tasks = [];
   let lastTasksSig = '';
@@ -347,6 +340,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
 
   const rebuildDerivedSets = () => {
     const nextSessionIds = new Set(dshSessionIds);
+    const nextExecutedIds = new Set();
     const nextRunningIds = new Set(dshRunningIds);
     const nextParents = new Map(notedParents);
     const nextTasksBySession = new Map();
@@ -356,6 +350,9 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       const childId = typeof item?.backendSessionId === 'string' ? item.backendSessionId.trim() : '';
       if (!childId) continue;
       nextSessionIds.add(childId);
+      if (hasExecutedTask(item)) {
+        nextExecutedIds.add(childId);
+      }
       if (classifyTaskStatus(item) === 'working') {
         nextRunningIds.add(childId);
       }
@@ -372,9 +369,11 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     }
 
     const listChanged = !sameSet(nextSessionIds, sessionIds)
+      || !sameSet(nextExecutedIds, executedSessionIds)
       || !sameSet(nextRunningIds, runningSessionIds)
       || !sameMap(nextParents, parentBySessionId);
     sessionIds = nextSessionIds;
+    executedSessionIds = nextExecutedIds;
     runningSessionIds = nextRunningIds;
     parentBySessionId = nextParents;
     taskBySessionId = nextTasksBySession;
@@ -764,6 +763,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       localSessionCount,
       totalCount: sessionIds.size,
       sessionIds,
+      executedSessionIds,
       dshSessionIds,
       runningSessionIds,
       tasks,
