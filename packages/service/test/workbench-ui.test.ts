@@ -186,8 +186,17 @@ test('the mobile breakpoint keeps H5 readable: no overflow, 16px controls, 40px 
   // The long sessionId / traceId that used to widen the page now wraps inside its own box.
   assert.match(mobile, /\.acp-telemetry-detail-sub code\s*\{[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/);
   assert.match(mobile, /\.acp-telemetry-detail-sub code\s*\{[^}]*max-width:\s*100%;/);
-  // The DAG scrolls on its own with momentum and never stretches the document.
-  assert.match(cssText, /\.acp-telemetry-dag-scroll\s*\{[^}]*max-width:\s*100%;[^}]*overscroll-behavior-x:\s*contain;[^}]*webkit-overflow-scrolling:\s*touch;/);
+  // The DAG scrolls on its own (both axes now) with momentum and never stretches the document.
+  assert.match(cssText, /\.acp-telemetry-dag-scroll\s*\{[^}]*max-width:\s*100%;[^}]*overscroll-behavior:\s*contain;[^}]*webkit-overflow-scrolling:\s*touch;/);
+  // Every canvas frame (todo dependency graph, task graph, case flow) must stay scrollable in BOTH
+  // axes on every screen. Folding a canvas into rows was tried and made it worse; the fix is that the
+  // frame pans, so a narrow viewport must never release these to `overflow: visible`.
+  for (const frame of ['.acp-todo-graph-scroll', '.acp-telemetry-dag-scroll', '.acp-dag-scroll']) {
+    assert.match(cssText, new RegExp(`\\${frame}\\s*\\{[^}]*overflow:\\s*auto;`), `${frame} must scroll in both axes`);
+  }
+  // The wide data tables pan sideways instead of being clipped on a phone.
+  assert.match(cssText, /\.acp-workbench-table\s*\{[^}]*overflow-x:\s*auto;/);
+  assert.doesNotMatch(cssText, /@media \(max-width: 768px\)\s*\{[^}]*\.acp-todo-graph-scroll\s*\{[^}]*overflow-x:\s*visible;/);
 
   // (b) iOS never zooms on focus: the toolbar selects and every text control are 16px and full width.
   assert.match(mobile, /\.acp-bt-select\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*100%;[^}]*min-height:\s*40px;[^}]*font-size:\s*16px;/);
@@ -208,8 +217,9 @@ test('the mobile breakpoint keeps H5 readable: no overflow, 16px controls, 40px 
   // The gate pill and the failure tag may wrap in a 375px row.
   assert.match(mobile, /\.acp-bt-gate-pill,\s*\.acp-bt-fail-tag,\s*\.acp-bt-branch-kind\s*\{[^}]*white-space:\s*normal;/);
 
-  // (d) The fixed 4-cell bottom nav gets the home-indicator inset AND the content clears it.
-  assert.match(cssText, /\.acp-module-switch\s*\{[\s\S]*?grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\);/);
+  // (d) The fixed bottom nav gets the home-indicator inset AND the content clears it. It has FIVE
+  // modules, so five equal columns: a 4-column grid pushed 智能体 onto a second row (~55px lost).
+  assert.match(cssText, /\.acp-module-switch\s*\{[\s\S]*?grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\);/);
   assert.match(cssText, /\.acp-module-switch\s*\{[^}]*padding:\s*4px 6px calc\(4px \+ env\(safe-area-inset-bottom\)\);/);
   assert.match(cssText, /\.acp-workbench\s*\{[^}]*padding:\s*0 12px calc\(84px \+ env\(safe-area-inset-bottom\)\);/);
   // The page itself never becomes a fixed-height scroll container on a phone.
@@ -239,8 +249,13 @@ test('the mobile breakpoint keeps H5 readable: no overflow, 16px controls, 40px 
     assert.ok(!cssText.includes(`var(${legacy})`), `${legacy} is not defined in this stylesheet`);
   }
   // The dark theme redefines the same surface tokens the mobile block reads, so both themes resolve.
-  assert.match(cssText, /@media \(prefers-color-scheme: dark\)\s*\{\s*:root\s*\{[^}]*--bg-card:/);
-  assert.match(cssText, /@media \(prefers-color-scheme: dark\)\s*\{\s*:root\s*\{[^}]*--text-main:/);
+  // After the DSH `--dsw-*` refactor the legacy names are aliases, so the dark block redefines the
+  // `--dsw-*` sources (`--dsw-alias-bg-base` / `--dsw-alias-label-primary`) instead of the aliases.
+  // Either form is accepted: what matters is that a dark block exists and redefines the surface and
+  // the primary text colour rather than leaving them light-only.
+  // `:root` may carry a theme-sync guard (`:not([data-theme='light'])`), so the selector tail is open.
+  assert.match(cssText, /@media \(prefers-color-scheme: dark\)\s*\{\s*:root[^{]*\{[^}]*(?:--bg-card|--dsw-alias-bg-base):/);
+  assert.match(cssText, /@media \(prefers-color-scheme: dark\)\s*\{\s*:root[^{]*\{[^}]*(?:--text-main|--dsw-alias-label-primary):/);
 });
 
 /**
@@ -647,4 +662,3 @@ test('api sends a write without a CSRF header when the gateway issues no token (
     resetCsrfToken();
   }
 });
-

@@ -984,3 +984,99 @@ test('A26/S3: SQLite preserves nudgeSlots, nudgesInEpoch and waveSettlements acr
     second.close();
   }
 });
+
+test('GET /workbench/todos projects deterministic summary buckets (superseded excluded from denominator), waves, milestones and redaction', async t => {
+  const f = await fixture(t, { allowedOrigins: [ORIGIN] });
+  await seedTodo(f, 't-done', { title: '完成接口', waveId: 'w1' });
+  await seedTodo(f, 't-run', { title: '实现树形 UI', waveId: 'w1' });
+  await seedTodo(f, 't-human', { title: '人工确认发布', advancePolicy: 'person', gates: { humanGate: true }, waveId: 'w2', dependsOn: ['t-done'] });
+  await seedTodo(f, 't-fail', { title: '失败任务 /Users/scott/private/key.pem', waveId: 'w2' });
+  await seedTodo(f, 't-old', { title: '旧版计划', waveId: 'w1' });
+  await seedTodo(f, 't-wait', { title: '等待依赖任务', dependsOn: ['t-run'] });
+  await seedTodo(f, 't-other', { title: '隐藏来源任务' }, OTHER);
+
+  const doneJob = bindJob(f, 't-done');
+  setJobStatus(f, doneJob, 'completed');
+  const runJob = bindJob(f, 't-run');
+  setJobStatus(f, runJob, 'working');
+  const humanJob = bindJob(f, 't-human');
+  setJobStatus(f, humanJob, 'completed');
+  const failJob = bindJob(f, 't-fail');
+  setJobStatus(f, failJob, 'failed');
+
+  const board = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  board.items['t-done']!.lifecycle = 'terminal';
+  board.items['t-done']!.terminalReason = 'accepted';
+  board.items['t-done']!.terminalAt = '2026-12-15T08:00:00.000Z';
+  board.items['t-done']!.reviews.push({
+    reviewId: 'rev-1', attemptId: doneJob.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+    reviewStatus: 'accepted', note: 'secret note /Users/scott/private/note.txt', recordedAt: '2026-12-15T08:00:00.000Z',
+  });
+  board.items['t-fail']!.lifecycle = 'terminal';
+  board.items['t-fail']!.terminalReason = 'failed';
+  board.items['t-fail']!.terminalAt = '2026-12-15T08:10:00.000Z';
+  board.items['t-old']!.lifecycle = 'terminal';
+  board.items['t-old']!.terminalReason = 'superseded';
+  board.items['t-old']!.terminalAt = '2026-12-15T07:50:00.000Z';
+  f.ledger.settleAsyncTodoWave(ORIGIN, {
+    waveKey: 'wave:w1', dedupeKey: 'wave:w1#abcd', jobIds: [doneJob.jobId],
+    terminalStatuses: { [doneJob.jobId]: 'completed' }, settledAt: '2026-12-15T08:05:00.000Z',
+  });
+  const epoch = f.board()!.watchdog.epoch;
+  f.ledger.recordAsyncTodoNudge(ORIGIN, {
+    epoch, nudgeIndex: 1, boardRevision: f.board()!.boardRevision, generatedAt: '2026-12-15T08:11:00.000Z',
+    textSha256: 'e'.repeat(64), signature: 'sig-sum', messageId: 'async-todo:sum-1',
+  });
+  f.ledger.recordAsyncTodoNudge(ORIGIN, {
+    epoch, nudgeIndex: 2, boardRevision: f.board()!.boardRevision, generatedAt: '2026-12-15T08:12:00.000Z',
+    textSha256: 'f'.repeat(64), signature: 'sig-sum', messageId: 'async-todo:sum-2',
+  });
+  f.ledger.openAsyncTodoWatchdogCircuit(ORIGIN);
+
+  // Even when filtered to lifecycle=active & limit=1, `summary` reflects the full authorized scoped set.
+  const res = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}&lifecycle=active&limit=1&offset=0`)).json() as {
+    total: number;
+    items: unknown[];
+    summary: {
+      total: number;
+      effectiveTotal: number;
+      completionPercent: number;
+      buckets: Record<string, number>;
+      waves: { key: string; kind: string; label: string; total: number; status: string }[];
+      attentionItems: { todoId: string; readiness: string }[];
+      inFlightItems: { todoId: string }[];
+      milestones: { kind: string; title: string; at: string }[];
+      watchdog: { nudgedOrigins: number; totalNudgesInEpoch: number; circuitOpenOrigins: string[]; lastNudgeAt?: string };
+      visibleOrigins: string[];
+    };
+  };
+
+  assert.equal(res.items.length, 1);
+  assert.equal(res.summary.total, 6);
+  assert.equal(res.summary.buckets.completed, 1);
+  assert.equal(res.summary.buckets.in_progress, 1);
+  assert.equal(res.summary.buckets.attention, 1);
+  assert.equal(res.summary.buckets.failed, 1);
+  assert.equal(res.summary.buckets.pending, 1);
+  assert.equal(res.summary.buckets.superseded, 1);
+  assert.equal(res.summary.effectiveTotal, 5, 'superseded is excluded from effectiveTotal denominator');
+  assert.equal(res.summary.completionPercent, 20, '1 / 5 = 20%');
+  assert.deepEqual(res.summary.visibleOrigins, [ORIGIN], 'hidden origins never leak into visibleOrigins');
+  assert.equal(res.summary.attentionItems[0]!.todoId, 't-human', 'human attention ranks ahead of failed');
+  assert.equal(res.summary.attentionItems.some(item => item.todoId === 't-fail'), true);
+  assert.deepEqual(res.summary.inFlightItems.map(item => item.todoId), ['t-run']);
+  assert.equal(res.summary.waves.some(w => w.kind === 'wave' && w.label === 'w1'), true);
+  assert.equal(res.summary.waves.some(w => w.kind === 'wave' && w.label === 'w2'), true);
+  assert.equal(res.summary.waves.some(w => w.kind === 'layer'), true);
+  assert.equal(res.summary.milestones.some(m => m.kind === 'todo_accepted'), true);
+  assert.equal(res.summary.milestones.some(m => m.kind === 'wave_settled' && m.title === 'w1'), true);
+  assert.equal(res.summary.watchdog.nudgedOrigins, 1);
+  assert.equal(res.summary.watchdog.totalNudgesInEpoch, 2);
+  assert.deepEqual(res.summary.watchdog.circuitOpenOrigins, [ORIGIN]);
+
+  // Verify redaction on summary (never leak private paths or review notes).
+  const serialized = JSON.stringify(res.summary);
+  assert.equal(serialized.includes('/Users/scott/private'), false);
+  assert.equal(serialized.includes('secret note'), false);
+  assert.equal(serialized.includes('隐藏来源任务'), false);
+});

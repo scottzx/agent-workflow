@@ -1353,6 +1353,11 @@ export interface AcpTodoStep {
     title?: string;
     status: string;
     asyncTodoId?: string;
+    gateStage?: string;
+    blockedReason?: string;
+    humanGate?: boolean;
+    passedAt?: string;
+    updatedAt?: string;
 }
 
 /** One bound Job, as native execution facts — never re-derived from the Todo lifecycle. */
@@ -1367,9 +1372,96 @@ export interface AcpTodoJob {
     currentStepTitle?: string;
     stepIndex?: number;
     stepTotal?: number;
+    isQueueJob?: boolean;
+    queueId?: string;
     steps: AcpTodoStep[];
     /** The hash that opens this Job on the task tab. */
     taskHref: string;
+}
+
+export interface AcpTodoProgressBuckets {
+    completed: number;
+    in_progress: number;
+    attention: number;
+    failed: number;
+    pending: number;
+    superseded: number;
+}
+
+export type AcpTodoProgressBucket = keyof AcpTodoProgressBuckets;
+
+export interface AcpTodoWaveSummary {
+    key: string;
+    kind: 'wave' | 'layer';
+    label: string;
+    originSessionId?: string;
+    order: number;
+    total: number;
+    buckets: AcpTodoProgressBuckets;
+    status: 'completed' | 'active' | 'attention' | 'failed' | 'pending';
+}
+
+export interface AcpTodoFocusItem {
+    todoId: string;
+    originSessionId: string;
+    title: string;
+    lifecycle: AcpTodoLifecycle;
+    readiness: AcpTodoReadiness;
+    terminalReason?: string;
+    jobId?: string;
+    taskHref?: string;
+    stepIndex?: number;
+    stepTotal?: number;
+    currentStepTitle?: string;
+    blockedReason?: string;
+    updatedAt: string;
+}
+
+export type AcpTodoMilestoneKind =
+    | 'todo_accepted'
+    | 'todo_failed'
+    | 'todo_canceled'
+    | 'todo_superseded'
+    | 'review_accepted'
+    | 'review_changes_requested'
+    | 'step_passed'
+    | 'step_blocked'
+    | 'step_awaiting_approval'
+    | 'wave_settled';
+
+export type AcpTodoMilestoneWindow = '1h' | '24h' | 'all';
+
+export interface AcpTodoMilestone {
+    id: string;
+    kind: AcpTodoMilestoneKind;
+    at: string;
+    originSessionId: string;
+    todoId?: string;
+    title: string;
+    stepTitle?: string;
+    blockedReason?: string;
+    taskHref?: string;
+}
+
+export interface AcpTodoWatchdogSummary {
+    nudgedOrigins: number;
+    totalNudgesInEpoch: number;
+    circuitOpenOrigins: string[];
+    lastNudgeAt?: string;
+}
+
+export interface AcpTodoSummary {
+    total: number;
+    effectiveTotal: number;
+    completionPercent: number;
+    buckets: AcpTodoProgressBuckets;
+    readinessCounts: Record<AcpTodoReadiness, number>;
+    waves: AcpTodoWaveSummary[];
+    attentionItems: AcpTodoFocusItem[];
+    inFlightItems: AcpTodoFocusItem[];
+    milestones: AcpTodoMilestone[];
+    watchdog: AcpTodoWatchdogSummary;
+    visibleOrigins: string[];
 }
 
 export interface AcpTodoRow {
@@ -1385,18 +1477,20 @@ export interface AcpTodoRow {
     dependsOn: string[];
     waveId?: string;
     waveKey?: string;
+    replacesTodoId?: string;
     order: number;
     todoRevision: number;
     contractRevision: number;
     createdAt: string;
     updatedAt: string;
+    terminalAt?: string;
     terminalReason?: string;
     wake: { scope: string; notifyOnTerminal: boolean; nudgeWhenIdle: boolean };
     latestReviewStatus?: string;
     jobs: AcpTodoJob[];
 }
 
-/** `GET /workbench/todos`. `counts` describes the scoped set before the lifecycle filter. */
+/** `GET /workbench/todos`. `counts` and `summary` describe the scoped set before lifecycle filter and paging. */
 export interface AcpTodoList {
     originSessionId?: string;
     boardRevision: number;
@@ -1405,6 +1499,7 @@ export interface AcpTodoList {
     limit: number;
     counts: Record<AcpTodoLifecycle, number>;
     items: AcpTodoRow[];
+    summary?: AcpTodoSummary;
 }
 
 export interface AcpTodoDetail extends AcpTodoRow {

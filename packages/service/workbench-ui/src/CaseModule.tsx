@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { acpCaseService } from './api';
+import { useCanvasPan } from './canvas-pan';
 import { navigateCase, parseAcpCaseHash, snapshotUrl } from './model';
 import type { AcpCaseDetail, AcpCaseDagNode, AcpCaseEdge, AcpCaseGraph, AcpCaseRouteProposal, AcpCaseSummary, AcpCaseWorkflowExport, AcpInboxItem, AcpTaskSummary } from './types';
 import { layoutCaseDag, routeProposalReasonLabel, selectActiveCaseData } from './case-dag-model';
@@ -154,6 +155,8 @@ function CaseDag({
     onOpenTask: (jobId: string) => void;
     onOpenEdge: (handoffId: string) => void;
 }) {
+    // Called unconditionally (before the empty return) so the hook order never changes.
+    const canvasRef = useCanvasPan<HTMLDivElement>();
     const tasks = detail.tasks;
     if (!tasks.length) return null;
     const depth = new Map(tasks.map(task => [task.jobId, 0]));
@@ -192,7 +195,7 @@ function CaseDag({
     return (
         <section class="acp-detail-section">
             <h3>{text('跨角色流转', 'Cross-role flow')}</h3>
-            <div class="acp-dag-scroll">
+            <div class="acp-dag-scroll" ref={canvasRef} tabindex={0}>
                 <svg class="acp-dag acp-case-dag" width={maxX} height={maxY} viewBox={`0 0 ${maxX} ${maxY}`} role="img" aria-label={text('事情流转图', 'Case flow')}>
                     <defs>
                         <marker id="acp-dag-arrow-case" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">

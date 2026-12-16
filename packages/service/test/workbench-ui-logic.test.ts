@@ -10,6 +10,8 @@ import { hashForModule, moduleFromHash, modules } from '../workbench-ui/src/rout
 import { filterWorkflows, summarizeWorkflowVersions, workflowErrorMessage } from '../workbench-ui/src/workflows-model.js';
 import { roleRsiNotice } from '../workbench-ui/src/rsi-notice.js';
 import { ticketLights } from '../workbench-ui/src/ticket-lights.js';
+import { extractDswTokenOverrides, inferHostColorScheme } from '../workbench-ui/src/dsw-theme-sync.js';
+import { CANVAS_PAN_INTERACTIVE, CANVAS_PAN_THRESHOLD } from '../workbench-ui/src/canvas-pan.js';
 
 interface QueueItem extends ApprovalQueueEntry {
     id: string;
@@ -419,4 +421,38 @@ test('CR R1 S5: drilling while the list is open closes the list AND pushes the c
     assert.equal(reDrillTrunk.listOpen, false, 'the list closes');
     assert.deepEqual(reDrillTrunk.frames.map(frame => frame.sessionId), ['a'], 'no duplicate crumb is pushed');
     assert.equal(sessionViewResetsScroll(listed, { kind: 'drill', frame: { sessionId: 'a' } }), true);
+});
+
+test('dsw-theme-sync extracts live --dsw-* custom properties and infers host light/dark theme', () => {
+    const map: Record<string, string> = {
+        '--dsw-alias-bg-base': ' #151517 ',
+        '--dsw-alias-border-l2': 'rgba(255,255,255,0.1)',
+        '--dsw-custom-accent': '#4f46e5',
+        '--unrelated-var': 'red',
+    };
+    const style = {
+        0: '--dsw-custom-accent',
+        1: '--unrelated-var',
+        length: 2,
+        getPropertyValue: (name: string) => map[name] ?? '',
+    };
+    const tokens = extractDswTokenOverrides(style);
+    assert.equal(tokens['--dsw-alias-bg-base'], '#151517');
+    assert.equal(tokens['--dsw-alias-border-l2'], 'rgba(255,255,255,0.1)');
+    assert.equal(tokens['--dsw-custom-accent'], '#4f46e5');
+    assert.equal('--unrelated-var' in tokens, false);
+
+    assert.equal(inferHostColorScheme({ getAttribute: name => (name === 'data-theme' ? 'dark' : null) }), 'dark');
+    assert.equal(inferHostColorScheme({ classList: { contains: cls => cls === 'light' } }), 'light');
+    assert.equal(inferHostColorScheme({}, 'dark'), 'dark');
+    assert.equal(inferHostColorScheme({}, 'normal'), undefined);
+});
+
+test('canvas panning only hijacks a mouse drag on empty canvas, never a click on a control', () => {
+    // A press has to travel before it counts as a pan; a tap that moves 1px stays a click.
+    assert.ok(CANVAS_PAN_THRESHOLD >= 2 && CANVAS_PAN_THRESHOLD <= 8, `threshold ${CANVAS_PAN_THRESHOLD}px is a click, not a drag`);
+    // Every control that lives inside a canvas keeps its own pointer behaviour.
+    for (const selector of ['a', 'button', 'input', 'select', 'textarea', '[role="button"]']) {
+        assert.ok(CANVAS_PAN_INTERACTIVE.includes(selector), `${selector} must opt out of canvas panning`);
+    }
 });

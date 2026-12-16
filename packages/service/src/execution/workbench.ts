@@ -725,6 +725,11 @@ export interface WorkbenchTodoStepRow {
   title?: string;
   status: string;
   asyncTodoId?: string;
+  gateStage?: string;
+  blockedReason?: string;
+  humanGate?: boolean;
+  passedAt?: string;
+  updatedAt?: string;
 }
 
 /** One bound Job of a todo, as NATIVE execution facts (never re-derived from the Todo lifecycle). */
@@ -739,6 +744,8 @@ export interface WorkbenchTodoJobRow {
   currentStepTitle?: string;
   stepIndex?: number;
   stepTotal?: number;
+  isQueueJob?: boolean;
+  queueId?: string;
   steps: WorkbenchTodoStepRow[];
   taskHref: string;
 }
@@ -751,6 +758,89 @@ export interface WorkbenchTodoJobRow {
  */
 export type WorkbenchTodoReadiness = 'waiting_dependency' | 'dispatchable' | 'awaiting_acceptance' | 'human' | 'done'
   | 'in_progress' | 'waiting_input';
+
+export interface WorkbenchTodoProgressBuckets {
+  completed: number;
+  in_progress: number;
+  attention: number;
+  failed: number;
+  pending: number;
+  superseded: number;
+}
+
+export type WorkbenchTodoProgressBucket = keyof WorkbenchTodoProgressBuckets;
+
+export interface WorkbenchTodoWaveSummary {
+  key: string;
+  kind: 'wave' | 'layer';
+  label: string;
+  originSessionId?: string;
+  order: number;
+  total: number;
+  buckets: WorkbenchTodoProgressBuckets;
+  status: 'completed' | 'active' | 'attention' | 'failed' | 'pending';
+}
+
+export interface WorkbenchTodoFocusItem {
+  todoId: string;
+  originSessionId: string;
+  title: string;
+  lifecycle: TodoLifecycle;
+  readiness: WorkbenchTodoReadiness;
+  terminalReason?: string;
+  jobId?: string;
+  taskHref?: string;
+  stepIndex?: number;
+  stepTotal?: number;
+  currentStepTitle?: string;
+  blockedReason?: string;
+  updatedAt: string;
+}
+
+export type WorkbenchTodoMilestoneKind =
+  | 'todo_accepted'
+  | 'todo_failed'
+  | 'todo_canceled'
+  | 'todo_superseded'
+  | 'review_accepted'
+  | 'review_changes_requested'
+  | 'step_passed'
+  | 'step_blocked'
+  | 'step_awaiting_approval'
+  | 'wave_settled';
+
+export interface WorkbenchTodoMilestone {
+  id: string;
+  kind: WorkbenchTodoMilestoneKind;
+  at: string;
+  originSessionId: string;
+  todoId?: string;
+  title: string;
+  stepTitle?: string;
+  blockedReason?: string;
+  taskHref?: string;
+}
+
+export interface WorkbenchTodoWatchdogSummary {
+  nudgedOrigins: number;
+  totalNudgesInEpoch: number;
+  circuitOpenOrigins: string[];
+  lastNudgeAt?: string;
+}
+
+export interface WorkbenchTodoSummary {
+  total: number;
+  effectiveTotal: number;
+  completionPercent: number;
+  buckets: WorkbenchTodoProgressBuckets;
+  readinessCounts: Record<WorkbenchTodoReadiness, number>;
+  waves: WorkbenchTodoWaveSummary[];
+  attentionItems: WorkbenchTodoFocusItem[];
+  inFlightItems: WorkbenchTodoFocusItem[];
+  milestones: WorkbenchTodoMilestone[];
+  watchdog: WorkbenchTodoWatchdogSummary;
+  visibleOrigins: string[];
+}
 
 export interface WorkbenchTodoRow {
   todoId: string;
@@ -765,11 +855,13 @@ export interface WorkbenchTodoRow {
   dependsOn: string[];
   waveId?: string;
   waveKey?: string;
+  replacesTodoId?: string;
   order: number;
   todoRevision: number;
   contractRevision: number;
   createdAt: string;
   updatedAt: string;
+  terminalAt?: string;
   terminalReason?: string;
   wake: { scope: string; notifyOnTerminal: boolean; nudgeWhenIdle: boolean };
   latestReviewStatus?: string;
@@ -784,6 +876,7 @@ export interface WorkbenchTodoList {
   limit: number;
   counts: Record<TodoLifecycle, number>;
   items: WorkbenchTodoRow[];
+  summary: WorkbenchTodoSummary;
 }
 
 export interface WorkbenchTodoDetail extends WorkbenchTodoRow {
@@ -815,6 +908,11 @@ function todoJobRow(ledger: LedgerState, originSessionId: string, link: TodoItem
     ...(step.title ? { title: todoPreview(step.title, WORKBENCH_TODO_TITLE_CHARS) } : {}),
     status: step.status,
     ...(step.asyncTodoId ? { asyncTodoId: step.asyncTodoId } : {}),
+    ...(step.gateStage ? { gateStage: step.gateStage } : {}),
+    ...(step.blockedReason ? { blockedReason: step.blockedReason } : {}),
+    ...(typeof step.gates?.humanGate === 'boolean' ? { humanGate: step.gates.humanGate } : {}),
+    ...(step.passedAt ? { passedAt: step.passedAt } : {}),
+    ...(step.updatedAt ? { updatedAt: step.updatedAt } : {}),
   }));
   const currentStepId = owned?.currentStepId;
   const currentIndex = currentStepId ? steps.findIndex(step => step.stepId === currentStepId) : -1;
@@ -832,6 +930,7 @@ function todoJobRow(ledger: LedgerState, originSessionId: string, link: TodoItem
       currentStepTitle: steps[currentIndex]!.title ?? steps[currentIndex]!.stepId,
       stepIndex: currentIndex + 1, stepTotal: steps.length,
     } : {}),
+    ...(owned?.asyncTodoQueueId ? { isQueueJob: true, queueId: owned.asyncTodoQueueId } : {}),
     steps,
     taskHref: `#acp/tasks/${encodeURIComponent(link.jobId)}`,
   };
@@ -874,11 +973,13 @@ function projectWorkbenchTodoRow(source: WorkbenchSource, board: AsyncTodoBoard,
     dependsOn: [...todo.dependsOn],
     ...(todo.waveId !== undefined ? { waveId: todo.waveId } : {}),
     ...(todo.waveKey !== undefined ? { waveKey: todo.waveKey } : {}),
+    ...(todo.replacesTodoId !== undefined ? { replacesTodoId: todo.replacesTodoId } : {}),
     order: todo.order,
     todoRevision: todo.todoRevision,
     contractRevision: todo.contractRevision,
     createdAt: todo.createdAt,
     updatedAt: todo.updatedAt,
+    ...(todo.terminalAt !== undefined ? { terminalAt: todo.terminalAt } : {}),
     ...(todo.terminalReason !== undefined ? { terminalReason: todo.terminalReason } : {}),
     wake: { scope: todo.wakePolicy.scope, notifyOnTerminal: todo.wakePolicy.notifyOnTerminal, nudgeWhenIdle: todo.wakePolicy.nudgeWhenIdle },
     ...(todo.reviews.length ? { latestReviewStatus: todo.reviews[todo.reviews.length - 1]!.reviewStatus } : {}),
@@ -894,12 +995,398 @@ function visibleTodoOrigins(source: WorkbenchSource, originSessionId?: string): 
   return candidates.filter(origin => (allowed === undefined || allowed.has(origin)) && Object.hasOwn(boards, origin));
 }
 
+const WORKBENCH_TODO_FOCUS_MAX = 6;
+const WORKBENCH_TODO_MILESTONES_MAX = 50;
+
+function emptyProgressBuckets(): WorkbenchTodoProgressBuckets {
+  return { completed: 0, in_progress: 0, attention: 0, failed: 0, pending: 0, superseded: 0 };
+}
+
+function emptyReadinessCounts(): Record<WorkbenchTodoReadiness, number> {
+  return {
+    waiting_dependency: 0,
+    dispatchable: 0,
+    awaiting_acceptance: 0,
+    human: 0,
+    done: 0,
+    in_progress: 0,
+    waiting_input: 0,
+  };
+}
+
+/** Mutually exclusive progress bucket for one Todo; failed/canceled never count as completed. */
+export function classifyWorkbenchTodoBucket(row: {
+  lifecycle: TodoLifecycle;
+  readiness: WorkbenchTodoReadiness;
+  terminalReason?: string;
+}): WorkbenchTodoProgressBucket {
+  if (row.lifecycle === 'terminal') {
+    if (row.terminalReason === 'superseded') return 'superseded';
+    if (row.terminalReason === 'failed' || row.terminalReason === 'canceled') return 'failed';
+    return 'completed';
+  }
+  if (row.lifecycle === 'blocked_human'
+    || row.readiness === 'human'
+    || row.readiness === 'waiting_input'
+    || row.readiness === 'awaiting_acceptance') {
+    return 'attention';
+  }
+  if (row.readiness === 'in_progress') return 'in_progress';
+  return 'pending';
+}
+
+function waveStatusOf(buckets: WorkbenchTodoProgressBuckets): WorkbenchTodoWaveSummary['status'] {
+  if (buckets.attention > 0) return 'attention';
+  if (buckets.in_progress > 0) return 'active';
+  if (buckets.failed > 0) return 'failed';
+  const effective = buckets.completed + buckets.in_progress + buckets.attention + buckets.failed + buckets.pending;
+  if (effective > 0 && buckets.completed === effective) return 'completed';
+  if (effective === 0 && buckets.superseded > 0) return 'completed';
+  return 'pending';
+}
+
+function explicitWaveLabel(todo: Pick<TodoItem, 'waveId' | 'waveKey'>): string | undefined {
+  if (todo.waveId !== undefined && todo.waveId.trim()) return todoPreview(todo.waveId, 80);
+  if (todo.waveKey?.startsWith('wave:')) {
+    const raw = todo.waveKey.slice('wave:'.length).trim();
+    if (raw) return todoPreview(raw, 80);
+  }
+  return undefined;
+}
+
+/** Cycle-safe topological depth of todos within one origin board; missing deps are ignored cleanly. */
+function computeTodoLayerDepths(todos: readonly TodoItem[]): Map<string, number> {
+  const byId = new Map(todos.map(item => [item.todoId, item]));
+  const indegree = new Map<string, number>();
+  const children = new Map<string, string[]>();
+  for (const todo of todos) {
+    indegree.set(todo.todoId, 0);
+    children.set(todo.todoId, []);
+  }
+  for (const todo of todos) {
+    let count = 0;
+    for (const dep of todo.dependsOn) {
+      if (!byId.has(dep) || dep === todo.todoId) continue;
+      count += 1;
+      children.get(dep)!.push(todo.todoId);
+    }
+    indegree.set(todo.todoId, count);
+  }
+  const depth = new Map<string, number>();
+  const queue = todos
+    .filter(item => (indegree.get(item.todoId) ?? 0) === 0)
+    .sort((a, b) => (a.order - b.order) || a.todoId.localeCompare(b.todoId));
+  for (const item of queue) depth.set(item.todoId, 0);
+  while (queue.length) {
+    const current = queue.shift()!;
+    const currentDepth = depth.get(current.todoId) ?? 0;
+    for (const childId of children.get(current.todoId) ?? []) {
+      depth.set(childId, Math.max(depth.get(childId) ?? 0, currentDepth + 1));
+      const next = (indegree.get(childId) ?? 1) - 1;
+      indegree.set(childId, next);
+      if (next === 0) queue.push(byId.get(childId)!);
+    }
+  }
+  const fallbackLayer = depth.size ? Math.max(...depth.values()) + 1 : 0;
+  for (const todo of todos) {
+    if (!depth.has(todo.todoId)) depth.set(todo.todoId, fallbackLayer);
+  }
+  return depth;
+}
+
+function attentionRank(item: WorkbenchTodoFocusItem): number {
+  if (item.readiness === 'human') return 0;
+  if (item.readiness === 'waiting_input') return 1;
+  if (item.lifecycle === 'terminal' && (item.terminalReason === 'failed' || item.terminalReason === 'canceled')) return 2;
+  if (item.readiness === 'awaiting_acceptance') return 3;
+  return 4;
+}
+
+function buildWorkbenchTodoSummary(
+  source: WorkbenchSource,
+  origins: readonly string[],
+  entries: readonly {
+    board: AsyncTodoBoard;
+    todo: TodoItem;
+    lifecycle: TodoLifecycle;
+    readiness: WorkbenchTodoReadiness;
+  }[],
+  caseIdFilter: string | undefined,
+): WorkbenchTodoSummary {
+  const buckets = emptyProgressBuckets();
+  const readinessCounts = emptyReadinessCounts();
+  const attentionCandidates: WorkbenchTodoFocusItem[] = [];
+  const inFlightCandidates: WorkbenchTodoFocusItem[] = [];
+  const milestoneMap = new Map<string, WorkbenchTodoMilestone>();
+  const seenJobSteps = new Set<string>();
+  const multiOrigin = origins.length > 1;
+  const entriesByOrigin = new Map<string, typeof entries[number][]>();
+
+  const pushMilestone = (milestone: WorkbenchTodoMilestone) => {
+    if (!milestone.at || milestoneMap.has(milestone.id)) return;
+    milestoneMap.set(milestone.id, milestone);
+  };
+
+  for (const entry of entries) {
+    const { todo, lifecycle, readiness } = entry;
+    const bucket = classifyWorkbenchTodoBucket({ lifecycle, readiness, terminalReason: todo.terminalReason });
+    buckets[bucket] += 1;
+    readinessCounts[readiness] += 1;
+    const group = entriesByOrigin.get(todo.originSessionId) ?? [];
+    group.push(entry);
+    entriesByOrigin.set(todo.originSessionId, group);
+
+    const activeLink = todo.jobs.find(link => link.active) ?? todo.jobs[todo.jobs.length - 1];
+    const ownedJob = activeLink && Object.hasOwn(source.ledger.jobs, activeLink.jobId)
+      ? source.ledger.jobs[activeLink.jobId]
+      : undefined;
+    const job = ownedJob && ownedJob.originSessionId === todo.originSessionId ? ownedJob : undefined;
+    const steps = job?.steps ?? [];
+    const currentIdx = job?.currentStepId ? steps.findIndex(step => step.stepId === job.currentStepId) : -1;
+    const currentStep = currentIdx >= 0 ? steps[currentIdx] : undefined;
+    const blockedStep = currentStep?.status === 'blocked'
+      ? currentStep
+      : steps.find(step => step.status === 'blocked');
+    const title = todoPreview(todo.title, WORKBENCH_TODO_TITLE_CHARS);
+    const taskHref = activeLink ? `#acp/tasks/${encodeURIComponent(activeLink.jobId)}` : undefined;
+
+    if (bucket === 'attention' || bucket === 'failed' || bucket === 'in_progress') {
+      const focus: WorkbenchTodoFocusItem = {
+        todoId: todo.todoId,
+        originSessionId: todo.originSessionId,
+        title,
+        lifecycle,
+        readiness,
+        ...(todo.terminalReason ? { terminalReason: todo.terminalReason } : {}),
+        ...(activeLink ? { jobId: activeLink.jobId, taskHref } : {}),
+        ...(currentIdx >= 0 && steps.length ? {
+          stepIndex: currentIdx + 1,
+          stepTotal: steps.length,
+          currentStepTitle: todoPreview(currentStep!.title || currentStep!.stepId, WORKBENCH_TODO_TITLE_CHARS),
+        } : {}),
+        ...(blockedStep?.blockedReason ? { blockedReason: blockedStep.blockedReason } : {}),
+        updatedAt: todo.updatedAt,
+      };
+      if (bucket === 'in_progress') inFlightCandidates.push(focus);
+      else attentionCandidates.push(focus);
+    }
+
+    if (todo.terminalAt && todo.terminalReason) {
+      const kindMap: Record<NonNullable<TodoItem['terminalReason']>, WorkbenchTodoMilestoneKind> = {
+        accepted: 'todo_accepted',
+        failed: 'todo_failed',
+        canceled: 'todo_canceled',
+        superseded: 'todo_superseded',
+      };
+      pushMilestone({
+        id: `todo:${todo.originSessionId}:${todo.todoId}:terminal:${todo.terminalReason}:${todo.terminalAt}`,
+        kind: kindMap[todo.terminalReason],
+        at: todo.terminalAt,
+        originSessionId: todo.originSessionId,
+        todoId: todo.todoId,
+        title,
+        ...(taskHref ? { taskHref } : {}),
+      });
+    }
+
+    for (const review of todo.reviews) {
+      if (review.reviewStatus !== 'accepted' && review.reviewStatus !== 'changes_requested') continue;
+      pushMilestone({
+        id: `review:${todo.originSessionId}:${todo.todoId}:${review.reviewId}`,
+        kind: review.reviewStatus === 'accepted' ? 'review_accepted' : 'review_changes_requested',
+        at: review.recordedAt,
+        originSessionId: todo.originSessionId,
+        todoId: todo.todoId,
+        title,
+        ...(taskHref ? { taskHref } : {}),
+      });
+    }
+
+    for (const link of todo.jobs) {
+      const candidateJob = Object.hasOwn(source.ledger.jobs, link.jobId) ? source.ledger.jobs[link.jobId] : undefined;
+      if (!candidateJob || candidateJob.originSessionId !== todo.originSessionId || !candidateJob.steps?.length) continue;
+      const linkHref = `#acp/tasks/${encodeURIComponent(link.jobId)}`;
+      for (const step of candidateJob.steps) {
+        if (step.asyncTodoId && step.asyncTodoId !== todo.todoId) continue;
+        const stepTitle = todoPreview(step.title || step.stepId, WORKBENCH_TODO_TITLE_CHARS);
+        const stepTodoId = step.asyncTodoId ?? todo.todoId;
+        if (step.passedAt) {
+          const dedupe = `${link.jobId}:${step.stepId}:passed:${step.passedAt}`;
+          if (!seenJobSteps.has(dedupe)) {
+            seenJobSteps.add(dedupe);
+            pushMilestone({
+              id: `step:${dedupe}`,
+              kind: 'step_passed',
+              at: step.passedAt,
+              originSessionId: todo.originSessionId,
+              todoId: stepTodoId,
+              title,
+              stepTitle,
+              taskHref: linkHref,
+            });
+          }
+        }
+        if (step.status === 'blocked' && step.updatedAt) {
+          const dedupe = `${link.jobId}:${step.stepId}:blocked:${step.updatedAt}`;
+          if (!seenJobSteps.has(dedupe)) {
+            seenJobSteps.add(dedupe);
+            pushMilestone({
+              id: `step:${dedupe}`,
+              kind: 'step_blocked',
+              at: step.updatedAt,
+              originSessionId: todo.originSessionId,
+              todoId: stepTodoId,
+              title,
+              stepTitle,
+              ...(step.blockedReason ? { blockedReason: step.blockedReason } : {}),
+              taskHref: linkHref,
+            });
+          }
+        } else if (step.status === 'awaiting_approval' && step.updatedAt) {
+          const dedupe = `${link.jobId}:${step.stepId}:awaiting:${step.updatedAt}`;
+          if (!seenJobSteps.has(dedupe)) {
+            seenJobSteps.add(dedupe);
+            pushMilestone({
+              id: `step:${dedupe}`,
+              kind: 'step_awaiting_approval',
+              at: step.updatedAt,
+              originSessionId: todo.originSessionId,
+              todoId: stepTodoId,
+              title,
+              stepTitle,
+              taskHref: linkHref,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const waves: WorkbenchTodoWaveSummary[] = [];
+  const watchdog: WorkbenchTodoWatchdogSummary = {
+    nudgedOrigins: 0,
+    totalNudgesInEpoch: 0,
+    circuitOpenOrigins: [],
+  };
+  const boards = source.ledger.asyncTodos ?? {};
+
+  for (const origin of origins) {
+    const board = boards[origin];
+    if (!board) continue;
+    const originEntries = entriesByOrigin.get(origin) ?? [];
+    const depths = computeTodoLayerDepths(originEntries.map(item => item.todo));
+    const waveMap = new Map<string, {
+      key: string; kind: 'wave' | 'layer'; label: string; minDepth: number; minOrder: number;
+      buckets: WorkbenchTodoProgressBuckets; total: number;
+    }>();
+    for (const item of originEntries) {
+      const explicit = explicitWaveLabel(item.todo);
+      const depth = depths.get(item.todo.todoId) ?? 0;
+      const key = explicit !== undefined ? `wave:${explicit}` : `layer:${depth}`;
+      const existing = waveMap.get(key) ?? {
+        key: multiOrigin ? `${origin}:${key}` : key,
+        kind: explicit !== undefined ? 'wave' as const : 'layer' as const,
+        label: explicit !== undefined ? explicit : String(depth + 1),
+        minDepth: depth,
+        minOrder: item.todo.order,
+        buckets: emptyProgressBuckets(),
+        total: 0,
+      };
+      existing.minDepth = Math.min(existing.minDepth, depth);
+      existing.minOrder = Math.min(existing.minOrder, item.todo.order);
+      existing.total += 1;
+      existing.buckets[classifyWorkbenchTodoBucket({
+        lifecycle: item.lifecycle, readiness: item.readiness, terminalReason: item.todo.terminalReason,
+      })] += 1;
+      waveMap.set(key, existing);
+    }
+    const sortedWaves = [...waveMap.values()].sort((a, b) => (a.minDepth - b.minDepth)
+      || (a.minOrder - b.minOrder) || a.key.localeCompare(b.key));
+    sortedWaves.forEach((wave, index) => {
+      waves.push({
+        key: wave.key,
+        kind: wave.kind,
+        label: wave.label,
+        ...(multiOrigin ? { originSessionId: origin } : {}),
+        order: index,
+        total: wave.total,
+        buckets: wave.buckets,
+        status: waveStatusOf(wave.buckets),
+      });
+    });
+
+    // Wave settlements as milestones (skip when filtering by a caseId that owns no items on this board).
+    if (board.waveSettlements && (caseIdFilter === undefined || originEntries.length > 0)) {
+      for (const [dedupeKey, settledAt] of Object.entries(board.waveSettlements)) {
+        const rawWaveKey = dedupeKey.split('#')[0] ?? dedupeKey;
+        const cleanLabel = rawWaveKey.startsWith('wave:')
+          ? rawWaveKey.slice('wave:'.length)
+          : rawWaveKey.startsWith('depends:')
+            ? (rawWaveKey.slice('depends:'.length) || 'root')
+            : rawWaveKey;
+        pushMilestone({
+          id: `wave:${origin}:${dedupeKey}`,
+          kind: 'wave_settled',
+          at: settledAt,
+          originSessionId: origin,
+          title: todoPreview(cleanLabel || 'wave', 80),
+        });
+      }
+    }
+
+    const wd = board.watchdog;
+    if (wd && (wd.nudgesInEpoch > 0 || wd.circuitOpen === true)) {
+      if (wd.nudgesInEpoch > 0) {
+        watchdog.nudgedOrigins += 1;
+        watchdog.totalNudgesInEpoch += wd.nudgesInEpoch;
+      }
+      if (wd.lastNudgeAt && (!watchdog.lastNudgeAt || wd.lastNudgeAt > watchdog.lastNudgeAt)) {
+        watchdog.lastNudgeAt = wd.lastNudgeAt;
+      }
+      const boardItems = Object.values(board.items);
+      const maxNudges = boardItems.length
+        ? Math.max(...boardItems.map(item => item.wakePolicy.maxNudges))
+        : 3;
+      if (wd.circuitOpen === true || wd.nudgesInEpoch >= maxNudges) watchdog.circuitOpenOrigins.push(origin);
+    }
+  }
+
+  attentionCandidates.sort((a, b) => (attentionRank(a) - attentionRank(b))
+    || (b.updatedAt < a.updatedAt ? -1 : b.updatedAt > a.updatedAt ? 1 : 0)
+    || a.todoId.localeCompare(b.todoId));
+  inFlightCandidates.sort((a, b) => (b.updatedAt < a.updatedAt ? -1 : b.updatedAt > a.updatedAt ? 1 : 0)
+    || a.todoId.localeCompare(b.todoId));
+
+  const milestones = [...milestoneMap.values()]
+    .sort((a, b) => (b.at < a.at ? -1 : b.at > a.at ? 1 : 0) || a.id.localeCompare(b.id))
+    .slice(0, WORKBENCH_TODO_MILESTONES_MAX);
+
+  const total = entries.length;
+  const effectiveTotal = Math.max(0, total - buckets.superseded);
+  const completionPercent = effectiveTotal > 0 ? Math.round((buckets.completed / effectiveTotal) * 100) : 0;
+
+  return {
+    total,
+    effectiveTotal,
+    completionPercent,
+    buckets,
+    readinessCounts,
+    waves,
+    attentionItems: attentionCandidates.slice(0, WORKBENCH_TODO_FOCUS_MAX),
+    inFlightItems: inFlightCandidates.slice(0, WORKBENCH_TODO_FOCUS_MAX),
+    milestones,
+    watchdog,
+    visibleOrigins: [...origins],
+  };
+}
+
 /**
  * `GET /workbench/todos`: one page of the scoped, filtered Todo rows.
  *
  * An unauthorized or unknown `originSessionId` answers an EMPTY page with a zero revision — never a
- * fallback to every board. `counts` describes the scoped set BEFORE the lifecycle filter (so a UI can
- * offer "3 blocked, 5 dispatchable" while showing one lifecycle), and always respects `caseId`.
+ * fallback to every board. `counts` and `summary` describe the scoped set BEFORE the lifecycle filter
+ * and pagination (so a UI can show accurate global progress while filtering or paging), and always
+ * respect `allowedOrigins` and `caseId`.
  */
 export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodoQuery = {}): WorkbenchTodoList {
   const offset = Number.isSafeInteger(query.offset) && (query.offset ?? 0) > 0 ? query.offset! : 0;
@@ -908,7 +1395,8 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
   const counts: Record<TodoLifecycle, number> = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
   const boards = source.ledger.asyncTodos ?? {};
   const origins = visibleTodoOrigins(source, query.originSessionId);
-  const scoped: { board: AsyncTodoBoard; todo: TodoItem; lookup: TodoJobLookup; lifecycle: TodoLifecycle }[] = [];
+  const allScoped: { board: AsyncTodoBoard; todo: TodoItem; lookup: TodoJobLookup; lifecycle: TodoLifecycle; readiness: WorkbenchTodoReadiness }[] = [];
+  const filtered: typeof allScoped = [];
   for (const origin of origins) {
     const board = boards[origin];
     if (!board) continue;
@@ -916,25 +1404,30 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
     for (const todo of Object.values(board.items)) {
       if (query.caseId !== undefined && todo.caseId !== query.caseId) continue;
       const lifecycle = todoLiveLifecycle(todo, board, lookup);
+      const readiness = workbenchTodoReadiness(todo, board, lookup, lifecycle);
       counts[lifecycle] += 1;
+      const entry = { board, todo, lookup, lifecycle, readiness };
+      allScoped.push(entry);
       if (query.lifecycle !== undefined && lifecycle !== query.lifecycle) continue;
-      scoped.push({ board, todo, lookup, lifecycle });
+      filtered.push(entry);
     }
   }
-  scoped.sort((a, b) => (a.todo.originSessionId === b.todo.originSessionId
+  filtered.sort((a, b) => (a.todo.originSessionId === b.todo.originSessionId
     ? (a.todo.order === b.todo.order
       ? (a.todo.todoId < b.todo.todoId ? -1 : a.todo.todoId > b.todo.todoId ? 1 : 0)
       : a.todo.order - b.todo.order)
     : (a.todo.originSessionId < b.todo.originSessionId ? -1 : 1)));
   const boardRevision = origins.reduce((max, origin) => Math.max(max, boards[origin]?.boardRevision ?? 0), 0);
+  const summary = buildWorkbenchTodoSummary(source, origins, allScoped, query.caseId);
   return {
     ...(query.originSessionId !== undefined ? { originSessionId: query.originSessionId } : {}),
     boardRevision,
-    total: scoped.length,
+    total: filtered.length,
     offset,
     limit,
     counts,
-    items: scoped.slice(offset, offset + limit).map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle)),
+    items: filtered.slice(offset, offset + limit).map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle)),
+    summary,
   };
 }
 

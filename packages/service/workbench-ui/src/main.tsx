@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { acpTaskService, loginRequired, session } from './api';
+import { installDswHostThemeSync } from './dsw-theme-sync';
 import { countUnread, postApprovalsState } from './approvals-sync';
 import { LazyView, preloadProps, Skeleton } from './LazyView';
 import { LazyTodosModule, preloadTodos } from './lazy-panels';
@@ -164,8 +165,21 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
             if (moduleRef.current !== next) resetScroll();
             setModule(next);
         };
+        const onMessage = (event: MessageEvent) => {
+            if (event.origin !== location.origin) return;
+            const payload = event.data as { type?: unknown; hash?: unknown } | null;
+            if (!payload || payload.type !== '1agents:navigate-hash' || typeof payload.hash !== 'string') return;
+            const target = payload.hash.trim();
+            if (!target.startsWith('#acp/') || !moduleFromHash(target)) return;
+            if (location.hash !== target) location.hash = target;
+            else sync();
+        };
         window.addEventListener('hashchange', sync);
-        return () => window.removeEventListener('hashchange', sync);
+        window.addEventListener('message', onMessage);
+        return () => {
+            window.removeEventListener('hashchange', sync);
+            window.removeEventListener('message', onMessage);
+        };
     }, []);
 
     // A task link opened while another module is showing still lands on that task.
@@ -555,4 +569,5 @@ function App() {
     return <Workbench onLogout={canSignOut ? () => void session.logout().finally(() => setState('login')) : undefined} />;
 }
 
+installDswHostThemeSync();
 render(<App />, document.getElementById('app')!);

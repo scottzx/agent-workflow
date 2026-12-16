@@ -7,6 +7,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { acpTelemetryService } from './api';
+import { useCanvasPan } from './canvas-pan';
 import {
     branchTreeSwimlaneKey,
     buildBranchTreeLayout,
@@ -366,6 +367,9 @@ function TraceDag({ topology, selected, onSelect, onSelectSession }: {
         sessionTitles: topology.sessionTitles,
         workspaceLabel: topology.workspaceLabel,
     }), [topology]);
+    // The task graph is a canvas: it pans in both directions (mouse drag here, native two-axis
+    // scrolling on touch) instead of being squeezed into the frame width.
+    const canvasRef = useCanvasPan<HTMLDivElement>();
     if (layout.empty) return <p class="acp-muted">{text('这条任务链没有任务节点。', 'This trace has no job node.')}</p>;
     const hasMessageEdge = layout.edges.some(edge => edge.tone === 'message');
     const hasPeerNode = layout.nodes.some(node => node.nodeKind === 'peer_session');
@@ -379,7 +383,7 @@ function TraceDag({ topology, selected, onSelect, onSelectSession }: {
     return (
         <section class="acp-telemetry-dag-section">
             <h4>{text('任务关联图', 'Task graph')}</h4>
-            <div class="acp-telemetry-dag-scroll">
+            <div class="acp-telemetry-dag-scroll" ref={canvasRef} tabindex={0}>
                 <svg
                     class="acp-telemetry-dag"
                     viewBox={`0 0 ${layout.width} ${layout.height}`}
@@ -1008,6 +1012,13 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
     const [selectedJob, setSelectedJob] = useState<string | undefined>(undefined);
     /** PR-T9: the reference-frame stack for the vertical branch tree (rooted at the coordinator). */
     const [frameStack, setFrameStack] = useState<Array<{ sessionId: string; title?: string }>>([]);
+    /**
+     * Which projection of the chain is on screen: the vertical session branch tree, or the causal
+     * task graph. Both read the same topology; the graph had no entry point at all (the component
+     * existed but nothing rendered it), so the causal view was unreachable and its canvas could not
+     * be checked. The branch tree stays the default because it answers "what happened in order".
+     */
+    const [chainView, setChainView] = useState<'tree' | 'graph'>('tree');
 
     useEffect(() => {
         let disposed = false;
@@ -1139,13 +1150,40 @@ function TraceDetail({ traceId, onBack, onOpenTrace }: { traceId: string; onBack
                             </span>
                         ))}
                     </nav>
-                    <SessionBranchTree
-                        sessionId={currentFrame.sessionId}
-                        sessionTitle={frameTitleOf(currentFrame.sessionId)}
-                        defaultFocusedTraceId={frameStack.length <= 1 ? active.traceId : undefined}
-                        onDrillDown={drillDown}
-                        onOpenTrace={onOpenTrace}
-                    />
+                    <div class="acp-telemetry-chain-view" role="group" aria-label={text('任务链视图', 'Task chain view')}>
+                        <button
+                            type="button"
+                            class={`acp-telemetry-chain-btn${chainView === 'tree' ? ' is-active' : ''}`}
+                            aria-pressed={chainView === 'tree'}
+                            onClick={() => setChainView('tree')}
+                        >
+                            {text('分支树', 'Branch tree')}
+                        </button>
+                        <button
+                            type="button"
+                            class={`acp-telemetry-chain-btn${chainView === 'graph' ? ' is-active' : ''}`}
+                            aria-pressed={chainView === 'graph'}
+                            onClick={() => setChainView('graph')}
+                        >
+                            {text('关联图', 'Task graph')}
+                        </button>
+                    </div>
+                    {chainView === 'tree' ? (
+                        <SessionBranchTree
+                            sessionId={currentFrame.sessionId}
+                            sessionTitle={frameTitleOf(currentFrame.sessionId)}
+                            defaultFocusedTraceId={frameStack.length <= 1 ? active.traceId : undefined}
+                            onDrillDown={drillDown}
+                            onOpenTrace={onOpenTrace}
+                        />
+                    ) : (
+                        <TraceDag
+                            topology={active}
+                            selected={selectedJob}
+                            onSelect={jobId => setSelectedJob(current => current === jobId ? undefined : jobId)}
+                            onSelectSession={sessionId => drillDown(sessionId, sessionTitleOf(sessionId))}
+                        />
+                    )}
                     <details class="acp-telemetry-details">
                         <summary>{text('耗时与成本指标', 'Timing & cost metrics')}（{active.timingSummary.jobs} {text('任务', 'jobs')} · {formatMs(active.timingSummary.traceWallMs, language)} · {formatUsd(active.totalCostUsd)}）</summary>
                         <dl class="acp-telemetry-metrics">

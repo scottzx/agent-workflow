@@ -1,31 +1,75 @@
-/* Flat surfaces, hairline dividers, one blue accent for active and primary states. */
+/* ===============================================================================================
+ * Unified Design Token Layer — aligned 1:1 with DSH `@deepseek-ai/dsh-client-ui-theme` (`--dsw-*`).
+ *
+ * When embedded inside a same-origin DSH iframe, `dsw-theme-sync.ts` mirrors the live host
+ * `--dsw-*` properties & `data-theme` onto `:root`. Standalone browsers fall back seamlessly to
+ * this built-in DSH light/dark token sheet. All 7 workbench modules and future plugins share this
+ * single semantic vocabulary — never hardcode palette literals inside feature styles.
+ * =============================================================================================== */
 :root {
   color-scheme: light;
-  --bg-page: #f7f8fa;
-  --bg-card: #ffffff;
-  --bg-panel: #f2f4f7;
-  --border-color: #e3e6eb;
-  --text-main: #1d2129;
-  --text-secondary: #4e5969;
-  --text-muted: #86909c;
-  --accent: #2563eb;
-  --accent-bg: #eaf1ff;
+  /* Official DSH surface & border layers */
+  --dsw-alias-bg-base: #ffffff;
+  --dsw-alias-bg-layer-1: #f7f8fa;
+  --dsw-alias-bg-layer-2: #f1f3f6;
+  --dsw-alias-bg-layer-3: #e7eaef;
+  --dsw-alias-border-l1: rgba(15, 23, 42, 0.06);
+  --dsw-alias-border-l2: rgba(15, 23, 42, 0.1);
+  --dsw-alias-border-l3: rgba(15, 23, 42, 0.16);
+  --dsw-alias-border-l4: rgba(15, 23, 42, 0.24);
+  --dsw-alias-border-selected: rgba(37, 99, 235, 0.48);
+  /* Typography ink hierarchy */
+  --dsw-alias-label-primary: #181b20;
+  --dsw-alias-label-secondary: #4e5969;
+  --dsw-alias-label-tertiary: #86909c;
+  /* Brand & semantic states */
+  --dsw-alias-brand-primary: #18181b;
+  --dsw-alias-state-business-primary: #2563eb;
+  --dsw-alias-state-business-tertiary: rgba(37, 99, 235, 0.1);
+  --dsw-alias-state-success-primary: #15803d;
+  --dsw-alias-state-success-tertiary: rgba(21, 128, 61, 0.11);
+  --dsw-alias-state-warn-primary: #b45309;
+  --dsw-alias-state-warn-tertiary: rgba(180, 83, 9, 0.12);
+  --dsw-alias-state-error-primary: #c2410c;
+  --dsw-alias-state-error-tertiary: rgba(194, 65, 12, 0.11);
+  /* Interactive fills & scrollbars */
+  --dsw-alias-interactive-bg-hover: rgba(15, 23, 42, 0.045);
+  --dsw-alias-interactive-bg-active: rgba(15, 23, 42, 0.08);
+  --dsw-alias-scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --dsw-alias-scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
+  /* Geometry, elevation & typography */
+  --dsw-radius-sm: 6px;
+  --dsw-radius-md: 8px;
+  --dsw-radius-lg: 10px;
+  --dsw-elevation-subtle: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --dsw-elevation-prominent: 0 10px 28px rgba(15, 23, 42, 0.12);
+  --dsw-font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'PingFang SC', 'Segoe UI', sans-serif;
+  --dsw-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Compatibility aliases consumed across all 7 workbench modules -> 100% backed by `--dsw-*` */
+  --bg-page: var(--dsw-alias-bg-layer-1);
+  --bg-card: var(--dsw-alias-bg-base);
+  --bg-panel: var(--dsw-alias-bg-layer-2);
+  --border-color: var(--dsw-alias-border-l2);
+  --divider: var(--dsw-alias-border-l1);
+  --text-main: var(--dsw-alias-label-primary);
+  --text-secondary: var(--dsw-alias-label-secondary);
+  --text-muted: var(--dsw-alias-label-tertiary);
+  --accent: var(--dsw-alias-state-business-primary);
+  --accent-bg: var(--dsw-alias-state-business-tertiary);
   --on-accent: #ffffff;
-  --success: #15803d;
-  --success-bg: #e8f6ed;
-  --warning: #b45309;
-  --warning-bg: #fdf3e2;
-  --danger: #c2410c;
-  --danger-bg: #fdecea;
-  /* One radius scale: surfaces 10px, controls 7px, badges only stay pills. */
-  --radius: 10px;
-  --radius-control: 7px;
-  --radius-small: 6px;
-  --divider: #eef0f3;
-  /* The only elevation in the page: a hairline shadow for panels, controls and the primary action. */
-  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.05);
-  --shadow-2: 0 1px 3px rgba(16, 24, 40, 0.07), 0 1px 2px rgba(16, 24, 40, 0.04);
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --success: var(--dsw-alias-state-success-primary);
+  --success-bg: var(--dsw-alias-state-success-tertiary);
+  --warning: var(--dsw-alias-state-warn-primary);
+  --warning-bg: var(--dsw-alias-state-warn-tertiary);
+  --danger: var(--dsw-alias-state-error-primary);
+  --danger-bg: var(--dsw-alias-state-error-tertiary);
+  --radius: var(--dsw-radius-lg);
+  --radius-control: var(--dsw-radius-md);
+  --radius-small: var(--dsw-radius-sm);
+  --shadow-1: var(--dsw-elevation-subtle);
+  --shadow-2: var(--dsw-elevation-prominent);
+  --font-mono: var(--dsw-font-mono);
   /* One 4px spacing scale for the detail panel; space comes from these steps, never from stretched rows or UA margins. */
   --space-1: 4px;
   --space-2: 8px;
@@ -33,38 +77,81 @@
   --space-4: 16px;
   --space-5: 24px;
 }
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme='light']) {
     color-scheme: dark;
-    --bg-page: #111317;
-    --bg-card: #181b20;
-    --bg-panel: #1f2329;
-    --border-color: #2c313a;
-    --text-main: #e6e8eb;
-    --text-secondary: #b3b9c4;
-    --text-muted: #7d8592;
-    --accent: #6b9bff;
-    --accent-bg: #1c2a47;
+    --dsw-alias-bg-base: #151517;
+    --dsw-alias-bg-layer-1: #1b1c20;
+    --dsw-alias-bg-layer-2: #22242a;
+    --dsw-alias-bg-layer-3: #2a2d35;
+    --dsw-alias-border-l1: rgba(255, 255, 255, 0.06);
+    --dsw-alias-border-l2: rgba(255, 255, 255, 0.1);
+    --dsw-alias-border-l3: rgba(255, 255, 255, 0.16);
+    --dsw-alias-border-l4: rgba(255, 255, 255, 0.24);
+    --dsw-alias-border-selected: rgba(107, 155, 255, 0.52);
+    --dsw-alias-label-primary: #eceef2;
+    --dsw-alias-label-secondary: #a9b1be;
+    --dsw-alias-label-tertiary: #767f8e;
+    --dsw-alias-brand-primary: #f4f4f5;
+    --dsw-alias-state-business-primary: #6b9bff;
+    --dsw-alias-state-business-tertiary: rgba(107, 155, 255, 0.14);
+    --dsw-alias-state-success-primary: #4ade80;
+    --dsw-alias-state-success-tertiary: rgba(74, 222, 128, 0.13);
+    --dsw-alias-state-warn-primary: #fbbf24;
+    --dsw-alias-state-warn-tertiary: rgba(251, 191, 36, 0.14);
+    --dsw-alias-state-error-primary: #fb923c;
+    --dsw-alias-state-error-tertiary: rgba(251, 146, 60, 0.14);
+    --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.055);
+    --dsw-alias-interactive-bg-active: rgba(255, 255, 255, 0.1);
+    --dsw-alias-scrollbar-thumb: rgba(255, 255, 255, 0.16);
+    --dsw-alias-scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+    --dsw-elevation-subtle: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --dsw-elevation-prominent: 0 12px 32px rgba(0, 0, 0, 0.46);
     --on-accent: #0b1020;
-    --success: #4ade80;
-    --success-bg: #14301f;
-    --warning: #fbbf24;
-    --warning-bg: #3a2c10;
-    --danger: #fb923c;
-    --danger-bg: #3d1d12;
-    --divider: #242932;
-    /* Dark mode leans on borders and surface steps, not on shadows. */
-    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
-    --shadow-2: 0 1px 3px rgba(0, 0, 0, 0.4);
   }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --dsw-alias-bg-base: #151517;
+  --dsw-alias-bg-layer-1: #1b1c20;
+  --dsw-alias-bg-layer-2: #22242a;
+  --dsw-alias-bg-layer-3: #2a2d35;
+  --dsw-alias-border-l1: rgba(255, 255, 255, 0.06);
+  --dsw-alias-border-l2: rgba(255, 255, 255, 0.1);
+  --dsw-alias-border-l3: rgba(255, 255, 255, 0.16);
+  --dsw-alias-border-l4: rgba(255, 255, 255, 0.24);
+  --dsw-alias-border-selected: rgba(107, 155, 255, 0.52);
+  --dsw-alias-label-primary: #eceef2;
+  --dsw-alias-label-secondary: #a9b1be;
+  --dsw-alias-label-tertiary: #767f8e;
+  --dsw-alias-brand-primary: #f4f4f5;
+  --dsw-alias-state-business-primary: #6b9bff;
+  --dsw-alias-state-business-tertiary: rgba(107, 155, 255, 0.14);
+  --dsw-alias-state-success-primary: #4ade80;
+  --dsw-alias-state-success-tertiary: rgba(74, 222, 128, 0.13);
+  --dsw-alias-state-warn-primary: #fbbf24;
+  --dsw-alias-state-warn-tertiary: rgba(251, 191, 36, 0.14);
+  --dsw-alias-state-error-primary: #fb923c;
+  --dsw-alias-state-error-tertiary: rgba(251, 146, 60, 0.14);
+  --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.055);
+  --dsw-alias-interactive-bg-active: rgba(255, 255, 255, 0.1);
+  --dsw-alias-scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --dsw-alias-scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+  --dsw-elevation-subtle: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --dsw-elevation-prominent: 0 12px 32px rgba(0, 0, 0, 0.46);
+  --on-accent: #0b1020;
 }
 
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  background: var(--bg-page);
-  color: var(--text-main);
-  font: 14px/1.55 -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: 13.5px/1.5 var(--dsw-font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 h1, h2, h3, h4 { margin: 0 0 8px; line-height: 1.3; }
 h1 { font-size: 20px; }
@@ -211,12 +298,19 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .is-full-detail .acp-workbench-table { display: none; }
 .is-full-detail .acp-workbench-body { grid-template-columns: minmax(0, 1fr); }
 .acp-workbench-table {
+  /* Wide tables pan sideways rather than being clipped; vertical stays with the document. */
   overflow-x: auto;
+  overflow-y: visible;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: var(--radius);
   box-shadow: var(--shadow-1);
 }
+/* `width: 100%` is a floor, not a cap: a table whose nowrap headers need more room grows past it and
+   the frame above scrolls, which is the panning behaviour a wide table needs. */
+.acp-workbench-table > table { min-width: 100%; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 8px 14px; border-bottom: 1px solid var(--divider); text-align: left; vertical-align: middle; }
 th {
@@ -314,8 +408,8 @@ tbody tr:last-child td { border-bottom: 0; }
 }
 .acp-detail-tabs button[aria-selected='true'] { color: var(--accent); border-bottom-color: var(--accent); }
 /* Rows pack at the top: the content grows to dock the preview drawer, and that extra height must stay below the last row. */
-.acp-detail-content { padding: 18px 20px; display: grid; gap: var(--space-5); align-content: start; max-width: 720px; }
-.acp-detail-section { display: grid; gap: var(--space-2); align-content: start; }
+.acp-detail-content { padding: 18px 20px; display: grid; gap: var(--space-5); align-content: start; max-width: 720px; min-width: 0; }
+.acp-detail-section { display: grid; gap: var(--space-2); align-content: start; min-width: 0; }
 .acp-detail-section > h3 { margin: 0; }
 .acp-stage-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
 .acp-stage-list li { display: grid; grid-template-columns: 20px 1fr auto; gap: 8px; align-items: start; }
@@ -660,7 +754,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-ticket-card.is-l2 { border-color: var(--warning); background: var(--warning-bg); }
 .acp-crosscheck { display: grid; gap: 4px; margin-top: 8px; }
 
-.acp-dag { width: 100%; height: auto; background: var(--bg-panel); border-radius: var(--radius); }
+/* A DAG is a canvas: it keeps its intrinsic size. `width: 100%` here used to stretch a narrow, tall
+   graph to the frame width (a 228px-wide case flow was magnified 5× into 60px glyphs). */
+.acp-dag { width: auto; max-width: none; height: auto; background: var(--bg-panel); border-radius: var(--radius); }
 .acp-dag-node { fill: var(--bg-card); stroke: var(--border-color); }
 .acp-dag-node.is-completed { stroke: var(--success); }
 .acp-dag-node.is-failed { stroke: var(--danger); }
@@ -1037,13 +1133,28 @@ tbody tr:last-child td { border-bottom: 0; }
 .acp-mobile-card-head strong { flex: 1; min-width: 0; }
 
 .acp-dag-scroll {
-  overflow-x: auto;
+  /* A canvas pans in BOTH directions: it is a picture to explore, not a document to reflow. */
+  overflow: auto;
+  /* `min-width: 0` is what actually makes it scroll: as a grid item its automatic minimum width is
+     the SVG's width, so without this the frame grows to the picture and `overflow: auto` has nothing
+     to scroll (the case-flow frame was measured at 1154px inside a 390px viewport). */
+  min-width: 0;
+  width: 100%;
   max-width: 100%;
+  max-height: min(70vh, 620px);
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
   -webkit-overflow-scrolling: touch;
   border-radius: var(--radius);
   background: var(--bg-panel);
+  cursor: grab;
 }
-.acp-dag { display: block; max-width: none; background: transparent; }
+.acp-dag-scroll[data-panning='true'] { cursor: grabbing; user-select: none; }
+.acp-dag-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* `width: auto` undoes the older `.acp-dag { width: 100% }`: that rule stretched a narrow, very tall
+   SVG to the frame width, magnifying a 228px-wide graph 5× into 60px glyphs. A canvas keeps its own
+   intrinsic size and is panned instead. */
+.acp-dag { display: block; width: auto; max-width: none; height: auto; background: transparent; }
 .acp-dag-arrow { fill: var(--text-secondary); }
 .acp-dag-dot { fill: var(--text-muted); }
 .acp-dag-dot.is-completed, .acp-dag-dot.is-approved, .acp-dag-dot.is-taken { fill: var(--success); }
@@ -1078,7 +1189,9 @@ tbody tr:last-child td { border-bottom: 0; }
     bottom: 0;
     z-index: 30;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    /* Five module buttons, five equal columns: a 4-column grid dropped 智能体 onto a second row and
+       cost ~55px of first-screen height on a 390px phone. */
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 0;
     margin: 0;
     padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
@@ -1130,7 +1243,9 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-workbench-views::-webkit-scrollbar, .acp-detail-tabs::-webkit-scrollbar { display: none; }
   .acp-desktop-only { display: none !important; }
   .acp-mobile-cards { display: grid; gap: 10px; padding: 10px; }
-  .acp-workbench-table { overflow-x: visible; }
+  /* A wide table is a canvas too: it pans sideways instead of being clipped. Height stays auto, so
+     no vertical scrollbar appears inside it — the page still scrolls as one document. */
+  .acp-workbench-table { overflow-x: auto; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
   .acp-backbar {
     display: flex;
     position: sticky;
@@ -1180,7 +1295,7 @@ tbody tr:last-child td { border-bottom: 0; }
   .acp-workbench:not(.is-full-detail) .acp-agent-detail,
   .acp-workbench:not(.is-full-detail) .acp-workflow-detail,
   .acp-workbench:not(.is-full-detail) .acp-telemetry-detail-pane { grid-column: auto; }
-  .acp-workbench:not(.is-full-detail) .acp-workbench-table { overflow-x: visible; }
+  .acp-workbench:not(.is-full-detail) .acp-workbench-table { overflow-x: auto; overscroll-behavior-x: contain; }
   .acp-workbench:not(.is-full-detail) .acp-approval-queue,
   .acp-workbench:not(.is-full-detail) .acp-agent-list,
   .acp-workbench:not(.is-full-detail) .acp-workflow-list,
@@ -1437,17 +1552,56 @@ tbody tr:last-child td { border-bottom: 0; }
    block only decides colour, weight and scroll behaviour, so the picture and the geometry cannot drift. */
 .acp-telemetry-dag-section h4 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text-main); }
 .acp-telemetry-dag-scroll {
-  overflow-x: auto;
+  /* Both axes: the graph is a canvas the reader pans, never a column that gets squeezed. */
+  overflow: auto;
+  /* A grid/flex item's automatic minimum width is its content width; without this clamp the frame
+     grows to the graph and `overflow: auto` has nothing to scroll. */
+  min-width: 0;
+  width: 100%;
   max-width: 100%;
-  overscroll-behavior-x: contain;
-  /* The graph scrolls sideways on its own, with momentum, and never drags the page with it (PR-T18). */
+  max-height: min(72vh, 660px);
+  overscroll-behavior: contain;
+  /* The graph scrolls on its own, with momentum, and never drags the page with it (PR-T18). */
   -webkit-overflow-scrolling: touch;
   border: 1px solid var(--border-color);
   border-radius: var(--radius);
   background: var(--bg-panel);
   padding: 4px;
+  cursor: grab;
+  touch-action: pan-x pan-y;
 }
-.acp-telemetry-dag { display: block; max-width: none; height: auto; font-family: inherit; }
+.acp-telemetry-dag-scroll[data-panning='true'] { cursor: grabbing; user-select: none; }
+.acp-telemetry-dag-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Task-chain view switch: the vertical branch tree and the causal task graph read the same
+   topology, so the reader picks the projection instead of losing one of them. */
+.acp-telemetry-chain-view {
+  display: inline-flex;
+  gap: 2px;
+  margin: 0 0 var(--space-2);
+  padding: 2px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-control);
+  background: var(--bg-panel);
+}
+.acp-telemetry-chain-btn {
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.acp-telemetry-chain-btn:hover { color: var(--text-main); }
+.acp-telemetry-chain-btn.is-active {
+  background: var(--bg-card);
+  color: var(--text-main);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+.acp-telemetry-dag { display: block; width: auto; max-width: none; height: auto; font-family: inherit; }
 .acp-telemetry-dag-arrowhead { fill: var(--text-muted); }
 .acp-telemetry-dag-band {
   fill: color-mix(in srgb, var(--accent) 9%, transparent);
@@ -2259,4 +2413,1420 @@ tbody tr:last-child td { border-bottom: 0; }
 @media (max-width: 768px) {
   .acp-bt-gate-detail, .acp-bt-merge-title, .acp-bt-merge-turn { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
   .acp-bt-branch-title { order: 0; }
+}
+
+
+/* ===============================================================================================
+ * #acp/todos — Collapsible Task Tree, Micro-Gap Segmented Progress & Stage Summary
+ * Visual language aligned with DSH ui-theme / experimental timeline:
+ * layered low-contrast surfaces, 1px hairline rails, tabular-nums, restrained tinted tags & rings.
+ * =============================================================================================== */
+
+.acp-todo-view {
+  --todo-surface-1: var(--bg-card);
+  --todo-surface-2: color-mix(in srgb, var(--bg-panel) 72%, var(--bg-card));
+  --todo-hairline: color-mix(in srgb, var(--border-color) 78%, transparent);
+  --todo-rail: color-mix(in srgb, var(--border-color) 90%, transparent);
+  --todo-rail-hover: color-mix(in srgb, var(--accent) 45%, var(--border-color));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  /* The view is a flex item of the workbench shell: without this clamp a wide canvas child would
+     widen the whole column instead of scrolling inside its own frame. */
+  min-width: 0;
+  max-width: 100%;
+}
+
+.acp-todo-num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Status dots with subtle outer ring for active/attention states */
+.acp-todo-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: var(--text-muted);
+}
+.acp-todo-dot.is-completed { background: var(--success); }
+.acp-todo-dot.is-in_progress {
+  background: var(--accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.acp-todo-dot.is-attention {
+  background: var(--warning);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--warning) 26%, transparent);
+}
+.acp-todo-dot.is-failed {
+  background: var(--danger);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--danger) 24%, transparent);
+}
+.acp-todo-dot.is-pending {
+  background: color-mix(in srgb, var(--text-muted) 65%, var(--border-color));
+}
+.acp-todo-dot.is-superseded {
+  background: color-mix(in srgb, var(--text-muted) 45%, transparent);
+}
+
+/* Restrained low-saturation semantic tags */
+.acp-todo-soft-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--text-muted) 12%, transparent);
+  color: var(--text-secondary);
+}
+.acp-todo-soft-tag.is-completed,
+.acp-todo-soft-tag.is-step-passed {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--success);
+}
+.acp-todo-soft-tag.is-in_progress,
+.acp-todo-soft-tag.is-step-running,
+.acp-todo-soft-tag.is-step-checking {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+.acp-todo-soft-tag.is-attention,
+.acp-todo-soft-tag.is-step-awaiting_approval {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+}
+.acp-todo-soft-tag.is-failed,
+.acp-todo-soft-tag.is-step-blocked {
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+  color: var(--danger);
+}
+.acp-todo-soft-tag.is-superseded,
+.acp-todo-soft-tag.is-step-locked,
+.acp-todo-soft-tag.is-step-canceled {
+  background: color-mix(in srgb, var(--text-muted) 11%, transparent);
+  color: var(--text-muted);
+}
+
+.acp-todo-mini-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--todo-hairline);
+  background: var(--todo-surface-2);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.acp-todo-chevron {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--text-muted);
+  transition: transform 140ms ease, color 140ms ease;
+}
+.acp-todo-chevron.is-open {
+  transform: rotate(90deg);
+  color: var(--text-secondary);
+}
+
+/* Stage Progress Summary Card */
+.acp-todo-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--todo-hairline);
+  border-radius: var(--radius);
+  background: var(--todo-surface-1);
+  box-shadow: var(--shadow-1);
+}
+
+.acp-todo-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.acp-todo-summary-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.acp-todo-summary-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.acp-todo-summary-eyebrow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.acp-todo-meta-sep { opacity: 0.6; }
+
+.acp-todo-summary-headline {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-main);
+  line-height: 1.4;
+}
+
+.acp-todo-summary-pct {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex: none;
+  line-height: 1.2;
+}
+.acp-todo-summary-pct strong {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+.acp-todo-summary-pct span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.acp-todo-watchdog-pill {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+}
+.acp-todo-watchdog-pill.is-open {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+
+/* Micro-gap Segmented Progress Bar */
+.acp-todo-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.acp-todo-progress-track {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  height: 8px;
+  padding: 1px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--border-color) 55%, var(--bg-panel));
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.acp-todo-progress.is-sm .acp-todo-progress-track {
+  height: 5px;
+  padding: 0;
+  gap: 1.5px;
+}
+
+.acp-todo-progress-seg {
+  display: block;
+  min-width: 3px;
+  border-radius: 999px;
+  transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.acp-todo-progress-seg.is-completed { background: var(--success); }
+.acp-todo-progress-seg.is-in_progress {
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0%,
+    color-mix(in srgb, var(--accent) 72%, #ffffff) 50%,
+    var(--accent) 100%
+  );
+  background-size: 200% 100%;
+  animation: acp-todo-shimmer 2.4s linear infinite;
+}
+.acp-todo-progress-seg.is-attention { background: var(--warning); }
+.acp-todo-progress-seg.is-failed { background: var(--danger); }
+.acp-todo-progress-seg.is-pending { background: color-mix(in srgb, var(--text-muted) 40%, var(--border-color)); }
+
+@keyframes acp-todo-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .acp-todo-progress-seg.is-in_progress { animation: none; background: var(--accent); }
+  .acp-todo-chevron, .acp-todo-progress-seg { transition: none; }
+}
+
+.acp-todo-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.acp-todo-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-small);
+  border: 1px solid transparent;
+  background: var(--todo-surface-2);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.acp-todo-legend-item:hover {
+  border-color: var(--todo-hairline);
+  color: var(--text-main);
+}
+.acp-todo-legend-item.is-active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+.acp-todo-legend-item.is-zero { opacity: 0.55; }
+.acp-todo-legend-item strong { font-weight: 600; color: var(--text-main); }
+.acp-todo-legend-item.is-active strong { color: var(--accent); }
+
+.acp-todo-superseded-note {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Focus Grid inside Stage Summary */
+.acp-todo-focus-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--todo-hairline);
+}
+
+.acp-todo-focus-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--todo-hairline);
+  background: var(--todo-surface-2);
+}
+
+.acp-todo-focus-col header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-main);
+}
+
+.acp-todo-col-count {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.acp-todo-dispatchable-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.acp-todo-focus-list,
+.acp-todo-milestone-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.acp-todo-focus-item,
+.acp-todo-milestone-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.acp-todo-focus-text,
+.acp-todo-milestone-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-main);
+}
+
+.acp-todo-milestone-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.acp-todo-focus-link {
+  flex: none;
+  font-size: 11.5px;
+}
+
+.acp-todo-win-switch {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-small);
+  background: color-mix(in srgb, var(--border-color) 45%, var(--bg-card));
+  gap: 2px;
+}
+
+.acp-todo-win-btn {
+  border: 0;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.acp-todo-win-btn.is-active {
+  background: var(--bg-card);
+  color: var(--text-main);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+.acp-todo-milestone-empty {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.acp-todo-more-link {
+  align-self: flex-start;
+  padding: 2px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+/* Toolbar & View Switcher */
+.acp-todo-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.acp-todo-filters {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.acp-todo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.acp-todo-field input,
+.acp-todo-field select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-control);
+  background: var(--bg-card);
+  color: var(--text-main);
+  font-size: 12.5px;
+}
+
+.acp-todo-view-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.acp-todo-ghost-btn {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--todo-hairline);
+  border-radius: var(--radius-small);
+  background: var(--todo-surface-1);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.acp-todo-ghost-btn:hover {
+  background: var(--todo-surface-2);
+  color: var(--text-main);
+}
+
+.acp-todo-mode-switch {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--todo-hairline);
+  background: var(--bg-panel);
+  gap: 2px;
+}
+
+.acp-todo-mode-btn {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.acp-todo-mode-btn.is-active {
+  background: var(--bg-card);
+  color: var(--text-main);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+
+.acp-todo-readonly-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.acp-todo-truncation-banner {
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border-color));
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-card));
+  color: var(--text-main);
+  font-size: 12px;
+}
+
+/* Collapsible Task Tree */
+.acp-todo-tree {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.acp-todo-board.has-header {
+  border: 1px solid var(--todo-hairline);
+  border-radius: var(--radius);
+  background: var(--todo-surface-1);
+  overflow: hidden;
+}
+
+.acp-todo-board-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--todo-hairline);
+  background: var(--todo-surface-2);
+  color: var(--text-main);
+  cursor: pointer;
+  text-align: left;
+}
+
+.acp-todo-board-origin {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.acp-todo-board-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.acp-todo-board.has-header .acp-todo-board-body {
+  padding: var(--space-2) var(--space-3) var(--space-3);
+}
+
+/* Wave / Layer Group */
+.acp-todo-wave {
+  border: 1px solid var(--todo-hairline);
+  border-radius: var(--radius);
+  background: var(--todo-surface-1);
+  overflow: hidden;
+}
+
+.acp-todo-wave-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-main);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+.acp-todo-wave-head:hover {
+  background: var(--todo-surface-2);
+}
+
+.acp-todo-wave-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.acp-todo-wave-count {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.acp-todo-wave-bar {
+  width: 110px;
+  margin-left: auto;
+  flex: none;
+}
+
+.acp-todo-wave-pct {
+  width: 36px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.acp-todo-wave-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 10px 10px 18px;
+  border-top: 1px solid var(--todo-hairline);
+  position: relative;
+}
+.acp-todo-wave-body::before {
+  content: '';
+  position: absolute;
+  left: 17px;
+  top: 6px;
+  bottom: 10px;
+  width: 1px;
+  background: var(--todo-rail);
+  transition: background-color 140ms ease;
+}
+.acp-todo-wave:hover > .acp-todo-wave-body::before {
+  background: var(--todo-rail-hover);
+}
+
+/* Todo Tree Node */
+.acp-todo-node {
+  border-radius: var(--radius-control);
+  padding-left: 10px;
+  transition: background-color 140ms ease, box-shadow 200ms ease;
+}
+.acp-todo-node.is-highlighted,
+.acp-todo-queue-member.is-highlighted {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.acp-todo-node-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 8px 7px 4px;
+  border-radius: var(--radius-control);
+  transition: background-color 120ms ease;
+}
+.acp-todo-node-main:hover {
+  background: var(--todo-surface-2);
+}
+
+.acp-todo-node-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+.acp-todo-node-toggle.is-leaf { cursor: default; }
+.acp-todo-leaf-spacer { width: 13px; height: 13px; display: inline-block; }
+
+.acp-todo-node-main > .acp-todo-dot { margin-top: 6px; }
+
+.acp-todo-node-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.acp-todo-node-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.acp-todo-node-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-main);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.acp-todo-node-title.is-done {
+  color: var(--text-secondary);
+}
+
+.acp-todo-node-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.acp-todo-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.acp-todo-meta-chip {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--todo-surface-2);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+}
+
+.acp-todo-node-aside {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.acp-todo-job-link {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* Progressive disclosure detail card */
+.acp-todo-node-detail {
+  margin: 2px 6px 8px 28px;
+  padding: 9px 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--todo-hairline);
+  background: var(--todo-surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.acp-todo-goal-preview {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* Dependency chips */
+.acp-todo-deps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.acp-todo-deps-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.acp-todo-dep-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--todo-hairline);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+.acp-todo-dep-chip:hover { border-color: var(--accent); color: var(--accent); }
+.acp-todo-dep-chip.is-satisfied { color: var(--success); border-color: color-mix(in srgb, var(--success) 35%, var(--border-color)); }
+.acp-todo-dep-chip.is-attention { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 40%, var(--border-color)); }
+.acp-todo-dep-chip.is-failed { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--border-color)); }
+.acp-todo-dep-chip.is-external { cursor: default; opacity: 0.72; }
+
+/* Steps list */
+.acp-todo-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 10px;
+  border-left: 1px solid var(--todo-rail);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.acp-todo-step-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+.acp-todo-step-row.is-current {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+
+.acp-todo-step-idx {
+  width: 16px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-align: right;
+  flex: none;
+}
+
+.acp-todo-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  flex: none;
+}
+.acp-todo-step-dot.is-passed { background: var(--success); }
+.acp-todo-step-dot.is-running,
+.acp-todo-step-dot.is-checking { background: var(--accent); }
+.acp-todo-step-dot.is-awaiting_approval { background: var(--warning); }
+.acp-todo-step-dot.is-blocked { background: var(--danger); }
+
+.acp-todo-step-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-main);
+}
+
+.acp-todo-past-jobs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Vertical Queue Group Node */
+.acp-todo-queue {
+  margin: 4px 0 4px 10px;
+  border: 1px solid var(--todo-hairline);
+  border-radius: var(--radius-control);
+  background: var(--todo-surface-2);
+  overflow: hidden;
+}
+
+.acp-todo-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 7px 10px;
+}
+
+.acp-todo-queue-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-main);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.acp-todo-queue-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.acp-todo-queue-right .acp-todo-progress { width: 76px; }
+
+.acp-todo-queue-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px 8px 18px;
+  border-top: 1px solid var(--todo-hairline);
+  background: var(--todo-surface-1);
+}
+
+.acp-todo-queue-member {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: 6px;
+}
+.acp-todo-queue-member > .acp-todo-dot { margin-top: 6px; }
+.acp-todo-queue-member.is-current {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.acp-todo-inline-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+
+/* Dependency graph view — real dependsOn edges with arrowheads, laid out per origin board. */
+.acp-todo-graph-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.acp-todo-graph-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  /* Every link in this chain is a flex/grid item, whose automatic minimum width is its CONTENT
+     width. Without these clamps the 1168px canvas stretches its frame to 1188px, so `overflow: auto`
+     has nothing to scroll: the picture bleeds over the page instead of panning inside the frame. */
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+
+.acp-todo-graph-board {
+  border: 1px solid var(--todo-hairline);
+  border-radius: var(--radius);
+  background: var(--todo-surface-1);
+  overflow: hidden;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+
+.acp-todo-graph-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--todo-hairline);
+  background: var(--todo-surface-2);
+}
+
+.acp-todo-graph-count {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.acp-todo-graph-scroll {
+  /* A canvas pans in BOTH directions. `overflow: auto` on both axes is what lets a phone drag the
+     graph sideways AND down inside its own frame instead of folding it into a tall column. */
+  overflow: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  /* The frame must be narrower than its content, or there is nothing to pan. */
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  max-height: min(72vh, 640px);
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--todo-surface-2);
+  cursor: grab;
+  touch-action: pan-x pan-y;
+}
+.acp-todo-graph-scroll:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* `data-panning` is set by useCanvasPan only while a mouse drag is actually moving the canvas. */
+.acp-todo-graph-scroll[data-panning='true'] {
+  cursor: grabbing;
+  user-select: none;
+}
+
+.acp-todo-graph-canvas {
+  position: relative;
+}
+
+.acp-todo-graph-edges {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.acp-todo-graph-link {
+  fill: none;
+  stroke: color-mix(in srgb, var(--accent) 52%, var(--border-color));
+  stroke-width: 1.4;
+}
+
+.acp-todo-graph-arrowhead {
+  fill: color-mix(in srgb, var(--accent) 52%, var(--border-color));
+}
+
+.acp-todo-graph-edge.is-skip .acp-todo-graph-link {
+  stroke-dasharray: 5 4;
+}
+
+.acp-todo-graph-edge.is-backward .acp-todo-graph-link {
+  stroke: color-mix(in srgb, var(--warning) 55%, var(--border-color));
+}
+
+.acp-todo-graph-node {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 9px;
+  border: 1px solid var(--todo-hairline);
+  border-left: 3px solid var(--text-muted);
+  border-radius: var(--radius-control);
+  background: var(--todo-surface-1);
+  overflow: hidden;
+}
+.acp-todo-graph-node > .acp-todo-dot { margin-top: 5px; }
+.acp-todo-graph-node.is-completed { border-left-color: var(--success); }
+.acp-todo-graph-node.is-in_progress { border-left-color: var(--accent); }
+.acp-todo-graph-node.is-attention { border-left-color: var(--warning); }
+.acp-todo-graph-node.is-failed { border-left-color: var(--danger); }
+.acp-todo-graph-node.is-superseded { border-left-color: color-mix(in srgb, var(--text-muted) 45%, transparent); }
+
+.acp-todo-graph-node-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.acp-todo-graph-node-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-main);
+}
+.acp-todo-graph-node-title.is-done {
+  color: var(--text-secondary);
+}
+
+.acp-todo-graph-node-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.acp-todo-graph-external,
+.acp-todo-graph-cycle,
+.acp-todo-graph-empty {
+  margin: 0;
+  padding: 0 12px 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.acp-todo-graph-cycle { color: var(--warning); }
+
+@media (max-width: 768px) {
+  .acp-todo-summary-card { padding: var(--space-3); }
+  .acp-todo-focus-grid { grid-template-columns: 1fr; }
+  .acp-todo-wave-bar { width: 64px; }
+  .acp-todo-queue-head { flex-wrap: wrap; }
+  .acp-todo-node-main { flex-wrap: wrap; }
+  .acp-todo-node-aside { width: 100%; padding-left: 26px; }
+  .acp-todo-node-detail { margin-left: 14px; }
+  /* The dependency graph keeps its real canvas geometry on a phone and is PANNED, not folded:
+     the frame keeps both axes scrollable so a swipe moves the picture instead of the page. */
+  .acp-todo-graph-list { gap: var(--space-2); }
+  .acp-todo-graph-scroll {
+    overflow: auto;
+    max-height: min(68vh, 520px);
+    padding: 8px 10px 10px;
+  }
+  .acp-todo-graph-node { padding: 7px 9px; }
+  .acp-todo-graph-node-title { font-size: 12.5px; }
+  .acp-todo-graph-head { padding: 8px 10px; }
+  .acp-todo-graph-count { font-size: 11px; }
+}
+
+
+/* ===============================================================================================
+ * Whole-Workbench DSH Visual Craft Layer (all 7 modules + Shell)
+ * Powered 100% by `--dsw-*` tokens so embedded & standalone views share DSH Timeline's precision.
+ * =============================================================================================== */
+
+/* DSH-aligned subtle scrollbars & accessible focus ring */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--dsw-alias-scrollbar-thumb) transparent;
+}
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: var(--dsw-alias-scrollbar-thumb);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--dsw-alias-scrollbar-thumb-hover);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--dsw-alias-border-selected);
+  outline-offset: 1px;
+}
+
+/* Global Shell & Navigation Bar */
+.acp-workbench-header {
+  min-height: 52px;
+  background: var(--dsw-alias-bg-base);
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  box-shadow: none;
+}
+
+.acp-workbench-title h1 {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--dsw-alias-label-primary);
+}
+
+.acp-module-switch {
+  gap: 3px;
+}
+
+.acp-module-switch button {
+  padding: 5px 10px;
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.acp-module-switch button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.acp-module-switch button[aria-pressed='true'] {
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+}
+
+/* Buttons & Inputs */
+.acp-button {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: none;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.acp-button:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover);
+  border-color: var(--dsw-alias-border-l3);
+}
+.acp-button:active:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-active);
+}
+.acp-primary {
+  background: var(--dsw-alias-state-business-primary);
+  border-color: transparent;
+  color: var(--on-accent);
+}
+.acp-primary:hover:not(:disabled) {
+  background: var(--dsw-alias-state-business-primary);
+  border-color: transparent;
+  filter: brightness(1.06);
+}
+
+input, textarea, select {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+input:hover, textarea:hover, select:hover {
+  border-color: var(--dsw-alias-border-l3);
+}
+
+/* Segmented Secondary Filter Track */
+.acp-workbench-views {
+  padding: 2px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.acp-workbench-views button {
+  padding: 4px 10px;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 12.5px;
+  color: var(--dsw-alias-label-secondary);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.acp-workbench-views button[aria-pressed='true'] {
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: var(--dsw-elevation-subtle);
+}
+
+/* Unified DSH Status Badges across ALL 7 modules: crisp 6px dot + soft tinted surface */
+.acp-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+.acp-status::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+  background: currentColor;
+}
+.acp-status-working,
+.acp-status-submitted,
+.acp-status-processing,
+.acp-status-resuming {
+  background: var(--dsw-alias-state-business-tertiary);
+  color: var(--dsw-alias-state-business-primary);
+}
+.acp-status-working::before,
+.acp-status-processing::before {
+  box-shadow: 0 0 0 2px var(--dsw-alias-state-business-tertiary);
+}
+.acp-status-completed,
+.acp-status-approved,
+.acp-status-applied,
+.acp-status-accepted {
+  background: var(--dsw-alias-state-success-tertiary);
+  color: var(--dsw-alias-state-success-primary);
+}
+.acp-status-waiting_human,
+.acp-status-awaiting_human,
+.acp-status-pending,
+.acp-status-input_required,
+.acp-status-changes_requested,
+.acp-status-acceptance_changes {
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-state-warn-primary);
+}
+.acp-status-waiting_human::before,
+.acp-status-awaiting_human::before,
+.acp-status-input_required::before {
+  box-shadow: 0 0 0 2px var(--dsw-alias-state-warn-tertiary);
+}
+.acp-status-failed,
+.acp-status-rejected,
+.acp-status-canceled,
+.acp-status-unwatched,
+.acp-status-tool_blocked {
+  background: var(--dsw-alias-state-error-tertiary);
+  color: var(--dsw-alias-state-error-primary);
+}
+.acp-status-failed::before,
+.acp-status-tool_blocked::before {
+  box-shadow: 0 0 0 2px var(--dsw-alias-state-error-tertiary);
+}
+
+/* Tables, Cards, Split Lists & Detail Panes (Tasks / Approvals / Cases / Workflows / Agents / Telemetry) */
+.acp-workbench-table,
+.acp-detail,
+.acp-approval-queue,
+.acp-agent-list,
+.acp-agent-detail,
+.acp-workflow-list,
+.acp-workflow-detail {
+  background: var(--dsw-alias-bg-base);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  box-shadow: none;
+}
+
+th {
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+}
+td {
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.acp-task-row:hover td,
+.acp-approval-row:hover,
+.acp-agent-row:hover,
+.acp-workflow-row:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+.acp-task-row.is-selected td,
+.acp-approval-row.is-selected,
+.acp-agent-row.is-selected,
+.acp-workflow-row.is-selected {
+  background: var(--dsw-alias-state-business-tertiary);
+}
+
+.acp-task-updated,
+.acp-step-progress-pill,
+.acp-step-summary-stat,
+.acp-case-dag-cycle {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Detail Header, Tabs & Step Orchestration Panel */
+.acp-detail-header {
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1);
+  border-radius: var(--dsw-radius-lg) var(--dsw-radius-lg) 0 0;
+}
+.acp-detail-tabs {
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+}
+.acp-detail-tabs button {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+  transition: color 120ms ease, border-color 120ms ease;
+}
+.acp-detail-tabs button:hover {
+  color: var(--dsw-alias-label-primary);
+}
+.acp-detail-tabs button[aria-selected='true'] {
+  color: var(--dsw-alias-state-business-primary);
+  border-bottom-color: var(--dsw-alias-state-business-primary);
+  font-weight: 600;
+}
+
+.acp-attempt,
+.acp-context,
+.acp-process-request,
+.acp-review-event,
+.acp-artifact-group,
+.acp-script-slide,
+.acp-child-task,
+.acp-ticket-card {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.acp-step-chip {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-left-width: 3px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.acp-case-dag-layer,
+.acp-case-workflow-export {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.acp-case-dag-node-card,
+.acp-route-proposal-card {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+}
+
+/* Re-bind Todos view onto exact `--dsw-*` tokens directly */
+.acp-todo-view {
+  --todo-surface-1: var(--dsw-alias-bg-base);
+  --todo-surface-2: var(--dsw-alias-bg-layer-1);
+  --todo-hairline: var(--dsw-alias-border-l2);
+  --todo-rail: var(--dsw-alias-border-l2);
+  --todo-rail-hover: var(--dsw-alias-border-selected);
 }
