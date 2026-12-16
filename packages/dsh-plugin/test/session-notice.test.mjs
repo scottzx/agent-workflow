@@ -555,3 +555,95 @@ test('C: an unexpected runtime failure before admission is a 500, while client i
   assert.equal(badJson.status, 400);
   assert.equal((await badJson.json()).result.ok, false);
 });
+
+test('D: anonymous deliver route enforces POST-only, direct loopback socket/Host, no proxy forwarding headers, and safe Origin parsing', async t => {
+  const { agent, ctx } = singleAgentContext();
+  const handler = createSessionDeliverHandler(ctx);
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === SESSION_DELIVER_PATH) {
+      void handler(req, res);
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  t.after(() => new Promise(resolve => server.close(() => resolve())));
+  const base = `http://127.0.0.1:${address.port}`;
+
+  // 1. Non-POST method rejected with 405 + Allow: POST
+  const getRes = await fetch(`${base}${SESSION_DELIVER_PATH}`, { method: 'GET' });
+  assert.equal(getRes.status, 405);
+  assert.equal(getRes.headers.get('allow'), 'POST');
+  assert.equal((await getRes.json()).result.ok, false);
+
+  // 2. Proxy forwarding headers rejected with 403 even on loopback socket
+  for (const [headerName, headerValue] of [
+    ['x-forwarded-for', '100.88.1.2'],
+    ['x-forwarded-host', 'scott-mac.tailfb4720.ts.net:3082'],
+    ['x-real-ip', '100.88.1.2'],
+    ['forwarded', 'for=100.88.1.2'],
+    ['tailscale-user-login', 'scott@example.com'],
+  ]) {
+    const proxied = await postTo(base, deliveryEnvelope(`proxied-${headerName}`, { mode: 'queue', form: 'relay', text: 'blocked' }), {
+      [headerName]: headerValue,
+    });
+    assert.equal(proxied.status, 403, `${headerName} must be rejected`);
+    assert.match((await proxied.json()).result.error.message, /Proxied delivery is not allowed/);
+  }
+
+  // 3. Malformed Origin (e.g. sandboxed iframe `Origin: null`) returns 403, never 500
+  const nullOrigin = await postTo(base, deliveryEnvelope('null-origin', { mode: 'queue', form: 'relay', text: 'blocked' }), {
+    Origin: 'null',
+  });
+  assert.equal(nullOrigin.status, 403);
+  assert.match((await nullOrigin.json()).result.error.message, /Cross-origin delivery is not allowed/);
+
+  // 4. Direct invocation with non-loopback socket or Tailscale/external Host header fails closed with 403
+  const callSynthetic = async ({ remoteAddress, host }) => {
+    let statusCode = 200;
+    const headers = {};
+    let body = '';
+    const req = Object.assign((async function* () {
+      yield Buffer.from(JSON.stringify(deliveryEnvelope('synthetic', { mode: 'queue', form: 'relay', text: 'blocked' })));
+    })(), {
+      method: 'POST',
+      headers: host === undefined ? {} : { host },
+      socket: { remoteAddress },
+    });
+    const res = {
+      setHeader(name, value) { headers[name.toLowerCase()] = value; },
+      set statusCode(code) { statusCode = code; },
+      get statusCode() { return statusCode; },
+      end(chunk) { body += String(chunk ?? ''); },
+    };
+    await handler(req, res);
+    return { statusCode, body: JSON.parse(body) };
+  };
+
+  for (const probe of [
+    { remoteAddress: '100.88.227.56', host: '127.0.0.1:3082' },
+    { remoteAddress: undefined, host: '127.0.0.1:3082' },
+    { remoteAddress: '127.0.0.1', host: 'scott-mac.tailfb4720.ts.net:3082' },
+    { remoteAddress: '127.0.0.1', host: '127.0.0.1.evil.example:3082' },
+    { remoteAddress: '127.0.0.1', host: '127.0.0.1@evil.example:3082' },
+    { remoteAddress: '127.0.0.1', host: undefined },
+  ]) {
+    const out = await callSynthetic(probe);
+    assert.equal(out.statusCode, 403, `expected 403 for ${JSON.stringify(probe)}`);
+    assert.equal(out.body.result.ok, false);
+    assert.match(out.body.result.error.message, /Loopback delivery only/);
+  }
+
+  // 5. Nothing was delivered by any rejected attempt; valid direct localhost delivery still succeeds
+  assert.equal(agent.inbox.nextTurn.length, 0);
+  const okRes = await fetch(`http://localhost:${address.port}${SESSION_DELIVER_PATH}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(deliveryEnvelope('direct-localhost-ok', { mode: 'queue', form: 'relay', text: 'delivered' })),
+  });
+  assert.equal(okRes.status, 200);
+  assert.equal(agent.inbox.nextTurn.length, 1);
+});
