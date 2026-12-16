@@ -1117,6 +1117,16 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
       updatedAt: '2026-12-14T10:07:00.000Z',
       execution: { service: 'macmini' },
     },
+    {
+      jobId: 'job-failed-no-session',
+      title: '派发中断任务',
+      originSessionId: 'parent-1',
+      displayStatus: 'unknown',
+      executionStatus: 'unknown',
+      diagnostic: 'A2A storage is read-only',
+      createdAt: '2026-12-14T10:02:00.000Z',
+      updatedAt: '2026-12-14T10:08:00.000Z',
+    },
   ];
 
   const fetchMock = async url => {
@@ -1270,14 +1280,21 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
   const snap1 = store.getSnapshot();
   const snap2 = store.getSnapshot();
   assert.strictEqual(snap1, snap2, 'repeated getSnapshot calls must return the same array reference');
-  assert.equal(snap1.length, 3);
+  assert.equal(snap1.length, 4);
 
   const localItem = snap1.find(item => item.id === 'job-local-failed');
   const nestedItem = snap1.find(item => item.id === 'job-nested-working');
   const remoteItem = snap1.find(item => item.id === 'job-remote');
+  const failedNoSessionItem = snap1.find(item => item.id === 'job-failed-no-session');
   assert.equal(localItem.status, 'failed');
+  assert.equal(localItem.action?.kind, 'goto');
   assert.equal(nestedItem.status, 'running');
+  assert.equal(nestedItem.action?.kind, 'goto');
   assert.equal(remoteItem.status, 'attention');
+  assert.equal(remoteItem.action, undefined, 'remote task without local session is display-only in session panel');
+  assert.equal(failedNoSessionItem.status, 'failed');
+  assert.equal(failedNoSessionItem.action, undefined, 'failed task without backendSessionId does not jump to workbench/approvals');
+  assert.ok(failedNoSessionItem.details.description.some(line => line.includes('A2A storage is read-only')), 'failed task without progressSummary falls back to diagnostic in hover description');
   assert.ok(nestedItem.details.description.some(line => line.includes('iOS 安装任务')), 'nested task hover description carries ancestor breadcrumb');
   assert.ok(localItem.details.description.some(line => line.includes('权限请求超时')), 'failed task hover description carries progress/failure summary');
 
