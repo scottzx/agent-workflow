@@ -974,6 +974,13 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
     setNotice(task?.backendTaskId ? t('remoteNotice') : t('openError'));
   };
 
+  const openTaskSessionOnly = async task => {
+    const targetSessionId = await resolveLocalTaskSessionId(task);
+    if (!targetSessionId) return false;
+    const executed = visibility.getSnapshot().executedSessionIds?.has(targetSessionId) ?? true;
+    return openSessionSafe(ctx, targetSessionId, { title: task?.title, executed });
+  };
+
   const openTaskAsideFromUi = async (task, dismissOverlay) => {
     const targetSessionId = await resolveLocalTaskSessionId(task);
     if (targetSessionId) {
@@ -1494,26 +1501,33 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
         ? (parseTimestampMs(task.createdAt) ?? parseTimestampMs(task.updatedAt))
         : (parseTimestampMs(task.updatedAt) ?? parseTimestampMs(task.createdAt));
       const title = task.title || task.jobId;
-      const handlerKey = `${task.jobId}:${task.backendSessionId ?? ''}:${task.backendTaskId ?? ''}`;
-      let onClick = openHandlers.get(handlerKey);
-      if (onClick === undefined) {
-        const boundTask = task;
-        onClick = () => { void openTaskFromUi(boundTask); };
-        openHandlers.set(handlerKey, onClick);
+      let action;
+      if (isLocal) {
+        const handlerKey = `${task.jobId}:${task.backendSessionId ?? ''}:${task.backendTaskId ?? ''}`;
+        let onClick = openHandlers.get(handlerKey);
+        if (onClick === undefined) {
+          const boundTask = task;
+          onClick = () => { void openTaskSessionOnly(boundTask); };
+          openHandlers.set(handlerKey, onClick);
+        }
+        action = { kind: 'goto', onClick };
       }
       const description = [];
       if (role) description.push(formatCopy(t, 'hoverRole', { role }));
       if (ancestors.length > 0) description.push(formatCopy(t, 'hoverFrom', { path: ancestors.join(' / ') }));
-      if (typeof task.progressSummary === 'string' && task.progressSummary.trim()
-        && (status === 'attention' || status === 'failed')) {
-        description.push(task.progressSummary.trim());
+      if (status === 'attention' || status === 'failed') {
+        const detailSummary = (typeof task.progressSummary === 'string' && task.progressSummary.trim())
+          || (typeof task.error?.message === 'string' && task.error.message.trim())
+          || (typeof task.diagnostic === 'string' && task.diagnostic.trim())
+          || '';
+        if (detailSummary) description.push(detailSummary);
       }
       items.push({
         id: task.jobId,
         status,
         text: title,
         time,
-        action: { kind: 'goto', onClick },
+        ...(action ? { action } : {}),
         details: {
           title,
           statusText: [panelStatusLabel(status, t), localityLabel].filter(Boolean).join(' · '),
