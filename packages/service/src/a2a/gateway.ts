@@ -8936,17 +8936,14 @@ export class RemoteAgentGateway {
     if (origins.size === 0) return view;
     const sessionsDir = this.config.sessionTimeline?.sessionsDir;
     const coldBudget: TelemetryColdReadBudget = { active: true, used: 0, limit: TELEMETRY_COLD_READ_BUDGET };
-    const clip = (value?: string): string | undefined => {
-      const trimmed = value?.trim();
-      if (!trimmed) return undefined;
-      return trimmed.length > 120 ? `${trimmed.slice(0, 119)}…` : trimmed;
-    };
     const originMeta: Record<string, { sessionTitle?: string; workspaceLabel?: string }> = {};
     for (const sessionId of origins) {
       try {
         const meta = await this.readSessionMetadataGated(sessionId, sessionsDir, coldBudget);
-        const sessionTitle = clip(meta.title);
-        const workspaceLabel = clip((meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined) ?? meta.workspaceLabel);
+        const rawTitle = meta.title?.trim();
+        const rawWorkspace = ((meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined) ?? meta.workspaceLabel)?.trim();
+        const sessionTitle = rawTitle ? clipCodePoints(rawTitle, 120) : undefined;
+        const workspaceLabel = rawWorkspace ? clipCodePoints(rawWorkspace, 120) : undefined;
         if (sessionTitle || workspaceLabel) {
           originMeta[sessionId] = {
             ...(sessionTitle ? { sessionTitle } : {}),

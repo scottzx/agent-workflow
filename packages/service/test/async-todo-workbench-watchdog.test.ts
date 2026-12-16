@@ -1096,7 +1096,7 @@ test('CR M1/S3: GET /workbench/todos originMeta strictly respects allowedOrigins
     writeFileSync(join(dir, 'session.v4.jsonl'), journal, 'utf8');
   };
 
-  const longTitle = 'A'.repeat(150);
+  const longTitle = '😀'.repeat(130);
   writeSession(ORIGIN, longTitle, '/tmp/alpha-project');
   writeSession(OTHER, 'Secret Hidden Session', '/tmp/secret-project');
 
@@ -1115,7 +1115,8 @@ test('CR M1/S3: GET /workbench/todos originMeta strictly respects allowedOrigins
   const allowedOnly = await (await restricted.request('/workbench/todos')).json() as typeof probeHidden;
   assert.ok(allowedOnly.originMeta?.[ORIGIN], 'allowed origin receives metadata');
   assert.equal(allowedOnly.originMeta?.[OTHER], undefined, 'hidden origin never appears in originMeta');
-  assert.equal(allowedOnly.originMeta?.[ORIGIN]?.sessionTitle?.length, 120, 'overlong sessionTitle is clipped to 120 chars');
+  assert.equal(Array.from(allowedOnly.originMeta?.[ORIGIN]?.sessionTitle ?? '').length, 120, 'overlong emoji sessionTitle is clipped to 120 code points without splitting surrogates');
+  assert.equal(/[\uD800-\uDFFF]/.test((allowedOnly.originMeta?.[ORIGIN]?.sessionTitle ?? '').replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false, 'no lone surrogate after clipping');
   assert.ok(allowedOnly.originMeta?.[ORIGIN]?.sessionTitle?.endsWith('…'));
 
   // 2. Empty allow-list: even querying a seeded origin returns no originMeta.
