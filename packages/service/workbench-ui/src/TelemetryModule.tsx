@@ -51,7 +51,7 @@ import type {
     AcpTraceSummary,
     AcpTraceTopology,
 } from './types';
-import { date, EmptyState, ErrorState, language, Status, text } from './ui';
+import { date, EmptyState, ErrorState, InfoHint, language, Status, text } from './ui';
 
 const SHAPES: AcpTraceShape[] = ['single_hop', 'sequential', 'parallel_fanout', 'rework_loop', 'hybrid_dag'];
 const SHAPE_FILTERS: Array<AcpTraceShape | 'all'> = ['all', ...SHAPES];
@@ -1432,7 +1432,17 @@ function SessionSpectrumPanel({ spectrum, onOpenTrace }: { spectrum: AcpSessionS
  * view, not a shareable target; a hash change to another module unmounts it and the gateway reloads
  * the list on the next visit.
  */
-export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
+export function TelemetryModule({
+    refreshKey,
+    activeTab,
+    onSwitchTab,
+    onCountsChange,
+}: {
+    refreshKey: number;
+    activeTab?: 'spectrum' | 'topology';
+    onSwitchTab?: (next: 'spectrum' | 'topology') => void;
+    onCountsChange?: (counts: { sessions?: number; traces?: number }) => void;
+}) {
     const [list, setList] = useState<AcpTraceList | null>(null);
     const [spectrum, setSpectrum] = useState<AcpSessionSpectrum | null>(null);
     const [loading, setLoading] = useState(true);
@@ -1446,15 +1456,20 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
     const [openOnly, setOpenOnly] = useState(false);
     /** PR-T7: the selected workspace capsule; `undefined` = 全部工作空间 (grouped). */
     const [workspace, setWorkspace] = useState<string | undefined>(undefined);
-    const [tab, setTab] = useState<'spectrum' | 'topology'>('spectrum');
+    const [internalTab, setInternalTab] = useState<'spectrum' | 'topology'>('spectrum');
+    const tab = activeTab ?? internalTab;
     /** The painted sub-view, readable outside a state updater (updaters must stay side-effect free). */
     const tabRef = useRef(tab);
     tabRef.current = tab;
     /** PR-T18: 会话分支 ↔ 任务链列表 swaps the whole pane, so the arriving view starts at its top. */
     const switchTab = useCallback((next: 'spectrum' | 'topology') => {
+        if (onSwitchTab) {
+            onSwitchTab(next);
+            return;
+        }
         if (tabRef.current !== next) scrollPageToTop();
-        setTab(next);
-    }, []);
+        setInternalTab(next);
+    }, [onSwitchTab]);
 
     useEffect(() => {
         let disposed = false;
@@ -1469,6 +1484,10 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
             setSpectrumError(sessionsResult.status === 'rejected' ? failureText(sessionsResult.reason) : '');
             if (tracesResult.status === 'fulfilled') setList(tracesResult.value);
             if (sessionsResult.status === 'fulfilled') setSpectrum(sessionsResult.value);
+            onCountsChange?.({
+                sessions: sessionsResult.status === 'fulfilled' ? sessionsResult.value.sessions.length : undefined,
+                traces: tracesResult.status === 'fulfilled' ? tracesResult.value.total : undefined,
+            });
             setLoading(false);
         })();
         return () => {
@@ -1489,22 +1508,25 @@ export function TelemetryModule({ refreshKey }: { refreshKey: number }) {
 
     return (
         <div class="acp-telemetry-module">
-            <p class="acp-agent-note">
-                {text(
-                    '这里只读：接口只做 GET，不写账本、不改状态。所有指标均来自网关统计投影，页面不重算。',
-                    'Read-only: these routes are GETs that write no ledger and never change state. Every number comes from the gateway projection; the page recomputes nothing.'
+            <InfoHint
+                summary={text('只读视图说明', 'Read-only view')}
+                detail={text(
+                    '本页仅用于只读观测，不会写入账本或修改任务状态；所有统计指标均直接来自网关投影。',
+                    'This view is strictly read-only and never mutates ledger or task state; every metric comes directly from the gateway projection.',
                 )}
-            </p>
-            <nav class="acp-workbench-views" aria-label={text('协作视图', 'Collaboration views')}>
-                <button type="button" aria-pressed={tab === 'spectrum'} onClick={() => switchTab('spectrum')}>
-                    {text('会话分支', 'Sessions')}
-                    <span class="acp-nums">{spectrum?.sessions.length ?? 0}</span>
-                </button>
-                <button type="button" aria-pressed={tab === 'topology'} onClick={() => switchTab('topology')}>
-                    {text('任务链列表', 'Task chains')}
-                    <span class="acp-nums">{list?.total ?? 0}</span>
-                </button>
-            </nav>
+            />
+            {!onSwitchTab && (
+                <nav class="acp-workbench-views" aria-label={text('协作视图', 'Collaboration views')}>
+                    <button type="button" aria-pressed={tab === 'spectrum'} onClick={() => switchTab('spectrum')}>
+                        {text('会话分支', 'Sessions')}
+                        <span class="acp-nums">{spectrum?.sessions.length ?? 0}</span>
+                    </button>
+                    <button type="button" aria-pressed={tab === 'topology'} onClick={() => switchTab('topology')}>
+                        {text('任务链列表', 'Task chains')}
+                        <span class="acp-nums">{list?.total ?? 0}</span>
+                    </button>
+                </nav>
+            )}
             {loading && !list && !spectrum && <p class="acp-muted">{text('正在读取协作数据…', 'Loading telemetry…')}</p>}
             {tab === 'spectrum' && spectrumError && (
                 <ErrorState title={text('会话分支读取失败', 'Could not load sessions')} message={spectrumError} onRetry={() => setReload(value => value + 1)} />

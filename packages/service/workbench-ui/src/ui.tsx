@@ -211,3 +211,19 @@ export function ErrorState({ title, message, onRetry }: { title: string; message
         </div>
     );
 }
+
+/**
+ * Compact collapsible explanation badge (`?`). Keeps compliance / read-only boundary disclosures
+ * accessible on demand without pushing the first-screen content down by 50-70px.
+ */
+export function InfoHint({ summary, detail }: { summary: string; detail: string }) {
+    return (
+        <details class="acp-info-hint">
+            <summary class="acp-info-hint-trigger" title={detail}>
+                <span class="acp-info-hint-icon" aria-hidden="true">?</span>
+                <span>{summary}</span>
+            </summary>
+            <p class="acp-info-hint-body">{detail}</p>
+        </details>
+    );
+}

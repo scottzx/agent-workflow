@@ -26,6 +26,7 @@ import {
     emptyBuckets,
     filterMilestonesByWindow,
     formatMilestoneText,
+    formatOriginHeading,
     formatStageHeadline,
     lifecycleForProgressBucket,
     type ProgressBarModel,
@@ -38,6 +39,7 @@ import {
     type TodoWaveGroup,
 } from './todos-model';
 import type {
+    AcpOriginMeta,
     AcpTodoJob,
     AcpTodoLifecycle,
     AcpTodoList,
@@ -48,7 +50,7 @@ import type {
     AcpTodoStep,
     AcpTodoSummary,
 } from './types';
-import { EmptyState, ErrorState, Status, date, errorText, language, text } from './ui';
+import { EmptyState, ErrorState, InfoHint, Status, date, errorText, language, text } from './ui';
 
 /** The lifecycle filter values. `all` is the absence of a filter, not a lifecycle. */
 export type TodoLifecycleFilter = 'all' | AcpTodoLifecycle;
@@ -763,6 +765,7 @@ function WaveGroupView({
 
 function BoardTreeView({
     board,
+    originMeta,
     showBoardHeader,
     isExpanded,
     highlightedKey,
@@ -770,6 +773,7 @@ function BoardTreeView({
     onJumpDep,
 }: {
     board: TodoBoardTree;
+    originMeta?: Record<string, AcpOriginMeta>;
     showBoardHeader: boolean;
     isExpanded: (key: string) => boolean;
     highlightedKey: string;
@@ -777,6 +781,7 @@ function BoardTreeView({
     onJumpDep: (targetNodeKey: string) => void;
 }) {
     const open = !showBoardHeader || isExpanded(board.key);
+    const heading = formatOriginHeading(board.originSessionId, originMeta, language);
     return (
         <div class={`acp-todo-board${showBoardHeader ? ' has-header' : ''}`}>
             {showBoardHeader && (
@@ -787,7 +792,11 @@ function BoardTreeView({
                     onClick={() => onToggle(board.key)}
                 >
                     <ChevronIcon open={open} />
-                    <code class="acp-todo-board-origin">{board.originSessionId}</code>
+                    <span class="acp-todo-board-title" title={board.originSessionId}>
+                        <strong>{heading.title}</strong>
+                        {heading.workspace && <span class="acp-todo-board-workspace">{heading.workspace}</span>}
+                        <code class="acp-todo-board-origin" title={board.originSessionId}>{heading.shortCode}</code>
+                    </span>
                     <span class="acp-todo-wave-count acp-todo-num">
                         {board.buckets.completed}/{board.progress.effectiveTotal}
                     </span>
@@ -817,9 +826,11 @@ function BoardTreeView({
 
 function TodoDependencyGraphView({
     graph,
+    originMeta,
     arrowId,
 }: {
     graph: TodoDependencyGraph;
+    originMeta?: Record<string, AcpOriginMeta>;
     arrowId: string;
 }) {
     // A canvas is panned, not folded: the graph keeps its real column geometry on every screen and
@@ -830,13 +841,18 @@ function TodoDependencyGraphView({
     const edges = graph.edges;
     const canvasWidth = graph.width;
     const canvasHeight = graph.height;
+    const heading = formatOriginHeading(graph.originSessionId, originMeta, language);
     return (
         <section
             class="acp-todo-graph-board"
-            aria-label={text(`待办依赖图 ${graph.originSessionId}`, `Todo dependency graph ${graph.originSessionId}`)}
+            aria-label={text(`待办依赖图 ${heading.title}`, `Todo dependency graph ${heading.title}`)}
         >
             <header class="acp-todo-graph-head">
-                <code class="acp-todo-board-origin">{graph.originSessionId}</code>
+                <span class="acp-todo-board-title" title={graph.originSessionId}>
+                    <strong>{heading.title}</strong>
+                    {heading.workspace && <span class="acp-todo-board-workspace">{heading.workspace}</span>}
+                    <code class="acp-todo-board-origin" title={graph.originSessionId}>{heading.shortCode}</code>
+                </span>
                 <span class="acp-todo-graph-count acp-todo-num">
                     {text(
                         `${graph.nodes.length} 个待办 · ${graph.edges.length} 条依赖边`,
@@ -1152,7 +1168,10 @@ export function TodosModule(props: { refreshKey?: number }) {
                             onKeyDown={event => { if (event.key === 'Enter') setOrigin(originDraft.trim()); }}
                         />
                         <datalist id="acp-todo-origins">
-                            {effectiveSummary.visibleOrigins.map(item => <option key={item} value={item} />)}
+                            {effectiveSummary.visibleOrigins.map(item => {
+                                const heading = formatOriginHeading(item, data?.originMeta, language);
+                                return <option key={item} value={item} label={`${heading.title} (${heading.shortCode})`} />;
+                            })}
                         </datalist>
                     </label>
                     <label class="acp-todo-field">
@@ -1221,12 +1240,13 @@ export function TodosModule(props: { refreshKey?: number }) {
                 </div>
             </div>
 
-            <p class="acp-todo-readonly-note">
-                {text(
-                    '只读投影：待办计划通过 Layer B 私有 RPC 编辑，派单与人工放行仍在任务详情与审批中心完成。',
-                    'Read-only projection: plans are edited via private Layer B RPC; dispatch and human release stay on Task Detail & Approvals.',
+            <InfoHint
+                summary={text('只读视图说明', 'Read-only view')}
+                detail={text(
+                    '待办计划由主会话维护，此页面仅只读展示；任务派单与人工放行请在「任务台账」与「待审批」中完成。',
+                    'Todo plans are maintained by the coordinator session and shown read-only here; dispatch and human release stay on Tasks and Approvals.',
                 )}
-            </p>
+            />
 
             {truncatedCrossOrigin && (
                 <div class="acp-todo-truncation-banner" role="status">
@@ -1268,6 +1288,7 @@ export function TodosModule(props: { refreshKey?: number }) {
                             <TodoDependencyGraphView
                                 key={graph.key}
                                 graph={graph}
+                                originMeta={data?.originMeta}
                                 arrowId={`acp-todo-graph-arrow-${index}`}
                             />
                         ))}
@@ -1281,6 +1302,7 @@ export function TodosModule(props: { refreshKey?: number }) {
                         <BoardTreeView
                             key={board.key}
                             board={board}
+                            originMeta={data?.originMeta}
                             showBoardHeader={boards.length > 1}
                             isExpanded={isExpanded}
                             highlightedKey={highlightedKey}

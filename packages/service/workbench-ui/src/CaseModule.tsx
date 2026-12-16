@@ -892,7 +892,9 @@ export function CaseModule({ refreshKey }: { refreshKey: number }) {
                                 </td>
                                 <td>{item.taskCount}</td>
                                 <td>{item.pendingCount || '—'}</td>
-                                <td class="acp-muted">{item.originSessionId}</td>
+                                <td class="acp-muted" title={item.originSessionId}>
+                                    {item.originSessionId.length > 14 ? `${item.originSessionId.slice(0, 10)}…` : item.originSessionId}
+                                </td>
                                 <td class="acp-task-updated acp-nums">{date(item.lastActivityAt)}</td>
                             </tr>
                         ))}

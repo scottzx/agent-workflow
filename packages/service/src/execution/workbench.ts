@@ -868,6 +868,11 @@ export interface WorkbenchTodoRow {
   jobs: WorkbenchTodoJobRow[];
 }
 
+export interface WorkbenchOriginMeta {
+  sessionTitle?: string;
+  workspaceLabel?: string;
+}
+
 export interface WorkbenchTodoList {
   originSessionId?: string;
   boardRevision: number;
@@ -877,6 +882,8 @@ export interface WorkbenchTodoList {
   counts: Record<TodoLifecycle, number>;
   items: WorkbenchTodoRow[];
   summary: WorkbenchTodoSummary;
+  /** Optional readable labels for originSessionIds (populated by gateway fail-open session metadata lookup). */
+  originMeta?: Record<string, WorkbenchOriginMeta>;
 }
 
 export interface WorkbenchTodoDetail extends WorkbenchTodoRow {

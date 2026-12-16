@@ -8923,6 +8923,34 @@ export class RemoteAgentGateway {
    */
   workbenchTodoList(query: WorkbenchTodoQuery = {}) { return listWorkbenchTodos(this.workbenchSource(), query); }
   /**
+   * `GET /workbench/todos` enriched with fail-open readable session titles & workspace labels so the UI
+   * can render human-readable group headings instead of raw 36-char UUIDs.
+   */
+  async workbenchTodoListEnriched(query: WorkbenchTodoQuery = {}) {
+    const view = listWorkbenchTodos(this.workbenchSource(), query);
+    const origins = new Set<string>();
+    if (query.originSessionId) origins.add(query.originSessionId);
+    for (const row of view.items) if (row.originSessionId) origins.add(row.originSessionId);
+    if (origins.size === 0) return view;
+    const sessionsDir = this.config.sessionTimeline?.sessionsDir;
+    const coldBudget: TelemetryColdReadBudget = { active: true, used: 0, limit: TELEMETRY_COLD_READ_BUDGET };
+    const originMeta: Record<string, { sessionTitle?: string; workspaceLabel?: string }> = {};
+    for (const sessionId of origins) {
+      try {
+        const meta = await this.readSessionMetadataGated(sessionId, sessionsDir, coldBudget);
+        const sessionTitle = meta.title?.trim() || undefined;
+        const workspaceLabel = ((meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined) ?? meta.workspaceLabel?.trim()) || undefined;
+        if (sessionTitle || workspaceLabel) {
+          originMeta[sessionId] = {
+            ...(sessionTitle ? { sessionTitle } : {}),
+            ...(workspaceLabel ? { workspaceLabel } : {}),
+          };
+        }
+      } catch { /* fail-open: fall back to short sessionId on the client */ }
+    }
+    return Object.keys(originMeta).length > 0 ? { ...view, originMeta } : view;
+  }
+  /**
    * `GET /workbench/todos/:todoId`: one read-only row, or `undefined` — which the route renders as 404
    * for a hidden origin, a foreign todo and an absent todo alike (no existence leak).
    */
@@ -10831,7 +10859,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
                 limit: z.coerce.number().int().min(1).max(WORKBENCH_TODO_LIMIT_MAX).optional(),
                 offset: z.coerce.number().int().min(0).optional(),
               }).strict().parse(Object.fromEntries(url.searchParams));
-              return reply(200, gateway.workbenchTodoList(query));
+              return reply(200, await gateway.workbenchTodoListEnriched(query));
             }
             const query = z.object({ originSessionId: z.string().min(1).max(512).optional() })
               .strict().parse(Object.fromEntries(url.searchParams));
