@@ -48,12 +48,18 @@ function createFakeHost(options = {}) {
       id,
       header,
       events,
-      append(type, data) {
+      append(type, data, opts) {
         if (options.failParentCatalog && id === 'parent-session-1' && type === 'subagent/catalog') {
           throw new Error('catalog write failed');
         }
+        if (options.requireSurfaceOp && (type === 'user/message' || type === 'assistant/message') && opts?.surfaceOp !== 'append') {
+          throw new Error(`session event "${type}" is surface-eligible and requires a surfaceOp marker`);
+        }
+        if (options.failAssistantMessage && type === 'assistant/message') {
+          throw new Error('simulated assistant/message rejection');
+        }
         assertLosslessJson(data, `${id}:${type}`);
-        const ev = { type, seq: events.length + 1, time: 1700000000000 + events.length + 1, data };
+        const ev = { type, seq: events.length + 1, time: 1700000000000 + events.length + 1, data, ...(opts ? { surfaceOp: opts.surfaceOp } : {}) };
         events.push(ev);
         return ev;
       },
@@ -352,4 +358,48 @@ test('AcpSubagentMirror emits valid aborted/error TurnEndReason and falls back c
     noSessionsMirror.handleToolEvent({ sessionUpdate: 'tool_call', toolCallId: `${subUuid}:t2`, title: 'bash', status: 'in_progress' }, 1),
     false,
   );
+});
+
+test('AcpSubagentMirror passes surfaceOp: append on DSH 0.3 surface events and always closes step/start on failure', async () => {
+  // 1. DSH 0.3 strict surfaceOp requirement for user/message and assistant/message.
+  const host1 = createFakeHost({ requireSurfaceOp: true });
+  const mirror1 = new AcpSubagentMirror(host1.ctx, host1.parentAgent, 'req-v4');
+  mirror1.noteParentInvoke({
+    toolCallId: 'inv-v4',
+    title: 'Run invoke_subagent',
+    rawInput: { Role: 'V4 校验子智能体', Prompt: 'Inspect surfaceOp compliance' },
+  });
+  const subUuid = '11111111-2222-4333-8444-555555555555';
+  mirror1.handleToolEvent({ sessionUpdate: 'tool_call', toolCallId: `${subUuid}:t1`, title: 'read_file', status: 'completed' }, 1);
+  await mirror1.finishAll('completed');
+
+  const child1 = [...host1.sessions.values()].find(s => s.id.startsWith('acp-sub-'));
+  assert.ok(child1, 'child session created');
+  const userMsg = child1.events.find(e => e.type === 'user/message');
+  const asstMsg = child1.events.find(e => e.type === 'assistant/message');
+  assert.equal(userMsg?.surfaceOp, 'append', 'user/message must include surfaceOp: append');
+  assert.equal(asstMsg?.surfaceOp, 'append', 'assistant/message must include surfaceOp: append');
+  assert.equal(child1.events.filter(e => e.type === 'step/start').length, 1);
+  assert.equal(child1.events.filter(e => e.type === 'step/end').length, 1);
+
+  // 2. If assistant/message still throws after step/start, step/end is guaranteed to close the step.
+  const host2 = createFakeHost({ requireSurfaceOp: true, failAssistantMessage: true });
+  const mirror2 = new AcpSubagentMirror(host2.ctx, host2.parentAgent, 'req-err');
+  mirror2.handleToolEvent({ sessionUpdate: 'tool_call', toolCallId: `${subUuid}:t2`, title: 'read_file', status: 'completed' }, 1);
+  mirror2.handleToolEvent({ sessionUpdate: 'tool_call', toolCallId: `${subUuid}:t3`, title: 'grep', status: 'completed' }, 2);
+  await mirror2.finishAll('completed');
+
+  const child2 = host2.sessions.get(`acp-sub-${subUuid}`);
+  let openStep = null;
+  for (const ev of child2.events) {
+    if (ev.type === 'step/start') {
+      assert.equal(openStep, null, 'must never open a new step while a previous step is unclosed');
+      openStep = ev.data.step;
+    } else if (ev.type === 'step/end') {
+      assert.equal(ev.data.step, openStep, 'step/end must match the open step');
+      openStep = null;
+    } else if (ev.type === 'turn/end') {
+      assert.equal(openStep, null, 'no step may remain open when turn/end is written');
+    }
+  }
 });
