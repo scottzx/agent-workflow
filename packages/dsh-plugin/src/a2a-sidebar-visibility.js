@@ -69,6 +69,21 @@ function tasksSignature(tasks) {
   ].join('\u001f')).join('\u001e');
 }
 
+const EXECUTED_TASK_STATUSES = new Set([
+  'working',
+  'completed',
+  'failed',
+  'canceled',
+  'input_required',
+  'auth_required',
+]);
+
+function hasExecutedTask(task) {
+  if (!task || typeof task !== 'object') return false;
+  const status = String(task.executionStatus ?? task.displayStatus ?? '').toLowerCase();
+  return EXECUTED_TASK_STATUSES.has(status);
+}
+
 function parseTimestamp(iso) {
   if (!iso) return 0;
   const ts = Date.parse(iso);
@@ -159,6 +174,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
         const restored = { ...entry };
         if (orig.hadOrigin) restored.origin = orig.origin; else delete restored.origin;
         if (orig.hadParentId) restored.parentId = orig.parentId; else delete restored.parentId;
+        if (orig.hadBlank) restored.blank = orig.blank; else delete restored.blank;
         nextById[id] = restored;
       }
       for (const id of sessionIds) {
@@ -172,6 +188,8 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
             origin: entry.origin,
             hadParentId: Object.prototype.hasOwnProperty.call(entry, 'parentId'),
             parentId: entry.parentId,
+            hadBlank: Object.prototype.hasOwnProperty.call(entry, 'blank'),
+            blank: entry.blank,
           });
         }
         hiddenCount += 1;
@@ -181,12 +199,14 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
           : parentBySessionId.get(id);
         const needsOrigin = entry.origin !== 'subagent';
         const needsParent = Boolean(desiredParent && entry.parentId !== desiredParent);
-        if (needsOrigin || needsParent) {
+        const clearStaleBlank = entry.blank === true && hasExecutedTask(taskBySessionId.get(id));
+        if (needsOrigin || needsParent || clearStaleBlank) {
           if (!nextById) nextById = { ...byId };
           nextById[id] = {
             ...entry,
             origin: 'subagent',
             ...(desiredParent ? { parentId: desiredParent } : {}),
+            ...(clearStaleBlank ? { blank: false } : {}),
           };
         }
       }
@@ -199,6 +219,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
         const restored = { ...entry };
         if (orig.hadOrigin) restored.origin = orig.origin; else delete restored.origin;
         if (orig.hadParentId) restored.parentId = orig.parentId; else delete restored.parentId;
+        if (orig.hadBlank) restored.blank = orig.blank; else delete restored.blank;
         nextById[id] = restored;
       }
     }
@@ -266,10 +287,12 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
         hiddenCount += 1;
         if (!nextById) nextById = { ...raw.byId };
         const parentId = parentBySessionId.get(id);
+        const clearStaleBlank = entry.blank === true && hasExecutedTask(taskBySessionId.get(id));
         nextById[id] = {
           ...entry,
           origin: 'subagent',
           ...(parentId && !entry.parentId ? { parentId } : {}),
+          ...(clearStaleBlank ? { blank: false } : {}),
         };
       }
     }

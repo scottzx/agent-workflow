@@ -240,8 +240,9 @@ test('an A2A task in a linked worktree gets a strict fence, main-repo protection
   const readOnlyGrants = fence.extraRoots.filter((root) => root.source === 'worktree' && root.access === 'ro');
   assert.ok(readOnlyGrants.length >= 4, 'shared objects/refs/info and metadata are read-only grants');
   assert.equal(fence.extraRoots.some((root) => root.path === repo.main), false, 'the main working tree is never granted');
-  // A2A wiring only ever adds fence events: it never disables or strips native tools (subagent/subagent_fork).
-  assert.deepEqual([...new Set(session.events.map((event) => event.type))].sort(), ['oneagents/path-boundary', 'oneagents/sandbox-roots']);
+  // A2A wiring stores fence state in plugin-owned storage and never appends unknown
+  // `oneagents/*` events into DSH 0.3 session logs (which would block session reopen).
+  assert.deepEqual(session.events.filter((event) => String(event.type).startsWith('oneagents/')), []);
 
   // 1A through the registered tools/pre-execute fence: a strict A2A session denies
   // out-of-boundary host paths, while the same decision in a personal session passes.
@@ -588,28 +589,34 @@ test('S3/S4/S5: reusing a session unions whitelists, adds no duplicate grants an
   const approved = join(repo.base, 'approved');
   for (const directory of [artifact, approved]) mkdirSync(directory);
 
+  let grantCallCount = 0;
+  const origGrantRoot = host.ctx.pathFence.grantRoot.bind(host.ctx.pathFence);
+  host.ctx.pathFence.grantRoot = (...args) => {
+    grantCallCount += 1;
+    return origGrantRoot(...args);
+  };
+
   const backend = new DshA2ABackend(host.ctx);
   const target = await backend.prepare({ cwd: repo.worktree, preflight: { artifactSpace: artifact } });
   const session = host.sessions.get(target.sessionId);
-  const grantEvents = () => session.events.filter((event) => event.type === 'oneagents/sandbox-roots');
 
   const fence1 = resolveEffectiveSessionFence(host.ctx, session);
   assert.ok(
     fence1.allowedExtraRoots.map((path) => realpathSync(path)).includes(realpathSync(artifact)),
     'the first prepare pre-approves the declared artifact space',
   );
-  const firstCount = grantEvents().length;
+  const firstCount = grantCallCount;
 
   // A human grants ro on `approved` (source: approval). The backend must never
   // overwrite its source or upgrade its access from a later delegation grant.
   host.ctx.pathFence.grantRoot(session, { path: approved, access: 'ro', source: 'approval' });
-  assert.equal(grantEvents().length, firstCount + 1, 'the approval adds exactly one grant event');
-  const afterApproval = grantEvents().length;
+  assert.equal(grantCallCount, firstCount + 1, 'the approval adds exactly one grant');
+  const afterApproval = grantCallCount;
 
   // Reuse #1: no preflight restated. The whitelist must be carried forward (never
-  // narrowed) and no duplicate sandbox-roots events may accumulate.
+  // narrowed) and no duplicate grants may be re-written.
   await backend.prepare({ sessionId: session.id });
-  assert.equal(grantEvents().length, afterApproval, 'reuse must not append duplicate oneagents/sandbox-roots events');
+  assert.equal(grantCallCount, afterApproval, 'reuse must not re-grant existing roots');
   const fence2 = resolveEffectiveSessionFence(host.ctx, session);
   assert.ok(
     fence2.allowedExtraRoots.map((path) => realpathSync(path)).includes(realpathSync(artifact)),
@@ -620,7 +627,7 @@ test('S3/S4/S5: reusing a session unions whitelists, adds no duplicate grants an
   // Reuse #2: re-declares `approved` as a task directory (rw delegation). The
   // human approval must win: source stays 'approval' and access stays 'ro'.
   await backend.prepare({ sessionId: session.id, preflight: { artifactSpace: approved } });
-  assert.equal(grantEvents().length, afterApproval, 'a grant already present as an approval is not re-appended');
+  assert.equal(grantCallCount, afterApproval, 'a grant already present as an approval is not re-written');
   const fence3 = resolveEffectiveSessionFence(host.ctx, session);
   const approvedRoot = fence3.extraRoots.find((root) => root.path === realpathSync(approved));
   assert.equal(approvedRoot?.source, 'approval', 'a human approval grant is preserved over a delegation grant');

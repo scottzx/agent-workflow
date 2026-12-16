@@ -810,3 +810,71 @@ test('M3: real Cordis 4.1.0 strict proxy — apply via ctx.inject, ctx.get servi
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('DSH 0.3 compatibility: PathFenceService persists state outside session logs without appending unknown events', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-path-fence-v4-'));
+  const ws = join(base, 'ws');
+  const extra = join(base, 'extra');
+  const legacyExtra = join(base, 'legacy-extra');
+  const stateDir = join(base, 'fence-state');
+  mkdirSync(ws, { recursive: true });
+  mkdirSync(extra, { recursive: true });
+  mkdirSync(legacyExtra, { recursive: true });
+
+  try {
+    const ctx1 = makeContext();
+    const service1 = new PathFenceService(ctx1, { stateDirectory: stateDir });
+    await service1.init();
+    ctx1.pathFence = service1;
+    const session = makeSession('sess-dsh03', { cwd: ws });
+
+    service1.setPathBoundary(session, {
+      boundary: 'strict',
+      allowedExtraRoots: [extra],
+      source: 'delegation',
+    });
+    service1.grantRoot(session, { path: extra, access: 'rw', source: 'approval' });
+
+    assert.equal(session.events.length, 0, 'must never append unknown oneagents/* events to DSH 0.3 session logs');
+    const resolved1 = resolveEffectiveSessionFence(ctx1, session);
+    assert.equal(resolved1.boundary, 'strict');
+    assert.equal(resolved1.extraRoots.length, 1);
+    assert.equal(resolved1.extraRoots[0].access, 'rw');
+
+    // Fresh service instance simulates DSH process restart: persisted sidecar state reloads cleanly.
+    const ctx2 = makeContext();
+    const service2 = new PathFenceService(ctx2, { stateDirectory: stateDir });
+    await service2.init();
+    ctx2.pathFence = service2;
+    const reopened = makeSession('sess-dsh03', { cwd: ws });
+    const resolved2 = resolveEffectiveSessionFence(ctx2, reopened);
+    assert.equal(resolved2.boundary, 'strict');
+    assert.equal(resolved2.extraRoots.length, 1);
+    assert.equal(resolved2.extraRoots[0].source, 'approval');
+
+    // Legacy historical session with ignorable oneagents/* events is still read-only folded and can be revoked.
+    const legacySession = makeSession('sess-legacy', { cwd: ws });
+    legacySession.events.push(
+      { type: 'oneagents/path-boundary', ignorable: true, data: { boundary: 'strict', source: 'delegation' } },
+      { type: 'oneagents/sandbox-roots', ignorable: true, data: { op: 'grant', path: legacyExtra, access: 'ro', source: 'user' } },
+    );
+    const beforeRevoke = resolveEffectiveSessionFence(ctx2, legacySession);
+    assert.equal(beforeRevoke.boundary, 'strict');
+    assert.equal(beforeRevoke.extraRoots.length, 1);
+
+    service2.revokeRoot(legacySession, legacyExtra, 'user');
+    assert.equal(legacySession.events.length, 2, 'revoking a legacy root does not append to the session log');
+    assert.equal(resolveEffectiveSessionFence(ctx2, legacySession).extraRoots.length, 0);
+
+    // Restart after revoking legacy root: sidecar state remains authoritative (revoked root stays revoked).
+    const ctx3 = makeContext();
+    const service3 = new PathFenceService(ctx3, { stateDirectory: stateDir });
+    await service3.init();
+    ctx3.pathFence = service3;
+    const afterRestart = resolveEffectiveSessionFence(ctx3, legacySession);
+    assert.equal(afterRestart.boundary, 'strict');
+    assert.equal(afterRestart.extraRoots.length, 0);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});

@@ -348,10 +348,82 @@ function parseTimestampMs(iso) {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+const activatedChatBindings = new WeakSet();
+
+/**
+ * Activate DSH 0.3's `'chat'` target on a session's `BoundConversation` via public API.
+ *
+ * Historical A2A child sessions can have a stale `session_projcache` stuck at `blank: true`
+ * even though their event log has turns. In DSH 0.3, `DefaultConversationViews` returns `null`
+ * whenever `session.blank && conversation.activeTargets.size === 0`, preventing `<Chat>` from
+ * mounting and calling `activate('chat')` (a chicken-and-egg deadlock that keeps the main pane
+ * stuck on the "Start conversation" hero). Subscribing once to `target('chat')` calls
+ * `BoundConversation.activate('chat')`, keeping `'chat'` active after immediate unsubscribe;
+ * genuinely empty sessions keep `isActive === false` so there is no side effect on real blanks.
+ */
+export function activateSessionChatView(ctx, sessionId) {
+  if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
+  const getBinding = ctx.sessions?.binding;
+  const getConv = ctx.uiConversation?.binding;
+  if (typeof getBinding !== 'function' || typeof getConv !== 'function') return false;
+  try {
+    const sessionBinding = getBinding.call(ctx.sessions, sessionId);
+    if (!sessionBinding || (typeof sessionBinding !== 'object' && typeof sessionBinding !== 'function')) {
+      return false;
+    }
+    if (activatedChatBindings.has(sessionBinding)) return true;
+    const conv = getConv.call(ctx.uiConversation, sessionBinding);
+    const target = conv?.target?.('chat');
+    if (typeof target?.subscribe !== 'function') return false;
+    const unsub = target.subscribe(() => {});
+    if (typeof unsub === 'function') {
+      try { unsub(); } catch { /* Ignore unsubscribe errors. */ }
+    }
+    activatedChatBindings.add(sessionBinding);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readService(ctx, name) {
+  if (!ctx) return undefined;
+  if (typeof ctx.get === 'function') {
+    try {
+      const viaGet = ctx.get(name);
+      if (viaGet !== undefined) return viaGet;
+    } catch { /* Ignore Cordis proxy lookup errors. */ }
+  }
+  try { return ctx[name]; } catch { return undefined; }
+}
+
+function ensureSessionSummaryRegistered(ctx, sessionId) {
+  if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
+  if (typeof ctx.sessions?.handleSessionAdded !== 'function') return false;
+  try {
+    // Register a minimal summary without `parentSessionId` so `dsh-client-sessions`
+    // opens it via `{ kind: 'session', sessionId }` (ordinary session RPC, not native
+    // `subagentCatalog`), while `origin: 'subagent'` keeps it out of the top-level sidebar.
+    ctx.sessions.handleSessionAdded({
+      sessionId,
+      updatedAt: Date.now(),
+      running: false,
+      blank: false,
+      agentAvailable: false,
+      origin: 'subagent',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Safely open a DSH session in the main workspace view.
- * Refreshes session list / stale `blank: true` projections before calling `uiWorkspace.openSession`
- * so DSH 0.3's `ConversationMainPanel` does not mistakenly render the blank "Start conversation" hero.
+ * Refreshes session list / stale `blank: true` projections before calling `uiWorkspace.openSession`,
+ * registers unlisted local A2A sessions (e.g. isolation-worktree sessions outside user workspaces)
+ * via `sessions.handleSessionAdded` when needed, and activates DSH 0.3's `'chat'` target so
+ * `ConversationMainPanel` does not stay locked on the blank "Start conversation" hero.
  */
 export async function openSessionSafe(ctx, sessionId) {
   if (!ctx || typeof sessionId !== 'string' || !sessionId) return false;
@@ -363,24 +435,38 @@ export async function openSessionSafe(ctx, sessionId) {
   if ((!currentSummary || currentSummary.blank === true) && typeof ctx.sessions?.refreshProjections === 'function') {
     try { await ctx.sessions.refreshProjections(sessionId); } catch { /* Best-effort projection sync. */ }
   }
-  if (typeof ctx.uiWorkspace?.openSession !== 'function') return false;
+  const uiWorkspace = readService(ctx, 'uiWorkspace');
+  if (typeof uiWorkspace?.openSession !== 'function') return false;
   try {
-    ctx.uiWorkspace.openSession(sessionId);
+    uiWorkspace.openSession(sessionId);
+    activateSessionChatView(ctx, sessionId);
     return true;
   } catch {
     if (typeof ctx.sessions?.refresh === 'function') {
-      try {
-        await ctx.sessions.refresh();
-        if (typeof ctx.sessions?.refreshProjections === 'function') {
-          try { await ctx.sessions.refreshProjections(sessionId); } catch { /* Ignore. */ }
-        }
-        ctx.uiWorkspace.openSession(sessionId);
-        return true;
-      } catch {
-        return false;
-      }
+      try { await ctx.sessions.refresh(); } catch { /* Ignore. */ }
     }
-    return false;
+    if (!getSummary()) {
+      ensureSessionSummaryRegistered(ctx, sessionId);
+    }
+    if (typeof ctx.sessions?.refreshProjections === 'function') {
+      try { await ctx.sessions.refreshProjections(sessionId); } catch { /* Ignore. */ }
+    }
+    try {
+      uiWorkspace.openSession(sessionId);
+      activateSessionChatView(ctx, sessionId);
+      return true;
+    } catch {
+      if (ensureSessionSummaryRegistered(ctx, sessionId)) {
+        try {
+          uiWorkspace.openSession(sessionId);
+          activateSessionChatView(ctx, sessionId);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
   }
 }
 
@@ -394,17 +480,21 @@ export async function openSessionAsideSafe(ctx, sessionId) {
   if (!getSummary() && typeof ctx.sessions?.refresh === 'function') {
     try { await ctx.sessions.refresh(); } catch { /* Ignore. */ }
   }
+  if (!getSummary()) {
+    ensureSessionSummaryRegistered(ctx, sessionId);
+  }
   const currentSummary = getSummary();
   if ((!currentSummary || currentSummary.blank === true) && typeof ctx.sessions?.refreshProjections === 'function') {
     try { await ctx.sessions.refreshProjections(sessionId); } catch { /* Ignore. */ }
   }
-  const sidebarRight = ctx.get?.('sidebarRight') ?? ctx.sidebarRight;
+  const sidebarRight = readService(ctx, 'sidebarRight');
   if (typeof sidebarRight?.openResource === 'function') {
     try {
       sidebarRight.openResource(`${SUBAGENT_CHAT_ADDRESS}${encodeURIComponent(sessionId)}`, {
         kind: 'subagentchat',
         preferNewPane: true,
       });
+      activateSessionChatView(ctx, sessionId);
       return true;
     } catch { /* Fall through to main workspace open. */ }
   }
@@ -847,6 +937,14 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
         }
       } catch { /* Fall through to remote / workbench handling. */ }
     }
+    if (task.backendSessionId && task.execution?.serviceInfo?.locality === 'loopback') {
+      if (typeof ctx.sessions?.refresh === 'function') {
+        try { await ctx.sessions.refresh(); } catch { /* Best-effort sync. */ }
+      }
+      if (visibility.isLocalSession(task.backendSessionId)) {
+        return task.backendSessionId;
+      }
+    }
     return undefined;
   };
 
@@ -859,7 +957,7 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
       if (!opened) setNotice(t('openError'));
       return;
     }
-    const layout = ctx.get?.('layout') ?? ctx.layout;
+    const layout = readService(ctx, 'layout');
     if (typeof layout?.selectPanel === 'function') {
       try {
         layout.selectPanel(workbenchPanelId);
@@ -1343,6 +1441,30 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
 
   const disposers = [];
   if (typeof disposeLocale === 'function') disposers.push(disposeLocale);
+
+  // Also activate `'chat'` for any retained A2A session (e.g. opened from sidebar, URL reload,
+  // or browser back/forward) so DSH 0.3 cannot stay stuck on the blank hero view.
+  const activateRetainedA2ASessions = () => {
+    const byId = ctx.sessions?.list?.getSnapshot?.()?.byId;
+    if (!byId || typeof byId !== 'object') return;
+    const visSnap = visibility.getSnapshot();
+    if (!visSnap?.sessionIds || visSnap.sessionIds.size === 0) return;
+    for (const id of visSnap.sessionIds) {
+      const row = byId[id];
+      const retainedBy = row?.retainedBy;
+      if (retainedBy && typeof retainedBy === 'object'
+        && Object.values(retainedBy).some(count => typeof count === 'number' && count > 0)) {
+        activateSessionChatView(ctx, id);
+      }
+    }
+  };
+  if (typeof ctx.sessions?.list?.subscribe === 'function') {
+    const offRetainedList = ctx.sessions.list.subscribe(activateRetainedA2ASessions);
+    if (typeof offRetainedList === 'function') disposers.push(offRetainedList);
+  }
+  const offRetainedVis = visibility.subscribe(activateRetainedA2ASessions);
+  if (typeof offRetainedVis === 'function') disposers.push(offRetainedVis);
+  activateRetainedA2ASessions();
 
   // DSH 0.3+ Session Panel integration: mirrors native `@deepseek-ai/dsh-client-ui-subagent`
   // (`sessionPanelActivities`, keyed icon slot, keyed right-sidebar action slot).

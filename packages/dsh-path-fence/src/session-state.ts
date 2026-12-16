@@ -9,7 +9,9 @@
  *
  * @module @1agents/dsh-path-fence/session-state
  */
-import { sep } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { assertSafeExtraRoot, assertSafeIsolatedTempDir, canonicalizePath } from './roots.js';
 import type { FenceRoot, PathBoundary, PathFenceState, SandboxRootsEvent, PathBoundaryEvent, RootSource, BoundarySource } from './types.js';
 
@@ -204,29 +206,117 @@ export interface PathFenceConfig {
   defaultBoundary?: PathBoundary;
   /** Fallback workspace root for agentless calls. */
   workspaceRoot?: string;
+  /**
+   * Directory for plugin-owned per-session path-fence JSON files.
+   *
+   * DSH 0.3's v4 Session format rejects unknown session event types lacking `ignorable: true`,
+   * and `Session.append()` cannot set `ignorable: true`. Storing live fence state outside the
+   * Session log prevents poisoning DSH 0.3 sessions while preserving restart durability.
+   *
+   * - Non-empty string: persist in that directory.
+   * - `null`: in-memory only (useful for standalone tests).
+   * - `undefined`: defaults to `<dshHome>/state/oneagents-path-fence/sessions` when the host
+   *   provides `dshHomePath`, or `ONEAGENTS_PATH_FENCE_STATE_DIR` if set, else in-memory only.
+   */
+  stateDirectory?: string | null;
+}
+
+function resolveStateDirectory(
+  ctx: { get?(name: string): unknown },
+  config: PathFenceConfig,
+): string | undefined {
+  if (config.stateDirectory === null) return undefined;
+  if (typeof config.stateDirectory === 'string' && config.stateDirectory.trim().length > 0) {
+    return resolve(config.stateDirectory.trim());
+  }
+  const homePath = typeof ctx.get === 'function'
+    ? (ctx.get('dshHomePath') as ((...parts: string[]) => string) | undefined)
+    : undefined;
+  if (typeof homePath === 'function') {
+    try {
+      const home = homePath();
+      if (typeof home === 'string' && home.length > 0) {
+        return resolve(join(home, 'state', 'oneagents-path-fence', 'sessions'));
+      }
+    } catch {
+      // Fall through to env / in-memory.
+    }
+  }
+  const envDir = process.env.ONEAGENTS_PATH_FENCE_STATE_DIR?.trim();
+  if (envDir) return resolve(envDir);
+  return undefined;
+}
+
+function stateFileForSession(stateDirectory: string, sessionId: string): string | undefined {
+  if (!sessionId || sessionId.includes('\0')) return undefined;
+  const encoded = `${encodeURIComponent(sessionId)}.json`;
+  const target = resolve(stateDirectory, encoded);
+  const base = stateDirectory.endsWith(sep) ? stateDirectory : `${stateDirectory}${sep}`;
+  if (!target.startsWith(base)) return undefined;
+  return target;
+}
+
+function isValidPathFenceState(value: unknown): value is PathFenceState {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return (v.boundary === 'standard' || v.boundary === 'strict')
+    && Array.isArray(v.extraRoots)
+    && Array.isArray(v.allowedExtraRoots)
+    && Array.isArray(v.protectedProjectRoots);
+}
+
+function readPersistedState(stateDirectory: string, sessionId: string): PathFenceState | null {
+  const file = stateFileForSession(stateDirectory, sessionId);
+  if (!file) return null;
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as { state?: unknown };
+    return isValidPathFenceState(raw?.state) ? raw.state : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedState(stateDirectory: string, sessionId: string, state: PathFenceState): void {
+  const file = stateFileForSession(stateDirectory, sessionId);
+  if (!file) return;
+  try {
+    mkdirSync(stateDirectory, { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify({ version: 1, sessionId, state })}\n`, { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (error) {
+    console.warn(`[oneagents-path-fence] failed to persist fence state for ${sessionId}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /**
- * `ctx.pathFence` service. Owns the projection registration (when the host
- * provides one) and the three write paths. Falls back to folding the session's
- * own `events` array when it runs standalone (unit tests / no DSH host).
+ * `ctx.pathFence` service. Persists per-session fence state in plugin-owned storage
+ * (in-memory + optional atomic JSON sidecar per session) so DSH 0.3 session logs are
+ * never polluted with unknown un-ignorable event types, while keeping read-only folding
+ * of legacy `oneagents/path-boundary` and `oneagents/sandbox-roots` session events.
  */
 export class PathFenceService {
   readonly config: PathFenceConfig;
   // Structural ctx; kept loose so no DSH runtime type is imported.
   readonly ctx: {
     sessionProjections?: SessionProjectionsLike;
+    get?(name: string): unknown;
     [key: string]: unknown;
   };
+  readonly stateDirectory: string | undefined;
   private handle: ProjectionHandleLike<PathFenceState | null> | undefined;
+  private readonly states = new Map<string, PathFenceState>();
+  private readonly weakStates = new WeakMap<SessionLike, PathFenceState>();
+  private readonly diskMisses = new Set<string>();
 
   constructor(ctx: PathFenceService['ctx'], config: PathFenceConfig = {}) {
     this.ctx = ctx;
     this.config = config;
+    this.stateDirectory = resolveStateDirectory(ctx, config);
     this.handle = undefined;
   }
 
-  /** Register the `oneagentsPathFence` projection when the host exposes one. */
+  /** Register the read-only `oneagentsPathFence` projection for legacy historical logs. */
   async init(): Promise<void> {
     const projections = this.ctx.sessionProjections;
     if (projections !== undefined && typeof projections.register === 'function') {
@@ -242,11 +332,45 @@ export class PathFenceService {
     }
   }
 
+  private readLegacySessionFence(session: SessionLike): PathFenceState | null {
+    if (this.handle !== undefined) return this.handle.stateOf(session);
+    return foldPathFenceEvents(session.events ?? []);
+  }
+
+  private applyAndPersist(session: SessionLike, event: SessionEventLike): void {
+    const current = this.resolveSessionFence(session);
+    const next = applyPathFenceEvent(current, event);
+    if (next === null) return;
+    if (typeof session.id === 'string' && session.id.length > 0) {
+      this.states.set(session.id, next);
+      this.diskMisses.delete(session.id);
+      if (this.stateDirectory !== undefined) {
+        writePersistedState(this.stateDirectory, session.id, next);
+      }
+    } else {
+      this.weakStates.set(session, next);
+    }
+  }
+
   /** The folded fence state for one live session (`null` when unconfigured). */
   resolveSessionFence(session: SessionLike | undefined | null): PathFenceState | null {
     if (session === undefined || session === null) return null;
-    if (this.handle !== undefined) return this.handle.stateOf(session);
-    return foldPathFenceEvents(session.events ?? []);
+    if (typeof session.id === 'string' && session.id.length > 0) {
+      const cached = this.states.get(session.id);
+      if (cached !== undefined) return cached;
+      if (this.stateDirectory !== undefined && !this.diskMisses.has(session.id)) {
+        const persisted = readPersistedState(this.stateDirectory, session.id);
+        if (persisted !== null) {
+          this.states.set(session.id, persisted);
+          return persisted;
+        }
+        this.diskMisses.add(session.id);
+      }
+    } else {
+      const cached = this.weakStates.get(session);
+      if (cached !== undefined) return cached;
+    }
+    return this.readLegacySessionFence(session);
   }
 
   /**
@@ -265,12 +389,22 @@ export class PathFenceService {
     session: SessionLike,
     root: { path: string; access: 'ro' | 'rw'; reason?: string; source?: RootSource; grantedBy?: string },
   ): void {
-    appendGrant(session, root);
+    const canonical = assertSafeExtraRoot(root.path);
+    const data: SandboxRootsEvent = {
+      op: 'grant',
+      path: canonical,
+      access: root.access,
+      source: root.source ?? 'user',
+    };
+    if (root.reason !== undefined) data.reason = root.reason;
+    if (root.grantedBy !== undefined) data.grantedBy = root.grantedBy;
+    this.applyAndPersist(session, { type: 'oneagents/sandbox-roots', data });
   }
 
   /** Revoke a previously granted extra root. */
   revokeRoot(session: SessionLike, path: string, source?: RootSource): void {
-    appendRevoke(session, path, source);
+    const data: SandboxRootsEvent = { op: 'revoke', path: safeCanonical(path), access: 'ro', source: source ?? 'user' };
+    this.applyAndPersist(session, { type: 'oneagents/sandbox-roots', data });
   }
 
   /** Configure the session boundary / whitelists. */
@@ -284,7 +418,15 @@ export class PathFenceService {
       isolatedTempDir?: string;
     },
   ): void {
-    appendBoundary(session, config);
+    const data: PathBoundaryEvent = { boundary: config.boundary, source: config.source ?? 'user' };
+    if (config.allowedExtraRoots !== undefined) data.allowedExtraRoots = config.allowedExtraRoots.map(safeCanonical);
+    if (config.protectedProjectRoots !== undefined) {
+      data.protectedProjectRoots = config.protectedProjectRoots.map(safeCanonical);
+    }
+    // Validate BEFORE persisting: an unsafe temp dir must never become
+    // recoverable session state that a later read would trust.
+    if (config.isolatedTempDir !== undefined) data.isolatedTempDir = assertSafeIsolatedTempDir(config.isolatedTempDir);
+    this.applyAndPersist(session, { type: 'oneagents/path-boundary', data });
   }
 }
 
