@@ -288,8 +288,14 @@ test('a read-only session records its isolated temp dir so a later turn can reus
 
   const target = await backend.prepare({ cwd: workspace, sandboxMode: 'read-only' });
   const session = host.sessions.get(target.sessionId);
-  const boundaryEvent = session.events.find((event) => event.type === 'oneagents/path-boundary');
-  assert.equal(typeof boundaryEvent?.data.isolatedTempDir, 'string');
-  assert.equal(session.events.filter((event) => event.type === 'oneagents/path-boundary').length, 1,
-    'one boundary event carries the temp dir, not a duplicate');
+  const fence = host.ctx.pathFence.getSessionFence(session);
+  assert.equal(typeof fence?.isolatedTempDir, 'string');
+  assert.equal(
+    session.events.filter((event) => String(event.type).startsWith('oneagents/')).length,
+    0,
+    'must not append unknown oneagents/* events into DSH 0.3 session logs',
+  );
+  // A follow-up turn reuses the exact same isolated temp dir.
+  await backend.prepare({ sessionId: target.sessionId, sandboxMode: 'read-only' });
+  assert.equal(host.ctx.pathFence.getSessionFence(session)?.isolatedTempDir, fence?.isolatedTempDir);
 });

@@ -260,7 +260,7 @@ test('client half uses only Host client APIs the declared inject provides', asyn
   // owns the `ctx.uiWorkspace?.openSession` guard and the projection refresh fallback.
   assert.match(source, /openSessionSafe\(/);
   const openSafeSource = await readFile(new URL('../../dsh-plugin/src/a2a-subagent-ui.js', import.meta.url), 'utf8');
-  assert.match(openSafeSource, /ctx\.uiWorkspace\?\./);
+  assert.match(openSafeSource, /readService\(ctx,\s*'uiWorkspace'\)|ctx\.uiWorkspace\?\./);
   // Every service the module touches must be reachable through the unified bundle's dsh.client.inject.
   const manifest = JSON.parse(await readFile(new URL('../../service/package.json', import.meta.url), 'utf8'));
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'),

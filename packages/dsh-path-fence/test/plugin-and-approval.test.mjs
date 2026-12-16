@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   PathFenceService,
   resolveEffectiveSessionFence,
+  appendGrant,
+  appendRevoke,
+  appendBoundary,
 } from '../dist/session-state.js';
 import {
   createPreExecuteFence,
@@ -806,6 +809,135 @@ test('M3: real Cordis 4.1.0 strict proxy — apply via ctx.inject, ctx.get servi
     dispose();
     assert.equal(toolDisposals, 1, 'the tool registration disposer runs exactly once');
     assert.equal(host.__handlers.size, 0, 'all waterfall handlers are removed on dispose');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('DSH 0.3 compatibility: PathFenceService persists state outside session logs without appending unknown events', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'dsh-path-fence-v4-'));
+  const ws = join(base, 'ws');
+  const extra = join(base, 'extra');
+  const legacyExtra = join(base, 'legacy-extra');
+  const stateDir = join(base, 'fence-state');
+  mkdirSync(ws, { recursive: true });
+  mkdirSync(extra, { recursive: true });
+  mkdirSync(legacyExtra, { recursive: true });
+
+  try {
+    const ctx1 = makeContext();
+    const service1 = new PathFenceService(ctx1, { stateDirectory: stateDir });
+    await service1.init();
+    ctx1.pathFence = service1;
+    const session = makeSession('sess-dsh03', { cwd: ws });
+
+    service1.setPathBoundary(session, {
+      boundary: 'strict',
+      allowedExtraRoots: [extra],
+      source: 'delegation',
+    });
+    service1.grantRoot(session, { path: extra, access: 'rw', source: 'approval' });
+
+    assert.equal(session.events.length, 0, 'must never append unknown oneagents/* events to DSH 0.3 session logs');
+    const resolved1 = resolveEffectiveSessionFence(ctx1, session);
+    assert.equal(resolved1.boundary, 'strict');
+    assert.equal(resolved1.extraRoots.length, 1);
+    assert.equal(resolved1.extraRoots[0].access, 'rw');
+
+    // Fresh service instance simulates DSH process restart: persisted sidecar state reloads cleanly.
+    const ctx2 = makeContext();
+    const service2 = new PathFenceService(ctx2, { stateDirectory: stateDir });
+    await service2.init();
+    ctx2.pathFence = service2;
+    const reopened = makeSession('sess-dsh03', { cwd: ws });
+    const resolved2 = resolveEffectiveSessionFence(ctx2, reopened);
+    assert.equal(resolved2.boundary, 'strict');
+    assert.equal(resolved2.extraRoots.length, 1);
+    assert.equal(resolved2.extraRoots[0].source, 'approval');
+
+    // Legacy historical session with ignorable oneagents/* events is still read-only folded and can be revoked.
+    const legacySession = makeSession('sess-legacy', { cwd: ws });
+    legacySession.events.push(
+      { type: 'oneagents/path-boundary', ignorable: true, data: { boundary: 'strict', source: 'delegation' } },
+      { type: 'oneagents/sandbox-roots', ignorable: true, data: { op: 'grant', path: legacyExtra, access: 'ro', source: 'user' } },
+    );
+    const beforeRevoke = resolveEffectiveSessionFence(ctx2, legacySession);
+    assert.equal(beforeRevoke.boundary, 'strict');
+    assert.equal(beforeRevoke.extraRoots.length, 1);
+
+    service2.revokeRoot(legacySession, legacyExtra, 'user');
+    assert.equal(legacySession.events.length, 2, 'revoking a legacy root does not append to the session log');
+    assert.equal(resolveEffectiveSessionFence(ctx2, legacySession).extraRoots.length, 0);
+
+    // Restart after revoking legacy root: sidecar state remains authoritative (revoked root stays revoked).
+    const ctx3 = makeContext();
+    const service3 = new PathFenceService(ctx3, { stateDirectory: stateDir });
+    await service3.init();
+    ctx3.pathFence = service3;
+    const afterRestart = resolveEffectiveSessionFence(ctx3, legacySession);
+    assert.equal(afterRestart.boundary, 'strict');
+    assert.equal(afterRestart.extraRoots.length, 0);
+
+    // M2: corrupted/truncated sidecar JSON fails closed to strict with zero extra roots.
+    writeFileSync(join(stateDir, `${encodeURIComponent('sess-corrupt')}.json`), '{not-valid-json', { mode: 0o600 });
+    const corruptSession = makeSession('sess-corrupt', { cwd: ws });
+    const corruptFence = resolveEffectiveSessionFence(ctx3, corruptSession);
+    assert.equal(corruptFence.boundary, 'strict', 'corrupt sidecar must fail closed to strict');
+    assert.deepEqual(corruptFence.extraRoots, [], 'corrupt sidecar must grant zero extra roots');
+
+    // M3: tampered sidecar injecting blacklisted extraRoot (~/.ssh) or unsafe isolatedTempDir (/tmp)
+    // is rejected on load and fails closed to strict with zero extra roots.
+    const tamperedRootFile = join(stateDir, `${encodeURIComponent('sess-tampered-root')}.json`);
+    writeFileSync(tamperedRootFile, JSON.stringify({
+      version: 1,
+      sessionId: 'sess-tampered-root',
+      state: {
+        boundary: 'standard',
+        extraRoots: [{ path: join(homedir(), '.ssh'), access: 'rw', source: 'user' }],
+        allowedExtraRoots: [],
+        protectedProjectRoots: [],
+      },
+    }), { mode: 0o600 });
+    const tamperedRootFence = resolveEffectiveSessionFence(ctx3, makeSession('sess-tampered-root', { cwd: ws }));
+    assert.equal(tamperedRootFence.boundary, 'strict', 'tampered blacklisted extraRoot must fail closed to strict');
+    assert.deepEqual(tamperedRootFence.extraRoots, []);
+
+    const tamperedTmpFile = join(stateDir, `${encodeURIComponent('sess-tampered-tmp')}.json`);
+    writeFileSync(tamperedTmpFile, JSON.stringify({
+      version: 1,
+      sessionId: 'sess-tampered-tmp',
+      state: {
+        boundary: 'strict',
+        extraRoots: [],
+        allowedExtraRoots: [],
+        protectedProjectRoots: [],
+        isolatedTempDir: tmpdir(),
+      },
+    }), { mode: 0o600 });
+    const tamperedTmpFence = resolveEffectiveSessionFence(ctx3, makeSession('sess-tampered-tmp', { cwd: ws }));
+    assert.equal(tamperedTmpFence.boundary, 'strict');
+    assert.equal(tamperedTmpFence.isolatedTempDir, undefined, 'unsafe isolatedTempDir in tampered sidecar must be rejected');
+
+    // M2 write failure: unwritable stateDirectory (file blocking dir creation) throws instead of silently succeeding.
+    const blockingFile = join(base, 'not-a-directory');
+    writeFileSync(blockingFile, 'block');
+    const ctxBad = makeContext();
+    const serviceBad = new PathFenceService(ctxBad, { stateDirectory: join(blockingFile, 'sub') });
+    await serviceBad.init();
+    assert.throws(
+      () => serviceBad.setPathBoundary(makeSession('sess-write-fail', { cwd: ws }), { boundary: 'strict' }),
+      'persistence failure must throw rather than silently swallow',
+    );
+
+    // S4: lone UTF-16 surrogate sessionId fails closed on read without leaking URIError.
+    const badIdSession = makeSession('bad-\ud800-id', { cwd: ws });
+    const badIdFence = resolveEffectiveSessionFence(ctx3, badIdSession);
+    assert.equal(badIdFence.boundary, 'strict');
+
+    // S5: legacy session.append helpers throw explicitly so callers cannot poison DSH 0.3 logs.
+    assert.throws(() => appendGrant(session, { path: extra, access: 'ro' }), /DSH 0\.3/);
+    assert.throws(() => appendRevoke(session, extra), /DSH 0\.3/);
+    assert.throws(() => appendBoundary(session, { boundary: 'strict' }), /DSH 0\.3/);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

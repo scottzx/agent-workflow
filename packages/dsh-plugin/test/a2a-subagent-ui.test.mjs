@@ -1122,7 +1122,7 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
   const fetchMock = async url => {
     const u = String(url);
     if (u === '/workbench/ui/api/session') return { ok: true, json: async () => ({ available: true }) };
-    if (u === '/workbench/ui/api/dsh/sessions') return { ok: true, json: async () => ({ available: true, sessionIds: ['child-blank', 'grand-1'], runningSessionIds: ['grand-1'] }) };
+    if (u === '/workbench/ui/api/dsh/sessions') return { ok: true, json: async () => ({ available: true, sessionIds: ['child-blank', 'grand-1', 'ordinary-blank'], runningSessionIds: ['grand-1'] }) };
     if (u.startsWith('/workbench/ui/api/tasks')) return { ok: true, json: async () => ({ items: tasks, total: tasks.length }) };
     if (u === '/workbench/ui/api/approvals/summary') return { ok: true, json: async () => ({ pendingCount: 1, unreadCount: 0, byKind: { process_request: 1 } }) };
     return { ok: false, status: 404, json: async () => ({}) };
@@ -1167,6 +1167,20 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
     fetch: fetchMock,
   });
   const localeDicts = new Map();
+  const bindingsById = new Map();
+  const activatedChatTargets = [];
+  let chatUnsubCount = 0;
+  const getSessionBinding = id => {
+    let binding = bindingsById.get(id);
+    if (!binding) {
+      binding = {
+        id,
+        session: { projections: { faceOf: () => ({ getSnapshot: () => undefined, subscribe: () => () => {} }) } },
+      };
+      bindingsById.set(id, binding);
+    }
+    return binding;
+  };
   const ctx = {
     effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); },
     on: () => () => {},
@@ -1206,7 +1220,7 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
     },
     sessions: {
       list: sessionList,
-      binding: () => ({ session: { projections: { faceOf: () => ({ getSnapshot: () => undefined, subscribe: () => () => {} }) } } }),
+      binding: id => getSessionBinding(id),
       refresh: async () => { sessionRefreshCount += 1; },
       refreshProjections: async id => {
         refreshedProjections.push(id);
@@ -1228,7 +1242,17 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
     commandUi: { register: () => () => {} },
     remote: { $on: () => () => {}, session: {}, models: {}, pluginManager: {} },
     conversation: { blocks: { set: () => {} } },
-    uiConversation: { events: { register: () => {} } },
+    uiConversation: {
+      events: { register: () => {} },
+      binding: sessionBinding => ({
+        target: name => ({
+          subscribe: () => {
+            activatedChatTargets.push({ sessionId: sessionBinding.id, target: name });
+            return () => { chatUnsubCount += 1; };
+          },
+        }),
+      }),
+    },
   };
 
   client.apply(ctx);
@@ -1257,12 +1281,36 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
   assert.ok(nestedItem.details.description.some(line => line.includes('iOS 安装任务')), 'nested task hover description carries ancestor breadcrumb');
   assert.ok(localItem.details.description.some(line => line.includes('权限请求超时')), 'failed task hover description carries progress/failure summary');
 
-  // 3. Clicking local blank task refreshes projection, recovers from transient unknown-session error, and opens session.
+  // 2b. Stale `blank: true` on an executed A2A child session is cleared while sidebar projection is active.
+  assert.equal(sessionList.getSnapshot().byId['child-blank'].blank, false, 'stale blank=true on executed A2A session is projected to false');
+
+  // 3. Clicking local blank task refreshes projection, recovers from transient unknown-session error, activates chat target, and opens session.
   await localItem.action.onClick();
   await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(refreshedProjections.includes('child-blank'), 'blank session projection refreshed before openSession');
+  assert.ok(refreshedProjections.includes('child-blank'), 'blank session projection refreshed before/during openSession');
   assert.equal(sessionRefreshCount, 1, 'retried sessions.refresh() after transient unknown-session throw');
   assert.deepEqual(openedSessions, ['child-blank']);
+  assert.deepEqual(JSON.parse(JSON.stringify(activatedChatTargets)), [{ sessionId: 'child-blank', target: 'chat' }]);
+  assert.equal(chatUnsubCount, 1, 'temporary chat target subscriber unsubscribes immediately');
+
+  // 3b. Retained executed A2A session auto-activates chat target, while a genuinely blank
+  // ordinary DSH session (even if retained and in dshSessionIds) MUST NOT activate chat target
+  // so DSH 0.3 preserves its "Start conversation" hero & agent-preset picker (M1 regression).
+  const prevSnap = sessionList.getSnapshot();
+  sessionList.set({
+    ...prevSnap,
+    byId: {
+      ...prevSnap.byId,
+      'ordinary-blank': { id: 'ordinary-blank', displayTitle: '新建空白会话', blank: true, retainedBy: { mainView: 1 } },
+      'grand-1': { ...prevSnap.byId['grand-1'], retainedBy: { main: 1 } },
+    },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(activatedChatTargets)), [
+    { sessionId: 'child-blank', target: 'chat' },
+    { sessionId: 'grand-1', target: 'chat' },
+  ]);
+  assert.equal(chatUnsubCount, 2);
+  assert.equal(sessionList.getSnapshot().byId['ordinary-blank'].blank, true, 'ordinary blank session must stay blank');
 
   // 4. Keyed RowActions opens local session in DSH 0.3 right sidebar (`subagentchat`) and returns null for remote.
   const RowActions = slots.get('conversation.session.panel.activity.item.actions:a2a-tasks').component;
@@ -1289,4 +1337,154 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
   hooks.unmount();
   for (const cleanup of cleanups.reverse()) cleanup();
   assert.equal(registeredActivity, undefined);
+  assert.equal(sessionList.getSnapshot().byId['child-blank'].blank, true, 'original blank flag is restored cleanly on dispose');
+});
+
+test('DSH 0.3 Session Panel opens unlisted worktree A2A sessions via handleSessionAdded when sessions.retain throws unknown session', async () => {
+  const hooks = hookRenderer();
+  const fakeDom = createFakeDom();
+  const storage = fakeStorage();
+  const slots = new Map();
+  const cleanups = [];
+  const openedSessions = [];
+  const addedSummaries = [];
+  const knownSummaries = new Set();
+
+  let listSnap = { byId: { 'parent-1': { id: 'parent-1', displayTitle: '主会话', blank: false } } };
+  const listListeners = new Set();
+  const sessionList = {
+    getSnapshot: () => listSnap,
+    subscribe: fn => { listListeners.add(fn); return () => listListeners.delete(fn); },
+    set: next => {
+      listSnap = next;
+      for (const fn of [...listListeners]) fn();
+    },
+  };
+
+  let registeredActivity;
+  const sessionPanelActivities = {
+    register: provider => {
+      registeredActivity = provider;
+      return () => { registeredActivity = undefined; };
+    },
+  };
+
+  const tasks = [
+    {
+      jobId: 'job-unlisted-wt',
+      title: '隔离 worktree 子任务',
+      originSessionId: 'parent-1',
+      backendTaskId: 'task-wt-1',
+      backendSessionId: 'session-unlisted-worktree',
+      displayStatus: 'completed',
+      executionStatus: 'completed',
+      createdAt: '2026-12-13T17:00:00.000Z',
+      updatedAt: '2026-12-13T17:07:42.000Z',
+      execution: { service: 'scott-mac-dsh', serviceInfo: { locality: 'loopback' } },
+    },
+  ];
+
+  const fetchMock = async url => {
+    const u = String(url);
+    if (u === '/workbench/ui/api/session') return { ok: true, json: async () => ({ available: true }) };
+    if (u === '/workbench/ui/api/dsh/sessions') return { ok: true, json: async () => ({ available: true, sessionIds: ['session-unlisted-worktree'], runningSessionIds: [] }) };
+    if (u.startsWith('/workbench/ui/api/tasks')) return { ok: true, json: async () => ({ items: tasks, total: 1 }) };
+    if (u === '/workbench/ui/api/approvals/summary') return { ok: true, json: async () => ({ pendingCount: 0, unreadCount: 0, byKind: {} }) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const bundle = readFileSync(process.env.ACP_CLIENT_BUNDLE ?? new URL('../dist/client.js', import.meta.url), 'utf8');
+  let client;
+  runInNewContext(bundle, {
+    AbortController,
+    localStorage: storage,
+    MutationObserver: fakeDom.MutationObserver,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    location: { origin: 'http://127.0.0.1:3471' },
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      __ModuleLoader__: {
+        load: mod => {
+          client = mod.factory(id => {
+            if (id === 'react') return { createElement: (type, props, ...children) => ({ type, props, children }), ...hooks.hooks };
+            if (id === 'react-dom') return { createPortal: (node, container) => ({ __portal: true, container, node }) };
+            throw new Error(`unexpected module ${id}`);
+          });
+        },
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    document: fakeDom.document,
+    fetch: fetchMock,
+  });
+
+  const ctx = {
+    effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); },
+    on: () => () => {},
+    get: name => (name === 'sessionPanelActivities' ? sessionPanelActivities : undefined),
+    inject(deps, fn) {
+      if (deps.includes('sessionPanelActivities')) {
+        fn({
+          sessionPanelActivities,
+          get: name => (name === 'sessionPanelActivities' ? sessionPanelActivities : undefined),
+          effect: e => { const c = e(); if (typeof c === 'function') cleanups.push(c); },
+        });
+        return () => {};
+      }
+      fn(ctx);
+      return () => {};
+    },
+    locale: { register: () => () => {}, bind: () => k => k, getSnapshot: () => ({ revision: 1 }), subscribe: () => () => {} },
+    slots: {
+      inject: (_n, r) => r(),
+      register: () => () => {},
+      entries: key => (key === 'conversation.chat.node'
+        ? [{ options: { key: 'assistant-step', priority: 0 }, locale: 'conversation', inject: () => ({ hooks: { presentation: {} } }), component: () => null }]
+        : []),
+      get: () => [],
+    },
+    sessions: {
+      list: sessionList,
+      refresh: async () => {},
+      handleSessionAdded: summary => {
+        addedSummaries.push(JSON.parse(JSON.stringify(summary)));
+        knownSummaries.add(summary.sessionId);
+      },
+      binding: () => undefined,
+    },
+    uiWorkspace: {
+      openSession: id => {
+        if (!knownSummaries.has(id)) throw new Error(`sessions.retain: unknown session ${id}`);
+        openedSessions.push(id);
+      },
+    },
+    sessionPanelActivities,
+    layout: { selectPanel: () => {} },
+    commandUi: { register: () => () => {} },
+    remote: { $on: () => () => {}, session: {}, models: {}, pluginManager: {} },
+    conversation: { blocks: { set: () => {} } },
+    uiConversation: { events: { register: () => {} }, binding: () => undefined },
+  };
+
+  client.apply(ctx);
+  await new Promise(resolve => setTimeout(resolve, 35));
+  const items = registeredActivity.observe('parent-1').getSnapshot();
+  assert.equal(items.length, 1);
+  await items[0].action.onClick();
+  await new Promise(resolve => setTimeout(resolve, 15));
+
+  assert.equal(addedSummaries.length, 1);
+  assert.equal(addedSummaries[0].sessionId, 'session-unlisted-worktree');
+  assert.equal(addedSummaries[0].origin, 'subagent');
+  assert.equal(addedSummaries[0].parentSessionId, undefined);
+  assert.equal(addedSummaries[0].blank, false);
+  assert.deepEqual(openedSessions, ['session-unlisted-worktree']);
+
+  hooks.unmount();
+  for (const cleanup of cleanups.reverse()) cleanup();
 });
