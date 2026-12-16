@@ -109,6 +109,57 @@ export interface TodoBoardTree {
     waves: TodoWaveGroup[];
 }
 
+export interface OriginHeadingDisplay {
+    /** Primary human-readable heading (session title, workspace label, or short fallback). */
+    title: string;
+    /** Optional workspace badge when both sessionTitle and workspaceLabel exist. */
+    workspace?: string;
+    /** Compact short code for the raw originSessionId (full ID goes in tooltip `title`). */
+    shortCode: string;
+}
+
+/** Compact display form for long session IDs / UUIDs (`01a2638e…`). */
+export function shortSessionCode(sessionId: string): string {
+    const trimmed = sessionId.trim();
+    if (trimmed.length <= 12) return trimmed;
+    const stripped = trimmed.startsWith('session-') ? trimmed.slice('session-'.length) : trimmed;
+    return stripped.length > 10 ? `${stripped.slice(0, 8)}…` : stripped;
+}
+
+/**
+ * Resolve a readable group heading for an `originSessionId`:
+ * 1. `sessionTitle` (plus optional `workspaceLabel` tag)
+ * 2. `workspaceLabel`
+ * 3. Fallback `会话 <shortCode>` / `Session <shortCode>`
+ */
+export function formatOriginHeading(
+    originSessionId: string,
+    originMeta?: Record<string, { sessionTitle?: string; workspaceLabel?: string }> | null,
+    language: GlossaryLanguage = 'zh-CN',
+): OriginHeadingDisplay {
+    const meta = originMeta?.[originSessionId];
+    const shortCode = shortSessionCode(originSessionId);
+    const sessionTitle = meta?.sessionTitle?.trim();
+    const workspaceLabel = meta?.workspaceLabel?.trim();
+    if (sessionTitle) {
+        return {
+            title: sessionTitle,
+            ...(workspaceLabel && workspaceLabel !== sessionTitle ? { workspace: workspaceLabel } : {}),
+            shortCode,
+        };
+    }
+    if (workspaceLabel) {
+        return {
+            title: workspaceLabel,
+            shortCode,
+        };
+    }
+    return {
+        title: language === 'zh-CN' ? `会话 ${shortCode}` : `Session ${shortCode}`,
+        shortCode,
+    };
+}
+
 export function emptyBuckets(): AcpTodoProgressBuckets {
     return { completed: 0, in_progress: 0, attention: 0, failed: 0, pending: 0, superseded: 0 };
 }

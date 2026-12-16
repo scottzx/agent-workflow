@@ -82,6 +82,12 @@ export function useCanvasPan<T extends HTMLElement>(options: CanvasPanOptions = 
 
         const onPointerMove = (event: PointerEvent) => {
             if (pointerId === undefined || event.pointerId !== pointerId) return;
+            // If the mouse button was released outside the frame before capture started, disarm immediately
+            // so re-entering the canvas without holding the primary button never triggers phantom panning.
+            if ((event.buttons & 1) === 0) {
+                reset();
+                return;
+            }
             const dx = event.clientX - startX;
             const dy = event.clientY - startY;
             if (!dragging) {
@@ -103,6 +109,10 @@ export function useCanvasPan<T extends HTMLElement>(options: CanvasPanOptions = 
             reset();
         };
 
+        const onLostPointerCapture = () => {
+            if (pointerId !== undefined) reset();
+        };
+
         const onClickCapture = (event: MouseEvent) => {
             if (!swallowClick) return;
             swallowClick = false;
@@ -114,13 +124,19 @@ export function useCanvasPan<T extends HTMLElement>(options: CanvasPanOptions = 
         element.addEventListener('pointermove', onPointerMove);
         element.addEventListener('pointerup', onPointerUp);
         element.addEventListener('pointercancel', onPointerUp);
+        element.addEventListener('lostpointercapture', onLostPointerCapture);
         element.addEventListener('click', onClickCapture, true);
+        window.addEventListener('pointerup', onPointerUp);
+        window.addEventListener('pointercancel', onPointerUp);
         return () => {
             element.removeEventListener('pointerdown', onPointerDown);
             element.removeEventListener('pointermove', onPointerMove);
             element.removeEventListener('pointerup', onPointerUp);
             element.removeEventListener('pointercancel', onPointerUp);
+            element.removeEventListener('lostpointercapture', onLostPointerCapture);
             element.removeEventListener('click', onClickCapture, true);
+            window.removeEventListener('pointerup', onPointerUp);
+            window.removeEventListener('pointercancel', onPointerUp);
         };
     }, [enabled]);
 

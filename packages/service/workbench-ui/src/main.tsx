@@ -2,12 +2,20 @@ import { render } from 'preact';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { acpTaskService, loginRequired, session } from './api';
 import { installDswHostThemeSync } from './dsw-theme-sync';
+import { countGovernanceApprovals, countUrgentApprovals } from './approvals-queue';
 import { countUnread, postApprovalsState } from './approvals-sync';
 import { LazyView, preloadProps, Skeleton } from './LazyView';
 import { LazyTodosModule, preloadTodos } from './lazy-panels';
 import { executionLabels, navigateCase, navigateWorkflow, taskDepth } from './model';
 import { useChunkedList, useLoadMoreSentinel } from './paging';
-import { hashForModule, moduleFromHash, type AcpModule } from './routing';
+import {
+    hashForModule,
+    isCollaborationModule,
+    moduleFromHash,
+    telemetrySubtabFromHash,
+    type AcpModule,
+    type TelemetrySubtab,
+} from './routing';
 import { TicketLights } from './TicketLights';
 import { formatStepProgressBadge } from './step-viz';
 import type { AcpApprovals, AcpStepProgress, AcpTaskFilter, AcpTaskSummary } from './types';
@@ -120,6 +128,10 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     // Approvals lead when something is waiting and the page was opened without a hash;
     // otherwise land directly on the session-first collaboration view (PR-T16).
     const [module, setModule] = useState<AcpModule>(explicitModule ?? 'telemetry');
+    const [telemetryTab, setTelemetryTab] = useState<TelemetrySubtab>(() =>
+        explicitModule === 'telemetry' ? telemetrySubtabFromHash(location.hash) : 'spectrum'
+    );
+    const [telemetryCounts, setTelemetryCounts] = useState<{ sessions?: number; traces?: number }>({});
     const [approvals, setApprovals] = useState<AcpApprovals | null>(null);
     const [seenTick, setSeenTick] = useState(0);
     const [filter, setFilter] = useState<AcpTaskFilter>('all');
@@ -127,9 +139,11 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const [refreshKey, setRefreshKey] = useState(0);
     const filterRef = useRef(filter);
     filterRef.current = filter;
-    /** The module currently painted, readable from the hash listener without re-subscribing. */
+    /** The module and telemetry subtab currently painted, readable from the hash listener without re-subscribing. */
     const moduleRef = useRef(module);
     moduleRef.current = module;
+    const telemetryTabRef = useRef(telemetryTab);
+    telemetryTabRef.current = telemetryTab;
     const list = useChunkedList<AcpTaskSummary>({
         active: module === 'tasks',
         refreshKey,
@@ -146,14 +160,22 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const sentinel = useLoadMoreSentinel(module === 'tasks' && list.items.length < list.total, list.items.length, list.loadMore);
 
     /** A top-level tab is a hash route: clicking it writes the hash, and the hash is what the tab follows. */
-    const openModule = useCallback((next: AcpModule) => {
+    const openModule = useCallback((next: AcpModule, nextTelemetryTab?: TelemetrySubtab) => {
         landed.current = true;
         // CR R1 (S3): only a real module change resets the scroll position. Re-tapping the already
         // active tab must leave the reader where they are, matching `switchTab` in TelemetryModule.
-        if (moduleRef.current !== next) resetScroll();
+        const targetTab = next === 'telemetry' ? (nextTelemetryTab ?? telemetryTab) : telemetryTab;
+        const tabChanged = next === 'telemetry' && moduleRef.current === 'telemetry' && nextTelemetryTab !== undefined && nextTelemetryTab !== telemetryTab;
+        if (moduleRef.current !== next || tabChanged) resetScroll();
         setModule(next);
-        if (moduleFromHash(location.hash) !== next) location.hash = hashForModule(next);
-    }, []);
+        if (next === 'telemetry' && nextTelemetryTab !== undefined) setTelemetryTab(nextTelemetryTab);
+        const desiredHash = hashForModule(next, next === 'telemetry' ? targetTab : undefined);
+        if (next === 'telemetry') {
+            if (location.hash !== desiredHash) location.hash = desiredHash;
+        } else if (moduleFromHash(location.hash) !== next) {
+            location.hash = desiredHash;
+        }
+    }, [telemetryTab]);
 
     // The browser's back/forward buttons and external deep links both arrive here; a detail hash keeps its module.
     useEffect(() => {
@@ -161,9 +183,12 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
             const next = moduleFromHash(location.hash);
             if (!next) return;
             landed.current = true;
+            const nextTab = next === 'telemetry' ? telemetrySubtabFromHash(location.hash) : undefined;
+            const tabChanged = next === 'telemetry' && nextTab !== telemetryTabRef.current;
             // Back/forward is a navigation too: the arriving pane starts at its own top (PR-T18).
-            if (moduleRef.current !== next) resetScroll();
+            if (moduleRef.current !== next || tabChanged) resetScroll();
             setModule(next);
+            if (nextTab !== undefined) setTelemetryTab(nextTab);
         };
         const onMessage = (event: MessageEvent) => {
             if (event.origin !== location.origin) return;
@@ -215,7 +240,7 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                 if (!landed.current) {
                     landed.current = true;
                     const bare = !location.hash || location.hash === '#';
-                    if (summary.totalPending > 0 && bare) setModule('approvals');
+                    if (countUrgentApprovals(summary.counts) > 0 && bare) setModule('approvals');
                 }
             } catch { /* The tab badge waits for the next tick. */ }
         };
@@ -238,6 +263,9 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
     const loading = module === 'tasks' && list.loading;
     const error = list.error;
     const open = (task: AcpTaskSummary, reviewId?: string) => navigateAcpTask({ jobId: task.jobId, reviewId, full: false });
+    const urgentApprovals = countUrgentApprovals(approvals?.counts);
+    const governanceApprovals = countGovernanceApprovals(approvals?.counts);
+    const inCollaboration = isCollaborationModule(module);
 
     return (
         <section class={`acp-workbench${route.jobId ? ' has-detail' : ''}${route.full ? ' is-full-detail' : ''}`}>
@@ -247,21 +275,38 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                     <nav class="acp-module-switch" aria-label={text('工作台模块', 'Workbench modules')}>
                         <button
                             type="button"
-                            aria-pressed={module === 'telemetry'}
+                            aria-pressed={inCollaboration}
                             {...preloadProps('module:telemetry', loadTelemetry)}
                             onClick={() => openModule('telemetry')}
                         >
                             <TabIcon name="telemetry" />
-                            <span>{text('会话与协作', 'Sessions')}</span>
+                            <span class="acp-tab-label-desktop">{text('会话与协作', 'Sessions')}</span>
+                            <span class="acp-tab-label-mobile">{text('协作', 'Sessions')}</span>
                         </button>
                         <button type="button" aria-pressed={module === 'approvals'} {...preloadProps('module:approvals', loadApprovals)} onClick={() => openModule('approvals')}>
                             <TabIcon name="approvals" />
-                            <span>{text('待审批', 'Approvals')}</span>
-                            {!!approvals?.totalPending && <span class="acp-tab-count">{approvals.totalPending}</span>}
+                            <span class="acp-tab-label-desktop">{text('待审批', 'Approvals')}</span>
+                            <span class="acp-tab-label-mobile">{text('审批', 'Approve')}</span>
+                            {urgentApprovals > 0 ? (
+                                <span
+                                    class="acp-tab-count"
+                                    title={text(`待处理执行与业务审批 ${urgentApprovals} 项`, `${urgentApprovals} urgent approvals pending`)}
+                                >
+                                    {urgentApprovals}
+                                </span>
+                            ) : governanceApprovals > 0 ? (
+                                <span
+                                    class="acp-tab-count is-muted"
+                                    title={text(`治理与规范建议 ${governanceApprovals} 项（非阻塞）`, `${governanceApprovals} governance suggestions (non-blocking)`)}
+                                >
+                                    {governanceApprovals}
+                                </span>
+                            ) : null}
                         </button>
                         <button type="button" aria-pressed={module === 'todos'} {...preloadProps('module:todos', preloadTodos)} onClick={() => openModule('todos')}>
                             <TabIcon name="todos" />
-                            <span>{text('待办', 'Todos')}</span>
+                            <span class="acp-tab-label-desktop">{text('待办', 'Todos')}</span>
+                            <span class="acp-tab-label-mobile">{text('待办', 'Todos')}</span>
                         </button>
                         <button
                             type="button"
@@ -270,7 +315,8 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                             onClick={() => openModule('workflows')}
                         >
                             <TabIcon name="workflows" />
-                            <span>{text('工作流', 'Workflows')}</span>
+                            <span class="acp-tab-label-desktop">{text('工作流', 'Workflows')}</span>
+                            <span class="acp-tab-label-mobile">{text('流程', 'Flows')}</span>
                         </button>
                         <button
                             type="button"
@@ -279,7 +325,8 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                             onClick={() => openModule('agents')}
                         >
                             <TabIcon name="agents" />
-                            <span>{text('智能体', 'Agents')}</span>
+                            <span class="acp-tab-label-desktop">{text('智能体', 'Agents')}</span>
+                            <span class="acp-tab-label-mobile">{text('智能体', 'Agents')}</span>
                         </button>
                     </nav>
                 </div>
@@ -302,6 +349,44 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                     )}
                 </div>
             </header>
+            {inCollaboration && (
+                <nav class="acp-collab-subnav" aria-label={text('运行与协作视图', 'Collaboration & run views')}>
+                    <button
+                        type="button"
+                        aria-pressed={module === 'telemetry' && telemetryTab === 'spectrum'}
+                        {...preloadProps('module:telemetry', loadTelemetry)}
+                        onClick={() => openModule('telemetry', 'spectrum')}
+                    >
+                        {text('会话分支', 'Sessions')}
+                        {telemetryCounts.sessions !== undefined && <span class="acp-nums">{telemetryCounts.sessions}</span>}
+                    </button>
+                    <button
+                        type="button"
+                        aria-pressed={module === 'telemetry' && telemetryTab === 'topology'}
+                        {...preloadProps('module:telemetry', loadTelemetry)}
+                        onClick={() => openModule('telemetry', 'topology')}
+                    >
+                        {text('任务链', 'Task chains')}
+                        {telemetryCounts.traces !== undefined && <span class="acp-nums">{telemetryCounts.traces}</span>}
+                    </button>
+                    <button
+                        type="button"
+                        aria-pressed={module === 'tasks'}
+                        onClick={() => openModule('tasks')}
+                    >
+                        {text('任务台账', 'Tasks')}
+                        {counts.all > 0 && <span class="acp-nums">{counts.all}</span>}
+                    </button>
+                    <button
+                        type="button"
+                        aria-pressed={module === 'cases'}
+                        {...preloadProps('module:cases', loadCases)}
+                        onClick={() => openModule('cases')}
+                    >
+                        {text('事情', 'Cases')}
+                    </button>
+                </nav>
+            )}
             {module === 'approvals' ? (
                 <LazyView cacheKey="module:approvals" load={loadApprovals} lines={8}>
                     {mod => (
@@ -358,7 +443,14 @@ function Workbench({ onLogout }: { onLogout?: () => void }) {
                 </LazyView>
             ) : module === 'telemetry' ? (
                 <LazyView cacheKey="module:telemetry" load={loadTelemetry} lines={8}>
-                    {mod => <mod.TelemetryModule refreshKey={refreshKey} />}
+                    {mod => (
+                        <mod.TelemetryModule
+                            refreshKey={refreshKey}
+                            activeTab={telemetryTab}
+                            onSwitchTab={next => openModule('telemetry', next)}
+                            onCountsChange={setTelemetryCounts}
+                        />
+                    )}
                 </LazyView>
             ) : module === 'cases' ? (
                 <LazyView cacheKey="module:cases" load={loadCases} lines={8}>

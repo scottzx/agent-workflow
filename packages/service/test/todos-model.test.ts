@@ -12,8 +12,10 @@ import {
     defaultExpandedKeys,
     filterMilestonesByWindow,
     formatMilestoneText,
+    formatOriginHeading,
     formatStageHeadline,
     lifecycleForProgressBucket,
+    shortSessionCode,
 } from '../workbench-ui/src/todos-model.js';
 import type { AcpTodoMilestone, AcpTodoRow, AcpTodoSummary } from '../workbench-ui/src/types.js';
 
@@ -242,4 +244,27 @@ test('formatStageHeadline and formatMilestoneText produce clean bilingual copy',
         blockedReason: 'bounce_limit_exceeded',
     }, 'zh-CN');
     assert.match(blocked, /步骤阻塞「Run lint」（打回超限）/);
+});
+
+test('formatOriginHeading resolves session title, workspace fallback, and short code without raw UUID clutter', () => {
+    const uuid = '01a2638e-4877-736a-8606-820d17ab2010';
+    assert.equal(shortSessionCode(uuid), '01a2638e…');
+    assert.equal(shortSessionCode('session-e7c370f7-577f-4a37-bcc7-5474ef51d10e'), 'e7c370f7…');
+    assert.equal(shortSessionCode('origin-1'), 'origin-1');
+
+    const withBoth = formatOriginHeading(uuid, {
+        [uuid]: { sessionTitle: '语音输入法验收', workspaceLabel: 'voice_type' },
+    }, 'zh-CN');
+    assert.deepEqual(withBoth, { title: '语音输入法验收', workspace: 'voice_type', shortCode: '01a2638e…' });
+
+    const workspaceOnly = formatOriginHeading(uuid, {
+        [uuid]: { workspaceLabel: 'voice_type' },
+    }, 'zh-CN');
+    assert.deepEqual(workspaceOnly, { title: 'voice_type', shortCode: '01a2638e…' });
+
+    const fallbackZh = formatOriginHeading(uuid, undefined, 'zh-CN');
+    assert.deepEqual(fallbackZh, { title: '会话 01a2638e…', shortCode: '01a2638e…' });
+
+    const fallbackEn = formatOriginHeading(uuid, {}, 'en');
+    assert.deepEqual(fallbackEn, { title: 'Session 01a2638e…', shortCode: '01a2638e…' });
 });

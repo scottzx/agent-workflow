@@ -29,7 +29,12 @@ export function countUnread(items: readonly Pick<AcpApprovalItem, 'id' | 'update
 }
 
 /** Tell the DSH sidebar the queue changed. A top-level page has no parent to notify. */
-export function postApprovalsState(pendingCount: number, unreadCount: number, byKind: AcpApprovalCounts): void {
+export function postApprovalsState(
+    pendingCount: number,
+    unreadCount: number,
+    byKind: AcpApprovalCounts,
+    urgentCount = (byKind.process_request || 0) + (byKind.step_gate || 0) + (byKind.review || 0) + (byKind.handoff || 0)
+): void {
     if (window.parent === window) return;
-    window.parent.postMessage({ type: '1agents:approvals-state', pendingCount, unreadCount, byKind }, location.origin);
+    window.parent.postMessage({ type: '1agents:approvals-state', pendingCount, urgentCount, unreadCount, byKind }, location.origin);
 }

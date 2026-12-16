@@ -247,7 +247,13 @@ export function ApprovalsModule({
         <div class="acp-approvals">
             <div class="acp-workbench-views" role="toolbar" aria-label={text('审批筛选', 'Approval filters')}>
                 {(['all', 'process_request', 'step_gate', 'review', 'handoff', 'proposal'] as const).map(value => (
-                    <button key={value} type="button" aria-pressed={kind === value} onClick={() => setKind(value)}>
+                    <button
+                        key={value}
+                        type="button"
+                        class={value === 'proposal' ? 'is-secondary-filter' : undefined}
+                        aria-pressed={kind === value}
+                        onClick={() => setKind(value)}
+                    >
                         {kindLabel(value)}
                         {view && value !== 'all' && <span>{view.counts[value]}</span>}
                     </button>
@@ -415,8 +421,10 @@ export function ApprovalsModule({
                                                     <button type="button" class="acp-button" disabled={busy} onClick={() => void recoverStep('retry')}>{text('重试续发原会话', 'Retry original session')}</button>
                                                     <button type="button" class="acp-button"
                                                         disabled={busy || !canResetBlockedSession(selected.stepGate)}
-                                                        title={canResetBlockedSession(selected.stepGate) ? text('仅重置断连的伴生会话', 'Reopen only the disconnected companion session') : text('仅当阻塞原因为「会话断连」且已记录断连会话时才可重开', 'Only available for a lost companion session')}
-                                                        onClick={() => void recoverStep('reset_session')}>{text('批准仅重开断连会话（仅 session_lost）', 'Reopen the lost session only (session_lost)')}</button>
+                                                        title={canResetBlockedSession(selected.stepGate)
+                                                            ? text('仅重开意外断连的伴生会话，不影响已正常运行的其他角色', 'Reopen only the disconnected companion session without affecting healthy roles')
+                                                            : text('仅当伴生会话意外断连且系统已记录断连角色时可用', 'Only available when a companion session disconnects')}
+                                                        onClick={() => void recoverStep('reset_session')}>{text('重开断连会话', 'Reopen lost session')}</button>
                                                     {!confirmCancel ? (
                                                         <button type="button" class="acp-button" disabled={busy} onClick={() => setConfirmCancel(true)}>{text('中止整单', 'Abort whole job')}</button>
                                                     ) : (
@@ -428,7 +436,7 @@ export function ApprovalsModule({
                                                     <button type="button" class="acp-button acp-primary" disabled={busy} onClick={() => onOpenTask(selected.jobId)}>{text('前往任务详情接管放行', 'Take over in task details')}</button>
                                                 </div>
                                                 {!canResetBlockedSession(selected.stepGate) && (
-                                                    <p class="acp-muted">{text('「批准仅重开断连会话」仅在阻塞原因为「会话断连」且已记录断连会话时可用。', 'Reopening the lost session is only available for a lost companion session.')}</p>
+                                                    <p class="acp-muted">{text('「重开断连会话」仅当伴生会话意外断连时可用，不影响已正常运行的其他角色。', 'Reopen lost session is only available when a companion session disconnects.')}</p>
                                                 )}
                                             </div>
                                         </Fragment>

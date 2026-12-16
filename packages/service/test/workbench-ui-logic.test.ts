@@ -4,9 +4,16 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { approvalsEmptyText, filterApprovalQueue, sortApprovalQueue, type ApprovalQueueEntry } from '../workbench-ui/src/approvals-queue.js';
+import {
+    approvalsEmptyText,
+    countGovernanceApprovals,
+    countUrgentApprovals,
+    filterApprovalQueue,
+    sortApprovalQueue,
+    type ApprovalQueueEntry,
+} from '../workbench-ui/src/approvals-queue.js';
 import { acpWorkflowHash, parseAcpWorkflowHash } from '../workbench-ui/src/model.js';
-import { hashForModule, moduleFromHash, modules } from '../workbench-ui/src/routing.js';
+import { hashForModule, isCollaborationModule, moduleFromHash, modules, telemetrySubtabFromHash } from '../workbench-ui/src/routing.js';
 import { filterWorkflows, summarizeWorkflowVersions, workflowErrorMessage } from '../workbench-ui/src/workflows-model.js';
 import { roleRsiNotice } from '../workbench-ui/src/rsi-notice.js';
 import { ticketLights } from '../workbench-ui/src/ticket-lights.js';
@@ -455,4 +462,32 @@ test('canvas panning only hijacks a mouse drag on empty canvas, never a click on
     for (const selector of ['a', 'button', 'input', 'select', 'textarea', '[role="button"]']) {
         assert.ok(CANVAS_PAN_INTERACTIVE.includes(selector), `${selector} must opt out of canvas panning`);
     }
+});
+
+test('collaboration umbrella routing keeps legacy hashes intact and supports telemetry subtab query', () => {
+    assert.equal(isCollaborationModule('telemetry'), true);
+    assert.equal(isCollaborationModule('tasks'), true);
+    assert.equal(isCollaborationModule('cases'), true);
+    assert.equal(isCollaborationModule('approvals'), false);
+    assert.equal(isCollaborationModule('todos'), false);
+    assert.equal(isCollaborationModule('workflows'), false);
+    assert.equal(isCollaborationModule('agents'), false);
+
+    assert.equal(moduleFromHash('#acp/telemetry?tab=topology'), 'telemetry');
+    assert.equal(telemetrySubtabFromHash('#acp/telemetry?tab=topology'), 'topology');
+    assert.equal(telemetrySubtabFromHash('#acp/telemetry?tab=spectrum'), 'spectrum');
+    assert.equal(telemetrySubtabFromHash('#acp/telemetry'), 'spectrum');
+    assert.equal(hashForModule('telemetry', 'topology'), '#acp/telemetry?tab=topology');
+    assert.equal(hashForModule('telemetry', 'spectrum'), '#acp/telemetry');
+    assert.equal(hashForModule('tasks'), '#acp/tasks');
+    assert.equal(hashForModule('cases'), '#acp/cases');
+});
+
+test('approval badge counts separate urgent execution/business decisions from governance proposals', () => {
+    const counts = { process_request: 1, step_gate: 2, review: 1, handoff: 0, proposal: 5 };
+    assert.equal(countUrgentApprovals(counts), 4);
+    assert.equal(countGovernanceApprovals(counts), 5);
+    assert.equal(countUrgentApprovals({ process_request: 0, step_gate: 0, review: 0, handoff: 0, proposal: 5 }), 0);
+    assert.equal(countUrgentApprovals(undefined), 0);
+    assert.equal(countGovernanceApprovals(null), 0);
 });

@@ -3830,3 +3830,182 @@ td {
   --todo-rail: var(--dsw-alias-border-l2);
   --todo-rail-hover: var(--dsw-alias-border-selected);
 }
+
+/* ==========================================================================
+ * Information Architecture & Readability Upgrade
+ * - Unified 4-tab Collaboration subnav (Sessions | Task chains | Tasks | Cases)
+ * - Tiered approval badge (.acp-tab-count.is-muted) & secondary filter styling
+ * - Compact collapsible InfoHint (?) replacing verbose top-of-page notes
+ * - Readable Todo group headings (sessionTitle / workspaceLabel + short code)
+ * - Compact single-row H5 bottom navigation (~56px) with short mobile labels
+ * ========================================================================== */
+
+.acp-tab-label-mobile { display: none; }
+
+.acp-tab-count.is-muted {
+  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.18));
+  color: var(--dsw-alias-label-secondary, var(--text-secondary));
+  border: 1px solid var(--dsw-alias-border-l2, var(--border-color));
+}
+
+.acp-collab-subnav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+  padding: 0 0 8px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, var(--border-color));
+}
+
+.acp-collab-subnav button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, var(--text-secondary));
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.acp-collab-subnav button:hover {
+  background: var(--dsw-alias-interactive-bg-hover, var(--bg-panel));
+  color: var(--dsw-alias-label-primary, var(--text-main));
+}
+
+.acp-collab-subnav button[aria-pressed='true'] {
+  background: var(--dsw-alias-bg-layer-2, var(--bg-panel));
+  border-color: var(--dsw-alias-border-l2, var(--border-color));
+  color: var(--dsw-alias-label-primary, var(--text-main));
+  font-weight: 600;
+}
+
+.acp-collab-subnav button .acp-nums {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, var(--text-secondary));
+}
+
+.acp-workbench-views button.is-secondary-filter {
+  opacity: 0.78;
+}
+
+.acp-workbench-views button.is-secondary-filter[aria-pressed='true'],
+.acp-workbench-views button.is-secondary-filter:hover {
+  opacity: 1;
+}
+
+.acp-info-hint {
+  margin: 0 0 10px;
+}
+
+.acp-info-hint-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary, var(--text-secondary));
+  user-select: none;
+}
+
+.acp-info-hint-trigger::-webkit-details-marker { display: none; }
+
+.acp-info-hint-trigger:hover {
+  color: var(--dsw-alias-label-primary, var(--text-main));
+}
+
+.acp-info-hint-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--border-color));
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.acp-info-hint-body {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-sm, 6px);
+  border: 1px solid var(--dsw-alias-border-l2, var(--border-color));
+  background: var(--dsw-alias-bg-layer-1, var(--bg-panel));
+  color: var(--dsw-alias-label-secondary, var(--text-secondary));
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.acp-todo-board-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.acp-todo-board-title strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, var(--text-main));
+  overflow-wrap: anywhere;
+}
+
+.acp-todo-board-workspace {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, var(--border-color));
+  background: var(--dsw-alias-bg-layer-1, var(--bg-panel));
+  color: var(--dsw-alias-label-secondary, var(--text-secondary));
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.acp-todo-board-title .acp-todo-board-origin {
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, var(--text-secondary));
+  opacity: 0.82;
+}
+
+@media (max-width: 768px) {
+  .acp-tab-label-desktop { display: none; }
+  .acp-tab-label-mobile { display: inline; white-space: nowrap; }
+
+  .acp-module-switch {
+    padding: 3px 4px calc(3px + env(safe-area-inset-bottom));
+  }
+
+  .acp-module-switch button {
+    min-height: 44px;
+    padding: 4px 2px;
+    gap: 2px;
+    font-size: 11px;
+    line-height: 1.15;
+    white-space: nowrap;
+  }
+
+  .acp-collab-subnav {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+
+  .acp-collab-subnav::-webkit-scrollbar { display: none; }
+
+  .acp-collab-subnav button {
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    flex: 0 0 auto;
+  }
+}

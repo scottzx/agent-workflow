@@ -1490,6 +1490,11 @@ export interface AcpTodoRow {
     jobs: AcpTodoJob[];
 }
 
+export interface AcpOriginMeta {
+    sessionTitle?: string;
+    workspaceLabel?: string;
+}
+
 /** `GET /workbench/todos`. `counts` and `summary` describe the scoped set before lifecycle filter and paging. */
 export interface AcpTodoList {
     originSessionId?: string;
@@ -1500,6 +1505,7 @@ export interface AcpTodoList {
     counts: Record<AcpTodoLifecycle, number>;
     items: AcpTodoRow[];
     summary?: AcpTodoSummary;
+    originMeta?: Record<string, AcpOriginMeta>;
 }
 
 export interface AcpTodoDetail extends AcpTodoRow {
