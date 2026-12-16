@@ -244,12 +244,14 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
     disposeNativeSessions = async () => { await nativeSessions.dispose(); };
     ctx.provide('oneagentsAcpSessions', nativeSessions);
     const sessionDeliverHandler = createSessionDeliverHandler(ctx);
+    // DSH 0.3.0-rc.2+ defaults `webServer.register` auth to `'required'` (DSH browser login).
+    // Machine-to-machine session delivery from `a2a-gateway` carries no browser cookie, so register
+    // `SESSION_DELIVER_PATH` as a dedicated exact route with `auth: 'anonymous'` (guarded by direct
+    // loopback and non-proxied checks inside `createSessionDeliverHandler`), while keeping the
+    // `/api/1agents-acp` browser routes (`presets`, `usage`, `session`) behind host cookie auth.
+    track(ctx.webServer.register({ kind: 'exact', path: SESSION_DELIVER_PATH, auth: 'anonymous', handler: sessionDeliverHandler }));
     track(ctx.webServer.register({ kind: 'prefix', path: '/api/1agents-acp', handler: async (req, res) => {
       const url = new URL(req.url!, 'http://localhost');
-      if (url.pathname === SESSION_DELIVER_PATH && req.method === 'POST') {
-        await sessionDeliverHandler(req, res);
-        return;
-      }
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.setHeader('Cache-Control', 'no-store');
       try {

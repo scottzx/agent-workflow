@@ -331,6 +331,45 @@ export async function deliverSessionNotice(
   return { accepted: true };
 }
 
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const PROXY_FORWARDING_HEADERS = new Set([
+  'forwarded',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-real-ip',
+]);
+
+function isLoopbackAddress(address?: string): boolean {
+  return typeof address === 'string' && LOOPBACK_ADDRESSES.has(address);
+}
+
+function parseLoopbackHost(host?: string): string | undefined {
+  if (typeof host !== 'string') return undefined;
+  const trimmed = host.trim();
+  if (!trimmed || /[\s/@?#\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return undefined;
+    return LOOPBACK_HOSTNAMES.has(parsed.hostname) ? parsed.host : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function hasProxyForwardingHeaders(headers: IncomingMessage['headers']): boolean {
+  return Object.keys(headers).some(name => (
+    headers[name] !== undefined
+    && (PROXY_FORWARDING_HEADERS.has(name) || name.startsWith('tailscale-user-'))
+  ));
+}
+
+function rejectDelivery(res: ServerResponse, status: number, message: string, allow?: string): void {
+  res.statusCode = status;
+  if (allow) res.setHeader('Allow', allow);
+  res.end(JSON.stringify({ type: 'server-response', rpcId: '', result: { ok: false, error: { message } } }));
+}
+
 /** HTTP handler for `POST /api/1agents-acp/session/deliver` using DSH's `server-response` RPC envelope. */
 export function createSessionDeliverHandler(ctx: Context): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req, res) => {
@@ -338,10 +377,26 @@ export function createSessionDeliverHandler(ctx: Context): (req: IncomingMessage
     res.setHeader('Cache-Control', 'no-store');
     let rpcId = '';
     try {
-      if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) {
-        res.statusCode = 403;
-        res.end(JSON.stringify({ type: 'server-response', rpcId: '', result: { ok: false, error: { message: 'Cross-origin delivery is not allowed' } } }));
+      const loopbackHost = parseLoopbackHost(req.headers.host);
+      if (!isLoopbackAddress(req.socket?.remoteAddress) || !loopbackHost) {
+        rejectDelivery(res, 403, 'Loopback delivery only');
         return;
+      }
+      if (hasProxyForwardingHeaders(req.headers)) {
+        rejectDelivery(res, 403, 'Proxied delivery is not allowed');
+        return;
+      }
+      if (req.method !== 'POST') {
+        rejectDelivery(res, 405, 'Method not allowed', 'POST');
+        return;
+      }
+      if (req.headers.origin) {
+        let originHost: string | undefined;
+        try { originHost = new URL(req.headers.origin).host; } catch { originHost = undefined; }
+        if (!originHost || originHost !== loopbackHost) {
+          rejectDelivery(res, 403, 'Cross-origin delivery is not allowed');
+          return;
+        }
       }
       const chunks: Buffer[] = [];
       let bytes = 0;

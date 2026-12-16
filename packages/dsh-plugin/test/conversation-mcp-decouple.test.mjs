@@ -377,11 +377,14 @@ test('enabled A2A retains inbound routes and native A2A tools alongside conversa
   assert.ok(listed.result.tools.some(tool => tool.name === 'session_identity'));
 });
 
-test('DSH 0.3 webServer routes mark self-authenticated A2A/HMAC endpoints anonymous and keep host auth on /api/1agents-acp', async t => {
+test('DSH 0.3 webServer routes mark self-authenticated A2A/HMAC and loopback deliver endpoints anonymous while keeping host auth on /api/1agents-acp', async t => {
   const f = await fixture(t, 'enabled');
   const byPath = new Map(f.routes.map(route => [route.path, route]));
   assert.equal(byPath.get('/api/1agents-acp')?.auth, undefined, '/api/1agents-acp must keep default host auth');
+  assert.equal(byPath.get('/api/1agents-acp')?.kind, 'prefix');
+  assert.equal(byPath.get('/api/1agents-acp/session/deliver')?.kind, 'exact');
   const anonymousPaths = [
+    '/api/1agents-acp/session/deliver',
     '/.well-known/agent-card.json',
     '/a2a',
     '/a2a/preflight',
@@ -408,4 +411,12 @@ test('DSH 0.3 webServer routes mark self-authenticated A2A/HMAC endpoints anonym
     assert.equal(route.auth, 'anonymous', `${path} must opt out of DSH browser cookie auth`);
   }
   assert.equal(f.routes.length, anonymousPaths.length + 1, 'every registered route must be explicitly accounted for');
+
+  // Verify A2A-disabled profiles (such as superagent) also register /api/1agents-acp/session/deliver as anonymous exact
+  // while keeping /api/1agents-acp browser routes behind default host auth.
+  const disabled = await fixture(t, 'disabled');
+  const disabledByPath = new Map(disabled.routes.map(route => [route.path, route]));
+  assert.equal(disabledByPath.get('/api/1agents-acp')?.auth, undefined, '/api/1agents-acp must keep default host auth when A2A is disabled');
+  assert.equal(disabledByPath.get('/api/1agents-acp/session/deliver')?.kind, 'exact');
+  assert.equal(disabledByPath.get('/api/1agents-acp/session/deliver')?.auth, 'anonymous');
 });
