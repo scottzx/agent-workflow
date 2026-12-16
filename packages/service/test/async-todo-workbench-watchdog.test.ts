@@ -9,7 +9,7 @@
  * A23–A26, A30, A31, A36).
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest, createServer, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -141,7 +141,7 @@ interface Fixture {
   store: SessionDeliveryStore;
 }
 
-async function fixture(t: TestContext, options: { allowedOrigins?: string[] } = {}): Promise<Fixture> {
+async function fixture(t: TestContext, options: { allowedOrigins?: string[]; sessionsDir?: string } = {}): Promise<Fixture> {
   const root = mkdtempSync(join(tmpdir(), 'prd-todo-'));
   const host = sessionHostStub();
   const hostUrl = await listen(host.server);
@@ -150,6 +150,7 @@ async function fixture(t: TestContext, options: { allowedOrigins?: string[] } = 
   const config: A2AGatewayConfig = {
     stateDirectory, port: 0, storageBackend: 'json', remotes: {}, pollIntervalMs: 60_000,
     sessionHosts: { dsh: { kind: 'dsh', url: hostUrl, headers: { Authorization: 'Bearer host-token' }, timeoutMs: 2000 } },
+    ...(options.sessionsDir ? { sessionTimeline: { sessionsDir: options.sessionsDir } } : {}),
     workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户',
       ...(options.allowedOrigins !== undefined ? { allowedOrigins: options.allowedOrigins } : {}) },
   };
@@ -1079,4 +1080,60 @@ test('GET /workbench/todos projects deterministic summary buckets (superseded ex
   assert.equal(serialized.includes('/Users/scott/private'), false);
   assert.equal(serialized.includes('secret note'), false);
   assert.equal(serialized.includes('隐藏来源任务'), false);
+});
+
+test('CR M1/S3: GET /workbench/todos originMeta strictly respects allowedOrigins, covers paginated visibleOrigins, and clips long titles', async t => {
+  const sessionsDir = mkdtempSync(join(tmpdir(), 'prd-todo-sessions-'));
+  t.after(() => { rmSync(sessionsDir, { recursive: true, force: true }); });
+  const writeSession = (sessionId: string, title: string, cwd: string) => {
+    const dir = join(sessionsDir, 'workspace-a', `session-${sessionId.replace(/^session-/, '')}`);
+    mkdirSync(dir, { recursive: true });
+    const base = Date.parse('2026-12-16T00:00:00.000Z');
+    const journal = [
+      JSON.stringify({ type: 'session', version: 4, id: sessionId, createdAt: base, cwd, agentPreset: 'standard' }),
+      JSON.stringify({ type: 'session/title', seq: 1, time: base + 1, data: { title } }),
+    ].join('\n') + '\n';
+    writeFileSync(join(dir, 'session.v4.jsonl'), journal, 'utf8');
+  };
+
+  const longTitle = 'A'.repeat(150);
+  writeSession(ORIGIN, longTitle, '/tmp/alpha-project');
+  writeSession(OTHER, 'Secret Hidden Session', '/tmp/secret-project');
+
+  // 1. Allow-list only ORIGIN: probing OTHER via ?originSessionId=OTHER must NOT leak originMeta.
+  const restricted = await fixture(t, { allowedOrigins: [ORIGIN], sessionsDir });
+  await seedTodo(restricted, 'todo-a1', {}, ORIGIN);
+  await seedTodo(restricted, 'todo-b1', {}, OTHER);
+
+  const probeHidden = await (await restricted.request(`/workbench/todos?originSessionId=${OTHER}`)).json() as {
+    total: number; items: unknown[]; originMeta?: Record<string, { sessionTitle?: string; workspaceLabel?: string }>;
+  };
+  assert.equal(probeHidden.total, 0);
+  assert.deepEqual(probeHidden.items, []);
+  assert.equal(probeHidden.originMeta, undefined, 'hidden origin query must never leak originMeta');
+
+  const allowedOnly = await (await restricted.request('/workbench/todos')).json() as typeof probeHidden;
+  assert.ok(allowedOnly.originMeta?.[ORIGIN], 'allowed origin receives metadata');
+  assert.equal(allowedOnly.originMeta?.[OTHER], undefined, 'hidden origin never appears in originMeta');
+  assert.equal(allowedOnly.originMeta?.[ORIGIN]?.sessionTitle?.length, 120, 'overlong sessionTitle is clipped to 120 chars');
+  assert.ok(allowedOnly.originMeta?.[ORIGIN]?.sessionTitle?.endsWith('…'));
+
+  // 2. Empty allow-list: even querying a seeded origin returns no originMeta.
+  const emptyScope = await fixture(t, { allowedOrigins: [], sessionsDir });
+  await seedTodo(emptyScope, 'todo-a1', {}, ORIGIN);
+  const emptyRes = await (await emptyScope.request(`/workbench/todos?originSessionId=${ORIGIN}`)).json() as typeof probeHidden;
+  assert.equal(emptyRes.total, 0);
+  assert.equal(emptyRes.originMeta, undefined, 'allowedOrigins: [] must never leak originMeta');
+
+  // 3. Multi-origin pagination: limit=1 still populates originMeta for all summary.visibleOrigins.
+  const bothAllowed = await fixture(t, { allowedOrigins: [ORIGIN, OTHER], sessionsDir });
+  await seedTodo(bothAllowed, 'todo-a1', {}, ORIGIN);
+  await seedTodo(bothAllowed, 'todo-b1', {}, OTHER);
+  const paged = await (await bothAllowed.request('/workbench/todos?limit=1')).json() as typeof probeHidden & {
+    summary: { visibleOrigins: string[] };
+  };
+  assert.equal(paged.items.length, 1);
+  assert.deepEqual(paged.summary.visibleOrigins, [ORIGIN, OTHER]);
+  assert.ok(paged.originMeta?.[ORIGIN]?.sessionTitle, 'page-1 origin has metadata');
+  assert.equal(paged.originMeta?.[OTHER]?.sessionTitle, 'Secret Hidden Session', 'paginated-out visibleOrigin still has metadata');
 });

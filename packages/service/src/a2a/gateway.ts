@@ -8928,18 +8928,25 @@ export class RemoteAgentGateway {
    */
   async workbenchTodoListEnriched(query: WorkbenchTodoQuery = {}) {
     const view = listWorkbenchTodos(this.workbenchSource(), query);
-    const origins = new Set<string>();
-    if (query.originSessionId) origins.add(query.originSessionId);
+    // Strict allow-list boundary: ONLY enrich origins already authorized by `visibleTodoOrigins`
+    // (`view.summary.visibleOrigins`). Never probe raw `query.originSessionId` directly, which would
+    // turn `originMeta` into an existence oracle for hidden or out-of-scope sessions.
+    const origins = new Set<string>(view.summary.visibleOrigins);
     for (const row of view.items) if (row.originSessionId) origins.add(row.originSessionId);
     if (origins.size === 0) return view;
     const sessionsDir = this.config.sessionTimeline?.sessionsDir;
     const coldBudget: TelemetryColdReadBudget = { active: true, used: 0, limit: TELEMETRY_COLD_READ_BUDGET };
+    const clip = (value?: string): string | undefined => {
+      const trimmed = value?.trim();
+      if (!trimmed) return undefined;
+      return trimmed.length > 120 ? `${trimmed.slice(0, 119)}…` : trimmed;
+    };
     const originMeta: Record<string, { sessionTitle?: string; workspaceLabel?: string }> = {};
     for (const sessionId of origins) {
       try {
         const meta = await this.readSessionMetadataGated(sessionId, sessionsDir, coldBudget);
-        const sessionTitle = meta.title?.trim() || undefined;
-        const workspaceLabel = ((meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined) ?? meta.workspaceLabel?.trim()) || undefined;
+        const sessionTitle = clip(meta.title);
+        const workspaceLabel = clip((meta.cwd ? this.canonicalWorkspaceLabel(meta.cwd) : undefined) ?? meta.workspaceLabel);
         if (sessionTitle || workspaceLabel) {
           originMeta[sessionId] = {
             ...(sessionTitle ? { sessionTitle } : {}),
