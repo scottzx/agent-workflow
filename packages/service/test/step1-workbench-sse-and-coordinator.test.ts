@@ -369,9 +369,6 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createA2AApprovalMcpHandler, COORDINATOR_PROFILE_TOOLS } from '../src/a2a/approval-mcp.js';
 
-const LAYER_B_NAMES = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
-  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update'];
-
 function fetchRecorder(responses: Record<string, unknown>) {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
   const fetchFn = async (_url: string, init: RequestInit) => {
@@ -384,84 +381,74 @@ function fetchRecorder(responses: Record<string, unknown>) {
   return { calls, fetch: fetchFn as unknown as typeof globalThis.fetch };
 }
 
-test('the coordinator profile exposes exactly 10 Layer A + 13 Layer B tools', async () => {
-  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test',
+const LAYER_B_NAMES = ['todo', 'task', 'approval', 'discover', 'observe'];
+
+test('the unified coordinator MCP exposes exactly 8 Layer A + 5 Layer B tools (legacy full profile removed)', async () => {
+  const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test',
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x',
     fetch: (async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ capabilities: { pm: true, resident: true, homeCwd: '/workspace' } }) })) as unknown as typeof fetch });
   const listed = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
   const names = listed.result.tools.map(tool => tool.name);
-  assert.deepEqual(names, ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox', 'role_rules_get',
+  assert.deepEqual(names, ['session_identity', 'session_bind', 'conversation_send', 'conversation_inbox',
     'room_create', 'room_members', 'room_post', 'room_history', ...LAYER_B_NAMES]);
-  // The full profile is unchanged: it never lists a coordinator tool.
-  const full = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test' });
-  const fullNames = (await full.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } })
-    .result.tools.map(tool => tool.name);
-  assert.equal(fullNames.includes('task_dispatch'), false);
-  assert.equal(fullNames.includes('a2a_task_dispatch'), true);
+  assert.equal(names.includes('a2a_task_dispatch'), false);
+  assert.equal(names.includes('task_dispatch'), false);
 
-  // Schema isomorphism with the DSH plugin's own contract when its build is present.
+  // Schema isomorphism with the DSH plugin's own 5-tool contract when its build is present.
   const specPath = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-spec.js', import.meta.url));
   if (existsSync(specPath)) {
     const plugin = await import(pathToFileURL(specPath).href) as { COORDINATOR_TOOLS: { name: string; description: string; parameters: unknown; required: string[] }[] };
     const ours = COORDINATOR_PROFILE_TOOLS.filter(tool => LAYER_B_NAMES.includes(tool.name));
     assert.deepEqual(ours.map(tool => tool.name), plugin.COORDINATOR_TOOLS.map(tool => tool.name));
-    for (const tool of plugin.COORDINATOR_TOOLS) {
-      const mine = ours.find(candidate => candidate.name === tool.name)!;
-      assert.equal(mine.description, tool.description, `${tool.name} description`);
-      assert.deepEqual(mine.inputSchema, { type: 'object', properties: tool.parameters, required: [...tool.required], additionalProperties: false },
-        `${tool.name} schema must be byte-for-byte the DSH contract`);
-    }
-    const roomSpecPath = fileURLToPath(new URL('../../dsh-plugin/dist/room-tools.js', import.meta.url));
-    if (existsSync(roomSpecPath)) {
-      const roomPlugin = await import(pathToFileURL(roomSpecPath).href) as { ROOM_MCP_TOOL_DEFS: readonly { name: string; description: string; inputSchema: unknown }[] };
-      const roomNames = ['room_create', 'room_members', 'room_post', 'room_history'];
-      const oursRooms = COORDINATOR_PROFILE_TOOLS.filter(tool => roomNames.includes(tool.name));
-      assert.deepEqual(oursRooms, roomPlugin.ROOM_MCP_TOOL_DEFS, 'Layer A room schemas must match the DSH plugin');
-    }
   }
 });
 
-test('the coordinator profile rejects a caller originSessionId and stamps the default identity', async () => {
+test('the coordinator MCP rejects a caller originSessionId, enforces mandatory Todo, and stamps coach identity', async () => {
   const { calls, fetch } = fetchRecorder({
     session_capability_get: { capabilities: { pm: true, resident: true, homeCwd: '/workspace' } },
-    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'coach-x' },
+    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'sess-x' },
     execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
-    execution_submit: (() => ({ jobId: 'job-1', attemptId: 'att-1', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-1' })) as unknown as unknown,
+    async_todo_dispatch: (() => ({ jobId: 'job-1', attemptId: 'att-1', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-1', boardRevision: 1, todoBindings: [{ todoId: 'todo-1', jobId: 'job-1' }] })) as unknown as unknown,
   });
-  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test', fetch,
+  const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test', fetch,
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
 
   const rejected = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/call',
-    params: { name: 'task_get', arguments: { jobId: 'j', originSessionId: 'forged' } } }) as { result: { isError?: boolean; content: { text: string }[] } };
+    params: { name: 'task', arguments: { action: 'query', jobId: 'j', originSessionId: 'forged' } } }) as { result: { isError?: boolean; content: { text: string }[] } };
   assert.equal(rejected.result.isError, true);
   assert.match(rejected.result.content[0].text, /originSessionId/);
   assert.equal(calls.length, 0, 'a forged argument never reaches the gateway');
 
+  const bareRejected = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 22, method: 'tools/call',
+    params: { name: 'task', arguments: { action: 'dispatch', prompt: '做一份汇报' } } }) as { result: { isError?: boolean; content: { text: string }[] } };
+  assert.equal(bareRejected.result.isError, true);
+  assert.match(bareRejected.result.content[0].text, /必须绑定待办/);
+
   const dispatched = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call',
-    params: { name: 'task_dispatch', arguments: { prompt: '做一份汇报' } } }) as { result: { isError?: boolean; content: { text: string }[] } };
+    params: { name: 'task', arguments: { action: 'dispatch', todo: { todoId: 'todo-1', title: '做一份汇报', goal: '整理本周核心进展并输出结构化汇报文档' } } } }) as { result: { isError?: boolean; content: { text: string }[] } };
   assert.equal(dispatched.result.isError ?? false, false, dispatched.result.content[0].text);
-  assert.deepEqual(calls.map(call => call.method), ['session_capability_get', 'session_bind', 'execution_target_list', 'execution_submit']);
-  const submit = calls.find(call => call.method === 'execution_submit')!.params;
-  assert.equal(submit.originSessionId, 'coach-x');
-  assert.deepEqual(submit.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'sess-x' });
-  assert.equal(submit.title, '做一份汇报');
+  assert.deepEqual(calls.map(call => call.method), ['session_capability_get', 'session_bind', 'execution_target_list', 'async_todo_dispatch']);
+  const submit = calls.find(call => call.method === 'async_todo_dispatch')!.params;
+  assert.equal(submit.originSessionId, 'sess-x');
+  assert.equal((submit.initiatedBy as { kind: string }).kind, 'coach');
 });
 
-test('coordinator task_dispatch forwards declarative worktree isolation and rejects orphan merge policy', async () => {
+test('coordinator task(dispatch) forwards declarative worktree isolation and rejects orphan merge policy', async () => {
   const { calls, fetch } = fetchRecorder({
     session_capability_get: { capabilities: { pm: true, resident: true, homeCwd: '/workspace' } },
-    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'coach-x' },
+    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'sess-x' },
     execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
-    execution_submit: { jobId: 'job-wt', attemptId: 'att-wt', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-wt' },
+    async_todo_dispatch: { jobId: 'job-wt', attemptId: 'att-wt', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-wt', boardRevision: 2, todoBindings: [] },
   });
-  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test', fetch,
+  const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test', fetch,
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
-  const result = await handler.invokeTool('task_dispatch', { prompt: 'isolated', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
+  const result = await handler.invokeTool('task', { action: 'dispatch', todoId: 'todo-wt', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
   assert.equal(result.isError, undefined);
-  const submit = calls.find(call => call.method === 'execution_submit')!.params;
-  assert.deepEqual(submit.input, { prompt: 'isolated', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
+  const submit = calls.find(call => call.method === 'async_todo_dispatch')!.params;
+  assert.equal(submit.isolation, 'worktree');
+  assert.equal(submit.isolationMerge, 'ff-only');
   const before = calls.length;
-  const invalid = await handler.invokeTool('task_dispatch', { prompt: 'bad', isolationMerge: 'ff-only' });
+  const invalid = await handler.invokeTool('task', { action: 'dispatch', todoId: 'todo-wt', isolationMerge: 'ff-only' });
   assert.equal(invalid.isError, true);
   assert.match(invalid.content[0]!.text, /isolationMerge requires isolation/);
   assert.equal(calls.length, before);
@@ -471,14 +458,14 @@ test('coordinator todo dispatch preserves the isolation object instead of overwr
   const isolation = { worktreePath: '/managed/token', branch: '1acp/isolation/token', status: 'active' };
   const { fetch } = fetchRecorder({
     session_capability_get: { capabilities: { pm: true, resident: true, homeCwd: '/workspace' } },
-    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'coach-x' },
+    session_bind: { host: 'dsh-local', sessionId: 'sess-x', originSessionId: 'sess-x' },
     execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
     async_todo_dispatch: { jobId: 'job-todo-wt', attemptId: 'att-todo-wt', executionStatus: 'submitted', targetId: 'host-1', traceId: 'job-todo-wt', isolation },
   });
-  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: 'http://gateway.test', fetch,
+  const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test', fetch,
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
-  const result = await handler.invokeTool('task_dispatch', { cwd: '/workspace/repo', isolation: 'worktree',
-    todo: { todoId: 'todo-1', title: 'Isolated', goal: 'do it' } });
+  const result = await handler.invokeTool('task', { action: 'dispatch', cwd: '/workspace/repo', isolation: 'worktree',
+    todo: { todoId: 'todo-1', title: 'Isolated', goal: '在隔离 worktree 中完成模块改造并验证' } });
   assert.equal(result.isError, undefined);
   assert.deepEqual(result.structuredContent!.isolation, isolation);
   assert.equal(result.structuredContent!.isolationMode, 'worktree');

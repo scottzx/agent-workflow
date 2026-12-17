@@ -68,8 +68,7 @@ test('process request wakeup wraps tool permission, plan and question in a bound
   assert.ok(perm.startsWith('<system-reminder>\n[A2A过程审批] 子任务等待工具权限批准\n'));
   assert.ok(perm.endsWith('\n</system-reminder>'));
   assert.match(perm, /工具：run_command/);
-  assert.match(perm, /mcp-a2a-approval\.a2a_process_answer/);
-  assert.match(perm, /跳过 dreammate_search_tools \/ dreammate_inspect/);
+  assert.match(perm, /approval\(\{"action":"answer"/);
   assert.match(perm, /execution_process_answer/);
   const lines = perm.split('\n');
   assert.deepEqual(JSON.parse(lines.at(-2)!), {

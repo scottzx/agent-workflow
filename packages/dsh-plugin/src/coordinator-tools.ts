@@ -1,8 +1,7 @@
 /**
- * The executor for the 13 Layer B coordinator tools. It carries no DSH host dependency so the SAME
- * implementation runs behind the native tools, the in-process HTTP MCP endpoint and the stdio MCP
- * process. Every write is stamped as a `coach` (never a `person`) and every session id comes from the
- * authenticated caller, never from the tool arguments.
+ * The executor for the 5 unified Layer B coordinator tools (`todo`, `task`, `approval`, `discover`,
+ * `observe`). Carries no DSH host dependency so the SAME implementation runs behind DSH native tools,
+ * the in-process HTTP MCP endpoint and the stdio MCP process.
  */
 import { randomUUID } from 'node:crypto';
 import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
@@ -18,15 +17,13 @@ export interface CoordinatorContext {
   defaultHost: string;
   /** Current DSH session cwd; used as the dispatch / atomic-task scan default. */
   cwd?: string;
-  /** The workbench read endpoints (`telemetry_read`) need its URL and bearer token. */
+  /** The workbench read endpoints (`observe(action="telemetry")`) need its URL and bearer token. */
   workbench?: { url: string; token?: string };
   fetch?: typeof globalThis.fetch;
-  /** Per-process `execution_target_list` snapshot cache key; tests can bypass it. */
 }
 
 export type CoordinatorToolResult = Record<string, unknown> | unknown[] | string;
 
-/** Sessions already bound to their host by an earlier dispatch, keyed by session+host. */
 const boundSessions = new Set<string>();
 
 /** Test hook: forget which sessions were auto-bound. */
@@ -47,7 +44,6 @@ export async function assertCoordinatorPm(gateway: CoordinatorGateway, sessionId
   if (capabilities.pm !== true) throw new Error('PM stamp required: Layer B coordinator tools are only available to declared PM sessions');
 }
 
-/** Bind the calling session once, before the first dispatch. A failure is surfaced, never swallowed. */
 async function ensureBound(gateway: CoordinatorGateway, ctx: CoordinatorContext): Promise<void> {
   const key = `${ctx.sessionId}\u0000${ctx.defaultHost}`;
   if (boundSessions.has(key)) return;
@@ -65,7 +61,6 @@ async function listTargets(gateway: CoordinatorGateway): Promise<TargetRow[]> {
   return Array.isArray(result.targets) ? result.targets as TargetRow[] : [];
 }
 
-/** The single enabled `agent_host` a bare dispatch may pick automatically; anything else fails closed. */
 async function resolveTarget(gateway: CoordinatorGateway, targetId: string | undefined): Promise<{ target?: TargetRow; targetId?: string }> {
   if (targetId) {
     const target = (await listTargets(gateway)).find(item => item.targetId === targetId);
@@ -73,26 +68,13 @@ async function resolveTarget(gateway: CoordinatorGateway, targetId: string | und
   }
   const hosts = (await listTargets(gateway)).filter(item => item.kind === 'agent_host' && item.enabled !== false);
   if (hosts.length === 1) return { target: hosts[0], targetId: hosts[0]!.targetId };
-  throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标。请先调用 target_list 并显式传 targetId。`);
+  throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标。请先调用 discover(action="targets") 并显式传 targetId。`);
 }
 
-/** A fixed-role or fixed-cwd target must not receive a caller cwd/agentPreset override. */
 function isFixedRole(target: TargetRow | undefined): boolean {
   return Boolean(target && (target.kind === 'resident_agent' || target.roleId || target.binding?.roleId || target.binding?.loadRole));
 }
 
-async function sourceIdOf(gateway: CoordinatorGateway, originSessionId: string, jobId: string): Promise<string> {
-  const view = compact(await gateway.invoke('execution_get', { originSessionId, jobId }));
-  const sourceId = typeof view.sourceId === 'string' ? view.sourceId : '';
-  if (!sourceId) throw new Error(`无法解析任务 ${jobId} 的 sourceId`);
-  return sourceId;
-}
-
-/**
- * One compact Todo row: the PLAN facts plus the NATIVE Job/Step state the gateway projected, never the
- * full todo. It deliberately keeps `lifecycle` and `executionStatus` in separate fields so a reader
- * cannot mistake the plan state for the execution state.
- */
 function todoRow(raw: unknown): Record<string, unknown> {
   const todo = compact(raw);
   const jobs = Array.isArray(todo.jobs) ? todo.jobs.map(compact) : [];
@@ -120,7 +102,6 @@ function todoRow(raw: unknown): Record<string, unknown> {
   };
 }
 
-/** The Todo ids a job is bound to: its horizontal `asyncTodoId` plus every queue step's own id. */
 function boundTodoIdsOf(view: Record<string, unknown>): string[] {
   const ids = [
     ...(typeof view.asyncTodoId === 'string' ? [view.asyncTodoId] : []),
@@ -129,7 +110,6 @@ function boundTodoIdsOf(view: Record<string, unknown>): string[] {
   return [...new Set(ids)];
 }
 
-/** `todo_list`: the plan of THIS session with the native state of every bound Job. It never dispatches. */
 async function todoList(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const listed = compact(await gateway.invoke('async_todo_list', {
     originSessionId: ctx.sessionId,
@@ -148,11 +128,9 @@ async function todoList(gateway: CoordinatorGateway, ctx: CoordinatorContext, ar
   };
 }
 
-/** `todo_update`: create / edit / soft-delete up to 50 planned todos; `expectedBoardRevision` is the CAS. */
 async function todoUpdate(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const items = (Array.isArray(args.items) ? args.items : []).map(raw => {
     const item = compact(raw);
-    // The delete shape is exactly `{todoId, delete:true}` — a goal must never ride along on a delete.
     return item.delete === true ? { todoId: item.todoId, delete: true } : item;
   });
   const result = compact(await gateway.invoke('async_todo_upsert', {
@@ -169,80 +147,30 @@ async function todoUpdate(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
 }
 
 async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  // Async Todo v1 (§6.2): `todo` (one inline todo) or `todos` (a 2..50 vertical queue) turns this into a
-  // Todo dispatch. It still binds the session first and still honours a fixed-role/fixed-cwd target; the
-  // ONLY difference is the gateway method it lands on (async_todo_dispatch, whose atomic todo binding is
-  // written inside the same transaction as the Job).
   await ensureBound(gateway, ctx);
-  if (args.todo !== undefined || args.todos !== undefined) return taskDispatchTodo(gateway, ctx, args);
-  const prompt = String(args.prompt);
-  const { target, targetId } = await resolveTarget(gateway, typeof args.targetId === 'string' ? args.targetId : undefined);
+  const requestedTargetId = typeof args.targetId === 'string'
+    ? args.targetId
+    : (typeof args.remote === 'string' ? `legacy:${args.remote}` : undefined);
+  const { target, targetId } = await resolveTarget(gateway, requestedTargetId);
   const resolvedTargetId = targetId!;
-  const input: Record<string, unknown> = { prompt };
-  // A fixed-role/fixed-cwd target keeps its own binding: never override cwd or agentPreset.
-  if (args.cwd !== undefined && !isFixedRole(target) && !target?.binding?.cwd) input.cwd = args.cwd;
-  if (args.agentPreset !== undefined && !isFixedRole(target)) input.agentPreset = args.agentPreset;
-  for (const key of ['sandboxMode', 'isolation', 'isolationMerge', 'atomicTaskId', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId'] as const) {
-    if (args[key] !== undefined) input[key] = args[key];
-  }
   const params: Record<string, unknown> = {
     originSessionId: ctx.sessionId,
     targetId: resolvedTargetId,
-    input,
-    clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
     initiatedBy: coach(ctx),
-  };
-  if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
-  else params.title = singleLine(prompt).slice(0, 120);
-  if (typeof args.purpose === 'string') params.purpose = args.purpose;
-  if (typeof args.parentJobId === 'string') {
-    params.parentJobRef = { sourceId: await sourceIdOf(gateway, ctx.sessionId, args.parentJobId), jobId: args.parentJobId };
-  }
-  if (typeof args.replacesJobId === 'string') {
-    params.replacesJobRef = { sourceId: await sourceIdOf(gateway, ctx.sessionId, args.replacesJobId), jobId: args.replacesJobId };
-  }
-  const view = compact(await gateway.invoke('execution_submit', params));
-  return {
-    jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? resolvedTargetId,
-    traceId: view.traceId ?? view.jobId,
-    ...(view.taskId ? { taskId: view.taskId } : {}),
-    ...(view.sessionId ? { sessionId: view.sessionId } : {}),
-    ...(view.isolation ? { isolation: view.isolation } : {}),
-    ...(args.atomicTaskId !== undefined ? { atomicTaskId: args.atomicTaskId } : {}),
-    ...(args.sandboxMode !== undefined ? { sandboxMode: args.sandboxMode } : {}),
-    ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
-    ...(args.isolationMerge !== undefined ? { isolationMergeMode: args.isolationMerge } : {}),
-    ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
-  };
-}
-
-/**
- * The Todo dispatch path of `task_dispatch`. It resolves the target exactly like the traditional path
- * (including the fixed-role/fixed-cwd rule) and then calls `async_todo_dispatch`, so the whole
- * `execution_submit` preflight/routing/idempotency is reused instead of re-implemented.
- *
- * A caller `prompt` is forwarded as batch-level supplementary context (§6.2); the instruction of every
- * dispatch is the item `goal`, and the gateway folds the supplement into the compiled step goals.
- */
-async function taskDispatchTodo(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  if (typeof args.parentJobId === 'string') {
-    throw new Error('parentJobId is not accepted for a Todo dispatch: a todo job cannot be given a parent');
-  }
-  const { target, targetId } = await resolveTarget(gateway, typeof args.targetId === 'string' ? args.targetId : undefined);
-  const resolvedTargetId = targetId!;
-  const params: Record<string, unknown> = {
-    originSessionId: ctx.sessionId, targetId: resolvedTargetId, initiatedBy: coach(ctx),
     clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
-    ...(args.todo !== undefined ? { todo: args.todo } : { todos: args.todos }),
+    ...(args.todoId !== undefined ? { todoId: args.todoId } : {}),
+    ...(args.todo !== undefined ? { todo: args.todo } : {}),
+    ...(args.todoIds !== undefined ? { todoIds: args.todoIds } : {}),
+    ...(args.todos !== undefined ? { todos: args.todos } : {}),
+    ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
+    ...(args.expectedTodoRevision !== undefined ? { expectedTodoRevision: args.expectedTodoRevision } : {}),
   };
   if (args.cwd !== undefined && !isFixedRole(target) && !target?.binding?.cwd) params.cwd = args.cwd;
   if (args.agentPreset !== undefined && !isFixedRole(target)) params.agentPreset = args.agentPreset;
   for (const key of ['sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
     if (args[key] !== undefined) params[key] = args[key];
   }
-  // §6.2: a batch-level `prompt` is optional context, forwarded verbatim (never dropped, never required).
   if (typeof args.prompt === 'string' && args.prompt.trim()) params.prompt = args.prompt.trim();
-  // Only the INLINE single form may name an atomic task: a board todo already froze its own.
   if (typeof args.atomicTaskId === 'string' && args.todo !== undefined) params.atomicTaskId = args.atomicTaskId;
   if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
   if (typeof args.replacesJobId === 'string') params.replacesJobId = args.replacesJobId;
@@ -271,15 +199,13 @@ async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, arg
   const latestAcceptance = Object.keys(acceptance).length ? acceptance : (history.at(-1) as Record<string, unknown> | undefined);
   const resultMetadata = compact(view.resultMetadata);
   const attempts = Array.isArray(view.attempts) ? view.attempts : [];
-  // Async Todo v1: a bound job answers with its plan too, so a coordinator never has to correlate ids by
-  // hand. The lookup is best-effort: a missing board record must never fail a task read.
   const boundTodoIds = boundTodoIdsOf(view);
   let asyncTodo: Record<string, unknown> | undefined;
   if (boundTodoIds.length) {
     const todos: Record<string, unknown>[] = [];
     for (const todoId of boundTodoIds.slice(0, 5)) {
       try { todos.push(todoRow(compact(await gateway.invoke('async_todo_get', { originSessionId: ctx.sessionId, todoId })).item)); }
-      catch { /* the job's own facts still answer the call */ }
+      catch { /* best-effort */ }
     }
     asyncTodo = {
       todoIds: boundTodoIds,
@@ -325,7 +251,6 @@ async function taskList(gateway: CoordinatorGateway, ctx: CoordinatorContext, ar
   const jobs = Array.isArray(listed.jobs) ? listed.jobs : [];
   const rows = await Promise.all(jobs.map(async raw => {
     const job = compact(raw);
-    // One compact detail read per returned row fills the exact pending/receipt counters the list row promises.
     let detail: Record<string, unknown> = {};
     try { detail = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: job.jobId })); }
     catch { detail = {}; }
@@ -359,20 +284,14 @@ async function taskCancel(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
 
 async function taskReview(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const requested = String(args.reviewStatus);
-  // The gateway ledger records only accepted / changes_requested / pending. A `rejected` verdict is a
-  // hard "not accepted", so it lands as changes_requested with the reason preserved in the note.
   const recorded = requested === 'rejected' ? 'changes_requested' : requested;
   const note = typeof args.note === 'string' ? args.note : '';
   const explicitTodoId = typeof args.todoId === 'string' ? args.todoId : undefined;
-  // Async Todo v1 (§6.2): a VERTICAL queue is reviewed per item, through `async_todo_review`. The same
-  // method is used when the caller explicitly names a `todoId` on a horizontal job (it then also records
-  // the board-side review). Everything else keeps the ordinary coach acceptance path byte for byte.
   const jobView = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: args.jobId }));
   const boundTodoIds = boundTodoIdsOf(jobView);
   if (typeof jobView.asyncTodoQueueId === 'string' || explicitTodoId !== undefined) {
     let todoId = explicitTodoId;
     if (todoId === undefined) {
-      // Never guess inside a queue: an explicit todoId is required unless the job binds exactly one.
       if (boundTodoIds.length !== 1) {
         throw new Error(`任务 ${String(args.jobId)} 绑定了 ${boundTodoIds.length} 个 Todo；请显式传 todoId（不猜选）`);
       }
@@ -397,11 +316,10 @@ async function taskReview(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
   let resultRevision = typeof args.resultRevision === 'string' ? args.resultRevision : undefined;
   let resultDigest = typeof args.resultDigest === 'string' ? args.resultDigest : undefined;
   if (!attemptId || !resultRevision || !resultDigest) {
-    const view = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: args.jobId }));
-    const result = compact(view.result);
-    attemptId ??= typeof view.currentAttemptId === 'string' ? view.currentAttemptId : undefined;
-    resultRevision ??= typeof view.resultRevision === 'string' ? view.resultRevision : (typeof result.resultRevision === 'string' ? result.resultRevision : undefined);
-    resultDigest ??= typeof view.resultDigest === 'string' ? view.resultDigest : (typeof result.resultDigest === 'string' ? result.resultDigest : undefined);
+    const result = compact(jobView.result);
+    attemptId ??= typeof jobView.currentAttemptId === 'string' ? jobView.currentAttemptId : undefined;
+    resultRevision ??= typeof jobView.resultRevision === 'string' ? jobView.resultRevision : (typeof result.resultRevision === 'string' ? result.resultRevision : undefined);
+    resultDigest ??= typeof jobView.resultDigest === 'string' ? jobView.resultDigest : (typeof result.resultDigest === 'string' ? result.resultDigest : undefined);
   }
   if (!attemptId || !resultRevision || !resultDigest) throw new Error('无法从当前轮次补齐 attemptId/resultRevision/resultDigest，请显式传入');
   const view = compact(await gateway.invoke('execution_review', {
@@ -414,6 +332,15 @@ async function taskReview(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
   const recordedAt = (typeof acceptance.recordedAt === 'string' ? acceptance.recordedAt : undefined)
     ?? (typeof (history.at(-1) as Record<string, unknown> | undefined)?.recordedAt === 'string' ? String((history.at(-1) as Record<string, unknown>).recordedAt) : new Date().toISOString());
   return { jobId: args.jobId, attemptId, reviewStatus: requested, ...(recorded !== requested ? { recordedReviewStatus: recorded } : {}), recordedAt };
+}
+
+async function taskAck(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const noticeId = String(args.noticeId);
+  if (args.kind === 'execution') return compact(await gateway.invoke('execution_ack', { originSessionId: ctx.sessionId, noticeId }));
+  if (args.kind === 'remote') return compact(await gateway.invoke('remote_agent_ack', { originSessionId: ctx.sessionId, noticeId }));
+  const remoteRes = compact(await gateway.invoke('remote_agent_ack', { originSessionId: ctx.sessionId, noticeId }));
+  if (remoteRes.acknowledged) return remoteRes;
+  return compact(await gateway.invoke('execution_ack', { originSessionId: ctx.sessionId, noticeId }));
 }
 
 async function approvalList(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -453,16 +380,23 @@ async function approvalAnswer(gateway: CoordinatorGateway, ctx: CoordinatorConte
   };
 }
 
+async function approvalDecideProposal(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return compact(await gateway.invoke('ticket_proposal_decide', {
+    originSessionId: ctx.sessionId, jobId: args.jobId, proposalId: args.proposalId, state: args.state,
+    decidedBy: coach(ctx),
+    ...(args.note !== undefined ? { note: args.note } : {}),
+    ...(args.expectedAttemptId !== undefined ? { expectedAttemptId: args.expectedAttemptId } : {}),
+    ...(args.expectedRound !== undefined ? { expectedRound: args.expectedRound } : {}),
+  }));
+}
+
 interface AtomicTaskSummaryRow { id: string; version: string; title?: string; summary?: string; taskDir: string; hasScriptGate: boolean; suggestedNextStepCount: number }
 
-/** A safe, symlink-escaping atomic-task scan: a bad package is reported, never fatal. */
 async function scanAtomicTasks(cwd: string | undefined): Promise<{ atomicTasks: AtomicTaskSummaryRow[]; invalidTasks: { taskDir: string; error: string }[] }> {
   const atomicTasks: AtomicTaskSummaryRow[] = [], invalidTasks: { taskDir: string; error: string }[] = [];
   if (!cwd) return { atomicTasks, invalidTasks };
   let base: string;
   try {
-    // `.1agents/tasks` itself must resolve INSIDE the workspace: a symlinked tasks directory could
-    // otherwise point anywhere on the host and be scanned as if it were this project's.
     const root = await realpath(cwd);
     if (!root) return { atomicTasks, invalidTasks };
     base = await realpath(join(root, '.1agents', 'tasks'));
@@ -472,10 +406,9 @@ async function scanAtomicTasks(cwd: string | undefined): Promise<{ atomicTasks: 
   try { entries = await readdir(base, { withFileTypes: true }); }
   catch { return { atomicTasks, invalidTasks }; }
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue; // a symlinked task dir is never followed
+    if (!entry.isDirectory()) continue;
     const taskDir = join(base, entry.name);
     try {
-      // Containment check after resolving: a nested symlink must not escape the tasks root.
       const real = await realpath(taskDir);
       if (!(real === base || real.startsWith(`${base}${sep}`))) throw new Error('task dir escapes .1agents/tasks');
       const stat = await lstat(real);
@@ -497,7 +430,7 @@ async function scanAtomicTasks(cwd: string | undefined): Promise<{ atomicTasks: 
   return { atomicTasks, invalidTasks };
 }
 
-async function targetList(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function discoverTargets(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const includeDisabled = args.includeDisabled === true;
   const targets = (await listTargets(gateway))
     .filter(target => includeDisabled || target.enabled !== false)
@@ -511,6 +444,10 @@ async function targetList(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
   const cwd = typeof args.cwd === 'string' ? args.cwd : ctx.cwd;
   const scanned = await scanAtomicTasks(cwd);
   return { targets, atomicTasks: scanned.atomicTasks, ...(scanned.invalidTasks.length ? { invalidTasks: scanned.invalidTasks } : {}) };
+}
+
+async function discoverRoleRules(gateway: CoordinatorGateway, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return compact(await gateway.invoke('role_rules_get', { roleId: args.roleId }));
 }
 
 async function exemplarCapture(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -531,7 +468,7 @@ async function exemplarCapture(gateway: CoordinatorGateway, ctx: CoordinatorCont
 }
 
 async function telemetryRead(ctx: CoordinatorContext, args: Record<string, unknown>): Promise<CoordinatorToolResult> {
-  if (!ctx.workbench?.url) throw new Error('telemetry_read 需要已配置的工作台 URL（a2a.workbench.url）');
+  if (!ctx.workbench?.url) throw new Error('observe(action="telemetry") 需要已配置的工作台 URL（a2a.workbench.url）');
   const fetchFn = ctx.fetch ?? globalThis.fetch;
   const view = String(args.view);
   const sessionId = typeof args.sessionId === 'string' ? args.sessionId : ctx.sessionId;
@@ -569,16 +506,14 @@ async function telemetryRead(ctx: CoordinatorContext, args: Record<string, unkno
     try { const parsed = JSON.parse(text) as { message?: unknown; error?: unknown };
       if (typeof parsed.message === 'string' && parsed.message.trim()) message = parsed.message;
       else if (typeof parsed.error === 'string' && parsed.error.trim()) message = parsed.error;
-    } catch { /* a non-JSON error body keeps the status line */ }
+    } catch { /* keep status line */ }
     throw new Error(message);
   }
   if (format === 'markdown') return text;
   return text ? JSON.parse(text) as Record<string, unknown> : {};
 }
 
-function singleLine(value: string): string { return value.replace(/\s+/g, ' ').trim(); }
-
-/** Run one coordinator tool and return its data object. Throws on any policy/validation failure. */
+/** Run one of the 5 unified coordinator tools. Throws on any policy/validation failure. */
 export async function runCoordinatorTool(
   gateway: CoordinatorGateway, ctx: CoordinatorContext, name: string, rawArgs: unknown,
 ): Promise<CoordinatorToolResult> {
@@ -586,20 +521,31 @@ export async function runCoordinatorTool(
   if ('error' in validated) throw new Error(validated.error);
   const args = validated.value;
   switch (name as CoordinatorToolName) {
-    case 'task_dispatch': return taskDispatch(gateway, ctx, args);
-    case 'task_get': return taskGet(gateway, ctx, args);
-    case 'task_list': return taskList(gateway, ctx, args);
-    case 'task_continue': return taskContinue(gateway, ctx, args);
-    case 'task_cancel': return taskCancel(gateway, ctx, args);
-    case 'task_review': return taskReview(gateway, ctx, args);
-    case 'approval_list': return approvalList(gateway, ctx, args);
-    case 'approval_answer': return approvalAnswer(gateway, ctx, args);
-    case 'target_list': return targetList(gateway, ctx, args);
-    case 'exemplar_capture': return exemplarCapture(gateway, ctx, args);
-    case 'telemetry_read': return telemetryRead(ctx, args);
-    case 'todo_list': return todoList(gateway, ctx, args);
-    case 'todo_update': return todoUpdate(gateway, ctx, args);
-    default: throw new Error(`Unknown coordinator tool: ${name}`);
+    case 'todo':
+      return args.action === 'update' ? todoUpdate(gateway, ctx, args) : todoList(gateway, ctx, args);
+    case 'task':
+      switch (String(args.action)) {
+        case 'dispatch': return taskDispatch(gateway, ctx, args);
+        case 'continue': return taskContinue(gateway, ctx, args);
+        case 'query': return typeof args.jobId === 'string' ? taskGet(gateway, ctx, args) : taskList(gateway, ctx, args);
+        case 'review': return taskReview(gateway, ctx, args);
+        case 'cancel': return taskCancel(gateway, ctx, args);
+        case 'ack': return taskAck(gateway, ctx, args);
+        default: throw new Error(`Unknown task action: ${String(args.action)}`);
+      }
+    case 'approval':
+      switch (String(args.action)) {
+        case 'list': return approvalList(gateway, ctx, args);
+        case 'answer': return approvalAnswer(gateway, ctx, args);
+        case 'decide_proposal': return approvalDecideProposal(gateway, ctx, args);
+        default: throw new Error(`Unknown approval action: ${String(args.action)}`);
+      }
+    case 'discover':
+      return args.action === 'role_rules' ? discoverRoleRules(gateway, args) : discoverTargets(gateway, ctx, args);
+    case 'observe':
+      return args.action === 'exemplar' ? exemplarCapture(gateway, ctx, args) : telemetryRead(ctx, args);
+    default:
+      throw new Error(`Unknown coordinator tool: ${name}`);
   }
 }
 

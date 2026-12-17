@@ -1,28 +1,44 @@
 /**
- * The Layer B coordinator tool contract: 13 tools an external or in-process main agent (a "coach")
- * uses to run the whole A2A loop — plan the session's Async Todos (`todo_list`/`todo_update`), dispatch
- * (with or without an inline Todo plan), inspect, list, continue, cancel, review, answer approvals,
- * discover targets/atomic tasks, capture exemplars and read telemetry.
+ * The Layer B coordinator tool contract: 5 unified domain tools an external or in-process main
+ * agent (a "coach") uses to run the whole A2A loop:
+ *
+ *   1. `todo`     — list / update the session's Async Todo board (with explicit tier-1 goal check)
+ *   2. `task`     — dispatch (mandatory Todo 4-choose-1) / continue / query / review / cancel / ack
+ *   3. `approval` — list / answer process requests / decide ticket proposals
+ *   4. `discover` — list targets + atomic tasks / load role rules
+ *   5. `observe`  — read workbench telemetry (trace / timeline / handoff / distill) / capture exemplar
  *
  * This file is the single source of truth for the names, the descriptions and the STRICT argument
- * shapes. It is shared by all three surfaces:
- *
- *   - DSH native tools (`index.ts` -> `ctx.tools.register`),
- *   - the in-process streamable HTTP MCP endpoint (`review.ts` -> `/1agents-acp/mcp`),
- *   - the lightweight stdio MCP process (`review-mcp.ts`).
+ * shapes. It is shared by DSH native tools (`index.ts`), the in-process HTTP MCP (`review.ts`),
+ * and the lightweight stdio MCP (`review-mcp.ts`).
  *
  * Security: every tool refuses a caller-supplied `originSessionId` (it is bound to the authenticated
  * session, never asserted by the caller) and every argument object is `additionalProperties: false`.
  */
 
 export const COORDINATOR_TOOL_NAMES = [
-  'task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
-  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read',
-  // Async Todo v1 (PR-C): the plan is a first-class part of the loop, not a side channel.
-  'todo_list', 'todo_update',
+  'todo', 'task', 'approval', 'discover', 'observe',
 ] as const;
 
 export type CoordinatorToolName = typeof COORDINATOR_TOOL_NAMES[number];
+
+/** Minimum meaningful code-point length for a sub-task Todo goal (tier-1 explicit goal check). */
+export const TODO_GOAL_MIN_CODEPOINTS = 8;
+const PLACEHOLDER_GOAL_RE = /^(todo|tbd|n\/a|none|pending|test|待定|无|测试|待补充|\.+|-+)$/i;
+
+/** Explicit sub-task goal check (tier 1): non-empty trimmed string, >= 8 code points, no placeholders. */
+export function validateCoordinatorTodoGoal(goal: unknown): { ok: true; goal: string } | { ok: false; message: string } {
+  if (typeof goal !== 'string') return { ok: false, message: '子任务 goal 必填且必须是字符串' };
+  const trimmed = goal.trim();
+  if (!trimmed) return { ok: false, message: '子任务 goal 不能为空白' };
+  if (PLACEHOLDER_GOAL_RE.test(trimmed)) {
+    return { ok: false, message: `子任务 goal 不能使用占位词 "${trimmed}"，请写明具体目标与交付物` };
+  }
+  if (Array.from(trimmed).length < TODO_GOAL_MIN_CODEPOINTS) {
+    return { ok: false, message: `子任务 goal 过短（至少 ${TODO_GOAL_MIN_CODEPOINTS} 个字符），请明确要完成的具体目标` };
+  }
+  return { ok: true, goal: trimmed };
+}
 
 /** A JSON-Schema-shaped property; the same object feeds the MCP schema and the DSH tool parameters. */
 export interface CoordinatorProperty {
@@ -39,11 +55,6 @@ export interface CoordinatorProperty {
   items?: CoordinatorProperty;
   properties?: Record<string, CoordinatorProperty>;
   required?: readonly string[];
-  /**
-   * Explicit openness of an object node. `false` (the default for an object with `properties`) rejects an
-   * unknown key at both layers; `true` would keep a node open. It is the ONE object annotation DSH
-   * accepts, so every object in this file states it instead of relying on a default.
-   */
   additionalProperties?: boolean;
 }
 
@@ -54,23 +65,16 @@ export interface CoordinatorToolSpec {
   required: readonly string[];
 }
 
-const jobId = (description: string): CoordinatorProperty => ({ type: 'string', description, minLength: 1, maxLength: 512 });
+const idStr = (description: string): CoordinatorProperty => ({ type: 'string', description, minLength: 1, maxLength: 512 });
+const todoStr = (description: string, maxLength: number): CoordinatorProperty => ({ type: 'string', description, maxLength });
+const todoBool = (description: string): CoordinatorProperty => ({ type: 'boolean', description });
 const stringArray = (description: string): CoordinatorProperty => ({
   type: 'array', description, maxItems: 64,
   items: { type: 'string', description: '绝对或仓库内路径。', minLength: 1, maxLength: 4096 },
 });
-
-// -------------------------------------------------------------------------------------------------
-// Async Todo source properties (PR-C, §6.2). These are `CoordinatorProperty` SOURCE definitions, never
-// ready-to-pass DSH parameters: they keep every JSON-Schema bound for the MCP schema and the runtime
-// validator, and `coordinatorDshParameters()` strips the bounds while emitting the five DSL rules.
-// Every object node states `additionalProperties: false` explicitly, and every field carries a
-// description, because an untitled closed object is indistinguishable from an unfinished one to a model.
-// -------------------------------------------------------------------------------------------------
-const todoStr = (description: string, maxLength: number): CoordinatorProperty => ({ type: 'string', description, maxLength });
-const todoBool = (description: string): CoordinatorProperty => ({ type: 'boolean', description });
-const todoIds = (description: string): CoordinatorProperty => ({
-  type: 'array', description, maxItems: 100, items: todoStr('一个 Todo ID。', 512),
+const todoIdsArray = (description: string, minItems?: number, maxItems = 100): CoordinatorProperty => ({
+  type: 'array', description, ...(minItems !== undefined ? { minItems } : {}), maxItems,
+  items: todoStr('一个 Todo ID。', 512),
 });
 
 export const todoGatesProperty: CoordinatorProperty = {
@@ -100,7 +104,7 @@ export const todoAcceptanceProperty: CoordinatorProperty = {
   properties: {
     criteria: { type: 'array', description: '可核验完成标准。', minItems: 1, maxItems: 50, items: todoStr('一条标准。', 2000) },
     requiredArtifacts: { type: 'array', description: '必需产物相对路径。', maxItems: 50, items: todoStr('相对路径。', 1024) },
-    allowHumanOverride: todoBool('默认 false 拒绝未通过的 script/checklist takeover；显式 true 仅允许工作台/relay 的 person 凭非空冻结产物、版本绑定与跳过审计接管，coach 或 /invoke 一律 403。'),
+    allowHumanOverride: todoBool('默认 false；显式 true 仅允许工作台 person 凭冻结产物接管，coach 一律 403。'),
   },
   required: ['criteria'],
 };
@@ -117,171 +121,137 @@ export const todoWakePolicyProperty: CoordinatorProperty = {
 };
 
 export const todoItemProperty: CoordinatorProperty = {
-  type: 'object', description: '一项动态 Todo；delete=true 时 goal 可不填。', additionalProperties: false,
+  type: 'object', description: '一项动态 Todo；非删除项必须提供明确 goal（≥8 字符，禁止占位词）。', additionalProperties: false,
   properties: {
-    todoId: todoStr('稳定 Todo ID。', 512), title: todoStr('标题。', 200), goal: todoStr('目标。', 4000),
-    caseId: todoStr('可选 Case 分组。', 512), dependsOn: todoIds('会话层依赖。'),
+    todoId: todoStr('稳定 Todo ID。', 512), title: todoStr('标题。', 200), goal: todoStr('目标（≥8 字符，明确要完成什么）。', 4000),
+    caseId: todoStr('可选 Case 分组。', 512), dependsOn: todoIdsArray('会话层依赖。'),
     waveId: todoStr('可选波次 ID。', 512), replacesTodoId: todoStr('被替代 Todo；落盘保留历史。', 512),
     advancePolicy: { type: 'string', description: '仅横向派单与整单终验；不控制纵向释放。', enum: ['coordinator', 'auto_advance', 'person'] },
     submitMode: { type: 'string', description: '原生交卷模式。', enum: ['turn_end', 'ticket_submit'] },
     gates: todoGatesProperty, acceptance: todoAcceptanceProperty, wakePolicy: todoWakePolicyProperty,
     atomicTaskId: todoStr('Stage-1 原子任务包 ID。', 128),
     order: { type: 'integer', description: '排序值。', minimum: 0, maximum: 1000000 },
-    delete: todoBool('软删除；不得删除活动 Job 绑定的 Todo。'),
+    delete: todoBool('软删除；仅允许 {todoId, delete:true}，不得删除活动 Job 绑定的 Todo。'),
   },
-};
-
-export const TODO_LIST_TOOL: CoordinatorToolSpec = {
-  name: 'todo_list',
-  description: '列出当前主会话的异步 Todo、原生 Job/Step 状态与验收状态；不派单、不唤醒。',
-  parameters: {
-    lifecycle: { type: 'string', description: '生命周期过滤。', enum: ['active', 'parked_waiting', 'blocked_human', 'terminal'] },
-    caseId: todoStr('Case 分组过滤。', 512),
-    limit: { type: 'integer', description: '1..100。', minimum: 1, maximum: 100 },
-    offset: { type: 'integer', description: '非负偏移。', minimum: 0 },
-  },
-  required: [],
-};
-
-export const TODO_UPDATE_TOOL: CoordinatorToolSpec = {
-  name: 'todo_update',
-  description: '在当前会话创建、修改或删除未解锁 Todo；expectedBoardRevision 冲突返回 409。',
-  parameters: {
-    items: { type: 'array', description: '最多 50 项；delete=true 不要求 goal。', maxItems: 50, items: todoItemProperty },
-    expectedBoardRevision: { type: 'integer', description: '乐观锁版本。', minimum: 0 },
-    clientRequestId: todoStr('幂等键。', 512),
-  },
-  required: ['items'],
 };
 
 export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
   {
-    name: 'task_dispatch',
-    description: '派发一个新的 A2A 子任务（首次派单前自动幂等绑定当前会话到网关，落账 session_bindings）。省略 targetId 时若恰有 1 个启用的 agent_host 目标则自动选中，0 个或 >1 个则失败并提示先调 target_list。固定角色或固定 cwd 的目标不会收到 cwd/agentPreset。originSessionId 一律由当前会话注入。',
+    name: 'todo',
+    description: '管理当前会话的异步待办板：action="list"（省略且无 items 时默认）列出待办及绑定的原生 Job/Step 状态；action="update"（或传 items 时）批量创建、修改或软删除待办，每条非删除项必填有效 goal（≥8 字符、禁占位词）。',
     parameters: {
-      prompt: { type: 'string', description: '任务提示词（≤256KiB）。传统派单必填；todo/todos 模式可选，此时作为批次补充上下文（≤4000 字符）随计划一起下发给执行者。', minLength: 1, maxLength: 262144 },
-      targetId: jobId('执行目标 ID；省略时自动解析唯一启用的 agent_host。'),
-      title: { type: 'string', description: '任务标题；省略取 prompt 前 120 字符单行摘要。', maxLength: 512 },
-      cwd: { type: 'string', description: '工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
-      agentPreset: { type: 'string', description: 'ACP agent preset；固定角色目标不要传。', maxLength: 512 },
-      sandboxMode: { type: 'string', enum: ['read-only'], description: '只读沙箱（沙箱只能收紧）。' },
-      isolation: { type: 'string', enum: ['worktree'], description: '声明式隔离写：网关创建临时 git worktree，宿主仅向该树开放 rw。' },
-      isolationMerge: { type: 'string', enum: ['ff-only'], description: '仅显式指定时允许验收后快进合并；默认返回 worktree + diff 由人/PM 显式 merge。' },
-      atomicTaskId: { type: 'string', description: 'Stage-1 原子任务包 ID（<cwd>/.1agents/tasks/<id>/task.json）。', maxLength: 512 },
-      readOnlyPaths: stringArray('额外只读宿主路径。'),
-      deliveryMode: { type: 'string', enum: ['none', 'artifacts', 'workspace_files', 'workspace_git'], description: '交付方式。' },
-      routingRoleId: { type: 'string', description: '路由角色 ID（读取 routing.json 选路，不加载提示词）。', maxLength: 512 },
-      routingSlot: { type: 'string', enum: ['worker', 'reviewer'], description: '路由槽位。' },
-      peerJobId: jobId('同族约束校验用的对端任务 ID。'),
-      replacesJobId: jobId('被本任务替换的任务 ID；自动拼 replacesJobRef。'),
-      parentJobId: jobId('父任务 ID；自动拼 parentJobRef。'),
-      purpose: { type: 'string', description: '任务用途。', maxLength: 512 },
-      clientRequestId: { type: 'string', description: '幂等键；省略自动生成。', maxLength: 512 },
-      // Async Todo v1 (§6.2): ONE inline todo or an ordered 2..50-item vertical queue. They are mutually
-      // exclusive WITH EACH OTHER and with `prompt`'s traditional role; `prompt` leaves the top-level
-      // `required` list because a Todo dispatch carries its own `goal` per item. The CONDITIONAL rule
-      // (`prompt` mandatory without todo/todos, every item's `goal` mandatory with them) is enforced by
-      // `validateCoordinatorArguments()` — the DSH parameter tree must stay free of `required: string[]`.
-      todo: { ...todoItemProperty, description: '一项内联 Todo（横向单步派单）；与 todos 互斥，需显式 todoId。' },
-      todos: { type: 'array', description: '同一子智能体的有序渐进式待办，2..50 项。', minItems: 2, maxItems: 50, items: todoItemProperty },
+      action: { type: 'string', enum: ['list', 'update'], description: 'list（查询）或 update（创建/更新/删除）；省略时有 items 则为 update，否则为 list。' },
+      lifecycle: { type: 'string', description: 'list：生命周期过滤。', enum: ['active', 'parked_waiting', 'blocked_human', 'terminal'] },
+      caseId: todoStr('list：Case 分组过滤。', 512),
+      limit: { type: 'integer', description: 'list：每页条数 1..100。', minimum: 1, maximum: 100 },
+      offset: { type: 'integer', description: 'list：非负偏移。', minimum: 0 },
+      items: { type: 'array', description: 'update：1..50 项待办；delete=true 仅允许 {todoId, delete:true}。', minItems: 1, maxItems: 50, items: todoItemProperty },
+      expectedBoardRevision: { type: 'integer', description: 'update：乐观锁版本，冲突返回 409。', minimum: 0 },
+      clientRequestId: todoStr('update：幂等键。', 512),
     },
     required: [],
   },
   {
-    name: 'task_get',
-    description: '查询单个 A2A 任务的紧凑状态（默认不返回大 prompt）：执行状态、当前轮次、traceId、结果摘要与产物、原子任务回执与门禁、待处理请求计数与最新验收。includeAttempts 才带轮次历史，includePrompt 才带首轮提示词。',
+    name: 'task',
+    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。',
     parameters: {
-      jobId: jobId('任务 ID。'),
-      includeAttempts: { type: 'boolean', description: '是否返回执行轮次历史（默认 false）。' },
-      includePrompt: { type: 'boolean', description: '是否返回首轮提示词（默认 false，避免大字段）。' },
+      action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
+      // dispatch: mandatory Todo 4-choose-1
+      todoId: idStr('dispatch：引用待办板已有单条 todoId。'),
+      todo: { ...todoItemProperty, description: 'dispatch：内联单条 Todo（需显式 todoId 与有效 goal）。' },
+      todoIds: todoIdsArray('dispatch：引用待办板已有 2..50 条 todoId 组成纵向队列。', 2, 50),
+      todos: { type: 'array', description: 'dispatch：内联 2..50 条有序渐进式 Todo 队列。', minItems: 2, maxItems: 50, items: todoItemProperty },
+      expectedBoardRevision: { type: 'integer', description: 'dispatch：待办板乐观锁版本。', minimum: 0 },
+      expectedTodoRevision: { type: 'integer', description: 'dispatch：单条 todoId 的乐观锁版本。', minimum: 0 },
+      // dispatch target & execution options
+      targetId: idStr('dispatch/query：执行目标 ID；dispatch 省略时自动选唯一启用的 agent_host。'),
+      remote: idStr('dispatch：兼容远端宿主名，自动归一化为 targetId="legacy:<remote>"。'),
+      title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
+      cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
+      agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
+      sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
+      isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
+      isolationMerge: { type: 'string', enum: ['ff-only'], description: 'dispatch：仅显式指定时允许验收后快进合并。' },
+      atomicTaskId: { type: 'string', description: 'dispatch：Stage-1 原子任务包 ID（仅单条内联 todo 可传）。', maxLength: 512 },
+      readOnlyPaths: stringArray('dispatch：额外只读宿主路径。'),
+      deliveryMode: { type: 'string', enum: ['none', 'artifacts', 'workspace_files', 'workspace_git'], description: 'dispatch/continue：交付方式。' },
+      routingRoleId: { type: 'string', description: 'dispatch：路由角色 ID（读取 routing.json）。', maxLength: 512 },
+      routingSlot: { type: 'string', enum: ['worker', 'reviewer'], description: 'dispatch：路由槽位。' },
+      peerJobId: idStr('dispatch：异模型同族约束校验用的对端任务 ID。'),
+      replacesJobId: idStr('dispatch：被本任务替换的任务 ID。'),
+      purpose: { type: 'string', description: 'dispatch：任务用途。', maxLength: 512 },
+      prompt: { type: 'string', description: 'continue 必填（本轮提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
+      clientRequestId: { type: 'string', description: 'dispatch/continue：幂等键；省略自动生成。', maxLength: 512 },
+      // continue / query / review / cancel
+      jobId: idStr('continue/review/cancel 必填；query 传入查单条详情，省略查分页列表。'),
+      includeAttempts: { type: 'boolean', description: 'query(单条)：是否返回执行轮次历史。' },
+      includePrompt: { type: 'boolean', description: 'query(单条)：是否返回首轮提示词。' },
+      executionStatus: { type: 'string', description: 'query(列表)：执行状态过滤。', maxLength: 64 },
+      limit: { type: 'integer', description: 'query(列表)：每页条数 1..100，默认 20。', minimum: 1, maximum: 100 },
+      offset: { type: 'integer', description: 'query(列表)：分页偏移 ≥0，默认 0。', minimum: 0 },
+      // review
+      reviewStatus: { type: 'string', enum: ['accepted', 'changes_requested', 'rejected'], description: 'review：验收结论。' },
+      note: { type: 'string', description: 'review：验收说明。', maxLength: 4000 },
+      attemptId: { type: 'string', description: 'review：轮次 ID；省略自动补齐。', maxLength: 512 },
+      resultRevision: { type: 'string', description: 'review：结果版本；省略自动补齐。', maxLength: 512 },
+      resultDigest: { type: 'string', description: 'review：64 位 SHA256 结果摘要；省略自动补齐。', maxLength: 64 },
+      // cancel
+      cascade: { type: 'boolean', description: 'cancel：是否级联取消子任务。' },
+      // ack
+      noticeId: idStr('ack：待确认的通知 ID。'),
+      kind: { type: 'string', enum: ['remote', 'execution'], description: 'ack：通知类型；省略自动匹配。' },
     },
-    required: ['jobId'],
+    required: ['action'],
   },
   {
-    name: 'task_list',
-    description: '按来源会话分页列出本会话发起的 A2A 任务，可按 executionStatus/targetId 过滤。返回 total/offset/limit 与紧凑任务行。',
+    name: 'approval',
+    description: '处理 A2A 过程审批与任务单提议：action="list" 列出待处理请求；action="answer" 批准/拒绝过程请求（question 与提权由网关硬拒 403）；action="decide_proposal" 裁决任务单改进提议。',
     parameters: {
-      executionStatus: { type: 'string', description: '执行状态过滤。', maxLength: 64 },
-      targetId: { type: 'string', description: '目标过滤。', maxLength: 512 },
-      limit: { type: 'integer', description: '每页条数，1..100，默认 20。', minimum: 1, maximum: 100 },
-      offset: { type: 'integer', description: '分页偏移，≥0，默认 0。', minimum: 0 },
+      action: { type: 'string', enum: ['list', 'answer', 'decide_proposal'], description: '动作：list / answer / decide_proposal。' },
+      jobId: idStr('answer/decide_proposal 必填；list 可选（仅看该任务委派子树）。'),
+      requestId: idStr('answer：过程请求 ID。'),
+      outcome: { type: 'string', enum: ['approved', 'rejected'], description: 'answer：批准或拒绝。' },
+      note: { type: 'string', description: 'answer/decide_proposal：决策理由。', maxLength: 2000 },
+      stopTask: { type: 'boolean', description: 'answer：拒绝并立即终止整个子任务。' },
+      proposalId: idStr('decide_proposal：提议 ID。'),
+      state: { type: 'string', enum: ['accepted', 'rejected', 'done'], description: 'decide_proposal：裁决状态。' },
+      expectedAttemptId: idStr('decide_proposal：可选乐观锁轮次 ID。'),
+      expectedRound: { type: 'integer', description: 'decide_proposal：可选乐观锁轮次号。', minimum: 0 },
     },
-    required: [],
+    required: ['action'],
   },
   {
-    name: 'task_continue',
-    description: '对已有 A2A 任务新建一个执行轮次继续或返工。prompt 必填；自动补齐幂等 clientRequestId 并以 coach 身份落账。',
+    name: 'discover',
+    description: '只读探查执行环境：action="targets"（默认）返回已登记执行目标与 <cwd>/.1agents/tasks/* 原子任务包摘要；action="role_rules" 只读加载角色规则。',
     parameters: {
-      jobId: jobId('任务 ID。'),
-      prompt: { type: 'string', description: '本轮提示词。', minLength: 1, maxLength: 262144 },
-      deliveryMode: { type: 'string', enum: ['none', 'artifacts', 'workspace_files', 'workspace_git'], description: '交付方式。' },
-      clientRequestId: { type: 'string', description: '幂等键；省略自动生成。', maxLength: 512 },
-    },
-    required: ['jobId', 'prompt'],
-  },
-  {
-    name: 'task_cancel',
-    description: '取消并持久关闭指定 A2A 任务；cascade=true 时级联取消子任务。',
-    parameters: {
-      jobId: jobId('任务 ID。'),
-      cascade: { type: 'boolean', description: '是否级联取消子任务。' },
-    },
-    required: ['jobId'],
-  },
-  {
-    name: 'task_review',
-    description: '为已完成结果记录版本绑定的业务验收结论。缺省 attemptId/resultRevision/resultDigest 时自动从当前轮次补齐；decidedBy 自动锁定 coach/coordinator。网关只接受 accepted/changes_requested，rejected 以 changes_requested 落账并保留请求值。',
-    parameters: {
-      jobId: jobId('任务 ID。'),
-      reviewStatus: { type: 'string', enum: ['accepted', 'changes_requested', 'rejected'], description: '验收结论。' },
-      note: { type: 'string', description: '验收说明。', maxLength: 4000 },
-      attemptId: { type: 'string', description: '轮次 ID；省略自动补齐。', maxLength: 512 },
-      resultRevision: { type: 'string', description: '结果版本；省略自动补齐。', maxLength: 512 },
-      resultDigest: { type: 'string', description: '64 位 SHA256 结果摘要；省略自动补齐。', maxLength: 64 },
-      // Async Todo v1: a vertical queue job is reviewed PER ITEM. Omitted on a job with exactly one bound
-      // todo, the binding is filled in; a multi-item queue without it is refused instead of guessed.
-      todoId: { type: 'string', description: '队列任务的逐项验收目标；唯一绑定时自动补齐，多绑定时必填。', maxLength: 512 },
-    },
-    required: ['jobId', 'reviewStatus', 'note'],
-  },
-  {
-    name: 'approval_list',
-    description: '列出待审批/待答的 A2A 过程请求。传 jobId 返回该任务整棵委派子树的请求；省略则汇总本会话全会话的待审批项。',
-    parameters: {
-      jobId: jobId('可选：只看该任务的整棵委派子树。'),
-    },
-    required: [],
-  },
-  {
-    name: 'approval_answer',
-    description: '审批或答复 A2A 子任务的过程请求（permission/plan/question）。decidedBy 自动锁定 coach/coordinator，clientRequestId 自动生成；question 与提权 403 forbidden 由网关服务端硬守卫。',
-    parameters: {
-      jobId: jobId('任务 ID。'),
-      requestId: jobId('过程请求 ID。'),
-      outcome: { type: 'string', enum: ['approved', 'rejected'], description: '批准或拒绝。' },
-      note: { type: 'string', description: '决策理由。', maxLength: 2000 },
-      stopTask: { type: 'boolean', description: '拒绝并立即终止整个子任务。' },
-    },
-    required: ['jobId', 'requestId', 'outcome'],
-  },
-  {
-    name: 'target_list',
-    description: '组合执行目标清单与只读原子任务包扫描（<cwd>/.1agents/tasks/*）：返回可用目标与合法任务包摘要，坏包跳过并记录 invalidTasks。',
-    parameters: {
-      cwd: { type: 'string', description: '扫描目录；省略取当前会话 cwd。', maxLength: 4096 },
-      includeDisabled: { type: 'boolean', description: '是否包含已停用目标。' },
+      action: { type: 'string', enum: ['targets', 'role_rules'], description: 'targets（默认）或 role_rules。' },
+      cwd: { type: 'string', description: 'targets：扫描目录；省略取当前会话 cwd。', maxLength: 4096 },
+      includeDisabled: { type: 'boolean', description: 'targets：是否包含已停用目标。' },
+      roleId: idStr('role_rules：要读取规则的角色 ID。'),
     },
     required: [],
   },
   {
-    name: 'exemplar_capture',
-    description: '收藏一条样板用于双源蒸馏。originSessionId 自动锁定当前会话；source.kind=dsh_session 且省略 sessionId/host 时默认填当前会话与默认宿主。',
+    name: 'observe',
+    description: '只读观测与蒸馏沉淀：action="telemetry" 读取工作台 /workbench/telemetry/*（trace/timeline/handoff/distill）；action="exemplar" 收藏样板用于双源蒸馏。',
     parameters: {
+      action: { type: 'string', enum: ['telemetry', 'exemplar'], description: '动作：telemetry 或 exemplar。' },
+      // telemetry
+      view: { type: 'string', enum: ['trace', 'timeline', 'handoff', 'distill'], description: 'telemetry：视图类型。' },
+      traceId: { type: 'string', description: 'telemetry(trace)：traceId；省略列出近期 trace。', maxLength: 512 },
+      sessionId: { type: 'string', description: 'telemetry：会话 ID；省略取当前会话。', maxLength: 128 },
+      format: { type: 'string', enum: ['json', 'markdown'], description: 'telemetry：输出格式。' },
+      limit: { type: 'integer', description: 'telemetry(trace)：列表条数上限。', minimum: 1, maximum: 200 },
+      recentTurns: { type: 'integer', description: 'telemetry(handoff)：近轮次数。', minimum: 1, maximum: 10 },
+      recentJobs: { type: 'integer', description: 'telemetry(handoff)：近期任务数。', minimum: 0, maximum: 20 },
+      includeTrajectory: { type: 'boolean', description: 'telemetry(distill)：是否带轨迹。' },
+      trajectoryView: { type: 'string', enum: ['brief', 'full'], description: 'telemetry/exemplar：轨迹视图。' },
+      // exemplar
       source: {
-        type: 'object', description: '样板来源。',
+        type: 'object', description: 'exemplar：样板来源。', additionalProperties: false,
         properties: {
           kind: { type: 'string', description: '来源类型。', enum: ['job', 'dsh_session'] },
-          jobId: jobId('任务来源时的任务 ID。'),
+          jobId: idStr('任务来源时的任务 ID。'),
           sessionId: { type: 'string', description: 'DSH 会话 ID。', maxLength: 128 },
           host: { type: 'string', description: '会话所在宿主。', maxLength: 128 },
           cwd: { type: 'string', description: '会话工作目录。', maxLength: 4096 },
@@ -289,40 +259,21 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
         required: ['kind'],
       },
       annotation: {
-        type: 'object', description: '为什么值得蒸馏。',
+        type: 'object', description: 'exemplar：为什么值得蒸馏。', additionalProperties: false,
         properties: {
           whyWorthDistilling: { type: 'string', description: '蒸馏价值说明。', minLength: 1, maxLength: 4000 },
           humanRedlines: { type: 'array', description: '人工红线。', maxItems: 32, items: { type: 'string', description: '红线。', maxLength: 1000 } },
         },
         required: ['whyWorthDistilling'],
       },
-      artifactPaths: stringArray('样板产物路径。'),
-      businessLine: { type: 'string', description: '业务线标识。', maxLength: 128 },
-      targetRoleId: { type: 'string', description: '目标角色 ID。', maxLength: 128 },
-      exemplarId: { type: 'string', description: '样板 ID；省略自动生成。', maxLength: 128 },
-      requireTrajectory: { type: 'boolean', description: '是否要求轨迹。' },
-      trajectoryView: { type: 'string', enum: ['brief', 'full'], description: '轨迹视图。' },
+      artifactPaths: stringArray('exemplar：样板产物路径。'),
+      businessLine: { type: 'string', description: 'exemplar：业务线标识。', maxLength: 128 },
+      targetRoleId: { type: 'string', description: 'exemplar：目标角色 ID。', maxLength: 128 },
+      exemplarId: { type: 'string', description: 'exemplar：样板 ID；省略自动生成。', maxLength: 128 },
+      requireTrajectory: { type: 'boolean', description: 'exemplar：是否要求轨迹。' },
     },
-    required: ['source', 'annotation'],
+    required: ['action'],
   },
-  {
-    name: 'telemetry_read',
-    description: '只读读取 :36814 的 /workbench/telemetry/*：trace（拓扑）/timeline（轮次时间线）/handoff（交接单）/distill（蒸馏证据）。sessionId 省略取当前会话；format=markdown 仅 handoff/distill 支持。',
-    parameters: {
-      view: { type: 'string', enum: ['trace', 'timeline', 'handoff', 'distill'], description: '视图。' },
-      traceId: { type: 'string', description: 'trace 视图的 traceId；省略则列出近期 trace。', maxLength: 512 },
-      sessionId: { type: 'string', description: '会话 ID；省略取当前会话。', maxLength: 128 },
-      format: { type: 'string', enum: ['json', 'markdown'], description: '输出格式。' },
-      limit: { type: 'integer', description: '列表条数上限。', minimum: 1, maximum: 200 },
-      recentTurns: { type: 'integer', description: 'handoff 近轮次数。', minimum: 1, maximum: 10 },
-      recentJobs: { type: 'integer', description: 'handoff 近期任务数。', minimum: 0, maximum: 20 },
-      includeTrajectory: { type: 'boolean', description: 'distill 是否带轨迹。' },
-      trajectoryView: { type: 'string', enum: ['brief', 'full'], description: 'distill 轨迹视图。' },
-    },
-    required: ['view'],
-  },
-  TODO_LIST_TOOL,
-  TODO_UPDATE_TOOL,
 ];
 
 /** One MCP `tools/list` entry per tool; nested object schemas are preserved verbatim. */
@@ -334,25 +285,8 @@ export function coordinatorMcpTools(): Array<{ name: string; description: string
   }));
 }
 
-/**
- * DSH's native `@deepseek-ai/dsh-tools` parameter DSL:
- * - No JSON Schema bounds (`minLength`/`maxLength`/`minimum`/`maximum`/`maxItems`) — `@deepseek-ai/dsh-tools`'s
- *   `assertAuthorKeys` rejects them at `defineTool()` time; runtime `validateCoordinatorArguments` enforces all bounds.
- * - `required: true` is emitted ONLY on required property-map entries (optional properties and `array.items` MUST omit
- *   `required`; `@deepseek-ai/dsh-tools` throws `required must be true when present` for `required: false`).
- * - Every `type: 'object'` node declares explicit `additionalProperties: boolean` (`false` when `properties` is declared,
- *   `true` for open key-value objects without `properties`), and omits JSON Schema `required: string[]`.
- */
+/** DSH native `@deepseek-ai/dsh-tools` parameter DSL converter. */
 export function coordinatorDshParameters(spec: CoordinatorToolSpec): Record<string, unknown> {
-  // The DSL's five rules, applied structurally instead of by hand (a hand-maintained tree drifts):
-  //   1. only whitelisted keys; `enum` is copied for SCALAR types only — an array/object `enum` would be
-  //      an unsupported key on a node that must express its shape through `items`/`properties`;
-  //   2. no JSON-Schema bounds (`minLength`/`maxLength`/`minimum`/`maximum`/`minItems`/`maxItems`) — they
-  //      stay in the MCP schema and in `validateCoordinatorArguments()`;
-  //   3. `required` is only ever `true`, and only on a REQUIRED property-map entry (optional fields and
-  //      `array.items` omit it entirely — `required: false` is rejected by the host);
-  //   4. every `type: 'object'` states `additionalProperties` explicitly;
-  //   5. no `required: string[]` array is emitted at any depth.
   const scalar = new Set<CoordinatorProperty['type']>(['string', 'number', 'integer', 'boolean']);
   const convert = (property: CoordinatorProperty, isRequired?: boolean): Record<string, unknown> => {
     const { description, type, enum: values, items, properties, required } = property;
@@ -365,7 +299,6 @@ export function coordinatorDshParameters(spec: CoordinatorToolSpec): Record<stri
           Object.entries(properties).map(([key, value]) => [key, convert(value, Boolean(required?.includes(key)))]),
         );
       }
-      // An explicitly open node stays open; an object with properties is closed by default.
       node.additionalProperties = typeof property.additionalProperties === 'boolean'
         ? property.additionalProperties
         : !properties;
@@ -404,48 +337,111 @@ export function validateCoordinatorArguments(name: string, args: unknown): Coord
   return contextualValidation(name as CoordinatorToolName, value) ?? { ok: true, value };
 }
 
-/**
- * The CONDITIONAL rules a flat JSON schema cannot express (§6.2). They run after the shape validation,
- * so a caller gets ONE deterministic message instead of a guess:
- *
- *   - `task_dispatch`: `todo` and `todos` are mutually exclusive; without either, `prompt` is mandatory
- *     (the traditional dispatch is unchanged); with either, every item must carry its own `goal` and a
- *     batch-level `prompt` is OPTIONAL extra context (§6.2) that is forwarded to the gateway, never dropped;
- *   - `todo_update`: every non-delete item needs a `goal`; a `delete:true` item accepts ONLY
- *     `{todoId, delete}` (the `TodoUpdateItemInput` delete shape), so a delete can never smuggle a goal.
- */
 function contextualValidation(name: CoordinatorToolName, value: Record<string, unknown>): CoordinatorValidation | undefined {
-  if (name === 'task_dispatch') {
-    if (value.isolationMerge !== undefined && value.isolation === undefined) return { ok: false, error: 'isolationMerge requires isolation="worktree"' };
-    const todo = value.todo as Record<string, unknown> | undefined;
-    const todos = value.todos as Record<string, unknown>[] | undefined;
-    if (todo !== undefined && todos !== undefined) return { ok: false, error: 'pass either todo or todos, not both' };
-    if (todo === undefined && todos === undefined) {
-      if (value.prompt === undefined) return { ok: false, error: 'prompt is required' };
+  if (name === 'todo') {
+    const action = (value.action as string | undefined) ?? (value.items !== undefined ? 'update' : 'list');
+    value.action = action;
+    if (action === 'update') {
+      const items = value.items as Record<string, unknown>[] | undefined;
+      if (!items || items.length === 0) return { ok: false, error: 'todo(action="update") requires non-empty items' };
+      for (const [index, item] of items.entries()) {
+        if (item.delete === true) {
+          const extra = Object.keys(item).filter(key => key !== 'todoId' && key !== 'delete');
+          if (item.todoId === undefined) return { ok: false, error: `items[${index}].todoId is required for delete` };
+          if (extra.length) return { ok: false, error: `items[${index}]: a delete item accepts only todoId and delete (got ${extra.join(', ')})` };
+          continue;
+        }
+        const checked = validateCoordinatorTodoGoal(item.goal);
+        if ('message' in checked) return { ok: false, error: `items[${index}].goal: ${checked.message}` };
+      }
+    }
+    return undefined;
+  }
+
+  if (name === 'task') {
+    const action = String(value.action);
+    if (action === 'dispatch') {
+      if (value.jobId !== undefined) return { ok: false, error: 'task(action="dispatch") creates a new task; use action="continue" for jobId' };
+      if (value.targetId !== undefined && value.remote !== undefined) return { ok: false, error: 'pass either targetId or remote, not both' };
+      if (value.isolationMerge !== undefined && value.isolation === undefined) return { ok: false, error: 'isolationMerge requires isolation="worktree"' };
+      const shapes = [value.todoId, value.todo, value.todoIds, value.todos].filter(item => item !== undefined).length;
+      if (shapes !== 1) {
+        return { ok: false, error: '新建子任务必须绑定待办条目：todoId / todo / todoIds / todos 四选一（禁止无待办裸派单）' };
+      }
+      if (value.expectedTodoRevision !== undefined && value.todoId === undefined) {
+        return { ok: false, error: 'expectedTodoRevision is only valid with todoId' };
+      }
+      if (value.prompt !== undefined && Array.from(String(value.prompt)).length > 4000) {
+        return { ok: false, error: 'dispatch prompt supplement must be <= 4000 code points' };
+      }
+      const todo = value.todo as Record<string, unknown> | undefined;
+      if (todo !== undefined) {
+        if (typeof todo.todoId !== 'string' || !todo.todoId.trim()) return { ok: false, error: 'todo.todoId is required for inline todo dispatch' };
+        const checked = validateCoordinatorTodoGoal(todo.goal);
+        if ('message' in checked) return { ok: false, error: `todo.goal: ${checked.message}` };
+      }
+      const todos = value.todos as Record<string, unknown>[] | undefined;
+      if (todos !== undefined) {
+        for (const [index, item] of todos.entries()) {
+          const checked = validateCoordinatorTodoGoal(item.goal);
+          if ('message' in checked) return { ok: false, error: `todos[${index}].goal: ${checked.message}` };
+        }
+      }
       return undefined;
     }
-    // §6.2: with a Todo plan `prompt` is OPTIONAL — it is a batch-level supplement, not the instruction
-    // (each item's `goal` is). It must therefore never be refused here.
-    if (todo !== undefined && todo.goal === undefined) return { ok: false, error: 'todo.goal is required' };
-    if (todos !== undefined) {
-      const missing = todos.map((item, index) => (item.goal === undefined ? index : -1)).filter(index => index >= 0);
-      if (missing.length) return { ok: false, error: `todos[${missing.join(',')}].goal is required` };
+    if (action === 'continue') {
+      if (!value.jobId) return { ok: false, error: 'task(action="continue") requires jobId' };
+      if (!value.prompt) return { ok: false, error: 'task(action="continue") requires prompt' };
+      return undefined;
+    }
+    if (action === 'review') {
+      if (!value.jobId) return { ok: false, error: 'task(action="review") requires jobId' };
+      if (!value.reviewStatus) return { ok: false, error: 'task(action="review") requires reviewStatus' };
+      if (typeof value.note !== 'string') return { ok: false, error: 'task(action="review") requires note' };
+      return undefined;
+    }
+    if (action === 'cancel') {
+      if (!value.jobId) return { ok: false, error: 'task(action="cancel") requires jobId' };
+      return undefined;
+    }
+    if (action === 'ack') {
+      if (!value.noticeId) return { ok: false, error: 'task(action="ack") requires noticeId' };
+      return undefined;
     }
     return undefined;
   }
-  if (name === 'todo_update') {
-    const items = value.items as Record<string, unknown>[];
-    for (const [index, item] of items.entries()) {
-      if (item.delete === true) {
-        const extra = Object.keys(item).filter(key => key !== 'todoId' && key !== 'delete');
-        if (item.todoId === undefined) return { ok: false, error: `items[${index}].todoId is required for delete` };
-        if (extra.length) return { ok: false, error: `items[${index}]: a delete item accepts only todoId and delete (got ${extra.join(', ')})` };
-        continue;
-      }
-      if (item.goal === undefined) return { ok: false, error: `items[${index}].goal is required` };
+
+  if (name === 'approval') {
+    const action = String(value.action);
+    if (action === 'answer') {
+      if (!value.jobId) return { ok: false, error: 'approval(action="answer") requires jobId' };
+      if (!value.requestId) return { ok: false, error: 'approval(action="answer") requires requestId' };
+      if (!value.outcome) return { ok: false, error: 'approval(action="answer") requires outcome' };
+    } else if (action === 'decide_proposal') {
+      if (!value.jobId) return { ok: false, error: 'approval(action="decide_proposal") requires jobId' };
+      if (!value.proposalId) return { ok: false, error: 'approval(action="decide_proposal") requires proposalId' };
+      if (!value.state) return { ok: false, error: 'approval(action="decide_proposal") requires state' };
     }
     return undefined;
   }
+
+  if (name === 'discover') {
+    const action = (value.action as string | undefined) ?? (value.roleId !== undefined ? 'role_rules' : 'targets');
+    value.action = action;
+    if (action === 'role_rules' && !value.roleId) return { ok: false, error: 'discover(action="role_rules") requires roleId' };
+    return undefined;
+  }
+
+  if (name === 'observe') {
+    const action = String(value.action);
+    if (action === 'telemetry' && !value.view) return { ok: false, error: 'observe(action="telemetry") requires view' };
+    if (action === 'exemplar') {
+      if (!value.source) return { ok: false, error: 'observe(action="exemplar") requires source' };
+      if (!value.annotation) return { ok: false, error: 'observe(action="exemplar") requires annotation' };
+    }
+    return undefined;
+  }
+
   return undefined;
 }
 
@@ -455,9 +451,6 @@ function validateProperty(property: CoordinatorProperty, raw: unknown, path: str
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return fail('must be an object');
     const record = raw as Record<string, unknown>;
     const allowed = property.properties ?? {};
-    // An object WITH properties is closed unless the source explicitly opened it; a property-less object
-    // is open by default (it forwards a key-value map, e.g. `source`/`annotation` are described here only
-    // structurally and are checked by the gateway schema).
     const open = property.additionalProperties ?? !property.properties;
     const extra = open ? [] : Object.keys(record).filter(key => !(key in allowed));
     if (extra.length) return fail(`unexpected argument: ${extra.join(', ')}`);
@@ -501,8 +494,6 @@ function validateProperty(property: CoordinatorProperty, raw: unknown, path: str
   }
   if (property.type === 'number') {
     if (typeof raw !== 'number' || !Number.isFinite(raw)) return fail('must be a number');
-    // A `number` bound is as binding as an `integer` one: `rubric.threshold` (0..1) must reject 1.5 and
-    // -0.1 here, because the DSH parameter tree deliberately carries no JSON-Schema bounds.
     if (property.minimum !== undefined && raw < property.minimum) return fail(`must be >= ${property.minimum}`);
     if (property.maximum !== undefined && raw > property.maximum) return fail(`must be <= ${property.maximum}`);
     return { value: raw };

@@ -371,9 +371,9 @@ test('approval MCP injects identity for send/reply/inbox and rejects caller-supp
   const send = (name: string, args: Record<string, unknown>) => mcp.handleJsonRpc({
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
   });
-  await send('a2a_session_message_send', { toSessionId: 'session-b', text: 'hello', expectsReply: true });
-  await send('a2a_session_message_reply', { replyToMessageId: 'root-1', text: 'reply', expectsReply: true });
-  await send('a2a_session_message_inbox', { pendingOnly: true });
+  await send('conversation_send', { toSessionId: 'session-b', text: 'hello', expectsReply: true });
+  await send('conversation_send', { replyToMessageId: 'root-1', text: 'reply', expectsReply: true });
+  await send('conversation_inbox', { pendingOnly: true });
   assert.deepEqual(calls.map(call => call.method), ['session_message_send', 'session_message_reply', 'session_message_inbox']);
   assert.equal(calls[0]!.params.fromSessionId, 'session-a');
   assert.equal(calls[0]!.params.fromHost, 'dsh');
@@ -384,7 +384,7 @@ test('approval MCP injects identity for send/reply/inbox and rejects caller-supp
   assert.equal('toSessionId' in calls[1]!.params, false);
   assert.equal(calls[2]!.params.sessionId, 'session-a');
   assert.equal(calls[2]!.params.host, 'dsh');
-  const forged = await send('a2a_session_message_reply', { replyToMessageId: 'root-1', text: 'reply', toSessionId: 'victim' }) as any;
+  const forged = await send('conversation_send', { replyToMessageId: 'root-1', text: 'reply', toSessionId: 'victim' }) as any;
   assert.equal(forged.result.isError, true);
   assert.equal(calls.length, 3);
 });
