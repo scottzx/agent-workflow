@@ -432,7 +432,7 @@ test('the coordinator MCP rejects a caller originSessionId, enforces mandatory T
   assert.match(bareRejected.result.content[0].text, /必须绑定待办/);
 
   const dispatched = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call',
-    params: { name: 'task', arguments: { action: 'dispatch', todo: { todoId: 'todo-1', title: '做一份汇报', goal: '整理本周核心进展并输出结构化汇报文档' } } } }) as { result: { isError?: boolean; content: { text: string }[] } };
+    params: { name: 'task', arguments: { action: 'dispatch', optionMode: 'last', todo: { todoId: 'todo-1', title: '做一份汇报', goal: '整理本周核心进展并输出结构化汇报文档' } } } }) as { result: { isError?: boolean; content: { text: string }[] } };
   assert.equal(dispatched.result.isError ?? false, false, dispatched.result.content[0].text);
   assert.deepEqual(calls.map(call => call.method), ['session_capability_get', 'session_bind', 'execution_target_list', 'async_todo_dispatch']);
   assert.deepEqual(calls.find(call => call.method === 'session_capability_get')!.params, { originSessionId: 'coach-x' });
@@ -451,7 +451,7 @@ test('coordinator task(dispatch) forwards declarative worktree isolation and rej
   });
   const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test', fetch,
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
-  const result = await handler.invokeTool('task', { action: 'dispatch', todoId: 'todo-wt', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
+  const result = await handler.invokeTool('task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-wt', cwd: '/workspace/repo', isolation: 'worktree', isolationMerge: 'ff-only' });
   assert.equal(result.isError, undefined);
   const submit = calls.find(call => call.method === 'async_todo_dispatch')!.params;
   assert.equal(submit.isolation, 'worktree');
@@ -473,7 +473,7 @@ test('coordinator todo dispatch preserves the isolation object instead of overwr
   });
   const handler = createA2AApprovalMcpHandler({ gatewayUrl: 'http://gateway.test', fetch,
     defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-x' });
-  const result = await handler.invokeTool('task', { action: 'dispatch', cwd: '/workspace/repo', isolation: 'worktree',
+  const result = await handler.invokeTool('task', { action: 'dispatch', optionMode: 'last', cwd: '/workspace/repo', isolation: 'worktree',
     todo: { todoId: 'todo-1', title: 'Isolated', goal: '在隔离 worktree 中完成模块改造并验证' } });
   assert.equal(result.isError, undefined);
   assert.deepEqual(result.structuredContent!.isolation, isolation);
