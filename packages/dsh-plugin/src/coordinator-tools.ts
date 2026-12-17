@@ -169,7 +169,7 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
   };
   if (args.cwd !== undefined && !isFixedRole(target) && !target?.binding?.cwd) params.cwd = args.cwd;
   if (args.agentPreset !== undefined && !isFixedRole(target)) params.agentPreset = args.agentPreset;
-  for (const key of ['sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
+  for (const key of ['optionMode', 'selectedOptions', 'sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
     if (args[key] !== undefined) params[key] = args[key];
   }
   if (typeof args.prompt === 'string' && args.prompt.trim()) params.prompt = args.prompt.trim();
@@ -181,9 +181,17 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
     jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? resolvedTargetId,
     traceId: view.traceId ?? view.jobId, boardRevision: view.boardRevision ?? 0,
     todoBindings: Array.isArray(view.todoBindings) ? view.todoBindings : [],
+    ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
+    ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
+    ...(view.started === true ? { started: true } : {}),
+    ...(view.optionSource ? { optionSource: view.optionSource } : {}),
+    ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
+    ...(view.notice ? { notice: view.notice } : {}),
     ...(view.taskId ? { taskId: view.taskId } : {}),
     ...(view.sessionId ? { sessionId: view.sessionId } : {}),
     ...(view.isolation ? { isolation: view.isolation } : {}),
+    ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
+    ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
     ...(args.atomicTaskId !== undefined ? { atomicTaskId: args.atomicTaskId } : {}),
     ...(args.sandboxMode !== undefined ? { sandboxMode: args.sandboxMode } : {}),
     ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
@@ -222,6 +230,8 @@ async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, arg
     resultSummary: view.resultSummary ?? result.resultSummary ?? '',
     resultArtifacts: Array.isArray(result.resultArtifacts) ? result.resultArtifacts : (Array.isArray(view.artifactLinks) ? view.artifactLinks : []),
     ...(view.isolation ? { isolation: view.isolation } : {}),
+    ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
+    ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
     ...(view.atomicTaskReceipt ? { atomicTaskReceipt: view.atomicTaskReceipt } : {}),
     ...(view.atomicTaskGate ? { atomicTaskGate: view.atomicTaskGate } : {}),
     ...(Array.isArray(view.suggestedNextSteps) ? { suggestedNextSteps: view.suggestedNextSteps } : {}),
@@ -269,12 +279,22 @@ async function taskList(gateway: CoordinatorGateway, ctx: CoordinatorContext, ar
 }
 
 async function taskContinue(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const continueInput: Record<string, unknown> = {
+    ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
+    ...(args.selectedOptions !== undefined ? { selectedOptions: args.selectedOptions } : {}),
+  };
   const view = compact(await gateway.invoke('execution_continue', {
-    originSessionId: ctx.sessionId, jobId: args.jobId, input: { prompt: args.prompt },
+    originSessionId: ctx.sessionId, jobId: args.jobId, input: continueInput,
     clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
     initiatedBy: coach(ctx), ...(args.deliveryMode !== undefined ? { deliveryMode: args.deliveryMode } : {}),
   }));
-  return { jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId };
+  return {
+    jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId,
+    ...(view.started === true ? { started: true } : {}),
+    ...(view.optionSource ? { optionSource: view.optionSource } : {}),
+    ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
+    ...(view.notice ? { notice: view.notice } : {}),
+  };
 }
 
 async function taskCancel(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {

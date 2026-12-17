@@ -9,7 +9,7 @@ import type { ContentBlock, MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-session';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-api-settings-controller';
-import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2AAcpOptions, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2AOptionCatalog, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
 import { revokeDreamMateJobToken } from './mcp-registry.js';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
@@ -22,6 +22,8 @@ export interface SessionControl {
   release(sessionId: string): Promise<{ processReleased: true | 'pending'; acp?: boolean }>;
   delete?(sessionId: string): Promise<{ processReleased: true | 'pending'; acp?: boolean }>;
   status(sessionId: string): Promise<{ attached: boolean; activeTurn: boolean; lastUsedAt?: string }>;
+  probeOptions?(input: { agentPreset: string; cwd: string; signal?: AbortSignal }): Promise<A2AOptionCatalog>;
+  setTaskOptions?(sessionId: string, options: A2AAcpOptions | undefined): void;
 }
 
 function sessionError(code: 'SESSION_NOT_FOUND' | 'SESSION_DELETED' | 'SESSION_CONFLICT' | 'MODEL_UNAVAILABLE' | 'MODEL_SELECTION_UNSUPPORTED' | 'UNKNOWN_MODEL_OR_GROUP' | 'SANDBOX_UNAVAILABLE' | 'PATH_FENCE_UNAVAILABLE', message: string): Error {
@@ -759,6 +761,14 @@ export class DshA2ABackend implements A2ABackend {
       signal?.throwIfAborted();
       await this.applyPathFence(input, agent, cwd, preflight);
       signal?.throwIfAborted();
+      if (input.awaitOptions) {
+        const optionCatalog = await this.probeOptionCatalog(agentPreset, cwd, signal);
+        return { sessionId: input.sessionId, cwd, ...(agentPreset === undefined ? {} : { agentPreset }), preflight, optionCatalog };
+      }
+      if (agentPreset?.startsWith('oneagents-acp-') && input.acpOptions !== undefined) {
+        this.sessions?.setTaskOptions?.(input.sessionId, input.acpOptions);
+        return { sessionId: input.sessionId, cwd, agentPreset, preflight, acpOptions: input.acpOptions };
+      }
       const allowUnresolved = input.provider === undefined ? false : await this.requireModel(input, agentPreset, signal);
       const selected = await this.selectModel(input, input.sessionId as SessionId, signal, allowUnresolved);
       return { sessionId: input.sessionId, cwd, ...(agentPreset === undefined ? {} : { agentPreset }), preflight, ...selected };
@@ -767,7 +777,7 @@ export class DshA2ABackend implements A2ABackend {
     // so a missing service never leaves a half-initialised orphan Session behind.
     this.assertPathFenceMountedForCreate();
     // Reject an unknown model before a blank session is created for it.
-    const allowUnresolved = input.provider === undefined ? false : await this.requireModel(input, agentPreset, signal);
+    const allowUnresolved = input.awaitOptions || input.provider === undefined ? false : await this.requireModel(input, agentPreset, signal);
     const created = await this.ctx.sessionController.create({
       cwd,
       ...(agentPreset === undefined ? {} : { agentPreset }),
@@ -781,6 +791,26 @@ export class DshA2ABackend implements A2ABackend {
     signal?.throwIfAborted();
     await this.applyPathFence(input, agent, cwd, preflight);
     signal?.throwIfAborted();
+    if (input.awaitOptions) {
+      const optionCatalog = await this.probeOptionCatalog(created.agentPreset ?? agentPreset, cwd, signal);
+      return {
+        sessionId: created.sessionId,
+        cwd: agent.session.header.cwd ?? cwd,
+        ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
+        preflight,
+        optionCatalog,
+      };
+    }
+    if ((created.agentPreset ?? agentPreset)?.startsWith('oneagents-acp-') && input.acpOptions !== undefined) {
+      this.sessions?.setTaskOptions?.(created.sessionId, input.acpOptions);
+      return {
+        sessionId: created.sessionId,
+        cwd: agent.session.header.cwd ?? cwd,
+        ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
+        preflight,
+        acpOptions: input.acpOptions,
+      };
+    }
     const selected = await this.selectModel(input, created.sessionId, signal, allowUnresolved);
     return {
       sessionId: created.sessionId,
@@ -788,6 +818,23 @@ export class DshA2ABackend implements A2ABackend {
       ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
       preflight,
       ...selected,
+    };
+  }
+
+  /** Probe the live option catalog (standard model catalog or ACP configOptions) without starting a prompt or minting a DreamMate token. */
+  private async probeOptionCatalog(agentPreset: string | undefined, cwd: string, signal?: AbortSignal): Promise<A2AOptionCatalog> {
+    if (agentPreset?.startsWith('oneagents-acp-')) {
+      if (!this.sessions?.probeOptions) {
+        throw Object.assign(new Error(`Host cannot probe ACP options for "${agentPreset}"`), { code: 'OPTION_UNAVAILABLE' });
+      }
+      return this.sessions.probeOptions({ agentPreset, cwd, signal });
+    }
+    const catalog = await this.modelCatalog();
+    return {
+      kind: 'standard',
+      preset: agentPreset ?? 'standard',
+      default: catalog.default,
+      groups: catalog.groups,
     };
   }
 

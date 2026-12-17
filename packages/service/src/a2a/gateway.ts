@@ -19,7 +19,7 @@ import {
   type SessionArchiveContext, type SessionArchiveJob, type SessionArchiveScanStats,
 } from './session-archive-scanner.js';
 import { attachMethodReturns, CASE_RETURNS, STEP_RETURNS } from './method-returns.js';
-import { A2ADispatchRejectedError } from './types.js';
+import { A2ADispatchRejectedError, type A2AAcpOptions, type A2AOptionCatalog, type A2AOptionMode, type A2ASelectedOptions } from './types.js';
 import { A2AAutomation, automationConfigSchema, createAutomationServer } from './automation.js';
 import { sessionHostSchema } from './session-hosts.js';
 import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema } from './session-delivery.js';
@@ -480,6 +480,83 @@ const asyncTodoDeleteSchema = z.object({ ...originFields, todoId: asyncTodoItemI
  *   - `todos`       2..50 inline todos (vertical queue);
  *   - `todoIds`     2..50 existing board todos (vertical queue).
  */
+const optionModeSchema = z.enum(['select', 'last']);
+const acpOptionItemSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  value: z.string().trim().min(1).max(256),
+}).strict();
+const selectedOptionsSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('standard'),
+    confirmDefault: z.literal(true).optional(),
+    provider: z.string().trim().min(1).max(256).optional(),
+    model: z.string().trim().min(1).max(512).optional(),
+    reasoning: z.string().trim().min(1).max(64).optional(),
+  }).strict().superRefine((v, ctx) => {
+    if (v.confirmDefault && (v.provider !== undefined || v.model !== undefined || v.reasoning !== undefined)) {
+      ctx.addIssue({ code: 'custom', message: 'confirmDefault cannot be combined with provider/model/reasoning', path: ['confirmDefault'] });
+    }
+    if ((v.provider === undefined) !== (v.model === undefined)) {
+      ctx.addIssue({ code: 'custom', message: 'provider and model must be passed together', path: ['provider'] });
+    }
+    if (v.reasoning !== undefined && (v.provider === undefined || v.model === undefined)) {
+      ctx.addIssue({ code: 'custom', message: 'reasoning requires provider and model', path: ['reasoning'] });
+    }
+  }),
+  z.object({
+    kind: z.literal('acp'),
+    confirmDefault: z.literal(true).optional(),
+    modeId: z.string().trim().min(1).max(128).optional(),
+    options: z.array(acpOptionItemSchema).max(32).optional(),
+  }).strict().superRefine((v, ctx) => {
+    if (v.confirmDefault && (v.modeId !== undefined || (v.options && v.options.length > 0))) {
+      ctx.addIssue({ code: 'custom', message: 'confirmDefault cannot be combined with modeId/options', path: ['confirmDefault'] });
+    }
+  }),
+]);
+
+function takeOptionSelectionInput(input: Record<string, unknown>): {
+  optionMode?: A2AOptionMode;
+  selectedOptions?: A2ASelectedOptions;
+  rest: Record<string, unknown>;
+} {
+  const rest: Record<string, unknown> = { ...input };
+  const rawMode = rest.optionMode;
+  const rawSelected = rest.selectedOptions;
+  delete rest.optionMode;
+  delete rest.selectedOptions;
+  const optionMode = rawMode === undefined ? undefined : optionModeSchema.parse(rawMode);
+  const selectedOptions = rawSelected === undefined ? undefined : selectedOptionsSchema.parse(rawSelected) as A2ASelectedOptions;
+  if (optionMode === 'select' && selectedOptions !== undefined) {
+    throw new Error('optionMode="select" cannot be combined with selectedOptions');
+  }
+  return { ...(optionMode ? { optionMode } : {}), ...(selectedOptions ? { selectedOptions } : {}), rest };
+}
+
+function formatOptionSelectionView(catalog: A2AOptionCatalog, jobId: string): Record<string, unknown> {
+  const hint = `请确认当前默认配置或选择新参数，然后调用 task(action="continue", jobId="${jobId}", selectedOptions=...) 正式启动异步执行（省略 selectedOptions 等价于确认当前默认配置）。`;
+  if (catalog.kind === 'standard') {
+    return {
+      kind: 'standard',
+      preset: catalog.preset,
+      current: catalog.default,
+      available: { default: catalog.default, groups: catalog.groups },
+      hint,
+    };
+  }
+  return {
+    kind: 'acp',
+    preset: catalog.preset,
+    agent: catalog.agent,
+    current: catalog.current,
+    available: {
+      ...(catalog.modes?.length ? { modes: catalog.modes } : {}),
+      configOptions: catalog.configOptions,
+    },
+    hint,
+  };
+}
+
 const asyncTodoDispatchSchema = z.object({ ...originFields,
   todoId: asyncTodoItemId.optional(),
   todo: todoItemInputSchema.optional(),
@@ -488,6 +565,8 @@ const asyncTodoDispatchSchema = z.object({ ...originFields,
   targetId: string,
   cwd: z.string().trim().max(4096).optional(),
   agentPreset: z.string().trim().max(512).optional(),
+  optionMode: optionModeSchema.optional(),
+  selectedOptions: selectedOptionsSchema.optional(),
   sandboxMode: z.enum(['read-only']).optional(),
   isolation: z.literal('worktree').optional(),
   isolationMerge: z.enum(['ff-only']).optional(),
@@ -994,6 +1073,8 @@ interface Job {
   deliveryMode?: DeliveryMode;
   /** Actual selected route & fallback trail recorded at dispatch acceptance. */
   routing?: AttemptRoutingRecord;
+  /** True when this round paused after prepare() in TASK_STATE_INPUT_REQUIRED awaiting option confirmation. */
+  awaitingOptions?: boolean;
   /**
    * The gateway's OWN measured `AtomicTaskReceipt` for a task whose script gate froze as
    * `runnableAtSubmit: true`. Stored in gateway state (JSON `gateway.json` / SQLite `a2a_jobs`), which
@@ -1032,8 +1113,11 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
   taskHealth?: TaskHealthState;
   /** Gateway-side alias map from native/ACP session IDs (e.g. PI_SESSION_ID) to canonical host originSessionId. */
   sessionAliases?: Record<string, SessionAliasRecord>;
+  /** Per-origin-session saved option preferences for unified two-step optionMode="last". */
+  sessionOptionPreferences?: Record<string, SessionOptionPreference>;
 }
 interface SessionAliasRecord { originSessionId: string; agent?: string; updatedAt: string }
+interface SessionOptionPreference { kind: 'standard' | 'acp'; selectedOptions: A2ASelectedOptions; updatedAt: string }
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
 /**
  * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
@@ -2744,7 +2828,14 @@ export class RemoteAgentGateway {
       ...(options?.delegationMirror ? { delegationMirror: this.delegationMirrorOf(view, attempt, raw?.taskId, latestPending?.requestId) } : {}),
       ...(raw ? { remote: raw.remote, taskId: raw.taskId, contextId: raw.contextId,
         sessionId: Task.fromJSON(raw.task).metadata?.['1agents']?.sessionId,
-        resultMetadata: Task.fromJSON(raw.task).metadata?.['1agents']?.result } : {}) };
+        resultMetadata: Task.fromJSON(raw.task).metadata?.['1agents']?.result } : {}),
+      ...(raw?.awaitingOptions && attempt.executionStatus === 'input_required' ? (() => {
+        const resultMeta = Task.fromJSON(raw.task).metadata?.['1agents']?.result as A2AResultMetadata | undefined;
+        return {
+          awaitingOptions: true,
+          ...(resultMeta?.optionCatalog ? { optionSelection: formatOptionSelectionView(resultMeta.optionCatalog, view.jobId) } : {}),
+        };
+      })() : {}) };
   }
   /** Complete Case Runtime DAG projection, enriched with live ledger/approval facts. */
   private caseGraphView(record: CaseRecord) {
@@ -3412,6 +3503,8 @@ export class RemoteAgentGateway {
       prompt: first.goal,
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
       ...(input.agentPreset !== undefined ? { agentPreset: input.agentPreset } : {}),
+      ...(input.optionMode !== undefined ? { optionMode: input.optionMode } : {}),
+      ...(input.selectedOptions !== undefined ? { selectedOptions: input.selectedOptions } : {}),
       ...(input.sandboxMode !== undefined ? { sandboxMode: input.sandboxMode } : {}),
       ...(input.isolation !== undefined ? { isolation: input.isolation } : {}),
       ...(input.isolationMerge !== undefined ? { isolationMerge: input.isolationMerge } : {}),
@@ -3649,13 +3742,34 @@ export class RemoteAgentGateway {
     }
   }
 
-  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze;
+  private sessionOptionPreferenceKey(originSessionId: string, targetId: string, agentPreset: string | undefined): string {
+    return `${originSessionId}\0${targetId}\0${agentPreset ?? 'standard'}`;
+  }
+  private getSessionOptionPreference(originSessionId: string, targetId: string, agentPreset: string | undefined): SessionOptionPreference | undefined {
+    const key = this.sessionOptionPreferenceKey(originSessionId, targetId, agentPreset);
+    return this.state.sessionOptionPreferences?.[key];
+  }
+  private saveSessionOptionPreference(originSessionId: string, targetId: string, agentPreset: string | undefined, selectedOptions: A2ASelectedOptions): void {
+    const map = this.state.sessionOptionPreferences ?? (this.state.sessionOptionPreferences = {});
+    map[this.sessionOptionPreferenceKey(originSessionId, targetId, agentPreset)] = {
+      kind: selectedOptions.kind,
+      selectedOptions: structuredClone(selectedOptions),
+      updatedAt: new Date().toISOString(),
+    };
+    this.save();
+  }
+
+  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; resumingFromAwaitOptions?: boolean; inheritedStep?: { stepId: string; sessionRole: 'executor' | 'checker'; stepAttemptIndex: number }; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze;
     /** PR-C internal channel: the already-normalized Async Todo contracts of an `async_todo_dispatch`. */
     asyncTodo?: { contracts: readonly TodoItemInput[]; prompt?: string; expectedBoardRevision?: number; expectedTodoRevision?: number } } = {}) {
     // Read `input.lifecycleMode` once and drop it from the forwarded input: it is a governance gate,
     // not a dispatch parameter, and an older host would reject the unknown metadata key.
     const lifecycleInput = takeLifecycleModeInput(input.input);
     input = { ...input, input: lifecycleInput.rest };
+    // Unified two-step option negotiation (`optionMode`: "select" | "last", `selectedOptions`).
+    // Validated and stripped BEFORE `ledger.prepare` so invalid inputs leave zero orphan attempts.
+    const optionSelectionInput = takeOptionSelectionInput(input.input);
+    input = { ...input, input: optionSelectionInput.rest };
     // `input.sandboxMode` and `input.atomicTaskId` are the P0 dispatch constraints: validated and
     // stripped before anything else, so an invalid value leaves zero orphan attempts. A caller-supplied
     // `input.atomicTask` is NEVER read here: the inherited freeze arrives through the internal
@@ -4033,6 +4147,63 @@ export class RemoteAgentGateway {
     if (reportRequest !== undefined && (options.jobId || resolved.target.kind !== 'agent_host' || !this.config.reportReview || !this.config.workbench)) throw new Error('Report review requires a new temporary agent_host task and configured report/workbench policy');
     if (reportRequest !== undefined) reportReviewInputSchema.parse(reportRequest);
 
+    // Pre-validate unified two-step option selection (`optionMode` / `selectedOptions`) BEFORE ledger.prepare
+    // so kind mismatches or conflicts never persist an orphan attempt.
+    const effectiveIsAcp = isAcpAgentPreset(resolved.agentPreset);
+    const effectivePresetName = resolved.agentPreset ?? 'standard';
+    if (optionSelectionInput.selectedOptions !== undefined) {
+      const expectedKind = effectiveIsAcp ? 'acp' : 'standard';
+      if (optionSelectionInput.selectedOptions.kind !== expectedKind) {
+        throw Object.assign(
+          new Error(`selectedOptions.kind "${optionSelectionInput.selectedOptions.kind}" does not match preset "${effectivePresetName}" (expected "${expectedKind}")`),
+          { code: 'OPTION_KIND_MISMATCH' },
+        );
+      }
+    }
+    let awaitOptions = false;
+    let effectiveSelectedOptions: A2ASelectedOptions | undefined;
+    let optionSource: 'session_saved' | 'explicit_selected' | undefined;
+    if (!options.jobId) {
+      if (optionSelectionInput.optionMode === 'select') {
+        awaitOptions = true;
+      } else if (optionSelectionInput.optionMode === 'last') {
+        if (optionSelectionInput.selectedOptions !== undefined) {
+          effectiveSelectedOptions = optionSelectionInput.selectedOptions;
+          optionSource = 'explicit_selected';
+        } else {
+          const savedPref = this.getSessionOptionPreference(input.originSessionId, resolved.target.targetId, resolved.agentPreset);
+          if (savedPref && savedPref.kind === (effectiveIsAcp ? 'acp' : 'standard')) {
+            effectiveSelectedOptions = savedPref.selectedOptions;
+            optionSource = 'session_saved';
+          } else {
+            awaitOptions = true;
+          }
+        }
+      } else if (optionSelectionInput.selectedOptions !== undefined) {
+        effectiveSelectedOptions = optionSelectionInput.selectedOptions;
+        optionSource = 'explicit_selected';
+      }
+    } else if (options.resumingFromAwaitOptions) {
+      effectiveSelectedOptions = optionSelectionInput.selectedOptions
+        ?? (effectiveIsAcp ? { kind: 'acp', confirmDefault: true } : { kind: 'standard', confirmDefault: true });
+      optionSource = 'explicit_selected';
+    }
+    let selectedAcpOptions: A2AAcpOptions | undefined;
+    if (!awaitOptions && effectiveSelectedOptions) {
+      if (effectiveSelectedOptions.kind === 'standard' && !effectiveSelectedOptions.confirmDefault) {
+        if (effectiveSelectedOptions.provider && effectiveSelectedOptions.model) {
+          resolved.input.provider = effectiveSelectedOptions.provider;
+          resolved.input.model = effectiveSelectedOptions.model;
+          if (effectiveSelectedOptions.reasoning !== undefined) resolved.input.reasoning = effectiveSelectedOptions.reasoning;
+        }
+      } else if (effectiveSelectedOptions.kind === 'acp' && !effectiveSelectedOptions.confirmDefault) {
+        selectedAcpOptions = {
+          ...(effectiveSelectedOptions.modeId ? { modeId: effectiveSelectedOptions.modeId } : {}),
+          ...(effectiveSelectedOptions.options?.length ? { options: effectiveSelectedOptions.options } : {}),
+        };
+      }
+    }
+
     // Pre-validate routingFallback / routingSlot / peerJobId / cross-model-family BEFORE ledger.prepare
     // so invalid routing inputs NEVER persist an orphan attempt or submission_unknown state.
     const preFields = resolved.input;
@@ -4277,6 +4448,7 @@ export class RemoteAgentGateway {
       ...(input.caseGoal !== undefined ? { autoCase: { goal: input.caseGoal, ...(input.caseId ? { caseId: input.caseId } : {}) } } : {}),
       ...(stepPlan ? { stepDefinitions: stepPlan.definitions, stepWorkflow: stepPlan.workflow, stepRuntime: stepPlan.runtime, sessions: stepPlan.sessions,
       stepId: stepPlan.workflow.steps[0]!.id, sessionRole: 'executor' as const, stepAttemptIndex: 1, ...(workflowRef ? { workflowRef } : {}) } : {}),
+      ...(!stepPlan && options.inheritedStep ? options.inheritedStep : {}),
       // The queue binding is part of the SAME transaction as the Job/Attempt/steps (todo links included).
       ...(compiledQueue ? { asyncTodoQueue: { contracts: compiledQueue.todos.map(todo => ({ input: todo.input, stepId: todo.stepId })),
       ...(options.asyncTodo?.expectedBoardRevision !== undefined ? { expectedBoardRevision: options.asyncTodo.expectedBoardRevision } : {}) } } : {}),
@@ -4544,6 +4716,8 @@ export class RemoteAgentGateway {
             } } : {}), ...(hop.resultContract ? { resultContract: hop.resultContract } : {}),
             ...(routeProvider && routeModel ? { provider: routeProvider, model: routeModel } : {}),
             ...(reasoning !== undefined && routeProvider && routeModel ? { reasoning } : {}),
+            ...(awaitOptions ? { awaitOptions: true } : {}),
+            ...(selectedAcpOptions ? { acpOptions: selectedAcpOptions } : {}),
             // A read-only routing candidate (e.g. routing.json's `readOnly: true` reviewer slot) or a
             // caller-declared `input.sandboxMode` must not rely on the prompt asking nicely: the host is
             // told to enforce an OS-level read-only sandbox.
@@ -4554,7 +4728,7 @@ export class RemoteAgentGateway {
               originSessionId: job.originSessionId,
               traceId: job.traceId ?? job.jobId,
             } } },
-          configuration: { returnImmediately: true, ...(this.config.callback ? { taskPushNotificationConfig: { url: this.config.callback.url,
+          configuration: { returnImmediately: !awaitOptions, ...(this.config.callback ? { taskPushNotificationConfig: { url: this.config.callback.url,
             authentication: { scheme: 'Bearer', credentials: this.config.callback.token } } } : {}) } }), this.auth(resolved.remote));
         if (!('id' in res)) throw new Error('Remote did not return an A2A Task');
         return res;
@@ -4667,11 +4841,22 @@ export class RemoteAgentGateway {
         ? { selected: { ...selectedRoute, deliveryMode: dispatchedMode }, fallbacks: fallbackEvents, elapsedMs: this.now() - dispatchStartedAt }
         : (provider && model ? { selected: { provider, model, deliveryMode: dispatchedMode }, fallbacks: [], elapsedMs: this.now() - dispatchStartedAt } : undefined);
 
-      this.accept(task, { remote: resolved.remote, remoteEndpoint: resolved.endpoint, originSessionId: options.notificationOrigin ?? input.originSessionId, cwd: resolved.cwd!,
+      const acceptedJob = this.accept(task, { remote: resolved.remote, remoteEndpoint: resolved.endpoint, originSessionId: options.notificationOrigin ?? input.originSessionId, cwd: resolved.cwd!,
         agentPreset: resolved.agentPreset, title: input.title ?? (typeof fields.title === 'string' ? fields.title : undefined),
         notificationTarget: typeof fields.notificationTarget === 'string' ? fields.notificationTarget : undefined,
         ledgerJobId: job.jobId, attemptId: attempt.attemptId, ...(lifecycle ? { lifecycle } : {}), deliveryMode: dispatchedMode,
-        ...(routingRecord ? { routing: routingRecord } : {}) });
+        ...(routingRecord ? { routing: routingRecord } : {}),
+        ...(awaitOptions ? { awaitingOptions: true } : {}) });
+      if (!awaitOptions && effectiveSelectedOptions && !['TASK_STATE_FAILED', 'TASK_STATE_REJECTED', 'TASK_STATE_CANCELED'].includes(taskState(acceptedJob))) {
+        this.saveSessionOptionPreference(input.originSessionId, resolved.target.targetId, resolved.agentPreset, effectiveSelectedOptions);
+        return {
+          ...this.ledgerView(input.originSessionId, job.jobId),
+          started: true,
+          ...(optionSource ? { optionSource } : {}),
+          appliedOptions: effectiveSelectedOptions,
+          notice: '任务已按选定配置正式进入异步执行，你可以去处理其他事情，完成后将收到 A2A 通知。',
+        };
+      }
       return this.ledgerView(input.originSessionId, job.jobId);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Execution dispatch failed';
@@ -7115,10 +7300,17 @@ export class RemoteAgentGateway {
       const current = this.ledger.get(input.originSessionId, job.jobId);
       if (current.attempts.some(item => current.inFlightAttemptIds.includes(item.attemptId) && item.executionStatus !== 'input_required'))
         throw new Error('Job still has a running round; wait for it to end or cancel it before continuing');
+      const resumingFromAwaitOptions = Boolean(previous?.awaitingOptions && attempt.executionStatus === 'input_required');
+      if (!resumingFromAwaitOptions && (typeof continueInput.prompt !== 'string' || !continueInput.prompt.trim())) {
+        throw new Error('execution_continue requires a non-empty prompt unless resuming an awaiting_options task');
+      }
       // P1: after merging, a continue round that omits `cwd`/`agentPreset` inherits the round's context
       // from the attempt snapshot (or the previous wrapper job) instead of dropping it — unless the
       // target itself pins `cwd` or a fixed role/preset.
-      const continueMerged = { ...storedAtomicTask.rest, ...continueInput };
+      const inheritedRest = { ...storedAtomicTask.rest };
+      delete inheritedRest.optionMode;
+      delete inheritedRest.selectedOptions;
+      const continueMerged = { ...inheritedRest, ...continueInput };
       const continueTarget = this.targets.resolve(job.targetId, continueMerged);
       const cwdFallback = typeof attempt.targetSnapshot?.cwd === 'string' ? attempt.targetSnapshot.cwd : previous?.cwd;
       const presetFallback = typeof attempt.targetSnapshot?.agentPreset === 'string' ? attempt.targetSnapshot.agentPreset : previous?.agentPreset;
@@ -7126,9 +7318,12 @@ export class RemoteAgentGateway {
         ...(continueTarget.cwd === undefined && continueTarget.target.binding.cwd === undefined && typeof cwdFallback === 'string' ? { cwd: cwdFallback } : {}),
         ...(continueTarget.agentPreset === undefined && continueTarget.target.binding.agentPreset === undefined && typeof presetFallback === 'string' ? { agentPreset: presetFallback } : {}),
       };
+      const inheritedStep = resumingFromAwaitOptions && attempt.stepId
+        ? { stepId: attempt.stepId, sessionRole: (attempt.sessionRole ?? 'executor') as 'executor' | 'checker', stepAttemptIndex: attempt.stepAttemptIndex ?? 1 }
+        : undefined;
       const submitted = await this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
         input: { ...continueMerged, ...continueDefaults }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
-        { jobId: job.jobId, ...(previous ? { previous } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined,
+        { jobId: job.jobId, ...(previous ? { previous } : {}), ...(resumingFromAwaitOptions ? { resumingFromAwaitOptions: true } : {}), ...(inheritedStep ? { inheritedStep } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined,
           ...(storedAtomicTask.atomicTask ? { inheritedAtomicTask: storedAtomicTask.atomicTask } : {}) });
       reopenForContinue(this.ledger, input.originSessionId, job.jobId);
       return submitted;

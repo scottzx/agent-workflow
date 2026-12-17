@@ -98,10 +98,20 @@ test('task(dispatch) enforces mandatory Todo 4-choose-1, goal validation, remote
   assert.equal(badGoal.isError, true);
   assert.match(badGoal.content[0]!.text, /占位词/);
 
-  // Valid inline todo + remote normalization succeeds.
+  // Missing explicit optionMode is refused.
+  const noOptionMode = await mcp.invokeTool('task', {
+    action: 'dispatch',
+    remote: 'scott-mac-dsh',
+    todo: { todoId: 'cr-1', title: 'PR CR', goal: '对 PR #155 执行只读代码审查并输出分级结论' },
+  });
+  assert.equal(noOptionMode.isError, true);
+  assert.match(noOptionMode.content[0]!.text, /optionMode/);
+
+  // Valid inline todo + explicit optionMode + remote normalization succeeds.
   const ok = await mcp.invokeTool('task', {
     action: 'dispatch',
     remote: 'scott-mac-dsh',
+    optionMode: 'last',
     todo: { todoId: 'cr-1', title: 'PR CR', goal: '对 PR #155 执行只读代码审查并输出分级结论' },
     sandboxMode: 'read-only',
   });
@@ -109,6 +119,7 @@ test('task(dispatch) enforces mandatory Todo 4-choose-1, goal validation, remote
   const dispatchCall = calls.find(c => c.method === 'async_todo_dispatch');
   assert.ok(dispatchCall);
   assert.equal(dispatchCall.params.targetId, 'host:scott-mac-dsh');
+  assert.equal(dispatchCall.params.optionMode, 'last');
   assert.deepEqual(dispatchCall.params.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'sess-pm' });
 });
 

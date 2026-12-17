@@ -688,6 +688,8 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         release: sessionId => adapter.releaseSession(sessionId),
         delete: sessionId => adapter.deleteSession(sessionId),
         status: sessionId => adapter.sessionStatus(sessionId),
+        probeOptions: probe => adapter.probeOptions(probe),
+        setTaskOptions: (sessionId, opts) => adapter.setTaskOptions(sessionId, opts),
       }, host => { mountedReview.host = host; mountedHost.current = host; }, false);
       track(installA2AManualRecoveryObserver(ctx, {
         getHost: () => mountedHost.current,

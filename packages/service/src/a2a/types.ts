@@ -46,6 +46,74 @@ export interface A2APreflightReport {
   checks: { id: string; ok: boolean; detail?: string }[];
 }
 
+/** One key/value ACP session config option selected for an A2A task. */
+export interface A2AAcpOptionItem {
+  id: string;
+  value: string;
+}
+
+/** Task-scoped ACP configuration (never persisted to global AgentSessionSettings). */
+export interface A2AAcpOptions {
+  modeId?: string;
+  options?: A2AAcpOptionItem[];
+}
+
+export interface A2AAcpConfigOptionChoice {
+  value: string;
+  name?: string;
+}
+
+export interface A2AAcpConfigOption {
+  id: string;
+  name?: string;
+  category?: string;
+  currentValue?: string;
+  options: A2AAcpConfigOptionChoice[];
+}
+
+export interface A2AAcpModeOption {
+  id: string;
+  name?: string;
+}
+
+/** Unified option catalog returned when `awaitOptions: true` pauses a task in `input-required`. */
+export type A2AOptionCatalog =
+  | {
+      kind: 'standard';
+      preset: string;
+      default: A2AModelCatalog['default'];
+      groups: A2AModelCatalog['groups'];
+    }
+  | {
+      kind: 'acp';
+      preset: string;
+      agent: string;
+      current: {
+        modeId?: string;
+        options: A2AAcpOptionItem[];
+      };
+      modes?: A2AAcpModeOption[];
+      configOptions: A2AAcpConfigOption[];
+    };
+
+/** Caller-provided option selection for unified two-step dispatch/continue. */
+export type A2ASelectedOptions =
+  | {
+      kind: 'standard';
+      confirmDefault?: true;
+      provider?: string;
+      model?: string;
+      reasoning?: string;
+    }
+  | {
+      kind: 'acp';
+      confirmDefault?: true;
+      modeId?: string;
+      options?: A2AAcpOptionItem[];
+    };
+
+export type A2AOptionMode = 'select' | 'last';
+
 export interface A2ATarget {
   sessionId: string;
   cwd: string;
@@ -66,6 +134,10 @@ export interface A2ATarget {
   model?: string;
   /** Reasoning effort id the host selected for that model, when the model declares efforts. */
   reasoning?: string;
+  /** Task-scoped ACP options applied for an `oneagents-acp-*` preset. */
+  acpOptions?: A2AAcpOptions;
+  /** Live option catalog probed during `awaitOptions: true` preparation. */
+  optionCatalog?: A2AOptionCatalog;
 }
 
 export interface A2ACloseResult {
@@ -102,6 +174,14 @@ export interface A2APrepareInput {
    * client must never be able to widen its own permissions through this field.
    */
   sandboxMode?: 'read-only';
+  /**
+   * Two-step option negotiation: probe and return the live `optionCatalog` (standard catalog or
+   * ACP `configOptions`/`modes`) and pause in `TASK_STATE_INPUT_REQUIRED` without running a prompt
+   * or minting a DreamMate scoped token.
+   */
+  awaitOptions?: boolean;
+  /** Task-scoped ACP config options (`oneagents-acp-*` presets only). */
+  acpOptions?: A2AAcpOptions;
 }
 
 /** A single DSH turn's output, without transport or host dependencies. */

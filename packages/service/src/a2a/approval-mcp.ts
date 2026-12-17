@@ -178,6 +178,36 @@ const todoItemProp: CoordinatorProfileProperty = {
   },
 };
 
+const selectedOptionsProp: CoordinatorProfileProperty = {
+  type: 'object',
+  description: 'dispatch/continue：统一选参结果。standard 传 {kind:"standard", provider, model, reasoning?} 或 {kind:"standard", confirmDefault:true}；ACP 传 {kind:"acp", modeId?, options:[{id,value}]} 或 {kind:"acp", confirmDefault:true}。',
+  additionalProperties: false,
+  properties: {
+    kind: { type: 'string', enum: ['standard', 'acp'], description: '预设类别：standard 或 acp。' },
+    confirmDefault: { type: 'boolean', description: 'true 表示接受当前默认配置（不得与其他选项同传）。' },
+    provider: { type: 'string', description: 'standard：模型提供方 ID。', maxLength: 256 },
+    model: { type: 'string', description: 'standard：模型 ID。', maxLength: 512 },
+    reasoning: { type: 'string', description: 'standard：思考深度 ID。', maxLength: 64 },
+    modeId: { type: 'string', description: 'acp：可选 ACP 模式 ID。', maxLength: 128 },
+    options: {
+      type: 'array',
+      description: 'acp：ACP session/set_config_option 选项列表（如 model、thought_level）。',
+      maxItems: 32,
+      items: {
+        type: 'object',
+        description: '单个 ACP 选项键值。',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', description: '选项 ID。', minLength: 1, maxLength: 128 },
+          value: { type: 'string', description: '选项值。', minLength: 1, maxLength: 256 },
+        },
+        required: ['id', 'value'],
+      },
+    },
+  },
+  required: ['kind'],
+};
+
 const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   {
     name: 'todo',
@@ -210,6 +240,8 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
+      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式。"select" 强制拉取最新目录并停在 input_required 等待确认；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
+      selectedOptions: selectedOptionsProp,
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
       isolationMerge: { type: 'string', enum: ['ff-only'], description: 'dispatch：仅显式指定时允许验收后快进合并。' },
@@ -221,7 +253,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       peerJobId: idProp('dispatch：异模型同族约束校验用的对端任务 ID。'),
       replacesJobId: idProp('dispatch：被本任务替换的任务 ID。'),
       purpose: { type: 'string', description: 'dispatch：任务用途。', maxLength: 512 },
-      prompt: { type: 'string', description: 'continue 必填（本轮提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
+      prompt: { type: 'string', description: 'continue 常规返工必填（处于 awaiting_options 选参态时可省略，自动复用首轮冻结提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
       clientRequestId: { type: 'string', description: 'dispatch/continue：幂等键；省略自动生成。', maxLength: 512 },
       jobId: idProp('continue/review/cancel 必填；query 传入查单条详情，省略查分页列表。'),
       includeAttempts: { type: 'boolean', description: 'query(单条)：是否返回执行轮次历史。' },
@@ -446,11 +478,16 @@ function profileContextualValidation(
           if (!checked.ok) return { ok: false, error: `todos[${index}].goal: ${checked.message}` };
         }
       }
+      if (value.optionMode !== 'select' && value.optionMode !== 'last') {
+        return { ok: false, error: 'task(action="dispatch") requires explicit optionMode ("select" | "last")' };
+      }
+      if (value.optionMode === 'select' && value.selectedOptions !== undefined) {
+        return { ok: false, error: 'optionMode="select" cannot be combined with selectedOptions' };
+      }
       return undefined;
     }
     if (action === 'continue') {
       if (!value.jobId) return { ok: false, error: 'task(action="continue") requires jobId' };
-      if (!value.prompt) return { ok: false, error: 'task(action="continue") requires prompt' };
       return undefined;
     }
     if (action === 'review') {
@@ -972,7 +1009,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         };
         if (args.cwd !== undefined && !fixedRole && !binding.cwd) params.cwd = args.cwd;
         if (args.agentPreset !== undefined && !fixedRole) params.agentPreset = args.agentPreset;
-        for (const key of ['sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
+        for (const key of ['optionMode', 'selectedOptions', 'sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
           if (args[key] !== undefined) params[key] = args[key];
         }
         if (typeof args.prompt === 'string' && args.prompt.trim()) params.prompt = args.prompt.trim();
@@ -984,6 +1021,12 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, targetId: view.targetId ?? targetId,
           traceId: view.traceId ?? view.jobId, boardRevision: view.boardRevision ?? 0,
           todoBindings: Array.isArray(view.todoBindings) ? view.todoBindings : [],
+          ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
+          ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
+          ...(view.started === true ? { started: true } : {}),
+          ...(view.optionSource ? { optionSource: view.optionSource } : {}),
+          ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
+          ...(view.notice ? { notice: view.notice } : {}),
           ...(view.isolation ? { isolation: view.isolation } : {}),
           ...(view.taskId ? { taskId: view.taskId } : {}),
           ...(view.sessionId ? { sessionId: view.sessionId } : {}),
@@ -995,12 +1038,22 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         };
       }
       if (action === 'continue') {
+        const continueInput: Record<string, unknown> = {
+          ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
+          ...(args.selectedOptions !== undefined ? { selectedOptions: args.selectedOptions } : {}),
+        };
         const view = compactRow(await invokeGateway('execution_continue', {
-          originSessionId: sessionId, jobId: args.jobId, input: { prompt: args.prompt },
+          originSessionId: sessionId, jobId: args.jobId, input: continueInput,
           clientRequestId: typeof args.clientRequestId === 'string' ? args.clientRequestId : `coordinator:${randomUUID()}`,
           initiatedBy: coach, ...(args.deliveryMode !== undefined ? { deliveryMode: args.deliveryMode } : {}),
         }));
-        return { jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId };
+        return {
+          jobId: view.jobId, attemptId: view.attemptId, executionStatus: view.executionStatus, traceId: view.traceId ?? view.jobId,
+          ...(view.started === true ? { started: true } : {}),
+          ...(view.optionSource ? { optionSource: view.optionSource } : {}),
+          ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
+          ...(view.notice ? { notice: view.notice } : {}),
+        };
       }
       if (action === 'query') {
         if (typeof args.jobId === 'string') {
@@ -1026,6 +1079,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
             updatedAt: view.updatedAt, resultSummary: view.resultSummary ?? result.resultSummary ?? '',
             resultArtifacts: Array.isArray(result.resultArtifacts) ? result.resultArtifacts : (Array.isArray(view.artifactLinks) ? view.artifactLinks : []),
             ...(view.isolation ? { isolation: view.isolation } : {}),
+            ...(view.awaitingOptions === true ? { awaitingOptions: true } : {}),
+            ...(view.optionSelection ? { optionSelection: view.optionSelection } : {}),
             ...(view.atomicTaskReceipt ? { atomicTaskReceipt: view.atomicTaskReceipt } : {}),
             ...(view.atomicTaskGate ? { atomicTaskGate: view.atomicTaskGate } : {}),
             ...(Array.isArray(view.suggestedNextSteps) ? { suggestedNextSteps: view.suggestedNextSteps } : {}),
