@@ -731,6 +731,25 @@ test('gateway execution metadata is forwarded to the run and kept out of session
   await waitForTask(f.client, task.id, TaskState.TASK_STATE_COMPLETED);
 });
 
+test('canceling an input-required A2A task triggers backend.onJobTerminal for Phase B-1 token revocation', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const terminalCalls: Array<{ jobId: string; outcome: string; reason?: string }> = [];
+  (f.backend as unknown as { onJobTerminal?: (jobId: string, outcome: string, reason?: string) => void }).onJobTerminal = (jobId, outcome, reason) => {
+    terminalCalls.push({ jobId, outcome, reason });
+  };
+  const task = await submit(f.client, message('need input', {
+    metadata: { cwd: '/tmp/a2a-project', execution: { jobId: 'job-wait', attemptId: 'attempt-1', originSessionId: 'origin-pm', traceId: 'trace-root' } },
+  }));
+  assert.equal(f.backend.runs[0]?.execution?.traceId, 'trace-root');
+  assert.equal(f.backend.runs[0]?.execution?.originSessionId, 'origin-pm');
+  f.backend.runs[0]!.result.resolve({ text: 'waiting for user', outcome: 'input-required' });
+  await waitForTask(f.client, task.id, TaskState.TASK_STATE_INPUT_REQUIRED);
+  assert.equal(terminalCalls.length, 0);
+  await f.client.cancelTask(CancelTaskRequest.fromJSON({ id: task.id }), authenticated);
+  await waitForTask(f.client, task.id, TaskState.TASK_STATE_CANCELED);
+  assert.deepEqual(terminalCalls, [{ jobId: 'job-wait', outcome: 'canceled', reason: 'a2a_awaiting_input_canceled' }]);
+});
+
 test('slow allowed webhooks do not delay SendMessage or completion, and push configs support standard CRUD', { timeout: 10000 }, async t => {
   const release = deferred<void>();
   const entered = deferred<void>();

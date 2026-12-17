@@ -187,7 +187,7 @@ function executionOf(value: unknown): { jobId: string; attemptId: string; origin
 export class A2ASessionExecutor implements AgentExecutor {
   private readonly capacity: CapacityQueue;
   private readonly active = new Map<string, { controller: AbortController; done: Promise<void> }>();
-  private readonly awaitingInput = new Map<string, { contextId: string; target: A2ATarget; result: A2AResultMetadata }>();
+  private readonly awaitingInput = new Map<string, { contextId: string; target: A2ATarget; result: A2AResultMetadata; execution?: { jobId: string; attemptId: string } }>();
   private readonly preparing = new Map<string, Promise<void>>();
   private stopped = false;
   constructor(private readonly backend: A2ABackend, private readonly store: FileA2AStore, private readonly options: A2AExecutionOptions) {
@@ -440,6 +440,7 @@ export class A2ASessionExecutor implements AgentExecutor {
       }
       if (result.outcome === 'input-required') this.awaitingInput.set(context.taskId, {
         contextId: context.contextId, target, result: resultMetadata,
+        ...(enrichedExecution ? { execution: enrichedExecution } : {}),
       });
       const error = result.outcome === 'failed'
         ? toSafeError(returnedError, { origin: 'a2a', operationId: requestId }) : undefined;
@@ -486,6 +487,10 @@ export class A2ASessionExecutor implements AgentExecutor {
       bus.publish(AgentEvent.statusUpdate({ taskId, contextId: pending.contextId,
         status: { state: TaskState.TASK_STATE_CANCELED, timestamp: result.finishedAt, message: undefined },
         metadata: { '1agents': { ...pending.target, result } } }));
+      if (pending.execution?.jobId) {
+        try { await this.backend.onJobTerminal?.(pending.execution.jobId, 'canceled', 'a2a_awaiting_input_canceled'); }
+        catch { /* fail-open: cancellation already settled */ }
+      }
       return;
     }
     execution.controller.abort(new Error('A2A task canceled'));

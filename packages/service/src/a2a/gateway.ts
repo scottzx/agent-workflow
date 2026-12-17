@@ -4548,7 +4548,12 @@ export class RemoteAgentGateway {
             // caller-declared `input.sandboxMode` must not rely on the prompt asking nicely: the host is
             // told to enforce an OS-level read-only sandbox.
             ...(effectiveReadOnly ? { sandboxMode: 'read-only' } : {}),
-            execution: { jobId: job.jobId, attemptId: attempt.attemptId } } },
+            execution: {
+              jobId: job.jobId,
+              attemptId: attempt.attemptId,
+              originSessionId: job.originSessionId,
+              traceId: job.traceId ?? job.jobId,
+            } } },
           configuration: { returnImmediately: true, ...(this.config.callback ? { taskPushNotificationConfig: { url: this.config.callback.url,
             authentication: { scheme: 'Bearer', credentials: this.config.callback.token } } } : {}) } }), this.auth(resolved.remote));
         if (!('id' in res)) throw new Error('Remote did not return an A2A Task');
@@ -8766,7 +8771,12 @@ export class RemoteAgentGateway {
               ...(candidateProvider && candidateModel ? { provider: candidateProvider, model: candidateModel } : {}),
               // Preserve the legacy blind-checker sandbox even when no routingProfile is declared.
               ...(readOnly || (input.role === 'checker' && (slotConfig?.blind ?? true)) ? { sandboxMode: 'read-only' as const } : {}),
-              execution: { jobId: job.jobId, attemptId: prepared.attempt.attemptId } } },
+              execution: {
+                jobId: job.jobId,
+                attemptId: prepared.attempt.attemptId,
+                originSessionId: job.originSessionId,
+                traceId: job.traceId ?? job.jobId,
+              } } },
             configuration: { returnImmediately: true },
           }), this.auth(resolved.remote));
           if (!('id' in candidateTask)) throw new Error('Remote did not return an A2A Task');

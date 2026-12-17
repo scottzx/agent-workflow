@@ -1351,6 +1351,8 @@ export class DshA2ABackend implements A2ABackend {
       };
       tick();
     }
+    const classifyOutcome = (res: A2ARunResult): 'completed' | 'failed' | 'canceled' | 'input-required' =>
+      res.failureReason === 'aborted' || res.failureReason === 'discarded' ? 'canceled' : res.outcome;
     let runOutcome: 'completed' | 'failed' | 'canceled' | 'input-required' = 'failed';
     let runFailureReason: string | undefined;
     try {
@@ -1371,7 +1373,7 @@ export class DshA2ABackend implements A2ABackend {
       } catch (error) {
         if (settled) {
           const res = await completion.promise;
-          runOutcome = res.failureReason === 'aborted' ? 'canceled' : res.outcome;
+          runOutcome = classifyOutcome(res);
           runFailureReason = res.failureReason;
           return res;
         }
@@ -1380,7 +1382,7 @@ export class DshA2ABackend implements A2ABackend {
       }
       if (settled) {
         const res = await completion.promise;
-        runOutcome = res.failureReason === 'aborted' ? 'canceled' : res.outcome;
+        runOutcome = classifyOutcome(res);
         runFailureReason = res.failureReason;
         return res;
       }
@@ -1393,7 +1395,7 @@ export class DshA2ABackend implements A2ABackend {
       }, options.signal);
       if (options.signal.aborted) cancel();
       const res = await completion.promise;
-      runOutcome = res.failureReason === 'aborted' ? 'canceled' : res.outcome;
+      runOutcome = classifyOutcome(res);
       runFailureReason = res.failureReason;
       return res;
     } catch (error) {
@@ -1403,10 +1405,26 @@ export class DshA2ABackend implements A2ABackend {
       if (capacityTimer) clearTimeout(capacityTimer);
       if (options.execution) {
         unbindA2AExecution(target.sessionId, options.execution);
-        void revokeDreamMateJobToken(this.ctx, options.execution.jobId, runOutcome, runFailureReason ? `a2a_${runFailureReason}` : undefined);
+        await this.onJobTerminal(options.execution.jobId, runOutcome, runFailureReason ? `a2a_${runFailureReason}` : undefined);
       }
       options.signal.removeEventListener('abort', cancel);
       for (const dispose of listeners.reverse()) dispose();
+    }
+  }
+
+  async onJobTerminal(jobId: string, outcome: 'completed' | 'failed' | 'canceled' | 'input-required', reason?: string): Promise<void> {
+    if (outcome === 'input-required') return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        revokeDreamMateJobToken(this.ctx, jobId, outcome, reason),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, 2000);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
