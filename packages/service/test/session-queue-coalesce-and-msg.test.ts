@@ -327,7 +327,7 @@ test('a2a_session_message_send stamps the MCP session identity and refuses forge
     gatewayUrl: 'http://127.0.0.1:1', defaultHostSessionId: 'mcp-bound-session', fetch: fetchFn as unknown as typeof fetch,
   });
   const send = (args: Record<string, unknown>) => mcp.handleJsonRpc({
-    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'a2a_session_message_send', arguments: args },
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'conversation_send', arguments: args },
   });
 
   const ok = await send({ toSessionId: 'target-session', text: '你好', mode: 'queue', summary: '来自 MCP' }) as any;
@@ -363,10 +363,10 @@ test('a2a_session_message_send stamps the MCP session identity and refuses forge
   });
   const anonymousResult = await anonymous.handleJsonRpc({
     jsonrpc: '2.0', id: 2, method: 'tools/call',
-    params: { name: 'a2a_session_message_send', arguments: { toSessionId: 'target-session', text: '你好' } },
+    params: { name: 'conversation_send', arguments: { toSessionId: 'target-session', text: '你好' } },
   }) as any;
   assert.equal(anonymousResult.result.isError, true, 'no bound identity must fail closed');
-  assert.match(anonymousResult.result.content[0].text, /A2A_DEFAULT_HOST_SESSION_ID/);
+  assert.match(anonymousResult.result.content[0].text, /originSessionId is required/);
   assert.equal(anonymousCalls.length, 0);
 });
 

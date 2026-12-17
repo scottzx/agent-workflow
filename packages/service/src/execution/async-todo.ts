@@ -55,6 +55,36 @@ export class AsyncTodoError extends Error {
 const id = z.string().trim().min(1).max(512);
 const shortText = (max: number) => z.string().trim().min(1).max(max);
 
+/** Minimum meaningful code-point length for a sub-task Todo goal (tier-1 explicit goal check). */
+export const TODO_GOAL_MIN_CODEPOINTS = 8;
+const PLACEHOLDER_GOAL_RE = /^(todo|tbd|n\/a|none|pending|test|待定|无|测试|待补充|\.+|-+)$/i;
+
+/**
+ * Explicit sub-task goal check (tier 1):
+ * - required string, non-empty after trim
+ * - not a placeholder token (`TODO`, `TBD`, `无`, `待定`, etc.)
+ * - at least `minCodePoints` (default 8) Unicode code points
+ */
+export function validateTodoGoal(
+  goal: unknown,
+  minCodePoints = TODO_GOAL_MIN_CODEPOINTS,
+): { ok: true; goal: string } | { ok: false; message: string } {
+  if (typeof goal !== 'string') {
+    return { ok: false, message: '子任务 goal 必填且必须是字符串' };
+  }
+  const trimmed = goal.trim();
+  if (!trimmed) {
+    return { ok: false, message: '子任务 goal 不能为空白' };
+  }
+  if (PLACEHOLDER_GOAL_RE.test(trimmed)) {
+    return { ok: false, message: `子任务 goal 不能使用占位词 "${trimmed}"，请写明具体目标与交付物` };
+  }
+  if (Array.from(trimmed).length < minCodePoints) {
+    return { ok: false, message: `子任务 goal 过短（至少 ${minCodePoints} 个字符），请明确要完成的具体目标` };
+  }
+  return { ok: true, goal: trimmed };
+}
+
 export const todoLifecycleSchema = z.enum([
   'active', 'parked_waiting', 'blocked_human', 'terminal',
 ]);

@@ -287,24 +287,18 @@ export function formatProcessRequestSummary(notice: ProcessRequestNotice): strin
 /** System-reminder styled wakeup for a bound origin session when a child task waits on a process request. */
 export function formatProcessRequestNotice(notice: ProcessRequestNotice): string {
   const bypass = isBypassOrEscalationRequest({ kind: notice.kind, toolTitle: notice.toolTitle, toolDetail: notice.toolDetail, escalation: notice.escalation });
-  const mcpParams = notice.kind === 'question'
-    ? `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"accepted","answers":{"<问题原文>":"<答案>"},"note":"<说明>"}`
+  const mcpParams = bypass
     // A bypass request must never show an `approved` outcome: the coach is forbidden from approving it.
-    : bypass
-      ? `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"rejected","note":"<理由与替代约束>"}`
-      : `{"originSessionId":${JSON.stringify(notice.originSessionId)},"jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"approved|rejected","note":"<理由与替代约束>"}`;
-  // The answer route always belongs to the task that OPENED the request, which is `sourceJobId` on an
-  // ancestor bubble-up and `jobId` everywhere else.
+    ? `{"action":"answer","jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"rejected","note":"<理由与替代约束>"}`
+    : `{"action":"answer","jobId":${JSON.stringify(notice.jobId)},"requestId":${JSON.stringify(notice.requestId)},"outcome":"approved|rejected","note":"<理由与替代约束>"}`;
   const answerPath = `/workbench/tasks/${notice.sourceJobId ?? notice.jobId}/process-requests/${notice.requestId}/answers`;
-  // P0.5 §5.4: a question is a person-only decision point. The coach is told what the server will do to
-  // an agent-side answer, and where the human actually answers, instead of being invited to self-answer.
   const directInvoke = notice.kind === 'question'
     ? `本问题只由人决定（服务端硬兜底，教练不得代答）：
 - 人来回答：任务工作台页面 POST ${answerPath}（页面及其受信中继自动记 decidedBy={"kind":"person"}）。
-- 教练直接调用 mcp-a2a-approval.a2a_process_answer 或 a2a-gateway.execution_process_answer 并自传 ${mcpParams} 会被网关以 403 forbidden 拒绝：kind="question" 不接受 coach 或匿名代答。`
-    : `快速直调（已知精确契约，可跳过 dreammate_search_tools / dreammate_inspect，直接 dreammate_invoke）：
-- 首选 MCP：service_id="mcp-a2a-approval", method="mcp-a2a-approval.a2a_process_answer", params=${mcpParams}（自动补 clientRequestId 并记为 coach；拒绝并让子会话继续时只传 note，拒绝并终止整个子任务时才加 stopTask=true）
-- 备用网关：service_id="a2a-gateway", method="execution_process_answer"（需自传 clientRequestId 与 decidedBy={"kind":"coach","agent":"...","sessionId":"..."}）`;
+- 教练不得通过 approval(action="answer")（仅支持 permission/plan 的 approved|rejected）或 a2a-gateway.execution_process_answer 代答：kind="question" 会被服务端拒绝（网关 403 forbidden）。`
+    : `快速处理：
+- 首选 Coordinator 工具：approval(${mcpParams})（自动补 clientRequestId 并记为 coach；拒绝并让子会话继续时只传 note，拒绝并终止整个子任务时才加 stopTask=true）
+- 备用网关：service_id="a2a-gateway", method="execution_process_answer"（需自传 originSessionId、clientRequestId 与 decidedBy={"kind":"coach","agent":"...","sessionId":"..."}）`;
   const dangerLine = bypass
     ? '⚠️ 高危提级：本请求涉及沙箱提权/bypass，教练严禁批准——调用 outcome="approved" 将被网关 403 forbidden 拒绝。'
     : undefined;

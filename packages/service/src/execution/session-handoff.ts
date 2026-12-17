@@ -1348,13 +1348,13 @@ export function buildTakeoverGuidance(packet: SessionHandoffPacket): SessionHand
       ? `${total} A2A job(s) still in flight (showing the newest ${a2aLedger.activeJobs.length})`
       : `${total} A2A job(s) still in flight`);
     for (const job of a2aLedger.activeJobs.slice(0, 3)) {
-      nextActions.push(`check ${job.jobId} with a2a_task_get before starting duplicate work`);
+      nextActions.push(`check ${job.jobId} with task({ action: "query", jobId }) before starting duplicate work`);
     }
   }
   const approvals = a2aLedger.pendingApprovals;
   if (approvals.pendingProcessRequests > 0) {
     blockers.push(`${approvals.pendingProcessRequests} process request(s) waiting for a human`);
-    nextActions.push('answer the pending process request(s) from the workbench page or a2a_process_answer');
+    nextActions.push('answer the pending process request(s) from the workbench page or approval({ action: "answer" })');
   }
   if (approvals.openTicketProposals > 0) {
     blockers.push(`${approvals.openTicketProposals} open ticket proposal(s)`);
@@ -1362,7 +1362,7 @@ export function buildTakeoverGuidance(packet: SessionHandoffPacket): SessionHand
   }
   if (a2aLedger.pendingInboxMessages.length > 0) {
     blockers.push(`${a2aLedger.pendingInboxMessages.length} cross-session message(s) awaiting a reply`);
-    nextActions.push('reply to the waiting message(s) with a2a_session_message_send({ replyToMessageId })');
+    nextActions.push('reply to the waiting message(s) with conversation_send({ replyToMessageId })');
   }
   const dirty = (packet.workspaceLiveState?.worktrees ?? []).filter(worktree => (worktree.dirtyCount ?? 0) > 0);
   if (dirty.length > 0) {

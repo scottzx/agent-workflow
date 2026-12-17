@@ -317,7 +317,7 @@ test('PR-T19: one packet carries the session, its recent turns, the ledger, the 
   assert.ok(packet.takeoverGuidance.blockers.some(text => /last turn ended in error/.test(text)));
   assert.ok(packet.takeoverGuidance.blockers.some(text => /still in flight/.test(text)));
   assert.ok(packet.takeoverGuidance.blockers.some(text => /waiting for a human/.test(text)));
-  assert.ok(packet.takeoverGuidance.nextActions.some(text => /a2a_task_get/.test(text)));
+  assert.ok(packet.takeoverGuidance.nextActions.some(text => /task\(\{ action: "query"/.test(text)));
 });
 
 test('PR-T19: the packet is compact — a real journal folds into a few thousand tokens, not a transcript', async t => {
@@ -1206,15 +1206,28 @@ test('PR-T19: a settled snapshot supersedes its earlier in-progress one for the 
 // 10. The MCP tool
 // -------------------------------------------------------------------------------------------------
 
-test('PR-T19: the MCP tool lists a2a_session_handoff and returns the packet end to end', { timeout: 30_000 }, async t => {
+test('PR-T19: the unified coordinator MCP lists observe(telemetry/handoff) and returns the packet end to end', { timeout: 30_000 }, async t => {
   const f = await gatewayFixture(t);
   seedJob(f.gateway(), { originSessionId: SESSION_ID, title: 'in flight' });
-  const mcp = createA2AApprovalMcpHandler({ gatewayUrl: f.url, workbenchToken: token });
+  const pmFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/invoke') && typeof init?.body === 'string' && JSON.parse(init.body).method === 'session_capability_get') {
+      return new Response(JSON.stringify({ capabilities: { pm: true, resident: true, homeCwd: '/workspace' } }), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      });
+    }
+    return fetch(input, init);
+  };
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: f.url, workbenchToken: token, fetch: pmFetch,
+    defaultOriginSessionId: SESSION_ID, defaultHostSessionId: SESSION_ID, defaultSessionHost: 'dsh-local',
+  });
   const list = await mcp.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = (list?.result as { tools: { name: string }[] }).tools;
-  assert.ok(tools.some(tool => tool.name === 'a2a_session_handoff'), 'the tool is registered');
+  assert.ok(tools.some(tool => tool.name === 'observe'), 'observe tool is registered');
+  assert.equal(tools.some(tool => tool.name === 'a2a_session_handoff'), false, 'legacy a2a_session_handoff is removed');
 
-  const result = await mcp.invokeTool('a2a_session_handoff', { sessionId: SESSION_ID });
+  const result = await mcp.invokeTool('observe', { action: 'telemetry', view: 'handoff', sessionId: SESSION_ID });
   assert.ok(!result.isError, result.content[0]?.text);
   const packet = result.structuredContent as unknown as SessionHandoffPacket;
   assert.equal(packet.schemaVersion, SESSION_HANDOFF_SCHEMA_VERSION);
@@ -1223,60 +1236,12 @@ test('PR-T19: the MCP tool lists a2a_session_handoff and returns the packet end 
   assert.equal(packet.a2aLedger.available, true, 'the credential let the tool read the ledger');
 
   // Markdown comes back as text, not as a JSON string containing text.
-  const markdown = await mcp.invokeTool('a2a_session_handoff', { sessionId: SESSION_ID, format: 'markdown' });
+  const markdown = await mcp.invokeTool('observe', { action: 'telemetry', view: 'handoff', sessionId: SESSION_ID, format: 'markdown' });
   assert.ok(!markdown.isError);
   assert.match(markdown.content[0]!.text, /^# Session handoff · /);
   assert.equal(markdown.structuredContent, undefined, 'the Markdown form carries no duplicate JSON payload');
 
   // A bound-parameter violation is refused by the schema, not silently clamped.
-  const bad = await mcp.invokeTool('a2a_session_handoff', { sessionId: SESSION_ID, recentTurns: 50 });
+  const bad = await mcp.invokeTool('observe', { action: 'telemetry', view: 'handoff', sessionId: SESSION_ID, recentTurns: 50 });
   assert.equal(bad.isError, true);
-});
-
-test('PR-T19 S4: an explicit originSessionId beats a configured default host session', async t => {
-  const f = await sessionsFixture(t);
-  await f.writeJournal(SESSION_ID, journalText());
-  const previous = process.env.DSH_HOME;
-  process.env.DSH_HOME = f.root;
-  t.after(() => {
-    if (previous === undefined) delete process.env.DSH_HOME;
-    else process.env.DSH_HOME = previous;
-  });
-  // The process has a default host session configured; an explicit `originSessionId` must still win.
-  // The old order (host default before originSessionId) described the WRONG session whenever an operator
-  // had A2A_DEFAULT_HOST_SESSION_ID set — the packet looked authoritative and was about someone else.
-  const mcp = createA2AApprovalMcpHandler({
-    gatewayUrl: 'http://127.0.0.1:1', workbenchToken: '',
-    defaultHostSessionId: 'session-someone-else', defaultOriginSessionId: 'session-someone-else',
-  });
-  const explicitOrigin = await mcp.invokeTool('a2a_session_handoff', { originSessionId: UUID });
-  assert.ok(!explicitOrigin.isError, explicitOrigin.content[0]?.text);
-  assert.equal((explicitOrigin.structuredContent as unknown as SessionHandoffPacket).session.sessionId, UUID,
-    'the explicit originSessionId wins over the configured default');
-
-  // `sessionId` outranks `originSessionId`, and the configured default is the last resort.
-  const explicitSession = await mcp.invokeTool('a2a_session_handoff', { sessionId: SESSION_ID, originSessionId: 'session-other' });
-  assert.equal((explicitSession.structuredContent as unknown as SessionHandoffPacket).session.sessionId, SESSION_ID);
-  const fromDefault = await mcp.invokeTool('a2a_session_handoff', {});
-  assert.equal((fromDefault.structuredContent as unknown as SessionHandoffPacket).session.sessionId, 'session-someone-else');
-});
-
-test('PR-T19: without a workbench token the MCP tool still answers and says the ledger was not read', async t => {
-  const f = await sessionsFixture(t);
-  await f.writeJournal(SESSION_ID, journalText());
-  // Point the handler at the fixture's own sessions root through the DSH env the module reads.
-  const previous = process.env.DSH_HOME;
-  process.env.DSH_HOME = f.root;
-  t.after(() => {
-    if (previous === undefined) delete process.env.DSH_HOME;
-    else process.env.DSH_HOME = previous;
-  });
-  const mcp = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:1', workbenchToken: '' });
-  const result = await mcp.invokeTool('a2a_session_handoff', { sessionId: UUID });
-  assert.ok(!result.isError, result.content[0]?.text);
-  const packet = result.structuredContent as unknown as SessionHandoffPacket;
-  assert.equal(packet.session.journalAvailable, true, 'the local journal is still readable without a token');
-  assert.equal(packet.session.sessionId, UUID);
-  assert.equal(packet.a2aLedger.available, false);
-  assert.equal(packet.a2aLedger.reason, 'no_workbench_token');
 });

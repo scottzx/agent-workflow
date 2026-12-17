@@ -504,10 +504,10 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           }));
         }
         track(webServer.register({ kind: 'exact', path: ROOM_MCP_PATH, auth: 'anonymous', handler: reviewServer.roomHandler(runRoom) }));
-        // The 11 Layer B coordinator tools: one executor shared by native, HTTP and stdio surfaces.
+        // The 5 Layer B coordinator tools: one executor shared by native, HTTP and stdio surfaces.
         runCoordinator = async (sessionId: string, tool: string, args: Record<string, unknown>): Promise<string> => {
           // M3: an active A2A executor session must never reach the coordinator surface. Otherwise it
-          // could borrow the workbench bearer for `telemetry_read` or dispatch as its own origin. Fail
+          // could borrow the workbench bearer for `observe(telemetry)` or dispatch as its own origin. Fail
           // closed BEFORE any gateway/telemetry call, exactly like `runTicketTool` does for tickets.
           if (a2aEnabled && Boolean(currentA2AExecution(sessionId))) {
             throw new Error('A2A 执行中的子工位不能调用协调者工具（Layer B）；这些工具只对非执行中的主理会话开放。');
@@ -517,6 +517,10 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           return runCoordinatorToolText(gateway, {
             sessionId, defaultHost, ...(cwd ? { cwd } : {}),
             workbench: { url: workbench!.url, ...(workbench!.token ? { token: workbench!.token } : {}) },
+            roleRules: roleArgs => runRoleRules(sessionId, {
+              roleId: roleArgs.roleId,
+              ...(roleArgs.phase ? { phase: roleArgs.phase } : {}),
+            }),
           }, tool, args);
         };
         const coordinatorMessageOutput = { schema: { type: 'object', additionalProperties: false, properties: { message: { type: 'string', required: true } } },
@@ -621,7 +625,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         id: CONVERSATION_MCP_SERVER_NAME,
         order: 0,
         resolve: ({ sessionId, agent, mcpCapabilities }) => {
-          // The 11 Layer B tools are exposed to a session only while it is NOT itself running an A2A
+          // The 5 Layer B tools are exposed to a session only while it is NOT itself running an A2A
           // execution task; the stdio fallback learns this because the endpoint is only injected then.
           const coordinator = runCoordinator && !(a2aEnabled && Boolean(currentA2AExecution(sessionId)))
             ? { url: new URL(COORDINATOR_MCP_PATH, origin).href } : undefined;

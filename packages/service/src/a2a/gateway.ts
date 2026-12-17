@@ -110,7 +110,7 @@ import { advanceReportReview, createReportReviewRun, reportBindingDigest, report
 import {
   ASYNC_TODO_EVENT_JOB_PREFIX, AsyncTodoError, asyncTodoBoardJobId, buildTodoSnapshot, clipCodePoints, computeTodoCandidateSignature,
   isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema, todoJobFactsOf, todoLifecycleSchema, todoLiveLifecycle, todoSnapshotReadiness,
-  todoWaveDedupeKey, todoWaveMembers, todoWaveTerminalStatus, asyncTodoNudgeMessageId, asyncTodoWaveMessageId,
+  todoWaveDedupeKey, todoWaveMembers, todoWaveTerminalStatus, asyncTodoNudgeMessageId, asyncTodoWaveMessageId, validateTodoGoal,
   type AsyncTodoBoard, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
 } from '../execution/async-todo.js';
 import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
@@ -238,6 +238,7 @@ const configSchema = z.object({
     /** Shared with a host that serves this page itself (DSH). Over the bearer API, only its relayed page requests may publish or decide reviews. */
     pageRelaySecret: z.string().min(32).optional(),
     allowedOrigins: z.array(string).optional(),
+    requireTodoForDispatch: z.boolean().optional(),
     /** How long a question, plan or tool approval waits for a person. The ACP bridge's ACP_INTERACTION_TIMEOUT_MS must be at least as long. */
     requestTimeoutMinutes: z.number().int().min(1).max(24 * 60).default(5),
     /** Show a macOS notification when a request starts waiting. */
@@ -3392,6 +3393,12 @@ export class RemoteAgentGateway {
     } else {
       contracts = normalizeQueueTodoInputs(input.todos ?? [], { minItems: 2 });
     }
+    for (const contract of contracts) {
+      const checked = validateTodoGoal(contract.goal);
+      if (!checked.ok) {
+        throw new AsyncTodoError('invalid', `Todo ${contract.todoId ?? '(inline)'}: ${checked.message}`);
+      }
+    }
     this.assertAsyncTodoDependenciesAccepted(originSessionId, contracts);
     const single = contracts.length === 1;
     const first = contracts[0]!;
@@ -3721,6 +3728,9 @@ export class RemoteAgentGateway {
       queueTodos = normalizeQueueTodoInputs(Array.isArray(todosRaw) ? todosRaw : [todosRaw]);
       const { todos: _todos, ...rest } = input.input;
       input = { ...input, input: rest };
+    }
+    if (this.config.workbench?.requireTodoForDispatch === true && !options.asyncTodo && !queueTodos && !options.jobId) {
+      throw new Error('Todo binding is required for dispatching a new task (workbench.requireTodoForDispatch=true)');
     }
     // PR-C: an `async_todo_dispatch` hands its ALREADY-normalized contracts in through an internal option.
     // One contract compiles to ONE step (so the native gates still run for a horizontal single todo);

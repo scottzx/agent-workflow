@@ -348,14 +348,14 @@ test('HTTP MCP filters Layer B by the per-session PM stamp', async t => {
   const runCoordinator = async (_sessionId, tool) => `coordinator:${tool}`;
   const nonPm = makeHandler(review, { hasA2AExecution: () => false, runCoordinator, coordinatorPm: async () => false }).handler;
   const hidden = await send(nonPm, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
-  assert.equal(hidden.json.result.tools.some(tool => tool.name === 'task_dispatch'), false);
+  assert.equal(hidden.json.result.tools.some(tool => tool.name === 'task'), false);
   const pm = makeHandler(review, { hasA2AExecution: () => false, runCoordinator, coordinatorPm: async () => true }).handler;
   const shown = await send(pm, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(shown.json.result.tools.some(tool => tool.name === 'task_dispatch'), true);
-  assert.equal(shown.json.result.tools.some(tool => tool.name === 'task_get'), true);
+  assert.equal(shown.json.result.tools.some(tool => tool.name === 'task'), true);
+  assert.equal(shown.json.result.tools.some(tool => tool.name === 'todo'), true);
   const failed = makeHandler(review, { hasA2AExecution: () => false, runCoordinator, coordinatorPm: async () => { throw new Error('gateway down'); } }).handler;
   const hiddenOnFailure = await send(failed, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
-  assert.equal(hiddenOnFailure.json.result.tools.some(tool => tool.name === 'task_dispatch'), false);
+  assert.equal(hiddenOnFailure.json.result.tools.some(tool => tool.name === 'task'), false);
 });
 
 test('stdio tools/list filters Layer B by the host PM visibility answer and fails closed', async t => {
@@ -392,10 +392,10 @@ test('stdio tools/list filters Layer B by the host PM visibility answer and fail
     return JSON.parse(lines[before]);
   };
   const hidden = await ask({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
-  assert.equal(hidden.result.tools.some(tool => tool.name === 'task_dispatch'), false);
+  assert.equal(hidden.result.tools.some(tool => tool.name === 'task'), false);
   pm = true;
   const shown = await ask({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(shown.result.tools.some(tool => tool.name === 'task_dispatch'), true);
+  assert.equal(shown.result.tools.some(tool => tool.name === 'task'), true);
 });
 
 test('mcpServer routes only exact built-in agents to the in-process HTTP endpoint', async t => {

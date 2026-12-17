@@ -82,7 +82,7 @@ test('references/workbench-and-dispatch.md exists and carries no host paths or c
   assert.match(text, /现网 5 条只读路由/, 'the five routes already on origin/main are named as current');
   assert.match(text, /PR-D1/, 'the distill-evidence route is marked as a later PR-D1 route');
   assert.doesNotMatch(text, /`GET \/distill-evidence`/, 'no shorthand distill route');
-  assert.ok(text.includes('a2a_session_handoff'));
+  assert.ok(text.includes('observe(action="telemetry", view="handoff")'));
   assert.doesNotMatch(text, /\/Users\/[A-Za-z0-9._-]+/, 'no local user paths');
   assert.doesNotMatch(text, /\/(?:home|root)\/[A-Za-z0-9._-]+\/(?:\.ssh|\.aws|\.config)/, 'no host-specific home paths');
   assert.doesNotMatch(text, /\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/, 'no credentials');

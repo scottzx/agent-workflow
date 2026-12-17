@@ -349,16 +349,22 @@ test('the CLI never infers a person to settle a proposal: no coach env fails fas
   assert.equal(proposalState('G1-1'), 'open');
 });
 
-test('the approval MCP keeps the gateway\'s readable message on a 403 forbidden instead of the bare "forbidden"', async () => {
+test('the coordinator MCP keeps the gateway\'s readable message on a 403 forbidden instead of the bare "forbidden"', async () => {
   const message = '治理提议 G1-1（permission_escalation）必须显式由人（person）双钥匙裁决，教练或未声明身份者不可自批';
-  const fakeFetch = (async () => ({
-    ok: false,
-    status: 403,
-    async text() { return JSON.stringify({ error: 'forbidden', message }); },
-    async json() { return { error: 'forbidden', message }; },
-  })) as unknown as typeof globalThis.fetch;
+  const fakeFetch = (async (_url: unknown, init?: { body?: string }) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as { method?: string };
+    if (parsed.method === 'session_capability_get') {
+      return { ok: true, status: 200, async text() { return JSON.stringify({ capabilities: { pm: true } }); } };
+    }
+    return {
+      ok: false,
+      status: 403,
+      async text() { return JSON.stringify({ error: 'forbidden', message }); },
+      async json() { return { error: 'forbidden', message }; },
+    };
+  }) as unknown as typeof globalThis.fetch;
   const mcp = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:1', coachAgent: 'dsh-coach', defaultOriginSessionId: 'origin-x', fetch: fakeFetch });
-  const result = await mcp.invokeTool('a2a_ticket_proposal_decide', { jobId: 'job-1', proposalId: 'G1-1', state: 'accepted' });
+  const result = await mcp.invokeTool('approval', { action: 'decide_proposal', jobId: 'job-1', proposalId: 'G1-1', state: 'accepted' });
   assert.equal(result.isError, true);
   const text = result.content.map(part => part.text).join('\n').trim();
   assert.match(text, /必须显式由人（person）双钥匙裁决/, 'the readable message survives to the model');

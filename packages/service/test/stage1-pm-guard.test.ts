@@ -100,16 +100,15 @@ test('coordinator MCP hides Layer B from non-PMs and returns 403 semantics on ex
   await app.gateway.invoke('session_bind', identity);
   const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: app.base,
     defaultOriginSessionId: identity.originSessionId, defaultSessionHost: identity.host, defaultHostSessionId: identity.sessionId });
-  const layerA = COORDINATOR_PROFILE_TOOLS.filter(tool => !['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
-    'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update'].includes(tool.name));
+  const layerA = COORDINATOR_PROFILE_TOOLS.filter(tool => !['todo', 'task', 'approval', 'discover', 'observe'].includes(tool.name));
   const listed = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
   assert.deepEqual(listed.result.tools.map(tool => tool.name), layerA.map(tool => tool.name));
-  const denied = await handler.invokeTool('task_get', { jobId: 'job-1' });
+  const denied = await handler.invokeTool('task', { action: 'query', jobId: 'job-1' });
   assert.equal(denied.isError, true);
   assert.match(denied.content[0]!.text, /PM stamp required/);
 
   await app.gateway.invoke('session_capability_declare', { ...identity,
     capabilities: { pm: true, resident: true, homeCwd: '/workspace/project' } });
   const allowed = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) as { result: { tools: { name: string }[] } };
-  assert.equal(allowed.result.tools.some(tool => tool.name === 'task_dispatch'), true);
+  assert.equal(allowed.result.tools.some(tool => tool.name === 'task'), true);
 });

@@ -135,7 +135,7 @@ async function fixture(t: TestContext) {
 }
 
 const todoItem = (todoId: string, overrides: Record<string, unknown> = {}) => ({
-  todoId, title: `步骤 ${todoId}`, goal: `完成 ${todoId}`, ...overrides,
+  todoId, title: `步骤 ${todoId}`, goal: `完成步骤 ${todoId} 的完整实现与验收`, ...overrides,
 });
 
 /**
@@ -371,7 +371,7 @@ test('M1: a self-dependency and a reversed todoIds order are 400 with zero Jobs'
   //    previously it slipped through as "same batch, already satisfied" and created a self-dependent Job.
   const selfDependent = await f.invoke('async_todo_dispatch', {
     originSessionId: ORIGIN, targetId: 'legacy:remote', cwd: f.root,
-    todo: { todoId: 'solo', title: 'T', goal: 'G', dependsOn: ['solo'] },
+    todo: { todoId: 'solo', title: 'T', goal: '完成自依赖边界测试的独立任务目标', dependsOn: ['solo'] },
   });
   assert.equal(selfDependent.status, 400, JSON.stringify(selfDependent.body));
   assert.match(selfDependent.body.message, /itself/);
@@ -382,8 +382,8 @@ test('M1: a self-dependency and a reversed todoIds order are 400 with zero Jobs'
   // 2) A reversed queue: `b` depends on `a`, but is declared FIRST. The compiled chain would run `b` as
   //    step 1 before its own dependency — refused instead of silently reordered.
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [
-    { todoId: 'a', title: 'A', goal: 'GA' },
-    { todoId: 'b', title: 'B', goal: 'GB', dependsOn: ['a'] },
+    { todoId: 'a', title: 'A', goal: '完成队列第一步核心模块实现与单测' },
+    { todoId: 'b', title: 'B', goal: '完成队列第二步联调验证与文档更新', dependsOn: ['a'] },
   ] });
   const reversed = await f.invoke('async_todo_dispatch', {
     originSessionId: ORIGIN, targetId: 'legacy:remote', cwd: f.root, todoIds: ['b', 'a'],
@@ -489,7 +489,7 @@ test('S3: on_failure_only wakes on a failed/canceled terminal and stays silent o
 
 test('S4: a Todo dispatch accepts an optional prompt and folds it into the step context', async t => {
   const f = await fixture(t);
-  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('a', { title: '实现登录页', goal: '完成登录页' })] });
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('a', { title: '实现登录页', goal: '完成登录页表单交互与鉴权联调' })] });
   const dispatched = await f.invoke('async_todo_dispatch', {
     originSessionId: ORIGIN, todoId: 'a', targetId: 'legacy:remote', cwd: f.root, prompt: '批次补充：全部输出使用中文',
   });
@@ -500,14 +500,14 @@ test('S4: a Todo dispatch accepts an optional prompt and folds it into the step 
   assert.ok(run!.prompt.includes('完成登录页'), 'the per-item goal is still the instruction');
   // The plan itself is untouched: only the DERIVED step prompt carried the supplement.
   const todo = await f.invoke('async_todo_get', { originSessionId: ORIGIN, todoId: 'a' });
-  assert.equal(todo.body.item.goal, '完成登录页');
+  assert.equal(todo.body.item.goal, '完成登录页表单交互与鉴权联调');
   // Without a prompt the frame is absent (no empty section).
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('b')] });
   const plain = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'b', targetId: 'legacy:remote', cwd: f.root });
   assert.equal(plain.status, 200, JSON.stringify(plain.body));
   // Identify the second job's own turn by its goal: job A may legitimately open a follow-up step turn,
   // so an index-based assertion would compare the wrong run.
-  const plainRuns = await until(async () => f.backend.runs.filter(run => run.prompt.includes('完成 b')),
+  const plainRuns = await until(async () => f.backend.runs.filter(run => run.prompt.includes('完成步骤 b')),
     runs => runs.length > 0, 'second job turn');
   assert.equal(plainRuns.every(run => !run.prompt.includes('【批次补充上下文】')), true,
     'a dispatch without a prompt carries no empty supplement section');
@@ -828,4 +828,55 @@ test('a rejected recovery is a domain error, not a generic 500 (AsyncTodoError c
   // The board survives a JSON round trip byte for byte (the storage contract of the whole feature).
   const board = ledger.getAsyncTodoBoard(ORIGIN)!;
   assert.deepEqual(JSON.parse(JSON.stringify(board)), board);
+});
+
+test('gateway dispatchAsyncTodo rejects placeholder/short goals and workbench.requireTodoForDispatch allows input.todos', async t => {
+  const f = await fixture(t);
+  const targetId = 'legacy:remote';
+  const coach = { kind: 'coach' as const, agent: 'coordinator', sessionId: ORIGIN };
+  await f.gateway.invoke('async_todo_upsert', {
+    originSessionId: ORIGIN,
+    items: [{ todoId: 'bad-goal', title: 'Short', goal: 'TODO' }],
+    decidedBy: coach,
+  });
+  await assert.rejects(
+    () => f.gateway.invoke('async_todo_dispatch', {
+      originSessionId: ORIGIN,
+      todoId: 'bad-goal',
+      targetId,
+      cwd: f.root,
+      initiatedBy: coach,
+    }),
+    /占位词/,
+  );
+
+  // Enable requireTodoForDispatch: bare execution_submit is rejected, input.todos is accepted.
+  f.gateway.config.workbench = {
+    ...f.gateway.config.workbench,
+    requireTodoForDispatch: true,
+  };
+  await assert.rejects(
+    () => f.gateway.invoke('execution_submit', {
+      originSessionId: ORIGIN,
+      targetId,
+      input: { prompt: 'bare prompt without todo', cwd: f.root },
+      initiatedBy: coach,
+    }),
+    /Todo binding is required/,
+  );
+  const queued = await f.gateway.invoke('execution_submit', {
+    originSessionId: ORIGIN,
+    targetId,
+    input: {
+      prompt: 'supervisor queue context',
+      cwd: f.root,
+      todos: [
+        { todoId: 'q-1', title: 'First step', goal: '完成第一阶段接口重构与测试验证' },
+        { todoId: 'q-2', title: 'Second step', goal: '完成第二阶段文档同步与收口检查' },
+      ],
+    },
+    initiatedBy: coach,
+  }) as { jobId: string };
+  assert.ok(queued.jobId);
+  await driveToTerminal(f, queued.jobId, 'ok');
 });
