@@ -9,6 +9,7 @@
 import { createElement as h, useEffect, useRef, useState } from 'react';
 import { createA2ASidebarVisibility } from './a2a-sidebar-visibility.js';
 import { mountA2ASubagentHeader, openSessionSafe } from './a2a-subagent-ui.js';
+import { mountA2ATrajectorySidebar } from './a2a-trajectory-sidebar.js';
 
 export const WORKBENCH_PANEL = 'oneagents-a2a-workbench';
 
@@ -81,9 +82,31 @@ export function registerWorkbenchPanel(ctx, options = {}) {
   ctx.effect(() => ctx.locale.register('oneagentsA2A', dictionaries));
   const t = ctx.locale.bind('oneagentsA2A');
 
+  let activeFrameWindow = null;
+  let pendingWorkbenchHash = '';
+
+  const readService = name => {
+    if (typeof ctx.get === 'function') {
+      try { return ctx.get(name); } catch { /* ignore strict proxy */ }
+    }
+    try { return ctx[name]; } catch { return undefined; }
+  };
+
+  const openWorkbenchHash = hash => {
+    const safeHash = typeof hash === 'string' && hash.startsWith('#acp/') ? hash : '#acp/telemetry';
+    pendingWorkbenchHash = safeHash;
+    const layout = readService('layout');
+    try { layout?.selectPanel?.(WORKBENCH_PANEL); } catch { /* ignore */ }
+    if (activeFrameWindow && typeof activeFrameWindow.postMessage === 'function') {
+      try { activeFrameWindow.postMessage({ type: '1agents:navigate-hash', hash: safeHash }, location.origin); }
+      catch { /* frame not ready; onLoad will deliver */ }
+    }
+  };
+
   function WorkbenchPanel() {
     const frame = useRef(null);
     useEffect(() => {
+      activeFrameWindow = frame.current?.contentWindow ?? null;
       const onMessage = event => {
         if (event.origin !== location.origin || event.source !== frame.current?.contentWindow) return;
         const { type, sessionId } = event.data ?? {};
@@ -92,10 +115,22 @@ export function registerWorkbenchPanel(ctx, options = {}) {
         }
       };
       window.addEventListener('message', onMessage);
-      return () => window.removeEventListener('message', onMessage);
+      return () => {
+        if (activeFrameWindow === frame.current?.contentWindow) activeFrameWindow = null;
+        window.removeEventListener('message', onMessage);
+      };
     }, []);
     return h('iframe', {
-      ref: frame, src: '/workbench/ui/', title: t('workbench'),
+      ref: frame,
+      src: pendingWorkbenchHash ? `/workbench/ui/${pendingWorkbenchHash}` : '/workbench/ui/',
+      title: t('workbench'),
+      onLoad: () => {
+        activeFrameWindow = frame.current?.contentWindow ?? null;
+        if (pendingWorkbenchHash && activeFrameWindow && typeof activeFrameWindow.postMessage === 'function') {
+          try { activeFrameWindow.postMessage({ type: '1agents:navigate-hash', hash: pendingWorkbenchHash }, location.origin); }
+          catch { /* ignore */ }
+        }
+      },
       style: { display: 'block', width: '100%', height: '100%', border: 0 },
     });
   }
@@ -221,7 +256,8 @@ export function registerWorkbenchPanel(ctx, options = {}) {
       WorkbenchIcon,
     ));
     const disposeSubagentHeader = mountA2ASubagentHeader(ctx, visibility, { workbenchPanelId: WORKBENCH_PANEL });
-    disposers = [() => visibility.stop(), disposeMain, disposeSidebar, disposeSubagentHeader];
+    const disposeTrajectorySidebar = mountA2ATrajectorySidebar(ctx, visibility, { workbenchPanelId: WORKBENCH_PANEL, openWorkbenchHash });
+    disposers = [() => visibility.stop(), disposeMain, disposeSidebar, disposeSubagentHeader, disposeTrajectorySidebar];
   };
 
   const clearRetry = () => {

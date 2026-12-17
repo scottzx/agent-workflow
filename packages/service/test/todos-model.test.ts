@@ -12,12 +12,23 @@ import {
     defaultExpandedKeys,
     filterMilestonesByWindow,
     formatMilestoneText,
-    formatOriginHeading,
     formatStageHeadline,
+    formatTodoTraceDuration,
+    formatTodoTraceRemaining,
+    hasTodoTraceStats,
     lifecycleForProgressBucket,
-    shortSessionCode,
+    todoTraceBadges,
+    todoTraceHref,
+    todoTraceProjectionMetrics,
 } from '../workbench-ui/src/todos-model.js';
-import type { AcpTodoMilestone, AcpTodoRow, AcpTodoSummary } from '../workbench-ui/src/types.js';
+import { telemetryFocusFromHash } from '../workbench-ui/src/routing.js';
+import type {
+    AcpTodoMilestone,
+    AcpTodoRow,
+    AcpTodoSummary,
+    AcpTodoTraceProjection,
+    AcpTodoTraceStats,
+} from '../workbench-ui/src/types.js';
 
 function row(partial: Partial<AcpTodoRow> & { todoId: string }): AcpTodoRow {
     return {
@@ -246,25 +257,93 @@ test('formatStageHeadline and formatMilestoneText produce clean bilingual copy',
     assert.match(blocked, /步骤阻塞「Run lint」（打回超限）/);
 });
 
-test('formatOriginHeading resolves session title, workspace fallback, and short code without raw UUID clutter', () => {
-    const uuid = '01a2638e-4877-736a-8606-820d17ab2010';
-    assert.equal(shortSessionCode(uuid), '01a2638e…');
-    assert.equal(shortSessionCode('session-e7c370f7-577f-4a37-bcc7-5474ef51d10e'), 'e7c370f7…');
-    assert.equal(shortSessionCode('origin-1'), 'origin-1');
+function traceStats(partial: Partial<AcpTodoTraceStats> = {}): AcpTodoTraceStats {
+    return {
+        attemptCount: 0,
+        retryCount: 0,
+        durationMs: null,
+        gatePassed: 0,
+        gateTotal: 0,
+        latestJobId: null,
+        latestTraceId: null,
+        ...partial,
+    };
+}
 
-    const withBoth = formatOriginHeading(uuid, {
-        [uuid]: { sessionTitle: '语音输入法验收', workspaceLabel: 'voice_type' },
-    }, 'zh-CN');
-    assert.deepEqual(withBoth, { title: '语音输入法验收', workspace: 'voice_type', shortCode: '01a2638e…' });
+function traceProjection(partial: Partial<AcpTodoTraceProjection> = {}): AcpTodoTraceProjection {
+    return {
+        activeChains: 0,
+        gatePassed: 0,
+        gateTotal: 0,
+        reworkCount: 0,
+        completedMedianDurationMs: null,
+        remainingCriticalPathSteps: 0,
+        estimatedRemainingMs: null,
+        ...partial,
+    };
+}
 
-    const workspaceOnly = formatOriginHeading(uuid, {
-        [uuid]: { workspaceLabel: 'voice_type' },
-    }, 'zh-CN');
-    assert.deepEqual(workspaceOnly, { title: 'voice_type', shortCode: '01a2638e…' });
+test('todoTraceProjectionMetrics hides absent gate/rework/estimate and keeps activeChains', () => {
+    // The bare projection shows exactly one metric: gate coverage needs gateTotal > 0, rework
+    // needs a non-zero count, and an absent estimate is never fabricated as 0 minutes.
+    const bare = todoTraceProjectionMetrics(traceProjection());
+    assert.deepEqual(bare.map(metric => metric.key), ['activeChains']);
+    assert.equal(bare[0]!.value, '0');
 
-    const fallbackZh = formatOriginHeading(uuid, undefined, 'zh-CN');
-    assert.deepEqual(fallbackZh, { title: '会话 01a2638e…', shortCode: '01a2638e…' });
+    const full = todoTraceProjectionMetrics(traceProjection({
+        activeChains: 3,
+        gatePassed: 4,
+        gateTotal: 6,
+        reworkCount: 2,
+        estimatedRemainingMs: { medianMs: 12 * 60_000, minMs: 8 * 60_000, maxMs: 18 * 60_000, sampleCount: 4 },
+    }));
+    assert.deepEqual(full.map(metric => metric.key), ['activeChains', 'gateCoverage', 'rework', 'remaining']);
+    assert.equal(full.find(metric => metric.key === 'gateCoverage')!.value, '4/6');
+    assert.equal(full.find(metric => metric.key === 'rework')!.value, '2');
+    assert.equal(full.find(metric => metric.key === 'remaining')!.value, '~12 分');
 
-    const fallbackEn = formatOriginHeading(uuid, {}, 'en');
-    assert.deepEqual(fallbackEn, { title: 'Session 01a2638e…', shortCode: '01a2638e…' });
+    // Partial cases: gateTotal 0 never shows "门禁 0/0"; rework 0 never shows a rework chip.
+    const noGate = todoTraceProjectionMetrics(traceProjection({ gateTotal: 0, gatePassed: 0, reworkCount: 1 }));
+    assert.equal(noGate.some(metric => metric.key === 'gateCoverage'), false);
+    assert.equal(noGate.some(metric => metric.key === 'rework'), true);
+    assert.deepEqual(todoTraceProjectionMetrics(undefined), []);
+});
+
+test('todoTraceBadges shows only measured duration / gates / rounds for a dispatched todo', () => {
+    assert.equal(hasTodoTraceStats(traceStats()), false);
+    assert.deepEqual(todoTraceBadges(traceStats()), []);
+
+    assert.equal(hasTodoTraceStats(traceStats({ attemptCount: 1 })), true);
+    const badges = todoTraceBadges(traceStats({
+        attemptCount: 3,
+        retryCount: 1,
+        durationMs: 125_000,
+        gatePassed: 2,
+        gateTotal: 3,
+        latestJobId: 'job-1',
+        latestTraceId: 'trace-1',
+    }));
+    assert.deepEqual(badges.map(badge => badge.key), ['duration', 'gates', 'attempts']);
+    assert.equal(badges.find(badge => badge.key === 'gates')!.value, '2/3');
+    assert.equal(badges.find(badge => badge.key === 'attempts')!.value, '3');
+    assert.match(badges.find(badge => badge.key === 'duration')!.value, /2 分/);
+
+    // Duration alone is execution data; gateTotal 0 is not shown as 0/0.
+    const durationOnly = todoTraceBadges(traceStats({ durationMs: 999 }));
+    assert.deepEqual(durationOnly.map(badge => badge.key), ['duration']);
+    assert.equal(formatTodoTraceDuration(999), '999 毫秒');
+    assert.equal(formatTodoTraceDuration(60_000), '1 分 0 秒');
+    assert.equal(formatTodoTraceRemaining({ medianMs: 30_000, minMs: 0, maxMs: 0, sampleCount: 1 }), '不足 1 分');
+});
+
+test('todoTraceHref builds the read-only telemetry deep link and routing parses it back', () => {
+    assert.equal(todoTraceHref('origin-1', traceStats()), undefined);
+    const href = todoTraceHref('origin 1', traceStats({ latestJobId: 'job-1', latestTraceId: 'trace-1' }));
+    assert.equal(href, '#acp/telemetry?session=origin%201&trace=trace-1');
+    assert.deepEqual(telemetryFocusFromHash(href!), { sessionId: 'origin 1', traceId: 'trace-1' });
+    // Falls back to latestJobId when a trace id has not been recorded.
+    assert.match(todoTraceHref('origin-1', traceStats({ latestJobId: 'job-1' }))!, /trace=job-1$/);
+    // Any other module hash can never smuggle a focus target in.
+    assert.equal(telemetryFocusFromHash('#acp/todos?session=origin-1'), undefined);
+    assert.equal(telemetryFocusFromHash('#acp/telemetry'), undefined);
 });
