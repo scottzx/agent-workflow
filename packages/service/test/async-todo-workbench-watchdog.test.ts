@@ -9,7 +9,7 @@
  * A23–A26, A30, A31, A36).
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest, createServer, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -141,7 +141,7 @@ interface Fixture {
   store: SessionDeliveryStore;
 }
 
-async function fixture(t: TestContext, options: { allowedOrigins?: string[]; sessionsDir?: string } = {}): Promise<Fixture> {
+async function fixture(t: TestContext, options: { allowedOrigins?: string[] } = {}): Promise<Fixture> {
   const root = mkdtempSync(join(tmpdir(), 'prd-todo-'));
   const host = sessionHostStub();
   const hostUrl = await listen(host.server);
@@ -150,7 +150,6 @@ async function fixture(t: TestContext, options: { allowedOrigins?: string[]; ses
   const config: A2AGatewayConfig = {
     stateDirectory, port: 0, storageBackend: 'json', remotes: {}, pollIntervalMs: 60_000,
     sessionHosts: { dsh: { kind: 'dsh', url: hostUrl, headers: { Authorization: 'Bearer host-token' }, timeoutMs: 2000 } },
-    ...(options.sessionsDir ? { sessionTimeline: { sessionsDir: options.sessionsDir } } : {}),
     workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户',
       ...(options.allowedOrigins !== undefined ? { allowedOrigins: options.allowedOrigins } : {}) },
   };
@@ -1082,59 +1081,232 @@ test('GET /workbench/todos projects deterministic summary buckets (superseded ex
   assert.equal(serialized.includes('隐藏来源任务'), false);
 });
 
-test('CR M1/S3: GET /workbench/todos originMeta strictly respects allowedOrigins, covers paginated visibleOrigins, and clips long titles', async t => {
-  const sessionsDir = mkdtempSync(join(tmpdir(), 'prd-todo-sessions-'));
-  t.after(() => { rmSync(sessionsDir, { recursive: true, force: true }); });
-  const writeSession = (sessionId: string, title: string, cwd: string) => {
-    const dir = join(sessionsDir, 'workspace-a', `session-${sessionId.replace(/^session-/, '')}`);
-    mkdirSync(dir, { recursive: true });
-    const base = Date.parse('2026-12-16T00:00:00.000Z');
-    const journal = [
-      JSON.stringify({ type: 'session', version: 4, id: sessionId, createdAt: base, cwd, agentPreset: 'standard' }),
-      JSON.stringify({ type: 'session/title', seq: 1, time: base + 1, data: { title } }),
-    ].join('\n') + '\n';
-    writeFileSync(join(dir, 'session.v4.jsonl'), journal, 'utf8');
+// =================================================================================================
+// 7. Trace projection — deterministic, read-only Task-chain statistics folded into GET /workbench/todos
+// =================================================================================================
+
+interface TraceStatsJson {
+  attemptCount: number;
+  retryCount: number;
+  durationMs: number | null;
+  gatePassed: number;
+  gateTotal: number;
+  latestJobId: string | null;
+  latestTraceId: string | null;
+}
+
+interface TraceProjectionJson {
+  activeChains: number;
+  gatePassed: number;
+  gateTotal: number;
+  reworkCount: number;
+  completedMedianDurationMs: number | null;
+  remainingCriticalPathSteps: number;
+  estimatedRemainingMs: { medianMs: number; minMs: number; maxMs: number; sampleCount: number } | null;
+}
+
+/** Pin one attempt's write-once anchors so the measured duration is a known number. */
+function setAttemptTiming(f: Fixture, attemptId: string, preparedAt: string, terminalAt: string) {
+  f.ledger.readonlyState().attempts[attemptId]!.timing = { preparedAt, terminalAt };
+}
+
+test('traceStats: 单条 todo 的只读统计只聚合已绑定 jobs[] 的真实账本记录', async t => {
+  const f = await fixture(t, { allowedOrigins: [ORIGIN] });
+  await seedTodo(f, 'trace-a');
+  await seedTodo(f, 'trace-idle');
+  const first = bindJob(f, 'trace-a');
+  setJobStatus(f, first, 'failed');
+  const next = f.ledger.prepare({
+    originSessionId: ORIGIN, title: 'trace retry',
+    targetSnapshot: { targetId: 'fixture-target', provider: 'a2a' }, input: { prompt: 'retry' }, jobId: first.jobId,
+  });
+  assert.equal(next.attempt.previousAttemptId, first.attemptId, 'the continued round is a retry round');
+  setJobStatus(f, { jobId: first.jobId, attemptId: next.attempt.attemptId }, 'working');
+  f.ledger.observe(next.attempt.attemptId, { executionStatus: 'completed' });
+
+  setAttemptTiming(f, first.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:01.000Z');
+  setAttemptTiming(f, next.attempt.attemptId, '2026-12-16T00:00:02.000Z', '2026-12-16T00:00:05.000Z');
+  f.ledger.readonlyState().jobs[first.jobId]!.traceId = 'trace-deep-dive';
+
+  const detail = await (await f.request(`/workbench/todos/trace-a?originSessionId=${ORIGIN}`)).json() as { traceStats: TraceStatsJson };
+  assert.deepEqual(detail.traceStats, {
+    attemptCount: 2,
+    retryCount: 2,
+    durationMs: 4000,
+    gatePassed: 0,
+    gateTotal: 0,
+    latestJobId: first.jobId,
+    latestTraceId: 'trace-deep-dive',
+  });
+
+  const list = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}`)).json() as
+    { items: { todoId: string; traceStats: TraceStatsJson }[] };
+  assert.deepEqual(list.items.find(item => item.todoId === 'trace-a')!.traceStats, detail.traceStats,
+    'the list row and the detail row expose the same traceStats');
+  assert.deepEqual(list.items.find(item => item.todoId === 'trace-idle')!.traceStats, {
+    attemptCount: 0, retryCount: 0, durationMs: null, gatePassed: 0, gateTotal: 0, latestJobId: null, latestTraceId: null,
+  }, 'a never-bound todo has the zero shape — no invented numbers');
+});
+
+test('traceStats: gateReceipts 与 acceptance 聚合门禁通过数与总数', async t => {
+  const f = await fixture(t);
+  await seedTodo(f, 'trace-gate');
+  const stepId = 'trace-gate-step';
+  const prepared = f.ledger.prepare({
+    originSessionId: ORIGIN, title: 'trace gate job',
+    targetSnapshot: { targetId: 'fixture-target', provider: 'a2a' }, input: { prompt: 'gate' },
+    stepDefinitions: [{ stepId, title: '门禁步骤', asyncTodoId: 'trace-gate', gates: { script: { checks: ['echo ok'] }, humanGate: true } }],
+  });
+  f.ledger.bindJobToAsyncTodo(ORIGIN, 'trace-gate', prepared.job.jobId, { stepId });
+
+  const state = f.ledger.readonlyState();
+  state.jobs[prepared.job.jobId]!.steps![0]!.gateReceipts = {
+    script: { stage: 'script', outcome: 'pass', observedAt: '2026-12-16T00:00:01.000Z' },
+    checklist: { stage: 'checklist', outcome: 'bounce', observedAt: '2026-12-16T00:00:02.000Z' },
+    rubric: { stage: 'rubric', outcome: 'skipped', observedAt: '2026-12-16T00:00:03.000Z' },
+    human: { decidedBy: { kind: 'person', id: 'local-owner' }, outcome: 'approved', observedAt: '2026-12-16T00:00:04.000Z' },
+    rubricWarning: { stage: 'rubric', reason: 'observe', message: 'warn', observedAt: '2026-12-16T00:00:03.000Z' },
   };
+  state.acceptances[prepared.job.jobId] = [
+    { attemptId: prepared.attempt.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64), reviewStatus: 'accepted', recordedAt: '2026-12-16T00:00:05.000Z' },
+    { attemptId: prepared.attempt.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64), reviewStatus: 'changes_requested', recordedAt: '2026-12-16T00:00:06.000Z' },
+  ];
 
-  const longTitle = '😀'.repeat(130);
-  writeSession(ORIGIN, longTitle, '/tmp/alpha-project');
-  writeSession(OTHER, 'Secret Hidden Session', '/tmp/secret-project');
+  const detail = await (await f.request(`/workbench/todos/trace-gate?originSessionId=${ORIGIN}`)).json() as { traceStats: TraceStatsJson };
+  assert.equal(detail.traceStats.gatePassed, 3, 'script pass + human approved + accepted acceptance');
+  assert.equal(detail.traceStats.gateTotal, 6, '4 step receipts + 2 acceptance records (rubricWarning is not a gate)');
+});
 
-  // 1. Allow-list only ORIGIN: probing OTHER via ?originSessionId=OTHER must NOT leak originMeta.
-  const restricted = await fixture(t, { allowedOrigins: [ORIGIN], sessionsDir });
-  await seedTodo(restricted, 'todo-a1', {}, ORIGIN);
-  await seedTodo(restricted, 'todo-b1', {}, OTHER);
+test('summary.traceProjection: 聚合门禁覆盖、返工、中位耗时与剩余关键路径（确定性）', async t => {
+  const f = await fixture(t, { allowedOrigins: [ORIGIN] });
+  await seedTodo(f, 'tp-d1');
+  await seedTodo(f, 'tp-d2');
+  await seedTodo(f, 'tp-m1', { dependsOn: ['tp-d1'] });
+  await seedTodo(f, 'tp-m2', { dependsOn: ['tp-m1'] });
+  await seedTodo(f, 'tp-m3', { dependsOn: ['tp-m2'] });
+  await seedTodo(f, 'tp-old');
 
-  const probeHidden = await (await restricted.request(`/workbench/todos?originSessionId=${OTHER}`)).json() as {
-    total: number; items: unknown[]; originMeta?: Record<string, { sessionTitle?: string; workspaceLabel?: string }>;
-  };
-  assert.equal(probeHidden.total, 0);
-  assert.deepEqual(probeHidden.items, []);
-  assert.equal(probeHidden.originMeta, undefined, 'hidden origin query must never leak originMeta');
+  const d1 = bindJob(f, 'tp-d1');
+  setJobStatus(f, d1, 'completed');
+  const d2 = bindJob(f, 'tp-d2');
+  setJobStatus(f, d2, 'completed');
+  setAttemptTiming(f, d1.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:01.000Z');
+  setAttemptTiming(f, d2.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:03.000Z');
 
-  const allowedOnly = await (await restricted.request('/workbench/todos')).json() as typeof probeHidden;
-  assert.ok(allowedOnly.originMeta?.[ORIGIN], 'allowed origin receives metadata');
-  assert.equal(allowedOnly.originMeta?.[OTHER], undefined, 'hidden origin never appears in originMeta');
-  assert.equal(Array.from(allowedOnly.originMeta?.[ORIGIN]?.sessionTitle ?? '').length, 120, 'overlong emoji sessionTitle is clipped to 120 code points without splitting surrogates');
-  assert.equal(/[\uD800-\uDFFF]/.test((allowedOnly.originMeta?.[ORIGIN]?.sessionTitle ?? '').replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false, 'no lone surrogate after clipping');
-  assert.ok(allowedOnly.originMeta?.[ORIGIN]?.sessionTitle?.endsWith('…'));
+  const board = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  for (const [todoId, bound] of [['tp-d1', d1], ['tp-d2', d2]] as const) {
+    const item = board.items[todoId]!;
+    item.lifecycle = 'terminal';
+    item.terminalReason = 'accepted';
+    item.terminalAt = '2026-12-16T00:01:00.000Z';
+    item.reviews.push({
+      reviewId: `rev-${todoId}`, attemptId: bound.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+      reviewStatus: 'accepted', recordedAt: '2026-12-16T00:01:00.000Z',
+    });
+  }
+  // An accepted BusinessAcceptance record is a passed gate outcome in the aggregated coverage.
+  f.ledger.readonlyState().acceptances[d1.jobId] = [{
+    attemptId: d1.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64), reviewStatus: 'accepted',
+    recordedAt: '2026-12-16T00:01:00.000Z',
+  }];
 
-  // 2. Empty allow-list: even querying a seeded origin returns no originMeta.
-  const emptyScope = await fixture(t, { allowedOrigins: [], sessionsDir });
-  await seedTodo(emptyScope, 'todo-a1', {}, ORIGIN);
-  const emptyRes = await (await emptyScope.request(`/workbench/todos?originSessionId=${ORIGIN}`)).json() as typeof probeHidden;
-  assert.equal(emptyRes.total, 0);
-  assert.equal(emptyRes.originMeta, undefined, 'allowedOrigins: [] must never leak originMeta');
+  const m1 = bindJob(f, 'tp-m1');
+  const m2 = bindJob(f, 'tp-m2');
+  bindJob(f, 'tp-m3');
+  f.ledger.readonlyState().jobs[m1.jobId]!.traceId = 'trace-shared';
+  f.ledger.readonlyState().jobs[m2.jobId]!.traceId = 'trace-shared';
+  // Every ledger call above clones the state: re-read the current board before editing it.
+  const boardNow = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  boardNow.items['tp-m1']!.reviews.push({
+    reviewId: 'rv-1', attemptId: m1.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+    reviewStatus: 'changes_requested', recordedAt: '2026-12-16T00:02:00.000Z',
+  });
+  boardNow.items['tp-old']!.lifecycle = 'terminal';
+  boardNow.items['tp-old']!.terminalReason = 'superseded';
+  boardNow.items['tp-old']!.terminalAt = '2026-12-16T00:00:30.000Z';
 
-  // 3. Multi-origin pagination: limit=1 still populates originMeta for all summary.visibleOrigins.
-  const bothAllowed = await fixture(t, { allowedOrigins: [ORIGIN, OTHER], sessionsDir });
-  await seedTodo(bothAllowed, 'todo-a1', {}, ORIGIN);
-  await seedTodo(bothAllowed, 'todo-b1', {}, OTHER);
-  const paged = await (await bothAllowed.request('/workbench/todos?limit=1')).json() as typeof probeHidden & {
-    summary: { visibleOrigins: string[] };
-  };
-  assert.equal(paged.items.length, 1);
-  assert.deepEqual(paged.summary.visibleOrigins, [ORIGIN, OTHER]);
-  assert.ok(paged.originMeta?.[ORIGIN]?.sessionTitle, 'page-1 origin has metadata');
-  assert.equal(paged.originMeta?.[OTHER]?.sessionTitle, 'Secret Hidden Session', 'paginated-out visibleOrigin still has metadata');
+  const res = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}`)).json() as
+    { summary: { traceProjection: TraceProjectionJson } };
+  assert.deepEqual(res.summary.traceProjection, {
+    activeChains: 2, // trace-shared (m1 + m2) plus m3's own trace — distinct task-chain identities
+    gatePassed: 1,
+    gateTotal: 1,
+    reworkCount: 2, // one changes_requested rework + one superseded item
+    completedMedianDurationMs: 2000,
+    remainingCriticalPathSteps: 3,
+    estimatedRemainingMs: { medianMs: 6000, minMs: 4500, maxMs: 7500, sampleCount: 2 },
+  });
+});
+
+test('summary.traceProjection 与 traceStats: caseId / originSessionId / allowedOrigins 严格隔离，不泄漏隐藏来源', async t => {
+  const f = await fixture(t, { allowedOrigins: [ORIGIN] });
+  await seedTodo(f, 'iso-a1', { caseId: 'case-a' });
+  await seedTodo(f, 'iso-a2', { caseId: 'case-a', dependsOn: ['iso-a1'] });
+  await seedTodo(f, 'iso-b1', { caseId: 'case-b' });
+  await seedTodo(f, 'iso-hidden', { caseId: 'case-a', title: '隐藏来源机密' }, OTHER);
+
+  const a1 = bindJob(f, 'iso-a1');
+  setJobStatus(f, a1, 'completed');
+  const b1 = bindJob(f, 'iso-b1');
+  setJobStatus(f, b1, 'completed');
+  setAttemptTiming(f, a1.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:01.000Z');
+  setAttemptTiming(f, b1.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:05.000Z');
+  const hidden = bindJob(f, 'iso-hidden', OTHER);
+  setJobStatus(f, hidden, 'completed');
+  setAttemptTiming(f, hidden.attemptId, '2026-12-16T00:00:00.000Z', '2026-12-16T00:10:00.000Z');
+  const isoBoard = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  for (const [todoId, bound] of [['iso-a1', a1], ['iso-b1', b1]] as const) {
+    const item = isoBoard.items[todoId]!;
+    item.lifecycle = 'terminal';
+    item.terminalReason = 'accepted';
+    item.terminalAt = '2026-12-16T00:01:00.000Z';
+    item.reviews.push({
+      reviewId: `rev-${todoId}`, attemptId: bound.attemptId, resultRevision: 'r1', resultDigest: 'a'.repeat(64),
+      reviewStatus: 'accepted', recordedAt: '2026-12-16T00:01:00.000Z',
+    });
+  }
+
+  const caseA = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}&caseId=case-a`)).json() as
+    { total: number; summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(caseA.total, 2);
+  assert.equal(caseA.summary.traceProjection.completedMedianDurationMs, 1000, 'caseId filter restricts the trace sample');
+  assert.equal(caseA.summary.traceProjection.remainingCriticalPathSteps, 1);
+
+  const caseB = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}&caseId=case-b`)).json() as
+    { total: number; summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(caseB.total, 1);
+  assert.equal(caseB.summary.traceProjection.completedMedianDurationMs, 5000);
+  assert.equal(caseB.summary.traceProjection.remainingCriticalPathSteps, 0);
+  assert.equal(caseB.summary.traceProjection.estimatedRemainingMs, null, 'no remaining step ⇒ no estimate');
+
+  const all = await (await f.request('/workbench/todos')).json() as
+    { total: number; summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(all.total, 3, 'the allowed list still hides OTHER');
+  assert.equal(all.summary.traceProjection.completedMedianDurationMs, 3000,
+    'the invisible origin’s 10-minute sample never enters the median');
+  assert.equal(JSON.stringify(all).includes('隐藏来源机密'), false);
+
+  const hiddenScoped = await (await f.request(`/workbench/todos?originSessionId=${OTHER}`)).json() as
+    { total: number; summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(hiddenScoped.total, 0);
+  assert.deepEqual(hiddenScoped.summary.traceProjection, {
+    activeChains: 0, gatePassed: 0, gateTotal: 0, reworkCount: 0,
+    completedMedianDurationMs: null, remainingCriticalPathSteps: 0, estimatedRemainingMs: null,
+  });
+});
+
+test('summary.traceProjection: 剩余关键路径在循环依赖上终止，并忽略悬空依赖', async t => {
+  const f = await fixture(t);
+  const created = await f.invoke('async_todo_upsert', {
+    originSessionId: ORIGIN, items: [todoItem('cyc-a'), todoItem('cyc-b'), todoItem('cyc-self')],
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const board = f.ledger.readonlyState().asyncTodos![ORIGIN]!;
+  board.items['cyc-a']!.dependsOn = ['cyc-b', 'ghost-missing'];
+  board.items['cyc-b']!.dependsOn = ['cyc-a'];
+  board.items['cyc-self']!.dependsOn = ['cyc-self'];
+  const res = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}`)).json() as
+    { summary: { traceProjection: TraceProjectionJson } };
+  assert.equal(res.summary.traceProjection.remainingCriticalPathSteps, 2,
+    'a cycle is cut (no infinite loop), a missing dependency and a self-edge are ignored');
 });

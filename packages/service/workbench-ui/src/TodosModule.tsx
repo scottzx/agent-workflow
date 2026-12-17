@@ -26,9 +26,12 @@ import {
     emptyBuckets,
     filterMilestonesByWindow,
     formatMilestoneText,
-    formatOriginHeading,
     formatStageHeadline,
+    hasTodoTraceStats,
     lifecycleForProgressBucket,
+    todoTraceBadges,
+    todoTraceHref,
+    todoTraceProjectionMetrics,
     type ProgressBarModel,
     type ProgressSegmentBucket,
     type TodoBoardTree,
@@ -39,7 +42,6 @@ import {
     type TodoWaveGroup,
 } from './todos-model';
 import type {
-    AcpOriginMeta,
     AcpTodoJob,
     AcpTodoLifecycle,
     AcpTodoList,
@@ -49,8 +51,10 @@ import type {
     AcpTodoRow,
     AcpTodoStep,
     AcpTodoSummary,
+    AcpTodoTraceProjection,
+    AcpTodoTraceStats,
 } from './types';
-import { EmptyState, ErrorState, InfoHint, Status, date, errorText, language, text } from './ui';
+import { EmptyState, ErrorState, Status, date, errorText, language, text } from './ui';
 
 /** The lifecycle filter values. `all` is the absence of a filter, not a lifecycle. */
 export type TodoLifecycleFilter = 'all' | AcpTodoLifecycle;
@@ -111,6 +115,44 @@ function ChevronIcon({ open }: { open: boolean }) {
         <svg class={`acp-todo-chevron${open ? ' is-open' : ''}`} viewBox="0 0 16 16" aria-hidden="true">
             <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
+    );
+}
+
+/** The read-only trace projection (`summary.traceProjection`) shown at the top of the todo view. */
+function TodoTraceProjectionStrip({ projection }: { projection: AcpTodoTraceProjection }) {
+    const metrics = todoTraceProjectionMetrics(projection, language);
+    if (!metrics.length) return null;
+    return (
+        <div class="acp-todo-trace-projection" aria-label={text('协作轨迹投影', 'Collaboration trace projection')}>
+            {metrics.map(metric => (
+                <span key={metric.key} class={`acp-todo-trace-proj is-${metric.key}`} title={`${metric.label} ${metric.value}`}>
+                    <span class="acp-todo-trace-proj-label">{metric.label}</span>{' '}
+                    <strong class="acp-todo-trace-proj-value acp-todo-num">{metric.value}</strong>
+                </span>
+            ))}
+        </div>
+    );
+}
+
+/** Compact per-Todo traceStats badges (duration / gates / rounds) plus the read-only "轨迹 →" link. */
+function TodoTraceStatsBadges({ stats, originSessionId }: { stats?: AcpTodoTraceStats; originSessionId: string }) {
+    const badges = todoTraceBadges(stats, language);
+    const href = todoTraceHref(originSessionId, stats);
+    if (!badges.length && !href) return null;
+    return (
+        <span class="acp-todo-trace-stats">
+            {badges.map(badge => (
+                <span key={badge.key} class={`acp-todo-trace-stat is-${badge.key}`}>
+                    <span class="acp-todo-trace-stat-label">{badge.label}</span>{' '}
+                    <strong class="acp-todo-trace-stat-value acp-todo-num">{badge.value}</strong>
+                </span>
+            ))}
+            {href && (
+                <a class="acp-link acp-todo-trace-jump" href={href} aria-label={text('打开该待办的协作轨迹', 'Open this todo in the trace view')}>
+                    {text('轨迹 →', 'Trace →')}
+                </a>
+            )}
+        </span>
     );
 }
 
@@ -259,6 +301,8 @@ function TodoStageSummary({
                     onToggleLifecycle(lifecycle === target ? 'all' : target);
                 }}
             />
+
+            {summary.traceProjection && <TodoTraceProjectionStrip projection={summary.traceProjection} />}
 
             {!collapsed && hasFocus && (
                 <div class="acp-todo-focus-grid">
@@ -485,7 +529,10 @@ function TodoTreeNodeView({
     onJumpDep: (targetNodeKey: string) => void;
 }) {
     const { row, bucket, activeJob, pastJobs, steps, dependencies } = node;
-    const hasDetails = Boolean(row.goalPreview || steps.length > 0 || pastJobs.length > 0 || dependencies.length > 0);
+    const hasDetails = Boolean(
+        row.goalPreview || steps.length > 0 || pastJobs.length > 0 || dependencies.length > 0
+        || hasTodoTraceStats(row.traceStats) || todoTraceHref(row.originSessionId, row.traceStats),
+    );
     const shortJob = activeJob
         ? (activeJob.jobId.length > 12 ? `${activeJob.jobId.slice(0, 8)}…` : activeJob.jobId)
         : '';
@@ -538,6 +585,7 @@ function TodoTreeNodeView({
                         )}
                         <span class="acp-todo-num">{date(row.updatedAt)}</span>
                     </div>
+                    <TodoTraceStatsBadges stats={row.traceStats} originSessionId={row.originSessionId} />
                 </div>
                 <div class="acp-todo-node-aside">
                     {activeJob && (
@@ -554,6 +602,7 @@ function TodoTreeNodeView({
             {expanded && hasDetails && (
                 <div class="acp-todo-node-detail">
                     {row.goalPreview && <p class="acp-todo-goal-preview">{row.goalPreview}</p>}
+                    <TodoTraceStatsBadges stats={row.traceStats} originSessionId={row.originSessionId} />
                     <DependencyChips deps={dependencies} onJump={onJumpDep} />
                     {steps.length > 0 && (
                         <ol class="acp-todo-steps">
@@ -674,6 +723,7 @@ function QueueGroupView({
                                             <span class="acp-todo-inline-preview">{member.row.goalPreview}</span>
                                         )}
                                     </div>
+                                    <TodoTraceStatsBadges stats={member.row.traceStats} originSessionId={member.row.originSessionId} />
                                     <DependencyChips deps={member.dependencies} onJump={onJumpDep} />
                                 </div>
                             </div>
@@ -765,7 +815,6 @@ function WaveGroupView({
 
 function BoardTreeView({
     board,
-    originMeta,
     showBoardHeader,
     isExpanded,
     highlightedKey,
@@ -773,7 +822,6 @@ function BoardTreeView({
     onJumpDep,
 }: {
     board: TodoBoardTree;
-    originMeta?: Record<string, AcpOriginMeta>;
     showBoardHeader: boolean;
     isExpanded: (key: string) => boolean;
     highlightedKey: string;
@@ -781,7 +829,6 @@ function BoardTreeView({
     onJumpDep: (targetNodeKey: string) => void;
 }) {
     const open = !showBoardHeader || isExpanded(board.key);
-    const heading = formatOriginHeading(board.originSessionId, originMeta, language);
     return (
         <div class={`acp-todo-board${showBoardHeader ? ' has-header' : ''}`}>
             {showBoardHeader && (
@@ -792,11 +839,7 @@ function BoardTreeView({
                     onClick={() => onToggle(board.key)}
                 >
                     <ChevronIcon open={open} />
-                    <span class="acp-todo-board-title" title={board.originSessionId}>
-                        <strong>{heading.title}</strong>
-                        {heading.workspace && <span class="acp-todo-board-workspace">{heading.workspace}</span>}
-                        <code class="acp-todo-board-origin" title={board.originSessionId}>{heading.shortCode}</code>
-                    </span>
+                    <code class="acp-todo-board-origin">{board.originSessionId}</code>
                     <span class="acp-todo-wave-count acp-todo-num">
                         {board.buckets.completed}/{board.progress.effectiveTotal}
                     </span>
@@ -826,11 +869,9 @@ function BoardTreeView({
 
 function TodoDependencyGraphView({
     graph,
-    originMeta,
     arrowId,
 }: {
     graph: TodoDependencyGraph;
-    originMeta?: Record<string, AcpOriginMeta>;
     arrowId: string;
 }) {
     // A canvas is panned, not folded: the graph keeps its real column geometry on every screen and
@@ -841,18 +882,13 @@ function TodoDependencyGraphView({
     const edges = graph.edges;
     const canvasWidth = graph.width;
     const canvasHeight = graph.height;
-    const heading = formatOriginHeading(graph.originSessionId, originMeta, language);
     return (
         <section
             class="acp-todo-graph-board"
-            aria-label={text(`待办依赖图 ${heading.title}`, `Todo dependency graph ${heading.title}`)}
+            aria-label={text(`待办依赖图 ${graph.originSessionId}`, `Todo dependency graph ${graph.originSessionId}`)}
         >
             <header class="acp-todo-graph-head">
-                <span class="acp-todo-board-title" title={graph.originSessionId}>
-                    <strong>{heading.title}</strong>
-                    {heading.workspace && <span class="acp-todo-board-workspace">{heading.workspace}</span>}
-                    <code class="acp-todo-board-origin" title={graph.originSessionId}>{heading.shortCode}</code>
-                </span>
+                <code class="acp-todo-board-origin">{graph.originSessionId}</code>
                 <span class="acp-todo-graph-count acp-todo-num">
                     {text(
                         `${graph.nodes.length} 个待办 · ${graph.edges.length} 条依赖边`,
@@ -943,55 +979,83 @@ function TodoDependencyGraphView({
     );
 }
 
+/** Clean up raw markdown/path noise and collapse whitespace for compact table goal previews. */
+function formatGoalSnippet(raw?: string): string {
+    if (!raw) return '—';
+    const cleaned = raw
+        .replace(/<\/?path>/g, '')
+        .replace(/[`*_#>-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return cleaned || '—';
+}
+
+function compactOriginLabel(originSessionId: string): string {
+    return originSessionId.length > 18 ? `${originSessionId.slice(0, 14)}…` : originSessionId;
+}
+
 /** The bound Job rows of one todo; no jobs means "planned but never dispatched". */
-function TodoJobs({ jobs }: { jobs: AcpTodoJob[] }) {
+function TodoJobs({ jobs, todoTitle }: { jobs: AcpTodoJob[]; todoTitle?: string }) {
     if (!jobs.length) return <span class="acp-muted">{text('未派单', 'Not dispatched')}</span>;
     return (
-        <div>
-            {jobs.map(job => (
-                <div key={job.jobId}>
-                    <a class="acp-link" href={job.taskHref} title={job.jobId}>
-                        {job.jobId.length > 12 ? `${job.jobId.slice(0, 8)}…` : job.jobId}
-                    </a>
-                    {job.executionStatus && <Status value={job.executionStatus} />}
-                    {job.stepIndex !== undefined && job.stepTotal !== undefined && (
-                        <small class="acp-muted acp-todo-num">
-                            {' '}
-                            {text('步骤', 'Step')} {job.stepIndex}/{job.stepTotal}
-                            {job.currentStepTitle ? ` · ${job.currentStepTitle}` : ''}
-                        </small>
-                    )}
-                    {!job.active && <small class="acp-muted"> · {text('历史任务', 'Past job')}</small>}
-                </div>
-            ))}
+        <div class="acp-todo-table-jobs">
+            {jobs.map(job => {
+                const stepTitle = job.currentStepTitle && job.currentStepTitle !== todoTitle
+                    ? job.currentStepTitle
+                    : undefined;
+                return (
+                    <div key={job.jobId} class="acp-todo-table-job-row">
+                        <a class="acp-link" href={job.taskHref} title={job.jobId}>
+                            {job.jobId.length > 12 ? `${job.jobId.slice(0, 8)}…` : job.jobId}
+                        </a>
+                        {job.executionStatus && <Status value={job.executionStatus} />}
+                        {job.stepIndex !== undefined && job.stepTotal !== undefined && (
+                            <small class="acp-muted acp-todo-num acp-todo-table-step" title={stepTitle}>
+                                {text('步骤', 'Step')} {job.stepIndex}/{job.stepTotal}
+                                {stepTitle ? ` · ${stepTitle}` : ''}
+                            </small>
+                        )}
+                        {!job.active && <small class="acp-muted"> · {text('历史任务', 'Past job')}</small>}
+                    </div>
+                );
+            })}
         </div>
     );
 }
 
-function TodoRow({ row }: { row: AcpTodoRow }) {
+function TodoRow({ row, showOrigin }: { row: AcpTodoRow; showOrigin: boolean }) {
     const bucket = classifyTodoProgressBucket(row);
+    const goalText = formatGoalSnippet(row.goalPreview);
     return (
         <tr>
-            <td>
+            <td class="acp-todo-table-title-cell">
                 <div class="acp-title-text">
                     <span class={`acp-todo-dot is-${bucket}`} aria-hidden="true" />{' '}
                     {row.title}
                 </div>
-                <small class="acp-muted" title={row.todoId}>
-                    {row.todoId} · {row.originSessionId}
+                <small class="acp-muted acp-todo-table-id" title={`${row.todoId} · ${row.originSessionId}`}>
+                    {row.todoId}
+                    {showOrigin ? ` · ${compactOriginLabel(row.originSessionId)}` : ''}
+                    {row.caseId ? ` · ${row.caseId}` : ''}
                 </small>
-                {row.caseId && <small class="acp-muted"> · {row.caseId}</small>}
+                <TodoTraceStatsBadges stats={row.traceStats} originSessionId={row.originSessionId} />
             </td>
-            <td class="acp-muted">{row.goalPreview || '—'}</td>
-            <td>
+            <td class="acp-muted acp-todo-table-goal-cell">
+                <div class="acp-todo-table-goal" title={row.goalPreview || undefined}>{goalText}</div>
+            </td>
+            <td class="acp-todo-table-state-cell">
                 <span class="acp-status acp-todo-lifecycle">{todoLifecycleLabel(row.lifecycle)}</span>
                 <span class={`acp-todo-soft-tag is-${bucket}`}>{todoReadinessLabel(row.readiness)}</span>
             </td>
-            <td>
-                <TodoJobs jobs={row.jobs} />
+            <td class="acp-todo-table-jobs-cell">
+                <TodoJobs jobs={row.jobs} todoTitle={row.title} />
             </td>
-            <td class="acp-muted">
-                {row.dependsOn.length > 0 && <div>{text('依赖', 'Depends on')}: {row.dependsOn.join(' · ')}</div>}
+            <td class="acp-muted acp-todo-table-deps-cell">
+                {row.dependsOn.length > 0 && (
+                    <div class="acp-todo-table-deps" title={row.dependsOn.join(', ')}>
+                        {text('依赖', 'Depends')}: {row.dependsOn.join(' · ')}
+                    </div>
+                )}
                 <div>{text('唤醒', 'Wake')}: {row.wake.scope}</div>
                 <div class="acp-todo-num">{date(row.updatedAt)}</div>
             </td>
@@ -999,11 +1063,29 @@ function TodoRow({ row }: { row: AcpTodoRow }) {
     );
 }
 
-export function TodosModule(props: { refreshKey?: number }) {
-    const [originDraft, setOriginDraft] = useState('');
-    const [origin, setOrigin] = useState('');
+export function TodosModule(props: { refreshKey?: number; focusSessionId?: string; isEmbedTrajectory?: boolean }) {
+    const [originDraft, setOriginDraft] = useState(props.focusSessionId ?? '');
+    const [origin, setOrigin] = useState(props.focusSessionId ?? '');
+    const prevFocusRef = useRef<string | undefined>(props.focusSessionId);
+    useEffect(() => {
+        if (props.focusSessionId === prevFocusRef.current) return;
+        prevFocusRef.current = props.focusSessionId;
+        const next = props.focusSessionId ?? '';
+        setOriginDraft(next);
+        setOrigin(next);
+    }, [props.focusSessionId]);
     const [lifecycle, setLifecycle] = useState<TodoLifecycleFilter>('all');
-    const [viewMode, setViewMode] = useState<TodoViewMode>('graph');
+    const [viewMode, setViewModeState] = useState<TodoViewMode>(() => {
+        try {
+            const saved = sessionStorage.getItem('1acp:todos:viewMode');
+            if (saved === 'graph' || saved === 'tree' || saved === 'table') return saved;
+        } catch { /* ignore */ }
+        return 'graph';
+    });
+    const setViewMode = (next: TodoViewMode) => {
+        setViewModeState(next);
+        try { sessionStorage.setItem('1acp:todos:viewMode', next); } catch { /* ignore */ }
+    };
     const [data, setData] = useState<AcpTodoList | null>(null);
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(true);
@@ -1020,6 +1102,12 @@ export function TodosModule(props: { refreshKey?: number }) {
     }, []);
 
     useEffect(() => {
+        if (props.isEmbedTrajectory && !origin) {
+            setData(null);
+            setError('');
+            setLoading(false);
+            return;
+        }
         let dead = false;
         setLoading(true);
         acpTodoService
@@ -1061,7 +1149,13 @@ export function TodosModule(props: { refreshKey?: number }) {
 
     // Fallback summary when talking to an older gateway that does not emit `summary`.
     const effectiveSummary = useMemo<AcpTodoSummary>(() => {
-        if (data?.summary) return data.summary;
+        if (data?.summary) {
+            if (!origin) return data.summary;
+            return {
+                ...data.summary,
+                milestones: data.summary.milestones.filter(m => m.originSessionId === origin),
+            };
+        }
         const buckets = emptyBuckets();
         const readinessCounts: Record<AcpTodoReadiness, number> = {
             waiting_dependency: 0, dispatchable: 0, awaiting_acceptance: 0, human: 0, done: 0, in_progress: 0, waiting_input: 0,
@@ -1168,10 +1262,7 @@ export function TodosModule(props: { refreshKey?: number }) {
                             onKeyDown={event => { if (event.key === 'Enter') setOrigin(originDraft.trim()); }}
                         />
                         <datalist id="acp-todo-origins">
-                            {effectiveSummary.visibleOrigins.map(item => {
-                                const heading = formatOriginHeading(item, data?.originMeta, language);
-                                return <option key={item} value={item} label={`${heading.title} (${heading.shortCode})`} />;
-                            })}
+                            {effectiveSummary.visibleOrigins.map(item => <option key={item} value={item} />)}
                         </datalist>
                     </label>
                     <label class="acp-todo-field">
@@ -1240,13 +1331,12 @@ export function TodosModule(props: { refreshKey?: number }) {
                 </div>
             </div>
 
-            <InfoHint
-                summary={text('只读视图说明', 'Read-only view')}
-                detail={text(
-                    '待办计划由主会话维护，此页面仅只读展示；任务派单与人工放行请在「任务台账」与「待审批」中完成。',
-                    'Todo plans are maintained by the coordinator session and shown read-only here; dispatch and human release stay on Tasks and Approvals.',
+            <p class="acp-todo-readonly-note">
+                {text(
+                    '只读投影：待办计划通过 Layer B 私有 RPC 编辑，派单与人工放行仍在任务详情与审批中心完成。',
+                    'Read-only projection: plans are edited via private Layer B RPC; dispatch and human release stay on Task Detail & Approvals.',
                 )}
-            />
+            </p>
 
             {truncatedCrossOrigin && (
                 <div class="acp-todo-truncation-banner" role="status">
@@ -1288,7 +1378,6 @@ export function TodosModule(props: { refreshKey?: number }) {
                             <TodoDependencyGraphView
                                 key={graph.key}
                                 graph={graph}
-                                originMeta={data?.originMeta}
                                 arrowId={`acp-todo-graph-arrow-${index}`}
                             />
                         ))}
@@ -1302,7 +1391,6 @@ export function TodosModule(props: { refreshKey?: number }) {
                         <BoardTreeView
                             key={board.key}
                             board={board}
-                            originMeta={data?.originMeta}
                             showBoardHeader={boards.length > 1}
                             isExpanded={isExpanded}
                             highlightedKey={highlightedKey}
@@ -1326,7 +1414,7 @@ export function TodosModule(props: { refreshKey?: number }) {
                             </tr>
                         </thead>
                         <tbody>
-                            {rows.map(row => <TodoRow key={`${row.originSessionId}:${row.todoId}`} row={row} />)}
+                            {rows.map(row => <TodoRow key={`${row.originSessionId}:${row.todoId}`} row={row} showOrigin={!origin} />)}
                         </tbody>
                     </table>
                 </div>

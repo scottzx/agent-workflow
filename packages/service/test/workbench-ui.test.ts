@@ -83,7 +83,7 @@ test('page login uses an HttpOnly cookie, and page writes need a same-origin bro
   const bearer = await fetch(`${base}/workbench/tasks?filter=all`, { headers: { Authorization: `Bearer ${token}` } });
   assert.deepEqual(await list.json(), await bearer.json());
 
-  const draft = { name: 'Excel 求和', acpAgent: 'grok-build', targetId: 'host:iso', modeId: 'acceptEdits', options: [] };
+  const draft = { name: 'Excel 求和', acpAgent: 'grok-build', targetId: 'legacy:iso', modeId: 'acceptEdits', options: [] };
   const forged = await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST', headers: { Cookie: cookie }, body: JSON.stringify(draft) });
   assert.equal(forged.status, 403);
   const agentTool = await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST',
@@ -407,7 +407,7 @@ test('without a workbench token the page and API need no login, and page writes 
   assert.deepEqual(await (await fetch(`${base}/workbench/ui/api/session`)).json(), { authenticated: true, loginRequired: false });
   assert.equal((await fetch(`${base}/workbench/ui/api/tasks`)).status, 200);
   assert.equal((await fetch(`${base}/workbench/tasks?filter=all`)).status, 200);
-  const draft = { name: 'Excel 求和', acpAgent: 'grok-build', targetId: 'host:iso', modeId: 'acceptEdits', options: [] };
+  const draft = { name: 'Excel 求和', acpAgent: 'grok-build', targetId: 'legacy:iso', modeId: 'acceptEdits', options: [] };
   assert.equal((await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST', body: JSON.stringify(draft) })).status, 403);
   const created = await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST', headers: { 'Sec-Fetch-Site': 'same-origin', Origin: base }, body: JSON.stringify(draft) });
   assert.equal(created.status, 200);
@@ -661,4 +661,25 @@ test('api sends a write without a CSRF header when the gateway issues no token (
     globalThis.fetch = realFetch;
     resetCsrfToken();
   }
+});
+
+test('todo trace badges keep DSH 0.3 CSS compliance and drop the embed agent-note conflict', async () => {
+  const cssText = await readFile(join(uiDir, 'app.css'), 'utf8');
+  // The old embed-only rule hid every agent note; the todo trace work must not bring it back.
+  assert.doesNotMatch(cssText, /\.acp-workbench\.is-embed-trajectory\s+\.acp-agent-note\s*\{[^}]*display:\s*none/);
+  for (const selector of [
+    '.acp-bt-readonly-note', '.acp-readonly-disclosure-body', '.acp-session-top-backbar',
+    '.acp-session-top-backbar-back', '.acp-session-top-backbar-title',
+    '.acp-todo-trace-projection', '.acp-todo-trace-proj', '.acp-todo-trace-stats', '.acp-todo-trace-stat',
+    '.acp-todo-trace-jump', '.acp-telemetry-module.is-session-detail',
+  ]) {
+    assert.ok(cssText.includes(selector), `${selector} must be styled`);
+  }
+  // H5 / embed touch target for the new trace link stays >= 36px.
+  assert.match(cssText, /\.acp-todo-trace-jump\s*\{[^}]*min-height:\s*36px/);
+  // 0.5px hairline borders (never 1px) on the new trace pills.
+  assert.match(cssText, /\.acp-todo-trace-proj\s*\{[^}]*border:\s*0\.5px solid/);
+  assert.match(cssText, /\.acp-todo-trace-stat\s*\{[^}]*border:\s*0\.5px solid/);
+  // The bottom bar still keeps its 56px border-box geometry.
+  assert.match(cssText, /\.acp-module-switch\s*\{[^}]*height:\s*calc\(56px \+ env\(safe-area-inset-bottom\)\)[^}]*box-sizing:\s*border-box/);
 });

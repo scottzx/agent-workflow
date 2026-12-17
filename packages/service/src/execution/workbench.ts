@@ -177,7 +177,7 @@ function executionView(attempt: LedgerAttempt | undefined, targetId: string, wor
   if (serviceInfo.kind === 'gateway_workflow' || targetKind === 'workflow') kind = 'workflow';
   else if (roleConflict || targetKind === 'agent_host' && hasRole) kind = 'unknown';
   else if (targetKind === 'resident_agent' || hasRole) kind = 'resident';
-  else if (targetKind === 'agent_host' || targetId.startsWith('host:')) kind = 'temporary';
+  else if (targetKind === 'agent_host' || targetId.startsWith('legacy:')) kind = 'temporary';
   const snapshotPreset = metadataText(snapshot.agentPreset), bindingPreset = metadataText(binding.agentPreset);
   const presetConflict = Boolean(snapshotPreset && bindingPreset && snapshotPreset !== bindingPreset);
   const presetUnusable = snapshot.agentPreset !== undefined && !snapshotPreset || binding.agentPreset !== undefined && !bindingPreset;
@@ -751,6 +751,60 @@ export interface WorkbenchTodoJobRow {
 }
 
 /**
+ * Deterministic, read-only trace statistics for ONE Todo.
+ *
+ * Every number is a count of stored ledger facts (attempts, timing anchors, step gate receipts and
+ * BusinessAcceptance records of the Todo's bound `jobs[]`) or a timestamp subtraction — never an
+ * LLM call, never a write, never an estimate. A Todo with no readable bound Job has the zero shape
+ * (`attemptCount: 0`, `durationMs: null`, `latestJobId: null`, ...).
+ */
+export interface WorkbenchTodoTraceStats {
+  /** Total execution rounds recorded for every bound Job of this Todo. */
+  attemptCount: number;
+  /** Rounds that failed / were canceled or rejected, plus continued rounds (a previous attempt exists). */
+  retryCount: number;
+  /** Cumulative measured duration (ms) of the completed or still-running bound Jobs; null when none. */
+  durationMs: number | null;
+  /** Gate receipts (and BusinessAcceptance records) whose outcome is a pass. */
+  gatePassed: number;
+  /** Every gate receipt (and BusinessAcceptance record) recorded on the bound Jobs' steps. */
+  gateTotal: number;
+  /** The most recently bound Job of this Todo for one-click drill-down; null when never bound. */
+  latestJobId: string | null;
+  /** That Job's trace identity (`traceId ?? jobId`); null when there is no readable bound Job. */
+  latestTraceId: string | null;
+}
+
+/** A deterministic remaining-time band derived only from measured completed-Todo durations. */
+export interface WorkbenchTodoTraceEstimate {
+  medianMs: number;
+  minMs: number;
+  maxMs: number;
+  sampleCount: number;
+}
+
+/**
+ * The scoped, read-only trace projection of the Todo summary. It is aggregated strictly over the
+ * CURRENT visible scope (`originSessionId` / `caseId` / `allowedOrigins` already applied) and is a
+ * pure function of the ledger: the same ledger always answers the same numbers.
+ */
+export interface WorkbenchTodoTraceProjection {
+  /** Distinct active (non-terminal) bound task chains inside the visible scope. */
+  activeChains: number;
+  /** Aggregated gate coverage: passed / total gate outcomes of the visible scope. */
+  gatePassed: number;
+  gateTotal: number;
+  /** Rework / retry / cancel rounds plus superseded items. */
+  reworkCount: number;
+  /** Median measured duration (ms) of the completed Todos; null when there is no sample. */
+  completedMedianDurationMs: number | null;
+  /** Longest dependency-path node count across the remaining (not completed, not superseded) Todos. */
+  remainingCriticalPathSteps: number;
+  /** Deterministic estimate built from `completedMedianDurationMs` and the critical path; null when insufficient. */
+  estimatedRemainingMs: WorkbenchTodoTraceEstimate | null;
+}
+
+/**
  * The REST view's readiness vocabulary: the wake frame's five values PLUS the two states a wake frame
  * deliberately collapses (`in_progress` = a bound Job is running, `waiting_input` = the Job waits on the
  * host's own input/auth). The workbench is free to say more than the 12KiB Snapshot; what matters is that
@@ -840,6 +894,7 @@ export interface WorkbenchTodoSummary {
   milestones: WorkbenchTodoMilestone[];
   watchdog: WorkbenchTodoWatchdogSummary;
   visibleOrigins: string[];
+  traceProjection: WorkbenchTodoTraceProjection;
 }
 
 export interface WorkbenchTodoRow {
@@ -866,11 +921,7 @@ export interface WorkbenchTodoRow {
   wake: { scope: string; notifyOnTerminal: boolean; nudgeWhenIdle: boolean };
   latestReviewStatus?: string;
   jobs: WorkbenchTodoJobRow[];
-}
-
-export interface WorkbenchOriginMeta {
-  sessionTitle?: string;
-  workspaceLabel?: string;
+  traceStats: WorkbenchTodoTraceStats;
 }
 
 export interface WorkbenchTodoList {
@@ -882,8 +933,6 @@ export interface WorkbenchTodoList {
   counts: Record<TodoLifecycle, number>;
   items: WorkbenchTodoRow[];
   summary: WorkbenchTodoSummary;
-  /** Optional readable labels for originSessionIds (populated by gateway fail-open session metadata lookup). */
-  originMeta?: Record<string, WorkbenchOriginMeta>;
 }
 
 export interface WorkbenchTodoDetail extends WorkbenchTodoRow {
@@ -943,6 +992,139 @@ function todoJobRow(ledger: LedgerState, originSessionId: string, link: TodoItem
   };
 }
 
+// -------------------------------------------------------------------------------------------------
+// Trace projection — deterministic, read-only Task-chain statistics folded into the Todo view.
+//
+// It reads the SAME ledger records the Task detail reads (attempts, immutable timing anchors, step
+// gateReceipts, BusinessAcceptance) and only aggregates them: no LLM call, no write, no new route,
+// no manifest byte. Every lookup is origin-checked — a job that exists only in a hidden origin is
+// never read, so a trace number can never widen the allow-list.
+// -------------------------------------------------------------------------------------------------
+
+/** attempts grouped by jobId once per request, so a page never rescans the whole attempt map per todo */
+type WorkbenchTodoAttemptIndex = ReadonlyMap<string, readonly LedgerAttempt[]>;
+
+function todoAttemptIndex(ledger: LedgerState): WorkbenchTodoAttemptIndex {
+  const index = new Map<string, LedgerAttempt[]>();
+  for (const attempt of Object.values(ledger.attempts)) {
+    const list = index.get(attempt.jobId);
+    if (list) list.push(attempt);
+    else index.set(attempt.jobId, [attempt]);
+  }
+  return index;
+}
+
+/** The origin-owned bound Jobs of one Todo — the ONLY jobs a trace statistic may read. */
+function todoTraceJobs(ledger: LedgerState, todo: TodoItem): LedgerJob[] {
+  const seen = new Set<string>();
+  const jobs: LedgerJob[] = [];
+  for (const link of todo.jobs) {
+    if (seen.has(link.jobId)) continue;
+    seen.add(link.jobId);
+    const job = Object.hasOwn(ledger.jobs, link.jobId) ? ledger.jobs[link.jobId] : undefined;
+    if (job && job.originSessionId === todo.originSessionId) jobs.push(job);
+  }
+  return jobs;
+}
+
+const TRACE_RETRY_STATUSES: ReadonlySet<string> = new Set(['failed', 'canceled', 'rejected']);
+/** Job-level statuses whose elapsed time counts as measured execution time. */
+const TRACE_DURATION_JOB_STATUSES: ReadonlySet<string> = new Set(['completed', 'working', 'input_required', 'auth_required', 'submitted']);
+
+/**
+ * One attempt's measured duration: `preparedAt` to its write-once `terminalAt`, or — for a round
+ * that is still running — to the caller-supplied `now`. A round with no usable anchor (and a
+ * terminal round without a `terminalAt`) is `null`, never a guessed zero.
+ */
+function traceAttemptDurationMs(attempt: LedgerAttempt, now: number): number | null {
+  const startText = attempt.timing?.preparedAt ?? attempt.createdAt ?? undefined;
+  const start = startText === undefined ? Number.NaN : Date.parse(startText);
+  if (!Number.isFinite(start)) return null;
+  const terminalText = attempt.timing?.terminalAt;
+  const terminal = terminalText === undefined ? Number.NaN : Date.parse(terminalText);
+  if (Number.isFinite(terminal)) return Math.max(0, terminal - start);
+  if (attempt.executionStatus === 'completed' || TRACE_RETRY_STATUSES.has(attempt.executionStatus)) return null;
+  return Math.max(0, now - start);
+}
+
+/**
+ * Gate outcomes recorded for ONE bound Job: every step gateReceipt (`script` / `checklist` /
+ * `rubric` / `human`) plus every BusinessAcceptance record of that job. A receipt counts as passed
+ * only on its explicit success outcome (`pass`, `approved`, `takeover_passed`); a `bounce`,
+ * `warning`, `skipped`, `changes_requested` or `pending` record counts toward the total only.
+ */
+function traceGateCounts(ledger: LedgerState, job: LedgerJob): { passed: number; total: number } {
+  let passed = 0;
+  let total = 0;
+  for (const step of job.steps ?? []) {
+    const receipts = step.gateReceipts;
+    for (const stage of ['script', 'checklist', 'rubric'] as const) {
+      const receipt = receipts?.[stage];
+      if (!receipt) continue;
+      total += 1;
+      if (receipt.outcome === 'pass') passed += 1;
+    }
+    if (receipts?.human) {
+      total += 1;
+      if (receipts.human.outcome === 'approved' || receipts.human.outcome === 'takeover_passed') passed += 1;
+    }
+  }
+  for (const acceptance of ledger.acceptances[job.jobId] ?? []) {
+    total += 1;
+    if (acceptance.reviewStatus === 'accepted') passed += 1;
+  }
+  return { passed, total };
+}
+
+/** Deterministic trace statistics of ONE Todo: purely aggregated from the ledger records above. */
+function todoTraceStats(ledger: LedgerState, todo: TodoItem, attemptsByJob: WorkbenchTodoAttemptIndex, now: number): WorkbenchTodoTraceStats {
+  const jobs = todoTraceJobs(ledger, todo);
+  let attemptCount = 0;
+  let retryCount = 0;
+  let durationMs = 0;
+  let measured = false;
+  let gatePassed = 0;
+  let gateTotal = 0;
+  for (const job of jobs) {
+    const attempts = attemptsByJob.get(job.jobId) ?? [];
+    attemptCount += attempts.length;
+    for (const attempt of attempts) {
+      if (attempt.previousAttemptId !== undefined || TRACE_RETRY_STATUSES.has(attempt.executionStatus)) retryCount += 1;
+    }
+    if (TRACE_DURATION_JOB_STATUSES.has(job.executionStatus)) {
+      for (const attempt of attempts) {
+        const value = traceAttemptDurationMs(attempt, now);
+        if (value === null) continue;
+        durationMs += value;
+        measured = true;
+      }
+    }
+    const gates = traceGateCounts(ledger, job);
+    gatePassed += gates.passed;
+    gateTotal += gates.total;
+  }
+  // "Latest" is the link with the newest `boundAt` (a tie keeps the later link in `jobs[]`); it is
+  // always a link the Todo row already shows. The trace falls back to its own jobId (a root task's
+  // trace is its own jobId, PR-T1), and is null when no ledger record reads.
+  let latestLink: TodoItem['jobs'][number] | undefined;
+  for (const link of todo.jobs) {
+    if (!latestLink || link.boundAt >= latestLink.boundAt) latestLink = link;
+  }
+  const latestJob = latestLink && Object.hasOwn(ledger.jobs, latestLink.jobId) ? ledger.jobs[latestLink.jobId] : undefined;
+  const latestTraceId = latestJob && latestJob.originSessionId === todo.originSessionId
+    ? latestJob.traceId ?? latestJob.jobId
+    : null;
+  return {
+    attemptCount,
+    retryCount,
+    durationMs: measured ? durationMs : null,
+    gatePassed,
+    gateTotal,
+    latestJobId: latestLink?.jobId ?? null,
+    latestTraceId,
+  };
+}
+
 /**
  * The readiness of one todo for the READ view (Round 2 CR M1).
  *
@@ -966,7 +1148,8 @@ export function workbenchTodoReadiness(todo: TodoItem, board: AsyncTodoBoard, lo
 /** The read-only row of ONE todo. Every text field is redacted and clipped; nothing else is exposed. */
 function projectWorkbenchTodoRow(source: WorkbenchSource, board: AsyncTodoBoard, todo: TodoItem,
   lookup: TodoJobLookup = workbenchTodoJobLookup(source, board.originSessionId),
-  lifecycle: TodoLifecycle = todoLiveLifecycle(todo, board, lookup)): WorkbenchTodoRow {
+  lifecycle: TodoLifecycle = todoLiveLifecycle(todo, board, lookup),
+  traceStats?: WorkbenchTodoTraceStats): WorkbenchTodoRow {
   return {
     todoId: todo.todoId,
     originSessionId: todo.originSessionId,
@@ -991,6 +1174,7 @@ function projectWorkbenchTodoRow(source: WorkbenchSource, board: AsyncTodoBoard,
     wake: { scope: todo.wakePolicy.scope, notifyOnTerminal: todo.wakePolicy.notifyOnTerminal, nudgeWhenIdle: todo.wakePolicy.nudgeWhenIdle },
     ...(todo.reviews.length ? { latestReviewStatus: todo.reviews[todo.reviews.length - 1]!.reviewStatus } : {}),
     jobs: todo.jobs.map(link => todoJobRow(source.ledger, board.originSessionId, link)),
+    traceStats: traceStats ?? todoTraceStats(source.ledger, todo, todoAttemptIndex(source.ledger), source.now ?? Date.now()),
   };
 }
 
@@ -1101,6 +1285,115 @@ function computeTodoLayerDepths(todos: readonly TodoItem[]): Map<string, number>
   return depth;
 }
 
+/** The median of a numeric sample; null when the sample is empty. */
+function traceMedianOf(values: readonly number[]): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Linear-interpolated quantile of an already sorted sample (0..1). */
+function traceQuantileOf(sorted: readonly number[], q: number): number {
+  if (!sorted.length) return 0;
+  if (sorted.length === 1) return sorted[0]!;
+  const pos = (sorted.length - 1) * q;
+  const lower = Math.floor(pos);
+  const upper = Math.ceil(pos);
+  if (lower === upper) return sorted[lower]!;
+  return sorted[lower]! + (sorted[upper]! - sorted[lower]!) * (pos - lower);
+}
+
+/**
+ * Longest dependency-path node count over the given remaining Todos (a lone node counts 1).
+ *
+ * Every edge follows `dependsOn` inside the set only (a missing dependency or a self-edge is
+ * ignored). A node already on the current DFS stack contributes 0 instead of recursing, so a
+ * cyclic board is bounded and deterministic (iteration order is the sorted todoId) — it can never
+ * loop forever.
+ */
+function computeRemainingCriticalPathSteps(todos: readonly TodoItem[]): number {
+  const byId = new Map(todos.map(todo => [todo.todoId, todo] as const));
+  const memo = new Map<string, number>();
+  const visiting = new Set<string>();
+  const longest = (todoId: string): number => {
+    const cached = memo.get(todoId);
+    if (cached !== undefined) return cached;
+    if (visiting.has(todoId)) return 0;
+    visiting.add(todoId);
+    let best = 1;
+    for (const dep of byId.get(todoId)?.dependsOn ?? []) {
+      if (dep === todoId || !byId.has(dep)) continue;
+      best = Math.max(best, 1 + longest(dep));
+    }
+    visiting.delete(todoId);
+    memo.set(todoId, best);
+    return best;
+  };
+  let max = 0;
+  for (const todoId of [...byId.keys()].sort()) max = Math.max(max, longest(todoId));
+  return max;
+}
+
+/**
+ * The scoped trace projection of the Todo summary; computed from the SAME entries the scoped summary
+ * already counts (so `allowedOrigins` / `originSessionId` / `caseId` visibility is exactly the same).
+ */
+function buildWorkbenchTodoTraceProjection(
+  entries: readonly { todo: TodoItem; lifecycle: TodoLifecycle; readiness: WorkbenchTodoReadiness; traceStats: WorkbenchTodoTraceStats }[],
+): WorkbenchTodoTraceProjection {
+  let gatePassed = 0;
+  let gateTotal = 0;
+  let reworkCount = 0;
+  const activeChainIds = new Set<string>();
+  const durations: number[] = [];
+  const remaining: TodoItem[] = [];
+  for (const entry of entries) {
+    const { todo, lifecycle, readiness, traceStats } = entry;
+    gatePassed += traceStats.gatePassed;
+    gateTotal += traceStats.gateTotal;
+    reworkCount += traceStats.retryCount;
+    reworkCount += todo.reviews.filter(review => review.reviewStatus === 'changes_requested').length;
+    const bucket = classifyWorkbenchTodoBucket({ lifecycle, readiness, terminalReason: todo.terminalReason });
+    if (bucket === 'superseded') reworkCount += 1;
+    if (lifecycle !== 'terminal' && todo.jobs.length > 0) {
+      activeChainIds.add(traceStats.latestTraceId ?? traceStats.latestJobId ?? todo.todoId);
+    }
+    if (bucket === 'completed') {
+      if (traceStats.durationMs !== null) durations.push(traceStats.durationMs);
+    } else if (bucket !== 'superseded') {
+      remaining.push(todo);
+    }
+  }
+  const completedMedianDurationMs = traceMedianOf(durations);
+  const remainingCriticalPathSteps = computeRemainingCriticalPathSteps(remaining);
+  let estimatedRemainingMs: WorkbenchTodoTraceEstimate | null = null;
+  // Estimation is allowed only when a REAL positive sample exists and a path remains. With no
+  // completed-duration sample the median is null and so is the estimate; with one sample the
+  // bounds use the permitted deterministic 0.7x / 1.5x band (never a fabricated quartile), with
+  // two or more the sample's p25 / p75 interpolate. `sampleCount` is the number of usable samples.
+  if (completedMedianDurationMs !== null && completedMedianDurationMs > 0 && remainingCriticalPathSteps > 0) {
+    const sorted = [...durations].sort((a, b) => a - b);
+    const low = durations.length >= 2 ? traceQuantileOf(sorted, 0.25) : completedMedianDurationMs * 0.7;
+    const high = durations.length >= 2 ? traceQuantileOf(sorted, 0.75) : completedMedianDurationMs * 1.5;
+    estimatedRemainingMs = {
+      medianMs: Math.round(completedMedianDurationMs * remainingCriticalPathSteps),
+      minMs: Math.round(low * remainingCriticalPathSteps),
+      maxMs: Math.round(high * remainingCriticalPathSteps),
+      sampleCount: durations.length,
+    };
+  }
+  return {
+    activeChains: activeChainIds.size,
+    gatePassed,
+    gateTotal,
+    reworkCount,
+    completedMedianDurationMs,
+    remainingCriticalPathSteps,
+    estimatedRemainingMs,
+  };
+}
+
 function attentionRank(item: WorkbenchTodoFocusItem): number {
   if (item.readiness === 'human') return 0;
   if (item.readiness === 'waiting_input') return 1;
@@ -1117,6 +1410,7 @@ function buildWorkbenchTodoSummary(
     todo: TodoItem;
     lifecycle: TodoLifecycle;
     readiness: WorkbenchTodoReadiness;
+    traceStats: WorkbenchTodoTraceStats;
   }[],
   caseIdFilter: string | undefined,
 ): WorkbenchTodoSummary {
@@ -1178,7 +1472,8 @@ function buildWorkbenchTodoSummary(
       else attentionCandidates.push(focus);
     }
 
-    if (todo.terminalAt && todo.terminalReason) {
+    const hasTerminal = Boolean(todo.terminalAt && todo.terminalReason);
+    if (hasTerminal && todo.terminalAt && todo.terminalReason) {
       const kindMap: Record<NonNullable<TodoItem['terminalReason']>, WorkbenchTodoMilestoneKind> = {
         accepted: 'todo_accepted',
         failed: 'todo_failed',
@@ -1194,78 +1489,86 @@ function buildWorkbenchTodoSummary(
         title,
         ...(taskHref ? { taskHref } : {}),
       });
-    }
-
-    for (const review of todo.reviews) {
-      if (review.reviewStatus !== 'accepted' && review.reviewStatus !== 'changes_requested') continue;
-      pushMilestone({
-        id: `review:${todo.originSessionId}:${todo.todoId}:${review.reviewId}`,
-        kind: review.reviewStatus === 'accepted' ? 'review_accepted' : 'review_changes_requested',
-        at: review.recordedAt,
-        originSessionId: todo.originSessionId,
-        todoId: todo.todoId,
-        title,
-        ...(taskHref ? { taskHref } : {}),
-      });
-    }
-
-    for (const link of todo.jobs) {
-      const candidateJob = Object.hasOwn(source.ledger.jobs, link.jobId) ? source.ledger.jobs[link.jobId] : undefined;
-      if (!candidateJob || candidateJob.originSessionId !== todo.originSessionId || !candidateJob.steps?.length) continue;
-      const linkHref = `#acp/tasks/${encodeURIComponent(link.jobId)}`;
-      for (const step of candidateJob.steps) {
-        if (step.asyncTodoId && step.asyncTodoId !== todo.todoId) continue;
-        const stepTitle = todoPreview(step.title || step.stepId, WORKBENCH_TODO_TITLE_CHARS);
-        const stepTodoId = step.asyncTodoId ?? todo.todoId;
-        if (step.passedAt) {
-          const dedupe = `${link.jobId}:${step.stepId}:passed:${step.passedAt}`;
-          if (!seenJobSteps.has(dedupe)) {
-            seenJobSteps.add(dedupe);
-            pushMilestone({
-              id: `step:${dedupe}`,
-              kind: 'step_passed',
-              at: step.passedAt,
-              originSessionId: todo.originSessionId,
-              todoId: stepTodoId,
-              title,
-              stepTitle,
-              taskHref: linkHref,
-            });
-          }
+    } else {
+      // Non-terminal todo: keep only the single latest review/step milestone for this todo.
+      let latestTodoMilestone: WorkbenchTodoMilestone | undefined;
+      const considerMilestone = (candidate: WorkbenchTodoMilestone) => {
+        if (!latestTodoMilestone || candidate.at >= latestTodoMilestone.at) {
+          latestTodoMilestone = candidate;
         }
-        if (step.status === 'blocked' && step.updatedAt) {
-          const dedupe = `${link.jobId}:${step.stepId}:blocked:${step.updatedAt}`;
-          if (!seenJobSteps.has(dedupe)) {
-            seenJobSteps.add(dedupe);
-            pushMilestone({
-              id: `step:${dedupe}`,
-              kind: 'step_blocked',
-              at: step.updatedAt,
-              originSessionId: todo.originSessionId,
-              todoId: stepTodoId,
-              title,
-              stepTitle,
-              ...(step.blockedReason ? { blockedReason: step.blockedReason } : {}),
-              taskHref: linkHref,
-            });
-          }
-        } else if (step.status === 'awaiting_approval' && step.updatedAt) {
-          const dedupe = `${link.jobId}:${step.stepId}:awaiting:${step.updatedAt}`;
-          if (!seenJobSteps.has(dedupe)) {
-            seenJobSteps.add(dedupe);
-            pushMilestone({
-              id: `step:${dedupe}`,
-              kind: 'step_awaiting_approval',
-              at: step.updatedAt,
-              originSessionId: todo.originSessionId,
-              todoId: stepTodoId,
-              title,
-              stepTitle,
-              taskHref: linkHref,
-            });
+      };
+
+      for (const review of todo.reviews) {
+        if (review.reviewStatus !== 'accepted' && review.reviewStatus !== 'changes_requested') continue;
+        considerMilestone({
+          id: `review:${todo.originSessionId}:${todo.todoId}:${review.reviewId}`,
+          kind: review.reviewStatus === 'accepted' ? 'review_accepted' : 'review_changes_requested',
+          at: review.recordedAt,
+          originSessionId: todo.originSessionId,
+          todoId: todo.todoId,
+          title,
+          ...(taskHref ? { taskHref } : {}),
+        });
+      }
+
+      for (const link of todo.jobs) {
+        const candidateJob = Object.hasOwn(source.ledger.jobs, link.jobId) ? source.ledger.jobs[link.jobId] : undefined;
+        if (!candidateJob || candidateJob.originSessionId !== todo.originSessionId || !candidateJob.steps?.length) continue;
+        const linkHref = `#acp/tasks/${encodeURIComponent(link.jobId)}`;
+        for (const step of candidateJob.steps) {
+          if (step.asyncTodoId && step.asyncTodoId !== todo.todoId) continue;
+          const stepTitle = todoPreview(step.title || step.stepId, WORKBENCH_TODO_TITLE_CHARS);
+          const stepTodoId = step.asyncTodoId ?? todo.todoId;
+          if (step.status === 'blocked' && step.updatedAt) {
+            const dedupe = `${link.jobId}:${step.stepId}:blocked:${step.updatedAt}`;
+            if (!seenJobSteps.has(dedupe)) {
+              seenJobSteps.add(dedupe);
+              considerMilestone({
+                id: `step:${dedupe}`,
+                kind: 'step_blocked',
+                at: step.updatedAt,
+                originSessionId: todo.originSessionId,
+                todoId: stepTodoId,
+                title,
+                stepTitle,
+                ...(step.blockedReason ? { blockedReason: step.blockedReason } : {}),
+                taskHref: linkHref,
+              });
+            }
+          } else if (step.status === 'awaiting_approval' && step.updatedAt) {
+            const dedupe = `${link.jobId}:${step.stepId}:awaiting:${step.updatedAt}`;
+            if (!seenJobSteps.has(dedupe)) {
+              seenJobSteps.add(dedupe);
+              considerMilestone({
+                id: `step:${dedupe}`,
+                kind: 'step_awaiting_approval',
+                at: step.updatedAt,
+                originSessionId: todo.originSessionId,
+                todoId: stepTodoId,
+                title,
+                stepTitle,
+                taskHref: linkHref,
+              });
+            }
+          } else if (step.passedAt) {
+            const dedupe = `${link.jobId}:${step.stepId}:passed:${step.passedAt}`;
+            if (!seenJobSteps.has(dedupe)) {
+              seenJobSteps.add(dedupe);
+              considerMilestone({
+                id: `step:${dedupe}`,
+                kind: 'step_passed',
+                at: step.passedAt,
+                originSessionId: todo.originSessionId,
+                todoId: stepTodoId,
+                title,
+                stepTitle,
+                taskHref: linkHref,
+              });
+            }
           }
         }
       }
+      if (latestTodoMilestone) pushMilestone(latestTodoMilestone);
     }
   }
 
@@ -1384,6 +1687,7 @@ function buildWorkbenchTodoSummary(
     milestones,
     watchdog,
     visibleOrigins: [...origins],
+    traceProjection: buildWorkbenchTodoTraceProjection(entries),
   };
 }
 
@@ -1402,8 +1706,10 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
   const counts: Record<TodoLifecycle, number> = { active: 0, parked_waiting: 0, blocked_human: 0, terminal: 0 };
   const boards = source.ledger.asyncTodos ?? {};
   const origins = visibleTodoOrigins(source, query.originSessionId);
-  const allScoped: { board: AsyncTodoBoard; todo: TodoItem; lookup: TodoJobLookup; lifecycle: TodoLifecycle; readiness: WorkbenchTodoReadiness }[] = [];
+  const allScoped: { board: AsyncTodoBoard; todo: TodoItem; lookup: TodoJobLookup; lifecycle: TodoLifecycle; readiness: WorkbenchTodoReadiness; traceStats: WorkbenchTodoTraceStats }[] = [];
   const filtered: typeof allScoped = [];
+  const attemptsByJob = todoAttemptIndex(source.ledger);
+  const traceNow = source.now ?? Date.now();
   for (const origin of origins) {
     const board = boards[origin];
     if (!board) continue;
@@ -1412,8 +1718,9 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
       if (query.caseId !== undefined && todo.caseId !== query.caseId) continue;
       const lifecycle = todoLiveLifecycle(todo, board, lookup);
       const readiness = workbenchTodoReadiness(todo, board, lookup, lifecycle);
+      const traceStats = todoTraceStats(source.ledger, todo, attemptsByJob, traceNow);
       counts[lifecycle] += 1;
-      const entry = { board, todo, lookup, lifecycle, readiness };
+      const entry = { board, todo, lookup, lifecycle, readiness, traceStats };
       allScoped.push(entry);
       if (query.lifecycle !== undefined && lifecycle !== query.lifecycle) continue;
       filtered.push(entry);
@@ -1433,7 +1740,7 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
     offset,
     limit,
     counts,
-    items: filtered.slice(offset, offset + limit).map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle)),
+    items: filtered.slice(offset, offset + limit).map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle, entry.traceStats)),
     summary,
   };
 }
