@@ -10,6 +10,7 @@ import type { SessionEvent, SessionId, TurnEndReason } from '@deepseek-ai/dsh-se
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-api-settings-controller';
 import { A2ADispatchRejectedError, A2APreflightError, bindA2AExecution, clearHostUsage, recordHostUsage, runA2APreflight, unbindA2AExecution, type A2ABackend, type A2AExecutionRef, type A2AHostUsage, type A2APreflightInput, type A2APreflightReport, type A2APrepareInput, type A2ARunResult, type A2ATarget } from '@1agents/acp-service/a2a';
+import { revokeDreamMateJobToken } from './mcp-registry.js';
 import { toSafeError } from '@1agents/acp-service/runtime';
 import { nativeTurnSafeError } from './native-failure.js';
 import { modelSelectionOf } from './preset-route.js';
@@ -1350,8 +1351,17 @@ export class DshA2ABackend implements A2ABackend {
       };
       tick();
     }
+    let runOutcome: 'completed' | 'failed' | 'canceled' | 'input-required' = 'failed';
+    let runFailureReason: string | undefined;
     try {
-      if (options.execution) bindA2AExecution(target.sessionId, options.execution);
+      if (options.execution) {
+        bindA2AExecution(target.sessionId, {
+          ...options.execution,
+          traceId: options.execution.traceId ?? options.execution.jobId,
+          ...(target.roleId && !options.execution.roleId ? { roleId: target.roleId } : {}),
+          ...(target.cwd && !options.execution.projectRoot ? { projectRoot: target.cwd } : {}),
+        });
+      }
       // Recheck after event registration; cancellation can arrive during Agent restoration.
       options.signal.throwIfAborted();
       // Native user turns do not share this backend's execution map.
@@ -1359,10 +1369,21 @@ export class DshA2ABackend implements A2ABackend {
         if (options.beforeStart) await waitForIdle(agent, startupSignal);
         await options.beforeStart?.(startupSignal);
       } catch (error) {
-        if (settled) return await completion.promise;
+        if (settled) {
+          const res = await completion.promise;
+          runOutcome = res.failureReason === 'aborted' ? 'canceled' : res.outcome;
+          runFailureReason = res.failureReason;
+          return res;
+        }
+        if (options.signal.aborted) { runOutcome = 'canceled'; runFailureReason = 'aborted'; }
         throw error;
       }
-      if (settled) return await completion.promise;
+      if (settled) {
+        const res = await completion.promise;
+        runOutcome = res.failureReason === 'aborted' ? 'canceled' : res.outcome;
+        runFailureReason = res.failureReason;
+        return res;
+      }
       options.signal.throwIfAborted();
       await this.ctx.sessionController.prompt({
         requestId: options.requestId as SessionRequestId,
@@ -1371,10 +1392,19 @@ export class DshA2ABackend implements A2ABackend {
         content: [{ type: 'text', text: prompt }],
       }, options.signal);
       if (options.signal.aborted) cancel();
-      return await completion.promise;
+      const res = await completion.promise;
+      runOutcome = res.failureReason === 'aborted' ? 'canceled' : res.outcome;
+      runFailureReason = res.failureReason;
+      return res;
+    } catch (error) {
+      if (options.signal.aborted) { runOutcome = 'canceled'; runFailureReason = 'aborted'; }
+      throw error;
     } finally {
       if (capacityTimer) clearTimeout(capacityTimer);
-      if (options.execution) unbindA2AExecution(target.sessionId, options.execution);
+      if (options.execution) {
+        unbindA2AExecution(target.sessionId, options.execution);
+        void revokeDreamMateJobToken(this.ctx, options.execution.jobId, runOutcome, runFailureReason ? `a2a_${runFailureReason}` : undefined);
+      }
       options.signal.removeEventListener('abort', cancel);
       for (const dispose of listeners.reverse()) dispose();
     }

@@ -115,6 +115,28 @@ test('an execution binding is replaced only by its own attempt', () => {
   assert.deepEqual(currentA2AExecution(sessionId), { jobId: 'job-1', attemptId: 'attempt-1' });
   unbindA2AExecution(sessionId, { jobId: 'job-1', attemptId: 'attempt-1' });
   assert.equal(currentA2AExecution(sessionId), undefined);
+
+  // Phase B-1: extended execution metadata (originSessionId, traceId, roleId, sandboxMode, projectRoot) survives bind/current.
+  bindA2AExecution(sessionId, {
+    jobId: 'job-b1',
+    attemptId: 'att-b1',
+    originSessionId: 'origin-pm',
+    traceId: 'trace-b1',
+    roleId: 'pr-delivery',
+    sandboxMode: 'read-only',
+    projectRoot: '/work/repo',
+  });
+  assert.deepEqual(currentA2AExecution(sessionId), {
+    jobId: 'job-b1',
+    attemptId: 'att-b1',
+    originSessionId: 'origin-pm',
+    traceId: 'trace-b1',
+    roleId: 'pr-delivery',
+    sandboxMode: 'read-only',
+    projectRoot: '/work/repo',
+  });
+  unbindA2AExecution(sessionId, { jobId: 'job-b1', attemptId: 'att-b1' });
+  assert.equal(currentA2AExecution(sessionId), undefined);
 });
 
 test('isBypassOrEscalationRequest flags only permission escalation / bypass requests', () => {

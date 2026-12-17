@@ -721,7 +721,12 @@ test('gateway execution metadata is forwarded to the run and kept out of session
   const f = await fixture(t);
   const task = await submit(f.client, message('work', { metadata: { cwd: '/tmp/a2a-project', execution: { jobId: 'job-1', attemptId: 'attempt-1' } } }));
   assert.deepEqual(f.backend.preparations[0], { sessionId: undefined, cwd: '/tmp/a2a-project', agentPreset: 'coding' });
-  assert.deepEqual(f.backend.runs[0]?.execution, { jobId: 'job-1', attemptId: 'attempt-1' });
+  assert.deepEqual(f.backend.runs[0]?.execution, {
+    jobId: 'job-1',
+    attemptId: 'attempt-1',
+    traceId: 'job-1',
+    projectRoot: '/tmp/a2a-project',
+  });
   f.backend.runs[0]!.result.resolve({ text: 'done', outcome: 'completed' });
   await waitForTask(f.client, task.id, TaskState.TASK_STATE_COMPLETED);
 });

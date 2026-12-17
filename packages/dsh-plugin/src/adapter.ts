@@ -45,7 +45,7 @@ import {
   type DshAttachmentStoreLike,
   type DshFsPathMapperLike,
 } from './prompt-attachments.js';
-import type { AcpMcpSessionContext } from './mcp-registry.js';
+import type { AcpMcpExecutionContext, AcpMcpSessionContext } from './mcp-registry.js';
 
 // Owned by dsh-sandbox-policy, which this plugin does not link: the last logged sandbox/mode switch, or null.
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -531,10 +531,24 @@ export class AcpAdapter implements LlmAdapter {
         // session/set_config_option, or the settings kept by a native import.
         // initialModeId below still selects an advertised native mode.
         const lifecycle = binding ? 'restore' : 'new';
+        const activeExecution = currentA2AExecution(agent.id);
+        const execution: AcpMcpExecutionContext | undefined = activeExecution
+          ? {
+            jobId: activeExecution.jobId,
+            attemptId: activeExecution.attemptId,
+            traceId: activeExecution.traceId ?? activeExecution.jobId,
+            roleLayer: 'L3',
+            ...(activeExecution.originSessionId ? { originSessionId: activeExecution.originSessionId } : {}),
+            ...(activeExecution.roleId ? { roleId: activeExecution.roleId } : {}),
+            ...(activeExecution.sandboxMode ? { sandboxMode: activeExecution.sandboxMode } : {}),
+            projectRoot: activeExecution.projectRoot ?? cwd,
+          }
+          : undefined;
         const mcpServers = this.mcpServersFor
           ? await this.mcpServersFor({
             sessionId: agent.id, agent: name, cwd, lifecycle,
             ...(link.mcpCapabilities ? { mcpCapabilities: link.mcpCapabilities } : {}),
+            ...(execution ? { execution } : {}),
           })
           : [];
         this.lifetime.signal.throwIfAborted();
