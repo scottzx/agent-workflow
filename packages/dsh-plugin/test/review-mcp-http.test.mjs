@@ -77,6 +77,7 @@ function makeHandler(review, options = {}) {
     ...(options.hasA2AExecution ? { hasA2AExecution: options.hasA2AExecution } : {}),
     ...(options.runCoordinator ? { runCoordinator: options.runCoordinator } : {}),
     ...(options.coordinatorPm ? { coordinatorPm: options.coordinatorPm } : {}),
+    ...(options.allowedCoordinatorTools ? { allowedCoordinatorTools: options.allowedCoordinatorTools } : {}),
   });
   return { handler, log };
 }
@@ -356,15 +357,28 @@ test('HTTP MCP filters Layer B by the per-session PM stamp', async t => {
   const failed = makeHandler(review, { hasA2AExecution: () => false, runCoordinator, coordinatorPm: async () => { throw new Error('gateway down'); } }).handler;
   const hiddenOnFailure = await send(failed, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
   assert.equal(hiddenOnFailure.json.result.tools.some(tool => tool.name === 'task'), false);
+
+  // Per-tool CapabilityPack filtering (`planning + delegation` for external ACP `short-lived` sessions).
+  const shortLived = makeHandler(review, {
+    hasA2AExecution: () => false,
+    runCoordinator,
+    allowedCoordinatorTools: async () => new Set(['todo', 'task', 'approval', 'discover']),
+  }).handler;
+  const packListed = await send(shortLived, { jsonrpc: '2.0', id: 4, method: 'tools/list' });
+  const packNames = packListed.json.result.tools.map(tool => tool.name);
+  for (const name of ['todo', 'task', 'approval', 'discover']) {
+    assert.equal(packNames.includes(name), true, `expected ${name} in short-lived CapabilityPack list`);
+  }
+  assert.equal(packNames.includes('observe'), false, 'observability stays PM-only for short-lived sessions');
 });
 
-test('stdio tools/list filters Layer B by the host PM visibility answer and fails closed', async t => {
-  let pm = false;
+test('stdio tools/list filters Layer B by the host PM/pack visibility answer and fails closed', async t => {
+  let visibility = { pm: false, tools: [] };
   const server = createServer(async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;
     const parsed = JSON.parse(body);
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ text: JSON.stringify(parsed.tool === '__coordinator_visibility__' ? { pm } : { ok: true }) }));
+    res.end(JSON.stringify({ text: JSON.stringify(parsed.tool === '__coordinator_visibility__' ? visibility : { ok: true }) }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
@@ -393,9 +407,14 @@ test('stdio tools/list filters Layer B by the host PM visibility answer and fail
   };
   const hidden = await ask({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   assert.equal(hidden.result.tools.some(tool => tool.name === 'task'), false);
-  pm = true;
-  const shown = await ask({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(shown.result.tools.some(tool => tool.name === 'task'), true);
+  visibility = { pm: false, tools: ['todo', 'task', 'approval', 'discover'] };
+  const packsOnly = await ask({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.equal(packsOnly.result.tools.some(tool => tool.name === 'task'), true);
+  assert.equal(packsOnly.result.tools.some(tool => tool.name === 'todo'), true);
+  assert.equal(packsOnly.result.tools.some(tool => tool.name === 'observe'), false);
+  visibility = { pm: true };
+  const shown = await ask({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+  assert.equal(shown.result.tools.some(tool => tool.name === 'observe'), true);
 });
 
 test('mcpServer routes only exact built-in agents to the in-process HTTP endpoint', async t => {
