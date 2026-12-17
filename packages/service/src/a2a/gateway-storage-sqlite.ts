@@ -483,6 +483,14 @@ export class SqliteGatewayStorage implements GatewayStorage {
 
   private loadGatewayState(): GatewayWrapperState {
     const version = Number(getMeta(this.db, 'gateway_version') ?? 2);
+    const sessionOptionPreferencesRaw = getMeta(this.db, 'session_option_preferences');
+    let sessionOptionPreferences: Record<string, unknown> | undefined;
+    if (sessionOptionPreferencesRaw) {
+      try {
+        const parsed = JSON.parse(sessionOptionPreferencesRaw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) sessionOptionPreferences = parsed as Record<string, unknown>;
+      } catch { /* ignore malformed metadata */ }
+    }
     return {
       version: version === 1 ? 1 : 2,
       jobs: this.readHotArray('a2a_jobs'),
@@ -498,6 +506,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
       workspaceActivity: this.readAllMap('workspace_activity').state,
       taskHealth: this.readAllMap('task_health').state,
       sessionAliases: this.readAllMap('session_aliases'),
+      ...(sessionOptionPreferences ? { sessionOptionPreferences } : {}),
     };
   }
 
@@ -616,6 +625,7 @@ export class SqliteGatewayStorage implements GatewayStorage {
     this.transaction(() => runStorage(() => {
       for (const item of pending) item.apply();
       if (state.pptDeliveries?.version !== undefined) setMeta(this.db, 'ppt_deliveries_version', String(state.pptDeliveries.version));
+      if (state.sessionOptionPreferences !== undefined) setMeta(this.db, 'session_option_preferences', JSON.stringify(state.sessionOptionPreferences));
       setMeta(this.db, 'gateway_version', String(state.version));
       this.markLiveWrites();
     }));

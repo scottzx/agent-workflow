@@ -122,6 +122,8 @@ export interface GatewayWrapperState {
   workspaceActivity?: unknown;
   taskHealth?: unknown;
   sessionAliases?: Record<string, unknown>;
+  /** Per-origin-session saved option preferences for unified two-step optionMode="last". */
+  sessionOptionPreferences?: Record<string, unknown>;
 }
 
 /**

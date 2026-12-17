@@ -70,16 +70,22 @@ test('strict validator rejects originSessionId, unknown tools/keys, bare prompt 
     assert.equal(r2.ok, false, `goal "${badGoal}" must be rejected on todo update`);
   }
 
-  // Valid inline todo + optional supplement prompt passes.
+  // Omitting explicit optionMode on dispatch is refused.
+  const noOpt = validateCoordinatorArguments('task', { action: 'dispatch', todoId: 'todo-1' });
+  assert.equal(noOpt.ok, false);
+  assert.match(noOpt.error, /optionMode/);
+
+  // Valid inline todo + explicit optionMode + optional supplement prompt passes.
   assert.equal(validateCoordinatorArguments('task', {
     action: 'dispatch',
+    optionMode: 'last',
     todo: { todoId: 'cr-1', title: '只读审查', goal: '对 PR #154 执行只读代码审查并输出分级结论' },
     prompt: '补充背景上下文',
   }).ok, true);
 
-  // Valid board todoId / todoIds passes.
-  assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', todoId: 'todo-1' }).ok, true);
-  assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', todoIds: ['todo-1', 'todo-2'] }).ok, true);
+  // Valid board todoId / todoIds + explicit optionMode passes.
+  assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-1' }).ok, true);
+  assert.equal(validateCoordinatorArguments('task', { action: 'dispatch', optionMode: 'select', todoIds: ['todo-1', 'todo-2'] }).ok, true);
 });
 
 test('todo(list/update) speaks private RPCs and enforces delete-only shape', async () => {
@@ -107,9 +113,10 @@ test('task(dispatch) binds once, supports todoId/todo/todoIds/todos + remote nor
     ] },
     async_todo_dispatch: p => ({ jobId: 'job-1', attemptId: 'att-1', executionStatus: 'submitted', targetId: p.targetId, boardRevision: 4, todoBindings: [{ todoId: 'cr-1', jobId: 'job-1' }] }),
   });
-  // Auto-select unique agent_host + inline todo
+  // Auto-select unique agent_host + inline todo + explicit optionMode
   const r1 = await run(gw, 'task', {
     action: 'dispatch',
+    optionMode: 'last',
     todo: { todoId: 'cr-1', title: 'CR', goal: '审查工作台前端交互改造并检查安全边界' },
     sandboxMode: 'read-only',
   });
@@ -119,7 +126,7 @@ test('task(dispatch) binds once, supports todoId/todo/todoIds/todos + remote nor
 
   // Second dispatch reuses binding; fixed role strips cwd/agentPreset
   await run(gw, 'task', {
-    action: 'dispatch', targetId: 'role:fixed', todoId: 'todo-9', cwd: '/evil', agentPreset: 'other',
+    action: 'dispatch', optionMode: 'last', targetId: 'role:fixed', todoId: 'todo-9', cwd: '/evil', agentPreset: 'other',
   });
   assert.equal(gw.calls.filter(c => c.method === 'session_bind').length, 1);
   const fixedCall = gw.calls.at(-1);
@@ -128,8 +135,9 @@ test('task(dispatch) binds once, supports todoId/todo/todoIds/todos + remote nor
   assert.equal('agentPreset' in fixedCall.params, false);
 
   // remote normalizes to host:<remote>
-  await run(gw, 'task', { action: 'dispatch', remote: 'scott-mac-dsh', todoIds: ['todo-1', 'todo-2'] });
+  await run(gw, 'task', { action: 'dispatch', optionMode: 'select', remote: 'scott-mac-dsh', todoIds: ['todo-1', 'todo-2'] });
   assert.equal(gw.calls.at(-1).params.targetId, 'host:scott-mac-dsh');
+  assert.equal(gw.calls.at(-1).params.optionMode, 'select');
   assert.deepEqual(gw.calls.at(-1).params.todoIds, ['todo-1', 'todo-2']);
 });
 

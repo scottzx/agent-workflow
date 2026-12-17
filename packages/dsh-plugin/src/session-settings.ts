@@ -27,7 +27,7 @@ const AGENT_OPTION_ID_RENAMES: Readonly<Record<string, Readonly<Record<string, s
   antigravity: { thinking_level: 'thought_level' },
 };
 
-function migrateOptionId(agent: string, id: string): string {
+export function migrateOptionId(agent: string, id: string): string {
   return AGENT_OPTION_ID_RENAMES[agent]?.[id] ?? id;
 }
 

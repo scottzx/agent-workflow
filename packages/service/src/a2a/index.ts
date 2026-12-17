@@ -6,7 +6,7 @@ export { A2AResubmitError } from './resubmit.js';
 export { WorkbenchUi, WORKBENCH_UI_PATH, isAgentRequest, sameOriginBrowser, serveWorkbenchPage } from './workbench-ui.js';
 export type { A2AResubmission, A2AResubmitCode, A2ASessionTask } from './resubmit.js';
 export { FileA2AStore } from './store.js';
-export type { A2ABackend, A2ACloseResult, A2APrepareInput, A2ARunResult, A2ASessionStatus, A2ATarget, A2APreflightInput, A2APreflightRequirements, A2APreflightReport, A2ARoleSkills } from './types.js';
+export type { A2AAcpConfigOption, A2AAcpConfigOptionChoice, A2AAcpModeOption, A2AAcpOptionItem, A2AAcpOptions, A2ABackend, A2ACloseResult, A2AOptionCatalog, A2AOptionMode, A2APrepareInput, A2ARunResult, A2ASelectedOptions, A2ASessionStatus, A2ATarget, A2APreflightInput, A2APreflightRequirements, A2APreflightReport, A2ARoleSkills } from './types.js';
 export { bindA2AExecution, currentA2AExecution, unbindA2AExecution } from './execution-binding.js';
 export type { A2AExecutionRef } from './execution-binding.js';
 export { A2ADispatchRejectedError, a2aRoleSkillsSchema } from './types.js';
