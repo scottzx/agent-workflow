@@ -35,7 +35,7 @@ export interface A2AResubmission {
 
 interface Deps {
   store: FileA2AStore;
-  executor: { isRunning(taskId: string): boolean; releaseInput(taskId: string): void };
+  executor: { isRunning(taskId: string): boolean; releaseInput(taskId: string): void | Promise<void> };
   push(event: StreamResponse, context: ServerCallContext, task: Task): Promise<void>;
 }
 
@@ -92,7 +92,7 @@ export async function resubmitA2ASession(deps: Deps, input: { sessionId: string;
     });
   if (result.validation.status === 'failed') throw new A2AResubmitError('ARTIFACTS_INVALID', `Artifact manifest check failed: ${result.validation.code}`);
   await saveA2AResultMetadata(result, target);
-  deps.executor.releaseInput(task.id);
+  await deps.executor.releaseInput(task.id);
   const submittedAt = result.finishedAt;
   const verified = result.artifacts.filter(artifact => artifact.url);
   const next = Task.fromJSON(Task.toJSON(task));

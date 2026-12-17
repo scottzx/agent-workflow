@@ -751,6 +751,22 @@ test('canceling an input-required A2A task triggers backend.onJobTerminal for Ph
   assert.deepEqual(terminalCalls, [{ jobId: 'job-wait', outcome: 'canceled', reason: 'a2a_awaiting_input_canceled' }]);
 });
 
+test('resubmitting an input-required A2A task releases awaiting input and triggers backend.onJobTerminal', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const terminalCalls: Array<{ jobId: string; outcome: string; reason?: string }> = [];
+  (f.backend as unknown as { onJobTerminal?: (jobId: string, outcome: string, reason?: string) => void }).onJobTerminal = (jobId, outcome, reason) => {
+    terminalCalls.push({ jobId, outcome, reason });
+  };
+  const task = await submit(f.client, message('need manual takeover', {
+    metadata: { cwd: '/tmp/a2a-project', execution: { jobId: 'job-release', attemptId: 'attempt-1', originSessionId: 'origin-pm', traceId: 'trace-release' } },
+  }));
+  f.backend.runs[0]!.result.resolve({ text: 'waiting for human', outcome: 'input-required' });
+  await waitForTask(f.client, task.id, TaskState.TASK_STATE_INPUT_REQUIRED);
+  assert.equal(terminalCalls.length, 0);
+  await f.host.resubmit({ sessionId: f.backend.runs[0]!.target.sessionId, summary: 'completed by human' });
+  assert.deepEqual(terminalCalls, [{ jobId: 'job-release', outcome: 'completed', reason: 'a2a_input_released' }]);
+});
+
 test('slow allowed webhooks do not delay SendMessage or completion, and push configs support standard CRUD', { timeout: 10000 }, async t => {
   const release = deferred<void>();
   const entered = deferred<void>();

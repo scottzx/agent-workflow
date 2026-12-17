@@ -225,7 +225,13 @@ export class A2ASessionExecutor implements AgentExecutor {
   isRunning(taskId: string): boolean { return this.active.has(taskId); }
 
   /** A person took the session over: the pending question is no longer answered through A2A. */
-  releaseInput(taskId: string): void { this.awaitingInput.delete(taskId); }
+  async releaseInput(taskId: string): Promise<void> {
+    const pending = this.awaitingInput.get(taskId);
+    this.awaitingInput.delete(taskId);
+    if (pending?.execution) {
+      try { await this.backend.onJobTerminal?.(pending.execution.jobId, 'completed', 'a2a_input_released'); } catch { /* fail-open */ }
+    }
+  }
 
   async execute(context: RequestContext, bus: ExecutionEventBus): Promise<void> {
     if (this.stopped) throw new UnsupportedOperationError('A2A host is stopping');
