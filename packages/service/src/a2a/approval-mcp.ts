@@ -207,6 +207,12 @@ const selectedOptionsProp: CoordinatorProfileProperty = {
   },
   required: ['kind'],
 };
+/**
+ * Compact next-step hint for a successful async dispatch/continue. Callers must end their turn and
+ * wait for the system-pushed completion/approval notice instead of polling in the same turn.
+ * Keep verbatim with packages/dsh-plugin/src/coordinator-tools.ts::ASYNC_TASK_NEXT_STEP_HINT.
+ */
+export const ASYNC_TASK_NEXT_STEP_HINT = '任务已异步派发/续派：请立即结束当前 turn，等待系统自动推送完成/审批通知；禁止在同一 turn 内轮询 task(action="query")、observe(action="telemetry") 或 conversation_inbox。';
 
 const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   {
@@ -226,7 +232,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   },
   {
     name: 'task',
-    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。',
+    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。',
     parameters: {
       action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
       todoId: idProp('dispatch：引用待办板已有单条 todoId。'),
@@ -1035,6 +1041,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
           ...(args.isolationMerge !== undefined ? { isolationMergeMode: args.isolationMerge } : {}),
           ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
+          nextStep: ASYNC_TASK_NEXT_STEP_HINT,
         };
       }
       if (action === 'continue') {
@@ -1053,6 +1060,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(view.optionSource ? { optionSource: view.optionSource } : {}),
           ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
           ...(view.notice ? { notice: view.notice } : {}),
+          nextStep: ASYNC_TASK_NEXT_STEP_HINT,
         };
       }
       if (action === 'query') {

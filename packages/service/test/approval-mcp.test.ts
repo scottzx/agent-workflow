@@ -123,6 +123,89 @@ test('task(dispatch) enforces mandatory Todo 4-choose-1, goal validation, remote
   assert.deepEqual(dispatchCall.params.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'sess-pm' });
 });
 
+test('task(dispatch/continue) adds the compact async nextStep hint without changing old fields', async () => {
+  const { fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+    session_bind: p => ({ ok: true, ...p }),
+    execution_target_list: () => ({ targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] }),
+    async_todo_dispatch: p => ({
+      jobId: 'job-hint', attemptId: 'att-1', executionStatus: 'submitted', targetId: p.targetId,
+      boardRevision: 3, todoBindings: [{ todoId: 'todo-1', jobId: 'job-hint' }],
+    }),
+    execution_continue: () => ({ jobId: 'job-hint', attemptId: 'att-2', executionStatus: 'submitted', traceId: 'trace-2' }),
+  });
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814', defaultOriginSessionId: 'sess-pm',
+    defaultSessionHost: 'dsh-local', fetch,
+  });
+
+  const dispatched = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-1' });
+  assert.equal(dispatched.isError, undefined, dispatched.content[0]?.text);
+  const dispatchBody = JSON.parse(dispatched.content[0]!.text) as Record<string, unknown>;
+  const hint = dispatchBody.nextStep;
+  assert.equal(typeof hint, 'string');
+  assert.match(hint as string, /任务已异步派发/);
+  assert.match(hint as string, /续派/);
+  assert.match(hint as string, /立即结束当前 turn/);
+  assert.match(hint as string, /等待系统自动推送/);
+  assert.match(hint as string, /禁止在同一 turn 内轮询/);
+  assert.match(hint as string, /task\(action="query"\)/);
+  assert.match(hint as string, /observe\(action="telemetry"\)/);
+  assert.match(hint as string, /conversation_inbox/);
+  // Additive only: every pre-existing dispatch field stays unchanged.
+  assert.equal(dispatchBody.jobId, 'job-hint');
+  assert.equal(dispatchBody.attemptId, 'att-1');
+  assert.equal(dispatchBody.executionStatus, 'submitted');
+  assert.equal(dispatchBody.boardRevision, 3);
+
+  const continued = await mcp.invokeTool('task', { action: 'continue', jobId: 'job-hint', prompt: '继续' });
+  assert.equal(continued.isError, undefined, continued.content[0]?.text);
+  const continueBody = JSON.parse(continued.content[0]!.text) as Record<string, unknown>;
+  assert.equal(continueBody.nextStep, hint, 'continue uses the same compact async hint');
+  assert.equal(continueBody.jobId, 'job-hint');
+  assert.equal(continueBody.attemptId, 'att-2');
+  assert.equal(continueBody.traceId, 'trace-2');
+});
+
+test('task tool description carries the short async wake reminder for dispatch/continue', () => {
+  const task = COORDINATOR_PROFILE_TOOLS.find(tool => tool.name === 'task');
+  assert.ok(task);
+  assert.match(task.description, /dispatch\/continue 成功后立即结束当前 turn/);
+  assert.match(task.description, /等待系统自动推送/);
+  assert.match(task.description, /禁止同 turn 轮询/);
+});
+
+test('task(query/review/cancel/ack) keeps its old shape without nextStep', async () => {
+  const { fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+    execution_get: () => ({
+      jobId: 'job-1', sourceId: 'src-1', title: 'T', targetId: 'host-1', executionStatus: 'completed',
+      currentAttemptId: 'att-1', resultRevision: 'rev-1', resultDigest: 'a'.repeat(64),
+      result: { resultSummary: 'done', resultArtifacts: [] }, attempts: [],
+    }),
+    execution_review: () => ({ businessAcceptance: { recordedAt: '2026-12-17T00:01:00Z' } }),
+    execution_cancel: () => ({ jobId: 'job-1', executionStatus: 'canceled' }),
+    remote_agent_ack: () => ({ acknowledged: true }),
+  });
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814', defaultOriginSessionId: 'sess-pm',
+    defaultSessionHost: 'dsh-local', fetch,
+  });
+
+  const calls: Array<[string, Record<string, unknown>]> = [
+    ['query', { action: 'query', jobId: 'job-1' }],
+    ['review', { action: 'review', jobId: 'job-1', reviewStatus: 'accepted', note: 'LGTM' }],
+    ['cancel', { action: 'cancel', jobId: 'job-1' }],
+    ['ack', { action: 'ack', noticeId: 'notice-1' }],
+  ];
+  for (const [label, args] of calls) {
+    const result = await mcp.invokeTool('task', args);
+    assert.equal(result.isError, undefined, `${label}: ${result.content[0]?.text}`);
+    const body = JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+    assert.equal('nextStep' in body, false, `${label} must not gain the dispatch-only nextStep field`);
+  }
+});
+
 test('discover(role_rules) enforces pinned projectRoot fence against ancestor and forged .git paths, while allowing subdirs', async t => {
   const outer = await mkdtemp(join(tmpdir(), 'mcp-role-fence-'));
   t.after(() => rm(outer, { recursive: true, force: true }));

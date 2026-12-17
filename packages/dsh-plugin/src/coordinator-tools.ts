@@ -39,6 +39,13 @@ function compact(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/**
+ * Compact next-step hint for a successful async dispatch/continue. Callers must end their turn and
+ * wait for the system-pushed completion/approval notice instead of polling in the same turn.
+ * Keep verbatim with packages/service/src/a2a/approval-mcp.ts::ASYNC_TASK_NEXT_STEP_HINT.
+ */
+export const ASYNC_TASK_NEXT_STEP_HINT = '任务已异步派发/续派：请立即结束当前 turn，等待系统自动推送完成/审批通知；禁止在同一 turn 内轮询 task(action="query")、observe(action="telemetry") 或 conversation_inbox。';
+
 /** Fail closed unless SuperAgent froze a PM stamp for this authenticated session. */
 export async function assertCoordinatorPm(gateway: CoordinatorGateway, sessionId: string): Promise<void> {
   const view = compact(await gateway.invoke('session_capability_get', { originSessionId: sessionId }));
@@ -197,6 +204,7 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
     ...(args.isolation !== undefined ? { isolationMode: args.isolation } : {}),
     ...(args.isolationMerge !== undefined ? { isolationMergeMode: args.isolationMerge } : {}),
     ...(args.readOnlyPaths !== undefined ? { readOnlyPaths: args.readOnlyPaths } : {}),
+    nextStep: ASYNC_TASK_NEXT_STEP_HINT,
   };
 }
 
@@ -294,6 +302,7 @@ async function taskContinue(gateway: CoordinatorGateway, ctx: CoordinatorContext
     ...(view.optionSource ? { optionSource: view.optionSource } : {}),
     ...(view.appliedOptions ? { appliedOptions: view.appliedOptions } : {}),
     ...(view.notice ? { notice: view.notice } : {}),
+    nextStep: ASYNC_TASK_NEXT_STEP_HINT,
   };
 }
 

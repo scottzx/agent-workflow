@@ -141,6 +141,47 @@ test('task(dispatch) binds once, supports todoId/todo/todoIds/todos + remote nor
   assert.deepEqual(gw.calls.at(-1).params.todoIds, ['todo-1', 'todo-2']);
 });
 
+test('task(dispatch/continue) adds the compact async nextStep hint; the description carries the short wake reminder', async () => {
+  resetCoordinatorBindingCache();
+  const gw = fakeGateway({
+    session_bind: { ok: true },
+    execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
+    async_todo_dispatch: p => ({ jobId: 'job-hint', attemptId: 'att-1', executionStatus: 'submitted', targetId: p.targetId, boardRevision: 1, todoBindings: [] }),
+    execution_continue: () => ({ jobId: 'job-hint', attemptId: 'att-2', executionStatus: 'submitted' }),
+    execution_get: () => ({ jobId: 'job-hint', sourceId: 'src-1', executionStatus: 'working', targetId: 'host-1', updatedAt: '2026-12-17T00:00:00Z', result: {}, attempts: [] }),
+  });
+  const dispatched = await run(gw, 'task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-1' });
+  const hint = dispatched.nextStep;
+  assert.equal(typeof hint, 'string');
+  assert.ok(hint.length <= 160, 'the async hint stays compact');
+  assert.match(hint, /任务已异步派发/);
+  assert.match(hint, /续派/);
+  assert.match(hint, /立即结束当前 turn/);
+  assert.match(hint, /等待系统自动推送/);
+  assert.match(hint, /禁止在同一 turn 内轮询/);
+  assert.match(hint, /task\(action="query"\)/);
+  assert.match(hint, /observe\(action="telemetry"\)/);
+  assert.match(hint, /conversation_inbox/);
+  // Additive only: every pre-existing dispatch field stays unchanged.
+  assert.equal(dispatched.jobId, 'job-hint');
+  assert.equal(dispatched.attemptId, 'att-1');
+  assert.equal(dispatched.executionStatus, 'submitted');
+  assert.equal(dispatched.boardRevision, 1);
+
+  const continued = await run(gw, 'task', { action: 'continue', jobId: 'job-hint', prompt: '继续' });
+  assert.equal(continued.nextStep, hint, 'continue uses the same compact async hint');
+  assert.equal(continued.jobId, 'job-hint');
+  assert.equal(continued.attemptId, 'att-2');
+
+  const queried = await run(gw, 'task', { action: 'query', jobId: 'job-hint' });
+  assert.equal('nextStep' in queried, false, 'query results keep their old shape');
+
+  const description = COORDINATOR_TOOLS.find(tool => tool.name === 'task').description;
+  assert.match(description, /dispatch\/continue 成功后立即结束当前 turn/);
+  assert.match(description, /等待系统自动推送/);
+  assert.match(description, /禁止同 turn 轮询/);
+});
+
 test('task(query / continue / review / cancel / ack) executes compact projections', async () => {
   const gw = fakeGateway({
     execution_get: () => ({
