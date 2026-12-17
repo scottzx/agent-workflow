@@ -215,3 +215,16 @@ test('fork copies a target under a new ID with only the changed binding fields, 
   assert.throws(() => directory.invoke('execution_target_fork', { targetId: 'ppt', newTargetId: 'ppt-bad', patch: { binding: { roleId: undefined, cwd: undefined } } }), /cwd and roleId/);
   assert.ok(Object.hasOwn(TARGET_METHODS, 'execution_target_fork'));
 });
+
+test('ensureLegacyRemotes prunes stale legacy:<remote> auto-imported targets and creates host:<remote>', async t => {
+  const { directory } = await fixture(t);
+  directory.invoke('execution_connection_create', { connectionId: 'remote:local', remote: 'local' });
+  directory.invoke('execution_target_create', {
+    targetId: 'legacy:local', kind: 'agent_host', name: 'Legacy A2A local', connectionId: 'remote:local', binding: {},
+  });
+  assert.equal(directory.getTarget('legacy:local').targetId, 'legacy:local');
+  const imported = directory.ensureLegacyRemotes();
+  assert.deepEqual(imported.importedTargets, ['host:local', 'host:backup']);
+  assert.throws(() => directory.getTarget('legacy:local'), /not found/);
+  assert.equal(directory.getTarget('host:local').name, 'Host local');
+});
