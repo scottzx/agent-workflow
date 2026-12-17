@@ -54,7 +54,7 @@ import {
 } from './review.js';
 import { ROLE_RULES_PATH, type RoleRulesPhaseName } from './role-rules-spec.js';
 import { COORDINATOR_TOOLS, coordinatorDshParameters } from './coordinator-spec.js';
-import { assertCoordinatorPm, runCoordinatorToolText } from './coordinator-tools.js';
+import { runCoordinatorToolText } from './coordinator-tools.js';
 import { readSessionRoleRules } from './role-rules-session.js';
 import { createTicketGateway, runTicketTool, ticketTools } from './ticket-tools.js';
 import { writePiMcpBridgeDescriptor } from './pi-mcp-bridge.js';
@@ -73,6 +73,9 @@ import {
   TOOL_CATALOG_SERVICE_NAME,
   buildDefaultToolCatalog,
   createToolCatalogService,
+  resolveCoordinatorToolsForSession,
+  resolveSessionCapabilityRole,
+  resolveToolsForCapabilityRole,
 } from './tool-catalog.js';
 export type { DshA2AOptions } from './a2a.js';
 export { PR_COACH_PRESET_ID, PR_COACH_ROLE_ID, PR_COACH_SKILLS, prCoachPresetDefinition, registerPrCoachPreset } from './preset.js';
@@ -92,6 +95,9 @@ export {
   TOOL_CATALOG_SERVICE_NAME,
   buildDefaultToolCatalog,
   createToolCatalogService,
+  resolveCoordinatorToolsForSession,
+  resolveSessionCapabilityRole,
+  resolveToolsForCapabilityRole,
   type CapabilityPack,
   type CapabilityPackId,
   type CapabilityPackRole,
@@ -471,11 +477,20 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
       let runSessionBind: ((sessionId: string, args: SessionBindArgs) => Promise<string>) | undefined;
       let runCoordinator: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       let coordinatorPm: ((sessionId: string) => Promise<boolean>) | undefined;
+      let allowedCoordinatorTools: ((sessionId: string) => Promise<ReadonlySet<string>>) | undefined;
       let runRoom: ((sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>) | undefined;
       if (gateway) {
-        coordinatorPm = async (sessionId: string): Promise<boolean> => {
-          const view = await gateway.invoke('session_capability_get', { originSessionId: sessionId }) as { capabilities?: { pm?: boolean } | null };
-          return view.capabilities?.pm === true;
+        const querySessionPm = async (sessionId: string): Promise<boolean | null> => {
+          const view = await gateway.invoke('session_capability_get', { originSessionId: sessionId }) as { capabilities?: { pm?: unknown } | null };
+          if (view.capabilities && typeof view.capabilities.pm === 'boolean') return view.capabilities.pm;
+          return null;
+        };
+        coordinatorPm = async (sessionId: string): Promise<boolean> => (await querySessionPm(sessionId)) === true;
+        allowedCoordinatorTools = async (sessionId: string): Promise<ReadonlySet<string>> => {
+          const isA2AWorker = a2aEnabled && Boolean(currentA2AExecution(sessionId));
+          if (isA2AWorker) return new Set();
+          const pm = await querySessionPm(sessionId);
+          return resolveCoordinatorToolsForSession(toolCatalogRegistry.get(), { isA2AWorker: false, pm });
         };
         runConversationSend = async (sessionId, args) => JSON.stringify(await gateway.invoke('session_message_send', {
           fromSessionId: sessionId,
@@ -538,7 +553,10 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           if (a2aEnabled && Boolean(currentA2AExecution(sessionId))) {
             throw new Error('A2A 执行中的子工位不能调用协调者工具（Layer B）；这些工具只对非执行中的主理会话开放。');
           }
-          await assertCoordinatorPm(gateway, sessionId);
+          const allowed = await allowedCoordinatorTools!(sessionId);
+          if (!allowed.has(tool)) {
+            throw new Error(`PM stamp required: tool "${tool}" is not granted to this session's CapabilityPack role`);
+          }
           const cwd = await resolveSessionCwd(sessionId);
           return runCoordinatorToolText(gateway, {
             sessionId, defaultHost, ...(cwd ? { cwd } : {}),
@@ -565,7 +583,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
         track(webServer.register({ kind: 'exact', path: COORDINATOR_MCP_PATH, auth: 'anonymous',
           handler: reviewServer.coordinatorHandler((sessionId, tool, args) => runCoordinator!(sessionId, tool, args),
             // The loopback endpoint enforces the same fail-closed guard as the native/HTTP surfaces.
-            { blocked: sessionId => a2aEnabled && Boolean(currentA2AExecution(sessionId)), isPm: coordinatorPm! }) }));
+            { blocked: sessionId => a2aEnabled && Boolean(currentA2AExecution(sessionId)), isPm: coordinatorPm!, allowedTools: allowedCoordinatorTools! }) }));
         if (a2aEnabled) {
           for (const tool of ticketTools(gateway, defineTool)) registerTool(tool);
           for (const tool of handoffTools(gateway, defineTool)) registerTool(tool);
@@ -643,6 +661,7 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
           // Assigned above only when a workbench gateway is configured; undefined keeps the tools hidden.
           runCoordinator,
           coordinatorPm,
+          allowedCoordinatorTools,
           allowSubmit: a2aEnabled,
           hasA2AExecution: id => a2aEnabled && Boolean(currentA2AExecution(id)),
         }) }));

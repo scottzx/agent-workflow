@@ -65,7 +65,11 @@ async function visibleTools() {
   try {
     const reply = await postJson(coordinatorUrl, { tool: '__coordinator_visibility__', arguments: {} });
     if (reply.isError) return tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
-    const view = JSON.parse(reply.content[0]?.text ?? '{}') as { pm?: boolean };
+    const view = JSON.parse(reply.content[0]?.text ?? '{}') as { pm?: boolean; tools?: unknown };
+    if (Array.isArray(view.tools)) {
+      const allowed = new Set(view.tools.filter((item): item is string => typeof item === 'string'));
+      return tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never) || allowed.has(tool.name));
+    }
     return view.pm === true ? tools : tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));
   } catch {
     return tools.filter(tool => !COORDINATOR_TOOL_NAMES.includes(tool.name as never));

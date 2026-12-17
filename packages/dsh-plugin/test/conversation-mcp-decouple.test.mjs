@@ -63,8 +63,13 @@ async function fixture(t, mode, pm = false) {
     const body = await readJson(req);
     gatewayCalls.push({ body, authorization: req.headers.authorization });
     res.writeHead(200, { 'Content-Type': 'application/json' });
+    const capabilities = pm === true
+      ? { pm: true, resident: true, homeCwd: repoRoot }
+      : pm === false
+        ? { pm: false, resident: true, homeCwd: repoRoot }
+        : null;
     const result = body.method === 'session_capability_get'
-      ? { ok: true, capabilities: pm ? { pm: true, resident: true, homeCwd: repoRoot } : null }
+      ? { ok: true, capabilities }
       : { ok: true, ...body.params };
     res.end(JSON.stringify(result));
   });
@@ -285,10 +290,30 @@ test('a declared PM sees and executes Layer B coordinator tools', async t => {
   const listed = await rpc(server, 'tools/list');
   assert.equal(listed.result.tools.some(tool => tool.name === 'task'), true);
   assert.equal(listed.result.tools.some(tool => tool.name === 'todo'), true);
+  assert.equal(listed.result.tools.some(tool => tool.name === 'observe'), true);
   const allowed = await call(server, 'task', { action: 'query', jobId: 'job-pm' });
   assert.equal(allowed.isError, undefined);
   assert.deepEqual(f.gatewayCalls.map(entry => entry.body.method), ['session_capability_get', 'session_capability_get', 'execution_get']);
   assert.equal(f.gatewayCalls.at(-1).body.params.originSessionId, 'agy2-session');
+});
+
+test('an undeclared external ACP session automatically receives planning + delegation packs while keeping observability PM-only', async t => {
+  const f = await fixture(t, 'a2a.disabled', null);
+  const server = await conversationServer(f);
+  const listed = await rpc(server, 'tools/list');
+  const names = listed.result.tools.map(tool => tool.name);
+  for (const name of ['todo', 'task', 'approval', 'discover']) {
+    assert.equal(names.includes(name), true, `external ACP session should automatically bridge ${name}`);
+  }
+  assert.equal(names.includes('observe'), false, 'observability must remain PM-only for undeclared external ACP sessions');
+
+  const allowed = await call(server, 'task', { action: 'query', jobId: 'job-short-lived' });
+  assert.equal(allowed.isError, undefined);
+  assert.equal(f.gatewayCalls.at(-1).body.method, 'execution_get');
+
+  const deniedObserve = await call(server, 'observe', { action: 'telemetry', view: 'traces' });
+  assert.equal(deniedObserve.isError, true);
+  assert.match(deniedObserve.content[0].text, /PM stamp required/);
 });
 
 test('without a2a config ACP sessions keep identity and role rules, while gateway tools fail gracefully', async t => {

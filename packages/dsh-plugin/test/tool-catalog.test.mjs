@@ -4,6 +4,9 @@ import {
   TOOL_CATALOG_SERVICE_NAME,
   buildDefaultToolCatalog,
   createToolCatalogService,
+  resolveCoordinatorToolsForSession,
+  resolveSessionCapabilityRole,
+  resolveToolsForCapabilityRole,
 } from '../dist/tool-catalog.js';
 import { COORDINATOR_TOOL_NAMES } from '../dist/coordinator-spec.js';
 import { ROOM_TOOL_NAMES } from '../dist/room-tools.js';
@@ -108,4 +111,37 @@ test('createToolCatalogService returns frozen snapshots, deduplicates updates, i
 
   registry.dispose();
   assert.equal(registry.update(buildDefaultToolCatalog({ hasGateway: true })), false);
+});
+
+test('CapabilityPack role resolution bridges planning + delegation to external ACP sessions while blocking workers and non-PM specialists', () => {
+  const catalog = buildDefaultToolCatalog({ hasGateway: true });
+
+  // Transitive `requires` expansion: explicitly requesting delegation pulls in planning (`todo`).
+  const delegationWithDeps = resolveToolsForCapabilityRole(catalog, 'specialist', ['delegation']);
+  assert.deepEqual([...delegationWithDeps].sort(), ['approval', 'discover', 'task', 'todo']);
+
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: true, pm: true }), 'worker');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, pm: true }), 'pm');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, pm: false }), 'specialist');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false, pm: null }), 'short-lived');
+  assert.equal(resolveSessionCapabilityRole({ isA2AWorker: false }), 'short-lived');
+
+  // Active L3 A2A Worker never receives coordinator tools even if pm was true.
+  assert.deepEqual([...resolveCoordinatorToolsForSession(catalog, { isA2AWorker: true, pm: true })], []);
+  assert.deepEqual([...resolveCoordinatorToolsForSession(catalog, { isA2AWorker: true, pm: null })], []);
+
+  // Explicitly stamped non-PM specialist receives 0 coordinator tools.
+  assert.deepEqual([...resolveCoordinatorToolsForSession(catalog, { isA2AWorker: false, pm: false })], []);
+
+  // Undeclared external ACP session (`short-lived`) automatically receives planning + delegation (NOT observe).
+  assert.deepEqual(
+    [...resolveCoordinatorToolsForSession(catalog, { isA2AWorker: false, pm: null })].sort(),
+    ['approval', 'discover', 'task', 'todo'],
+  );
+
+  // Declared PM receives planning + delegation + observability (all 5).
+  assert.deepEqual(
+    [...resolveCoordinatorToolsForSession(catalog, { isA2AWorker: false, pm: true })].sort(),
+    ['approval', 'discover', 'observe', 'task', 'todo'],
+  );
 });

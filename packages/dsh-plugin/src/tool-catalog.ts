@@ -6,7 +6,7 @@
  * instead of hardcoding tool names or legacy layerA/layerB buckets, and subscribe via `onChange(...)`
  * alongside DSH `tools/change` for zero-restart policy refreshes.
  */
-import { COORDINATOR_TOOL_NAMES } from './coordinator-spec.js';
+import { COORDINATOR_TOOL_NAMES, type CoordinatorToolName } from './coordinator-spec.js';
 import {
   CONVERSATION_INBOX_TOOL,
   CONVERSATION_REPLY_TOOL,
@@ -162,6 +162,81 @@ export function buildDefaultToolCatalog(options: {
     for (const pack of options.extraPacks) packs.push(pack);
   }
   return cloneAndFreezeCatalog({ version: 1, packs });
+}
+
+/**
+ * Resolves the tool names granted to a role (or explicit pack list) from a `CapabilityPack[]`
+ * catalog, transitively expanding each pack's `requires` dependencies.
+ */
+export function resolveToolsForCapabilityRole(
+  catalog: OneAgentsToolCatalog,
+  role: CapabilityPackRole,
+  explicitPacks?: readonly CapabilityPackId[],
+): ReadonlySet<string> {
+  const byId = new Map<string, CapabilityPack>();
+  for (const pack of catalog.packs) byId.set(pack.id, pack);
+  const queue: string[] = [];
+  if (explicitPacks) {
+    for (const id of explicitPacks) queue.push(id);
+  } else {
+    for (const pack of catalog.packs) {
+      if (pack.defaultFor?.includes(role)) queue.push(pack.id);
+    }
+  }
+  const visited = new Set<string>();
+  const tools = new Set<string>();
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const pack = byId.get(id);
+    if (!pack) continue;
+    for (const tool of pack.tools) tools.add(tool);
+    if (pack.requires) {
+      for (const req of pack.requires) {
+        if (!visited.has(req)) queue.push(req);
+      }
+    }
+  }
+  return tools;
+}
+
+/**
+ * Maps a session's execution state and optional gateway capability stamp to its Phase A
+ * `CapabilityPackRole`:
+ *   - Active A2A Worker (`isA2AWorker: true`) -> `'worker'` (never granted `delegation`)
+ *   - Explicitly declared PM (`pm: true`) -> `'pm'` (`planning` + `delegation` + `observability`)
+ *   - Explicitly declared non-PM (`pm: false`) -> `'specialist'` (`communication` only)
+ *   - Undeclared interactive / external ACP session (`pm: null | undefined`) -> `'short-lived'`
+ *     (`communication` + `planning` + `delegation`; `observability` remains PM-only)
+ */
+export function resolveSessionCapabilityRole(options: {
+  isA2AWorker: boolean;
+  pm?: boolean | null;
+}): CapabilityPackRole {
+  if (options.isA2AWorker) return 'worker';
+  if (options.pm === true) return 'pm';
+  if (options.pm === false) return 'specialist';
+  return 'short-lived';
+}
+
+/**
+ * Resolves the subset of coordinator tools (`todo`, `task`, `approval`, `discover`, `observe`)
+ * allowed for a session from the live `CapabilityPack[]` catalog. Active A2A Workers always
+ * fail closed to an empty set (preserving the M3 worker-isolation invariant).
+ */
+export function resolveCoordinatorToolsForSession(
+  catalog: OneAgentsToolCatalog,
+  options: { isA2AWorker: boolean; pm?: boolean | null },
+): ReadonlySet<CoordinatorToolName> {
+  if (options.isA2AWorker) return new Set();
+  const role = resolveSessionCapabilityRole(options);
+  const roleTools = resolveToolsForCapabilityRole(catalog, role);
+  const allowed = new Set<CoordinatorToolName>();
+  for (const name of COORDINATOR_TOOL_NAMES) {
+    if (roleTools.has(name)) allowed.add(name);
+  }
+  return allowed;
 }
 
 export interface OneAgentsToolCatalogRegistry {

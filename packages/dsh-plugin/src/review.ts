@@ -506,6 +506,8 @@ export interface ReviewMcpHttpHandlers {
   runCoordinator?: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>;
   /** Per-session PM visibility for Layer B tools/list; execute is independently guarded by runCoordinator. */
   coordinatorPm?: (sessionId: string) => Promise<boolean>;
+  /** Per-session allowed coordinator tools derived from `CapabilityPack[]`; takes precedence over `coordinatorPm`. */
+  allowedCoordinatorTools?: (sessionId: string) => Promise<ReadonlySet<string>>;
   /** Whether the session is running an A2A execution task; `false` hides the ticket/handoff tools. */
   hasA2AExecution?: (sessionId: string) => boolean;
   /** False on hosts with inbound A2A disabled; hides and rejects the A2A-only submit tool. */
@@ -753,12 +755,29 @@ export class ReviewHandBack {
 
   /** The stdio fallback's Layer B coordinator tools; `run` is the same executor the native/HTTP surfaces use. */
   coordinatorHandler(run: (sessionId: string, tool: string, args: Record<string, unknown>) => Promise<string>,
-    options: { blocked?: (sessionId: string) => boolean; isPm?: (sessionId: string) => Promise<boolean> } = {}) {
+    options: {
+      blocked?: (sessionId: string) => boolean;
+      isPm?: (sessionId: string) => Promise<boolean>;
+      allowedTools?: (sessionId: string) => Promise<ReadonlySet<string>>;
+    } = {}) {
     return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
       const reply = replier(res), call = await this.authorized(req, reply);
       if (!call) return;
       if (call.body.tool === '__coordinator_visibility__') {
-        return reply(200, { text: JSON.stringify({ pm: (await options.isPm?.(call.sessionId)) === true }) });
+        if (options.blocked?.(call.sessionId)) {
+          return reply(200, { text: JSON.stringify({ pm: false, tools: [] }) });
+        }
+        if (options.allowedTools) {
+          try {
+            const allowed = await options.allowedTools(call.sessionId);
+            const tools = COORDINATOR_TOOL_NAMES.filter(name => allowed.has(name));
+            return reply(200, { text: JSON.stringify({ pm: tools.length === COORDINATOR_TOOL_NAMES.length, tools }) });
+          } catch {
+            return reply(200, { text: JSON.stringify({ pm: false, tools: [] }) });
+          }
+        }
+        const pm = (await options.isPm?.(call.sessionId)) === true;
+        return reply(200, { text: JSON.stringify({ pm, tools: pm ? [...COORDINATOR_TOOL_NAMES] : [] }) });
       }
       // M3: a session that is itself running an A2A task can never use the Layer B surface.
       if (options.blocked?.(call.sessionId)) {
@@ -822,12 +841,23 @@ export class ReviewHandBack {
           ? CORE_MCP_TOOLS.filter(tool => tool.name !== SUBMIT_TOOL)
           : CORE_MCP_TOOLS;
         // Layer B coordinator tools: only when injected AND the session is NOT running an A2A task.
-        let coordinatorVisible = false;
+        // Per-session visibility is driven by `CapabilityPack[]` (`allowedCoordinatorTools`), with
+        // legacy `coordinatorPm` boolean fallback for callers that only supply a PM predicate.
+        let allowedCoordinator: ReadonlySet<string> = new Set();
         if (handlers.runCoordinator && !(handlers.hasA2AExecution?.(sessionId) ?? false)) {
-          try { coordinatorVisible = handlers.coordinatorPm ? await handlers.coordinatorPm(sessionId) : false; }
-          catch { coordinatorVisible = false; }
+          try {
+            if (handlers.allowedCoordinatorTools) {
+              allowedCoordinator = await handlers.allowedCoordinatorTools(sessionId);
+            } else if (handlers.coordinatorPm && await handlers.coordinatorPm(sessionId)) {
+              allowedCoordinator = new Set(COORDINATOR_TOOL_NAMES);
+            }
+          } catch {
+            allowedCoordinator = new Set();
+          }
         }
-        const coordinatorTools = coordinatorVisible ? coordinatorMcpTools() : [];
+        const coordinatorTools = allowedCoordinator.size > 0
+          ? coordinatorMcpTools().filter(tool => allowedCoordinator.has(tool.name))
+          : [];
         return send({ tools: [...(a2aToolsVisible ? [...coreTools, ...A2A_MCP_TOOLS] : coreTools), ...coordinatorTools] });
       }
       if (method === 'tools/call') {
