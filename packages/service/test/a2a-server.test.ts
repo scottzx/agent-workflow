@@ -16,6 +16,7 @@ import { ClientFactory, ClientFactoryOptions, type Client, type RequestOptions }
 import { ServerCallContext } from '@a2a-js/sdk/server';
 import { toSafeError, type SafeError } from '@1agents/acp-service/runtime';
 import { createA2AServer, FileA2AStore, runA2APreflight, type A2AServerOptions } from '../src/a2a/index.js';
+import type { A2AExecutionRef } from '../src/a2a/execution-binding.js';
 import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 
 const token = 'a2a-test-bearer';
@@ -33,7 +34,7 @@ class DeferredBackend implements A2ABackend {
   readonly preparations: A2APrepareInput[] = [];
   readonly runs: Array<{
     target: A2ATarget; prompt: string; requestId: string; signal: AbortSignal;
-    execution?: { jobId: string; attemptId: string };
+    execution?: A2AExecutionRef;
     result: ReturnType<typeof deferred<A2ARunResult>>;
   }> = [];
 
@@ -46,7 +47,7 @@ class DeferredBackend implements A2ABackend {
     };
   }
 
-  async run(target: A2ATarget, prompt: string, options: { requestId: string; signal: AbortSignal; execution?: { jobId: string; attemptId: string } }): Promise<A2ARunResult> {
+  async run(target: A2ATarget, prompt: string, options: { requestId: string; signal: AbortSignal; execution?: A2AExecutionRef }): Promise<A2ARunResult> {
     const result = deferred<A2ARunResult>();
     const call = { target: structuredClone(target), prompt, requestId: options.requestId, signal: options.signal,
       ...(options.execution ? { execution: { ...options.execution } } : {}), result };
@@ -721,9 +722,49 @@ test('gateway execution metadata is forwarded to the run and kept out of session
   const f = await fixture(t);
   const task = await submit(f.client, message('work', { metadata: { cwd: '/tmp/a2a-project', execution: { jobId: 'job-1', attemptId: 'attempt-1' } } }));
   assert.deepEqual(f.backend.preparations[0], { sessionId: undefined, cwd: '/tmp/a2a-project', agentPreset: 'coding' });
-  assert.deepEqual(f.backend.runs[0]?.execution, { jobId: 'job-1', attemptId: 'attempt-1' });
+  assert.deepEqual(f.backend.runs[0]?.execution, {
+    jobId: 'job-1',
+    attemptId: 'attempt-1',
+    traceId: 'job-1',
+    projectRoot: '/tmp/a2a-project',
+  });
   f.backend.runs[0]!.result.resolve({ text: 'done', outcome: 'completed' });
   await waitForTask(f.client, task.id, TaskState.TASK_STATE_COMPLETED);
+});
+
+test('canceling an input-required A2A task triggers backend.onJobTerminal for Phase B-1 token revocation', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const terminalCalls: Array<{ jobId: string; outcome: string; reason?: string }> = [];
+  (f.backend as unknown as { onJobTerminal?: (jobId: string, outcome: string, reason?: string) => void }).onJobTerminal = (jobId, outcome, reason) => {
+    terminalCalls.push({ jobId, outcome, reason });
+  };
+  const task = await submit(f.client, message('need input', {
+    metadata: { cwd: '/tmp/a2a-project', execution: { jobId: 'job-wait', attemptId: 'attempt-1', originSessionId: 'origin-pm', traceId: 'trace-root' } },
+  }));
+  assert.equal(f.backend.runs[0]?.execution?.traceId, 'trace-root');
+  assert.equal(f.backend.runs[0]?.execution?.originSessionId, 'origin-pm');
+  f.backend.runs[0]!.result.resolve({ text: 'waiting for user', outcome: 'input-required' });
+  await waitForTask(f.client, task.id, TaskState.TASK_STATE_INPUT_REQUIRED);
+  assert.equal(terminalCalls.length, 0);
+  await f.client.cancelTask(CancelTaskRequest.fromJSON({ id: task.id }), authenticated);
+  await waitForTask(f.client, task.id, TaskState.TASK_STATE_CANCELED);
+  assert.deepEqual(terminalCalls, [{ jobId: 'job-wait', outcome: 'canceled', reason: 'a2a_awaiting_input_canceled' }]);
+});
+
+test('resubmitting an input-required A2A task releases awaiting input and triggers backend.onJobTerminal', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  const terminalCalls: Array<{ jobId: string; outcome: string; reason?: string }> = [];
+  (f.backend as unknown as { onJobTerminal?: (jobId: string, outcome: string, reason?: string) => void }).onJobTerminal = (jobId, outcome, reason) => {
+    terminalCalls.push({ jobId, outcome, reason });
+  };
+  const task = await submit(f.client, message('need manual takeover', {
+    metadata: { cwd: '/tmp/a2a-project', execution: { jobId: 'job-release', attemptId: 'attempt-1', originSessionId: 'origin-pm', traceId: 'trace-release' } },
+  }));
+  f.backend.runs[0]!.result.resolve({ text: 'waiting for human', outcome: 'input-required' });
+  await waitForTask(f.client, task.id, TaskState.TASK_STATE_INPUT_REQUIRED);
+  assert.equal(terminalCalls.length, 0);
+  await f.host.resubmit({ sessionId: f.backend.runs[0]!.target.sessionId, summary: 'completed by human' });
+  assert.deepEqual(terminalCalls, [{ jobId: 'job-release', outcome: 'completed', reason: 'a2a_input_released' }]);
 });
 
 test('slow allowed webhooks do not delay SendMessage or completion, and push configs support standard CRUD', { timeout: 10000 }, async t => {

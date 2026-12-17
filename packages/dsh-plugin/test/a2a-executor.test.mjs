@@ -53,8 +53,9 @@ test('an A2A execution binding lasts for the prompt and clears when the turn end
   const execution = { jobId: 'job-1', attemptId: 'attempt-1' };
   const run = f.backend.run(target, 'bound', { requestId: 'bound', signal: new AbortController().signal, execution });
   await f.admitted.promise;
-  assert.deepEqual(during, execution);
-  assert.deepEqual(currentA2AExecution(target.sessionId), execution);
+  const expectedBinding = { ...execution, traceId: 'job-1', projectRoot: target.cwd };
+  assert.deepEqual(during, expectedBinding);
+  assert.deepEqual(currentA2AExecution(target.sessionId), expectedBinding);
   const agent = f.agents.get(target.sessionId);
   f.claim(agent, 'bound', 1); f.output(agent, 1, 'done'); f.finish(agent, 1, { kind: 'completed' });
   assert.equal((await run).outcome, 'completed');

@@ -101,7 +101,7 @@ async function waitForPreparation(previous: Promise<void>, signal: AbortSignal):
 /** Validate application metadata before the SDK starts an execution. */
 export function parseA2AInput(request: SendMessageRequest, options: A2AExecutionOptions): {
   prompt: string; input: A2APrepareInput; resultContract?: A2AResultContract;
-  execution?: { jobId: string; attemptId: string };
+  execution?: { jobId: string; attemptId: string; originSessionId?: string; traceId?: string };
 } {
   const message = request.message;
   if (!message?.messageId.trim() || message.role !== Role.ROLE_USER) throw new RequestMalformedError('A user message with messageId is required');
@@ -156,23 +156,38 @@ export function parseA2AInput(request: SendMessageRequest, options: A2AExecution
     ...(execution ? { execution } : {}) };
 }
 
-function executionOf(value: unknown): { jobId: string; attemptId: string } | undefined {
+function executionOf(value: unknown): { jobId: string; attemptId: string; originSessionId?: string; traceId?: string } | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new RequestMalformedError('execution must be an object');
   const record = value as Record<string, unknown>;
-  for (const key of Object.keys(record)) if (key !== 'jobId' && key !== 'attemptId') throw new RequestMalformedError(`Unknown metadata.1agents.execution field: ${key}`);
+  for (const key of Object.keys(record)) {
+    if (key !== 'jobId' && key !== 'attemptId' && key !== 'originSessionId' && key !== 'traceId') {
+      throw new RequestMalformedError(`Unknown metadata.1agents.execution field: ${key}`);
+    }
+  }
   for (const key of ['jobId', 'attemptId'] as const) {
     const item = record[key];
     if (typeof item !== 'string' || !item.trim() || item.length > 512 || item.includes('\0')) throw new RequestMalformedError(`execution.${key} must be a nonempty string`);
   }
-  return { jobId: (record.jobId as string).trim(), attemptId: (record.attemptId as string).trim() };
+  for (const key of ['originSessionId', 'traceId'] as const) {
+    const item = record[key];
+    if (item !== undefined && (typeof item !== 'string' || !item.trim() || item.length > 512 || item.includes('\0'))) {
+      throw new RequestMalformedError(`execution.${key} must be a nonempty string`);
+    }
+  }
+  return {
+    jobId: (record.jobId as string).trim(),
+    attemptId: (record.attemptId as string).trim(),
+    ...(typeof record.originSessionId === 'string' ? { originSessionId: record.originSessionId.trim() } : {}),
+    ...(typeof record.traceId === 'string' ? { traceId: record.traceId.trim() } : {}),
+  };
 }
 
 /** SDK owns the execution lifetime; an HTTP disconnect never aborts this signal. */
 export class A2ASessionExecutor implements AgentExecutor {
   private readonly capacity: CapacityQueue;
   private readonly active = new Map<string, { controller: AbortController; done: Promise<void> }>();
-  private readonly awaitingInput = new Map<string, { contextId: string; target: A2ATarget; result: A2AResultMetadata }>();
+  private readonly awaitingInput = new Map<string, { contextId: string; target: A2ATarget; result: A2AResultMetadata; execution?: { jobId: string; attemptId: string } }>();
   private readonly preparing = new Map<string, Promise<void>>();
   private stopped = false;
   constructor(private readonly backend: A2ABackend, private readonly store: FileA2AStore, private readonly options: A2AExecutionOptions) {
@@ -210,7 +225,13 @@ export class A2ASessionExecutor implements AgentExecutor {
   isRunning(taskId: string): boolean { return this.active.has(taskId); }
 
   /** A person took the session over: the pending question is no longer answered through A2A. */
-  releaseInput(taskId: string): void { this.awaitingInput.delete(taskId); }
+  async releaseInput(taskId: string): Promise<void> {
+    const pending = this.awaitingInput.get(taskId);
+    this.awaitingInput.delete(taskId);
+    if (pending?.execution) {
+      try { await this.backend.onJobTerminal?.(pending.execution.jobId, 'completed', 'a2a_input_released'); } catch { /* fail-open */ }
+    }
+  }
 
   async execute(context: RequestContext, bus: ExecutionEventBus): Promise<void> {
     if (this.stopped) throw new UnsupportedOperationError('A2A host is stopping');
@@ -375,8 +396,17 @@ export class A2ASessionExecutor implements AgentExecutor {
           } else status(TaskState.TASK_STATE_WORKING);
         });
       };
+      const enrichedExecution = parsed.execution
+        ? {
+          ...parsed.execution,
+          traceId: parsed.execution.traceId ?? parsed.execution.jobId,
+          ...(target.roleId ? { roleId: target.roleId } : {}),
+          ...(input.sandboxMode ? { sandboxMode: input.sandboxMode } : {}),
+          ...(target.cwd ? { projectRoot: target.cwd } : {}),
+        }
+        : undefined;
       const result = await this.backend.run(target, promptPrefix + prompt, { requestId, signal: controller.signal, beforeStart, onCapacity,
-        ...(parsed.execution ? { execution: parsed.execution } : {}) });
+        ...(enrichedExecution ? { execution: enrichedExecution } : {}) });
       // M2: take the DIRECT sample the moment the turn returns, BEFORE the first metadata build.
       //
       // The build below can throw on its own (artifact validation, a preflight directory that moved),
@@ -416,6 +446,7 @@ export class A2ASessionExecutor implements AgentExecutor {
       }
       if (result.outcome === 'input-required') this.awaitingInput.set(context.taskId, {
         contextId: context.contextId, target, result: resultMetadata,
+        ...(enrichedExecution ? { execution: enrichedExecution } : {}),
       });
       const error = result.outcome === 'failed'
         ? toSafeError(returnedError, { origin: 'a2a', operationId: requestId }) : undefined;
@@ -462,6 +493,10 @@ export class A2ASessionExecutor implements AgentExecutor {
       bus.publish(AgentEvent.statusUpdate({ taskId, contextId: pending.contextId,
         status: { state: TaskState.TASK_STATE_CANCELED, timestamp: result.finishedAt, message: undefined },
         metadata: { '1agents': { ...pending.target, result } } }));
+      if (pending.execution?.jobId) {
+        try { await this.backend.onJobTerminal?.(pending.execution.jobId, 'canceled', 'a2a_awaiting_input_canceled'); }
+        catch { /* fail-open: cancellation already settled */ }
+      }
       return;
     }
     execution.controller.abort(new Error('A2A task canceled'));

@@ -166,4 +166,6 @@ export interface A2ABackend {
   status?(target: A2ATarget): Promise<A2ASessionStatus>;
   /** Controlled delete: ACP session/delete, never DSH history. The gateway sends it only when allowDelete is set. */
   delete?(target: A2ATarget): Promise<A2ACloseResult>;
+  /** Optional Phase B-1 hook invoked when a job transitions to a terminal state outside `run()` (e.g. canceling an `input-required` task). */
+  onJobTerminal?(jobId: string, outcome: 'completed' | 'failed' | 'canceled', reason?: string): Promise<void> | void;
 }

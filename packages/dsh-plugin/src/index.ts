@@ -79,10 +79,14 @@ export { PR_COACH_PRESET_ID, PR_COACH_ROLE_ID, PR_COACH_SKILLS, prCoachPresetDef
 export {
   ACP_MCP_SERVICE_NAME,
   CONVERSATION_MCP_SERVER_NAME,
+  DREAMMATE_SESSION_AUTH_SERVICE_NAME,
+  revokeDreamMateJobToken,
+  type AcpMcpExecutionContext,
   type AcpMcpProvider,
   type AcpMcpProviderResult,
   type AcpMcpRegistry,
   type AcpMcpSessionContext,
+  type DreammateSessionAuthService,
 } from './mcp-registry.js';
 export {
   TOOL_CATALOG_SERVICE_NAME,

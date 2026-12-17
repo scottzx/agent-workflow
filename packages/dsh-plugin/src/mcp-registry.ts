@@ -11,6 +11,60 @@ import type { McpServer } from '@agentclientprotocol/sdk';
 /** Cordis service name provided unconditionally by `oneagents-acp`. */
 export const ACP_MCP_SERVICE_NAME = 'oneagentsAcpMcp';
 
+/** Optional Cordis service provided by `dreammate-node` DSH plugin for Phase B-1 session/job token lifecycle. */
+export const DREAMMATE_SESSION_AUTH_SERVICE_NAME = 'dreammateSessionAuth';
+
+/**
+ * Fail-open Phase B-1 hook: when an L3 A2A Worker job reaches a terminal state (`completed` /
+ * `failed` / `canceled`), ask the optional `dreammateSessionAuth` Cordis service to revoke its
+ * `dmt_` tokens. Non-terminal outcomes (such as `input-required`) are skipped.
+ */
+export async function revokeDreamMateJobToken(
+  ctx: unknown,
+  jobId: string | undefined,
+  outcome: 'completed' | 'failed' | 'canceled' | 'input-required',
+  reason?: string,
+): Promise<boolean> {
+  if (!jobId || !jobId.trim() || outcome === 'input-required') return false;
+  let auth: DreammateSessionAuthService | undefined;
+  try {
+    const carrier = ctx as { get?: (name: string) => unknown; [key: string]: unknown } | undefined;
+    if (typeof carrier?.get === 'function') {
+      auth = carrier.get(DREAMMATE_SESSION_AUTH_SERVICE_NAME) as DreammateSessionAuthService | undefined;
+    }
+    if (!auth && carrier && typeof carrier === 'object') {
+      auth = carrier[DREAMMATE_SESSION_AUTH_SERVICE_NAME] as DreammateSessionAuthService | undefined;
+    }
+  } catch {
+    return false;
+  }
+  if (typeof auth?.revokeJob !== 'function') return false;
+  try {
+    await auth.revokeJob(jobId.trim(), reason ?? `a2a_${outcome}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface DreammateSessionAuthService {
+  revokeJob?(jobId: string, reason?: string): Promise<{ revokedCount?: number } | void>;
+}
+
+/** Optional read-only execution metadata forwarded on `AcpMcpSessionContext` for L3 Worker scoped-token issuance. */
+export interface AcpMcpExecutionContext {
+  readonly originSessionId?: string;
+  readonly jobId?: string;
+  readonly attemptId?: string;
+  readonly traceId?: string;
+  readonly roleLayer?: 'L1' | 'L2' | 'L3';
+  readonly roleId?: string;
+  readonly sandboxMode?: 'read-only';
+  readonly projectRoot?: string;
+  /** Optional pre-translated TokenScope; omitted lets the auth provider apply safe defaults. */
+  readonly scope?: Readonly<Record<string, unknown>>;
+}
+
 /** The conversation identity-anchor MCP server name; the built-in provider runs under this name. */
 export const CONVERSATION_MCP_SERVER_NAME = 'oneagents-conversation';
 
@@ -40,6 +94,12 @@ export interface AcpMcpSessionContext {
    * means the Agent advertised nothing and providers must fall back to their own conservative defaults.
    */
   readonly mcpCapabilities?: { readonly http?: boolean; readonly sse?: boolean };
+  /**
+   * Present when this ACP session is running an active A2A Worker execution (L3), allowing MCP
+   * providers such as `dreammate-node` to issue job-scoped `dmt_` tokens with locked `traceId`
+   * and `readOnly` enforcement without `1ACP` holding root issuer credentials.
+   */
+  readonly execution?: AcpMcpExecutionContext;
 }
 
 export type AcpMcpProviderResult =
@@ -214,6 +274,12 @@ export class AcpMcpServerRegistry {
       if (left.order !== right.order) return left.order - right.order;
       return left.seq - right.seq;
     });
+    const frozenExecution = context.execution
+      ? Object.freeze({
+        ...context.execution,
+        ...(context.execution.scope ? { scope: Object.freeze({ ...context.execution.scope }) } : {}),
+      })
+      : undefined;
     const frozenContext: AcpMcpSessionContext = Object.freeze({
       sessionId: context.sessionId,
       agent: context.agent,
@@ -221,6 +287,7 @@ export class AcpMcpServerRegistry {
       lifecycle: context.lifecycle,
       // Freeze a defensive copy only when negotiated, so the context shape is unchanged for older callers.
       ...(context.mcpCapabilities ? { mcpCapabilities: Object.freeze({ ...context.mcpCapabilities }) } : {}),
+      ...(frozenExecution ? { execution: frozenExecution } : {}),
     });
     const servers: McpServer[] = [];
     const seenNames = new Map<string, string>();

@@ -5,7 +5,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AcpMcpServerRegistry, CONVERSATION_MCP_SERVER_NAME, normalizeAcpMcpServer } from '../dist/mcp-registry.js';
+import {
+  AcpMcpServerRegistry,
+  CONVERSATION_MCP_SERVER_NAME,
+  DREAMMATE_SESSION_AUTH_SERVICE_NAME,
+  normalizeAcpMcpServer,
+  revokeDreamMateJobToken,
+} from '../dist/mcp-registry.js';
 import { ReviewHandBack } from '../dist/review.js';
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -294,4 +300,66 @@ test('resolveAll freezes and passes mcpCapabilities through to providers only wh
   assert.throws(() => { seen[0].mcpCapabilities.http = false; }, TypeError);
   await registry.resolveAll({ sessionId: 'sess-cap2', agent: 'agy2', cwd: '/tmp', lifecycle: 'new' });
   assert.equal('mcpCapabilities' in seen[1], false, 'no capability must leave the context shape unchanged');
+});
+
+test('Phase B-1: resolveAll freezes and forwards AcpMcpSessionContext.execution only when supplied', async () => {
+  const registry = new AcpMcpServerRegistry();
+  const seen = [];
+  registry.register({
+    id: 'dreammate-node',
+    resolve(context) { seen.push(context); return null; },
+  });
+  await registry.resolveAll({
+    sessionId: 'sess-l3',
+    agent: 'agy2',
+    cwd: '/work/repo',
+    lifecycle: 'new',
+    execution: {
+      originSessionId: 'sess-pm',
+      jobId: 'job-123',
+      attemptId: 'att-1',
+      traceId: 'trace-123',
+      roleLayer: 'L3',
+      roleId: 'pr-delivery',
+      sandboxMode: 'read-only',
+      projectRoot: '/work/repo',
+      scope: { readOnly: true },
+    },
+  });
+  assert.equal(seen[0].execution.jobId, 'job-123');
+  assert.equal(seen[0].execution.sandboxMode, 'read-only');
+  assert.equal(seen[0].execution.roleLayer, 'L3');
+  assert.throws(() => { seen[0].execution.jobId = 'forged'; }, TypeError);
+  assert.throws(() => { seen[0].execution.scope.readOnly = false; }, TypeError);
+
+  await registry.resolveAll({ sessionId: 'sess-l2', agent: 'agy2', cwd: '/work/repo', lifecycle: 'new' });
+  assert.equal('execution' in seen[1], false, 'L1/L2 sessions omit execution');
+});
+
+test('Phase B-1: revokeDreamMateJobToken revokes on terminal outcomes, skips input-required, and fails open', async () => {
+  assert.equal(DREAMMATE_SESSION_AUTH_SERVICE_NAME, 'dreammateSessionAuth');
+  const calls = [];
+  const ctxWithGet = {
+    get: name => name === 'dreammateSessionAuth'
+      ? { revokeJob: async (jobId, reason) => { calls.push({ jobId, reason }); return { revokedCount: 1 }; } }
+      : undefined,
+  };
+  assert.equal(await revokeDreamMateJobToken(ctxWithGet, 'job-1', 'completed'), true);
+  assert.equal(await revokeDreamMateJobToken(ctxWithGet, 'job-2', 'failed', 'a2a_aborted'), true);
+  assert.equal(await revokeDreamMateJobToken(ctxWithGet, 'job-3', 'canceled'), true);
+  assert.equal(await revokeDreamMateJobToken(ctxWithGet, 'job-4', 'input-required'), false);
+  assert.deepEqual(calls, [
+    { jobId: 'job-1', reason: 'a2a_completed' },
+    { jobId: 'job-2', reason: 'a2a_aborted' },
+    { jobId: 'job-3', reason: 'a2a_canceled' },
+  ]);
+
+  // Missing service, throwing Cordis proxy, and throwing revokeJob all fail open.
+  assert.equal(await revokeDreamMateJobToken({}, 'job-5', 'completed'), false);
+  const throwingCtx = { get: () => { throw new Error('cordis proxy error'); } };
+  assert.equal(await revokeDreamMateJobToken(throwingCtx, 'job-6', 'completed'), false);
+  const failingAuth = {
+    dreammateSessionAuth: { revokeJob: async () => { throw new Error('network down'); } },
+  };
+  assert.equal(await revokeDreamMateJobToken(failingAuth, 'job-7', 'failed'), false);
 });
