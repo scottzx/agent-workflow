@@ -132,7 +132,7 @@ test('legacy remote import is explicit, idempotent, credential-free and never re
   const directory = new TargetDirectory(root, remotes);
   const initial = directory.ensureLegacyRemotes();
   assert.deepEqual(initial.importedTargets.sort(), ['host:backup', 'host:local']);
-  assert.deepEqual(directory.ensureLegacyRemotes(), { importedConnections: [], importedTargets: [] });
+  assert.deepEqual(directory.ensureLegacyRemotes(), { importedConnections: [], importedTargets: [], prunedTargets: [] });
   assert.equal(directory.resolve('host:local', { cwd: '/anything', agentPreset: 'standard', prompt: 'A' }).remote, 'local');
   directory.invoke('execution_target_delete', { targetId: 'host:local' });
   directory.invoke('execution_connection_delete', { connectionId: 'remote:local' });
@@ -225,6 +225,10 @@ test('ensureLegacyRemotes prunes stale legacy:<remote> auto-imported targets and
   assert.equal(directory.getTarget('legacy:local').targetId, 'legacy:local');
   const imported = directory.ensureLegacyRemotes();
   assert.deepEqual(imported.importedTargets, ['host:local', 'host:backup']);
+  assert.deepEqual(imported.prunedTargets, ['legacy:local']);
   assert.throws(() => directory.getTarget('legacy:local'), /not found/);
   assert.equal(directory.getTarget('host:local').name, 'Host local');
+  // Second call is idempotent.
+  const second = directory.ensureLegacyRemotes();
+  assert.deepEqual(second, { importedConnections: [], importedTargets: [], prunedTargets: [] });
 });

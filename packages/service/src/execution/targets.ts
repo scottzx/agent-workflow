@@ -221,19 +221,21 @@ export class TargetDirectory {
   }
 
   /** Explicit compatibility import of configured aliases only; never discovers presets or remote roles. */
-  ensureLegacyRemotes(): { importedConnections: string[]; importedTargets: string[] } {
-    const next = clone(this.state), importedConnections: string[] = [], importedTargets: string[] = [];
+  ensureLegacyRemotes(): { importedConnections: string[]; importedTargets: string[]; prunedTargets: string[] } {
+    const next = clone(this.state), importedConnections: string[] = [], importedTargets: string[] = [], prunedTargets: string[] = [];
     const now = new Date().toISOString();
-    let prunedLegacy = false;
     for (const remote of Object.keys(this.remotes)) {
       const connectionId = id.parse(`remote:${remote}`), targetId = id.parse(`host:${remote}`);
       const staleLegacyId = `legacy:${remote}`;
       const beforeCount = next.targets.length;
-      next.targets = next.targets.filter(item => !(item.targetId === staleLegacyId && item.kind === 'agent_host' && item.connectionId === connectionId));
-      if (next.targets.length !== beforeCount) {
-        this.health.delete(staleLegacyId);
-        prunedLegacy = true;
-      }
+      next.targets = next.targets.filter(item => !(
+        item.targetId === staleLegacyId
+        && item.kind === 'agent_host'
+        && item.connectionId === connectionId
+        && item.configVersion === 1
+        && Object.keys(item.binding ?? {}).length === 0
+      ));
+      if (next.targets.length !== beforeCount) prunedTargets.push(staleLegacyId);
       const connection = next.connections.find(item => item.connectionId === connectionId);
       if (connection && (connection.provider !== 'a2a' || connection.remote !== remote)) throw new Error('Legacy connection ID conflicts with configured remote');
       if (!connection && !next.usedConnectionIds.includes(connectionId)) {
@@ -248,8 +250,11 @@ export class TargetDirectory {
         next.usedTargetIds.push(targetId); importedTargets.push(targetId);
       }
     }
-    if (importedConnections.length || importedTargets.length || prunedLegacy) this.commit(next);
-    return { importedConnections, importedTargets };
+    if (importedConnections.length || importedTargets.length || prunedTargets.length) {
+      this.commit(next);
+      for (const prunedId of prunedTargets) this.health.delete(prunedId);
+    }
+    return { importedConnections, importedTargets, prunedTargets };
   }
 
   private validateConnection(connection: ExecutionConnection): void {

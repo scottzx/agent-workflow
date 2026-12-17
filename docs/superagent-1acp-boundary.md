@@ -69,7 +69,7 @@
 - **cwd 已由 A 解决**：A 提供绝对 cwd，B 只校验、不猜目录（A `src/core/model.ts:155-169`、`src/executor/a2a.ts:621-638`）；`A2ADelegationSpec` 已含 `cwd`，实测 `targetSnapshot.cwd` 自动继承；早前的 400 归为修复前状态。
 - **事件名已改**：A 的 eventType `ticket.ready` / `ticket.blocked` 改为 `report.ready` / `report.blocked`（A `src/client/locales.ts:449-450`）。
 - **改造单独立单**：事件推送改造单独立单，不混 PR 5。
-- A 侧宿主实测已配置 `DSH_A2A_TARGET_ID=host:scott-mac-dsh`（原 `legacy:scott-mac-dsh`，已由 PR #156 统一改为 `host:` 前缀），故未显式指定 target 的委托默认落在该 target 上——这解释了此前不带 target 也能派单成功。
+- 历史配置（2026-11-29 实测 A 侧宿主曾配置 `DSH_A2A_TARGET_ID=legacy:scott-mac-dsh`）；自 PR #156 起本仓自动导入的通用宿主 ID 前缀统一改为 `host:<remote>`（零历史兼容），部署后 A 侧宿主环境变量需同步改为 `host:scott-mac-dsh`。
 
 ## 7. 待用户决策
 
