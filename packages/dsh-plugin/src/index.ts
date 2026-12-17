@@ -69,6 +69,11 @@ import { registerPrCoachPreset } from './preset.js';
 import { normalizeHiddenAgents, partitionPresets, presetCatalog, presetVisibilityFile, readPresetVisibility, sameHidden, writePresetVisibility } from './preset-visibility.js';
 import { loadDshTools } from './host-runtime.js';
 import { ACP_MCP_SERVICE_NAME, AcpMcpServerRegistry, CONVERSATION_MCP_SERVER_NAME } from './mcp-registry.js';
+import {
+  TOOL_CATALOG_SERVICE_NAME,
+  buildDefaultToolCatalog,
+  createToolCatalogService,
+} from './tool-catalog.js';
 export type { DshA2AOptions } from './a2a.js';
 export { PR_COACH_PRESET_ID, PR_COACH_ROLE_ID, PR_COACH_SKILLS, prCoachPresetDefinition, registerPrCoachPreset } from './preset.js';
 export {
@@ -79,6 +84,16 @@ export {
   type AcpMcpRegistry,
   type AcpMcpSessionContext,
 } from './mcp-registry.js';
+export {
+  TOOL_CATALOG_SERVICE_NAME,
+  buildDefaultToolCatalog,
+  createToolCatalogService,
+  type OneAgentsToolCatalog,
+  type OneAgentsToolCatalogListener,
+  type OneAgentsToolCatalogRegistry,
+  type OneAgentsToolCatalogService,
+  type ToolCatalogGroup,
+} from './tool-catalog.js';
 
 /** Kept identical to packages/service/src/dsh.ts. Do not re-export them from the package root: that cycle breaks HMR. */
 export const name = 'oneagents-acp';
@@ -216,11 +231,16 @@ export async function apply(ctx: Context, input: DshPluginInput = {}): Promise<v
     adapter.mcpServersFor = context => mcpRegistry.resolveAll(context);
     stops.push(() => { mcpRegistry.dispose(); });
     const mcpService = mcpRegistry.service();
+    const toolCatalogRegistry = createToolCatalogService(buildDefaultToolCatalog({ hasGateway: Boolean(gateway) }));
+    stops.push(() => { toolCatalogRegistry.dispose(); });
+    const toolCatalogService = toolCatalogRegistry.service();
     const reflect = (ctx as unknown as { reflect?: { provide?: (serviceName: string, value: unknown) => () => void } }).reflect;
     if (typeof reflect?.provide === 'function') {
       track(reflect.provide(ACP_MCP_SERVICE_NAME, mcpService));
+      track(reflect.provide(TOOL_CATALOG_SERVICE_NAME, toolCatalogService));
     } else {
       ctx.provide(ACP_MCP_SERVICE_NAME, mcpService);
+      ctx.provide(TOOL_CATALOG_SERVICE_NAME, toolCatalogService);
     }
     track(ctx.llm.registerAdapter(['1agents-acp'], adapter));
     // Archiving a Session in DSH stops its work but never reaches the service daemon, where the
