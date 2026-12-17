@@ -228,6 +228,8 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       cwd: { type: 'string', description: 'targets：扫描目录；省略取当前会话 cwd。', maxLength: 4096 },
       includeDisabled: { type: 'boolean', description: 'targets：是否包含已停用目标。' },
       roleId: idStr('role_rules：要读取规则的角色 ID。'),
+      phase: { type: 'string', enum: ['all', 'implement', 'review', 'gate', 'coach'], description: 'role_rules：规则阶段过滤（默认 all）。' },
+      projectRoot: { type: 'string', description: 'role_rules：可选项目根目录（受围栏约束）。', maxLength: 4096 },
     },
     required: [],
   },

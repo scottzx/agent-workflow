@@ -3699,9 +3699,6 @@ export class RemoteAgentGateway {
       ...(acceptanceInput.acceptance !== undefined ? { acceptance: acceptanceInput.acceptance } : {}),
     };
     assertProjectionInputBytes(projectionDigestFields, 'input.skillPack/input.acceptance');
-    if (this.config.workbench?.requireTodoForDispatch === true && !options.asyncTodo && !options.jobId) {
-      throw new Error('Todo binding is required for dispatching a new task (workbench.requireTodoForDispatch=true)');
-    }
     // Pull a v2 step workflow out of the forwarded input: only its Step-1 prompt is ever dispatched.
     let stepExtract = takeStepWorkflowInput(input.input);
     input = { ...input, input: stepExtract.rest };
@@ -3731,6 +3728,9 @@ export class RemoteAgentGateway {
       queueTodos = normalizeQueueTodoInputs(Array.isArray(todosRaw) ? todosRaw : [todosRaw]);
       const { todos: _todos, ...rest } = input.input;
       input = { ...input, input: rest };
+    }
+    if (this.config.workbench?.requireTodoForDispatch === true && !options.asyncTodo && !queueTodos && !options.jobId) {
+      throw new Error('Todo binding is required for dispatching a new task (workbench.requireTodoForDispatch=true)');
     }
     // PR-C: an `async_todo_dispatch` hands its ALREADY-normalized contracts in through an internal option.
     // One contract compiles to ONE step (so the native gates still run for a horizontal single todo);

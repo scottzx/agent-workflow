@@ -25,7 +25,7 @@ import { assertAllowedRoleProjectPath, readRoleRules, resolveProjectRootFromCwd,
 export const A2A_APPROVAL_MCP_SERVER_NAME = 'a2a-approval';
 export const A2A_APPROVAL_MCP_SERVICE_ID = 'mcp-a2a-approval';
 export const DEFAULT_A2A_GATEWAY_URL = 'http://127.0.0.1:36814';
-export const DEFAULT_COACH_AGENT = 'dreammate-mcp';
+export const DEFAULT_COACH_AGENT = 'coordinator';
 
 const id = z.string().trim().min(1).max(512);
 const promptText = z.string().min(1).max(256 * 1024).refine(value => Boolean(value.trim()), 'text must not be blank');
@@ -120,154 +120,153 @@ const todoIdsProp = (description: string, minItems?: number, maxItems = 100): Co
   items: strProp('一个 Todo ID。', 512),
 });
 
-const todoItemProp: CoordinatorProfileProperty = {
-  type: 'object',
-  description: '一项动态 Todo；非删除项必须提供明确 goal（≥8 字符，禁止占位词）。',
-  additionalProperties: false,
+const todoGatesProp: CoordinatorProfileProperty = {
+  type: 'object', description: '与 StepGatesConfig 同构的原生门禁；humanGate 省略时按 advancePolicy 推导。',
   properties: {
-    todoId: strProp('稳定 Todo ID。', 512),
-    title: strProp('标题。', 200),
-    goal: strProp('目标（≥8 字符，明确要完成什么）。', 4000),
-    caseId: strProp('可选 Case 分组。', 512),
-    dependsOn: todoIdsProp('会话层依赖。'),
-    waveId: strProp('可选波次 ID。', 512),
-    replacesTodoId: strProp('被替代 Todo。', 512),
-    advancePolicy: { type: 'string', description: '横向派单与整单终验策略。', enum: ['coordinator', 'auto_advance', 'person'] },
+    script: { type: 'object', description: '确定性脚本门禁。', additionalProperties: false, properties: {
+      checks: { type: 'array', description: '检查项 ID。', maxItems: 100, items: strProp('检查项。', 512) },
+      maxBounces: { type: 'integer', description: '脚本退回上限。', minimum: 0, maximum: 100 },
+    } },
+    checklist: { type: 'object', description: '独立 checker 复审门禁。', additionalProperties: false, properties: {
+      checklistRefs: { type: 'array', description: '清单引用。', maxItems: 100, items: strProp('清单引用。', 4096) },
+      maxRevisions: { type: 'integer', description: '清单退回上限。', minimum: 0, maximum: 100 },
+    } },
+    rubric: { type: 'object', description: '评分门禁。', additionalProperties: false, properties: {
+      dimensions: { type: 'array', description: '评分维度。', maxItems: 64, items: strProp('维度名。', 128) },
+      enforcement: { type: 'string', description: 'observe 或 block。', enum: ['observe', 'block'] },
+      maxBounces: { type: 'integer', description: 'block 模式退回上限。', minimum: 0, maximum: 100 },
+      threshold: { type: 'number', description: '0..1 阈值。', minimum: 0, maximum: 1 },
+    } },
+    humanGate: boolProp('是否要求工作台 person 放行；显式 false 与 person 出口互斥。'),
+  },
+  additionalProperties: false,
+};
+
+const todoAcceptanceProp: CoordinatorProfileProperty = {
+  type: 'object', description: '本 Todo 的完成定义；逐项结论只写板内 reviews。', additionalProperties: false,
+  properties: {
+    criteria: { type: 'array', description: '可核验完成标准。', minItems: 1, maxItems: 50, items: strProp('一条标准。', 2000) },
+    requiredArtifacts: { type: 'array', description: '必需产物相对路径。', maxItems: 50, items: strProp('相对路径。', 1024) },
+    allowHumanOverride: boolProp('默认 false；显式 true 仅允许工作台 person 凭冻结产物接管，coach 一律 403。'),
+  },
+  required: ['criteria'],
+};
+
+const todoWakePolicyProp: CoordinatorProfileProperty = {
+  type: 'object', description: '通知聚合与静默轻推策略。', additionalProperties: false,
+  properties: {
+    scope: { type: 'string', description: 'on_each/on_wave_all/on_failure_only。', enum: ['on_each', 'on_wave_all', 'on_failure_only'] },
+    notifyOnTerminal: boolProp('终态是否附带 Snapshot。'),
+    nudgeWhenIdle: boolProp('是否允许 Watchdog 轻推。'),
+    quietGraceMs: { type: 'integer', description: '静默宽限毫秒。', minimum: 30000, maximum: 86400000 },
+    maxNudges: { type: 'integer', description: '本 epoch 轻推上限。', minimum: 0, maximum: 10 },
+  },
+};
+
+const todoItemProp: CoordinatorProfileProperty = {
+  type: 'object', description: '一项动态 Todo；非删除项必须提供明确 goal（≥8 字符，禁止占位词）。', additionalProperties: false,
+  properties: {
+    todoId: strProp('稳定 Todo ID。', 512), title: strProp('标题。', 200), goal: strProp('目标（≥8 字符，明确要完成什么）。', 4000),
+    caseId: strProp('可选 Case 分组。', 512), dependsOn: todoIdsProp('会话层依赖。'),
+    waveId: strProp('可选波次 ID。', 512), replacesTodoId: strProp('被替代 Todo；落盘保留历史。', 512),
+    advancePolicy: { type: 'string', description: '仅横向派单与整单终验；不控制纵向释放。', enum: ['coordinator', 'auto_advance', 'person'] },
     submitMode: { type: 'string', description: '原生交卷模式。', enum: ['turn_end', 'ticket_submit'] },
-    gates: {
-      type: 'object', description: '原生门禁。', additionalProperties: false,
-      properties: {
-        script: { type: 'object', description: '脚本门禁。', additionalProperties: false, properties: {
-          checks: { type: 'array', description: '检查项。', maxItems: 100, items: strProp('检查项。', 512) },
-          maxBounces: { type: 'integer', description: '退回上限。', minimum: 0, maximum: 100 },
-        } },
-        checklist: { type: 'object', description: '清单门禁。', additionalProperties: false, properties: {
-          checklistRefs: { type: 'array', description: '清单引用。', maxItems: 100, items: strProp('引用。', 4096) },
-          maxRevisions: { type: 'integer', description: '退回上限。', minimum: 0, maximum: 100 },
-        } },
-        rubric: { type: 'object', description: '评分门禁。', additionalProperties: false, properties: {
-          dimensions: { type: 'array', description: '维度。', maxItems: 64, items: strProp('维度名。', 128) },
-          enforcement: { type: 'string', description: 'observe 或 block。', enum: ['observe', 'block'] },
-          maxBounces: { type: 'integer', description: '退回上限。', minimum: 0, maximum: 100 },
-          threshold: { type: 'number', description: '0..1 阈值。', minimum: 0, maximum: 1 },
-        } },
-        humanGate: boolProp('是否要求工作台 person 放行。'),
-      },
-    },
-    acceptance: {
-      type: 'object', description: '本 Todo 的完成定义（可选）。', additionalProperties: false,
-      properties: {
-        criteria: { type: 'array', description: '可核验完成标准。', minItems: 1, maxItems: 50, items: strProp('一条标准。', 2000) },
-        requiredArtifacts: { type: 'array', description: '必需产物相对路径。', maxItems: 50, items: strProp('相对路径。', 1024) },
-        allowHumanOverride: boolProp('默认 false。'),
-      },
-      required: ['criteria'],
-    },
-    wakePolicy: {
-      type: 'object', description: '通知聚合与轻推策略。', additionalProperties: false,
-      properties: {
-        scope: { type: 'string', description: 'on_each/on_wave_all/on_failure_only。', enum: ['on_each', 'on_wave_all', 'on_failure_only'] },
-        notifyOnTerminal: boolProp('终态是否附带 Snapshot。'),
-        nudgeWhenIdle: boolProp('是否允许 Watchdog 轻推。'),
-        quietGraceMs: { type: 'integer', description: '静默宽限毫秒。', minimum: 30000, maximum: 86400000 },
-        maxNudges: { type: 'integer', description: '轻推上限。', minimum: 0, maximum: 10 },
-      },
-    },
+    gates: todoGatesProp, acceptance: todoAcceptanceProp, wakePolicy: todoWakePolicyProp,
     atomicTaskId: strProp('Stage-1 原子任务包 ID。', 128),
     order: { type: 'integer', description: '排序值。', minimum: 0, maximum: 1000000 },
-    delete: boolProp('软删除；仅允许 {todoId, delete:true}。'),
+    delete: boolProp('软删除；仅允许 {todoId, delete:true}，不得删除活动 Job 绑定的 Todo。'),
   },
 };
 
 const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   {
     name: 'todo',
-    description: '管理当前会话的异步待办板：action="list"（无 items 时默认）列出待办及原生 Job/Step 状态；action="update"（传 items 时默认）批量创建/更新/软删除待办，非删除项必填有效 goal（≥8 字符、禁占位词）。',
+    description: '管理当前会话的异步待办板：action="list"（省略且无 items 时默认）列出待办及绑定的原生 Job/Step 状态；action="update"（或传 items 时）批量创建、修改或软删除待办，每条非删除项必填有效 goal（≥8 字符、禁占位词）。',
     parameters: {
-      action: { type: 'string', enum: ['list', 'update'], description: 'list 或 update；省略时有 items 则为 update，否则为 list。' },
+      action: { type: 'string', enum: ['list', 'update'], description: 'list（查询）或 update（创建/更新/删除）；省略时有 items 则为 update，否则为 list。' },
       lifecycle: { type: 'string', description: 'list：生命周期过滤。', enum: ['active', 'parked_waiting', 'blocked_human', 'terminal'] },
       caseId: strProp('list：Case 分组过滤。', 512),
-      limit: { type: 'integer', description: 'list：1..100。', minimum: 1, maximum: 100 },
+      limit: { type: 'integer', description: 'list：每页条数 1..100。', minimum: 1, maximum: 100 },
       offset: { type: 'integer', description: 'list：非负偏移。', minimum: 0 },
-      items: { type: 'array', description: 'update：1..50 项待办。', minItems: 1, maxItems: 50, items: todoItemProp },
-      expectedBoardRevision: { type: 'integer', description: 'update：乐观锁版本。', minimum: 0 },
+      items: { type: 'array', description: 'update：1..50 项待办；delete=true 仅允许 {todoId, delete:true}。', minItems: 1, maxItems: 50, items: todoItemProp },
+      expectedBoardRevision: { type: 'integer', description: 'update：乐观锁版本，冲突返回 409。', minimum: 0 },
       clientRequestId: strProp('update：幂等键。', 512),
     },
     required: [],
   },
   {
     name: 'task',
-    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符）；"continue" 续派已有 jobId；"query" 查单条（传 jobId）或列表；"review" 业务验收；"cancel" 取消；"ack" 确认通知。',
+    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。',
     parameters: {
-      action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作。' },
-      todoId: idProp('dispatch：待办板已有单条 todoId。'),
+      action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
+      todoId: idProp('dispatch：引用待办板已有单条 todoId。'),
       todo: { ...todoItemProp, description: 'dispatch：内联单条 Todo（需显式 todoId 与有效 goal）。' },
-      todoIds: todoIdsProp('dispatch：待办板已有 2..50 条 todoId 队列。', 2, 50),
-      todos: { type: 'array', description: 'dispatch：内联 2..50 条有序 Todo 队列。', minItems: 2, maxItems: 50, items: todoItemProp },
+      todoIds: todoIdsProp('dispatch：引用待办板已有 2..50 条 todoId 组成纵向队列。', 2, 50),
+      todos: { type: 'array', description: 'dispatch：内联 2..50 条有序渐进式 Todo 队列。', minItems: 2, maxItems: 50, items: todoItemProp },
       expectedBoardRevision: { type: 'integer', description: 'dispatch：待办板乐观锁版本。', minimum: 0 },
-      expectedTodoRevision: { type: 'integer', description: 'dispatch：单条 todoId 乐观锁版本。', minimum: 0 },
-      targetId: idProp('dispatch/query：执行目标 ID。'),
+      expectedTodoRevision: { type: 'integer', description: 'dispatch：单条 todoId 的乐观锁版本。', minimum: 0 },
+      targetId: idProp('dispatch/query：执行目标 ID；dispatch 省略时自动选唯一启用的 agent_host。'),
       remote: idProp('dispatch：兼容远端宿主名，自动归一化为 targetId="legacy:<remote>"。'),
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
-      cwd: { type: 'string', description: 'dispatch：工作目录；固定角色目标不要传。', maxLength: 4096 },
+      cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
-      isolationMerge: { type: 'string', enum: ['ff-only'], description: 'dispatch：验收后快进合并。' },
-      atomicTaskId: { type: 'string', description: 'dispatch：Stage-1 原子任务包 ID。', maxLength: 512 },
-      readOnlyPaths: strArrayProp('dispatch：额外只读路径。'),
+      isolationMerge: { type: 'string', enum: ['ff-only'], description: 'dispatch：仅显式指定时允许验收后快进合并。' },
+      atomicTaskId: { type: 'string', description: 'dispatch：Stage-1 原子任务包 ID（仅单条内联 todo 可传）。', maxLength: 512 },
+      readOnlyPaths: strArrayProp('dispatch：额外只读宿主路径。'),
       deliveryMode: { type: 'string', enum: ['none', 'artifacts', 'workspace_files', 'workspace_git'], description: 'dispatch/continue：交付方式。' },
-      routingRoleId: { type: 'string', description: 'dispatch：路由角色 ID。', maxLength: 512 },
+      routingRoleId: { type: 'string', description: 'dispatch：路由角色 ID（读取 routing.json）。', maxLength: 512 },
       routingSlot: { type: 'string', enum: ['worker', 'reviewer'], description: 'dispatch：路由槽位。' },
-      peerJobId: idProp('dispatch：同族约束对端任务 ID。'),
-      replacesJobId: idProp('dispatch：被替换任务 ID。'),
+      peerJobId: idProp('dispatch：异模型同族约束校验用的对端任务 ID。'),
+      replacesJobId: idProp('dispatch：被本任务替换的任务 ID。'),
       purpose: { type: 'string', description: 'dispatch：任务用途。', maxLength: 512 },
-      prompt: { type: 'string', description: 'continue 必填；dispatch 可选（≤4000 字符批次补充上下文）。', minLength: 1, maxLength: 262144 },
-      clientRequestId: { type: 'string', description: 'dispatch/continue：幂等键。', maxLength: 512 },
-      jobId: idProp('continue/review/cancel 必填；query 传入查单条，省略查列表。'),
-      includeAttempts: { type: 'boolean', description: 'query(单条)：是否带轮次历史。' },
-      includePrompt: { type: 'boolean', description: 'query(单条)：是否带首轮提示词。' },
-      executionStatus: { type: 'string', description: 'query(列表)：状态过滤。', maxLength: 64 },
-      limit: { type: 'integer', description: 'query(列表)：1..100。', minimum: 1, maximum: 100 },
-      offset: { type: 'integer', description: 'query(列表)：偏移 ≥0。', minimum: 0 },
+      prompt: { type: 'string', description: 'continue 必填（本轮提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
+      clientRequestId: { type: 'string', description: 'dispatch/continue：幂等键；省略自动生成。', maxLength: 512 },
+      jobId: idProp('continue/review/cancel 必填；query 传入查单条详情，省略查分页列表。'),
+      includeAttempts: { type: 'boolean', description: 'query(单条)：是否返回执行轮次历史。' },
+      includePrompt: { type: 'boolean', description: 'query(单条)：是否返回首轮提示词。' },
+      executionStatus: { type: 'string', description: 'query(列表)：执行状态过滤。', maxLength: 64 },
+      limit: { type: 'integer', description: 'query(列表)：每页条数 1..100，默认 20。', minimum: 1, maximum: 100 },
+      offset: { type: 'integer', description: 'query(列表)：分页偏移 ≥0，默认 0。', minimum: 0 },
       reviewStatus: { type: 'string', enum: ['accepted', 'changes_requested', 'rejected'], description: 'review：验收结论。' },
       note: { type: 'string', description: 'review：验收说明。', maxLength: 4000 },
-      attemptId: { type: 'string', description: 'review：轮次 ID。', maxLength: 512 },
-      resultRevision: { type: 'string', description: 'review：结果版本。', maxLength: 512 },
-      resultDigest: { type: 'string', description: 'review：64 位 SHA256 摘要。', maxLength: 64 },
+      attemptId: { type: 'string', description: 'review：轮次 ID；省略自动补齐。', maxLength: 512 },
+      resultRevision: { type: 'string', description: 'review：结果版本；省略自动补齐。', maxLength: 512 },
+      resultDigest: { type: 'string', description: 'review：64 位 SHA256 结果摘要；省略自动补齐。', maxLength: 64 },
       cascade: { type: 'boolean', description: 'cancel：是否级联取消子任务。' },
-      noticeId: idProp('ack：待确认通知 ID。'),
-      kind: { type: 'string', enum: ['remote', 'execution'], description: 'ack：通知类型。' },
+      noticeId: idProp('ack：待确认的通知 ID。'),
+      kind: { type: 'string', enum: ['remote', 'execution'], description: 'ack：通知类型；省略自动匹配。' },
     },
     required: ['action'],
   },
   {
     name: 'approval',
-    description: '处理 A2A 过程审批与任务单提议：action="list" 列出待处理请求；action="answer" 批准/拒绝过程请求（question 与提权由网关硬拒 403）；action="decide_proposal" 裁决任务单提议。',
+    description: '处理 A2A 过程审批与任务单提议：action="list" 列出待处理请求；action="answer" 批准/拒绝过程请求（question 与提权由网关硬拒 403）；action="decide_proposal" 裁决任务单改进提议。',
     parameters: {
-      action: { type: 'string', enum: ['list', 'answer', 'decide_proposal'], description: '动作。' },
-      jobId: idProp('answer/decide_proposal 必填；list 可选。'),
+      action: { type: 'string', enum: ['list', 'answer', 'decide_proposal'], description: '动作：list / answer / decide_proposal。' },
+      jobId: idProp('answer/decide_proposal 必填；list 可选（仅看该任务委派子树）。'),
       requestId: idProp('answer：过程请求 ID。'),
       outcome: { type: 'string', enum: ['approved', 'rejected'], description: 'answer：批准或拒绝。' },
-      note: { type: 'string', description: 'answer/decide_proposal：理由。', maxLength: 2000 },
-      stopTask: { type: 'boolean', description: 'answer：拒绝并中止整单。' },
+      note: { type: 'string', description: 'answer/decide_proposal：决策理由。', maxLength: 2000 },
+      stopTask: { type: 'boolean', description: 'answer：拒绝并立即终止整个子任务。' },
       proposalId: idProp('decide_proposal：提议 ID。'),
       state: { type: 'string', enum: ['accepted', 'rejected', 'done'], description: 'decide_proposal：裁决状态。' },
-      expectedAttemptId: idProp('decide_proposal：可选轮次 ID。'),
-      expectedRound: { type: 'integer', description: 'decide_proposal：可选轮次号。', minimum: 0 },
+      expectedAttemptId: idProp('decide_proposal：可选乐观锁轮次 ID。'),
+      expectedRound: { type: 'integer', description: 'decide_proposal：可选乐观锁轮次号。', minimum: 0 },
     },
     required: ['action'],
   },
   {
     name: 'discover',
-    description: '只读探查执行环境：action="targets"（默认）返回已登记执行目标与 <cwd>/.1agents/tasks/* 原子任务包摘要；action="role_rules" 只读加载项目角色规则。',
+    description: '只读探查执行环境：action="targets"（默认）返回已登记执行目标与 <cwd>/.1agents/tasks/* 原子任务包摘要；action="role_rules" 只读加载角色规则。',
     parameters: {
       action: { type: 'string', enum: ['targets', 'role_rules'], description: 'targets（默认）或 role_rules。' },
-      cwd: { type: 'string', description: 'targets：扫描目录。', maxLength: 4096 },
+      cwd: { type: 'string', description: 'targets：扫描目录；省略取当前会话 cwd。', maxLength: 4096 },
       includeDisabled: { type: 'boolean', description: 'targets：是否包含已停用目标。' },
-      roleId: idProp('role_rules：角色 ID。'),
-      phase: { type: 'string', enum: ['all', 'implement', 'review', 'gate', 'coach'], description: 'role_rules：阶段。' },
-      projectRoot: { type: 'string', description: 'role_rules：可选项目根。', maxLength: 4096 },
+      roleId: idProp('role_rules：要读取规则的角色 ID。'),
+      phase: { type: 'string', enum: ['all', 'implement', 'review', 'gate', 'coach'], description: 'role_rules：规则阶段过滤（默认 all）。' },
+      projectRoot: { type: 'string', description: 'role_rules：可选项目根目录（受围栏约束）。', maxLength: 4096 },
     },
     required: [],
   },
@@ -275,12 +274,12 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
     name: 'observe',
     description: '只读观测与蒸馏沉淀：action="telemetry" 读取工作台 /workbench/telemetry/*（trace/timeline/handoff/distill）；action="exemplar" 收藏样板用于双源蒸馏。',
     parameters: {
-      action: { type: 'string', enum: ['telemetry', 'exemplar'], description: '动作。' },
-      view: { type: 'string', enum: ['trace', 'timeline', 'handoff', 'distill'], description: 'telemetry：视图。' },
-      traceId: { type: 'string', description: 'telemetry(trace)：traceId。', maxLength: 512 },
-      sessionId: { type: 'string', description: 'telemetry：会话 ID。', maxLength: 128 },
+      action: { type: 'string', enum: ['telemetry', 'exemplar'], description: '动作：telemetry 或 exemplar。' },
+      view: { type: 'string', enum: ['trace', 'timeline', 'handoff', 'distill'], description: 'telemetry：视图类型。' },
+      traceId: { type: 'string', description: 'telemetry(trace)：traceId；省略列出近期 trace。', maxLength: 512 },
+      sessionId: { type: 'string', description: 'telemetry：会话 ID；省略取当前会话。', maxLength: 128 },
       format: { type: 'string', enum: ['json', 'markdown'], description: 'telemetry：输出格式。' },
-      limit: { type: 'integer', description: 'telemetry(trace)：条数上限。', minimum: 1, maximum: 200 },
+      limit: { type: 'integer', description: 'telemetry(trace)：列表条数上限。', minimum: 1, maximum: 200 },
       recentTurns: { type: 'integer', description: 'telemetry(handoff)：近轮次数。', minimum: 1, maximum: 10 },
       recentJobs: { type: 'integer', description: 'telemetry(handoff)：近期任务数。', minimum: 0, maximum: 20 },
       includeTrajectory: { type: 'boolean', description: 'telemetry(distill)：是否带轨迹。' },
@@ -289,15 +288,15 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
         type: 'object', description: 'exemplar：样板来源。', additionalProperties: false,
         properties: {
           kind: { type: 'string', description: '来源类型。', enum: ['job', 'dsh_session'] },
-          jobId: idProp('任务 ID。'),
+          jobId: idProp('任务来源时的任务 ID。'),
           sessionId: { type: 'string', description: 'DSH 会话 ID。', maxLength: 128 },
-          host: { type: 'string', description: '宿主。', maxLength: 128 },
-          cwd: { type: 'string', description: '工作目录。', maxLength: 4096 },
+          host: { type: 'string', description: '会话所在宿主。', maxLength: 128 },
+          cwd: { type: 'string', description: '会话工作目录。', maxLength: 4096 },
         },
         required: ['kind'],
       },
       annotation: {
-        type: 'object', description: 'exemplar：蒸馏说明。', additionalProperties: false,
+        type: 'object', description: 'exemplar：为什么值得蒸馏。', additionalProperties: false,
         properties: {
           whyWorthDistilling: { type: 'string', description: '蒸馏价值说明。', minLength: 1, maxLength: 4000 },
           humanRedlines: { type: 'array', description: '人工红线。', maxItems: 32, items: { type: 'string', description: '红线。', maxLength: 1000 } },
@@ -305,9 +304,9 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
         required: ['whyWorthDistilling'],
       },
       artifactPaths: strArrayProp('exemplar：样板产物路径。'),
-      businessLine: { type: 'string', description: 'exemplar：业务线。', maxLength: 128 },
+      businessLine: { type: 'string', description: 'exemplar：业务线标识。', maxLength: 128 },
       targetRoleId: { type: 'string', description: 'exemplar：目标角色 ID。', maxLength: 128 },
-      exemplarId: { type: 'string', description: 'exemplar：样板 ID。', maxLength: 128 },
+      exemplarId: { type: 'string', description: 'exemplar：样板 ID；省略自动生成。', maxLength: 128 },
       requireTrajectory: { type: 'boolean', description: 'exemplar：是否要求轨迹。' },
     },
     required: ['action'],
@@ -711,7 +710,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   const defaultCoachSessionId = (options.coachSessionId ?? process.env.A2A_MCP_COACH_SESSION_ID ?? '').trim() || undefined;
   const defaultOriginSessionId = (options.defaultOriginSessionId ?? process.env.A2A_DEFAULT_ORIGIN_SESSION_ID ?? '').trim() || undefined;
   const defaultSessionHost = (options.defaultSessionHost ?? process.env.A2A_DEFAULT_SESSION_HOST ?? '').trim() || undefined;
-  const defaultHostSessionId = (options.defaultHostSessionId ?? process.env.A2A_DEFAULT_HOST_SESSION_ID ?? '').trim() || defaultOriginSessionId;
+  const defaultHostSessionId = (options.defaultHostSessionId ?? process.env.A2A_DEFAULT_HOST_SESSION_ID ?? '').trim() || undefined;
   const autoBindDefaultSession = options.autoBindDefaultSession ?? envFlag(process.env.A2A_AUTO_BIND_DEFAULT_SESSION, true);
   const configuredProjectRoot = (options.projectRoot ?? process.env.A2A_PROJECT_ROOT ?? '').trim() || undefined;
   const workbenchToken = (options.workbenchToken ?? process.env.A2A_WORKBENCH_TOKEN ?? '').trim() || undefined;
@@ -719,8 +718,10 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   const version = options.version ?? '2.0.0';
   const fetchFn = options.fetch ?? globalThis.fetch;
 
+  const resolveAuthenticatedOrigin = (): string | undefined => defaultOriginSessionId ?? defaultHostSessionId;
+
   const requireAuthenticatedSession = (): string => {
-    const bound = defaultHostSessionId ?? defaultOriginSessionId;
+    const bound = resolveAuthenticatedOrigin();
     if (!bound) throw new Error(ORIGIN_REQUIRED);
     return bound;
   };
@@ -761,7 +762,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   };
 
   const coordinatorIsPm = async (): Promise<boolean> => {
-    const sessionId = defaultHostSessionId ?? defaultOriginSessionId;
+    const sessionId = resolveAuthenticatedOrigin();
     if (!sessionId) return false;
     try {
       const view = compactRow(await invokeGateway('session_capability_get', { originSessionId: sessionId }));
@@ -789,16 +790,21 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   };
 
   async function invokeLayerA(name: string, rawArgs: unknown): Promise<unknown> {
-    const sessionId = requireAuthenticatedSession();
     if (name === 'session_identity') {
       z.object({}).strict().parse(rawArgs ?? {});
-      return { sessionId, defaultHost: defaultSessionHost ?? null, origin: gatewayOrigin };
+      return {
+        sessionId: resolveAuthenticatedOrigin() ?? null,
+        hostSessionId: defaultHostSessionId ?? null,
+        defaultHost: defaultSessionHost ?? null,
+        origin: gatewayOrigin,
+      };
     }
+    const sessionId = requireAuthenticatedSession();
     if (name === 'session_bind') {
       const input = sessionBindArgsSchema.parse(rawArgs ?? {});
       const host = input.host ?? defaultSessionHost;
       if (!host) throw new Error('host is required: pass host or set A2A_DEFAULT_SESSION_HOST');
-      const res = await invokeGateway('session_bind', { originSessionId: sessionId, host, sessionId });
+      const res = await invokeGateway('session_bind', { originSessionId: sessionId, host, sessionId: defaultHostSessionId ?? sessionId });
       coordinatorBound = true;
       return res;
     }
@@ -1178,9 +1184,21 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
 
     if (name === 'discover') {
       if (args.action === 'role_rules') {
-        const baseRoot = configuredProjectRoot ?? (await resolveProjectRootFromCwd(process.cwd())) ?? process.cwd();
-        const targetRoot = typeof args.projectRoot === 'string' ? args.projectRoot : baseRoot;
-        if (configuredProjectRoot) await assertAllowedRoleProjectPath(configuredProjectRoot, targetRoot);
+        const explicit = typeof args.projectRoot === 'string' && args.projectRoot.trim() ? args.projectRoot.trim() : undefined;
+        let targetRoot: string;
+        if (configuredProjectRoot) {
+          if (explicit) {
+            const explicitAllowed = await assertAllowedRoleProjectPath(explicit, configuredProjectRoot);
+            const resolved = (await resolveProjectRootFromCwd(explicitAllowed)) ?? explicitAllowed;
+            targetRoot = await assertAllowedRoleProjectPath(resolved, configuredProjectRoot);
+          } else {
+            targetRoot = (await resolveProjectRootFromCwd(configuredProjectRoot)) ?? configuredProjectRoot;
+          }
+        } else {
+          targetRoot = explicit
+            ? ((await resolveProjectRootFromCwd(explicit)) ?? explicit)
+            : ((await resolveProjectRootFromCwd(process.cwd())) ?? process.cwd());
+        }
         return readRoleRules({
           projectRoot: targetRoot,
           roleId: String(args.roleId),

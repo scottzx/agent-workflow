@@ -150,9 +150,9 @@
 
 ### 通知与查询的严格参数
 
-- `a2a_notice_ack` 的参数是 `{ noticeId, originSessionId?, kind? }`：`noticeId` 必填；`kind` 只能是 `"remote"` 或 `"execution"`（省略时先按 `remote_agent_ack` 匹配，未命中再按 `execution_ack`）。`jobId`、`taskId`、`remote` 这些键**不属于**该 schema，传了直接报错。
-- `a2a_task_get` 的 `originSessionId` **可选**：省略时走 `resolveOrigin()`（即网关配置的默认 origin），显式传入最稳妥——一个进程服务多个主会话时，默认值未必就是你以为的那条会话。任务定位再给 `jobId`，或 `remote` + `taskId`（二选一，同时给会报错）。
-- 这些 schema 都是 **strict**：多传一个键（`sessionId`、`job`、`notice` 之类的别名，或 `jobId` 与 `remote`/`taskId` 混用）会直接报错，而不是被忽略。
+- `task(action="ack")` 的参数是 `{ action: "ack", noticeId, kind? }`：`noticeId` 必填；`kind` 只能是 `"remote"` 或 `"execution"`（省略时先按 `remote_agent_ack` 匹配，未命中再按 `execution_ack`）。`originSessionId` 由已鉴权会话自动注入，不接受调用方手传。
+- `task(action="query")` 传 `jobId` 查单条详情（支持 `includeAttempts`、`includePrompt`），省略 `jobId` 则分页列单（支持 `targetId`、`executionStatus`、`limit`、`offset`）。
+- 这些 schema 都是 **strict**：多传未定义键（包括 `originSessionId`）会直接报错，而不是被忽略。
 
 ### 教练审批边界
 
@@ -169,7 +169,7 @@
 
 两种等价入口：
 
-- MCP 工具 `a2a_session_handoff`：`{ sessionId?, originSessionId?, recentTurns?, recentJobs?, includeWorkspace?, format? }`，`format: "markdown"` 直接返回可粘贴文本；
+- MCP / Coordinator 工具 `observe(action="telemetry", view="handoff")`：`{ action: "telemetry", view: "handoff", sessionId?, recentTurns?, recentJobs?, format? }`（需配置 `A2A_WORKBENCH_TOKEN`），`format: "markdown"` 直接返回可粘贴文本；
 - HTTP：`GET /workbench/telemetry/sessions/<sessionId>/handoff?format=markdown`。
 
 同一会话只取一次，读完就动手；不要为了「等状态变化」轮询交接单。

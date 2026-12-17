@@ -394,12 +394,19 @@ test('the unified coordinator MCP exposes exactly 8 Layer A + 5 Layer B tools (l
   assert.equal(names.includes('a2a_task_dispatch'), false);
   assert.equal(names.includes('task_dispatch'), false);
 
-  // Schema isomorphism with the DSH plugin's own 5-tool contract when its build is present.
+  // Full 1:1 schema + description isomorphism with the DSH plugin's 5-tool contract when its build is present.
   const specPath = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-spec.js', import.meta.url));
   if (existsSync(specPath)) {
-    const plugin = await import(pathToFileURL(specPath).href) as { COORDINATOR_TOOLS: { name: string; description: string; parameters: unknown; required: string[] }[] };
+    const plugin = await import(pathToFileURL(specPath).href) as {
+      coordinatorMcpTools: () => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+    };
     const ours = COORDINATOR_PROFILE_TOOLS.filter(tool => LAYER_B_NAMES.includes(tool.name));
-    assert.deepEqual(ours.map(tool => tool.name), plugin.COORDINATOR_TOOLS.map(tool => tool.name));
+    const theirs = plugin.coordinatorMcpTools();
+    assert.deepEqual(ours.map(tool => tool.name), theirs.map(tool => tool.name));
+    for (let i = 0; i < ours.length; i += 1) {
+      assert.equal(ours[i]!.description, theirs[i]!.description, `description drift on ${ours[i]!.name}`);
+      assert.deepEqual(ours[i]!.inputSchema, theirs[i]!.inputSchema, `inputSchema drift on ${ours[i]!.name}`);
+    }
   }
 });
 
@@ -428,9 +435,11 @@ test('the coordinator MCP rejects a caller originSessionId, enforces mandatory T
     params: { name: 'task', arguments: { action: 'dispatch', todo: { todoId: 'todo-1', title: '做一份汇报', goal: '整理本周核心进展并输出结构化汇报文档' } } } }) as { result: { isError?: boolean; content: { text: string }[] } };
   assert.equal(dispatched.result.isError ?? false, false, dispatched.result.content[0].text);
   assert.deepEqual(calls.map(call => call.method), ['session_capability_get', 'session_bind', 'execution_target_list', 'async_todo_dispatch']);
+  assert.deepEqual(calls.find(call => call.method === 'session_capability_get')!.params, { originSessionId: 'coach-x' });
+  assert.deepEqual(calls.find(call => call.method === 'session_bind')!.params, { originSessionId: 'coach-x', host: 'dsh-local', sessionId: 'sess-x' });
   const submit = calls.find(call => call.method === 'async_todo_dispatch')!.params;
-  assert.equal(submit.originSessionId, 'sess-x');
-  assert.equal((submit.initiatedBy as { kind: string }).kind, 'coach');
+  assert.equal(submit.originSessionId, 'coach-x');
+  assert.deepEqual(submit.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'coach-x' });
 });
 
 test('coordinator task(dispatch) forwards declarative worktree isolation and rejects orphan merge policy', async () => {

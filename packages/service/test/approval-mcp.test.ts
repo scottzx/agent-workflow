@@ -5,6 +5,9 @@
  * - Enforces PM gating, coach actor stamping, remote normalization and JSON-RPC stdio transport
  */
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import {
@@ -106,7 +109,89 @@ test('task(dispatch) enforces mandatory Todo 4-choose-1, goal validation, remote
   const dispatchCall = calls.find(c => c.method === 'async_todo_dispatch');
   assert.ok(dispatchCall);
   assert.equal(dispatchCall.params.targetId, 'legacy:scott-mac-dsh');
-  assert.equal((dispatchCall.params.initiatedBy as { kind: string }).kind, 'coach');
+  assert.deepEqual(dispatchCall.params.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'sess-pm' });
+});
+
+test('discover(role_rules) enforces pinned projectRoot fence against ancestor and forged .git paths, while allowing subdirs', async t => {
+  const outer = await mkdtemp(join(tmpdir(), 'mcp-role-fence-'));
+  t.after(() => rm(outer, { recursive: true, force: true }));
+  // Ancestor repo with a decoy role
+  await mkdir(join(outer, '.1agents', 'roles', 'secret-role'), { recursive: true });
+  await writeFile(join(outer, '.1agents', 'roles', 'secret-role', 'profile.json'), JSON.stringify({ id: 'secret-role', version: '1.0.0', skills: [{ key: 's1', name: 'demo-skill' }] }));
+  await writeFile(join(outer, '.1agents', 'roles', 'secret-role', 'ROLE.md'), '# Secret ancestor role');
+  // Pinned project inside outer
+  const pinned = join(outer, 'worktree-project');
+  await mkdir(join(pinned, '.1agents', 'roles', 'demo-role'), { recursive: true });
+  await writeFile(join(pinned, '.1agents', 'roles', 'demo-role', 'profile.json'), JSON.stringify({ id: 'demo-role', version: '1.0.0', skills: [{ key: 's1', name: 'demo-skill' }] }));
+  await writeFile(join(pinned, '.1agents', 'roles', 'demo-role', 'ROLE.md'), '# Demo role');
+  const sub = join(pinned, 'packages', 'service');
+  await mkdir(sub, { recursive: true });
+  // Sibling directory with a forged .git file
+  const forged = join(outer, 'forged-tree');
+  await mkdir(join(forged, '.1agents', 'roles', 'evil-role'), { recursive: true });
+  await writeFile(join(forged, '.git'), `gitdir: ${join(pinned, '.git')}\n`);
+  await writeFile(join(forged, '.1agents', 'roles', 'evil-role', 'profile.json'), JSON.stringify({ id: 'evil-role', version: '1.0.0', skills: [{ key: 's1', name: 'demo-skill' }] }));
+
+  const { fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+  });
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814',
+    defaultOriginSessionId: 'sess-pm',
+    projectRoot: pinned,
+    fetch,
+  });
+
+  // Ancestor directory outside pinned root MUST be refused (MUST-1 regression).
+  const ancestorEscape = await mcp.invokeTool('discover', { action: 'role_rules', roleId: 'secret-role', projectRoot: outer });
+  assert.equal(ancestorEscape.isError, true);
+  assert.match(ancestorEscape.content[0]!.text, /outside the allowed project/);
+
+  // Forged .git directory outside pinned root MUST be refused.
+  const forgedEscape = await mcp.invokeTool('discover', { action: 'role_rules', roleId: 'evil-role', projectRoot: forged });
+  assert.equal(forgedEscape.isError, true);
+  assert.match(forgedEscape.content[0]!.text, /outside the allowed project/);
+
+  // Subdirectory inside pinned root resolves up to pinned root and succeeds.
+  const ok = await mcp.invokeTool('discover', { action: 'role_rules', roleId: 'demo-role', projectRoot: sub });
+  assert.equal(ok.isError, undefined, ok.content[0]?.text);
+  const parsed = JSON.parse(ok.content[0]!.text);
+  assert.equal(parsed.roleId, 'demo-role');
+});
+
+test('defaultOriginSessionId beats defaultHostSessionId and session_identity works when unconfigured', async () => {
+  const { calls, fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+    session_bind: p => ({ ok: true, ...p }),
+  });
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814',
+    defaultOriginSessionId: 'owner-A',
+    defaultHostSessionId: 'host-B',
+    defaultSessionHost: 'dsh-local',
+    fetch,
+  });
+  const ident = await mcp.invokeTool('session_identity', {});
+  assert.equal(ident.isError, undefined);
+  assert.deepEqual(JSON.parse(ident.content[0]!.text), {
+    sessionId: 'owner-A',
+    hostSessionId: 'host-B',
+    defaultHost: 'dsh-local',
+    origin: 'http://127.0.0.1:36814',
+  });
+  const bind = await mcp.invokeTool('session_bind', {});
+  assert.equal(bind.isError, undefined);
+  assert.deepEqual(calls.find(c => c.method === 'session_bind')!.params, {
+    originSessionId: 'owner-A',
+    host: 'dsh-local',
+    sessionId: 'host-B',
+  });
+
+  // Unconfigured handler still answers session_identity cleanly instead of throwing.
+  const bare = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:36814', fetch });
+  const emptyIdent = await bare.invokeTool('session_identity', {});
+  assert.equal(emptyIdent.isError, undefined);
+  assert.equal(JSON.parse(emptyIdent.content[0]!.text).sessionId, null);
 });
 
 test('stdio JSON-RPC loop answers initialize and ping cleanly', async () => {

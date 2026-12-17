@@ -829,3 +829,54 @@ test('a rejected recovery is a domain error, not a generic 500 (AsyncTodoError c
   const board = ledger.getAsyncTodoBoard(ORIGIN)!;
   assert.deepEqual(JSON.parse(JSON.stringify(board)), board);
 });
+
+test('gateway dispatchAsyncTodo rejects placeholder/short goals and workbench.requireTodoForDispatch allows input.todos', async t => {
+  const f = await fixture(t);
+  const targetId = 'legacy:remote';
+  const coach = { kind: 'coach' as const, agent: 'coordinator', sessionId: ORIGIN };
+  await f.gateway.invoke('async_todo_upsert', {
+    originSessionId: ORIGIN,
+    items: [{ todoId: 'bad-goal', title: 'Short', goal: 'TODO' }],
+    decidedBy: coach,
+  });
+  await assert.rejects(
+    () => f.gateway.invoke('async_todo_dispatch', {
+      originSessionId: ORIGIN,
+      todoId: 'bad-goal',
+      targetId,
+      cwd: f.root,
+      initiatedBy: coach,
+    }),
+    /占位词/,
+  );
+
+  // Enable requireTodoForDispatch: bare execution_submit is rejected, input.todos is accepted.
+  f.gateway.config.workbench = {
+    ...f.gateway.config.workbench,
+    requireTodoForDispatch: true,
+  };
+  await assert.rejects(
+    () => f.gateway.invoke('execution_submit', {
+      originSessionId: ORIGIN,
+      targetId,
+      input: { prompt: 'bare prompt without todo', cwd: f.root },
+      initiatedBy: coach,
+    }),
+    /Todo binding is required/,
+  );
+  const queued = await f.gateway.invoke('execution_submit', {
+    originSessionId: ORIGIN,
+    targetId,
+    input: {
+      prompt: 'supervisor queue context',
+      cwd: f.root,
+      todos: [
+        { todoId: 'q-1', title: 'First step', goal: '完成第一阶段接口重构与测试验证' },
+        { todoId: 'q-2', title: 'Second step', goal: '完成第二阶段文档同步与收口检查' },
+      ],
+    },
+    initiatedBy: coach,
+  }) as { jobId: string };
+  assert.ok(queued.jobId);
+  await driveToTerminal(f, queued.jobId, 'ok');
+});

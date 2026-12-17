@@ -19,6 +19,8 @@ export interface CoordinatorContext {
   cwd?: string;
   /** The workbench read endpoints (`observe(action="telemetry")`) need its URL and bearer token. */
   workbench?: { url: string; token?: string };
+  /** Host-provided role rules reader for `discover(action="role_rules")`. */
+  roleRules?: (args: { roleId: string; phase?: 'all' | 'implement' | 'review' | 'gate' | 'coach'; projectRoot?: string }) => Promise<unknown>;
   fetch?: typeof globalThis.fetch;
 }
 
@@ -446,8 +448,16 @@ async function discoverTargets(gateway: CoordinatorGateway, ctx: CoordinatorCont
   return { targets, atomicTasks: scanned.atomicTasks, ...(scanned.invalidTasks.length ? { invalidTasks: scanned.invalidTasks } : {}) };
 }
 
-async function discoverRoleRules(gateway: CoordinatorGateway, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  return compact(await gateway.invoke('role_rules_get', { roleId: args.roleId }));
+async function discoverRoleRules(ctx: CoordinatorContext, args: Record<string, unknown>): Promise<CoordinatorToolResult> {
+  if (!ctx.roleRules) {
+    throw new Error('discover(action="role_rules") requires a host roleRules reader');
+  }
+  const res = await ctx.roleRules({
+    roleId: String(args.roleId),
+    ...(args.phase !== undefined ? { phase: args.phase as 'all' | 'implement' | 'review' | 'gate' | 'coach' } : {}),
+    ...(args.projectRoot !== undefined ? { projectRoot: String(args.projectRoot) } : {}),
+  });
+  return typeof res === 'string' ? res : compact(res);
 }
 
 async function exemplarCapture(gateway: CoordinatorGateway, ctx: CoordinatorContext, args: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -541,7 +551,7 @@ export async function runCoordinatorTool(
         default: throw new Error(`Unknown approval action: ${String(args.action)}`);
       }
     case 'discover':
-      return args.action === 'role_rules' ? discoverRoleRules(gateway, args) : discoverTargets(gateway, ctx, args);
+      return args.action === 'role_rules' ? discoverRoleRules(ctx, args) : discoverTargets(gateway, ctx, args);
     case 'observe':
       return args.action === 'exemplar' ? exemplarCapture(gateway, ctx, args) : telemetryRead(ctx, args);
     default:

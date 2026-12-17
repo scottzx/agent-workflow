@@ -189,15 +189,22 @@ test('discover(targets / role_rules) scans atomic tasks safely without following
 
   const gw = fakeGateway({
     execution_target_list: { targets: [{ targetId: 'host-1', kind: 'agent_host', enabled: true }] },
-    role_rules_get: p => ({ roleId: p.roleId, ok: true }),
   });
   const discovered = await run(gw, 'discover', { cwd: root });
   assert.equal(discovered.targets.length, 1);
   assert.deepEqual(discovered.atomicTasks.map(x => x.id), ['good']);
   assert.equal(discovered.invalidTasks.length, 1);
 
-  const rules = await run(gw, 'discover', { action: 'role_rules', roleId: 'pr-delivery' });
+  const seenRules = [];
+  const rules = await runCoordinatorTool(gw, {
+    ...ctx,
+    roleRules: async args => { seenRules.push(args); return { roleId: args.roleId, phase: args.phase ?? 'all', ok: true }; },
+  }, 'discover', { action: 'role_rules', roleId: 'pr-delivery', phase: 'review' });
   assert.equal(rules.roleId, 'pr-delivery');
+  assert.equal(rules.phase, 'review');
+  assert.deepEqual(seenRules, [{ roleId: 'pr-delivery', phase: 'review' }]);
+  assert.equal(gw.calls.some(call => call.method === 'role_rules_get'), false, 'never calls nonexistent gateway method role_rules_get');
+  await assert.rejects(() => run(gw, 'discover', { action: 'role_rules', roleId: 'pr-delivery' }), /roleRules reader/);
 });
 
 test('observe(telemetry / exemplar) forwards bearer token and defaults dsh_session source', async () => {

@@ -25,13 +25,12 @@ description: 使用 @1agents/acp-service 管理 ACP 会话与 DSH 插件，通�
 | 查询任务/执行轮次、续派、关闭、记录验收、处理通知 | `execution_*`；按通知类型选择 ack | [角色管理与任务调用](references/roles-and-tasks.md) |
 | 把已记录产物交给另一个角色，或登记共享产物空间 | 主会话调用 `handoff_*`；接受后再 `execution_submit` 并带 `handoffId` | [交接](references/roles-and-tasks.md#交接) |
 | 把消息或 A2A 完成通知送回已存在的 Codex/DSH 主会话 | 配置 gateway `sessionHosts`，使用 `session_bind`、`session_send` 和投递查询工具 | [原会话排队投递](references/a2a.md#原会话排队投递本次新增) |
-| 发起 A2A 子任务、绑定会话、审批过程请求（工具权限/计划/提问）或处理任务单提议 | 轻量 MCP `acp-service mcp`（DreamMate `mcp-a2a-approval`，全链路 MCP 直调，跳过 search/inspect） | [派单、审批与任务单 MCP](references/approval-mcp.md) |
-| 让外部独立 ACP 主理（agy2/Codex/Claude）开箱直连精简协调者工具面 | `acp-service mcp --profile coordinator`（Layer A 10 + Layer B 13，与 DSH 原生同契约） | [派单、审批与任务单 MCP](references/approval-mcp.md) |
+| 发起 A2A 子任务、绑定会话、审批过程请求、处理任务单提议或管理待办 | 统一协调者 MCP `acp-service mcp`（Layer A 8 + Layer B 5：`todo`/`task`/`approval`/`discover`/`observe`，与 DSH 原生 1:1 同契约） | [统一协调者 MCP](references/approval-mcp.md) |
 | 创建小型多会话群聊、拉取成员、发消息或读历史 | `room_create` / `room_members` / `room_post` / `room_history`；SSE 用 `GET /workbench/rooms/:id/events` | [工作台与标准派单](references/workbench-and-dispatch.md#小型群聊roomstep-2) |
 | 为其他 A2A 客户端开放 DSH 能力 | DSH `a2a` 配置、Agent Card、标准 JSON-RPC/SSE | [A2A 调度与收件箱](references/a2a.md) |
 | 查看 A2A 工作台（会话分支 / 任务链 / 门禁覆盖 / 待审批 / H5 移动端）与遥测复盘 | `/workbench/ui/` 页面与其只读 `GET /workbench/telemetry/*` 接口 | [工作台与标准派单](references/workbench-and-dispatch.md) |
-| 按 routing.json 标准派单（`input.routingRoleId` + `routingSlot`），或派异模型只读 CR（`sandboxMode: "read-only"` + `peerJobId`） | `execution_submit` / `a2a_task_dispatch` 的严格参数 | [工作台与标准派单](references/workbench-and-dispatch.md) |
-| 中途接力被配额或中断打断的会话，或事后收藏样板做双源蒸馏 | `a2a_session_handoff`、`GET /workbench/telemetry/sessions/<sessionId>/handoff`、`exemplar_capture`（`GET …/distill-evidence` 是需随 PR-D1 底座合入后才生效的后续路由） | [工作台与标准派单](references/workbench-and-dispatch.md) |
+| 按 routing.json 标准派单（`routingRoleId` + `routingSlot`），或派异模型只读 CR（`sandboxMode: "read-only"` + `peerJobId`） | `task(action="dispatch")`（强制绑定待办）或网关 `execution_submit` | [工作台与标准派单](references/workbench-and-dispatch.md) |
+| 中途接力被配额或中断打断的会话，或事后收藏样板做双源蒸馏 | `observe(action="telemetry", view="handoff")`、`GET /workbench/telemetry/sessions/<sessionId>/handoff`、`observe(action="exemplar")`（`GET …/distill-evidence` 是需随 PR-D1 底座合入后才生效的后续路由） | [工作台与标准派单](references/workbench-and-dispatch.md) |
 
 先检查现有服务和安装版本；服务已经可用时直接复用。需要哪种入口就读对应引用文件。不要为了派发一次远端任务重新安装或重启正常运行的服务。
 
@@ -115,22 +114,17 @@ acp-service skill uninstall                  # 只删本安装器创建的条目
 
 如果宿主已有 DreamMate 工具，检索服务 `a2a-gateway`，按需查看方法契约，再通过 `dreammate_invoke` 调用。没有 DreamMate 时，使用同名 CLI `a2a invoke`；两者调用同一个 gateway。
 
-### A2A 派单、审批与任务单 MCP 直调（跳过 `search → inspect`，无需直连 HTTP 端口）
+### 统一协调者 MCP（5 个领域工具，替代旧版 28 工具 `a2a_*`）
 
-> 过渡能力：单会话或既有部署可用。多会话 DSH 优先改用上面的两层组合（`oneagents-conversation` + `a2a-gateway`），不再依赖静态全局会话环境变量驱动的 `mcp-a2a-approval`。
+`acp-service mcp` 与 DSH 插件共享同一套 **5 个 Layer B 领域工具**（需 PM 戳；外部 stdio 客户端另附 8 个 Layer A 会话/对话/小群工具）：
 
-本机已注册 DreamMate MCP `mcp-a2a-approval`（由 `acp-service mcp` 提供）时，以下方法契约固定，**可直接调用 `dreammate_invoke`（`node: "localhost"`, `service_id: "mcp-a2a-approval"`），无需先执行 `dreammate_search_tools` 或 `dreammate_inspect`，也无需直接请求网关 HTTP 端口**：
+- **`todo`**（`action: "list" | "update"`）：查询或维护当前总会话待办板；非删除项 `goal` 必填且 ≥ 8 码点、禁止占位词。
+- **`task`**（`action: "dispatch" | "continue" | "query" | "review" | "cancel" | "ack"`）：`dispatch` 强制四选一进待办（`todoId | todo | todoIds | todos`），单任务支持内联 `todo: { todoId, title, goal }`，`remote` 自动归一为 `legacy:<remote>`；自动补 `clientRequestId` 并锁定 `initiatedBy/decidedBy: coach`。
+- **`approval`**（`action: "list" | "answer" | "decide_proposal"`）：查看待审批、审批过程请求（`approved | rejected`，`question` 与提权由网关硬拒 403）、裁决任务单改进提议。
+- **`discover`**（`action: "targets" | "role_rules"`）：列举可用目标与 `.1agents/tasks/*` 原子任务包，或只读加载角色规则。
+- **`observe`**（`action: "telemetry" | "exemplar"`）：只读 `/workbench/telemetry/*`（需 `A2A_WORKBENCH_TOKEN`）或收藏蒸馏样板。
 
-- **查目标 / 绑会话**：`a2a_target_list`（`params: {}`）；`a2a_session_bind`（`params: { originSessionId, host, sessionId }`）
-- **通过 MCP 发起 A2A 任务**：`method: "mcp-a2a-approval.a2a_task_dispatch"`
-  - 按已登记目标/角色：`params: { originSessionId, targetId, prompt?, input?, title?, caseId?, handoffId? }`
-  - 按远端宿主直派：`params: { originSessionId, remote, cwd, prompt, agentPreset?, title?, roleId?, provider?, model? }`（自动生成幂等 `clientRequestId` 并记录 `initiatedBy: coach`）
-- **查询 / 续派 / 取消 / 确认通知**：`a2a_task_get`（`jobId` 或 `remote+taskId`）、`a2a_task_list`、`a2a_task_continue`、`a2a_task_cancel`、`a2a_notice_ack`
-- **查待审批**：`method: "mcp-a2a-approval.a2a_pending_approvals"`, `params: { originSessionId?, jobId? }`
-- **审批或答复过程请求（收到 DSH `steer` 提醒后一步落盘）**：`method: "mcp-a2a-approval.a2a_process_answer"`, `params: { originSessionId, jobId, requestId, outcome: "approved"|"rejected"|"accepted"|"cancelled"|"abandoned", note?, stopTask?: true, answers?, coachAgent?, coachSessionId? }`（自动生成幂等 `clientRequestId` 并强制记录为 `coach`）
-- **任务单与验收**：`a2a_ticket_get`、`a2a_ticket_proposal_decide`、`a2a_execution_review`
-
-完整示例、注册命令及与页面强人工关口（`PAGE_ONLY_ROUTES`）的安全边界见 [派单、审批与任务单 MCP](references/approval-mcp.md)。
+完整示例、注册命令及与页面强人工关口（`PAGE_ONLY_ROUTES`）的安全边界见 [统一协调者 MCP](references/approval-mcp.md)。
 
 1. 取得当前主会话的稳定 ID，作为 `originSessionId`；保留真实会话归属，不使用每次随机生成的 ID。
    如需自动回投，先将该 ID 用 `session_bind` 绑定到已配置宿主和真实原会话 ID；未绑定时保留原收件箱/webhook 路径。
