@@ -108,7 +108,7 @@ test('task(dispatch) enforces mandatory Todo 4-choose-1, goal validation, remote
   assert.equal(ok.isError, undefined, ok.content[0]?.text);
   const dispatchCall = calls.find(c => c.method === 'async_todo_dispatch');
   assert.ok(dispatchCall);
-  assert.equal(dispatchCall.params.targetId, 'legacy:scott-mac-dsh');
+  assert.equal(dispatchCall.params.targetId, 'host:scott-mac-dsh');
   assert.deepEqual(dispatchCall.params.initiatedBy, { kind: 'coach', agent: 'coordinator', sessionId: 'sess-pm' });
 });
 

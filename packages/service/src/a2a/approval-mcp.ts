@@ -206,7 +206,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       expectedBoardRevision: { type: 'integer', description: 'dispatch：待办板乐观锁版本。', minimum: 0 },
       expectedTodoRevision: { type: 'integer', description: 'dispatch：单条 todoId 的乐观锁版本。', minimum: 0 },
       targetId: idProp('dispatch/query：执行目标 ID；dispatch 省略时自动选唯一启用的 agent_host。'),
-      remote: idProp('dispatch：兼容远端宿主名，自动归一化为 targetId="legacy:<remote>"。'),
+      remote: idProp('dispatch：兼容远端宿主名，自动归一化为 targetId="host:<remote>"。'),
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
@@ -954,7 +954,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         await ensureCoordinatorBound(sessionId);
         const requestedTargetId = typeof args.targetId === 'string'
           ? args.targetId
-          : (typeof args.remote === 'string' ? `legacy:${args.remote}` : undefined);
+          : (typeof args.remote === 'string' ? `host:${args.remote}` : undefined);
         const { target, targetId } = await resolveCoordinatorTarget(requestedTargetId);
         const binding = compactRow(target?.binding);
         const fixedRole = Boolean(target && (target.kind === 'resident_agent' || target.roleId || binding.roleId || binding.loadRole));

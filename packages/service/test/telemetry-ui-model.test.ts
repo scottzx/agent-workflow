@@ -289,7 +289,7 @@ test('the page keeps the gateway order instead of re-deriving the recency rule',
 // -------------------------------------------------------------------------------------------------
 
 const dagNode = (jobId: string, overrides: Partial<AcpTraceJobNode> = {}): AcpTraceJobNode => ({
-    jobId, traceId: 'trace-root', originSessionId: 'router', executionStatus: 'completed', targetId: 'legacy:local',
+    jobId, traceId: 'trace-root', originSessionId: 'router', executionStatus: 'completed', targetId: 'host:local',
     updatedAt: '2026-12-05T01:00:10.000Z', attempts: [], ...overrides,
 });
 const dagEdge = (edgeId: string, kind: AcpTopologyEdgeKind, fromJobId: string | undefined, toJobId: string | undefined,

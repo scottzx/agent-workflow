@@ -151,10 +151,10 @@ test('pending review history never overrides a canceled, failed or completed par
 test('temporary tasks keep their execution service separate from their recorded presets and titles', () => {
   const ledger = new JobLedger(undefined, () => {});
   const first = ledger.prepare({ originSessionId: 'session-a', title: 'Only run pwd', input: {}, targetSnapshot: {
-    targetId: 'legacy:ppt-beautifier', remote: 'ppt-beautifier', agentPreset: 'standard', provider: 'a2a', connectionId: 'remote:ppt-beautifier',
+    targetId: 'host:ppt-beautifier', remote: 'ppt-beautifier', agentPreset: 'standard', provider: 'a2a', connectionId: 'remote:ppt-beautifier',
   } });
   const second = ledger.prepare({ originSessionId: 'session-a', title: 'Make a presentation', input: {}, targetSnapshot: {
-    targetId: 'legacy:ppt-beautifier', remote: 'ppt-beautifier', agentPreset: 'oneagents-acp-codex',
+    targetId: 'host:ppt-beautifier', remote: 'ppt-beautifier', agentPreset: 'oneagents-acp-codex',
   } });
   const defaults = ledger.prepare({ originSessionId: 'session-a', title: 'Use host configuration', input: {}, targetSnapshot: {
     targetId: 'general-host', targetKind: 'agent_host', targetName: 'General execution host', remote: 'ppt-beautifier',
@@ -177,8 +177,8 @@ test('fixed roles, workflow drivers and incomplete historical identities use dis
     binding: { roleId: 'ppt-delivery', driver: 'ppt_delivery' }, remote: 'coordinator' });
   const genericWorkflow = prepare({ targetId: 'automation', targetKind: 'workflow', targetName: 'Order workflow', provider: 'activepieces' });
   const historical = prepare({ targetId: 'old-target' });
-  const unknownLegacy = prepare({ targetId: 'legacy:missing-host', historicalConfigUnknown: true });
-  const invalidPreset = prepare({ targetId: 'legacy:invalid-preset', agentPreset: 'x'.repeat(513) });
+  const unknownLegacy = prepare({ targetId: 'host:missing-host', historicalConfigUnknown: true });
+  const invalidPreset = prepare({ targetId: 'host:invalid-preset', agentPreset: 'x'.repeat(513) });
   const conflicting = prepare({ targetId: 'bad-host', targetKind: 'agent_host', binding: { roleId: 'fixed-role' } });
   const conflictingRole = prepare({ targetId: 'bad-role', targetKind: 'resident_agent', roleId: 'role-one', binding: { roleId: 'role-two' } });
   const source = { ledger: ledger.snapshot(), runs: [], reviews: [], actorId: 'owner' }, before = structuredClone(source);
@@ -208,11 +208,11 @@ test('fixed roles, workflow drivers and incomplete historical identities use dis
 test('each attempt retains its frozen executor identity when a later attempt changes preset', () => {
   const ledger = new JobLedger(undefined, () => {});
   const first = ledger.prepare({ originSessionId: 'session-a', input: {}, targetSnapshot: {
-    targetId: 'legacy:host', targetKind: 'agent_host', targetName: 'Original host name', remote: 'original-service', agentPreset: 'standard',
+    targetId: 'host:host', targetKind: 'agent_host', targetName: 'Original host name', remote: 'original-service', agentPreset: 'standard',
   } });
   ledger.markDispatching(first.attempt.attemptId); ledger.accept(first.attempt.attemptId, { taskId: 'old-task', remote: 'fallback-remote' }, { executionStatus: 'completed' });
   const next = ledger.prepare({ originSessionId: 'session-a', jobId: first.job.jobId, input: {}, targetSnapshot: {
-    targetId: 'legacy:host', targetKind: 'agent_host', targetName: 'New host name', agentPreset: 'oneagents-acp-codex',
+    targetId: 'host:host', targetKind: 'agent_host', targetName: 'New host name', agentPreset: 'oneagents-acp-codex',
   } });
   ledger.markDispatching(next.attempt.attemptId); ledger.accept(next.attempt.attemptId, { taskId: 'new-task', remote: 'new-service' });
   const detail = getWorkbenchTask(workbenchSnapshot({ ledger: ledger.snapshot(), runs: [], reviews: [], actorId: 'owner' }), first.job.jobId);
@@ -225,7 +225,7 @@ test('each attempt retains its frozen executor identity when a later attempt cha
 
 test('a legacy target ID alone cannot establish which default preset an absent or incomplete attempt used', () => {
   const ledger = new JobLedger(undefined, () => {});
-  const prepare = () => ledger.prepare({ originSessionId: 'session-a', input: {}, targetSnapshot: { targetId: 'legacy:host' } });
+  const prepare = () => ledger.prepare({ originSessionId: 'session-a', input: {}, targetSnapshot: { targetId: 'host:host' } });
   const missing = prepare(), incomplete = prepare(), recorded = prepare();
   const source = { ledger: ledger.snapshot(), runs: [], reviews: [], actorId: 'owner' };
   delete source.ledger.attempts[missing.attempt.attemptId];
@@ -242,7 +242,7 @@ test('a legacy target ID alone cannot establish which default preset an absent o
 test('executor metadata exposes a bounded whitelist without raw binding, input, paths or endpoint credentials', () => {
   const ledger = new JobLedger(undefined, () => {});
   const prepared = ledger.prepare({ originSessionId: 'session-a', input: { prompt: 'private prompt' }, targetSnapshot: {
-    targetId: 'legacy:host', targetKind: 'agent_host', remote: '  host-service  ', agentPreset: ' standard ',
+    targetId: 'host:host', targetKind: 'agent_host', remote: '  host-service  ', agentPreset: ' standard ',
     targetName: 'x'.repeat(513), endpoint: 'https://private.example/internal', cwd: '/private/workspace',
     binding: { allowedDirectories: ['/private/allowed'], skillRefs: ['private-skill'] },
   } });
@@ -250,7 +250,7 @@ test('executor metadata exposes a bounded whitelist without raw binding, input, 
   // Unexpected historical keys must not escape the read projection.
   source.ledger.attempts[prepared.attempt.attemptId]!.targetSnapshot.secret = 'private credential';
   const detail = getWorkbenchTask(workbenchSnapshot(source), prepared.job.jobId), metadata = detail.execution;
-  assert.deepEqual(metadata, { kind: 'temporary', targetId: 'legacy:host', presetStatus: 'recorded', service: 'host-service', agentPreset: 'standard', provider: 'a2a',
+  assert.deepEqual(metadata, { kind: 'temporary', targetId: 'host:host', presetStatus: 'recorded', service: 'host-service', agentPreset: 'standard', provider: 'a2a',
     serviceInfo: { kind: 'a2a', source: 'target_snapshot', host: 'private.example', port: 443, locality: 'network', connectionAlias: 'host-service' } });
   assert.deepEqual(detail.attempts[0]?.execution, metadata);
   const { description, ...rest } = detail;
@@ -262,7 +262,7 @@ test('executor metadata exposes a bounded whitelist without raw binding, input, 
 test('service identity uses per-attempt endpoint evidence rather than a shared connection alias', () => {
   const ledger = new JobLedger(undefined, () => {});
   const prepare = (endpoint: string) => ledger.prepare({ originSessionId: 'session-a', input: {}, targetSnapshot: {
-    targetId: 'legacy:ppt-beautifier', remote: 'ppt-beautifier', provider: 'a2a', endpoint,
+    targetId: 'host:ppt-beautifier', remote: 'ppt-beautifier', provider: 'a2a', endpoint,
   } });
   const local = prepare('http://127.0.0.1:3080/private-path?access=hidden-query#private-fragment');
   ledger.markDispatching(local.attempt.attemptId); ledger.accept(local.attempt.attemptId, { provider: 'a2a', taskId: 'actual-task', remote: 'actual-service', endpoint: 'https://actual.example:8443/private-receipt?access=receipt-query' });
@@ -302,7 +302,7 @@ test('internal gateway workflows never claim their configured child host as the 
 test('missing or unsafe endpoint records remain unrecorded, and credentials never enter service metadata', () => {
   const ledger = new JobLedger(undefined, () => {});
   const prepare = (endpoint?: unknown, provider = 'a2a') => ledger.prepare({ originSessionId: 'session-a', input: {}, targetSnapshot: {
-    targetId: 'legacy:host', remote: 'host', provider, ...(endpoint === undefined ? {} : { endpoint }),
+    targetId: 'host:host', remote: 'host', provider, ...(endpoint === undefined ? {} : { endpoint }),
   } });
   const jobs = [prepare(), prepare('https://user:password@private.example/path?token=query-secret'), prepare('file:///private/socket'), prepare('http://private.example/\nheader')];
   const ipv6 = prepare('http://[::1]:3080/');
@@ -324,9 +324,9 @@ test('missing or unsafe endpoint records remain unrecorded, and credentials neve
 
 test('historical service hosts stay frozen when a later execution uses another endpoint', () => {
   const ledger = new JobLedger(undefined, () => {});
-  const first = ledger.prepare({ originSessionId: 'session-a', input: {}, targetSnapshot: { targetId: 'legacy:host', provider: 'a2a', remote: 'host', endpoint: 'http://old.example:3080/' } });
+  const first = ledger.prepare({ originSessionId: 'session-a', input: {}, targetSnapshot: { targetId: 'host:host', provider: 'a2a', remote: 'host', endpoint: 'http://old.example:3080/' } });
   ledger.markDispatching(first.attempt.attemptId); ledger.accept(first.attempt.attemptId, { taskId: 'first' }, { executionStatus: 'completed' });
-  const next = ledger.prepare({ originSessionId: 'session-a', jobId: first.job.jobId, input: {}, targetSnapshot: { targetId: 'legacy:host', provider: 'a2a', remote: 'host', endpoint: 'http://new.example:3088/' } });
+  const next = ledger.prepare({ originSessionId: 'session-a', jobId: first.job.jobId, input: {}, targetSnapshot: { targetId: 'host:host', provider: 'a2a', remote: 'host', endpoint: 'http://new.example:3088/' } });
   const detail = getWorkbenchTask(workbenchSnapshot({ ledger: ledger.snapshot(), runs: [], reviews: [], actorId: 'owner' }), first.job.jobId);
   assert.equal(detail.execution.serviceInfo?.host, 'new.example');
   assert.equal(detail.attempts.find(a => a.attemptId === first.attempt.attemptId)?.execution.serviceInfo?.host, 'old.example');

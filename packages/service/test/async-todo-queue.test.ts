@@ -67,7 +67,7 @@ function seedQueue(
   });
   const plan = prepareStepWorkflow({ stepWorkflow: compiled.workflow, ...(options.cwd ? { cwd: options.cwd } : {}) });
   const prepared = ledger.prepare({
-    originSessionId: origin, targetSnapshot: { targetId: 'legacy:host' }, input: {}, ...(options.caseId ? { caseId: options.caseId } : {}),
+    originSessionId: origin, targetSnapshot: { targetId: 'host:host' }, input: {}, ...(options.caseId ? { caseId: options.caseId } : {}),
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1,
     asyncTodoQueue: { queueId: options.queueId ?? 'queue-test', contracts: compiled.todos.map(todo => ({ input: todo.input, stepId: todo.stepId })) },
@@ -222,13 +222,13 @@ test('A9: caller-supplied atomicTask/atomicTaskFreeze/scriptGate in a stepWorkfl
     { schemaVersion: 2, steps: [{ id: 's1', title: '第一步', atomicTaskId: 'atomic-x' }] },
     { schemaVersion: 2, atomicTaskFreeze: forgedFreeze, steps: [{ id: 's1', title: '第一步' }] },
   ]) {
-    const result = await f.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'legacy:host', input: { prompt: 'x', stepWorkflow } });
+    const result = await f.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'host:host', input: { prompt: 'x', stepWorkflow } });
     assert.equal(result.status, 400, JSON.stringify(result.body));
     assert.match(String(result.body?.error), /gateway-frozen atomic task contract/);
   }
   assert.equal(Object.keys(f.gateway.ledger.readonlyState().jobs).length, 0, 'no orphan job and no orphan attempt');
   // A caller-supplied `input.atomicTask` (the freeze channel itself) is refused too.
-  const direct = await f.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'legacy:host', input: { atomicTask: forgedFreeze } });
+  const direct = await f.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'host:host', input: { atomicTask: forgedFreeze } });
   assert.equal(direct.status, 400);
 });
 
@@ -243,7 +243,7 @@ test('submit: `input.todos` is validated/stripped before prepare and never mixed
     ['todos with a dependency ring', { todos: [todoInput('a', { dependsOn: ['b'] }), todoInput('b', { dependsOn: ['a'] })] }],
   ];
   for (const [label, input] of cases) {
-    const result = await f.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'legacy:host', input: { prompt: 'x', ...input } });
+    const result = await f.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'host:host', input: { prompt: 'x', ...input } });
     assert.equal(result.status, 400, `${label}: ${JSON.stringify(result.body)}`);
   }
   assert.equal(Object.keys(f.gateway.ledger.readonlyState().jobs).length, 0, 'a rejected plan leaves zero orphan jobs');
@@ -264,7 +264,7 @@ async function seedAtomicQueue(ledger: JobLedger, root: string, id: string,
   const compiled = compileAsyncTodosToStepWorkflow(inputs, { freezes, cwd: root });
   const plan = prepareStepWorkflow({ stepWorkflow: compiled.workflow, cwd: root });
   const prepared = ledger.prepare({
-    originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: {},
+    originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: {},
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1,
     asyncTodoQueue: { queueId: `queue-${id}`, contracts: compiled.todos.map(todo => ({ input: todo.input, stepId: todo.stepId })) },
@@ -361,7 +361,7 @@ function seedHorizontalTodo(ledger: JobLedger, todo: Record<string, unknown>, wo
   ledger.upsertAsyncTodos(ORIGIN, [todo as never]);
   const todoId = String(todo.todoId);
   const plan = prepareStepWorkflow({ stepWorkflow: workflow ?? { schemaVersion: 2, steps: [{ id: 'h1', title: '单步', gates: { script: { checks: ['S1'] }, humanGate: false } }] } });
-  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: {},
+  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: {},
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
   ledger.bindJobToAsyncTodo(ORIGIN, todoId, prepared.job.jobId, { stepId: plan.workflow.steps[0]!.id });
@@ -568,7 +568,7 @@ test('M1: a cold failed/canceled queue job converges to Case blocked; a cold com
     const attemptId = `attempt-${jobId}`;
     coldJobs[jobId] = {
       sourceId: ledger.sourceId, jobId, originSessionId: ORIGIN, accessScopeRef: ORIGIN, originKind: 'session', originRef: ORIGIN,
-      targetId: 'legacy:host', currentAttemptId: attemptId, executionStatus: status, inFlightAttemptIds: [], unresolvedAttemptIds: [],
+      targetId: 'host:host', currentAttemptId: attemptId, executionStatus: status, inFlightAttemptIds: [], unresolvedAttemptIds: [],
       jobVersion: 1, createdAt: null, updatedAt: nowIso, provenance: 'native', caseId,
       asyncTodoQueueId: 'queue-cold', queueRevision: 1,
       // A completed queue has an aggregate delivery that nobody accepted yet; a failed one has none.
@@ -610,7 +610,7 @@ test('M2/M3: execution_review refuses a self-reported person everywhere but keep
   });
 
   // (a) A TRADITIONAL non-Todo job: a self-reported person (or a page `via`) is 403; coach works.
-  const traditional = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  const traditional = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: {} });
   completeAttempt(traditional.job.jobId, traditional.attempt.attemptId);
   const traditionalPerson = await f.invoke('execution_review', reviewParams(traditional.job.jobId, traditional.attempt.attemptId, { kind: 'person' }));
   assert.equal(traditionalPerson.status, 403, JSON.stringify(traditionalPerson.body));
@@ -716,7 +716,7 @@ test('A39: step.passed → queue_delivery → completed, one aggregate attempt, 
   // A traditional (non-queue) multi-step job for the notice comparison.
   const plan = prepareStepWorkflow({ stepWorkflow: { schemaVersion: 2, steps: [
     { id: 's1', title: '一', gates: { humanGate: false } }, { id: 's2', title: '二', dependsOn: ['s1'], gates: { humanGate: false } }] } });
-  const traditional = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: {},
+  const traditional = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: {},
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
   passSteps(ledger, traditional.job.jobId, ['s1', 's2']);
   await gateway.reconcile();

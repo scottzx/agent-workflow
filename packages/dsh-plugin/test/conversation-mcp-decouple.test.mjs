@@ -253,7 +253,7 @@ test('a2a.disabled keeps conversation MCP and gateway tools without mounting inb
   for (const [name, args] of [
     ['submit_to_review', { summary: 'not allowed' }],
     ['ticket_show', {}],
-    ['handoff_propose', { toTargetId: 'legacy:dsh-host', purpose: 'make', reason: 'not allowed' }],
+    ['handoff_propose', { toTargetId: 'host:dsh-host', purpose: 'make', reason: 'not allowed' }],
   ]) {
     const rejected = await call(server, name, args);
     assert.equal(rejected.isError, true, `${name} must be rejected when A2A is disabled`);

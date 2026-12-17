@@ -89,7 +89,7 @@ test('persistent resident capability suppresses sentinel decisions for its home 
     capabilities: { pm: true, resident: true, homeCwd: cwd },
   });
   for (const name of ['one', 'two', 'three']) {
-    await served.gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local', clientRequestId: `resident-${name}`, input: { cwd, prompt: name, agentPreset: 'standard' } });
+    await served.gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local', clientRequestId: `resident-${name}`, input: { cwd, prompt: name, agentPreset: 'standard' } });
   }
   assert.equal(served.gateway.workspaceDecisionsView().decisions.length, 0);
   assert.equal(served.gateway.workbenchEvents.snapshotBuffer().some(event => event.name === 'workspace_decision'), false);
@@ -97,7 +97,7 @@ test('persistent resident capability suppresses sentinel decisions for its home 
 
 test('gateway opens one decision on the third dispatch, survives restart, and keeps manifest unchanged', async t => {
   const { cwd, served, root } = await started(t, { sentinelWindowMs: DAY, sentinelHits: 3, residentCwds: [] });
-  const submit = (name: string) => served.gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local', clientRequestId: name, input: { cwd, prompt: name, agentPreset: 'standard' } });
+  const submit = (name: string) => served.gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local', clientRequestId: name, input: { cwd, prompt: name, agentPreset: 'standard' } });
   await submit('one'); await submit('two');
   assert.equal(served.gateway.workspaceDecisionsView().decisions.length, 0);
   await submit('three'); await submit('four');
@@ -124,6 +124,6 @@ test('gateway opens one decision on the third dispatch, survives restart, and ke
   const restarted = new RemoteAgentGateway({ ...served.gateway.config, stateDirectory: join(root, 'gateway') });
   t.after(() => restarted.close());
   assert.equal(restarted.workspaceDecisionsView().decisions[0]?.choice, 'ignore');
-  await restarted.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local', clientRequestId: 'five', input: { cwd, prompt: 'five', agentPreset: 'standard' } });
+  await restarted.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local', clientRequestId: 'five', input: { cwd, prompt: 'five', agentPreset: 'standard' } });
   assert.equal(restarted.workspaceDecisionsView().decisions.length, 1);
 });

@@ -12,7 +12,7 @@ import { projectRoleToWorktree } from '../src/roles/index.js';
 import type { StepWorkflow } from '../src/rsi/engine.js';
 
 const ORIGIN = 'root';
-const TARGET = 'legacy:fixture';
+const TARGET = 'host:fixture';
 
 function routing(overrides: Record<string, unknown> = {}) {
   return {

@@ -69,7 +69,7 @@ test('a corrupt registry is refused and an unstamped resident stays formal', asy
   assert.deepEqual(describeTaskDevelopment(stamped, { targetId: 'writer', resident: true, residentName: '常驻' }), stamped);
   assert.deepEqual(describeTaskDevelopment({ channel: 'formal' }, { targetId: 'writer', resident: true, residentName: '常驻' }),
     { channel: 'formal', phase: 'published', agentId: 'resident:writer', name: '常驻' });
-  assert.deepEqual(describeTaskDevelopment(undefined, { targetId: 'legacy:host', resident: false }), { channel: 'standalone' });
+  assert.deepEqual(describeTaskDevelopment(undefined, { targetId: 'host:host', resident: false }), { channel: 'standalone' });
 });
 
 test('trial and formal tasks share the pending queue and agent rows keep their own counts', () => {

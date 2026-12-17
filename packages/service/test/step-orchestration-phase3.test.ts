@@ -50,7 +50,7 @@ function jsonLedger(): JobLedger {
 /** Seed a fresh job (with its step list) directly on a ledger, exactly as execution_submit does. */
 function seedJob(ledger: JobLedger, workflow: StepWorkflow, origin = ORIGIN): { jobId: string; attemptId: string } {
   const plan = prepareStepWorkflow({ stepWorkflow: workflow });
-  const prepared = ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: 'legacy:host' }, input: {},
+  const prepared = ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: 'host:host' }, input: {},
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
   return { jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId };
@@ -58,7 +58,7 @@ function seedJob(ledger: JobLedger, workflow: StepWorkflow, origin = ORIGIN): { 
 
 /** Seed a legacy single-step job (no `steps` list at all) — the "old task" shape Phase 3 must not disturb. */
 function seedLegacyJob(ledger: JobLedger, origin = ORIGIN): string {
-  return ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: 'legacy:host' }, input: {} }).job.jobId;
+  return ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: 'host:host' }, input: {} }).job.jobId;
 }
 
 type Scripted = { passed: boolean; artifacts?: FrozenStepArtifact[]; feedback?: string };
@@ -710,7 +710,7 @@ test('P4-opt1: HTTP /recover takeover_pass accepts a size-less artifact; a negat
 /** Seed a job with a step list AND a caseId so it groups into a case for the inbox projection. */
 function seedCaseJob(ledger: JobLedger, workflow: StepWorkflow, caseId: string, title: string, origin = ORIGIN): { jobId: string } {
   const plan = prepareStepWorkflow({ stepWorkflow: workflow });
-  const prepared = ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: 'legacy:host' }, input: {}, caseId, title,
+  const prepared = ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: 'host:host' }, input: {}, caseId, title,
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
   return { jobId: prepared.job.jobId };
@@ -907,7 +907,7 @@ test('step-viz: parseWorkflowBlueprint reads the 数字人口播 3-step v2 bluep
   const v2 = {
     schemaVersion: 2,
     sessions: {
-      executor: { provider: 'group', model: 'deepseek-v4.1', roleId: 'executor', secretToken: 'leak-me', targetId: 'legacy:host', preset: 'x' },
+      executor: { provider: 'group', model: 'deepseek-v4.1', roleId: 'executor', secretToken: 'leak-me', targetId: 'host:host', preset: 'x' },
       checker: { provider: 'magpie', model: 'gpt-5', blind: true },
       evaluator: { routingProfile: 'rubric', rubricPath: 'evals/rubric.json' },
     },
@@ -1069,7 +1069,7 @@ async function remoteFixture(t: { after: (fn: () => unknown) => void }) {
 
 function seedRemoteStepJob(ledger: JobLedger, workflow: StepWorkflow, cwd: string): { jobId: string; stepId: string } {
   const plan = prepareStepWorkflow({ stepWorkflow: workflow });
-  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:fixture' }, input: { cwd },
+  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:fixture' }, input: { cwd },
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
   return { jobId: prepared.job.jobId, stepId: plan.workflow.steps[0]!.id };
@@ -1092,7 +1092,7 @@ test('companion dispatch: checker/evaluator never fake a host roleId; a configur
   const plain = seedRemoteStepJob(gateway.ledger, { schemaVersion: 2, steps: [{ id: 's1', title: '步一', gates: { humanGate: true } }] }, cwd);
   for (const role of ['checker', 'evaluator'] as const) {
     const result = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: plain.jobId, role,
-      stepId: plain.stepId, prompt: '复核', targetId: 'legacy:fixture' });
+      stepId: plain.stepId, prompt: '复核', targetId: 'host:fixture' });
     assert.equal(result.status, 'completed', `${role} dispatch failed: ${JSON.stringify(result)}`);
     const meta = sent.at(-1).metadata['1agents'];
     assert.equal(meta.roleId, undefined, `${role} turn must not send a fabricated host roleId`);
@@ -1107,7 +1107,7 @@ test('companion dispatch: checker/evaluator never fake a host roleId; a configur
     steps: [{ id: 's2', title: '步二', gates: { humanGate: true } }] }, cwd);
   const stepId2 = gateway.ledger.get(ORIGIN, configured.jobId).steps![0]!.stepId;
   const checker = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: configured.jobId, role: 'checker',
-    stepId: stepId2, prompt: '盲审', targetId: 'legacy:fixture', blind: true });
+    stepId: stepId2, prompt: '盲审', targetId: 'host:fixture', blind: true });
   assert.equal(checker.status, 'completed');
   const checkerMeta = sent.at(-1).metadata['1agents'];
   assert.equal(checkerMeta.roleId, 'qa-reviewer');
@@ -1115,7 +1115,7 @@ test('companion dispatch: checker/evaluator never fake a host roleId; a configur
   assert.equal(checkerMeta.model, 'gpt-5');
 
   const evaluator = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: configured.jobId, role: 'evaluator',
-    stepId: stepId2, prompt: '评分', targetId: 'legacy:fixture' });
+    stepId: stepId2, prompt: '评分', targetId: 'host:fixture' });
   assert.equal(evaluator.status, 'completed');
   const evaluatorMeta = sent.at(-1).metadata['1agents'];
   assert.equal(evaluatorMeta.roleId, 'rubric-judge');
@@ -1130,7 +1130,7 @@ test('companion dispatch: checker/evaluator never fake a host roleId; a configur
 
 function seedFrozenJob(ledger: JobLedger, workflow: StepWorkflow, cwd: string, frozenArtifacts: FrozenStepArtifact[]): { jobId: string } {
   const plan = prepareStepWorkflow({ stepWorkflow: workflow });
-  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: {},
+  const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: {},
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: { cwd }, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
   ledger.transitionJobStep(ORIGIN, prepared.job.jobId, plan.workflow.steps[0]!.id,
@@ -1412,7 +1412,7 @@ test('rollback epoch: a pre-rollback step2 attempt at the same attemptCount is n
   assert.equal(stepOf(ledger, jobId, 's2').attemptCount, 1);
 
   // Fabricate a COMPLETED s2 executor attempt for attemptCount 1 — this is the pre-rollback epoch result.
-  const old = ledger.prepare({ originSessionId: ORIGIN, jobId, targetSnapshot: { targetId: 'legacy:host' }, operation: 'step_turn',
+  const old = ledger.prepare({ originSessionId: ORIGIN, jobId, targetSnapshot: { targetId: 'host:host' }, operation: 'step_turn',
     input: {}, stepId: 's2', sessionRole: 'executor', stepAttemptIndex: 1 });
   ledger.markDispatching(old.attempt.attemptId);
   ledger.accept(old.attempt.attemptId, { provider: 'a2a', remote: 'x', taskId: 'old-s2' }, { executionStatus: 'completed', resultSummary: 'OLD-STEP2-RESULT' });
@@ -1488,16 +1488,16 @@ test('P1 baseInput: a step_turn keeps the initial submit provider/model/agentPre
   });
   const cwd = tmpdir();
   const plan = prepareStepWorkflow({ stepWorkflow: { schemaVersion: 2, steps: [{ id: 's1', title: '步一', gates: { humanGate: true } }] } });
-  const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:fixture' },
+  const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:fixture' },
     input: { cwd, provider: 'group', model: 'deepseek-v4.1', agentPreset: 'standard' },
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
   const jobId = prepared.job.jobId;
   // Simulate a prior `step_turn` turn that overwrote currentAttemptId WITHOUT the original route fields.
-  gateway.ledger.prepare({ originSessionId: ORIGIN, jobId, targetSnapshot: { targetId: 'legacy:fixture' }, operation: 'step_turn',
+  gateway.ledger.prepare({ originSessionId: ORIGIN, jobId, targetSnapshot: { targetId: 'host:fixture' }, operation: 'step_turn',
     input: { cwd, prompt: 'previous step turn' }, stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
 
-  const result = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId, role: 'executor', stepId: 's1', prompt: '继续', targetId: 'legacy:fixture' });
+  const result = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId, role: 'executor', stepId: 's1', prompt: '继续', targetId: 'host:fixture' });
   assert.equal(result.status, 'completed', JSON.stringify(result));
   const meta = sent.at(-1).metadata['1agents'];
   assert.equal(meta.provider, 'group', 'P1: the step turn keeps the submit attempt provider, not currentAttemptId');
@@ -1522,11 +1522,11 @@ test('S4 half-configured companion slot fails closed before ledger.prepare (zero
   for (const partial of [{ provider: 'magpie' }, { model: 'gpt-5' }] as const) {
     const plan = prepareStepWorkflow({ stepWorkflow: { schemaVersion: 2, sessions: { checker: partial },
       steps: [{ id: 's1', title: '步一', gates: { humanGate: false } }] } });
-    const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:fixture' }, input: { cwd },
+    const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:fixture' }, input: { cwd },
       stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
       stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1 });
     const before = gateway.ledger.get(ORIGIN, prepared.job.jobId).attempts.length;
-    const res = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: prepared.job.jobId, role: 'checker', stepId: 's1', prompt: 'x', targetId: 'legacy:fixture' });
+    const res = await (gateway as any).dispatchStepCompanionTurn({ originSessionId: ORIGIN, jobId: prepared.job.jobId, role: 'checker', stepId: 's1', prompt: 'x', targetId: 'host:fixture' });
     assert.equal(res.status, 'failed', `half slot ${JSON.stringify(partial)} is refused`);
     assert.match(res.error, /provider and model together/);
     assert.equal(gateway.ledger.get(ORIGIN, prepared.job.jobId).attempts.length, before, 'no orphan attempt is created');
@@ -1591,7 +1591,7 @@ test('rework step_turn inherits deliveryMode & manifest resultContract for execu
     cwd,
   });
   const prepared = gateway.ledger.prepare({
-    originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:fixture' },
+    originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:fixture' },
     input: { cwd, provider: 'magpie', model: 'group/work', prompt: 'initial' },
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1,
@@ -1607,7 +1607,7 @@ test('rework step_turn inherits deliveryMode & manifest resultContract for execu
 
   // 1. Executor rework step_turn MUST inherit deliveryMode='workspace_files', fresh manifest-<attemptId>.json, jobDirectory, and deliveryInstructions.
   const execRes = await (gateway as any).dispatchStepCompanionTurn({
-    originSessionId: ORIGIN, jobId, role: 'executor', stepId: 's1', prompt: '请根据评审意见修改配图', targetId: 'legacy:fixture',
+    originSessionId: ORIGIN, jobId, role: 'executor', stepId: 's1', prompt: '请根据评审意见修改配图', targetId: 'host:fixture',
   });
   assert.equal(execRes.status, 'completed', JSON.stringify(execRes));
   const execReq = sent[0];
@@ -1623,7 +1623,7 @@ test('rework step_turn inherits deliveryMode & manifest resultContract for execu
 
   // 2. Blind read-only checker step_turn MUST NOT inherit writable deliveryMode or jobDirectory.
   const checkRes = await (gateway as any).dispatchStepCompanionTurn({
-    originSessionId: ORIGIN, jobId, role: 'checker', stepId: 's1', prompt: '复核产物', targetId: 'legacy:fixture',
+    originSessionId: ORIGIN, jobId, role: 'checker', stepId: 's1', prompt: '复核产物', targetId: 'host:fixture',
   });
   assert.equal(checkRes.status, 'completed', JSON.stringify(checkRes));
   const checkMeta = sent[1].metadata['1agents'];
@@ -1663,7 +1663,7 @@ test('checklist rework refreshes step.frozenArtifacts both from new turn.artifac
   });
   const ledger = new JobLedger(undefined, () => { /* in-memory */ });
   const { job } = ledger.prepare({
-    originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: { cwd, prompt: 'init' },
+    originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: { cwd, prompt: 'init' },
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: 's1', sessionRole: 'executor', stepAttemptIndex: 1,
   });

@@ -436,14 +436,14 @@ test('rejected or thrown case dispatches block the node without binding a dead j
     (gw.targets as any).health.clear();
     (gw.targets as any).recordProbe = () => false;
     try {
-      const caseId = await opened(gw, { mandateEnvelope: { allowedTargets: ['legacy:local'] } });
+      const caseId = await opened(gw, { mandateEnvelope: { allowedTargets: ['host:local'] } });
       await append(gw, caseId, { nodeId: 'n1', sessionSlot: 'executor' });
       (gw as any).submitExecution = async () => {
         if (mode === 'thrown') throw new Error('dispatch exploded');
         return { jobId: 'dead-job', executionStatus: 'rejected', error: 'dispatch rejected' };
       };
       const result = await append(gw, caseId, { nodeId: 'n2', fromNodeId: 'n1', action: 'handoff', sessionSlot: 'reviewer',
-        targetId: 'legacy:local', dispatch: true, input: { prompt: 'review', cwd: dir } });
+        targetId: 'host:local', dispatch: true, input: { prompt: 'review', cwd: dir } });
       assert.equal(result.node.status, 'blocked');
       assert.equal(result.node.jobId, undefined);
       assert.equal(result.error, mode === 'returned' ? 'dispatch rejected' : 'dispatch exploded');
@@ -487,15 +487,15 @@ test('dispatch binds handoff and same-slot continue jobs back to immutable nodes
   const gw = new RemoteAgentGateway({ stateDirectory: join(dir, 'client'), remotes: { local: { url, token: 'host-token' } },
     storageBackend: 'sqlite', pollIntervalMs: 60_000, capacityDirectory: join(dir, 'capacity') });
   try {
-    const caseId = await opened(gw, { mandateEnvelope: { allowedTargets: ['legacy:local'] } });
+    const caseId = await opened(gw, { mandateEnvelope: { allowedTargets: ['host:local'] } });
     await append(gw, caseId, { nodeId: 'n1', sessionSlot: 'executor' });
     const handoff = await append(gw, caseId, { nodeId: 'n2', fromNodeId: 'n1', action: 'handoff', sessionSlot: 'reviewer',
-      targetId: 'legacy:local', dispatch: true, input: { prompt: 'review', cwd: dir } });
+      targetId: 'host:local', dispatch: true, input: { prompt: 'review', cwd: dir } });
     assert.ok(handoff.node.jobId);
     assert.equal(handoff.node.status, 'running');
     assert.equal(handoff.graph.sessionSlots.reviewer.jobId, handoff.node.jobId);
     const continued = await append(gw, caseId, { nodeId: 'n3', fromNodeId: 'n2', action: 'continue', sessionSlot: 'reviewer',
-      targetId: 'legacy:local', dispatch: true, input: { prompt: 'revise', cwd: dir } });
+      targetId: 'host:local', dispatch: true, input: { prompt: 'revise', cwd: dir } });
     assert.ok(continued.node.jobId);
     assert.equal(continued.node.jobId, handoff.node.jobId, 'continue reuses the slot job');
     assert.equal(backend.runs, 2);

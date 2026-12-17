@@ -152,7 +152,7 @@ async function taskDispatch(gateway: CoordinatorGateway, ctx: CoordinatorContext
   await ensureBound(gateway, ctx);
   const requestedTargetId = typeof args.targetId === 'string'
     ? args.targetId
-    : (typeof args.remote === 'string' ? `legacy:${args.remote}` : undefined);
+    : (typeof args.remote === 'string' ? `host:${args.remote}` : undefined);
   const { target, targetId } = await resolveTarget(gateway, requestedTargetId);
   const resolvedTargetId = targetId!;
   const params: Record<string, unknown> = {

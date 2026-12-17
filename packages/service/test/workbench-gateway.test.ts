@@ -195,7 +195,7 @@ test('canceling a waiting task removes its actionable review and pending view en
 
 test('process requests register once, answer once, and expire instead of accepting a late submit', async t => {
   const f = await fixture(t);
-  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '分发任务', targetSnapshot: { targetId: 'legacy:host' }, input: { prompt: 'secret-prompt' } });
+  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '分发任务', targetSnapshot: { targetId: 'host:host' }, input: { prompt: 'secret-prompt' } });
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1', sessionId: 'dsh-1' }, { executionStatus: 'working' });
   const jobId = prepared.job.jobId;
@@ -204,7 +204,7 @@ test('process requests register once, answer once, and expire instead of accepti
   const path = `/workbench/tasks/${jobId}/process-requests`;
   assert.equal((await f.request(path, post(body), null)).status, 401);
   assert.equal((await f.request(path, { ...post(body), headers: { Origin: 'http://web.example', 'Content-Type': 'application/json' } })).status, 403);
-  const hidden = f.gateway.ledger.prepare({ originSessionId: 'private-root', title: '隐藏', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  const hidden = f.gateway.ledger.prepare({ originSessionId: 'private-root', title: '隐藏', targetSnapshot: { targetId: 'host:host' }, input: {} });
   f.gateway.ledger.markDispatching(hidden.attempt.attemptId);
   f.gateway.ledger.accept(hidden.attempt.attemptId, { taskId: 'hidden-task', sessionId: 'hidden' }, { executionStatus: 'working' });
   assert.equal((await f.request(`/workbench/tasks/${hidden.job.jobId}/process-requests`, post({ ...body, jobId: hidden.job.jobId, attemptId: hidden.attempt.attemptId }))).status, 404);
@@ -260,7 +260,7 @@ test('the deadline follows the configured timeout and reject-and-stop cancels th
   const f = await fixture(t);
   f.config.workbench!.requestTimeoutMinutes = 30;
   await f.restart();
-  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '分发任务', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '分发任务', targetSnapshot: { targetId: 'host:host' }, input: {} });
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1', sessionId: 'dsh-1' }, { executionStatus: 'working' });
   const jobId = prepared.job.jobId, path = `/workbench/tasks/${jobId}/process-requests`;
@@ -282,7 +282,7 @@ test('the deadline follows the configured timeout and reject-and-stop cancels th
 
 test('the coach lists a task’s process requests and answers one through the gateway, recorded as the coach with its reason', async t => {
   const f = await fixture(t);
-  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '训练任务', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '训练任务', targetSnapshot: { targetId: 'host:host' }, input: {} });
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1', sessionId: 'dsh-1' }, { executionStatus: 'working' });
   const jobId = prepared.job.jobId, scope = { originSessionId: 'allowed-root', jobId };
@@ -310,14 +310,14 @@ test('the coach lists a task’s process requests and answers one through the ga
 
 test('a person marks a finished top-level task as read from the page; a child or an unfinished task cannot be', async t => {
   const f = await fixture(t);
-  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '任务', targetSnapshot: { targetId: 'legacy:host' }, input: {}, initiatedBy: { kind: 'coach', agent: 'claude-code', sessionId: 'coach-1' } });
+  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '任务', targetSnapshot: { targetId: 'host:host' }, input: {}, initiatedBy: { kind: 'coach', agent: 'claude-code', sessionId: 'coach-1' } });
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1', sessionId: 'dsh-1' }, { executionStatus: 'working' });
   const jobId = prepared.job.jobId, path = `/workbench/tasks/${jobId}/acceptance`;
   assert.equal(f.gateway.workbenchTask(jobId).canAccept, undefined);
   assert.equal((await f.request(path, post({}))).status, 403, 'the bearer API cannot read a result in a person\'s name');
   assert.equal((await f.request(path, relayed({}))).status, 409, 'still running');
-  const child = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', targetSnapshot: { targetId: 'legacy:host' }, input: {}, parentJobRef: { sourceId: f.gateway.ledger.sourceId, jobId }, parentAttemptId: prepared.attempt.attemptId });
+  const child = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', targetSnapshot: { targetId: 'host:host' }, input: {}, parentJobRef: { sourceId: f.gateway.ledger.sourceId, jobId }, parentAttemptId: prepared.attempt.attemptId });
   f.gateway.ledger.markDispatching(child.attempt.attemptId);
   f.gateway.ledger.accept(child.attempt.attemptId, { taskId: 'task-2', sessionId: 'dsh-2' }, { executionStatus: 'working' });
   const done = { executionStatus: 'completed' as const, resultAvailable: true, resultRevision: 'result-1', resultDigest: 'a'.repeat(64) };
@@ -337,7 +337,7 @@ test('a person marks a finished top-level task as read from the page; a child or
 
 test('a caller that stops waiting marks the task abnormal, and a re-query from the workbench reads the host again', async t => {
   const f = await fixture(t);
-  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '训练任务', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '训练任务', targetSnapshot: { targetId: 'host:host' }, input: {} });
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1', sessionId: 'dsh-1' }, { executionStatus: 'working' });
   const jobId = prepared.job.jobId;
@@ -355,7 +355,7 @@ test('a caller that stops waiting marks the task abnormal, and a re-query from t
 test('a person continues a failed task from the workbench page, and nothing else can', async t => {
   const f = await fixture(t);
   const prepare = (originSessionId: string, extra: Record<string, unknown> = {}) => {
-    const prepared = f.gateway.ledger.prepare({ originSessionId, title: '训练任务', targetSnapshot: { targetId: 'legacy:host' }, input: {}, ...extra });
+    const prepared = f.gateway.ledger.prepare({ originSessionId, title: '训练任务', targetSnapshot: { targetId: 'host:host' }, input: {}, ...extra });
     f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
     f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: prepared.attempt.attemptId, sessionId: 'dsh-1' }, { executionStatus: 'working' });
     return prepared;
@@ -365,7 +365,7 @@ test('a person continues a failed task from the workbench page, and nothing else
   (f.gateway as any).invoke = async (method: string, params: unknown) => {
     if (method !== 'execution_continue') return real(method, params);
     calls.push(params);
-    const round = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', jobId, title: '训练任务', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+    const round = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', jobId, title: '训练任务', targetSnapshot: { targetId: 'host:host' }, input: {} });
     f.gateway.ledger.markDispatching(round.attempt.attemptId);
     return {};
   };
@@ -391,8 +391,8 @@ test('a person continues a failed task from the workbench page, and nothing else
 
 test('a failed child task is left to its parent', async t => {
   const f = await fixture(t);
-  const parent = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '父任务', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
-  const child = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '子任务', targetSnapshot: { targetId: 'legacy:host' }, input: {},
+  const parent = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '父任务', targetSnapshot: { targetId: 'host:host' }, input: {} });
+  const child = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '子任务', targetSnapshot: { targetId: 'host:host' }, input: {},
     parentJobRef: { sourceId: f.gateway.workbenchTask(parent.job.jobId).sourceId, jobId: parent.job.jobId }, parentAttemptId: parent.attempt.attemptId });
   f.gateway.ledger.markDispatching(child.attempt.attemptId);
   f.gateway.ledger.accept(child.attempt.attemptId, { taskId: 'child', sessionId: 'dsh-1' }, { executionStatus: 'working' });
@@ -417,7 +417,7 @@ test('abandoning through human review closes further child dispatch admission', 
     sends++;
     return Task.fromJSON({ id: 'forbidden-late-child', contextId: 'fixture-context', status: { state: 'TASK_STATE_WORKING' } });
   } });
-  await assert.rejects(f.gateway.invoke('execution_submit', { originSessionId: 'allowed-root', targetId: 'legacy:fixture',
+  await assert.rejects(f.gateway.invoke('execution_submit', { originSessionId: 'allowed-root', targetId: 'host:fixture',
     input: { cwd: f.root, prompt: 'Should never dispatch after abandonment' },
     parentJobRef: { sourceId: f.gateway.ledger.sourceId, jobId: item.jobId }, parentAttemptId: item.run.attemptId,
   }), /closing or closed/);
@@ -720,7 +720,7 @@ test('opening a process request immediately steers a bound DSH origin session, a
     /reserved for task notifications/,
   );
 
-  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '子任务权限测试', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  const prepared = f.gateway.ledger.prepare({ originSessionId: 'allowed-root', title: '子任务权限测试', targetSnapshot: { targetId: 'host:host' }, input: {} });
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-perm', sessionId: 'dsh-child' }, { executionStatus: 'working' });
   const jobId = prepared.job.jobId;

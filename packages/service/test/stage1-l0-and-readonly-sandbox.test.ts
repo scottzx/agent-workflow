@@ -151,9 +151,9 @@ test('the installed L0 package is 0.10.0 and its schemas and runtime enum tuples
     { type: 'null' },
   ], 'mode accepts a LifecycleMode or null, never a bare $ref that would drop null');
   // The types must agree with the schema: a 1acp caller may omit `mode` entirely.
-  const omittedMode: DelegationSpec = { target_id: 'legacy:dsh-superagent' };
-  const nullMode: DelegationSpec = { target_id: 'legacy:dsh-superagent', mode: null };
-  const explicitMode: DelegationSpec = { target_id: 'legacy:dsh-superagent', mode: 'formal' };
+  const omittedMode: DelegationSpec = { target_id: 'host:dsh-superagent' };
+  const nullMode: DelegationSpec = { target_id: 'host:dsh-superagent', mode: null };
+  const explicitMode: DelegationSpec = { target_id: 'host:dsh-superagent', mode: 'formal' };
   assert.deepEqual([omittedMode.mode, nullMode.mode, explicitMode.mode], [undefined, null, 'formal']);
 });
 
@@ -218,7 +218,7 @@ const ticketWithProposals = {
 } as unknown as Ticket;
 
 test('projectDelegationMirror emits a snake_case L0 mirror with a2a_task_id, review status and open governance count', async () => {
-  const job = { jobId: 'job-0ba07988', targetId: 'legacy:dsh-superagent', roleId: 'pr-delivery', resultRevision: 'rev-6', updatedAt: '2026-11-28T10:01:00.230Z' };
+  const job = { jobId: 'job-0ba07988', targetId: 'host:dsh-superagent', roleId: 'pr-delivery', resultRevision: 'rev-6', updatedAt: '2026-11-28T10:01:00.230Z' };
   const attempt = {
     attemptId: 'attempt-1', executionStatus: 'working' as const, updatedAt: '2026-11-28T10:00:59.000Z',
     backendRunRef: { taskId: 'a2a-task-8f21c0', sessionId: 'session://scott-mac/codex/01a0907c' },
@@ -236,7 +236,7 @@ test('projectDelegationMirror emits a snake_case L0 mirror with a2a_task_id, rev
   assert.equal(mirror.attempt_id, 'attempt-1');
   assert.equal(mirror.a2a_task_id, 'a2a-task-8f21c0', 'the remote id travels as a2a_task_id');
   assert.equal(mirror.session_id, 'session://scott-mac/codex/01a0907c');
-  assert.equal(mirror.target_id, 'legacy:dsh-superagent');
+  assert.equal(mirror.target_id, 'host:dsh-superagent');
   assert.equal(mirror.role_id, 'pr-delivery');
   assert.equal(mirror.lifecycle_mode, 'formal');
   assert.equal(mirror.status, 'running', 'working maps to the L0 running state');
@@ -249,7 +249,7 @@ test('projectDelegationMirror emits a snake_case L0 mirror with a2a_task_id, rev
   await assertValidDelegationMirror(mirror);
 
   // A bare job keeps every L0 key present and null rather than dropping it.
-  const bare = projectDelegationMirror({ job: { jobId: 'job-7771c0de', targetId: 'legacy:drill', updatedAt: '2026-11-28T09:00:00.000Z' } }) as unknown as Record<string, unknown>;
+  const bare = projectDelegationMirror({ job: { jobId: 'job-7771c0de', targetId: 'host:drill', updatedAt: '2026-11-28T09:00:00.000Z' } }) as unknown as Record<string, unknown>;
   assert.equal(bare.status, null);
   assert.equal(bare.a2a_task_id, null);
   assert.equal(bare.review_status, null);
@@ -258,7 +258,7 @@ test('projectDelegationMirror emits a snake_case L0 mirror with a2a_task_id, rev
 
   // A failed round still mirrors the L0 failed state, never a 1acp-only word.
   const rejected = projectDelegationMirror({
-    job: { jobId: 'job-1', targetId: 'legacy:drill', updatedAt: '2026-11-28T09:00:00.000Z' },
+    job: { jobId: 'job-1', targetId: 'host:drill', updatedAt: '2026-11-28T09:00:00.000Z' },
     attempt: { attemptId: 'attempt-2', executionStatus: 'rejected', updatedAt: '2026-11-28T09:00:00.000Z' },
   }) as unknown as Record<string, unknown>;
   assert.equal(rejected.status, 'failed');
@@ -508,7 +508,7 @@ test('a process-request steer wakeup names its job, remote A2A task and pending 
   await gateway.invoke('session_bind', { originSessionId: 'origin-drill', host: 'dsh', sessionId: 'origin-drill' });
 
   const submitted = await gateway.invoke('execution_submit', {
-    originSessionId: 'origin-drill', targetId: 'legacy:drill', title: '带审批的任务',
+    originSessionId: 'origin-drill', targetId: 'host:drill', title: '带审批的任务',
     input: { cwd: dir, prompt: 'Wait for an approval', agentPreset: 'standard' },
   }) as { jobId: string; attemptId: string; error?: string };
   assert.equal(submitted.error, undefined, submitted.error);
@@ -566,7 +566,7 @@ test('a readOnly: true reviewer route dispatches sandboxMode read-only, while th
   t.after(() => gateway.close());
 
   const worker = await gateway.invoke('execution_submit', {
-    originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    originSessionId: 'origin-drill', targetId: 'host:drill',
     input: { cwd: workDir, routingRoleId: 'pr-delivery', routingSlot: 'worker', prompt: 'Run the implementation', agentPreset: 'standard' },
   }) as { jobId: string; attemptId: string; routing?: { selected: { readOnly?: boolean } }; error?: string };
   assert.equal(worker.error, undefined, worker.error);
@@ -576,7 +576,7 @@ test('a readOnly: true reviewer route dispatches sandboxMode read-only, while th
   assert.equal(worker.routing?.selected.readOnly, undefined);
 
   const reviewer = await gateway.invoke('execution_submit', {
-    originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    originSessionId: 'origin-drill', targetId: 'host:drill',
     input: {
       cwd: workDir, routingRoleId: 'pr-delivery', routingSlot: 'reviewer', peerJobId: worker.jobId,
       prompt: 'Run the independent read-only CR', agentPreset: 'standard',
@@ -646,7 +646,7 @@ test('input.lifecycleMode outside the L0 vocabulary fails closed before a job or
   const rejects: unknown[] = ['prod', '', ' trial ', 'FORMAL', 'trial|formal', 7, 0, true, ['formal'], { mode: 'formal' }, null];
   for (const lifecycleMode of rejects) {
     await assert.rejects(
-      gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+      gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
         input: { cwd: dir, prompt: 'run the task', agentPreset: 'standard', lifecycleMode } }),
       /input\.lifecycleMode must be "trial" or "formal"/,
       `lifecycleMode ${JSON.stringify(lifecycleMode)} must be refused`,
@@ -657,7 +657,7 @@ test('input.lifecycleMode outside the L0 vocabulary fails closed before a job or
   assert.equal(prepareCount(), 0, 'and nothing reached the remote host');
 
   // A legal word survives the same path, so the refusals above are about the value, not about the parameter.
-  const accepted = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+  const accepted = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
     input: { cwd: dir, prompt: 'trial run', agentPreset: 'standard', lifecycleMode: 'trial' } }) as { jobId?: string; error?: string };
   assert.ok(accepted.jobId, `"trial" must be accepted on a target without a development channel (${accepted.error ?? ''})`);
 });
@@ -667,7 +667,7 @@ test('a valid input.lifecycleMode is recorded and mirrored but never forwarded t
   const backend = new PendingBackend();
   const { gateway } = await drillGateway(t, backend, dir);
 
-  const trialJob = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+  const trialJob = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
     input: { cwd: dir, prompt: 'trial run', agentPreset: 'standard', lifecycleMode: 'trial' } }) as { jobId: string; attemptId: string; error?: string };
   assert.equal(trialJob.error, undefined, trialJob.error);
   await until(async () => backend.prepared.length, count => count >= 1, 'the trial admission');
@@ -677,14 +677,14 @@ test('a valid input.lifecycleMode is recorded and mirrored but never forwarded t
   assert.equal(trialMirror.lifecycle_mode, 'trial', 'the admitted tier reaches DelegationMirror.lifecycle_mode');
 
   // No input.lifecycleMode on a standalone target keeps the old answer: the mirror says "no tier", never "trial".
-  const plain = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+  const plain = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
     input: { cwd: dir, prompt: 'no tier', agentPreset: 'standard' } }) as { jobId: string; error?: string };
   assert.equal(plain.error, undefined, plain.error);
   const plainMirror = await mirrorOf(gateway, plain.jobId);
   assert.equal(plainMirror.lifecycle_mode, null, 'an omitted lifecycleMode stays null, not a guessed trial');
 
   // A caller-declared tier is part of the request identity: the same clientRequestId with another tier is a conflict.
-  const pinned = { originSessionId: 'origin-drill', targetId: 'legacy:drill', clientRequestId: 'lifecycle-trial-once',
+  const pinned = { originSessionId: 'origin-drill', targetId: 'host:drill', clientRequestId: 'lifecycle-trial-once',
     input: { cwd: dir, prompt: 'pinned tier', agentPreset: 'standard', lifecycleMode: 'trial' } };
   await gateway.invoke('execution_submit', pinned);
   await assert.rejects(gateway.invoke('execution_submit', { ...pinned, input: { ...pinned.input, lifecycleMode: 'formal' } }),
@@ -699,10 +699,10 @@ test('formal lifecycleMode is refused on a trial channel target before anything 
   const { gateway, prepareCount } = await drillGateway(t, backend, dir,
     { workbench: { token: 'lifecycle-workbench-token', reviewerId: 'owner-1' } });
   // An unpublished draft bound to this target makes the registry admit it as `trial`.
-  await gateway.createWorkbenchAgent({ name: 'drill draft', acpAgent: 'codex', targetId: 'legacy:drill' });
+  await gateway.createWorkbenchAgent({ name: 'drill draft', acpAgent: 'codex', targetId: 'host:drill' });
 
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: dir, prompt: 'formal on a draft', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /Formal lifecycleMode refused: target is in trial channel/,
   );
@@ -722,7 +722,7 @@ test('formal lifecycleMode needs a published formal target or a verified formal 
 
   // 1. A standalone target with neither a published formal admission nor a role store cannot claim formal.
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: workDir, prompt: 'formal, unproven', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /Formal lifecycleMode requires a published formal target or a verified formal role snapshot/,
   );
@@ -742,14 +742,14 @@ test('formal lifecycleMode needs a published formal target or a verified formal 
   const store = new AssetLifecycleStore(roleDir);
   await store.saveTrialAsset({ kind: 'check', id: 'l1-gate', content: 'check v1', relativePath: 'checks/l1-gate.mjs', version: '1.0.0', actor: 'coach' });
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: workDir, roleId, prompt: 'formal, still trial', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /Formal lifecycleMode refused: role pr-delivery-checks has no verified formal lifecycle \(no formal asset record/,
   );
 
   // 4. A person promotes the check to formal: the read-only snapshot on disk now proves the tier.
   await store.promoteTrialToFormal({ kind: 'check', id: 'l1-gate', actor: 'person', evidence: 'L1 gate calibrated' });
-  const verified = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+  const verified = await gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
     input: { cwd: workDir, roleId, prompt: 'formal, verified', agentPreset: 'standard', lifecycleMode: 'formal' } }) as
     { jobId: string; error?: string };
   assert.equal(verified.error, undefined, verified.error);
@@ -758,7 +758,7 @@ test('formal lifecycleMode needs a published formal target or a verified formal 
   // 4b. MUST-1 & MUST-2 bypass guards: `routingRoleId` alone cannot vouch for an unverified target or
   // redirect verification away from a resident target's actual `loadRole: true` bound trial role.
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: workDir, routingRoleId: roleId, prompt: 'formal via routingRoleId only', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /Formal lifecycleMode requires a published formal target or a verified formal role snapshot/,
   );
@@ -780,7 +780,7 @@ test('formal lifecycleMode needs a published formal target or a verified formal 
   );
   // Non-string input.roleId fails closed with a clear message instead of a raw ZodError.
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: workDir, roleId: 42, prompt: 'bad roleId type', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /Formal lifecycleMode refused: input\.roleId must be a non-empty string/,
   );
@@ -788,7 +788,7 @@ test('formal lifecycleMode needs a published formal target or a verified formal 
   // 5. An unpromoted trial candidate would supersede the formal snapshot, so the role is no longer provably formal.
   await store.saveTrialAsset({ kind: 'check', id: 'l1-gate', content: 'check v2, unpromoted', relativePath: 'checks/l1-gate.mjs', version: '1.1.0', actor: 'coach' });
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: workDir, roleId, prompt: 'formal, dirty', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /unpromoted trial candidate/,
   );
@@ -797,14 +797,14 @@ test('formal lifecycleMode needs a published formal target or a verified formal 
   const snapshot = join(roleDir, 'snapshots', 'formal', 'check', 'l1-gate', `${computeAssetDigest('check v1')}.snapshot`);
   await chmod(snapshot, 0o644);
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: workDir, roleId, prompt: 'formal, writable snapshot', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /Formal lifecycleMode refused: role pr-delivery-checks has no verified formal lifecycle \(.*is writable/,
   );
   await writeFile(snapshot, 'tampered bytes');
   await chmod(snapshot, 0o444);
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: workDir, roleId, prompt: 'formal, tampered', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /does not hash to the recorded digest/,
   );
@@ -815,7 +815,7 @@ test('formal lifecycleMode needs a published formal target or a verified formal 
   await rm(snapshot);
   await symlink(decoy, snapshot);
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'legacy:drill',
+    gateway.invoke('execution_submit', { originSessionId: 'origin-drill', targetId: 'host:drill',
       input: { cwd: workDir, roleId, prompt: 'formal, symlink snapshot', agentPreset: 'standard', lifecycleMode: 'formal' } }),
     /is a symlink/,
   );

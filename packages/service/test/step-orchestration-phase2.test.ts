@@ -79,7 +79,7 @@ function digitalHumanWorkflow(overrides: { step2HumanGate?: boolean; step3HumanG
 function seedStepJob(ledger: JobLedger, workflow: StepWorkflow, opts: { roleDir?: string; cwd?: string; targetId?: string; origin?: string } = {}): { jobId: string; attemptId: string } {
   const origin = opts.origin ?? ORIGIN;
   const plan = prepareStepWorkflow({ stepWorkflow: workflow, ...(opts.roleDir ? { roleDir: opts.roleDir } : {}), ...(opts.cwd ? { cwd: opts.cwd } : {}) });
-  const prepared = ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: opts.targetId ?? 'legacy:host' }, input: {},
+  const prepared = ledger.prepare({ originSessionId: origin, targetSnapshot: { targetId: opts.targetId ?? 'host:host' }, input: {},
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
   return { jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId };
@@ -401,7 +401,7 @@ test('execution_submit rejects a cyclic / traversal stepWorkflow before ledger.p
   (gateway as any).probeTarget = async () => {};
   (gateway.targets as any).health.clear();
   (gateway.targets as any).recordProbe = () => false;
-  const base = { originSessionId: ORIGIN, targetId: 'legacy:host' };
+  const base = { originSessionId: ORIGIN, targetId: 'host:host' };
 
   // A cycle: the first step declares a dependency (rejected by the linear-chain validation).
   await assert.rejects(gateway.invoke('execution_submit', { ...base, input: { cwd: dir, prompt: 'x', stepWorkflow: {
@@ -424,7 +424,7 @@ test('step_decide / step_recover / step_rollback over /invoke reject a self-decl
   const { gateway } = gatewayFixture(t);
   const oneStep: StepWorkflow = { schemaVersion: 2, steps: [{ id: 's1', title: 'S1', gates: { humanGate: true } }] };
   const plan = prepareStepWorkflow({ stepWorkflow: oneStep });
-  const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'legacy:host' }, input: {},
+  const prepared = gateway.ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: {},
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime });
   const jobId = prepared.job.jobId;
   gateway.ledger.transitionJobStep(ORIGIN, jobId, 's1', { type: 'submit', resultRevision: 'r1', resultDigest: 'd1' });
@@ -662,9 +662,9 @@ test('M5: same clientRequestId with a different stepWorkflow is an idempotency c
   const wfB: StepWorkflow = { schemaVersion: 2, steps: [{ id: 'b', title: 'B', gates: { humanGate: false } }] };
   // The first submit reaches ledger.prepare (persisting the idempotency key) even if the dispatch to the fake
   // host later fails, so swallow any dispatch error and assert the SECOND submit conflicts.
-  await gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'legacy:host', clientRequestId: 'req-same', input: { cwd: dir, prompt: 'x', stepWorkflow: wfA } }).catch(() => undefined);
+  await gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'host:host', clientRequestId: 'req-same', input: { cwd: dir, prompt: 'x', stepWorkflow: wfA } }).catch(() => undefined);
   await assert.rejects(
-    gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'legacy:host', clientRequestId: 'req-same', input: { cwd: dir, prompt: 'x', stepWorkflow: wfB } }),
+    gateway.invoke('execution_submit', { originSessionId: ORIGIN, targetId: 'host:host', clientRequestId: 'req-same', input: { cwd: dir, prompt: 'x', stepWorkflow: wfB } }),
     /clientRequestId conflicts with an existing request/,
   );
 });

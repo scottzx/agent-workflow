@@ -467,11 +467,11 @@ test('dispatched case nodes transition to passed/blocked on terminal job reconci
         const origin = 'prod-origin';
         const opened = await gw.invoke('case_open', {
             originSessionId: origin, caseId: 'case-prod-export', goal: 'real production lifecycle',
-            mandateEnvelope: { allowedTargets: ['legacy:local'] },
+            mandateEnvelope: { allowedTargets: ['host:local'] },
         }) as { caseId: string };
         const dispatched = await gw.invoke('case_node_append', {
             originSessionId: origin, caseId: opened.caseId, nodeId: 'draft', sessionSlot: 'executor',
-            action: 'handoff', targetId: 'legacy:local', brief: 'Implement feature', dispatch: true,
+            action: 'handoff', targetId: 'host:local', brief: 'Implement feature', dispatch: true,
             input: { prompt: 'implement feature', cwd: dir },
         }) as { node: { status: string; jobId?: string } };
         assert.equal(dispatched.node.status, 'running');
@@ -494,7 +494,7 @@ test('dispatched case nodes transition to passed/blocked on terminal job reconci
         nextOutcome = 'failed';
         await gw.invoke('case_node_append', {
             originSessionId: origin, caseId: opened.caseId, nodeId: 'verify', fromNodeId: 'draft', sessionSlot: 'checker',
-            action: 'handoff', targetId: 'legacy:local', brief: 'Verify build', dispatch: true,
+            action: 'handoff', targetId: 'host:local', brief: 'Verify build', dispatch: true,
             input: { prompt: 'verify build', cwd: dir },
         });
         await gw.reconcile();

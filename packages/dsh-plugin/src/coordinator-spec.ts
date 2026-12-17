@@ -165,7 +165,7 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       expectedTodoRevision: { type: 'integer', description: 'dispatch：单条 todoId 的乐观锁版本。', minimum: 0 },
       // dispatch target & execution options
       targetId: idStr('dispatch/query：执行目标 ID；dispatch 省略时自动选唯一启用的 agent_host。'),
-      remote: idStr('dispatch：兼容远端宿主名，自动归一化为 targetId="legacy:<remote>"。'),
+      remote: idStr('dispatch：兼容远端宿主名，自动归一化为 targetId="host:<remote>"。'),
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },

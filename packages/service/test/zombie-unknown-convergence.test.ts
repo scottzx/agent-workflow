@@ -194,7 +194,7 @@ async function submitSlot(gateway: RemoteAgentGateway, cwd: string, options: {
   };
   return gateway.invoke('execution_submit', {
     originSessionId: 'origin-zombie',
-    targetId: 'legacy:drill',
+    targetId: 'host:drill',
     input: { cwd, prompt: options.prompt, agentPreset: 'standard', routingFallback: { slot } },
   }) as Promise<ExecutionView>;
 }
@@ -206,7 +206,7 @@ function seedZombie(gateway: RemoteAgentGateway, root: string, input: {
   const prepared = gateway.ledger.prepare({
     originSessionId: input.originSessionId,
     clientRequestId: input.clientRequestId,
-    targetSnapshot: { targetId: 'legacy:drill', provider: 'a2a' },
+    targetSnapshot: { targetId: 'host:drill', provider: 'a2a' },
     input: { prompt: 'historical zombie submission', cwd: root },
     operation: 'submit',
   });
@@ -316,7 +316,7 @@ test('a real transport ambiguity mixed with pre-Task rejections stays submission
   // A single-hop connection reset is also an ambiguous outcome: the request may have reached the host.
   const reset = await ctx.gateway.invoke('execution_submit', {
     originSessionId: 'origin-zombie',
-    targetId: 'legacy:drill',
+    targetId: 'host:drill',
     input: { cwd: ctx.root, prompt: 'socket is destroyed mid-send', agentPreset: 'standard',
       provider, model: 'c/model-three' },
   }) as ExecutionView;
@@ -357,7 +357,7 @@ test('historical routing-exhaustion submission_unknown converges, stays idempote
 
   // The ledger rows are kept, so the original clientRequestId still replays onto the same attempt.
   const replay = await ctx.gateway.invoke('execution_submit', {
-    originSessionId, targetId: 'legacy:drill', clientRequestId,
+    originSessionId, targetId: 'host:drill', clientRequestId,
     input: { cwd: ctx.root, prompt: 'historical zombie submission' },
   }) as ExecutionView;
   assert.equal(replay.jobId, jobId);
@@ -375,7 +375,7 @@ test('historical routing-exhaustion submission_unknown converges, stays idempote
   assert.equal(restarted.executionStatus, 'failed');
   assert.equal(restarted.unresolvedAttemptIds?.length ?? 0, 0);
   const replayAfterRestart = await ctx.gateway.invoke('execution_submit', {
-    originSessionId, targetId: 'legacy:drill', clientRequestId,
+    originSessionId, targetId: 'host:drill', clientRequestId,
     input: { cwd: ctx.root, prompt: 'historical zombie submission' },
   }) as ExecutionView;
   assert.equal(replayAfterRestart.jobId, jobId);
@@ -426,7 +426,7 @@ test('pre-PR bare exhaustion text stays submission_unknown inside the window and
 
   // The ledger rows are kept: the original clientRequestId replays onto the same terminal attempt.
   const replay = await shortWindow.gateway.invoke('execution_submit', {
-    originSessionId, targetId: 'legacy:drill', clientRequestId,
+    originSessionId, targetId: 'host:drill', clientRequestId,
     input: { cwd: shortWindow.root, prompt: 'historical zombie submission' },
   }) as ExecutionView;
   assert.equal(replay.jobId, expired.jobId);
@@ -589,7 +589,7 @@ test('a JSON-backend zombie converges after the window, persists and survives a 
   assert.equal(restarted.executionStatus, 'failed');
   assert.equal(restarted.unresolvedAttemptIds?.length ?? 0, 0);
   const replay = await ctx.gateway.invoke('execution_submit', {
-    originSessionId, targetId: 'legacy:drill', clientRequestId,
+    originSessionId, targetId: 'host:drill', clientRequestId,
     input: { cwd: ctx.root, prompt: 'historical zombie submission' },
   }) as ExecutionView;
   assert.equal(replay.jobId, jobId);

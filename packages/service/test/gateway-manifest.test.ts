@@ -434,7 +434,7 @@ test('every core cross-repository RPC returns a value its declared returns schem
   assert.equal(resolvedDelivery.status, 'accepted');
 
   // --- execution ------------------------------------------------------------------------------
-  const submitted = await invoke('execution_submit', { originSessionId: origin, targetId: 'legacy:local',
+  const submitted = await invoke('execution_submit', { originSessionId: origin, targetId: 'host:local',
     input: { cwd: '/project', prompt: 'build the package', agentPreset: 'standard' } });
   expectReturns('execution_submit', submitted);
   const jobId = submitted.jobId as string, attemptId = submitted.attemptId as string, sessionId = submitted.sessionId as string;
@@ -633,7 +633,7 @@ test('every core cross-repository RPC returns a value its declared returns schem
   // schema must accept that real string `error` instead of triggering `INVALID_RETURNS` on consumers.
   backend.failNextPreflight = 'simulated host preflight refusal';
   const failedSubmit = await invoke('execution_submit', {
-    originSessionId: origin, targetId: 'legacy:local',
+    originSessionId: origin, targetId: 'host:local',
     input: { cwd: '/project', prompt: 'trigger preflight failure', agentPreset: 'standard', deliveryMode: 'none', preflight: {} },
   });
   assert.equal(typeof failedSubmit.error, 'string', 'dispatch failure overlays a diagnostic string');
@@ -651,15 +651,15 @@ test('every core cross-repository RPC returns a value its declared returns schem
   // --- targets & discovery (5 read/probe RPCs) ------------------------------------------------
   const targetList = await invoke('execution_target_list', {});
   expectReturns('execution_target_list', targetList);
-  assert.ok((targetList.targets as Array<{ targetId: string }>).some(item => item.targetId === 'legacy:local'));
+  assert.ok((targetList.targets as Array<{ targetId: string }>).some(item => item.targetId === 'host:local'));
 
-  const targetGet = await invoke('execution_target_get', { targetId: 'legacy:local' });
+  const targetGet = await invoke('execution_target_get', { targetId: 'host:local' });
   expectReturns('execution_target_get', targetGet);
-  assert.equal(targetGet.targetId, 'legacy:local');
+  assert.equal(targetGet.targetId, 'host:local');
 
-  const targetProbe = await invoke('execution_target_probe', { targetId: 'legacy:local' });
+  const targetProbe = await invoke('execution_target_probe', { targetId: 'host:local' });
   expectReturns('execution_target_probe', targetProbe);
-  assert.equal(targetProbe.targetId, 'legacy:local');
+  assert.equal(targetProbe.targetId, 'host:local');
 
   const projectList = await invoke('execution_project_list', {});
   expectReturns('execution_project_list', projectList);
@@ -708,7 +708,7 @@ test('the returns validator rejects a tampered required field or a wrong type in
   const { backend, served } = await liveGateway(t);
   const manifest = buildGatewayServiceManifest(served.port);
   const origin = 'coach-session';
-  const submitted = await rpc(served.port, 'execution_submit', { originSessionId: origin, targetId: 'legacy:local',
+  const submitted = await rpc(served.port, 'execution_submit', { originSessionId: origin, targetId: 'host:local',
     input: { cwd: '/project', prompt: 'build', agentPreset: 'standard' } });
   await until(async () => backend.runs.length, count => count === 1, 'the round to start');
   const opened = await rpc(served.port, 'ticket_open', { originSessionId: origin, jobId: submitted.jobId, roleId: 'pr-delivery', caseId: 'case-1' });

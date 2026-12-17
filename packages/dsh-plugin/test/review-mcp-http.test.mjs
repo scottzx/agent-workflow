@@ -184,8 +184,8 @@ test('review MCP HTTP endpoint runs every tool in-process through the passed han
   assert.equal(failedTicket.json.result.isError, true);
   assert.match(failedTicket.json.result.content[0].text, /ticket not ready/);
 
-  const handoff = await call('handoff_propose', { toTargetId: 'legacy:dsh-host', purpose: 'make', reason: '版本可交' });
-  assert.equal(handoff.json.result.content[0].text, 'handoff:legacy:dsh-host');
+  const handoff = await call('handoff_propose', { toTargetId: 'host:dsh-host', purpose: 'make', reason: '版本可交' });
+  assert.equal(handoff.json.result.content[0].text, 'handoff:host:dsh-host');
   assert.deepEqual(log.handoff.at(-1).tool, 'handoff_propose');
 
   const role = await call('role_rules_get', { roleId: 'pr-delivery', phase: 'gate' });

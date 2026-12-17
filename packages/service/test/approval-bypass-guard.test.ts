@@ -53,7 +53,7 @@ const post = (body: unknown): RequestInit => ({ method: 'POST', headers: { 'Cont
 
 /** A running task whose current attempt can open process requests. */
 function seedJob(gateway: any, originSessionId = 'allowed-root') {
-  const prepared = gateway.ledger.prepare({ originSessionId, title: '提权测试任务', targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  const prepared = gateway.ledger.prepare({ originSessionId, title: '提权测试任务', targetSnapshot: { targetId: 'host:host' }, input: {} });
   gateway.ledger.markDispatching(prepared.attempt.attemptId);
   gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1', sessionId: 'dsh-1' }, { executionStatus: 'working' });
   return { jobId: prepared.job.jobId as string, attemptId: prepared.attempt.attemptId as string };

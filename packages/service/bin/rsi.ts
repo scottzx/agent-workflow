@@ -91,7 +91,7 @@ A proposal accepted on a ticket (state=accepted, via /invoke or workbench) becom
 knows its project root, keyed ticket:<jobId>:<proposalId> so a repeated decision adds nothing.
 
 Options:
-  --target ID            agent_host target on the gateway (default legacy:ppt-beautifier)
+  --target ID            agent_host target on the gateway (default host:ppt-beautifier)
   --preset ID            DSH agent preset for the executor (default standard)
   --provider ID          model provider for standard preset (must be paired with --model)
   --model ID             model id for standard preset (must be paired with --provider)
@@ -150,7 +150,7 @@ export async function runRsiCli(argv: string[]): Promise<void> {
   if (argv[0] !== 'run') throw new Error('Unknown rsi command; use rsi --help');
   const { values } = parseArgs({ args: argv.slice(1), strict: true, options: {
     role: { type: 'string' }, case: { type: 'string' }, project: { type: 'string' },
-    target: { type: 'string', default: 'legacy:ppt-beautifier' }, preset: { type: 'string', default: 'standard' },
+    target: { type: 'string', default: 'host:ppt-beautifier' }, preset: { type: 'string', default: 'standard' },
     provider: { type: 'string' }, model: { type: 'string' },
     origin: { type: 'string', default: 'rsi-cli' }, workspace: { type: 'string', default: '.1agents/runtime/rsi' },
     url: { type: 'string', default: 'http://127.0.0.1:36814' }, 'max-bounces': { type: 'string', default: '1' },

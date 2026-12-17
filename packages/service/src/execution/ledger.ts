@@ -3454,7 +3454,7 @@ export class JobLedger {
         && item.backendRunRef?.remote === record.remote && item.backendRunRef?.taskId === record.taskId);
       if (existing) return { remote: record.remote, taskId: record.taskId, jobId: existing.jobId, attemptId: existing.attemptId };
       const timestamp = now(), jobId = randomUUID(), attemptId = randomUUID();
-      const snapshot = record.targetSnapshot ?? { targetId: `legacy:${record.remote}`, provider: 'a2a', remote: record.remote,
+      const snapshot = record.targetSnapshot ?? { targetId: `host:${record.remote}`, provider: 'a2a', remote: record.remote,
         ...(record.cwd ? { cwd: record.cwd } : {}), ...(record.agentPreset ? { agentPreset: record.agentPreset } : {}) };
       safeSnapshot(snapshot);
       const executionStatus = record.executionStatus ?? 'unknown';

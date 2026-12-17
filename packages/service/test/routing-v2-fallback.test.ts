@@ -339,7 +339,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   await assert.rejects(
     gateway.invoke('execution_submit', {
       originSessionId: 'origin-drill',
-      targetId: 'legacy:drill',
+      targetId: 'host:drill',
       input: {
         cwd: workDir,
         prompt: 'Bad routing slot',
@@ -363,7 +363,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   const startedAt = Date.now();
   const workerSubmitted = await gateway.invoke('execution_submit', {
     originSessionId: 'origin-drill',
-    targetId: 'legacy:drill',
+    targetId: 'host:drill',
     input: {
       cwd: workDir,
       routingRoleId: 'pr-delivery',
@@ -412,7 +412,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   backend.rejectMode = 'none';
   const reviewerSubmitted = await gateway.invoke('execution_submit', {
     originSessionId: 'origin-drill',
-    targetId: 'legacy:drill',
+    targetId: 'host:drill',
     input: {
       cwd: workDir,
       routingRoleId: 'pr-delivery',
@@ -435,7 +435,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   await assert.rejects(
     gateway.invoke('execution_submit', {
       originSessionId: 'origin-drill',
-      targetId: 'legacy:drill',
+      targetId: 'host:drill',
       input: {
         cwd: workDir,
         prompt: 'Same-family reviewer must fail closed',
@@ -460,7 +460,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   backend.rejectModel = 'group/deepseek-v4.1';
   const authFailed = await gateway.invoke('execution_submit', {
     originSessionId: 'origin-drill',
-    targetId: 'legacy:drill',
+    targetId: 'host:drill',
     input: {
       cwd: workDir,
       routingRoleId: 'pr-delivery',
@@ -477,7 +477,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   await assert.rejects(
     gateway.invoke('execution_submit', {
       originSessionId: 'origin-drill',
-      targetId: 'legacy:drill',
+      targetId: 'host:drill',
       input: {
         cwd: workDir,
         routingRoleId: 'pr-delivery',
@@ -493,7 +493,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   await assert.rejects(
     gateway.invoke('execution_submit', {
       originSessionId: 'origin-drill',
-      targetId: 'legacy:drill',
+      targetId: 'host:drill',
       input: {
         cwd: workDir,
         routingRoleId: 'pr-delivery',
@@ -515,7 +515,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   backend.rejectModel = '*';
   const allRejected = await gateway.invoke('execution_submit', {
     originSessionId: 'origin-drill',
-    targetId: 'legacy:drill',
+    targetId: 'host:drill',
     input: {
       cwd: workDir,
       routingRoleId: 'pr-delivery',
@@ -553,7 +553,7 @@ test('real createA2AServer 429/quota admission rejection + production routingSlo
   const timeoutStart = Date.now();
   const timeoutSwitched = await gateway.invoke('execution_submit', {
     originSessionId: 'origin-drill',
-    targetId: 'legacy:drill',
+    targetId: 'host:drill',
     input: {
       cwd: workDir,
       routingRoleId: 'pr-delivery',
@@ -603,7 +603,7 @@ test('M1/S1/S4: unverifiable reviewer peer, readOnly slot modes and explicit rou
   });
   t.after(() => gateway.close());
   const submit = (input: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
-    gateway.invoke('execution_submit', { originSessionId: 'origin-guard', targetId: 'legacy:drill', input, ...extra });
+    gateway.invoke('execution_submit', { originSessionId: 'origin-guard', targetId: 'host:drill', input, ...extra });
   const jobCount = async () => ((await gateway.invoke('execution_list', { originSessionId: 'origin-guard' }) as { jobs: unknown[] }).jobs).length;
 
   // M1: an explicit reviewer slot without a peer identity cannot prove the cross-model-family invariant.
@@ -725,7 +725,7 @@ test('M1/S3 Round 5: a pinned provider/model route conflicts with routing inputs
   });
   t.after(() => gateway.close());
   const submit = (input: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
-    gateway.invoke('execution_submit', { originSessionId: 'origin-pinned', targetId: 'legacy:drill', input, ...extra });
+    gateway.invoke('execution_submit', { originSessionId: 'origin-pinned', targetId: 'host:drill', input, ...extra });
   const jobCount = async () => ((await gateway.invoke('execution_list', { originSessionId: 'origin-pinned' }) as { jobs: unknown[] }).jobs).length;
 
   // M1: an explicit routingSlot plus an explicit provider/model route is two decisions; refuse it.
@@ -817,7 +817,7 @@ test('S3: X-1Agents-Dispatch-Rejected and preTaskRejected are reported for admis
   t.after(() => gateway.close());
   const workDir = join(dir, 'work');
   await mkdir(workDir, { recursive: true });
-  const submit = (input: Record<string, unknown>) => gateway.invoke('execution_submit', { originSessionId: 'origin-pretask', targetId: 'legacy:drill', input });
+  const submit = (input: Record<string, unknown>) => gateway.invoke('execution_submit', { originSessionId: 'origin-pretask', targetId: 'host:drill', input });
 
   // A rejection raised after the Task is allocated is an ambiguous dispatch, never a pre-Task rejection.
   for (const stage of ['prepare', 'run'] as const) {
