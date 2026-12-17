@@ -16,6 +16,7 @@ import { ClientFactory, ClientFactoryOptions, type Client, type RequestOptions }
 import { ServerCallContext } from '@a2a-js/sdk/server';
 import { toSafeError, type SafeError } from '@1agents/acp-service/runtime';
 import { createA2AServer, FileA2AStore, runA2APreflight, type A2AServerOptions } from '../src/a2a/index.js';
+import type { A2AExecutionRef } from '../src/a2a/execution-binding.js';
 import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
 
 const token = 'a2a-test-bearer';
@@ -33,7 +34,7 @@ class DeferredBackend implements A2ABackend {
   readonly preparations: A2APrepareInput[] = [];
   readonly runs: Array<{
     target: A2ATarget; prompt: string; requestId: string; signal: AbortSignal;
-    execution?: { jobId: string; attemptId: string };
+    execution?: A2AExecutionRef;
     result: ReturnType<typeof deferred<A2ARunResult>>;
   }> = [];
 
@@ -46,7 +47,7 @@ class DeferredBackend implements A2ABackend {
     };
   }
 
-  async run(target: A2ATarget, prompt: string, options: { requestId: string; signal: AbortSignal; execution?: { jobId: string; attemptId: string } }): Promise<A2ARunResult> {
+  async run(target: A2ATarget, prompt: string, options: { requestId: string; signal: AbortSignal; execution?: A2AExecutionRef }): Promise<A2ARunResult> {
     const result = deferred<A2ARunResult>();
     const call = { target: structuredClone(target), prompt, requestId: options.requestId, signal: options.signal,
       ...(options.execution ? { execution: { ...options.execution } } : {}), result };
