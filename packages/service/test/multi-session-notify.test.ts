@@ -15,7 +15,7 @@ test('subscriber notices name the role and stay read-only', () => {
   const notice = {
     role: 'coordinator' as const, event: 'handoff' as const, originSessionId: 'origin-1', caseId: 'case-1', jobId: 'job-1',
     status: 'accepted', title: '接力', summary: '交给下游',
-    handoff: { handoffId: 'h-1', status: 'accepted', purpose: 'review', toTargetId: 'legacy:other', childJobId: 'job-2' },
+    handoff: { handoffId: 'h-1', status: 'accepted', purpose: 'review', toTargetId: 'host:other', childJobId: 'job-2' },
     artifacts: [{ name: '报告', url: 'https://example.test/report.md' }],
   };
   const text = formatSubscriberNotice(notice);
@@ -25,7 +25,7 @@ test('subscriber notices name the role and stay read-only', () => {
   assert.match(text, /job-1/);
   assert.match(text, /h-1/);
   assert.match(text, /review/);
-  assert.match(text, /legacy:other/);
+  assert.match(text, /host:other/);
   assert.match(text, /报告/);
   const summary = formatSubscriberNoticeSummary(notice);
   assert.ok(summary.length <= 120);
@@ -139,7 +139,7 @@ test('case and job subscriptions fan out without duplicating the owner or blocki
       { role: 'observer', target: { host: 'dsh', sessionId: 'observer-session' } },
       { role: 'observer', target: { host: 'dsh', sessionId: 'owner-session' } },
       { role: 'downstream', target: { host: 'dsh', sessionId: 'filtered-purpose' }, filter: { purpose: 'nope' } },
-      { role: 'downstream', target: { host: 'dsh', sessionId: 'filtered-target' }, filter: { targetId: 'legacy:remote' } },
+      { role: 'downstream', target: { host: 'dsh', sessionId: 'filtered-target' }, filter: { targetId: 'host:remote' } },
     ],
   }) as { caseId: string };
   assert.equal(opened.caseId, 'case-fanout');
@@ -162,7 +162,7 @@ test('case and job subscriptions fan out without duplicating the owner or blocki
   }, receipt => receipt?.status === 'accepted');
 
   const first = await gateway.invoke('execution_submit', {
-    originSessionId: origin, targetId: 'legacy:remote', caseId: opened.caseId, purpose: 'make', title: '第一跳',
+    originSessionId: origin, targetId: 'host:remote', caseId: opened.caseId, purpose: 'make', title: '第一跳',
     input: { cwd: '/synthetic/project', prompt: 'Produce a synthetic result', agentPreset: 'coding' },
     notifySessions: [{ role: 'downstream', target: { host: 'dsh', sessionId: 'healthy-session' } }],
   }) as { jobId: string; attemptId: string; error?: string };
@@ -209,7 +209,7 @@ test('case and job subscriptions fan out without duplicating the owner or blocki
   await gateway.invoke('notification_unsubscribe', { originSessionId: origin, subscriptionId: (await gateway.invoke('notification_subscriptions', { originSessionId: origin, caseId: opened.caseId }) as { subscriptions: { subscriptionId: string; target: { sessionId?: string } }[] }).subscriptions.find(item => item.target.sessionId === 'observer-session')!.subscriptionId });
 
   const second = await gateway.invoke('execution_submit', {
-    originSessionId: origin, targetId: 'legacy:remote', caseId: opened.caseId, purpose: 'make', title: '同一件事的下一单',
+    originSessionId: origin, targetId: 'host:remote', caseId: opened.caseId, purpose: 'make', title: '同一件事的下一单',
     input: { cwd: '/synthetic/project', prompt: 'Produce the inherited result', agentPreset: 'coding' },
   }) as { jobId: string; attemptId: string; error?: string };
   assert.equal(second.error, undefined, second.error);
@@ -228,7 +228,7 @@ test('case and job subscriptions fan out without duplicating the owner or blocki
   const done = await gateway.invoke('execution_get', { originSessionId: origin, jobId: first.jobId }) as { resultRevision: string; resultDigest: string; attemptId: string };
   const proposed = await gateway.invoke('handoff_propose', {
     originSessionId: origin, jobId: first.jobId, attemptId: done.attemptId, caseId: opened.caseId,
-    toTargetId: 'legacy:other', purpose: 'review', artifactRevision: done.resultRevision, artifactDigest: done.resultDigest, reason: '交给复核',
+    toTargetId: 'host:other', purpose: 'review', artifactRevision: done.resultRevision, artifactDigest: done.resultDigest, reason: '交给复核',
   }) as { handoffId: string; status: string };
   assert.equal(proposed.status, 'proposed');
   await accepted('coord-session', `handoff:propose:${proposed.handoffId}`);
@@ -243,7 +243,7 @@ test('case and job subscriptions fan out without duplicating the owner or blocki
   assert.equal(decided.status, 'accepted');
   await accepted('healthy-session', `handoff:decide:${proposed.handoffId}:accepted`);
   const taken = await gateway.invoke('execution_submit', {
-    originSessionId: origin, handoffId: proposed.handoffId, targetId: 'legacy:other',
+    originSessionId: origin, handoffId: proposed.handoffId, targetId: 'host:other',
     input: { cwd: '/synthetic/project', prompt: 'Continue from the handoff', agentPreset: 'coding' },
   }) as { jobId?: string; error?: string };
   assert.equal(taken.error, undefined, taken.error);
@@ -311,7 +311,7 @@ test('illegal notifySessions is rejected before a job, case, or remote dispatch 
     { role: 'observer' as const, target: { host: 'codex', sessionId: 'not-a-uuid' } },
   ];
   await assert.rejects(gateway.invoke('execution_submit', {
-    originSessionId: origin, targetId: 'legacy:remote', clientRequestId,
+    originSessionId: origin, targetId: 'host:remote', clientRequestId,
     input: { cwd: '/synthetic/project', prompt: 'must not be stored', agentPreset: 'coding' },
     notifySessions: badBatch,
   }), /UUID/);
@@ -340,7 +340,7 @@ test('illegal notifySessions is rejected before a job, case, or remote dispatch 
   assert.equal((await subs()).length, 0);
 
   const dispatched = await gateway.invoke('execution_submit', {
-    originSessionId: origin, targetId: 'legacy:remote', clientRequestId,
+    originSessionId: origin, targetId: 'host:remote', clientRequestId,
     input: { cwd: '/synthetic/project', prompt: 'now dispatch for real', agentPreset: 'coding' },
     notifySessions: [{ role: 'downstream', target: { host: 'dsh', sessionId: 'ok-session' } }],
   }) as { jobId: string; attemptId: string; error?: string };

@@ -132,7 +132,7 @@ for (const storageBackend of ['json', 'sqlite'] as const) {
       // 3. Dispatch using the native PI_SESSION_ID (as pi does when falling back to CLI).
       const submitted = await gateway.invoke('execution_submit', {
         originSessionId: piNativeId,
-        targetId: 'legacy:local',
+        targetId: 'host:local',
         clientRequestId: `alias-submit-${storageBackend}`,
         title: 'Pi CLI dispatch via alias',
         input: { cwd: workDir, prompt: 'hello via pi alias' },
@@ -187,7 +187,7 @@ for (const storageBackend of ['json', 'sqlite'] as const) {
 
       const submitted2 = await restarted.invoke('execution_submit', {
         originSessionId: acpRecordId,
-        targetId: 'legacy:local',
+        targetId: 'host:local',
         clientRequestId: `alias-submit-after-restart-${storageBackend}`,
         title: 'Post-restart dispatch via acpSessionId alias',
         input: { cwd: workDir, prompt: 'hello after restart' },

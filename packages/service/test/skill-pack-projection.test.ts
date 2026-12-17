@@ -329,7 +329,7 @@ test('gateway submit/continue hot-updates inherited skills, freezes acceptanceLo
   const sourceLink = join(f.root, 'source-link');
   await symlink(outside, sourceLink, 'dir');
   const submit = (input: Record<string, unknown>, clientRequestId: string) => gateway.invoke('execution_submit', {
-    originSessionId: 'root', targetId: 'legacy:local', clientRequestId,
+    originSessionId: 'root', targetId: 'host:local', clientRequestId,
     input: { cwd, prompt: 'initial', agentPreset: 'standard', ...input },
   });
 
@@ -404,7 +404,7 @@ test('changing role on continue never rewrites the frozen acceptance lock', asyn
   await writeFile(join(cwd, 'RUBRIC.md'), '# Rubric\n');
   const gateway = f.gateway();
   const first = await gateway.invoke('execution_submit', {
-    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'role-a-submit',
+    originSessionId: 'root', targetId: 'host:local', clientRequestId: 'role-a-submit',
     input: { cwd, prompt: 'initial', agentPreset: 'standard', roleId: 'role-a',
       acceptance: { checklistRef: 'CHECKLIST.md', rubricRef: 'RUBRIC.md' } },
   }) as any;
@@ -432,7 +432,7 @@ test('gateway continue uses the initial header when the job had no prior skill m
   await makeSkill(source, 'alpha');
   const gateway = f.gateway();
   const first = await gateway.invoke('execution_submit', {
-    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'without-skills',
+    originSessionId: 'root', targetId: 'host:local', clientRequestId: 'without-skills',
     input: { cwd, prompt: 'initial', agentPreset: 'standard' },
   }) as any;
   await until(async () => f.backend.runs.length, count => count === 1);
@@ -459,7 +459,7 @@ test('gateway continue removes stale skills from disk, manifest and delta prompt
   await makeSkill(source, 'beta');
   const gateway = f.gateway();
   const first = await gateway.invoke('execution_submit', {
-    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'mount-both',
+    originSessionId: 'root', targetId: 'host:local', clientRequestId: 'mount-both',
     input: { cwd, prompt: 'initial', agentPreset: 'standard', skillPack: { skills: ['alpha', 'beta'], sourceDirs: [source] } },
   }) as any;
   await until(async () => f.backend.runs.length, count => count === 1);
@@ -550,7 +550,7 @@ test('SQLite restart preserves mountedSkills and the complete acceptanceLock', a
   await writeFile(join(cwd, 'CHECKLIST.md'), '# Checklist\n');
   const gateway = f.gateway();
   const first = await gateway.invoke('execution_submit', {
-    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'sqlite-submit',
+    originSessionId: 'root', targetId: 'host:local', clientRequestId: 'sqlite-submit',
     input: { cwd, prompt: 'initial', agentPreset: 'standard', skillPack: { skills: ['alpha'], sourceDirs: [source] },
       acceptance: { checklistRef: 'CHECKLIST.md' } },
   }) as any;
@@ -576,7 +576,7 @@ test('idempotent submit replay performs no manifest write and frozen acceptance 
   await writeFile(join(cwd, 'OTHER.md'), '# Other\n');
   const gateway = f.gateway();
   const submit = () => gateway.invoke('execution_submit', {
-    originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'replay-submit',
+    originSessionId: 'root', targetId: 'host:local', clientRequestId: 'replay-submit',
     input: { cwd, prompt: 'initial', agentPreset: 'standard', skillPack: { skills: ['alpha'], sourceDirs: [source] },
       acceptance: { checklistRef: 'CHECKLIST.md' } },
   }) as Promise<any>;

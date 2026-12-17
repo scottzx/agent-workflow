@@ -83,7 +83,7 @@ test('page login uses an HttpOnly cookie, and page writes need a same-origin bro
   const bearer = await fetch(`${base}/workbench/tasks?filter=all`, { headers: { Authorization: `Bearer ${token}` } });
   assert.deepEqual(await list.json(), await bearer.json());
 
-  const draft = { name: 'Excel 求和', acpAgent: 'grok-build', targetId: 'legacy:iso', modeId: 'acceptEdits', options: [] };
+  const draft = { name: 'Excel 求和', acpAgent: 'grok-build', targetId: 'host:iso', modeId: 'acceptEdits', options: [] };
   const forged = await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST', headers: { Cookie: cookie }, body: JSON.stringify(draft) });
   assert.equal(forged.status, 403);
   const agentTool = await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST',
@@ -407,7 +407,7 @@ test('without a workbench token the page and API need no login, and page writes 
   assert.deepEqual(await (await fetch(`${base}/workbench/ui/api/session`)).json(), { authenticated: true, loginRequired: false });
   assert.equal((await fetch(`${base}/workbench/ui/api/tasks`)).status, 200);
   assert.equal((await fetch(`${base}/workbench/tasks?filter=all`)).status, 200);
-  const draft = { name: 'Excel 求和', acpAgent: 'grok-build', targetId: 'legacy:iso', modeId: 'acceptEdits', options: [] };
+  const draft = { name: 'Excel 求和', acpAgent: 'grok-build', targetId: 'host:iso', modeId: 'acceptEdits', options: [] };
   assert.equal((await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST', body: JSON.stringify(draft) })).status, 403);
   const created = await fetch(`${base}/workbench/ui/api/agents`, { method: 'POST', headers: { 'Sec-Fetch-Site': 'same-origin', Origin: base }, body: JSON.stringify(draft) });
   assert.equal(created.status, 200);

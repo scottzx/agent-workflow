@@ -2367,8 +2367,8 @@ export class RemoteAgentGateway {
       TASK_STATE_CANCELED: 'canceled', TASK_STATE_REJECTED: 'rejected' } as Record<string, ExecutionStatus>)[value] ?? 'unknown';
   }
   private legacySnapshot(job: Job) {
-    try { return this.targetSnapshot(this.targets.resolve(`legacy:${job.remote}`, { cwd: job.cwd, prompt: 'Legacy task migration', ...(job.agentPreset ? { agentPreset: job.agentPreset } : {}) })); }
-    catch { return { targetId: `legacy:${job.remote}`, provider: 'a2a', remote: job.remote, cwd: job.cwd, agentPreset: job.agentPreset, historicalConfigUnknown: true }; }
+    try { return this.targetSnapshot(this.targets.resolve(`host:${job.remote}`, { cwd: job.cwd, prompt: 'Legacy task migration', ...(job.agentPreset ? { agentPreset: job.agentPreset } : {}) })); }
+    catch { return { targetId: `host:${job.remote}`, provider: 'a2a', remote: job.remote, cwd: job.cwd, agentPreset: job.agentPreset, historicalConfigUnknown: true }; }
   }
   /** A continuation keeps the channel frozen on its current attempt. A new task is admitted from the registry. */
   private developmentFor(target: { targetId: string; kind: string; name: string; lifecycle?: 'trial' | 'formal' }, jobId?: string) {
@@ -7420,7 +7420,7 @@ export class RemoteAgentGateway {
       const input = spawnSchema.parse(params);
       if (input.notificationTarget && !this.config.notificationTargets[input.notificationTarget]) throw new Error('Unknown notificationTarget');
       const { originSessionId, remote, clientRequestId, title, initiatedBy, notifySessions, ...fields } = input;
-      const submitted = await this.submitExecution({ originSessionId, targetId: `legacy:${remote}`, input: fields, clientRequestId, title, initiatedBy, ...(notifySessions ? { notifySessions } : {}) });
+      const submitted = await this.submitExecution({ originSessionId, targetId: `host:${remote}`, input: fields, clientRequestId, title, initiatedBy, ...(notifySessions ? { notifySessions } : {}) });
       if ('error' in submitted) throw new Error(`${submitted.error}; jobId=${submitted.jobId}; attemptId=${submitted.attemptId}`);
       const raw = this.state.jobs.find(item => item.attemptId === submitted.attemptId);
       if (!raw) throw new Error(`Task admission unresolved; jobId=${submitted.jobId}; attemptId=${submitted.attemptId}`);

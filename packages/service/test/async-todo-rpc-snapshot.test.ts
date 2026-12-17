@@ -163,7 +163,7 @@ async function driveToTerminal(f: Awaited<ReturnType<typeof fixture>>, jobId: st
 /** Dispatch one existing board todo to the legacy remote and wait until the remote parked the turn. */
 async function dispatchOne(f: Awaited<ReturnType<typeof fixture>>, todoId: string, extra: Record<string, unknown> = {}) {
   const dispatched = await f.invoke('async_todo_dispatch', {
-    originSessionId: ORIGIN, todoId, targetId: 'legacy:remote', cwd: f.root, ...extra,
+    originSessionId: ORIGIN, todoId, targetId: 'host:remote', cwd: f.root, ...extra,
   });
   return dispatched;
 }
@@ -335,7 +335,7 @@ test('A2: two dispatchers of ONE todo produce exactly one Job and one 409', asyn
 test('A3: a replayed clientRequestId returns the same Job/Attempt and never advances the board', async t => {
   const f = await fixture(t);
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('a')] });
-  const request = { originSessionId: ORIGIN, todoId: 'a', targetId: 'legacy:remote', cwd: f.root, clientRequestId: 'prc-dispatch-1' };
+  const request = { originSessionId: ORIGIN, todoId: 'a', targetId: 'host:remote', cwd: f.root, clientRequestId: 'prc-dispatch-1' };
   const first = await f.invoke('async_todo_dispatch', request);
   assert.equal(first.status, 200, JSON.stringify(first.body));
   const revision = first.body.boardRevision as number;
@@ -370,7 +370,7 @@ test('M1: a self-dependency and a reversed todoIds order are 400 with zero Jobs'
   // 1) An INLINE todo that names itself. The single form has NO in-batch predecessor, so this is a 400 —
   //    previously it slipped through as "same batch, already satisfied" and created a self-dependent Job.
   const selfDependent = await f.invoke('async_todo_dispatch', {
-    originSessionId: ORIGIN, targetId: 'legacy:remote', cwd: f.root,
+    originSessionId: ORIGIN, targetId: 'host:remote', cwd: f.root,
     todo: { todoId: 'solo', title: 'T', goal: '完成自依赖边界测试的独立任务目标', dependsOn: ['solo'] },
   });
   assert.equal(selfDependent.status, 400, JSON.stringify(selfDependent.body));
@@ -386,7 +386,7 @@ test('M1: a self-dependency and a reversed todoIds order are 400 with zero Jobs'
     { todoId: 'b', title: 'B', goal: '完成队列第二步联调验证与文档更新', dependsOn: ['a'] },
   ] });
   const reversed = await f.invoke('async_todo_dispatch', {
-    originSessionId: ORIGIN, targetId: 'legacy:remote', cwd: f.root, todoIds: ['b', 'a'],
+    originSessionId: ORIGIN, targetId: 'host:remote', cwd: f.root, todoIds: ['b', 'a'],
   });
   assert.equal(reversed.status, 400, JSON.stringify(reversed.body));
   assert.match(reversed.body.message, /declared later/);
@@ -397,7 +397,7 @@ test('M1: a self-dependency and a reversed todoIds order are 400 with zero Jobs'
 
   // 3) The legal forward order compiles: `b` may depend on the item that precedes it in the batch.
   const forward = await f.invoke('async_todo_dispatch', {
-    originSessionId: ORIGIN, targetId: 'legacy:remote', cwd: f.root, todoIds: ['a', 'b'],
+    originSessionId: ORIGIN, targetId: 'host:remote', cwd: f.root, todoIds: ['a', 'b'],
   });
   assert.equal(forward.status, 200, JSON.stringify(forward.body));
   assert.equal(jobs().length, 1);
@@ -415,7 +415,7 @@ test('M2: a horizontal todo job cannot write a second acceptance for the same re
 
   // (a) changes_requested → accepted must NOT append a second record.
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('a')] });
-  const first = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'a', targetId: 'legacy:remote', cwd: f.root });
+  const first = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'a', targetId: 'host:remote', cwd: f.root });
   assert.equal(first.status, 200, JSON.stringify(first.body));
   const jobA = first.body.jobId as string;
   assert.equal(await driveToTerminal(f, jobA), 'completed');
@@ -436,7 +436,7 @@ test('M2: a horizontal todo job cannot write a second acceptance for the same re
 
   // (b) accepted → changes_requested must NOT overwrite the verdict either.
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('b')] });
-  const acceptedDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'b', targetId: 'legacy:remote', cwd: f.root });
+  const acceptedDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'b', targetId: 'host:remote', cwd: f.root });
   const jobB = acceptedDispatch.body.jobId as string;
   assert.equal(await driveToTerminal(f, jobB), 'completed');
   assert.equal((await review('b', jobB, 'accepted')).status, 200);
@@ -464,14 +464,14 @@ test('S3: on_failure_only wakes on a failed/canceled terminal and stays silent o
   ] });
 
   // A normally completed job must NOT carry the frame.
-  const okDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'ok', targetId: 'legacy:remote', cwd: f.root });
+  const okDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'ok', targetId: 'host:remote', cwd: f.root });
   const okJob = okDispatch.body.jobId as string;
   assert.equal(await driveToTerminal(f, okJob), 'completed');
   assert.equal(f.notices().some(entry => entry.notice.asyncTodoSnapshot !== undefined), false,
     'a completed terminal never borrows the on_failure_only wake');
 
   // A canceled terminal DOES carry it.
-  const cancelDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'cancel', targetId: 'legacy:remote', cwd: f.root });
+  const cancelDispatch = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'cancel', targetId: 'host:remote', cwd: f.root });
   const cancelJob = cancelDispatch.body.jobId as string;
   const cancelled = await f.invoke('execution_cancel', { originSessionId: ORIGIN, jobId: cancelJob });
   assert.equal(cancelled.status, 200, JSON.stringify(cancelled.body));
@@ -491,7 +491,7 @@ test('S4: a Todo dispatch accepts an optional prompt and folds it into the step 
   const f = await fixture(t);
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('a', { title: '实现登录页', goal: '完成登录页表单交互与鉴权联调' })] });
   const dispatched = await f.invoke('async_todo_dispatch', {
-    originSessionId: ORIGIN, todoId: 'a', targetId: 'legacy:remote', cwd: f.root, prompt: '批次补充：全部输出使用中文',
+    originSessionId: ORIGIN, todoId: 'a', targetId: 'host:remote', cwd: f.root, prompt: '批次补充：全部输出使用中文',
   });
   assert.equal(dispatched.status, 200, JSON.stringify(dispatched.body));
   const run = await until(async () => f.backend.runs[0], Boolean, 'remote turn');
@@ -503,7 +503,7 @@ test('S4: a Todo dispatch accepts an optional prompt and folds it into the step 
   assert.equal(todo.body.item.goal, '完成登录页表单交互与鉴权联调');
   // Without a prompt the frame is absent (no empty section).
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('b')] });
-  const plain = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'b', targetId: 'legacy:remote', cwd: f.root });
+  const plain = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'b', targetId: 'host:remote', cwd: f.root });
   assert.equal(plain.status, 200, JSON.stringify(plain.body));
   // Identify the second job's own turn by its goal: job A may legitimately open a follow-up step turn,
   // so an index-based assertion would compare the wrong run.
@@ -515,7 +515,7 @@ test('S4: a Todo dispatch accepts an optional prompt and folds it into the step 
   // The frozen workflow must stay schema-valid even with the LONGEST accepted supplement: a step goal is
   // capped at 4000 characters and the gateway re-parses the workflow on a later append/reload.
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('c', { goal: '目标'.repeat(1500) })] });
-  const longest = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'c', targetId: 'legacy:remote',
+  const longest = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId: 'c', targetId: 'host:remote',
     cwd: f.root, prompt: '补'.repeat(4000) });
   assert.equal(longest.status, 200, JSON.stringify(longest.body));
   const persisted = f.ledger.get(ORIGIN, longest.body.jobId as string);
@@ -535,7 +535,7 @@ test('A1 + A27: the owner wakeup frame reaches the idle host, sanitized, and nev
   // The owner is bound to an idle DSH session; a SECOND session subscribes read-only to the same job.
   await f.invoke('session_bind', { originSessionId: ORIGIN, host: 'dsh', sessionId: 'owner-session' });
   const dispatched = await f.invoke('async_todo_dispatch', {
-    originSessionId: ORIGIN, todoId: 'a', targetId: 'legacy:remote', cwd: f.root,
+    originSessionId: ORIGIN, todoId: 'a', targetId: 'host:remote', cwd: f.root,
     notifySessions: [{ scope: 'job', target: { host: 'tenant', sessionId: 'watcher-session' }, role: 'observer', events: ['terminal'] }],
   });
   assert.equal(dispatched.status, 200, JSON.stringify(dispatched.body));
@@ -592,7 +592,7 @@ test('wakePolicy gates the snapshot: notifyOnTerminal=false and on_failure_only 
     todoItem('failonly', { wakePolicy: { scope: 'on_failure_only' } }),
   ] });
   for (const todoId of ['quiet', 'failonly']) {
-    const dispatched = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId, targetId: 'legacy:remote', cwd: f.root });
+    const dispatched = await f.invoke('async_todo_dispatch', { originSessionId: ORIGIN, todoId, targetId: 'host:remote', cwd: f.root });
     assert.equal(dispatched.status, 200, JSON.stringify(dispatched.body));
   }
   // Both rounds complete normally → neither todo asks for a snapshot.
@@ -703,7 +703,7 @@ test('A40: execution_review on a queue job is refused, async_todo_review is the 
   const f = await fixture(t);
   await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [todoItem('a'), todoItem('b')] });
   const dispatched = await f.invoke('async_todo_dispatch', {
-    originSessionId: ORIGIN, todoIds: ['a', 'b'], targetId: 'legacy:remote', cwd: f.root,
+    originSessionId: ORIGIN, todoIds: ['a', 'b'], targetId: 'host:remote', cwd: f.root,
   });
   assert.equal(dispatched.status, 200, JSON.stringify(dispatched.body));
   const jobId = dispatched.body.jobId as string;
@@ -832,7 +832,7 @@ test('a rejected recovery is a domain error, not a generic 500 (AsyncTodoError c
 
 test('gateway dispatchAsyncTodo rejects placeholder/short goals and workbench.requireTodoForDispatch allows input.todos', async t => {
   const f = await fixture(t);
-  const targetId = 'legacy:remote';
+  const targetId = 'host:remote';
   const coach = { kind: 'coach' as const, agent: 'coordinator', sessionId: ORIGIN };
   await f.gateway.invoke('async_todo_upsert', {
     originSessionId: ORIGIN,

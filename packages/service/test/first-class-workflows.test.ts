@@ -272,7 +272,7 @@ test('execution_submit freezes a first-class workflow and refuses workflowId + s
 
   // The fixture host is unreachable, so dispatch fails — but the prepared job and its frozen workflow persist.
   await gateway.invoke('execution_submit', {
-    originSessionId: ORIGIN, targetId: 'legacy:host', input: { cwd: root, prompt: 'run the demo workflow', workflowId: 'demo' },
+    originSessionId: ORIGIN, targetId: 'host:host', input: { cwd: root, prompt: 'run the demo workflow', workflowId: 'demo' },
   }).catch(() => undefined);
   const listedJobs = await gateway.invoke('execution_list', { originSessionId: ORIGIN }) as { total: number; jobs: { jobId: string }[] };
   assert.equal(listedJobs.total, 1, 'the job was prepared even though the fixture host is unreachable');
@@ -292,13 +292,13 @@ test('execution_submit freezes a first-class workflow and refuses workflowId + s
   // A digest assertion that does not match the file fails closed.
   const before = (await gateway.invoke('execution_list', { originSessionId: ORIGIN }) as { total: number }).total;
   await assert.rejects(gateway.invoke('execution_submit', {
-    originSessionId: ORIGIN, targetId: 'legacy:host',
+    originSessionId: ORIGIN, targetId: 'host:host',
     input: { cwd: root, prompt: 'x', workflowId: 'demo', workflowDigest: 'a'.repeat(64) },
   }), /workflowDigest does not match/);
 
   // workflowId + stepWorkflow is refused BEFORE ledger.prepare: no orphan job, no orphan attempt.
   await assert.rejects(gateway.invoke('execution_submit', {
-    originSessionId: ORIGIN, targetId: 'legacy:host',
+    originSessionId: ORIGIN, targetId: 'host:host',
     input: { cwd: root, prompt: 'x', workflowId: 'demo', stepWorkflow: { schemaVersion: 2, steps: [{ id: 'solo', title: 'Solo', gates: { humanGate: false } }] } },
   }), /mutually exclusive/);
 
@@ -309,7 +309,7 @@ test('execution_submit freezes a first-class workflow and refuses workflowId + s
 
   // A digest without a workflowId asserts nothing: it is refused before ledger.prepare as well.
   await assert.rejects(gateway.invoke('execution_submit', {
-    originSessionId: ORIGIN, targetId: 'legacy:host', input: { cwd: root, prompt: 'x', workflowDigest: 'b'.repeat(64) },
+    originSessionId: ORIGIN, targetId: 'host:host', input: { cwd: root, prompt: 'x', workflowDigest: 'b'.repeat(64) },
   }), /input\.workflowDigest requires input\.workflowId/);
 
   const listed = await gateway.invoke('execution_list', { originSessionId: ORIGIN }) as { total: number; jobs: { jobId: string }[] };
@@ -322,7 +322,7 @@ test('an unknown workflowId fails closed before ledger.prepare', async t => {
   t.after(() => rm(root, { recursive: true, force: true }));
   const gateway = await gatewayFixture(t, root);
   await assert.rejects(gateway.invoke('execution_submit', {
-    originSessionId: ORIGIN, targetId: 'legacy:host', input: { cwd: root, prompt: 'x', workflowId: 'ghost' },
+    originSessionId: ORIGIN, targetId: 'host:host', input: { cwd: root, prompt: 'x', workflowId: 'ghost' },
   }), /Workflow "ghost" not found/);
   assert.equal((await gateway.invoke('execution_list', { originSessionId: ORIGIN }) as { total: number }).total, 0);
 });

@@ -119,7 +119,7 @@ acp-service skill uninstall                  # 只删本安装器创建的条目
 `acp-service mcp` 与 DSH 插件共享同一套 **5 个 Layer B 领域工具**（需 PM 戳；外部 stdio 客户端另附 8 个 Layer A 会话/对话/小群工具）：
 
 - **`todo`**（`action: "list" | "update"`）：查询或维护当前总会话待办板；非删除项 `goal` 必填且 ≥ 8 码点、禁止占位词。
-- **`task`**（`action: "dispatch" | "continue" | "query" | "review" | "cancel" | "ack"`）：`dispatch` 强制四选一进待办（`todoId | todo | todoIds | todos`），单任务支持内联 `todo: { todoId, title, goal }`，`remote` 自动归一为 `legacy:<remote>`；自动补 `clientRequestId` 并锁定 `initiatedBy/decidedBy: coach`。
+- **`task`**（`action: "dispatch" | "continue" | "query" | "review" | "cancel" | "ack"`）：`dispatch` 强制四选一进待办（`todoId | todo | todoIds | todos`），单任务支持内联 `todo: { todoId, title, goal }`，`remote` 自动归一为 `host:<remote>`；自动补 `clientRequestId` 并锁定 `initiatedBy/decidedBy: coach`。
 - **`approval`**（`action: "list" | "answer" | "decide_proposal"`）：查看待审批、审批过程请求（`approved | rejected`，`question` 与提权由网关硬拒 403）、裁决任务单改进提议。
 - **`discover`**（`action: "targets" | "role_rules"`）：列举可用目标与 `.1agents/tasks/*` 原子任务包，或只读加载角色规则。
 - **`observe`**（`action: "telemetry" | "exemplar"`）：只读 `/workbench/telemetry/*`（需 `A2A_WORKBENCH_TOKEN`）或收藏蒸馏样板。

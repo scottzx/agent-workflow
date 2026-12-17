@@ -157,7 +157,7 @@ async function fixture(t: TestContext, options: { storageBackend?: 'json' | 'sql
 }
 
 const submitParams = (project: string, extra: Record<string, unknown> = {}) => ({
-  originSessionId: ORIGIN, targetId: 'legacy:local',
+  originSessionId: ORIGIN, targetId: 'host:local',
   input: { cwd: project, prompt: 'polish the deck', agentPreset: 'standard', ...extra },
 });
 const totalJobs = async (gateway: RemoteAgentGateway): Promise<number> =>

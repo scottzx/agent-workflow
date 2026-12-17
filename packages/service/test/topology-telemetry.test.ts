@@ -142,7 +142,7 @@ async function fixture(t: TestContext, options: { storageBackend?: 'json' | 'sql
 }
 
 const submitOf = (originSessionId: string, extra: Record<string, unknown> = {}) => ({
-  originSessionId, targetId: 'legacy:local',
+  originSessionId, targetId: 'host:local',
   input: { cwd: '/synthetic/project', prompt: 'do the work', agentPreset: 'standard' }, ...extra,
 });
 

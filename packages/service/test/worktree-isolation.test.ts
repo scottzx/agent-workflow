@@ -147,17 +147,17 @@ async function accept(gateway: RemoteAgentGateway, jobId: string) {
 
 test('gateway rejects illegal isolation and non-git cwd before creating jobs', async t => {
   const { root, cwd, gateway } = await gatewayFixture(t);
-  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd, prompt: 'x', agentPreset: 'standard', isolation: 'docker' } }), /input\.isolation/);
   const plain = join(root, 'plain'); await mkdir(plain);
-  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  await assert.rejects(gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd: plain, prompt: 'x', agentPreset: 'standard', isolation: 'worktree' } }), /git working directory/);
   assert.deepEqual((await gateway.invoke('execution_list', { originSessionId: 'pm' }) as any).jobs, []);
 });
 
 test('two parallel worktree writes stay isolated and activity collapses their cleaned paths to the business cwd', async t => {
   const { root, cwd, backend, gateway } = await gatewayFixture(t);
-  const submit = (name: string) => gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  const submit = (name: string) => gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     clientRequestId: name, input: { cwd, prompt: name, agentPreset: 'standard', isolation: 'worktree' } }) as Promise<any>;
   const [one, two] = await Promise.all([submit('one'), submit('two')]);
   await until(() => backend.runs.length, count => count === 2);
@@ -198,7 +198,7 @@ test('two parallel worktree writes stay isolated and activity collapses their cl
 
 test('ff-only isolation merges and removes the temporary tree automatically after acceptance', async t => {
   const { cwd, backend, gateway } = await gatewayFixture(t);
-  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd, prompt: 'ff', agentPreset: 'standard', isolation: 'worktree', isolationMerge: 'ff-only' } }) as any;
   await until(() => backend.runs.length, count => count === 1);
   await commitFile(backend.runs[0]!.target, 'ff.txt', 'ff\n');
@@ -212,7 +212,7 @@ test('ff-only isolation merges and removes the temporary tree automatically afte
 
 test('SQLite restart preserves worktree isolation metadata', async t => {
   const { cwd, gateway, config } = await gatewayFixture(t, 'sqlite');
-  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd, prompt: 'sqlite', agentPreset: 'standard', isolation: 'worktree' } }) as any;
   assert.ok(submitted.isolation?.worktreePath);
   await gateway.close();
@@ -225,7 +225,7 @@ test('SQLite restart preserves worktree isolation metadata', async t => {
 
 test('isolation participates in idempotency digests', async t => {
   const { cwd, gateway } = await gatewayFixture(t);
-  const base = { originSessionId: 'pm', targetId: 'legacy:local', clientRequestId: 'same-request',
+  const base = { originSessionId: 'pm', targetId: 'host:local', clientRequestId: 'same-request',
     input: { cwd, prompt: 'same', agentPreset: 'standard' } };
   const first = await gateway.invoke('execution_submit', base) as any;
   await assert.rejects(gateway.invoke('execution_submit', { ...base, input: { ...base.input, isolation: 'worktree' } }), /idempoten|different|conflict/i);
@@ -234,7 +234,7 @@ test('isolation participates in idempotency digests', async t => {
 
 test('continue reuses the original isolation worktree', async t => {
   const { cwd, backend, gateway } = await gatewayFixture(t);
-  const first = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  const first = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd, prompt: 'first', agentPreset: 'standard', isolation: 'worktree' } }) as any;
   await until(() => backend.runs.length, count => count === 1);
   backend.runs[0]!.finish({ outcome: 'completed', text: 'first done' });
@@ -250,7 +250,7 @@ test('continue reuses the original isolation worktree', async t => {
 
 test('dirty manual worktree cannot be cleaned without committing first', async t => {
   const { cwd, backend, gateway } = await gatewayFixture(t);
-  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd, prompt: 'dirty', agentPreset: 'standard', isolation: 'worktree' } }) as any;
   await until(() => backend.runs.length, count => count === 1);
   await writeFile(join(backend.runs[0]!.target.cwd, 'dirty.txt'), 'uncommitted\n');
@@ -268,7 +268,7 @@ test('dirty manual worktree cannot be cleaned without committing first', async t
 
 test('failed ff-only merge cannot be force-cleaned without an explicit audit note', async t => {
   const { cwd, backend, gateway } = await gatewayFixture(t);
-  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd, prompt: 'ff-fail', agentPreset: 'standard', isolation: 'worktree', isolationMerge: 'ff-only' } }) as any;
   await until(() => backend.runs.length, count => count === 1);
   await commitFile(backend.runs[0]!.target, 'ff-fail.txt', 'ff\n');
@@ -288,7 +288,7 @@ test('failed ff-only merge cannot be force-cleaned without an explicit audit not
 
 test('async todo dispatch forwards worktree isolation into the shared submit path', async t => {
   const { cwd, backend, gateway } = await gatewayFixture(t);
-  const submitted = await gateway.invoke('async_todo_dispatch', { originSessionId: 'pm', targetId: 'legacy:local', cwd,
+  const submitted = await gateway.invoke('async_todo_dispatch', { originSessionId: 'pm', targetId: 'host:local', cwd,
     todo: { todoId: 'todo-wt', title: 'Isolated todo', goal: 'isolated todo' }, isolation: 'worktree',
     initiatedBy: { kind: 'coach', agent: 'test', sessionId: 'pm' } }) as any;
   assert.ok(submitted.isolation?.worktreePath);
@@ -304,7 +304,7 @@ test('skill projection is materialized inside the isolated tree, not the busines
   await writeFile(join(source, 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: alpha skill\n---\n# Alpha\n');
   await git(cwd, ['add', '.']);
   await git(cwd, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'skill source']);
-  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd, prompt: 'skills', agentPreset: 'standard', isolation: 'worktree', isolationMerge: 'ff-only',
       skillPack: { skills: ['alpha'], sourceDirs: [source] } } }) as any;
   await until(() => backend.runs.length, count => count === 1);
@@ -318,7 +318,7 @@ test('skill projection is materialized inside the isolated tree, not the busines
 
 test('read-only review keeps the business cwd and creates no isolation worktree', async t => {
   const { cwd, backend, gateway } = await gatewayFixture(t);
-  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local',
+  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local',
     input: { cwd, prompt: 'review', agentPreset: 'standard', sandboxMode: 'read-only' } }) as any;
   await until(() => backend.runs.length, count => count === 1);
   assert.equal(backend.runs[0]!.target.cwd, cwd);

@@ -131,13 +131,13 @@ test('legacy remote import is explicit, idempotent, credential-free and never re
   t.after(() => rm(root, { recursive: true, force: true }));
   const directory = new TargetDirectory(root, remotes);
   const initial = directory.ensureLegacyRemotes();
-  assert.deepEqual(initial.importedTargets.sort(), ['legacy:backup', 'legacy:local']);
-  assert.deepEqual(directory.ensureLegacyRemotes(), { importedConnections: [], importedTargets: [] });
-  assert.equal(directory.resolve('legacy:local', { cwd: '/anything', agentPreset: 'standard', prompt: 'A' }).remote, 'local');
-  directory.invoke('execution_target_delete', { targetId: 'legacy:local' });
+  assert.deepEqual(initial.importedTargets.sort(), ['host:backup', 'host:local']);
+  assert.deepEqual(directory.ensureLegacyRemotes(), { importedConnections: [], importedTargets: [], prunedTargets: [] });
+  assert.equal(directory.resolve('host:local', { cwd: '/anything', agentPreset: 'standard', prompt: 'A' }).remote, 'local');
+  directory.invoke('execution_target_delete', { targetId: 'host:local' });
   directory.invoke('execution_connection_delete', { connectionId: 'remote:local' });
   const restored = new TargetDirectory(root, remotes); restored.ensureLegacyRemotes();
-  assert.throws(() => restored.getTarget('legacy:local'), /not found/);
+  assert.throws(() => restored.getTarget('host:local'), /not found/);
   assert.throws(() => restored.getConnection('remote:local'), /not found/);
   assert.equal(restored.listTargets().length, 1);
 });
@@ -214,4 +214,21 @@ test('fork copies a target under a new ID with only the changed binding fields, 
   assert.throws(() => directory.invoke('execution_target_fork', { targetId: 'ppt', newTargetId: 'ppt-grok' }), /already used/);
   assert.throws(() => directory.invoke('execution_target_fork', { targetId: 'ppt', newTargetId: 'ppt-bad', patch: { binding: { roleId: undefined, cwd: undefined } } }), /cwd and roleId/);
   assert.ok(Object.hasOwn(TARGET_METHODS, 'execution_target_fork'));
+});
+
+test('ensureLegacyRemotes prunes stale legacy:<remote> auto-imported targets and creates host:<remote>', async t => {
+  const { directory } = await fixture(t);
+  directory.invoke('execution_connection_create', { connectionId: 'remote:local', remote: 'local' });
+  directory.invoke('execution_target_create', {
+    targetId: 'legacy:local', kind: 'agent_host', name: 'Legacy A2A local', connectionId: 'remote:local', binding: {},
+  });
+  assert.equal(directory.getTarget('legacy:local').targetId, 'legacy:local');
+  const imported = directory.ensureLegacyRemotes();
+  assert.deepEqual(imported.importedTargets, ['host:local', 'host:backup']);
+  assert.deepEqual(imported.prunedTargets, ['legacy:local']);
+  assert.throws(() => directory.getTarget('legacy:local'), /not found/);
+  assert.equal(directory.getTarget('host:local').name, 'Host local');
+  // Second call is idempotent.
+  const second = directory.ensureLegacyRemotes();
+  assert.deepEqual(second, { importedConnections: [], importedTargets: [], prunedTargets: [] });
 });

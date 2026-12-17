@@ -68,7 +68,7 @@ async function reportFixture(t: TestContext, fileName = 'architecture-report.md'
   f.config.workbench = { token: 'human-only', reviewerId: 'owner' };
   f.config.reportReview = { workspaceRoot: join(f.root, 'reports'), allowedProjectRoots: [f.root], allowedRemotes: ['local'] };
   let gateway = f.gateway();
-  const input = { originSessionId: 'delegator', targetId: 'legacy:local', title: '架构分析测试', clientRequestId: 'report-1',
+  const input = { originSessionId: 'delegator', targetId: 'host:local', title: '架构分析测试', clientRequestId: 'report-1',
     input: { cwd: f.root, agentPreset: 'standard', prompt: '只读分析项目架构', reportReview: { fileName } } };
   const parent = await gateway.invoke('execution_submit', input) as any;
   const run = () => (gateway as any).state.reportReviews[parent.attemptId];

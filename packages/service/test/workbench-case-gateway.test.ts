@@ -91,7 +91,7 @@ test('an agent may not write that a person agreed, and the page decision carries
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1' }, { executionStatus: 'completed', resultRevision: 'r1', resultDigest: digest, artifactLinks: [] });
   const proposal = await f.gateway.invoke('handoff_propose', { originSessionId: 'root', jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId,
-    caseId: record.caseId, toTargetId: 'legacy:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' }) as any;
+    caseId: record.caseId, toTargetId: 'host:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' }) as any;
   assert.equal(proposal.status, 'proposed');
 
   const refused = await f.request(`/workbench/cases/${record.caseId}/handoffs/${proposal.handoffId}/decisions`, f.post({ decision: 'accept' }, false));
@@ -123,7 +123,7 @@ test('an accepted handoff freezes its bytes: a later round of the source job doe
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1' }, { executionStatus: 'completed', resultRevision: 'r1', resultDigest: digest,
     artifactLinks: [], resultArtifacts: [{ path: first, size: 9, sha256: digest, mediaType: 'text/plain' }] });
   const proposal = await f.gateway.invoke('handoff_propose', { originSessionId: 'root', jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId,
-    caseId: record.caseId, toTargetId: 'legacy:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' }) as any;
+    caseId: record.caseId, toTargetId: 'host:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' }) as any;
   const decided = await f.request(`/workbench/cases/${record.caseId}/handoffs/${proposal.handoffId}/decisions`, f.post({ decision: 'accept' }));
   assert.equal(decided.status, 200);
   const accepted = await decided.json() as any;
@@ -142,14 +142,14 @@ test('an accepted handoff freezes its bytes: a later round of the source job doe
     artifactLinks: [], resultArtifacts: [{ path: second, size: 9, sha256: digestOf('draft two'), mediaType: 'text/plain' }] });
   assert.equal(next.result?.resultRevision, 'r2');
 
-  const stale = await f.gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'legacy:local', handoffId: proposal.handoffId,
+  const stale = await f.gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'host:local', handoffId: proposal.handoffId,
     resultRevision: 'r2', input: { cwd: f.root, prompt: '制作成片', agentPreset: 'standard' } }).then(() => undefined, (error: Error) => error);
   assert.match(String((stale as Error)?.message), /Handoff version does not match/);
 
-  const child = await f.gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'legacy:local', handoffId: proposal.handoffId,
+  const child = await f.gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'host:local', handoffId: proposal.handoffId,
     input: { cwd: f.root, prompt: '制作成片', agentPreset: 'standard' } }) as any;
   assert.equal(child.resultRevision, 'r1', 'the next task opens on the accepted version');
-  const again = await f.gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'legacy:local', handoffId: proposal.handoffId,
+  const again = await f.gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'host:local', handoffId: proposal.handoffId,
     input: { cwd: f.root, prompt: '制作成片', agentPreset: 'standard' } }) as any;
   assert.equal(again.jobId, child.jobId, 'the same handoff opens the same task');
 
@@ -181,7 +181,7 @@ test('a fact below the threshold proposes nothing, and a fact above it proposes 
   const prepared = f.gateway.ledger.prepare({ originSessionId: 'root', caseId: record.caseId, title: '成片', targetSnapshot: { targetId: 'author' }, input: {} });
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1' }, { executionStatus: 'completed', resultRevision: 'r1', resultDigest: digest, artifactLinks: [] });
-  const convention = await f.request(`/workbench/cases/${record.caseId}/conventions`, f.post({ toTargetId: 'legacy:local', toPurpose: 'retitle',
+  const convention = await f.request(`/workbench/cases/${record.caseId}/conventions`, f.post({ toTargetId: 'host:local', toPurpose: 'retitle',
     when: 'fact_reached', condition: { metric: 'reads', operator: 'gte', value: 1000 } }, false));
   assert.equal(convention.status, 200);
   const low = await f.request(`/workbench/cases/${record.caseId}/facts`, f.post({ metric: 'reads', value: 10, source: 'wechat' }, false));
@@ -205,7 +205,7 @@ test('a gate belongs to the person it names, and nobody else may press it', asyn
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1' }, { executionStatus: 'completed', resultRevision: 'r1', resultDigest: digest, artifactLinks: [] });
   const proposal = await f.gateway.invoke('handoff_propose', { originSessionId: 'root', jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId,
-    caseId: record.caseId, toTargetId: 'legacy:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' }) as any;
+    caseId: record.caseId, toTargetId: 'host:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' }) as any;
   const refused = await f.request(`/workbench/cases/${record.caseId}/handoffs/${proposal.handoffId}/decisions`, f.post({ decision: 'accept' }));
   assert.equal(refused.status, 404, 'the page owner may not decide another person\'s gate');
 
@@ -222,13 +222,13 @@ test('an executor may propose a handoff from its own session, and it still does 
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1', sessionId: 'executor-session' }, { executionStatus: 'completed', resultRevision: 'r1', resultDigest: digest, artifactLinks: [] });
   const proposal = await f.gateway.invoke('handoff_propose', { jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId, sessionId: 'executor-session',
-    via: 'dsh', caseId: record.caseId, toTargetId: 'legacy:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' }) as any;
+    via: 'dsh', caseId: record.caseId, toTargetId: 'host:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' }) as any;
   assert.equal(proposal.status, 'proposed');
   assert.equal(proposal.caseId, record.caseId);
   assert.equal(f.gateway.ledger.list('root').length, 1, 'proposing never opens the next task');
 
   const wrongSession = await f.gateway.invoke('handoff_propose', { jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId, sessionId: 'another-session',
-    via: 'dsh', caseId: record.caseId, toTargetId: 'legacy:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' })
+    via: 'dsh', caseId: record.caseId, toTargetId: 'host:local', purpose: 'make', artifactRevision: 'r1', artifactDigest: digest, reason: '稿子可以制作' })
     .then(() => undefined, (error: Error) => error);
   assert.match(String((wrongSession as Error)?.message), /不是执行这一轮的会话/);
 });
@@ -256,7 +256,7 @@ test('accepting on the page makes the convention hold, and still opens nothing b
   f.gateway.ledger.markDispatching(prepared.attempt.attemptId);
   f.gateway.ledger.accept(prepared.attempt.attemptId, { taskId: 'task-1' }, { executionStatus: 'completed', resultRevision: 'r1', resultDigest: digest, artifactLinks: [] });
   // A convention that waits for an accepted result and does not ask for a second person.
-  const rule = await f.request(`/workbench/cases/${record.caseId}/conventions`, f.post({ fromTargetId: 'author', toTargetId: 'legacy:local',
+  const rule = await f.request(`/workbench/cases/${record.caseId}/conventions`, f.post({ fromTargetId: 'author', toTargetId: 'host:local',
     toPurpose: 'make', when: 'acceptance_accepted', requireHuman: false }, false));
   assert.equal(rule.status, 200);
   assert.equal(f.gateway.ledger.list('root').length, 1);

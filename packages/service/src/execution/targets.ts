@@ -221,11 +221,21 @@ export class TargetDirectory {
   }
 
   /** Explicit compatibility import of configured aliases only; never discovers presets or remote roles. */
-  ensureLegacyRemotes(): { importedConnections: string[]; importedTargets: string[] } {
-    const next = clone(this.state), importedConnections: string[] = [], importedTargets: string[] = [];
+  ensureLegacyRemotes(): { importedConnections: string[]; importedTargets: string[]; prunedTargets: string[] } {
+    const next = clone(this.state), importedConnections: string[] = [], importedTargets: string[] = [], prunedTargets: string[] = [];
     const now = new Date().toISOString();
     for (const remote of Object.keys(this.remotes)) {
-      const connectionId = id.parse(`remote:${remote}`), targetId = id.parse(`legacy:${remote}`);
+      const connectionId = id.parse(`remote:${remote}`), targetId = id.parse(`host:${remote}`);
+      const staleLegacyId = `legacy:${remote}`;
+      const beforeCount = next.targets.length;
+      next.targets = next.targets.filter(item => !(
+        item.targetId === staleLegacyId
+        && item.kind === 'agent_host'
+        && item.connectionId === connectionId
+        && item.configVersion === 1
+        && Object.keys(item.binding ?? {}).length === 0
+      ));
+      if (next.targets.length !== beforeCount) prunedTargets.push(staleLegacyId);
       const connection = next.connections.find(item => item.connectionId === connectionId);
       if (connection && (connection.provider !== 'a2a' || connection.remote !== remote)) throw new Error('Legacy connection ID conflicts with configured remote');
       if (!connection && !next.usedConnectionIds.includes(connectionId)) {
@@ -235,13 +245,16 @@ export class TargetDirectory {
       const target = next.targets.find(item => item.targetId === targetId);
       if (target && (target.kind !== 'agent_host' || target.connectionId !== connectionId)) throw new Error('Legacy target ID conflicts with configured remote');
       if (!target && !next.usedTargetIds.includes(targetId) && next.connections.some(item => item.connectionId === connectionId)) {
-        next.targets.push({ targetId, kind: 'agent_host', name: `Legacy A2A ${remote}`, connectionId, enabled: true,
+        next.targets.push({ targetId, kind: 'agent_host', name: `Host ${remote}`, connectionId, enabled: true,
           binding: {}, configVersion: 1, createdAt: now, updatedAt: now });
         next.usedTargetIds.push(targetId); importedTargets.push(targetId);
       }
     }
-    if (importedConnections.length || importedTargets.length) this.commit(next);
-    return { importedConnections, importedTargets };
+    if (importedConnections.length || importedTargets.length || prunedTargets.length) {
+      this.commit(next);
+      for (const prunedId of prunedTargets) this.health.delete(prunedId);
+    }
+    return { importedConnections, importedTargets, prunedTargets };
   }
 
   private validateConnection(connection: ExecutionConnection): void {

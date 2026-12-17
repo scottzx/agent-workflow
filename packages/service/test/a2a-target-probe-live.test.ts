@@ -74,7 +74,7 @@ test('execution_target_probe fetches live agent card instead of eternal in-memor
 
   // 1) Initial probe succeeds and populates the target health as reachable/ready.
   const hitsBeforeFirst = cardHits;
-  const first = await gateway.invoke('execution_target_probe', { targetId: 'legacy:local' }) as any;
+  const first = await gateway.invoke('execution_target_probe', { targetId: 'host:local' }) as any;
   assert.equal(first.health.connectionStatus, 'reachable');
   assert.equal(first.health.targetStatus, 'ready');
   assert.ok(cardHits > hitsBeforeFirst, 'explicit execution_target_probe must hit agent-card endpoint');
@@ -86,7 +86,7 @@ test('execution_target_probe fetches live agent card instead of eternal in-memor
 
   // 2) Host plugin unloads: /.well-known/agent-card.json now returns 404 and POST /a2a returns 405.
   hostAlive = false;
-  const second = await gateway.invoke('execution_target_probe', { targetId: 'legacy:local' }) as any;
+  const second = await gateway.invoke('execution_target_probe', { targetId: 'host:local' }) as any;
   assert.equal(cardHits, hitsAfterClientPrime + 1, 'probe must issue a real HTTP agent-card request');
   assert.equal(second.health.connectionStatus, 'unreachable');
   assert.equal(second.health.targetStatus, 'unavailable');
@@ -96,7 +96,7 @@ test('execution_target_probe fetches live agent card instead of eternal in-memor
   await assert.rejects(
     () => gateway.invoke('execution_submit', {
       originSessionId: 'origin-live-probe',
-      targetId: 'legacy:local',
+      targetId: 'host:local',
       input: { prompt: 'hello', cwd: dir },
     }),
     /Execution target unavailable: read_only_probe_failed/,
@@ -110,7 +110,7 @@ test('execution_target_probe fetches live agent card instead of eternal in-memor
 
   // 4) Host recovers: explicit execution_target_probe must immediately see ready without waiting out TTL.
   hostAlive = true;
-  const recovered = await gateway.invoke('execution_target_probe', { targetId: 'legacy:local' }) as any;
+  const recovered = await gateway.invoke('execution_target_probe', { targetId: 'host:local' }) as any;
   assert.equal(recovered.health.connectionStatus, 'reachable');
   assert.equal(recovered.health.targetStatus, 'ready');
   assert.equal(recovered.health.failureCount, 0);
@@ -162,7 +162,7 @@ test('ambiguous 405 dispatch invalidates cached client and triggers live re-prob
   t.after(() => gateway.close());
 
   // Target is initially healthy and Client is primed under the exact dispatch endpoint key.
-  const first = await gateway.invoke('execution_target_probe', { targetId: 'legacy:local' }) as any;
+  const first = await gateway.invoke('execution_target_probe', { targetId: 'host:local' }) as any;
   assert.equal(first.health.targetStatus, 'ready');
   await (gateway as any).client('local', `${baseUrl}/`);
 
@@ -170,7 +170,7 @@ test('ambiguous 405 dispatch invalidates cached client and triggers live re-prob
   hostAlive = false;
   const failedDispatch = await gateway.invoke('execution_submit', {
     originSessionId: 'origin-405',
-    targetId: 'legacy:local',
+    targetId: 'host:local',
     input: { prompt: 'hello', cwd: dir },
   }) as { error?: string };
   assert.match(String(failedDispatch.error ?? ''), /405/);
@@ -178,7 +178,7 @@ test('ambiguous 405 dispatch invalidates cached client and triggers live re-prob
   // Wait briefly for the background forced re-probe triggered by the ambiguous transport failure.
   let healthStatus = 'ready';
   for (let i = 0; i < 40; i += 1) {
-    const view = await gateway.invoke('execution_target_get', { targetId: 'legacy:local' }) as any;
+    const view = await gateway.invoke('execution_target_get', { targetId: 'host:local' }) as any;
     healthStatus = view.health?.targetStatus;
     if (healthStatus === 'unavailable') break;
     await new Promise(resolve => setTimeout(resolve, 25));
@@ -189,7 +189,7 @@ test('ambiguous 405 dispatch invalidates cached client and triggers live re-prob
   await assert.rejects(
     () => gateway.invoke('execution_submit', {
       originSessionId: 'origin-405',
-      targetId: 'legacy:local',
+      targetId: 'host:local',
       input: { prompt: 'second', cwd: dir },
     }),
     /Execution target unavailable: read_only_probe_failed/,

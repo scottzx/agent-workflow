@@ -140,7 +140,7 @@ async function fixture(t: TestContext) {
 
 /** A running task whose current attempt may open process requests (hard-stop test only; no parent chain). */
 function seedJob(gateway: any, originSessionId: string, title: string) {
-  const prepared = gateway.ledger.prepare({ originSessionId, title, targetSnapshot: { targetId: 'legacy:host' }, input: {} });
+  const prepared = gateway.ledger.prepare({ originSessionId, title, targetSnapshot: { targetId: 'host:host' }, input: {} });
   gateway.ledger.markDispatching(prepared.attempt.attemptId);
   gateway.ledger.accept(prepared.attempt.attemptId, { taskId: `task-${originSessionId}`, sessionId: `dsh-${originSessionId}` }, { executionStatus: 'working' });
   return { jobId: prepared.job.jobId as string, attemptId: prepared.attempt.attemptId as string };
@@ -157,7 +157,7 @@ function seedJob(gateway: any, originSessionId: string, title: string) {
 async function delegationChain(f: Awaited<ReturnType<typeof fixture>>) {
   const gateway = f.gateway as any;
   const submit = async (originSessionId: string, title: string) => {
-    const view = await gateway.invoke('execution_submit', { originSessionId, targetId: 'legacy:local', title,
+    const view = await gateway.invoke('execution_submit', { originSessionId, targetId: 'host:local', title,
       input: { cwd: '/project', prompt: title, agentPreset: 'standard' } }) as any;
     assert.ok(view.jobId && view.attemptId, `execution_submit for ${originSessionId} returned a job/attempt`);
     return view;

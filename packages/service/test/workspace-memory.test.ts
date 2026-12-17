@@ -75,7 +75,7 @@ test('birth route returns the completed job without prompt and health suggestion
   };
   const served = await serveA2AGateway(config, { report: false });
   t.after(async () => { await served.close(); await host.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
-  const submitted = await served.gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'legacy:local', input: { cwd, prompt: 'SECRET_PROMPT_BODY', agentPreset: 'standard', title: 'Birth sample' } }) as { jobId: string };
+  const submitted = await served.gateway.invoke('execution_submit', { originSessionId: 'pm', targetId: 'host:local', input: { cwd, prompt: 'SECRET_PROMPT_BODY', agentPreset: 'standard', title: 'Birth sample' } }) as { jobId: string };
   let completed = false;
   for (let attempt = 0; attempt < 50 && !completed; attempt += 1) {
     const view = await served.gateway.invoke('execution_get', { originSessionId: 'pm', jobId: submitted.jobId }) as { executionStatus: string };

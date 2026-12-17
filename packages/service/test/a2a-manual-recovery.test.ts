@@ -69,7 +69,7 @@ test('JobLedger backfills backendRunRef.sessionId on observe without overwriting
     originSessionId: 'origin-1',
     operation: 'spawn',
     clientRequestId: 'req-backfill-1',
-    targetSnapshot: { targetId: 'legacy:local', provider: 'a2a', remote: 'local' },
+    targetSnapshot: { targetId: 'host:local', provider: 'a2a', remote: 'local' },
     input: { prompt: 'do work' },
   });
   assert.equal(prepared.idempotent, false);

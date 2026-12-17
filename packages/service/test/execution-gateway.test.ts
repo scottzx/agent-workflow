@@ -67,7 +67,7 @@ async function fixture(t: TestContext) {
     const gateway = new RemoteAgentGateway(config); gateways.add(gateway); return gateway;
   } };
 }
-const submit = { originSessionId: 'root', targetId: 'legacy:local', input: { cwd: '/project', prompt: 'summarize project', agentPreset: 'standard' } };
+const submit = { originSessionId: 'root', targetId: 'host:local', input: { cwd: '/project', prompt: 'summarize project', agentPreset: 'standard' } };
 const rawSpawn = { originSessionId: 'root', remote: 'local', cwd: '/project', prompt: 'summarize project', agentPreset: 'standard' };
 
 test('explicit PPT checkpoint continuation persists a new parent attempt and idempotently replays without an A2A dispatch', async t => {
@@ -143,7 +143,7 @@ test('unified submit/get/list/events persist scope and IDs; replay does not crea
   assert.ok(first.jobId); assert.ok(first.attemptId); assert.ok(first.taskId); assert.ok(first.sessionId);
   assert.equal(first.submissionStatus, 'accepted');
   assert.equal(first.attempts[0].targetSnapshot.targetKind, 'agent_host');
-  assert.equal(first.attempts[0].targetSnapshot.targetName, 'Legacy A2A local');
+  assert.equal(first.attempts[0].targetSnapshot.targetName, 'Host local');
   await until(async () => f.backend.runs.length, count => count === 1);
   const repeated = await gateway.invoke('execution_submit', { ...submit, clientRequestId: 'stable-submit' }) as any;
   assert.equal(repeated.jobId, first.jobId); assert.equal(repeated.attemptId, first.attemptId);
@@ -476,7 +476,7 @@ test('explicit cascade closes parent and descendants, preserves completed result
 
 async function pptParent(f: Awaited<ReturnType<typeof fixture>>) {
   f.config.pptDelivery = { workspaceRoot: join(f.root, 'roles'), publicDirectory: join(f.root, 'public'),
-    publicBaseUrl: 'http://127.0.0.1:1/artifacts', allowedProjectRoots: [f.root], summaryTargetId: 'legacy:local', makerTargetId: 'legacy:local', reviewTargetId: 'legacy:local',
+    publicBaseUrl: 'http://127.0.0.1:1/artifacts', allowedProjectRoots: [f.root], summaryTargetId: 'host:local', makerTargetId: 'host:local', reviewTargetId: 'host:local',
     runtimeDocument: join(f.root, 'RUNTIME.md'), designSkill: join(f.root, 'SKILL.md'), pythonExecutable: '/usr/bin/python3' };
   const gateway = f.gateway(); await gateway.reconcile();
   await gateway.invoke('execution_target_create', { targetId: 'delivery', kind: 'resident_agent', name: 'Delivery', connectionId: 'remote:local', enabled: true,
@@ -488,7 +488,7 @@ async function pptParent(f: Awaited<ReturnType<typeof fixture>>) {
 test('PPT parent cancellation defaults to cascading and survives restart without another model dispatch', async t => {
   const f = await fixture(t), { gateway, parent, run } = await pptParent(f);
   const child = await gateway.invoke('execution_submit', { ...submit, parentJobRef: { sourceId: parent.sourceId, jobId: parent.jobId }, parentAttemptId: parent.attemptId, purpose: 'project_script' }) as any;
-  run.currentChild = child; run.children.push({ purpose: 'project_script', revision: 1, targetId: 'legacy:local', child });
+  run.currentChild = child; run.children.push({ purpose: 'project_script', revision: 1, targetId: 'host:local', child });
   await until(async () => f.backend.runs.length, n => n === 1);
   await assert.rejects(gateway.invoke('execution_cancel', { originSessionId: 'root', jobId: parent.jobId, cascade: false }), /must include/);
   const canceled = await gateway.invoke('execution_cancel', { originSessionId: 'root', jobId: parent.jobId }) as any;
@@ -504,7 +504,7 @@ test('PPT parent cancellation defaults to cascading and survives restart without
 
 test('unknown child admission blocks parent cancellation across restart instead of claiming it stopped', async t => {
   const f = await fixture(t), { gateway, parent } = await pptParent(f);
-  const child = gateway.ledger.prepare({ originSessionId: 'root', targetSnapshot: { targetId: 'legacy:local', provider: 'a2a' }, input: {},
+  const child = gateway.ledger.prepare({ originSessionId: 'root', targetSnapshot: { targetId: 'host:local', provider: 'a2a' }, input: {},
     parentJobRef: { sourceId: parent.sourceId, jobId: parent.jobId }, parentAttemptId: parent.attemptId });
   gateway.ledger.markDispatching(child.attempt.attemptId); gateway.ledger.markUnknown(child.attempt.attemptId);
   const blocked = await gateway.invoke('execution_cancel', { originSessionId: 'root', jobId: parent.jobId }) as any;
@@ -614,7 +614,7 @@ test('deliveryMode chooses the prompt suffix and whether a default job directory
   f.backend.runs[0]!.finish({ outcome: 'completed', text: 'ok' });
   await until(() => gateway.invoke('remote_agent_get', { originSessionId: 'root', remote: 'local', taskId: none.taskId }) as Promise<any>, item => item.state === 'TASK_STATE_COMPLETED');
 
-  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'mode-none-fields',
+  const submitted = await gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'host:local', clientRequestId: 'mode-none-fields',
     input: { cwd: worktree, prompt: 'review the diff', agentPreset: 'standard', deliveryMode: 'none' } }) as any;
   await until(async () => f.backend.runs.length, count => count === 2);
   assert.equal(f.backend.runs[1]!.prompt, 'review the diff');
@@ -650,7 +650,7 @@ test('deliveryMode chooses the prompt suffix and whether a default job directory
   assert.equal(f.backend.preflights.at(-1)?.jobDirectory, `/repo/.1agents/worktrees/demo/.1agents/jobs/${relocated.jobId}`);
   f.backend.runs[4]!.finish({ outcome: 'completed', text: 'ok' });
 
-  const mismatched = await gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'legacy:local', clientRequestId: 'mode-mismatch',
+  const mismatched = await gateway.invoke('execution_submit', { originSessionId: 'root', targetId: 'host:local', clientRequestId: 'mode-mismatch',
     input: { cwd: '/project', prompt: 'nope', agentPreset: 'standard', deliveryMode: 'workspace_git', resultContract: { jobId: 'j', deliveryMode: 'none' } } }) as any;
   assert.match(String(mismatched.error), /deliveryMode/);
   await assert.rejects(gateway.invoke('remote_agent_spawn', { ...rawSpawn, deliveryMode: 'sideways', clientRequestId: 'mode-bad' }));
@@ -801,7 +801,7 @@ test('execution_get exposes active pending process request at top level and clea
   f.config.workbench = { reviewerId: 'owner' };
   const gateway = f.gateway();
   const submitted = await gateway.invoke('execution_submit', {
-    originSessionId: 'root', targetId: 'legacy:local',
+    originSessionId: 'root', targetId: 'host:local',
     input: { cwd: '/project', prompt: 'run check', agentPreset: 'standard' },
   }) as any;
   await until(async () => f.backend.runs.length, count => count === 1);

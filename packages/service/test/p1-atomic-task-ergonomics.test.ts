@@ -155,7 +155,7 @@ async function fixture(t: TestContext) {
 }
 
 const submitParams = (project: string, extra: Record<string, unknown> = {}) => ({
-  originSessionId: ORIGIN, targetId: 'legacy:local',
+  originSessionId: ORIGIN, targetId: 'host:local',
   input: { cwd: project, prompt: 'polish the deck', agentPreset: 'standard', ...extra },
 });
 const totalJobs = async (gateway: RemoteAgentGateway): Promise<number> =>
@@ -430,7 +430,7 @@ test('execution_continue omitting cwd/preset works on a ROUTING-slot dispatch wi
   }));
   const gateway = f.open();
   const submitted = await gateway.invoke('execution_submit', {
-    originSessionId: ORIGIN, targetId: 'legacy:local',
+    originSessionId: ORIGIN, targetId: 'host:local',
     input: { cwd: f.project, prompt: 'routed work', agentPreset: 'standard', deliveryMode: 'none',
       routingRoleId: 'router', routingSlot: 'worker' },
   }) as { jobId?: string; error?: string };
@@ -606,9 +606,9 @@ test('S2: substituted values reject option/backtick injection and failures never
 test('S6: a continue cannot introduce a new agentPreset when the previous round had none', async t => {
   const f = await fixture(t);
   const gateway = f.open();
-  // Submit WITHOUT agentPreset: `legacy:local` has no fixed preset, so the round runs preset-less.
+  // Submit WITHOUT agentPreset: `host:local` has no fixed preset, so the round runs preset-less.
   const submitted = await gateway.invoke('execution_submit', {
-    originSessionId: ORIGIN, targetId: 'legacy:local', input: { cwd: f.project, prompt: 'no preset', deliveryMode: 'none' },
+    originSessionId: ORIGIN, targetId: 'host:local', input: { cwd: f.project, prompt: 'no preset', deliveryMode: 'none' },
   }) as { jobId: string };
   await until(async () => f.backend.runs.length, count => count === 1, 'the round to start');
   assert.equal(f.backend.prepared[0]!.agentPreset, undefined);

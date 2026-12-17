@@ -127,9 +127,9 @@ test('task(dispatch) binds once, supports todoId/todo/todoIds/todos + remote nor
   assert.equal('cwd' in fixedCall.params, false);
   assert.equal('agentPreset' in fixedCall.params, false);
 
-  // remote normalizes to legacy:<remote>
+  // remote normalizes to host:<remote>
   await run(gw, 'task', { action: 'dispatch', remote: 'scott-mac-dsh', todoIds: ['todo-1', 'todo-2'] });
-  assert.equal(gw.calls.at(-1).params.targetId, 'legacy:scott-mac-dsh');
+  assert.equal(gw.calls.at(-1).params.targetId, 'host:scott-mac-dsh');
   assert.deepEqual(gw.calls.at(-1).params.todoIds, ['todo-1', 'todo-2']);
 });
 

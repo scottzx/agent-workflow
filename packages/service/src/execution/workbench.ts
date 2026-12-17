@@ -177,7 +177,7 @@ function executionView(attempt: LedgerAttempt | undefined, targetId: string, wor
   if (serviceInfo.kind === 'gateway_workflow' || targetKind === 'workflow') kind = 'workflow';
   else if (roleConflict || targetKind === 'agent_host' && hasRole) kind = 'unknown';
   else if (targetKind === 'resident_agent' || hasRole) kind = 'resident';
-  else if (targetKind === 'agent_host' || targetId.startsWith('legacy:')) kind = 'temporary';
+  else if (targetKind === 'agent_host' || targetId.startsWith('host:')) kind = 'temporary';
   const snapshotPreset = metadataText(snapshot.agentPreset), bindingPreset = metadataText(binding.agentPreset);
   const presetConflict = Boolean(snapshotPreset && bindingPreset && snapshotPreset !== bindingPreset);
   const presetUnusable = snapshot.agentPreset !== undefined && !snapshotPreset || binding.agentPreset !== undefined && !bindingPreset;
