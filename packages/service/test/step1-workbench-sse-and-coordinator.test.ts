@@ -367,7 +367,7 @@ test('the connection budget answers 503 and server.close() ends every stream', a
 // ---------------------------------------------------------------------------------------------
 import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createA2AApprovalMcpHandler, COORDINATOR_PROFILE_TOOLS } from '../src/a2a/approval-mcp.js';
+import { ASYNC_TASK_NEXT_STEP_HINT, createA2AApprovalMcpHandler, COORDINATOR_PROFILE_TOOLS } from '../src/a2a/approval-mcp.js';
 
 function fetchRecorder(responses: Record<string, unknown>) {
   const calls: { method: string; params: Record<string, unknown> }[] = [];
@@ -393,21 +393,29 @@ test('the unified coordinator MCP exposes exactly 8 Layer A + 5 Layer B tools (l
     'room_create', 'room_members', 'room_post', 'room_history', ...LAYER_B_NAMES]);
   assert.equal(names.includes('a2a_task_dispatch'), false);
   assert.equal(names.includes('task_dispatch'), false);
+});
 
-  // Full 1:1 schema + description isomorphism with the DSH plugin's 5-tool contract when its build is present.
-  const specPath = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-spec.js', import.meta.url));
-  if (existsSync(specPath)) {
-    const plugin = await import(pathToFileURL(specPath).href) as {
-      coordinatorMcpTools: () => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
-    };
-    const ours = COORDINATOR_PROFILE_TOOLS.filter(tool => LAYER_B_NAMES.includes(tool.name));
-    const theirs = plugin.coordinatorMcpTools();
-    assert.deepEqual(ours.map(tool => tool.name), theirs.map(tool => tool.name));
-    for (let i = 0; i < ours.length; i += 1) {
-      assert.equal(ours[i]!.description, theirs[i]!.description, `description drift on ${ours[i]!.name}`);
-      assert.deepEqual(ours[i]!.inputSchema, theirs[i]!.inputSchema, `inputSchema drift on ${ours[i]!.name}`);
-    }
+// Full 1:1 schema + description isomorphism with the DSH plugin's 5-tool contract. A missing build is
+// an explicit TAP skip (never a silent pass); a missing coordinator-tools build fails the assertion.
+const coordinatorSpecDist = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-spec.js', import.meta.url));
+test('the unified coordinator MCP stays byte-identical to the built DSH plugin contract', {
+  skip: existsSync(coordinatorSpecDist) ? false : `missing ${coordinatorSpecDist}; build @1agents/dsh-acp before running this check`,
+}, async () => {
+  const plugin = await import(pathToFileURL(coordinatorSpecDist).href) as {
+    coordinatorMcpTools: () => Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+  };
+  const ours = COORDINATOR_PROFILE_TOOLS.filter(tool => LAYER_B_NAMES.includes(tool.name));
+  const theirs = plugin.coordinatorMcpTools();
+  assert.deepEqual(ours.map(tool => tool.name), theirs.map(tool => tool.name));
+  for (let i = 0; i < ours.length; i += 1) {
+    assert.equal(ours[i]!.description, theirs[i]!.description, `description drift on ${ours[i]!.name}`);
+    assert.deepEqual(ours[i]!.inputSchema, theirs[i]!.inputSchema, `inputSchema drift on ${ours[i]!.name}`);
   }
+  const toolsPath = fileURLToPath(new URL('../../dsh-plugin/dist/coordinator-tools.js', import.meta.url));
+  assert.ok(existsSync(toolsPath), `missing ${toolsPath}; build @1agents/dsh-acp before running this check`);
+  const pluginTools = await import(pathToFileURL(toolsPath).href) as { ASYNC_TASK_NEXT_STEP_HINT?: string };
+  assert.equal(pluginTools.ASYNC_TASK_NEXT_STEP_HINT, ASYNC_TASK_NEXT_STEP_HINT,
+    'the async nextStep hint must stay verbatim across the MCP and DSH plugin surfaces');
 });
 
 test('the coordinator MCP rejects a caller originSessionId, enforces mandatory Todo, and stamps coach identity', async () => {
