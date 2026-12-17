@@ -499,6 +499,9 @@ const jobHasAsyncTodoBinding = (job: Pick<LedgerJob, 'asyncTodoId' | 'asyncTodoQ
   || (Array.isArray(job.steps) && job.steps.some(step => typeof step?.asyncTodoId === 'string'));
 
 const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
+/** Prepared and dispatching attempts reserve the round before backend acceptance. */
+const inFlight = (attempt: LedgerAttempt): boolean =>
+  !terminal.has(attempt.executionStatus) && ['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus);
 /**
  * Write-once timing anchors (PR-T1). Every provided anchor is applied with `??=` so the FIRST
  * observation wins: a repeated reconcile, a late duplicate callback or a replay can never move a
@@ -2648,7 +2651,7 @@ export class JobLedger {
       if (!current) throw new Error('Current attempt not found for job');
       job.executionStatus = current.executionStatus;
     }
-    job.inFlightAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'accepted' && !terminal.has(attempt.executionStatus)).map(attempt => attempt.attemptId);
+    job.inFlightAttemptIds = attempts.filter(inFlight).map(attempt => attempt.attemptId);
     job.unresolvedAttemptIds = attempts.filter(attempt => attempt.submissionStatus === 'submission_unknown' || attempt.executionStatus === 'unknown').map(attempt => attempt.attemptId);
     // §4.4 + PR-D Round 2 CR M1: a REAL status change of an origin's bound Job is business activity.
     // Inside THIS mutation we re-project the four-state lifecycle from the fresh facts, so a `person` gate

@@ -390,7 +390,8 @@ test('step progress subscriber events fire per transition, dedupe by eventKey, a
     { id: 's1', title: '第一步', gates: { humanGate: false } },
     { id: 's2', title: '第二步', dependsOn: ['s1'], gates: { humanGate: true } },
   ] };
-  const { jobId } = seedJob(f.gateway.ledger, wf);
+  const { jobId, attemptId } = seedJob(f.gateway.ledger, wf);
+  f.gateway.ledger.knownNotSubmitted(attemptId, { executionStatus: 'canceled', diagnostic: 'test seed: initial submit not dispatched' });
 
   await f.gateway.reconcile();
   assert.equal(stepOf(f.gateway.ledger, jobId, 's1').status, 'passed');
@@ -1072,6 +1073,7 @@ function seedRemoteStepJob(ledger: JobLedger, workflow: StepWorkflow, cwd: strin
   const prepared = ledger.prepare({ originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:fixture' }, input: { cwd },
     stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, sessions: plan.sessions,
     stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1 });
+  ledger.knownNotSubmitted(prepared.attempt.attemptId, { executionStatus: 'canceled', diagnostic: 'test seed: initial submit not dispatched' });
   return { jobId: prepared.job.jobId, stepId: plan.workflow.steps[0]!.id };
 }
 

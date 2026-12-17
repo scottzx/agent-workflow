@@ -6140,8 +6140,12 @@ export class RemoteAgentGateway {
           if (this.closed) break;
           try {
             const view = this.ledger.get(row.originSessionId, row.jobId);
-            if (view.inFlightAttemptIds.length) continue; // a companion/executor turn is still running
+            // A prepared/dispatching attempt reserves the round even before its backend run reference exists.
+            // Only the CURRENT attempt blocks: a non-current ghost must not deadlock the funnel forever.
             const current = view.attempts.find(attempt => attempt.attemptId === view.currentAttemptId);
+            if (view.inFlightAttemptIds.includes(view.currentAttemptId)
+                || (current && ['prepared', 'dispatching'].includes(current.submissionStatus)
+                  && !['completed', 'failed', 'canceled', 'rejected'].includes(current.executionStatus))) continue;
             // Adopt the finished executor turn's session so the next step continues the SAME session.
             if (current?.sessionRole === 'executor' && current.backendRunRef?.sessionId
                 && view.steps?.some(step => step.status === 'running') && !view.sessions?.executor?.sessionId) {

@@ -778,10 +778,10 @@ function rollbackGuardFor(ledger: JobLedger, origin: string, job: LedgerJobView,
 }
 
 /**
- * The newest USABLE attempt a companion role already ran for this step attempt index. "Usable" means it is
- * either still running (in-flight), completed, or terminally failed — never a `prepared` / `not_started`
- * placeholder. This is the async-turn replacement for the old `completedExecutorTurn`: it serves the
- * `executor`, `checker` and `evaluator` slots alike, and a restart simply re-reads the ledger.
+ * The attempt a companion role should consume for this step attempt index. A step_turn reservation in
+ * `prepared` / `dispatching` is in-flight and reserves the slot before it has a backend run reference.
+ * A completed attempt outranks every later terminal ghost; a transient `prepared` submit attempt does
+ * not own a companion-role slot until it is accepted. This serves executor, checker and evaluator alike.
  *
  * Rollback guard: a pre-rollback attempt can carry the same `stepAttemptIndex` as the fresh round, so an
  * attempt whose earliest event sequence is STRICTLY before the guard's `rollbackSeq` belongs to the previous
@@ -793,10 +793,10 @@ function latestStepRoleAttempt(job: LedgerJobView, step: StepRecord, role: Compa
   const rollbackSeq = guard?.rollbackSeq ?? 0;
   const attemptSeqOf = guard?.attemptSeqOf;
   const isRunning = (attempt: LedgerAttempt): boolean =>
-    job.inFlightAttemptIds.includes(attempt.attemptId)
+    (attempt.submissionStatus === 'accepted' && job.inFlightAttemptIds.includes(attempt.attemptId))
+    || (attempt.operation === 'step_turn' && ['prepared', 'dispatching'].includes(attempt.submissionStatus)
+      && !['completed', 'failed', 'canceled', 'rejected'].includes(attempt.executionStatus))
     || (attempt.submissionStatus === 'accepted' && ['submitted', 'working', 'input_required'].includes(attempt.executionStatus));
-  const isUsable = (attempt: LedgerAttempt): boolean =>
-    isRunning(attempt) || attempt.executionStatus === 'completed' || ['failed', 'canceled', 'rejected'].includes(attempt.executionStatus);
   const matches = (job.attempts ?? []).filter(attempt => {
     if (attempt.stepId !== step.stepId || attempt.sessionRole !== role) return false;
     if ((attempt.stepAttemptIndex ?? 1) !== step.attemptCount) return false;
@@ -805,14 +805,25 @@ function latestStepRoleAttempt(job: LedgerJobView, step: StepRecord, role: Compa
     // Keep attempts prepared at or after the rollback (strictly-before is the stale previous epoch).
     return attemptSeq === undefined || attemptSeq >= rollbackSeq;
   });
-  return matches.filter(isUsable).sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))[0];
+  // A later canceled/failed ghost must never displace a completed result for this slot.
+  const current = matches.find(attempt => attempt.attemptId === job.currentAttemptId);
+  if (current && isRunning(current)) return current;
+  if (current?.submissionStatus === 'accepted' && current.executionStatus === 'completed') return current;
+  const completed = matches.find(attempt => attempt.submissionStatus === 'accepted' && attempt.executionStatus === 'completed');
+  if (completed) return completed;
+  return matches.find(isRunning)
+    ?? matches.filter(attempt => attempt.submissionStatus === 'accepted'
+      && ['failed', 'canceled', 'rejected'].includes(attempt.executionStatus))
+      .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))[0];
 }
 
 /** Convert a stored attempt into a uniform turn result: pending / completed / session_lost / failed. */
 function turnResultFromAttempt(job: LedgerJobView, attempt: LedgerAttempt): StepRoleTurnResult {
   const sessionId = attempt.backendRunRef?.sessionId ? String(attempt.backendRunRef.sessionId) : undefined;
   const backendRunRef = attempt.backendRunRef;
-  const running = job.inFlightAttemptIds.includes(attempt.attemptId)
+  const running = (attempt.submissionStatus === 'accepted' && job.inFlightAttemptIds.includes(attempt.attemptId))
+    || (attempt.operation === 'step_turn' && ['prepared', 'dispatching'].includes(attempt.submissionStatus)
+      && !['completed', 'failed', 'canceled', 'rejected'].includes(attempt.executionStatus))
     || (attempt.submissionStatus === 'accepted' && ['submitted', 'working', 'input_required'].includes(attempt.executionStatus));
   if (running) {
     return { status: 'pending', ...(sessionId ? { sessionId } : {}), ...(backendRunRef ? { backendRunRef } : {}) };
