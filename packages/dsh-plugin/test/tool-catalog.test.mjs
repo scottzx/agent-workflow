@@ -1,0 +1,111 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  TOOL_CATALOG_SERVICE_NAME,
+  buildDefaultToolCatalog,
+  createToolCatalogService,
+} from '../dist/tool-catalog.js';
+import { COORDINATOR_TOOL_NAMES } from '../dist/coordinator-spec.js';
+import { ROOM_TOOL_NAMES } from '../dist/room-tools.js';
+
+test('buildDefaultToolCatalog matches locked Phase A CapabilityPack[] contract and covers all coordinator tools', () => {
+  assert.equal(TOOL_CATALOG_SERVICE_NAME, 'oneagentsToolCatalog');
+  const catalog = buildDefaultToolCatalog({ hasGateway: true });
+  assert.equal(catalog.version, 1);
+  assert.deepEqual(catalog.packs.map(p => p.id), ['communication', 'planning', 'delegation', 'observability']);
+
+  const byId = Object.fromEntries(catalog.packs.map(p => [p.id, p]));
+  assert.deepEqual(byId.communication.tools, [
+    'session_bind',
+    'conversation_send',
+    'conversation_reply',
+    'conversation_inbox',
+    ...ROOM_TOOL_NAMES,
+  ]);
+  assert.deepEqual(byId.communication.defaultFor, ['all', 'pm', 'specialist', 'companion', 'org-builder', 'worker', 'short-lived']);
+
+  assert.deepEqual(byId.planning.tools, ['todo']);
+  assert.deepEqual(byId.planning.defaultFor, ['pm', 'worker', 'short-lived']);
+
+  assert.deepEqual(byId.delegation.tools, ['task', 'approval', 'discover']);
+  assert.deepEqual(byId.delegation.requires, ['planning']);
+  assert.deepEqual(byId.delegation.skillIds, ['acp-service']);
+  assert.deepEqual(byId.delegation.defaultFor, ['pm', 'short-lived']);
+  assert.equal(byId.delegation.defaultFor.includes('worker'), false);
+
+  assert.deepEqual(byId.observability.tools, ['observe', 'discover']);
+  assert.deepEqual(byId.observability.defaultFor, ['pm', 'companion']);
+
+  // Every single coordinator tool must be covered by planning + delegation + observability.
+  const covered = new Set([
+    ...byId.planning.tools,
+    ...byId.delegation.tools,
+    ...byId.observability.tools,
+  ]);
+  assert.deepEqual([...covered].sort(), [...COORDINATOR_TOOL_NAMES].sort());
+});
+
+test('buildDefaultToolCatalog supports opt-in extraPacks (omitted defaultFor) and reports empty packs when no gateway', () => {
+  const withOptIn = buildDefaultToolCatalog({
+    hasGateway: true,
+    extraPacks: [
+      {
+        id: 'project-management',
+        title: '项目管理',
+        description: '项目管理扩展能力包',
+        tools: ['project_plan', 'project_milestone'],
+        requires: ['planning'],
+        skillIds: ['project-management'],
+      },
+    ],
+  });
+  const pmPack = withOptIn.packs.find(p => p.id === 'project-management');
+  assert.ok(pmPack);
+  assert.equal(pmPack.defaultFor, undefined);
+  assert.deepEqual(pmPack.requires, ['planning']);
+  assert.deepEqual(pmPack.skillIds, ['project-management']);
+
+  const empty = buildDefaultToolCatalog({ hasGateway: false });
+  assert.deepEqual(empty.packs, []);
+});
+
+test('createToolCatalogService returns frozen snapshots, deduplicates updates, isolates throwing listeners, and supports idempotent dispose', () => {
+  const registry = createToolCatalogService(buildDefaultToolCatalog({ hasGateway: true }));
+  const svc = registry.service();
+
+  const snap = svc.get();
+  assert.equal(Object.isFrozen(snap), true);
+  assert.equal(Object.isFrozen(snap.packs), true);
+  assert.equal(Object.isFrozen(snap.packs[0]), true);
+  assert.equal(Object.isFrozen(snap.packs[0].tools), true);
+
+  const seen = [];
+  const stopBad = svc.onChange(() => { throw new Error('bad subscriber'); });
+  const stopGood = svc.onChange(next => { seen.push(next); });
+
+  // No-op update does not fire listeners.
+  assert.equal(registry.update(buildDefaultToolCatalog({ hasGateway: true })), false);
+  assert.equal(seen.length, 0);
+
+  // Real update notifies good listener even if another listener throws.
+  const next = buildDefaultToolCatalog({
+    hasGateway: true,
+    extraPacks: [
+      { id: 'pm-extra', title: 'PM Extra', tools: ['pm_board'], skillIds: ['pm-sop'] },
+    ],
+  });
+  assert.equal(registry.update(next), true);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].packs.some(p => p.id === 'pm-extra'), true);
+  assert.equal(svc.get().packs.some(p => p.id === 'pm-extra'), true);
+
+  // Idempotent disposer stops further notifications.
+  stopBad();
+  stopGood();
+  stopGood();
+  assert.equal(registry.update(buildDefaultToolCatalog({ hasGateway: false })), true);
+  assert.equal(seen.length, 1);
+
+  registry.dispose();
+  assert.equal(registry.update(buildDefaultToolCatalog({ hasGateway: true })), false);
+});
