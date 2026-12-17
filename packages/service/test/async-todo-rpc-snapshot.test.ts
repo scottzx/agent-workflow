@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { buildGatewayServiceManifest, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { createA2AApprovalMcpHandler } from '../src/a2a/approval-mcp.js';
 import { formatNotice, type RemoteAgentNotice } from '../src/a2a/notices.js';
 import { createA2AServer } from '../src/a2a/server.js';
 import type { A2ABackend, A2APrepareInput, A2ARunResult, A2ATarget } from '../src/a2a/types.js';
@@ -737,6 +738,40 @@ test('A40: execution_review on a queue job is refused, async_todo_review is the 
   // A repeat review of the same aggregate revision is refused, never double-written.
   const repeat = await f.invoke('async_todo_review', { originSessionId: ORIGIN, todoId: 'b', jobId, reviewStatus: 'accepted', note: 'ok again' });
   assert.equal(repeat.status, 409, JSON.stringify(repeat.body));
+});
+
+test('task(action=review) without todoId auto-routes a single inline Todo and reaches terminal accepted', async t => {
+  const f = await fixture(t);
+  const todoId = 'inline-review';
+  const dispatched = await f.invoke('async_todo_dispatch', {
+    originSessionId: ORIGIN, todo: todoItem(todoId, { acceptance: { criteria: ['完成'] } }), targetId: 'host:remote', cwd: f.root,
+  });
+  assert.equal(dispatched.status, 200, JSON.stringify(dispatched.body));
+  const jobId = dispatched.body.jobId as string;
+  assert.equal(await driveToTerminal(f, jobId), 'completed');
+
+  // The coordinator review entry is the surface that used to fall through to execution_review when
+  // the caller omitted todoId on a horizontal single-Todo job.
+  await f.gateway.invoke('session_bind', { originSessionId: ORIGIN, host: 'dsh', sessionId: ORIGIN });
+  await f.gateway.invoke('session_capability_declare', { originSessionId: ORIGIN, host: 'dsh', sessionId: ORIGIN,
+    capabilities: { pm: true, resident: true, homeCwd: f.root } });
+  const handler = createA2AApprovalMcpHandler({ profile: 'coordinator', gatewayUrl: f.base,
+    defaultOriginSessionId: ORIGIN, defaultSessionHost: 'dsh', defaultHostSessionId: ORIGIN, autoBindDefaultSession: false });
+
+  const reviewed = await handler.invokeTool('task', { action: 'review', jobId, reviewStatus: 'accepted', note: '验收通过' });
+  assert.equal(reviewed.isError ?? false, false, JSON.stringify(reviewed.content));
+  assert.equal(reviewed.structuredContent?.todoId, todoId, 'the unique asyncTodoId was filled in automatically');
+
+  const listed = await handler.invokeTool('todo', {});
+  assert.equal(listed.isError ?? false, false, JSON.stringify(listed.content));
+  const row = (listed.structuredContent?.todos as Array<Record<string, unknown>>).find(item => item.todoId === todoId)!;
+  assert.equal(row.lifecycle, 'terminal');
+  assert.equal(row.terminalReason, 'accepted');
+  assert.equal(row.reviewCount, 1);
+  assert.equal((row.latestReview as Record<string, unknown> | undefined)?.reviewStatus, 'accepted');
+
+  const got = await f.invoke('async_todo_get', { originSessionId: ORIGIN, todoId });
+  assert.equal(got.body.item.reviews.length, 1, 'todo.reviews is written');
 });
 
 // -------------------------------------------------------------------------------------------------
