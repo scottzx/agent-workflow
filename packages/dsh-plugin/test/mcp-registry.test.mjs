@@ -9,9 +9,11 @@ import {
   AcpMcpServerRegistry,
   CONVERSATION_MCP_SERVER_NAME,
   DREAMMATE_SESSION_AUTH_SERVICE_NAME,
+  acpMcpExecutionContextForSession,
   normalizeAcpMcpServer,
   revokeDreamMateJobToken,
 } from '../dist/mcp-registry.js';
+import { bindA2AExecution, unbindA2AExecution } from '@1agents/acp-service/a2a';
 import { ReviewHandBack } from '../dist/review.js';
 
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -180,7 +182,7 @@ test('AcpMcpServerRegistry isolates provider failures, protects reserved names, 
 test('AcpMcpServerRegistry disposers are idempotent, safe across overlapping re-registration, and closed on dispose', async () => {
   const registry = new AcpMcpServerRegistry();
   const facade = registry.service();
-  assert.deepEqual(Object.keys(facade), ['register']);
+  assert.deepEqual(Object.keys(facade), ['register', 'executionForSession']);
 
   const disposeFirst = facade.register({
     id: 'dreammate-node',
@@ -334,6 +336,82 @@ test('Phase B-1: resolveAll freezes and forwards AcpMcpSessionContext.execution 
 
   await registry.resolveAll({ sessionId: 'sess-l2', agent: 'agy2', cwd: '/work/repo', lifecycle: 'new' });
   assert.equal('execution' in seen[1], false, 'L1/L2 sessions omit execution');
+});
+
+test('executionForSession reads the live A2A execution binding and returns undefined for other sessions', () => {
+  const registry = new AcpMcpServerRegistry();
+  const facade = registry.service();
+  const sessionId = 'sess-execution-for-session';
+  const otherSessionId = 'sess-execution-for-session-min';
+  assert.equal(typeof facade.executionForSession, 'function');
+  assert.equal(facade.executionForSession(sessionId), undefined);
+  assert.equal(facade.executionForSession(''), undefined);
+
+  try {
+    bindA2AExecution(sessionId, {
+      jobId: 'job-execution',
+      attemptId: 'attempt-execution',
+      originSessionId: 'sess-parent',
+      traceId: 'trace-execution',
+      roleId: 'pr-delivery',
+      sandboxMode: 'read-only',
+      projectRoot: '/work/repo',
+    });
+    assert.deepEqual(facade.executionForSession(sessionId), {
+      jobId: 'job-execution',
+      attemptId: 'attempt-execution',
+      originSessionId: 'sess-parent',
+      traceId: 'trace-execution',
+      roleLayer: 'L3',
+      roleId: 'pr-delivery',
+      sandboxMode: 'read-only',
+      projectRoot: '/work/repo',
+    });
+    assert.equal(facade.executionForSession(otherSessionId), undefined, 'lookup is scoped to one session');
+
+    // Minimal binding: traceId falls back to jobId and omitted fields stay absent, matching the handshake context.
+    bindA2AExecution(otherSessionId, { jobId: 'job-min', attemptId: 'attempt-min' });
+    assert.deepEqual(facade.executionForSession(otherSessionId), {
+      jobId: 'job-min',
+      attemptId: 'attempt-min',
+      traceId: 'job-min',
+      roleLayer: 'L3',
+    });
+
+    // Rebinding the session (for example a continuation attempt) is observed on the next lookup.
+    bindA2AExecution(otherSessionId, { jobId: 'job-rebound', attemptId: 'attempt-rebound', traceId: 'trace-rebound' });
+    assert.deepEqual(facade.executionForSession(otherSessionId), {
+      jobId: 'job-rebound',
+      attemptId: 'attempt-rebound',
+      traceId: 'trace-rebound',
+      roleLayer: 'L3',
+    });
+
+    const snapshot = facade.executionForSession(sessionId);
+    assert.ok(Object.isFrozen(snapshot));
+    assert.throws(() => { snapshot.jobId = 'mutated'; }, TypeError);
+    assert.equal(facade.executionForSession(sessionId).jobId, 'job-execution', 'lookup returns a fresh snapshot');
+  } finally {
+    unbindA2AExecution(sessionId);
+    unbindA2AExecution(otherSessionId);
+  }
+  assert.equal(facade.executionForSession(sessionId), undefined);
+  assert.equal(facade.executionForSession(otherSessionId), undefined);
+});
+
+test('acpMcpExecutionContextForSession uses fallbackProjectRoot only when the binding has no projectRoot', () => {
+  const sessionId = 'sess-execution-fallback-root';
+  try {
+    bindA2AExecution(sessionId, { jobId: 'job-root', attemptId: 'attempt-root' });
+    assert.equal('projectRoot' in acpMcpExecutionContextForSession(sessionId), false);
+    assert.equal(acpMcpExecutionContextForSession(sessionId, '/fallback/cwd').projectRoot, '/fallback/cwd');
+
+    bindA2AExecution(sessionId, { jobId: 'job-root-2', attemptId: 'attempt-root-2', projectRoot: '/bound/root' });
+    assert.equal(acpMcpExecutionContextForSession(sessionId, '/fallback/cwd').projectRoot, '/bound/root');
+  } finally {
+    unbindA2AExecution(sessionId);
+  }
+  assert.equal(acpMcpExecutionContextForSession(sessionId, '/fallback/cwd'), undefined);
 });
 
 test('Phase B-1: revokeDreamMateJobToken revokes on terminal outcomes, skips input-required, and fails open', async () => {
