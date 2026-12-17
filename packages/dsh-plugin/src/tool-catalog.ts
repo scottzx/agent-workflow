@@ -1,10 +1,10 @@
 /**
- * Read-only Cordis service (`oneagentsToolCatalog`) advertising the live Layer A / Layer B
- * tool catalog and capability groups registered by `oneagents-acp` in DSH.
+ * Read-only Cordis service (`oneagentsToolCatalog`) advertising the live business-semantic
+ * `CapabilityPack[]` catalog registered by `oneagents-acp` in DSH.
  *
  * External plugins (such as `dsh-superagent`) consume `ctx.inject(['oneagentsToolCatalog'], ...)`
- * instead of hardcoding tool names, and subscribe via `onChange(...)` alongside DSH `tools/change`
- * for zero-restart policy refreshes when tools or capability groups evolve.
+ * instead of hardcoding tool names or legacy layerA/layerB buckets, and subscribe via `onChange(...)`
+ * alongside DSH `tools/change` for zero-restart policy refreshes.
  */
 import { COORDINATOR_TOOL_NAMES } from './coordinator-spec.js';
 import {
@@ -18,20 +18,40 @@ import { ROOM_TOOL_NAMES } from './room-tools.js';
 /** Cordis service name provided unconditionally by `oneagents-acp`. */
 export const TOOL_CATALOG_SERVICE_NAME = 'oneagentsToolCatalog';
 
-export interface ToolCatalogGroup {
+export type CapabilityPackId =
+  | 'communication'
+  | 'planning'
+  | 'delegation'
+  | 'observability'
+  | (string & {});
+
+export type CapabilityPackRole =
+  | 'all'
+  | 'pm'
+  | 'specialist'
+  | 'companion'
+  | 'org-builder'
+  | 'worker'
+  | 'short-lived';
+
+export interface CapabilityPack {
+  /** Business-semantic pack ID (replaces legacy layerA/layerB naming). */
+  readonly id: CapabilityPackId;
+  readonly title: string;
   readonly description?: string;
+  /** Tool names provided by this pack. */
   readonly tools: readonly string[];
-  /** Default admission layer; `'opt-in'` groups are omitted from top-level `layerA`/`layerB`. */
-  readonly defaultLayer?: 'layerA' | 'layerB' | 'opt-in';
-  /** Optional companion Skill name for opt-in or domain workflows. */
-  readonly skill?: string;
+  /** Hard pack dependencies (e.g. `delegation` requires `planning`). */
+  readonly requires?: readonly CapabilityPackId[];
+  /** Skill IDs referenced by this pack (pointers only; body owned by skill manager). */
+  readonly skillIds?: readonly string[];
+  /** Recommended default roles/session forms; omitted or empty means opt-in only. */
+  readonly defaultFor?: readonly CapabilityPackRole[];
 }
 
 export interface OneAgentsToolCatalog {
   readonly version: 1;
-  readonly layerA: readonly string[];
-  readonly layerB: readonly string[];
-  readonly groups?: Readonly<Record<string, ToolCatalogGroup>>;
+  readonly packs: readonly CapabilityPack[];
 }
 
 export type OneAgentsToolCatalogListener = (catalog: OneAgentsToolCatalog) => void;
@@ -42,9 +62,9 @@ export interface OneAgentsToolCatalogService {
   onChange(listener: OneAgentsToolCatalogListener): () => void;
 }
 
-function uniqueStrings(values: readonly string[]): readonly string[] {
+function uniqueStrings<T extends string>(values: readonly T[]): readonly T[] {
   const seen = new Set<string>();
-  const out: string[] = [];
+  const out: T[] = [];
   for (const value of values) {
     if (typeof value !== 'string' || !value || seen.has(value)) continue;
     seen.add(value);
@@ -53,80 +73,95 @@ function uniqueStrings(values: readonly string[]): readonly string[] {
   return Object.freeze(out);
 }
 
-function cloneAndFreezeCatalog(input: OneAgentsToolCatalog): OneAgentsToolCatalog {
-  const groupsOut: Record<string, ToolCatalogGroup> = {};
-  const layerASet = new Set<string>(input.layerA);
-  const layerBSet = new Set<string>(input.layerB);
-
-  if (input.groups) {
-    for (const [key, group] of Object.entries(input.groups)) {
-      const tools = uniqueStrings(group.tools);
-      const frozenGroup: ToolCatalogGroup = Object.freeze({
-        ...(group.description !== undefined ? { description: group.description } : {}),
-        tools,
-        ...(group.defaultLayer !== undefined ? { defaultLayer: group.defaultLayer } : {}),
-        ...(group.skill !== undefined ? { skill: group.skill } : {}),
-      });
-      groupsOut[key] = frozenGroup;
-      if (frozenGroup.defaultLayer === 'layerA') {
-        for (const name of tools) layerASet.add(name);
-      } else if (frozenGroup.defaultLayer === 'layerB') {
-        for (const name of tools) layerBSet.add(name);
-      }
-    }
-  }
-
+function freezePack(pack: CapabilityPack): CapabilityPack {
+  const requires = pack.requires ? uniqueStrings(pack.requires) : undefined;
+  const skillIds = pack.skillIds ? uniqueStrings(pack.skillIds) : undefined;
+  const defaultFor = pack.defaultFor ? uniqueStrings(pack.defaultFor) : undefined;
   return Object.freeze({
-    version: 1 as const,
-    layerA: uniqueStrings([...layerASet]),
-    layerB: uniqueStrings([...layerBSet]),
-    groups: Object.freeze(groupsOut),
+    id: pack.id,
+    title: pack.title,
+    ...(pack.description !== undefined ? { description: pack.description } : {}),
+    tools: uniqueStrings(pack.tools),
+    ...(requires && requires.length > 0 ? { requires } : {}),
+    ...(skillIds && skillIds.length > 0 ? { skillIds } : {}),
+    ...(defaultFor && defaultFor.length > 0 ? { defaultFor } : {}),
   });
 }
 
+function cloneAndFreezeCatalog(input: OneAgentsToolCatalog): OneAgentsToolCatalog {
+  const seenIds = new Set<string>();
+  const packs: CapabilityPack[] = [];
+  for (const pack of input.packs) {
+    if (!pack || typeof pack.id !== 'string' || !pack.id || seenIds.has(pack.id)) continue;
+    seenIds.add(pack.id);
+    packs.push(freezePack(pack));
+  }
+  return Object.freeze({
+    version: 1 as const,
+    packs: Object.freeze(packs),
+  });
+}
+
+const COORDINATOR_SET: ReadonlySet<string> = new Set<string>(COORDINATOR_TOOL_NAMES);
+
+function coordinatorTools(...names: readonly string[]): readonly string[] {
+  return names.filter(name => COORDINATOR_SET.has(name));
+}
+
 /**
- * Builds the canonical 1ACP tool catalog snapshot from the single sources of truth.
+ * Builds the Phase A canonical 1ACP `CapabilityPack[]` catalog from single sources of truth.
  * When no A2A gateway is configured (`hasGateway: false`), gateway-backed tools are not registered,
- * so the catalog truthfully reports empty lists.
+ * so the catalog truthfully reports an empty pack list.
  */
 export function buildDefaultToolCatalog(options: {
   hasGateway?: boolean;
-  extraGroups?: Readonly<Record<string, ToolCatalogGroup>>;
+  extraPacks?: readonly CapabilityPack[];
 } = {}): OneAgentsToolCatalog {
-  const groups: Record<string, ToolCatalogGroup> = {};
+  const packs: CapabilityPack[] = [];
   if (options.hasGateway !== false) {
-    groups.conversation = {
-      description: '跨会话绑定与消息收发（会话绑定、跨会话留言与收件箱）',
-      defaultLayer: 'layerA',
-      tools: [
-        SESSION_BIND_TOOL,
-        CONVERSATION_SEND_TOOL,
-        CONVERSATION_REPLY_TOOL,
-        CONVERSATION_INBOX_TOOL,
-      ],
-    };
-    groups.room = {
-      description: '小型多会话群聊协作（建群、成员管理、发言与历史）',
-      defaultLayer: 'layerA',
-      tools: [...ROOM_TOOL_NAMES],
-    };
-    groups['coordinator-core'] = {
-      description: 'PM 协调者核心领域工具（待办、派单、审批、探查、观测）',
-      defaultLayer: 'layerB',
-      tools: [...COORDINATOR_TOOL_NAMES],
-    };
+    packs.push(
+      {
+        id: 'communication',
+        title: '跨会话通讯与群聊',
+        description: '跨会话绑定、点对点留言/收件箱与小型多会话群聊协作',
+        tools: [
+          SESSION_BIND_TOOL,
+          CONVERSATION_SEND_TOOL,
+          CONVERSATION_REPLY_TOOL,
+          CONVERSATION_INBOX_TOOL,
+          ...ROOM_TOOL_NAMES,
+        ],
+        defaultFor: ['all', 'pm', 'specialist', 'companion', 'org-builder', 'worker', 'short-lived'],
+      },
+      {
+        id: 'planning',
+        title: '异步待办规划',
+        description: '管理当前会话的异步待办板与子任务拆解（非删除项必填有效 goal）',
+        tools: coordinatorTools('todo'),
+        defaultFor: ['pm', 'worker', 'short-lived'],
+      },
+      {
+        id: 'delegation',
+        title: 'A2A 任务委派与审批',
+        description: '派发/续派/查询/验收/取消 A2A 子任务、处理过程审批与探查执行目标',
+        tools: coordinatorTools('task', 'approval', 'discover'),
+        requires: ['planning'],
+        skillIds: ['acp-service'],
+        defaultFor: ['pm', 'short-lived'],
+      },
+      {
+        id: 'observability',
+        title: '遥测观测与蒸馏',
+        description: '只读读取工作台遥测与交接单、收藏蒸馏样板与探查执行环境',
+        tools: coordinatorTools('observe', 'discover'),
+        defaultFor: ['pm', 'companion'],
+      },
+    );
   }
-  if (options.extraGroups) {
-    for (const [key, group] of Object.entries(options.extraGroups)) {
-      groups[key] = group;
-    }
+  if (options.extraPacks) {
+    for (const pack of options.extraPacks) packs.push(pack);
   }
-  return cloneAndFreezeCatalog({
-    version: 1,
-    layerA: [],
-    layerB: [],
-    groups,
-  });
+  return cloneAndFreezeCatalog({ version: 1, packs });
 }
 
 export interface OneAgentsToolCatalogRegistry {

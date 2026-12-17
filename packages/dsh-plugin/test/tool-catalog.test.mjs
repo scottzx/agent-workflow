@@ -8,45 +8,65 @@ import {
 import { COORDINATOR_TOOL_NAMES } from '../dist/coordinator-spec.js';
 import { ROOM_TOOL_NAMES } from '../dist/room-tools.js';
 
-test('buildDefaultToolCatalog matches locked v1 contract and derives layerA/layerB from defaultLayer groups', () => {
+test('buildDefaultToolCatalog matches locked Phase A CapabilityPack[] contract and covers all coordinator tools', () => {
   assert.equal(TOOL_CATALOG_SERVICE_NAME, 'oneagentsToolCatalog');
   const catalog = buildDefaultToolCatalog({ hasGateway: true });
   assert.equal(catalog.version, 1);
-  assert.deepEqual(catalog.layerA, [
+  assert.deepEqual(catalog.packs.map(p => p.id), ['communication', 'planning', 'delegation', 'observability']);
+
+  const byId = Object.fromEntries(catalog.packs.map(p => [p.id, p]));
+  assert.deepEqual(byId.communication.tools, [
     'session_bind',
     'conversation_send',
     'conversation_reply',
     'conversation_inbox',
     ...ROOM_TOOL_NAMES,
   ]);
-  assert.deepEqual(catalog.layerB, [...COORDINATOR_TOOL_NAMES]);
-  assert.deepEqual(Object.keys(catalog.groups ?? {}), ['conversation', 'room', 'coordinator-core']);
-  assert.equal(catalog.groups?.conversation?.defaultLayer, 'layerA');
-  assert.equal(catalog.groups?.room?.defaultLayer, 'layerA');
-  assert.equal(catalog.groups?.['coordinator-core']?.defaultLayer, 'layerB');
+  assert.deepEqual(byId.communication.defaultFor, ['all', 'pm', 'specialist', 'companion', 'org-builder', 'worker', 'short-lived']);
+
+  assert.deepEqual(byId.planning.tools, ['todo']);
+  assert.deepEqual(byId.planning.defaultFor, ['pm', 'worker', 'short-lived']);
+
+  assert.deepEqual(byId.delegation.tools, ['task', 'approval', 'discover']);
+  assert.deepEqual(byId.delegation.requires, ['planning']);
+  assert.deepEqual(byId.delegation.skillIds, ['acp-service']);
+  assert.deepEqual(byId.delegation.defaultFor, ['pm', 'short-lived']);
+  assert.equal(byId.delegation.defaultFor.includes('worker'), false);
+
+  assert.deepEqual(byId.observability.tools, ['observe', 'discover']);
+  assert.deepEqual(byId.observability.defaultFor, ['pm', 'companion']);
+
+  // Every single coordinator tool must be covered by planning + delegation + observability.
+  const covered = new Set([
+    ...byId.planning.tools,
+    ...byId.delegation.tools,
+    ...byId.observability.tools,
+  ]);
+  assert.deepEqual([...covered].sort(), [...COORDINATOR_TOOL_NAMES].sort());
 });
 
-test('buildDefaultToolCatalog keeps opt-in groups out of default layerA/layerB and reports empty when no gateway', () => {
+test('buildDefaultToolCatalog supports opt-in extraPacks (omitted defaultFor) and reports empty packs when no gateway', () => {
   const withOptIn = buildDefaultToolCatalog({
     hasGateway: true,
-    extraGroups: {
-      'project-management': {
-        description: '项目管理扩展包',
-        defaultLayer: 'opt-in',
-        skill: 'project-management',
+    extraPacks: [
+      {
+        id: 'project-management',
+        title: '项目管理',
+        description: '项目管理扩展能力包',
         tools: ['project_plan', 'project_milestone'],
+        requires: ['planning'],
+        skillIds: ['project-management'],
       },
-    },
+    ],
   });
-  assert.equal(withOptIn.layerA.includes('project_plan'), false);
-  assert.equal(withOptIn.layerB.includes('project_plan'), false);
-  assert.deepEqual(withOptIn.groups?.['project-management']?.tools, ['project_plan', 'project_milestone']);
-  assert.equal(withOptIn.groups?.['project-management']?.skill, 'project-management');
+  const pmPack = withOptIn.packs.find(p => p.id === 'project-management');
+  assert.ok(pmPack);
+  assert.equal(pmPack.defaultFor, undefined);
+  assert.deepEqual(pmPack.requires, ['planning']);
+  assert.deepEqual(pmPack.skillIds, ['project-management']);
 
   const empty = buildDefaultToolCatalog({ hasGateway: false });
-  assert.deepEqual(empty.layerA, []);
-  assert.deepEqual(empty.layerB, []);
-  assert.deepEqual(empty.groups, {});
+  assert.deepEqual(empty.packs, []);
 });
 
 test('createToolCatalogService returns frozen snapshots, deduplicates updates, isolates throwing listeners, and supports idempotent dispose', () => {
@@ -55,8 +75,9 @@ test('createToolCatalogService returns frozen snapshots, deduplicates updates, i
 
   const snap = svc.get();
   assert.equal(Object.isFrozen(snap), true);
-  assert.equal(Object.isFrozen(snap.layerB), true);
-  assert.equal(Object.isFrozen(snap.groups), true);
+  assert.equal(Object.isFrozen(snap.packs), true);
+  assert.equal(Object.isFrozen(snap.packs[0]), true);
+  assert.equal(Object.isFrozen(snap.packs[0].tools), true);
 
   const seen = [];
   const stopBad = svc.onChange(() => { throw new Error('bad subscriber'); });
@@ -69,14 +90,14 @@ test('createToolCatalogService returns frozen snapshots, deduplicates updates, i
   // Real update notifies good listener even if another listener throws.
   const next = buildDefaultToolCatalog({
     hasGateway: true,
-    extraGroups: {
-      pm: { defaultLayer: 'opt-in', tools: ['pm_board'], skill: 'pm-sop' },
-    },
+    extraPacks: [
+      { id: 'pm-extra', title: 'PM Extra', tools: ['pm_board'], skillIds: ['pm-sop'] },
+    ],
   });
   assert.equal(registry.update(next), true);
   assert.equal(seen.length, 1);
-  assert.deepEqual(seen[0].groups.pm.tools, ['pm_board']);
-  assert.deepEqual(svc.get().groups.pm.tools, ['pm_board']);
+  assert.equal(seen[0].packs.some(p => p.id === 'pm-extra'), true);
+  assert.equal(svc.get().packs.some(p => p.id === 'pm-extra'), true);
 
   // Idempotent disposer stops further notifications.
   stopBad();

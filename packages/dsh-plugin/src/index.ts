@@ -88,11 +88,13 @@ export {
   TOOL_CATALOG_SERVICE_NAME,
   buildDefaultToolCatalog,
   createToolCatalogService,
+  type CapabilityPack,
+  type CapabilityPackId,
+  type CapabilityPackRole,
   type OneAgentsToolCatalog,
   type OneAgentsToolCatalogListener,
   type OneAgentsToolCatalogRegistry,
   type OneAgentsToolCatalogService,
-  type ToolCatalogGroup,
 } from './tool-catalog.js';
 
 /** Kept identical to packages/service/src/dsh.ts. Do not re-export them from the package root: that cycle breaks HMR. */
