@@ -33,6 +33,11 @@ export const MAX_NON_TOMBSTONE_TODOS = 200;
 export const MAX_TOMBSTONES = 100;
 /** `on_wave_all` settlement keys kept per origin; beyond this the earliest settlement is evicted first. */
 export const MAX_WAVE_SETTLEMENTS = 200;
+/**
+ * Per-task nudge dedupe keys kept per origin; beyond this the earliest reminder is evicted first.
+ * They are persisted on the board and survive every quiet-epoch reset, so a task STATE is nudged once.
+ */
+export const MAX_NUDGE_DEDUPE_KEYS = 500;
 /** The gateway-issued id namespace (`todo-<seq>`); never valid for a caller-supplied NEW todo. */
 export const RESERVED_SYSTEM_TODO_ID_RE = /^todo-[0-9]+$/;
 
@@ -133,9 +138,9 @@ const wakePolicyFields = {
   notifyOnTerminal: z.boolean(),
   /** Extra silent nudge for `coordinator` mode; affects the Watchdog only, never a gate. */
   nudgeWhenIdle: z.boolean(),
-  /** Single quiet grace period; never shorter than one normal host turn. */
+  /** Single quiet grace period; never shorter than one normal host turn. Default: 15 minutes. */
   quietGraceMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000),
-  /** Maximum nudges inside one quiet epoch. */
+  /** Maximum nudges inside one quiet epoch. Default: one nudge (0 opts out). */
   maxNudges: z.number().int().min(0).max(10),
 };
 
@@ -144,8 +149,8 @@ export const todoWakePolicySchema = z.object({
   scope: wakePolicyFields.scope.default('on_each'),
   notifyOnTerminal: wakePolicyFields.notifyOnTerminal.default(true),
   nudgeWhenIdle: wakePolicyFields.nudgeWhenIdle.default(true),
-  quietGraceMs: wakePolicyFields.quietGraceMs.default(120_000),
-  maxNudges: wakePolicyFields.maxNudges.default(3),
+  quietGraceMs: wakePolicyFields.quietGraceMs.default(900_000),
+  maxNudges: wakePolicyFields.maxNudges.default(1),
 }).strict();
 export type TodoWakePolicy = z.infer<typeof todoWakePolicySchema>;
 
@@ -330,8 +335,18 @@ export interface AsyncTodoBoard {
 export interface AsyncTodoWatchdogState {
   /** Advanced by REAL business activity only (todo write/delete/dispatch/review, bound Job status). */
   epoch: number;
+  /**
+   * The last REAL business activity (Job status/result, todo write, review). ONE of the quiet anchors:
+   * the gate uses `max(board.updatedAt, quietSince, lastOwnerWakeAt)` so a completion resets the wait
+   * even when the board's own `updatedAt` was not moved. A nudge NEVER writes it.
+   */
   quietSince?: string;
   lastNudgeAt?: string;
+  /**
+   * When the gateway last woke the owner with a terminal/owner notice. It is a quiet anchor too:
+   * the owner has just been woken, so a quiet nudge must wait a FULL quietGraceMs after that wake.
+   */
+  lastOwnerWakeAt?: string;
   nudgesInEpoch: number;
   lastSignature?: string;
   /**
@@ -341,6 +356,13 @@ export interface AsyncTodoWatchdogState {
    * budget (§4.4, Round 2 CR S1). Boards written before that field simply have no replayable slot.
    */
   nudgeSlots: Record<string, { boardRevision: number; generatedAt: string; textSha256: string; messageId?: string }>;
+  /**
+   * Persistent per-task nudge dedupe: `todoNudgeDedupeKey(todoId, jobId, resultRevision, resultDigest,
+   * readiness)` → the `generatedAt` of the nudge that covered it. NOT cleared by a quiet-epoch reset
+   * (only `epoch` counters/slots are): a task STATE is reminded at most once across epochs and
+   * restarts. Bounded to {@link MAX_NUDGE_DEDUPE_KEYS}.
+   */
+  nudgeDedupe?: Record<string, string>;
   /** A same-slot content conflict opened the breaker: no further nudge until a NEW epoch begins. */
   circuitOpen?: boolean;
 }
@@ -382,17 +404,37 @@ export interface TodoJobFacts {
   steps?: ReadonlyArray<{ stepId: string; status: StepStatus }>;
   /** Present only for a vertical queue aggregate delivery; projected live, never persisted on the board. */
   queueDelivery?: QueueDeliveryBinding;
+  /**
+   * The CURRENT result identity of this Job: the aggregate queue delivery's revision/digest when it
+   * exists, otherwise the current attempt's result. Used only by the Watchdog's per-task nudge dedupe
+   * key; absent when the round has not produced a result yet.
+   */
+  resultRevision?: string;
+  resultDigest?: string;
 }
 export type TodoJobLookup = (jobId: string) => TodoJobFacts | undefined;
 
-/** Build the facts a projection needs from a real ledger job (no clone, no write). */
-export function todoJobFactsOf(job: Pick<LedgerJob, 'jobId' | 'executionStatus' | 'currentStepId' | 'steps' | 'queueDelivery'>): TodoJobFacts {
+/**
+ * Build the facts a projection needs from a real ledger job (no clone, no write).
+ *
+ * The optional `result` is the current attempt's result; callers that only have the Job (the pre-P0
+ * call sites) simply omit it, and the result identity stays unknown rather than fabricated.
+ */
+export function todoJobFactsOf(
+  job: Pick<LedgerJob, 'jobId' | 'executionStatus' | 'currentStepId' | 'steps' | 'queueDelivery'>,
+  result?: { resultRevision?: string; resultDigest?: string },
+): TodoJobFacts {
+  const queueDelivery = job.queueDelivery;
+  const resultRevision = queueDelivery?.resultRevision ?? result?.resultRevision;
+  const resultDigest = queueDelivery?.resultDigest ?? result?.resultDigest;
   return {
     jobId: job.jobId,
     executionStatus: job.executionStatus,
     ...(job.currentStepId !== undefined ? { currentStepId: job.currentStepId } : {}),
     ...(job.steps?.length ? { steps: job.steps.map(step => ({ stepId: step.stepId, status: step.status })) } : {}),
-    ...(job.queueDelivery !== undefined ? { queueDelivery: job.queueDelivery } : {}),
+    ...(queueDelivery !== undefined ? { queueDelivery } : {}),
+    ...(resultRevision !== undefined ? { resultRevision } : {}),
+    ...(resultDigest !== undefined ? { resultDigest } : {}),
   };
 }
 
@@ -938,6 +980,35 @@ export function computeTodoCandidateSignature(board: AsyncTodoBoard, jobLookup: 
     })
     .sort();
   return createHash('sha256').update(rows.join('\n')).digest('hex');
+}
+
+/**
+ * The persisted per-task nudge dedupe key (§4.4). The tuple is EXACTLY
+ * `(todoId, jobId, resultRevision, resultDigest, readiness)`: a new bound Job, a new result version or a
+ * readiness change is a genuinely new state and may be reminded again; the same tuple is reminded once
+ * ever, across quiet epochs, restarts and `nudgeWhenIdle` re-earms. Hashing keeps the persisted map
+ * bounded and makes the tuple unambiguous.
+ */
+export function todoNudgeDedupeKey(input: {
+  todoId: string; jobId?: string; resultRevision?: string; resultDigest?: string; readiness: string;
+}): string {
+  return createHash('sha256').update(JSON.stringify([
+    input.todoId, input.jobId ?? '', input.resultRevision ?? '', input.resultDigest ?? '', input.readiness,
+  ])).digest('hex');
+}
+
+/**
+ * The quiet anchor the Watchdog measures `quietGraceMs` from: the newest of the board's own last
+ * change, the last REAL business activity (`watchdog.quietSince` — a bound Job completion/result change
+ * does NOT move `board.updatedAt`) and the last owner wake (`watchdog.lastOwnerWakeAt`). Missing values
+ * are ignored. The Watchdog's own nudge write-back is in none of these fields, so it can never refresh
+ * the clock it reads.
+ */
+export function asyncTodoQuietAnchor(board: Pick<AsyncTodoBoard, 'updatedAt' | 'watchdog'>): number {
+  const values = [board.updatedAt, board.watchdog.quietSince, board.watchdog.lastOwnerWakeAt]
+    .map(value => (value === undefined ? Number.NaN : Date.parse(value)))
+    .filter(value => Number.isFinite(value));
+  return values.length ? Math.max(...values) : Number.NaN;
 }
 
 /** The composite key that fixes ONE nudge slot inside one quiet epoch (`${epoch}:${nudgeIndex}`). */

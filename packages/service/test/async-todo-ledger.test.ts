@@ -139,10 +139,15 @@ test('1: todo item schema rejects the illegal contracts and normalizes humanGate
   assert.equal(parsed.submitMode, 'turn_end');
   assert.deepEqual(parsed.dependsOn, []);
   assert.deepEqual(todoWakePolicySchema.parse({}), {
-    scope: 'on_each', notifyOnTerminal: true, nudgeWhenIdle: true, quietGraceMs: 120_000, maxNudges: 3,
+    scope: 'on_each', notifyOnTerminal: true, nudgeWhenIdle: true, quietGraceMs: 900_000, maxNudges: 1,
   });
   // A partial wake policy still resolves every field to its default.
   assert.deepEqual(todoWakePolicySchema.parse({ scope: 'on_failure_only' }).notifyOnTerminal, true);
+  // The 15-minute default is inside the retained inline range; the boundaries are still enforced.
+  assert.equal(todoWakePolicySchema.safeParse({ quietGraceMs: 900_000, maxNudges: 1 }).success, true);
+  for (const invalid of [{ quietGraceMs: 29_999 }, { quietGraceMs: 86_400_001 }, { maxNudges: -1 }, { maxNudges: 11 }]) {
+    assert.equal(todoWakePolicySchema.safeParse(invalid).success, false, `${JSON.stringify(invalid)} must stay out of range`);
+  }
 
   // --- the delete shape is a stable id plus delete:true, never a goal edit. ----------------------
   assert.equal(todoDeleteInputSchema.safeParse({ todoId: 'todo-1', delete: true }).success, true);
@@ -952,7 +957,7 @@ test('29: an update is a patch — omitted metadata is preserved and a no-op edi
   assert.equal(created.order, 42);
   assert.equal(created.wakePolicy.scope, 'on_wave_all');
   assert.equal(created.wakePolicy.maxNudges, 1);
-  assert.equal(created.wakePolicy.quietGraceMs, 120_000, 'unspecified wake keys still take their defaults');
+  assert.equal(created.wakePolicy.quietGraceMs, 900_000, 'unspecified wake keys still take their defaults');
 
   // Before dispatch the contract is still editable (title is part of the frozen contract) and every
   // omitted metadata field survives the edit.

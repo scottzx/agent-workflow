@@ -108,10 +108,10 @@ import { createPptDeliveryRun, recoverPptDeliveryRun, assertPptDeliveryRecoverab
   scriptDirectory, scriptRevisionName, type PptDeliveryRun, type PptDeliveryChild, type PptDeliveryChildRequest, type PptDeliveryRecoveryInput } from '../execution/ppt-delivery.js';
 import { advanceReportReview, createReportReviewRun, reportBindingDigest, reportRevision, reportReviewInputSchema, reportReviewPolicySchema, type ReportReviewRun } from '../execution/report-review.js';
 import {
-  ASYNC_TODO_EVENT_JOB_PREFIX, AsyncTodoError, asyncTodoBoardJobId, buildTodoSnapshot, clipCodePoints, computeTodoCandidateSignature,
-  isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema, todoJobFactsOf, todoLifecycleSchema, todoLiveLifecycle, todoSnapshotReadiness,
+  ASYNC_TODO_EVENT_JOB_PREFIX, AsyncTodoError, asyncTodoBoardJobId, asyncTodoQuietAnchor, buildTodoSnapshot, clipCodePoints, computeTodoCandidateSignature,
+  isAsyncTodoJob, todoDispatchInputOf, todoItemInputSchema, todoJobFactsOf, todoLifecycleSchema, todoLiveLifecycle, todoNudgeDedupeKey, todoSnapshotReadiness,
   todoWaveDedupeKey, todoWaveMembers, todoWaveTerminalStatus, asyncTodoNudgeMessageId, asyncTodoWaveMessageId, validateTodoGoal,
-  type AsyncTodoBoard, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
+  type AsyncTodoBoard, type TodoItem, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
 } from '../execution/async-todo.js';
 import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
 import {
@@ -5974,6 +5974,9 @@ export class RemoteAgentGateway {
           ...(ownerBound ? { sessionDeliveryId: deliveryId } : { target: job.notificationTarget }),
           notice,
         });
+        // P1: a terminal owner notice is a wake in its own right. Record it as a quiet anchor so the
+        // Watchdog waits a FULL quietGraceMs after the wake (not only after the Job completion).
+        if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(job.originSessionId, new Date(this.now()).toISOString());
         // Main-path decoupling: a bound owner is served here and now. `reconcile()` stays the backfill path for
         // every other record, but a stalled background loop can no longer strand a finished single-step task.
         if (ownerBound) immediateDelivery = { notice, deliveryId };
@@ -6068,6 +6071,8 @@ export class RemoteAgentGateway {
     // otherwise fall back to the wrapper job's legacy webhook `notificationTarget`.
     const ownerBound = this.sessions.hasBinding(originSessionId);
     this.state.notices.push({ ...(ownerBound ? { sessionDeliveryId: `a2a-notice:${noticeId}` } : (raw?.notificationTarget ? { target: raw.notificationTarget } : {})), notice });
+    // P1: same owner-wake quiet anchor as the single-step terminal notice path.
+    if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(originSessionId, new Date(this.now()).toISOString());
     this.save();
     if (this.sessions.healthy && this.sessions.hasBinding(originSessionId)) {
       try {
@@ -8441,6 +8446,9 @@ export class RemoteAgentGateway {
           notice: { form: 'notice', summary: `Async Todo 波次结算 · ${settled.length} 项（${summaryStatuses}）`.slice(0, 240) },
           text,
         });
+        // S4: the wave-settlement wake is an OWNER wake too. Record the same quiet anchor so the
+        // Watchdog waits a full quietGraceMs after it (not only after the member Job completions).
+        this.ledger.recordAsyncTodoOwnerWake(originSessionId, settledAt);
       }
       this.ledger.settleAsyncTodoWave(originSessionId, {
         waveKey, dedupeKey,
@@ -8475,16 +8483,17 @@ export class RemoteAgentGateway {
     if ([...lifecycles.values()].some(lifecycle => lifecycle === 'blocked_human')) return;
     // 5) At least one todo a person or the coach could act on now, whose policy still allows a nudge.
     //    (An omitted `nudgeWhenIdle` is the recorded default `true`; an explicit `false` opts out.)
-    const candidates = Object.values(board.items).filter(todo => {
-      if (lifecycles.get(todo.todoId) !== 'active') return false;
+    //    P1: a task STATE already reminded is excluded by its persisted per-task dedupe key. The key
+    //    `(todoId, jobId, resultRevision, resultDigest, readiness)` is NOT cleared by a quiet-epoch
+    //    reset, so the same state is never reminded twice; a new Job/result/readiness is a new state.
+    const candidates: { todo: TodoItem; readiness: 'dispatchable' | 'awaiting_acceptance'; dedupeKey: string }[] = [];
+    for (const todo of Object.values(board.items)) {
+      if (lifecycles.get(todo.todoId) !== 'active') continue;
       const readiness = todoSnapshotReadiness(todo, board, lookup);
-      return (readiness === 'dispatchable' || readiness === 'awaiting_acceptance') && todo.wakePolicy.nudgeWhenIdle !== false;
-    });
+      if ((readiness !== 'dispatchable' && readiness !== 'awaiting_acceptance') || todo.wakePolicy.nudgeWhenIdle === false) continue;
+      candidates.push({ todo, readiness, dedupeKey: this.asyncTodoNudgeDedupeKeyFor(todo, readiness, lookup) });
+    }
     if (candidates.length === 0) return;
-    const quietGraceMs = Math.max(...candidates.map(todo => todo.wakePolicy.quietGraceMs));
-    // 8) The strictest budget of the candidates governs the shared board counter.
-    const maxNudges = Math.min(...candidates.map(todo => todo.wakePolicy.maxNudges));
-    if (maxNudges <= 0) return;
     // An OPEN breaker is final for this epoch: no new nudge and no replay, until real activity moves on.
     if (board.watchdog.circuitOpen === true) return;
     const nowMs = this.now();
@@ -8513,10 +8522,24 @@ export class RemoteAgentGateway {
     // and BEFORE the budget/quiet gates, because it re-sends an ALREADY-claimed slot rather than spending
     // a new one. Checking the budget first would make `maxNudges = 1` lose that nudge permanently.
     if (this.replayPendingAsyncTodoNudge(originSessionId, board, lookup)) return;
-    // 6) BOTH quiet clocks: the board's own last real CHANGE and the last nudge of this origin. (The
-    // replay above uses its slot's frozen time, so it never waits for this gate.)
-    const quietFor = nowMs - Date.parse(board.updatedAt);
-    if (!Number.isFinite(quietFor) || quietFor < quietGraceMs) return;
+    // P1: drop the task STATES already reminded (persisted dedupe key, never cleared by an epoch reset).
+    // This runs AFTER the replay heal: a claimed-but-undelivered slot must still be re-sent even though
+    // its task's dedupe key was recorded together with the slot.
+    const freshCandidates = candidates.filter(candidate => board.watchdog.nudgeDedupe === undefined
+      || !Object.hasOwn(board.watchdog.nudgeDedupe, candidate.dedupeKey));
+    if (freshCandidates.length === 0) return;
+    const quietGraceMs = Math.max(...freshCandidates.map(({ todo }) => todo.wakePolicy.quietGraceMs));
+    // 8) The strictest budget of the FRESH candidates (not already in nudgeDedupe) governs the shared
+    //    board counter, and quietGraceMs is their maximum; already-reminded states do not vote.
+    const maxNudges = Math.min(...freshCandidates.map(({ todo }) => todo.wakePolicy.maxNudges));
+    if (maxNudges <= 0) return;
+    // 6) ONE quiet anchor = max(board.updatedAt, watchdog.quietSince, watchdog.lastOwnerWakeAt): the
+    //    board's own last change, the last REAL business activity (a Job completion/result change does
+    //    NOT move board.updatedAt — that was the P0 bug) and the last owner wake (a terminal notice
+    //    must buy its own full quiet window). The nudge is in none of them, so it never refreshes the
+    //    clock it reads. `lastNudgeAt` stays a separate check; the replay above never waits for it.
+    const quietAnchor = asyncTodoQuietAnchor(board);
+    if (!Number.isFinite(quietAnchor) || nowMs - quietAnchor < quietGraceMs) return;
     if (board.watchdog.lastNudgeAt !== undefined) {
       const sinceNudge = nowMs - Date.parse(board.watchdog.lastNudgeAt);
       if (!Number.isFinite(sinceNudge) || sinceNudge < quietGraceMs) return;
@@ -8533,9 +8556,31 @@ export class RemoteAgentGateway {
     // different bytes means "do not send", never "send anyway" (A24: the breaker opens for the epoch).
     const claim = this.ledger.recordAsyncTodoNudge(originSessionId, {
       epoch, nudgeIndex, boardRevision: board.boardRevision, generatedAt, textSha256, signature, messageId,
+      dedupeKeys: freshCandidates.map(candidate => candidate.dedupeKey),
     });
     if (claim.outcome !== 'recorded' && claim.outcome !== 'duplicate') return;
     this.enqueueAsyncTodoNudge(originSessionId, messageId, board.boardRevision, text);
+  }
+
+  /**
+   * The persisted per-task nudge dedupe key of ONE candidate state (§4.4/P1). The tuple is exactly
+   * `(todoId, jobId, resultRevision, resultDigest, readiness)`; missing values are rendered as an empty
+   * string by {@link todoNudgeDedupeKey}. Result identity prefers the queue aggregate delivery, else
+   * the current attempt's result (carried on TodoJobFacts by the ledger lookup).
+   */
+  private asyncTodoNudgeDedupeKeyFor(
+    todo: TodoItem, readiness: 'dispatchable' | 'awaiting_acceptance',
+    lookup: ReturnType<JobLedger['asyncTodoFactsLookup']>,
+  ): string {
+    const link = todo.jobs.find(candidate => candidate.active) ?? todo.jobs[todo.jobs.length - 1];
+    const facts = link ? lookup(link.jobId) : undefined;
+    return todoNudgeDedupeKey({
+      todoId: todo.todoId,
+      ...(link ? { jobId: link.jobId } : {}),
+      ...(facts?.resultRevision !== undefined ? { resultRevision: facts.resultRevision } : {}),
+      ...(facts?.resultDigest !== undefined ? { resultDigest: facts.resultDigest } : {}),
+      readiness,
+    });
   }
 
   /** The ONE nudge body. A replay calls it with the FROZEN revision/snapshot so the bytes are identical. */
