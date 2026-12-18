@@ -1173,7 +1173,7 @@ SSE：
 | A23 | Watchdog 在 Job working 时扫描 | 不入队、不递增 nudge |
 | A24 | Watchdog 遇 FIFO dispatching、未到期 retrying、unknown、rejected 队头 | 四种均 suppress；同槽内容冲突熔断本 epoch |
 | A25 | 无活动 Job/attempt、无人工项且 FIFO 可投递，但无法查询宿主 idle | 按本进程可观测事实允许轻推；不调用不存在的宿主 idle API |
-| A26 | 连续重启后继续静默；业务活动推进 epoch；on_wave_all 含 failed/canceled/unknown | 同 epoch 的 `${epoch}:${nudgeIndex}` 槽位不重置；新 epoch 同 mutate 清空旧槽位；失败/取消/unknown 均结算 wave 并按终态集合摘要去重唤醒 |
+| A26 | 连续重启后继续静默；业务活动推进 epoch；on_wave_all 含 failed/canceled/unknown | 同 epoch 的 `${epoch}:${nudgeIndex}` 槽位不重置；新 epoch 同 mutate 清空旧槽位；失败/取消/unknown 均结算 wave 并按终态集合摘要去重唤醒；波次结算真正入队时写 `lastOwnerWakeAt`（同终态集合重放不重写） |
 | A27 | Todo 含 token、绝对路径、api_key=/password= 键值 | Snapshot/SSE 全部脱敏；subscriber 不收到 owner Snapshot |
 | A28 | 1000 项 Todo 尝试写入/通知 | 第 201 项起拒绝，board≤200；合法 200 项通知 Snapshot≤12KiB、最多 20 项、truncated/omittedCount 正确 |
 | A29 | SessionDelivery 合并多条含 Snapshot 通知 | 最终 UTF-8 ≤200KiB，不截断 JSON |

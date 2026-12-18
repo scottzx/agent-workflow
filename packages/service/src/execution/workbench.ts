@@ -1351,9 +1351,13 @@ function buildWorkbenchTodoSummary(
         watchdog.lastNudgeAt = wd.lastNudgeAt;
       }
       const boardItems = Object.values(board.items);
+      // SUMMARY-ONLY HEURISTIC — not the gate. The authoritative Watchdog budget is the MIN of
+      // maxNudges over the fresh (not-yet-reminded) candidates plus the quiet/lastNudge checks, so
+      // this rough pill (max over all board items) may over- or under-report and never suppresses a
+      // nudge on its own. It exists only to hint that the Watchdog is near a cap on the page.
       const maxNudges = boardItems.length
         ? Math.max(...boardItems.map(item => item.wakePolicy.maxNudges))
-        : 3;
+        : 1;
       if (wd.circuitOpen === true || wd.nudgesInEpoch >= maxNudges) watchdog.circuitOpenOrigins.push(origin);
     }
   }

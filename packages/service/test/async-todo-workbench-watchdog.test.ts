@@ -684,6 +684,8 @@ test('A26: an on_wave_all wave settles once for its whole terminal set — faile
   assert.equal(Object.keys(f.board()!.waveSettlements ?? {}).length, 1, 'the dedupe key is persisted');
 
   // Replaying the same terminal set must not wake again (nor re-stamp the owner wake anchor).
+  // Move the clock first so a re-stamp would be distinguishable (still below quietGraceMs, so no nudge).
+  f.clock.value += 1_000;
   await f.reconcile();
   await f.reconcile();
   assert.equal(asyncTodoDeliveries(f).length, 1);
