@@ -20,6 +20,7 @@ import {
 import {
   AsyncTodoError,
   MAX_NON_TOMBSTONE_TODOS,
+  MAX_NUDGE_DEDUPE_KEYS,
   MAX_TOMBSTONES,
   MAX_WAVE_SETTLEMENTS,
   RESERVED_SYSTEM_TODO_ID_RE,
@@ -1395,9 +1396,16 @@ export class JobLedger {
 
   /** Job facts for the pure projection, read without cloning (an absent/archived job counts as finished). */
   private asyncTodoJobFacts(state: LedgerState): (jobId: string) => TodoJobFacts | undefined {
+    // O(1) in the JSON backend and overlay-indexed in SQLite mode: this lookup runs per todo inside
+    // every status-triggered re-projection, so it must NOT scan all attempts.
+    const overlay = this.overlayOf.get(state as object);
     return (jobId: string): TodoJobFacts | undefined => {
       const job = this.peekJob(state, jobId);
-      return job ? todoJobFactsOf(job) : undefined;
+      if (!job) return undefined;
+      const attempt = overlay
+        ? overlay.attemptsForJob(jobId).find(item => item.attemptId === job.currentAttemptId)
+        : (Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined);
+      return todoJobFactsOf(job, attempt?.result);
     };
   }
 
@@ -1462,7 +1470,9 @@ export class JobLedger {
       // partition) before reporting "unknown", otherwise a settled wave would look unknown forever
       // (Round 2 CR S2). `externalJob()` answers a missing id cheaply and never rehydrates.
       const job = hot ?? this.externalJob(jobId);
-      return job && job.originSessionId === originSessionId ? todoJobFactsOf(job) : undefined;
+      if (!job || job.originSessionId !== originSessionId) return undefined;
+      const attempt = this.hotAttempt(job.currentAttemptId) ?? this.externalAttempt(job.currentAttemptId);
+      return todoJobFactsOf(job, attempt?.result);
     };
   }
 
@@ -1998,6 +2008,12 @@ export class JobLedger {
    */
   recordAsyncTodoNudge(originSessionId: string, input: {
     epoch: number; nudgeIndex: number; boardRevision: number; generatedAt: string; textSha256: string; signature: string; messageId: string;
+    /**
+     * Per-task dedupe keys this nudge covers. Recorded in the SAME transaction as the slot, so a crash
+     * can neither remind a task twice nor lose the fact that it was reminded. They live outside the
+     * epoch reset (`nudgeDedupe` is never cleared by {@link touchAsyncTodoQuietEpoch}).
+     */
+    dedupeKeys?: readonly string[];
   }): { outcome: 'recorded' | 'duplicate' | 'conflict' | 'stale'; epoch: number; nudgesInEpoch: number; circuitOpen: boolean } {
     nonempty(originSessionId, 'originSessionId'); nonempty(input.messageId, 'messageId');
     if (!Number.isSafeInteger(input.nudgeIndex) || input.nudgeIndex < 1) throw new AsyncTodoError('invalid', 'nudgeIndex must be a positive integer');
@@ -2032,8 +2048,44 @@ export class JobLedger {
       watchdog.nudgesInEpoch = Math.max(watchdog.nudgesInEpoch, input.nudgeIndex);
       watchdog.lastNudgeAt = input.generatedAt;
       watchdog.lastSignature = input.signature;
-      watchdog.quietSince ??= input.generatedAt;
+      // The nudge is NOT a quiet anchor: never write quietSince (or board.updatedAt) here, or the
+      // Watchdog would refresh the very clock it reads and silence itself forever (P0).
+      const dedupeKeys = [...new Set((input.dedupeKeys ?? []).filter(key => typeof key === 'string' && key.length > 0))];
+      if (dedupeKeys.length > 0) {
+        const dedupe = watchdog.nudgeDedupe ??= {};
+        for (const key of dedupeKeys) dedupe[key] = input.generatedAt;
+        const entries = Object.entries(dedupe);
+        if (entries.length > MAX_NUDGE_DEDUPE_KEYS) {
+          entries.sort((a, b) => (a[1] === b[1] ? (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : (a[1] < b[1] ? -1 : 1)));
+          watchdog.nudgeDedupe = Object.fromEntries(entries.slice(entries.length - MAX_NUDGE_DEDUPE_KEYS));
+        }
+      }
       return { outcome: 'recorded' as const, epoch: watchdog.epoch, nudgesInEpoch: watchdog.nudgesInEpoch, circuitOpen: false };
+    });
+  }
+
+  /**
+   * Record that the gateway just woke the owner (a terminal/owner notice was emitted) for this origin.
+   *
+   * It is a quiet anchor, NOT business activity: no epoch advance, no counter/slot reset, no
+   * board.updatedAt/boardRevision change. The nudge gate reads max(..., lastOwnerWakeAt), so the owner
+   * gets a FULL quietGraceMs of silence after any terminal notification. Monotonic: an older timestamp
+   * never moves the anchor backwards. Returns whether the anchor moved.
+   */
+  recordAsyncTodoOwnerWake(originSessionId: string, timestamp: string): boolean {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isFinite(Date.parse(timestamp))) throw new AsyncTodoError('invalid', 'owner wake timestamp must be an ISO timestamp');
+    const current = this.state.asyncTodos;
+    if (!current || !Object.hasOwn(current, originSessionId)) return false;
+    const previous = current[originSessionId]!.watchdog.lastOwnerWakeAt;
+    if (previous !== undefined && Date.parse(previous) >= Date.parse(timestamp)) return false;
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board) return false;
+      const last = board.watchdog.lastOwnerWakeAt;
+      if (last !== undefined && Date.parse(last) >= Date.parse(timestamp)) return false;
+      board.watchdog.lastOwnerWakeAt = timestamp;
+      return true;
     });
   }
 

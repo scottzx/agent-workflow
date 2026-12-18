@@ -17,7 +17,7 @@ import test, { type TestContext } from 'node:test';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import {
   asyncTodoBoardJobId, asyncTodoNudgeMessageId, asyncTodoNudgeSlotKey, projectTodoLifecycle,
-  todoItemInputSchema, todoSnapshotReadiness, todoWaveDedupeKey, todoWaveTerminalStatus,
+  todoItemInputSchema, todoNudgeDedupeKey, todoSnapshotReadiness, todoWaveDedupeKey, todoWaveTerminalStatus,
 } from '../src/execution/async-todo.js';
 import { JobLedger, type LedgerJob, type LedgerState } from '../src/execution/ledger.js';
 import { SessionDelivery, type SessionDeliveryStore } from '../src/a2a/session-delivery.js';
@@ -30,7 +30,7 @@ const ORIGIN = 'coach-a';
 const OTHER = 'coach-b';
 /** A goal body that must never reach a projection: a secret key, an absolute path and a marker. */
 const SECRET_GOAL = '完成登录页 api_key={{SECRET_2yaa7b54}} 读取 /Users/scott/private/plan.md 后交付 TODO_SECRET_MARKER';
-const GRACE = 120_000;
+const GRACE = 900_000; // the default quietGraceMs (15 minutes)
 
 // -------------------------------------------------------------------------------------------------
 // Fixtures
@@ -594,15 +594,16 @@ test('A25/A26: an idle origin gets ONE queue nudge with a Snapshot, deterministi
   assert.deepEqual(restored.watchdog.nudgeSlots, board.watchdog.nudgeSlots);
   assert.equal(restored.watchdog.lastSignature, board.watchdog.lastSignature);
 
-  // No second nudge inside the grace window, and the recorded budget caps the epoch at 3.
+  // No second nudge inside the grace window. The default budget is ONE nudge (maxNudges=1), and the
+  // persisted per-task dedupe key keeps the same task state silent across all later windows.
   await f.reconcile();
   assert.equal(asyncTodoDeliveries(f).length, 1, 'the same quiet window is not nudged twice');
   for (let round = 0; round < 4; round += 1) {
     f.clock.value += GRACE * 10;
     await f.reconcile();
   }
-  assert.equal(asyncTodoDeliveries(f).length, 3, 'maxNudges (3 by default) caps the epoch');
-  assert.equal(f.board()!.watchdog.nudgesInEpoch, 3);
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'maxNudges (1 by default) allows only one reminder');
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 1);
 });
 
 test('§4.4: a nudge publishes no SSE todo_updated frame (no self-generated board noise)', async t => {
@@ -675,15 +676,20 @@ test('A26: an on_wave_all wave settles once for its whole terminal set — faile
   setJobStatus(f, jobs.get('todo-w3')!, 'canceled');
   await f.reconcile();
   assert.equal(asyncTodoDeliveries(f).length, 1, 'the wave settles exactly once');
+  const waveWakeAt = f.board()!.watchdog.lastOwnerWakeAt;
+  assert.ok(waveWakeAt, 'S4: the wave-settlement wake is an owner wake and records lastOwnerWakeAt');
   await eventually(() => deliveredBodies(f).some(body => body.includes('波次结算')), 'the wave wake body');
   const wake = deliveredBodies(f).find(body => body.includes('波次结算'))!;
   for (const word of ['completed', 'failed', 'canceled']) assert.ok(wake.includes(word), `the wake names ${word}`);
   assert.equal(Object.keys(f.board()!.waveSettlements ?? {}).length, 1, 'the dedupe key is persisted');
 
-  // Replaying the same terminal set must not wake again.
+  // Replaying the same terminal set must not wake again (nor re-stamp the owner wake anchor).
+  // Move the clock first so a re-stamp would be distinguishable (still below quietGraceMs, so no nudge).
+  f.clock.value += 1_000;
   await f.reconcile();
   await f.reconcile();
   assert.equal(asyncTodoDeliveries(f).length, 1);
+  assert.equal(f.board()!.watchdog.lastOwnerWakeAt, waveWakeAt, 'a settlement replay does not re-record the owner wake');
 
   // A NEW member joining the same wave produces a NEW terminal set, hence exactly one new wake.
   await seedTodo(f, 'todo-w4', { waveId: 'wave-1', wakePolicy: { scope: 'on_wave_all' } });
@@ -949,6 +955,156 @@ test('S3: a result-only change re-projects the lifecycle and re-arms the quiet e
   assert.equal(asyncTodoDeliveries(f).length, 2, 'the re-armed epoch may nudge again');
 });
 
+test('P0: completion anchors quietGraceMs at quietSince — 0 at the instant, 1 after the full grace, result-only re-anchors', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await seedTodo(f, 'todo-completion-anchor');
+  const bound = bindJob(f, 'todo-completion-anchor');
+  setJobStatus(f, bound, 'working');
+  // Make board.updatedAt stale: the OLD gate (`now - board.updatedAt`) would nudge immediately after the
+  // completion below. The completion must still wait a full quietGraceMs.
+  const staleAt = new Date(Date.now() - GRACE * 3).toISOString();
+  f.ledger.readonlyState().asyncTodos![ORIGIN]!.updatedAt = staleAt;
+
+  setJobStatus(f, bound, 'completed');
+  const completedBoard = f.board()!;
+  assert.equal(completedBoard.updatedAt, staleAt, 'a Job completion does not move board.updatedAt');
+  assert.ok(completedBoard.watchdog.quietSince, 'the completion anchors watchdog.quietSince');
+  const completedAt = Date.parse(completedBoard.watchdog.quietSince!);
+  assert.ok(completedAt > Date.parse(staleAt));
+
+  f.clock.value = completedAt;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'P0: the completion instant must not nudge');
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 0, 'and no nudge slot is claimed');
+
+  f.clock.value = completedAt + GRACE - 1;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'one ms before the full grace is still quiet');
+
+  f.clock.value = completedAt + GRACE;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'exactly one nudge when the full grace after completion elapses');
+
+  // --- result-only change, on a fresh origin state so lastNudgeAt cannot mask the assertion. ---
+  const g = await fixture(t);
+  await bindOwner(g);
+  await seedTodo(g, 'todo-result-anchor');
+  const resultBound = bindJob(g, 'todo-result-anchor');
+  setJobStatus(g, resultBound, 'working');
+  g.ledger.readonlyState().asyncTodos![ORIGIN]!.updatedAt = new Date(Date.now() - GRACE * 3).toISOString();
+  setJobStatus(g, resultBound, 'completed');
+  const epochBefore = g.board()!.watchdog.epoch;
+  const quietBefore = Date.parse(g.board()!.watchdog.quietSince!);
+  // The execution status stays `completed`; ONLY the result revision/digest move.
+  g.ledger.observe(resultBound.attemptId, {
+    executionStatus: 'completed', resultSummary: '第二版结果', resultRevision: 'r2', resultDigest: 'c'.repeat(64),
+  });
+  const resultBoard = g.board()!;
+  assert.ok(resultBoard.watchdog.epoch > epochBefore, 'a result-only change opens a new quiet epoch');
+  const resetAt = Date.parse(resultBoard.watchdog.quietSince!);
+  assert.ok(resetAt >= quietBefore, 'the result-only change re-anchors quietSince');
+
+  g.clock.value = resetAt + 1;
+  await g.reconcile();
+  assert.equal(asyncTodoDeliveries(g).length, 0, 'a result-only change resets the wait instead of nudging instantly');
+  g.clock.value = resetAt + GRACE - 1;
+  await g.reconcile();
+  assert.equal(asyncTodoDeliveries(g).length, 0, 'one ms before the re-anchored grace is still quiet');
+  g.clock.value = resetAt + GRACE;
+  await g.reconcile();
+  assert.equal(asyncTodoDeliveries(g).length, 1, 'a new result version is nudged after its own full grace');
+});
+
+test('P1: a terminal owner notice records lastOwnerWakeAt and cools the idle nudge for a full quietGraceMs', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  const todoId = 'todo-owner-wake';
+  const stepId = `qstep-${todoId}`;
+  const input = todoItemInputSchema.parse({ todoId, title: 'owner wake queue', goal: SECRET_GOAL });
+  const prepared = f.ledger.prepare({
+    originSessionId: ORIGIN, title: 'queue owner wake',
+    targetSnapshot: { targetId: 'fixture-target', provider: 'a2a' }, input: { prompt: 'queue' },
+    stepDefinitions: [{ stepId, title: '队列第一步', asyncTodoId: todoId, gates: { humanGate: false } }],
+    asyncTodoQueue: { contracts: [{ input, stepId }] },
+  });
+  f.ledger.transitionJobStep(ORIGIN, prepared.job.jobId, stepId, { type: 'submit', resultRevision: 'r1', resultDigest: 'a'.repeat(64) });
+  // The queue driver closes its own initial executor attempt; the bare ledger harness must do the same
+  // so the Watchdog's "no in-flight attempt" precondition holds (as it does in the real gateway run).
+  for (const attempt of Object.values(f.ledger.readonlyState().attempts)) {
+    if (attempt.jobId === prepared.job.jobId && attempt.submissionStatus === 'prepared') {
+      f.ledger.knownNotSubmitted(attempt.attemptId, { executionStatus: 'canceled' });
+    }
+  }
+  assert.equal(f.ledger.readonlyState().jobs[prepared.job.jobId]!.executionStatus, 'completed', 'the queue step passed → job completed');
+  assert.deepEqual(f.ledger.readonlyState().jobs[prepared.job.jobId]!.inFlightAttemptIds, [], 'no in-flight attempt is left');
+  assert.equal(f.board()!.watchdog.lastOwnerWakeAt, undefined, 'no owner wake before the terminal notice');
+  assert.equal(todoSnapshotReadiness(f.board()!.items[todoId]!, f.board()!, f.ledger.asyncTodoFactsLookup(ORIGIN)), 'awaiting_acceptance');
+
+  f.clock.value = Date.now();
+  (f.gateway as any).emitStepJobTerminalNoticeIfReady(ORIGIN, prepared.job.jobId);
+  const wakeAtRaw = f.board()!.watchdog.lastOwnerWakeAt;
+  assert.ok(wakeAtRaw, 'the terminal owner notice records lastOwnerWakeAt');
+  const wakeAt = Date.parse(wakeAtRaw!);
+
+  f.clock.value = wakeAt + 1000;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'within quietGraceMs of the owner wake: no nudge');
+  assert.equal(f.board()!.watchdog.nudgesInEpoch, 0);
+
+  f.clock.value = wakeAt + GRACE - 1;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 0, 'one ms before the post-wake grace is still quiet');
+
+  f.clock.value = wakeAt + GRACE;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'one nudge after a FULL quietGraceMs since the owner wake');
+});
+
+test('P1: the persisted per-task dedupe key blocks re-reminding the same task state across epoch resets', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await seedTodo(f, 'todo-once');
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'first reminder');
+  const first = f.board()!;
+  assert.equal(first.watchdog.nudgesInEpoch, 1);
+  const dedupe = first.watchdog.nudgeDedupe ?? {};
+  const firstKey = Object.keys(dedupe)[0]!;
+  assert.equal(firstKey, todoNudgeDedupeKey({ todoId: 'todo-once', readiness: 'dispatchable' }),
+    'the persisted key is the (todoId, jobId, resultRevision, resultDigest, readiness) tuple');
+  assert.equal(Object.keys(dedupe).length, 1);
+
+  // Real activity opens a new epoch: budget/slots reset but the dedupe key must NOT.
+  await seedTodo(f, 'todo-opted-out', { wakePolicy: { nudgeWhenIdle: false } });
+  const afterActivity = f.board()!.watchdog;
+  assert.ok(afterActivity.epoch > first.watchdog.epoch);
+  assert.equal(afterActivity.nudgesInEpoch, 0);
+  assert.deepEqual(afterActivity.nudgeSlots, {});
+  assert.equal(Object.hasOwn(afterActivity.nudgeDedupe ?? {}, firstKey), true, 'dedupe survives the epoch reset');
+
+  f.clock.value += GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 1, 'the same task state is NOT nudged again after the epoch reset');
+
+  // A NEW task state (a new todo) is a genuinely new reminder; the nudge records ONLY its fresh key.
+  await seedTodo(f, 'todo-fresh');
+  f.clock.value += GRACE * 10;
+  await f.reconcile();
+  assert.equal(asyncTodoDeliveries(f).length, 2, 'a new task state earns a new reminder');
+  const dedupeAfter = f.board()!.watchdog.nudgeDedupe ?? {};
+  assert.equal(Object.keys(dedupeAfter).length, 2);
+  assert.equal(Object.hasOwn(dedupeAfter, firstKey), true);
+  assert.equal(Object.hasOwn(dedupeAfter, todoNudgeDedupeKey({ todoId: 'todo-fresh', readiness: 'dispatchable' })), true);
+
+  // Persisted: a restarted ledger reads the same map back.
+  f.gateway.flush();
+  const persisted = JSON.parse(readFileSync(join(f.stateDirectory, 'gateway.json'), 'utf8')) as { ledger: LedgerState };
+  const restarted = new JobLedger(persisted.ledger, () => {});
+  assert.deepEqual(restarted.getAsyncTodoBoard(ORIGIN)!.watchdog.nudgeDedupe, dedupeAfter, 'per-task dedupe survives a restart');
+});
+
 test('A26/S3: SQLite preserves nudgeSlots, nudgesInEpoch and waveSettlements across a restart', t => {
   const directory = mkdtempSync(join(tmpdir(), 'prd-sqlite-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -963,6 +1119,7 @@ test('A26/S3: SQLite preserves nudgeSlots, nudgesInEpoch and waveSettlements acr
   const claim = ledger.recordAsyncTodoNudge(ORIGIN, {
     epoch, nudgeIndex: 1, boardRevision: board.boardRevision, generatedAt: new Date().toISOString(),
     textSha256: 'd'.repeat(64), signature: 'sig-sqlite', messageId: 'async-todo:sqlite-1',
+    dedupeKeys: ['sqlite-dedupe-key'],
   });
   assert.equal(claim.outcome, 'recorded');
   ledger.settleAsyncTodoWave(ORIGIN, {
@@ -980,6 +1137,8 @@ test('A26/S3: SQLite preserves nudgeSlots, nudgesInEpoch and waveSettlements acr
     assert.equal(restored.watchdog.nudgesInEpoch, expected.watchdog.nudgesInEpoch, 'maxNudges survives a restart');
     assert.deepEqual(restored.watchdog.nudgeSlots, expected.watchdog.nudgeSlots);
     assert.equal(restored.watchdog.nudgeSlots[`${epoch}:1`]!.messageId, 'async-todo:sqlite-1');
+    assert.deepEqual(restored.watchdog.nudgeDedupe, expected.watchdog.nudgeDedupe, 'per-task nudge dedupe survives SQLite round trips');
+    assert.equal(Object.hasOwn(restored.watchdog.nudgeDedupe ?? {}, 'sqlite-dedupe-key'), true);
     assert.deepEqual(restored.waveSettlements, expected.waveSettlements, 'settled waves survive a restart');
   } finally {
     second.close();
