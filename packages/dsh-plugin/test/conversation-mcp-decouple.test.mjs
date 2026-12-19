@@ -426,6 +426,7 @@ test('DSH 0.3 webServer routes mark self-authenticated A2A/HMAC and loopback del
     '/1agents-acp/conversation/inbox',
     '/1agents-acp/conversation/bind',
     '/1agents-acp/mcp',
+    '/1agents-acp/timeline',
   ];
   for (const path of anonymousPaths) {
     const route = byPath.get(path);
