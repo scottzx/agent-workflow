@@ -394,6 +394,33 @@ const executionSubmitSchema = z.object({ ...originFields, targetId: string, inpu
 const executionJobSchema = z.object({ ...originFields, jobId: string }).strict();
 /** `execution_get` may also project the read-only L0 delegation mirror; it stays opt-in so the default view is unchanged. */
 const executionGetSchema = executionJobSchema.extend({ includeDelegationMirror: z.boolean().optional() }).strict();
+
+/**
+ * Courtesy window for repeated single-task reads on the external `/invoke` route.
+ *
+ * Agents that poll `task(action="query")` are asking the same A2A job again and again while the
+ * gateway already reconciles it in the background and delivers a terminal notice. A query by the
+ * same caller for the same job inside this window is answered from the ledger snapshot (no remote
+ * pull) and carries a friendly `pollingReminder`; the first query and any query after the window
+ * keep the original refresh behaviour.
+ *
+ * This guard belongs to the external `/invoke` route (which `task(action="query")` uses), NOT to
+ * in-process `gateway.invoke(...)` calls. Orchestration callers that need the old on-demand refresh
+ * semantics on that route — the `acp-service rsi` CLI and internal batch/review reads of the task
+ * tools — send {@link EXECUTION_QUERY_POLLING_BYPASS_HEADER} explicitly.
+ */
+export const EXECUTION_QUERY_POLLING_WINDOW_MS = 30_000;
+export const EXECUTION_QUERY_POLLING_BYPASS_HEADER = 'x-1agents-query-fresh';
+export const EXECUTION_QUERY_POLLING_MESSAGE =
+  'A2A 任务可以异步执行，不阻塞调用方；任务完成或需要你处理时系统会主动提醒，无需反复查询。' +
+  '本次查询距上次不足 30 秒，已直接返回当前账本状态（后台 reconcile 会持续刷新）。';
+/** Additive, optional field on an `execution_get` view; present only when the query was short-circuited. */
+export interface ExecutionQueryPollingReminder {
+  throttled: true;
+  windowMs: number;
+  retryAfterMs: number;
+  message: string;
+}
 const executionCancelSchema = executionJobSchema.extend({ cascade: z.boolean().optional() }).strict();
 const executionListSchema = z.object({ ...originFields, targetId: string.optional(), executionStatus: string.optional(),
   limit: z.number().int().min(1).max(200).default(50), offset: z.number().int().min(0).default(0) }).strict();
@@ -1317,6 +1344,8 @@ export class RemoteAgentGateway {
   private readonly probeFailures = new Map<string, number>();
   /** In-memory exponential backoff for non-terminal jobs that keep failing or stay stuck without progress. */
   private readonly refreshBackoff = new Map<string, { failures: number; nextAt: number; stuckSince?: number }>();
+  /** Last external `/invoke` read time per caller+job; bounds the courtesy polling window only. */
+  private readonly executionQuerySeenAt = new Map<string, number>();
   private readonly refreshing = new Map<string, Promise<'progress' | 'unchanged' | 'failed'>>();
   private readonly delivering = new Set<string>();
   private readonly controllers = new Set<AbortController>();
@@ -6145,6 +6174,33 @@ export class RemoteAgentGateway {
   /** An explicit read (execution_get / remote_agent_get / remote_agent_message) clears a job's polling backoff. */
   private resetRefreshBackoff(job: Job): void { this.refreshBackoff.delete(this.jobRefreshKey(job)); }
   /**
+   * Return the additive reminder only when this `(originSessionId, jobId)` pair must be
+   * short-circuited. A first read does not record anything here: the caller records it only after
+   * the normal refresh succeeds, so a failed first read can be retried inside the window.
+   */
+  private executionQueryPollingGuard(originSessionId: string, jobId: string): ExecutionQueryPollingReminder | undefined {
+    const previous = this.executionQuerySeenAt.get(JSON.stringify([originSessionId, jobId]));
+    if (previous === undefined) return undefined;
+    const elapsed = Math.max(0, this.now() - previous);
+    if (elapsed >= EXECUTION_QUERY_POLLING_WINDOW_MS) return undefined;
+    return { throttled: true, windowMs: EXECUTION_QUERY_POLLING_WINDOW_MS,
+      retryAfterMs: EXECUTION_QUERY_POLLING_WINDOW_MS - elapsed, message: EXECUTION_QUERY_POLLING_MESSAGE };
+  }
+  /**
+   * Start/refresh a successful external read's courtesy window. The map is a process-local courtesy
+   * cache (not durable business state) and is hard-bounded: when full, the oldest entry is dropped.
+   */
+  private rememberExecutionQuery(originSessionId: string, jobId: string): void {
+    const key = JSON.stringify([originSessionId, jobId]);
+    this.executionQuerySeenAt.delete(key);
+    this.executionQuerySeenAt.set(key, this.now());
+    while (this.executionQuerySeenAt.size > 2048) {
+      const oldest = this.executionQuerySeenAt.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.executionQuerySeenAt.delete(oldest);
+    }
+  }
+  /**
    * Race ONE job's remote pull (transport handshake + `getTask`) against `refreshTimeoutMs`.
    *
    * A reconcile phase only stops WAITING for stuck work; a per-job pull is different, because its promise is
@@ -7017,9 +7073,9 @@ export class RemoteAgentGateway {
       replyToMessageId, threadId: resolved.threadId, expectsReply, mode, status: latest.status, queuedOn: kind,
       ...(correlation ? { correlation } : {}), receipt: latest };
   }
-  async invoke(method: string, params: unknown): Promise<unknown> {
+  async invoke(method: string, params: unknown, options?: { executionQueryPollingGuard?: boolean }): Promise<unknown> {
     if (this.closed) throw new Error('Gateway is closed');
-    const operation = this.invokeMethod(method, params);
+    const operation = this.invokeMethod(method, params, options);
     this.operations.add(operation);
     // Strongly-persisted mutations (dispatch, cancel, subscribe, approvals, ack, ...) flush themselves before
     // returning and surface a write failure. Here we only mop up whatever this call left dirty, and a read-only
@@ -7110,7 +7166,7 @@ export class RemoteAgentGateway {
     return next ?? params;
   }
 
-  private async invokeMethod(method: string, params: unknown): Promise<unknown> {
+  private async invokeMethod(method: string, params: unknown, options?: { executionQueryPollingGuard?: boolean }): Promise<unknown> {
     params = this.canonicalizeSessionParams(method, params);
     if (Object.hasOwn(DISCOVERY_METHODS, method)) {
       if (!this.projectDiscovery) throw new Error('Project discovery is disabled; configure projectDiscovery in the trusted gateway configuration');
@@ -7360,8 +7416,22 @@ export class RemoteAgentGateway {
     if (method === 'execution_get') {
       const input = executionGetSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
       const raw = this.state.jobs.find(item => item.attemptId === job.currentAttemptId);
-      if (raw) { this.resetRefreshBackoff(raw); await this.refresh(raw); }
-      return this.ledgerView(input.originSessionId, input.jobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined);
+      const reminder = options?.executionQueryPollingGuard === true
+        ? this.executionQueryPollingGuard(input.originSessionId, input.jobId) : undefined;
+      if (reminder) {
+        // A short-circuited read still counts as an explicit read for the job's polling backoff.
+        if (raw) this.resetRefreshBackoff(raw);
+        return { ...this.ledgerView(input.originSessionId, input.jobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined),
+          pollingReminder: reminder };
+      }
+      let outcome: 'progress' | 'unchanged' | 'failed' | undefined;
+      if (raw) { this.resetRefreshBackoff(raw); outcome = await this.refresh(raw); }
+      const view = this.ledgerView(input.originSessionId, input.jobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined);
+      // Failed refreshes never open a courtesy window: the next query must be able to retry at once.
+      if (options?.executionQueryPollingGuard === true && outcome !== 'failed') {
+        this.rememberExecutionQuery(input.originSessionId, input.jobId);
+      }
+      return view;
     }
     // Private worktree-isolation management; intentionally absent from the public manifest.
     if (method === 'isolation_get') {
@@ -7675,7 +7745,19 @@ export class RemoteAgentGateway {
         if (job.attemptId) this.ledger.requestCancellation(job.attemptId);
         const client = await this.client(job.remote, job.remoteEndpoint);
         this.update(job, await client.cancelTask(CancelTaskRequest.fromJSON({ id: job.taskId }), this.auth(job.remote)));
-      } else await this.refresh(job);
+      } else {
+        // The legacy A2A read shares the same courtesy window as `execution_get` when both address
+        // the same unified job (`ledgerJobId` is that shared key; a legacy row without it falls back
+        // to its task id). A repeated external poll returns the cached view plus the reminder.
+        const keyJobId = job.ledgerJobId ?? `task:${job.taskId}`;
+        const reminder = options?.executionQueryPollingGuard === true
+          ? this.executionQueryPollingGuard(input.originSessionId, keyJobId) : undefined;
+        if (reminder) return { ...this.view(job), pollingReminder: reminder };
+        const outcome = await this.refresh(job);
+        if (options?.executionQueryPollingGuard === true && outcome !== 'failed') {
+          this.rememberExecutionQuery(input.originSessionId, keyJobId);
+        }
+      }
       return this.view(job);
     }
     if (method === 'remote_agent_message') {
@@ -11727,7 +11809,13 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       rejectedOriginSessionId = params && typeof params === 'object' && !Array.isArray(params)
         && typeof (params as { originSessionId?: unknown }).originSessionId === 'string'
         ? (params as { originSessionId: string }).originSessionId : undefined;
-      return json(res, 200, await gateway.invoke(request.method ?? request.capability ?? '', request.params));
+      // `/invoke` is the agent-facing query boundary: repeated single-job reads are short-circuited
+      // for 30 seconds with a friendly reminder. In-process `gateway.invoke(...)` callers do not opt
+      // into it. The RSI CLI and the task tools' internal batch/review reads send the explicit
+      // bypass header because they need the original on-demand refresh semantics.
+      const freshQuery = req.headers[EXECUTION_QUERY_POLLING_BYPASS_HEADER] === '1';
+      return json(res, 200, await gateway.invoke(request.method ?? request.capability ?? '', request.params,
+        { executionQueryPollingGuard: !freshQuery }));
     } catch (error) {
       // Align /invoke with the workbench: deterministic policy/parameter failures are 4xx, never retryable 5xx.
       if ((error instanceof ProcessRequestError || error instanceof HumanReviewError || error instanceof TicketError) && error.code === 'forbidden') {

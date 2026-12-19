@@ -16,7 +16,7 @@ export { a2aModelCatalogSchema } from './model-catalog.js';
 export type { A2AModelCatalog } from './model-catalog.js';
 export { a2aResultContractSchema, A2AResultValidationError, clearHostUsage, createA2AResultMetadata, hostCostUsd, MAX_HOST_COST_USD, recordHostUsage, sanitizeHostUsage, saveA2AResultMetadata, takeHostUsage } from './result-metadata.js';
 export type { A2AHostUsage, A2AResultContract, A2AVerifiedArtifact, A2AResultMetadata, A2AGitDelivery } from './result-metadata.js';
-export { RemoteAgentGateway, serveA2AGateway, REMOTE_AGENT_METHODS, buildGatewayServiceManifest, methodContractViolations } from './gateway.js';
+export { RemoteAgentGateway, serveA2AGateway, REMOTE_AGENT_METHODS, buildGatewayServiceManifest, methodContractViolations, EXECUTION_QUERY_POLLING_BYPASS_HEADER } from './gateway.js';
 export type { A2AGatewayConfig, GatewayServiceManifest, RemoteAgentNotice } from './gateway.js';
 export { METHOD_RETURNS, CORE_RETURNS_METHODS, TICKET_RETURNS, attachMethodReturns } from './method-returns.js';
 export type { JsonSchema } from './method-returns.js';

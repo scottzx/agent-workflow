@@ -154,6 +154,7 @@ acp-service task validate <projectRoot>/.1agents/tasks/<atomicTaskId>
 | 操作 | 方法与关键参数 |
 | --- | --- |
 | 通知后或用户明确要求的单次读取 | `execution_get {originSessionId,jobId}`；保留历史 attempt，查询不唤醒主会话 |
+| 同一调用方 30 秒内重复查询同一 job | 对外 `/invoke` 路由直接短路并返回当前账本状态（后台 reconcile 每 `pollIntervalMs` 刷新，默认 3 秒；不是 30 秒旧状态），附 `pollingReminder`：A2A 任务可异步执行、不阻塞，任务完成或需要处理时系统会主动提醒；不要用它轮询推进任务。`acp-service rsi`、列表内部详情读、`task review` 内部读带 `x-1agents-query-fresh: 1` 豁免；`remote_agent_get` 仅在记录带 `ledgerJobId` 时共享窗口 |
 | 同任务继续/返工 | `execution_continue {originSessionId,jobId,input,clientRequestId?}`；保留原 job，增加执行轮次 |
 | 关闭任务并取消子任务 | `execution_cancel {originSessionId,jobId,cascade?}`；PPT 交付默认级联，通用任务需显式 cascade=true；未决取消不能冒记全部停止 |
 | 记录业务接受/退回 | `execution_review {originSessionId,jobId,attemptId,resultRevision,resultDigest,reviewStatus,decidedBy,note?}`；reviewStatus 为 pending/accepted/changes_requested，值来自真实当前回执；decidedBy 必填，人写 `{kind:"person"}`，教练写 `{kind:"coach",agent,sessionId}`，`acp-service a2a invoke` 会按运行环境自动填写 |

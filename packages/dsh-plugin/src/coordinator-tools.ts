@@ -8,7 +8,9 @@ import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { COORDINATOR_TOOLS, validateCoordinatorArguments, type CoordinatorToolName } from './coordinator-spec.js';
 
-export interface CoordinatorGateway { invoke(method: string, params: Record<string, unknown>): Promise<unknown> }
+export interface CoordinatorGateway {
+  invoke(method: string, params: Record<string, unknown>, options?: { bypassPollingGuard?: boolean }): Promise<unknown>;
+}
 
 export interface CoordinatorContext {
   /** The authenticated session that owns every call (never caller-supplied). */
@@ -250,6 +252,7 @@ async function taskGet(gateway: CoordinatorGateway, ctx: CoordinatorContext, arg
     ...(latestAcceptance ? { latestAcceptance } : {}),
     ...(asyncTodo ? { asyncTodo } : {}),
     ...(view.error ? { error: view.error } : {}),
+    ...(view.pollingReminder !== undefined ? { pollingReminder: view.pollingReminder } : {}),
     ...(includeAttempts ? { attempts: attempts.map(attempt => {
       const row = compact(attempt);
       return { attemptId: row.attemptId, executionStatus: row.executionStatus, submissionStatus: row.submissionStatus, phase: row.phase,
@@ -272,7 +275,7 @@ async function taskList(gateway: CoordinatorGateway, ctx: CoordinatorContext, ar
   const rows = await Promise.all(jobs.map(async raw => {
     const job = compact(raw);
     let detail: Record<string, unknown> = {};
-    try { detail = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: job.jobId })); }
+    try { detail = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: job.jobId }, { bypassPollingGuard: true })); }
     catch { detail = {}; }
     return {
       jobId: job.jobId, title: job.title ?? '', executionStatus: job.executionStatus, targetId: job.targetId, updatedAt: job.updatedAt,
@@ -318,7 +321,9 @@ async function taskReview(gateway: CoordinatorGateway, ctx: CoordinatorContext, 
   const recorded = requested === 'rejected' ? 'changes_requested' : requested;
   const note = typeof args.note === 'string' ? args.note : '';
   const explicitTodoId = typeof args.todoId === 'string' ? args.todoId : undefined;
-  const jobView = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: args.jobId }));
+  // Review is a write path that only needs the current persisted revision/digest; never let a
+  // courtesy task-query window make this internal read see an older snapshot.
+  const jobView = compact(await gateway.invoke('execution_get', { originSessionId: ctx.sessionId, jobId: args.jobId }, { bypassPollingGuard: true }));
   const boundTodoIds = boundTodoIdsOf(jobView);
   if (typeof jobView.asyncTodoQueueId === 'string' || explicitTodoId !== undefined) {
     let todoId = explicitTodoId;

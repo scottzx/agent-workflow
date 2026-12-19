@@ -108,6 +108,8 @@ acp-service skill uninstall                  # 只删本安装器创建的条目
 
 开发、部署与回归先独立完成。所有任务提交并保存回执后必须立即结束本轮；只有实际通知唤醒后才单次读取回执、记录结论、ack 并答复。禁止主会话主动轮询 get/list/inbox、sleep/wait 等完成、读取子会话日志/进程，或重复文件/hash/图像/事实验收。用户明确要求单次查询/取消时只执行该动作；受理未知不自动重派。此纪律限定主会话调用，不关闭后台网关的状态核对能力。
 
+`task(action="query", jobId)` / 对外 `/invoke` 的 `execution_get` 还会对同一调用方、同一 job 的 30 秒内重复查询直接短路并返回当前账本状态，附可选 `pollingReminder`（含 `message`、`retryAfterMs` 等）。账本由后台 reconcile 按 `pollIntervalMs`（默认 3 秒）持续刷新，所以返回的是当前已保存视图，不是冻结 30 秒前的旧状态；节流窗口内只是不再额外触发远端刷新。收到提醒说明 A2A 任务正在异步执行、不阻塞调用方；完成或需要处理时系统会主动提醒，无需继续轮询。`acp-service rsi` 等需要按需刷新的内部编排、分页列表的内部详情读和 `task(action="review")` 的内部读会显式发送 `x-1agents-query-fresh: 1` 头绕过该守卫；首次查询与窗口外查询不受影响，不同任务/调用方互不影响。
+
 普通固定角色/临时任务按下面及 [API 路由](references/roles-and-tasks.md) 直接提交。`scripts/a2a-caller.py` 是现稿 PPT 独立只验收与 Codex 计步专用入口，仅该场景读取 [只验收计步流程](references/async-caller.md)；不要为普通任务伪造 PPT 报告字段或沿用其“不接受原稿”的结论。
 
 ## 远端任务的最短工作流

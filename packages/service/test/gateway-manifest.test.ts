@@ -572,8 +572,11 @@ test('every core cross-repository RPC returns a value its declared returns schem
 
   // --- completion, business review, ticket close/reopen ---------------------------------------
   backend.runs[0]!.finish({ outcome: 'completed', text: 'package delivered' });
+  // Poll the internal gateway read here: this test is about every RPC's declared return shape and
+  // must not be short-circuited by the 30s courtesy window on the external `/invoke` query route
+  // (that behaviour has its own regression in execution-query-polling-reminder.test.ts).
   const completed = await until(
-    () => invoke('execution_get', { originSessionId: origin, jobId }),
+    () => served.gateway.invoke('execution_get', { originSessionId: origin, jobId }) as Promise<Record<string, any>>,
     value => value.executionStatus === 'completed', 'the round to complete');
   expectReturns('execution_get', completed);
 

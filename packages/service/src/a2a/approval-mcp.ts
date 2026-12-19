@@ -21,6 +21,7 @@ import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { validateTodoGoal } from '../execution/async-todo.js';
 import { assertAllowedRoleProjectPath, readRoleRules, resolveProjectRootFromCwd, type RoleRulesPhase } from '../roles/role-rules.js';
+import { EXECUTION_QUERY_POLLING_BYPASS_HEADER } from './gateway.js';
 
 export const A2A_APPROVAL_MCP_SERVER_NAME = 'a2a-approval';
 export const A2A_APPROVAL_MCP_SERVICE_ID = 'mcp-a2a-approval';
@@ -769,13 +770,14 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     return bound;
   };
 
-  async function invokeGateway(method: string, params: Record<string, unknown>): Promise<unknown> {
+  async function invokeGateway(method: string, params: Record<string, unknown>, options?: { bypassPollingGuard?: boolean }): Promise<unknown> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetchFn(invokeEndpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json',
+          ...(options?.bypassPollingGuard ? { [EXECUTION_QUERY_POLLING_BYPASS_HEADER]: '1' } : {}) },
         body: JSON.stringify({ method, params }),
         signal: controller.signal,
       });
@@ -1099,6 +1101,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
             ...(latestAcceptance ? { latestAcceptance } : {}),
             ...(asyncTodo ? { asyncTodo } : {}),
             ...(view.error ? { error: view.error } : {}),
+            ...(view.pollingReminder !== undefined ? { pollingReminder: view.pollingReminder } : {}),
             ...(includeAttempts ? { attempts: attempts.map(item => {
               const row = compactRow(item);
               return { attemptId: row.attemptId, executionStatus: row.executionStatus, submissionStatus: row.submissionStatus, phase: row.phase,
@@ -1118,7 +1121,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         const rows = await Promise.all(jobs.map(async raw => {
           const job = compactRow(raw);
           let detail: Record<string, unknown> = {};
-          try { detail = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: job.jobId })); }
+          try { detail = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: job.jobId }, { bypassPollingGuard: true })); }
           catch { detail = {}; }
           return {
             jobId: job.jobId, title: job.title ?? '', executionStatus: job.executionStatus, targetId: job.targetId, updatedAt: job.updatedAt,
@@ -1142,7 +1145,9 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         const recorded = requested === 'rejected' ? 'changes_requested' : requested;
         const note = typeof args.note === 'string' ? args.note : '';
         const explicitTodoId = typeof args.todoId === 'string' ? args.todoId : undefined;
-        const jobView = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }));
+        // Review is a write path that only needs the current persisted revision/digest; never let a
+        // courtesy task-query window make this internal read see an older snapshot.
+        const jobView = compactRow(await invokeGateway('execution_get', { originSessionId: sessionId, jobId: args.jobId }, { bypassPollingGuard: true }));
         const boundTodoIds = profileBoundTodoIds(jobView);
         if (typeof jobView.asyncTodoQueueId === 'string' || explicitTodoId !== undefined) {
           let todoId = explicitTodoId;

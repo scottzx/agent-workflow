@@ -20,10 +20,10 @@ import {
 import { validateTodoGoal } from '../src/execution/async-todo.js';
 
 function fakeFetch(handlers: Record<string, (params: Record<string, unknown>) => unknown>) {
-  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-  const fetchFn = async (_url: unknown, init?: { body?: unknown }) => {
+  const calls: Array<{ method: string; params: Record<string, unknown>; headers?: Record<string, string> }> = [];
+  const fetchFn = async (_url: unknown, init?: { body?: unknown; headers?: Record<string, string> }) => {
     const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: Record<string, unknown> };
-    calls.push(body);
+    calls.push({ ...body, ...(init?.headers ? { headers: init.headers } : {}) });
     const handler = handlers[body.method];
     if (!handler) {
       return new Response(JSON.stringify({ error: `unexpected method ${body.method}` }), { status: 400 });
@@ -302,4 +302,62 @@ test('stdio JSON-RPC loop answers initialize and ping cleanly', async () => {
   assert.equal(lines.length, 2);
   assert.equal(lines[0].id, 1);
   assert.equal(lines[1].id, 2);
+});
+
+test('task(query) forwards the gateway pollingReminder additively without dropping the current state', async () => {
+  const reminder = { throttled: true, windowMs: 30000, retryAfterMs: 25000,
+    message: 'A2A 任务可以异步执行，不阻塞调用方；任务完成后系统会主动提醒。' };
+  const { fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+    execution_get: () => ({
+      jobId: 'job-poll', sourceId: 'src-1', title: 'Polling task', targetId: 'host-1',
+      executionStatus: 'working', currentAttemptId: 'att-1', updatedAt: '2026-12-17T00:00:00Z',
+      resultSummary: 'still working', resultArtifacts: [], attempts: [], pollingReminder: reminder,
+    }),
+  });
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814',
+    defaultOriginSessionId: 'sess-pm',
+    defaultSessionHost: 'dsh-local',
+    fetch,
+  });
+  const result = await mcp.invokeTool('task', { action: 'query', jobId: 'job-poll' });
+  assert.equal(result.isError, undefined);
+  const payload = JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+  assert.equal(payload.jobId, 'job-poll');
+  assert.equal(payload.executionStatus, 'working');
+  assert.equal(payload.resultSummary, 'still working');
+  assert.deepEqual(payload.pollingReminder, reminder);
+});
+
+test('task list/review internal reads opt out of the 30s window while the explicit single query stays guarded', async () => {
+  const { calls, fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+    execution_get: () => ({
+      jobId: 'job-1', sourceId: 'src-1', title: 'T', targetId: 'host-1', executionStatus: 'completed',
+      currentAttemptId: 'att-1', resultRevision: 'rev-1', resultDigest: 'a'.repeat(64), resultSummary: 'done',
+      result: { resultSummary: 'done', resultArtifacts: [] }, attempts: [],
+    }),
+    execution_list: () => ({ total: 1, jobs: [{ jobId: 'job-1', title: 'T', executionStatus: 'completed', targetId: 'host-1', updatedAt: '2026-12-17T00:00:00Z' }] }),
+    execution_review: () => ({ businessAcceptance: { recordedAt: '2026-12-17T00:01:00Z' } }),
+  });
+  const mcp = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://127.0.0.1:36814',
+    defaultOriginSessionId: 'sess-pm',
+    defaultSessionHost: 'dsh-local',
+    fetch,
+  });
+
+  const single = await mcp.invokeTool('task', { action: 'query', jobId: 'job-1' });
+  assert.equal(single.isError, undefined);
+  const list = await mcp.invokeTool('task', { action: 'query', limit: 10 });
+  assert.equal(list.isError, undefined);
+  const review = await mcp.invokeTool('task', { action: 'review', jobId: 'job-1', reviewStatus: 'accepted', note: 'LGTM' });
+  assert.equal(review.isError, undefined);
+
+  const gets = calls.filter(call => call.method === 'execution_get');
+  assert.equal(gets.length, 3);
+  assert.equal(gets[0]!.headers?.['x-1agents-query-fresh'], undefined, 'the explicit single query stays guardable');
+  assert.equal(gets[1]!.headers?.['x-1agents-query-fresh'], '1', 'list detail reads must not consume the window');
+  assert.equal(gets[2]!.headers?.['x-1agents-query-fresh'], '1', 'review internal reads must not be short-circuited');
 });

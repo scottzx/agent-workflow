@@ -5,12 +5,14 @@
  * The gateway re-checks that the attempt is current and unfinished and, once the host reported it, that it runs in
  * this session; it cannot tell this plugin from another local caller holding the same IDs (not defended in the MVP).
  */
-import { currentA2AExecution, runExecutorTicket, type ExecutorTicketArgs } from '@1agents/acp-service/a2a';
+import { currentA2AExecution, EXECUTION_QUERY_POLLING_BYPASS_HEADER, runExecutorTicket, type ExecutorTicketArgs } from '@1agents/acp-service/a2a';
 import type { defineTool } from '@deepseek-ai/dsh-tools';
 import { TICKET_TOOLS, type TicketTool } from './ticket-spec.js';
 import { loadDshToolsSync } from './host-runtime.js';
 
-export interface TicketGateway { invoke(method: string, params: Record<string, unknown>): Promise<unknown> }
+export interface TicketGateway {
+  invoke(method: string, params: Record<string, unknown>, options?: { bypassPollingGuard?: boolean }): Promise<unknown>;
+}
 export type { TicketTool };
 
 /** The gateway's /invoke route on the workbench origin this host is configured with. */
@@ -18,8 +20,11 @@ export function createTicketGateway(options: { url: string; token?: string }): T
   const endpoint = new URL('/invoke', new URL(options.url).origin);
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(options.token?.trim() ? { Authorization: `Bearer ${options.token}` } : {}) };
   return {
-    async invoke(method, params) {
-      const response = await fetch(endpoint, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(10_000), body: JSON.stringify({ method, params }) });
+    async invoke(method, params, invokeOptions) {
+      const response = await fetch(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+        headers: invokeOptions?.bypassPollingGuard
+          ? { ...headers, [EXECUTION_QUERY_POLLING_BYPASS_HEADER]: '1' } : headers,
+        body: JSON.stringify({ method, params }) });
       const body = await response.json().catch(() => ({})) as { error?: unknown; message?: unknown };
       if (!response.ok) {
         const readable = typeof body.message === 'string' && body.message.trim()

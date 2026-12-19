@@ -25,8 +25,9 @@ const run = (gateway, name, args, context = ctx) => runCoordinatorTool(gateway, 
 
 function fakeGateway(handlers) {
   const calls = [];
-  return { calls, invoke: async (method, params) => {
-    calls.push({ method, params: JSON.parse(JSON.stringify(params ?? {})) });
+  return { calls, invoke: async (method, params, options) => {
+    calls.push({ method, params: JSON.parse(JSON.stringify(params ?? {})),
+      ...(options !== undefined ? { options: JSON.parse(JSON.stringify(options)) } : {}) });
     const handler = handlers[method];
     if (handler === undefined) throw new Error(`unexpected gateway method: ${method}`);
     return typeof handler === 'function' ? handler(params) : handler;
@@ -209,6 +210,35 @@ test('task(query / continue / review / cancel / ack) executes compact projection
   assert.equal(can.cancelled, true);
   const ack = await run(gw, 'task', { action: 'ack', noticeId: 'n-1' });
   assert.equal(ack.acknowledged, true);
+  // The explicit single-task query is guardable, while the list's per-row detail read and the
+  // review's internal current-view read opt out so they never consume/miss the 30s task window.
+  const gets = gw.calls.filter(call => call.method === 'execution_get');
+  assert.equal(gets[0].options, undefined);
+  assert.equal(gets[1].options?.bypassPollingGuard, true);
+  assert.equal(gets[2].options?.bypassPollingGuard, true);
+});
+
+test('task(query) forwards the gateway pollingReminder additively and keeps the full current view', async () => {
+  const reminder = { throttled: true, windowMs: 30000, retryAfterMs: 25000,
+    message: 'A2A 任务可以异步执行，不阻塞调用方；任务完成后系统会主动提醒。' };
+  const view = {
+    jobId: 'job-poll', sourceId: 'src-1', title: 'Polling task', targetId: 'host-1', executionStatus: 'working',
+    currentAttemptId: 'att-1', updatedAt: '2026-12-17T00:00:00Z', resultSummary: 'still working', resultArtifacts: [],
+    attempts: [], pollingReminder: reminder,
+  };
+  const gw = fakeGateway({ execution_get: () => view });
+  const detail = await run(gw, 'task', { action: 'query', jobId: 'job-poll' });
+  assert.equal(detail.jobId, 'job-poll');
+  assert.equal(detail.executionStatus, 'working');
+  assert.equal(detail.resultSummary, 'still working');
+  assert.deepEqual(detail.pollingReminder, reminder);
+  assert.equal(gw.calls.length, 1);
+  assert.equal(gw.calls[0].method, 'execution_get');
+
+  // Old gateway views without the additive field keep their exact old projection (no undefined leak).
+  const legacy = fakeGateway({ execution_get: () => ({ ...view, pollingReminder: undefined }) });
+  const oldDetail = await run(legacy, 'task', { action: 'query', jobId: 'job-poll' });
+  assert.equal('pollingReminder' in oldDetail, false);
 });
 
 test('approval(list / answer / decide_proposal) stamps coach identity', async () => {
