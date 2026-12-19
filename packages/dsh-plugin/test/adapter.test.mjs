@@ -47,7 +47,7 @@ async function fixture(t, disconnect = false, interaction = 'permission', before
         creationsInput.push(params);
         await beforeNew();
         const sessionId = 'remote-' + (++creations);
-        await connection.client.notify('session/update', { sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'review', description: 'Native review', input: { hint: 'Scope' } }, { name: 'model', description: 'Native model' }] } });
+        await connection.client.notify('session/update', { sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: streamConfig.initialCommands ?? [{ name: 'review', description: 'Native review', input: { hint: 'Scope' } }, { name: 'model', description: 'Native model' }] } });
         if (streamConfig.onNew) return streamConfig.onNew({ params, sessionId, agentName });
         return { sessionId, configOptions: configOptions(), modes: { currentModeId: 'read', availableModes: [{ id: 'read', name: 'Read' }, { id: 'write', name: 'Write' }] } };
       })
@@ -985,13 +985,22 @@ test('native commands, models and modes are discovered before prompting and stay
   assert.equal(info.configOptions[0].currentValue, 'native-a');
   assert.equal(info.commands[0].name, 'review');
   assert.ok(!f.commands.has('model'));
+  assert.deepEqual(f.commands.get('review').input, { hint: 'Scope' });
+  // ACP agents that do not broadcast /plan get a session-scoped fallback that
+  // shadows DSH 0.3's global built-in /plan and forwards the line verbatim.
+  assert.ok(f.commands.has('plan'));
+  assert.deepEqual(f.commands.get('plan').input, { hint: 'Arguments' });
   await f.commands.get('review').handler({ rawInput: '  current changes' });
   assert.equal(f.sent[0].content[0].text, '/review  current changes');
   assert.equal(f.sent[0].source.kind, 'user');
+  await f.commands.get('review').handler({ rawInput: 'focus' });
+  assert.equal(f.sent.at(-1).content[0].text, '/review focus');
   const updated = await f.adapter.configure(f.local, 'native-model', 'native-b');
   assert.equal(updated.configOptions[0].currentValue, 'native-b');
   assert.ok(f.commands.has('status'));
   assert.ok(!f.commands.has('review'));
+  assert.deepEqual(f.commands.get('status').input, { hint: 'Arguments' });
+  assert.ok(f.commands.has('plan'));
   assert.equal((await f.adapter.configure(f.local, '$mode', 'write')).modes.currentModeId, 'write');
   await collect(f.adapter, f.options('message-1'));
   assert.equal(f.counts().creations, 1);
@@ -1025,6 +1034,17 @@ test('a saved model that left the catalog no longer blocks a forked ACP session'
   assert.deepEqual(f.changes, []);
   assert.equal(capabilities.configOptions[0].currentValue, 'gemini-4-neon-high');
   assert.equal(f.prompts.length, 0);
+});
+
+test('a remote plan command replaces the session-scoped /plan fallback', async t => {
+  const f = await fixture(t, false, 'permission', async () => {}, [], {
+    initialCommands: [{ name: 'plan', description: 'Remote plan mode', input: { hint: 'goal' } }],
+  });
+  await f.adapter.describe(f.local);
+  assert.equal(f.commands.get('plan').description, 'Remote plan mode');
+  assert.deepEqual(f.commands.get('plan').input, { hint: 'goal' });
+  await f.commands.get('plan').handler({ rawInput: ' ship it' });
+  assert.equal(f.sent.at(-1).content[0].text, '/plan ship it');
 });
 
 test('pinned settings stay with their own agent and a changed catalog fails before prompting', async t => {

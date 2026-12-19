@@ -73,10 +73,12 @@ function parseAvailableCommand(
     return undefined;
   }
   const description = parseNonEmptyString(record.description);
+  const inputHint = parseNonEmptyString(record.input_hint);
   return {
     name,
     ...(description ? { description } : {}),
     ...(typeof record.has_input === "boolean" ? { has_input: record.has_input } : {}),
+    ...(inputHint ? { input_hint: inputHint } : {}),
   };
 }
 

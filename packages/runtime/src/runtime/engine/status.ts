@@ -170,12 +170,18 @@ function runtimeAvailableCommand(command: unknown): AcpRuntimeAvailableCommand |
   if (typeof record.has_input === "boolean") {
     runtimeCommand.hasInput = record.has_input;
   }
+  const inputHint = asOptionalString(record.input_hint);
+  if (inputHint) {
+    runtimeCommand.inputHint = inputHint;
+  }
   return runtimeCommand;
 }
 
 function commandRecord(
   value: unknown,
-): { name?: unknown; description?: unknown; has_input?: unknown } | undefined {
+):
+  | { name?: unknown; description?: unknown; has_input?: unknown; input_hint?: unknown }
+  | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return undefined;
   }

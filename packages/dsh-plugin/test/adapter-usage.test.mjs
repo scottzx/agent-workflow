@@ -214,3 +214,160 @@ test('/usage and /quota prompts intercept locally for Antigravity and fall throu
   assert.equal(codexText, 'Remote codex reply');
   assert.deepEqual(receivedPrompts, ['/usage']);
 });
+
+test('DSH 0.3 slash commands skip usage, dedupe normalized names and default input hints', { timeout: 5000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-acp-command-compat-'));
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(r => wss.once('listening', r));
+  wss.on('connection', ws => {
+    let connection;
+    const app = acpAgent()
+      .onRequest('initialize', () => ({ protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { '1agents': { version: 1 } } } }))
+      .onRequest('session/new', async () => {
+        const sessionId = 'remote-commands-1';
+        await connection.client.notify('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [
+              { name: '/review', description: 'Review changes', input: { hint: 'Scope' } },
+              { name: 'review', description: 'Duplicate review' },
+              { name: '/usage', description: 'Usage collides with a DSH host command' },
+              { name: 'usage', description: 'Usage collides with a DSH host command' },
+              { name: 'model', description: 'Model picker' },
+              { name: 'deploy', description: 'Deploy app' },
+            ],
+          },
+        });
+        return { sessionId, configOptions: [] };
+      });
+    connection = app.connect(stream(ws));
+  });
+  const registered = new Map();
+  const registrations = [];
+  const sent = [];
+  const local = {
+    id: 'dsh-command-compat-session',
+    session: { header: { cwd: directory, agentPreset: 'oneagents-acp-codex' }, boundary: { openTurnStartSeq: null, lastTurn: 0 } },
+    ctx: {
+      inject: async (_deps, apply) => {
+        apply({
+          commands: {
+            register: def => {
+              if (registered.has(def.name)) throw new Error(`command "${def.name}" is already registered in this scope`);
+              registered.set(def.name, def);
+              registrations.push(def.name);
+              return () => registered.delete(def.name);
+            },
+          },
+          effect: () => {},
+        });
+        return { dispose: async () => {} };
+      },
+    },
+    followup: msg => sent.push(msg),
+  };
+  const ctx = {
+    sessionProjections: { stateOf: (session, key) => key === 'turnBoundary' ? session.boundary : session.header.agentPreset },
+    agents: { get: id => id === local.id ? local : undefined },
+  };
+  const adapter = new AcpAdapter(ctx, {
+    serviceUrl: `http://127.0.0.1:${wss.address().port}`,
+    agents: ['codex'],
+    stateDirectory: directory,
+    reconnectAttempts: 1,
+    reconnectDelayMs: 1,
+  });
+  t.after(async () => {
+    await adapter.dispose();
+    for (const ws of wss.clients) ws.terminate();
+    await new Promise(r => wss.close(r));
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  await adapter.describe(local);
+  assert.equal(registrations.filter(name => name === 'review').length, 1);
+  assert.equal(registered.get('review').description, 'Review changes');
+  assert.deepEqual(registered.get('review').input, { hint: 'Scope' });
+  assert.equal(registered.has('usage'), false);
+  assert.equal(registered.has('model'), false);
+  assert.deepEqual(registered.get('deploy').input, { hint: 'Arguments' });
+  // No remote plan was advertised: the session-scoped fallback shadows DSH's global /plan.
+  assert.ok(registered.has('plan'));
+  assert.deepEqual(registered.get('plan').input, { hint: 'Arguments' });
+
+  registered.get('deploy').handler({ rawInput: 'production' });
+  assert.equal(sent.at(-1).content[0].text, '/deploy production');
+  registered.get('deploy').handler({ rawInput: '  production' });
+  assert.equal(sent.at(-1).content[0].text, '/deploy  production');
+  registered.get('plan').handler({ rawInput: ' refactor the module' });
+  assert.equal(sent.at(-1).content[0].text, '/plan refactor the module');
+});
+
+test('a remote plan advertisement replaces the session-scoped /plan fallback', { timeout: 5000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-acp-plan-override-'));
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(r => wss.once('listening', r));
+  wss.on('connection', ws => {
+    let connection;
+    const app = acpAgent()
+      .onRequest('initialize', () => ({ protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { '1agents': { version: 1 } } } }))
+      .onRequest('session/new', async () => {
+        const sessionId = 'remote-plan-1';
+        await connection.client.notify('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [{ name: 'plan', description: 'Remote plan mode', input: { hint: 'goal' } }],
+          },
+        });
+        return { sessionId, configOptions: [] };
+      });
+    connection = app.connect(stream(ws));
+  });
+  const registered = new Map();
+  const sent = [];
+  const local = {
+    id: 'dsh-plan-override-session',
+    session: { header: { cwd: directory, agentPreset: 'oneagents-acp-codex' }, boundary: { openTurnStartSeq: null, lastTurn: 0 } },
+    ctx: {
+      inject: async (_deps, apply) => {
+        apply({
+          commands: {
+            register: def => {
+              if (registered.has(def.name)) throw new Error(`command "${def.name}" is already registered in this scope`);
+              registered.set(def.name, def);
+              return () => registered.delete(def.name);
+            },
+          },
+          effect: () => {},
+        });
+        return { dispose: async () => {} };
+      },
+    },
+    followup: msg => sent.push(msg),
+  };
+  const ctx = {
+    sessionProjections: { stateOf: (session, key) => key === 'turnBoundary' ? session.boundary : session.header.agentPreset },
+    agents: { get: id => id === local.id ? local : undefined },
+  };
+  const adapter = new AcpAdapter(ctx, {
+    serviceUrl: `http://127.0.0.1:${wss.address().port}`,
+    agents: ['codex'],
+    stateDirectory: directory,
+    reconnectAttempts: 1,
+    reconnectDelayMs: 1,
+  });
+  t.after(async () => {
+    await adapter.dispose();
+    for (const ws of wss.clients) ws.terminate();
+    await new Promise(r => wss.close(r));
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  await adapter.describe(local);
+  assert.equal(registered.get('plan').description, 'Remote plan mode');
+  assert.deepEqual(registered.get('plan').input, { hint: 'goal' });
+  registered.get('plan').handler({ rawInput: ' ship it' });
+  assert.equal(sent.at(-1).content[0].text, '/plan ship it');
+});

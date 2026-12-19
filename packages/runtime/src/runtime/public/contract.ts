@@ -239,15 +239,16 @@ export type AcpRuntimeBackgroundTask = {
 
 /**
  * Agent-advertised slash command. The runtime only surfaces enough to
- * drive a picker UI ("does the agent advertise /compact?"). The full
- * `AvailableCommandInput` schema from ACP is intentionally not plumbed
- * through.
+ * drive a picker UI ("does the agent advertise /compact?", and what
+ * placeholder hint its optional input carries).
  */
 export type AcpRuntimeAvailableCommand = {
   name: string;
   description?: string;
   /** True/false when ACP advertised whether this command has an input schema. */
   hasInput?: boolean;
+  /** Placeholder hint advertised for the command's optional free-form input. */
+  inputHint?: string;
 };
 
 /**
@@ -290,7 +291,7 @@ export type AcpRuntimeStatus = {
   /**
    * Commands the agent advertised via `available_commands_update`.
    * Sourced from the persisted record — older session files only
-   * preserve `name`, so `description` and `hasInput` may be undefined
+   * preserve `name`, so `description`, `hasInput`, and `inputHint` may be undefined
    * even when a more recent live event would have carried both.
    */
   availableCommands?: AcpRuntimeAvailableCommand[];
@@ -371,9 +372,9 @@ export type AcpRuntimeEvent =
       breakdown?: AcpRuntimeUsageBreakdown;
       /**
        * Populated on `available_commands_update` events. The list is a
-       * normalized view of the wire payload — names, descriptions, and
-       * a `hasInput` flag derived from whether the agent advertised a
-       * non-null `input` schema.
+       * normalized view of the wire payload — names, descriptions, a
+       * `hasInput` flag derived from whether the agent advertised a
+       * non-null `input` schema, and its `inputHint` placeholder.
        */
       availableCommands?: AcpRuntimeAvailableCommand[];
       /**

@@ -106,6 +106,28 @@ test("parseSessionRecord preserves structured agent argv", () => {
   ]);
 });
 
+test("parseSessionRecord preserves available command input hints across round trips", () => {
+  const record = makeSessionRecord({
+    acpxRecordId: "available-command-hints",
+    acpSessionId: "available-command-hints-sid",
+    agentCommand: "codex --acp",
+    cwd: "/workspace",
+  });
+  record.acpx = {
+    available_commands: [
+      { name: "plan", description: "Plan mode", has_input: true, input_hint: "[off|message]" },
+      { name: "review", description: "Review", has_input: false },
+    ],
+  };
+  const parsed = parseSessionRecord(
+    JSON.parse(JSON.stringify(serializeSessionRecordForDisk(record))),
+  );
+  assert.deepEqual(parsed?.acpx?.available_commands, [
+    { name: "plan", description: "Plan mode", has_input: true, input_hint: "[off|message]" },
+    { name: "review", description: "Review", has_input: false },
+  ]);
+});
+
 test("parseSessionRecord backfills argv for legacy built-in records", () => {
   const serialized = serializeSessionRecordForDisk(
     makeSessionRecord({

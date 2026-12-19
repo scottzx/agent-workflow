@@ -5950,7 +5950,7 @@ test("AcpRuntimeManager getStatus surfaces token usage breakdowns and available 
     available_commands: [
       { name: "/compact", description: "Compact context", has_input: false },
       { name: "/clear", has_input: false },
-      { name: "/cost", description: "Show cost", has_input: true },
+      { name: "/cost", description: "Show cost", has_input: true, input_hint: "period" },
     ],
   };
 
@@ -5983,7 +5983,7 @@ test("AcpRuntimeManager getStatus surfaces token usage breakdowns and available 
   assert.deepEqual(status.availableCommands, [
     { name: "/compact", description: "Compact context", hasInput: false },
     { name: "/clear", hasInput: false },
-    { name: "/cost", description: "Show cost", hasInput: true },
+    { name: "/cost", description: "Show cost", hasInput: true, inputHint: "period" },
   ]);
 });
 

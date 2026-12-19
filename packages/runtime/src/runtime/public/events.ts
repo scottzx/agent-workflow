@@ -713,10 +713,12 @@ function availableCommandsUpdateEvent(payload: Record<string, unknown>): AcpRunt
       continue;
     }
     const description = asTrimmedString(entry.description);
+    const inputHint = isRecord(entry.input) ? asTrimmedString(entry.input.hint) : "";
     availableCommands.push({
       name,
       ...(description ? { description } : {}),
       hasInput: entry.input != null,
+      ...(inputHint ? { inputHint } : {}),
     });
   }
   const text =

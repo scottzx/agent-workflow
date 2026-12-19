@@ -493,6 +493,7 @@ export type SessionAvailableCommand = {
   name: string;
   description?: string;
   has_input?: boolean;
+  input_hint?: string;
 };
 
 export type SessionConversation = {
