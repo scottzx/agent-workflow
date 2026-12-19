@@ -672,6 +672,9 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
                 originSessionId: 'parent-1',
                 executionStatus: 'working',
                 displayStatus: 'working',
+                attemptCount: 2,
+                currentAttemptOperation: 'continue',
+                currentAttemptStartedAt: '2099-01-01T00:00:00Z',
                 updatedAt: '2026-12-02T12:00:00Z',
                 backendTaskId: 'task-local-1',
                 backendSessionId: 'child-local-1',
@@ -925,6 +928,11 @@ test('unified client portals fixed dropdown to document.body, injects A2A toggle
   assert.equal(rows.length, 3);
   assert.equal(rows[0].props['data-a2a-locality'], 'remote');
   assert.equal(rows[1].props['data-a2a-locality'], 'local');
+  const continuedRow = rows.find(row => row.props['data-a2a-task-row'] === 'job-local-1');
+  assert.ok(continuedRow, 'continued task keeps its original header row');
+  assert.ok(textOf(continuedRow).includes('roundBadge'), 'header row renders the compact continuation round badge');
+  assert.ok(textOf(continuedRow).includes('justNow'),
+    'header row active time prefers the continue attempt start over updatedAt (future fixture → justNow)');
 
   await rows[1].props.onClick();
   assert.deepEqual(openedSessions, ['child-local-1']);
@@ -1114,6 +1122,18 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
       execution: { service: 'macmini' },
     },
     {
+      jobId: 'job-continued',
+      title: '续跑中的任务',
+      originSessionId: 'parent-1',
+      displayStatus: 'working',
+      executionStatus: 'working',
+      attemptCount: 2,
+      currentAttemptOperation: 'continue',
+      currentAttemptStartedAt: '2026-12-14T10:09:00.000Z',
+      createdAt: '2026-12-14T09:00:00.000Z',
+      updatedAt: '2026-12-14T10:09:30.000Z',
+    },
+    {
       jobId: 'job-failed-no-session',
       title: '派发中断任务',
       originSessionId: 'parent-1',
@@ -1276,12 +1296,13 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
   const snap1 = store.getSnapshot();
   const snap2 = store.getSnapshot();
   assert.strictEqual(snap1, snap2, 'repeated getSnapshot calls must return the same array reference');
-  assert.equal(snap1.length, 4);
+  assert.equal(snap1.length, 5, 'one row per job — a continue round does not add a new row');
 
   const localItem = snap1.find(item => item.id === 'job-local-failed');
   const nestedItem = snap1.find(item => item.id === 'job-nested-working');
   const remoteItem = snap1.find(item => item.id === 'job-remote');
   const failedNoSessionItem = snap1.find(item => item.id === 'job-failed-no-session');
+  const continuedItem = snap1.find(item => item.id === 'job-continued');
   assert.equal(localItem.status, 'failed');
   assert.equal(localItem.action?.kind, 'goto');
   assert.equal(nestedItem.status, 'running');
@@ -1293,6 +1314,12 @@ test('DSH 0.3 Session Panel integration folds A2A tasks with native Subagent par
   assert.ok(failedNoSessionItem.details.description.some(line => line.includes('A2A storage is read-only')), 'failed task without progressSummary falls back to diagnostic in hover description');
   assert.ok(nestedItem.details.description.some(line => line.includes('iOS 安装任务')), 'nested task hover description carries ancestor breadcrumb');
   assert.ok(localItem.details.description.some(line => line.includes('权限请求超时')), 'failed task hover description carries progress/failure summary');
+  assert.equal(continuedItem.status, 'running', 'a continued task is running again in its original row');
+  assert.equal(continuedItem.text, '续跑中的任务 · 第 2 轮', 'the original row carries the compact continuation round badge');
+  assert.equal(continuedItem.details.title, '续跑中的任务', 'the hover title stays the bare task title');
+  assert.equal(continuedItem.time, Date.parse('2026-12-14T10:09:00.000Z'), 'the active timer prefers the continue attempt start');
+  assert.equal(nestedItem.time, Date.parse('2026-12-14T10:06:00.000Z'), 'a non-continue running row keeps its createdAt timer');
+  assert.equal(localItem.text, 'iOS 安装任务', 'a single-round task has no round badge');
 
   // 2b. Stale `blank: true` on an executed A2A child session is cleared while sidebar projection is active.
   assert.equal(sessionList.getSnapshot().byId['child-blank'].blank, false, 'stale blank=true on executed A2A session is projected to false');

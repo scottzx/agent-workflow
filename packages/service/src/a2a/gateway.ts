@@ -51,7 +51,7 @@ import {
   resolveAtomicTaskOutcome, runAtomicTaskScriptGate,
   type AtomicTaskFreeze, type AtomicTaskOutcome, type AtomicTaskReceipt,
 } from '../execution/atomic-task.js';
-import { JobLedger, latestTimestampMs, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
+import { JobLedger, latestTimestampMs, stepFlowIsTerminal, type AttemptMetrics, type AttemptRoutingRecord, type BusinessAcceptance, type LedgerState, type ExecutionStatus, type LedgerPrepareInput, type LedgerObservation, type LedgerEvent, type LedgerJob, type LedgerJobView, type LedgerAttempt, type RequestRecord } from '../execution/ledger.js';
 import { invokeTicket, reopenForContinue, TicketError, TICKET_METHODS, type Ticket } from '../execution/ticket.js';
 import {
   aggregateSessionSpectrum, causedByInputSchema, compareTraceSummaryRecency, makeEdgeId,
@@ -6032,7 +6032,17 @@ export class RemoteAgentGateway {
     if (!job.ledgerJobId) return false;
     try {
       const view = this.ledger.get(job.originSessionId, job.ledgerJobId);
-      return Boolean(view.steps?.length);
+      if (!view.steps?.length) return false;
+      // An explicit `continue` on a fully terminal step flow (passed/canceled — the exact predicate
+      // the ledger uses to follow the continue attempt) is a NEW top-level round, not a step turn of
+      // the frozen flow. Let its wrapper use the normal single-round `update()` notice path (latest
+      // reply text, artifact links, immediate owner wake); `emitStepJobTerminalNoticeIfReady()` defers
+      // this round to the same path so a canceled-step history cannot emit a wrong all-passed notice.
+      const currentAttempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+      if (stepFlowIsTerminal(view.steps)
+          && job.attemptId === view.currentAttemptId
+          && currentAttempt?.operation === 'continue') return false;
+      return true;
     } catch { return false; }
   }
   /**
@@ -6046,6 +6056,11 @@ export class RemoteAgentGateway {
     if (!view.steps?.length) return;
     const status = view.executionStatus;
     if (!['completed', 'canceled', 'failed', 'rejected'].includes(status)) return;
+    const currentAttempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    // A continue round on a terminal step flow is NOT a step-flow completion: its wrapper `update()`
+    // owns the single-round terminal notice. Emitting the generic step-job notice here would duplicate
+    // it and, for a history that contains a canceled step, would claim the wrong "全部步骤已通过" text.
+    if (currentAttempt?.operation === 'continue' && stepFlowIsTerminal(view.steps)) return;
     // Async Todo v1: a vertical queue's terminal notice is bound to its AGGREGATE delivery revision, so
     // a person rollback → re-run (d1 → d2) produces a fresh notice while a traditional multi-step job
     // keeps its historical `['step-job-terminal', sourceId, jobId, status]` identity byte for byte.
@@ -6054,8 +6069,12 @@ export class RemoteAgentGateway {
       : ['step-job-terminal', this.ledger.sourceId, jobId, status];
     const noticeId = createHash('sha256').update(JSON.stringify(noticeKey)).digest('hex');
     if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return;
-    const raw = this.state.jobs.find(item => item.ledgerJobId === jobId);
-    const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    // Prefer the wrapper job that belongs to the current attempt: after a `continue` the same ledger
+    // job has several wrapper rows, and the old round's taskId/contextId/remote must not leak into the
+    // new terminal notice. Fall back to any wrapper for older single-attempt records.
+    const raw = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === view.currentAttemptId)
+      ?? this.state.jobs.find(item => item.ledgerJobId === jobId);
+    const attempt = currentAttempt;
     const snap = attempt?.targetSnapshot as { remote?: unknown; cwd?: unknown } | undefined;
     const result = status === 'completed' ? '全部步骤已通过' : status === 'canceled' ? '任务已中止' : '任务失败';
     const taskStateValue = status === 'completed' ? 'TASK_STATE_COMPLETED' : status === 'canceled' ? 'TASK_STATE_CANCELED' : 'TASK_STATE_FAILED';

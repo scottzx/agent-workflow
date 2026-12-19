@@ -500,6 +500,16 @@ const jobHasAsyncTodoBinding = (job: Pick<LedgerJob, 'asyncTodoId' | 'asyncTodoQ
   || (Array.isArray(job.steps) && job.steps.some(step => typeof step?.asyncTodoId === 'string'));
 
 const terminal = new Set<ExecutionStatus>(['completed', 'failed', 'canceled', 'rejected']);
+/**
+ * True when a multi-step flow has fully ended: every step is `passed` or `canceled`.
+ * `StepStatus` (step-orchestration.ts) has no `failed` member — a failed executor turn blocks its step
+ * (`blocked`), which folds to `input_required` and is NOT terminal; `awaiting_approval` / `blocked` /
+ * `locked` / `running` / `checking` therefore keep folding from the steps. This one predicate is shared
+ * with the gateway's `stepJobIncomplete()` so the ledger and notice paths can never disagree.
+ */
+export function stepFlowIsTerminal(steps: readonly Pick<StepRecord, 'status'>[] | undefined | null): boolean {
+  return Array.isArray(steps) && steps.length > 0 && steps.every(step => step.status === 'passed' || step.status === 'canceled');
+}
 /** Prepared and dispatching attempts reserve the round before backend acceptance. */
 const inFlight = (attempt: LedgerAttempt): boolean =>
   !terminal.has(attempt.executionStatus) && ['prepared', 'dispatching', 'accepted'].includes(attempt.submissionStatus);
@@ -1331,7 +1341,7 @@ export class JobLedger {
   listActiveStepJobs(): Array<{ jobId: string; originSessionId: string; currentStepId?: string; executionStatus: ExecutionStatus }> {
     return Object.values(this.state.jobs)
       .filter(job => Array.isArray(job.steps) && job.steps.length > 0
-        && !job.steps.every(step => step.status === 'passed' || step.status === 'canceled'))
+        && !stepFlowIsTerminal(job.steps))
       .map(job => ({ jobId: job.jobId, originSessionId: job.originSessionId,
         ...(job.currentStepId ? { currentStepId: job.currentStepId } : {}), executionStatus: job.executionStatus }));
   }
@@ -2419,7 +2429,7 @@ export class JobLedger {
         throw new AsyncTodoError('conflict', `Board revision conflict: expected ${input.expectedBoardRevision}, found ${board.boardRevision}`);
       }
       // A terminal queue can only continue as a NEW contract job (a settled scan must never be widened).
-      if (terminal.has(job.executionStatus) || job.steps.every(step => step.status === 'passed' || step.status === 'canceled')) {
+      if (terminal.has(job.executionStatus) || stepFlowIsTerminal(job.steps)) {
         throw new AsyncTodoError('conflict', `Queue job ${jobId} is terminal; open a new contract job (optionally with replacesJobRef)`);
       }
       const lastUnlockedIndex = job.steps.reduce((acc, step, index) => (step.status === 'locked' ? acc : index), -1);
@@ -2698,7 +2708,14 @@ export class JobLedger {
     // current attempt must survive the fold, so it is not silently reverted to `working`.
     if (job.steps && job.steps.length) {
       const hasPendingProcessRequest = current?.executionStatus === 'input_required' || current?.executionStatus === 'auth_required';
-      job.executionStatus = foldStepsToExecutionStatus(job.steps, { hasPendingProcessRequest });
+      // A completed step flow can still receive an explicit `continue` round (rework after the whole flow).
+      // Those passed steps stay frozen history, so the fresh continue attempt owns the job-level status
+      // until it ends; folding all-passed steps here would immediately lock the job back to `completed`.
+      // An unfinished flow — including a rollback that re-opened a step — keeps folding from its steps.
+      const stepsAllTerminal = stepFlowIsTerminal(job.steps);
+      job.executionStatus = stepsAllTerminal && current?.operation === 'continue'
+        ? current.executionStatus
+        : foldStepsToExecutionStatus(job.steps, { hasPendingProcessRequest });
     } else {
       if (!current) throw new Error('Current attempt not found for job');
       job.executionStatus = current.executionStatus;

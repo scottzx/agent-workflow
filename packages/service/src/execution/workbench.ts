@@ -51,6 +51,15 @@ export interface AcpTaskSummary {
   /** Current attempt's execution-host task and session identifiers, when recorded by the backend. */
   backendTaskId?: string;
   backendSessionId?: string;
+  /**
+   * Top-level execution rounds of this job: the initial submit, every explicit `continue`, and a
+   * migrated legacy round. Internal `step_turn` / `queue_delivery` attempts are not continuation rounds.
+   */
+  attemptCount?: number;
+  /** Operation of the current attempt, e.g. `submit`, `continue`, `step_turn`. */
+  currentAttemptOperation?: string;
+  /** Start of the current attempt (creation/prepare anchor); lets an active row restart its timer after continue. */
+  currentAttemptStartedAt?: string;
   /** Multi-step progress: 1-based current step, total, status and gate/block facts. Absent on single-step legacy jobs. */
   stepProgress?: { currentIndex: number; total: number; currentStepId?: string; currentStepTitle?: string; currentStatus?: StepStatus; gateStage?: GateStage; blockedReason?: BlockedReason; blockedSessionRole?: CompanionSessionRole };
 }
@@ -332,7 +341,7 @@ function workflowRunOf(ticket: Ticket | undefined): { nodes: unknown[] } | undef
   } catch { return; }
 }
 
-function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: readonly HumanReviewRequest[], ledger: LedgerState, actorId: string, requests: readonly ProcessRequest[], now: number, backendSessionIdForAttempt?: (attemptId: string) => string | undefined): AcpTaskSummary {
+function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: readonly HumanReviewRequest[], ledger: LedgerState, actorId: string, requests: readonly ProcessRequest[], now: number, backendSessionIdForAttempt?: (attemptId: string) => string | undefined, attemptsForJob?: readonly LedgerAttempt[]): AcpTaskSummary {
   const attempt = ledger.attempts[job.currentAttemptId], review = latestReview(reviews, job), pending = review?.status === 'pending' && !terminal.has(job.executionStatus) && (!run || !terminal.has(run.executionStatus));
   const pendingRequest = terminal.has(job.executionStatus) ? undefined : pendingProcessRequest(requests, job, now);
   const awaitingResume = review?.resume?.status === 'pending' && !terminal.has(job.executionStatus);
@@ -355,6 +364,10 @@ function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: reado
   const ticketSummary = summarizeTicket(ledger.tickets?.[job.jobId]);
   const backendTaskId = metadataText(attempt?.backendRunRef?.taskId);
   const backendSessionId = metadataText(attempt?.backendRunRef?.sessionId) ?? metadataText(backendSessionIdForAttempt?.(job.currentAttemptId));
+  const jobAttempts = attemptsForJob ?? Object.values(ledger.attempts).filter(item => item.jobId === job.jobId);
+  const roundAttempts = jobAttempts.filter(item => item.operation === 'submit' || item.operation === 'continue' || item.operation === 'legacy_import');
+  const attemptCount = Math.max(1, roundAttempts.length);
+  const currentAttemptStartedAt = attempt?.createdAt ?? attempt?.timing?.preparedAt ?? undefined;
   return { sourceId: job.sourceId, jobId: job.jobId, title: job.title ?? `${purposeNames[job.purpose ?? ''] ?? '执行任务'} ${job.jobId.slice(0, 8)}`,
     channel: development.channel, ...(development.agentId ? { agentId: development.agentId, agentName: development.name, agentPhase: development.phase } : {}),
     originSessionId: job.originSessionId, ...(job.caseId ? { caseId: job.caseId } : {}), ...(job.parentJobRef ? { parentJobRef: job.parentJobRef } : {}), ...(job.parentAttemptId ? { parentAttemptId: job.parentAttemptId } : {}),
@@ -369,6 +382,8 @@ function summary(job: LedgerJob, run: PptDeliveryRun | undefined, reviews: reado
     ...(job.executionStatus === 'completed' && !run && !job.parentJobRef && !acceptance && attempt?.result?.resultAvailable && attempt.result.resultRevision && attempt.result.resultDigest ? { canAccept: true } : {}),
     ...(job.initiatedBy ? { initiatedBy: job.initiatedBy } : {}), ...(ticketSummary ? { ticketSummary } : {}),
     ...(backendTaskId ? { backendTaskId } : {}), ...(backendSessionId ? { backendSessionId } : {}),
+    attemptCount, ...(attempt?.operation ? { currentAttemptOperation: attempt.operation } : {}),
+    ...(currentAttemptStartedAt ? { currentAttemptStartedAt } : {}),
     ...(job.steps?.length ? { stepProgress: stepProgressOf(job) } : {}) };
 }
 function bubbleProcessWait(summaries: Map<string, AcpTaskSummary>, childrenByParent: Map<string, LedgerJob[]>): void {
@@ -474,7 +489,8 @@ function projectSummaryMap(source: WorkbenchSource, index: WorkbenchIndex, now: 
   const summaries = new Map<string, AcpTaskSummary>();
   for (const job of index.jobs) {
     summaries.set(job.jobId, summary(job, index.runsByJobAttempt.get(attemptKey(job.jobId, job.currentAttemptId)),
-      index.reviewsByJob.get(job.jobId) ?? [], source.ledger, source.actorId, index.processRequestsByJob.get(job.jobId) ?? [], now, source.backendSessionIdForAttempt));
+      index.reviewsByJob.get(job.jobId) ?? [], source.ledger, source.actorId, index.processRequestsByJob.get(job.jobId) ?? [], now, source.backendSessionIdForAttempt,
+      index.attemptsByJob.get(job.jobId) ?? []));
   }
   bubbleProcessWait(summaries, index.childrenByParent);
   applyReportSummaryOverrides(source, summaries);
@@ -678,7 +694,8 @@ export function projectWorkbenchTask(source: WorkbenchSource, jobId: string): Ac
   const summaries = new Map<string, AcpTaskSummary>();
   for (const job of componentJobs(index, jobId)) {
     summaries.set(job.jobId, summary(job, index.runsByJobAttempt.get(attemptKey(job.jobId, job.currentAttemptId)),
-      index.reviewsByJob.get(job.jobId) ?? [], ledger, actorId, index.processRequestsByJob.get(job.jobId) ?? [], now, source.backendSessionIdForAttempt));
+      index.reviewsByJob.get(job.jobId) ?? [], ledger, actorId, index.processRequestsByJob.get(job.jobId) ?? [], now, source.backendSessionIdForAttempt,
+      index.attemptsByJob.get(job.jobId) ?? []));
   }
   bubbleProcessWait(summaries, index.childrenByParent);
   applyReportSummaryOverrides(source, summaries);

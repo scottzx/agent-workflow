@@ -8,6 +8,8 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react';
 import {
+  activeTaskTimeAnchor,
+  attemptRoundOf,
   classifyTaskStatus,
   collectReachableOriginTasks,
   mapTaskToPanelStatus,
@@ -16,6 +18,8 @@ import {
 } from './a2a-subagent-model.js';
 
 export {
+  activeTaskTimeAnchor,
+  attemptRoundOf,
   classifyTaskStatus,
   collectReachableOriginTasks,
   mapTaskToPanelStatus,
@@ -65,6 +69,7 @@ const dictionaries = {
     statusFailed: '异常',
     statusCanceled: '已取消',
     statusInactive: '未活跃',
+    roundBadge: '第 {count} 轮',
     openLocalHint: '点击在当前窗口打开该会话',
     openRemoteHint: '远端任务，点击在 A2A 工作台查看',
     openSidebar: '在右侧栏打开',
@@ -113,6 +118,7 @@ const dictionaries = {
     statusFailed: 'Failed',
     statusCanceled: 'Canceled',
     statusInactive: 'Inactive',
+    roundBadge: 'Round {count}',
     openLocalHint: 'Open this session',
     openRemoteHint: 'Remote task — open in A2A Workbench',
     openSidebar: 'Open in right sidebar',
@@ -242,6 +248,7 @@ const STYLES = `
   background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,.16)); color: var(--dsw-alias-label-secondary, inherit);
 }
 .oacp-a2a-pill-local { color: #2563eb; background: rgba(37,99,235,.12); }
+.oacp-a2a-pill-round { color: #7c3aed; background: rgba(124,58,237,.12); }
 .oacp-a2a-row-meta {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
   font-size: 11px; color: var(--dsw-alias-label-secondary, rgba(128,128,128,.9));
@@ -1141,7 +1148,10 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
             const isCurrent = Boolean(currentSessionId && task.backendSessionId === currentSessionId);
             const alias = remoteAlias(task);
             const role = targetHint(task);
-            const when = relativeTime(task.updatedAt, t);
+            const round = attemptRoundOf(task);
+            const roundText = round ? formatCopy(t, 'roundBadge', { count: round }) : '';
+            const whenSource = kind === 'working' ? activeTaskTimeAnchor(task) : task.updatedAt;
+            const when = relativeTime(whenSource, t);
             const badgeText = isLocal
               ? t('localBadge')
               : alias
@@ -1163,6 +1173,7 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
             h('div', { className: 'oacp-a2a-row-body' },
               h('div', { className: 'oacp-a2a-row-top' },
                 h('span', { className: 'oacp-a2a-row-title' }, task.title || task.jobId),
+                roundText ? h('span', { className: 'oacp-a2a-pill oacp-a2a-pill-round', 'data-a2a-round-badge': String(round) }, roundText) : null,
                 h('span', { className: `oacp-a2a-pill${isLocal ? ' oacp-a2a-pill-local' : ''}` }, badgeText)),
               h('div', { className: 'oacp-a2a-row-meta' },
                 h('span', null, statusLabel(kind, t)),
@@ -1497,8 +1508,10 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
         : alias
           ? `${t('remoteBadge')} · ${alias}`
           : t('remoteBadge');
+      const round = attemptRoundOf(task);
+      const roundText = round ? formatCopy(t, 'roundBadge', { count: round }) : '';
       const time = status === 'running' || status === 'waiting'
-        ? (parseTimestampMs(task.createdAt) ?? parseTimestampMs(task.updatedAt))
+        ? (parseTimestampMs(activeTaskTimeAnchor(task)) ?? parseTimestampMs(task.updatedAt))
         : (parseTimestampMs(task.updatedAt) ?? parseTimestampMs(task.createdAt));
       const title = task.title || task.jobId;
       let action;
@@ -1525,12 +1538,12 @@ export function mountA2ASubagentHeader(ctx, visibility, options = {}) {
       items.push({
         id: task.jobId,
         status,
-        text: title,
+        text: roundText ? `${title} · ${roundText}` : title,
         time,
         ...(action ? { action } : {}),
         details: {
           title,
-          statusText: [panelStatusLabel(status, t), localityLabel].filter(Boolean).join(' · '),
+          statusText: [panelStatusLabel(status, t), roundText, localityLabel].filter(Boolean).join(' · '),
           ...(description.length > 0 ? { description } : {}),
         },
       });
