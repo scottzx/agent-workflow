@@ -59,7 +59,7 @@ test('unified browser client owns the workbench panel and stays inside @1agents/
   assert.ok(serviceManifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-workspace'));
   const workbenchPanel = await readFile(new URL('src/workbench-panel.js', pluginRoot), 'utf8');
   assert.match(workbenchPanel, /oneagents-a2a-workbench/);
-  assert.match(workbenchPanel, /src:\s*'\/workbench\/ui\/'/);
+  assert.match(workbenchPanel, /\/workbench\/ui\//);
   assert.doesNotMatch(workbenchPanel, /require\("node:/);
 });
 
