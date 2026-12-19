@@ -11,6 +11,8 @@
 
 日常主会话用「`oneagents-conversation`（身份与留言）+ `a2a-gateway`（任务面）」，不再依赖静态全局会话环境变量驱动的 `mcp-a2a-approval`。
 
+> **Pi（`pi-acp`）补充**：因 `pi-acp` 丢弃 ACP `mcpServers`，Pi 会话由 `~/.pi/agent/mcp.json` 提供全局 `dreammate-node`（`exposure: "direct"`），由 `~/.pi/agent/extensions/oneagents-conversation-bridge.js` 读取 DSH 插件写入的 `~/.1agents/pi-mcp-bridge/<sha256(agentSessionId)>.json` 动态挂载会话级 `oneagents-conversation`；同时网关侧通过 `session_alias_register` / `session_alias_resolve` 自动把 `PI_SESSION_ID` / `acpSessionId` 归一到规范 DSH `originSessionId`，防止退回 CLI 派单时丢失「A2A 子任务」标签。
+
 ## 三种工作
 
 | 请求 | 操作 | 所需信息 |

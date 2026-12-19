@@ -54,6 +54,14 @@ DSH 多会话场景把工具面拆成两层，避免每个主会话都依赖静�
    - 通过 `dreammate_search_tools` → `dreammate_inspect` → `dreammate_invoke` 逐层发现并调用：统一任务派发 / 查询 / 审批 / 验收 / 订阅 / 远端进程管理。
    - 多会话 DSH 优先使用 `oneagents-conversation`（会话身份与留言）+ `a2a-gateway`（任务面）组合，不再依赖静态全局会话环境变量驱动的 `mcp-a2a-approval`。
 
+### Pi（`pi-acp`）会话的 MCP 桥接与网关别名兜底
+
+`pi-acp` 适配器不把 ACP `session/new` 的 `mcpServers` 转发给底层 `pi`，因此 DSH 中的 Pi 会话通过以下三项机制与 AGY 对齐（不修改 `pi` / `pi-acp` 源码）：
+
+- **层 2 全局静态挂载（`~/.pi/agent/mcp.json`）**：配置 `dreammate-node`（`url: "http://127.0.0.1:36908/mcp"`, `exposure: "direct"`），可用 `pi mcp list` 自检连通性。
+- **层 1 会话级动态桥接（`oneagents-conversation`）**：DSH 插件在 ACP 会话绑定时同步原子写入 `0o600` 回环描述文件 `~/.1agents/pi-mcp-bridge/<sha256(agentSessionId)>.json`；Pi 扩展 `~/.pi/agent/extensions/oneagents-conversation-bridge.js`（源码位于 `packages/dsh-plugin/assets/pi-extension/oneagents-conversation-bridge.js`）在 `session_start` / `before_agent_start` 按当前 `PI_SESSION_ID` 读取并调用 `pi.registerMcpServer('oneagents-conversation', { url, headers, exposure: 'direct' })`（仅接受 loopback HTTP URL，DSH 换端口/令牌自动重挂）。
+- **网关侧会话别名兜底（`session_alias_register` / `session_alias_resolve`）**：DSH 插件同时把 `PI_SESSION_ID` / `acpSessionId` 注册为当前 DSH `originSessionId` 的别名（持久化于 `gateway.json` 与 SQLite `session_aliases` 表）。即使模型退回 CLI 误传底层 `PI_SESSION_ID` 调用 `execution_submit` / `execution_get` / `execution_list` / `session_bind`，网关入口也会自动归一到规范 DSH `originSessionId`，确保顶栏「A2A 子任务」标签与通知回投不丢失；排查时可用 `echo '{"sessionId":"<id>"}' | acp-service a2a invoke session_alias_resolve` 只读核对。
+
 ## 只读协作事件流与来源过滤（Step 1）
 
 - **`GET /workbench/tasks` / `GET /workbench/approvals` 支持可选 `originSessionId`（1..512）**：只返回归属该来源会话的任务；审批还包含其整棵委派子树（请求祖先链含该来源）。未传时行为完全不变。
