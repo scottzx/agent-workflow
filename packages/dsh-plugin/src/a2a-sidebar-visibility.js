@@ -18,7 +18,11 @@ export const HIDE_A2A_STORAGE_KEY = '1agents.dsh.hideA2ASessions';
 const ACTIVE_POLL_MS = 6_000;
 const IDLE_POLL_MS = 15_000;
 const TASKS_PAGE_SIZE = 200;
-const MAX_TASKS_PAGES = 5;
+/**
+ * The read window of ONE request. A round is never allowed to hang forever: whatever did not
+ * answer inside the window is missing for this round only, and the next round re-reads it.
+ */
+const FETCH_WINDOW_MS = 8_000;
 
 function readInitialEnabled(storage) {
   try {
@@ -87,12 +91,16 @@ function parseTimestamp(iso) {
  * bound to a DSH client context.
  *
  * @param {any} ctx - DSH client plugin context.
- * @param {{ fetchImpl?: typeof fetch; storage?: Storage; pollMs?: number }} [options]
+ * @param {{ fetchImpl?: typeof fetch; storage?: Storage; pollMs?: number; originSessionId?: string | (() => string | undefined); fetchWindowMs?: number }} [options]
  */
 export function createA2ASidebarVisibility(ctx, options = {}) {
   const fetchImpl = options.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
   const storage = options.storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined);
   const fixedPollMs = options.pollMs;
+  /** The read window of ONE request; the default is the documented 8s budget. */
+  const fetchWindowMs = Number.isFinite(options.fetchWindowMs) && Number(options.fetchWindowMs) > 0
+    ? Number(options.fetchWindowMs)
+    : FETCH_WINDOW_MS;
 
   let enabled = readInitialEnabled(storage);
   let dshSessionIds = new Set();
@@ -110,9 +118,17 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
   let disposed = false;
   let version = 0;
   let pollTimer;
-  let pollController;
-  let pollIntervalMs = 0;
-  let refreshSeq = 0;
+  /** The controller of the round that is running right now; aborted when the controller stops. */
+  let roundController;
+  /** The promise of the running round; a caller joins it instead of aborting it. */
+  let roundPromise;
+  /** A read was requested while a round was running: run exactly one more round afterwards. */
+  let roundAgain = false;
+  /**
+   * The version of the task list. An external projection (an SSE snapshot) bumps it, so a REST
+   * round that was already in flight cannot overwrite the newer rows it never saw.
+   */
+  let taskVersion = 0;
   let active = false;
   let syncingStore = false;
 
@@ -389,17 +405,34 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     return hasActive ? ACTIVE_POLL_MS : IDLE_POLL_MS;
   };
 
-  const reschedulePoll = () => {
+  /**
+   * Arm the NEXT poll.
+   *
+   * The chain is armed only after the previous round settled, so a slow read can never overlap
+   * the next one. The old fixed interval aborted the running round every tick and threw its
+   * result away, so a round that took longer than the interval never landed at all — that is the
+   * livelock that kept the A2A panel empty for minutes.
+   */
+  const schedulePoll = () => {
     if (!active || disposed) return;
-    const nextMs = desiredPollMs();
-    if (nextMs <= 0) {
-      if (pollTimer !== undefined) { clearInterval(pollTimer); pollTimer = undefined; pollIntervalMs = 0; }
-      return;
-    }
-    if (pollTimer !== undefined && pollIntervalMs === nextMs) return;
-    if (pollTimer !== undefined) clearInterval(pollTimer);
-    pollIntervalMs = nextMs;
-    pollTimer = setInterval(() => { void refresh(); }, nextMs);
+    if (pollTimer !== undefined) { clearTimeout(pollTimer); pollTimer = undefined; }
+    const delay = desiredPollMs();
+    if (delay <= 0) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = undefined;
+      void pollRound();
+    }, delay);
+    // A background poll must never be the reason a process stays alive.
+    pollTimer?.unref?.();
+  };
+
+  /** One link of the poll chain: read, then arm the next link. */
+  const pollRound = async () => {
+    if (!active || disposed) return;
+    // The chain waits for the running round instead of starting a second one beside it.
+    if (roundPromise) await roundPromise;
+    else await refresh({ joinOnly: true });
+    schedulePoll();
   };
 
   const installPatch = () => {
@@ -514,116 +547,219 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     }
   };
 
-  const fetchAllTasks = async signal => {
-    const safeJson = async url => {
-      try {
-        const response = await fetchImpl(url, { credentials: 'same-origin', signal });
-        if (!response || !response.ok) return null;
-        return await response.json();
-      } catch {
-        return null;
-      }
-    };
-    const first = await safeJson(`/workbench/ui/api/tasks?limit=${TASKS_PAGE_SIZE}`);
-    if (!first || !Array.isArray(first.items)) return null;
-    const collected = [...first.items];
-    const total = typeof first.total === 'number' && Number.isFinite(first.total) ? first.total : collected.length;
-    const cappedTotal = Math.min(total, TASKS_PAGE_SIZE * MAX_TASKS_PAGES);
-    if (cappedTotal > collected.length && !signal.aborted) {
-      const offsets = [];
-      for (let offset = TASKS_PAGE_SIZE; offset < cappedTotal; offset += TASKS_PAGE_SIZE) {
-        offsets.push(offset);
-      }
-      const extraPages = await Promise.all(
-        offsets.map(offset => safeJson(`/workbench/ui/api/tasks?limit=${TASKS_PAGE_SIZE}&offset=${offset}`)),
-      );
-      if (signal.aborted) return null;
-      const seen = new Set(collected.map(item => item?.jobId).filter(Boolean));
-      for (const page of extraPages) {
-        if (!page || !Array.isArray(page.items)) continue;
-        for (const item of page.items) {
-          if (!item || typeof item !== 'object') continue;
-          if (item.jobId && seen.has(item.jobId)) continue;
-          if (item.jobId) seen.add(item.jobId);
-          collected.push(item);
-        }
-      }
+  /**
+   * The session this DSH window is showing. The gateway can scope the task list to it, and the
+ * scoped list is complete for that session — so ONE page is enough.
+ */
+  const resolveOriginSessionId = () => {
+    const explicit = typeof options.originSessionId === 'function' ? options.originSessionId() : options.originSessionId;
+    const candidates = [explicit];
+    try {
+      const active = ctx?.sessions?.active?.getSnapshot?.() ?? ctx?.conversation?.activeSessionId;
+      candidates.push(typeof active === 'string' ? active : active?.id);
+    } catch { /* the host does not expose an active session */ }
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
     }
-    return collected;
+    return '';
   };
 
-  const refresh = async () => {
-    if (disposed || !active || !fetchImpl) return;
-    if (typeof document !== 'undefined' && document.hidden) return;
-    const seq = ++refreshSeq;
-    pollController?.abort();
-    const current = new AbortController();
-    pollController = current;
+  /**
+   * The task list for this session, in ONE page.
+   *
+   * The old walk asked for every page of the GLOBAL list (up to 4 pages, ~4.4 MB) on every round.
+   * A round that cannot finish inside the poll interval was aborted and thrown away, so the panel
+   * stayed empty for minutes. The origin-scoped list is one page and covers this session AND the
+   * tasks its own children dispatched (`includeDescendants=1`), which is the same delegation chain
+   * the SSE scope and the snapshot counts use.
+ */
+  const fetchAllTasks = async safeJson => {
+    const origin = resolveOriginSessionId();
+    const query = origin
+      ? `originSessionId=${encodeURIComponent(origin)}&includeDescendants=1&filter=all&limit=${TASKS_PAGE_SIZE}`
+      : `filter=all&limit=${TASKS_PAGE_SIZE}`;
+    const body = await safeJson(`/workbench/ui/api/tasks?${query}`);
+    if (!body || !Array.isArray(body.items)) return null;
+    return body.items.filter(item => item && typeof item === 'object');
+  };
+
+  /** Apply the host's session list; true when the projection changed. */
+  const applySessions = sessionsBody => {
+    if (!sessionsBody || typeof sessionsBody !== 'object') return false;
+    const nextAvailable = sessionsBody.available === true;
+    const nextDshIds = new Set(
+      Array.isArray(sessionsBody.sessionIds) ? sessionsBody.sessionIds.filter(id => typeof id === 'string' && id) : [],
+    );
+    const nextDshRunning = new Set(
+      Array.isArray(sessionsBody.runningSessionIds) ? sessionsBody.runningSessionIds.filter(id => typeof id === 'string' && id) : [],
+    );
+    if (nextAvailable === available && sameSet(nextDshIds, dshSessionIds) && sameSet(nextDshRunning, dshRunningIds)) return false;
+    available = nextAvailable;
+    dshSessionIds = nextDshIds;
+    dshRunningIds = nextDshRunning;
+    return true;
+  };
+
+  /**
+   * A read that failed is logged, at most once a minute.
+   *
+   * The old reader swallowed every error without a word, so a permanently failing read looked
+   * exactly like a slow one. Only the route (never the query) is logged: the origin session id is
+   * an id, not a secret, but the query is not needed to diagnose anything.
+   */
+  let lastFailureLogAt = 0;
+  const warnRefreshFailure = url => {
+    const now = Date.now();
+    if (now - lastFailureLogAt < 60_000) return;
+    lastFailureLogAt = now;
+    const route = String(url).split('?')[0];
+    console.warn('[oneagents-a2a] workbench read failed:', route);
+  };
+
+  /**
+   * Apply the task list; true when the rows changed.
+   *
+   * `expectedVersion` is the task version the caller started from. A round that was already in
+   * flight when an SSE snapshot arrived must not overwrite the newer rows it never saw, so it only
+   * applies its own rows while the version is still the one it read.
+   */
+  const applyTaskItems = (allTaskItems, expectedVersion) => {
+    if (!Array.isArray(allTaskItems)) return false;
+    if (expectedVersion !== undefined && expectedVersion !== taskVersion) return false;
+    const nextTasks = allTaskItems.filter(item => item && typeof item === 'object');
+    const nextSig = tasksSignature(nextTasks);
+    if (nextSig === lastTasksSig) return false;
+    tasks = nextTasks;
+    lastTasksSig = nextSig;
+    return true;
+  };
+
+  /** Rebuild the derived sets and publish the projection when it moved. */
+  const commitChanged = changed => {
+    if (!changed) return;
+    if (rebuildDerivedSets()) notifyAll(true);
+  };
+
+  /**
+   * One read round. Every request gets its OWN 8s window, so a slow task list can never hold the
+   * session list hostage: whatever answered in time is applied, and the rest is simply missing for
+   * this round (the next round re-reads it).
+   */
+  const runRefreshRound = async () => {
+    const controller = new AbortController();
+    roundController = controller;
     loading = true;
     emitUi();
+    // The task version this round started from: an SSE snapshot that lands mid-round is newer.
+    const versionAtStart = taskVersion;
+
+    /** One request signal: the round's teardown plus the 8s fetch window. */
+    const requestSignal = () => {
+      const own = new AbortController();
+      const timer = setTimeout(() => own.abort(), fetchWindowMs);
+      // A background read window must never be the reason a process stays alive.
+      timer?.unref?.();
+      const onRoundAbort = () => own.abort();
+      controller.signal.addEventListener('abort', onRoundAbort, { once: true });
+      return {
+        signal: own.signal,
+        release: () => {
+          clearTimeout(timer);
+          controller.signal.removeEventListener('abort', onRoundAbort);
+        },
+      };
+    };
 
     const safeJson = async url => {
+      const request = requestSignal();
       try {
-        const response = await fetchImpl(url, { credentials: 'same-origin', signal: current.signal });
-        if (!response || !response.ok) return null;
+        const response = await fetchImpl(url, { credentials: 'same-origin', signal: request.signal });
+        if (!response || !response.ok) {
+          warnRefreshFailure(url);
+          return null;
+        }
         return await response.json();
       } catch {
+        // An aborted request is the read window doing its job, not a failure worth reporting.
+        if (!request.signal.aborted) warnRefreshFailure(url);
         return null;
+      } finally {
+        request.release();
       }
     };
 
     try {
-      const [sessionsBody, allTaskItems] = await Promise.all([
-        safeJson('/workbench/ui/api/dsh/sessions'),
-        fetchAllTasks(current.signal),
+      // Each half settles on its own: the session list is applied as soon as it answers, and the
+      // task list is applied when (and if) it answers inside its own window.
+      await Promise.allSettled([
+        safeJson('/workbench/ui/api/dsh/sessions').then(body => {
+          if (disposed || !active) return;
+          commitChanged(applySessions(body));
+        }),
+        fetchAllTasks(safeJson).then(items => {
+          if (disposed || !active) return;
+          commitChanged(applyTaskItems(items, versionAtStart));
+        }),
       ]);
-      if (disposed || current.signal.aborted || seq !== refreshSeq) return;
-
-      let changed = false;
-      let listProjectionChanged = false;
-
-      if (sessionsBody && typeof sessionsBody === 'object') {
-        const nextAvailable = sessionsBody.available === true;
-        const nextDshIds = new Set(
-          Array.isArray(sessionsBody.sessionIds) ? sessionsBody.sessionIds.filter(id => typeof id === 'string' && id) : [],
-        );
-        const nextDshRunning = new Set(
-          Array.isArray(sessionsBody.runningSessionIds) ? sessionsBody.runningSessionIds.filter(id => typeof id === 'string' && id) : [],
-        );
-        if (nextAvailable !== available || !sameSet(nextDshIds, dshSessionIds) || !sameSet(nextDshRunning, dshRunningIds)) {
-          available = nextAvailable;
-          dshSessionIds = nextDshIds;
-          dshRunningIds = nextDshRunning;
-          changed = true;
-        }
-      }
-
-      if (Array.isArray(allTaskItems)) {
-        const nextTasks = allTaskItems.filter(item => item && typeof item === 'object');
-        const nextSig = tasksSignature(nextTasks);
-        if (nextSig !== lastTasksSig) {
-          tasks = nextTasks;
-          lastTasksSig = nextSig;
-          changed = true;
-        }
-      }
-
-      if (changed) {
-        listProjectionChanged = rebuildDerivedSets();
-      }
-      if (listProjectionChanged) {
-        loading = false;
-        notifyAll(true);
-      }
-      reschedulePoll();
     } catch {
-      /* Network / abort failures leave current known set intact. */
+      /* Network / abort failures leave the current known set intact. */
     } finally {
-      if (!disposed && seq === refreshSeq && loading) {
+      if (roundController === controller) roundController = undefined;
+      if (!disposed && loading) {
         loading = false;
         emitUi();
       }
     }
+  };
+
+  /**
+   * Read the current state.
+   *
+   * A running round is NEVER aborted, and its result is NEVER thrown away: a caller that arrives
+   * while a round is in flight is SKIPPED, the round keeps running and lands, and the requested
+   * read runs right after it. That is what keeps a burst of `task_updated` events from starving
+   * the panel: the in-flight read always applies, and the events that arrived meanwhile are
+   * coalesced into exactly one more read.
+   *
+   * @param {{ joinOnly?: boolean }} [refreshOptions] `joinOnly` joins the running round without
+   * asking for another one (the poll chain uses it).
+   */
+  const refresh = async (refreshOptions = {}) => {
+    if (disposed || !active || !fetchImpl) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (roundPromise) {
+      if (refreshOptions.joinOnly === true) return;
+      // The running round is NOT aborted and its rows are kept. The requested read is coalesced
+      // into ONE more round that starts as soon as the running one settles.
+      roundAgain = true;
+      return;
+    }
+    roundPromise = (async () => {
+      try {
+        do {
+          roundAgain = false;
+          await runRefreshRound();
+        } while (roundAgain && !disposed && active);
+      } finally {
+        roundPromise = undefined;
+      }
+    })();
+    return roundPromise;
+  };
+
+  /**
+   * Apply a task list that arrived over SSE.
+   *
+   * The rows are the same projection the REST list returns, so the panel can render from the
+   * first frame instead of waiting for a round-trip to finish. The task version is bumped, so a
+   * REST round that was already in flight cannot overwrite these newer rows.
+   */
+  const applyTasks = items => {
+    if (disposed || !Array.isArray(items)) return false;
+    taskVersion += 1;
+    const changed = applyTaskItems(items);
+    if (changed) commitChanged(true);
+    return changed;
   };
 
   const onVisible = () => {
@@ -638,7 +774,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
       document.addEventListener('visibilitychange', onVisible);
     }
     void refresh();
-    reschedulePoll();
+    schedulePoll();
     notifyAll(true);
   };
 
@@ -646,12 +782,13 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     if (!active) return;
     active = false;
     if (pollTimer !== undefined) {
-      clearInterval(pollTimer);
+      clearTimeout(pollTimer);
       pollTimer = undefined;
-      pollIntervalMs = 0;
     }
-    pollController?.abort();
-    pollController = undefined;
+    // The round that is running is torn down here; a round that is NOT running is never aborted.
+    roundController?.abort();
+    roundController = undefined;
+    roundAgain = false;
     loading = false;
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', onVisible);
@@ -792,6 +929,7 @@ export function createA2ASidebarVisibility(ctx, options = {}) {
     stop,
     dispose,
     refresh,
+    applyTasks,
     setEnabled,
     toggle,
     noteLocalSession,

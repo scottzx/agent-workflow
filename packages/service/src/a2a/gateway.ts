@@ -150,6 +150,11 @@ export type { RemoteAgentNotice } from './notices.js';
 const string = z.string().trim().min(1).max(512);
 /** A reasoning effort id from the host model catalog; opaque but bounded. */
 const reasoningSchema = z.string().trim().min(1).max(64);
+/**
+ * How many task rows a `snapshot` frame may carry. It matches the REST page size, so the first
+ * frame is exactly what one `GET /workbench/tasks` page would return.
+ */
+const WORKBENCH_EVENT_SNAPSHOT_TASK_LIMIT = 200;
 const endpoint = z.string().url().refine(value => {
   const url = new URL(value);
   return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
@@ -8014,20 +8019,31 @@ export class RemoteAgentGateway {
   }
   /** The gateway's own wrapper job for one attempt (it holds the gateway-measured atomic gate receipt). */
   private gatewayJobFor(attemptId: string) { return this.state.jobs.find(item => item.attemptId === attemptId); }
-  workbenchList(query: WorkbenchListQuery & { originSessionId?: string } = {}) {
-    const { originSessionId, ...rest } = query;
+  workbenchList(query: WorkbenchListQuery & { originSessionId?: string; includeDescendants?: boolean | '1' } = {}) {
+    const { originSessionId, includeDescendants, ...rest } = query;
     if (!originSessionId) return listWorkbenchTasksFromSource(this.workbenchSource(), rest);
     // PR-Step1: an origin-scoped list still counts exactly. Each filter is paged through the same
     // projection, then narrowed to the requested origin, so `total`/`counts` describe the SCOPED set.
+    // `includeDescendants` widens the scope to the delegation chain below this origin, which is the
+    // SAME chain the SSE scope and the approvals use: a panel that asks for "this session's
+    // subtasks" must also see the tasks its own children dispatched.
     const filter = rest.filter ?? 'all';
     const offset = Math.max(0, Math.trunc(rest.offset ?? 0));
     const limit = Math.min(200, Math.max(1, Math.trunc(rest.limit ?? 50)));
     const counts = { all: 0, pending: 0, working: 0, failed: 0 };
     let matches: AcpTaskSummary[] = [];
+    // The delegation scope is computed ONCE per request: walking the ancestor chain of every job
+    // is expensive, and the four filter kinds must not each pay for it.
+    const lineageScope = includeDescendants === true || includeDescendants === '1'
+      ? this.workbenchOriginJobIds(originSessionId)
+      : undefined;
+    const scoped = lineageScope
+      ? (kind: 'all' | 'pending' | 'working' | 'failed') => this.lineageWorkbenchTasks(originSessionId, kind, lineageScope)
+      : (kind: 'all' | 'pending' | 'working' | 'failed') => this.scopedWorkbenchTasks(originSessionId, kind);
     for (const kind of ['all', 'pending', 'working', 'failed'] as const) {
-      const scoped = this.scopedWorkbenchTasks(originSessionId, kind);
-      counts[kind] = scoped.length;
-      if (kind === filter) matches = scoped;
+      const list = scoped(kind);
+      counts[kind] = list.length;
+      if (kind === filter) matches = list;
     }
     return { items: matches.slice(offset, offset + limit), total: matches.length, counts, offset, limit };
   }
@@ -8038,6 +8054,23 @@ export class RemoteAgentGateway {
     for (;;) {
       const page = listWorkbenchTasksFromSource(source, { filter, limit: 200, offset });
       for (const item of page.items) if (item.originSessionId === originSessionId) matches.push(item);
+      offset += page.items.length;
+      if (page.items.length === 0 || offset >= page.total) break;
+    }
+    return matches;
+  }
+  /**
+   * Every visible task owned by this origin session OR delegated below it, across all pages of one
+   * filter. The delegation chain is the one `workbenchOriginJobIds` walks, so the rows, the SSE
+   * scope and the snapshot counts all describe the SAME set.
+   */
+  private lineageWorkbenchTasks(originSessionId: string, filter: 'all' | 'pending' | 'working' | 'failed', scope?: Set<string>): AcpTaskSummary[] {
+    const jobScope = scope ?? this.workbenchOriginJobIds(originSessionId);
+    const source = this.workbenchSource(), matches: AcpTaskSummary[] = [];
+    let offset = 0;
+    for (;;) {
+      const page = listWorkbenchTasksFromSource(source, { filter, limit: 200, offset });
+      for (const item of page.items) if (jobScope.has(item.jobId)) matches.push(item);
       offset += page.items.length;
       if (page.items.length === 0 || offset >= page.total) break;
     }
@@ -8367,7 +8400,19 @@ export class RemoteAgentGateway {
       if (!jobIds.has(request.jobId)) return false;
       try { return projectProcessRequest(request, now).status === 'pending'; } catch { return false; }
     }).length;
-    return { cursor: this.workbenchEvents.cursor, serverTime: new Date(now).toISOString(), activeTaskCount, pendingApprovalCount };
+    // A scoped subscriber also gets the task rows it would fetch over REST, in the SAME scope and
+    // under the SAME allow-list, so the first frame can render the panel instead of leaving it
+    // empty until a second round-trip lands. The scope is the delegation chain, exactly like the
+    // counts above and like the SSE filter: a panel sees the tasks its own children dispatched.
+    // An unscoped stream carries counts only: its task set is the whole gateway and must never be
+    // pushed to every subscriber.
+    let tasks: AcpTaskSummary[] = [];
+    if (originSessionId !== undefined && (!allowed || allowed.has(originSessionId))) {
+      try {
+        tasks = this.lineageWorkbenchTasks(originSessionId, 'all').slice(0, WORKBENCH_EVENT_SNAPSHOT_TASK_LIMIT);
+      } catch { tasks = []; }
+    }
+    return { cursor: this.workbenchEvents.cursor, serverTime: new Date(now).toISOString(), activeTaskCount, pendingApprovalCount, tasks };
   }
   /**
    * The Async Todo Watchdog (§4.4, A23–A26). ONE pass over every origin's board, doing two independent
@@ -11103,8 +11148,11 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             // Step-1: a read-only origin scope. Present, only the tasks this origin session owns are
             // listed; pagination and `total` describe the scoped set, never the global one.
             originSessionId: z.string().min(1).max(512).optional(),
+            // `includeDescendants=1` widens the scope to the delegation chain below this origin, so
+            // a panel that lists "this session's subtasks" also sees the tasks its children dispatched.
+            includeDescendants: z.enum(['0', '1']).optional(),
             limit: z.coerce.number().int().min(1).max(200).optional(), offset: z.coerce.number().int().min(0).optional() }).strict().parse(Object.fromEntries(url.searchParams));
-          return reply(200, gateway.workbenchList(query));
+          return reply(200, gateway.workbenchList({ ...query, includeDescendants: query.includeDescendants === '1' }));
         }
         // ---------------------------------------------------------------------------------------
         // PR-D read-only Todo view (§6.5, §7.5). Same authentication and cross-origin guard as every
