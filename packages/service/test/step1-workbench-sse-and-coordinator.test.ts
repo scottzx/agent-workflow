@@ -80,7 +80,7 @@ function openEvents(base: string, query = '', headers: Record<string, string> = 
 
 interface Fixture {
   base: string; gateway: any;
-  seed: (originSessionId: string, options?: { parentJobId?: string; executionStatus?: 'working' | 'completed' }) => { jobId: string; attemptId: string };
+  seed: (originSessionId: string, options?: { parentJobId?: string; executionStatus?: 'working' | 'completed'; sessionId?: string }) => { jobId: string; attemptId: string };
   request: (path: string, init?: RequestInit) => Promise<Response>;
   close: () => Promise<void>;
 }
@@ -111,7 +111,7 @@ async function fixture(t: TestContext, options: { bufferSize?: number; maxStream
       ...(seedOptions.parentJobId ? { parentJobRef: { sourceId: gateway.ledger.sourceId, jobId: seedOptions.parentJobId },
         parentAttemptId: gateway.ledger.getJobSummary(seedOptions.parentJobId)?.currentAttemptId } : {}) });
     gateway.ledger.markDispatching(prepared.attempt.attemptId);
-    gateway.ledger.accept(prepared.attempt.attemptId, { taskId: `task-${prepared.job.jobId}`, sessionId: 'fixture-session' },
+    gateway.ledger.accept(prepared.attempt.attemptId, { taskId: `task-${prepared.job.jobId}`, sessionId: seedOptions.sessionId ?? 'fixture-session' },
       { executionStatus: seedOptions.executionStatus ?? 'working' });
     return { jobId: prepared.job.jobId, attemptId: prepared.attempt.attemptId };
   };
@@ -262,6 +262,85 @@ test('the SSE filter matches origin sessions and their delegation ancestors, nev
   await new Promise(done => setTimeout(done, 120));
   assert.deepEqual(parseFrames(stranger.body), [], 'a stranger origin receives nothing');
   coach.close(); stranger.close(); byJob.close();
+});
+
+test('the first SSE frame carries the scoped task rows, so the panel can render without a round-trip', async t => {
+  const app = await fixture(t);
+  const mine = app.seed('coach-a');
+  const other = app.seed('coach-b');
+
+  const stream = await openEvents(app.base, '?originSessionId=coach-a');
+  const snapshot = await stream.waitForEvent('snapshot');
+  const tasks = snapshot.data.tasks as { jobId: string; originSessionId: string }[];
+  assert.ok(Array.isArray(tasks), 'the snapshot carries the task rows');
+  assert.deepEqual(tasks.map(task => task.jobId), [mine.jobId]);
+  assert.equal(tasks.every(task => task.originSessionId === 'coach-a'), true, 'the rows are scoped to the subscription');
+  stream.close();
+
+  const otherStream = await openEvents(app.base, '?originSessionId=coach-b');
+  const otherSnapshot = await otherStream.waitForEvent('snapshot');
+  assert.deepEqual((otherSnapshot.data.tasks as { jobId: string }[]).map(task => task.jobId), [other.jobId]);
+  otherStream.close();
+
+  // An unscoped stream must never carry the whole gateway task list to every subscriber.
+  const unscoped = await openEvents(app.base);
+  const unscopedSnapshot = await unscoped.waitForEvent('snapshot');
+  assert.deepEqual(unscopedSnapshot.data.tasks, []);
+  unscoped.close();
+});
+
+test('the scoped task list, the descendant scope and the SSE snapshot all describe the SAME set', async t => {
+  const app = await fixture(t);
+  app.seed('coach-a');
+  app.seed('coach-a');
+  app.seed('coach-b');
+
+  const exact = await (await app.request('/workbench/tasks?originSessionId=coach-a&filter=all&limit=200')).json() as
+    { total: number; items: { jobId: string }[] };
+  const withDescendants = await (await app.request('/workbench/tasks?originSessionId=coach-a&includeDescendants=1&filter=all&limit=200')).json() as
+    { total: number; items: { jobId: string }[] };
+
+  // The descendant scope is a SUPERSET of the exact one: it also carries the tasks this origin's
+  // own children dispatched, which is what the A2A panel lists.
+  assert.ok(withDescendants.total >= exact.total);
+  for (const item of exact.items) {
+    assert.ok(withDescendants.items.some(row => row.jobId === item.jobId), 'the exact scope stays inside the descendant scope');
+  }
+  assert.equal(withDescendants.items.every(item => item.originSessionId === 'coach-a' || item.originSessionId === 'coach-b'), true,
+    'a stranger origin never leaks into another origin\'s scope');
+
+  // The snapshot must use the SAME scope, or the panel would show a different list than the REST
+  // projection it falls back to.
+  const stream = await openEvents(app.base, '?originSessionId=coach-a');
+  const snapshot = await stream.waitForEvent('snapshot');
+  const snapshotTasks = (snapshot.data.tasks as { jobId: string }[]).map(task => task.jobId).sort();
+  assert.deepEqual(snapshotTasks, withDescendants.items.map(item => item.jobId).sort(),
+    'the snapshot rows and the descendant-scoped REST rows are the same set');
+  stream.close();
+});
+
+test('the descendant scope reaches the tasks a CHILD session dispatched', async t => {
+  const app = await fixture(t);
+  // The parent ran AS the child session, so the child's own dispatch is a delegation hop below it.
+  const parent = app.seed('coach-a', { sessionId: 'child-session' });
+  const nested = app.seed('child-session');
+
+  const exact = await (await app.request('/workbench/tasks?originSessionId=coach-a&filter=all&limit=200')).json() as
+    { total: number; items: { jobId: string }[] };
+  assert.equal(exact.total, 1, 'the exact scope holds only the origin\'s own row');
+  assert.equal(exact.items[0]!.jobId, parent.jobId);
+
+  const withDescendants = await (await app.request('/workbench/tasks?originSessionId=coach-a&includeDescendants=1&filter=all&limit=200')).json() as
+    { total: number; items: { jobId: string; originSessionId: string }[] };
+  assert.equal(withDescendants.total, 2, 'the descendant scope also holds the child session\'s row');
+  assert.deepEqual(new Set(withDescendants.items.map(item => item.jobId)), new Set([parent.jobId, nested.jobId]));
+
+  // The SSE snapshot uses the SAME scope, so the panel and the REST projection agree.
+  const stream = await openEvents(app.base, '?originSessionId=coach-a');
+  const snapshot = await stream.waitForEvent('snapshot');
+  assert.deepEqual(new Set((snapshot.data.tasks as { jobId: string }[]).map(task => task.jobId)),
+    new Set([parent.jobId, nested.jobId]), 'the snapshot carries the delegated row too');
+  stream.close();
 });
 
 test('the hub itself matches an event through a descendant\'s ancestor origin sessions', () => {
