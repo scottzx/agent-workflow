@@ -18,6 +18,9 @@ import type {
     AcpTodoRow,
     AcpTodoStep,
     AcpTodoSummary,
+    AcpTodoTraceEstimate,
+    AcpTodoTraceProjection,
+    AcpTodoTraceStats,
 } from './types.js';
 
 export type ProgressSegmentBucket = 'completed' | 'in_progress' | 'attention' | 'failed' | 'pending';
@@ -827,4 +830,121 @@ export function lifecycleForProgressBucket(bucket: ProgressSegmentBucket): AcpTo
         default:
             return 'all';
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Trace projection (`summary.traceProjection`) and per-Todo trace statistics (`traceStats`).
+// Every number comes straight from the gateway projection — the page only formats it, never
+// recomputes or fabricates a value.
+// ---------------------------------------------------------------------------------------------
+
+export interface TodoTraceProjectionMetric {
+    key: 'activeChains' | 'gateCoverage' | 'rework' | 'remaining';
+    label: string;
+    value: string;
+}
+
+export interface TodoTraceBadge {
+    key: 'duration' | 'gates' | 'attempts';
+    label: string;
+    value: string;
+}
+
+/**
+ * True when a Todo's traceStats really carries execution facts. The backend zero shape
+ * (`attemptCount: 0`, `durationMs: null`, `gateTotal: 0`) has nothing to show, so no badge row
+ * is rendered for a never-dispatched Todo.
+ */
+export function hasTodoTraceStats(stats: AcpTodoTraceStats | null | undefined): stats is AcpTodoTraceStats {
+    return Boolean(stats && (stats.attemptCount > 0 || stats.gateTotal > 0 || stats.durationMs !== null));
+}
+
+/** Compact duration text used inside a traceStats badge, e.g. "1.2 秒" / "3 分 20 秒". */
+export function formatTodoTraceDuration(durationMs: number | null | undefined, lang: GlossaryLanguage = 'zh-CN'): string {
+    if (durationMs === null || durationMs === undefined || !Number.isFinite(durationMs)) return '—';
+    const zh = lang === 'zh-CN';
+    const ms = Math.max(0, Math.round(durationMs));
+    if (ms < 1000) return zh ? `${ms} 毫秒` : `${ms} ms`;
+    const seconds = ms / 1000;
+    if (seconds < 60) {
+        const text = seconds < 10 ? seconds.toFixed(1) : String(Math.round(seconds));
+        return zh ? `${text} 秒` : `${text} s`;
+    }
+    const minutes = Math.floor(seconds / 60);
+    const rest = Math.round(seconds % 60);
+    if (minutes < 60) return zh ? `${minutes} 分 ${rest} 秒` : `${minutes} min ${rest} s`;
+    const hours = Math.floor(minutes / 60);
+    return zh ? `${hours} 小时 ${minutes % 60} 分` : `${hours} h ${minutes % 60} min`;
+}
+
+/** Format the deterministic remaining-time band as the value next to "预计剩余": "~12 分". */
+export function formatTodoTraceRemaining(estimate: AcpTodoTraceEstimate, lang: GlossaryLanguage = 'zh-CN'): string {
+    const zh = lang === 'zh-CN';
+    if (estimate.medianMs < 60_000) return zh ? '不足 1 分' : '<1 min';
+    const minutes = Math.max(1, Math.round(estimate.medianMs / 60_000));
+    if (minutes < 60) return zh ? `~${minutes} 分` : `~${minutes} min`;
+    const hours = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    return zh ? `~${hours} 小时 ${rest} 分` : `~${hours} h ${rest} min`;
+}
+
+/**
+ * The scoped trace projection metrics shown at the top of the todos view. gate coverage appears
+ * only when a gate exists (`gateTotal > 0`), rework only when non-zero, and the remaining-time
+ * estimate only when the backend produced one — a missing estimate is never invented here.
+ */
+export function todoTraceProjectionMetrics(
+    projection: AcpTodoTraceProjection | null | undefined,
+    lang: GlossaryLanguage = 'zh-CN',
+): TodoTraceProjectionMetric[] {
+    if (!projection) return [];
+    const zh = lang === 'zh-CN';
+    const metrics: TodoTraceProjectionMetric[] = [
+        { key: 'activeChains', label: zh ? '活跃链路' : 'Active chains', value: String(projection.activeChains) },
+    ];
+    if (projection.gateTotal > 0) {
+        metrics.push({ key: 'gateCoverage', label: zh ? '门禁' : 'Gates', value: `${projection.gatePassed}/${projection.gateTotal}` });
+    }
+    if (projection.reworkCount > 0) {
+        metrics.push({ key: 'rework', label: zh ? '返工' : 'Rework', value: String(projection.reworkCount) });
+    }
+    if (projection.estimatedRemainingMs) {
+        metrics.push({
+            key: 'remaining',
+            label: zh ? '预计剩余' : 'Est. remaining',
+            value: formatTodoTraceRemaining(projection.estimatedRemainingMs, lang),
+        });
+    }
+    return metrics;
+}
+
+/** Compact per-Todo traceStats badges: duration / gate coverage / rounds, each only when measured. */
+export function todoTraceBadges(
+    stats: AcpTodoTraceStats | null | undefined,
+    lang: GlossaryLanguage = 'zh-CN',
+): TodoTraceBadge[] {
+    if (!hasTodoTraceStats(stats)) return [];
+    const zh = lang === 'zh-CN';
+    const badges: TodoTraceBadge[] = [];
+    if (stats.durationMs !== null) {
+        badges.push({ key: 'duration', label: zh ? '耗时' : 'Time', value: formatTodoTraceDuration(stats.durationMs, lang) });
+    }
+    if (stats.gateTotal > 0) {
+        badges.push({ key: 'gates', label: zh ? '门禁' : 'Gates', value: `${stats.gatePassed}/${stats.gateTotal}` });
+    }
+    if (stats.attemptCount > 0) {
+        badges.push({ key: 'attempts', label: zh ? '轮次' : 'Rounds', value: String(stats.attemptCount) });
+    }
+    return badges;
+}
+
+/**
+ * Read-only hash for the "轨迹 →" link: the telemetry module with the owning session and the
+ * Todo's latest trace identity. Pure string work so the tests assert it without a DOM; `main.tsx`
+ * reads the same two query names back with `telemetryFocusFromHash` in `routing.ts`.
+ */
+export function todoTraceHref(originSessionId: string, stats: AcpTodoTraceStats | null | undefined): string | undefined {
+    const traceId = stats?.latestTraceId ?? stats?.latestJobId ?? null;
+    if (!traceId) return undefined;
+    return `#acp/telemetry?session=${encodeURIComponent(originSessionId)}&trace=${encodeURIComponent(traceId)}`;
 }

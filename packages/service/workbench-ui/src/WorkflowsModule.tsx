@@ -430,13 +430,15 @@ export function WorkflowsModule({
 
     return (
         <div class="acp-workflow-module">
-            <InfoHint
-                summary={text('工作流治理说明', 'Workflow governance')}
-                detail={text(
-                    '每个工作流定义（.1agents/workflows/<id>.json）均带独立摘要与版本历史；本页仅做版本查看与治理，不派单、不修改源码。',
-                    'Each workflow definition (.1agents/workflows/<id>.json) keeps its own digest and version history; this page only reads and governs versions without dispatching or editing source.',
-                )}
-            />
+            <details className="acp-readonly-disclosure">
+                <summary>{text('只读视图说明', 'Read-only view notes')}</summary>
+                <p class="acp-readonly-disclosure-body">
+                    {text(
+                        '工作流是一等资产：每个 .1agents/workflows/<workflowId>.json 都有独立摘要与版本历史。这里只读取和做版本治理，不派单、不改源码。',
+                        'A workflow is an asset of its own: every .1agents/workflows/<workflowId>.json has its own digest and version history. This page only reads and governs versions; it dispatches nothing and edits no source.'
+                    )}
+                </p>
+            </details>
             <nav class="acp-workbench-views" aria-label={text('工作流阶段', 'Workflow stage')}>
                 {STAGES.map(value => (
                     <button key={value} type="button" aria-pressed={stage === value} onClick={() => setStage(value)}>

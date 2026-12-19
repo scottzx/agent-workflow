@@ -34,3 +34,55 @@ export function hashForModule(module: AcpModule, telemetrySubtab?: TelemetrySubt
     }
     return `#acp/${module}`;
 }
+
+export type WorkbenchEmbedMode = 'trajectory';
+
+export interface WorkbenchEmbedConfig {
+    embed?: WorkbenchEmbedMode;
+    sessionId?: string;
+}
+
+/** Parse optional `?embed=trajectory&sessionId=...` query parameters safely without a DOM. */
+export function embedConfigFromSearch(search: string): WorkbenchEmbedConfig {
+    const raw = search.startsWith('?') ? search.slice(1) : search;
+    if (!raw) return {};
+    const params = new URLSearchParams(raw);
+    const embedRaw = (params.get('embed') ?? '').trim();
+    const embed: WorkbenchEmbedMode | undefined = embedRaw === 'trajectory' ? 'trajectory' : undefined;
+    const sidRaw = (params.get('sessionId') ?? '').trim();
+    const sessionId = sidRaw && sidRaw.length <= 512 && !/[\u0000-\u001f\u007f]/.test(sidRaw) ? sidRaw : undefined;
+    return {
+        ...(embed ? { embed } : {}),
+        ...(sessionId ? { sessionId } : {}),
+    };
+}
+
+export interface TelemetryHashFocus {
+    sessionId?: string;
+    traceId?: string;
+}
+
+function safeFocusValue(raw: string | null): string | undefined {
+    const value = (raw ?? '').trim();
+    if (!value || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) return undefined;
+    return value;
+}
+
+/**
+ * Parse the read-only telemetry deep link written by the Todo "轨迹 →" button:
+ * `#acp/telemetry?session=<sessionId>&trace=<traceId>` (either part optional). Returns `undefined`
+ * for any other hash so an unrelated route can never smuggle a focus target in.
+ */
+export function telemetryFocusFromHash(hash: string): TelemetryHashFocus | undefined {
+    if (moduleFromHash(hash) !== 'telemetry') return undefined;
+    const queryAt = hash.indexOf('?');
+    if (queryAt < 0) return undefined;
+    const params = new URLSearchParams(hash.slice(queryAt + 1));
+    const sessionId = safeFocusValue(params.get('session'));
+    const traceId = safeFocusValue(params.get('trace'));
+    if (!sessionId && !traceId) return undefined;
+    return {
+        ...(sessionId ? { sessionId } : {}),
+        ...(traceId ? { traceId } : {}),
+    };
+}
