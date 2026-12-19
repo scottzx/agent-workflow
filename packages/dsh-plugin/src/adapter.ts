@@ -37,7 +37,8 @@ import { toSafeError } from '@1agents/acp-service/runtime';
 import { capacityPendingOf, noteProcessCapacity, noteProcessReady, noteSessionRestore, requestWhenAdmitted } from './process-admission.js';
 import { acpFromProcessView, type ProcessQuestionInput, type ProcessRequestClient } from './process-requests.js';
 import { steerApprovalRejectionNote } from './native-approvals.js';
-import { AgentSessionSettings, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
+import type { A2AAcpConfigOption, A2AAcpConfigOptionChoice, A2AAcpOptionItem, A2AAcpOptions, A2AOptionCatalog } from '@1agents/acp-service/a2a';
+import { AgentSessionSettings, migrateOptionId, pinnedModeError, pinnedOptionError, replayPinnedOptions } from './session-settings.js';
 import { isForwardableSource, selectPromptInput, sourceOf } from './prompt-input.js';
 import {
   collectDurableUserMessages,
@@ -45,7 +46,7 @@ import {
   type DshAttachmentStoreLike,
   type DshFsPathMapperLike,
 } from './prompt-attachments.js';
-import type { AcpMcpSessionContext } from './mcp-registry.js';
+import { acpMcpExecutionContextForSession, type AcpMcpSessionContext } from './mcp-registry.js';
 
 // Owned by dsh-sandbox-policy, which this plugin does not link: the last logged sandbox/mode switch, or null.
 declare module '@deepseek-ai/dsh-session-projection/types' {
@@ -200,6 +201,30 @@ class Queue<T> {
   }
 }
 
+/** Flatten a single-level or grouped ACP SessionConfigOption into `{ value, name? }` choices. */
+function flattenConfigOptionChoices(option: unknown): A2AAcpConfigOptionChoice[] {
+  const choices: A2AAcpConfigOptionChoice[] = [];
+  const rawList = option && typeof option === 'object' && Array.isArray((option as { options?: unknown }).options)
+    ? (option as { options: readonly unknown[] }).options
+    : [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as { value?: unknown; name?: unknown; options?: unknown };
+    if (typeof record.value === 'string' && record.value) {
+      choices.push({ value: record.value, ...(typeof record.name === 'string' && record.name ? { name: record.name } : {}) });
+    }
+    if (!Array.isArray(record.options)) continue;
+    for (const child of record.options) {
+      if (!child || typeof child !== 'object') continue;
+      const c = child as { value?: unknown; name?: unknown };
+      if (typeof c.value === 'string' && c.value) {
+        choices.push({ value: c.value, ...(typeof c.name === 'string' && c.name ? { name: c.name } : {}) });
+      }
+    }
+  }
+  return choices;
+}
+
 /** Re-exported so the workbench→ACP view mapping can be unit tested without a linked DeepSeek Harness install. */
 export { acpFromProcessView };
 
@@ -217,6 +242,8 @@ export class AcpAdapter implements LlmAdapter {
   private output = new Map<string, (update: SessionUpdate) => void>();
   private lifetime = new AbortController();
   private readonly sessionSettings: AgentSessionSettings;
+  /** Per-session task-scoped ACP options (never persisted to global AgentSessionSettings). */
+  private readonly taskOptions = new Map<string, A2AAcpOptions>();
   /** MCP servers offered when a session is created or restored, aggregated from built-in and plugin providers. */
   mcpServersFor?: (context: AcpMcpSessionContext) => McpServer[] | Promise<McpServer[]>;
   /** Optional hook notified whenever a DSH session binds/restores an ACP & native agent session ID. */
@@ -419,6 +446,115 @@ export class AcpAdapter implements LlmAdapter {
     if (!scope) return;
     this.commandDisposers.set(agent.id, [this.registerPlanFallback(agent, scope)]);
   }
+  /** Register task-scoped ACP options for a DSH session (never persisted to global AgentSessionSettings). */
+  setTaskOptions(sessionId: string, options: A2AAcpOptions | undefined): void {
+    if (options === undefined) this.taskOptions.delete(sessionId);
+    else this.taskOptions.set(sessionId, structuredClone(options));
+  }
+  /**
+   * Probe an ACP Agent's live `configOptions` and `modes` without injecting MCP servers,
+   * minting a DreamMate scoped token, or persisting anything to global AgentSessionSettings.
+   */
+  async probeOptions(input: { agentPreset: string; cwd: string; signal?: AbortSignal }): Promise<A2AOptionCatalog> {
+    if (!input.agentPreset.startsWith('oneagents-acp-')) {
+      throw Object.assign(new Error('probeOptions applies only to oneagents-acp-* presets'), { code: 'OPTION_KIND_MISMATCH' });
+    }
+    const name = input.agentPreset.slice('oneagents-acp-'.length);
+    if (!this.config.agents.includes(name)) {
+      throw Object.assign(new Error(`ACP Agent preset "${input.agentPreset}" is not enabled on this host`), { code: 'PRESET_UNSUPPORTED' });
+    }
+    const endpoint = new URL(`/agents/${encodeURIComponent(name)}`, this.config.serviceUrl);
+    endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+    const handshake = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(60_000), ...(input.signal ? [input.signal] : [])]);
+    const link = await connect(endpoint.href, {
+      update: () => {},
+      permission: async () => ({ outcome: { outcome: 'cancelled' } }),
+      question: async () => ({ outcome: { outcome: 'cancelled' } }),
+      plan: async () => ({ outcome: { outcome: 'cancelled' } }),
+      closed: () => {},
+    }, handshake);
+    let acpSessionId: string | undefined;
+    try {
+      const result = await link.rpc.request('session/new', { cwd: input.cwd, mcpServers: [] }, { cancellationSignal: handshake }) as {
+        sessionId?: string;
+        configOptions?: SessionConfigOption[];
+        modes?: { currentModeId?: string; availableModes?: { id: string; name?: string }[] };
+      };
+      acpSessionId = typeof result.sessionId === 'string' ? result.sessionId : undefined;
+      const rawOptions = Array.isArray(result.configOptions) ? result.configOptions : [];
+      const configOptions: A2AAcpConfigOption[] = rawOptions
+        .filter(opt => opt && typeof opt.id === 'string' && opt.id)
+        .map(opt => ({
+          id: opt.id,
+          ...(typeof opt.name === 'string' && opt.name ? { name: opt.name } : {}),
+          ...(typeof opt.category === 'string' && opt.category ? { category: opt.category } : {}),
+          ...(typeof opt.currentValue === 'string' && opt.currentValue ? { currentValue: opt.currentValue } : {}),
+          options: flattenConfigOptionChoices(opt),
+        }));
+      const currentOptions: A2AAcpOptionItem[] = configOptions
+        .filter(opt => typeof opt.currentValue === 'string' && opt.currentValue)
+        .map(opt => ({ id: opt.id, value: opt.currentValue! }));
+      const modes = Array.isArray(result.modes?.availableModes)
+        ? result.modes!.availableModes.map(m => ({ id: m.id, ...(typeof m.name === 'string' && m.name ? { name: m.name } : {}) }))
+        : undefined;
+      return {
+        kind: 'acp',
+        preset: input.agentPreset,
+        agent: name,
+        current: {
+          ...(typeof result.modes?.currentModeId === 'string' && result.modes.currentModeId ? { modeId: result.modes.currentModeId } : {}),
+          options: currentOptions,
+        },
+        ...(modes?.length ? { modes } : {}),
+        configOptions,
+      };
+    } finally {
+      if (acpSessionId) {
+        await link.rpc.request('session/delete', { sessionId: acpSessionId }, { cancellationSignal: AbortSignal.timeout(5_000) }).catch(() => undefined);
+      }
+      link.close();
+    }
+  }
+  /** Apply task-scoped ACP options (model-first, fail-closed, never saved to global AgentSessionSettings). */
+  private async applyExplicitTaskOptions(
+    name: string,
+    link: Link,
+    sessionId: string,
+    capabilities: Capabilities,
+    taskOptions: A2AAcpOptions,
+    cancellationSignal: AbortSignal,
+  ): Promise<{ optionsApplied: number; modeApplied: boolean }> {
+    let advertised = capabilities.configOptions;
+    let optionsApplied = 0;
+    const migrated = (taskOptions.options ?? []).map(item => {
+      const id = migrateOptionId(name, item.id);
+      const found = advertised.find(opt => opt.id === id);
+      const isModel = found?.category === 'model' || id === 'model';
+      return { id, value: item.value, ...(isModel ? { model: true as const } : {}) };
+    });
+    for (const option of replayPinnedOptions(migrated)) {
+      const mismatch = pinnedOptionError(name, option, advertised);
+      if (mismatch) {
+        const currentOpt = advertised.find(item => item.id === option.id);
+        const choices = currentOpt ? flattenConfigOptionChoices(currentOpt).map(c => c.value).slice(0, 12) : [];
+        const suffix = choices.length ? `. Available for ${option.id}: ${choices.join(', ')}` : '';
+        throw Object.assign(new Error(`${mismatch}${suffix}`), { code: 'OPTION_UNAVAILABLE' });
+      }
+      const current = advertised.find(item => item.id === option.id);
+      if (current?.currentValue === option.value) continue;
+      const next = await link.rpc.request('session/set_config_option', { sessionId, configId: option.id, value: option.value }, { cancellationSignal });
+      advertised = next.configOptions ?? [];
+      capabilities.configOptions = advertised;
+      optionsApplied += 1;
+    }
+    if (!taskOptions.modeId) return { optionsApplied, modeApplied: false };
+    const modeMismatch = pinnedModeError(name, taskOptions.modeId, capabilities.modes?.availableModes);
+    if (modeMismatch) throw Object.assign(new Error(modeMismatch), { code: 'OPTION_UNAVAILABLE' });
+    if (capabilities.modes?.currentModeId === taskOptions.modeId) return { optionsApplied, modeApplied: false };
+    await link.rpc.request('session/set_mode', { sessionId, modeId: taskOptions.modeId }, { cancellationSignal });
+    if (capabilities.modes) capabilities.modes.currentModeId = taskOptions.modeId;
+    return { optionsApplied, modeApplied: true };
+  }
   /** Replay this Agent's own accepted values. Another Agent's catalog is never consulted. */
   private async applyPinnedSettings(name: string, cwd: string, link: Link, sessionId: string, capabilities: Capabilities, policy: SessionPolicy | undefined, cancellationSignal: AbortSignal): Promise<{ optionsApplied: number; modeApplied: boolean }> {
     const pinned = this.sessionSettings.get(cwd, name);
@@ -567,10 +703,12 @@ export class AcpAdapter implements LlmAdapter {
         // session/set_config_option, or the settings kept by a native import.
         // initialModeId below still selects an advertised native mode.
         const lifecycle = binding ? 'restore' : 'new';
+        const execution = acpMcpExecutionContextForSession(agent.id, cwd);
         const mcpServers = this.mcpServersFor
           ? await this.mcpServersFor({
             sessionId: agent.id, agent: name, cwd, lifecycle,
             ...(link.mcpCapabilities ? { mcpCapabilities: link.mcpCapabilities } : {}),
+            ...(execution ? { execution } : {}),
           })
           : [];
         this.lifetime.signal.throwIfAborted();
@@ -604,7 +742,10 @@ export class AcpAdapter implements LlmAdapter {
         let pinnedModeApplied = false;
         if (!binding) {
           const tPinned = performance.now();
-          const applied = await this.applyPinnedSettings(name, resolve(cwd), link, (result as { sessionId: string }).sessionId, capabilities, policy, handshake());
+          const explicitTaskOptions = this.taskOptions.get(agent.id);
+          const applied = explicitTaskOptions !== undefined
+            ? await this.applyExplicitTaskOptions(name, link, (result as { sessionId: string }).sessionId, capabilities, explicitTaskOptions, handshake())
+            : await this.applyPinnedSettings(name, resolve(cwd), link, (result as { sessionId: string }).sessionId, capabilities, policy, handshake());
           pinnedSettingsMs = performance.now() - tPinned;
           pinnedOptions = applied.optionsApplied;
           pinnedModeApplied = applied.modeApplied;
@@ -682,6 +823,7 @@ export class AcpAdapter implements LlmAdapter {
   }
   /** Ordinary ACP release. The binding, session id, and restore method stay. No session/delete. */
   async releaseSession(sessionId: string): Promise<{ processReleased: true | 'pending'; acp: boolean }> {
+    this.taskOptions.delete(sessionId);
     const agent = this.ctx.agents.get(sessionId as never);
     if (!agent) {
       const error = new Error('Session not found') as Error & { code: string };
@@ -733,6 +875,7 @@ export class AcpAdapter implements LlmAdapter {
    * The DSH session and its history stay. A detached session gets a bare link, so no agent process starts.
    */
   async deleteSession(sessionId: string): Promise<{ processReleased: true | 'pending'; acp: boolean }> {
+    this.taskOptions.delete(sessionId);
     await ensureLlmError();
     const agent = this.ctx.agents.get(sessionId as never);
     if (!agent) {
