@@ -243,11 +243,11 @@ function lookupTool(registry: DshToolsRegistryLike | undefined, name: DshTimelin
  */
 export function createTimelineBridge(ctx: Context): DshTimelineBridge {
   const resolveSessionScope = (sessionId: string): { agent?: DshAgentLike; registry?: DshToolsRegistryLike } => {
-    const agents = (ctx as { agents?: { get?: (id: string) => DshAgentLike | undefined } }).agents;
+    const agents = (ctx as unknown as { agents?: { get?: (id: string) => DshAgentLike | undefined } }).agents;
     let agent: DshAgentLike | undefined;
     try { agent = agents?.get?.(sessionId); } catch { agent = undefined; }
     if (agent?.ctx?.tools) return { agent, registry: agent.ctx.tools };
-    const rootTools = (ctx as { tools?: DshToolsRegistryLike }).tools;
+    const rootTools = (ctx as unknown as { tools?: DshToolsRegistryLike }).tools;
     return { ...(agent ? { agent } : {}), ...(rootTools ? { registry: rootTools } : {}) };
   };
 
