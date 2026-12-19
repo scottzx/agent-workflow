@@ -298,7 +298,7 @@ test('the scoped task list, the descendant scope and the SSE snapshot all descri
   const exact = await (await app.request('/workbench/tasks?originSessionId=coach-a&filter=all&limit=200')).json() as
     { total: number; items: { jobId: string }[] };
   const withDescendants = await (await app.request('/workbench/tasks?originSessionId=coach-a&includeDescendants=1&filter=all&limit=200')).json() as
-    { total: number; items: { jobId: string }[] };
+    { total: number; items: { jobId: string; originSessionId: string }[] };
 
   // The descendant scope is a SUPERSET of the exact one: it also carries the tasks this origin's
   // own children dispatched, which is what the A2A panel lists.
