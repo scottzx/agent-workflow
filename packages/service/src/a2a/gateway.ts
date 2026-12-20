@@ -11177,6 +11177,41 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
   };
 }
 
+/**
+ * Human-readable, redacted description of Zod issues for the `/invoke` 400 response. It names the
+ * field path and the failure kind (missing / unexpected field / enum conflict / bound violation)
+ * without ever echoing a caller-supplied VALUE: prompts, tokens and params stay out of the body.
+ */
+interface InvokeIssueLike {
+  path: readonly (string | number)[];
+  code: string;
+  expected?: unknown; received?: unknown; keys?: unknown; options?: unknown;
+  type?: unknown; minimum?: unknown; maximum?: unknown; validation?: unknown;
+}
+function describeInvokeIssues(issues: readonly InvokeIssueLike[], limit = 6): string {
+  const describe = (issue: InvokeIssueLike): string => {
+    const path = issue.path.length ? issue.path.join('.') : '<root>';
+    switch (issue.code) {
+      case 'invalid_type':
+        return `${path}: expected ${String(issue.expected)}${issue.received === 'undefined' ? ' (missing)' : ''}`;
+      case 'unrecognized_keys':
+        return `${path}: unexpected field(s) ${Array.isArray(issue.keys) ? issue.keys.slice(0, 8).map(key => String(key).slice(0, 64)).join(', ') : ''}`;
+      case 'invalid_enum_value':
+        return `${path}: expected one of ${Array.isArray(issue.options) ? issue.options.map(String).join(' | ') : ''}`;
+      case 'too_small':
+        return `${path}: ${String(issue.type)} below minimum ${String(issue.minimum)}`;
+      case 'too_big':
+        return `${path}: ${String(issue.type)} above maximum ${String(issue.maximum)}`;
+      case 'invalid_string':
+        return `${path}: invalid ${String(issue.validation)}`;
+      default:
+        return `${path}: ${issue.code}`;
+    }
+  };
+  const shown = issues.slice(0, limit).map(describe).join('；');
+  return shown + (issues.length > limit ? `；另有 ${issues.length - limit} 项` : '');
+}
+
 export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number;
   /** SSE hub tuning for `GET /workbench/events`; tests pin a small budget, production keeps the defaults. */
   workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
@@ -11856,7 +11891,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         gateway.onInvokeRejected?.(audit);
       } catch { /* auditing must never change the response */ }
       return json(res, 400, isZod
-        ? { error: 'Invalid method parameters', ...(issues ? { issues } : {}) }
+        ? { error: 'Invalid method parameters', message: `参数校验失败：${describeInvokeIssues(error.issues as readonly InvokeIssueLike[])}`, ...(issues ? { issues } : {}) }
         : { error: error instanceof Error ? error.message : 'Invocation failed' });
     } finally {
       // Workbench/bearer routes mutate state directly; persist any pending coalesced write once the request is done.

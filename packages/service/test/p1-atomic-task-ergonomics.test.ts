@@ -462,9 +462,11 @@ test('a rejected /invoke emits a redacted audit and keeps the compat error field
     body: JSON.stringify({ method: 'execution_get', params: { originSessionId: 'redacted-origin', prompt: 'SECRET-PROMPT' } }),
   });
   assert.equal(response.status, 400);
-  const body = await response.json() as { error: string; issues?: { path: string }[] };
+  const body = await response.json() as { error: string; message?: string; issues?: { path: string }[] };
   assert.equal(body.error, 'Invalid method parameters', 'the compat error field is preserved');
   assert.ok(Array.isArray(body.issues) && body.issues.length > 0, 'issues are surfaced for a schema failure');
+  assert.match(body.message ?? '', /参数校验失败/);
+  assert.match(body.message ?? '', /<root>|\bprompt\b|cwd|originSessionId/);
   assert.equal(JSON.stringify(body).includes('SECRET-PROMPT'), false, 'the raw prompt never reaches the error body');
   const audit = audits.at(-1);
   assert.equal(audit?.status, 400);

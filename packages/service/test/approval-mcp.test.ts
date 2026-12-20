@@ -139,7 +139,7 @@ test('task(dispatch/continue) adds the compact async nextStep hint without chang
     defaultSessionHost: 'dsh-local', fetch,
   });
 
-  const dispatched = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-1' });
+  const dispatched = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'last', todoId: 'todo-1', cwd: '/workspace/repo' });
   assert.equal(dispatched.isError, undefined, dispatched.content[0]?.text);
   const dispatchBody = JSON.parse(dispatched.content[0]!.text) as Record<string, unknown>;
   const hint = dispatchBody.nextStep;
@@ -170,9 +170,66 @@ test('task(dispatch/continue) adds the compact async nextStep hint without chang
 test('task tool description carries the short async wake reminder for dispatch/continue', () => {
   const task = COORDINATOR_PROFILE_TOOLS.find(tool => tool.name === 'task');
   assert.ok(task);
+  assert.match(task.description, /optionMode="select"/);
+  assert.match(task.description, /互斥/);
+  assert.match(task.description, /selectedOptions/);
+  assert.match(task.description, /input_required/);
+  assert.match(task.description, /continue/);
   assert.match(task.description, /dispatch\/continue 成功后立即结束当前 turn/);
   assert.match(task.description, /等待系统自动推送/);
   assert.match(task.description, /禁止同 turn 轮询/);
+});
+
+test('task(dispatch) multi-host ambiguity lists targetIds and the recommended routingRoleId', async () => {
+  const { fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+    session_bind: p => ({ ok: true, ...p }),
+    execution_target_list: () => ({ targets: [
+      { targetId: 'host:alpha', kind: 'agent_host', enabled: true, binding: { roleId: 'pr-delivery' } },
+      { targetId: 'host:beta', kind: 'agent_host', enabled: true, metadata: { routingRoleId: 'qa' } },
+    ] }),
+  });
+  const mcp = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:36814', defaultOriginSessionId: 'sess-pm', defaultSessionHost: 'dsh-local', fetch });
+  const result = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'select', todoId: 'todo-1' });
+  assert.equal(result.isError, true);
+  const text = result.content[0]!.text;
+  assert.match(text, /host:alpha/);
+  assert.match(text, /host:beta/);
+  assert.match(text, /推荐 routingRoleId/);
+  assert.match(text, /pr-delivery/);
+  assert.match(text, /qa/);
+});
+
+test('task(dispatch) reports concrete cwd/agentPreset missing or conflicting fields for the selected host', async () => {
+  const { calls, fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+    session_bind: p => ({ ok: true, ...p }),
+    execution_target_list: () => ({ targets: [
+      { targetId: 'host:plain', kind: 'agent_host', enabled: true, binding: { allowedPresets: ['standard'] } },
+      { targetId: 'path:fixed', kind: 'agent_host', enabled: true, binding: { cwd: '/fixed', agentPreset: 'standard', agentFile: '/fixed/agents/reviewer.md' } },
+      { targetId: 'host:restricted', kind: 'agent_host', enabled: true, binding: { allowedPresets: ['standard', 'grok'] } },
+    ] }),
+    async_todo_dispatch: p => ({ jobId: 'job-ok', attemptId: 'att-ok', executionStatus: 'submitted', targetId: p.targetId, boardRevision: 1, todoBindings: [] }),
+  });
+  const mcp = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:36814', defaultOriginSessionId: 'sess-pm', defaultSessionHost: 'dsh-local', fetch });
+
+  const missing = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'select', targetId: 'host:plain', todoId: 'todo-1' });
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0]!.text, /dispatch\.cwd is required/);
+
+  const unknownPreset = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'select', targetId: 'host:restricted', todoId: 'todo-1', cwd: '/workspace/repo', agentPreset: 'other' });
+  assert.equal(unknownPreset.isError, true);
+  assert.match(unknownPreset.content[0]!.text, /dispatch\.agentPreset conflicts/);
+  assert.match(unknownPreset.content[0]!.text, /allowedPresets/);
+
+  const fixedConflict = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'select', targetId: 'path:fixed', todoId: 'todo-1', cwd: '/evil', agentPreset: 'other' });
+  assert.equal(fixedConflict.isError, true);
+  assert.match(fixedConflict.content[0]!.text, /dispatch\.cwd conflicts/);
+  assert.match(fixedConflict.content[0]!.text, /dispatch\.agentPreset conflicts/);
+
+  const ok = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'select', targetId: 'host:restricted', todoId: 'todo-1', cwd: '/workspace/repo', agentPreset: 'standard' });
+  assert.equal(ok.isError, undefined, ok.content[0]?.text);
+  assert.equal(calls.filter(call => call.method === 'async_todo_dispatch').length, 1);
 });
 
 test('task(query/review/cancel/ack) keeps its old shape without nextStep', async () => {
