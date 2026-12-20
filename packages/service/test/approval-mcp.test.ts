@@ -178,6 +178,14 @@ test('task tool description carries the short async wake reminder for dispatch/c
   assert.match(task.description, /dispatch\/continue 成功后立即结束当前 turn/);
   assert.match(task.description, /等待系统自动推送/);
   assert.match(task.description, /禁止同 turn 轮询/);
+  // Co-sign wording (acp-dsh-plugin-pm): optionMode is required as a whole; "select" is NOT the only legal value.
+  assert.match(task.description, /dispatch 必填 optionMode/);
+  assert.doesNotMatch(task.description, /dispatch 必须显式传 optionMode="select"/);
+  const optionModeProp = (task.inputSchema.properties as Record<string, { enum?: readonly string[]; description?: string }>).optionMode;
+  assert.ok(optionModeProp, 'task tool must still expose an optionMode property');
+  assert.deepEqual([...(optionModeProp.enum ?? [])], ['select', 'last']);
+  assert.match(optionModeProp.description ?? '', /与 selectedOptions 互斥/);
+  assert.match(optionModeProp.description ?? '', /awaitingOptions=true/);
 });
 
 test('task(dispatch) multi-host ambiguity lists targetIds and the recommended routingRoleId', async () => {

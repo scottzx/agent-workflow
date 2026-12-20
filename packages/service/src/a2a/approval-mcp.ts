@@ -220,7 +220,7 @@ export const ASYNC_TASK_NEXT_STEP_HINT = '任务已异步派发/续派：请立�
  * DSH-side schema/description text is owned and landed by acp-dsh-plugin-pm (co-sign); this PR
  * intentionally changes only the service-side wording. Keep both surfaces in sync across PRs.
  */
-export const COORDINATOR_TASK_DESCRIPTION = 'A2A 子任务全生命周期唯一入口。选参与续派推荐路径前置说明：dispatch 必须显式传 optionMode="select"，且不得同时传 selectedOptions（二者互斥）；select 会拉取最新选项并把任务停在 executionStatus="input_required"（awaitingOptions=true），确认后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。';
+export const COORDINATOR_TASK_DESCRIPTION = 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会拉取最新选项并把任务停在 executionStatus="input_required"（awaitingOptions=true）；确认后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。';
 
 const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   {
@@ -254,7 +254,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
-      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式，与 selectedOptions 互斥。"select" 强制拉取最新目录并停在 input_required（awaitingOptions=true）等待确认，随后用 continue + selectedOptions 正式启动；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
+      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式，与 selectedOptions 互斥。"select" 会拉取最新选项并停在 input_required（awaitingOptions=true），随后用 continue + selectedOptions 正式启动；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
       selectedOptions: selectedOptionsProp,
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
