@@ -8,5 +8,5 @@
 
 ## 上线实测阶段
 1. `:36812` `acp-service` `/health` 返回 `status: "ok"`，且实测目标新路由与异常分支状态码均符合契约。
-2. DSH Desktop `:3466` 在线且加载目标客户端/服务端 bundle。
+2. DSH Desktop 后端 `:3470` 在线且加载目标客户端/服务端 bundle，A2A gateway `:36814` `/health` 为 `status: "ok"`；DSH 0.3 token 鉴权下可经 token gateway `:3471`/`:3472` 代理核验。
 3. 实测日志与报告不含任何真实 token、Authorization 或敏感凭据。
