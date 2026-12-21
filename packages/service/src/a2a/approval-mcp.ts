@@ -674,6 +674,35 @@ function compactRow(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/**
+ * The binding facts that decide whether a dispatch may carry `cwd` / `agentPreset`. It mirrors
+ * packages/service/src/execution/targets.ts::resolve():
+ *   - a resident_agent, a path agent (binding.agentFile) or any fixed-role binding
+ *     (binding.loadRole / binding.roleId) fixes cwd AND preset, so a task may not override them;
+ *   - a plain agent_host takes cwd and preset per task, and a host that declares `allowedPresets`
+ *     demands an explicit preset from that allowed set.
+ * One helper serves both the validation and the forwarding, so the two can never disagree.
+ */
+interface TargetBindingFacts {
+  fixedRole: boolean;
+  fixedCwd: boolean;
+  fixedPreset: boolean;
+  allowedPresets: string[];
+}
+function targetBindingFacts(target: Record<string, unknown> | undefined): TargetBindingFacts {
+  const binding = compactRow(target?.binding);
+  const fixedRole = target?.kind === 'resident_agent' || binding.loadRole === true
+    || typeof binding.roleId === 'string' || typeof binding.agentFile === 'string';
+  const allowedPresets = Array.isArray(binding.allowedPresets)
+    ? binding.allowedPresets.filter((value): value is string => typeof value === 'string') : [];
+  return {
+    fixedRole,
+    fixedCwd: fixedRole || typeof binding.cwd === 'string',
+    fixedPreset: fixedRole || typeof binding.agentPreset === 'string',
+    allowedPresets,
+  };
+}
+
 function profileTodoRow(raw: unknown): Record<string, unknown> {
   const todo = compactRow(raw);
   const jobs = Array.isArray(todo.jobs) ? todo.jobs.map(compactRow) : [];
@@ -829,18 +858,16 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     return (Array.isArray(listed.targets) ? listed.targets : []).map(compactRow);
   };
 
-  interface CoordinatorTargetRow {
-    targetId?: unknown; kind?: unknown; roleId?: unknown;
-    binding?: unknown; metadata?: unknown;
-  }
-
-  const recommendedRoleIdOf = (target: CoordinatorTargetRow): string | undefined => {
-    const binding = compactRow(target.binding);
-    const metadata = compactRow(target.metadata);
-    for (const candidate of [binding.roleId, target.roleId, metadata.routingRoleId, metadata.roleId]) {
-      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
-    }
-    return undefined;
+  /**
+   * The recommended routingRoleId of a target. Only a REACHABLE source counts: an `agent_host`
+   * target can never carry `binding.roleId` (packages/service/src/execution/targets.ts refuses it:
+   * "agent_host takes cwd and preset per task, not a fixed role binding") and the target config
+   * schema is strict, so there is no top-level `roleId` either. `metadata.routingRoleId` is the one
+   * free-form, registrable convention, so it is the only thing read here.
+   */
+  const recommendedRoleIdOf = (target: Record<string, unknown>): string | undefined => {
+    const candidate = compactRow(target.metadata).routingRoleId;
+    return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : undefined;
   };
 
   const resolveCoordinatorTarget = async (requestedTargetId: string | undefined) => {
@@ -861,8 +888,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
       const roleIds = [...new Set(hosts.map(recommendedRoleIdOf).filter((value): value is string => Boolean(value)))];
       const recommendation = roleIds.length
         ? roleIds.map(value => `"${value}"`).join('、')
-        : '按项目 .1agents/roles/<roleId>/routing.json 选择（已登记目标未绑定固定 roleId）';
-      throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标，必须显式传 targetId。可用 targetId：${available.join('、')}。推荐 routingRoleId：${recommendation}。可先调用 discover(action="targets") 查看详情。`);
+        : '已登记目标未声明 metadata.routingRoleId；请按项目 .1agents/roles/<roleId>/routing.json 选择';
+      throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标，必须显式传 targetId。可用 targetId：${available.join('、')}。推荐 routingRoleId（取自目标 metadata.routingRoleId）：${recommendation}。可先调用 discover(action="targets") 查看详情。`);
     }
     return { target: hosts[0], targetId: String(hosts[0]!.targetId) };
   };
@@ -871,10 +898,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   const validateDispatchTargetInputs = (target: Record<string, unknown> | undefined, args: Record<string, unknown>): void => {
     if (!target) return; // An explicitly requested unknown target is reported by the gateway itself.
     const binding = compactRow(target.binding);
-    const fixedRole = target.kind === 'resident_agent' || binding.loadRole === true || typeof binding.roleId === 'string' || typeof binding.agentFile === 'string';
-    const fixedCwd = fixedRole || typeof binding.cwd === 'string';
-    const fixedPreset = fixedRole || typeof binding.agentPreset === 'string';
-    const allowedPresets = Array.isArray(binding.allowedPresets) ? binding.allowedPresets.filter((value): value is string => typeof value === 'string') : [];
+    const { fixedRole, fixedCwd, fixedPreset, allowedPresets } = targetBindingFacts(target);
     const problems: string[] = [];
     if (args.cwd !== undefined && fixedCwd) {
       problems.push(`dispatch.cwd conflicts with target "${String(target.targetId)}": its binding.cwd is fixed (${fixedRole ? 'fixed role / path agent' : String(binding.cwd)}); omit cwd`);
@@ -1059,8 +1083,7 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           : (typeof args.remote === 'string' ? `host:${args.remote}` : undefined);
         const { target, targetId } = await resolveCoordinatorTarget(requestedTargetId);
         validateDispatchTargetInputs(target, args);
-        const binding = compactRow(target?.binding);
-        const fixedRole = Boolean(target && (target.kind === 'resident_agent' || target.roleId || binding.roleId || binding.loadRole));
+        const { fixedCwd, fixedPreset } = targetBindingFacts(target);
         const params: Record<string, unknown> = {
           originSessionId: sessionId,
           targetId,
@@ -1073,8 +1096,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
           ...(args.expectedTodoRevision !== undefined ? { expectedTodoRevision: args.expectedTodoRevision } : {}),
         };
-        if (args.cwd !== undefined && !fixedRole && !binding.cwd) params.cwd = args.cwd;
-        if (args.agentPreset !== undefined && !fixedRole) params.agentPreset = args.agentPreset;
+        if (args.cwd !== undefined && !fixedCwd) params.cwd = args.cwd;
+        if (args.agentPreset !== undefined && !fixedPreset) params.agentPreset = args.agentPreset;
         for (const key of ['optionMode', 'selectedOptions', 'sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
           if (args[key] !== undefined) params[key] = args[key];
         }

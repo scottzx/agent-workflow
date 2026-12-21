@@ -477,6 +477,45 @@ test('a rejected /invoke emits a redacted audit and keeps the compat error field
 });
 
 // ---------------------------------------------------------------------------------------------
+// 6b. A schema rejection names the FIELD, the missing value, the allowed enum values and the
+//     violated bound — in the Zod v4 issue shape, without echoing the caller's value.
+// ---------------------------------------------------------------------------------------------
+test('a schema rejection names the field, the allowed enum values and the violated bound', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'p1-invoke-issues-'));
+  const served = await serveA2AGateway({ stateDirectory: join(root, 'state'), port: 0, remotes: {}, pollIntervalMs: 60_000 },
+    { report: false });
+  t.after(async () => { await served.close(); await rm(root, { recursive: true, force: true }); });
+  const invoke = async (params: Record<string, unknown>) => {
+    const response = await fetch(`http://127.0.0.1:${served.port}/invoke`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'async_todo_dispatch', params }),
+    });
+    assert.equal(response.status, 400);
+    return await response.json() as { error: string; message?: string; issues?: { path: string; code: string }[] };
+  };
+  const base = { originSessionId: 'schema-origin', targetId: 'host-1', todoId: 'todo-1' };
+
+  // Zod v4 reports an enum failure as `invalid_value` with the ALLOWED values.
+  const enumBody = await invoke({ ...base, optionMode: 'bad' });
+  assert.match(enumBody.message ?? '', /参数校验失败/);
+  assert.match(enumBody.message ?? '', /optionMode: expected one of "select" \| "last"/);
+  assert.equal(JSON.stringify(enumBody).includes('"bad"'), false, 'the rejected value never reaches the body');
+
+  // Zod v4 reports a length bound as `too_big` with `origin` + `maximum`.
+  const titleBody = await invoke({ ...base, title: 'a'.repeat(513) });
+  assert.match(titleBody.message ?? '', /title: string length above maximum 512/);
+
+  // The same bound on an array counts ITEMS, not characters.
+  const pathsBody = await invoke({ ...base, readOnlyPaths: Array.from({ length: 65 }, (_, index) => `/p/${index}`) });
+  assert.match(pathsBody.message ?? '', /readOnlyPaths: array length above maximum 64/);
+  assert.equal(JSON.stringify(pathsBody).includes('/p/64'), false, 'no caller value reaches the body');
+
+  // A missing required field is `invalid_type`; v4 dropped `received`, so "(missing)" comes from the message.
+  const missingBody = await invoke({ originSessionId: 'schema-origin', todoId: 'todo-1' });
+  assert.match(missingBody.message ?? '', /targetId: expected string \(missing\)/);
+});
+
+// ---------------------------------------------------------------------------------------------
 // M1/M2: the gate script is frozen before dispatch; a tamper/missing script is never executed and
 // never fails open to a worker-authored receipt.
 // ---------------------------------------------------------------------------------------------

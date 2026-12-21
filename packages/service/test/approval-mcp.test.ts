@@ -193,19 +193,24 @@ test('task(dispatch) multi-host ambiguity lists targetIds and the recommended ro
     session_capability_get: () => ({ capabilities: { pm: true } }),
     session_bind: p => ({ ok: true, ...p }),
     execution_target_list: () => ({ targets: [
-      { targetId: 'host:alpha', kind: 'agent_host', enabled: true, binding: { roleId: 'pr-delivery' } },
+      // A registrable agent_host carries NO binding.roleId (targets.ts refuses it) and no top-level
+      // roleId (the target config schema is strict): metadata.routingRoleId is the only convention.
+      { targetId: 'host:alpha', kind: 'agent_host', enabled: true, metadata: { routingRoleId: 'pr-delivery' } },
       { targetId: 'host:beta', kind: 'agent_host', enabled: true, metadata: { routingRoleId: 'qa' } },
+      { targetId: 'host:plain', kind: 'agent_host', enabled: true },
     ] }),
   });
   const mcp = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:36814', defaultOriginSessionId: 'sess-pm', defaultSessionHost: 'dsh-local', fetch });
   const result = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'select', todoId: 'todo-1' });
   assert.equal(result.isError, true);
   const text = result.content[0]!.text;
-  assert.match(text, /host:alpha/);
-  assert.match(text, /host:beta/);
   assert.match(text, /推荐 routingRoleId/);
-  assert.match(text, /pr-delivery/);
-  assert.match(text, /qa/);
+  // The pairing is explicit: every targetId carries ITS OWN recommended roleId.
+  assert.match(text, /host:alpha（推荐 routingRoleId="pr-delivery"）/);
+  assert.match(text, /host:beta（推荐 routingRoleId="qa"）/);
+  assert.match(text, /host:plain(?!（推荐 routingRoleId=)/);
+  // The recommendation summary names the same values, and the source is documented.
+  assert.match(text, /推荐 routingRoleId（取自目标 metadata\.routingRoleId）："pr-delivery"、"qa"/);
 });
 
 test('task(dispatch) reports concrete cwd/agentPreset missing or conflicting fields for the selected host', async () => {

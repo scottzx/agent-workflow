@@ -11178,38 +11178,101 @@ export function buildGatewayServiceManifest(port: number): GatewayServiceManifes
 }
 
 /**
- * Human-readable, redacted description of Zod issues for the `/invoke` 400 response. It names the
- * field path and the failure kind (missing / unexpected field / enum conflict / bound violation)
- * without ever echoing a caller-supplied VALUE: prompts, tokens and params stay out of the body.
+ * Human-readable, redacted description of Zod issues for the `/invoke` 400 response.
+ *
+ * The issue shape follows Zod v4 (the pinned dependency), NOT the v3 shape:
+ *   - `invalid_type` carries `expected` only; a MISSING required field is only visible in `message`
+ *     ("...received undefined"), because v4 dropped `issue.received`.
+ *   - an enum failure is `invalid_value` with the allowed `values` (v3 used `invalid_enum_value`
+ *     plus `issue.options`).
+ *   - a string-format failure is `invalid_format` with `format` (v3 used `invalid_string` plus
+ *     `issue.validation`).
+ *   - `too_small` / `too_big` carry `origin` plus `minimum` / `maximum` (v3 used `issue.type`).
+ *
+ * The output names the field path, whether a value is MISSING, the allowed enum values and the
+ * violated bound. It never echoes a caller-supplied VALUE: `issue.input` is never read, and any
+ * caller string value that appears inside a developer-authored custom message is masked.
  */
 interface InvokeIssueLike {
-  path: readonly (string | number)[];
+  path: readonly PropertyKey[];
   code: string;
-  expected?: unknown; received?: unknown; keys?: unknown; options?: unknown;
-  type?: unknown; minimum?: unknown; maximum?: unknown; validation?: unknown;
+  message?: string;
+  expected?: unknown; values?: unknown; format?: unknown;
+  origin?: unknown; minimum?: unknown; maximum?: unknown; keys?: unknown; divisor?: unknown;
 }
-function describeInvokeIssues(issues: readonly InvokeIssueLike[], limit = 6): string {
+/** The noun a bound violation talks about, per Zod v4 `origin`. */
+function boundNoun(origin: unknown): string {
+  switch (String(origin)) {
+    case 'string': return 'string length';
+    case 'array': return 'array length';
+    case 'set': return 'set size';
+    case 'number': case 'int': return 'number';
+    case 'bigint': return 'bigint';
+    case 'date': return 'date';
+    case 'file': return 'file size';
+    default: return String(origin);
+  }
+}
+/** Mask caller-provided string values so a custom message can never echo a prompt or a token. */
+function maskCallerValues(text: string, callerValues: readonly string[]): string {
+  let masked = text;
+  for (const value of callerValues) {
+    if (value.length >= 4 && masked.includes(value)) masked = masked.split(value).join('[redacted]');
+  }
+  return masked;
+}
+function describeInvokeIssues(issues: readonly InvokeIssueLike[], callerValues: readonly string[] = [], limit = 6): string {
   const describe = (issue: InvokeIssueLike): string => {
-    const path = issue.path.length ? issue.path.join('.') : '<root>';
+    const path = issue.path.length ? issue.path.map(key => String(key)).join('.') : '<root>';
     switch (issue.code) {
-      case 'invalid_type':
-        return `${path}: expected ${String(issue.expected)}${issue.received === 'undefined' ? ' (missing)' : ''}`;
+      case 'invalid_type': {
+        // Zod v4 has no `received`; a missing required field only shows up in the message.
+        const missing = typeof issue.message === 'string' && /received undefined/i.test(issue.message);
+        return `${path}: expected ${String(issue.expected)}${missing ? ' (missing)' : ''}`;
+      }
+      case 'invalid_value':
+        return `${path}: expected one of ${Array.isArray(issue.values) ? issue.values.map(value => JSON.stringify(value) ?? String(value)).join(' | ') : ''}`;
+      case 'invalid_format':
+        return `${path}: invalid format (${String(issue.format)})`;
+      case 'too_small':
+        return `${path}: ${boundNoun(issue.origin)} below minimum ${String(issue.minimum)}`;
+      case 'too_big':
+        return `${path}: ${boundNoun(issue.origin)} above maximum ${String(issue.maximum)}`;
       case 'unrecognized_keys':
         return `${path}: unexpected field(s) ${Array.isArray(issue.keys) ? issue.keys.slice(0, 8).map(key => String(key).slice(0, 64)).join(', ') : ''}`;
-      case 'invalid_enum_value':
-        return `${path}: expected one of ${Array.isArray(issue.options) ? issue.options.map(String).join(' | ') : ''}`;
-      case 'too_small':
-        return `${path}: ${String(issue.type)} below minimum ${String(issue.minimum)}`;
-      case 'too_big':
-        return `${path}: ${String(issue.type)} above maximum ${String(issue.maximum)}`;
-      case 'invalid_string':
-        return `${path}: invalid ${String(issue.validation)}`;
+      case 'not_multiple_of':
+        return `${path}: not a multiple of ${String(issue.divisor)}`;
+      case 'invalid_union':
+        return `${path}: no union member matched`;
+      case 'custom': {
+        const text = typeof issue.message === 'string' ? issue.message.slice(0, 200) : 'custom validation failed';
+        return `${path}: ${maskCallerValues(text, callerValues)}`;
+      }
       default:
         return `${path}: ${issue.code}`;
     }
   };
   const shown = issues.slice(0, limit).map(describe).join('；');
   return shown + (issues.length > limit ? `；另有 ${issues.length - limit} 项` : '');
+}
+
+/**
+ * Collect the caller-supplied STRING values of one request so a custom Zod message can be masked
+ * before it reaches the response body. Only strings are collected (a number or a boolean cannot
+ * leak a prompt or a token), the list is capped, and the values are never logged.
+ */
+function collectCallerStrings(params: unknown, limit = 32): string[] {
+  const found: string[] = [];
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 4 || found.length >= limit) return;
+    if (typeof value === 'string') { if (value.length >= 4) found.push(value); return; }
+    if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
+    if (value && typeof value === 'object') {
+      for (const item of Object.values(value as Record<string, unknown>)) visit(item, depth + 1);
+    }
+  };
+  visit(params, 0);
+  return found;
 }
 
 export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number;
@@ -11231,6 +11294,9 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
     // a prompt. Only the method string and a derived originSessionId are captured for the redacted audit.
     let rejectedMethod: string | undefined;
     let rejectedOriginSessionId: string | undefined;
+    // Caller string values kept ONLY to mask a value that a developer-authored custom message may
+    // quote. They are never logged and never returned in the body.
+    let rejectedCallerStrings: string[] = [];
     try {
       if (req.method === 'GET' && req.url === '/health') {
         const slots = await gateway.capacityReport();
@@ -11844,6 +11910,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
       rejectedOriginSessionId = params && typeof params === 'object' && !Array.isArray(params)
         && typeof (params as { originSessionId?: unknown }).originSessionId === 'string'
         ? (params as { originSessionId: string }).originSessionId : undefined;
+      rejectedCallerStrings = collectCallerStrings(params);
       // `/invoke` is the agent-facing query boundary: repeated single-job reads are short-circuited
       // for 30 seconds with a friendly reminder. In-process `gateway.invoke(...)` callers do not opt
       // into it. The RSI CLI and the task tools' internal batch/review reads send the explicit
@@ -11891,7 +11958,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         gateway.onInvokeRejected?.(audit);
       } catch { /* auditing must never change the response */ }
       return json(res, 400, isZod
-        ? { error: 'Invalid method parameters', message: `参数校验失败：${describeInvokeIssues(error.issues as readonly InvokeIssueLike[])}`, ...(issues ? { issues } : {}) }
+        ? { error: 'Invalid method parameters', message: `参数校验失败：${describeInvokeIssues(error.issues as readonly InvokeIssueLike[], rejectedCallerStrings)}`, ...(issues ? { issues } : {}) }
         : { error: error instanceof Error ? error.message : 'Invocation failed' });
     } finally {
       // Workbench/bearer routes mutate state directly; persist any pending coalesced write once the request is done.
