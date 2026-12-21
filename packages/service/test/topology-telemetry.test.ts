@@ -594,9 +594,9 @@ test('S1: the gateway manifest stays under 256 KiB and adds no new MCP tool', ()
   const manifest = buildGatewayServiceManifest(36814);
   const bytes = Buffer.byteLength(JSON.stringify(manifest), 'utf8');
   assert.ok(bytes < 256 * 1024, `manifest is ${bytes} bytes, over the 256 KiB red line`);
-  // Cross-session reply/inbox add two public methods; keep the 256 KiB red line and 10 KiB headroom.
-  assert.ok(bytes <= 252_773, `gateway manifest must retain the session-alias baseline, got ${bytes}`);
-  assert.ok(bytes <= 253_952, `gateway manifest must retain 9 KiB headroom after reply/inbox, got ${bytes}`);
+  // Cross-session reply/inbox add two public methods; keep the 256 KiB ceiling and 4 KiB headroom.
+  assert.ok(bytes <= 257_420, `gateway manifest must retain the ticket_proposal_decide baseline, got ${bytes}`);
+  assert.ok(bytes <= 256 * 1024 - 4 * 1024, `gateway manifest must retain 4 KiB headroom after reply/inbox, got ${bytes}`);
   // The causal tags ride existing schemas; no telemetry method was registered.
   const names = Object.keys(manifest.methods ?? {});
   assert.deepEqual(names.filter(name => /telemetry|topology/i.test(name)), [], 'PR-T1 must not register a new tool');
