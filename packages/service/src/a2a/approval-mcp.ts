@@ -691,6 +691,59 @@ function profileTodoRow(raw: unknown): Record<string, unknown> {
     reviewCount: reviews.length,
     ...(latestReview ? { latestReview } : {}),
     updatedAt: todo.updatedAt,
+    // S1: the READ-ONLY derived relation projection of this todo. It adds fields only and it is
+    // absent when the derivation has no row — the tool never invents a relation.
+    ...(todo.derivedRelations !== undefined ? { derivedRelations: compactDerivedRelationRow(todo.derivedRelations) } : {}),
+  };
+}
+
+/**
+ * S1: the compact form of one derived relation row.
+ *
+ * The fence fields (`authoritative`/`contractEligible`/`gateEligible`) are carried verbatim, so a
+ * tool caller can see at a glance that these values are NOT admissible to a contract, a gate or an
+ * acceptance decision.
+ */
+function compactDerivedRelationRow(raw: unknown): Record<string, unknown> {
+  const row = compactRow(raw);
+  return {
+    relationSource: row.relationSource,
+    readOnly: row.readOnly,
+    authoritative: row.authoritative,
+    contractEligible: row.contractEligible,
+    gateEligible: row.gateEligible,
+    description: row.description,
+    ...(row.derivedParentTodoId !== undefined ? { derivedParentTodoId: row.derivedParentTodoId } : {}),
+    childTodoIds: Array.isArray(row.childTodoIds) ? row.childTodoIds : [],
+    dependsOn: Array.isArray(row.dependsOn) ? row.dependsOn : [],
+    successors: Array.isArray(row.successors) ? row.successors : [],
+    rootTodoIds: Array.isArray(row.rootTodoIds) ? row.rootTodoIds : [],
+    rootTodoId: row.rootTodoId ?? null,
+    depth: typeof row.depth === 'number' ? row.depth : 0,
+    blockedBy: Array.isArray(row.blockedBy) ? row.blockedBy : [],
+  };
+}
+
+/**
+ * S1: the compact SCOPE summary of one derived projection.
+ *
+ * `aggregate` describes the whole scope (origin + case) and never the current page, while
+ * `pagination` describes the page slice — the two must not be read as the same number.
+ */
+function compactDerivedRelationScope(raw: unknown): Record<string, unknown> {
+  const scope = compactRow(raw);
+  return {
+    relationSource: scope.relationSource,
+    readOnly: scope.readOnly,
+    authoritative: scope.authoritative,
+    contractEligible: scope.contractEligible,
+    gateEligible: scope.gateEligible,
+    description: scope.description,
+    rootTodoIds: Array.isArray(scope.rootTodoIds) ? scope.rootTodoIds : [],
+    rootTodoId: scope.rootTodoId ?? null,
+    aggregate: compactRow(scope.aggregate),
+    diagnostics: Array.isArray(scope.diagnostics) ? scope.diagnostics : [],
+    pagination: compactRow(scope.pagination),
   };
 }
 
@@ -990,6 +1043,11 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         offset: typeof listed.offset === 'number' ? listed.offset : 0,
         limit: typeof listed.limit === 'number' ? listed.limit : items.length,
         todos: items.map(profileTodoRow),
+        // S1: the scope-level derived relation summary. It is present only when the gateway returned
+        // one, and it is never authoritative — it may not decide a contract, a gate or an acceptance.
+        ...(listed.derivedRelationsScope !== undefined
+          ? { derivedRelationsScope: compactDerivedRelationScope(listed.derivedRelationsScope) }
+          : {}),
       };
     }
 

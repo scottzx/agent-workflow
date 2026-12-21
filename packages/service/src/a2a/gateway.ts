@@ -91,6 +91,9 @@ import { answerProcessRequest, createProcessRequest, expireProcessRequest, proce
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
 import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
+// S1 (a2a side): the read-only derived Todo relation projection. ONE derivation per request, shared by
+// the A2A Todo API and the workbench routes; it is never authoritative and never gate eligible.
+import { deriveTodoRelationProjection, type TodoDerivedRelationRow, type TodoDerivedRelationScope } from './todo-relation-view.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
@@ -305,6 +308,15 @@ export type A2AGatewayConfig = z.input<typeof configSchema>;
 type Config = z.output<typeof configSchema>;
 
 const originFields = { originSessionId: string };
+/**
+ * `?todoIds=a,b,c` — the HTTP query string carries a comma separated id list, because
+ * `Object.fromEntries(url.searchParams)` keeps only the LAST value of a repeated key. An empty list is
+ * a legitimate filter (it selects nothing), so it is NOT folded into `undefined`.
+ */
+function parseTodoIdList(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  return value.split(',').map(item => item.trim()).filter(item => item.length > 0);
+}
 /** Who acted: a person, or a coach agent naming its session. A person also carries the reviewer's id. */
 const actorSchema = z.object({ kind: z.enum(['person', 'coach']), id: string.optional(), agent: string.optional(), sessionId: string.optional(),
   via: z.enum(['page', 'relay']).optional() }).strict();
@@ -498,10 +510,23 @@ const asyncTodoUpsertSchema = z.object({ ...originFields,
 const asyncTodoListSchema = z.object({ ...originFields,
   lifecycle: z.enum(['active', 'parked_waiting', 'blocked_human', 'terminal']).optional(),
   caseId: asyncTodoItemId.optional(),
+  /** S1: expand one root's derived component only (read-only, never authoritative). */
+  rootTodoId: asyncTodoItemId.optional(),
+  /** S1: explicit todo id filter, applied after the scope/case/root filtering. */
+  todoIds: z.array(asyncTodoItemId).max(500).optional(),
+  /** S1: depth cap of a root expansion; only effective together with `rootTodoId`. */
+  maxDepth: z.number().int().min(0).max(64).optional(),
   limit: z.number().int().min(1).max(100).default(50),
   offset: z.number().int().min(0).default(0),
 }).strict();
-const asyncTodoGetSchema = z.object({ ...originFields, todoId: asyncTodoItemId }).strict();
+const asyncTodoGetSchema = z.object({ ...originFields, todoId: asyncTodoItemId,
+  /** S1: the case scope of the derived projection. */
+  caseId: asyncTodoItemId.optional(),
+  /** S1: expand one root's derived component only (read-only, never authoritative). */
+  rootTodoId: asyncTodoItemId.optional(),
+  /** S1: depth cap of a root expansion; only effective together with `rootTodoId`. */
+  maxDepth: z.number().int().min(0).max(64).optional(),
+}).strict();
 const asyncTodoDeleteSchema = z.object({ ...originFields, todoId: asyncTodoItemId,
   expectedBoardRevision: z.number().int().min(0).optional() }).strict();
 /**
@@ -3360,7 +3385,8 @@ export class RemoteAgentGateway {
    * The plan never restates execution state: `executionStatus`, the steps and the acceptance records are
    * read live from the ledger, so a client cannot mistake `TodoItem.lifecycle` for a Job status.
    */
-  private asyncTodoProjection(originSessionId: string, todo: TodoItemView): Record<string, unknown> {
+  private asyncTodoProjection(originSessionId: string, todo: TodoItemView,
+    derivedRelations?: TodoDerivedRelationRow): Record<string, unknown> {
     const jobs = todo.jobs.map(link => {
       let view: LedgerJobView | undefined;
       try { view = this.ledger.get(originSessionId, link.jobId); } catch { view = undefined; }
@@ -3380,7 +3406,10 @@ export class RemoteAgentGateway {
         ...(history.length ? { latestAcceptance: history[history.length - 1] } : {}),
       };
     });
-    return { ...todo, jobs };
+    // S1: the derived relation projection is APPENDED to the existing `{...todo, jobs}` shape. It adds
+    // fields only — it never rewrites one — and it is dropped entirely when the derivation has no row
+    // for this todo, so the old projection stays byte-compatible for every existing consumer.
+    return { ...todo, jobs, ...(derivedRelations ? { derivedRelations } : {}) };
   }
 
   /** `async_todo_list`: one page of the origin's todo summaries plus the board revision and total. */
@@ -3389,17 +3418,68 @@ export class RemoteAgentGateway {
       ...(input.lifecycle !== undefined ? { lifecycle: input.lifecycle } : {}),
       ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
     };
-    const total = this.ledger.countAsyncTodos(input.originSessionId, filter);
     const page = this.ledger.listAsyncTodos(input.originSessionId, { ...filter, limit: input.limit, offset: input.offset });
-    const items = page.map(todo => this.asyncTodoProjection(input.originSessionId, todo));
-    return { boardRevision: this.asyncTodoBoardRevision(input.originSessionId), total, offset: input.offset, limit: input.limit, items };
+    // S1: ONE derivation for this request, computed from the CURRENT ledger bytes and then reused by
+    // every row of the page. The scope is the caller's own origin, so a list can never read another
+    // origin's board.
+    const state = this.ledger.readonlyState();
+    const board = state.asyncTodos?.[input.originSessionId];
+    const scopedIds = board
+      ? Object.values(board.items)
+        .filter(todo => (input.lifecycle === undefined || todo.lifecycle === input.lifecycle)
+          && (input.caseId === undefined || todo.caseId === input.caseId))
+        .map(todo => todo.todoId)
+      : [];
+    const wanted = input.todoIds !== undefined ? new Set(input.todoIds) : undefined;
+    const scopedTodoIds = wanted ? scopedIds.filter(todoId => wanted.has(todoId)) : scopedIds;
+    const derived = deriveTodoRelationProjection(state, {
+      originSessionId: input.originSessionId,
+      ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+      ...(input.rootTodoId !== undefined ? { rootTodoId: input.rootTodoId } : {}),
+      ...(input.maxDepth !== undefined ? { maxDepth: input.maxDepth } : {}),
+      todoIds: scopedTodoIds,
+      limit: input.limit,
+      offset: input.offset,
+    });
+    // A root expansion is resolved BY the derivation, so the page is then exactly the derived slice.
+    const expanded = input.rootTodoId !== undefined || input.maxDepth !== undefined;
+    const items = expanded
+      ? derived.scope.items
+        .map(row => page.find(todo => todo.todoId === row.todoId)
+          ?? this.ledger.getAsyncTodo(input.originSessionId, row.todoId))
+        .filter((todo): todo is TodoItemView => todo !== undefined)
+        .map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(todo.todoId)))
+      : page.map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(todo.todoId)));
+    return {
+      boardRevision: this.asyncTodoBoardRevision(input.originSessionId),
+      total: expanded ? derived.scope.pagination.total : scopedTodoIds.length,
+      offset: input.offset,
+      limit: input.limit,
+      items,
+      derivedRelationsScope: derived.scope,
+    };
   }
 
   /** `async_todo_get`: one todo (native Job/Step state and acceptance history included) or 404. */
-  private asyncTodoGet(originSessionId: string, todoId: string): Record<string, unknown> {
+  private asyncTodoGet(originSessionId: string, todoId: string,
+    options: { caseId?: string; rootTodoId?: string; maxDepth?: number } = {}): Record<string, unknown> {
     const todo = this.ledger.getAsyncTodo(originSessionId, todoId);
     if (!todo) throw new AsyncTodoError('not_found', `No async todo ${todoId} in origin scope`);
-    return { boardRevision: this.asyncTodoBoardRevision(originSessionId), item: this.asyncTodoProjection(originSessionId, todo) };
+    // S1: the scope is the todo's OWN origin — a detail can never widen the allow-list.
+    const derived = deriveTodoRelationProjection(this.ledger.readonlyState(), {
+      originSessionId,
+      ...((options.caseId ?? todo.caseId) !== undefined ? { caseId: options.caseId ?? todo.caseId } : {}),
+      ...(options.rootTodoId !== undefined ? { rootTodoId: options.rootTodoId } : {}),
+      ...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+      todoIds: [todoId],
+      limit: 1,
+      offset: 0,
+    });
+    return {
+      boardRevision: this.asyncTodoBoardRevision(originSessionId),
+      item: this.asyncTodoProjection(originSessionId, todo, derived.rows.get(todoId)),
+      derivedRelationsScope: derived.scope,
+    };
   }
 
   /**
@@ -7519,7 +7599,11 @@ export class RemoteAgentGateway {
     if (method === 'async_todo_list') return this.asyncTodoList(asyncTodoListSchema.parse(params));
     if (method === 'async_todo_get') {
       const input = asyncTodoGetSchema.parse(params);
-      return this.asyncTodoGet(input.originSessionId, input.todoId);
+      return this.asyncTodoGet(input.originSessionId, input.todoId, {
+        ...(input.caseId !== undefined ? { caseId: input.caseId } : {}),
+        ...(input.rootTodoId !== undefined ? { rootTodoId: input.rootTodoId } : {}),
+        ...(input.maxDepth !== undefined ? { maxDepth: input.maxDepth } : {}),
+      });
     }
     if (method === 'async_todo_delete') {
       const input = asyncTodoDeleteSchema.parse(params);
@@ -9368,7 +9452,10 @@ export class RemoteAgentGateway {
    * `GET /workbench/todos/:todoId`: one read-only row, or `undefined` — which the route renders as 404
    * for a hidden origin, a foreign todo and an absent todo alike (no existence leak).
    */
-  workbenchTodo(todoId: string, originSessionId?: string) { return getWorkbenchTodo(this.workbenchSource(), todoId, originSessionId); }
+  workbenchTodo(todoId: string, originSessionId?: string,
+    options: { caseId?: string; rootTodoId?: string; maxDepth?: number } = {}) {
+    return getWorkbenchTodo(this.workbenchSource(), todoId, originSessionId, options);
+  }
   /**
    * PR-T1: the read-only topology projection of one trace — jobs, attempts, their immutable timing, the
    * recorded edges, the concurrency groups, the shape and each session's role profile.
@@ -11273,19 +11360,39 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
                 originSessionId: z.string().min(1).max(512).optional(),
                 lifecycle: todoLifecycleSchema.optional(),
                 caseId: z.string().min(1).max(512).optional(),
+                // S1: the read-only derived relation projection. `rootTodoId` expands one component,
+                // `maxDepth` caps that expansion (it only applies with a root) and `todoIds` is an
+                // explicit id filter. None of them may widen the origin allow-list.
+                rootTodoId: z.string().min(1).max(512).optional(),
+                todoIds: z.string().max(20000).optional(),
+                maxDepth: z.coerce.number().int().min(0).max(64).optional(),
                 limit: z.coerce.number().int().min(1).max(WORKBENCH_TODO_LIMIT_MAX).optional(),
                 offset: z.coerce.number().int().min(0).optional(),
               }).strict().parse(Object.fromEntries(url.searchParams));
-              return reply(200, await gateway.workbenchTodoListEnriched(query));
+              const { todoIds: rawTodoIds, ...rest } = query;
+              const todoIds = parseTodoIdList(rawTodoIds);
+              return reply(200, await gateway.workbenchTodoListEnriched({
+                ...rest,
+                ...(todoIds !== undefined ? { todoIds } : {}),
+              }));
             }
-            const query = z.object({ originSessionId: z.string().min(1).max(512).optional() })
+            const query = z.object({
+              originSessionId: z.string().min(1).max(512).optional(),
+              caseId: z.string().min(1).max(512).optional(),
+              rootTodoId: z.string().min(1).max(512).optional(),
+              maxDepth: z.coerce.number().int().min(0).max(64).optional(),
+            })
               .strict().parse(Object.fromEntries(url.searchParams));
             let todoId: string;
             try { todoId = decodeURIComponent(pathname.slice('/workbench/todos/'.length)); }
             catch { return json(res, 400, { error: 'invalid_todo_id', message: 'todoId is not valid percent-encoding' }); }
             // A hidden origin, a todo owned by another origin and a todo that never existed are ONE
             // answer: 404. The route must not be usable to probe what lives outside the allow-list.
-            const view = gateway.workbenchTodo(todoId, query.originSessionId);
+            const view = gateway.workbenchTodo(todoId, query.originSessionId, {
+              ...(query.caseId !== undefined ? { caseId: query.caseId } : {}),
+              ...(query.rootTodoId !== undefined ? { rootTodoId: query.rootTodoId } : {}),
+              ...(query.maxDepth !== undefined ? { maxDepth: query.maxDepth } : {}),
+            });
             if (!view) return json(res, 404, { error: 'not_found', message: 'No async todo in the authorized scope' });
             return reply(200, view);
           } catch (error) {
