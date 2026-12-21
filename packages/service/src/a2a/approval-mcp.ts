@@ -181,7 +181,7 @@ const todoItemProp: CoordinatorProfileProperty = {
 
 const selectedOptionsProp: CoordinatorProfileProperty = {
   type: 'object',
-  description: 'dispatch/continue：统一选参结果。standard 传 {kind:"standard", provider, model, reasoning?} 或 {kind:"standard", confirmDefault:true}；ACP 传 {kind:"acp", modeId?, options:[{id,value}]} 或 {kind:"acp", confirmDefault:true}。',
+  description: 'continue 确认选参结果；与 dispatch 的 optionMode="select" 互斥，不要同传。standard 传 {kind:"standard", provider, model, reasoning?} 或 {kind:"standard", confirmDefault:true}；ACP 传 {kind:"acp", modeId?, options:[{id,value}]} 或 {kind:"acp", confirmDefault:true}。',
   additionalProperties: false,
   properties: {
     kind: { type: 'string', enum: ['standard', 'acp'], description: '预设类别：standard 或 acp。' },
@@ -215,6 +215,13 @@ const selectedOptionsProp: CoordinatorProfileProperty = {
  */
 export const ASYNC_TASK_NEXT_STEP_HINT = '任务已异步派发/续派：请立即结束当前 turn，等待系统自动推送完成/审批通知；禁止在同一 turn 内轮询 task(action="query")、observe(action="telemetry") 或 conversation_inbox。';
 
+/**
+ * The `task` tool description below is mirrored in packages/dsh-plugin/src/coordinator-spec.ts.
+ * DSH-side schema/description text is owned and landed by acp-dsh-plugin-pm (co-sign); this PR
+ * intentionally changes only the service-side wording. Keep both surfaces in sync across PRs.
+ */
+export const COORDINATOR_TASK_DESCRIPTION = 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会拉取最新选项并把任务停在 executionStatus="input_required"（awaitingOptions=true）；确认后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。';
+
 const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   {
     name: 'todo',
@@ -233,7 +240,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
   },
   {
     name: 'task',
-    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。',
+    description: COORDINATOR_TASK_DESCRIPTION,
     parameters: {
       action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
       todoId: idProp('dispatch：引用待办板已有单条 todoId。'),
@@ -247,7 +254,7 @@ const COORDINATOR_PROFILE_TOOL_SPECS: readonly CoordinatorProfileToolSpec[] = [
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
-      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式。"select" 强制拉取最新目录并停在 input_required 等待确认；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
+      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式，与 selectedOptions 互斥。"select" 会拉取最新选项并停在 input_required（awaitingOptions=true），随后用 continue + selectedOptions 正式启动；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
       selectedOptions: selectedOptionsProp,
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
@@ -667,6 +674,36 @@ function compactRow(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+/**
+ * The binding facts that decide whether a dispatch may carry `cwd` / `agentPreset`. This mirrors
+ * packages/service/src/execution/targets.ts::resolve() EXACTLY:
+ *   - ONLY `kind === 'resident_agent'` or a path agent (`binding.agentFile`) fixes cwd AND preset;
+ *   - `binding.loadRole: true` merely asks the host to load a role — `resolve()` still takes cwd and
+ *     preset from the task input — so it must NOT be treated as a fixed binding;
+ *   - a plain agent_host takes cwd and preset per task, and a host that declares `allowedPresets`
+ *     demands an explicit preset from that allowed set.
+ * One helper serves both the validation and the forwarding, so the two can never disagree.
+ */
+interface TargetBindingFacts {
+  fixedRole: boolean;
+  fixedCwd: boolean;
+  fixedPreset: boolean;
+  allowedPresets: string[];
+}
+function targetBindingFacts(target: Record<string, unknown> | undefined): TargetBindingFacts {
+  const binding = compactRow(target?.binding);
+  const fixedRole = target?.kind === 'resident_agent' || typeof binding.agentFile === 'string';
+  const allowedPresets = Array.isArray(binding.allowedPresets)
+    ? binding.allowedPresets.filter((value): value is string => typeof value === 'string') : [];
+  return {
+    fixedRole,
+    // targets.ts::resolve() reads cwd/preset from the binding ONLY on the fixed-role branch.
+    fixedCwd: fixedRole,
+    fixedPreset: fixedRole,
+    allowedPresets,
+  };
+}
+
 function profileTodoRow(raw: unknown): Record<string, unknown> {
   const todo = compactRow(raw);
   const jobs = Array.isArray(todo.jobs) ? todo.jobs.map(compactRow) : [];
@@ -886,6 +923,18 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     return (Array.isArray(listed.targets) ? listed.targets : []).map(compactRow);
   };
 
+  /**
+   * The recommended routingRoleId of a target. Only a REACHABLE source counts: an `agent_host`
+   * target can never carry `binding.roleId` (packages/service/src/execution/targets.ts refuses it:
+   * "agent_host takes cwd and preset per task, not a fixed role binding") and the target config
+   * schema is strict, so there is no top-level `roleId` either. `metadata.routingRoleId` is the one
+   * free-form, registrable convention, so it is the only thing read here.
+   */
+  const recommendedRoleIdOf = (target: Record<string, unknown>): string | undefined => {
+    const candidate = compactRow(target.metadata).routingRoleId;
+    return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : undefined;
+  };
+
   const resolveCoordinatorTarget = async (requestedTargetId: string | undefined) => {
     const targets = await listCoordinatorTargets();
     if (requestedTargetId) {
@@ -893,9 +942,41 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
     }
     const hosts = targets.filter(item => item.kind === 'agent_host' && item.enabled !== false);
     if (hosts.length !== 1) {
-      throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标。请先调用 discover(action="targets") 并显式传 targetId。`);
+      if (hosts.length === 0) {
+        throw new Error('无法自动选择执行目标：当前没有启用的 agent_host 目标。请先调用 discover(action="targets") 核对目标登记与启用状态，再显式传 targetId。');
+      }
+      const available = hosts.map(item => {
+        const id = String(item.targetId ?? '<unknown>');
+        const roleId = recommendedRoleIdOf(item);
+        return roleId ? `${id}（推荐 routingRoleId="${roleId}"）` : id;
+      });
+      const roleIds = [...new Set(hosts.map(recommendedRoleIdOf).filter((value): value is string => Boolean(value)))];
+      const recommendation = roleIds.length
+        ? roleIds.map(value => `"${value}"`).join('、')
+        : '已登记目标未声明 metadata.routingRoleId；请按项目 .1agents/roles/<roleId>/routing.json 选择';
+      throw new Error(`无法自动选择执行目标：当前有 ${hosts.length} 个启用的 agent_host 目标，必须显式传 targetId。可用 targetId：${available.join('、')}。推荐 routingRoleId（取自目标 metadata.routingRoleId）：${recommendation}。可先调用 discover(action="targets") 查看详情。`);
     }
     return { target: hosts[0], targetId: String(hosts[0]!.targetId) };
+  };
+
+  /** Check cwd/agentPreset against the target's ACTUAL binding instead of blanket-requiring both. */
+  const validateDispatchTargetInputs = (target: Record<string, unknown> | undefined, args: Record<string, unknown>): void => {
+    if (!target) return; // An explicitly requested unknown target is reported by the gateway itself.
+    const { fixedCwd, fixedPreset, allowedPresets } = targetBindingFacts(target);
+    const problems: string[] = [];
+    if (args.cwd !== undefined && fixedCwd) {
+      problems.push(`dispatch.cwd conflicts with target "${String(target.targetId)}": its binding.cwd is fixed (fixed role / path agent); omit cwd`);
+    } else if (args.cwd === undefined && target.kind === 'agent_host' && !fixedCwd) {
+      problems.push(`dispatch.cwd is required for target "${String(target.targetId)}": an agent_host without fixed binding.cwd needs an absolute remote cwd`);
+    }
+    if (args.agentPreset !== undefined && fixedPreset) {
+      problems.push(`dispatch.agentPreset conflicts with target "${String(target.targetId)}": its preset is fixed; omit agentPreset`);
+    } else if (args.agentPreset !== undefined && allowedPresets.length && !allowedPresets.includes(String(args.agentPreset))) {
+      problems.push(`dispatch.agentPreset conflicts with target "${String(target.targetId)}": allowedPresets=[${allowedPresets.join(', ')}]`);
+    } else if (args.agentPreset === undefined && allowedPresets.length && !fixedPreset) {
+      problems.push(`dispatch.agentPreset is required for target "${String(target.targetId)}": restricted host allowedPresets=[${allowedPresets.join(', ')}]`);
+    }
+    if (problems.length) throw new Error(problems.join('；'));
   };
 
   async function invokeLayerA(name: string, rawArgs: unknown): Promise<unknown> {
@@ -1070,8 +1151,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ? args.targetId
           : (typeof args.remote === 'string' ? `host:${args.remote}` : undefined);
         const { target, targetId } = await resolveCoordinatorTarget(requestedTargetId);
-        const binding = compactRow(target?.binding);
-        const fixedRole = Boolean(target && (target.kind === 'resident_agent' || target.roleId || binding.roleId || binding.loadRole));
+        validateDispatchTargetInputs(target, args);
+        const { fixedCwd, fixedPreset } = targetBindingFacts(target);
         const params: Record<string, unknown> = {
           originSessionId: sessionId,
           targetId,
@@ -1084,8 +1165,8 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
           ...(args.expectedBoardRevision !== undefined ? { expectedBoardRevision: args.expectedBoardRevision } : {}),
           ...(args.expectedTodoRevision !== undefined ? { expectedTodoRevision: args.expectedTodoRevision } : {}),
         };
-        if (args.cwd !== undefined && !fixedRole && !binding.cwd) params.cwd = args.cwd;
-        if (args.agentPreset !== undefined && !fixedRole) params.agentPreset = args.agentPreset;
+        if (args.cwd !== undefined && !fixedCwd) params.cwd = args.cwd;
+        if (args.agentPreset !== undefined && !fixedPreset) params.agentPreset = args.agentPreset;
         for (const key of ['optionMode', 'selectedOptions', 'sandboxMode', 'isolation', 'isolationMerge', 'readOnlyPaths', 'deliveryMode', 'routingRoleId', 'routingSlot', 'peerJobId', 'purpose'] as const) {
           if (args[key] !== undefined) params[key] = args[key];
         }
