@@ -19,6 +19,7 @@ import {
 } from './async-todo-compiler.js';
 import {
   AsyncTodoError,
+  MAX_HEARTBEAT_DEDUPE_KEYS,
   MAX_NON_TOMBSTONE_TODOS,
   MAX_NUDGE_DEDUPE_KEYS,
   MAX_TOMBSTONES,
@@ -29,15 +30,20 @@ import {
   asyncTodoNudgeSlotKey,
   computeTodoContractDigest,
   frozenTodoWaveKey,
+  heartbeatConfigSchema,
+  heartbeatQuietAnchor,
   isAsyncTodoJob,
   latestReviewStatus,
   normalizeTodoGates,
   queueDeliveryResultRevision,
   projectTodoLifecycle,
+  resolveHeartbeatConfig,
   todoJobFactsOf,
   todoUpdateItemInputSchema,
   todoWakePolicySchema,
   type AsyncTodoBoard,
+  type AsyncTodoHeartbeatState,
+  type AsyncTodoHeartbeatView,
   type QueueDeliveryBinding,
   type TodoAcceptanceSpec,
   type TodoContractFields,
@@ -2113,6 +2119,150 @@ export class JobLedger {
       if (!board) return false;
       if (board.watchdog.circuitOpen === true) return false;
       board.watchdog.circuitOpen = true;
+      return true;
+    });
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // Session-level idle heartbeat (opt-in, independent from the todo Watchdog).
+  //
+  // Same board blob and the same `mutate()` CAS as every other board write, but NONE of these methods
+  // touch `items`, `boardRevision`, `board.updatedAt`, the Watchdog counters/slots or the SSE event
+  // log. The ONLY fact shared with the Watchdog is a READ of `watchdog.lastOwnerWakeAt` for cooldown.
+  // -----------------------------------------------------------------------------------------------
+
+  /** Configure (or disable) one origin's session heartbeat. Invalid input throws `invalid` (400). */
+  configureHeartbeat(originSessionId: string, config: unknown, at: string): AsyncTodoHeartbeatView {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isFinite(Date.parse(at))) throw new AsyncTodoError('invalid', 'configureHeartbeat requires a timestamp');
+    const parsed = heartbeatConfigSchema.safeParse(config);
+    if (!parsed.success) {
+      throw new AsyncTodoError('invalid', `invalid heartbeat config: ${parsed.error.issues.map(issue => issue.path.join('.') || 'root').join(', ')}`);
+    }
+    return this.mutate(state => {
+      // Reuse (or lazily create) the empty board row; a heartbeat NEVER creates a todo item.
+      const board = this.asyncTodoBoard(state, originSessionId, at);
+      const resolved = resolveHeartbeatConfig(parsed.data);
+      board.heartbeat = {
+        config: parsed.data,
+        ...(resolved.enabled ? { state: { windowStart: at, nudgesInWindow: 0 } satisfies AsyncTodoHeartbeatState } : {}),
+      };
+      // Deliberately no boardRevision/updatedAt bump, no quiet-epoch touch, no SSE event.
+      return this.heartbeatViewOf(board);
+    });
+  }
+
+  /** Read resolved heartbeat config + cloned state; a disabled/absent board is the default view. */
+  getHeartbeatState(originSessionId: string): AsyncTodoHeartbeatView {
+    nonempty(originSessionId, 'originSessionId');
+    const boards = this.state.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    return board ? this.heartbeatViewOf(board) : { config: resolveHeartbeatConfig(undefined) };
+  }
+
+  private heartbeatViewOf(board: AsyncTodoBoard): AsyncTodoHeartbeatView {
+    const config = resolveHeartbeatConfig(board.heartbeat?.config);
+    const state = board.heartbeat?.state;
+    return { config, ...(state ? { state: clone(state) } : {}) };
+  }
+
+  /**
+   * Record one heartbeat nudge for an idle origin — a no-op when disabled.
+   *
+   * Gateway contract outcomes:
+   *   - `disabled`: no board/config or explicitly disabled; ZERO writes;
+   *   - `stale`: `expectedWindowStart` no longer matches a concurrent reconfigure/window advance;
+   *   - `conflict`: the window's breaker is open (a message/content collision was detected);
+   *   - `duplicate`: this logical reason was already nudged (idempotent delivery heal);
+   *   - `throttled`: idle quiet not yet satisfied since window/last nudge/shared owner wake;
+   *   - `budget_exhausted`: `maxNudges` spent in the current window;
+   *   - `recorded`: budget slot claimed and dedupe key stamped.
+   */
+  recordHeartbeatNudge(originSessionId: string, input: {
+    now: string;
+    dedupeKey?: string;
+    /** CAS guard: the `windowStart` the caller read; a stale read loses without spending budget. */
+    expectedWindowStart?: string;
+  }): {
+    outcome: 'recorded' | 'duplicate' | 'throttled' | 'budget_exhausted' | 'disabled' | 'stale' | 'conflict';
+    view: AsyncTodoHeartbeatView;
+  } {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isFinite(Date.parse(input.now))) throw new AsyncTodoError('invalid', 'heartbeat now must be a timestamp');
+    const boards = this.state.asyncTodos;
+    const board = boards && Object.hasOwn(boards, originSessionId) ? boards[originSessionId] : undefined;
+    if (!board) return { outcome: 'disabled', view: { config: resolveHeartbeatConfig(undefined) } };
+    if (!resolveHeartbeatConfig(board.heartbeat?.config).enabled) {
+      return { outcome: 'disabled', view: this.heartbeatViewOf(board) };
+    }
+    return this.mutate(state => {
+      const target = this.asyncTodoBoardIn(state, originSessionId);
+      if (!target) return { outcome: 'disabled' as const, view: { config: resolveHeartbeatConfig(undefined) } };
+      const config = resolveHeartbeatConfig(target.heartbeat?.config);
+      if (!config.enabled) return { outcome: 'disabled' as const, view: this.heartbeatViewOf(target) };
+      const nowMs = Date.parse(input.now);
+      const heartbeat = target.heartbeat ??= { config: { enabled: false } };
+      const state0 = heartbeat.state ??= { windowStart: input.now, nudgesInWindow: 0 } satisfies AsyncTodoHeartbeatState;
+      // CAS: a caller that read an older window must re-read instead of spending a slot.
+      if (input.expectedWindowStart !== undefined && input.expectedWindowStart !== state0.windowStart) {
+        return { outcome: 'stale' as const, view: this.heartbeatViewOf(target) };
+      }
+      // A fresh window clears the budget AND the breaker; dedupe keys deliberately survive it.
+      if (nowMs - Date.parse(state0.windowStart) >= config.intervalMs) {
+        state0.windowStart = input.now;
+        state0.nudgesInWindow = 0;
+        delete state0.circuitOpen;
+      }
+      if (state0.circuitOpen === true) return { outcome: 'conflict' as const, view: this.heartbeatViewOf(target) };
+      if (input.dedupeKey !== undefined && state0.nudgeDedupe && Object.hasOwn(state0.nudgeDedupe, input.dedupeKey)) {
+        return { outcome: 'duplicate' as const, view: this.heartbeatViewOf(target) };
+      }
+      // Owner cooldown is READ from the watchdog only; heartbeat code never writes it.
+      const anchor = heartbeatQuietAnchor(state0, target.watchdog.lastOwnerWakeAt);
+      if (Number.isFinite(anchor) && nowMs - anchor < config.quietGraceMs) {
+        return { outcome: 'throttled' as const, view: this.heartbeatViewOf(target) };
+      }
+      if (state0.nudgesInWindow >= config.maxNudges) {
+        return { outcome: 'budget_exhausted' as const, view: this.heartbeatViewOf(target) };
+      }
+      state0.nudgesInWindow += 1;
+      state0.lastNudgeAt = input.now;
+      if (input.dedupeKey !== undefined) {
+        const dedupe = state0.nudgeDedupe ??= {};
+        dedupe[input.dedupeKey] = input.now;
+        const entries = Object.entries(dedupe);
+        if (entries.length > MAX_HEARTBEAT_DEDUPE_KEYS) {
+          entries.sort((a, b) => (a[1] === b[1] ? (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) : (a[1] < b[1] ? -1 : 1)));
+          state0.nudgeDedupe = Object.fromEntries(entries.slice(entries.length - MAX_HEARTBEAT_DEDUPE_KEYS));
+        }
+      }
+      return { outcome: 'recorded' as const, view: this.heartbeatViewOf(target) };
+    });
+  }
+
+  /** Open the heartbeat breaker for the current window (a collision was detected by the caller). */
+  openHeartbeatCircuit(originSessionId: string): boolean {
+    nonempty(originSessionId, 'originSessionId');
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board?.heartbeat?.state) return false;
+      if (board.heartbeat.state.circuitOpen === true) return false;
+      board.heartbeat.state.circuitOpen = true;
+      return true;
+    });
+  }
+
+  /** Explicitly open a fresh heartbeat budget window (e.g. the gateway's start-of-day tick). */
+  resetHeartbeatWindow(originSessionId: string, at: string): boolean {
+    nonempty(originSessionId, 'originSessionId');
+    if (!Number.isFinite(Date.parse(at))) throw new AsyncTodoError('invalid', 'resetHeartbeatWindow requires a timestamp');
+    return this.mutate(state => {
+      const board = this.asyncTodoBoardIn(state, originSessionId);
+      if (!board?.heartbeat?.state || !resolveHeartbeatConfig(board.heartbeat.config).enabled) return false;
+      const heartbeat = board.heartbeat.state;
+      heartbeat.windowStart = at;
+      heartbeat.nudgesInWindow = 0;
+      delete heartbeat.circuitOpen;
       return true;
     });
   }
