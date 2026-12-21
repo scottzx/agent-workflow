@@ -645,10 +645,10 @@ test('M2/M3: execution_review refuses a self-reported person everywhere but keep
 // -------------------------------------------------------------------------------------------------
 // A36 — the public manifest stays byte-identical
 // -------------------------------------------------------------------------------------------------
-test('A36: the gateway manifest stays exactly 252,773 bytes (zero increment beyond session alias)', () => {
+test('A36: the gateway manifest stays exactly 257,420 bytes (ticket_proposal_decide baseline)', () => {
   const bytes = Buffer.byteLength(JSON.stringify(buildGatewayServiceManifest(36814)), 'utf8');
-  assert.equal(bytes, 252_773, 'manifest baseline is 252773 after session_alias_register/resolve');
-  assert.ok(bytes <= 252_777);
+  assert.equal(bytes, 257_420, 'manifest baseline is 257420 after ticket_proposal_decide');
+  assert.ok(bytes <= 257_424);
 });
 
 // -------------------------------------------------------------------------------------------------

@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -45,6 +45,7 @@ async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'ticket-proposal-decide-'));
   const projectRoot = join(root, 'project');
   await mkdir(projectRoot, { recursive: true });
+  await mkdir(join(root, 'docs', 'solutions'), { recursive: true });
   const backend = new Backend();
   let host: Awaited<ReturnType<typeof createA2AServer>>;
   const bridge = createServer((req, res) => {
@@ -57,6 +58,7 @@ async function fixture(t: TestContext) {
   const served = await serveA2AGateway({
     stateDirectory: join(root, 'state'), port: 0, remotes: { local: { url: remoteUrl, token: 'host-token' } },
     sessionHosts: { 'dsh-local': { kind: 'dsh', url: 'http://127.0.0.1:9', timeoutMs: 100 } },
+    workbench: { projectRoot: root },
     pollIntervalMs: 60_000,
   }, { report: false });
   t.after(async () => {
@@ -125,6 +127,11 @@ test('ticket_proposal and ticket_proposal_decide are real gateway methods; appro
       { kind: 'check', text: 'approval MCP success' },
     ],
   } });
+  const raisedGovernance = await rpc(base, 'ticket_proposal_raise', { originSessionId: origin, jobId,
+    kind: 'eval_change', text: 'add dispatch regression', evidence: 'ticket-proposal-decide-gateway.test.ts' });
+  const governanceId = (raisedGovernance.proposals as Array<Record<string, any>>)
+    .find(item => item.kind === 'eval_change')?.id as string;
+  assert.ok(governanceId);
   const before = await rpc(base, 'ticket_get', { originSessionId: origin, jobId });
   const proposals = (before.proposals as Array<Record<string, any>>).filter(item => item.kind === 'check');
   assert.equal(proposals.length, 4);
@@ -148,17 +155,45 @@ test('ticket_proposal and ticket_proposal_decide are real gateway methods; appro
 
   // 3. The new alias accepts the MCP/DSH `decidedBy` shape and settles the same ledger record.
   const aliasSettled = await rpc(base, 'ticket_proposal_decide', { originSessionId: origin, jobId,
-    proposalId: canonicalError, state: 'rejected', note: 'alias coach', decidedBy: coach });
-  assert.equal(proposalOf(aliasSettled, canonicalError)?.state, 'rejected');
+    proposalId: canonicalError, state: 'accepted', note: 'alias coach', decidedBy: coach });
+  assert.equal(proposalOf(aliasSettled, canonicalError)?.state, 'accepted');
+  // An accepted alias proposal must enqueue exactly the same backlog row as the canonical method.
+  const backlog = await readFile(join(root, 'docs', 'solutions', 'backlog.jsonl'), 'utf8');
+  assert.match(backlog, new RegExp(`ticket:${jobId}:${canonicalError}`));
 
   // 4. Alias error guard: no agent can claim a person through `decidedBy`, and stale rounds fail closed.
   const personClaim = await rawRpc(base, 'ticket_proposal_decide', { originSessionId: origin, jobId,
     proposalId: aliasError, state: 'accepted', decidedBy: { kind: 'person' } });
   assert.equal(personClaim.status, 403, 'a coach channel must refuse a person actor');
   assert.equal((await personClaim.json() as { error: string }).error, 'forbidden');
+
+  // Governance proposals are two-key, human-only even when the caller sends a coach `decidedBy`.
+  const governanceClaim = await rawRpc(base, 'ticket_proposal_decide', { originSessionId: origin, jobId,
+    proposalId: governanceId, state: 'accepted', decidedBy: coach });
+  assert.equal(governanceClaim.status, 403, 'a coach cannot self-approve a governance proposal');
+  const governanceBody = await governanceClaim.json() as { error: string; message: string };
+  assert.equal(governanceBody.error, 'forbidden');
+  assert.match(governanceBody.message, /治理提议|person/);
+  const afterGovernance = await rpc(base, 'ticket_get', { originSessionId: origin, jobId });
+  assert.equal(proposalOf(afterGovernance, governanceId)?.state, 'open');
+
   const staleRound = await rawRpc(base, 'ticket_proposal_decide', { originSessionId: origin, jobId,
     proposalId: aliasError, state: 'accepted', decidedBy: coach, expectedRound: 99 });
-  assert.equal(staleRound.status >= 400, true, 'a stale expectedRound must not settle the proposal');
+  // `/invoke` maps TicketError('conflict') to 400 with the raw message (the workbench route maps it to 409).
+  assert.equal(staleRound.status, 400);
+  assert.deepEqual(Object.keys(await staleRound.clone().json() as Record<string, unknown>), ['error']);
+  assert.match((await staleRound.json() as { error: string }).error, /新轮次/);
+
+  const staleAttempt = await rawRpc(base, 'ticket_proposal_decide', { originSessionId: origin, jobId,
+    proposalId: aliasError, state: 'accepted', decidedBy: coach, expectedAttemptId: 'stale-attempt' });
+  assert.equal(staleAttempt.status, 400);
+  assert.match((await staleAttempt.json() as { error: string }).error, /新执行轮次/);
+
+  // The gateway accepts expectedRound: 0 like the MCP/coordinator schemas, then rejects it as stale.
+  const zeroRound = await rawRpc(base, 'ticket_proposal_decide', { originSessionId: origin, jobId,
+    proposalId: aliasError, state: 'accepted', decidedBy: coach, expectedRound: 0 });
+  assert.equal(zeroRound.status, 400);
+  assert.match((await zeroRound.json() as { error: string }).error, /新轮次/);
   const afterErrors = await rpc(base, 'ticket_get', { originSessionId: origin, jobId });
   assert.equal(proposalOf(afterErrors, aliasError)?.state, 'open');
 

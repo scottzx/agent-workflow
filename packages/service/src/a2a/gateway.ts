@@ -1032,7 +1032,10 @@ const ticketProposalDecideSchema = z.object({
   note: z.string().trim().max(2000).optional(),
   decidedBy: ticketProposalDecideActorSchema,
   expectedAttemptId: string.optional(),
-  expectedRound: z.number().int().min(1).optional(),
+  // The MCP/coordinator tool schemas allow 0. Accept it here too and reject it as a stale round
+  // in the domain check below, so a tool/schema mismatch never becomes a Zod 400 with a different
+  // contract than the agent-facing tool advertised.
+  expectedRound: z.number().int().min(0).optional(),
 }).strict();
 
 const EXECUTION_METHODS = attachMethodReturns({
