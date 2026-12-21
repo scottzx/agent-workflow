@@ -93,6 +93,7 @@ import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWor
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
+import { classifyProbeError, redactForLog } from './safe-diagnostics.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
 import { DEFAULT_ARCHIVE_AFTER_MS, DEFAULT_DEVICE_ID, DEFAULT_SENTINEL_HITS, DEFAULT_SENTINEL_WINDOW_MS, canonicalWorkspacePath, decideWorkspace, emptyWorkspaceActivity, projectWorkspaceActivity, observeWorkspaceDispatch, WORKSPACE_DECISION_CHOICES, type WorkspaceActivitySettings, type WorkspaceActivityState, type WorkspaceDecision } from '../execution/workspace-activity.js';
 import { DEFAULT_DOWNGRADE_AFTER_FIRST_PASS, emptyTaskHealth, observeTaskHealth, projectBirth, type TaskHealthState } from '../execution/workspace-memory.js';
@@ -219,6 +220,19 @@ const configSchema = z.object({
   reconcileStallThresholdMs: z.number().int().min(1_000).max(24 * 60 * 60_000).optional(),
   /** Upper bound for the in-memory exponential backoff applied to a stuck or failing non-terminal job. */
   refreshMaxBackoffMs: z.number().int().min(50).max(24 * 60 * 60_000).default(5 * 60_000),
+  /**
+   * Recovery policy for cached read-only probe failures. A single transient 5s timeout otherwise
+   * parks a target as unavailable for up to 10 minutes (exponential failure backoff), so every
+   * dispatch in that window blind-collides with the cache. A rate-limited forced re-probe before
+   * the first dispatch resolves this without letting a storm of retries hammer a dead host.
+   */
+  probeRecovery: z.object({
+    enabled: z.boolean().default(true),
+    /** Minimum wall-clock gap between two forced re-probes of the same target (single-flight is separate). */
+    minIntervalMs: z.number().int().min(100).max(10 * 60_000).default(10_000),
+    /** Operator knob to cap the failure TTL; the default keeps the historical 10-minute behaviour. */
+    maxFailureTtlMs: z.number().int().min(1_000).max(600_000).default(600_000),
+  }).strict().default({ enabled: true, minIntervalMs: 10_000, maxFailureTtlMs: 600_000 }),
   /**
    * Safety window after which a `submission_unknown` attempt that never obtained ANY remote task reference
    * (no `taskId`/`flowRunId`/`runId`) and has no local wrapper/PPT/report run is converged to a deterministic
@@ -1342,6 +1356,10 @@ export class RemoteAgentGateway {
   private readonly clients = new Map<string, Promise<Client>>();
   private readonly probeCards = new Map<string, { until: number; result: Promise<unknown> }>();
   private readonly probeFailures = new Map<string, number>();
+  /** Rate limit for dispatch-time forced re-probes of cached-unavailable targets (see `probeRecovery`). */
+  private readonly probeRecoveryLastAt = new Map<string, number>();
+  /** Single-flight: concurrent dispatches against one cached-failure target share one re-probe. */
+  private readonly probeRecoveryInFlight = new Map<string, Promise<void>>();
   /** In-memory exponential backoff for non-terminal jobs that keep failing or stay stuck without progress. */
   private readonly refreshBackoff = new Map<string, { failures: number; nextAt: number; stuckSince?: number }>();
   /** Last external `/invoke` read time per caller+job; bounds the courtesy polling window only. */
@@ -1363,6 +1381,7 @@ export class RemoteAgentGateway {
   readonly onInvokeRejected?: (audit: {
     status: 400; method: string; originSessionId?: string; kind: string;
     issues?: { path: string; code: string }[];
+    summary?: string;
   }) => void;
   private idleScannedAt = Number.NEGATIVE_INFINITY;
   /** taskId and status timestamp of INPUT_REQUIRED turns already warned about. */
@@ -1428,7 +1447,7 @@ export class RemoteAgentGateway {
     workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
     /** Step 2 room debounce; tests set 0, production uses 2,000 ms. */
     roomDebounceMs?: number;
-    onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
+    onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[]; summary?: string }) => void } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
     this.workbenchEvents = new WorkbenchEventHub({ ...(options.workbenchEvents ?? {}), now: this.now });
@@ -4008,6 +4027,9 @@ export class RemoteAgentGateway {
       return { ...this.ledgerView(input.originSessionId, replay.job.jobId), attemptId: replay.attempt.attemptId, requestedAttempt: replay.attempt };
     }
     this.assertDispatchOpen(input.originSessionId, options.jobId ?? input.parentJobRef?.jobId);
+    // A cached read-only probe failure must not blind-block every dispatch for the failure TTL.
+    // Try one rate-limited, single-flight forced re-probe first (no-op for healthy/unknown targets).
+    await this.reprobeBeforeDispatch(input.targetId);
     let resolved = this.targets.resolve(input.targetId, input.input);
     const continuingJob = options.jobId ? this.ledger.get(input.originSessionId, options.jobId) : undefined;
     const existingIsolation = options.jobId ? this.isolationRecordForJob(options.jobId) : undefined;
@@ -5615,6 +5637,7 @@ export class RemoteAgentGateway {
     const timeoutMs = connection.probePolicy?.timeoutMs ?? 5_000;
     const checkedScope = ['agent_card']; let connectionStatus: 'reachable' | 'unreachable' = 'reachable';
     let targetStatus: 'ready' | 'misconfigured' | 'unavailable' = 'ready'; let reasonCode: string | undefined;
+    let diagnostic: ReturnType<typeof classifyProbeError> | undefined;
     try {
       const key = `${connection.connectionId}:${connection.connectionVersion}`;
       let probe = options.force ? undefined : this.probeCards.get(key);
@@ -5633,17 +5656,50 @@ export class RemoteAgentGateway {
         checkedScope.push('cwd_realpath_permissions', ...(target.binding.allowedDirectories ? ['directory_scope'] : []));
         if (!report.ok) { targetStatus = 'misconfigured'; reasonCode = 'remote_preflight_failed'; }
       }
-    } catch { connectionStatus = 'unreachable'; targetStatus = 'unavailable'; reasonCode = 'read_only_probe_failed'; }
+    } catch (error) {
+      connectionStatus = 'unreachable'; targetStatus = 'unavailable'; reasonCode = 'read_only_probe_failed';
+      // Keep the original cause as a bounded, redacted diagnostic instead of collapsing every
+      // failure (5s timeout, ECONNREFUSED, DNS, HTTP status) into one indistinguishable code.
+      diagnostic = classifyProbeError(error);
+      checkedScope.push(`probe_failure:${diagnostic.kind}`);
+      if (diagnostic.httpStatus !== undefined) checkedScope.push(`probe_http_status:${diagnostic.httpStatus}`);
+      if (diagnostic.code) checkedScope.push(`probe_error_code:${diagnostic.code}`);
+      console.error(`[a2a-gateway] probeTarget failed ${JSON.stringify({ targetId, connectionId: target.connectionId,
+        reasonCode, kind: diagnostic.kind, ...(diagnostic.httpStatus !== undefined ? { httpStatus: diagnostic.httpStatus } : {}),
+        ...(diagnostic.code ? { code: diagnostic.code } : {}), detail: diagnostic.detail })}`);
+    }
     const failureKey = `${targetId}:${target.configVersion}:${connection.connectionVersion}`;
     const failureCount = targetStatus === 'ready' ? 0 : (this.probeFailures.get(failureKey) ?? 0) + 1;
     this.probeFailures.set(failureKey, failureCount);
-    const ttl = targetStatus === 'ready' ? baseTtl : Math.min(600_000, baseTtl * 2 ** Math.min(failureCount, 6));
+    const ttl = targetStatus === 'ready' ? baseTtl : Math.min(this.config.probeRecovery.maxFailureTtlMs, baseTtl * 2 ** Math.min(failureCount, 6));
     const health = { targetId, configVersion: target.configVersion, connectionId: target.connectionId,
       connectionVersion: connection.connectionVersion, checkedAt, validUntil: new Date(Date.now() + ttl).toISOString(), checkedScope,
       connectionStatus, targetStatus, failureCount, ...(reasonCode ? { reasonCode } : {}) };
     this.targets.recordProbe(health);
     return { ...this.targets.invoke('execution_target_probe', { targetId }) as any, performed: true, health,
+      ...(diagnostic ? { diagnostic } : {}),
       unverified: ['arbitrary_task_success', 'model_quota', ...(target.binding.agentPreset ? ['preset_existence'] : [])] };
+  }
+  /**
+   * Cached-unavailable targets fail every dispatch for the whole exponential TTL window (up to 10
+   * minutes). A single transient 5s timeout should not cause minutes of blind collisions: attempt
+   * ONE forced re-probe before dispatch, rate limited and single-flight so a storm of callers can
+   * never hammer a dead host. If the host recovered, `recordProbe` flips health to ready and the
+   * caller's `resolve()` succeeds; if not, the cached failure (with its fresh diagnostic) stands.
+   */
+  private async reprobeBeforeDispatch(targetId: string): Promise<void> {
+    const policy = this.config.probeRecovery;
+    if (!policy.enabled || this.closed) return;
+    const health = this.targets.getHealth(targetId);
+    if (!health || health.reasonCode !== 'read_only_probe_failed') return;
+    const inFlight = this.probeRecoveryInFlight.get(targetId);
+    if (inFlight) { await inFlight; return; }
+    const last = this.probeRecoveryLastAt.get(targetId) ?? Number.NEGATIVE_INFINITY;
+    if (this.now() - last < policy.minIntervalMs) return;
+    this.probeRecoveryLastAt.set(targetId, this.now());
+    const attempt = (async () => { try { await this.probeTarget(targetId, { force: true }); } catch { /* diagnostics are logged inside probeTarget */ } })();
+    this.probeRecoveryInFlight.set(targetId, attempt);
+    try { await attempt; } finally { if (this.probeRecoveryInFlight.get(targetId) === attempt) this.probeRecoveryInFlight.delete(targetId); }
   }
   private client(remote: string, pinnedEndpoint?: string): Promise<Client> {
     const configured = this.config.remotes[remote];
@@ -11182,7 +11238,7 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
   workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
   /** Step 2 room debounce; tests set 0, production uses 2,000 ms. */
   roomDebounceMs?: number;
-  onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[] }) => void } = {}) {
+  onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[]; summary?: string }) => void } = {}) {
   const gateway = new RemoteAgentGateway(input, { ...(options.now ? { now: options.now } : {}),
     ...(options.workbenchEvents ? { workbenchEvents: options.workbenchEvents } : {}),
     ...(options.roomDebounceMs !== undefined ? { roomDebounceMs: options.roomDebounceMs } : {}),
@@ -11845,13 +11901,17 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
         ? error.issues.map(issue => ({ path: issue.path.join('.') || '<root>', code: String(issue.code) }))
         : undefined;
       const kind = isZod ? 'schema' : error instanceof Error ? error.name : 'unknown';
+      // S8: a non-Zod Error previously logged only `kind:"Error"`, which cannot distinguish an
+      // unavailable target from a transport/network/auth failure. Add a redacted message summary
+      // derived from error.message only — never from params, prompt, headers or the raw body.
+      const summary = isZod ? undefined : redactForLog(error instanceof Error ? error.message : error);
       try {
         // S8: bound the audit fields so a hostile request cannot flood logs with a megabyte-long method
         // or origin id. Nothing here is derived from the prompt/params/headers.
         const audit = { status: 400 as const,
           method: (rejectedMethod ?? '<unknown>').slice(0, 128),
           ...(rejectedOriginSessionId !== undefined ? { originSessionId: rejectedOriginSessionId.slice(0, 256) } : {}),
-          kind, ...(issues ? { issues } : {}) };
+          kind, ...(issues ? { issues } : {}), ...(summary ? { summary } : {}) };
         console.error(`[a2a-gateway] invoke.rejected ${JSON.stringify(audit)}`);
         gateway.onInvokeRejected?.(audit);
       } catch { /* auditing must never change the response */ }
