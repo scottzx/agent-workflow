@@ -34,7 +34,7 @@ import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, s
 import { WORKBENCH_UI_PATH, WorkbenchUi } from './workbench-ui.js';
 import { notifyDesktop } from './desktop-notify.js';
 import { noticeErrorSummary, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
-import { isAcpAgentPreset, legacyLifecycle, normalizeLifecycle, oneShotShouldClose, type CloseReason, type SessionLifecycle, sessionLifecycleSchema } from './session-lifecycle.js';
+import { isAcpAgentPreset, legacyLifecycle, normalizeLifecycle, oneShotShouldClose, contextAllowsClose, CONTEXT_TERMINAL_STATES, type CloseReason, type SessionLifecycle, sessionLifecycleSchema } from './session-lifecycle.js';
 import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
 import { TargetDirectory, TARGET_METHODS, type ExecutionTargetSnapshot } from '../execution/targets.js';
@@ -1150,7 +1150,7 @@ interface State { version: 1 | 2; jobs: Job[]; notices: NoticeRecord[]; ledger?:
 }
 interface SessionAliasRecord { originSessionId: string; agent?: string; updatedAt: string }
 interface SessionOptionPreference { kind: 'standard' | 'acp'; selectedOptions: A2ASelectedOptions; updatedAt: string }
-const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
+const terminal = CONTEXT_TERMINAL_STATES;
 /**
  * The ledger word for one wire task state. `wakePolicy` (§4.2) is expressed in ledger terms
  * (`failed` / `canceled` / `unknown`), so a notice path that only holds the wire state must translate
@@ -1368,6 +1368,23 @@ export class RemoteAgentGateway {
   /** taskId and status timestamp of INPUT_REQUIRED turns already warned about. */
   private readonly inputRequiredAlerts = new Map<string, { sessionId?: string; contextId: string; since: string }>();
   private closeFailures = 0;
+  /**
+   * Automatic-close bookkeeping per context: the job-state signature, the last warn time, and the
+   * per-reason backoff and failure count.
+   *
+   * In-memory on purpose, like {@link refreshBackoff}: it is transient retry state, not a ledger fact.
+   * A context whose job states change gets a fresh signature, so the next round re-evaluates instead
+   * of waiting out a backoff that belonged to the old situation.
+   */
+  private readonly contextCloseState = new Map<string, {
+    signature: string;
+    lastWarnAt: number;
+    reasons: Map<CloseReason, { attempts: number; nextAt: number; counted: boolean }>;
+  }>();
+  /** Closes deferred because the context still had a live job. Visible instead of silently swallowed. */
+  private busyCloseDefers = 0;
+  /** At most one close warning per context per minute: a stuck context cannot flood the log. */
+  private readonly closeWarnIntervalMs = 60_000;
   private reconciling?: Promise<void>;
   /** Watchdog bookkeeping for the background main loop; all times are `this.now()` milliseconds. */
   private reconcileStartedAt?: number;
@@ -6527,10 +6544,7 @@ export class RemoteAgentGateway {
       await this.runReconcilePhase('deliverWebhooks', () => Promise.allSettled(this.state.notices
         .filter(record => record.target && !record.delivered && !record.acknowledged).map(record => this.deliver(record))), phaseTimeoutMs);
       await this.runReconcilePhase('releaseOneShots', () => {
-        for (const job of this.state.jobs) {
-          if (this.closed) break;
-          if (oneShotShouldClose(job.lifecycle, taskState(job), this.taskAcknowledged(job, taskState(job)))) this.releaseOneShot(job);
-        }
+        this.releaseOneShots();
       }, phaseTimeoutMs);
       await this.runReconcilePhase('reconcileIdleSessions', () => this.reconcileIdleSessions(), phaseTimeoutMs);
       await this.runReconcilePhase('reconcileAutomationAcks', () => this.automation?.reconcileAcknowledgements(), phaseTimeoutMs);
@@ -10595,11 +10609,22 @@ export class RemoteAgentGateway {
       if (status.attached !== true || status.activeTurn !== false) continue;
       const lastUsedAt = typeof status.lastUsedAt === 'string' ? Date.parse(status.lastUsedAt) : Number.NaN;
       if (Number.isFinite(lastUsedAt) && now - lastUsedAt < ttlMs) continue;
+      // A context that already deferred a close waits out its backoff instead of retrying every scan.
+      if (!this.contextCloseDue(job, 'idle-ttl')) continue;
       try { await this.performClose({ originSessionId: job.originSessionId, remote: job.remote, contextId: job.contextId }, 'idle-ttl'); }
       catch (error) {
-        if (error instanceof RemoteAgentError && error.code === 'SESSION_BUSY') continue;
-        this.closeFailures += 1;
-        console.warn(`A2A idle close failed session=${job.sessionId} context=${job.contextId} code=${error instanceof RemoteAgentError ? error.code : 'REMOTE_UNAVAILABLE'}`);
+        const code = error instanceof RemoteAgentError ? error.code : 'REMOTE_UNAVAILABLE';
+        // A busy context is not a close failure: the session must stay open for the live job. The
+        // close waits with a backoff and the context warns at most once a minute.
+        if (code === 'SESSION_BUSY') {
+          this.busyCloseDefers += 1;
+          this.backoffContextClose(job, 'idle-ttl');
+          this.warnContextClose(job, 'idle-ttl', code);
+          continue;
+        }
+        this.countContextCloseFailure(job, 'idle-ttl');
+        this.backoffContextClose(job, 'idle-ttl');
+        this.warnContextClose(job, 'idle-ttl', code);
       }
     }
   }
@@ -10634,34 +10659,163 @@ export class RemoteAgentGateway {
       const job = this.state.jobs.find(item => item.taskId === key.split('\0')[0]);
       return job !== undefined && taskState(job) === 'TASK_STATE_INPUT_REQUIRED' && Task.fromJSON(job.task).status?.timestamp === key.split('\0')[1];
     }).map(([, alert]) => alert);
-    return { busy, inputRequiredAlerts: current, closeReasons, resumes, closeFailures: this.closeFailures, processReleasePending };
+    return { busy, inputRequiredAlerts: current, closeReasons, resumes, closeFailures: this.closeFailures, busyCloseDefers: this.busyCloseDefers, processReleasePending };
   }
   private taskAcknowledged(job: Job, state: string): boolean {
     return this.state.notices.some(record => record.acknowledged === true && record.notice.taskId === job.taskId
       && record.notice.originSessionId === job.originSessionId && record.notice.state === state);
   }
+  /**
+   * Schedules ONE automatic close per CONTEXT, not per terminal job.
+   *
+   * A close is a context-wide decision: the session is shared by every job of the context, so it
+   * closes only when EVERY job in it reached a terminal state. One INPUT_REQUIRED job still needs
+   * the session, so the gateway must neither close it nor fight that job with a close request.
+   *
+   * Before, every terminal job of the same context queued its OWN close. Each attempt hit the
+   * context-wide busy check and failed with SESSION_BUSY, which the old error path counted and
+   * printed once per reconcile round — a fixed log line every 3s per stuck context.
+   */
+  private releaseOneShots(): void {
+    const contexts = new Map<string, Job[]>();
+    for (const job of this.state.jobs) {
+      const key = `${job.originSessionId}\0${job.remote}\0${job.contextId}`;
+      contexts.set(key, [...(contexts.get(key) ?? []), job]);
+    }
+    for (const jobs of contexts.values()) {
+      if (this.closed) return;
+      const states = jobs.map(job => taskState(job));
+      if (!contextAllowsClose(states)) continue;
+      const candidate = [...jobs].reverse().find(job => oneShotShouldClose(job.lifecycle, taskState(job), this.taskAcknowledged(job, taskState(job)), states));
+      if (candidate) this.releaseOneShot(candidate);
+    }
+    this.pruneContextCloseState();
+  }
   private releaseOneShot(job: Job): void {
     if (this.automaticCloseStopped.has(job.remote)) return;
     if (job.closeReason || job.sessionState === 'closed' || job.sessionState === 'closing' || job.sessionState === 'deleted') return;
-    const key = `${job.remote}\0${job.contextId}\0one-shot`;
+    // The context gate: one live job in the context keeps the whole session open.
+    if (!contextAllowsClose(this.contextStates(job))) return;
+    const key = `${job.originSessionId}\0${job.remote}\0${job.contextId}\0one-shot`;
     if (this.closingSessions.has(key)) return;
+    if (!this.contextCloseDue(job, 'one-shot')) return;
     const operation = this.finishClose(job).finally(() => {
       if (this.closingSessions.get(key) === operation) this.closingSessions.delete(key);
     });
     this.closingSessions.set(key, operation);
   }
+  /**
+   * The automatic one-shot close.
+   *
+   * SESSION_BUSY is NOT a close failure: the context still has a live job, so the session must stay
+   * open for it. The close is deferred with an exponential backoff and the context warns at most
+   * once a minute, instead of counting a failure and printing a line on every reconcile round.
+   */
   private async finishClose(job: Job): Promise<void> {
     try {
       await this.performClose({ originSessionId: job.originSessionId, remote: job.remote, contextId: job.contextId }, 'one-shot');
+      this.contextCloseState.delete(this.contextCloseKey(job));
     } catch (error) {
-      if (error instanceof RemoteAgentError && error.code === 'UNSUPPORTED') this.automaticCloseStopped.add(job.remote);
-      else this.closeFailures += 1;
+      const code = error instanceof RemoteAgentError ? error.code : 'REMOTE_UNAVAILABLE';
+      if (code === 'SESSION_BUSY') {
+        this.busyCloseDefers += 1;
+        this.backoffContextClose(job, 'one-shot');
+        this.warnContextClose(job, 'one-shot', code);
+        return;
+      }
+      if (code === 'UNSUPPORTED') this.automaticCloseStopped.add(job.remote);
+      else this.countContextCloseFailure(job, 'one-shot');
+      this.backoffContextClose(job, 'one-shot');
       // The host has no such session, so there is nothing left to close. Record it once; retrying every reconcile never succeeds.
-      if (error instanceof RemoteAgentError && error.code === 'SESSION_NOT_FOUND') {
+      if (code === 'SESSION_NOT_FOUND') {
         this.markClosed(this.jobsForClose({ originSessionId: job.originSessionId, remote: job.remote, contextId: job.contextId }), 'one-shot', 'pending');
       }
-      console.warn(`A2A session close failed session=${job.sessionId ?? ''} context=${job.contextId} task=${job.taskId} code=${error instanceof RemoteAgentError ? error.code : 'REMOTE_UNAVAILABLE'}`);
+      this.warnContextClose(job, 'one-shot', code);
     }
+  }
+  /** The bookkeeping key of a context. A close is a context-wide decision, so its bookkeeping is too. */
+  private contextCloseKey(job: Job): string {
+    return `${job.originSessionId}\0${job.remote}\0${job.contextId}`;
+  }
+  /** The jobs of the context of `job`. */
+  private contextJobs(job: Job): Job[] {
+    return this.jobsForClose({ originSessionId: job.originSessionId, remote: job.remote, contextId: job.contextId });
+  }
+  /** Every task state in the context of `job`. */
+  private contextStates(job: Job): string[] {
+    return this.contextJobs(job).map(item => taskState(item));
+  }
+  /** A signature of the context's job states. When it changes, the old backoff no longer applies. */
+  private contextSignature(job: Job): string {
+    return this.contextJobs(job).map(item => `${item.taskId}\0${taskState(item)}`).sort().join('|');
+  }
+  /**
+   * The bookkeeping record of a context. A changed job-state signature starts a fresh record, so the
+   * next round re-evaluates the context instead of waiting out a backoff meant for the old situation.
+   */
+  private contextCloseRecord(job: Job): { signature: string; lastWarnAt: number; reasons: Map<CloseReason, { attempts: number; nextAt: number; counted: boolean }> } {
+    const key = this.contextCloseKey(job);
+    const signature = this.contextSignature(job);
+    const state = this.contextCloseState.get(key);
+    if (state && state.signature === signature) return state;
+    // The warn throttle is per context, so it survives a state change; the backoff does not.
+    const fresh = { signature, lastWarnAt: state?.lastWarnAt ?? Number.NEGATIVE_INFINITY, reasons: new Map<CloseReason, { attempts: number; nextAt: number; counted: boolean }>() };
+    this.contextCloseState.set(key, fresh);
+    return fresh;
+  }
+  /** The per-reason record inside a context record. */
+  private contextReasonRecord(job: Job, reason: CloseReason): { attempts: number; nextAt: number; counted: boolean } {
+    const record = this.contextCloseRecord(job);
+    let reasonState = record.reasons.get(reason);
+    if (!reasonState) {
+      reasonState = { attempts: 0, nextAt: 0, counted: false };
+      record.reasons.set(reason, reasonState);
+    }
+    return reasonState;
+  }
+  /** True when this context may try another automatic close now. */
+  private contextCloseDue(job: Job, reason: CloseReason): boolean {
+    const state = this.contextCloseState.get(this.contextCloseKey(job));
+    if (!state) return true;
+    if (state.signature !== this.contextSignature(job)) return true;
+    const reasonState = state.reasons.get(reason);
+    return !reasonState || this.now() >= reasonState.nextAt;
+  }
+  /** Waits before the next automatic close attempt of this context. */
+  private backoffContextClose(job: Job, reason: CloseReason): number {
+    const reasonState = this.contextReasonRecord(job, reason);
+    reasonState.attempts += 1;
+    reasonState.nextAt = this.now() + this.closeBackoffMs(reasonState.attempts);
+    return reasonState.attempts;
+  }
+  /**
+   * Counts a real close failure ONCE per episode. The episode ends when the context's job states
+   * change, so a permanently broken context cannot inflate the counter on every reconcile round.
+   */
+  private countContextCloseFailure(job: Job, reason: CloseReason): void {
+    const reasonState = this.contextReasonRecord(job, reason);
+    if (reasonState.counted) return;
+    reasonState.counted = true;
+    this.closeFailures += 1;
+  }
+  /** At most one line per context per minute: a stuck context cannot flood the log. */
+  private warnContextClose(job: Job, reason: CloseReason, code: string): void {
+    const record = this.contextCloseRecord(job);
+    const now = this.now();
+    if (now - record.lastWarnAt < this.closeWarnIntervalMs) return;
+    record.lastWarnAt = now;
+    const attempts = record.reasons.get(reason)?.attempts ?? 0;
+    console.warn(`A2A session close failed reason=${reason} session=${job.sessionId ?? ''} context=${job.contextId} task=${job.taskId} code=${code}${attempts > 1 ? ` attempts=${attempts}` : ''}`);
+  }
+  /** Exponential backoff for an automatic close that could not run yet. */
+  private closeBackoffMs(attempts: number): number {
+    return Math.min(30_000 * 2 ** Math.max(0, attempts - 1), 10 * 60_000);
+  }
+  /** Drops the bookkeeping of contexts that no longer have jobs, so the map cannot grow for ever. */
+  private pruneContextCloseState(): void {
+    if (this.contextCloseState.size < 256) return;
+    const live = new Set(this.state.jobs.map(job => this.contextCloseKey(job)));
+    for (const key of this.contextCloseState.keys()) if (!live.has(key)) this.contextCloseState.delete(key);
   }
   private jobsForClose(input: { originSessionId: string; remote: string; taskId?: string; contextId?: string; sessionId?: string }): Job[] {
     const owned = this.state.jobs.filter(job => job.originSessionId === input.originSessionId && job.remote === input.remote);
@@ -10698,6 +10852,10 @@ export class RemoteAgentGateway {
     }
     const busy = jobs.filter(job => !terminal.has(taskState(job)));
     const canceledTaskIds: string[] = [];
+    // SESSION_BUSY is a normal outcome, not a failure: the context still has a live job that needs
+    // the session. An explicit close reports it to the caller; the automatic paths (one-shot, idle)
+    // treat it as a deferral — no failure count, no per-round log, an exponential backoff — and the
+    // close is retried once the context's job states change.
     if (busy.length && !input.force) throw new RemoteAgentError('SESSION_BUSY', 'Session is busy');
     if (busy.length && input.force) {
       for (const job of busy) {
