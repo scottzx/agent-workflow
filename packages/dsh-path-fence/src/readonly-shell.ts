@@ -4,15 +4,20 @@
  * This is a recogniser, not a shell. It accepts only a tiny, unambiguous argv
  * grammar and rejects everything else. It never interprets quotes, escapes,
  * expansions, redirects, pipelines, chaining or background operators. The
- * caller must still run the accepted argv through a real per-command
- * read-only/network-off sandbox; this module never claims to be a sandbox.
+ * output is a candidate plan only: this module does not rewrite argv, execute
+ * it, or claim to be a sandbox. `tools/pre-execute` may only
+ * allow/deny/cancel/ask; the real argv replacement is owned by the host/DSH
+ * execution layer or `ctx.sandboxPolicy`. `ctx.sandbox.confine()` and its
+ * fail-closed `SANDBOX_UNAVAILABLE` provider live in `sandbox-provider.ts`;
+ * switching the sandbox provider in a profile is a deployment change, not
+ * part of this module.
  */
 import { isAbsolute, resolve, sep } from 'node:path';
 
 export interface ReadOnlyShellCommand {
   /** Canonical command head, e.g. `git status` or `cat`. */
   command: string;
-  /** Exact argv to execute; no shell, no glob expansion. */
+  /** Candidate argv for a host/ctx.sandboxPolicy to adopt; no shell, no glob expansion. */
   argv: string[];
   /** Absolute file arguments that were checked against the allowed roots. */
   paths: string[];
@@ -99,6 +104,7 @@ export interface ReadOnlyShellPlan {
   sandboxRequired: true;
 }
 
+/** Build the candidate plan; the caller must enforce it via the host sandbox contract. */
 export function planReadOnlyShell(parsed: ReadOnlyShellCommand, dryRun: boolean): ReadOnlyShellPlan {
   return { argv: parsed.argv, paths: parsed.paths, mode: 'read-only', network: 'none', dryRun, sandboxRequired: true };
 }

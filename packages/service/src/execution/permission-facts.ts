@@ -11,6 +11,12 @@
  * All fields are optional so older callers that only send `toolTitle` /
  * `toolDetail` keep working. A missing fact never widens permission: policy
  * evaluation is fail-closed.
+ *
+ * Source boundary (per acp-dsh-plugin-pm): ACP callers normalise these fields
+ * from `RequestPermissionRequest.toolCall` (`rawInput` / `locations` / `kind` /
+ * `name`); DSH-native callers correlate `approval/request` with
+ * `tools/pre-execute` `ToolExecutionLike.arguments` by agentId+callId. The
+ * gateway never infers structured facts from `reason` or `toolDetail` text.
  */
 import { createHash } from 'node:crypto';
 import { isAbsolute, relative, resolve, sep } from 'node:path';

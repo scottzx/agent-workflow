@@ -6,6 +6,10 @@
  * and paths that resolve inside the workspace / owner-declared read-only roots.
  * Any ambiguity, missing fact, metacharacter, symlink escape, or policy flag
  * being off returns `escalate`, which keeps the existing human approval path.
+ *
+ * The facts are supplied by the caller (ACP `toolCall` or DSH-native
+ * pre-execute correlation, see `permission-facts.ts`); this module never
+ * rewrites argv and never infers facts from free-text `reason`.
  */
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';

@@ -66,6 +66,31 @@ test('T3: parser refuses paths outside the declared roots', () => {
   } finally { f.dispose(); outside.dispose(); }
 });
 
+test('T3: parser rejects each forbidden shell category explicitly', () => {
+  const f = root();
+  try {
+    const file = join(f.dir, 'a.md');
+    const categories = {
+      pipeline: `cat ${file} | rg x`,
+      redirect: `cat ${file} > out`,
+      append: `cat ${file} >> out`,
+      command_substitution: `cat $(whoami)`,
+      backtick_substitution: 'cat `whoami`',
+      chaining: `cat ${file}; rm x`,
+      background: `cat ${file} &`,
+      env_expansion: 'cat $HOME/a',
+      glob_star: `cat ${file}*`,
+      glob_question: `cat ${file}?`,
+      traversal: `cat ${f.dir}/../secret.md`,
+    };
+    for (const [name, line] of Object.entries(categories)) {
+      const parsed = parseReadOnlyShell(line, [f.dir], f.dir);
+      assert.equal(parsed.ok, false, `${name} must be rejected: ${JSON.stringify(line)}`);
+      if (!parsed.ok) assert.ok(parsed.reason.length > 0, `${name} needs a reason`);
+    }
+  } finally { f.dispose(); }
+});
+
 test('T3: fuzz-ish adversarial corpus never yields an unsafe plan', () => {
   const f = root();
   try {
@@ -93,4 +118,16 @@ test('T3: sandbox builders enforce network: none and fail closed on unsupported 
     provider.confine(['cat', 'a.md'], { ...base, network: 'none' }),
     (error) => error?.code === 'SANDBOX_UNAVAILABLE',
   );
+});
+
+test('T3: fail closed with SANDBOX_UNAVAILABLE when no backend runner is usable', async () => {
+  const policy = { mode: 'read-only', workspaceRoot: '/work/ws', network: 'none' };
+  for (const platform of ['darwin', 'linux']) {
+    const provider = new PathFenceSandboxProvider({}, { platform, probe: () => false });
+    await assert.rejects(
+      provider.confine(['cat', 'a.md'], policy),
+      (error) => error?.code === 'SANDBOX_UNAVAILABLE',
+      `${platform} must not fall back to unconfined execution`,
+    );
+  }
 });

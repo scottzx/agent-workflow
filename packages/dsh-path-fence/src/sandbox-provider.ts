@@ -355,8 +355,14 @@ export class PathFenceSandboxProvider {
    * rejected rather than passed through, and a missing runner throws instead of
    * letting a nonexistent `bwrap`/`sandbox-exec` reach spawn.
    *
+   * Returns a wrapped argv for the HOST execution layer (or `ctx.sandboxPolicy`)
+   * to adopt; it never rewrites argv inside `tools/pre-execute`, whose decision
+   * contract is allow/deny/cancel/ask only. Activating this provider requires a
+   * separate profile switch (disable the official `id: sandbox`, enable
+   * `@1agents/acp-service/path-fence/sandbox`); that is a deployment change.
+   *
    * @throws {SandboxUnavailableError} `SANDBOX_UNAVAILABLE` when the mode is not
-   *   confinable or no backend runner is usable on this host.
+   *   confinable or no backend runner is usable on this host. No unconfined fallback.
    */
   async confine(argv: readonly string[], policy: PathFencePolicy, signal?: AbortSignal): Promise<ConfinedArgv> {
     signal?.throwIfAborted();
