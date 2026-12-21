@@ -691,6 +691,70 @@ function profileTodoRow(raw: unknown): Record<string, unknown> {
     reviewCount: reviews.length,
     ...(latestReview ? { latestReview } : {}),
     updatedAt: todo.updatedAt,
+    // S1: the READ-ONLY derived relation projection of this todo. It adds fields only and it is
+    // absent when the derivation has no row — the tool never invents a relation.
+    ...(todo.derivedRelations !== undefined ? { derivedRelations: compactDerivedRelationRow(todo.derivedRelations) } : {}),
+  };
+}
+
+/**
+ * S1: the Tool-facing form of one derived relation row. It is FIELD-FAITHFUL to the shared DTO
+ * (`TodoDerivedRelationRow`) — including `hints`, `edges`, `originSessionId` and `caseId` — so a tool
+ * caller sees the SAME projection the A2A Todo API and the workbench route see.
+ *
+ * The fence fields (`authoritative`/`contractEligible`/`gateEligible`) are carried verbatim, so a
+ * tool caller can see at a glance that these values are NOT admissible to a contract, a gate or an
+ * acceptance decision.
+ */
+function compactDerivedRelationRow(raw: unknown): Record<string, unknown> {
+  const row = compactRow(raw);
+  return {
+    relationSource: row.relationSource,
+    readOnly: row.readOnly,
+    authoritative: row.authoritative,
+    contractEligible: row.contractEligible,
+    gateEligible: row.gateEligible,
+    description: row.description,
+    todoId: row.todoId,
+    originSessionId: row.originSessionId,
+    ...(row.caseId !== undefined ? { caseId: row.caseId } : {}),
+    ...(row.derivedParentTodoId !== undefined ? { derivedParentTodoId: row.derivedParentTodoId } : {}),
+    childTodoIds: Array.isArray(row.childTodoIds) ? row.childTodoIds : [],
+    dependsOn: Array.isArray(row.dependsOn) ? row.dependsOn : [],
+    successors: Array.isArray(row.successors) ? row.successors : [],
+    rootTodoIds: Array.isArray(row.rootTodoIds) ? row.rootTodoIds : [],
+    rootTodoId: row.rootTodoId ?? null,
+    depth: typeof row.depth === 'number' ? row.depth : 0,
+    blockedBy: Array.isArray(row.blockedBy) ? row.blockedBy : [],
+    hints: compactRow(row.hints),
+    edges: Array.isArray(row.edges) ? row.edges : [],
+  };
+}
+
+/**
+ * S1: the Tool-facing SCOPE projection. Also FIELD-FAITHFUL to the shared DTO
+ * (`TodoDerivedRelationScope`): the page `items` and the scope `relations` are present, next to the
+ * aggregates, so the tool cannot silently disagree with the A2A/workbench reads.
+ *
+ * `aggregate` describes the whole scope (origin + case) and never the current page, while
+ * `pagination` describes the page slice — the two must not be read as the same number.
+ */
+function compactDerivedRelationScope(raw: unknown): Record<string, unknown> {
+  const scope = compactRow(raw);
+  return {
+    relationSource: scope.relationSource,
+    readOnly: scope.readOnly,
+    authoritative: scope.authoritative,
+    contractEligible: scope.contractEligible,
+    gateEligible: scope.gateEligible,
+    description: scope.description,
+    rootTodoIds: Array.isArray(scope.rootTodoIds) ? scope.rootTodoIds : [],
+    rootTodoId: scope.rootTodoId ?? null,
+    items: Array.isArray(scope.items) ? scope.items.map(compactDerivedRelationRow) : [],
+    relations: Array.isArray(scope.relations) ? scope.relations : [],
+    aggregate: compactRow(scope.aggregate),
+    diagnostics: Array.isArray(scope.diagnostics) ? scope.diagnostics : [],
+    pagination: compactRow(scope.pagination),
   };
 }
 
@@ -990,6 +1054,11 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
         offset: typeof listed.offset === 'number' ? listed.offset : 0,
         limit: typeof listed.limit === 'number' ? listed.limit : items.length,
         todos: items.map(profileTodoRow),
+        // S1: the scope-level derived relation summary. It is present only when the gateway returned
+        // one, and it is never authoritative — it may not decide a contract, a gate or an acceptance.
+        ...(listed.derivedRelationsScope !== undefined
+          ? { derivedRelationsScope: compactDerivedRelationScope(listed.derivedRelationsScope) }
+          : {}),
       };
     }
 
