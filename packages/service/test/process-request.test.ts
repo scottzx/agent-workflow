@@ -205,3 +205,42 @@ test('a coach cannot approve a bypass/escalation request, but may reject it, and
   const normal = createProcessRequest({ ...bypass, requestId: 'prc-normal', toolDetail: '{"command":"ls"}', escalation: undefined }, at);
   assert.equal(answerProcessRequest(normal, { clientRequestId: 'c6', outcome: 'approved', decidedBy: coach }, at).request.answer?.outcome, 'approved');
 });
+
+test('an "other" option requires explanatory text and keeps a legacy-compatible answer value', () => {
+    const otherLabel = 'C（其他，请说明）';
+    const request = createProcessRequest({ ...question, requestId: 'prc-other',
+        questions: [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: otherLabel }] }] }, at);
+    assert.equal(request.questions?.[0]?.otherOptionLabel, otherLabel, 'the gateway marks the other option once at open time');
+    const person = { kind: 'person' as const };
+    // A plain option pick without text, and a blank text, both fail closed.
+    assert.throws(() => answerProcessRequest(request, { clientRequestId: 'wb-none', outcome: 'accepted',
+        answers: { 'Pick one': otherLabel }, decidedBy: person }, at),
+        (error: ProcessRequestError) => error.code === 'invalid' && /other option requires/i.test(error.message));
+    assert.throws(() => answerProcessRequest(request, { clientRequestId: 'wb-blank', outcome: 'accepted',
+        answers: { 'Pick one': otherLabel }, answerDetails: { 'Pick one': { value: otherLabel, otherText: '   ' } }, decidedBy: person }, at),
+        /Too small|at least 1 character/i);
+    assert.throws(() => answerProcessRequest(request, { clientRequestId: 'wb-inject', outcome: 'accepted',
+        answers: { 'Pick one': otherLabel }, answerDetails: { 'Pick one': { value: otherLabel, otherText: 'ok\u0007' } }, decidedBy: person }, at),
+        /Control characters/i);
+    const answered = answerProcessRequest(request, { clientRequestId: 'wb-other', outcome: 'accepted',
+        answers: { 'Pick one': otherLabel },
+        answerDetails: { 'Pick one': { value: otherLabel, otherText: '  想看测试报告  ' } }, decidedBy: person }, at);
+    assert.deepEqual(answered.request.answer?.answerDetails, { 'Pick one': { value: otherLabel, otherText: '想看测试报告' } });
+    // DSH's existing mapper reads this array as selected=[otherLabel], custom=text: no plugin change needed.
+    assert.deepEqual(answered.request.answer?.answers, { 'Pick one': [otherLabel, '想看测试报告'] });
+    assert.throws(() => answerProcessRequest(answered.request, { clientRequestId: 'wb-other', outcome: 'accepted',
+        answers: { 'Pick one': otherLabel },
+        answerDetails: { 'Pick one': { value: otherLabel, otherText: '另一个说明' } }, decidedBy: person }, at),
+        (error: ProcessRequestError) => error.code === 'idempotency_conflict');
+    // Old records without the structured field still parse and read exactly as before.
+    const legacy = { ...answered.request, answer: { clientRequestId: 'old-1', outcome: 'accepted' as const,
+        answers: { 'Pick one': [otherLabel, '历史说明'] }, at: at.toISOString() } };
+    assert.deepEqual(processRequestSchema.parse(legacy).answer?.answers, legacy.answer.answers);
+    assert.equal(processRequestSchema.parse(legacy).answer?.answerDetails, undefined);
+    // A normal option does not demand text and keeps its scalar legacy value.
+    const normal = answerProcessRequest(request, { clientRequestId: 'wb-a', outcome: 'accepted',
+        answers: { 'Pick one': 'A' }, answerDetails: { 'Pick one': { value: 'A' } }, decidedBy: person }, at);
+    assert.deepEqual(normal.request.answer?.answers, { 'Pick one': 'A' });
+    assert.equal(sameProcessRequest(request, { ...question, requestId: 'prc-other',
+        questions: [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: otherLabel }], otherOptionLabel: otherLabel }] }), true);
+});

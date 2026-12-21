@@ -353,6 +353,8 @@ export interface AcpProcessQuestion {
     header?: string;
     options?: { label: string; description?: string }[];
     multiSelect?: boolean;
+    /** The option that asks for free text ("其他/请说明"); inferred by the gateway when absent. */
+    otherOptionLabel?: string;
 }
 export interface AcpProcessRequest {
     requestId: string;
@@ -366,7 +368,8 @@ export interface AcpProcessRequest {
     status: 'pending' | 'answered' | 'cancelled' | 'expired';
     deadlineAt: string;
     canAnswer?: boolean;
-    answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>; note?: string; stopTask?: true;
+    answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>;
+        answerDetails?: Record<string, { value: string | string[]; otherText?: string }>; note?: string; stopTask?: true;
         decidedBy?: { kind: 'person' | 'coach'; agent?: string; sessionId?: string } };
 }
 export interface AcpAgentOption {
@@ -423,6 +426,7 @@ export interface AcpProcessAnswerInput {
     clientRequestId: string;
     outcome: 'accepted' | 'cancelled' | 'approved' | 'rejected' | 'abandoned';
     answers?: Record<string, string | string[]>;
+    answerDetails?: Record<string, { value: string | string[]; otherText?: string }>;
     note?: string;
     stopTask?: true;
     /** Fail-closed guard: the attempt the card belongs to, so an old-round tap is refused. */

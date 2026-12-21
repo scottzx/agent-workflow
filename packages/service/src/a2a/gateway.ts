@@ -88,6 +88,7 @@ import { factRecordSchema, factSatisfied, receiptRecordSchema, recordFact, recor
 import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
+import { answerPreviewFromAnswer } from '../execution/process-answer-view.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
 import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
@@ -10529,6 +10530,8 @@ export class RemoteAgentGateway {
         const kind = result.request.kind, outcome = result.request.answer?.outcome ?? result.request.status;
         const decidedByKind = result.request.answer?.decidedBy?.kind;
         const summary = `${kind} ${outcome}${decidedByKind ? ` (${decidedByKind})` : ''}`;
+        const answerPreview = answerPreviewFromAnswer(
+          result.request.answer?.answers, result.request.answer?.answerDetails, result.request.questions ?? []);
         const targets = new Set<string>();
         const emit = (scopeOf: { originSessionId: string; jobId: string; caseId?: string; purpose?: string; targetId?: string; title?: string }) => {
           this.fanoutSubscribers({
@@ -10537,7 +10540,7 @@ export class RemoteAgentGateway {
             event: 'process_request_resolved', eventKey: `process-resolved:${requestId}`, status: result.request.status,
             ...(scopeOf.title ? { title: scopeOf.title } : {}), summary,
             processRequest: { requestId, kind, ...(result.request.answer?.outcome ? { outcome: result.request.answer.outcome } : {}),
-              ...(decidedByKind ? { decidedByKind } : {}) },
+              ...(decidedByKind ? { decidedByKind } : {}), ...(answerPreview ? { answerPreview } : {}) },
             sourceJobId: stored.jobId,
           }, targets);
         };
