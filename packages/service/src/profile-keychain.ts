@@ -118,6 +118,13 @@ export function ensureProfileKeychain(home: string, id: string, options: Keychai
   } catch (error) {
     notes.push(`警告：写入 profile HOME 的 keychain 搜索列表失败（${(error as Error).message.split('\n')[0]}）。`);
   }
+  // Callers of SecKeychainCopyDefault() (for example Chrome Safe Storage and `gh auth login`)
+  // require a default keychain in the profile HOME; the search list alone is not enough.
+  try {
+    run(['default-keychain', '-d', 'user', '-s', paths.keychain], { HOME: home });
+  } catch (error) {
+    notes.push(`警告：设置 profile HOME 的默认 keychain 失败（${(error as Error).message.split('\n')[0]}）。`);
+  }
 
   const probe = `acp-profile-probe-${id}`;
   try {
