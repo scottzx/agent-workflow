@@ -50,6 +50,10 @@ test('a profile keychain is created, unlocked and registered for its home', t =>
   assert.ok(list, 'search list expected');
   assert.equal(list?.env?.HOME, f.home, 'search list belongs to the profile home');
   assert.deepEqual(list?.args, ['list-keychains', '-d', 'user', '-s', paths.keychain, '/Library/Keychains/System.keychain']);
+  const def = f.calls.find(call => call.args[0] === 'default-keychain');
+  assert.ok(def, 'default keychain expected for SecKeychainCopyDefault callers');
+  assert.equal(def?.env?.HOME, f.home, 'default keychain belongs to the profile home');
+  assert.deepEqual(def?.args, ['default-keychain', '-d', 'user', '-s', paths.keychain]);
   assert.ok(notes.some(note => note.includes('校验通过')));
 });
 
@@ -61,6 +65,18 @@ test('an existing keychain keeps its password and is repaired, not recreated', t
   ensureProfileKeychain(f.home, 'agy2', { platform: 'darwin', run: f.run });
   assert.ok(!f.calls.some(call => call.args[0] === 'create-keychain'), 'must not recreate');
   assert.ok(f.calls.some(call => call.args[0] === 'unlock-keychain' && call.args[2] === password.trim()));
+  assert.ok(f.calls.some(call => call.args[0] === 'default-keychain' && call.env?.HOME === f.home));
+});
+
+test('a default-keychain failure emits a warning without aborting setup', t => {
+  const f = fixture(t);
+  const run = (args: string[], env?: NodeJS.ProcessEnv) => {
+    if (args[0] === 'default-keychain') throw new Error('permission denied\ndetail');
+    return f.run(args, env);
+  };
+  const notes = ensureProfileKeychain(f.home, 'agy2', { platform: 'darwin', run });
+  assert.ok(notes.some(note => note.includes('默认 keychain 失败') && note.includes('permission denied')));
+  assert.ok(notes.some(note => note.includes('校验通过')));
 });
 
 test('a legacy login keychain is migrated and removed', t => {

@@ -519,7 +519,7 @@ test('the coordinator MCP rejects a caller originSessionId, enforces mandatory T
   assert.match(bareRejected.result.content[0].text, /必须绑定待办/);
 
   const dispatched = await handler.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call',
-    params: { name: 'task', arguments: { action: 'dispatch', optionMode: 'last', todo: { todoId: 'todo-1', title: '做一份汇报', goal: '整理本周核心进展并输出结构化汇报文档' } } } }) as { result: { isError?: boolean; content: { text: string }[] } };
+    params: { name: 'task', arguments: { action: 'dispatch', optionMode: 'last', cwd: '/workspace/repo', todo: { todoId: 'todo-1', title: '做一份汇报', goal: '整理本周核心进展并输出结构化汇报文档' } } } }) as { result: { isError?: boolean; content: { text: string }[] } };
   assert.equal(dispatched.result.isError ?? false, false, dispatched.result.content[0].text);
   assert.deepEqual(calls.map(call => call.method), ['session_capability_get', 'session_bind', 'execution_target_list', 'async_todo_dispatch']);
   assert.deepEqual(calls.find(call => call.method === 'session_capability_get')!.params, { originSessionId: 'coach-x' });
