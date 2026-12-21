@@ -137,7 +137,7 @@ export const todoItemProperty: CoordinatorProperty = {
 
 const selectedOptionsProperty: CoordinatorProperty = {
   type: 'object',
-  description: 'dispatch/continue：统一选参结果。standard 传 {kind:"standard", provider, model, reasoning?} 或 {kind:"standard", confirmDefault:true}；ACP 传 {kind:"acp", modeId?, options:[{id,value}]} 或 {kind:"acp", confirmDefault:true}。',
+  description: 'continue 确认选参结果；与 dispatch 的 optionMode="select" 互斥，不要同传。standard 传 {kind:"standard", provider, model, reasoning?} 或 {kind:"standard", confirmDefault:true}；ACP 传 {kind:"acp", modeId?, options:[{id,value}]} 或 {kind:"acp", confirmDefault:true}。',
   additionalProperties: false,
   properties: {
     kind: { type: 'string', enum: ['standard', 'acp'], description: '预设类别：standard 或 acp。' },
@@ -183,7 +183,9 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
   },
   {
     name: 'task',
-    description: 'A2A 子任务全生命周期唯一入口：action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。',
+    // The description prefix is co-signed with acp-gateway-pm; keep it byte-identical to
+    // packages/service/src/a2a/approval-mcp.ts::COORDINATOR_TASK_DESCRIPTION.
+    description: 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会拉取最新选项并把任务停在 executionStatus="input_required"（awaitingOptions=true）；确认后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。',
     parameters: {
       action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
       // dispatch: mandatory Todo 4-choose-1
@@ -199,7 +201,7 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
-      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式。"select" 强制拉取最新目录并停在 input_required 等待确认；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
+      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式，与 selectedOptions 互斥。"select" 会拉取最新选项并停在 input_required（awaitingOptions=true），随后用 continue + selectedOptions 正式启动；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
       selectedOptions: selectedOptionsProperty,
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },

@@ -22,6 +22,25 @@ export const ONE_SHOT_TERMINAL_STATES = new Set([
   'TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED',
 ]);
 
+/**
+ * Terminal for a CONTEXT-wide close. This is the same set the gateway uses to decide whether a
+ * session is busy, so the close gate and the busy check can never drift apart.
+ */
+export const CONTEXT_TERMINAL_STATES = new Set([
+  'TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED',
+]);
+
+/**
+ * A context closes only when EVERY job in it reached a terminal state.
+ *
+ * One live job (WORKING, INPUT_REQUIRED) still needs the session, so the gateway must not close the
+ * context and must not fight that job with a close request. Closing is a CONTEXT-wide decision:
+ * one INPUT_REQUIRED job keeps every other job's session open.
+ */
+export function contextAllowsClose(states: readonly string[]): boolean {
+  return states.length > 0 && states.every(state => CONTEXT_TERMINAL_STATES.has(state));
+}
+
 export function normalizeLifecycle(value: unknown, defaultIdleTtlSeconds = 600): SessionLifecycle {
   const parsed = sessionLifecycleSchema.parse(value ?? {});
   return {
@@ -40,10 +59,16 @@ export function isAcpAgentPreset(preset: string | undefined): boolean {
   return typeof preset === 'string' && preset.startsWith('oneagents-acp-');
 }
 
-/** One-shot only. Persistent idle close is the gateway's P3 scan, which also confirms remote status. */
-export function oneShotShouldClose(lifecycle: SessionLifecycle | undefined, state: string, acknowledged: boolean): boolean {
+/**
+ * One-shot only. Persistent idle close is the gateway's P3 scan, which also confirms remote status.
+ *
+ * `contextStates` is every job state in the same context. When given, the job may close only if all
+ * of them are terminal: one INPUT_REQUIRED job keeps the whole context open.
+ */
+export function oneShotShouldClose(lifecycle: SessionLifecycle | undefined, state: string, acknowledged: boolean, contextStates?: readonly string[]): boolean {
   const policy = lifecycle ?? legacyLifecycle();
   if (policy.mode !== 'one-shot' || !ONE_SHOT_TERMINAL_STATES.has(state)) return false;
+  if (contextStates !== undefined && !contextAllowsClose(contextStates)) return false;
   return policy.closeAfter === 'ack' ? acknowledged : true;
 }
 

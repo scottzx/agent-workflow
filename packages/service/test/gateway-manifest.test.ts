@@ -543,6 +543,12 @@ test('every core cross-repository RPC returns a value its declared returns schem
   expectReturns('ticket_proposal', settled);
   assert.equal(settled.proposals.find((p: { id: string }) => p.id === checkProposal.id).state, 'accepted');
 
+  // The coordinator alias shares the same return contract and ledger record through a coach `decidedBy`.
+  const aliasSettled = await invoke('ticket_proposal_decide', { originSessionId: origin, jobId, proposalId: checkProposal.id,
+    state: 'done', note: 'coordinator alias', decidedBy: { kind: 'coach', agent: 'coordinator', sessionId: origin } });
+  expectReturns('ticket_proposal_decide', aliasSettled);
+  assert.equal(aliasSettled.proposals.find((p: { id: string }) => p.id === checkProposal.id).state, 'done');
+
   // --- process request: opened by the executor bridge, answered by the coach over /invoke ------
   const openedRequest = await (served.gateway as unknown as {
     openProcessRequest: (jobId: string, input: unknown) => Promise<Record<string, any>>;
@@ -698,7 +704,7 @@ test('every core cross-repository RPC returns a value its declared returns schem
   assert.equal(listedExemplars.total, 1);
   assert.equal(listedExemplars.exemplars[0].exemplarId, 'pkg-builder-manifest-test');
 
-  // Every single one of the 41 core methods must be runtime-reconciled (zero unverified gaps).
+  // Every declared core returns method must be runtime-reconciled (zero unverified gaps).
   assert.deepEqual(CORE_RETURNS_METHODS.filter(method => !validated.includes(method)), [],
     'every declared core returns method must be reconciled against a real runtime response');
   assert.equal(new Set(validated).size, CORE_RETURNS_METHODS.length);

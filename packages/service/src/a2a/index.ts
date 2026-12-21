@@ -41,6 +41,18 @@ export { sessionHostSchema, deliverSessionMessage, messageCorrelationSchema, Ses
 export type { MessageCorrelation, SessionDeliveryMode, SessionHost, SessionNoticeMeta } from './session-hosts.js';
 export { formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary } from './notices.js';
 export type { ProcessRequestNotice } from './notices.js';
+// S1 read-only derived Todo relations. The gateway PM maps these into A2A/workbench responses;
+// no gateway schema or contract accepts these non-authoritative values.
+export {
+  deriveTodoRelations, TODO_RELATION_SOURCE, TODO_RELATION_READ_ONLY, TODO_RELATION_AUTHORITATIVE,
+  TODO_RELATION_CONTRACT_ELIGIBLE, TODO_RELATION_GATE_ELIGIBLE,
+} from '../execution/todo-relations.js';
+export type {
+  DeriveTodoRelationsQuery, DerivedTodoBlockedBy, DerivedTodoBlockedReason, DerivedTodoDiagnostic,
+  DerivedTodoDiagnosticCode, DerivedTodoHints, DerivedTodoRelationAggregate, DerivedTodoRelationEdge,
+  DerivedTodoRelationField, DerivedTodoRelationKind, DerivedTodoRelationRow, DerivedTodoRelationView,
+  TodoRelationSource,
+} from '../execution/todo-relations.js';
 export {
   A2A_APPROVAL_MCP_SERVER_NAME,
   A2A_APPROVAL_MCP_SERVICE_ID,
