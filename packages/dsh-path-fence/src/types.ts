@@ -113,6 +113,13 @@ export interface PathFencePolicy {
    * at it. Validated with `assertSafeIsolatedTempDir` on every derivation.
    */
   isolatedTempDir?: string;
+  /**
+   * T3: network policy for this one command. `none` must be enforced by the
+   * backend (SBPL `deny network*` / bwrap `--unshare-net`); a backend that cannot
+   * enforce it must fail closed with `SANDBOX_UNAVAILABLE` instead of running
+   * unconfined. Omitted keeps the historical behaviour.
+   */
+  network?: 'none' | 'bridge';
 }
 
 /** Structured error raised by the fence helpers. */
@@ -175,4 +182,3 @@ export interface JsonSchemaNode {
   description?: string;
   title?: string;
 }
-

@@ -200,6 +200,8 @@ export function buildSeatbeltProfile(policy: PathFencePolicy): string {
       forms.push(`(allow file-read-metadata ${ancestors.map((path) => `(literal ${sbplString(path)})`).join(' ')})`);
     }
   }
+  // SBPL is last-match-wins: put the network denial last so no later allow can undo it.
+  if (policy.network === 'none') forms.push('(deny network*)');
   return forms.join(' ');
 }
 
@@ -216,6 +218,7 @@ export function buildSeatbeltArgs(policy: PathFencePolicy): string[] {
  */
 export function buildBwrapArgs(policy: PathFencePolicy): string[] {
   const args: string[] = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent'];
+  if (policy.network === 'none') args.push('--unshare-net');
   if (policy.mode === 'workspace-write') {
     args.push('--tmpfs', '/tmp');
     for (const root of sandboxWritableRoots(policy)) {
