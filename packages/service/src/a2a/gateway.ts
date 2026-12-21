@@ -88,6 +88,7 @@ import { factRecordSchema, factSatisfied, receiptRecordSchema, recordFact, recor
 import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
+import { redactPermissionAudit } from '../execution/permission-facts.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
 import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
@@ -7904,10 +7905,16 @@ export class RemoteAgentGateway {
     const next = items.slice();
     if (index < 0) next.push(request); else next[index] = request;
     this.state.processRequests = next;
-    const { requestId, kind, toolTitle, status, answer } = request;
-    this.ledger.processEvent(request.jobId, request.attemptId, index < 0 ? 'process.opened' : status === 'expired' ? 'process.expired' : 'process.answered', {
-      requestId, kind, ...(toolTitle ? { toolTitle } : {}), status,
-      ...(answer ? { outcome: answer.outcome, ...(answer.note ? { note: answer.note } : {}), ...(answer.stopTask ? { stopTask: true } : {}), ...(answer.decidedBy ? { decidedBy: answer.decidedBy } : {}) } : {}) });
+    // T1: the timeline audit is redacted metadata only. Never persist raw toolDetail, argv or a person's
+    // note here; the workbench card itself keeps the text a person must see to decide.
+    const status = request.status;
+    this.ledger.processEvent(request.jobId, request.attemptId, index < 0 ? 'process.opened' : status === 'expired' ? 'process.expired' : 'process.answered',
+      redactPermissionAudit({
+        requestId: request.requestId, jobId: request.jobId, attemptId: request.attemptId, kind: request.kind,
+        toolTitle: request.toolTitle, toolDetail: request.toolDetail, toolKind: request.toolKind, argv: request.argv,
+        paths: request.paths, risk: request.risk, escalation: request.escalation,
+        outcome: request.answer?.outcome, decidedBy: request.answer?.decidedBy, note: request.answer?.note,
+      }, process.cwd()));
     this.save();
     // A process request (open/answer/expire) is a strong-persistence approval fact: land it before returning.
     this.flush();
@@ -10377,7 +10384,7 @@ export class RemoteAgentGateway {
         title: scope.title,
         kind: created.kind,
         ...(created.toolTitle ? { toolTitle: created.toolTitle } : {}),
-        ...(created.toolDetail ? { toolDetail: created.toolDetail } : {}),
+        ...(created.toolDetail ? { toolDetail: redactEventText(created.toolDetail) } : {}),
         ...(created.escalation ? { escalation: true } : {}),
         ...(created.planContent ? { planContent: created.planContent } : {}),
         ...(created.questions ? { questions: created.questions } : {}),
@@ -11746,8 +11753,8 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             // or it could self-approve a sandbox-bypass gate. Omitted `decidedBy` or `kind === 'coach'` is fine.
             if (!asPerson) {
               const claimed = input && typeof input === 'object' ? (input as { decidedBy?: { kind?: unknown } }).decidedBy : undefined;
-              if (claimed && typeof claimed === 'object' && claimed.kind === 'person') {
-                throw new ProcessRequestError('forbidden', 'Only the workbench page or page relay can answer as a person');
+              if (claimed && typeof claimed === 'object' && (claimed.kind === 'person' || claimed.kind === 'policy' || claimed.kind === 'system')) {
+                throw new ProcessRequestError('forbidden', 'Only the workbench page or page relay can answer as a person, and policy/system identities are gateway-internal');
               }
               return reply(200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), input));
             }

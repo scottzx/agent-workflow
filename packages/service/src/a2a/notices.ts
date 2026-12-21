@@ -358,7 +358,7 @@ export interface SubscriberNotice {
   handoff?: { handoffId: string; status: string; purpose?: string; toTargetId?: string; childJobId?: string };
   artifacts?: { name: string; url?: string }[];
   /** `outcome` / `decidedByKind` are present only on `process_request_resolved`. */
-  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach' };
+  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach' | 'policy' | 'system' };
   /** P0.5: the task that opened the request (equal to `jobId` unless this copy bubbled up an ancestor). */
   sourceJobId?: string;
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */

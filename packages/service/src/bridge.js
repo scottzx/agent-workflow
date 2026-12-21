@@ -4449,20 +4449,23 @@ async function handlePermissionRequestCallback(req, ctx) {
   }
   */
 
-  // Project-level "总是允许" allowlist: a prior allow_always for this
-  // tool+prefix auto-approves without prompting again. Read fresh from the
-  // project file so it survives reap/resume/restart and is shared across
-  // sessions in the same project.
-  const workspacePath = session.handle?.cwd;
-  const ruleKey = permissionRuleKey(
-    resolveToolDisplayName(req.raw.toolCall),
-    req.raw.toolCall.rawInput,
-  );
-  if (isAllowRuleMatched(workspacePath, ruleKey)) {
-    console.log(
-      `[acpx-server] permission allowlisted (${ruleKey}) → auto allow_once for ${req.raw.toolCall.title}`,
+  // A2A jobs never use the project-wide `.1agents/allow-rules.json` cache. It is a coarse
+  // "always allow this tool prefix" grant with no awareness of the declared read-only roots,
+  // the running job, or who declared the grant. A2A permission decisions come only from the
+  // structured, bounded facts evaluated by the gateway policy layer (fail-closed).
+  // Interactive sessions keep the existing allow_always behaviour unchanged.
+  if (session.origin !== "job") {
+    const workspacePath = session.handle?.cwd;
+    const ruleKey = permissionRuleKey(
+      resolveToolDisplayName(req.raw.toolCall),
+      req.raw.toolCall.rawInput,
     );
-    return { outcome: "allow_once" };
+    if (isAllowRuleMatched(workspacePath, ruleKey)) {
+      console.log(
+        `[acpx-server] permission allowlisted (${ruleKey}) → auto allow_once for ${req.raw.toolCall.title}`,
+      );
+      return { outcome: "allow_once" };
+    }
   }
 
   const requestId = `perm_${nextRequestId++}`;
