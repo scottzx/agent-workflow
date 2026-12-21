@@ -3,6 +3,7 @@
  * lights. None of it needs a DOM, so the same functions the page imports stay checkable in node.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
     approvalsEmptyText,
@@ -32,6 +33,7 @@ import {
     formatAnswerForDisplay,
     inferOtherOptionLabel,
     isQuestionAnswered,
+    isOtherOptionText,
     legacyAnswerForDetail,
 } from '../src/execution/process-answer-view.js';
 
@@ -733,6 +735,9 @@ test('approval badge counts separate urgent execution/business decisions from go
 });
 
 test('the other option is inferred from a strict label rule, and ordinary options never match', () => {
+    // The plugin keeps a byte-identical copy of this rule; both surfaces are checked against one table.
+    const table = JSON.parse(readFileSync(new URL('../../dsh-plugin/test/helpers/other-option-cases.json', import.meta.url), 'utf8')) as { label: string; other: boolean }[];
+    for (const item of table) assert.equal(isOtherOptionText(item.label), item.other, `shared case ${item.label}`);
     const other = { question: 'Pick one', options: [{ label: 'A' }, { label: 'C（其他，请说明）' }] };
     assert.equal(inferOtherOptionLabel(other), 'C（其他，请说明）');
     assert.equal(inferOtherOptionLabel({ question: 'Pick one', options: [{ label: '其他' }] }), '其他');

@@ -286,3 +286,21 @@ test('permission and plan answers carry no question answers and no answer detail
         answerDetails: { 'Choose targets': { value: 'A' } } }, at),
         (error: ProcessRequestError) => error.code === 'invalid' && /no answer details/i.test(error.message));
 });
+
+test('a legacy-only other answer with trailing text is still rejected; structured details win', () => {
+    const otherLabel = 'C（其他/请说明）';
+    const request = createProcessRequest({ ...question, requestId: 'prc-legacy-text',
+        questions: [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: otherLabel }] }] }, at);
+    const person = { kind: 'person' as const };
+    // The old wire shape put the explanation after the label in `answers`; it has no structured text.
+    assert.throws(() => answerProcessRequest(request, { clientRequestId: 'legacy-1', outcome: 'accepted',
+        answers: { 'Pick one': [otherLabel, '说明'] }, decidedBy: person }, at),
+        (error: ProcessRequestError) => error.code === 'invalid' && /other option requires/i.test(error.message));
+    // A structured answer is authoritative: the legacy value is derived from the detail, not from what
+    // the caller also sent in `answers`.
+    const accepted = answerProcessRequest(request, { clientRequestId: 'structured-1', outcome: 'accepted',
+        answers: { 'Pick one': 'A' }, answerDetails: { 'Pick one': { value: otherLabel, otherText: '说明' } },
+        decidedBy: person }, at);
+    assert.deepEqual(accepted.request.answer?.answers, { 'Pick one': [otherLabel, '说明'] });
+    assert.deepEqual(accepted.request.answer?.answerDetails, { 'Pick one': { value: otherLabel, otherText: '说明' } });
+});
