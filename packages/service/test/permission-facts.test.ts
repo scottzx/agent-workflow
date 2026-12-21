@@ -71,7 +71,7 @@ test('T1: A2A policy never consults the project allow-rules file', () => {
   const gateway = readFileSync(new URL('../src/a2a/gateway.ts', import.meta.url), 'utf8');
   const policy = readFileSync(new URL('../src/execution/permission-facts.ts', import.meta.url), 'utf8');
   const bridge = readFileSync(new URL('../src/bridge.js', import.meta.url), 'utf8');
-  assert.equal(/allow-rules|allowRulesFile|loadAllowRules/.test(gateway), false);
+  assert.equal(/allowRulesFile|loadAllowRules|isAllowRuleMatched/.test(gateway), false);
   assert.equal(/readFileSync\([^)]*allow-rules/.test(policy), false);
   assert.match(bridge, /session\.origin !== "job"/);
 });

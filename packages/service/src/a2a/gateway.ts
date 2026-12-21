@@ -89,6 +89,7 @@ import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { redactPermissionAudit } from '../execution/permission-facts.js';
+import { declaredReadOnlyPaths, evaluateReadOnlyPermission, type ReadOnlyPolicyConfig } from '../execution/readonly-policy.js';
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
 import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
@@ -1355,6 +1356,8 @@ export class RemoteAgentGateway {
   private readonly canceling = new Map<string, Promise<void>>();
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly automaticCloseStopped = new Set<string>();
+  /** In-flight policy decisions that deliberately skipped the pending-card queue. Never persisted as a pending request. */
+  private readonly autoDecisions = new Map<string, ProcessRequest>();
   private readonly now: () => number;
   /**
    * Optional, injectable observer for a rejected `/invoke` (P1). It is handed the SAME redacted audit
@@ -10347,6 +10350,25 @@ export class RemoteAgentGateway {
       return this.workbenchTask(jobId);
     });
   }
+  /**
+   * T2: the feature flag and dry-run are off unless explicitly enabled in the process environment.
+   * Roots are the attempting job's own cwd plus the owner-declared readOnlyPaths; no project-wide
+   * allow-rules file and no ambient filesystem roots are consulted.
+   */
+  private readonlyPolicyConfigFor(attempt: { input: unknown; targetSnapshot?: unknown }): ReadOnlyPolicyConfig {
+    const flag = (value: string | undefined) => value === '1' || value?.toLowerCase() === 'true';
+    const input = attempt.input;
+    const snapshot = attempt.targetSnapshot as { cwd?: unknown } | undefined;
+    const snapshotCwd = typeof snapshot?.cwd === 'string' ? snapshot.cwd : undefined;
+    const inputCwd = input && typeof input === 'object' && typeof (input as { cwd?: unknown }).cwd === 'string'
+      ? (input as { cwd: string }).cwd : undefined;
+    const cwd = snapshotCwd ?? inputCwd;
+    return {
+      enabled: flag(process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW),
+      dryRun: flag(process.env.ONEAGENTS_A2A_READONLY_DRY_RUN),
+      roots: [...(cwd ? [cwd] : []), ...declaredReadOnlyPaths(input)],
+    };
+  }
   /** Records a question or plan approval against the running attempt. The workbench token never travels in A2A metadata. */
   async openProcessRequest(jobId: string, input: unknown, options?: { isAborted?: () => boolean }) {
     return this.workbench(async () => {
@@ -10359,6 +10381,30 @@ export class RemoteAgentGateway {
       catch { throw new ProcessRequestError('invalid', 'Process request attempt was not found'); }
       if (attempt.jobId !== jobId || attempt.attemptId !== scope.currentAttemptId) throw new ProcessRequestError('invalid', 'Process request attempt is not current');
       if (['completed', 'failed', 'canceled', 'rejected'].includes(scope.executionStatus)) throw new ProcessRequestError('already_decided', 'Task is no longer running');
+      // T2: evaluate before any card, notification or coach notice is created. A policy decision writes
+      // only a redacted ledger audit (never a pending process request) and returns an already-answered
+      // view so the waiting caller can resolve locally. Every failure branch stays on the human path.
+      if (parsed.kind === 'permission') {
+        const preliminary = createProcessRequest(parsed);
+        const decision = await evaluateReadOnlyPermission(preliminary, this.readonlyPolicyConfigFor(attempt));
+        if (decision.action !== 'escalate') {
+          this.ledger.processEvent(jobId, attempt.attemptId, decision.action === 'allow' ? 'process.auto_allowed' : 'process.auto_allow_dry_run',
+            { ...redactPermissionAudit({
+              requestId: preliminary.requestId, jobId, attemptId: attempt.attemptId, kind: 'permission',
+              toolTitle: preliminary.toolTitle, toolDetail: preliminary.toolDetail, toolKind: preliminary.toolKind,
+              argv: preliminary.argv, paths: preliminary.paths, risk: preliminary.risk, escalation: preliminary.escalation,
+              outcome: decision.action === 'allow' ? 'approved' : undefined,
+              decidedBy: decision.action === 'allow' ? { kind: 'policy' } : undefined,
+            }, process.cwd()), reason: decision.reason });
+          if (decision.action === 'allow') {
+            const answered = answerProcessRequest(preliminary, {
+              clientRequestId: `auto-policy:${preliminary.requestId}`, outcome: 'approved', decidedBy: { kind: 'policy' },
+            }).request;
+            this.autoDecisions.set(answered.requestId, answered);
+            return answered;
+          }
+        }
+      }
       if (parsed.requestId) {
         const existing = this.state.processRequests?.find(item => item.requestId === parsed.requestId);
         if (existing) {
@@ -10472,6 +10518,10 @@ export class RemoteAgentGateway {
     });
   }
   processRequest(jobId: string, requestId: string) {
+    // A policy-approved request deliberately skipped the pending-card queue; its answered view is
+    // served from memory so a caller that polls after `open` resolves without a human decision.
+    const auto = this.autoDecisions.get(requestId);
+    if (auto && auto.jobId === jobId) return auto;
     const request = this.workbenchTask(jobId).processRequests.find(item => item.requestId === requestId);
     if (!request) throw new ProcessRequestError('not_found', 'Process request not found in authorized task');
     return request;

@@ -300,7 +300,16 @@ test('the coach lists a task’s process requests and answers one through the ga
   const { events } = await f.gateway.invoke('execution_events', scope) as any;
   const processEvents = events.filter((event: any) => event.type.startsWith('process.'));
   assert.deepEqual(processEvents.map((event: any) => event.type), ['process.opened', 'process.answered'], 'the rejected repeat records nothing');
-  assert.deepEqual(processEvents[1].data, { requestId: 'prc-check', kind: 'permission', toolTitle: 'Run python3 -I checks/check_outline.py', status: 'answered', outcome: 'approved', note: '角色要求的自查命令', decidedBy: coach });
+  // T1: the timeline audit is redacted metadata only; the answer record itself still carries the note.
+  const answerAudit = processEvents[1].data as Record<string, unknown>;
+  assert.equal(answerAudit.requestId, 'prc-check');
+  assert.equal(answerAudit.kind, 'permission');
+  assert.equal(answerAudit.outcome, 'approved');
+  assert.equal(answerAudit.decidedBy, 'coach');
+  assert.match(String(answerAudit.toolTitleHash), /^[0-9a-f]{16}$/);
+  assert.match(String(answerAudit.noteHash), /^[0-9a-f]{16}$/);
+  assert.equal(JSON.stringify(answerAudit).includes('角色要求的自查命令'), false);
+  assert.equal(JSON.stringify(answerAudit).includes('Run python3 -I checks/check_outline.py'), false);
   assert.equal(processEvents[1].attemptId, prepared.attempt.attemptId);
   await f.request(`/workbench/tasks/${jobId}/process-requests`, post({ requestId: 'prc-page', jobId, attemptId: prepared.attempt.attemptId, sessionId: 'dsh-1', kind: 'permission', toolTitle: 'Run git', toolDetail: '{}' }));
   const onPage = await f.request(`/workbench/tasks/${jobId}/process-requests/prc-page/answers`, relayed({ clientRequestId: 'page-1', outcome: 'approved', decidedBy: coach }));
