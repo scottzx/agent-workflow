@@ -245,6 +245,42 @@ test('task(dispatch) reports concrete cwd/agentPreset missing or conflicting fie
   assert.equal(calls.filter(call => call.method === 'async_todo_dispatch').length, 1);
 });
 
+test('task(dispatch) treats binding.loadRole on an agent_host as non-fixed, matching targets.ts::resolve()', async () => {
+  const { calls, fetch } = fakeFetch({
+    session_capability_get: () => ({ capabilities: { pm: true } }),
+    session_bind: p => ({ ok: true, ...p }),
+    execution_target_list: () => ({ targets: [
+      // targets.ts::validateTarget() does NOT reject an agent_host with loadRole:true, and
+      // targets.ts::resolve() still takes cwd/preset from the task input for it.
+      { targetId: 'host:load-role', kind: 'agent_host', enabled: true, binding: { loadRole: true } },
+      { targetId: 'role:fixed', kind: 'resident_agent', enabled: true, binding: { cwd: '/fixed', agentPreset: 'standard', roleId: 'pr-delivery' } },
+    ] }),
+    async_todo_dispatch: p => ({ jobId: 'job-b', attemptId: 'att-b', executionStatus: 'submitted', targetId: p.targetId, boardRevision: 1, todoBindings: [] }),
+  });
+  const mcp = createA2AApprovalMcpHandler({ gatewayUrl: 'http://127.0.0.1:36814', defaultOriginSessionId: 'sess-pm', defaultSessionHost: 'dsh-local', fetch });
+
+  const missingCwd = await mcp.invokeTool('task', { action: 'dispatch', optionMode: 'select', targetId: 'host:load-role', todoId: 'todo-1' });
+  assert.equal(missingCwd.isError, true);
+  assert.match(missingCwd.content[0]!.text, /dispatch\.cwd is required/);
+
+  const ok = await mcp.invokeTool('task', {
+    action: 'dispatch', optionMode: 'select', targetId: 'host:load-role', todoId: 'todo-1',
+    cwd: '/workspace/repo', agentPreset: 'standard',
+  });
+  assert.equal(ok.isError, undefined, ok.content[0]?.text);
+  const submit = calls.find(call => call.method === 'async_todo_dispatch')!.params;
+  assert.equal(submit.cwd, '/workspace/repo', 'loadRole must not suppress a task cwd');
+  assert.equal(submit.agentPreset, 'standard', 'loadRole must not suppress a task preset');
+
+  const fixedConflict = await mcp.invokeTool('task', {
+    action: 'dispatch', optionMode: 'select', targetId: 'role:fixed', todoId: 'todo-1',
+    cwd: '/evil', agentPreset: 'other',
+  });
+  assert.equal(fixedConflict.isError, true);
+  assert.match(fixedConflict.content[0]!.text, /dispatch\.cwd conflicts/);
+  assert.match(fixedConflict.content[0]!.text, /dispatch\.agentPreset conflicts/);
+});
+
 test('task(query/review/cancel/ack) keeps its old shape without nextStep', async () => {
   const { fetch } = fakeFetch({
     session_capability_get: () => ({ capabilities: { pm: true } }),

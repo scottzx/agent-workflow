@@ -26,7 +26,7 @@ import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { runTaskCli } from '../bin/task.js';
-import { buildGatewayServiceManifest, RemoteAgentGateway, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { buildGatewayServiceManifest, collectCallerStrings, describeInvokeIssues, RemoteAgentGateway, serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
 import { createA2AServer } from '../src/a2a/server.js';
 import {
   deriveAtomicTaskAllowedOutputRoots, loadAtomicTaskSpec, runAtomicTaskScriptGate,
@@ -513,6 +513,29 @@ test('a schema rejection names the field, the allowed enum values and the violat
   // A missing required field is `invalid_type`; v4 dropped `received`, so "(missing)" comes from the message.
   const missingBody = await invoke({ originSessionId: 'schema-origin', todoId: 'todo-1' });
   assert.match(missingBody.message ?? '', /targetId: expected string \(missing\)/);
+});
+
+test('invoke diagnostics mask caller values before truncating, including custom messages and keys', () => {
+  const longValue = `SECRET-${'x'.repeat(300)}`;
+  // A custom Zod message that quotes a 300-char caller value: truncating first would echo 200 chars.
+  const customIssue = { path: ['prompt'], code: 'custom', message: `rejected caller value: ${longValue}` };
+  const params = { nested: { deeper: { deepest: { prompt: longValue } } } };
+  const masked = describeInvokeIssues([customIssue], collectCallerStrings(params));
+  assert.match(masked, /^prompt: rejected caller value: \[redacted\]$/);
+  assert.equal(masked.includes('SECRET-'), false, 'no part of the long value survives');
+  assert.equal(masked.includes('x'.repeat(20)), false, 'no long-value fragment survives');
+  assert.ok(masked.length <= 1200, 'the assembled diagnostic stays bounded');
+
+  // unrecognized_keys echoes caller key names: those are collected too, even when deeply nested.
+  const hostileKey = `KEY-${'y'.repeat(300)}`;
+  const keysIssue = { path: [], code: 'unrecognized_keys', keys: [hostileKey] };
+  const maskedKeys = describeInvokeIssues([keysIssue], collectCallerStrings({ [hostileKey]: 'value' }));
+  assert.equal(maskedKeys.includes(hostileKey.slice(0, 40)), false, 'a hostile key name never echoes');
+  assert.match(maskedKeys, /\[redacted\]/);
+
+  // The field path itself stays readable when it is NOT a caller value.
+  const staticIssue = { path: ['title'], code: 'too_big', origin: 'string', maximum: 512 };
+  assert.equal(describeInvokeIssues([staticIssue], collectCallerStrings({ title: 'other' })), 'title: string length above maximum 512');
 });
 
 // ---------------------------------------------------------------------------------------------

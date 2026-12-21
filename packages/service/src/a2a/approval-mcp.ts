@@ -675,10 +675,11 @@ function compactRow(value: unknown): Record<string, unknown> {
 }
 
 /**
- * The binding facts that decide whether a dispatch may carry `cwd` / `agentPreset`. It mirrors
- * packages/service/src/execution/targets.ts::resolve():
- *   - a resident_agent, a path agent (binding.agentFile) or any fixed-role binding
- *     (binding.loadRole / binding.roleId) fixes cwd AND preset, so a task may not override them;
+ * The binding facts that decide whether a dispatch may carry `cwd` / `agentPreset`. This mirrors
+ * packages/service/src/execution/targets.ts::resolve() EXACTLY:
+ *   - ONLY `kind === 'resident_agent'` or a path agent (`binding.agentFile`) fixes cwd AND preset;
+ *   - `binding.loadRole: true` merely asks the host to load a role — `resolve()` still takes cwd and
+ *     preset from the task input — so it must NOT be treated as a fixed binding;
  *   - a plain agent_host takes cwd and preset per task, and a host that declares `allowedPresets`
  *     demands an explicit preset from that allowed set.
  * One helper serves both the validation and the forwarding, so the two can never disagree.
@@ -691,14 +692,14 @@ interface TargetBindingFacts {
 }
 function targetBindingFacts(target: Record<string, unknown> | undefined): TargetBindingFacts {
   const binding = compactRow(target?.binding);
-  const fixedRole = target?.kind === 'resident_agent' || binding.loadRole === true
-    || typeof binding.roleId === 'string' || typeof binding.agentFile === 'string';
+  const fixedRole = target?.kind === 'resident_agent' || typeof binding.agentFile === 'string';
   const allowedPresets = Array.isArray(binding.allowedPresets)
     ? binding.allowedPresets.filter((value): value is string => typeof value === 'string') : [];
   return {
     fixedRole,
-    fixedCwd: fixedRole || typeof binding.cwd === 'string',
-    fixedPreset: fixedRole || typeof binding.agentPreset === 'string',
+    // targets.ts::resolve() reads cwd/preset from the binding ONLY on the fixed-role branch.
+    fixedCwd: fixedRole,
+    fixedPreset: fixedRole,
     allowedPresets,
   };
 }
@@ -897,11 +898,10 @@ export function createA2AApprovalMcpHandler(options: A2AApprovalMcpOptions = {})
   /** Check cwd/agentPreset against the target's ACTUAL binding instead of blanket-requiring both. */
   const validateDispatchTargetInputs = (target: Record<string, unknown> | undefined, args: Record<string, unknown>): void => {
     if (!target) return; // An explicitly requested unknown target is reported by the gateway itself.
-    const binding = compactRow(target.binding);
-    const { fixedRole, fixedCwd, fixedPreset, allowedPresets } = targetBindingFacts(target);
+    const { fixedCwd, fixedPreset, allowedPresets } = targetBindingFacts(target);
     const problems: string[] = [];
     if (args.cwd !== undefined && fixedCwd) {
-      problems.push(`dispatch.cwd conflicts with target "${String(target.targetId)}": its binding.cwd is fixed (${fixedRole ? 'fixed role / path agent' : String(binding.cwd)}); omit cwd`);
+      problems.push(`dispatch.cwd conflicts with target "${String(target.targetId)}": its binding.cwd is fixed (fixed role / path agent); omit cwd`);
     } else if (args.cwd === undefined && target.kind === 'agent_host' && !fixedCwd) {
       problems.push(`dispatch.cwd is required for target "${String(target.targetId)}": an agent_host without fixed binding.cwd needs an absolute remote cwd`);
     }

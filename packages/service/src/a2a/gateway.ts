@@ -11213,7 +11213,10 @@ function boundNoun(origin: unknown): string {
     default: return String(origin);
   }
 }
-/** Mask caller-provided string values so a custom message can never echo a prompt or a token. */
+/**
+ * Mask EVERY caller-provided string that appears in a diagnostic before it is returned. Values are
+ * applied longest-first so a long value is fully masked before any of its substrings is considered.
+ */
 function maskCallerValues(text: string, callerValues: readonly string[]): string {
   let masked = text;
   for (const value of callerValues) {
@@ -11221,58 +11224,74 @@ function maskCallerValues(text: string, callerValues: readonly string[]): string
   }
   return masked;
 }
-function describeInvokeIssues(issues: readonly InvokeIssueLike[], callerValues: readonly string[] = [], limit = 6): string {
-  const describe = (issue: InvokeIssueLike): string => {
+/**
+ * Render all Zod v4 issues, then mask EACH detail and cap the assembled text only afterwards.
+ * Truncating before masking can leave a long caller value partially echoed, so the order is fixed:
+ * render -> mask (full text) -> truncate. This covers `custom` messages, `unrecognized_keys` names
+ * and any future code path that quotes caller input; the field path itself is kept intact.
+ */
+export function describeInvokeIssues(issues: readonly InvokeIssueLike[], callerValues: readonly string[] = [], limit = 6, maxChars = 1200): string {
+  const describe = (issue: InvokeIssueLike): [string, string] => {
     const path = issue.path.length ? issue.path.map(key => String(key)).join('.') : '<root>';
     switch (issue.code) {
       case 'invalid_type': {
         // Zod v4 has no `received`; a missing required field only shows up in the message.
         const missing = typeof issue.message === 'string' && /received undefined/i.test(issue.message);
-        return `${path}: expected ${String(issue.expected)}${missing ? ' (missing)' : ''}`;
+        return [path, `expected ${String(issue.expected)}${missing ? ' (missing)' : ''}`];
       }
       case 'invalid_value':
-        return `${path}: expected one of ${Array.isArray(issue.values) ? issue.values.map(value => JSON.stringify(value) ?? String(value)).join(' | ') : ''}`;
+        return [path, `expected one of ${Array.isArray(issue.values) ? issue.values.map(value => JSON.stringify(value) ?? String(value)).join(' | ') : ''}`];
       case 'invalid_format':
-        return `${path}: invalid format (${String(issue.format)})`;
+        return [path, `invalid format (${String(issue.format)})`];
       case 'too_small':
-        return `${path}: ${boundNoun(issue.origin)} below minimum ${String(issue.minimum)}`;
+        return [path, `${boundNoun(issue.origin)} below minimum ${String(issue.minimum)}`];
       case 'too_big':
-        return `${path}: ${boundNoun(issue.origin)} above maximum ${String(issue.maximum)}`;
+        return [path, `${boundNoun(issue.origin)} above maximum ${String(issue.maximum)}`];
       case 'unrecognized_keys':
-        return `${path}: unexpected field(s) ${Array.isArray(issue.keys) ? issue.keys.slice(0, 8).map(key => String(key).slice(0, 64)).join(', ') : ''}`;
+        // Do NOT truncate the key here: masking must see the full caller-provided value first.
+        return [path, `unexpected field(s) ${Array.isArray(issue.keys) ? issue.keys.slice(0, 8).map(key => String(key)).join(', ') : ''}`];
       case 'not_multiple_of':
-        return `${path}: not a multiple of ${String(issue.divisor)}`;
+        return [path, `not a multiple of ${String(issue.divisor)}`];
       case 'invalid_union':
-        return `${path}: no union member matched`;
-      case 'custom': {
-        const text = typeof issue.message === 'string' ? issue.message.slice(0, 200) : 'custom validation failed';
-        return `${path}: ${maskCallerValues(text, callerValues)}`;
-      }
+        return [path, 'no union member matched'];
+      case 'custom':
+        return [path, typeof issue.message === 'string' ? issue.message : 'custom validation failed'];
       default:
-        return `${path}: ${issue.code}`;
+        return [path, issue.code];
     }
   };
-  const shown = issues.slice(0, limit).map(describe).join('；');
-  return shown + (issues.length > limit ? `；另有 ${issues.length - limit} 项` : '');
+  const rendered = issues.slice(0, limit)
+    .map(issue => {
+      const [path, detail] = describe(issue);
+      return `${path}: ${maskCallerValues(detail, callerValues)}`;
+    })
+    .join('；');
+  const suffix = issues.length > limit ? `；另有 ${issues.length - limit} 项` : '';
+  return `${rendered}${suffix}`.slice(0, maxChars);
 }
 
 /**
- * Collect the caller-supplied STRING values of one request so a custom Zod message can be masked
- * before it reaches the response body. Only strings are collected (a number or a boolean cannot
- * leak a prompt or a token), the list is capped, and the values are never logged.
+ * Collect caller-supplied STRING values AND OBJECT KEYS from one request so no echoed detail can
+ * leak a prompt, a token or a hostile key name. Strategy: recurse through arrays and objects to
+ * depth 16, collect up to 256 distinct strings of length >= 4 (shorter strings cannot carry a
+ * prompt/token and would corrupt schema diagnostics), and return them longest-first so a long value
+ * is masked before any of its substrings. Nothing here is logged or returned verbatim.
  */
-function collectCallerStrings(params: unknown, limit = 32): string[] {
-  const found: string[] = [];
+export function collectCallerStrings(params: unknown, limit = 256, maxDepth = 16): string[] {
+  const found = new Set<string>();
   const visit = (value: unknown, depth: number): void => {
-    if (depth > 4 || found.length >= limit) return;
-    if (typeof value === 'string') { if (value.length >= 4) found.push(value); return; }
+    if (depth > maxDepth || found.size >= limit) return;
+    if (typeof value === 'string') { if (value.length >= 4) found.add(value); return; }
     if (Array.isArray(value)) { for (const item of value) visit(item, depth + 1); return; }
     if (value && typeof value === 'object') {
-      for (const item of Object.values(value as Record<string, unknown>)) visit(item, depth + 1);
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        if (key.length >= 4) found.add(key);
+        visit(item, depth + 1);
+      }
     }
   };
   visit(params, 0);
-  return found;
+  return [...found].sort((a, b) => b.length - a.length);
 }
 
 export async function serveA2AGateway(input: A2AGatewayConfig, options: { report?: boolean; now?: () => number;
