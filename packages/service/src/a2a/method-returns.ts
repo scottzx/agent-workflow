@@ -502,7 +502,8 @@ const CORE_METHOD_RETURNS: Record<string, JsonSchema> = {
     blocked: bool,
   }, ['originSessionId', 'bound', 'deliveries', 'blocked']),
 
-  // Ticket — all thirteen methods return the ticket record itself.
+  // Ticket — the thirteen canonical methods and the `ticket_proposal_decide` compatibility alias
+  // all return the ticket record itself.
   ticket_get: ticket,
   ticket_open: ticket,
   ticket_checks: ticket,
@@ -514,6 +515,7 @@ const CORE_METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_submit: ticket,
   ticket_proposal_raise: ticket,
   ticket_proposal: ticket,
+  ticket_proposal_decide: ticket,
   ticket_close: ticket,
   ticket_reopen: ticket,
 };
@@ -536,6 +538,7 @@ const TICKET_METHOD_RETURNS: Record<string, JsonSchema> = {
   ticket_submit: ticket,
   ticket_proposal_raise: ticket,
   ticket_proposal: ticket,
+  ticket_proposal_decide: ticket,
   ticket_close: ticket,
   ticket_reopen: ticket,
 };

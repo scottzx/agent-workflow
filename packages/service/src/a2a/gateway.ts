@@ -1016,6 +1016,25 @@ const sessionAliasResolveSchema = z.object({
   sessionId: string,
 }).strict();
 
+/**
+ * Compatibility alias used by the unified coordinator MCP and the DSH coordinator:
+ * `approval(action="decide_proposal")` / `coordinator-tools.ts` send `decidedBy`, not the canonical
+ * `by`. The gateway owns the alias so both callers share the same fail-closed actor check instead
+ * of each transport silently translating an agent claim into a person decision.
+ */
+const ticketProposalDecideActorSchema = z.object({
+  kind: z.enum(['coach', 'person']), agent: string.optional(), sessionId: string.optional(),
+  via: z.enum(['page', 'relay']).optional(),
+}).strict();
+const ticketProposalDecideSchema = z.object({
+  originSessionId: string, jobId: string, proposalId: string,
+  state: z.enum(['accepted', 'rejected', 'done']),
+  note: z.string().trim().max(2000).optional(),
+  decidedBy: ticketProposalDecideActorSchema,
+  expectedAttemptId: string.optional(),
+  expectedRound: z.number().int().min(1).optional(),
+}).strict();
+
 const EXECUTION_METHODS = attachMethodReturns({
   ...TARGET_METHODS,
   ...DISCOVERY_METHODS,
@@ -1048,6 +1067,7 @@ const EXECUTION_METHODS = attachMethodReturns({
   case_node_append: { description: 'Append node or route proposal.', parameters: caseMethodParameters(caseNodeAppendSchema), returns: CASE_RETURNS.case_node_append },
   case_route_propose: { description: 'Propose a route.', parameters: caseMethodParameters(caseRouteProposeSchema), returns: CASE_RETURNS.case_route_propose },
   case_route_decide: { description: 'Coach route decision; people use the workbench.', parameters: caseMethodParameters(caseRouteDecideSchema), returns: CASE_RETURNS.case_route_decide },
+  ticket_proposal_decide: { description: '教练：coordinator MCP/DSH 的 ticket_proposal 兼容别名；decidedBy 必须是 coach，可用 expectedAttemptId/expectedRound 做乐观锁；person 身份只能走工作台页面。', parameters: z.toJSONSchema(ticketProposalDecideSchema) },
   ...TICKET_METHODS,
   ...HANDOFF_METHODS,
 });
@@ -7574,6 +7594,29 @@ export class RemoteAgentGateway {
       }
       return result;
     }
+    if (method === 'ticket_proposal_decide') {
+      const input = ticketProposalDecideSchema.parse(params);
+      if (input.decidedBy.kind !== 'coach') {
+        throw new TicketError('ticket_proposal_decide cannot claim decidedBy.kind="person"; human proposal decisions must use the workbench page or page relay', 'forbidden');
+      }
+      const job = this.ledger.get(input.originSessionId, input.jobId);
+      if (input.expectedAttemptId !== undefined && input.expectedAttemptId !== job.currentAttemptId) {
+        throw new TicketError('当前任务已进入新执行轮次，请刷新后再审批提议。', 'conflict');
+      }
+      const ticket = this.ledger.ticket(input.originSessionId, input.jobId);
+      if (input.expectedRound !== undefined && input.expectedRound !== ticket.round) {
+        throw new TicketError('当前质检单已进入新轮次，请刷新后再审批提议。', 'conflict');
+      }
+      const decidedBy = input.decidedBy;
+      const settled = invokeTicket(this.ledger, 'ticket_proposal', {
+        originSessionId: input.originSessionId, jobId: input.jobId, proposalId: input.proposalId,
+        state: input.state, ...(input.note !== undefined ? { note: input.note } : {}),
+        by: { kind: 'coach' as const, ...(decidedBy.agent !== undefined ? { agent: decidedBy.agent } : {}),
+          ...(decidedBy.sessionId !== undefined ? { sessionId: decidedBy.sessionId } : {}) },
+      }, { rejectPersonRpc: true });
+      await this.scheduleAcceptedProposal(settled, input.jobId, input.proposalId);
+      return settled;
+    }
     if (Object.hasOwn(TICKET_METHODS, method)) {
       // Fail closed: an RPC/agent caller must never settle a proposal as a person. `ticket_proposal` is the
       // one method a human decides (governance proposals are two-key, human-only), so only the workbench page
@@ -7581,7 +7624,8 @@ export class RemoteAgentGateway {
       // which calls invokeTicket directly and records via: 'page' | 'relay'. Passing rejectPersonRpc makes
       // invokeTicket parse the params first (malformed input → ZodError → HTTP 400) and then reject a schema-valid
       // by.kind === 'person' or an omitted `by` as forbidden (HTTP 403), so a real permission denial stays 403
-      // while a bad body is 400. `a2a_ticket_proposal_decide` MCP injects coachActor(), so it stays valid.
+      // while a bad body is 400. The coordinator MCP / DSH `ticket_proposal_decide` alias above maps its
+      // `decidedBy` to an explicit coach `by` before reaching this same ticket path.
       const ticket = invokeTicket(this.ledger, method, params, { rejectPersonRpc: true });
       const body = params && typeof params === 'object' ? params as { originSessionId?: string; jobId?: string; status?: string; proposalId?: string } : {};
       // Any accepted proposal (via /invoke or workbench) schedules one open backlog row when workbench.projectRoot is configured.
