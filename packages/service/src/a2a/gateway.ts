@@ -119,6 +119,11 @@ import {
 } from '../execution/async-todo.js';
 import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
 import {
+  heartbeatIntervalMs, heartbeatMaxNudges, heartbeatMessageId, heartbeatQuietAnchor, heartbeatQuietGraceMs,
+  heartbeatSignature, heartbeatSlotKey, resolveHeartbeatPort, type AsyncTodoHeartbeatConfig,
+  type HeartbeatBoard, type HeartbeatLedgerPort,
+} from './async-todo-heartbeat.js';
+import {
   compileAsyncTodosToStepWorkflow, normalizeQueueTodoInputs, prefreezeAtomicTaskPackages,
   type CompiledAsyncTodoQueue,
 } from '../execution/async-todo-compiler.js';
@@ -519,6 +524,25 @@ const asyncTodoUpsertSchema = z.object({ ...originFields,
   expectedBoardRevision: z.number().int().min(0).optional(),
   clientRequestId: string.optional(),
   /** Optional audit identity; it may name a coach, never a person (§6.1 permission column). */
+  decidedBy: actorSchema.optional(),
+}).strict();
+/**
+ * `async_todo_watchdog_configure`: independent gateway RPC for the opt-in session heartbeat.
+ *
+ * Omitting `heartbeat` is a READ of the current config; `{ enabled: false }` disables it. No field is
+ * added to any todo tool or to `session_bind`, and the method is NOT published in the manifest (it is
+ * a private `/invoke` RPC exactly like the other `async_todo_*` methods).
+ */
+const asyncHeartbeatConfigSchema = z.object({
+  enabled: z.boolean(),
+  quietGraceMs: z.number().int().min(30_000).max(24 * 60 * 60 * 1000).optional(),
+  maxNudges: z.number().int().min(0).max(10).optional(),
+  intervalMs: z.number().int().min(30_000).max(7 * 24 * 60 * 60 * 1000).optional(),
+}).strict();
+const asyncTodoWatchdogConfigureSchema = z.object({ ...originFields,
+  heartbeat: asyncHeartbeatConfigSchema.optional(),
+  expectedBoardRevision: z.number().int().min(0).optional(),
+  clientRequestId: string.optional(),
   decidedBy: actorSchema.optional(),
 }).strict();
 const asyncTodoListSchema = z.object({ ...originFields,
@@ -7710,6 +7734,30 @@ export class RemoteAgentGateway {
     }
     if (method === 'async_todo_dispatch') return this.dispatchAsyncTodo(asyncTodoDispatchSchema.parse(params));
     if (method === 'async_todo_review') return this.asyncTodoReview(asyncTodoReviewSchema.parse(params));
+    if (method === 'async_todo_watchdog_configure') {
+      const input = asyncTodoWatchdogConfigureSchema.parse(params);
+      this.assertAsyncTodoCoachClaim(input.decidedBy, 'async_todo_watchdog_configure');
+      const port = resolveHeartbeatPort(this.ledger);
+      if (!port) throw new AsyncTodoError('conflict', 'async_todo_watchdog_configure requires the execution heartbeat contract (phase 1); it is not available on this ledger');
+      if (input.heartbeat === undefined) {
+        // READ: no board write. A never-configured origin reports the opt-in default explicitly.
+        return { originSessionId: input.originSessionId,
+          heartbeat: port.getAsyncTodoHeartbeatConfig(input.originSessionId) ?? { enabled: false } };
+      }
+      const heartbeat: AsyncTodoHeartbeatConfig = {
+        enabled: input.heartbeat.enabled,
+        ...(input.heartbeat.quietGraceMs !== undefined ? { quietGraceMs: input.heartbeat.quietGraceMs } : {}),
+        ...(input.heartbeat.maxNudges !== undefined ? { maxNudges: input.heartbeat.maxNudges } : {}),
+        ...(input.heartbeat.intervalMs !== undefined ? { intervalMs: input.heartbeat.intervalMs } : {}),
+      };
+      const configured = port.configureAsyncTodoHeartbeat(input.originSessionId, heartbeat, {
+        ...(input.clientRequestId !== undefined ? { clientRequestId: input.clientRequestId } : {}),
+        ...(input.expectedBoardRevision !== undefined ? { expectedBoardRevision: input.expectedBoardRevision } : {}),
+      });
+      // The config is durable before the caller sees it: a later reconcile must already read it.
+      this.flush();
+      return { originSessionId: input.originSessionId, ...configured };
+    }
     if (method === 'execution_review') {
       const { originSessionId, jobId, ...review } = executionReviewSchema.parse(params);
       // §5.4 item 4 acceptance boundary: NO caller may claim to be a person over RPC — for every job,
@@ -8741,6 +8789,11 @@ export class RemoteAgentGateway {
       catch (error) { console.error(`[a2a-gateway] async todo wave settlement failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
       try { this.maybeNudgeAsyncTodoBoard(originSessionId); }
       catch (error) { console.error(`[a2a-gateway] async todo watchdog nudge failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
+      // Scheme A phase 2: an INDEPENDENT heartbeat for empty-items boards. It shares only the
+      // gateway-observable facts, never the todo watchdog's counters/state; one origin's failure is
+      // contained here so it cannot stop the next origin's wake-up.
+      try { this.maybeHeartbeatAsyncTodoBoard(originSessionId); }
+      catch (error) { console.error(`[a2a-gateway] async todo heartbeat failed for ${originSessionId}: ${error instanceof Error ? error.message : String(error)}`); }
     }
   }
 
@@ -8984,6 +9037,139 @@ export class RemoteAgentGateway {
     }
     this.enqueueAsyncTodoNudge(originSessionId, slot.messageId, slot.boardRevision, text);
     return true;
+  }
+
+  // -------------------------------------------------------------------------------------------------
+  // Scheme A phase 2 — session heartbeat (gateway only).
+  //
+  // A separate, opt-in wake for boards that have NO actionable business todo. It reuses the SAME
+  // gateway-observable facts as the todo watchdog (healthy binding, pushable FIFO head, no running job,
+  // no in-flight/unresolved attempt, no pending human work) but owns a separate config, counter, slot ring
+  // and circuit. Nothing here writes `board.items` or calls a todo tool. The durable side is the
+  // execution phase-1 {@link HeartbeatLedgerPort}; when that contract is absent the whole path is a no-op.
+  // -------------------------------------------------------------------------------------------------
+
+  /** The ONLY heartbeat body. A replay calls it with the frozen revision so the bytes are identical. */
+  private asyncTodoHeartbeatText(boardRevision: number): string {
+    return [
+      `[Async Todo 会话心跳 · board r${boardRevision}]`,
+      '检查进度：该会话已绑定且队列空闲，当前没有运行中的任务，也没有可推进的待办。',
+      '本条只是进度检查提示，不会自动派单，也不会新增待办；如无需处理可忽略。',
+    ].join('\n');
+  }
+
+  /** Enqueue one heartbeat; a reused id with different bytes opens the INDEPENDENT heartbeat circuit. */
+  private enqueueAsyncTodoHeartbeat(originSessionId: string, messageId: string, boardRevision: number,
+    text: string, port: HeartbeatLedgerPort): void {
+    try {
+      this.sessions.enqueue({
+        originSessionId, messageId, mode: 'queue',
+        notice: { form: 'notice', summary: `Async Todo 会话心跳 · board r${boardRevision} · 检查进度`.slice(0, 240) },
+        text,
+      });
+    } catch (error) {
+      if (/already used for different content/i.test(error instanceof Error ? error.message : String(error))) {
+        port.openAsyncTodoHeartbeatCircuit(originSessionId);
+      }
+    }
+  }
+
+  /**
+   * Heal a heartbeat slot that was CLAIMED but never delivered (a crash between claim and enqueue).
+   * The exact frozen bytes are rebuilt and re-sent under the same id; any drift opens the heartbeat
+   * circuit instead of inventing a new wake. Returns `true` when a slot was handled this pass.
+   */
+  private replayPendingAsyncTodoHeartbeat(originSessionId: string, board: HeartbeatBoard,
+    state: NonNullable<ReturnType<HeartbeatLedgerPort['getAsyncTodoHeartbeatState']>>,
+    port: HeartbeatLedgerPort): boolean {
+    if (state.nudgesInEpoch < 1) return false;
+    const slotKey = heartbeatSlotKey(state.epoch, state.nudgesInEpoch);
+    const slot = Object.hasOwn(state.slots, slotKey) ? state.slots[slotKey] : undefined;
+    if (!slot?.messageId || this.sessions.hasDelivery(originSessionId, slot.messageId)) return false;
+    if (slot.boardRevision !== board.boardRevision) {
+      port.openAsyncTodoHeartbeatCircuit(originSessionId);
+      return true;
+    }
+    const text = this.asyncTodoHeartbeatText(slot.boardRevision);
+    if (createHash('sha256').update(text, 'utf8').digest('hex') !== slot.textSha256) {
+      port.openAsyncTodoHeartbeatCircuit(originSessionId);
+      return true;
+    }
+    this.enqueueAsyncTodoHeartbeat(originSessionId, slot.messageId, slot.boardRevision, text, port);
+    return true;
+  }
+
+  /**
+   * One origin's heartbeat decision. ALL preconditions must hold; the slot claim is the LAST write.
+   * Independent from {@link maybeNudgeAsyncTodoBoard}: a heartbeat never moves the todo counters, the
+   * todo dedupe map or the todo circuit, and the two never wake an origin in the same pass.
+   */
+  private maybeHeartbeatAsyncTodoBoard(originSessionId: string): void {
+    const port = resolveHeartbeatPort(this.ledger);
+    if (!port) return;
+    const config = port.getAsyncTodoHeartbeatConfig(originSessionId);
+    if (!config?.enabled) return; // opt-in, default off
+    if (!this.sessions.healthy || !this.sessions.hasBinding(originSessionId)) return;
+    const board = this.ledger.getAsyncTodoBoard(originSessionId) as HeartbeatBoard | undefined;
+    if (!board) return;
+    const state = port.getAsyncTodoHeartbeatState(originSessionId);
+    if (!state) return;
+    // Suppression: a human wait of ANY todo in this origin silences the heartbeat outright, and an
+    // actionable business todo belongs to the todo watchdog — the two must never double-send.
+    const items = Object.values(board.items);
+    if (items.length > 0) {
+      const lookup = this.ledger.asyncTodoFactsLookup(originSessionId);
+      const lifecycles = items.map(todo => todoLiveLifecycle(todo, board, lookup));
+      if (lifecycles.some(lifecycle => lifecycle === 'blocked_human')) return;
+      const actionable = items.some(todo => {
+        if (todoLiveLifecycle(todo, board, lookup) !== 'active') return false;
+        const readiness = todoSnapshotReadiness(todo, board, lookup);
+        return (readiness === 'dispatchable' || readiness === 'awaiting_acceptance')
+          && todo.wakePolicy.nudgeWhenIdle !== false;
+      });
+      if (actionable) return;
+    }
+    if (state.circuitOpen === true) return;
+    const nowMs = this.now();
+    // The same live-job facts the todo watchdog reads: nothing running, no attempt in flight, no
+    // awaiting-approval/blocked step, no pending process request.
+    let jobs: LedgerJob[];
+    try { jobs = Object.values(this.ledger.readonlyState().jobs).filter(job => job.originSessionId === originSessionId); } catch { return; }
+    const runningStatuses = new Set(['submitted', 'working', 'input_required', 'auth_required']);
+    if (jobs.some(job => runningStatuses.has(job.executionStatus))) return;
+    if (jobs.some(job => job.inFlightAttemptIds.length > 0 || job.unresolvedAttemptIds.length > 0)) return;
+    if (jobs.some(job => (job.steps ?? []).some(step => step.status === 'awaiting_approval' || step.status === 'blocked'))) return;
+    const jobIds = new Set(jobs.map(job => job.jobId));
+    const pendingRequest = (this.state.processRequests ?? []).some(request => {
+      if (!jobIds.has(request.jobId)) return false;
+      try { return projectProcessRequest(request, nowMs).status === 'pending'; } catch { return false; }
+    });
+    if (pendingRequest) return;
+    // The real FIFO head must be pushable.
+    if (this.sessions.ownerQueueHeadState(originSessionId, nowMs).blocked) return;
+    // A claimed-but-undelivered slot heals FIRST, before any budget/quiet gate.
+    if (this.replayPendingAsyncTodoHeartbeat(originSessionId, board, state, port)) return;
+    const maxNudges = heartbeatMaxNudges(config);
+    if (maxNudges <= 0) return;
+    if (state.lastHeartbeatAt !== undefined) {
+      const since = nowMs - Date.parse(state.lastHeartbeatAt);
+      if (!Number.isFinite(since) || since < heartbeatIntervalMs(config)) return;
+    }
+    const quietAnchor = heartbeatQuietAnchor(board, state);
+    if (!Number.isFinite(quietAnchor) || nowMs - quietAnchor < heartbeatQuietGraceMs(config)) return;
+    if (state.nudgesInEpoch >= maxNudges) return;
+    const epoch = state.epoch;
+    const nudgeIndex = state.nudgesInEpoch + 1;
+    const signature = heartbeatSignature(board);
+    const generatedAt = new Date(nowMs).toISOString();
+    const messageId = heartbeatMessageId(this.ledger.sourceId, originSessionId, epoch, nudgeIndex);
+    const text = this.asyncTodoHeartbeatText(board.boardRevision);
+    const textSha256 = createHash('sha256').update(text, 'utf8').digest('hex');
+    const claim = port.recordAsyncTodoHeartbeat(originSessionId, {
+      epoch, nudgeIndex, boardRevision: board.boardRevision, generatedAt, textSha256, messageId, signature,
+    });
+    if (claim.outcome !== 'recorded' && claim.outcome !== 'duplicate') return;
+    this.enqueueAsyncTodoHeartbeat(originSessionId, messageId, board.boardRevision, text, port);
   }
 
   /**
