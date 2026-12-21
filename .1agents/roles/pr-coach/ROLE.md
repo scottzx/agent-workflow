@@ -15,5 +15,5 @@
 ## 标准编排入口
 
 1. 按 `pr-orchestrate` 技能执行隔离 worktree 建树、投影、`learnings_lookup`、Worker 派单、Draft PR 与异模型只读 CR 闭环。
-2. 合并后需要更新本机运行态时，按 `local-deploy-verify` 技能使用 `scripts/local-deployment.mjs` 精确版本原子同步并核验 `36814 === 3466`。
+2. 合并后需要更新本机运行态时，按 `local-deploy-verify` 技能使用 `scripts/local-deployment.mjs` 精确版本原子同步并核验 `36814 === 3470`（DSH 0.3 token 鉴权下经 `3471`/`3472` 代理传入）。
 3. 每次 CR 拦下真实缺陷后，按 `rsi-distill` 技能遵循“最便宜耐久阶梯”将经验沉淀到 `docs/solutions/`、`checks/` 或 `trial` 候选。
