@@ -15,8 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { serveA2AGateway, type A2AGatewayConfig } from '../src/a2a/gateway.js';
+import { createA2AApprovalMcpHandler } from '../src/a2a/approval-mcp.js';
 import {
-  deriveTodoRelationProjection, TODO_DERIVED_RELATION_DESCRIPTION,
+  deriveTodoRelationProjection, derivedRowKey, TODO_DERIVED_RELATION_DESCRIPTION,
   type TodoDerivedRelationRow, type TodoDerivedRelationScope,
 } from '../src/a2a/todo-relation-view.js';
 import type { AsyncTodoBoard, TodoItem } from '../src/execution/async-todo.js';
@@ -264,13 +265,14 @@ test('S1 adapter: tombstones and unmapped parentJobRef produce structured diagno
 
   assert.equal(derived.scope.aggregate.tombstoneRefCount, 1);
   assert.ok(derived.scope.diagnostics.some(item => item.code === 'tombstone_reference' && item.refId === 'deleted'));
-  assert.ok(derived.rows.get('dependent')!.blockedBy.some(item =>
+  assert.ok(derived.rows.get(derivedRowKey({ originSessionId: ORIGIN, todoId: 'dependent' }))!.blockedBy.some(item =>
     item.reason === 'tombstoned_dependency' && item.todoId === 'deleted'));
 
   assert.equal(derived.scope.aggregate.unmappedChildJobCount, 1);
   assert.ok(derived.scope.diagnostics.some(item => item.code === 'unmapped_job'));
-  assert.equal(derived.rows.get('child')!.derivedParentTodoId, undefined, 'no parent is invented');
-  assert.equal(Object.hasOwn(derived.rows.get('child')!, 'parentTodoId'), false);
+  const childRow = derived.rows.get(derivedRowKey({ originSessionId: ORIGIN, todoId: 'child' }))!;
+  assert.equal(childRow.derivedParentTodoId, undefined, 'no parent is invented');
+  assert.equal(Object.hasOwn(childRow, 'parentTodoId'), false);
 
   // A child job bound to a Todo whose parent job has no Todo binding counts the parent side too.
   const parentJob = makeJob({ jobId: 'j-parent', originSessionId: ORIGIN });
@@ -409,4 +411,174 @@ test('S1 gateway: GET /workbench/todos[/:todoId] serves the same DTO over HTTP',
   assert.equal(rooted.derivedRelationsScope.pagination.omittedByDepthCount, 1);
 
   assert.equal((await fetch(`${f.base}/workbench/todos`)).status, 401, 'the read-only route still needs the bearer');
+});
+
+// -------------------------------------------------------------------------------------------------
+// 4. PR #172 CR regressions (M1/M2 + MUST-adjacent SHOULD items)
+// -------------------------------------------------------------------------------------------------
+
+test('CR M1: two origins with the same bare todoId stay distinct, with no cross-origin edges', () => {
+  const first = makeTodo({ todoId: 'shared', originSessionId: 'o1', caseId: 'c1', order: 0 });
+  const second = makeTodo({ todoId: 'shared', originSessionId: 'o2', caseId: 'c1', order: 0 });
+  const child = makeTodo({ todoId: 'child', originSessionId: 'o2', caseId: 'c1', order: 1, dependsOn: ['shared'] });
+  const ledger = makeLedger({ o1: makeBoard('o1', [first]), o2: makeBoard('o2', [second, child]) });
+
+  const derived = deriveTodoRelationProjection(ledger, {});
+  assert.equal(derived.scope.aggregate.todoCount, 3, 'both same-named Todos must be counted');
+  assert.equal(derived.scope.aggregate.originCount, 2);
+  assert.equal(derived.scope.items.length, 3);
+  assert.equal(derived.rows.size, 3, 'the row index must use (origin, todoId), not the bare id');
+  assert.equal(derived.scope.aggregate.relationCount, 1, 'only o2 declared a dependency');
+
+  const o1 = derived.rows.get(derivedRowKey({ originSessionId: 'o1', todoId: 'shared' }))!;
+  const o2 = derived.rows.get(derivedRowKey({ originSessionId: 'o2', todoId: 'shared' }))!;
+  assert.equal(o1.originSessionId, 'o1');
+  assert.equal(o2.originSessionId, 'o2');
+  assert.equal(o1.caseId, 'c1', 'the adapter keeps the execution row caseId');
+  assert.deepEqual(o1.childTodoIds, [], 'o1 must not inherit o2 edges');
+  assert.deepEqual(o2.successors, ['child'], 'o2 owns the dependency edge');
+  assert.deepEqual(o1.successors, []);
+  assert.deepEqual(o1.edges, []);
+  assert.equal(o2.edges.length, 1);
+  assert.equal(derived.scope.rootTodoId, null, 'two roots sharing a bare id are still two roots');
+  assert.equal(derived.scope.rootTodoIds.length, 2);
+  assert.equal(derived.scope.aggregate.rootCount, 2);
+
+  const expanded = deriveTodoRelationProjection(ledger, { rootTodoId: 'shared' });
+  assert.equal(expanded.scope.items.length, 3, 'both same-named roots are expanded');
+});
+
+test('CR M1: the workbench list/detail keep both same-id rows and their own derived projection', () => {
+  const first = makeTodo({ todoId: 'shared', originSessionId: 'o1', caseId: 'c1' });
+  const second = makeTodo({ todoId: 'shared', originSessionId: 'o2', caseId: 'c1' });
+  const child = makeTodo({ todoId: 'child', originSessionId: 'o2', caseId: 'c1', dependsOn: ['shared'] });
+  const source = makeWorkbenchSource(makeLedger({ o1: makeBoard('o1', [first]), o2: makeBoard('o2', [second, child]) }), ['o1', 'o2']);
+
+  const list = listWorkbenchTodos(source, {});
+  assert.equal(list.total, 3);
+  assert.equal(list.items.length, 3);
+  assert.deepEqual(list.items.find(row => row.originSessionId === 'o1')!.derivedRelations!.successors, []);
+  assert.deepEqual(list.items.find(row => row.originSessionId === 'o2' && row.todoId === 'shared')!.derivedRelations!.successors, ['child']);
+  assert.equal(list.derivedRelationsScope.aggregate.todoCount, 3);
+
+  const o1Detail = getWorkbenchTodo(source, 'shared', 'o1')!;
+  const o2Detail = getWorkbenchTodo(source, 'shared', 'o2')!;
+  assert.equal(o1Detail.derivedRelations!.originSessionId, 'o1');
+  assert.equal(o2Detail.derivedRelations!.originSessionId, 'o2');
+  assert.deepEqual(o1Detail.derivedRelations!.successors, []);
+  assert.deepEqual(o2Detail.derivedRelations!.successors, ['child']);
+});
+
+test('CR M2: todoIds filters total AND items on the RPC and the HTTP read route', async t => {
+  const f = await gatewayFixture(t);
+  for (const item of [rpcTodo('x'), rpcTodo('y'), rpcTodo('z')]) {
+    const created = await f.invoke('async_todo_upsert', { originSessionId: ORIGIN, items: [item] });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+  }
+
+  const one = await f.invoke('async_todo_list', { originSessionId: ORIGIN, todoIds: ['y'] });
+  assert.equal(one.status, 200, JSON.stringify(one.body));
+  assert.equal(one.body.total, 1);
+  assert.deepEqual(one.body.items.map((item: { todoId: string }) => item.todoId), ['y']);
+  assert.equal(one.body.derivedRelationsScope.pagination.total, 1);
+  assert.equal(one.body.derivedRelationsScope.items.length, 1);
+
+  const many = await f.invoke('async_todo_list', { originSessionId: ORIGIN, todoIds: ['x', 'z'], limit: 1 });
+  assert.equal(many.body.total, 2, 'todoIds narrows the count, pagination narrows the page');
+  assert.deepEqual(many.body.items.map((item: { todoId: string }) => item.todoId), ['x']);
+  assert.equal(many.body.derivedRelationsScope.pagination.total, 2);
+
+  const none = await f.invoke('async_todo_list', { originSessionId: ORIGIN, todoIds: ['absent'] });
+  assert.equal(none.body.total, 0);
+  assert.deepEqual(none.body.items, []);
+
+  const http = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}&todoIds=y`)).json() as {
+    total: number; items: { todoId: string; derivedRelations: TodoDerivedRelationRow }[];
+    derivedRelationsScope: TodoDerivedRelationScope;
+  };
+  assert.equal(http.total, 1);
+  assert.deepEqual(http.items.map(row => row.todoId), ['y']);
+  assert.equal(http.derivedRelationsScope.pagination.total, 1);
+  assertReadOnlyFence(http.items[0]!.derivedRelations);
+
+  const httpMany = await (await f.request(`/workbench/todos?originSessionId=${ORIGIN}&todoIds=x,z`)).json() as {
+    total: number; items: { todoId: string }[];
+  };
+  assert.equal(httpMany.total, 2);
+  assert.deepEqual(httpMany.items.map(row => row.todoId).sort(), ['x', 'z']);
+});
+
+test('CR S3: a >200-diagnostic board keeps every blockedBy while the diagnostics array stays capped', () => {
+  const todos = Array.from({ length: 210 }, (_, index) =>
+    makeTodo({ todoId: `t${index}`, originSessionId: ORIGIN, dependsOn: [`missing-${index}`] }));
+  const derived = deriveTodoRelationProjection(makeLedger({ [ORIGIN]: makeBoard(ORIGIN, todos) }));
+
+  assert.equal(derived.scope.diagnostics.length, 200, 'the transport bound still applies');
+  assert.equal(derived.scope.aggregate.diagnosticCount, 210, 'the full count is reported');
+  assert.equal(derived.scope.aggregate.blockedTodoCount, 210, 'the cap must not understate blocked Todos');
+  for (const row of derived.scope.items) {
+    assert.ok(row.blockedBy.some(item => item.reason === 'missing_dependency'),
+      `${row.todoId} must stay blocked even past the diagnostics cap`);
+  }
+});
+
+test('CR S4: a case-filtered cross-case dependency is a cross_case_reference, not missing', () => {
+  const inC1 = makeTodo({ todoId: 'in-c1', originSessionId: ORIGIN, caseId: 'c1' });
+  const inC2 = makeTodo({ todoId: 'in-c2', originSessionId: ORIGIN, caseId: 'c2', dependsOn: ['in-c1'] });
+  const derived = deriveTodoRelationProjection(
+    makeLedger({ [ORIGIN]: makeBoard(ORIGIN, [inC1, inC2]) }),
+    { originSessionId: ORIGIN, caseId: 'c2' },
+  );
+
+  assert.equal(derived.scope.aggregate.crossCaseRefCount, 1);
+  assert.equal(derived.scope.aggregate.missingRefCount, 0);
+  assert.ok(derived.scope.diagnostics.some(item => item.code === 'cross_case_reference' && item.refId === 'in-c1'));
+  assert.equal(derived.scope.diagnostics.some(item => item.code === 'missing_reference'), false);
+  assert.ok(derived.scope.items[0]!.blockedBy.some(item =>
+    item.reason === 'cross_case_dependency' && item.todoId === 'in-c1'));
+});
+
+test('CR S2: the coordinator MCP todo tool exposes the full shared derived DTO', async () => {
+  const root = makeTodo({ todoId: 'r', originSessionId: ORIGIN, caseId: 'c1' });
+  const child = makeTodo({ todoId: 'd', originSessionId: ORIGIN, caseId: 'c1', dependsOn: ['r'] });
+  const real = deriveTodoRelationProjection(
+    makeLedger({ [ORIGIN]: makeBoard(ORIGIN, [root, child]) }), { originSessionId: ORIGIN });
+  const derivedRow = real.scope.items[0]!;
+  const derivedScope = real.scope;
+
+  const calls: string[] = [];
+  const fetchFn = async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body)) as { method: string };
+    calls.push(body.method);
+    const responses: Record<string, unknown> = {
+      session_capability_get: { capabilities: { pm: true, resident: true } },
+      session_bind: { host: 'dsh-local', sessionId: 'sess-1', originSessionId: 'coach-x' },
+      async_todo_list: {
+        boardRevision: 1, total: 2, offset: 0, limit: 50,
+        items: [{ title: 'R', lifecycle: 'active', jobs: [], todoId: derivedRow.todoId, derivedRelations: derivedRow }],
+        derivedRelationsScope: derivedScope,
+      },
+    };
+    return { ok: true, status: 200, text: async () => JSON.stringify(responses[body.method]) } as unknown as Response;
+  };
+  const handler = createA2AApprovalMcpHandler({
+    gatewayUrl: 'http://gateway.test', fetch: fetchFn as unknown as typeof globalThis.fetch,
+    defaultOriginSessionId: 'coach-x', defaultSessionHost: 'dsh-local', defaultHostSessionId: 'sess-1',
+  });
+  const result = await handler.invokeTool('todo', { action: 'list' });
+  assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent));
+  const payload = result.structuredContent as {
+    todos: { derivedRelations: Record<string, unknown> }[];
+    derivedRelationsScope: Record<string, unknown>;
+  };
+  assert.ok(calls.includes('async_todo_list'));
+  assert.deepEqual(Object.keys(payload.todos[0]!.derivedRelations).sort(), Object.keys(derivedRow).sort(),
+    'the tool row must keep every field of the shared DTO');
+  assert.deepEqual(Object.keys(payload.derivedRelationsScope).sort(), Object.keys(derivedScope).sort(),
+    'the tool scope must keep every field of the shared DTO');
+  assert.ok(payload.todos[0]!.derivedRelations.hints, 'hints are no longer dropped');
+  assert.ok(Array.isArray(payload.todos[0]!.derivedRelations.edges), 'edges are no longer dropped');
+  assert.ok(Array.isArray(payload.derivedRelationsScope.items), 'scope items are no longer dropped');
+  assert.ok(Array.isArray(payload.derivedRelationsScope.relations), 'scope relations are no longer dropped');
+  assert.equal((payload.todos[0]!.derivedRelations as { authoritative: boolean }).authoritative, false);
 });

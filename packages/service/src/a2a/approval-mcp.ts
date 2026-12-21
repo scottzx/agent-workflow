@@ -698,7 +698,9 @@ function profileTodoRow(raw: unknown): Record<string, unknown> {
 }
 
 /**
- * S1: the compact form of one derived relation row.
+ * S1: the Tool-facing form of one derived relation row. It is FIELD-FAITHFUL to the shared DTO
+ * (`TodoDerivedRelationRow`) — including `hints`, `edges`, `originSessionId` and `caseId` — so a tool
+ * caller sees the SAME projection the A2A Todo API and the workbench route see.
  *
  * The fence fields (`authoritative`/`contractEligible`/`gateEligible`) are carried verbatim, so a
  * tool caller can see at a glance that these values are NOT admissible to a contract, a gate or an
@@ -713,6 +715,9 @@ function compactDerivedRelationRow(raw: unknown): Record<string, unknown> {
     contractEligible: row.contractEligible,
     gateEligible: row.gateEligible,
     description: row.description,
+    todoId: row.todoId,
+    originSessionId: row.originSessionId,
+    ...(row.caseId !== undefined ? { caseId: row.caseId } : {}),
     ...(row.derivedParentTodoId !== undefined ? { derivedParentTodoId: row.derivedParentTodoId } : {}),
     childTodoIds: Array.isArray(row.childTodoIds) ? row.childTodoIds : [],
     dependsOn: Array.isArray(row.dependsOn) ? row.dependsOn : [],
@@ -721,11 +726,15 @@ function compactDerivedRelationRow(raw: unknown): Record<string, unknown> {
     rootTodoId: row.rootTodoId ?? null,
     depth: typeof row.depth === 'number' ? row.depth : 0,
     blockedBy: Array.isArray(row.blockedBy) ? row.blockedBy : [],
+    hints: compactRow(row.hints),
+    edges: Array.isArray(row.edges) ? row.edges : [],
   };
 }
 
 /**
- * S1: the compact SCOPE summary of one derived projection.
+ * S1: the Tool-facing SCOPE projection. Also FIELD-FAITHFUL to the shared DTO
+ * (`TodoDerivedRelationScope`): the page `items` and the scope `relations` are present, next to the
+ * aggregates, so the tool cannot silently disagree with the A2A/workbench reads.
  *
  * `aggregate` describes the whole scope (origin + case) and never the current page, while
  * `pagination` describes the page slice — the two must not be read as the same number.
@@ -741,6 +750,8 @@ function compactDerivedRelationScope(raw: unknown): Record<string, unknown> {
     description: scope.description,
     rootTodoIds: Array.isArray(scope.rootTodoIds) ? scope.rootTodoIds : [],
     rootTodoId: scope.rootTodoId ?? null,
+    items: Array.isArray(scope.items) ? scope.items.map(compactDerivedRelationRow) : [],
+    relations: Array.isArray(scope.relations) ? scope.relations : [],
     aggregate: compactRow(scope.aggregate),
     diagnostics: Array.isArray(scope.diagnostics) ? scope.diagnostics : [],
     pagination: compactRow(scope.pagination),

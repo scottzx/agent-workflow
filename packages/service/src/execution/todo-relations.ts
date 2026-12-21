@@ -243,26 +243,43 @@ export function deriveTodoRelations(
     cycleCount: 0, unmappedChildJobCount: 0, unmappedParentJobCount: 0,
     multipleParentTodoCount: 0, hintCount: 0,
   };
+  /**
+   * A Todo is identified by (origin, todoId): a bare `todoId` may legitimately repeat across origins.
+   * Every INTERNAL index therefore uses this composite key. The public DTO keeps its bare `todoId`
+   * PLUS `originSessionId`, so a consumer can still tell the two rows apart.
+   */
+  const keyOf = (origin: string, todoId: string): string => `${origin}\u0000${todoId}`;
+  const bareIdOf = (key: string): string => key.slice(key.indexOf('\u0000') + 1);
+
   const diagnostics: DerivedTodoDiagnostic[] = [];
+  /**
+   * Every diagnostic paired with the composite key of the Todo it belongs to. `blockedBy` and
+   * `blockedTodoCount` must see ALL of them, even after the public `diagnostics` array is capped at
+   * MAX_DIAGNOSTICS; the cap is a transport bound, not a change to a Todo's blocked state.
+   */
+  const allDiagnostics: { key?: string; entry: DerivedTodoDiagnostic }[] = [];
   let diagnosticCount = 0;
-  const pushDiagnostic = (entry: DerivedTodoDiagnostic): void => {
+  const pushDiagnostic = (entry: DerivedTodoDiagnostic, key?: string): void => {
     diagnosticCount += 1;
+    allDiagnostics.push({ ...(key !== undefined ? { key } : {}), entry });
     if (diagnostics.length < MAX_DIAGNOSTICS) diagnostics.push(entry);
   };
 
-  // Scope resolution: one origin's Todo ids are the only ones that can become relation endpoints.
+  // Scope resolution: every (origin, todoId) pair is a distinct endpoint, so a second origin's
+  // same-named Todo is never silently swallowed. `allByOrigin` keeps the UNFILTERED case index so a
+  // case-filtered query can tell a cross-case reference from a genuinely missing one.
   const scoped = new Map<string, ScopeTodo>();
-  const scopedByOrigin = new Map<string, Map<string, TodoItem>>();
+  const allByOrigin = new Map<string, Map<string, TodoItem>>();
   for (const origin of origins) {
     const board = boards[origin];
     if (!board) continue;
     const byId = new Map<string, TodoItem>();
-    for (const todo of Object.values(board.items ?? {})) {
+    for (const todo of Object.values(board.items ?? {})) byId.set(todo.todoId, todo);
+    allByOrigin.set(origin, byId);
+    for (const todo of byId.values()) {
       if (query.caseId !== undefined && todo.caseId !== query.caseId) continue;
-      byId.set(todo.todoId, todo);
-      if (!scoped.has(todo.todoId)) scoped.set(todo.todoId, { todo, origin });
+      scoped.set(keyOf(origin, todo.todoId), { todo, origin });
     }
-    scopedByOrigin.set(origin, byId);
   }
 
   const allBoards = boards as Record<string, AsyncTodoBoard | undefined>;
@@ -280,24 +297,39 @@ export function deriveTodoRelations(
    * Classify a reference that did not resolve in scope. Only the reference id is echoed; an
    * out-of-scope origin is never named, so this projection cannot be used to probe hidden origins.
    */
-  const classifyUnresolved = (todoId: string, refId: string, refTodoId = false): void => {
-    if (refTodoId) {
+  const classifyUnresolved = (
+    subjectKey: string,
+    refId: string,
+    options: { refTodoId?: boolean; caseId?: string } = {},
+  ): void => {
+    const todoId = bareIdOf(subjectKey);
+    if (options.refTodoId) {
       const origin = otherOriginOf(refId);
       if (origin !== undefined) {
         counts.crossOriginRefCount += 1;
-        pushDiagnostic({ code: 'cross_origin_reference', todoId, refId, detail: 'reference belongs to another origin; ignored' });
+        pushDiagnostic({ code: 'cross_origin_reference', todoId, refId, detail: 'reference belongs to another origin; ignored' }, subjectKey);
         return;
       }
       for (const origin of origins) {
         if (tombstonedIn(origin, refId)) {
           counts.tombstoneRefCount += 1;
-          pushDiagnostic({ code: 'tombstone_reference', todoId, refId, detail: 'reference points to a soft-deleted Todo; ignored' });
+          pushDiagnostic({ code: 'tombstone_reference', todoId, refId, detail: 'reference points to a soft-deleted Todo; ignored' }, subjectKey);
+          return;
+        }
+      }
+      // A case-filtered query excludes the other-case Todo from `scoped`, but it still lives in a
+      // VISIBLE origin. That is a cross-case reference, not a missing one.
+      for (const origin of origins) {
+        const candidate = allByOrigin.get(origin)?.get(refId);
+        if (candidate !== undefined && options.caseId !== undefined && candidate.caseId !== options.caseId) {
+          counts.crossCaseRefCount += 1;
+          pushDiagnostic({ code: 'cross_case_reference', todoId, refId, detail: 'dependency crosses a case boundary; ignored' }, subjectKey);
           return;
         }
       }
     }
     counts.missingRefCount += 1;
-    pushDiagnostic({ code: 'missing_reference', todoId, refId, detail: 'reference is absent from the visible scope; ignored' });
+    pushDiagnostic({ code: 'missing_reference', todoId, refId, detail: 'reference is absent from the visible scope; ignored' }, subjectKey);
   };
 
   const depEdges = new Map<string, string[]>(); // from -> to[]
@@ -307,49 +339,54 @@ export function deriveTodoRelations(
   const parentOf = new Map<string, string>();
   const childrenOf = new Map<string, string[]>();
   const edgeList: DerivedTodoRelationEdge[] = [];
+  /** Parallel to `edgeList`: the composite endpoints, so a row only sees ITS origin's edges. */
+  const edgeRefs: { fromKey: string; toKey: string }[] = [];
   const addEdge = (
     kind: DerivedTodoRelationKind,
     sourceField: DerivedTodoRelationField,
-    from: string,
-    to: string,
+    fromKey: string,
+    toKey: string,
     detail: string,
   ): boolean => {
-    const list = (kind === 'dependency' ? depEdges : parentEdges).get(from);
-    if (!list || list.includes(to)) return false;
-    list.push(to);
-    edgeList.push(edge(kind, sourceField, from, to, detail));
+    const list = (kind === 'dependency' ? depEdges : parentEdges).get(fromKey);
+    const toId = bareIdOf(toKey);
+    if (!list || list.includes(toId)) return false;
+    list.push(toId);
+    edgeList.push(edge(kind, sourceField, bareIdOf(fromKey), toId, detail));
+    edgeRefs.push({ fromKey, toKey });
     return true;
   };
-  for (const todoId of scoped.keys()) {
-    depEdges.set(todoId, []);
-    parentEdges.set(todoId, []);
-    dependenciesOf.set(todoId, []);
-    successorsOf.set(todoId, []);
-    childrenOf.set(todoId, []);
+  for (const key of scoped.keys()) {
+    depEdges.set(key, []);
+    parentEdges.set(key, []);
+    dependenciesOf.set(key, []);
+    successorsOf.set(key, []);
+    childrenOf.set(key, []);
   }
 
   // 1) dependsOn -> direct predecessors; successors are the direct reverse edges.
-  for (const [todoId, entry] of scoped) {
+  for (const [todoKey, entry] of scoped) {
     const declared = [...(entry.todo.dependsOn ?? [])];
     for (const depId of declared) {
-      if (depId === todoId) {
+      if (depId === entry.todo.todoId) {
         counts.cycleCount += 1;
-        pushDiagnostic({ code: 'cycle', todoId, refId: depId, detail: 'self-dependency ignored' });
+        pushDiagnostic({ code: 'cycle', todoId: depId, refId: depId, detail: 'self-dependency ignored' }, todoKey);
         continue;
       }
-      const dep = scoped.get(depId);
-      if (!dep || dep.origin !== entry.origin) {
-        classifyUnresolved(todoId, depId, true);
+      const depKey = keyOf(entry.origin, depId);
+      const dep = scoped.get(depKey);
+      if (!dep) {
+        classifyUnresolved(todoKey, depId, { refTodoId: true, caseId: entry.todo.caseId });
         continue;
       }
       if (dep.todo.caseId !== entry.todo.caseId) {
         counts.crossCaseRefCount += 1;
-        pushDiagnostic({ code: 'cross_case_reference', todoId, refId: depId, detail: 'dependency crosses a case boundary; ignored' });
+        pushDiagnostic({ code: 'cross_case_reference', todoId: depId, refId: depId, detail: 'dependency crosses a case boundary; ignored' }, todoKey);
         continue;
       }
-      dependenciesOf.get(todoId)!.push(depId);
-      successorsOf.get(depId)!.push(todoId);
-      addEdge('dependency', 'dependsOn', depId, todoId, 'direct predecessor declared by dependsOn');
+      dependenciesOf.get(todoKey)!.push(depId);
+      successorsOf.get(depKey)!.push(entry.todo.todoId);
+      addEdge('dependency', 'dependsOn', depKey, todoKey, 'direct predecessor declared by dependsOn');
     }
   }
 
@@ -359,14 +396,16 @@ export function deriveTodoRelations(
   for (const job of Object.values(jobs)) {
     if (!job.parentJobRef) continue;
     const boundChildIds = boundTodoIdsOf(job);
-    const inOriginChildIds = boundChildIds.filter(todoId => scoped.get(todoId)?.origin === job.originSessionId);
-    const caseMismatch = inOriginChildIds.some(todoId => scoped.get(todoId)!.todo.caseId !== job.caseId);
-    const childTodoIds = inOriginChildIds.filter(todoId => scoped.get(todoId)!.todo.caseId === job.caseId);
+    const inOriginChildKeys = boundChildIds
+      .map(todoId => keyOf(job.originSessionId, todoId))
+      .filter(key => scoped.get(key)?.origin === job.originSessionId);
+    const caseMismatch = inOriginChildKeys.some(key => scoped.get(key)!.todo.caseId !== job.caseId);
+    const childKeys = inOriginChildKeys.filter(key => scoped.get(key)!.todo.caseId === job.caseId);
     if (caseMismatch) {
       counts.crossCaseRefCount += 1;
       pushDiagnostic({ code: 'cross_case_reference', refId: job.jobId, detail: 'child job/todo caseId mismatch; ignored' });
     }
-    if (!childTodoIds.length) {
+    if (!childKeys.length) {
       counts.unmappedChildJobCount += 1;
       pushDiagnostic({ code: 'unmapped_job', refId: job.jobId, detail: 'child job has no asyncTodoId binding in the visible scope' });
       continue;
@@ -393,30 +432,32 @@ export function deriveTodoRelations(
       pushDiagnostic({ code: 'cross_case_reference', refId: job.jobId, detail: 'parentJobRef crosses a case boundary; ignored' });
       continue;
     }
-    const parentTodoIds = boundTodoIdsOf(parentJob).filter(todoId => {
-      const entry = scoped.get(todoId);
-      return entry?.origin === parentJob.originSessionId && entry.todo.caseId === parentJob.caseId;
-    });
-    if (!parentTodoIds.length) {
+    const parentTodoKeys = boundTodoIdsOf(parentJob)
+      .map(todoId => keyOf(parentJob.originSessionId, todoId))
+      .filter(key => {
+        const entry = scoped.get(key);
+        return entry?.origin === parentJob.originSessionId && entry.todo.caseId === parentJob.caseId;
+      });
+    if (!parentTodoKeys.length) {
       counts.unmappedParentJobCount += 1;
       pushDiagnostic({ code: 'unmapped_job', refId: parentJob.jobId, detail: 'parent job has no asyncTodoId binding; cannot derive a parent Todo' });
       continue;
     }
-    for (const parentTodoId of parentTodoIds) {
-      if (!scoped.has(parentTodoId) || scoped.get(parentTodoId)?.origin !== parentJob.originSessionId) {
-        classifyUnresolved(childTodoIds[0]!, parentTodoId, true);
+    for (const parentKey of parentTodoKeys) {
+      if (!scoped.has(parentKey)) {
+        classifyUnresolved(childKeys[0]!, bareIdOf(parentKey), { refTodoId: true, caseId: job.caseId });
         continue;
       }
-      for (const childTodoId of childTodoIds) {
-        if (parentTodoId === childTodoId) continue;
-        if (!addEdge('parent_job_ref', 'parentJobRef', parentTodoId, childTodoId,
+      for (const childKey of childKeys) {
+        if (parentKey === childKey) continue;
+        if (!addEdge('parent_job_ref', 'parentJobRef', parentKey, childKey,
           'derived from parentJobRef + asyncTodoId in the same origin and case')) continue;
-        childrenOf.get(parentTodoId)!.push(childTodoId);
-        if (parentOf.has(childTodoId)) {
+        childrenOf.get(parentKey)!.push(bareIdOf(childKey));
+        if (parentOf.has(childKey)) {
           counts.multipleParentTodoCount += 1;
-          pushDiagnostic({ code: 'multiple_derived_parents', todoId: childTodoId, detail: 'more than one derived parent; a deterministic first is shown only' });
+          pushDiagnostic({ code: 'multiple_derived_parents', todoId: bareIdOf(childKey), detail: 'more than one derived parent; a deterministic first is shown only' }, childKey);
         } else {
-          parentOf.set(childTodoId, parentTodoId);
+          parentOf.set(childKey, parentKey);
         }
       }
     }
@@ -434,19 +475,23 @@ export function deriveTodoRelations(
     neighbours.get(b)!.add(a);
   };
   for (const [from, tos] of depEdges) for (const to of tos) {
-    indegree.set(to, (indegree.get(to) ?? 0) + 1);
-    addUndirected(from, to);
+    const toKey = keyOf(scoped.get(from)!.origin, to);
+    indegree.set(toKey, (indegree.get(toKey) ?? 0) + 1);
+    addUndirected(from, toKey);
   }
   for (const [from, tos] of parentEdges) for (const to of tos) {
+    const toKey = keyOf(scoped.get(from)!.origin, to);
     // A Todo already reached through dependsOn keeps one incoming edge; duplicate edges do not add depth.
-    if (!depEdges.get(from)?.includes(to)) indegree.set(to, (indegree.get(to) ?? 0) + 1);
-    addUndirected(from, to);
+    if (!depEdges.get(from)?.includes(to)) indegree.set(toKey, (indegree.get(toKey) ?? 0) + 1);
+    addUndirected(from, toKey);
   }
 
   const componentOf = new Map<string, string>();
   const componentRoots = new Map<string, string[]>();
   const visited = new Set<string>();
-  for (const start of [...scoped.keys()].sort((a, b) => a.localeCompare(b))) {
+  const byTodoIdThenKey = (a: string, b: string): number =>
+    bareIdOf(a).localeCompare(bareIdOf(b)) || a.localeCompare(b);
+  for (const start of [...scoped.keys()].sort(byTodoIdThenKey)) {
     if (visited.has(start)) continue;
     const stack = [start];
     const component: string[] = [];
@@ -460,49 +505,53 @@ export function deriveTodoRelations(
         stack.push(next);
       }
     }
-    const componentId = [...component].sort((a, b) => a.localeCompare(b))[0]!;
-    const roots = component.filter(todoId => (indegree.get(todoId) ?? 0) === 0)
-      .sort((a, b) => a.localeCompare(b));
+    const componentId = [...component].sort(byTodoIdThenKey)[0]!;
+    const roots = component.filter(key => (indegree.get(key) ?? 0) === 0)
+      .sort(byTodoIdThenKey);
     if (!roots.length) {
       // A pure cycle has no root; pick a deterministic fallback so the view stays bounded.
       roots.push(componentId);
       counts.cycleCount += 1;
-      pushDiagnostic({ code: 'cycle', todoId: componentId, detail: 'component is cyclic; deterministic fallback root used' });
+      pushDiagnostic({ code: 'cycle', todoId: bareIdOf(componentId), detail: 'component is cyclic; deterministic fallback root used' }, componentId);
     }
     componentRoots.set(componentId, roots);
-    for (const todoId of component) componentOf.set(todoId, componentId);
+    for (const key of component) componentOf.set(key, componentId);
   }
 
-  const allRoots = uniqueSorted([...componentRoots.values()].flat());
+  const allRootKeys = [...componentRoots.values()].flat().sort(byTodoIdThenKey);
+  // Bare ids may repeat across origins; keep one entry per ROOT so the array length stays the root
+  // count and a two-origin same-id pair is still reported as multiple roots.
+  const allRoots = allRootKeys.map(bareIdOf);
 
   // Longest path from any root, cycle-safe (a node on the current DFS stack contributes 0).
   const predecessors = new Map<string, string[]>();
   for (const [from, tos] of [...depEdges, ...parentEdges]) {
     for (const to of tos) {
-      const list = predecessors.get(to) ?? [];
+      const toKey = keyOf(scoped.get(from)!.origin, to);
+      const list = predecessors.get(toKey) ?? [];
       if (!list.includes(from)) list.push(from);
-      predecessors.set(to, list);
+      predecessors.set(toKey, list);
     }
   }
   const depthMemo = new Map<string, number>();
   const visiting = new Set<string>();
-  const rootSet = new Set(allRoots);
-  const longestDepth = (todoId: string): number => {
-    const cached = depthMemo.get(todoId);
+  const rootSet = new Set(allRootKeys);
+  const longestDepth = (key: string): number => {
+    const cached = depthMemo.get(key);
     if (cached !== undefined) return cached;
-    if (visiting.has(todoId)) return 0;
-    visiting.add(todoId);
-    let best = rootSet.has(todoId) ? 0 : -1;
-    for (const predecessor of predecessors.get(todoId) ?? []) {
+    if (visiting.has(key)) return 0;
+    visiting.add(key);
+    let best = rootSet.has(key) ? 0 : -1;
+    for (const predecessor of predecessors.get(key) ?? []) {
       best = Math.max(best, 1 + longestDepth(predecessor));
     }
-    visiting.delete(todoId);
+    visiting.delete(key);
     const result = Math.max(0, best);
-    depthMemo.set(todoId, result);
+    depthMemo.set(key, result);
     return result;
   };
   const depthOf = new Map<string, number>();
-  for (const todoId of scoped.keys()) depthOf.set(todoId, longestDepth(todoId));
+  for (const key of scoped.keys()) depthOf.set(key, longestDepth(key));
 
   // 4) Hints: waveId/replacesTodoId/caseId are displayed, never promoted to parent/child edges.
   const waveMembers = new Map<string, string[]>();
@@ -511,27 +560,27 @@ export function deriveTodoRelations(
     `${origin}\u0000${caseId ?? ''}\u0000${waveId}`;
   const caseKeyOf = (origin: string, caseId: string): string => `${origin}\u0000${caseId}`;
   let replacementHintCount = 0;
-  for (const [todoId, entry] of scoped) {
+  for (const [todoKey, entry] of scoped) {
     if (entry.todo.waveId) {
       const key = waveKeyOf(entry.origin, entry.todo.caseId, entry.todo.waveId);
       const list = waveMembers.get(key) ?? [];
-      list.push(todoId);
+      list.push(entry.todo.todoId);
       waveMembers.set(key, list);
     }
     if (entry.todo.caseId !== undefined) {
       const key = caseKeyOf(entry.origin, entry.todo.caseId);
       const list = caseMembers.get(key) ?? [];
-      list.push(todoId);
+      list.push(entry.todo.todoId);
       caseMembers.set(key, list);
     }
     if (entry.todo.replacesTodoId) {
       replacementHintCount += 1;
       counts.hintCount += 1;
-      if (entry.todo.replacesTodoId === todoId) {
+      if (entry.todo.replacesTodoId === entry.todo.todoId) {
         counts.cycleCount += 1;
-        pushDiagnostic({ code: 'cycle', todoId, refId: entry.todo.replacesTodoId, detail: 'self-replacement hint ignored' });
-      } else if (!scoped.has(entry.todo.replacesTodoId)) {
-        classifyUnresolved(todoId, entry.todo.replacesTodoId, true);
+        pushDiagnostic({ code: 'cycle', todoId: entry.todo.todoId, refId: entry.todo.replacesTodoId, detail: 'self-replacement hint ignored' }, todoKey);
+      } else if (!scoped.has(keyOf(entry.origin, entry.todo.replacesTodoId))) {
+        classifyUnresolved(todoKey, entry.todo.replacesTodoId, { refTodoId: true, caseId: entry.todo.caseId });
       }
     }
     if (entry.todo.waveId) counts.hintCount += 1;
@@ -545,24 +594,26 @@ export function deriveTodoRelations(
   for (const job of Object.values(jobs)) {
     if (job.originSessionId === undefined) continue;
     for (const todoId of boundTodoIdsOf(job)) {
-      if (scoped.get(todoId)?.origin !== job.originSessionId) continue;
-      const list = jobIdsByTodo.get(todoId) ?? [];
+      const key = keyOf(job.originSessionId, todoId);
+      if (!scoped.has(key)) continue;
+      const list = jobIdsByTodo.get(key) ?? [];
       list.push(job.jobId);
-      jobIdsByTodo.set(todoId, list);
+      jobIdsByTodo.set(key, list);
     }
   }
 
-  const blockedByOf = (todoId: string): DerivedTodoBlockedBy[] => {
-    const entry = scoped.get(todoId);
+  const blockedByOf = (todoKey: string): DerivedTodoBlockedBy[] => {
+    const entry = scoped.get(todoKey);
     if (!entry) return [];
     const result: DerivedTodoBlockedBy[] = [];
-    for (const depId of dependenciesOf.get(todoId) ?? []) {
-      const dep = scoped.get(depId);
+    for (const depId of dependenciesOf.get(todoKey) ?? []) {
+      const dep = scoped.get(keyOf(entry.origin, depId));
       if (!dep || isTerminalTodo(dep.todo)) continue;
       result.push({ reason: 'dependency', todoId: depId, detail: `${depId} is not terminal` });
     }
-    for (const diag of diagnostics) {
-      if (diag.todoId !== todoId) continue;
+    // Read the UNCAPPED diagnostic list: a >200-diagnostic board must not lose blockedBy facts.
+    for (const { key, entry: diag } of allDiagnostics) {
+      if (key !== todoKey) continue;
       if (diag.code === 'tombstone_reference') result.push({ reason: 'tombstoned_dependency', todoId: diag.refId, detail: diag.detail });
       else if (diag.code === 'cross_origin_reference') result.push({ reason: 'cross_origin_dependency', todoId: diag.refId, detail: diag.detail });
       else if (diag.code === 'cross_case_reference') result.push({ reason: 'cross_case_dependency', todoId: diag.refId, detail: diag.detail });
@@ -572,15 +623,17 @@ export function deriveTodoRelations(
     return result;
   };
 
-  const rowOf = (todoId: string): DerivedTodoRelationRow => {
-    const entry = scoped.get(todoId)!;
-    const componentId = componentOf.get(todoId) ?? todoId;
-    const componentRootIds = componentRoots.get(componentId) ?? [todoId];
+  const rowOf = (todoKey: string): DerivedTodoRelationRow => {
+    const entry = scoped.get(todoKey)!;
+    const todoId = entry.todo.todoId;
+    const componentId = componentOf.get(todoKey) ?? todoKey;
+    const componentRootKeys = componentRoots.get(componentId) ?? [todoKey];
     const waveId = entry.todo.waveId;
     const caseId = entry.todo.caseId;
     const waveKey = waveId ? waveKeyOf(entry.origin, caseId, waveId) : undefined;
     const caseKey = caseId !== undefined ? caseKeyOf(entry.origin, caseId) : undefined;
-    const incidentEdges = edgeList.filter(item => item.fromTodoId === todoId || item.toTodoId === todoId)
+    const incidentEdges = edgeList
+      .filter((_, index) => edgeRefs[index]!.fromKey === todoKey || edgeRefs[index]!.toKey === todoKey)
       .sort((a, b) => `${a.kind}:${a.fromTodoId}:${a.toTodoId}`.localeCompare(`${b.kind}:${b.fromTodoId}:${b.toTodoId}`));
     return {
       relationSource: TODO_RELATION_SOURCE,
@@ -591,21 +644,21 @@ export function deriveTodoRelations(
       todoId,
       originSessionId: entry.origin,
       ...(caseId !== undefined ? { caseId } : {}),
-      ...(parentOf.has(todoId) ? { derivedParentTodoId: parentOf.get(todoId)! } : {}),
-      childTodoIds: uniqueSorted(childrenOf.get(todoId) ?? []),
-      dependsOn: uniqueSorted(dependenciesOf.get(todoId) ?? []),
-      successors: uniqueSorted(successorsOf.get(todoId) ?? []),
-      rootTodoIds: [...componentRootIds],
-      rootTodoId: componentRootIds.length === 1 ? componentRootIds[0]! : null,
-      depth: depthOf.get(todoId) ?? 0,
-      blockedBy: blockedByOf(todoId),
+      ...(parentOf.has(todoKey) ? { derivedParentTodoId: bareIdOf(parentOf.get(todoKey)!) } : {}),
+      childTodoIds: uniqueSorted(childrenOf.get(todoKey) ?? []),
+      dependsOn: uniqueSorted(dependenciesOf.get(todoKey) ?? []),
+      successors: uniqueSorted(successorsOf.get(todoKey) ?? []),
+      rootTodoIds: componentRootKeys.map(bareIdOf),
+      rootTodoId: componentRootKeys.length === 1 ? bareIdOf(componentRootKeys[0]!) : null,
+      depth: depthOf.get(todoKey) ?? 0,
+      blockedBy: blockedByOf(todoKey),
       hints: {
         ...(waveId ? { waveId } : {}),
         waveMemberTodoIds: uniqueSorted(waveKey ? waveMembers.get(waveKey) ?? [] : []),
         ...(entry.todo.replacesTodoId ? { replacesTodoId: entry.todo.replacesTodoId } : {}),
         ...(caseId !== undefined ? { caseId } : {}),
         caseMemberTodoIds: uniqueSorted(caseKey ? caseMembers.get(caseKey) ?? [] : []),
-        boundJobIds: uniqueSorted(jobIdsByTodo.get(todoId) ?? []),
+        boundJobIds: uniqueSorted(jobIdsByTodo.get(todoKey) ?? []),
         declaredDependsOn: [...(entry.todo.dependsOn ?? [])],
       },
       edges: incidentEdges,
@@ -618,17 +671,23 @@ export function deriveTodoRelations(
       const right = scoped.get(b)!;
       return left.origin.localeCompare(right.origin)
         || (left.todo.order - right.todo.order)
-        || a.localeCompare(b);
+        || left.todo.todoId.localeCompare(right.todo.todoId);
     })
     .map(rowOf);
 
   let rows = allRows;
   let omittedByDepthCount = 0;
   if (query.rootTodoId !== undefined) {
-    const componentId = componentOf.get(query.rootTodoId);
-    const componentRows = componentId === undefined
-      ? []
-      : rows.filter(row => (componentOf.get(row.todoId) ?? row.todoId) === componentId);
+    // `rootTodoId` is a bare id; every origin that owns that id contributes its component, so a
+    // same-named root in two origins is expanded for BOTH and never silently dropped.
+    const rootKeys = [...scoped.keys()].filter(key => bareIdOf(key) === query.rootTodoId);
+    const componentKeys = new Set(rootKeys
+      .map(key => componentOf.get(key))
+      .filter((key): key is string => key !== undefined));
+    const componentRows = rows.filter(row => {
+      const component = componentOf.get(keyOf(row.originSessionId, row.todoId));
+      return component !== undefined && componentKeys.has(component);
+    });
     omittedByDepthCount = query.maxDepth === undefined
       ? 0
       : componentRows.filter(row => row.depth > query.maxDepth!).length;
@@ -655,7 +714,7 @@ export function deriveTodoRelations(
     relationCount: dependencyEdgeCount + parentChildEdgeCount,
     dependencyEdgeCount,
     parentChildEdgeCount,
-    rootCount: allRoots.length,
+    rootCount: allRootKeys.length,
     maxDepth: Math.max(0, ...depthOf.values()),
     blockedTodoCount: allRows.filter(row => row.blockedBy.length > 0).length,
     waveGroupCount: waveMembers.size,
@@ -683,7 +742,7 @@ export function deriveTodoRelations(
     contractEligible: TODO_RELATION_CONTRACT_ELIGIBLE,
     gateEligible: TODO_RELATION_GATE_ELIGIBLE,
     rootTodoIds: allRoots,
-    rootTodoId: allRoots.length === 1 ? allRoots[0]! : null,
+    rootTodoId: allRootKeys.length === 1 ? allRoots[0]! : null,
     items,
     relations: edgeList.slice().sort((a, b) =>
       `${a.kind}:${a.fromTodoId}:${a.toTodoId}`.localeCompare(`${b.kind}:${b.fromTodoId}:${b.toTodoId}`)),

@@ -93,7 +93,7 @@ import { listWorkbenchTasksFromSource, listWorkbenchAgentsFromSource, projectWor
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
 // S1 (a2a side): the read-only derived Todo relation projection. ONE derivation per request, shared by
 // the A2A Todo API and the workbench routes; it is never authoritative and never gate eligible.
-import { deriveTodoRelationProjection, type TodoDerivedRelationRow, type TodoDerivedRelationScope } from './todo-relation-view.js';
+import { deriveTodoRelationProjection, derivedRowKey, type TodoDerivedRelationRow, type TodoDerivedRelationScope } from './todo-relation-view.js';
 import { WORKBENCH_EVENTS_PATH, WORKBENCH_EVENT_PREVIEW_MAX_CHARS, WorkbenchEventHub } from './workbench-events.js';
 import { RoomError, RoomService, roomCreateSchema, roomHistorySchema, roomMembersSchema, roomPostSchema, type RoomWake } from './rooms.js';
 import { branchIsMerged, createManagedWorktree, disallowedDirtyFiles, fastForwardManagedWorktree, inspectManagedWorktree, removeManagedWorktree, worktreeIsolationRecordSchema, type WorktreeIsolationRecord } from '../execution/worktree-isolation.js';
@@ -3441,15 +3441,16 @@ export class RemoteAgentGateway {
       limit: input.limit,
       offset: input.offset,
     });
-    // A root expansion is resolved BY the derivation, so the page is then exactly the derived slice.
-    const expanded = input.rootTodoId !== undefined || input.maxDepth !== undefined;
+    // A root expansion OR an explicit todoIds filter is resolved BY the derivation, so the page is
+    // then exactly the derived slice — otherwise `total` (derived) and `items` (unfiltered) disagree.
+    const expanded = input.rootTodoId !== undefined || input.maxDepth !== undefined || input.todoIds !== undefined;
     const items = expanded
       ? derived.scope.items
-        .map(row => page.find(todo => todo.todoId === row.todoId)
+        .map(row => page.find(todo => derivedRowKey(todo) === derivedRowKey(row))
           ?? this.ledger.getAsyncTodo(input.originSessionId, row.todoId))
         .filter((todo): todo is TodoItemView => todo !== undefined)
-        .map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(todo.todoId)))
-      : page.map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(todo.todoId)));
+        .map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(derivedRowKey(todo))))
+      : page.map(todo => this.asyncTodoProjection(input.originSessionId, todo, derived.rows.get(derivedRowKey(todo))));
     return {
       boardRevision: this.asyncTodoBoardRevision(input.originSessionId),
       total: expanded ? derived.scope.pagination.total : scopedTodoIds.length,
@@ -3477,7 +3478,7 @@ export class RemoteAgentGateway {
     });
     return {
       boardRevision: this.asyncTodoBoardRevision(originSessionId),
-      item: this.asyncTodoProjection(originSessionId, todo, derived.rows.get(todoId)),
+      item: this.asyncTodoProjection(originSessionId, todo, derived.rows.get(derivedRowKey(todo))),
       derivedRelationsScope: derived.scope,
     };
   }

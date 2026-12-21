@@ -21,7 +21,7 @@ import {
 // A2A Todo API. It is a PURE, non-authoritative view of the current ledger bytes: it never writes and
 // never enters a contract, a gate or an acceptance decision.
 import {
-  deriveTodoRelationProjection,
+  deriveTodoRelationProjection, derivedRowKey,
   type TodoDerivedRelationRow,
   type TodoDerivedRelationScope,
 } from '../a2a/todo-relation-view.js';
@@ -1811,12 +1811,13 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
     limit,
     offset,
   });
-  const byTodoId = new Map(filtered.map(entry => [entry.todo.todoId, entry]));
-  // A root expansion is resolved BY the derivation, so the page is then exactly the derived slice.
-  const expanded = query.rootTodoId !== undefined || query.maxDepth !== undefined;
+  const byTodoId = new Map(filtered.map(entry => [derivedRowKey(entry.todo), entry]));
+  // A root expansion OR an explicit todoIds filter is resolved BY the derivation, so the page is then
+  // exactly the derived slice — otherwise `total` (derived) and `items` (unfiltered) would contradict.
+  const expanded = query.rootTodoId !== undefined || query.maxDepth !== undefined || wanted !== undefined;
   const page = expanded
     ? derived.scope.items
-      .map(row => byTodoId.get(row.todoId))
+      .map(row => byTodoId.get(derivedRowKey(row)))
       .filter((entry): entry is (typeof filtered)[number] => entry !== undefined)
     : filtered.slice(offset, offset + limit);
   return {
@@ -1827,7 +1828,7 @@ export function listWorkbenchTodos(source: WorkbenchSource, query: WorkbenchTodo
     limit,
     counts,
     items: page.map(entry => projectWorkbenchTodoRow(source, entry.board, entry.todo, entry.lookup, entry.lifecycle,
-      entry.traceStats, derived.rows.get(entry.todo.todoId))),
+      entry.traceStats, derived.rows.get(derivedRowKey(entry.todo)))),
     summary,
     derivedRelationsScope: derived.scope,
   };
@@ -1859,7 +1860,7 @@ export function getWorkbenchTodo(source: WorkbenchSource, todoId: string, origin
       offset: 0,
     });
     return {
-      ...projectWorkbenchTodoRow(source, board, todo, undefined, undefined, undefined, derived.rows.get(todoId)),
+      ...projectWorkbenchTodoRow(source, board, todo, undefined, undefined, undefined, derived.rows.get(derivedRowKey(todo))),
       boardRevision: board.boardRevision,
       derivedRelationsScope: derived.scope,
     };

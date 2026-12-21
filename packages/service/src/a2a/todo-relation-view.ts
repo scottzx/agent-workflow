@@ -42,8 +42,10 @@ export interface TodoDerivedRelationRow {
   contractEligible: false;
   gateEligible: false;
   description: string;
-  /** The Todo this row describes. */
+  /** The Todo this row describes; pair with `originSessionId` for a globally unique identity. */
   todoId: string;
+  originSessionId: string;
+  caseId?: string;
   /** Derived only. There is intentionally no authoritative `parentTodoId` here. */
   derivedParentTodoId?: string;
   childTodoIds: string[];
@@ -105,6 +107,15 @@ export interface TodoDerivedRelationQuery {
   maxDepth?: number;
 }
 
+/**
+ * The globally unique key of a derived row. A bare `todoId` may repeat across origins, so every
+ * caller-side index (workbench page lookup, A2A Todo projection lookup, this adapter's `rows`) MUST
+ * use this composite key rather than the bare id.
+ */
+export function derivedRowKey(row: Pick<TodoDerivedRelationRow, 'originSessionId' | 'todoId'>): string {
+  return `${row.originSessionId}\u0000${row.todoId}`;
+}
+
 export interface TodoDerivedRelationProjection {
   scope: TodoDerivedRelationScope;
   /** The page rows indexed by `todoId` — the lookup a caller uses to decorate its own items. */
@@ -142,6 +153,8 @@ export function deriveTodoRelationProjection(
     gateEligible: row.gateEligible,
     description: TODO_DERIVED_RELATION_DESCRIPTION,
     todoId: row.todoId,
+    originSessionId: row.originSessionId,
+    ...(row.caseId !== undefined ? { caseId: row.caseId } : {}),
     ...(row.derivedParentTodoId !== undefined ? { derivedParentTodoId: row.derivedParentTodoId } : {}),
     childTodoIds: row.childTodoIds,
     dependsOn: row.dependsOn,
@@ -155,7 +168,7 @@ export function deriveTodoRelationProjection(
   }));
 
   const rows = new Map<string, TodoDerivedRelationRow>();
-  for (const row of items) rows.set(row.todoId, row);
+  for (const row of items) rows.set(derivedRowKey(row), row);
 
   const scope: TodoDerivedRelationScope = Object.freeze({
     relationSource: view.relationSource,
