@@ -754,3 +754,28 @@ test('SHOULD #4: process_request toolDetail is truncated and strips credential s
   assert.match(text, /\[redacted\]/);
   stream.close();
 });
+
+test('the resolved SSE frame carries the answer preview, exactly like the subscriber notice', async t => {
+  const app = await fixture(t);
+  const job = app.seed('coach-a');
+  const coach = await openEvents(app.base, '?originSessionId=coach-a&includeSnapshot=0');
+  const otherLabel = 'C（其他/请说明）';
+  const opened = await app.gateway.openProcessRequest(job.jobId, {
+    jobId: job.jobId, attemptId: job.attemptId, sessionId: 'fixture-session', kind: 'question',
+    questions: [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: otherLabel }] }],
+  });
+  await coach.waitForEvent('process_request');
+  await app.gateway.answerProcessRequest(job.jobId, opened.requestId, {
+    clientRequestId: 'answer-other', outcome: 'accepted',
+    answers: { 'Pick one': otherLabel },
+    answerDetails: { 'Pick one': { value: otherLabel, otherText: '想看测试报告' } },
+    decidedBy: { kind: 'person' },
+  });
+  const resolved = await coach.waitForEvent('process_request_resolved');
+  assert.equal(resolved.data.outcome, 'accepted');
+  assert.equal(resolved.data.decidedByKind, 'person');
+  assert.equal(resolved.data.answerPreview, `${otherLabel} · 补充说明：想看测试报告`);
+  // The preview is a read-only answer summary: it never carries the prompt.
+  assert.equal(String(coach.body).includes('private-prompt-must-not-leak'), false);
+  coach.close();
+});

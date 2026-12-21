@@ -143,6 +143,8 @@ export function ProcessRequestPanel({
                 const ready =
                     request.kind !== 'question' ||
                     (request.questions ?? []).every(question => {
+                        // A blank free-text answer is not an answer: the shared rule trims the value, so a
+                        // whitespace-only reply keeps the submit button disabled instead of failing later.
                         return isQuestionAnswered(question, answers[request.requestId]?.[question.question], otherTexts[request.requestId]?.[question.question]);
                     });
                 return (
@@ -264,7 +266,7 @@ export function ProcessRequestPanel({
                                 {request.kind === 'question' && (request.questions ?? []).map(question => {
                                     const shown = formatAnswerForDisplay(
                                         request.answer?.answerDetails?.[question.question] ?? request.answer?.answers?.[question.question],
-                                        question.otherOptionLabel ?? inferOtherOptionLabel(question),
+                                        { otherOptionLabel: inferOtherOptionLabel(question), options: question.options ?? [] },
                                     );
                                     return shown ? <span key={question.id}> · {text('已答', 'Answer')}：{shown}</span> : null;
                                 })}

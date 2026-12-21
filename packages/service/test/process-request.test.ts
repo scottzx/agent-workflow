@@ -244,3 +244,45 @@ test('an "other" option requires explanatory text and keeps a legacy-compatible 
     assert.equal(sameProcessRequest(request, { ...question, requestId: 'prc-other',
         questions: [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: otherLabel }], otherOptionLabel: otherLabel }] }), true);
 });
+
+test('a legacy answer replays idempotently even after the question gained an other option', () => {
+    const otherLabel = 'C（其他/请说明）';
+    const request = createProcessRequest({ ...question, requestId: 'prc-legacy',
+        questions: [{ id: '0', question: 'Pick one', options: [{ label: 'A' }, { label: otherLabel }] }] }, at);
+    // A record written before the structured "other" text existed: a plain label, no explanation, no details.
+    const legacy = processRequestSchema.parse({ ...request, status: 'answered',
+        answer: { clientRequestId: 'old-1', outcome: 'accepted', answers: { 'Pick one': otherLabel },
+          decidedBy: { kind: 'person' }, at: at.toISOString() } });
+    assert.equal(legacy.questions?.[0]?.otherOptionLabel, otherLabel, 'the stored question now knows the other option');
+    const replay = answerProcessRequest(legacy, { clientRequestId: 'old-1', outcome: 'accepted',
+        answers: { 'Pick one': otherLabel }, decidedBy: { kind: 'person' } }, new Date(at.getTime() + 1000));
+    assert.equal(replay.idempotent, true, 'the old answer replays instead of failing the new text rule');
+    assert.equal(replay.request.answer?.at, legacy.answer?.at);
+    // A different payload under the same clientRequestId is still a conflict.
+    assert.throws(() => answerProcessRequest(legacy, { clientRequestId: 'old-1', outcome: 'accepted',
+        answers: { 'Pick one': 'A' }, decidedBy: { kind: 'person' } }, new Date(at.getTime() + 2000)),
+        (error: ProcessRequestError) => error.code === 'idempotency_conflict');
+});
+
+test('a blank answer is refused instead of recorded as an answer', () => {
+    const request = createProcessRequest(question, at);
+    assert.throws(() => answerProcessRequest(request, { clientRequestId: 'blank-1', outcome: 'accepted',
+        answers: { 'Choose targets': '   ' }, decidedBy: { kind: 'person' } }, at),
+        (error: ProcessRequestError) => error.code === 'invalid' && /must not be blank/i.test(error.message));
+    // A real answer is still accepted.
+    assert.equal(answerProcessRequest(request, { clientRequestId: 'real-1', outcome: 'accepted',
+        answers: { 'Choose targets': 'A' }, decidedBy: { kind: 'person' } }, at).request.status, 'answered');
+});
+
+test('permission and plan answers carry no question answers and no answer details', () => {
+    const permission = createProcessRequest({ ...question, requestId: 'prc-perm', kind: 'permission',
+        questions: undefined, toolTitle: 'bash', toolDetail: 'ls' }, at);
+    assert.throws(() => answerProcessRequest(permission, { clientRequestId: 'perm-1', outcome: 'approved',
+        answerDetails: { 'Choose targets': { value: 'A' } } }, at),
+        (error: ProcessRequestError) => error.code === 'invalid' && /no answer details/i.test(error.message));
+    const plan = createProcessRequest({ ...question, requestId: 'prc-plan-detail', kind: 'plan',
+        questions: undefined, planContent: 'Read the project' }, at);
+    assert.throws(() => answerProcessRequest(plan, { clientRequestId: 'plan-1', outcome: 'approved',
+        answerDetails: { 'Choose targets': { value: 'A' } } }, at),
+        (error: ProcessRequestError) => error.code === 'invalid' && /no answer details/i.test(error.message));
+});

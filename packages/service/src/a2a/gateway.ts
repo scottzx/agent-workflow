@@ -7944,14 +7944,28 @@ export class RemoteAgentGateway {
       }
       if (request.status === 'pending') return;
       const decidedByKind = request.answer?.decidedBy?.kind;
+      // The resolved frame carries the same read-only answer preview as the subscriber notice, so a
+      // page or a room that only listens to the event stream still shows what the person answered.
+      const answerPreview = this.processAnswerPreview(request);
       const data = { ...shared, requestId: request.requestId, kind: request.kind, status: request.status,
-        outcome: request.answer?.outcome ?? request.status, ...(decidedByKind ? { decidedByKind } : {}) };
+        outcome: request.answer?.outcome ?? request.status, ...(decidedByKind ? { decidedByKind } : {}),
+        ...(answerPreview ? { answerPreview } : {}) };
       this.rooms.relayProcess({ name: 'process_request_resolved', originSessionId: job.originSessionId, sessionId: request.sessionId, data });
       this.workbenchEvents.publish({
         name: 'process_request_resolved', jobId: request.jobId, originSessionId: job.originSessionId,
         ancestorOriginSessionIds, sourceJobId: request.jobId, data,
       });
     } catch { /* a frame is best-effort and must never change a durable decision */ }
+  }
+  /**
+   * The answer a person gave, as one bounded read-only line. It is built from the recorded answer only
+   * (never the prompt or the tool output) and is redacted exactly like the other person-facing event
+   * text, so the SSE frame and the subscriber notice can never disagree.
+   */
+  private processAnswerPreview(request: ProcessRequest): string | undefined {
+    if (request.kind !== 'question' || !request.answer) return undefined;
+    const preview = answerPreviewFromAnswer(request.answer.answers, request.answer.answerDetails, request.questions ?? []);
+    return preview ? redactEventText(preview) : undefined;
   }
   /**
    * Emit `task_updated` for the jobs a committed ledger write actually touched. Instead of scanning the
@@ -10530,8 +10544,7 @@ export class RemoteAgentGateway {
         const kind = result.request.kind, outcome = result.request.answer?.outcome ?? result.request.status;
         const decidedByKind = result.request.answer?.decidedBy?.kind;
         const summary = `${kind} ${outcome}${decidedByKind ? ` (${decidedByKind})` : ''}`;
-        const answerPreview = answerPreviewFromAnswer(
-          result.request.answer?.answers, result.request.answer?.answerDetails, result.request.questions ?? []);
+        const answerPreview = this.processAnswerPreview(result.request);
         const targets = new Set<string>();
         const emit = (scopeOf: { originSessionId: string; jobId: string; caseId?: string; purpose?: string; targetId?: string; title?: string }) => {
           this.fanoutSubscribers({

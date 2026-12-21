@@ -181,7 +181,13 @@ export function isBypassOrEscalationRequest(request: Pick<ProcessRequest, 'kind'
   return BYPASS_PATTERNS.some(pattern => lower.includes(pattern));
 }
 
-function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput): void {
+/**
+ * `replay` marks an answer that repeats an already recorded `clientRequestId`. The content rules that
+ * only describe a NEW answer (the "other" option needs text, an answer is not blank) are skipped there:
+ * a record written before those rules existed must still replay idempotently instead of turning into a
+ * 400. Every authorization rule stays in force on both paths.
+ */
+function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput, options?: { replay?: boolean }): void {
   // Fail closed: a sandbox-bypass or privilege-escalation permission request can only be approved by a person.
   // A coach (or an anonymous caller with no decidedBy) may still reject it with guidance, but never approve it.
   if (isBypassOrEscalationRequest(request) && input.outcome === 'approved' && input.decidedBy?.kind !== 'person') {
@@ -201,7 +207,7 @@ function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput)
   if (request.kind === 'question' && input.outcome === 'accepted' && input.decidedBy?.kind !== 'person') {
     throw new ProcessRequestError('forbidden', QUESTION_REQUIRES_PERSON);
   }
-  if (request.kind === 'question') {
+    if (request.kind === 'question') {
     if (input.outcome !== 'accepted' && input.outcome !== 'cancelled') throw new ProcessRequestError('invalid', 'Question answers must be accepted or cancelled');
     if (input.outcome === 'cancelled' && input.answers && Object.keys(input.answers).length) throw new ProcessRequestError('invalid', 'A cancelled question has no answers');
     if (input.outcome === 'cancelled' && input.answerDetails && Object.keys(input.answerDetails).length) throw new ProcessRequestError('invalid', 'A cancelled question has no answer details');
@@ -215,14 +221,21 @@ function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput)
       if (Object.keys(details).length && (expected.length !== Object.keys(details).length || expected.some(question => !Object.hasOwn(details, question)))) {
         throw new ProcessRequestError('invalid', 'Answer details must address the recorded questions');
       }
-      for (const question of request.questions ?? []) {
-        const other = question.otherOptionLabel;
-        if (!other) continue;
-        const detail = details[question.question];
-        const values = selectedValues(detail ? detail.value : answers[question.question]);
-        if (!values.includes(other)) continue;
-        const text = typeof detail?.otherText === 'string' ? detail.otherText.trim() : '';
-        if (!text) throw new ProcessRequestError('invalid', 'The other option requires explanatory text');
+      if (!options?.replay) {
+        for (const question of expected) {
+          if (!selectedValues(answers[question]).length) throw new ProcessRequestError('invalid', 'An answer must not be blank');
+        }
+      }
+      if (!options?.replay) {
+        for (const question of request.questions ?? []) {
+          const other = question.otherOptionLabel;
+          if (!other) continue;
+          const detail = details[question.question];
+          const values = selectedValues(detail ? detail.value : answers[question.question]);
+          if (!values.includes(other)) continue;
+          const text = typeof detail?.otherText === 'string' ? detail.otherText.trim() : '';
+          if (!text) throw new ProcessRequestError('invalid', 'The other option requires explanatory text');
+        }
       }
     }
     return;
@@ -230,10 +243,12 @@ function assertAnswer(request: ProcessRequest, input: ProcessRequestAnswerInput)
   if (request.kind === 'permission') {
     if (!['approved', 'rejected', 'cancelled'].includes(input.outcome)) throw new ProcessRequestError('invalid', 'Permission answers must be approved, rejected, or cancelled');
     if (input.answers) throw new ProcessRequestError('invalid', 'A permission answer has no question answers');
+    if (input.answerDetails) throw new ProcessRequestError('invalid', 'A permission answer has no answer details');
     return;
   }
   if (!['approved', 'rejected', 'abandoned'].includes(input.outcome)) throw new ProcessRequestError('invalid', 'Plan answers must be approved, rejected, or abandoned');
   if (input.answers) throw new ProcessRequestError('invalid', 'A plan answer has no question answers');
+  if (input.answerDetails) throw new ProcessRequestError('invalid', 'A plan answer has no answer details');
 }
 
 /** A repeated clientRequestId returns the recorded answer. A late answer does not change an expired request. */
@@ -250,8 +265,10 @@ export function answerProcessRequest(request: ProcessRequest, input: ProcessRequ
   if (!replay && parsed.expectedAttemptId !== undefined && parsed.expectedAttemptId !== request.attemptId) {
     throw new ProcessRequestError('stale', 'This process request belongs to a different attempt');
   }
-  assertAnswer(request, parsed);
   if (replay) {
+    // A replay is judged against the recorded answer, not against the rules a NEW answer must satisfy:
+    // a record written before the structured "other" text existed replays as it was recorded.
+    assertAnswer(request, parsed, { replay: true });
     if (request.answer!.outcome !== parsed.outcome || stable(request.answer!.answers ?? null) !== stable(parsed.answers ?? null)
       || stable(request.answer!.answerDetails ?? null) !== stable(parsed.answerDetails ?? null)
       || (request.answer!.note ?? '') !== (parsed.note ?? '') || Boolean(request.answer!.stopTask) !== Boolean(parsed.stopTask)) {
@@ -259,6 +276,7 @@ export function answerProcessRequest(request: ProcessRequest, input: ProcessRequ
     }
     return { request: structuredClone(request), idempotent: true };
   }
+  assertAnswer(request, parsed);
   if (request.status === 'expired') throw new ProcessRequestError('expired', 'This process request has expired');
   if (request.answer || request.status !== 'pending') throw new ProcessRequestError('already_decided', 'This process request is no longer pending');
   if (Date.parse(request.deadlineAt) <= at.getTime()) throw new ProcessRequestError('expired', 'This process request has expired');
