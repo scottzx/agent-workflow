@@ -2207,6 +2207,12 @@ export class JobLedger {
       if (input.expectedWindowStart !== undefined && input.expectedWindowStart !== state0.windowStart) {
         return { outcome: 'stale' as const, view: this.heartbeatViewOf(target) };
       }
+      // M1: the quiet gate is measured on the PRE-advance state. A window advance moves `windowStart`
+      // to `now`, so anchoring this round on the NEW windowStart would make `now - anchor` zero and
+      // throttle every claim at a window boundary forever (with the default quietGraceMs == intervalMs
+      // the heartbeat could never fire at all). The anchor therefore reflects the REAL idle time — the
+      // old window start, the last heartbeat and the shared owner wake.
+      const quietAnchor = heartbeatQuietAnchor(state0, target.watchdog.lastOwnerWakeAt);
       // A fresh window clears the budget AND the breaker; dedupe keys deliberately survive it.
       if (nowMs - Date.parse(state0.windowStart) >= config.intervalMs) {
         state0.windowStart = input.now;
@@ -2218,8 +2224,7 @@ export class JobLedger {
         return { outcome: 'duplicate' as const, view: this.heartbeatViewOf(target) };
       }
       // Owner cooldown is READ from the watchdog only; heartbeat code never writes it.
-      const anchor = heartbeatQuietAnchor(state0, target.watchdog.lastOwnerWakeAt);
-      if (Number.isFinite(anchor) && nowMs - anchor < config.quietGraceMs) {
+      if (Number.isFinite(quietAnchor) && nowMs - quietAnchor < config.quietGraceMs) {
         return { outcome: 'throttled' as const, view: this.heartbeatViewOf(target) };
       }
       if (state0.nudgesInWindow >= config.maxNudges) {

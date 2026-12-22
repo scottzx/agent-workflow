@@ -18,6 +18,15 @@ import {
 } from '../src/a2a/async-todo-heartbeat.js';
 import { JobLedger } from '../src/execution/ledger.js';
 import { SessionDeliveryStore } from '../src/a2a/session-delivery.js';
+import { todoStepId } from '../src/execution/async-todo.js';
+import {
+  compileAsyncTodosToStepWorkflow, normalizeQueueTodoInputs,
+} from '../src/execution/async-todo-compiler.js';
+import {
+  advanceStepJob, prepareStepWorkflow,
+  type StepDriverAdapter, type StepRoleTurnInput, type StepRoleTurnResult,
+  type StepScriptGateInput, type StepScriptGateResult,
+} from '../src/execution/step-driver.js';
 
 const TOKEN = 'test-token';
 const ORIGIN = 'coach-a';
@@ -85,7 +94,7 @@ async function fixture(t: TestContext): Promise<Fixture> {
   const config: A2AGatewayConfig = {
     stateDirectory, port: 0, storageBackend: 'json', remotes: {}, pollIntervalMs: 60_000,
     sessionHosts: { dsh: { kind: 'dsh', url: hostUrl, headers: { Authorization: 'Bearer host-token' }, timeoutMs: 2000 } },
-    workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户' },
+    workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户', requestTimeoutMinutes: 120 },
   };
   const served = await serveA2AGateway(config, { report: false, now: () => clock.value, workbenchEvents: { heartbeatMs: 60_000 } });
   t.after(async () => {
@@ -135,6 +144,45 @@ function armOwnerHead(f: Fixture, status: 'dispatching' | 'retrying' | 'unknown'
     messageId: `fixture-head-${status}`, text: 'head', createdAt: now, updatedAt: now, attempts: 1, status,
     ...(status === 'retrying' ? { nextAttemptAt: new Date(f.clock.value + IDLE).toISOString() } : {}),
   });
+}
+
+/** A trivial executor turn, so a step job can be driven to a real gate state. */
+class FakeAdapter implements StepDriverAdapter {
+  async runRoleTurn(input: StepRoleTurnInput): Promise<StepRoleTurnResult> {
+    return { status: 'completed', sessionId: `sess-${input.role}`, outputText: `完成 ${input.stepId}` };
+  }
+  async runScriptGate(_input: StepScriptGateInput): Promise<StepScriptGateResult> {
+    return { passed: true, artifacts: [] };
+  }
+}
+
+/**
+ * Seed one REAL step job (steps, gates and a Job/Attempt) exactly as the queue compiler does, so a
+ * test can reach a genuine `awaiting_approval` / `blocked` step state.
+ */
+function seedStepJob(f: Fixture, todoId: string, overrides: Record<string, unknown> = {}): { jobId: string; stepId: string } {
+  const inputs = normalizeQueueTodoInputs([{ todoId, title: `步骤 ${todoId}`, goal: `完成 ${todoId}`, ...overrides }]);
+  const compiled = compileAsyncTodosToStepWorkflow(inputs, {});
+  const plan = prepareStepWorkflow({ stepWorkflow: compiled.workflow });
+  const prepared = f.ledger.prepare({
+    originSessionId: ORIGIN, targetSnapshot: { targetId: 'host:host' }, input: {},
+    stepDefinitions: plan.definitions, stepWorkflow: plan.workflow, stepRuntime: plan.runtime, sessions: plan.sessions,
+    stepId: plan.workflow.steps[0]!.id, sessionRole: 'executor', stepAttemptIndex: 1,
+  });
+  return { jobId: prepared.job.jobId, stepId: todoStepId(todoId) };
+}
+
+/** Accept the backend run so the attempt is observable, then park it in a chosen execution status. */
+function parkJob(f: Fixture, jobId: string, executionStatus: 'working' | 'input_required' | 'auth_required' | 'completed') {
+  const job = f.ledger.get(ORIGIN, jobId);
+  const attemptId = job.currentAttemptId!;
+  const attempt = f.ledger.getAttempt(attemptId);
+  if (attempt.submissionStatus === 'prepared') {
+    f.ledger.markDispatching(attemptId);
+    f.ledger.accept(attemptId, { taskId: `task-${jobId}`, sessionId: `sess-${jobId}` }, { executionStatus: 'working' });
+  }
+  f.ledger.observe(attemptId, { executionStatus });
+  return attemptId;
 }
 
 // =================================================================================================
@@ -338,7 +386,7 @@ test('重启持久化：配置/预算/去重随 board 落盘，重启后不重�
   const config: A2AGatewayConfig = {
     stateDirectory, port: 0, storageBackend: 'json', remotes: {}, pollIntervalMs: 60_000,
     sessionHosts: { dsh: { kind: 'dsh', url: hostUrl, headers: { Authorization: 'Bearer host-token' }, timeoutMs: 2000 } },
-    workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户' },
+    workbench: { token: TOKEN, reviewerId: 'local-owner', reviewerName: '本机用户', requestTimeoutMinutes: 120 },
   };
   t.after(async () => { await stop(host.server); rmSync(root, { recursive: true, force: true }); });
   const serve = async () => {
@@ -389,12 +437,87 @@ test('无 execution 契约时整条心跳链是 no-op（特性探测 fail-closed
   assert.equal(denied.status, 409, 'configure refuses clearly when the contract is absent');
 });
 
-// Keep createHash referenced: the body digest below pins the enqueue text shape across restarts.
-test('心跳提示正文固定且可通过文本哈希识别', () => {
-  const text = [
-    `[Async Todo 会话心跳 · board r0]`,
-    '检查进度：该会话已绑定且队列空闲，当前没有运行中的任务，也没有可推进的待办。',
-    '本条只是进度检查提示，不会自动派单，也不会新增待办；如无需处理可忽略。',
-  ].join('\n');
-  assert.match(createHash('sha256').update(text, 'utf8').digest('hex'), /^[a-f0-9]{64}$/);
+test('抑制分支（真实 ledger + gateway tick）：input_required / auth_required 的 job 不发心跳', async t => {
+  for (const status of ['input_required', 'auth_required'] as const) {
+    const f = await fixture(t);
+    await bindOwner(f);
+    await configure(f, { enabled: true, quietGraceMs: GRACE, maxNudges: 1, intervalMs: IDLE });
+    const prepared = f.ledger.prepare({ originSessionId: ORIGIN, title: `job ${status}`,
+      targetSnapshot: { targetId: 'fixture', provider: 'a2a' }, input: { prompt: 'p' } });
+    parkJob(f, prepared.job.jobId, status);
+    assert.equal(f.ledger.get(ORIGIN, prepared.job.jobId).executionStatus, status, 'the job really is in that state');
+    f.clock.value = Date.now() + GRACE * 10;
+    await f.reconcile();
+    assert.equal(heartbeats(f).length, 0, `a ${status} job must suppress the heartbeat`);
+    assert.equal(f.ledger.getHeartbeatState(ORIGIN).state!.nudgesInWindow, 0, 'budget must not move');
+  }
+});
+
+test('抑制分支（真实 ledger + gateway tick）：awaiting_approval 的 step 不发心跳', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await configure(f, { enabled: true, quietGraceMs: GRACE, maxNudges: 1, intervalMs: IDLE });
+  const { jobId } = seedStepJob(f, 'approval', { advancePolicy: 'person' });
+  await advanceStepJob(f.ledger, new FakeAdapter(), ORIGIN, jobId);
+  const waiting = f.ledger.get(ORIGIN, jobId);
+  assert.equal(waiting.steps![0]!.status, 'awaiting_approval', 'the step really waits for a person');
+  // The ledger folds a waiting step into `input_required`, so the running-status guard fires as well;
+  // the step guard is the belt-and-braces branch on top of it.
+  assert.equal(waiting.executionStatus, 'input_required');
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(heartbeats(f).length, 0, 'an awaiting_approval step must suppress the heartbeat');
+  assert.equal(f.ledger.getHeartbeatState(ORIGIN).state!.nudgesInWindow, 0);
+});
+
+test('抑制分支（真实 ledger + gateway tick）：blocked 的 step 不发心跳', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await configure(f, { enabled: true, quietGraceMs: GRACE, maxNudges: 1, intervalMs: IDLE });
+  const { jobId } = seedStepJob(f, 'blocked');
+  f.ledger.transitionJobStep(ORIGIN, jobId, todoStepId('blocked'),
+    { type: 'session_lost', role: 'executor', detail: 'executor lost' });
+  const stuck = f.ledger.get(ORIGIN, jobId);
+  assert.equal(stuck.steps![0]!.status, 'blocked', 'the step really is blocked');
+  assert.equal(stuck.executionStatus, 'input_required', 'a blocked step folds into the waiting status');
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(heartbeats(f).length, 0, 'a blocked step must suppress the heartbeat');
+  assert.equal(f.ledger.getHeartbeatState(ORIGIN).state!.nudgesInWindow, 0);
+});
+
+test('抑制分支（真实 ledger + gateway tick）：pending process request 不发心跳', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await configure(f, { enabled: true, quietGraceMs: GRACE, maxNudges: 1, intervalMs: IDLE });
+  const prepared = f.ledger.prepare({ originSessionId: ORIGIN, title: 'question job',
+    targetSnapshot: { targetId: 'fixture', provider: 'a2a' }, input: { prompt: 'p' } });
+  const attemptId = parkJob(f, prepared.job.jobId, 'working');
+  // A process request can only be opened while the task runs; the human question then outlives it.
+  await f.gateway.openProcessRequest(prepared.job.jobId, {
+    jobId: prepared.job.jobId, attemptId, sessionId: 'owner-session', kind: 'question',
+    questions: [{ id: 'q1', question: '继续吗？' }],
+  });
+  parkJob(f, prepared.job.jobId, 'completed');
+  assert.equal(f.ledger.get(ORIGIN, prepared.job.jobId).executionStatus, 'completed', 'the job itself is not running');
+  const pending = (f.gateway as any).state.processRequests
+    .filter((request: { jobId: string }) => request.jobId === prepared.job.jobId);
+  assert.equal(pending.length, 1, 'the human question is still pending');
+  assert.equal(pending[0].status, 'pending');
+  f.clock.value = Date.now() + GRACE * 10;
+  await f.reconcile();
+  assert.equal(heartbeats(f).length, 0, 'a pending human question must suppress the heartbeat');
+  assert.equal(f.ledger.getHeartbeatState(ORIGIN).state!.nudgesInWindow, 0);
+});
+
+test('适配层单元断言（不计入端到端项数）：messageId 与窗口 dedupe 键是确定性的', () => {
+  const first = heartbeatMessageId('source-1', ORIGIN, heartbeatWindowDedupeKey('2026-12-22T00:00:00.000Z'));
+  const again = heartbeatMessageId('source-1', ORIGIN, heartbeatWindowDedupeKey('2026-12-22T00:00:00.000Z'));
+  const otherWindow = heartbeatMessageId('source-1', ORIGIN, heartbeatWindowDedupeKey('2026-12-22T00:15:00.000Z'));
+  const otherOrigin = heartbeatMessageId('source-1', OTHER, heartbeatWindowDedupeKey('2026-12-22T00:00:00.000Z'));
+  assert.equal(first, again, 'the same window yields the same id');
+  assert.notEqual(first, otherWindow, 'a new window yields a new id');
+  assert.notEqual(first, otherOrigin, 'another origin yields another id');
+  assert.match(first, /^async-todo-heartbeat:[a-f0-9]{64}$/);
+  assert.equal(createHash('sha256').update(first, 'utf8').digest('hex').length, 64);
 });

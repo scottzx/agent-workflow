@@ -7,6 +7,10 @@
  * It deliberately owns NO budget/quiet/circuit logic — those are the ledger's single source of truth
  * (`recordHeartbeatNudge` returns the seven outcomes). Gateway-only helpers here are the deterministic
  * delivery id and the window dedupe key.
+ *
+ * Scope (confirmed MVP semantics): the session heartbeat is switched ONLY by `heartbeat.enabled` on
+ * `board.heartbeat.config`. A per-todo `wakePolicy.nudgeWhenIdle` belongs to the todo-based watchdog and
+ * never suppresses a session heartbeat.
  */
 import { createHash } from 'node:crypto';
 import { heartbeatDedupeKey } from '../execution/async-todo.js';

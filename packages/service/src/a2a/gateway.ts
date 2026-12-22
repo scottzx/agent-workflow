@@ -9098,6 +9098,11 @@ export class RemoteAgentGateway {
     if (!board) return;
     // Suppression: a human wait of ANY todo in this origin silences the heartbeat outright, and an
     // actionable business todo belongs to the todo watchdog — the two must never double-send.
+    // S2 (confirmed MVP semantics): the session heartbeat's ONLY switch is `heartbeat.enabled`; a todo's
+    // `nudgeWhenIdle:false` is a todo-watchdog knob and NEVER suppresses the session heartbeat — a todo
+    // that opted out of nudges is simply not part of the todo watchdog's candidate set, so the heartbeat
+    // still fires. The board-level suppression below only mirrors the todo watchdog's own candidates to
+    // avoid a double wake.
     const items = Object.values(board.items);
     if (items.length > 0) {
       const lookup = this.ledger.asyncTodoFactsLookup(originSessionId);

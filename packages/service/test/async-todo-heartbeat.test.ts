@@ -172,19 +172,52 @@ test('heartbeat 6: quiet gate, dedupe, budget exhaustion and window reset are al
   assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(60), dedupeKey: 'b' }).outcome, 'budget_exhausted');
   assert.equal(ledger.getHeartbeatState(ORIGIN).state?.nudgesInWindow, 1);
 
-  // Crossing intervalMs opens a fresh window: the budget resets and the quiet wait applies again.
-  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(120), dedupeKey: 'b' }).outcome, 'throttled');
+  // Crossing intervalMs opens a fresh window: the budget resets and the breaker clears. The quiet
+  // gate is measured on the PRE-advance state, so the REAL idle time since the last heartbeat
+  // (at(30)) decides it — a window advance must not make this very claim look instantly quiet (M1).
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(120), dedupeKey: 'b' }).outcome, 'recorded');
   let view = ledger.getHeartbeatState(ORIGIN);
   assert.equal(view.state?.windowStart, at(120));
-  assert.equal(view.state?.nudgesInWindow, 0);
-  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(150), dedupeKey: 'b' }).outcome, 'recorded');
+  assert.equal(view.state?.nudgesInWindow, 1, 'the fresh window spent its first slot');
+  // The new window's own quiet wait still gates the NEXT claim, and the budget is independent.
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(150), dedupeKey: 'b' }).outcome, 'duplicate');
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(150), dedupeKey: 'c' }).outcome, 'budget_exhausted');
   view = ledger.getHeartbeatState(ORIGIN);
   assert.equal(view.state?.nudgesInWindow, 1);
-  assert.deepEqual(view.state?.nudgeDedupe, { a: at(30), b: at(150) }, 'dedupe keys survive window resets');
+  assert.deepEqual(view.state?.nudgeDedupe, { a: at(30), b: at(120) }, 'dedupe keys survive window resets');
 
   assert.equal(ledger.resetHeartbeatWindow(ORIGIN, at(200)), true);
   assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(230), dedupeKey: 'b' }).outcome, 'duplicate');
   assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(230), dedupeKey: 'c' }).outcome, 'recorded');
+});
+
+test('heartbeat 6b (M1): the DEFAULT config fires at the window boundary and keeps a steady cadence', () => {
+  const ledger = jsonLedger();
+  // Defaults only: quietGraceMs === intervalMs === 900_000, maxNudges === 1.
+  ledger.configureHeartbeat(ORIGIN, { enabled: true }, at(0));
+  const view = ledger.getHeartbeatState(ORIGIN);
+  assert.equal(view.config.quietGraceMs, HEARTBEAT_DEFAULT_QUIET_GRACE_MS);
+  assert.equal(view.config.intervalMs, HEARTBEAT_DEFAULT_INTERVAL_MS);
+  assert.equal(view.config.maxNudges, HEARTBEAT_DEFAULT_MAX_NUDGES);
+
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(0), dedupeKey: 'w1' }).outcome, 'throttled');
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(899), dedupeKey: 'w1' }).outcome, 'throttled');
+  // M1: the window boundary must NOT throttle — the session really was idle for a full window.
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(900), dedupeKey: 'w1' }).outcome, 'recorded');
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(901), dedupeKey: 'w2' }).outcome, 'throttled');
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(1800), dedupeKey: 'w2' }).outcome, 'recorded');
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(1801), dedupeKey: 'w3' }).outcome, 'throttled');
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(2700), dedupeKey: 'w3' }).outcome, 'recorded');
+
+  const state = ledger.getHeartbeatState(ORIGIN).state!;
+  assert.equal(state.windowStart, at(2700), 'the window rolled forward with the last heartbeat');
+  assert.equal(state.nudgesInWindow, 1, 'one heartbeat per window (MVP)');
+  assert.deepEqual(state.nudgeDedupe, { w1: at(900), w2: at(1800), w3: at(2700) });
+  // A heartbeat never disturbs the todo watchdog's own counters or the board's business facts.
+  const board = ledger.getAsyncTodoBoard(ORIGIN)!;
+  assert.equal(board.watchdog.nudgesInEpoch, 0);
+  assert.equal(board.watchdog.lastNudgeAt, undefined);
+  assert.deepEqual(board.items, {});
 });
 
 test('heartbeat 7: expectedWindowStart CAS guard rejects a stale read without spending budget', () => {
