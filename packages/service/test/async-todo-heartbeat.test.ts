@@ -220,6 +220,25 @@ test('heartbeat 6b (M1): the DEFAULT config fires at the window boundary and kee
   assert.deepEqual(board.items, {});
 });
 
+test('heartbeat 6c (CR round 2 MUST): quietGraceMs > intervalMs still fires after the real quiet', () => {
+  const ledger = jsonLedger();
+  // Both values are independently legal (30s..24h). A throttled claim must NOT roll the window,
+  // otherwise the new windowStart keeps re-anchoring the quiet gate and the heartbeat is silent forever.
+  ledger.configureHeartbeat(ORIGIN,
+    { enabled: true, quietGraceMs: 1_800_000, intervalMs: 900_000, maxNudges: 1 }, at(0));
+  // The effective interval is clamped up to the quiet grace (no rejection, defaults unchanged).
+  assert.equal(ledger.getHeartbeatState(ORIGIN).config.intervalMs, 1_800_000);
+  for (const second of [0, 900, 1_500]) {
+    assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(second), dedupeKey: `k-${second}` }).outcome, 'throttled');
+  }
+  assert.equal(ledger.getHeartbeatState(ORIGIN).state?.windowStart, at(0), 'throttled claims do not advance the window');
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(1_800), dedupeKey: 'w1' }).outcome, 'recorded');
+  assert.equal(ledger.getHeartbeatState(ORIGIN).state?.windowStart, at(1_800));
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(2_700), dedupeKey: 'w2' }).outcome, 'throttled');
+  assert.equal(ledger.recordHeartbeatNudge(ORIGIN, { now: at(3_600), dedupeKey: 'w2' }).outcome, 'recorded');
+  assert.equal(ledger.getHeartbeatState(ORIGIN).state?.nudgesInWindow, 1, 'one heartbeat per fresh window');
+});
+
 test('heartbeat 7: expectedWindowStart CAS guard rejects a stale read without spending budget', () => {
   const ledger = jsonLedger();
   ledger.configureHeartbeat(ORIGIN, { enabled: true, quietGraceMs: 30_000, maxNudges: 2 }, at(0));

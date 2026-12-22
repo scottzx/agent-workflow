@@ -437,6 +437,20 @@ test('无 execution 契约时整条心跳链是 no-op（特性探测 fail-closed
   assert.equal(denied.status, 409, 'configure refuses clearly when the contract is absent');
 });
 
+test('S2 独立语义：todo 的 nudgeWhenIdle=false 不抑制 session 心跳（真实 ledger + tick）', async t => {
+  const f = await fixture(t);
+  await bindOwner(f);
+  await configure(f, { enabled: true, quietGraceMs: GRACE, maxNudges: 1, intervalMs: IDLE });
+  await f.invoke('async_todo_upsert', { originSessionId: ORIGIN,
+    items: [{ todoId: 'optout', title: '不参与 todo 轻推', goal: '推进一件明确的事',
+      wakePolicy: { nudgeWhenIdle: false } }] });
+  f.clock.value = Date.now() + GRACE * 20;
+  await f.reconcile();
+  const todoNudges = f.store.listDeliveriesByOrigin(ORIGIN).filter(entry => entry.messageId.startsWith('async-todo:'));
+  assert.equal(todoNudges.length, 0, 'the todo watchdog honours nudgeWhenIdle=false');
+  assert.equal(heartbeats(f).length, 1, 'the session heartbeat is enabled by heartbeat.enabled alone');
+});
+
 test('抑制分支（真实 ledger + gateway tick）：input_required / auth_required 的 job 不发心跳', async t => {
   for (const status of ['input_required', 'auth_required'] as const) {
     const f = await fixture(t);

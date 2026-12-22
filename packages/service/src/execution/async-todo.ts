@@ -1123,11 +1123,17 @@ export function resolveHeartbeatConfig(config: AsyncTodoHeartbeatConfig | undefi
   const parsed = config === undefined ? undefined : heartbeatConfigSchema.safeParse(config);
   if (!parsed?.success || !parsed.data.enabled) return disabled;
   const value = parsed.data;
+  const quietGraceMs = value.quietGraceMs ?? HEARTBEAT_DEFAULT_QUIET_GRACE_MS;
+  // A budget window shorter than the required quiet can never accumulate enough silence: each
+  // window advance would re-anchor the quiet gate and throttle forever. Clamp (do not reject) so
+  // independently legal config values still produce a working heartbeat; the default equal case
+  // and every quietGraceMs < intervalMs config are unchanged.
+  const intervalMs = Math.max(value.intervalMs ?? HEARTBEAT_DEFAULT_INTERVAL_MS, quietGraceMs);
   return {
     enabled: true,
-    quietGraceMs: value.quietGraceMs ?? HEARTBEAT_DEFAULT_QUIET_GRACE_MS,
+    quietGraceMs,
     maxNudges: value.maxNudges ?? HEARTBEAT_DEFAULT_MAX_NUDGES,
-    intervalMs: value.intervalMs ?? HEARTBEAT_DEFAULT_INTERVAL_MS,
+    intervalMs,
   };
 }
 
