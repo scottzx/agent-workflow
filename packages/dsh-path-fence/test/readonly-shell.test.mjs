@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseReadOnlyShell, planReadOnlyShell } from '../dist/readonly-shell.js';
@@ -63,6 +64,20 @@ test('T3: parser refuses paths outside the declared roots', () => {
     assert.equal(parseReadOnlyShell('cat secret.md', [f.dir]).ok, false);
     assert.equal(parseReadOnlyShell('cat secret.md', [], outside.dir).ok, false);
     assert.equal(parseReadOnlyShell(`cat ${join(outside.dir, 'secret.md')}`, [outside.dir], f.dir).ok, true);
+  } finally { f.dispose(); outside.dispose(); }
+});
+
+test('S5: symlink inside an allowed root pointing outside is refused', () => {
+  const f = root();
+  const outside = root();
+  try {
+    const secret = join(outside.dir, 'secret.md');
+    writeFileSync(secret, 'secret');
+    const link = join(f.dir, 'escape.md');
+    symlinkSync(secret, link);
+    const parsed = parseReadOnlyShell(`cat ${link}`, [f.dir], f.dir);
+    assert.equal(parsed.ok, false, 'a symlink escape must not parse as in-root');
+    if (!parsed.ok) assert.equal(parsed.reason, 'path_outside_roots');
   } finally { f.dispose(); outside.dispose(); }
 });
 

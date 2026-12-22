@@ -189,11 +189,17 @@ const processRequest = object({
   requestId: str, jobId: str, attemptId: str, sessionId: str,
   kind: { type: 'string', enum: ['question', 'plan', 'permission'] },
   questions: array(processQuestion), planContent: str, toolTitle: str, toolDetail: str,
+  // T1 structured permission facts, carried on the request itself.
+  toolKind: { enum: ['read', 'write', 'shell', 'network', 'unknown'] },
+  argv: array(str), paths: array(str), risk: { enum: ['low', 'medium', 'high'] },
   status: { type: 'string', enum: ['pending', 'answered', 'cancelled', 'expired'] },
   createdAt: str, deadlineAt: str, updatedAt: str,
   answer: object({
     clientRequestId: str, outcome: { type: 'string', enum: ['accepted', 'cancelled', 'approved', 'rejected', 'abandoned'] },
-    answers: object({}), note: str, decidedBy: object({ kind: { type: 'string', enum: ['person', 'coach'] }, agent: str, sessionId: str }, ['kind']),
+    answers: object({}), note: str,
+    // `policy` / `system` are the gateway's own read-only decision identities; an external
+    // caller can never assert them (the HTTP and RPC entry points reject them).
+    decidedBy: object({ kind: { enum: ['person', 'coach', 'policy', 'system'] }, agent: str, sessionId: str }, ['kind']),
     stopTask: bool, at: str,
   }, ['clientRequestId', 'outcome', 'at']),
 }, ['requestId', 'jobId', 'attemptId', 'sessionId', 'kind', 'status', 'createdAt', 'deadlineAt', 'updatedAt']);

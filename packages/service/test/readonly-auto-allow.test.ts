@@ -100,3 +100,50 @@ test('T2: dry-run records the would-be decision but keeps the human gate', async
   const events = gateway.ledger.snapshot().events.filter((event: any) => event.jobId === jobId);
   assert.ok(events.some((event: any) => event.type === 'process.auto_allow_dry_run'));
 });
+
+test('S1: a conflicting requestId is refused before policy evaluation', async t => {
+  const { root, request, gateway } = await fixture(t);
+  const workspace = join(root, 'workspace');
+  await mkdir(workspace);
+  const file = join(workspace, 'a.md');
+  await writeFile(file, 'hello');
+  const { jobId, attemptId } = seed(gateway, workspace);
+  const previous = process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW;
+  process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW = '1';
+  t.after(() => { if (previous === undefined) delete process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW; else process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW = previous; });
+
+  // Open a pending card for this requestId first (policy disabled by sending an escalation).
+  const first = await request(`/workbench/tasks/${jobId}/process-requests`, post({ jobId, attemptId, sessionId: 'dsh-1',
+    kind: 'permission', toolTitle: 'Bash', toolKind: 'read', argv: ['cat', file], paths: [file], risk: 'low',
+    escalation: true, requestId: 'prc-conflict' }));
+  assert.equal((await first.json() as any).status, 'pending');
+  // A replay with the same facts returns the stored card.
+  const replay = await request(`/workbench/tasks/${jobId}/process-requests`, post({ jobId, attemptId, sessionId: 'dsh-1',
+    kind: 'permission', toolTitle: 'Bash', toolKind: 'read', argv: ['cat', file], paths: [file], risk: 'low',
+    escalation: true, requestId: 'prc-conflict' }));
+  assert.equal(replay.status, 200);
+  // A conflicting replay must fail as idempotency_conflict, never become an auto-allow.
+  const conflict = await request(`/workbench/tasks/${jobId}/process-requests`, post({ jobId, attemptId, sessionId: 'dsh-1',
+    kind: 'permission', toolTitle: 'Bash', toolKind: 'read', argv: ['rm', file], paths: [file], risk: 'low',
+    escalation: true, requestId: 'prc-conflict' }));
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json() as any).error, 'idempotency_conflict');
+  assert.equal((gateway as any).state.processRequests?.length ?? 0, 1);
+});
+
+test('S2: audit paths are relative to the attempt cwd, not the gateway process cwd', async t => {
+  const { root, request, gateway } = await fixture(t);
+  const workspace = join(root, 'workspace');
+  await mkdir(workspace);
+  const file = join(workspace, 'a.md');
+  await writeFile(file, 'hello');
+  const { jobId, attemptId } = seed(gateway, workspace);
+  const previous = process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW;
+  process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW = '1';
+  t.after(() => { if (previous === undefined) delete process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW; else process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW = previous; });
+  await request(`/workbench/tasks/${jobId}/process-requests`, post({ jobId, attemptId, sessionId: 'dsh-1',
+    kind: 'permission', toolTitle: 'cat', toolKind: 'read', argv: ['cat', file], paths: [file], risk: 'low', requestId: 'prc-root' }));
+  const events = gateway.ledger.snapshot().events.filter((event: any) => event.type === 'process.auto_allowed');
+  const audit = events.at(-1)?.data as { relativePaths?: string[] } | undefined;
+  assert.deepEqual(audit?.relativePaths, ['a.md']);
+});

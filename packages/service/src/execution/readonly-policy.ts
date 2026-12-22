@@ -17,10 +17,51 @@ import { isBypassOrEscalationRequest, type ProcessRequest } from './process-requ
 
 /** Conservative read-only tools. A tool not named here is never auto-allowed. */
 export const READ_ONLY_TOOL_NAMES: readonly string[] = [
-  'read', 'read_file', 'cat', 'ls', 'rg', 'grep', 'glob', 'sed', 'head', 'tail', 'wc', 'find',
+  'read', 'read_file', 'cat', 'ls', 'rg', 'grep', 'glob', 'sed', 'head', 'tail', 'wc', 'find', 'git',
 ];
-/** Shell command heads permitted by the MVP read-only allowlist. */
+/**
+ * Shell command heads permitted by the MVP read-only allowlist. `argv[0]` MUST be one of
+ * these; a tool title alone never grants permission.
+ */
 export const READ_ONLY_SHELL_COMMANDS: readonly string[] = ['cat', 'ls', 'rg', 'grep', 'sed', 'git', 'find', 'head', 'tail', 'wc'];
+/**
+ * Native file-read tools: their argv carries PATHS, not a command, so no command head is
+ * required and no flag is accepted.
+ */
+export const NATIVE_READ_TOOL_NAMES: readonly string[] = ['read', 'read_file', 'glob'];
+
+interface CommandSpec {
+  /** Exact flags this command may carry. Anything else is refused. */
+  flags: ReadonlySet<string>;
+  /** Flags that consume the NEXT argv entry as their value. */
+  valueFlags: ReadonlySet<string>;
+  /** Sub-commands allowed after the head (`git status`). */
+  subcommands?: ReadonlySet<string>;
+  /** How many non-path positional values this command may carry. */
+  opaqueMax?: number;
+  /** Extra requirements beyond the flag allowlist. */
+  require?: (argv: readonly string[]) => boolean;
+}
+
+/**
+ * Per-command flag allowlist. Write-like switches (`sed -i`, `find -delete`/`-exec`,
+ * `rg --pre`/`--replace`) are absent on purpose: an unknown flag is refused, never ignored.
+ */
+const COMMAND_SPECS: Record<string, CommandSpec> = {
+  cat: { flags: new Set(['-n']), valueFlags: new Set(), opaqueMax: 0 },
+  ls: { flags: new Set(['-l', '-a', '-A', '-1']), valueFlags: new Set(), opaqueMax: 0 },
+  rg: { flags: new Set(['-n', '--files', '--hidden', '--line-number', '--glob']), valueFlags: new Set(['--glob']), opaqueMax: 1 },
+  grep: { flags: new Set(['-n', '-i', '-E', '-F', '-c', '-l']), valueFlags: new Set(['-e']), opaqueMax: 1 },
+  sed: { flags: new Set(['-n']), valueFlags: new Set(), opaqueMax: 1, require: argv => argv.includes('-n') && argv.some(value => /^\d+(,\d+)?[pd]$/.test(value)) },
+  head: { flags: new Set(['-n']), valueFlags: new Set(['-n']), opaqueMax: 0 },
+  tail: { flags: new Set(['-n']), valueFlags: new Set(['-n']), opaqueMax: 0 },
+  wc: { flags: new Set(['-l', '-w', '-c']), valueFlags: new Set(), opaqueMax: 0 },
+  find: { flags: new Set(['-maxdepth']), valueFlags: new Set(['-maxdepth']), opaqueMax: 0 },
+  git: {
+    flags: new Set(['--oneline', '--stat', '--short', '--name-only', '--']), valueFlags: new Set(['-n']),
+    subcommands: new Set(['status', 'log', 'show']), opaqueMax: 1,
+  },
+};
 
 export interface ReadOnlyPolicyConfig {
   /** Feature flag. Off by default: no auto-allow until explicitly enabled. */
@@ -69,6 +110,71 @@ function isReadOnlyTool(name: string, extra: readonly string[]): boolean {
   return READ_ONLY_TOOL_NAMES.includes(key) || extra.some(item => item.trim().toLowerCase() === key);
 }
 
+/** A positional argument that is neither an absolute path nor a declared path is an opaque value. */
+function looksLikePath(value: string): boolean {
+  return isAbsolute(value) || value.includes('/') || value.startsWith('.');
+}
+
+/**
+ * Validate the argv against the command allowlist. Returns a refusal reason, or
+ * `undefined` when the argv is a known read-only invocation.
+ *
+ * The rules are deliberately narrow:
+ * - `argv[0]` must be a whitelisted command head (native read tools carry paths instead);
+ * - every flag must appear in that command's flag allowlist — an unknown flag is refused,
+ *   never ignored, so `sed -i`, `find -delete`/`-exec` and `rg --pre` cannot slip through;
+ * - a tool named after a command must run exactly that command;
+ * - every path argument must be one of the declared paths.
+ */
+function checkArgv(tool: string, argv: readonly string[], declaredSet: ReadonlySet<string>): string | undefined {
+  if (NATIVE_READ_TOOL_NAMES.includes(tool)) {
+    // Native read tools take paths only: no command head, no flags.
+    for (const value of argv) {
+      if (value.startsWith('-')) return 'native_tool_flag_not_allowed';
+      if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
+    }
+    return undefined;
+  }
+  const head = argv[0]!;
+  if (!READ_ONLY_SHELL_COMMANDS.includes(head)) return 'command_not_allowed';
+  // A tool named after a command must run exactly that command: `cat` cannot run `sed`.
+  if (READ_ONLY_SHELL_COMMANDS.includes(tool) && tool !== head) return 'tool_command_mismatch';
+  const spec = COMMAND_SPECS[head];
+  if (!spec) return 'command_not_allowed';
+  const start = spec.subcommands ? 2 : 1;
+  if (spec.subcommands) {
+    const sub = argv[1];
+    if (!sub || !spec.subcommands.has(sub)) return 'subcommand_not_allowed';
+  }
+  let opaque = 0;
+  let afterSeparator = false;
+  for (let index = start; index < argv.length; index++) {
+    const value = argv[index]!;
+    if (spec.valueFlags.has(value)) { index++; continue; }
+    if (value === '--') { afterSeparator = true; continue; }
+    if (value.startsWith('-')) {
+      if (!spec.flags.has(value)) return 'flag_not_allowed';
+      continue;
+    }
+    if (afterSeparator) {
+      if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
+      continue;
+    }
+    if (looksLikePath(value)) {
+      if (!declaredSet.has(resolve(value))) return 'argv_path_not_declared';
+      continue;
+    }
+    // The remaining positional is an opaque value (a git ref, a sed script, one search
+    // pattern). Each command accepts only a bounded number of them, with a fixed shape.
+    opaque++;
+    if (opaque > (spec.opaqueMax ?? 1)) return 'too_many_opaque_arguments';
+    if (head === 'sed' && !/^\d+(,\d+)?[pd]$/.test(value)) return 'sed_script_not_allowed';
+    if (head === 'git' && !/^[A-Za-z0-9._^~/-]+$/.test(value)) return 'git_ref_not_allowed';
+  }
+  if (spec.require && !spec.require(argv)) return 'command_requirements_not_met';
+  return undefined;
+}
+
 /**
  * Decide whether one permission request qualifies for automatic read-only approval.
  * Every negative branch is `escalate`; there is no partial or best-effort allow.
@@ -82,6 +188,7 @@ export async function evaluateReadOnlyPermission(request: ProcessRequest, config
   if (request.risk === 'high') return escalate('risk_high');
   const tool = typeof request.toolTitle === 'string' ? request.toolTitle.trim() : '';
   if (!tool || !isReadOnlyTool(tool, config.extraToolNames ?? [])) return escalate('tool_not_read_only');
+  const toolKey = tool.toLowerCase();
   const argv = request.argv ?? [];
   if (!argv.length || argv.length > 64 || !argv.every(value => typeof value === 'string' && value.length > 0 && noControl(value) && !SHELL_META.test(value))) {
     return escalate('argv_invalid');
@@ -94,14 +201,11 @@ export async function evaluateReadOnlyPermission(request: ProcessRequest, config
   const roots = await canonicalRoots(config.roots);
   if (!roots.length) return escalate('no_allowed_roots');
   const declaredSet = new Set(paths.map(path => resolve(path)));
-  // Every path-like argv entry must be one of the declared paths. A caller cannot declare a safe
-  // file and then smuggle a different relative path into the actual command.
-  for (const value of argv.slice(1)) {
-    if (value.startsWith('-')) continue;
-    if (value.includes('/') || value.startsWith('.')) {
-      if (!isAbsolute(value) || TRAVERSAL.test(value) || !declaredSet.has(resolve(value))) return escalate('argv_path_not_declared');
-    }
-  }
+  // The argv must be a known read-only invocation: the command head is whitelisted and every
+  // flag is on that command's allowlist. A caller cannot declare a safe file and then run a
+  // different (or write-capable) command against it.
+  const argvProblem = checkArgv(toolKey, argv, declaredSet);
+  if (argvProblem) return escalate(argvProblem);
   for (const declared of paths) {
     let real: string;
     try { real = await realpath(resolve(declared)); }

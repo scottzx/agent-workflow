@@ -363,11 +363,15 @@ export interface AcpProcessRequest {
     planContent?: string;
     toolTitle?: string;
     toolDetail?: string;
+    toolKind?: 'read' | 'write' | 'shell' | 'network' | 'unknown';
+    argv?: string[];
+    paths?: string[];
+    risk?: 'low' | 'medium' | 'high';
     status: 'pending' | 'answered' | 'cancelled' | 'expired';
     deadlineAt: string;
     canAnswer?: boolean;
     answer?: { clientRequestId: string; outcome: string; answers?: Record<string, string | string[]>; note?: string; stopTask?: true;
-        decidedBy?: { kind: 'person' | 'coach'; agent?: string; sessionId?: string } };
+        decidedBy?: { kind: 'person' | 'coach' | 'policy' | 'system'; agent?: string; sessionId?: string } };
 }
 export interface AcpAgentOption {
     id: string;

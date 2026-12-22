@@ -4,7 +4,8 @@ import test from 'node:test';
 import { permissionFactsSchema, A2A_ALLOW_RULES_DISABLED, ALLOW_RULES_FILE, auditHash, auditPath, redactPermissionAudit } from '../src/execution/permission-facts.js';
 import { answerProcessRequest, createProcessRequest, ProcessRequestError, processRequestCreateSchema, processRequestSchema, sameProcessRequest } from '../src/execution/process-request.js';
 
-const at = new Date('2026-12-22T00:00:00.000Z');
+// Use a live timestamp: a fixed past instant makes the 5-minute TTL expire as wall-clock advances.
+const at = new Date();
 const base = { jobId: 'job-1', attemptId: 'attempt-1', sessionId: 'dsh-1' };
 
 test('T1: structured permission facts are bounded and backward compatible', () => {

@@ -12,7 +12,8 @@
  * switching the sandbox provider in a profile is a deployment change, not
  * part of this module.
  */
-import { isAbsolute, resolve, sep } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 export interface ReadOnlyShellCommand {
   /** Canonical command head, e.g. `git status` or `cat`. */
@@ -42,6 +43,36 @@ function within(root: string, target: string): boolean {
   const rel = root.endsWith(sep) ? root.slice(0, -1) : root;
   const from = rel === '' ? sep : rel;
   return target === from || target.startsWith(`${from}${sep}`);
+}
+
+/**
+ * Canonicalise a path through the filesystem so a symlink inside an allowed root
+ * cannot point outside it.
+ *
+ * A path that does not exist yet is canonicalised through its deepest existing
+ * ancestor, so a not-yet-created file under a symlinked directory is still checked
+ * against the real parent.
+ *
+ * TOCTOU: the check and the later execution are two separate steps, so a hostile
+ * process could swap a path in between. This function is therefore only the
+ * pre-flight gate; the authoritative boundary is the sandbox that actually runs
+ * the command (`ctx.sandbox.confine` with `network: 'none'`), which resolves
+ * paths again inside the kernel-level confinement.
+ */
+function canonicalize(target: string): string {
+  let current = resolve(target);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return tail.length ? join(real, ...tail) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(target);
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
 }
 
 /**
@@ -75,7 +106,7 @@ export function parseReadOnlyShell(line: string, allowedRoots: readonly string[]
     return { ok: false, reason: 'command_not_allowed' };
   }
 
-  const roots = allowedRoots.filter(root => typeof root === 'string' && isAbsolute(root) && !TRAVERSAL.test(root)).map(root => resolve(root));
+  const roots = allowedRoots.filter(root => typeof root === 'string' && isAbsolute(root) && !TRAVERSAL.test(root)).map(root => canonicalize(root));
   const paths: string[] = [];
   for (const arg of args) {
     if (arg.startsWith('-')) {
@@ -85,7 +116,11 @@ export function parseReadOnlyShell(line: string, allowedRoots: readonly string[]
     if (command === 'sed' && /^\d+(,\d+)?[pd]$/.test(arg)) continue;
     if (command.startsWith('git ') && /^[A-Za-z0-9._/@=+,-]+$/.test(arg) && !arg.includes('/')) continue; // a ref, not a path
     const absolute = isAbsolute(arg) ? resolve(arg) : cwd ? resolve(cwd, arg) : undefined;
-    if (!absolute || !roots.some(root => within(root, absolute))) return { ok: false, reason: 'path_outside_roots' };
+    if (!absolute) return { ok: false, reason: 'path_outside_roots' };
+    // The REAL path must stay inside a real root: a symlink under an allowed root that
+    // points outside it is an escape, not a path inside the root.
+    const real = canonicalize(absolute);
+    if (!roots.some(root => within(root, real))) return { ok: false, reason: 'path_outside_roots' };
     paths.push(absolute);
   }
   return { ok: true, value: { command, argv: tokens, paths } };

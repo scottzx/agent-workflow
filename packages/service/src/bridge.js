@@ -4454,18 +4454,19 @@ async function handlePermissionRequestCallback(req, ctx) {
   // the running job, or who declared the grant. A2A permission decisions come only from the
   // structured, bounded facts evaluated by the gateway policy layer (fail-closed).
   // Interactive sessions keep the existing allow_always behaviour unchanged.
-  if (session.origin !== "job") {
-    const workspacePath = session.handle?.cwd;
-    const ruleKey = permissionRuleKey(
-      resolveToolDisplayName(req.raw.toolCall),
-      req.raw.toolCall.rawInput,
-    );
-    if (isAllowRuleMatched(workspacePath, ruleKey)) {
+  // The rule key and the workspace are captured for EVERY request (the pending record and the
+  // later allow_always answer both need them); only the MATCHING against the project allowlist
+  // is skipped for A2A job sessions.
+  const workspacePath = session.handle?.cwd;
+  const ruleKey = permissionRuleKey(
+    resolveToolDisplayName(req.raw.toolCall),
+    req.raw.toolCall.rawInput,
+  );
+  if (session.origin !== "job" && isAllowRuleMatched(workspacePath, ruleKey)) {
       console.log(
         `[acpx-server] permission allowlisted (${ruleKey}) → auto allow_once for ${req.raw.toolCall.title}`,
       );
       return { outcome: "allow_once" };
-    }
   }
 
   const requestId = `perm_${nextRequestId++}`;

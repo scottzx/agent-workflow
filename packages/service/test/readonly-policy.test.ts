@@ -79,3 +79,49 @@ test('T2: canonicalisation resolves real paths and refuses traversal', async () 
   assert.equal(roots.includes(await realpath(f.file)), true);
   assert.equal(roots.some(item => item !== resolve(item)), false);
 });
+
+test('MUST-2: write-like commands and flags cannot masquerade as a read', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  const cases: Array<[string, string[]]> = [
+    ['cat', ['rm', f.file]],                              // different command under a read tool title
+    ['cat', ['cat', f.file, '&&', 'rm', '-rf', f.workspace]],
+    ['sed', ['sed', '-i', 's/a/b/', f.file]],             // in-place edit
+    ['find', ['find', f.workspace, '-delete']],           // destructive action
+    ['find', ['find', f.workspace, '-exec', 'rm', '{}', ';']],
+    ['rg', ['rg', '--pre', 'rm', 'x', f.workspace]],      // external preprocessor
+    ['rg', ['rg', '--replace', 'x', 'y', f.workspace]],
+    ['cat', ['cat', '--output', f.file]],                 // unknown flag
+  ];
+  for (const [tool, argv] of cases) {
+    const req = createProcessRequest({ ...base, kind: 'permission', toolTitle: tool, toolKind: 'read', argv, paths: [f.file], risk: 'low' }, at);
+    const decision = await evaluateReadOnlyPermission(req, config);
+    assert.equal(decision.action, 'escalate', `${tool} ${argv.join(' ')} must not auto-allow`);
+  }
+  // A legitimate read of the same file is still allowed.
+  assert.equal((await evaluateReadOnlyPermission(request([f.file]), config)).action, 'allow');
+});
+
+test('MUST-2: native read tools carry paths only, not a command with flags', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  const native = createProcessRequest({ ...base, kind: 'permission', toolTitle: 'read', toolKind: 'read', argv: [f.file], paths: [f.file], risk: 'low' }, at);
+  assert.equal((await evaluateReadOnlyPermission(native, config)).action, 'allow');
+  const withFlag = createProcessRequest({ ...base, kind: 'permission', toolTitle: 'read', toolKind: 'read', argv: ['-i', f.file], paths: [f.file], risk: 'low' }, at);
+  assert.equal((await evaluateReadOnlyPermission(withFlag, config)).action, 'escalate');
+});
+
+test('MUST-2: allowlisted command heads remain auto-allowable', async () => {
+  const f = await fixture();
+  const config: ReadOnlyPolicyConfig = { enabled: true, dryRun: false, roots: [f.workspace] };
+  const allowed: Array<[string, string[]]> = [
+    ['cat', ['cat', f.file]],
+    ['sed', ['sed', '-n', '1,10p', f.file]],
+    ['git', ['git', 'show', 'HEAD', '--', f.file]],
+    ['read', [f.file]],
+  ];
+  for (const [toolTitle, argv] of allowed) {
+    const req = createProcessRequest({ ...base, kind: 'permission', toolTitle, toolKind: 'read', argv, paths: [f.file], risk: 'low' }, at);
+    assert.equal((await evaluateReadOnlyPermission(req, config)).action, 'allow', `${toolTitle} should be allowed`);
+  }
+});
