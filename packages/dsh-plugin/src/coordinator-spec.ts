@@ -165,6 +165,9 @@ const selectedOptionsProperty: CoordinatorProperty = {
   required: ['kind'],
 };
 
+/** Keep byte-identical to packages/service/src/a2a/approval-mcp.ts::COORDINATOR_TASK_DESCRIPTION. */
+export const COORDINATOR_TASK_DESCRIPTION = 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode（"select"|"last"）或在直传 selectedOptions 时省略 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会停在 executionStatus="input_required"（awaitingOptions=true，displayState=awaiting_options_confirmation）并快速返回；随后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。dispatch/continue 可选 clientRequestId 幂等键（省略时同会话同逻辑请求自动生成并复用；网关超时/中断返回 outcome=unknown + reconcile 提示，可按 clientRequestId 反查）。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条（jobId 或 clientRequestId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn，等待系统自动推送完成/审批通知；禁止同 turn 轮询。';
+
 export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
   {
     name: 'todo',
@@ -185,7 +188,7 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
     name: 'task',
     // The description prefix is co-signed with acp-gateway-pm; keep it byte-identical to
     // packages/service/src/a2a/approval-mcp.ts::COORDINATOR_TASK_DESCRIPTION.
-    description: 'A2A 子任务全生命周期唯一入口。dispatch 必填 optionMode；optionMode="select" 与 selectedOptions 互斥，不得同时传。select 会拉取最新选项并把任务停在 executionStatus="input_required"（awaitingOptions=true）；确认后用 task(action="continue", jobId=..., selectedOptions=...) 正式启动，省略 selectedOptions 等价于确认当前默认配置。action="dispatch" 派发新任务（必填待办四选一 todoId|todo|todoIds|todos，且每项 goal 必填 ≥8 字符；首次派单自动绑定会话）；"continue" 续派/返工已有 jobId；"query" 查单条详情（传 jobId）或分页列表；"review" 记录业务验收；"cancel" 取消任务；"ack" 确认通知。dispatch/continue 成功后立即结束当前 turn 并等待系统自动推送，禁止同 turn 轮询。',
+    description: COORDINATOR_TASK_DESCRIPTION,
     parameters: {
       action: { type: 'string', enum: ['dispatch', 'continue', 'query', 'review', 'cancel', 'ack'], description: '动作：dispatch / continue / query / review / cancel / ack。' },
       // dispatch: mandatory Todo 4-choose-1
@@ -201,7 +204,7 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       title: { type: 'string', description: 'dispatch：任务标题。', maxLength: 512 },
       cwd: { type: 'string', description: 'dispatch：工作目录；固定角色/固定 cwd 目标不要传。', maxLength: 4096 },
       agentPreset: { type: 'string', description: 'dispatch：ACP agent preset；固定角色目标不要传。', maxLength: 512 },
-      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 必填：选参模式，与 selectedOptions 互斥。"select" 会拉取最新选项并停在 input_required（awaitingOptions=true），随后用 continue + selectedOptions 正式启动；"last" 沿用当前主会话上次保存的选项（无预存时自动退回 select）。' },
+      optionMode: { type: 'string', enum: ['select', 'last'], description: 'dispatch 选参模式，与 selectedOptions 互斥；直传 selectedOptions 时可省略。"select" 停在 input_required（awaitingOptions=true）并快速返回，随后用 continue + selectedOptions 正式启动；"last" 复用本会话上次选择（无则退回 select）。' },
       selectedOptions: selectedOptionsProperty,
       sandboxMode: { type: 'string', enum: ['read-only'], description: 'dispatch：只读沙箱。' },
       isolation: { type: 'string', enum: ['worktree'], description: 'dispatch：声明式隔离 git worktree。' },
@@ -215,7 +218,7 @@ export const COORDINATOR_TOOLS: readonly CoordinatorToolSpec[] = [
       replacesJobId: idStr('dispatch：被本任务替换的任务 ID。'),
       purpose: { type: 'string', description: 'dispatch：任务用途。', maxLength: 512 },
       prompt: { type: 'string', description: 'continue 常规返工必填（处于 awaiting_options 选参态时可省略，自动复用首轮冻结提示词）；dispatch 可选（≤4000 字符批次补充上下文，不替代 todo.goal）。', minLength: 1, maxLength: 262144 },
-      clientRequestId: { type: 'string', description: 'dispatch/continue：幂等键；省略自动生成。', maxLength: 512 },
+      clientRequestId: { type: 'string', description: 'dispatch/continue/query：幂等键或反查键；省略时同会话同逻辑请求自动生成并复用。', maxLength: 512 },
       // continue / query / review / cancel
       jobId: idStr('continue/review/cancel 必填；query 传入查单条详情，省略查分页列表。'),
       includeAttempts: { type: 'boolean', description: 'query(单条)：是否返回执行轮次历史。' },
@@ -423,12 +426,15 @@ function contextualValidation(name: CoordinatorToolName, value: Record<string, u
           if ('message' in checked) return { ok: false, error: `todos[${index}].goal: ${checked.message}` };
         }
       }
-      if (value.optionMode !== 'select' && value.optionMode !== 'last') {
-        return { ok: false, error: 'task(action="dispatch") requires explicit optionMode ("select" | "last")' };
+      if (value.selectedOptions !== undefined) {
+        if (value.optionMode === 'select') return { ok: false, error: 'optionMode="select" cannot be combined with selectedOptions' };
+      } else if (value.optionMode !== 'select' && value.optionMode !== 'last') {
+        return { ok: false, error: 'task(action="dispatch") requires optionMode ("select" | "last") or selectedOptions' };
       }
-      if (value.optionMode === 'select' && value.selectedOptions !== undefined) {
-        return { ok: false, error: 'optionMode="select" cannot be combined with selectedOptions' };
-      }
+      return undefined;
+    }
+    if (action === 'query') {
+      if (value.jobId !== undefined || value.clientRequestId !== undefined) return undefined;
       return undefined;
     }
     if (action === 'continue') {

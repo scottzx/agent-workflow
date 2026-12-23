@@ -64,6 +64,11 @@ export interface RemoteAgentNotice {
     stepId?: string; stepStatus?: string; blockedReason?: string;
     historicalBackfill?: boolean;
   };
+  /** Idempotent owner wakeup when a task enters `awaiting_options` (confirm selectedOptions). */
+  awaitingOptions?: {
+    jobId: string; attemptId: string; clientRequestId?: string;
+    nextStep: { action: 'continue'; jobId: string; required: 'selectedOptions'; hint: string };
+  };
   createdAt: string;
 }
 
@@ -175,9 +180,11 @@ export function attemptFailureNoticeResult(input: {
 
 /** One-line collapsed notice summary for DSH's ContextFormed `form: 'notice'` row (<= 120 chars). */
 export function formatNoticeSummary(notice: RemoteAgentNotice): string {
-  const label = notice.attemptFailure
-    ? (notice.attemptFailure.historicalBackfill ? '历史执行轮次失败（补发）' : '执行轮次失败')
-    : (labels[notice.state] ?? notice.state);
+  const label = notice.awaitingOptions
+    ? '待确认选参'
+    : notice.attemptFailure
+      ? (notice.attemptFailure.historicalBackfill ? '历史执行轮次失败（补发）' : '执行轮次失败')
+      : (labels[notice.state] ?? notice.state);
   const suffix = notice.title ? `（${notice.title}）` : '';
   const failure = failureOf(notice);
   const line = `A2A任务通知 · ${label}${suffix}${failure ? ` · ${failure.category}` : ''}`.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -267,9 +274,11 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     if (bytes > remaining) { links.push('（更多产物链接请通过 remote_agent_get 或 remote_agent_inbox 查询。）'); break; }
     links.push(line); remaining -= bytes;
   }
-  const heading = notice.attemptFailure
-    ? `${notice.attemptFailure.historicalBackfill ? '[A2A历史执行轮次失败补发]' : '[A2A执行轮次失败]'} ${labels[notice.state] ?? notice.state}`
-    : `[A2A任务通知] ${labels[notice.state] ?? notice.state}`;
+  const heading = notice.awaitingOptions
+    ? '[A2A待确认选参] 任务等待选参确认'
+    : notice.attemptFailure
+      ? `${notice.attemptFailure.historicalBackfill ? '[A2A历史执行轮次失败补发]' : '[A2A执行轮次失败]'} ${labels[notice.state] ?? notice.state}`
+      : `[A2A任务通知] ${labels[notice.state] ?? notice.state}`;
   const footer = noWrapperAttemptFailure
     ? `以上为执行轮次失败提醒（本次轮次未创建远端 taskId）。可通过 a2a-gateway 的 execution_get（jobId=${notice.attemptFailure!.jobId}）核验最新任务与步骤状态，并在原任务授权范围内处理；确认后调用 remote_agent_ack。`
     : '以上正文和链接为远端任务结果。可通过 a2a-gateway 的 remote_agent_get 或 remote_agent_inbox 核验状态与完整结果。请在原任务授权范围内处理，保存处理结论后调用 remote_agent_ack。';
