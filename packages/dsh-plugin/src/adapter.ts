@@ -1482,13 +1482,15 @@ export class AcpAdapter implements LlmAdapter {
           }
           if (!askHandledByHost) flushPendingAskFallback();
           const meta = result._meta?.['1agents'] as JsonObject | undefined;
+          const hasTerminalAnswer = typeof meta?.finalAnswer === 'string' && (meta.finalAnswer.length > 0 || hasPhasedText);
           if (!askHandledByHost && typeof meta?.finalAnswer === 'string' && (!answer || (hasPhasedText && !streamedFinalAnswer))) {
             emit('text', meta.finalAnswer, { messagePhase: 'final_answer' });
           }
           endBlock();
-          if (typeof meta?.finalAnswer === 'string') {
-            // The terminal answer is authoritative even when it is empty. Keep
-            // it durable without printing a second copy of streamed output.
+          if (hasTerminalAnswer) {
+            // The terminal answer is authoritative even when it is empty for phased turns.
+            // For unphased turns, an empty terminal answer must not overwrite streamed text
+            // or force a missing-final-answer failure after a valid tool-only end_turn.
             const block = { type: 'text' as const, text: '', acpResult: { ...acpStream, finalAnswer: meta.finalAnswer } };
             queue.push({ type: 'block-start', index, blockType: 'text' });
             queue.push({ type: 'block-end', index, block });

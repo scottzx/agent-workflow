@@ -15,6 +15,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     case 'session/load': case 'session/resume': reply({}); break;
     case 'session/prompt':
       turn = m;
+      if (p.prompt[0]?.text === 'unphased tool only') {
+        send({ method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'write-unphased', title: 'Write', kind: 'edit', status: 'in_progress', rawInput: { path: '/tmp/unphased' } } } });
+        send({ method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: 'write-unphased', status: 'completed', rawOutput: { result: 'ok' } } } });
+        send({ id: turn.id, result: { stopReason: 'end_turn' } });
+        break;
+      }
       send({ method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'agent_message_chunk', messageId: 'progress', _meta: { codex: { phase: 'commentary' } }, content: { type: 'text', text: 'I will perform the operation.' } } } });
       send({ method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'write-1', title: 'Write', kind: 'edit', status: 'pending', rawInput: { path: '/tmp/example' } } } });
       send({ id: 'approval', method: 'session/request_permission', params: { sessionId: p.sessionId, toolCall: { toolCallId: 'write-1', title: 'Write', kind: 'edit', rawInput: { path: '/tmp/example' } }, options: [{ optionId: 'yes', kind: 'allow_once', name: 'Allow' }, { optionId: 'no', kind: 'reject_once', name: 'Reject' }] } });

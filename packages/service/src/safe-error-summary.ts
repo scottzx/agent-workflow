@@ -1,5 +1,6 @@
 /** The whitelisted failure facts a remote task, ledger record or notice may carry. */
 import type { SafeErrorCategory, SafeErrorOrigin } from '@1agents/acp-service/runtime';
+import { redactTodoText } from './execution/async-todo.js';
 
 /**
  * A bounded projection of the runtime's SafeError. Only these fields are
@@ -14,8 +15,6 @@ export interface SafeErrorSummary {
   code?: string;
   detailCode?: string;
   origin?: SafeErrorOrigin;
-  /** Optional execution stage hint from structured metadata (whitelisted short id). */
-  stage?: string;
 }
 
 const categories: ReadonlySet<string> = new Set<SafeErrorCategory>([
@@ -31,10 +30,10 @@ const identifier = /^[A-Za-z0-9._:-]{1,64}$/u;
 /** Control characters and line breaks never belong in a rendered field. */
 const control = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/gu;
 
-/** Strip control characters, collapse whitespace and bound the length of a rendered text. */
+/** Strip control characters, redact secrets/local paths, collapse whitespace and bound the length of a rendered text. */
 export function safeErrorText(value: unknown, limit = 512): string {
   if (typeof value !== 'string') return '';
-  return value.replace(control, ' ').replace(/\s+/gu, ' ').trim().slice(0, limit);
+  return redactTodoText(value.replace(control, ' ')).replace(control, ' ').replace(/\s+/gu, ' ').trim().slice(0, limit);
 }
 
 function optionalIdentifier(value: unknown): string | undefined {
@@ -62,7 +61,6 @@ export function safeErrorSummary(value: unknown): SafeErrorSummary | undefined {
   const providerCode = optionalIdentifier(record.providerCode);
   const code = optionalIdentifier(record.code);
   const detailCode = optionalIdentifier(record.detailCode);
-  const stage = optionalIdentifier(record.stage);
   const origin = optionalString(record.origin, origins);
   return {
     category: category as SafeErrorCategory,
@@ -72,7 +70,6 @@ export function safeErrorSummary(value: unknown): SafeErrorSummary | undefined {
     ...(providerCode ? { providerCode } : {}),
     ...(code ? { code } : {}),
     ...(detailCode ? { detailCode } : {}),
-    ...(stage ? { stage } : {}),
     ...(origin ? { origin: origin as SafeErrorOrigin } : {}),
   };
 }
@@ -100,6 +97,5 @@ export function noticeErrorSummary(value: unknown): SafeErrorSummary | undefined
     ...(summary.providerCode ? { providerCode: summary.providerCode } : {}),
     ...(summary.code ? { code: summary.code } : {}),
     ...(summary.detailCode ? { detailCode: summary.detailCode } : {}),
-    ...(summary.stage ? { stage: summary.stage } : {}),
   };
 }

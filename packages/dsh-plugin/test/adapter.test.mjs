@@ -787,6 +787,29 @@ test('an unphased legacy stream keeps its existing transcript without appending 
   assert.equal(chunks.find(c => c.block?.acpResult).block.acpResult.finalAnswer, 'Hello ACP');
 });
 
+test('an unphased turn with an empty terminal finalAnswer does not emit acpResult or erase streamed text', { timeout: 5000 }, async t => {
+  const toolOnly = await fixture(t, false, 'permission', async () => {}, [], {
+    updates: [
+      { sessionUpdate: 'tool_call', toolCallId: 'edit-1', title: 'Edit', kind: 'edit', status: 'in_progress' },
+      { sessionUpdate: 'tool_call_update', toolCallId: 'edit-1', status: 'completed', rawOutput: 'ok' },
+    ],
+    result: promptResult(''),
+  });
+  const toolOnlyChunks = await collect(toolOnly.adapter, toolOnly.options('unphased-tool-only'));
+  assert.equal(toolOnlyChunks.filter(c => c.block?.acpResult).length, 0);
+  assert.equal(toolOnlyChunks.at(-1).type, 'finish');
+  assert.equal(toolOnlyChunks.at(-1).reason.kind, 'stop');
+
+  const streamed = await fixture(t, false, 'permission', async () => {}, [], {
+    updates: [{ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Streamed unphased answer' } }],
+    result: promptResult(''),
+  });
+  const streamedChunks = await collect(streamed.adapter, streamed.options('unphased-streamed-empty-terminal'));
+  assert.equal(streamedChunks.filter(c => c.type === 'text-delta').map(c => c.text).join(''), 'Streamed unphased answer');
+  assert.equal(streamedChunks.filter(c => c.block?.acpResult).length, 0);
+  assert.equal(streamedChunks.at(-1).type, 'finish');
+});
+
 test('an unknown producer phase stays unphased and does not append another terminal copy', { timeout: 5000 }, async t => {
   const f = await fixture(t, true, 'permission', async () => {}, [], {
     updates: [textUpdate('Legacy final answer', 'vendor_hint', 'legacy')], result: promptResult('Legacy final answer'),
