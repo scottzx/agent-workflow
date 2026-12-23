@@ -9,10 +9,25 @@ import type { CaseFact, CaseReceipt } from './externals.js';
 import { TicketError, type Ticket, type TicketChange } from './ticket.js';
 import type { SafeErrorSummary } from '../safe-error-summary.js';
 import {
+  consumeFrozenDispatchPolicy, validateFrozenDispatchPolicy, DispatchPolicyError,
+  type FrozenDispatchPolicy, type FrozenDispatchPolicySnapshot,
+} from './dispatch-policy.js';
+import {
   foldStepsToExecutionStatus, initializeSteps, transitionStep,
   type CompanionSessionRef, type CompanionSessionRole, type JobCompanionSessions,
   type StepAction, type StepDefinition, type StepGatesConfig, type StepRecord, type StepTransitionResult,
 } from './step-orchestration.js';
+// Gateway-facing re-exports: the ledger is the existing import surface for execution contracts.
+export {
+  DispatchPolicyError, canonicalDispatchPolicy, computeDispatchPolicyDigest,
+  consumeFrozenDispatchPolicy, dispatchPolicyFailureOf, freezeDispatchPolicySnapshot,
+  validateFrozenDispatchPolicy,
+} from './dispatch-policy.js';
+export type {
+  DispatchPolicyEndpoint, DispatchPolicyFailure, DispatchPolicyJson, DispatchPolicyJsonObject,
+  DispatchPolicyPeer, DispatchPolicyRejection, DispatchPolicySlot, DispatchPolicySlotSource,
+  DispatchPolicyTarget, FrozenDispatchPolicy, FrozenDispatchPolicySnapshot,
+} from './dispatch-policy.js';
 import { stepWorkflowSchema, type StepWorkflow } from '../rsi/engine.js';
 import {
   applyQueueContractChange, buildLockedTailRecords, type CompiledAsyncTodoQueue,
@@ -110,11 +125,84 @@ export interface BusinessAcceptance {
   reviewStatus: 'pending' | 'accepted' | 'changes_requested'; note?: string; recordedAt: string;
   /** Absent on records written before acceptances named who decided. */
   decidedBy?: LedgerActor;
+  /**
+   * The caller's own idempotency token for this verdict. Absent when the caller did not name one.
+   * Two verdicts about the same result version that BOTH name a token must name the SAME token: a
+   * different token is a different request, and one result version owns exactly one verdict.
+   */
+  clientRequestId?: string;
+}
+/**
+ * A business acceptance that contradicts the verdict already recorded for the same result version.
+ *
+ * It extends `AsyncTodoError` so the gateway's EXISTING `/invoke` error mapping already answers it
+ * with HTTP 409 (`code === 'conflict'`), exactly like the horizontal Async Todo review path answers
+ * the very same "one result version owns one acceptance" rule. The dedicated class keeps the
+ * conflict recognisable at the call site while inheriting the status the gateway already promises.
+ */
+export class AcceptanceConflictError extends AsyncTodoError {
+  constructor(message: string) { super('conflict', message); this.name = 'AcceptanceConflictError'; }
+}
+/** The three facts that name ONE result version — the round and the exact result bytes it produced. */
+export interface AcceptanceVersionKey {
+  attemptId: string; resultRevision: string; resultDigest: string;
+}
+/**
+ * The natural idempotency key of one business acceptance: the round and the exact result bytes the
+ * verdict is about. Two acceptances with the same key are verdicts about the SAME result version, so
+ * at most one of them may be recorded — and a replay of the same verdict is a replay, not a new
+ * decision. The job is implicit: a ledger record always belongs to exactly one job.
+ */
+function sameAcceptanceVersion(left: AcceptanceVersionKey, right: AcceptanceVersionKey): boolean {
+  return left.attemptId === right.attemptId && left.resultRevision === right.resultRevision
+    && left.resultDigest === right.resultDigest;
+}
+/**
+ * Two client request ids are compatible when they are both absent, or both present and equal. An
+ * absent id means "this caller did not name its request", which never contradicts a named one: the
+ * natural key already proved both verdicts are about the same result version.
+ */
+function sameClientRequestId(left?: string, right?: string): boolean {
+  return left === undefined || right === undefined || left === right;
 }
 export interface AttemptRoutingRecord {
   selected: { provider: string; model: string; deliveryMode?: string; readOnly?: boolean; family?: string };
   fallbacks: { from: string; to: string; trigger: string; elapsedMs: number }[];
   elapsedMs: number;
+  /**
+   * Provenance of this route. `actual` is written ONLY by `accept()` after the remote Task was
+   * admitted; `declared` is a submission-time selection/fallback not yet proven to have run.
+   * An absent source is a legacy record: readers must treat it as declared, never as actual.
+   */
+  routeSource?: 'actual' | 'declared';
+  /** Target/connection this route was resolved against, frozen when the source was written. */
+  targetId?: string;
+  connectionId?: string;
+  connectionVersion?: number;
+  /** SHA-256 digest of the routing policy bytes that authorized this route, when a policy applied. */
+  policyDigest?: string;
+}
+/** Read-side provenance. `legacy` predates `routeSource` and is NOT proof that a route ran. */
+export type RoutingProvenance = 'actual' | 'declared' | 'legacy';
+export function routingProvenanceOf(routing?: AttemptRoutingRecord | null): RoutingProvenance {
+  if (!routing) return 'legacy';
+  return routing.routeSource === 'actual' || routing.routeSource === 'declared' ? routing.routeSource : 'legacy';
+}
+/** Fail-closed reader: only a Task-admitted route may be used as an actual executor route. */
+export function actualRoutingOf(attempt?: { routing?: AttemptRoutingRecord } | null): AttemptRoutingRecord | undefined {
+  const routing = attempt?.routing;
+  return routingProvenanceOf(routing) === 'actual' ? routing : undefined;
+}
+function assertRoutingRecord(value: AttemptRoutingRecord): void {
+  if (!value || typeof value !== 'object') throw new Error('Invalid routing record');
+  if (!value.selected || typeof value.selected.provider !== 'string' || typeof value.selected.model !== 'string') {
+    throw new Error('Invalid routing record: selected');
+  }
+  if (value.fallbacks !== undefined && !Array.isArray(value.fallbacks)) throw new Error('Invalid routing record: fallbacks');
+  if (value.routeSource !== undefined && value.routeSource !== 'actual' && value.routeSource !== 'declared') {
+    throw new Error('Invalid routing record: routeSource');
+  }
+  if (value.policyDigest !== undefined && typeof value.policyDigest !== 'string') throw new Error('Invalid routing record: policyDigest');
 }
 /**
  * The immutable six-segment clock of one round (PR-T1). Every timestamp is written at most once, at
@@ -166,6 +254,11 @@ export interface LedgerAttempt {
   createdAt: string | null; updatedAt: string; diagnostic?: string; result?: LedgerResult; resultHistory?: LedgerResult[];
   /** Actual selected model route and dispatch-boundary fallback trail for this attempt. */
   routing?: AttemptRoutingRecord;
+  /**
+   * Frozen dispatch policy snapshot + digest supplied by the gateway (P1-3). Absent on records
+   * written before this field existed; never re-decided by the execution side.
+   */
+  dispatchPolicy?: FrozenDispatchPolicy;
   /** The whitelisted failure facts of this round. Absent while the round has not failed. */
   error?: SafeErrorSummary;
   /** The origin stopped waiting on this round before it ended (it timed out, or the caller itself failed); it may still run or have finished unseen. */
@@ -224,6 +317,8 @@ export interface LedgerJob {
   stepWorkflow?: StepWorkflow;
   /** Which first-class workflow (or inline workflow) this job was seeded from, frozen for its whole life. */
   workflowRef?: WorkflowRef;
+  /** Frozen dispatch policy for this job. Once set, a continue may verify but never replace it. */
+  dispatchPolicy?: FrozenDispatchPolicy;
   /** Prompt-loading runtime for the step workflow (`roleDir` / `cwd` / `basePrompt`). Absent on legacy jobs. */
   stepRuntime?: { roleDir?: string; cwd?: string; basePrompt?: string };
   /** Latest source-bound skill projection. A continue may replace this map without changing the frozen acceptance contract. */
@@ -317,6 +412,13 @@ export interface LedgerPrepareInput {
   /** Frozen acceptance references/digests. Once set on a job this value is immutable across continues. */
   acceptanceLock?: AcceptanceLock;
   /**
+   * Frozen dispatch policy from the gateway (P1-3). Pass either the complete object (including
+   * `policyDigest`) or `dispatchPolicySnapshot` + `policyDigest`; mixing the two shapes fails closed.
+   */
+  dispatchPolicy?: FrozenDispatchPolicy;
+  dispatchPolicySnapshot?: FrozenDispatchPolicySnapshot;
+  policyDigest?: string;
+  /**
    * The causal trace this job belongs to (PR-T1). Honoured only when a NEW job is created; a continue
    * keeps the job's existing `traceId` (which may be absent on jobs written before PR-T1 — those fall
    * back to their own `jobId` at read time).
@@ -350,7 +452,10 @@ export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
   resultSummary?: string; structuredResultRef?: unknown; resultDigest?: string; resultRevision?: string;
   artifactLinks?: unknown[]; resultArtifacts?: unknown[]; resultAvailable?: boolean; diagnostic?: string;
-  /** Actual selected route & fallback trail recorded at dispatch acceptance. */
+  /**
+   * Routing facts for this round. Only `accept()` may promote a route to `routeSource: 'actual'`;
+   * later poll observations keep the existing provenance, and a `declared` source is never upgraded.
+   */
   routing?: AttemptRoutingRecord;
   /** The whitelisted failure facts of a failed round. */
   error?: SafeErrorSummary;
@@ -648,6 +753,25 @@ function validatedAcceptanceLock(lock: AcceptanceLock): AcceptanceLock {
   }
   return { ...(lock.checklistRef !== undefined ? { checklistRef: lock.checklistRef, checklistDigest: lock.checklistDigest } : {}),
     ...(lock.rubricRef !== undefined ? { rubricRef: lock.rubricRef, rubricDigest: lock.rubricDigest } : {}), lockedAt: lock.lockedAt };
+}
+
+/** Accept either gateway shape for the frozen policy and normalize it before replay/digest. */
+function resolveDispatchPolicyInput(input: LedgerPrepareInput): { input: LedgerPrepareInput; policy?: FrozenDispatchPolicy } {
+  const hasPolicy = input.dispatchPolicy !== undefined;
+  const hasSnapshot = input.dispatchPolicySnapshot !== undefined;
+  const hasDigest = input.policyDigest !== undefined;
+  if (!hasPolicy && !hasSnapshot && !hasDigest) return { input };
+  if (hasPolicy && (hasSnapshot || hasDigest)) {
+    throw new DispatchPolicyError('POLICY_CONFLICT', 'dispatchPolicy cannot be combined with dispatchPolicySnapshot/policyDigest', { field: 'dispatchPolicy' });
+  }
+  if (!hasPolicy && (!hasSnapshot || !hasDigest)) {
+    throw new DispatchPolicyError('POLICY_INVALID', 'dispatchPolicySnapshot and policyDigest must be supplied together', { field: 'policyDigest' });
+  }
+  const policy = validateFrozenDispatchPolicy(hasPolicy
+    ? input.dispatchPolicy
+    : { ...input.dispatchPolicySnapshot!, policyDigest: input.policyDigest! });
+  const { dispatchPolicySnapshot: _snapshot, policyDigest: _digest, ...rest } = input;
+  return { input: { ...rest, dispatchPolicy: policy }, policy };
 }
 
 function safeSnapshot(value: LedgerTargetSnapshot): void {
@@ -2326,8 +2450,7 @@ export class JobLedger {
     if (binding.businessAcceptanceRecorded) {
       throw new AsyncTodoError('conflict', `Aggregate delivery ${binding.resultRevision} already has its whole-contract acceptance`);
     }
-    const existing = (state.acceptances[job.jobId] ?? []).find(item => item.attemptId === binding.attemptId
-      && item.resultRevision === binding.resultRevision && item.resultDigest === binding.resultDigest);
+    const existing = (state.acceptances[job.jobId] ?? []).find(item => sameAcceptanceVersion(item, binding));
     if (existing) {
       binding.businessAcceptanceRecorded = true;
       throw new AsyncTodoError('conflict', `Aggregate delivery ${binding.resultRevision} already has a ${existing.reviewStatus} acceptance`);
@@ -2504,8 +2627,7 @@ export class JobLedger {
       // its verdict. Checking only an earlier `accepted` would let `changes_requested → accepted` and
       // `accepted → changes_requested` append a second record (and re-fire `continueByConvention()`),
       // leaving two contradictory verdicts for one version and a drifting `terminalReason`.
-      const alreadyDecided = (state.acceptances[input.jobId] ?? []).find(record => record.attemptId === input.attemptId
-        && record.resultRevision === input.resultRevision && record.resultDigest === input.resultDigest);
+      const alreadyDecided = (state.acceptances[input.jobId] ?? []).find(record => sameAcceptanceVersion(record, input));
       if (alreadyDecided) {
         throw new AsyncTodoError('conflict', `Result revision ${input.resultRevision} of job ${input.jobId} was already ${alreadyDecided.reviewStatus}; a result version owns exactly one acceptance`);
       }
@@ -2908,11 +3030,24 @@ export class JobLedger {
     if (ref.sourceId !== state.sourceId) throw new Error(`${name} must use the same ledger source`);
     return this.job(state, origin, ref.jobId);
   }
+  /** Consume boundary: re-verify the frozen snapshot/digest pair before a round starts or is accepted. */
+  private reconcileDispatchPolicy(state: LedgerState, attempt: LedgerAttempt): void {
+    const job = state.jobs[attempt.jobId];
+    if (!job) return;
+    const reconciled = consumeFrozenDispatchPolicy(job.dispatchPolicy, attempt.dispatchPolicy);
+    if (!reconciled) return;
+    if (job.dispatchPolicy?.policyDigest !== reconciled.policyDigest) job.dispatchPolicy = clone(reconciled);
+    if (attempt.dispatchPolicy?.policyDigest !== reconciled.policyDigest) attempt.dispatchPolicy = clone(reconciled);
+  }
   private requestIdentity(input: LedgerPrepareInput): { operation: string; digest: string; requestKey?: string } {
     nonempty(input.originSessionId, 'originSessionId'); nonempty(input.targetSnapshot.targetId, 'targetId');
     if (input.clientRequestId !== undefined) nonempty(input.clientRequestId, 'clientRequestId');
     const operation = input.operation ?? (input.jobId ? 'continue' : 'submit');
     nonempty(operation, 'operation');
+    // P1-3 M1: `dispatchPolicy` is excluded from the request digest. The gateway early read-only
+    // `replay()` runs before target resolution/frozen-policy construction, so the first `prepare()`
+    // (which carries the policy) and a retry replay must compute the same digest; a changed policy
+    // under one `clientRequestId` is detected by the explicit stored-policy comparison in `replay()`.
     const request = { operation, targetId: input.targetSnapshot.targetId,
       input: input.requestDigestInput === undefined ? input.input : input.requestDigestInput, jobId: input.jobId,
       parentJobRef: input.parentJobRef, parentAttemptId: input.parentAttemptId, purpose: input.purpose,
@@ -2923,6 +3058,8 @@ export class JobLedger {
   }
   /** Read-only idempotency check before resolving current target configuration or contacting a Provider. */
   replay(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: true } | undefined {
+    const { input: normalized, policy } = resolveDispatchPolicyInput(input);
+    input = normalized;
     const { digest, requestKey } = this.requestIdentity(input);
     // A request key may itself have moved cold with its job. When the gateway supplies an O(1) in-memory
     // index, consult only that on a hot miss (no archive re-parse for every new submit); otherwise fall
@@ -2931,16 +3068,36 @@ export class JobLedger {
       ? (this.state.requests[requestKey] ?? this.externalRequest(requestKey))
       : undefined;
     if (existing) {
-      if (existing.digest !== digest) throw new Error('clientRequestId conflicts with an existing request');
+      if (existing.digest !== digest) {
+        // P1-3 M1/S4: name the reason. A request that differs from the stored one under the same
+        // clientRequestId is refused; when the stored request is bound to a frozen dispatch policy,
+        // the message says that a changed routing decision needs a new job (replacesJobRef).
+        const storedPolicy = (this.state.jobs[existing.jobId] ?? this.externalJob(existing.jobId))?.dispatchPolicy;
+        throw new Error(storedPolicy
+          ? 'clientRequestId conflicts with an existing request; the existing request is bound to a frozen dispatch policy, so a changed routing/provider/model decision must open a new job with replacesJobRef'
+          : 'clientRequestId conflicts with an existing request');
+      }
       const job = this.state.jobs[existing.jobId] ?? this.externalJob(existing.jobId);
       const attempt = this.state.attempts[existing.attemptId] ?? this.externalAttempt(existing.attemptId);
       if (!job || job.originSessionId !== input.originSessionId) throw new Error('Job not found in origin scope');
       if (!attempt) throw new Error('Attempt not found');
+      if (policy) {
+        // Same clientRequestId + same request digest, but a different frozen policy: fail closed with
+        // POLICY_CONFLICT (expectedDigest/actualDigest) instead of silently reusing the first decision.
+        const stored = job.dispatchPolicy ?? attempt.dispatchPolicy;
+        if (!stored) {
+          throw new DispatchPolicyError('POLICY_CONFLICT', 'clientRequestId was first used without a frozen dispatch policy',
+            { field: 'dispatchPolicy', actualDigest: policy.policyDigest });
+        }
+        consumeFrozenDispatchPolicy(stored, policy);
+      }
       return { job: clone(job), attempt: clone(attempt), idempotent: true };
     }
     return undefined;
   }
   prepare(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: boolean } {
+    const resolvedPolicy = resolveDispatchPolicyInput(input);
+    input = resolvedPolicy.input;
     safeSnapshot(input.targetSnapshot);
     let autoCase: CaseRecord | undefined;
     if (input.autoCase) {
@@ -2967,11 +3124,19 @@ export class JobLedger {
       let seededSteps: StepRecord[] | undefined;
       let queuePlan: { queueId: string; board: AsyncTodoBoard; entries: Array<{ input: TodoItemInput; stepId: string; todoId: string }> } | undefined;
       let singlePlan: { board: AsyncTodoBoard; todoId: string; stepId: string } | undefined;
+      let policyForAttempt: FrozenDispatchPolicy | undefined;
       if (input.jobId) {
         // A continue may target a job whose terminal record already moved cold: bring it back hot first.
         this.rehydrateInto(state, input.jobId);
         job = this.job(state, input.originSessionId, input.jobId);
         if (job.targetId !== input.targetSnapshot.targetId) throw new Error('Continue must preserve the original target');
+        const reconciledPolicy = consumeFrozenDispatchPolicy(job.dispatchPolicy, resolvedPolicy.policy);
+        if (reconciledPolicy) {
+          if (job.dispatchPolicy?.policyDigest !== reconciledPolicy.policyDigest) job.dispatchPolicy = clone(reconciledPolicy);
+          policyForAttempt = clone(reconciledPolicy);
+        } else {
+          delete job.dispatchPolicy;
+        }
         if (job.acceptanceLock) {
           if (acceptanceLock && !sameJson(job.acceptanceLock, acceptanceLock)) throw new Error('acceptanceLock is immutable after execution_submit');
         } else if (acceptanceLock) job.acceptanceLock = clone(acceptanceLock);
@@ -3057,6 +3222,7 @@ export class JobLedger {
           if (prior && prior.goal !== autoCase.goal) throw new Error('This case already exists with another goal');
           if (!prior) list[key] = { ...autoCase, createdAt: timestamp, updatedAt: timestamp };
         }
+        policyForAttempt = resolvedPolicy.policy ? clone(resolvedPolicy.policy) : undefined;
         job = { sourceId: state.sourceId, jobId: randomUUID(), originSessionId: input.originSessionId, accessScopeRef: input.originSessionId,
           originKind: 'session', originRef: input.originSessionId, targetId: input.targetSnapshot.targetId, currentAttemptId: '',
           executionStatus: 'not_started', inFlightAttemptIds: [], unresolvedAttemptIds: [], jobVersion: 0, createdAt: timestamp,
@@ -3072,6 +3238,7 @@ export class JobLedger {
           ...(input.workflowRef ? { workflowRef: validatedWorkflowRef(input.workflowRef) } : {}),
           ...(input.stepRuntime ? { stepRuntime: clone(input.stepRuntime) } : {}),
           ...(input.sessions ? { sessions: clone(input.sessions) } : {}),
+          ...(policyForAttempt ? { dispatchPolicy: clone(policyForAttempt) } : {}),
           ...(queuePlan ? { asyncTodoQueueId: queuePlan.queueId, queueRevision: 1 } : {}),
           ...(singlePlan ? { asyncTodoId: singlePlan.todoId } : {}),
           ...(mountedSkills ? { mountedSkills: clone(mountedSkills) } : {}),
@@ -3092,6 +3259,7 @@ export class JobLedger {
         ...(input.stepId ? { stepId: input.stepId } : {}),
         ...(input.stepAttemptIndex !== undefined ? { stepAttemptIndex: input.stepAttemptIndex } : {}),
         ...(input.sessionRole ? { sessionRole: input.sessionRole } : {}),
+        ...(policyForAttempt ? { dispatchPolicy: clone(policyForAttempt) } : {}),
         // PR-T1: the first anchor of the immutable six-segment clock. Later transitions only fill in
         // the segments they actually observe (write-once `??=`), never rewrite this one.
         timing: { preparedAt: timestamp } };
@@ -3141,6 +3309,7 @@ export class JobLedger {
     return this.mutate(state => {
       const attempt = this.attempt(state, attemptId);
       if (attempt.submissionStatus !== 'prepared') throw new Error('Only a prepared attempt may begin dispatch');
+      this.reconcileDispatchPolicy(state, attempt);
       attempt.submissionStatus = 'dispatching'; attempt.updatedAt = now();
       // An attempt written before PR-T1 has no timing yet; back-fill its prepared anchor from `createdAt`
       // so the dispatch segment is measurable without inventing a timestamp.
@@ -3148,12 +3317,65 @@ export class JobLedger {
       this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.dispatching'); return attempt;
     });
   }
+  /**
+   * Record a submission-time route that has NOT been proven by Task acceptance. The source is always
+   * `declared`; an existing `actual` route is never downgraded. Pre-Task rejections and
+   * `submission_unknown` therefore leave only a declared trail, never a fabricated actual one.
+   */
+  recordDeclaredRouting(attemptId: string, routing: AttemptRoutingRecord, policyDigest?: string): LedgerAttempt {
+    assertRoutingRecord(routing);
+    const current = this.hotAttempt(attemptId);
+    if (current?.routing?.routeSource === 'actual') return clone(current);
+    return this.mutate(state => {
+      const attempt = this.attempt(state, attemptId);
+      if (attempt.routing?.routeSource === 'actual') return attempt;
+      const { routing: declared } = this.integrateRouting(attempt, routing, 'declared', policyDigest);
+      if (attempt.routing && canonical(attempt.routing) === canonical(declared)) return attempt;
+      attempt.routing = declared; attempt.updatedAt = now();
+      this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.routing_declared', { routing: declared });
+      return attempt;
+    });
+  }
+  /** Merge a routing write under an explicit provenance; only `accept()` may pass 'actual'. */
+  private integrateRouting(attempt: LedgerAttempt, incoming: AttemptRoutingRecord, source: 'actual' | 'declared',
+    policyDigest?: string): { routing: AttemptRoutingRecord; guarded: boolean } {
+    assertRoutingRecord(incoming);
+    const previous = attempt.routing, previousSource = routingProvenanceOf(previous);
+    const mergedFacts = (routeSource: AttemptRoutingRecord['routeSource']): AttemptRoutingRecord => ({
+      ...clone(incoming), routeSource,
+      targetId: incoming.targetId ?? attempt.targetId,
+      ...(incoming.connectionId === undefined && attempt.connectionId !== undefined ? { connectionId: attempt.connectionId } : {}),
+      ...(incoming.connectionVersion === undefined && attempt.connectionVersion !== undefined ? { connectionVersion: attempt.connectionVersion } : {}),
+      ...(policyDigest !== undefined ? { policyDigest }
+        : (incoming.policyDigest !== undefined ? { policyDigest: incoming.policyDigest }
+          : (previous?.policyDigest !== undefined ? { policyDigest: previous.policyDigest } : {}))),
+    });
+    // S1: a plain observation can never rewrite a proven actual route's selected/fallbacks while
+    // keeping `actual` provenance. Only an identical restatement of the stored facts is a no-op;
+    // anything else is guarded and retains the exact previous record.
+    if (source === 'declared' && previousSource === 'actual') {
+      const restatement = mergedFacts('actual');
+      const identical = previous !== undefined && canonical(restatement) === canonical(previous);
+      return { routing: clone(previous ?? restatement), guarded: !identical };
+    }
+    // A plain observation cannot promote declared/legacy to actual. Refuse the whole write so a forged
+    // `actual` record cannot replace the declared facts either; only `accept()` can promote a route.
+    if (source === 'declared' && incoming.routeSource === 'actual' && previousSource !== 'actual') {
+      return { routing: clone(previous ?? { ...clone(incoming), routeSource: 'declared' as const }), guarded: true };
+    }
+    // Never downgrade a proven route, and never let a plain observation manufacture an actual one.
+    const routeSource = source === 'actual'
+      ? (incoming.routeSource === 'declared' ? 'declared' : 'actual')
+      : 'declared';
+    return { routing: mergedFacts(routeSource), guarded: false };
+  }
   accept(attemptId: string, backendRunRef: BackendRunRef, observation: LedgerObservation = {}): LedgerAttempt {
     canonical(backendRunRef);
     if (![backendRunRef.taskId, backendRunRef.flowRunId, backendRunRef.runId].some(value => typeof value === 'string' && value.trim())) throw new Error('Backend acceptance requires a run reference');
     return this.mutate(state => {
       const attempt = this.attempt(state, attemptId);
       if (!['dispatching', 'submission_unknown', 'accepted'].includes(attempt.submissionStatus)) throw new Error('Attempt is not awaiting backend acceptance');
+      this.reconcileDispatchPolicy(state, attempt);
       if (attempt.backendRunRef) {
         for (const [key, value] of Object.entries(attempt.backendRunRef)) {
           if (backendRunRef[key] !== undefined && canonical(backendRunRef[key]) !== canonical(value)) throw new Error('Backend run reference cannot be replaced');
@@ -3162,9 +3384,14 @@ export class JobLedger {
       const previousStatus = attempt.executionStatus;
       const previousResultRevision = attempt.result?.resultRevision;
       const previousResultDigest = attempt.result?.resultDigest;
+      const previousRoutingSource = routingProvenanceOf(attempt.routing);
       attempt.backendRunRef = { ...attempt.backendRunRef, ...clone(backendRunRef) }; attempt.submissionStatus = 'accepted';
-      this.applyObservation(attempt, { ...observation, executionStatus: observation.executionStatus ?? (attempt.executionStatus === 'not_started' ? 'submitted' : attempt.executionStatus) });
+      this.applyObservation(attempt, { ...observation, executionStatus: observation.executionStatus ?? (attempt.executionStatus === 'not_started' ? 'submitted' : attempt.executionStatus) }, { accepted: true });
       this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.accepted', { backendRunRef: attempt.backendRunRef, ...(attempt.routing ? { routing: attempt.routing } : {}) });
+      if (previousRoutingSource !== 'actual' && routingProvenanceOf(attempt.routing) === 'actual') {
+        this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.routing_actual',
+          { routing: attempt.routing, previousRoutingSource });
+      }
       // S3: the status signal is `refresh()`'s job; a result-only change has to be reported from here,
       // because the attempt record was already updated in place before the event ran.
       if (attempt.executionStatus === previousStatus
@@ -3195,8 +3422,11 @@ export class JobLedger {
       this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.submission_unknown', { diagnostic }); return attempt;
     });
   }
-  private applyObservation(attempt: LedgerAttempt, input: LedgerObservation): boolean {
+  private applyObservation(attempt: LedgerAttempt, input: LedgerObservation, options: { accepted?: boolean } = {}): {
+    conflict: boolean; routingGuard?: { reason: string; requested: string; retained: string }
+  } {
     const timestamp = input.checkedAt ?? now(), completedBefore = attempt.executionStatus === 'completed'; let conflict = false;
+    let routingGuard: { reason: string; requested: string; retained: string } | undefined;
     if (input.executionStatus !== undefined) {
       if (!statuses.has(input.executionStatus)) throw new Error('Unknown execution status');
       const previous = attempt.executionStatus, next = input.executionStatus;
@@ -3218,7 +3448,17 @@ export class JobLedger {
     if (input.providerState !== undefined && !conflict) attempt.providerState = input.providerState;
     if (input.phase !== undefined && !conflict) attempt.phase = input.phase;
     if (input.diagnostic !== undefined && !conflict) attempt.diagnostic = input.diagnostic;
-    if (input.routing !== undefined && !conflict) attempt.routing = clone(input.routing);
+    if (input.routing !== undefined && !conflict) {
+      const integrated = this.integrateRouting(attempt, input.routing, options.accepted === true ? 'actual' : 'declared');
+      attempt.routing = integrated.routing;
+      if (integrated.guarded) routingGuard = {
+        reason: routingProvenanceOf(attempt.routing) === 'actual'
+          ? 'actual_route_cannot_be_rewritten_by_observation'
+          : 'declared_route_cannot_be_promoted_outside_accept',
+        requested: input.routing.routeSource === 'actual' ? 'actual' : 'declared',
+        retained: routingProvenanceOf(attempt.routing),
+      };
+    }
     if (input.error !== undefined && !conflict) attempt.error = clone(input.error);
     // PR-T2: host usage is a measurement of the round, not a status transition. A conflicting status
     // observation must not erase it, and `mergeAttemptMetrics` keeps every recorded field.
@@ -3264,12 +3504,16 @@ export class JobLedger {
       }
       attempt.result = result;
     }
-    return conflict;
+    return { conflict, ...(routingGuard ? { routingGuard } : {}) };
+  }
+  private hasLatestRoutingGuard(jobId: string, attemptId: string, guard: { reason: string; requested: string; retained: string }): boolean {
+    const last = [...this.state.events].reverse().find(event => event.type === 'attempt.routing_guard' && event.attemptId === attemptId);
+    return Boolean(last && canonical(last.data) === canonical(guard));
   }
   /** The core facts an observation can change; `checkedAt`/`observedAt` are deliberately excluded. */
   private observationFacts(item: LedgerAttempt) {
     return { status: item.executionStatus, providerState: item.providerState, phase: item.phase, stale: item.stale,
-      diagnostic: item.diagnostic, error: item.error, timing: item.timing, metrics: item.metrics,
+      diagnostic: item.diagnostic, error: item.error, timing: item.timing, metrics: item.metrics, routing: item.routing,
       backendSessionId: item.backendRunRef?.sessionId,
       result: item.result ? { ...item.result, observedAt: undefined } : undefined };
   }
@@ -3285,15 +3529,22 @@ export class JobLedger {
     if (existing.submissionStatus !== 'accepted') throw new Error('Observe requires confirmed backend acceptance');
     // Dry-run the observation on a single-attempt clone: only a real fact change is worth cloning the whole
     // ledger and rewriting the (multi-megabyte) state file. Repeated idle polling just refreshes checkedAt.
-    const candidate = clone(existing), conflict = this.applyObservation(candidate, input);
+    const candidate = clone(existing), dry = this.applyObservation(candidate, input), conflict = dry.conflict;
     if (canonical(this.observationFacts(existing)) === canonical(this.observationFacts(candidate))) {
       existing.checkedAt = candidate.checkedAt;
+      // A guarded routing write leaves no fact change, but must still be audited once per distinct guard.
+      if (dry.routingGuard && !this.hasLatestRoutingGuard(existing.jobId, attemptId, dry.routingGuard)) {
+        this.mutate(state => {
+          const guardedJob = state.jobs[existing.jobId];
+          if (guardedJob) this.event(state, guardedJob, attemptId, 'attempt.routing_guard', dry.routingGuard);
+        });
+      }
       return { attempt: clone(existing), persisted: false };
     }
     const attempt = this.mutate(state => {
       const live = this.attempt(state, attemptId);
       const previous = clone(live);
-      this.applyObservation(live, input);
+      const observed = this.applyObservation(live, input);
       const statusChanged = previous.executionStatus !== live.executionStatus;
       const resultChanged = previous.result?.resultRevision !== live.result?.resultRevision
         || previous.result?.resultDigest !== live.result?.resultDigest;
@@ -3301,6 +3552,9 @@ export class JobLedger {
         conflict ? 'attempt.observation_conflict' : statusChanged ? 'attempt.state_changed' : 'attempt.result_updated',
         live.result?.resultRevision && previous.result?.resultRevision !== live.result.resultRevision
           ? { resultRevision: live.result.resultRevision, resultDigest: live.result.resultDigest, previousResultRevision: previous.result?.resultRevision } : undefined);
+      if (observed.routingGuard) {
+        this.event(state, state.jobs[live.jobId]!, attemptId, 'attempt.routing_guard', observed.routingGuard);
+      }
       // S3 (Round 2 CR): a NEW result version is real business activity even when the status stays
       // `completed`. `refresh()` cannot observe it (the attempt was already updated in place), so the
       // re-projection and the quiet-epoch advance happen here, in the same mutation.
@@ -3424,6 +3678,35 @@ export class JobLedger {
       return clone(attempt);
     });
   }
+  /**
+   * The provisional acceptance note already recorded for this exact result version, if any. A repeated
+   * `pending` for the same round and the same verdict is the SAME process note, so the timeline keeps
+   * one entry for it instead of one per retry.
+   */
+  private pendingAcceptanceEvent(state: LedgerState, jobId: string, record: BusinessAcceptance): LedgerEvent | undefined {
+    const notes = state.events.filter(event => event.jobId === jobId && event.type === 'job.acceptance_pending');
+    const last = notes.at(-1);
+    const data = last?.data as BusinessAcceptance | undefined;
+    if (!last || !data) return undefined;
+    return sameAcceptanceVersion(data, record) && data.reviewStatus === record.reviewStatus ? last : undefined;
+  }
+  /**
+   * Record ONE business verdict about the current completed round.
+   *
+   * The natural idempotency key is (jobId, attemptId, resultRevision, resultDigest): the job, the round
+   * and the exact result bytes the verdict is about. P1-5 makes that key the ledger's contract:
+   *
+   *   - the SAME verdict for the SAME key is a REPLAY, not a new decision: the original record is
+   *     returned unchanged and NOTHING is appended;
+   *   - a DIFFERENT verdict (or a different `clientRequestId`) for the SAME key contradicts a decision
+   *     that is already durable, so it is refused with a structured conflict instead of appending a
+   *     second, contradictory record for one result version;
+   *   - `pending` is not a verdict at all: it is a provisional process event. It never enters
+   *     `acceptances`, so the first real verdict for that result version is still the first one.
+   *
+   * The recorded history stays append-only across rounds: an older round's acceptance is never
+   * overwritten or dropped, so `acceptanceHistory` keeps every verdict the job ever received.
+   */
   acceptance(originSessionId: string, jobId: string, input: Omit<BusinessAcceptance, 'recordedAt'>): BusinessAcceptance {
     return this.mutate(state => {
       const job = this.job(state, originSessionId, jobId), attempt = this.attempt(state, input.attemptId);
@@ -3433,6 +3716,20 @@ export class JobLedger {
       if (attempt.result?.resultRevision !== input.resultRevision || attempt.result?.resultDigest !== input.resultDigest) throw new Error('Acceptance does not match the recorded result revision and digest');
       if (!['pending', 'accepted', 'changes_requested'].includes(input.reviewStatus)) throw new Error('Unknown business acceptance status');
       const record = { ...clone(input), recordedAt: now() };
+      if (record.reviewStatus === 'pending') {
+        // A provisional verdict is a process event only: it never becomes an acceptance record, and a
+        // repeated note for the same result version is not written to the timeline twice.
+        if (!this.pendingAcceptanceEvent(state, jobId, record)) this.event(state, job, input.attemptId, 'job.acceptance_pending', record);
+        return record;
+      }
+      const prior = (state.acceptances[jobId] ?? []).find(item => sameAcceptanceVersion(item, record));
+      if (prior) {
+        if (prior.reviewStatus === record.reviewStatus && sameClientRequestId(prior.clientRequestId, record.clientRequestId)) return clone(prior);
+        const reason = prior.reviewStatus !== record.reviewStatus
+          ? `was already ${prior.reviewStatus}`
+          : `was already decided with clientRequestId ${prior.clientRequestId ?? '(none)'}`;
+        throw new AcceptanceConflictError(`Result revision ${record.resultRevision} of job ${jobId} ${reason}; a result version owns exactly one acceptance`);
+      }
       (state.acceptances[jobId] ??= []).push(record);
       this.event(state, job, input.attemptId, 'job.acceptance_recorded', record); return record;
     });

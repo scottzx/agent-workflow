@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { JobLedger, type LedgerState } from '../src/execution/ledger.js';
+import { AcceptanceConflictError, JobLedger, type LedgerState } from '../src/execution/ledger.js';
 
 const target = { targetId: 'ppt', configVersion: 1, connectionId: 'local', connectionVersion: 1, provider: 'a2a', remote: 'dsh' };
 const input = { originSessionId: 'root', targetSnapshot: target, input: { prompt: 'produce slides', cwd: '/project' } };
@@ -404,4 +404,95 @@ test('commitColdArchive drops the archived jobs\' attempts from hot state and ke
   assert.equal(state.attempts[a.attempt.attemptId], undefined);
   assert.equal(state.attempts[b.attempt.attemptId], undefined);
   for (const attempt of Object.values(state.attempts)) assert.ok(state.jobs[attempt.jobId], 'no orphan attempts remain in hot state');
+});
+
+// -------------------------------------------------------------------------------------------------
+// P1-5 — one result version owns exactly one business acceptance.
+//
+// The natural idempotency key is (jobId, attemptId, resultRevision, resultDigest). The SAME verdict
+// for that key is a replay, a DIFFERENT verdict for it is a contradiction, and `pending` is a
+// provisional process event that never becomes a verdict.
+// -------------------------------------------------------------------------------------------------
+
+test('P1-5: the same verdict for the same result version is an idempotent replay, not a second record', () => {
+  const { ledger } = fixture(), first = running(ledger), id = first.attempt.attemptId;
+  ledger.observe(id, { executionStatus: 'completed', resultDigest: 'digest-v1', resultRevision: 'v1' });
+  const review = { attemptId: id, resultDigest: 'digest-v1', resultRevision: 'v1',
+    reviewStatus: 'accepted' as const, decidedBy: { kind: 'person' as const, id: 'owner' } };
+  const recorded = ledger.acceptance('root', first.job.jobId, review);
+  assert.equal(recorded.reviewStatus, 'accepted');
+  const events = ledger.events('root', first.job.jobId).length;
+  const replay = ledger.acceptance('root', first.job.jobId, review);
+  assert.deepEqual(replay, recorded, 'a replay returns the ORIGINAL record');
+  assert.equal(ledger.get('root', first.job.jobId).acceptanceHistory.length, 1, 'and appends nothing');
+  assert.equal(ledger.events('root', first.job.jobId).length, events, 'and writes no second event');
+  replay.note = 'mutated by the caller';
+  assert.equal(ledger.get('root', first.job.jobId).businessAcceptance?.note, undefined,
+    'the replay is a copy, not the stored record');
+});
+
+test('P1-5: a different verdict for the same result version is refused with a structured conflict', () => {
+  const { ledger } = fixture(), first = running(ledger), id = first.attempt.attemptId;
+  ledger.observe(id, { executionStatus: 'completed', resultDigest: 'digest-v1', resultRevision: 'v1' });
+  ledger.acceptance('root', first.job.jobId, { attemptId: id, resultDigest: 'digest-v1', resultRevision: 'v1', reviewStatus: 'accepted' });
+  assert.throws(() => ledger.acceptance('root', first.job.jobId, { attemptId: id, resultDigest: 'digest-v1', resultRevision: 'v1', reviewStatus: 'changes_requested' }),
+    (error: unknown) => error instanceof AcceptanceConflictError && error.code === 'conflict');
+  const view = ledger.get('root', first.job.jobId);
+  assert.equal(view.acceptanceHistory.length, 1, 'the refused verdict changed nothing');
+  assert.equal(view.businessAcceptance?.reviewStatus, 'accepted', 'and the first verdict still stands');
+});
+
+test('P1-5: two named client requests cannot both decide the same result version', () => {
+  const { ledger } = fixture(), first = running(ledger), id = first.attempt.attemptId;
+  ledger.observe(id, { executionStatus: 'completed', resultDigest: 'digest-v1', resultRevision: 'v1' });
+  const review = { attemptId: id, resultDigest: 'digest-v1', resultRevision: 'v1', reviewStatus: 'accepted' as const };
+  const recorded = ledger.acceptance('root', first.job.jobId, { ...review, clientRequestId: 'req-1' });
+  assert.equal(recorded.clientRequestId, 'req-1', 'the token is persisted with the verdict');
+  const replay = ledger.acceptance('root', first.job.jobId, { ...review, clientRequestId: 'req-1' });
+  assert.deepEqual(replay, recorded, 'the same named request replays idempotently');
+  assert.throws(() => ledger.acceptance('root', first.job.jobId, { ...review, clientRequestId: 'req-2' }), AcceptanceConflictError);
+  assert.equal(ledger.get('root', first.job.jobId).acceptanceHistory.length, 1, 'a different request never appends a second verdict');
+});
+
+test('P1-5: a pending verdict is a process event and never becomes an acceptance record', () => {
+  const { ledger } = fixture(), first = running(ledger), id = first.attempt.attemptId;
+  ledger.observe(id, { executionStatus: 'completed', resultDigest: 'digest-v1', resultRevision: 'v1' });
+  const review = { attemptId: id, resultDigest: 'digest-v1', resultRevision: 'v1', reviewStatus: 'pending' as const };
+  const pending = ledger.acceptance('root', first.job.jobId, review);
+  assert.equal(pending.reviewStatus, 'pending');
+  const view = ledger.get('root', first.job.jobId);
+  assert.equal(view.acceptanceHistory.length, 0, 'pending never enters acceptances');
+  assert.equal(view.businessAcceptance, undefined, 'and is not the job acceptance');
+  const notes = () => ledger.events('root', first.job.jobId).filter(event => event.type === 'job.acceptance_pending');
+  assert.equal(notes().length, 1, 'it is a timeline event');
+  ledger.acceptance('root', first.job.jobId, review);
+  assert.equal(notes().length, 1, 'the same provisional note is not written twice');
+  ledger.acceptance('root', first.job.jobId, { ...review, reviewStatus: 'accepted' });
+  const settled = ledger.get('root', first.job.jobId);
+  assert.equal(settled.acceptanceHistory.length, 1, 'the first real verdict is still the first one');
+  assert.equal(settled.businessAcceptance?.reviewStatus, 'accepted');
+});
+
+test('P1-5: the acceptance history keeps every round and never overwrites an older verdict', () => {
+  const { ledger } = fixture(), first = running(ledger), id = first.attempt.attemptId;
+  ledger.observe(id, { executionStatus: 'completed', resultDigest: 'digest-v1', resultRevision: 'v1' });
+  ledger.acceptance('root', first.job.jobId, { attemptId: id, resultDigest: 'digest-v1', resultRevision: 'v1', reviewStatus: 'accepted' });
+  const second = ledger.prepare({ ...input, jobId: first.job.jobId });
+  ledger.markDispatching(second.attempt.attemptId);
+  ledger.accept(second.attempt.attemptId, { provider: 'a2a', remote: 'dsh', taskId: second.attempt.attemptId, contextId: 'context' }, { executionStatus: 'working' });
+  ledger.observe(second.attempt.attemptId, { executionStatus: 'completed', resultDigest: 'digest-v2', resultRevision: 'v2' });
+  ledger.acceptance('root', first.job.jobId, { attemptId: second.attempt.attemptId, resultDigest: 'digest-v2', resultRevision: 'v2', reviewStatus: 'changes_requested' });
+  const view = ledger.get('root', first.job.jobId);
+  assert.equal(view.acceptanceHistory.length, 2, 'both rounds are kept');
+  assert.deepEqual(view.acceptanceHistory.map(item => item.reviewStatus), ['accepted', 'changes_requested']);
+  assert.equal(view.businessAcceptance?.reviewStatus, 'changes_requested', 'the current round owns the job acceptance');
+  assert.equal(view.businessAcceptance?.attemptId, second.attempt.attemptId);
+});
+
+test('P1-5: the existing acceptance preconditions still hold for the shared path', () => {
+  const { ledger } = fixture(), first = running(ledger), id = first.attempt.attemptId;
+  ledger.observe(id, { executionStatus: 'completed', resultDigest: 'digest-v1', resultRevision: 'v1' });
+  assert.throws(() => ledger.acceptance('root', first.job.jobId, { attemptId: id, resultDigest: 'wrong', resultRevision: 'v1', reviewStatus: 'accepted' }), /does not match/);
+  ledger.prepare({ ...input, jobId: first.job.jobId });
+  assert.throws(() => ledger.acceptance('root', first.job.jobId, { attemptId: id, resultDigest: 'digest-v1', resultRevision: 'v1', reviewStatus: 'accepted' }), /current completed attempt/);
 });
