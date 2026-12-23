@@ -27,6 +27,14 @@ const FAILURE_MESSAGES: Record<NonNullable<A2ARunResult['failureReason']>, strin
   interrupted: 'DSH task execution was interrupted',
 };
 
+const settledStates = new Set<TaskState>([
+  TaskState.TASK_STATE_COMPLETED,
+  TaskState.TASK_STATE_FAILED,
+  TaskState.TASK_STATE_CANCELED,
+  TaskState.TASK_STATE_REJECTED,
+  TaskState.TASK_STATE_INPUT_REQUIRED,
+]);
+
 export interface A2AExecutionOptions {
   /** Trusted host policy. All A2A executions are automatic; request metadata cannot override it. */
   capacity?: CapacityOptions;
@@ -285,6 +293,7 @@ export class A2ASessionExecutor implements AgentExecutor {
     const done = new Promise<void>(resolve => { finish = resolve; });
     this.active.set(context.taskId, { controller, done });
     let published = false;
+    let settled = false;
     let target: A2ATarget | undefined;
     let returnedError: SafeError | undefined;
     let returnedFailureMessage: string | undefined;
@@ -312,6 +321,7 @@ export class A2ASessionExecutor implements AgentExecutor {
     // have several input-required turns, each with its own message identity.
     const requestId = a2aRequestId(context.taskId, context.userMessage.messageId);
     const status = (state: TaskState, text?: string, error?: SafeError, capacity?: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number }, slots?: { taskSlot: { limit: number; used: number }; processSlot: { limit: number; used: number; headWaitMs: number } }): void => {
+      if (settledStates.has(state)) settled = true;
       bus.publish(AgentEvent.statusUpdate({ taskId: context.taskId, contextId: context.contextId,
         status: { state, timestamp: new Date().toISOString(), message: text ? Message.fromJSON({
           messageId: randomUUID(), role: 'ROLE_AGENT', contextId: context.contextId, taskId: context.taskId, parts: [{ text }],
@@ -443,13 +453,15 @@ export class A2ASessionExecutor implements AgentExecutor {
       // model using a memory observation taken before that work.
       await beforeStart();
       const onCapacity = (pending: { code: 'CAPACITY_PENDING'; position: number; waitedMs: number } | undefined): void => {
-        if (!target?.agentPreset?.startsWith('oneagents-acp-')) return;
+        if (settled || !target?.agentPreset?.startsWith('oneagents-acp-')) return;
         void this.capacity.slotView().then(slots => {
+          if (settled) return;
           if (pending) {
             submitted();
             status(TaskState.TASK_STATE_SUBMITTED, 'CAPACITY_PENDING', undefined, pending, slots);
           } else status(TaskState.TASK_STATE_WORKING, undefined, undefined, undefined, slots);
         }).catch(() => {
+          if (settled) return;
           if (pending) {
             submitted();
             status(TaskState.TASK_STATE_SUBMITTED, 'CAPACITY_PENDING', undefined, pending);
@@ -467,6 +479,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         : undefined;
       const result = await this.backend.run(target, promptPrefix + prompt, { requestId, signal: controller.signal, beforeStart, onCapacity,
         ...(enrichedExecution ? { execution: enrichedExecution } : {}) });
+      settled = true;
       // M2: take the DIRECT sample the moment the turn returns, BEFORE the first metadata build.
       //
       // The build below can throw on its own (artifact validation, a preflight directory that moved),
@@ -512,6 +525,7 @@ export class A2ASessionExecutor implements AgentExecutor {
         ? toSafeError(returnedError, { origin: 'a2a', operationId: requestId }) : undefined;
       status(result.outcome === 'completed' ? TaskState.TASK_STATE_COMPLETED : result.outcome === 'input-required' ? TaskState.TASK_STATE_INPUT_REQUIRED : TaskState.TASK_STATE_FAILED, returnedFailureMessage ?? error?.message ?? result.detail, error);
     } catch (error) {
+      settled = true;
       if (error instanceof CapacityError) capacityFailure = error;
       if (!published) bus.publish(AgentEvent.task(Task.fromJSON({ id: context.taskId, contextId: context.contextId,
         status: { state: 'TASK_STATE_SUBMITTED', timestamp: new Date().toISOString() } })));
@@ -533,6 +547,7 @@ export class A2ASessionExecutor implements AgentExecutor {
       const modelCode = sessionFailureCode(error);
       status(controller.signal.aborted ? TaskState.TASK_STATE_CANCELED : TaskState.TASK_STATE_FAILED, capacityFailure?.message ?? modelFailureMessage(error, modelCode) ?? returnedFailureMessage ?? safe.message, safe);
     } finally {
+      settled = true;
       // Release failures retain the durable reservation and cannot strand close().
       try { await capacityLease?.release(); }
       catch { console.warn('ACP task capacity reservation could not be released'); }
