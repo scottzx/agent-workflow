@@ -3476,8 +3476,11 @@ export class RemoteAgentGateway {
     if (method === 'ticket_submit') {
       const jobId = typeof executionParams.jobId === 'string' ? executionParams.jobId : '';
       if (!jobId) throw new Error('ticket_submit requires jobId');
-      const attemptId = typeof executionParams.attemptId === 'string' ? executionParams.attemptId : '';
-      const sessionId = typeof executionParams.sessionId === 'string' ? executionParams.sessionId : undefined;
+      // The CLI names only the job; execution resolves that to the job's current attempt. The gateway's
+      // submission wrapper needs the same resolution so its precheck/fan-out lookup addresses that attempt.
+      const current = executionParams.via === 'cli' ? this.ledger.currentAttempt(jobId) : undefined;
+      const attemptId = current?.attemptId ?? (typeof executionParams.attemptId === 'string' ? executionParams.attemptId : '');
+      const sessionId = current ? current.sessionId : (typeof executionParams.sessionId === 'string' ? executionParams.sessionId : undefined);
       const origin = this.ledger.executorOrigin(jobId, attemptId, sessionId ?? '');
       const view = this.ledger.get(origin, jobId);
       const before = this.ledger.ticket(origin, jobId);
