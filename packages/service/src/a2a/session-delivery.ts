@@ -480,6 +480,7 @@ function summaryOf(bindings: readonly StoredBinding[], deliveries: readonly Deli
 export interface SessionDeliveryStore {
   readonly healthy: boolean;
   loadBindings(): StoredBinding[];
+  findBinding(originSessionId: string): StoredBinding | undefined;
   upsertBinding(binding: StoredBinding): void;
   findDelivery(originSessionId: string, messageId: string): Delivery | undefined;
   insertDelivery(delivery: Delivery): void;
@@ -516,6 +517,9 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
   private storageFailed = false;
   private closed = false;
   private txDepth = 0;
+  private readonly bindingByOrigin = new Map<string, StoredBinding>();
+  private readonly deliveryByKey = new Map<string, Delivery>();
+  private readonly targetDeliveryByKey = new Map<string, TargetDelivery>();
 
   constructor(directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -528,6 +532,22 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       this.state = { version: 1, bindings: [], deliveries: [], targetDeliveries: [], hostMigrations: [] };
+    }
+    this.rebuildIndexes();
+  }
+
+  private static compositeKey(scope: string, messageId: string): string { return `${scope}\0${messageId}`; }
+
+  private rebuildIndexes(): void {
+    this.bindingByOrigin.clear();
+    for (const binding of this.state.bindings) this.bindingByOrigin.set(binding.originSessionId, binding);
+    this.deliveryByKey.clear();
+    for (const delivery of this.state.deliveries) {
+      this.deliveryByKey.set(JsonSessionDeliveryStore.compositeKey(delivery.originSessionId, delivery.messageId), delivery);
+    }
+    this.targetDeliveryByKey.clear();
+    for (const delivery of this.state.targetDeliveries) {
+      this.targetDeliveryByKey.set(JsonSessionDeliveryStore.compositeKey(delivery.targetKey, delivery.messageId), delivery);
     }
   }
 
@@ -556,33 +576,58 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
     }
   }
   loadBindings(): StoredBinding[] { return this.state.bindings; }
+  findBinding(originSessionId: string): StoredBinding | undefined { return this.bindingByOrigin.get(originSessionId); }
   upsertBinding(binding: StoredBinding): void {
-    const index = this.state.bindings.findIndex(value => value.originSessionId === binding.originSessionId);
-    if (index >= 0) {
-      const previous = this.state.bindings[index]!;
-      this.state.bindings[index] = binding;
-      try { this.save(); } catch (error) { this.state.bindings[index] = previous; throw error; }
+    const previous = this.bindingByOrigin.get(binding.originSessionId);
+    if (previous) {
+      const index = this.state.bindings.indexOf(previous);
+      if (index >= 0) this.state.bindings[index] = binding;
+      this.bindingByOrigin.set(binding.originSessionId, binding);
+      try { this.save(); } catch (error) {
+        if (index >= 0) this.state.bindings[index] = previous;
+        this.bindingByOrigin.set(binding.originSessionId, previous);
+        throw error;
+      }
     } else {
       this.state.bindings.push(binding);
-      try { this.save(); } catch (error) { this.state.bindings.pop(); throw error; }
+      this.bindingByOrigin.set(binding.originSessionId, binding);
+      try { this.save(); } catch (error) {
+        this.state.bindings.pop();
+        this.bindingByOrigin.delete(binding.originSessionId);
+        throw error;
+      }
     }
   }
   findDelivery(originSessionId: string, messageId: string): Delivery | undefined {
-    return this.state.deliveries.find(value => value.originSessionId === originSessionId && value.messageId === messageId);
+    return this.deliveryByKey.get(JsonSessionDeliveryStore.compositeKey(originSessionId, messageId));
   }
   insertDelivery(delivery: Delivery): void {
+    const key = JsonSessionDeliveryStore.compositeKey(delivery.originSessionId, delivery.messageId);
+    const previous = this.deliveryByKey.get(key);
     this.state.deliveries.push(delivery);
-    try { this.save(); } catch (error) { this.state.deliveries.pop(); throw error; }
+    this.deliveryByKey.set(key, delivery);
+    try { this.save(); } catch (error) {
+      this.state.deliveries.pop();
+      if (previous !== undefined) this.deliveryByKey.set(key, previous); else this.deliveryByKey.delete(key);
+      throw error;
+    }
   }
   updateDeliveries(): void { this.save(); }
   listActiveDeliveries(): Delivery[] { return this.state.deliveries; }
   listDeliveriesByOrigin(originSessionId: string): Delivery[] { return this.state.deliveries.filter(value => value.originSessionId === originSessionId); }
   findTargetDelivery(targetKey: string, messageId: string): TargetDelivery | undefined {
-    return this.state.targetDeliveries.find(value => value.targetKey === targetKey && value.messageId === messageId);
+    return this.targetDeliveryByKey.get(JsonSessionDeliveryStore.compositeKey(targetKey, messageId));
   }
   insertTargetDelivery(delivery: TargetDelivery): void {
+    const key = JsonSessionDeliveryStore.compositeKey(delivery.targetKey, delivery.messageId);
+    const previous = this.targetDeliveryByKey.get(key);
     this.state.targetDeliveries.push(delivery);
-    try { this.save(); } catch (error) { this.state.targetDeliveries.pop(); throw error; }
+    this.targetDeliveryByKey.set(key, delivery);
+    try { this.save(); } catch (error) {
+      this.state.targetDeliveries.pop();
+      if (previous !== undefined) this.targetDeliveryByKey.set(key, previous); else this.targetDeliveryByKey.delete(key);
+      throw error;
+    }
   }
   updateTargetDeliveries(): void { this.save(); }
   listActiveTargetDeliveries(): TargetDelivery[] { return this.state.targetDeliveries; }
@@ -593,17 +638,33 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
   }
   listHostMigrations(): SessionHostMigration[] { return this.state.hostMigrations ?? []; }
   deleteDelivery(originSessionId: string, messageId: string): boolean {
-    const index = this.state.deliveries.findIndex(value => value.originSessionId === originSessionId && value.messageId === messageId);
+    const key = JsonSessionDeliveryStore.compositeKey(originSessionId, messageId);
+    const target = this.deliveryByKey.get(key);
+    if (!target) return false;
+    const index = this.state.deliveries.indexOf(target);
     if (index < 0) return false;
     const removed = this.state.deliveries.splice(index, 1)[0]!;
-    try { this.save(); } catch (error) { this.state.deliveries.splice(index, 0, removed); throw error; }
+    this.deliveryByKey.delete(key);
+    try { this.save(); } catch (error) {
+      this.state.deliveries.splice(index, 0, removed);
+      this.deliveryByKey.set(key, removed);
+      throw error;
+    }
     return true;
   }
   deleteTargetDelivery(targetKey: string, messageId: string): boolean {
-    const index = this.state.targetDeliveries.findIndex(value => value.targetKey === targetKey && value.messageId === messageId);
+    const key = JsonSessionDeliveryStore.compositeKey(targetKey, messageId);
+    const target = this.targetDeliveryByKey.get(key);
+    if (!target) return false;
+    const index = this.state.targetDeliveries.indexOf(target);
     if (index < 0) return false;
     const removed = this.state.targetDeliveries.splice(index, 1)[0]!;
-    try { this.save(); } catch (error) { this.state.targetDeliveries.splice(index, 0, removed); throw error; }
+    this.targetDeliveryByKey.delete(key);
+    try { this.save(); } catch (error) {
+      this.state.targetDeliveries.splice(index, 0, removed);
+      this.targetDeliveryByKey.set(key, removed);
+      throw error;
+    }
     return true;
   }
   summaryCounts(): SessionDeliverySummary { return summaryOf(this.state.bindings, this.state.deliveries, this.state.targetDeliveries); }
@@ -624,6 +685,7 @@ export class JsonSessionDeliveryStore implements SessionDeliveryStore {
     } catch (error) {
       this.txDepth = 0;
       this.state = snapshot;
+      this.rebuildIndexes();
       throw error;
     }
   }
@@ -690,7 +752,7 @@ export class SessionDelivery {
     if (this.closed) throw new Error('Session delivery is closed');
     if (!this.store.healthy) throw new Error('Session delivery storage is unavailable; repair storage and restart the gateway');
   }
-  hasBinding(originSessionId: string): boolean { return this.store.loadBindings().some(value => value.originSessionId === originSessionId); }
+  hasBinding(originSessionId: string): boolean { return this.store.findBinding(originSessionId) !== undefined; }
   hasDelivery(originSessionId: string, messageId: string): boolean { return this.store.findDelivery(originSessionId, messageId) !== undefined; }
   hasTargetDelivery(targetKey: string, messageId: string): boolean { return this.store.findTargetDelivery(targetKey, messageId) !== undefined; }
   /** Configured host aliases, used to resolve an implicit cross-session message target. */
@@ -747,7 +809,7 @@ export class SessionDelivery {
     if (!host) throw new Error('Unknown session host');
     const sessionId = normalizeSessionIdForHost(host, input.sessionId);
     if (host.kind === 'codex' && !z.uuid().safeParse(sessionId).success) throw new Error('Codex session ID must be a thread UUID');
-    const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
+    const previous = this.store.findBinding(input.originSessionId);
     if (previous) {
       if (previous.host !== input.host || previous.sessionId !== sessionId) throw new Error('Origin session is already bound to a different host or session');
       if (previous.hostFingerprint !== fingerprint(host)) throw new Error(HOST_FINGERPRINT_CHANGED_ERROR);
@@ -765,7 +827,7 @@ export class SessionDelivery {
     if (!host) throw new Error('Unknown session host');
     const sessionId = normalizeSessionIdForHost(host, input.sessionId);
     if (host.kind === 'codex' && !z.uuid().safeParse(sessionId).success) throw new Error('Codex session ID must be a thread UUID');
-    const previous = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
+    const previous = this.store.findBinding(input.originSessionId);
     if (previous) {
       if (previous.host !== input.host || previous.sessionId !== sessionId) {
         throw new Error('Origin session is already bound to a different host or session');
@@ -867,7 +929,7 @@ export class SessionDelivery {
   }
 
   capabilitiesOf(originSessionId: string): SessionCapabilities | undefined {
-    const binding = this.store.loadBindings().find(value => value.originSessionId === originSessionId);
+    const binding = this.store.findBinding(originSessionId);
     return binding?.capabilities ? { ...binding.capabilities } : undefined;
   }
 
@@ -900,7 +962,7 @@ export class SessionDelivery {
       }
       return receipt(previous);
     }
-    const binding = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
+    const binding = this.store.findBinding(input.originSessionId);
     if (!binding) throw new Error('Origin session is not bound');
     const now = new Date().toISOString();
     const delivery: Delivery = {
@@ -933,7 +995,7 @@ export class SessionDelivery {
     const byHost = Boolean(input.host || input.sessionId);
     if (byOrigin === byHost) throw new Error('Subscription target must be exactly one of originSessionId or host+sessionId');
     if (byOrigin) {
-      const binding = this.store.loadBindings().find(value => value.originSessionId === input.originSessionId);
+      const binding = this.store.findBinding(input.originSessionId!);
       if (!binding) throw new Error('Subscription origin session is not bound');
       const host = this.getHost(binding.host);
       if (!host) throw new Error('Unknown session host');
@@ -1244,7 +1306,7 @@ export class SessionDelivery {
   get(input: z.output<typeof sessionMessageSchema>): SessionDeliveryReceipt { this.requireWritable(); return receipt(this.find(input)); }
   getBindingStatus(originSessionId: string): SessionBindingStatus {
     this.requireWritable();
-    const stored = this.store.loadBindings().find(value => value.originSessionId === originSessionId);
+    const stored = this.store.findBinding(originSessionId);
     const deliveries = tally(this.store.listDeliveriesByOrigin(originSessionId));
     const blocked = deliveries.unknown > 0 || deliveries.rejected > 0;
     if (!stored) return { originSessionId, bound: false, deliveries, blocked };
