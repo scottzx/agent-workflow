@@ -415,6 +415,7 @@ test('DSH 0.3 webServer routes mark self-authenticated A2A/HMAC and loopback del
     '/a2a/sessions/status',
     '/a2a/sessions/delete',
     '/a2a/artifacts/content',
+    '/a2a/tasks/lookup',
     '/1agents-acp/role-rules',
     '/1agents-acp/review-submit',
     '/1agents-acp/rooms',
