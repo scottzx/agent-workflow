@@ -1,3 +1,4 @@
+import { registerM1LocalAnswerTests } from './helpers/m1-local-answer-cases.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -1565,3 +1566,5 @@ test('adapter suppresses duplicate ask_question fallback text when DSH handles t
   const unavailableText = unavailable.chunks.filter(c => c.type === 'text-delta').map(c => c.text).join('');
   assert.equal(unavailableText, `Before question. ${unavailable.fallbackText}`);
 });
+
+registerM1LocalAnswerTests();

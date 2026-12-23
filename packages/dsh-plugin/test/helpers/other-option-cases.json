@@ -1,0 +1,14 @@
+[
+  { "label": "其他", "other": true },
+  { "label": "其它", "other": true },
+  { "label": "请说明", "other": true },
+  { "label": "自定义", "other": true },
+  { "label": "Other", "other": true },
+  { "label": "C（其他/请说明）", "other": true },
+  { "label": "C（其他，请说明）", "other": true },
+  { "label": "A", "other": false },
+  { "label": "B", "other": false },
+  { "label": "Customer data", "other": false },
+  { "label": "Use another branch", "other": false },
+  { "label": "Another option", "other": false }
+]
