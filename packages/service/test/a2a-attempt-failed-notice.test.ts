@@ -557,3 +557,126 @@ test('S6: first reconcile after upgrade rate-limits historical failed-attempt ba
     new Set(seededJobIds),
   );
 });
+
+test('UNKNOWN_MODEL_OR_GROUP renders readable failure digest, upgrades generic message via validation.code fallback, and preserves Chinese model names', async t => {
+  // 1. Direct safeErrorSummary + readableErrorDigest upgrade when code is UNKNOWN_MODEL_OR_GROUP
+  const upgraded = safeErrorSummary({
+    category: 'unknown',
+    code: 'UNKNOWN_MODEL_OR_GROUP',
+    message: 'ACP execution failed.',
+    retryable: false,
+  });
+  assert.ok(upgraded);
+  assert.equal(upgraded.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(upgraded.message, 'Unknown model or routing group.');
+  assert.equal(
+    readableErrorDigest(upgraded),
+    '失败摘要：code=UNKNOWN_MODEL_OR_GROUP category=unknown message=Unknown model or routing group.',
+  );
+
+  // 2. Gateway resultObservation fallback to result.validation.code for pre-fix remote hosts
+  //    (never copies raw status text, still surfaces code + readable static fallback).
+  const { gateway } = gatewayFixture(t);
+  const legacyRemoteTask = Task.fromJSON({
+    id: 'task-legacy-unknown-model',
+    contextId: 'ctx-legacy-unknown-model',
+    status: {
+      state: 'TASK_STATE_FAILED',
+      message: { parts: [{ text: 'RAW_LEGACY_STATUS_SHOULD_NOT_LEAK token=secret' }] },
+    },
+    metadata: {
+      '1agents': {
+        error: { category: 'unknown', message: 'ACP execution failed.', retryable: false },
+        result: { validation: { status: 'failed', code: 'UNKNOWN_MODEL_OR_GROUP' } },
+      },
+    },
+  });
+  const legacyObs = (gateway as unknown as {
+    resultObservation: (task: Task) => { resultSummary?: string; error?: { code?: string; message?: string } };
+  }).resultObservation(legacyRemoteTask);
+  assert.equal(legacyObs.error?.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.equal(legacyObs.error?.message, 'Unknown model or routing group.');
+  assert.equal(
+    legacyObs.resultSummary,
+    '失败摘要：code=UNKNOWN_MODEL_OR_GROUP category=unknown message=Unknown model or routing group.',
+  );
+  assert.ok(!legacyObs.resultSummary?.includes('RAW_LEGACY_STATUS_SHOULD_NOT_LEAK'));
+
+  // 3. End-to-end A2A server + gateway notice with Chinese model name `免费低能`.
+  const dir = mkdtempSync(join(tmpdir(), 'a2a-unicode-model-notice-'));
+  let host: Awaited<ReturnType<typeof createA2AServer>>;
+  const httpServer = createServer((req, res) => {
+    if (req.url === '/.well-known/agent-card.json') host.cardHandler(req, res);
+    else void host.handler(req, res);
+  });
+  const port = await listenServer(httpServer);
+  const url = `http://127.0.0.1:${port}`;
+  const backend: A2ABackend = {
+    async prepare(input: A2APrepareInput): Promise<A2ATarget> {
+      throw Object.assign(
+        new Error(`Unknown model or routing group: ${input.provider}/${input.model}. Available: deepseek/deepseek-v4`),
+        { code: 'UNKNOWN_MODEL_OR_GROUP' },
+      );
+    },
+    async run(): Promise<A2ARunResult> {
+      throw new Error('should not run');
+    },
+  };
+  host = await createA2AServer({
+    backend,
+    publicUrl: url,
+    stateDirectory: join(dir, 'host'),
+    token: 'tok-unicode-model',
+    defaultAgentPreset: 'standard',
+  });
+  const e2eGateway = new RemoteAgentGateway({
+    stateDirectory: join(dir, 'gw'),
+    storageBackend: 'json',
+    port: 0,
+    pollIntervalMs: 50,
+    remotes: { host: { url, token: 'tok-unicode-model' } },
+  });
+  t.after(async () => {
+    try { await e2eGateway.close(); } catch { /* closed */ }
+    try { await host.close(); } catch { /* closed */ }
+    await stopServer(httpServer);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const spawned = await e2eGateway.invoke('remote_agent_spawn', {
+    remote: 'host',
+    originSessionId: ORIGIN,
+    cwd: dir,
+    prompt: 'hello',
+    agentPreset: 'standard',
+    provider: 'magpie',
+    model: '免费低能',
+  }) as { jobId: string; taskId: string };
+
+  const deadline = Date.now() + 5000;
+  let execView: {
+    executionStatus: string;
+    resultSummary?: string;
+    error?: { code?: string; message?: string };
+    attempts: Array<{ result?: { resultSummary?: string }; error?: { code?: string; message?: string } }>;
+  };
+  for (;;) {
+    execView = await e2eGateway.invoke('execution_get', { originSessionId: ORIGIN, jobId: spawned.jobId }) as typeof execView;
+    if (execView.executionStatus === 'failed') break;
+    if (Date.now() > deadline) throw new Error('Timed out waiting for UNKNOWN_MODEL_OR_GROUP failure');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+
+  assert.equal(execView.error?.code, 'UNKNOWN_MODEL_OR_GROUP');
+  assert.match(execView.error?.message ?? '', /Unknown model or routing group: magpie\/免费低能/);
+  const summary = execView.attempts.at(-1)?.result?.resultSummary ?? execView.resultSummary ?? '';
+  assert.match(summary, /^失败摘要：code=UNKNOWN_MODEL_OR_GROUP category=unknown message=Unknown model or routing group: magpie\/免费低能/);
+  assert.ok(!summary.includes('ACP execution failed.'));
+
+  const inbox = await e2eGateway.invoke('remote_agent_inbox', { originSessionId: ORIGIN }) as { notices: RemoteAgentNotice[] };
+  assert.equal(inbox.notices.length, 1);
+  const noticeText = formatNotice(inbox.notices[0]!);
+  assert.match(noticeText, /code=UNKNOWN_MODEL_OR_GROUP/);
+  assert.match(noticeText, /Unknown model or routing group: magpie\/免费低能/);
+  assert.ok(!noticeText.includes('ACP execution failed.'));
+});
