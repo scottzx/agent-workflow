@@ -1283,7 +1283,7 @@ export class JobLedger {
     for (const step of job.steps ?? []) {
       if (step.status !== 'passed') continue;
       for (const artifact of step.frozenArtifacts ?? []) {
-        const key = `${artifact.path}${artifact.digest}`;
+        const key = `${artifact.path}\0${artifact.digest}`;
         if (seenArtifacts.has(key)) continue;
         seenArtifacts.add(key);
         artifacts.push(clone(artifact));

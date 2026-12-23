@@ -1225,7 +1225,7 @@ export class RemoteAgentError extends Error {
 }
 interface NoticeRecord { notice: RemoteAgentNotice; target?: string; acknowledged?: boolean; delivered?: boolean; sessionDeliveryId?: string }
 interface ExecutionNotice { noticeId: string; messageId: string; originSessionId: string; jobId: string; attemptId: string;
-  executionStatus: string; resultSummary: string; artifactLinks: any[]; createdAt: string; processedAt?: string; text: string }
+  executionStatus: string; resultSummary: string; resultBrief?: string; artifactLinks: any[]; createdAt: string; processedAt?: string; text: string }
 interface ExecutionCancellation { jobId: string; attemptId: string; originSessionId: string; cascade: boolean; reason?: string;
   requestedAt: string; checkedAt?: string; completedAt?: string; status: 'pending' | 'blocked' | 'completed';
   targets: { jobId: string; attemptId: string; executionStatus: string; submissionStatus: string }[]; diagnostics: string[] }
@@ -5229,7 +5229,8 @@ export class RemoteAgentGateway {
       reviewEntry +
       `\n\n请通过 a2a-gateway 的 execution_get 或 execution_inbox 读取交付回执；业务接受调用 execution_review，通知处理调用 execution_ack，两者分别记录。\n---\n任务定位信息：\n${JSON.stringify({ noticeId, sourceId: run.sourceId, jobId: run.jobId, attemptId: run.attemptId, originSessionId: run.originSessionId })}`;
     this.state.executionNotices!.push({ noticeId, messageId: `execution-notice:${noticeId}`, originSessionId: run.originSessionId,
-      jobId: run.jobId, attemptId: run.attemptId, executionStatus: run.executionStatus, resultSummary, artifactLinks, createdAt: new Date().toISOString(), text });
+      jobId: run.jobId, attemptId: run.attemptId, executionStatus: run.executionStatus, resultSummary,
+      ...(resultBrief ? { resultBrief } : {}), artifactLinks, createdAt: new Date().toISOString(), text });
     this.save();
   }
   private async advanceReport(run: ReportReviewRun): Promise<void> {
@@ -5265,8 +5266,10 @@ export class RemoteAgentGateway {
     const noticeId = createHash('sha256').update(JSON.stringify([run.sourceId, run.jobId, run.attemptId, reportRevision(run), run.executionStatus])).digest('hex');
     if (this.state.executionNotices!.some(notice => notice.noticeId === noticeId)) return;
     const text = `[报告任务通知] ${run.executionStatus === 'completed' ? '人工已确认，任务完成' : '任务未完成'}\n${run.title}\n${run.resultSummary ?? ''}\n报告：${run.reportPath}\n请单次读取 execution_get 回执，记录结论后 execution_ack。\n---\n${JSON.stringify({ noticeId, sourceId: run.sourceId, jobId: run.jobId, attemptId: run.attemptId, originSessionId: run.originSessionId })}`;
+    const resultBrief = this.ledger.getAttempt(run.attemptId).result?.resultBrief;
     this.state.executionNotices!.push({ noticeId, messageId: `execution-notice:${noticeId}`, originSessionId: run.originSessionId,
-      jobId: run.jobId, attemptId: run.attemptId, executionStatus: run.executionStatus, resultSummary: run.resultSummary ?? '', artifactLinks: [], createdAt: new Date().toISOString(), text });
+      jobId: run.jobId, attemptId: run.attemptId, executionStatus: run.executionStatus, resultSummary: run.resultSummary ?? '',
+      ...(resultBrief ? { resultBrief } : {}), artifactLinks: [], createdAt: new Date().toISOString(), text });
     this.save();
   }
   private async decideReportReview(run: ReportReviewRun, reviewId: string, input: unknown) {
