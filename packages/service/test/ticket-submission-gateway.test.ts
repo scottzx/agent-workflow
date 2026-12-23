@@ -154,10 +154,10 @@ test('adapter consumes execution single-A submission facts without a second auth
   assert.throws(() => assertReviewerBindAuthorized({ bindByOriginSessionId: 'stranger', jobOriginSessionId: 'owner' }), TicketSubmissionError);
 });
 
-test('manifest stays at 258,199-byte baseline; P1-6 RPCs stay private', async t => {
+test('manifest stays at 257,960-byte baseline; P1-6 RPCs stay private', async t => {
   const { base } = await fixture(t);
   const manifest = await (await fetch(`${base}/manifest`)).json() as { methods: Record<string, { parameters?: any }> };
-  assert.equal(Buffer.byteLength(JSON.stringify(manifest)), 258_199);
+  assert.equal(Buffer.byteLength(JSON.stringify(manifest)), 257_960);
   for (const name of ['ticket_submission_get', 'reviewer_session_bind', 'reviewer_session_get']) {
     assert.equal(Object.hasOwn(manifest.methods, name), false);
   }
