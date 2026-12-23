@@ -12,6 +12,7 @@ import {
   hasInflightExecutorCompanionTurn,
   stepNeedsStaleCandidateInvalidation,
   ticketSubmitIdempotencyKey,
+  findTicketSubmitReplay,
   type ExecutorTicketSubmitPayload,
   type TicketSubmitIdempotencyRecord,
 } from './ticket-submission.js';
@@ -283,7 +284,7 @@ export interface LedgerState {
   acceptances: Record<string, BusinessAcceptance[]>;
   /** Task tickets by executor jobId; absent in state written before tickets existed. */
   tickets?: Record<string, Ticket>;
-  /** ticket-submit:<jobId>:<step>:<clientRequestId> idempotency (isolated from dispatch `requests`). */
+  /** ticket-submit:<jobId>:<step>:<round>:<clientRequestId> idempotency (isolated from dispatch `requests`). */
   ticketSubmitRequests?: Record<string, TicketSubmitIdempotencyRecord>;
   /** Absent in state written before handoffs existed. */
   handoffs?: Handoff[];
@@ -3660,9 +3661,9 @@ export class JobLedger {
       const existingTicket = tickets[jobId];
       if (!existingTicket) throw new TicketError('这个任务还没有任务单');
       if (input.clientRequestId) {
-        const key = ticketSubmitIdempotencyKey(jobId, input.stepId, input.clientRequestId);
-        const requests = state.ticketSubmitRequests ??= {};
-        const replay = requests[key];
+        const replay = findTicketSubmitReplay(
+          state.ticketSubmitRequests, jobId, input.stepId, input.round, input.clientRequestId,
+        );
         if (replay && replay.round === input.round) return clone(existingTicket);
       }
       const ticket = clone(existingTicket);
@@ -3670,7 +3671,7 @@ export class JobLedger {
       if (input.clientRequestId) {
         const submission = ticket.submissions?.at(-1);
         if (submission) {
-          const key = ticketSubmitIdempotencyKey(jobId, input.stepId, input.clientRequestId);
+          const key = ticketSubmitIdempotencyKey(jobId, input.stepId, input.round, input.clientRequestId);
           const requests = state.ticketSubmitRequests ??= {};
           requests[key] ??= {
             jobId,

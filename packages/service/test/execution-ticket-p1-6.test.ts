@@ -8,6 +8,8 @@ import { runExecutorTicket } from '../src/execution/ticket-executor.js';
 import {
   computeSubmissionDigest,
   deriveTicketApproval,
+  findTicketSubmitReplay,
+  legacyTicketSubmitIdempotencyKey,
   isChiefReviewRejected,
   isChiefReviewPending,
   snapshotSelfChecks,
@@ -63,7 +65,9 @@ test('P1-6 M5: same clientRequestId+round replays without new submission or even
   assert.equal(first.submissions?.length, 1);
   assert.equal(second.submissions?.length, 1);
   assert.equal(f.events().length, before + 1, 'idempotent replay must not append ticket events');
-  assert.equal(ticketSubmitIdempotencyKey(f.jobId, undefined, 'idem-1'), `ticket-submit:${f.jobId}:_:idem-1`);
+  assert.equal(ticketSubmitIdempotencyKey(f.jobId, undefined, 1, 'idem-1'), `ticket-submit:${f.jobId}:_:1:idem-1`);
+  assert.equal(legacyTicketSubmitIdempotencyKey(f.jobId, undefined, 'idem-1'), `ticket-submit:${f.jobId}:_:idem-1`);
+  assert.ok(f.ledger.readonlyState().ticketSubmitRequests?.[`ticket-submit:${f.jobId}:_:1:idem-1`]);
 });
 
 test('P1-6 M5/M9: same digest without forceResubmit does not create a new revision', () => {
@@ -211,6 +215,85 @@ test('P1-6 M5: clientRequestId replays within round but allows new submission on
   f.executor('ticket_self_check', { checkId: 'A1', status: 'pass', note: 'again' });
   const again = f.executor('ticket_submit', { clientRequestId: 'round-key', summary: 'r2' }) as Ticket;
   assert.equal(again.submissions?.length, 2);
+});
+
+test('P1-6 M5: round-scoped key isolates cross-round clientRequestId and replays independently per round', () => {
+  const f = fixture();
+  f.host('ticket_open', { roleId: 'role', caseId: 'demo', selfChecks: [selfCheck('A1')] });
+  f.executor('ticket_self_check', { checkId: 'A1', status: 'pass', note: 'ok' });
+  const key = 'cross-round-idem';
+  const r1BaseEvents = f.events().length;
+  const r1 = f.executor('ticket_submit', { clientRequestId: key, summary: 'r1' }) as Ticket;
+  assert.equal(r1.submissions?.length, 1);
+  assert.equal(r1.submissions?.[0]?.round, 1);
+  const r1Replay = f.executor('ticket_submit', {
+    clientRequestId: key, summary: 'r1-different', forceResubmit: true,
+  }) as Ticket;
+  assert.equal(r1Replay.submissions?.at(-1)?.submissionId, r1.submissions?.[0]?.submissionId);
+  assert.equal(f.events().length, r1BaseEvents + 1, 'round1 replay must not append ticket events');
+
+  f.host('ticket_revise', { note: 'revise' });
+  assert.equal((f.host('ticket_get') as Ticket).round, 2);
+  f.executor('ticket_self_check', { checkId: 'A1', status: 'pass', note: 'again' });
+  const r2BaseEvents = f.events().length;
+  const r2 = f.executor('ticket_submit', { clientRequestId: key, summary: 'r2' }) as Ticket;
+  assert.equal(r2.submissions?.length, 2, 'round2 first submit with same clientRequestId must create new revision');
+  assert.equal(r2.submissions?.[1]?.revision, 2);
+  assert.equal(r2.submissions?.[1]?.round, 2);
+  assert.notEqual(r2.submissions?.[1]?.submissionId, r1.submissions?.[0]?.submissionId);
+  assert.equal(f.events().at(-1)?.type, 'ticket.resubmitted');
+  assert.equal(f.events().length, r2BaseEvents + 1);
+
+  const r2Replay = f.executor('ticket_submit', {
+    clientRequestId: key, summary: 'r2-replay', forceResubmit: true,
+  }) as Ticket;
+  assert.equal(r2Replay.submissions?.length, 2);
+  assert.equal(r2Replay.submissions?.at(-1)?.submissionId, r2.submissions?.[1]?.submissionId);
+  assert.equal(f.events().length, r2BaseEvents + 1, 'round2 replay must not append ticket events');
+
+  const requests = f.ledger.readonlyState().ticketSubmitRequests!;
+  const r1Key = ticketSubmitIdempotencyKey(f.jobId, undefined, 1, key);
+  const r2Key = ticketSubmitIdempotencyKey(f.jobId, undefined, 2, key);
+  assert.equal(requests[r1Key]?.submissionId, r1.submissions?.[0]?.submissionId);
+  assert.equal(requests[r1Key]?.round, 1, 'round1 record must not be overwritten by round2');
+  assert.equal(requests[r2Key]?.submissionId, r2.submissions?.[1]?.submissionId);
+  assert.equal(requests[r2Key]?.round, 2);
+  assert.equal(ticketSubmitIdempotencyKey(f.jobId, 's1', 2, key), `ticket-submit:${f.jobId}:s1:2:${key}`);
+});
+
+test('P1-6 M5: legacy unscoped idempotency record replays only inside its own round', () => {
+  const f = fixture();
+  f.host('ticket_open', { roleId: 'role', caseId: 'demo', selfChecks: [selfCheck('A1')] });
+  f.executor('ticket_self_check', { checkId: 'A1', status: 'pass', note: 'ok' });
+  const key = 'legacy-key';
+  const r1 = f.executor('ticket_submit', { clientRequestId: key, summary: 'r1' }) as Ticket;
+  const snapshot = f.ledger.snapshot();
+  const scoped = ticketSubmitIdempotencyKey(f.jobId, undefined, 1, key);
+  const legacy = legacyTicketSubmitIdempotencyKey(f.jobId, undefined, key);
+  snapshot.ticketSubmitRequests![legacy] = snapshot.ticketSubmitRequests![scoped]!;
+  delete snapshot.ticketSubmitRequests![scoped];
+  assert.equal(findTicketSubmitReplay(snapshot.ticketSubmitRequests, f.jobId, undefined, 1, key)?.round, 1);
+  assert.equal(findTicketSubmitReplay(snapshot.ticketSubmitRequests, f.jobId, undefined, 2, key), undefined);
+
+  const migrated = new JobLedger(snapshot, () => {});
+  const executor = (method: string, params: Record<string, unknown> = {}) =>
+    invokeTicket(migrated, method, { jobId: f.jobId, attemptId: f.attemptId, sessionId: 'session', ...params });
+  const host = (method: string, params: Record<string, unknown> = {}) =>
+    invokeTicket(migrated, method, { originSessionId: origin, jobId: f.jobId, ...params });
+  const events = () => migrated.events(origin, f.jobId).filter(event => event.type.startsWith('ticket.'));
+  const beforeReplay = events().length;
+  const replay = executor('ticket_submit', { clientRequestId: key, summary: 'r1-replay', forceResubmit: true }) as Ticket;
+  assert.equal(replay.submissions?.at(-1)?.submissionId, r1.submissions?.[0]?.submissionId);
+  assert.equal(events().length, beforeReplay, 'legacy same-round replay must not append events');
+
+  host('ticket_revise', { note: 'revise' });
+  executor('ticket_self_check', { checkId: 'A1', status: 'pass', note: 'again' });
+  const r2 = executor('ticket_submit', { clientRequestId: key, summary: 'r2' }) as Ticket;
+  assert.equal(r2.submissions?.length, 2);
+  assert.equal(r2.submissions?.[1]?.round, 2);
+  const requests = migrated.readonlyState().ticketSubmitRequests!;
+  assert.equal(requests[legacy]?.submissionId, r1.submissions?.[0]?.submissionId, 'legacy record stays intact');
+  assert.equal(requests[ticketSubmitIdempotencyKey(f.jobId, undefined, 2, key)]?.submissionId, r2.submissions?.[1]?.submissionId);
 });
 
 test('P1-6 ticket-executor forwards optional submit params and echoes submission facts', async () => {

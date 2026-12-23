@@ -84,8 +84,37 @@ export interface ExecutorTicketSubmitPayload {
 
 const fail = (message: string): never => { throw new TicketError(message); };
 
-export function ticketSubmitIdempotencyKey(jobId: string, stepId: string | undefined, clientRequestId: string): string {
+/**
+ * M5 idempotency domain: (jobId, stepId, round, clientRequestId).
+ * `round` must be part of the storage key so a new round starts in its own key domain rather than
+ * colliding with (or being swallowed by) an earlier round's replay record.
+ */
+export function ticketSubmitIdempotencyKey(jobId: string, stepId: string | undefined, round: number, clientRequestId: string): string {
+  return `ticket-submit:${jobId}:${stepId ?? '_'}:${round}:${clientRequestId}`;
+}
+
+/** Pre-round key format; retained only to recognize in-flight records written before round-scoped keys. */
+export function legacyTicketSubmitIdempotencyKey(jobId: string, stepId: string | undefined, clientRequestId: string): string {
   return `ticket-submit:${jobId}:${stepId ?? '_'}:${clientRequestId}`;
+}
+
+/**
+ * Look up a replay record for the current round. A legacy unscoped record is honored only within its own
+ * round (read-only, no key rewriting); legacy records from other rounds never block a new round.
+ */
+export function findTicketSubmitReplay(
+  requests: Record<string, TicketSubmitIdempotencyRecord> | undefined,
+  jobId: string,
+  stepId: string | undefined,
+  round: number,
+  clientRequestId: string,
+): TicketSubmitIdempotencyRecord | undefined {
+  if (!requests) return undefined;
+  const key = ticketSubmitIdempotencyKey(jobId, stepId, round, clientRequestId);
+  const direct = requests[key];
+  if (direct) return direct.round === round ? direct : undefined;
+  const legacy = requests[legacyTicketSubmitIdempotencyKey(jobId, stepId, clientRequestId)];
+  return legacy?.round === round ? legacy : undefined;
 }
 
 export function snapshotSelfChecks(ticket: Ticket, stepId?: string): TicketSubmissionSelfCheckSnapshot[] {
