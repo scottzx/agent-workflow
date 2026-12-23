@@ -23,8 +23,9 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type {
-  BusinessAcceptance, ExecutionStatus, LedgerActor, LedgerJob,
+  BusinessAcceptance, ExecutionStatus, LedgerActor, LedgerAttempt, LedgerJob, SubmissionStatus,
 } from './ledger.js';
+import { projectExecutionFields, type ExecutionProjectionHints } from './execution-projection.js';
 import type { StepGatesConfig, StepStatus, StepSubmitMode } from './step-orchestration.js';
 
 /** A single origin board may hold this many non-tombstone todos (active/parked/blocked/terminal). */
@@ -474,6 +475,9 @@ export interface TodoSnapshot {
 export interface TodoJobFacts {
   jobId: string;
   executionStatus: ExecutionStatus;
+  submissionStatus?: SubmissionStatus;
+  unresolvedAttemptIds?: string[];
+  awaitingOptions?: true;
   currentStepId?: string;
   steps?: ReadonlyArray<{ stepId: string; status: StepStatus }>;
   /** Present only for a vertical queue aggregate delivery; projected live, never persisted on the board. */
@@ -495,15 +499,27 @@ export type TodoJobLookup = (jobId: string) => TodoJobFacts | undefined;
  * call sites) simply omit it, and the result identity stays unknown rather than fabricated.
  */
 export function todoJobFactsOf(
-  job: Pick<LedgerJob, 'jobId' | 'executionStatus' | 'currentStepId' | 'steps' | 'queueDelivery'>,
+  job: Pick<LedgerJob, 'jobId' | 'executionStatus' | 'currentStepId' | 'steps' | 'queueDelivery' | 'unresolvedAttemptIds'>,
   result?: { resultRevision?: string; resultDigest?: string },
+  currentAttempt?: Pick<LedgerAttempt, 'submissionStatus' | 'executionStatus' | 'backendRunRef'>,
+  projectionHints?: ExecutionProjectionHints,
 ): TodoJobFacts {
   const queueDelivery = job.queueDelivery;
   const resultRevision = queueDelivery?.resultRevision ?? result?.resultRevision;
   const resultDigest = queueDelivery?.resultDigest ?? result?.resultDigest;
+  const projected = currentAttempt
+    ? projectExecutionFields(
+      { jobId: job.jobId, executionStatus: job.executionStatus, unresolvedAttemptIds: job.unresolvedAttemptIds ?? [] },
+      currentAttempt as LedgerAttempt,
+      projectionHints,
+    )
+    : undefined;
   return {
     jobId: job.jobId,
     executionStatus: job.executionStatus,
+    ...(projected?.submissionStatus !== undefined ? { submissionStatus: projected.submissionStatus } : {}),
+    ...(projected?.unresolvedAttemptIds !== undefined ? { unresolvedAttemptIds: projected.unresolvedAttemptIds } : {}),
+    ...(projected?.awaitingOptions ? { awaitingOptions: true as const } : {}),
     ...(job.currentStepId !== undefined ? { currentStepId: job.currentStepId } : {}),
     ...(job.steps?.length ? { steps: job.steps.map(step => ({ stepId: step.stepId, status: step.status })) } : {}),
     ...(queueDelivery !== undefined ? { queueDelivery } : {}),
