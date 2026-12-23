@@ -98,6 +98,9 @@ export interface BackendRunRef {
 export interface LedgerResult {
   attemptId: string;
   resultSummary?: string;
+  /** Optional bounded completion brief for owner notifications; frozen once written. */
+  resultBrief?: string;
+  resultBriefMeta?: { source: string; sessionReaderVersion?: string; textArtifactPaths?: string[]; warnings?: string[]; frozenAt: string };
   structuredResultRef?: unknown;
   resultDigest?: string;
   resultRevision?: string;
@@ -372,6 +375,8 @@ export interface LedgerPrepareInput {
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
   resultSummary?: string; structuredResultRef?: unknown; resultDigest?: string; resultRevision?: string;
+  resultBrief?: string;
+  resultBriefMeta?: LedgerResult['resultBriefMeta'];
   artifactLinks?: unknown[]; resultArtifacts?: unknown[]; resultAvailable?: boolean; diagnostic?: string;
   /** Actual selected route & fallback trail recorded at dispatch acceptance. */
   routing?: AttemptRoutingRecord;
@@ -619,6 +624,15 @@ export const latestTimestampMs = (...values: Array<string | null | undefined>): 
   values.reduce((max, value) => { const t = value ? Date.parse(value) : NaN; return Number.isFinite(t) && t > max ? t : max; }, 0);
 const resultContent = (result: LedgerResult) => canonical({ resultSummary: result.resultSummary,
   structuredResultRef: result.structuredResultRef, artifactLinks: result.artifactLinks, resultArtifacts: result.resultArtifacts ?? [] });
+/** A derived write-once brief attach carries no execution/result fact and must not emit events or re-anchor quiet clocks. */
+const isResultBriefOnlyObservation = (input: LedgerObservation): boolean =>
+  (input.resultBrief !== undefined || input.resultBriefMeta !== undefined)
+  && input.executionStatus === undefined && input.providerState === undefined && input.phase === undefined
+  && input.checkedAt === undefined && input.stale === undefined && input.resultSummary === undefined
+  && input.structuredResultRef === undefined && input.resultDigest === undefined && input.resultRevision === undefined
+  && input.artifactLinks === undefined && input.resultArtifacts === undefined && input.resultAvailable === undefined
+  && input.diagnostic === undefined && input.routing === undefined && input.error === undefined
+  && input.metrics === undefined && input.backendSessionId === undefined && input.allowManualRecovery === undefined;
 function nonempty(value: unknown, name: string): asserts value is string {
   if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} must be a nonempty string`);
 }
@@ -3317,10 +3331,21 @@ export class JobLedger {
   }
   private applyObservation(attempt: LedgerAttempt, input: LedgerObservation): boolean {
     const timestamp = input.checkedAt ?? now(), completedBefore = attempt.executionStatus === 'completed'; let conflict = false;
+    if (isResultBriefOnlyObservation(input)) {
+      if (attempt.result?.resultBrief || input.resultBrief === undefined) return false;
+      const previous = attempt.result;
+      attempt.result = {
+        ...(previous ?? { attemptId: attempt.attemptId, artifactLinks: [], resultAvailable: true, observedAt: timestamp }),
+        resultBrief: input.resultBrief,
+        ...(input.resultBriefMeta !== undefined ? { resultBriefMeta: clone(input.resultBriefMeta) } : {}),
+      };
+      return false;
+    }
+    let manualRecovery = false;
     if (input.executionStatus !== undefined) {
       if (!statuses.has(input.executionStatus)) throw new Error('Unknown execution status');
       const previous = attempt.executionStatus, next = input.executionStatus;
-      const manualRecovery = Boolean(input.allowManualRecovery && previous === 'failed' && next === 'completed');
+      manualRecovery = Boolean(input.allowManualRecovery && previous === 'failed' && next === 'completed');
       if ((!manualRecovery && terminal.has(previous) && next !== previous) || previous === 'working' && ['not_started', 'submitted'].includes(next)
         || previous !== 'not_started' && next === 'not_started') {
         attempt.diagnostic = `Conflicting execution observation: ${previous} -> ${next}`; conflict = true;
@@ -3345,6 +3370,11 @@ export class JobLedger {
     if (input.metrics !== undefined) mergeAttemptMetrics(attempt, input.metrics);
     // A non-conflicting transition into a non-failed status carries no failure facts.
     if (!conflict && input.executionStatus !== undefined && !failedExecutionStatuses.has(input.executionStatus)) delete attempt.error;
+    // Manual recovery (failed -> completed) invalidates any previously frozen failure brief so a fresh completion brief can be frozen.
+    if (!conflict && manualRecovery && attempt.result && input.resultBrief === undefined) {
+      delete attempt.result.resultBrief;
+      delete attempt.result.resultBriefMeta;
+    }
     attempt.stale = input.stale ?? false; attempt.checkedAt = timestamp; attempt.updatedAt = timestamp;
     // PR-T1: fill the write-once timing anchors the new status implies. A conflicting observation is
     // ignored (it does not move the round forward), and `??=` keeps a repeated poll from rewriting them.
@@ -3353,7 +3383,8 @@ export class JobLedger {
       if (terminal.has(attempt.executionStatus)) stampAttemptTiming(attempt, { terminalAt: timestamp });
     }
     if (!conflict && (input.resultSummary !== undefined || input.structuredResultRef !== undefined || input.resultDigest !== undefined
-      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined)) {
+      || input.artifactLinks !== undefined || input.resultArtifacts !== undefined || input.resultAvailable !== undefined || input.resultRevision !== undefined
+      || input.resultBrief !== undefined)) {
       const previous = attempt.result;
       const result: LedgerResult = { ...previous, attemptId: attempt.attemptId, artifactLinks: clone(input.artifactLinks ?? previous?.artifactLinks ?? []),
         resultAvailable: input.resultAvailable ?? previous?.resultAvailable ?? true, observedAt: timestamp,
@@ -3362,6 +3393,20 @@ export class JobLedger {
         ...(input.resultArtifacts !== undefined ? { resultArtifacts: clone(input.resultArtifacts) } : {}),
         ...(input.resultDigest !== undefined ? { resultDigest: input.resultDigest } : {}),
         ...(input.resultRevision !== undefined ? { resultRevision: input.resultRevision } : {}) };
+      if (manualRecovery) {
+        delete result.resultBrief;
+        delete result.resultBriefMeta;
+        if (input.resultBrief !== undefined) {
+          result.resultBrief = input.resultBrief;
+          result.resultBriefMeta = input.resultBriefMeta;
+        }
+      } else if (previous?.resultBrief) {
+        result.resultBrief = previous.resultBrief;
+        result.resultBriefMeta = previous.resultBriefMeta;
+      } else if (input.resultBrief !== undefined) {
+        result.resultBrief = input.resultBrief;
+        result.resultBriefMeta = input.resultBriefMeta;
+      }
       if (attempt.executionStatus === 'completed' && result.resultAvailable) {
         if (input.resultRevision !== undefined) nonempty(input.resultRevision, 'resultRevision');
         const content = resultContent(result), unchanged = previous && resultContent(previous) === content;
@@ -3403,17 +3448,24 @@ export class JobLedger {
       throw new Error('Attempt not found');
     }
     if (existing.submissionStatus !== 'accepted') throw new Error('Observe requires confirmed backend acceptance');
+    const briefOnly = isResultBriefOnlyObservation(input);
+    if (briefOnly && (existing.result?.resultBrief || input.resultBrief === undefined)) {
+      return { attempt: clone(existing), persisted: false };
+    }
     // Dry-run the observation on a single-attempt clone: only a real fact change is worth cloning the whole
     // ledger and rewriting the (multi-megabyte) state file. Repeated idle polling just refreshes checkedAt.
     const candidate = clone(existing), conflict = this.applyObservation(candidate, input);
     if (canonical(this.observationFacts(existing)) === canonical(this.observationFacts(candidate))) {
-      existing.checkedAt = candidate.checkedAt;
+      if (!briefOnly) existing.checkedAt = candidate.checkedAt;
       return { attempt: clone(existing), persisted: false };
     }
     const attempt = this.mutate(state => {
       const live = this.attempt(state, attemptId);
       const previous = clone(live);
       this.applyObservation(live, input);
+      // Freezing a derived resultBrief is metadata-only: persist it without emitting an event,
+      // advancing resultRevision/resultDigest, or resetting the Async Todo watchdog quiet clock.
+      if (briefOnly) return live;
       const statusChanged = previous.executionStatus !== live.executionStatus;
       const resultChanged = previous.result?.resultRevision !== live.result?.resultRevision
         || previous.result?.resultDigest !== live.result?.resultDigest;

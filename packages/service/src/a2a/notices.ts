@@ -5,6 +5,7 @@ import { isBypassOrEscalationRequest } from '../execution/process-request.js';
 import type { AtomicTaskReceipt, PublishedNextStep } from '../execution/atomic-task.js';
 import type { TodoSnapshot } from '../execution/async-todo.js';
 import type { StepRecord } from '../execution/step-orchestration.js';
+import { boundedSentenceSummary, RESULT_BRIEF_MAX_CHARS } from '../execution/result-brief.js';
 
 export type { SafeErrorSummary } from '../safe-error-summary.js';
 /**
@@ -26,6 +27,11 @@ export interface RemoteAgentNotice {
   title?: string;
   state: string;
   result: string;
+  /** Frozen bounded summary for completion notifications (optional). */
+  resultBrief?: string;
+  jobId?: string;
+  attemptId?: string;
+  sessionId?: string;
   artifactLinks?: ArtifactLink[];
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */
   error?: SafeErrorSummary;
@@ -253,15 +259,36 @@ function oneLineText(value: string): string {
   return line.length <= 200 ? line : `${line.slice(0, 199)}…`;
 }
 
-export function formatNotice(notice: RemoteAgentNotice): string {
+function executionGetPointer(notice: RemoteAgentNotice): string | undefined {
+  if (!notice.jobId) return undefined;
+  return `全文：请调用 execution_get ${JSON.stringify({ originSessionId: notice.originSessionId, jobId: notice.jobId })} 读取完整回执。`;
+}
+
+function completionBody(notice: RemoteAgentNotice): string {
+  if (notice.attemptFailure) {
+    const text = notice.result.trim();
+    if (Buffer.byteLength(text) <= 48 * 1024) return text;
+    const pointer = !notice.taskId.trim()
+      ? `（正文较长，以上为节选；完整状态可通过 execution_get（jobId=${notice.attemptFailure.jobId}）查询。）`
+      : '（正文较长，以上为节选；完整答复可通过 remote_agent_get 或 remote_agent_inbox 查询。）';
+    return `${excerpt(text, 48 * 1024)}\n\n${pointer}`;
+  }
+  const brief = notice.state === 'TASK_STATE_COMPLETED' ? notice.resultBrief?.trim() : undefined;
+  if (brief) return brief;
   const text = notice.result.trim();
+  if (!text) return '远端尚未提供答复正文，可查询任务详情。';
+  if (text.length <= RESULT_BRIEF_MAX_CHARS && Buffer.byteLength(text) <= 48 * 1024) return text;
+  if (Buffer.byteLength(text) > 48 * 1024) {
+    return `${boundedSentenceSummary(text, RESULT_BRIEF_MAX_CHARS)}\n\n（正文较长；完整答复请通过 execution_get 或 remote_agent_get 查询。）`;
+  }
+  return boundedSentenceSummary(text, RESULT_BRIEF_MAX_CHARS) || text;
+}
+
+export function formatNotice(notice: RemoteAgentNotice): string {
   const failure = failureOf(notice);
+  const text = notice.result.trim();
   const noWrapperAttemptFailure = Boolean(notice.attemptFailure && !notice.taskId.trim());
-  const body = Buffer.byteLength(text) > 48 * 1024
-    ? `${excerpt(text, 48 * 1024)}\n\n${noWrapperAttemptFailure
-      ? `（正文较长，以上为节选；完整状态可通过 execution_get（jobId=${notice.attemptFailure!.jobId}）查询。）`
-      : '（正文较长，以上为节选；完整答复可通过 remote_agent_get 或 remote_agent_inbox 查询。）'}`
-    : text || '远端尚未提供答复正文，可查询任务详情。';
+  const body = completionBody(notice);
   const steps = notice.suggestedNextSteps?.length ? atomicNextStepLines(notice.suggestedNextSteps) : [];
   const links: string[] = [];
   let remaining = 8 * 1024;
@@ -295,10 +322,18 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     // The Async Todo wakeup frame sits after the result/next steps and BEFORE the locator block, so a
     // coordinator reads what changed and then the pointer it must ack. Absent ⇒ this join is byte-identical.
     ...(notice.asyncTodoSnapshot ? ['', ...formatTodoSnapshotBlock(notice.asyncTodoSnapshot)] : []), '',
+    ...(notice.jobId ? [`jobId=${notice.jobId}`] : []),
+    ...(notice.attemptId ? [`attemptId=${notice.attemptId}`] : []),
+    ...(notice.sessionId ? [`sessionId=${oneLineText(notice.sessionId)}`] : []),
+    ...(executionGetPointer(notice) ? [executionGetPointer(notice)!] : []),
     footer,
     '', '---', '任务定位信息：',
     JSON.stringify({ noticeId: notice.noticeId, originSessionId: notice.originSessionId, remote: notice.remote,
       taskId: notice.taskId, contextId: notice.contextId, state: notice.state,
+      ...(notice.jobId ? { jobId: notice.jobId } : {}),
+      ...(notice.attemptId ? { attemptId: notice.attemptId } : {}),
+      ...(notice.sessionId ? { sessionId: notice.sessionId } : {}),
+      ...(notice.state === 'TASK_STATE_COMPLETED' && notice.resultBrief ? { resultBrief: notice.resultBrief } : {}),
       ...(notice.attemptFailure ? { attemptFailure: notice.attemptFailure } : {}),
       ...(failure ? { error: failure } : {}) }),
   ].join('\n');
