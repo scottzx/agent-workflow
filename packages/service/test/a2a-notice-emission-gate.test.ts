@@ -76,7 +76,8 @@ function terminalTask(taskId: string, contextId: string, timestamp: string, text
 }
 
 function workingTask(taskId: string, contextId: string, timestamp: string): Record<string, unknown> {
-  return Task.toJSON(Task.fromJSON({ id: taskId, contextId, status: { state: 'TASK_STATE_WORKING', timestamp } }));
+  // @a2a-js/sdk's Task.toJSON is typed as returning `unknown`.
+  return Task.toJSON(Task.fromJSON({ id: taskId, contextId, status: { state: 'TASK_STATE_WORKING', timestamp } })) as Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------------------------
