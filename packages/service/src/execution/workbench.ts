@@ -446,8 +446,9 @@ function pushInto<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   if (list) list.push(value); else map.set(key, [value]);
 }
 /** Snapshot the ledger, runs, reviews, requests and report runs into linear indexes exactly once. */
-export function indexWorkbenchSource(source: WorkbenchSource): WorkbenchIndex {
+export function indexWorkbenchSource(source: WorkbenchSource, options: { includeEvents?: boolean } = {}): WorkbenchIndex {
   const { ledger } = source;
+  const includeEvents = options.includeEvents !== false;
   const allowed = source.allowedOrigins ? new Set(source.allowedOrigins) : undefined;
   const jobs = Object.values(ledger.jobs).filter(job => !allowed || allowed.has(job.originSessionId));
   const jobsById = new Map(jobs.map(job => [job.jobId, job]));
@@ -463,7 +464,9 @@ export function indexWorkbenchSource(source: WorkbenchSource): WorkbenchIndex {
   const attemptsByJob = new Map<string, LedgerAttempt[]>();
   for (const attempt of Object.values(ledger.attempts)) pushInto(attemptsByJob, attempt.jobId, attempt);
   const eventsByJob = new Map<string, LedgerEvent[]>();
-  for (const event of ledger.events) pushInto(eventsByJob, event.jobId, event);
+  if (includeEvents) {
+    for (const event of ledger.events) pushInto(eventsByJob, event.jobId, event);
+  }
   const childrenByParent = new Map<string, LedgerJob[]>();
   for (const job of jobs) if (job.parentJobRef?.jobId) pushInto(childrenByParent, job.parentJobRef.jobId, job);
   const handoffsByFromJob = new Map<string, Handoff[]>();
@@ -637,22 +640,29 @@ export function workbenchSnapshot(source: WorkbenchSource): WorkbenchSnapshot {
 
 /** Only the visible task summaries (bubbling + report overrides applied): no details, no events, no disk reads. */
 export function projectWorkbenchSummaries(source: WorkbenchSource): AcpTaskSummary[] {
-  return projectSummariesFromIndex(source, indexWorkbenchSource(source));
+  return projectSummariesFromIndex(source, indexWorkbenchSource(source, { includeEvents: false }));
 }
 export function projectSummariesFromIndex(source: WorkbenchSource, index: WorkbenchIndex): AcpTaskSummary[] {
   const now = source.now ?? Date.now();
   return byNewest([...projectSummaryMap(source, index, now).values()]);
 }
 
+const taskNeedsPerson = (task: AcpTaskSummary) => Boolean(task.pendingReviewId || task.pendingProcessRequestId || task.pendingHandoffId);
+const taskIsWorking = (task: AcpTaskSummary) => task.displayStatus === 'resuming'
+  || !taskNeedsPerson(task) && task.displayStatus !== 'unwatched' && ['working', 'submitted', 'not_started'].includes(task.executionStatus);
+const taskIsFailed = (task: AcpTaskSummary) => task.unresolvedAttemptIds.length > 0 || task.displayStatus === 'tool_blocked'
+  || task.displayStatus === 'unwatched' || ['failed', 'rejected', 'unknown', 'auth_required', 'input_required'].includes(task.executionStatus)
+  && !['awaiting_human', 'resuming'].includes(task.displayStatus);
+const matchesTaskFilter = (task: AcpTaskSummary, filter: 'all' | 'pending' | 'working' | 'failed') => (
+  filter === 'all' ? true : filter === 'pending' ? taskNeedsPerson(task) : filter === 'working' ? taskIsWorking(task) : taskIsFailed(task)
+);
+
 function listTasksCore(tasks: AcpTaskSummary[], visibleIds: ReadonlySet<string>, query: WorkbenchListQuery = {}) {
   const filter = query.filter ?? 'all', offset = Math.max(0, Math.trunc(query.offset ?? 0)), limit = Math.min(200, Math.max(1, Math.trunc(query.limit ?? 50)));
   const rootIds = new Set(tasks.filter(task => !task.parentJobRef || !visibleIds.has(task.parentJobRef.jobId)).map(task => task.jobId));
-  const needsPerson = (task: AcpTaskSummary) => Boolean(task.pendingReviewId || task.pendingProcessRequestId || task.pendingHandoffId);
-  const isWorking = (task: AcpTaskSummary) => task.displayStatus === 'resuming' || !needsPerson(task) && task.displayStatus !== 'unwatched' && ['working', 'submitted', 'not_started'].includes(task.executionStatus);
-  const isFailed = (task: AcpTaskSummary) => task.unresolvedAttemptIds.length > 0 || task.displayStatus === 'tool_blocked' || task.displayStatus === 'unwatched' || ['failed', 'rejected', 'unknown', 'auth_required', 'input_required'].includes(task.executionStatus) && !['awaiting_human', 'resuming'].includes(task.displayStatus);
   const roots = tasks.filter(task => rootIds.has(task.jobId));
-  const counts = { all: roots.length, pending: roots.filter(needsPerson).length, working: roots.filter(isWorking).length, failed: roots.filter(isFailed).length };
-  const matches = tasks.filter(task => filter === 'all' ? true : filter === 'pending' ? needsPerson(task) : filter === 'working' ? isWorking(task) : isFailed(task));
+  const counts = { all: roots.length, pending: roots.filter(taskNeedsPerson).length, working: roots.filter(taskIsWorking).length, failed: roots.filter(taskIsFailed).length };
+  const matches = tasks.filter(task => matchesTaskFilter(task, filter));
   return { items: structuredClone(matches.slice(offset, offset + limit)), total: matches.length, counts, offset, limit };
 }
 export function listWorkbenchTasks(snapshot: WorkbenchSnapshot, query: WorkbenchListQuery = {}) {
@@ -660,8 +670,52 @@ export function listWorkbenchTasks(snapshot: WorkbenchSnapshot, query: Workbench
 }
 /** Same output as `listWorkbenchTasks(workbenchSnapshot(source), query)` without building a snapshot. */
 export function listWorkbenchTasksFromSource(source: WorkbenchSource, query: WorkbenchListQuery = {}) {
-  const index = indexWorkbenchSource(source);
+  const index = indexWorkbenchSource(source, { includeEvents: false });
   return listTasksCore(projectSummariesFromIndex(source, index), index.visible, query);
+}
+/**
+ * Origin-scoped task list in ONE pass over summaries (without indexing `ledger.events` and without
+ * paginating `listWorkbenchTasksFromSource` 4× across every filter). `counts` and `total` describe
+ * the scoped set; `items` are cloned only for the returned page.
+ */
+export function listScopedWorkbenchTasksFromSource(
+  source: WorkbenchSource,
+  predicate: (task: AcpTaskSummary) => boolean,
+  query: WorkbenchListQuery = {},
+) {
+  const filter = query.filter ?? 'all';
+  const offset = Math.max(0, Math.trunc(query.offset ?? 0));
+  const limit = Math.min(200, Math.max(1, Math.trunc(query.limit ?? 50)));
+  const index = indexWorkbenchSource(source, { includeEvents: false });
+  const scoped = projectSummariesFromIndex(source, index).filter(predicate);
+  const counts = { all: scoped.length, pending: 0, working: 0, failed: 0 };
+  const matches: AcpTaskSummary[] = [];
+  for (const task of scoped) {
+    const pending = taskNeedsPerson(task);
+    const working = taskIsWorking(task);
+    const failed = taskIsFailed(task);
+    if (pending) counts.pending += 1;
+    if (working) counts.working += 1;
+    if (failed) counts.failed += 1;
+    if (filter === 'all' || (filter === 'pending' ? pending : filter === 'working' ? working : failed)) matches.push(task);
+  }
+  return { items: structuredClone(matches.slice(offset, offset + limit)), total: matches.length, counts, offset, limit };
+}
+/** Filter projected summaries in one pass without building event indexes. */
+export function filterWorkbenchSummariesFromSource(
+  source: WorkbenchSource,
+  predicate: (task: AcpTaskSummary) => boolean,
+  filter: 'all' | 'pending' | 'working' | 'failed' = 'all',
+  limit?: number,
+): AcpTaskSummary[] {
+  const index = indexWorkbenchSource(source, { includeEvents: false });
+  const matches: AcpTaskSummary[] = [];
+  for (const task of projectSummariesFromIndex(source, index)) {
+    if (!predicate(task) || !matchesTaskFilter(task, filter)) continue;
+    matches.push(task);
+    if (limit !== undefined && matches.length >= limit) break;
+  }
+  return structuredClone(matches);
 }
 
 export function listWorkbenchAgents(snapshot: WorkbenchSnapshot, catalog: { drafts: readonly AgentDraft[]; releases: readonly AgentRelease[] }, residents: readonly ResidentAgentRef[] = []): { developing: WorkbenchAgentRow[]; published: WorkbenchAgentRow[] } {
@@ -671,7 +725,7 @@ export function listWorkbenchAgents(snapshot: WorkbenchSnapshot, catalog: { draf
 /** Same output as `listWorkbenchAgents(workbenchSnapshot(source), ...)` without building a snapshot. */
 export function listWorkbenchAgentsFromSource(source: WorkbenchSource, catalog: { drafts: readonly AgentDraft[]; releases: readonly AgentRelease[] }, residents: readonly ResidentAgentRef[] = []): { developing: WorkbenchAgentRow[]; published: WorkbenchAgentRow[] } {
   // Build the full index exactly once and reuse it for the summaries; do not index the source twice.
-  const index = indexWorkbenchSource(source);
+  const index = indexWorkbenchSource(source, { includeEvents: false });
   return listWorkbenchAgents({ sourceId: source.ledger.sourceId, tasks: projectSummariesFromIndex(source, index), details: {} }, catalog, residents);
 }
 
