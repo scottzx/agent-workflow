@@ -7929,7 +7929,8 @@ export class RemoteAgentGateway {
         if (wrapper) await this.refresh(wrapper).catch(() => {});
         job = this.ledger.get(input.originSessionId, input.jobId);
         attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
-        canConvergeUnknown = job.unresolvedAttemptIds.length === 1
+        canConvergeUnknown = continueInput.selectedOptions !== undefined
+          && job.unresolvedAttemptIds.length === 1
           && job.unresolvedAttemptIds[0] === attempt.attemptId
           && canConvergeAwaitingOptionsSubmissionUnknown(attempt);
         if (job.unresolvedAttemptIds.length && !canConvergeUnknown) {
