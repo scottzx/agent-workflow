@@ -6,9 +6,14 @@ import { createWorkbenchProcessClient } from '../dist/process-requests.js';
 async function recorder(t) {
   const seen = [];
   const server = createServer((req, res) => {
-    seen.push({ authorization: req.headers.authorization, relay: req.headers['x-workbench-page-relay'] });
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ requestId: 'prc-1', deadlineAt: '2026-10-28T03:00:00.000Z', status: 'pending' }));
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      seen.push({ authorization: req.headers.authorization, relay: req.headers['x-workbench-page-relay'], method: req.method, url: req.url, body: body ? JSON.parse(body) : undefined });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ requestId: 'prc-1', deadlineAt: '2026-10-28T03:00:00.000Z', status: 'pending' }));
+    });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
@@ -33,6 +38,22 @@ test('a person answer from the DSH desktop UI carries the page relay secret; a c
   await createWorkbenchProcessClient({ url: open.url, token: 'workbench-secret' }).report({ ...answer, asPerson: true });
   assert.deepEqual(open.seen.map(item => item.relay), ['relay-secret', undefined, undefined]);
   assert.deepEqual(open.seen.map(item => item.authorization), ['Bearer workbench-secret', 'Bearer workbench-secret', 'Bearer workbench-secret']);
+});
+
+test('open() posts structured permission facts verbatim, and omits them for legacy callers', async t => {
+  const open = await recorder(t);
+  const client = createWorkbenchProcessClient({ url: open.url });
+  const facts = { toolKind: 'read', argv: ['cat', '/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' };
+  await client.open({ ...request, ...facts });
+  await client.open(request);
+  assert.equal(open.seen[0].method, 'POST');
+  assert.equal(open.seen[0].url, '/workbench/tasks/job-1/process-requests');
+  assert.deepEqual(open.seen[0].body, { ...request, ...facts });
+  assert.deepEqual(open.seen[1].body, request);
+  assert.equal('toolKind' in open.seen[1].body, false);
+  assert.equal('argv' in open.seen[1].body, false);
+  assert.equal('paths' in open.seen[1].body, false);
+  assert.equal('risk' in open.seen[1].body, false);
 });
 
 // M1: the local answer channel and the gateway must agree on which option is "other, please specify".

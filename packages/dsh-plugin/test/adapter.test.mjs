@@ -112,7 +112,8 @@ async function fixture(t, disconnect = false, interaction = 'permission', before
           assert.deepEqual(plan, { outcome: 'approved' });
           return streamConfig.result ?? { stopReason: 'end_turn' };
         }
-        const permission = await connection.client.request('session/request_permission', { sessionId: params.sessionId, toolCall: { toolCallId: 'edit', title: 'Edit file', rawInput: { path: '/tmp/example' } }, options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] });
+        const permissionCall = streamConfig.permissionToolCall ?? { toolCallId: 'edit', title: 'Edit file', rawInput: { path: '/tmp/example' } };
+        const permission = await connection.client.request('session/request_permission', { sessionId: params.sessionId, toolCall: permissionCall, options: [{ optionId: 'once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] });
         permissionResults.push(permission.outcome);
         if (interaction !== 'pending') assert.equal(permission.outcome.optionId, 'once');
         return streamConfig.result ?? { stopReason: 'end_turn' };
@@ -273,6 +274,82 @@ test('tool permission goes to the workbench for an A2A turn; either answer compl
   assert.deepEqual(reports.map(item => item.outcome), ['approved']);
   assert.deepEqual(dshWins.permissionResults, [{ outcome: 'selected', optionId: 'once' }]);
   unbindA2AExecution(dshWins.local.id, execution);
+});
+
+test('ACP toolCall facts normalize argv/paths/toolKind and canonical toolTitle without pre-execute', { timeout: 15000 }, async t => {
+  const execution = { jobId: 'job-acp-facts', attemptId: 'attempt-acp-facts' };
+  const run = async permissionToolCall => {
+    const opened = [];
+    const workbench = {
+      async open(input) { opened.push(input); return { requestId: input.requestId, deadlineAt: new Date(Date.now() + 60_000).toISOString(), status: 'pending' }; },
+      async wait(input) { return { requestId: input.requestId, jobId: execution.jobId, kind: 'permission', status: 'answered', deadlineAt: '', answer: { clientRequestId: 'wb-perm', outcome: 'approved' } }; },
+      async report() { throw new Error('the workbench answered first'); },
+    };
+    const f = await fixture(t, false, 'pending', async () => {}, [], { processRequests: workbench, permissionToolCall });
+    bindA2AExecution(f.local.id, execution);
+    t.after(() => unbindA2AExecution(f.local.id, execution));
+    await collect(f.adapter, f.options(`perm-${permissionToolCall.toolCallId}`));
+    return opened;
+  };
+
+  const nativeRead = await run({ toolCallId: 'read-1', title: 'Read /tmp/demo.txt', name: 'read', kind: 'read',
+    rawInput: { path: '/tmp/demo.txt' }, locations: [{ path: '/tmp/demo.txt' }] });
+  assert.equal(nativeRead.length, 1);
+  assert.equal(nativeRead[0].toolTitle, 'read');
+  assert.deepEqual({ toolKind: nativeRead[0].toolKind, argv: nativeRead[0].argv, paths: nativeRead[0].paths, risk: nativeRead[0].risk },
+    { toolKind: 'read', argv: ['/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' });
+
+  const shellRead = await run({ toolCallId: 'shell-1', title: 'Bash(cat /tmp/demo.txt)', name: 'Bash', kind: 'execute',
+    rawInput: { command: 'cat /tmp/demo.txt' }, locations: [{ path: '/tmp/demo.txt' }] });
+  assert.equal(shellRead.length, 1);
+  assert.equal(shellRead[0].toolTitle, 'cat', 'the canonical shell command head hits the read-only whitelist');
+  assert.deepEqual({ toolKind: shellRead[0].toolKind, argv: shellRead[0].argv, paths: shellRead[0].paths, risk: shellRead[0].risk },
+    { toolKind: 'read', argv: ['cat', '/tmp/demo.txt'], paths: ['/tmp/demo.txt'], risk: 'low' });
+
+  const fallback = await run({ toolCallId: 'legacy-1', title: 'Edit file', rawInput: { path: '/tmp/example' } });
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].toolTitle, 'Edit file', 'old callers keep their display title');
+  assert.equal(fallback[0].toolKind, undefined, 'no structured facts without rawInput/locations/kind/name');
+  assert.equal(fallback[0].argv, undefined);
+  assert.equal(fallback[0].paths, undefined);
+  assert.equal(fallback[0].risk, undefined);
+
+  const chained = await run({ toolCallId: 'chain-1', title: 'Bash(cat /tmp/demo.txt; rm -rf /tmp/x)', name: 'Bash', kind: 'execute',
+    rawInput: { command: 'cat /tmp/demo.txt; rm -rf /tmp/x' }, locations: [{ path: '/tmp/demo.txt' }] });
+  assert.equal(chained[0].toolTitle, 'Bash(cat /tmp/demo.txt; rm -rf /tmp/x)', 'shell metacharacters fail closed');
+  assert.equal(chained[0].toolKind, undefined);
+  assert.equal(chained[0].argv, undefined);
+
+  const write = await run({ toolCallId: 'write-1', title: 'Edit file', name: 'Edit', kind: 'edit',
+    rawInput: { path: '/tmp/demo.txt' }, locations: [{ path: '/tmp/demo.txt' }] });
+  assert.equal(write[0].toolTitle, 'Edit file', 'write intent never maps to a read-only canonical title');
+  assert.equal(write[0].toolKind, 'write');
+  assert.equal(write[0].risk, undefined);
+  assert.deepEqual(write[0].paths, ['/tmp/demo.txt']);
+});
+
+test('ACP permission request ids include structured facts so the same toolCallId with different argv does not collide', { timeout: 15000 }, async t => {
+  const execution = { jobId: 'job-acp-hash', attemptId: 'attempt-acp-hash' };
+  const run = async command => {
+    const opened = [];
+    const workbench = {
+      async open(input) { opened.push(input); return { requestId: input.requestId, deadlineAt: new Date(Date.now() + 60_000).toISOString(), status: 'pending' }; },
+      async wait(input) { return { requestId: input.requestId, jobId: execution.jobId, kind: 'permission', status: 'answered', deadlineAt: '', answer: { clientRequestId: 'wb-perm', outcome: 'approved' } }; },
+      async report() { throw new Error('the workbench answered first'); },
+    };
+    const f = await fixture(t, false, 'pending', async () => {}, [], { processRequests: workbench,
+      permissionToolCall: { toolCallId: 'same-call', title: `Bash(${command})`, name: 'Bash', kind: 'execute',
+        rawInput: { command }, locations: [{ path: command.split(' ')[1] }] } });
+    bindA2AExecution(f.local.id, execution);
+    t.after(() => unbindA2AExecution(f.local.id, execution));
+    await collect(f.adapter, f.options(`perm-hash-${command}`));
+    return opened[0];
+  };
+  const first = await run('cat /tmp/one.txt');
+  const second = await run('cat /tmp/two.txt');
+  assert.notEqual(first.requestId, second.requestId);
+  assert.deepEqual(first.argv, ['cat', '/tmp/one.txt']);
+  assert.deepEqual(second.argv, ['cat', '/tmp/two.txt']);
 });
 
 test('unadvertised initial mode fails before prompting', { timeout: 5000 }, async t => {

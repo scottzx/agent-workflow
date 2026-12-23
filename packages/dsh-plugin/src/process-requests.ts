@@ -1,5 +1,6 @@
 /** Polls the gateway workbench for a question, plan or tool permission answer. The token stays in plugin config. */
 import { setTimeout as delay } from 'node:timers/promises';
+import type { PermissionRisk, PermissionToolKind } from './permission-facts.js';
 
 export interface ProcessQuestionInput {
   id: string;
@@ -32,6 +33,11 @@ export interface ProcessRequestOpenInput {
   toolDetail?: string;
   /** Marks this permission request as a sandbox bypass / privilege escalation gate (only a human may approve it). */
   escalation?: boolean;
+  /** Structured, bounded facts from a real tool call. Optional for backwards compatibility; omitted facts never widen permission. */
+  toolKind?: PermissionToolKind;
+  argv?: string[];
+  paths?: string[];
+  risk?: PermissionRisk;
 }
 export interface ProcessRequestView {
   requestId: string;
