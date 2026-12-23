@@ -120,6 +120,39 @@ test('a proven actual route is never downgraded by a later declaration', () => {
   assert.equal(stored.routing?.selected.model, 'deepseek-flash');
 });
 
+test('S1: a plain observation cannot rewrite a proven actual route, and a rejected write is guarded', () => {
+  const { ledger } = fixture();
+  const { attempt } = dispatch(ledger);
+  const policyDigest = 'd'.repeat(64);
+  ledger.accept(attempt.attemptId, { taskId: 'task-s1' },
+    { executionStatus: 'working', routing: route({ policyDigest }) });
+  const proven = ledger.getAttempt(attempt.attemptId).routing;
+  assert.equal(proven?.routeSource, 'actual');
+
+  // Different facts labelled `actual` must neither replace selected/fallbacks nor keep `actual` provenance.
+  const forged = route({ routeSource: 'actual', selected: { provider: 'x', model: 'forged' }, fallbacks: [] });
+  const guarded = ledger.observe(attempt.attemptId, { routing: forged });
+  const stored = ledger.getAttempt(attempt.attemptId);
+  assert.equal(guarded.persisted, false, 'a guarded write changes no fact');
+  assert.equal(stored.routing?.routeSource, 'actual');
+  assert.deepEqual(stored.routing?.selected, proven?.selected);
+  assert.equal(stored.routing?.fallbacks.length, 1);
+  assert.equal(stored.routing?.policyDigest, policyDigest);
+  const guards = ledger.events('root', attempt.jobId).filter(event => event.type === 'attempt.routing_guard');
+  assert.equal(guards.length, 1, 'the rejected write is audited once');
+  assert.equal((guards[0]!.data as { reason: string }).reason, 'actual_route_cannot_be_rewritten_by_observation');
+
+  // The same rejected payload does not spam a second guard event.
+  ledger.observe(attempt.attemptId, { routing: forged });
+  assert.equal(ledger.events('root', attempt.jobId).filter(event => event.type === 'attempt.routing_guard').length, 1);
+
+  // An identical restatement of the stored facts is a silent no-op: no guard, no rewrite.
+  ledger.observe(attempt.attemptId, { routing: route({ policyDigest }) });
+  const restated = ledger.getAttempt(attempt.attemptId);
+  assert.deepEqual(restated.routing, proven);
+  assert.equal(ledger.events('root', attempt.jobId).filter(event => event.type === 'attempt.routing_guard').length, 1);
+});
+
 test('legacy records without routeSource reload as legacy/declared and never claim actual', () => {
   const f = fixture();
   const { attempt } = dispatch(f.ledger);

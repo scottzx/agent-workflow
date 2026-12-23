@@ -181,6 +181,135 @@ test('R3: a changed frozen policy on execution_continue is a POLICY_CONFLICT 409
     'the original Job policy was never replaced');
 });
 
+test('M1: a policy-bound submit/continue replayed under one clientRequestId stays idempotent', async t => {
+  const f = await fixture(t);
+  const submitParams = {
+    originSessionId: ORIGIN, targetId: 'host:remote', clientRequestId: 'p1-m1-submit',
+    input: { cwd: '/project', prompt: 'deliver the package', agentPreset: 'standard', routingFallback: { slot: f.slot } },
+  };
+  const first = await f.invoke('execution_submit', submitParams);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.ok(first.body.attemptId, 'the first submit persisted an attempt');
+
+  // The retry runs through the gateway's EARLY replay (before target resolution/policy freezing).
+  const replay = await f.invoke('execution_submit', submitParams);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.jobId, first.body.jobId, 'the same clientRequestId replays the same Job');
+  assert.equal(replay.body.attemptId, first.body.attemptId, 'the same clientRequestId replays the same Attempt');
+  assert.equal(f.sent.length, 1, 'the early replay never contacts the provider again');
+
+  const continueParams = {
+    originSessionId: ORIGIN, jobId: first.body.jobId, clientRequestId: 'p1-m1-continue',
+    input: { cwd: '/project', prompt: 'second round', agentPreset: 'standard', routingFallback: { slot: f.slot } },
+  };
+  const firstContinue = await f.invoke('execution_continue', continueParams);
+  assert.equal(firstContinue.status, 200, JSON.stringify(firstContinue.body));
+  const replayContinue = await f.invoke('execution_continue', continueParams);
+  assert.equal(replayContinue.status, 200, JSON.stringify(replayContinue.body));
+  assert.equal(replayContinue.body.jobId, firstContinue.body.jobId);
+  assert.equal(replayContinue.body.attemptId, firstContinue.body.attemptId);
+  assert.equal(f.sent.length, 2, 'the continue early replay never contacts the provider again');
+
+  // The same clientRequestId with a DIFFERENT policy still conflicts.
+  const changed = await f.invoke('execution_submit', {
+    ...submitParams,
+    input: { ...submitParams.input, routingFallback: { slot: { ...f.slot, primary: FALLBACK, fallbacks: [PRIMARY] } } },
+  });
+  assert.notEqual(changed.status, 200, 'a changed policy under one clientRequestId is refused');
+  assert.ok(changed.body.error === 'POLICY_CONFLICT'
+    || /conflicts with an existing request/i.test(String(changed.body.error ?? changed.body.message)), JSON.stringify(changed.body));
+  assert.match(String(changed.body.error ?? changed.body.message), /replacesJobRef/,
+    'the refusal names the way out for a policy-bound request');
+
+  // The legacy no-policy dispatch keeps its plain idempotency.
+  const legacyParams = {
+    originSessionId: ORIGIN, targetId: 'host:remote', clientRequestId: 'p1-m1-legacy',
+    input: { cwd: '/project', prompt: 'plain dispatch', agentPreset: 'oneagents-acp' },
+  };
+  const legacyFirst = await f.invoke('execution_submit', legacyParams);
+  assert.equal(legacyFirst.status, 200, JSON.stringify(legacyFirst.body));
+  const legacyReplay = await f.invoke('execution_submit', legacyParams);
+  assert.equal(legacyReplay.status, 200, JSON.stringify(legacyReplay.body));
+  assert.equal(legacyReplay.body.attemptId, legacyFirst.body.attemptId);
+});
+
+test('S2: the peer decision is bound into the frozen policy and its digest', async t => {
+  const f = await fixture(t);
+  const peerEndpoint = { provider: 'magpie', model: 'group/claude', deliveryMode: 'workspace_git' as const, family: 'claude' };
+  const declared = await f.invoke('execution_submit', {
+    originSessionId: ORIGIN, targetId: 'host:remote', clientRequestId: 'p1-s2-peer',
+    input: { cwd: '/project', prompt: 'deliver the package', agentPreset: 'standard',
+      routingFallback: { slot: f.slot, peerActualEndpoint: peerEndpoint } },
+  });
+  assert.equal(declared.status, 200, JSON.stringify(declared.body));
+  const view = (await f.invoke('execution_get', { originSessionId: ORIGIN, jobId: declared.body.jobId })).body;
+  assert.equal(view.dispatchPolicy.peer.source, 'peerActualEndpoint', 'a declared peer endpoint is a peer decision');
+  assert.equal(view.dispatchPolicy.peer.endpoint.model, 'group/claude');
+  assert.equal(view.dispatchPolicy.peer.endpoint.family, 'claude');
+
+  // A different peer decision under the same slot is a different policy: the digest must change.
+  const otherPeer = await f.invoke('execution_submit', {
+    originSessionId: ORIGIN, targetId: 'host:remote', clientRequestId: 'p1-s2-peer-other',
+    input: { cwd: '/project', prompt: 'deliver the package', agentPreset: 'standard',
+      routingFallback: { slot: f.slot, peerActualEndpoint: { provider: 'magpie', model: 'group/gpt-5', deliveryMode: 'workspace_git' } } },
+  });
+  assert.equal(otherPeer.status, 200, JSON.stringify(otherPeer.body));
+  assert.notEqual(otherPeer.body.dispatchPolicy.policyDigest, view.dispatchPolicy.policyDigest,
+    'the peer decision is part of the policy digest');
+
+  // A pinned route with a named peer binds the VERIFIED peer route as well.
+  const worker = await f.invoke('execution_submit', {
+    originSessionId: ORIGIN, targetId: 'host:remote', clientRequestId: 'p1-s2-worker',
+    input: { cwd: '/project', prompt: 'worker round', agentPreset: 'standard', routingFallback: { slot: f.slot } },
+  });
+  assert.equal(worker.status, 200, JSON.stringify(worker.body));
+  const reviewer = await f.invoke('execution_submit', {
+    originSessionId: ORIGIN, targetId: 'host:remote', clientRequestId: 'p1-s2-reviewer',
+    input: { cwd: '/project', prompt: 'reviewer round', agentPreset: 'standard',
+      provider: 'magpie', model: 'group/claude', peerJobId: worker.body.jobId },
+  });
+  assert.equal(reviewer.status, 200, JSON.stringify(reviewer.body));
+  const reviewerView = (await f.invoke('execution_get', { originSessionId: ORIGIN, jobId: reviewer.body.jobId })).body;
+  assert.equal(reviewerView.dispatchPolicy.slotSource, 'explicit');
+  assert.equal(reviewerView.dispatchPolicy.peer.source, 'peerJobId');
+  assert.equal(reviewerView.dispatchPolicy.peer.endpoint.model, PRIMARY.model, 'the verified peer route is frozen');
+});
+
+test('S3: remote_agent_message inherits the frozen policy of the job it continues', async t => {
+  const f = await fixture(t);
+  const spawned = await f.invoke('remote_agent_spawn', {
+    originSessionId: ORIGIN, remote: 'remote', cwd: '/project', prompt: 'first round',
+    agentPreset: 'standard', provider: 'magpie', model: 'group/deepseek-v4.1',
+  });
+  assert.equal(spawned.status, 200, JSON.stringify(spawned.body));
+  const jobId = spawned.body.jobId as string;
+  const taskId = spawned.body.taskId as string;
+  assert.ok(jobId && taskId);
+  const firstView = (await f.invoke('execution_get', { originSessionId: ORIGIN, jobId })).body;
+  assert.equal(firstView.dispatchPolicy.slotSource, 'explicit');
+  const policyDigest = firstView.dispatchPolicy.policyDigest as string;
+
+  const message = await f.invoke('remote_agent_message', {
+    originSessionId: ORIGIN, remote: 'remote', taskId, prompt: 'second round',
+  });
+  assert.equal(message.status, 200, JSON.stringify(message.body));
+  const view = (await f.invoke('execution_get', { originSessionId: ORIGIN, jobId })).body;
+  assert.equal(view.dispatchPolicy.policyDigest, policyDigest, 'the job keeps its frozen policy');
+  const attempts = view.attempts as Array<{ dispatchPolicy?: { policyDigest: string }; routing?: { policyDigest?: string } }>;
+  assert.equal(attempts.length, 2, 'the message opened a second round');
+  assert.equal(attempts.at(-1)!.dispatchPolicy?.policyDigest, policyDigest, 'the new attempt inherits the policy');
+  assert.equal(attempts.at(-1)!.routing?.policyDigest, policyDigest, 'the new attempt carries the policy digest');
+
+  // An explicit route change under a policy-bound job is refused with the replacesJobRef hint.
+  const switched = await f.invoke('remote_agent_message', {
+    originSessionId: ORIGIN, remote: 'remote', taskId, prompt: 'switch the model',
+    provider: 'magpie', model: 'group/claude',
+  });
+  assert.equal(switched.status, 409, JSON.stringify(switched.body));
+  assert.equal(switched.body.error, 'POLICY_CONFLICT');
+  assert.match(switched.body.message, /replacesJobRef/);
+});
+
 test('R7: SQLite extra_json round-trips dispatchPolicy and routing_json round-trips actual routing', async t => {
   const f = await fixture(t);
   const submitted = await f.submit();

@@ -9,6 +9,15 @@
  * `slotSource` (explicit / routing / fallback / default) describes WHERE the policy came from and is
  * orthogonal to `routeSource` (actual / declared) on `AttemptRoutingRecord`, which describes whether
  * a remote Task admitted the route.
+ *
+ * The gateway only freezes a policy when it actually made a routing decision: a resolved slot
+ * (`routing`/`fallback`) or a pinned provider/model route (`explicit`). A dispatch with neither stays
+ * legacy and carries NO policy, so `slotSource: 'default'` is reserved and never emitted today.
+ *
+ * The frozen snapshot also pins `target.configVersion` / `connectionId` / `connectionVersion`: a
+ * policy belongs to the exact target configuration it was decided against. A target or connection
+ * update therefore changes the digest and a continuation fails closed with `POLICY_CONFLICT`; the way
+ * out is a new job (`replacesJobRef`), never a re-decided policy inside the frozen one.
  */
 import {
   DISPATCH_POLICY_SCHEMA_VERSION, freezeDispatchPolicySnapshot,

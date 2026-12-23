@@ -4444,6 +4444,8 @@ export class RemoteAgentGateway {
     }
     // A pinned route with a named peer is still a cross-model dispatch: the peer's recorded route must be
     // from another model family, or the reviewer and worker would be judged by the same model family.
+    let prePeerSource = 'none';
+    let prePeerEndpoint: RoutingEndpoint | undefined;
     if (hasPinnedRoute && preFields.routingFallback === undefined && preExplicitRoutingSlot === undefined
       && preExplicitRoutingRole === undefined && preExplicitPeerJobId !== undefined) {
       const pinnedProvider = preFields.provider ?? preBoundProvider;
@@ -4451,6 +4453,9 @@ export class RemoteAgentGateway {
       if (pinnedProvider !== undefined && pinnedModel !== undefined) {
         const peerEndpoint = this.resolvePeerActualEndpoint(input.originSessionId, preExplicitPeerJobId, true);
         assertCrossModelFamily(peerEndpoint!, { provider: String(pinnedProvider), model: String(pinnedModel) });
+        // S2: bind the verified peer decision into the frozen policy digest even on a pinned route.
+        prePeerEndpoint = peerEndpoint;
+        prePeerSource = 'peerJobId';
       }
     }
     const routingFallbackSchema = z.object({
@@ -4462,8 +4467,6 @@ export class RemoteAgentGateway {
     let preRoutingDeliveryMode: DeliveryMode | undefined;
     let preInitialPick: RoutingEndpoint | undefined;
     let preSlotSource: DispatchPolicySlotSource | undefined;
-    let prePeerSource = 'none';
-    let prePeerEndpoint: RoutingEndpoint | undefined;
 
     if (preFields.routingFallback !== undefined) {
       const parsedFallback = routingFallbackSchema.parse(preFields.routingFallback);
@@ -4490,7 +4493,16 @@ export class RemoteAgentGateway {
         }
         peerEndpoint = recordedPeer;
         prePeerEndpoint = recordedPeer;
-        if (prePeerSource === 'none') prePeerSource = peerJobLookupId ? 'peerJobId' : 'peerActualEndpoint';
+        if (prePeerSource === 'none') {
+          prePeerSource = parsedFallback.peerJobId !== undefined || preExplicitPeerJobId !== undefined
+            ? 'peerJobId' : 'parentJobRef';
+        }
+      }
+      // S2: a caller-declared peerActualEndpoint without a peer job id is still a peer decision and
+      // must be bound into the frozen policy (peer.source + peer.endpoint), not left as `none`.
+      if (peerEndpoint && prePeerSource === 'none') {
+        prePeerEndpoint = peerEndpoint;
+        prePeerSource = 'peerActualEndpoint';
       }
       // Refuse an unverifiable read-only slot BEFORE ledger.prepare (0 orphan jobs) instead of
       // dispatching it with the invariant silently skipped.
@@ -4731,12 +4743,20 @@ export class RemoteAgentGateway {
       return this.ledgerView(input.originSessionId, prepared.job.jobId);
     }
     const { job, attempt } = prepared;
-    const policyDigest = policyDigestOf(frozenPolicy);
+    // S3: a continuation of a policy-bound job (`remote_agent_message` or `execution_continue`
+    // without a new routing decision) keeps the job's frozen policy even though this round did not
+    // rebuild it. Declared routing must carry THAT digest, or the new attempt would look unrouted
+    // while `job.dispatchPolicy` still binds it. A different routing decision on the same job is
+    // rejected by `ledger.prepare` with POLICY_CONFLICT + replacesJobRef before we get here.
+    const effectivePolicy = frozenPolicy ?? (options.jobId ? job.dispatchPolicy : undefined);
+    const policyDigest = policyDigestOf(effectivePolicy);
+    const declaredPrimary = frozenPrimary ?? effectivePolicy?.slot.primary;
+    const declaredDeliveryMode = frozenPolicy ? frozenDeliveryMode : effectivePolicy?.deliveryMode;
     // Declared submission-time route: initialPick + the SAME digest, recorded after prepare and
     // BEFORE the fallback loop. accept() alone promotes it to actual.
-    if (frozenPrimary && policyDigest) {
+    if (declaredPrimary && policyDigest) {
       const declaredRoute: AttemptRoutingRecord = {
-        selected: { ...frozenPrimary, deliveryMode: frozenDeliveryMode },
+        selected: { ...declaredPrimary, ...(declaredDeliveryMode ? { deliveryMode: declaredDeliveryMode } : {}) },
         fallbacks: [], elapsedMs: 0, routeSource: 'declared', policyDigest,
       };
       this.ledger.recordDeclaredRouting(attempt.attemptId, declaredRoute, policyDigest);

@@ -100,6 +100,41 @@ test('legacy records without policy fields keep preparing and dispatching', () =
   assert.equal(consumeFrozenDispatchPolicy(undefined, undefined), undefined);
 });
 
+test('M1: the early replay and prepare share one request digest, and a changed policy under one clientRequestId conflicts', () => {
+  const f = fixture(), policy = frozenPolicy();
+  const request = { ...baseInput, clientRequestId: 'm1-replay', dispatchPolicy: policy };
+  const first = f.ledger.prepare(request);
+
+  // The gateway's early read-only replay runs BEFORE the frozen policy exists: it must compute the
+  // same request digest as the prepare that stored the policy, or every retry looks like a conflict.
+  const earlyReplay = f.ledger.replay({ ...baseInput, clientRequestId: 'm1-replay' });
+  assert.equal(earlyReplay?.idempotent, true);
+  assert.equal(earlyReplay?.job.jobId, first.job.jobId);
+  assert.equal(earlyReplay?.attempt.attemptId, first.attempt.attemptId);
+
+  // A prepare that carries the same policy replays the very same Job/Attempt.
+  const same = f.ledger.prepare(request);
+  assert.equal(same.idempotent, true);
+  assert.equal(same.attempt.attemptId, first.attempt.attemptId);
+  assert.equal(same.job.jobId, first.job.jobId);
+
+  // Same clientRequestId, same request input, different frozen policy: fail closed with POLICY_CONFLICT.
+  const changed = structuredClone(policy);
+  changed.slot.primary.model = 'another/model';
+  changed.policyDigest = computeDispatchPolicyDigest(changed);
+  const conflict = policyError(caught(() => f.ledger.prepare({ ...request, dispatchPolicy: changed })));
+  assert.equal(conflict.code, 'POLICY_CONFLICT');
+  assert.equal(conflict.failure.expectedDigest, policy.policyDigest);
+  assert.equal(conflict.failure.actualDigest, changed.policyDigest);
+
+  // The legacy no-policy path keeps its plain idempotency and never sees a policy conflict.
+  const legacyFirst = f.ledger.prepare({ ...baseInput, clientRequestId: 'm1-legacy' });
+  const legacyReplay = f.ledger.prepare({ ...baseInput, clientRequestId: 'm1-legacy' });
+  assert.equal(legacyReplay.idempotent, true);
+  assert.equal(legacyReplay.attempt.attemptId, legacyFirst.attempt.attemptId);
+  assert.equal(legacyReplay.attempt.dispatchPolicy, undefined);
+});
+
 test('canonical digest is stable across key order and JSON round-trip, and rejects credentials', () => {
   const original = snapshot();
   const reordered = Object.fromEntries(Object.entries(original).reverse()) as FrozenDispatchPolicySnapshot;

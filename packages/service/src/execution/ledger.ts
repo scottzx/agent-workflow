@@ -3044,18 +3044,21 @@ export class JobLedger {
     if (input.clientRequestId !== undefined) nonempty(input.clientRequestId, 'clientRequestId');
     const operation = input.operation ?? (input.jobId ? 'continue' : 'submit');
     nonempty(operation, 'operation');
+    // P1-3 M1: `dispatchPolicy` is excluded from the request digest. The gateway early read-only
+    // `replay()` runs before target resolution/frozen-policy construction, so the first `prepare()`
+    // (which carries the policy) and a retry replay must compute the same digest; a changed policy
+    // under one `clientRequestId` is detected by the explicit stored-policy comparison in `replay()`.
     const request = { operation, targetId: input.targetSnapshot.targetId,
       input: input.requestDigestInput === undefined ? input.input : input.requestDigestInput, jobId: input.jobId,
       parentJobRef: input.parentJobRef, parentAttemptId: input.parentAttemptId, purpose: input.purpose,
-      title: input.title, resultRevision: input.resultRevision, replacesJobRef: input.replacesJobRef, caseId: input.caseId,
-      dispatchPolicy: input.dispatchPolicy };
+      title: input.title, resultRevision: input.resultRevision, replacesJobRef: input.replacesJobRef, caseId: input.caseId };
     const digest = createHash('sha256').update(canonical(request)).digest('hex');
     const requestKey = input.clientRequestId === undefined ? undefined : canonical([this.state.sourceId, input.originSessionId, operation, input.clientRequestId]);
     return { operation, digest, requestKey };
   }
   /** Read-only idempotency check before resolving current target configuration or contacting a Provider. */
   replay(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: true } | undefined {
-    const { input: normalized } = resolveDispatchPolicyInput(input);
+    const { input: normalized, policy } = resolveDispatchPolicyInput(input);
     input = normalized;
     const { digest, requestKey } = this.requestIdentity(input);
     // A request key may itself have moved cold with its job. When the gateway supplies an O(1) in-memory
@@ -3065,11 +3068,29 @@ export class JobLedger {
       ? (this.state.requests[requestKey] ?? this.externalRequest(requestKey))
       : undefined;
     if (existing) {
-      if (existing.digest !== digest) throw new Error('clientRequestId conflicts with an existing request');
+      if (existing.digest !== digest) {
+        // P1-3 M1/S4: name the reason. A request that differs from the stored one under the same
+        // clientRequestId is refused; when the stored request is bound to a frozen dispatch policy,
+        // the message says that a changed routing decision needs a new job (replacesJobRef).
+        const storedPolicy = (this.state.jobs[existing.jobId] ?? this.externalJob(existing.jobId))?.dispatchPolicy;
+        throw new Error(storedPolicy
+          ? 'clientRequestId conflicts with an existing request; the existing request is bound to a frozen dispatch policy, so a changed routing/provider/model decision must open a new job with replacesJobRef'
+          : 'clientRequestId conflicts with an existing request');
+      }
       const job = this.state.jobs[existing.jobId] ?? this.externalJob(existing.jobId);
       const attempt = this.state.attempts[existing.attemptId] ?? this.externalAttempt(existing.attemptId);
       if (!job || job.originSessionId !== input.originSessionId) throw new Error('Job not found in origin scope');
       if (!attempt) throw new Error('Attempt not found');
+      if (policy) {
+        // Same clientRequestId + same request digest, but a different frozen policy: fail closed with
+        // POLICY_CONFLICT (expectedDigest/actualDigest) instead of silently reusing the first decision.
+        const stored = job.dispatchPolicy ?? attempt.dispatchPolicy;
+        if (!stored) {
+          throw new DispatchPolicyError('POLICY_CONFLICT', 'clientRequestId was first used without a frozen dispatch policy',
+            { field: 'dispatchPolicy', actualDigest: policy.policyDigest });
+        }
+        consumeFrozenDispatchPolicy(stored, policy);
+      }
       return { job: clone(job), attempt: clone(attempt), idempotent: true };
     }
     return undefined;
@@ -3308,7 +3329,7 @@ export class JobLedger {
     return this.mutate(state => {
       const attempt = this.attempt(state, attemptId);
       if (attempt.routing?.routeSource === 'actual') return attempt;
-      const declared = this.integrateRouting(attempt, routing, 'declared', policyDigest);
+      const { routing: declared } = this.integrateRouting(attempt, routing, 'declared', policyDigest);
       if (attempt.routing && canonical(attempt.routing) === canonical(declared)) return attempt;
       attempt.routing = declared; attempt.updatedAt = now();
       this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.routing_declared', { routing: declared });
@@ -3317,19 +3338,10 @@ export class JobLedger {
   }
   /** Merge a routing write under an explicit provenance; only `accept()` may pass 'actual'. */
   private integrateRouting(attempt: LedgerAttempt, incoming: AttemptRoutingRecord, source: 'actual' | 'declared',
-    policyDigest?: string): AttemptRoutingRecord {
+    policyDigest?: string): { routing: AttemptRoutingRecord; guarded: boolean } {
     assertRoutingRecord(incoming);
     const previous = attempt.routing, previousSource = routingProvenanceOf(previous);
-    // A plain observation cannot promote declared/legacy to actual. Refuse the whole write so a forged
-    // `actual` record cannot replace the declared facts either; only `accept()` can promote a route.
-    if (source === 'declared' && incoming.routeSource === 'actual' && previousSource !== 'actual') {
-      return clone(previous ?? { ...clone(incoming), routeSource: 'declared' as const });
-    }
-    // Never downgrade a proven route, and never let a plain observation manufacture an actual one.
-    const routeSource = source === 'actual'
-      ? (incoming.routeSource === 'declared' ? 'declared' : 'actual')
-      : (previousSource === 'actual' ? 'actual' : 'declared');
-    return {
+    const mergedFacts = (routeSource: AttemptRoutingRecord['routeSource']): AttemptRoutingRecord => ({
       ...clone(incoming), routeSource,
       targetId: incoming.targetId ?? attempt.targetId,
       ...(incoming.connectionId === undefined && attempt.connectionId !== undefined ? { connectionId: attempt.connectionId } : {}),
@@ -3337,7 +3349,25 @@ export class JobLedger {
       ...(policyDigest !== undefined ? { policyDigest }
         : (incoming.policyDigest !== undefined ? { policyDigest: incoming.policyDigest }
           : (previous?.policyDigest !== undefined ? { policyDigest: previous.policyDigest } : {}))),
-    };
+    });
+    // S1: a plain observation can never rewrite a proven actual route's selected/fallbacks while
+    // keeping `actual` provenance. Only an identical restatement of the stored facts is a no-op;
+    // anything else is guarded and retains the exact previous record.
+    if (source === 'declared' && previousSource === 'actual') {
+      const restatement = mergedFacts('actual');
+      const identical = previous !== undefined && canonical(restatement) === canonical(previous);
+      return { routing: clone(previous ?? restatement), guarded: !identical };
+    }
+    // A plain observation cannot promote declared/legacy to actual. Refuse the whole write so a forged
+    // `actual` record cannot replace the declared facts either; only `accept()` can promote a route.
+    if (source === 'declared' && incoming.routeSource === 'actual' && previousSource !== 'actual') {
+      return { routing: clone(previous ?? { ...clone(incoming), routeSource: 'declared' as const }), guarded: true };
+    }
+    // Never downgrade a proven route, and never let a plain observation manufacture an actual one.
+    const routeSource = source === 'actual'
+      ? (incoming.routeSource === 'declared' ? 'declared' : 'actual')
+      : 'declared';
+    return { routing: mergedFacts(routeSource), guarded: false };
   }
   accept(attemptId: string, backendRunRef: BackendRunRef, observation: LedgerObservation = {}): LedgerAttempt {
     canonical(backendRunRef);
@@ -3392,8 +3422,11 @@ export class JobLedger {
       this.event(state, state.jobs[attempt.jobId]!, attemptId, 'attempt.submission_unknown', { diagnostic }); return attempt;
     });
   }
-  private applyObservation(attempt: LedgerAttempt, input: LedgerObservation, options: { accepted?: boolean } = {}): boolean {
+  private applyObservation(attempt: LedgerAttempt, input: LedgerObservation, options: { accepted?: boolean } = {}): {
+    conflict: boolean; routingGuard?: { reason: string; requested: string; retained: string }
+  } {
     const timestamp = input.checkedAt ?? now(), completedBefore = attempt.executionStatus === 'completed'; let conflict = false;
+    let routingGuard: { reason: string; requested: string; retained: string } | undefined;
     if (input.executionStatus !== undefined) {
       if (!statuses.has(input.executionStatus)) throw new Error('Unknown execution status');
       const previous = attempt.executionStatus, next = input.executionStatus;
@@ -3416,7 +3449,15 @@ export class JobLedger {
     if (input.phase !== undefined && !conflict) attempt.phase = input.phase;
     if (input.diagnostic !== undefined && !conflict) attempt.diagnostic = input.diagnostic;
     if (input.routing !== undefined && !conflict) {
-      attempt.routing = this.integrateRouting(attempt, input.routing, options.accepted === true ? 'actual' : 'declared');
+      const integrated = this.integrateRouting(attempt, input.routing, options.accepted === true ? 'actual' : 'declared');
+      attempt.routing = integrated.routing;
+      if (integrated.guarded) routingGuard = {
+        reason: routingProvenanceOf(attempt.routing) === 'actual'
+          ? 'actual_route_cannot_be_rewritten_by_observation'
+          : 'declared_route_cannot_be_promoted_outside_accept',
+        requested: input.routing.routeSource === 'actual' ? 'actual' : 'declared',
+        retained: routingProvenanceOf(attempt.routing),
+      };
     }
     if (input.error !== undefined && !conflict) attempt.error = clone(input.error);
     // PR-T2: host usage is a measurement of the round, not a status transition. A conflicting status
@@ -3463,7 +3504,11 @@ export class JobLedger {
       }
       attempt.result = result;
     }
-    return conflict;
+    return { conflict, ...(routingGuard ? { routingGuard } : {}) };
+  }
+  private hasLatestRoutingGuard(jobId: string, attemptId: string, guard: { reason: string; requested: string; retained: string }): boolean {
+    const last = [...this.state.events].reverse().find(event => event.type === 'attempt.routing_guard' && event.attemptId === attemptId);
+    return Boolean(last && canonical(last.data) === canonical(guard));
   }
   /** The core facts an observation can change; `checkedAt`/`observedAt` are deliberately excluded. */
   private observationFacts(item: LedgerAttempt) {
@@ -3484,15 +3529,22 @@ export class JobLedger {
     if (existing.submissionStatus !== 'accepted') throw new Error('Observe requires confirmed backend acceptance');
     // Dry-run the observation on a single-attempt clone: only a real fact change is worth cloning the whole
     // ledger and rewriting the (multi-megabyte) state file. Repeated idle polling just refreshes checkedAt.
-    const candidate = clone(existing), conflict = this.applyObservation(candidate, input);
+    const candidate = clone(existing), dry = this.applyObservation(candidate, input), conflict = dry.conflict;
     if (canonical(this.observationFacts(existing)) === canonical(this.observationFacts(candidate))) {
       existing.checkedAt = candidate.checkedAt;
+      // A guarded routing write leaves no fact change, but must still be audited once per distinct guard.
+      if (dry.routingGuard && !this.hasLatestRoutingGuard(existing.jobId, attemptId, dry.routingGuard)) {
+        this.mutate(state => {
+          const guardedJob = state.jobs[existing.jobId];
+          if (guardedJob) this.event(state, guardedJob, attemptId, 'attempt.routing_guard', dry.routingGuard);
+        });
+      }
       return { attempt: clone(existing), persisted: false };
     }
     const attempt = this.mutate(state => {
       const live = this.attempt(state, attemptId);
       const previous = clone(live);
-      this.applyObservation(live, input);
+      const observed = this.applyObservation(live, input);
       const statusChanged = previous.executionStatus !== live.executionStatus;
       const resultChanged = previous.result?.resultRevision !== live.result?.resultRevision
         || previous.result?.resultDigest !== live.result?.resultDigest;
@@ -3500,10 +3552,8 @@ export class JobLedger {
         conflict ? 'attempt.observation_conflict' : statusChanged ? 'attempt.state_changed' : 'attempt.result_updated',
         live.result?.resultRevision && previous.result?.resultRevision !== live.result.resultRevision
           ? { resultRevision: live.result.resultRevision, resultDigest: live.result.resultDigest, previousResultRevision: previous.result?.resultRevision } : undefined);
-      if (input.routing?.routeSource === 'actual' && routingProvenanceOf(live.routing) !== 'actual') {
-        this.event(state, state.jobs[live.jobId]!, attemptId, 'attempt.routing_guard',
-          { reason: 'declared_route_cannot_be_promoted_outside_accept', requested: 'actual',
-            retained: routingProvenanceOf(live.routing) });
+      if (observed.routingGuard) {
+        this.event(state, state.jobs[live.jobId]!, attemptId, 'attempt.routing_guard', observed.routingGuard);
       }
       // S3 (Round 2 CR): a NEW result version is real business activity even when the status stays
       // `completed`. `refresh()` cannot observe it (the attempt was already updated in place), so the

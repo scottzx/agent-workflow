@@ -10,6 +10,16 @@ import { createHash } from 'node:crypto';
 export const DISPATCH_POLICY_SCHEMA_VERSION = 1;
 export const DISPATCH_POLICY_MAX_CANONICAL_BYTES = 64 * 1024;
 
+/**
+ * Where the frozen slot came from.
+ *
+ * - `explicit`: the caller pinned a provider/model route.
+ * - `routing`: the gateway resolved the slot from a role's `routing.json`.
+ * - `fallback`: the caller declared an explicit `routingFallback` slot.
+ * - `default`: RESERVED. The gateway never emits it today: a dispatch only reaches the freeze step
+ *   when it has either a resolved slot (`routing`/`fallback`) or a pinned provider/model route
+ *   (`explicit`). A dispatch with neither stays legacy and carries no dispatch policy at all.
+ */
 export const DISPATCH_POLICY_SLOT_SOURCES = ['explicit', 'routing', 'fallback', 'default'] as const;
 export type DispatchPolicySlotSource = (typeof DISPATCH_POLICY_SLOT_SOURCES)[number];
 export const DISPATCH_POLICY_DELIVERY_MODES = ['artifacts', 'workspace_git', 'workspace_files', 'none'] as const;
@@ -40,6 +50,13 @@ export interface DispatchPolicyPeer extends DispatchPolicyJsonObject {
 }
 export interface DispatchPolicyTarget extends DispatchPolicyJsonObject {
   targetId: string;
+  /**
+   * The target/connection versions are part of the frozen decision ON PURPOSE: a policy is bound to
+   * the exact target configuration it was decided against. A target config or connection update
+   * therefore changes the digest, and a continuation of that job fails closed with
+   * `POLICY_CONFLICT` instead of silently running under a different configuration. The way out is a
+   * new job (`replacesJobRef`), never a re-decided policy inside the frozen one.
+   */
   configVersion?: number;
   connectionId?: string;
   connectionVersion?: number;
@@ -262,9 +279,22 @@ export function consumeFrozenDispatchPolicy(
   if (incoming === undefined) return frozenStored;
   const frozenIncoming = validateFrozenDispatchPolicy(incoming);
   if (canonicalDispatchPolicy(frozenStored) !== canonicalDispatchPolicy(frozenIncoming)) {
-    throw new DispatchPolicyError('POLICY_CONFLICT', 'Frozen dispatch policy changed after it was persisted', {
-      field: 'dispatchPolicy', expectedDigest: frozenStored.policyDigest, actualDigest: frozenIncoming.policyDigest,
-    });
+    // Name the changed sections so the caller can tell a routing change from a target/connection
+    // update (S4: a bumped `target.configVersion`/`connectionVersion` changes the digest by design).
+    const changed = changedPolicySections(frozenStored, frozenIncoming);
+    throw new DispatchPolicyError('POLICY_CONFLICT',
+      changed.length
+        ? `Frozen dispatch policy changed after it was persisted (changed: ${changed.join(', ')})`
+        : 'Frozen dispatch policy changed after it was persisted', {
+        field: 'dispatchPolicy', expectedDigest: frozenStored.policyDigest, actualDigest: frozenIncoming.policyDigest,
+      });
   }
   return frozenStored;
+}
+
+/** The top-level sections of two frozen policies that differ (stable, sorted names). */
+function changedPolicySections(stored: FrozenDispatchPolicy, incoming: FrozenDispatchPolicy): string[] {
+  const sections = ['slotSource', 'slot', 'peer', 'deliveryMode', 'readOnly', 'lifecycleMode', 'target', 'rejections'] as const;
+  return sections.filter(section => canonicalJson({ [section]: (stored as Record<string, unknown>)[section] })
+    !== canonicalJson({ [section]: (incoming as Record<string, unknown>)[section] }));
 }
