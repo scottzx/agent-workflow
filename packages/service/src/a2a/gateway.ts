@@ -6,7 +6,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CancelTaskRequest, GetTaskRequest, SendMessageRequest, Task } from '@a2a-js/sdk';
+import { CancelTaskRequest, GetTaskRequest, Role, SendMessageRequest, Task } from '@a2a-js/sdk';
 import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client } from '@a2a-js/sdk/client';
 import { reportAndHoldRegistration, reportToAgent } from '@1agents/dreammate-node/client';
 import { z } from 'zod';
@@ -34,7 +34,7 @@ import { ARTIFACT_CONTENT_LIMIT } from './artifact-content.js';
 import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, snapshotInstructions, spaceInstructions, type DeliveryMode } from './job-directory.js';
 import { WORKBENCH_UI_PATH, WorkbenchUi } from './workbench-ui.js';
 import { notifyDesktop } from './desktop-notify.js';
-import { noticeErrorSummary, readableErrorDigest, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
+import { noticeErrorSummary, readableErrorDigest, safeErrorCode, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
 import { isAcpAgentPreset, legacyLifecycle, normalizeLifecycle, oneShotShouldClose, contextAllowsClose, CONTEXT_TERMINAL_STATES, type CloseReason, type SessionLifecycle, sessionLifecycleSchema } from './session-lifecycle.js';
 import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
@@ -96,6 +96,13 @@ import { SnapshotError, SnapshotStore } from '../execution/snapshots.js';
 import { decideHumanReview, HumanReviewError, humanReviewDecisionSchema } from '../execution/human-review.js';
 import { answerProcessRequest, createProcessRequest, expireProcessRequest, processRequestAnswerSchema, processRequestCreateSchema, processRequestSchema, ProcessRequestError, projectProcessRequest, QUESTION_REQUIRES_PERSON, sameProcessRequest, type ProcessRequest } from '../execution/process-request.js';
 import { answerPreviewFromAnswer } from '../execution/process-answer-view.js';
+import { redactPermissionAudit } from '../execution/permission-facts.js';
+import { declaredReadOnlyPaths, evaluateReadOnlyPermission, type ReadOnlyPolicyConfig } from '../execution/readonly-policy.js';
+
+/** How long a policy decision stays resolvable for its waiting caller. */
+const AUTO_DECISION_TTL_MS = 5 * 60 * 1000;
+/** Upper bound on remembered policy decisions (oldest are evicted first). */
+const AUTO_DECISION_LIMIT = 256;
 import { chatItems, pageChat } from '../execution/workbench-chat.js';
 import { listWorkbenchTasksFromSource, listScopedWorkbenchTasksFromSource, filterWorkbenchSummariesFromSource, listWorkbenchAgentsFromSource, projectWorkbenchTask, resolveActiveStepIndex, listWorkbenchTodos, getWorkbenchTodo,
   WORKBENCH_TODO_LIMIT_MAX, type AcpTaskSummary, type WorkbenchListQuery, type WorkbenchTodoQuery } from '../execution/workbench.js';
@@ -126,6 +133,9 @@ import {
   type AsyncTodoBoard, type TodoItem, type TodoItemInput, type TodoItemView, type TodoSnapshot, type TodoUpdateItemInput,
 } from '../execution/async-todo.js';
 import type { AsyncTodoQueueReviewResult } from '../execution/ledger.js';
+import {
+  canConvergeAwaitingOptionsSubmissionUnknown,
+} from '../execution/execution-projection.js';
 import {
   heartbeatMessageId, heartbeatWindowDedupeKey, resolveHeartbeatPort,
   type AsyncTodoHeartbeatConfig, type HeartbeatLedgerPort, type HeartbeatNudgeOutcome,
@@ -1321,12 +1331,25 @@ const failedStates = new Set(['TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_
  */
 function failureOf(task: Task): SafeErrorSummary | undefined {
   if (!failedStates.has(wire(task).status?.state ?? '')) return undefined;
-  const structured = safeErrorSummary((task.metadata?.['1agents'] as { error?: unknown } | undefined)?.error);
-  if (structured) return structured;
+  const meta = task.metadata?.['1agents'] as { error?: unknown; result?: { validation?: { status?: unknown; code?: unknown } } } | undefined;
+  const validationCode = meta?.result?.validation?.status === 'failed'
+    ? safeErrorCode(meta.result.validation.code) : undefined;
+  const structured = safeErrorSummary(meta?.error);
+  if (structured) {
+    if (!structured.code && validationCode) {
+      return safeErrorSummary({ ...structured, code: validationCode }) ?? structured;
+    }
+    return structured;
+  }
   const text = safeErrorText(task.status?.message?.parts.filter(part => part.content?.$case === 'text')
     .map(part => part.content!.value).join(' '));
-  if (!text) return undefined;
-  return { category: 'unknown', message: text, retryable: false };
+  if (!text && !validationCode) return undefined;
+  return safeErrorSummary({
+    category: 'unknown',
+    message: text,
+    retryable: false,
+    ...(validationCode ? { code: validationCode } : {}),
+  });
 }
 
 /**
@@ -1464,6 +1487,8 @@ export class RemoteAgentGateway {
   private readonly canceling = new Map<string, Promise<void>>();
   private readonly closingSessions = new Map<string, Promise<void>>();
   private readonly automaticCloseStopped = new Set<string>();
+  /** In-flight policy decisions that deliberately skipped the pending-card queue. Never persisted as a pending request. */
+  private readonly autoDecisions = new Map<string, { request: ProcessRequest; expiresAt: number }>();
   private readonly now: () => number;
   /**
    * Optional, injectable observer for a rejected `/invoke` (P1). It is handed the SAME redacted audit
@@ -1553,14 +1578,21 @@ export class RemoteAgentGateway {
    * that has just been archived (or miss one that has just been restored).
    */
   private telemetryLedgerEpoch = 0;
+  private readonly startedAtMs: number;
+  private readonly attemptFailedBackfillLimit: number;
+  private readonly preExistingFailedCurrentAttempts = new Set<string>();
   constructor(input: A2AGatewayConfig, options: { now?: () => number;
     /** SSE hub tuning for `GET /workbench/events`; production uses the documented defaults. */
     workbenchEvents?: { bufferSize?: number; maxStreams?: number; heartbeatMs?: number };
     /** Step 2 room debounce; tests set 0, production uses 2,000 ms. */
     roomDebounceMs?: number;
+    /** Max historical failed-attempt backfill notices emitted per `reconcile()` tick (default 5). */
+    attemptFailedBackfillLimit?: number;
     onInvokeRejected?: (audit: { status: 400; method: string; originSessionId?: string; kind: string; issues?: { path: string; code: string }[]; summary?: string }) => void } = {}) {
     this.config = configSchema.parse(input);
     this.now = options.now ?? Date.now;
+    this.startedAtMs = this.now();
+    this.attemptFailedBackfillLimit = Math.max(1, Math.floor(options.attemptFailedBackfillLimit ?? 5));
     this.workbenchEvents = new WorkbenchEventHub({ ...(options.workbenchEvents ?? {}), now: this.now });
     if (options.onInvokeRejected) this.onInvokeRejected = options.onInvokeRejected;
     if (!path.isAbsolute(this.config.stateDirectory)) throw new Error('stateDirectory must be absolute');
@@ -1691,6 +1723,14 @@ export class RemoteAgentGateway {
       }
       this.save();
       this.flush();
+      const startupLedger = this.ledger.readonlyState();
+      for (const job of Object.values(startupLedger.jobs)) {
+        if (!job.steps?.length || ledgerTerminalStatuses.has(job.executionStatus)) continue;
+        const current = startupLedger.attempts[job.currentAttemptId];
+        if (current && ['failed', 'rejected'].includes(current.executionStatus)) {
+          this.preExistingFailedCurrentAttempts.add(`${job.jobId}:${current.attemptId}`);
+        }
+      }
       // SQLite mode retires the wall-clock cold archive entirely (it hid live parent/child sessions after a
       // day); only the JSON backend keeps the historical startup archive. SQLite uses the physical DSH
       // session-archive scan instead, driven from `reconcile()`.
@@ -1815,6 +1855,14 @@ export class RemoteAgentGateway {
       this.state.workspaceActivity = observed.state;
       this.save();
       this.flush();
+      const startupLedger = this.ledger.readonlyState();
+      for (const job of Object.values(startupLedger.jobs)) {
+        if (!job.steps?.length || ledgerTerminalStatuses.has(job.executionStatus)) continue;
+        const current = startupLedger.attempts[job.currentAttemptId];
+        if (current && ['failed', 'rejected'].includes(current.executionStatus)) {
+          this.preExistingFailedCurrentAttempts.add(`${job.jobId}:${current.attemptId}`);
+        }
+      }
       if (!observed.opened) return;
       this.workbenchEvents.publish({
         name: 'workspace_decision', jobId: observed.opened.decisionId, originSessionId,
@@ -2944,6 +2992,74 @@ export class RemoteAgentGateway {
     }
     return receipt;
   }
+  private findJobByClientRequestId(originSessionId: string, clientRequestId: string): { jobId: string; attemptId: string; operation: string; executionStatus?: string; submissionStatus?: string; awaitingOptions?: true } | undefined {
+    for (const operation of ['submit', 'continue'] as const) {
+      const hit = this.ledger.findJobAttemptByClientRequestId(originSessionId, clientRequestId, operation);
+      if (hit) return { ...hit, operation };
+    }
+    const state = this.ledger.readonlyState();
+    for (const attempt of Object.values(state.attempts)) {
+      if (attempt.clientRequestId !== clientRequestId) continue;
+      const job = state.jobs[attempt.jobId];
+      if (job?.originSessionId !== originSessionId) continue;
+      return { jobId: attempt.jobId, attemptId: attempt.attemptId, operation: attempt.operation, executionStatus: job.executionStatus, submissionStatus: attempt.submissionStatus };
+    }
+    return undefined;
+  }
+
+  private awaitingOptionsViewExtras(
+    jobId: string,
+    raw: Job | undefined,
+    attempt: { attemptId?: string; executionStatus: string; submissionStatus?: string; backendRunRef?: LedgerAttempt['backendRunRef'] },
+    jobExecutionStatus?: string,
+  ) {
+    const unknownAwaiting = attempt.submissionStatus === 'submission_unknown'
+      && canConvergeAwaitingOptionsSubmissionUnknown({ submissionStatus: 'submission_unknown', backendRunRef: attempt.backendRunRef })
+      && (jobExecutionStatus === 'input_required' || jobExecutionStatus === 'unknown' || attempt.executionStatus === 'unknown');
+    const optionPending = Boolean(raw?.awaitingOptions) && (
+      attempt.executionStatus === 'input_required'
+      || attempt.executionStatus === 'submitted'
+      || attempt.executionStatus === 'working'
+    );
+    if (!optionPending && !unknownAwaiting) return {};
+    const resultMeta = raw?.task
+      ? Task.fromJSON(raw.task).metadata?.['1agents']?.result as A2AResultMetadata | undefined
+      : undefined;
+    return {
+      // Never surface an option-confirmation pause as `working`.
+      ...(attempt.executionStatus === 'working' ? { executionStatus: 'input_required' as const } : {}),
+      awaitingOptions: true as const,
+      displayState: 'awaiting_options_confirmation' as const,
+      ...(resultMeta?.optionCatalog ? { optionSelection: formatOptionSelectionView(resultMeta.optionCatalog, jobId) } : {}),
+      nextStep: {
+        action: 'continue' as const,
+        jobId,
+        ...(attempt.attemptId ? { attemptId: attempt.attemptId } : {}),
+        required: 'selectedOptions' as const,
+        hint: '任务停在选参确认：请 task(action="continue", jobId, selectedOptions=...) 正式启动；可省略 selectedOptions 表示确认当前默认配置。',
+      },
+    };
+  }
+
+  /**
+   * Give a fast `returnImmediately: true` option probe a short bounded chance to surface its live catalog.
+   * Never wait for a slow host: after `AWAITING_OPTIONS_PROBE_WINDOW_MS` the caller gets a truthful
+   * `awaitingOptions:true` + `displayState:"awaiting_options_confirmation"` + continue nextStep hint.
+   */
+  private async awaitOptionCatalogBriefly(job: Job, jobId: string): Promise<void> {
+    const deadline = this.now() + 1500;
+    for (;;) {
+      const view = this.ledgerView(job.originSessionId, jobId) as Record<string, unknown>;
+      if (view.awaitingOptions === true && view.optionSelection) return;
+      if (this.now() >= deadline) return;
+      await this.refresh(job).catch(() => {});
+      const settled = this.ledgerView(job.originSessionId, jobId) as Record<string, unknown>;
+      if (settled.awaitingOptions === true && settled.optionSelection) return;
+      if (this.now() >= deadline) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+
   private ledgerView(originSessionId: string, jobId: string, options?: { delegationMirror?: boolean }) {
     const view = this.ledger.get(originSessionId, jobId);
     const attempt = view.attempts.find(item => item.attemptId === view.currentAttemptId)!;
@@ -2994,13 +3110,7 @@ export class RemoteAgentGateway {
       ...(raw ? { remote: raw.remote, taskId: raw.taskId, contextId: raw.contextId,
         sessionId: Task.fromJSON(raw.task).metadata?.['1agents']?.sessionId,
         resultMetadata: Task.fromJSON(raw.task).metadata?.['1agents']?.result } : {}),
-      ...(raw?.awaitingOptions && attempt.executionStatus === 'input_required' ? (() => {
-        const resultMeta = Task.fromJSON(raw.task).metadata?.['1agents']?.result as A2AResultMetadata | undefined;
-        return {
-          awaitingOptions: true,
-          ...(resultMeta?.optionCatalog ? { optionSelection: formatOptionSelectionView(resultMeta.optionCatalog, view.jobId) } : {}),
-        };
-      })() : {}) };
+      ...this.awaitingOptionsViewExtras(jobId, raw, attempt, view.executionStatus) };
   }
   /** Complete Case Runtime DAG projection, enriched with live ledger/approval facts. */
   private caseGraphView(record: CaseRecord) {
@@ -3547,6 +3657,9 @@ export class RemoteAgentGateway {
         reviewStatus: record.reviewStatus, recordedAt: record.recordedAt,
         ...(record.decidedBy ? { decidedBy: record.decidedBy } : {}), ...(record.note ? { note: record.note } : {}),
       }));
+      const raw = this.state.jobs.find(item => item.ledgerJobId === link.jobId && item.attemptId === view.currentAttemptId);
+      const currentAttempt = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+      const optionExtras = currentAttempt ? this.awaitingOptionsViewExtras(link.jobId, raw, currentAttempt, view.executionStatus) : {};
       return {
         ...link,
         executionStatus: view.executionStatus,
@@ -3555,6 +3668,7 @@ export class RemoteAgentGateway {
           ...(step.asyncTodoId ? { asyncTodoId: step.asyncTodoId } : {}) })),
         acceptanceHistory: history,
         ...(history.length ? { latestAcceptance: history[history.length - 1] } : {}),
+        ...optionExtras,
       };
     });
     // S1: the derived relation projection is APPENDED to the existing `{...todo, jobs}` shape. It adds
@@ -4025,7 +4139,7 @@ export class RemoteAgentGateway {
     this.save();
   }
 
-  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; resumingFromAwaitOptions?: boolean; inheritedStep?: { stepId: string; sessionRole: 'executor' | 'checker'; stepAttemptIndex: number }; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze;
+  private async submitExecution(input: z.output<typeof executionSubmitSchema>, options: { jobId?: string; previous?: Job; resumingFromAwaitOptions?: boolean; submissionUnknownConvergence?: 'awaiting_options'; inheritedStep?: { stepId: string; sessionRole: 'executor' | 'checker'; stepAttemptIndex: number }; deliveryRecovery?: PptDeliveryRun; deliveryRecoveryInput?: PptDeliveryRecoveryInput; notificationOrigin?: string; requestDigestInput?: unknown; acceptanceSupplied?: boolean; inheritedAtomicTask?: AtomicTaskFreeze;
     /** PR-C internal channel: the already-normalized Async Todo contracts of an `async_todo_dispatch`. */
     asyncTodo?: { contracts: readonly TodoItemInput[]; prompt?: string; expectedBoardRevision?: number; expectedTodoRevision?: number } } = {}) {
     // Read `input.lifecycleMode` once and drop it from the forwarded input: it is a governance gate,
@@ -4726,6 +4840,7 @@ export class RemoteAgentGateway {
       ...(options.asyncTodo?.expectedBoardRevision !== undefined ? { expectedBoardRevision: options.asyncTodo.expectedBoardRevision } : {}),
       ...(options.asyncTodo?.expectedTodoRevision !== undefined ? { expectedTodoRevision: options.asyncTodo.expectedTodoRevision } : {}) } } : {}),
       ...(mountedSkills ? { mountedSkills } : {}), ...(acceptanceLock ? { acceptanceLock } : {}),
+      ...(options.submissionUnknownConvergence ? { submissionUnknownConvergence: options.submissionUnknownConvergence } : {}),
       // A NEW job freezes the resolved trace; a continue keeps whatever the job already has.
       ...(!options.jobId && causalityPlan.traceId ? { traceId: causalityPlan.traceId } : {}),
       requestDigestInput, jobId: options.jobId, targetSnapshot: { ...this.targetSnapshot(resolved), ...(development ? { development } : {}), ...(effectiveLifecycleMode ? { lifecycleMode: effectiveLifecycleMode } : {}), ...(reportRequest !== undefined ? { provider: 'report_review', targetKind: 'workflow', driver: 'report_review' } : {}) },
@@ -4741,7 +4856,9 @@ export class RemoteAgentGateway {
       }
       throw error;
     }
-    if (prepared.idempotent) {
+    const convergedForDispatch = options.submissionUnknownConvergence === 'awaiting_options'
+      && prepared.attempt.submissionStatus === 'prepared';
+    if (prepared.idempotent && !convergedForDispatch) {
       if (createdIsolation) {
         try { await removeManagedWorktree(createdIsolation); delete this.state.worktreeIsolations![createdIsolation.token]; this.save(); this.flush(); }
         catch (cleanupError) {
@@ -4760,6 +4877,14 @@ export class RemoteAgentGateway {
       createdIsolation.jobId = job.jobId;
       this.save();
       this.flush();
+      const startupLedger = this.ledger.readonlyState();
+      for (const job of Object.values(startupLedger.jobs)) {
+        if (!job.steps?.length || ledgerTerminalStatuses.has(job.executionStatus)) continue;
+        const current = startupLedger.attempts[job.currentAttemptId];
+        if (current && ['failed', 'rejected'].includes(current.executionStatus)) {
+          this.preExistingFailedCurrentAttempts.add(`${job.jobId}:${current.attemptId}`);
+        }
+      }
     }
     // Durable prepare succeeded: now the causal edges are true and the return window may be consumed.
     this.commitDispatchCausality(input.originSessionId, causalityPlan, { jobId: job.jobId, attemptId: attempt.attemptId });
@@ -4997,7 +5122,7 @@ export class RemoteAgentGateway {
               originSessionId: job.originSessionId,
               traceId: job.traceId ?? job.jobId,
             } } },
-          configuration: { returnImmediately: !awaitOptions, ...(this.config.callback ? { taskPushNotificationConfig: { url: this.config.callback.url,
+          configuration: { returnImmediately: true, ...(this.config.callback ? { taskPushNotificationConfig: { url: this.config.callback.url,
             authentication: { scheme: 'Bearer', credentials: this.config.callback.token } } } : {}) } }), this.auth(resolved.remote));
         if (!('id' in res)) throw new Error('Remote did not return an A2A Task');
         return res;
@@ -5116,6 +5241,7 @@ export class RemoteAgentGateway {
         ledgerJobId: job.jobId, attemptId: attempt.attemptId, ...(lifecycle ? { lifecycle } : {}), deliveryMode: dispatchedMode,
         ...(routingRecord ? { routing: routingRecord } : {}),
         ...(awaitOptions ? { awaitingOptions: true } : {}) });
+      if (awaitOptions) await this.awaitOptionCatalogBriefly(acceptedJob, job.jobId);
       if (!awaitOptions && effectiveSelectedOptions && !['TASK_STATE_FAILED', 'TASK_STATE_REJECTED', 'TASK_STATE_CANCELED'].includes(taskState(acceptedJob))) {
         this.saveSessionOptionPreference(input.originSessionId, resolved.target.targetId, resolved.agentPreset, effectiveSelectedOptions);
         return {
@@ -5126,7 +5252,23 @@ export class RemoteAgentGateway {
           notice: '任务已按选定配置正式进入异步执行，你可以去处理其他事情，完成后将收到 A2A 通知。',
         };
       }
-      return this.ledgerView(input.originSessionId, job.jobId);
+      const view = this.ledgerView(input.originSessionId, job.jobId);
+      if (awaitOptions) {
+        return {
+          ...view,
+          awaitingOptions: true,
+          displayState: 'awaiting_options_confirmation',
+          clientRequestId: input.clientRequestId,
+          nextStep: {
+            action: 'continue',
+            jobId: job.jobId,
+            attemptId: attempt.attemptId,
+            required: 'selectedOptions',
+            hint: '任务停在选参确认：请 execution_continue / task(action="continue") 并传 selectedOptions 正式启动。',
+          },
+        };
+      }
+      return view;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Execution dispatch failed';
       // When the final throw is a candidate/duration exhaustion, keep the last hop's own failure in the audit
@@ -6007,6 +6149,47 @@ export class RemoteAgentGateway {
     url.pathname = `${url.pathname.replace(/\/$/, '')}${suffix}`; url.search = ''; url.hash = '';
     return url;
   }
+  /**
+   * Read-only lookup for an A2A task by gateway attemptId (with jobId guard). Used to recover
+   * `submission_unknown` attempts whose sendMessage timed out after the remote host had already
+   * accepted the Task. Returns `undefined` on 404/405 (older hosts), `{ found: false }`, or any
+   * mismatch so callers stay strictly fail-closed.
+   */
+  private async lookupRemoteTaskByAttempt(remote: string, attemptId: string, jobId: string, pinnedEndpoint?: string): Promise<Task | undefined> {
+    const configured = this.config.remotes[remote];
+    const config = configured ? { ...configured, url: pinnedEndpoint ?? configured.url } : undefined;
+    if (!config) return undefined;
+    const url = await this.hostRoute(remote, config.url, '/tasks/lookup');
+    url.searchParams.set('attemptId', attemptId);
+    url.searchParams.set('jobId', jobId);
+    const controller = new AbortController(); this.controllers.add(controller);
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { Authorization: `Bearer ${config.token}` },
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
+      });
+      if (!response.ok) { await response.body?.cancel(); return undefined; }
+      const payload = await response.json() as { found?: unknown; task?: unknown };
+      if (payload?.found !== true || !payload.task || typeof payload.task !== 'object') return undefined;
+      const task = Task.fromJSON(payload.task);
+      if (typeof task.id !== 'string' || !task.id.trim() || typeof task.contextId !== 'string' || !task.contextId.trim()) return undefined;
+      const meta = task.metadata?.['1agents'] as {
+        attemptId?: unknown;
+        execution?: { attemptId?: unknown; jobId?: unknown };
+      } | undefined;
+      if (typeof meta?.execution?.jobId === 'string' && meta.execution.jobId !== jobId) return undefined;
+      if (typeof meta?.execution?.attemptId === 'string' && meta.execution.attemptId !== attemptId) return undefined;
+      const byMeta = meta?.execution?.attemptId === attemptId || meta?.attemptId === attemptId;
+      const byHistory = task.history.some(
+        message => message.role === Role.ROLE_USER
+          && (message.messageId === attemptId || message.messageId.startsWith(`${attemptId}-fb`)),
+      );
+      if (!byMeta && !byHistory) return undefined;
+      return task;
+    } finally { this.controllers.delete(controller); }
+  }
   /** One verified artifact, read from the host that produced it and checked against the recorded receipt again here. */
   /** The execution host replaced a finished task's result (manual takeover): read it now rather than wait for a webhook. */
   async refreshWorkbenchTask(jobId: string) {
@@ -6287,6 +6470,11 @@ export class RemoteAgentGateway {
       const emitted = this.emitSingleRoundTerminalNotice(job, task, state);
       if (emitted.created) dirty = true;
       immediateDelivery = emitted.delivery;
+      const awaitingNotice = this.emitAwaitingOptionsNoticeIfNeeded(job, task, state);
+      if (awaitingNotice) {
+        dirty = true;
+        immediateDelivery = awaitingNotice;
+      }
     }
     if (job.attemptId && job.ledgerJobId) {
       const attemptFailedDelivery = this.emitAttemptFailedNoticeIfNeeded(job, task, { enqueue: false });
@@ -6339,6 +6527,7 @@ export class RemoteAgentGateway {
     if (!job.attemptId || !job.ledgerJobId) return undefined;
     let attempt: LedgerAttempt;
     try { attempt = this.ledger.getAttempt(job.attemptId); } catch { return undefined; }
+    if (attempt.operation === 'legacy_import') return undefined;
     if (attempt.result?.resultBrief) return attempt.result.resultBrief;
     if (attempt.submissionStatus !== 'accepted') return undefined;
     if (!ledgerTerminalStatuses.has(attempt.executionStatus)) return undefined;
@@ -6361,6 +6550,31 @@ export class RemoteAgentGateway {
   private noticeResultBriefForJob(job: Job): string | undefined {
     if (!job.attemptId) return undefined;
     try { return this.ledger.getAttempt(job.attemptId).result?.resultBrief; } catch { return undefined; }
+  }
+
+  private emitAwaitingOptionsNoticeIfNeeded(job: Job, task: Task, state: string): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
+    if (!job.awaitingOptions || !job.ledgerJobId || !job.attemptId || state !== 'TASK_STATE_INPUT_REQUIRED') return undefined;
+    const resultMeta = task.metadata?.['1agents']?.result as A2AResultMetadata | undefined;
+    if (!resultMeta?.optionCatalog) return undefined;
+    const noticeId = createHash('sha256').update(JSON.stringify(['awaiting-options', this.ledger.sourceId, job.ledgerJobId, job.attemptId])).digest('hex');
+    if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return undefined;
+    const deliveryId = `a2a-notice:${noticeId}`;
+    const ownerBound = this.sessions.hasBinding(job.originSessionId);
+    const nextStep = { action: 'continue' as const, jobId: job.ledgerJobId, required: 'selectedOptions' as const,
+      hint: '请 task(action="continue", jobId, selectedOptions=...) 确认选参并正式启动；省略 selectedOptions 表示确认默认配置。' };
+    const notice: RemoteAgentNotice = {
+      noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
+      cwd: job.cwd, agentPreset: job.agentPreset, title: job.title, state,
+      result: `任务已生成可选配置，等待确认：${nextStep.hint}`,
+      awaitingOptions: { jobId: job.ledgerJobId, attemptId: job.attemptId,
+        ...(this.ledger.getAttempt(job.attemptId).clientRequestId ? { clientRequestId: this.ledger.getAttempt(job.attemptId).clientRequestId } : {}), nextStep },
+      createdAt: new Date().toISOString(),
+    };
+    this.state.notices.push({
+      ...(ownerBound ? { sessionDeliveryId: deliveryId } : (job.notificationTarget ? { target: job.notificationTarget } : {})),
+      notice,
+    });
+    return ownerBound ? { notice, deliveryId } : undefined;
   }
 
   private emitSingleRoundTerminalNotice(job: Job, task: Task, state: string): {
@@ -6454,23 +6668,43 @@ export class RemoteAgentGateway {
     if (structured) return structured;
     const diagnostic = safeErrorText(attempt.diagnostic);
     if (!diagnostic) return undefined;
-    return { category: 'unknown', message: diagnostic, retryable: false };
+    return safeErrorSummary({ category: 'unknown', message: diagnostic, retryable: false });
+  }
+  private stepSettledForAttemptFailedNotice(view: ReturnType<JobLedger['get']>, attempt: LedgerAttempt): boolean {
+    const context = buildAttemptFailureContext(view, attempt);
+    // Wait until step-driver settles `running` / `checking` (e.g. to `blocked` with `blockedReason`),
+    // so deterministic noticeId dedupe never locks in a pre-settlement `job=working/step=running` body.
+    return context.stepStatus !== 'running' && context.stepStatus !== 'checking';
+  }
+  private isHistoricalAttemptFailure(jobId: string, attempt: LedgerAttempt): boolean {
+    if (this.preExistingFailedCurrentAttempts.has(`${jobId}:${attempt.attemptId}`)) return true;
+    const stamp = Date.parse(attempt.updatedAt || attempt.createdAt || '');
+    return Number.isFinite(stamp) && stamp < this.startedAtMs;
   }
   /**
     * Emit one attempt-failed owner notice for a ledger attempt id. Does not require a wrapper row
     * (companion `knownNotSubmitted` failures never create one).
     */
   private emitAttemptFailedNoticeForAttempt(originSessionId: string, jobId: string, attemptId: string,
-    task: Task | undefined, options: { enqueue?: boolean } = {}): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
+    task: Task | undefined, options: { enqueue?: boolean; historicalBackfill?: boolean } = {}): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
     const view = this.ledgerJobEligibleForAttemptFailedNotice(originSessionId, jobId);
     if (!view) return undefined;
+    if (attemptId !== view.currentAttemptId) return undefined;
     const attempt = view.attempts.find(item => item.attemptId === attemptId);
     if (!attempt || !['failed', 'rejected'].includes(attempt.executionStatus)) return undefined;
+    if (!this.stepSettledForAttemptFailedNotice(view, attempt)) return undefined;
     const noticeId = createHash('sha256').update(JSON.stringify(['attempt-failed', this.ledger.sourceId, jobId, attemptId])).digest('hex');
-    if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return undefined;
+    if (this.state.notices.some(record => record.notice.noticeId === noticeId)) {
+      this.preExistingFailedCurrentAttempts.delete(`${jobId}:${attemptId}`);
+      return undefined;
+    }
     const failure = this.failureSummaryForAttempt(attempt, task);
     const context = buildAttemptFailureContext(view, attempt);
-    const attemptFailure = { jobId, attemptId, ...context };
+    const historicalBackfill = options.historicalBackfill === true;
+    const attemptFailure = {
+      jobId, attemptId, attemptStatus: attempt.executionStatus, ...context,
+      ...(historicalBackfill ? { historicalBackfill: true } : {}),
+    };
     const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === attemptId);
     const snap = attempt.targetSnapshot;
     const notice: RemoteAgentNotice = {
@@ -6481,7 +6715,7 @@ export class RemoteAgentGateway {
       cwd: wrapper?.cwd ?? String(snap?.cwd ?? ''),
       ...(wrapper?.agentPreset ? { agentPreset: wrapper.agentPreset } : {}),
       ...(view.title ? { title: view.title } : {}),
-      state: 'TASK_STATE_FAILED',
+      state: attempt.executionStatus === 'rejected' ? 'TASK_STATE_REJECTED' : 'TASK_STATE_FAILED',
       result: attemptFailureNoticeResult({ ...attemptFailure, ...(failure ? { failure } : {}) }),
       attemptFailure,
       ...(failure ? { error: noticeErrorSummary(failure) } : {}),
@@ -6493,6 +6727,7 @@ export class RemoteAgentGateway {
       ...(ownerBound ? { sessionDeliveryId: deliveryId } : (wrapper?.notificationTarget ? { target: wrapper.notificationTarget } : {})),
       notice,
     });
+    this.preExistingFailedCurrentAttempts.delete(`${jobId}:${attemptId}`);
     if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(originSessionId, new Date(this.now()).toISOString());
     this.save();
     const enqueue = options.enqueue !== false;
@@ -6505,22 +6740,28 @@ export class RemoteAgentGateway {
       } catch { /* durable notice remains; reconcile() backfills */ }
       void this.sessions.reconcile().catch(() => {});
     }
-    return ownerBound ? { notice, deliveryId } : undefined;
+    return { notice, deliveryId };
   }
   private emitAttemptFailedNoticeIfNeeded(job: Job, task: Task, options: { enqueue?: boolean } = {}): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
     if (!job.ledgerJobId || !job.attemptId) return undefined;
     return this.emitAttemptFailedNoticeForAttempt(job.originSessionId, job.ledgerJobId, job.attemptId, task, options);
   }
-  /** Scan ledger attempts (including those without wrapper jobs) and emit attempt-failed once each. */
-  private emitAttemptFailedNoticeForLedgerJob(originSessionId: string, jobId: string): void {
+  /** Check the current ledger attempt (including those without wrapper jobs) and emit attempt-failed once. */
+  private emitAttemptFailedNoticeForLedgerJob(
+    originSessionId: string,
+    jobId: string,
+    options: { allowHistoricalBackfill?: boolean } = {},
+  ): { emitted: boolean; historicalBackfill: boolean } {
     const view = this.ledgerJobEligibleForAttemptFailedNotice(originSessionId, jobId);
-    if (!view) return;
-    for (const attempt of view.attempts) {
-      if (!['failed', 'rejected'].includes(attempt.executionStatus)) continue;
-      const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === attempt.attemptId);
-      const task = wrapper ? Task.fromJSON(wrapper.task) : undefined;
-      this.emitAttemptFailedNoticeForAttempt(originSessionId, jobId, attempt.attemptId, task);
-    }
+    if (!view) return { emitted: false, historicalBackfill: false };
+    const current = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    if (!current || !['failed', 'rejected'].includes(current.executionStatus)) return { emitted: false, historicalBackfill: false };
+    const historicalBackfill = this.isHistoricalAttemptFailure(jobId, current);
+    if (historicalBackfill && options.allowHistoricalBackfill === false) return { emitted: false, historicalBackfill: true };
+    const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === current.attemptId);
+    const task = wrapper ? Task.fromJSON(wrapper.task) : undefined;
+    const emitted = Boolean(this.emitAttemptFailedNoticeForAttempt(originSessionId, jobId, current.attemptId, task, { historicalBackfill }));
+    return { emitted, historicalBackfill };
   }
   /**
    * Emit the integer-job terminal notice for a multi-step job EXACTLY ONCE (deterministic noticeId dedupe),
@@ -6842,6 +7083,114 @@ export class RemoteAgentGateway {
    * attempt becomes `known_not_submitted`/`failed`, an auditable `attempt.submission_failed` event is
    * written, and `job.unresolvedAttemptIds` is cleared. Idempotent: a second call converges nothing.
    */
+  /**
+   * Backfill `submission_unknown` A2A attempts that lack a `backendRunRef` by querying the remote
+   * host's read-only `/tasks/lookup` endpoint. Only an explicit remote match for `(attemptId, jobId)`
+   * claims the Task, binds `backendRunRef` (including `sessionId`), attaches the wrapper `Job`, and
+   * drives `update()` to sync terminal status, result summary, artifacts, and parent notices.
+   *
+   * Strictly fail-closed: `{ found: false }`, 404/405 from older hosts, network errors, or duplicate
+   * `taskId` conflicts leave the attempt in `submission_unknown`.
+   */
+  async reconcileSubmissionUnknownAttempts(): Promise<{ recovered: number; attemptIds: string[] }> {
+    const state = this.ledger.readonlyState();
+    let hasUnresolved = false;
+    for (const jobId in state.jobs) {
+      if ((state.jobs[jobId]?.unresolvedAttemptIds?.length ?? 0) > 0) { hasUnresolved = true; break; }
+    }
+    if (!hasUnresolved) return { recovered: 0, attemptIds: [] };
+    const wrapperAttemptIds = new Set(this.state.jobs.map(job => job.attemptId).filter((id): id is string => typeof id === 'string'));
+    const candidates: Array<{ attempt: LedgerAttempt; ledgerJob: LedgerJob; remote: string; remoteEndpoint?: string }> = [];
+    for (const attempt of Object.values(state.attempts)) {
+      if (attempt.submissionStatus !== 'submission_unknown') continue;
+      const ref = attempt.backendRunRef;
+      if (ref && [ref.taskId, ref.flowRunId, ref.runId].some(value => typeof value === 'string' && value.trim())) continue;
+      if (wrapperAttemptIds.has(attempt.attemptId)) continue;
+      const snap = attempt.targetSnapshot as Record<string, unknown> | undefined;
+      const provider = typeof snap?.provider === 'string' ? snap.provider : attempt.provider;
+      if (provider !== 'a2a') continue;
+      const remote = typeof snap?.remote === 'string' && snap.remote.trim() ? snap.remote.trim() : undefined;
+      if (!remote || !Object.hasOwn(this.config.remotes, remote)) continue;
+      const ledgerJob = state.jobs[attempt.jobId];
+      if (!ledgerJob) continue;
+      const remoteEndpoint = typeof snap?.endpoint === 'string' && snap.endpoint.trim() ? snap.endpoint.trim() : undefined;
+      candidates.push({ attempt, ledgerJob, remote, remoteEndpoint });
+    }
+    if (!candidates.length) return { recovered: 0, attemptIds: [] };
+    const recovered: string[] = [];
+    await Promise.allSettled(candidates.map(async ({ attempt, ledgerJob, remote, remoteEndpoint }) => {
+      let task: Task | undefined;
+      try {
+        task = await this.lookupRemoteTaskByAttempt(remote, attempt.attemptId, attempt.jobId, remoteEndpoint);
+      } catch (error) {
+        console.warn(`[a2a-gateway] remote lookup failed for submission_unknown attempt ${attempt.attemptId}: ${redactForLog(error instanceof Error ? error.message : String(error))}`);
+        return;
+      }
+      if (!task || this.closed) return;
+      // Re-validate against live state after awaiting the remote HTTP round-trip.
+      const freshAttempt = this.ledger.findAttemptReadonly(attempt.attemptId);
+      if (!freshAttempt || freshAttempt.submissionStatus !== 'submission_unknown') return;
+      const freshRef = freshAttempt.backendRunRef;
+      if (freshRef && [freshRef.taskId, freshRef.flowRunId, freshRef.runId].some(value => typeof value === 'string' && value.trim())) return;
+      // Never bind a remote taskId that another attempt already owns on this remote.
+      const claimedByOther = Object.values(this.ledger.readonlyState().attempts).some(other =>
+        other.attemptId !== attempt.attemptId
+        && other.backendRunRef?.taskId === task!.id
+        && (!other.backendRunRef.remote || other.backendRunRef.remote === remote));
+      if (claimedByOther) return;
+      const existingByAttempt = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
+      if (existingByAttempt) {
+        if (existingByAttempt.taskId === task.id && existingByAttempt.contextId === task.contextId) {
+          this.update(existingByAttempt, task);
+          this.save();
+          recovered.push(attempt.attemptId);
+        }
+        return;
+      }
+      const existingByTask = this.state.jobs.find(item => item.taskId === task!.id && item.remote === remote);
+      if (existingByTask && existingByTask.attemptId && existingByTask.attemptId !== attempt.attemptId) return;
+      const inputObj = attempt.input && typeof attempt.input === 'object' && !Array.isArray(attempt.input)
+        ? attempt.input as Record<string, unknown> : {};
+      const snap = attempt.targetSnapshot as Record<string, unknown> | undefined;
+      const taskMeta = task.metadata?.['1agents'] as { cwd?: unknown; agentPreset?: unknown } | undefined;
+      const cwd = (typeof inputObj.cwd === 'string' && inputObj.cwd.trim() ? inputObj.cwd : undefined)
+        ?? (typeof snap?.cwd === 'string' && snap.cwd.trim() ? snap.cwd : undefined)
+        ?? (typeof taskMeta?.cwd === 'string' && taskMeta.cwd.trim() ? taskMeta.cwd : '/');
+      const agentPreset = (typeof inputObj.agentPreset === 'string' && inputObj.agentPreset.trim() ? inputObj.agentPreset : undefined)
+        ?? (typeof snap?.agentPreset === 'string' && snap.agentPreset.trim() ? snap.agentPreset : undefined)
+        ?? (typeof taskMeta?.agentPreset === 'string' && taskMeta.agentPreset.trim() ? taskMeta.agentPreset : undefined);
+      const title = ledgerJob.title ?? (typeof inputObj.title === 'string' ? inputObj.title : undefined);
+      const notificationTarget = typeof inputObj.notificationTarget === 'string' ? inputObj.notificationTarget : undefined;
+      const parsedLifecycle = inputObj.lifecycle !== undefined ? sessionLifecycleSchema.safeParse(inputObj.lifecycle).data : undefined;
+      const lifecycle = parsedLifecycle ? this.jobLifecycle(parsedLifecycle) : undefined;
+      const deliveryMode = inputObj.deliveryMode !== undefined ? deliveryModeSchema.safeParse(inputObj.deliveryMode).data : undefined;
+      const awaitingOptions = inputObj.awaitOptions === true ? true : undefined;
+      try {
+        this.accept(task, {
+          remote,
+          ...(remoteEndpoint ? { remoteEndpoint } : {}),
+          originSessionId: ledgerJob.originSessionId,
+          cwd,
+          ...(agentPreset ? { agentPreset } : {}),
+          ...(title ? { title } : {}),
+          ...(notificationTarget ? { notificationTarget } : {}),
+          ledgerJobId: ledgerJob.jobId,
+          attemptId: attempt.attemptId,
+          ...(lifecycle ? { lifecycle } : {}),
+          ...(deliveryMode ? { deliveryMode } : {}),
+          ...(awaitingOptions ? { awaitingOptions } : {}),
+        });
+        recovered.push(attempt.attemptId);
+      } catch (error) {
+        console.warn(`[a2a-gateway] failed to claim recovered task ${task.id} for attempt ${attempt.attemptId}: ${redactForLog(error instanceof Error ? error.message : String(error))}`);
+      }
+    }));
+    if (recovered.length) {
+      try { this.flush(); } catch { /* storage unavailable: durable write retries on next tick */ }
+    }
+    return { recovered: recovered.length, attemptIds: recovered };
+  }
+
   convergeZombieUnknownAttempts(): { converged: number; attemptIds: string[] } {
     const state = this.ledger.readonlyState();
     // Fast path: `reconcile()` runs this sweep on every tick (~3s). With no hot job holding an unresolved
@@ -6918,6 +7267,11 @@ export class RemoteAgentGateway {
         await Promise.allSettled(this.state.jobs.filter(job => !terminal.has(taskState(job))).map(job => this.refreshWithBackoff(job)));
         this.pruneRefreshBackoff();
       }, phaseTimeoutMs);
+      // Reconcile `submission_unknown` A2A attempts that lack a remote reference by querying the remote host
+      // BEFORE zombie convergence can fail them out. Only an explicit remote match claims the Task.
+      await this.runReconcilePhase('reconcileSubmissionUnknown', async () => {
+        if (this.storage.healthy) await this.reconcileSubmissionUnknownAttempts();
+      }, phaseTimeoutMs);
       // Converge zombie `submission_unknown` attempts that provably never reached a remote Task before any
       // consumer drives the job again, so the active view and the later session-archive scan see a terminal job.
       await this.runReconcilePhase('convergeZombieUnknown', () => {
@@ -6926,6 +7280,7 @@ export class RemoteAgentGateway {
       // Resume the step funnel for every active multi-step job whose current executor turn has finished.
       // The ledger is the only state: a restart simply re-runs this loop from `job.steps[]`.
       await this.runReconcilePhase('advanceStepJobs', async () => {
+        let historicalBackfillEmitted = 0;
         for (const row of this.ledger.listActiveStepJobs()) {
           if (this.closed) break;
           try {
@@ -6944,7 +7299,10 @@ export class RemoteAgentGateway {
             }
             await advanceStepJob(this.ledger, this.stepAdapter(), row.originSessionId, row.jobId);
             this.emitStepJobProgressIfActive(row.originSessionId, row.jobId);
-            this.emitAttemptFailedNoticeForLedgerJob(row.originSessionId, row.jobId);
+            const attemptNotice = this.emitAttemptFailedNoticeForLedgerJob(row.originSessionId, row.jobId, {
+              allowHistoricalBackfill: historicalBackfillEmitted < this.attemptFailedBackfillLimit,
+            });
+            if (attemptNotice.emitted && attemptNotice.historicalBackfill) historicalBackfillEmitted += 1;
             this.emitStepJobTerminalNoticeIfReady(row.originSessionId, row.jobId);
           } catch (error) {
             console.error(`[a2a-gateway] step advance failed for job ${row.jobId}: ${error instanceof Error ? error.message : String(error)}`);
@@ -7000,6 +7358,7 @@ export class RemoteAgentGateway {
       await this.runReconcilePhase('freezeResultBriefs', () => {
         const attempts = Object.values(this.ledger.readonlyState().attempts);
         for (const attempt of attempts) {
+          if (attempt.operation === 'legacy_import') continue;
           if (attempt.result?.resultBrief || attempt.submissionStatus !== 'accepted') continue;
           if (!ledgerTerminalStatuses.has(attempt.executionStatus)) continue;
           const wrapper = this.state.jobs.find(item => item.attemptId === attempt.attemptId);
@@ -7869,7 +8228,8 @@ export class RemoteAgentGateway {
       return this.decideCaseRoute(input);
     }
     if (method === 'execution_continue') {
-      const input = executionContinueSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
+      const input = executionContinueSchema.parse(params);
+      let job = this.ledger.get(input.originSessionId, input.jobId);
       // A workflow is frozen when a job is created; a continue round can never re-seed it.
       if (input.input.workflowId !== undefined || input.input.workflowDigest !== undefined) {
         throw new Error('input.workflowId is only accepted on execution_submit, not on execution_continue');
@@ -7879,7 +8239,7 @@ export class RemoteAgentGateway {
       // after a replay lookup), and pass the freeze down the INTERNAL `inheritedAtomicTask` channel.
       // A forged `input.atomicTask` therefore never reaches `submitExecution`, is refused with zero
       // orphan attempts, and can never overwrite the inherited contract.
-      const attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
+      let attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
       const storedAtomicTask = takeStoredAtomicTask(attempt.input as Record<string, unknown>);
       assertContinueAtomicTaskInput(input.input, storedAtomicTask.atomicTask);
       // P1: an explicit `undefined` must not mask an inherited value during the merge below, so drop
@@ -7892,7 +8252,20 @@ export class RemoteAgentGateway {
         operation: 'continue', title: job.title, targetSnapshot: { targetId: job.targetId },
         input: continueInput, requestDigestInput: continueInput, clientRequestId: input.clientRequestId });
       if (replay) return { ...this.ledgerView(input.originSessionId, job.jobId), attemptId: replay.attempt.attemptId, requestedAttempt: replay.attempt };
-      if (job.unresolvedAttemptIds.length) throw new Error('Job has submission_unknown or unresolved attempts; reconcile before continuing');
+      let canConvergeUnknown = false;
+      if (job.unresolvedAttemptIds.length) {
+        const wrapper = this.state.jobs.find(item => item.ledgerJobId === job.jobId && item.awaitingOptions);
+        if (wrapper) await this.refresh(wrapper).catch(() => {});
+        job = this.ledger.get(input.originSessionId, input.jobId);
+        attempt = job.attempts.find(item => item.attemptId === job.currentAttemptId)!;
+        canConvergeUnknown = continueInput.selectedOptions !== undefined
+          && job.unresolvedAttemptIds.length === 1
+          && job.unresolvedAttemptIds[0] === attempt.attemptId
+          && canConvergeAwaitingOptionsSubmissionUnknown(attempt);
+        if (job.unresolvedAttemptIds.length && !canConvergeUnknown) {
+          throw new Error('Job has submission_unknown or unresolved attempts; reconcile before continuing');
+        }
+      }
       if (this.state.reportReviews?.[attempt.attemptId]) throw new Error('Report workflow continues only through its version-bound human review');
       const delivery = this.state.pptDeliveries.runs[attempt.attemptId];
       if (delivery) {
@@ -7923,15 +8296,18 @@ export class RemoteAgentGateway {
       }
       const previous = this.state.jobs.find(item => item.attemptId === attempt.attemptId)
         ?? [...job.attempts].reverse().map(a => this.state.jobs.find(item => item.attemptId === a.attemptId)).find(Boolean);
-      if (!previous && !(attempt.submissionStatus === 'known_not_submitted' && attempt.targetSnapshot.provider === 'a2a')) {
+      if (!previous && !((attempt.submissionStatus === 'known_not_submitted' || canConvergeUnknown) && attempt.targetSnapshot.provider === 'a2a')) {
         throw new Error('Continue is unsupported for this provider');
       }
       // A round queued behind a running one could not surface the running round's approvals, and the two would wait on each other.
       if (previous && job.inFlightAttemptIds.length) await this.refresh(previous);
       const current = this.ledger.get(input.originSessionId, job.jobId);
-      if (current.attempts.some(item => current.inFlightAttemptIds.includes(item.attemptId) && item.executionStatus !== 'input_required'))
+      if (current.attempts.some(item => current.inFlightAttemptIds.includes(item.attemptId) && item.executionStatus !== 'input_required' && !previous?.awaitingOptions))
         throw new Error('Job still has a running round; wait for it to end or cancel it before continuing');
-      const resumingFromAwaitOptions = Boolean(previous?.awaitingOptions && attempt.executionStatus === 'input_required');
+      const resumingFromAwaitOptions = Boolean(
+        (previous?.awaitingOptions && (attempt.executionStatus === 'input_required' || attempt.executionStatus === 'submitted' || attempt.executionStatus === 'working'))
+        || canConvergeUnknown,
+      );
       if (!resumingFromAwaitOptions && (typeof continueInput.prompt !== 'string' || !continueInput.prompt.trim())) {
         throw new Error('execution_continue requires a non-empty prompt unless resuming an awaiting_options task');
       }
@@ -7954,30 +8330,45 @@ export class RemoteAgentGateway {
         : undefined;
       const submitted = await this.submitExecution({ originSessionId: input.originSessionId, targetId: job.targetId, title: job.title,
         input: { ...continueMerged, ...continueDefaults }, clientRequestId: input.clientRequestId, initiatedBy: input.initiatedBy },
-        { jobId: job.jobId, ...(previous ? { previous } : {}), ...(resumingFromAwaitOptions ? { resumingFromAwaitOptions: true } : {}), ...(inheritedStep ? { inheritedStep } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined,
+        { jobId: job.jobId, ...(previous ? { previous } : {}), ...(resumingFromAwaitOptions ? { resumingFromAwaitOptions: true } : {}), ...(canConvergeUnknown ? { submissionUnknownConvergence: 'awaiting_options' as const } : {}), ...(inheritedStep ? { inheritedStep } : {}), requestDigestInput: continueInput, acceptanceSupplied: input.input.acceptance !== undefined,
           ...(storedAtomicTask.atomicTask ? { inheritedAtomicTask: storedAtomicTask.atomicTask } : {}) });
       reopenForContinue(this.ledger, input.originSessionId, job.jobId);
       return submitted;
     }
     if (method === 'execution_get') {
-      const input = executionGetSchema.parse(params), job = this.ledger.get(input.originSessionId, input.jobId);
+      const rawParams = params && typeof params === 'object' && !Array.isArray(params) ? params as Record<string, unknown> : {};
+      const clientRequestId = typeof rawParams.clientRequestId === 'string' ? rawParams.clientRequestId : undefined;
+      const { clientRequestId: _ignored, ...schemaParams } = rawParams;
+      const originSessionId = typeof schemaParams.originSessionId === 'string' ? schemaParams.originSessionId : undefined;
+      if (!schemaParams.jobId && clientRequestId && originSessionId) {
+        const hit = this.findJobByClientRequestId(originSessionId, clientRequestId);
+        if (hit) schemaParams.jobId = hit.jobId;
+      }
+      const input = executionGetSchema.parse(schemaParams);
+      const resolvedJobId = input.jobId;
+      if (!resolvedJobId) throw new Error(clientRequestId ? `No job found for clientRequestId ${clientRequestId}` : 'Job not found');
+      const job = this.ledger.get(input.originSessionId, resolvedJobId);
       const raw = this.state.jobs.find(item => item.attemptId === job.currentAttemptId);
       const reminder = options?.executionQueryPollingGuard === true
-        ? this.executionQueryPollingGuard(input.originSessionId, input.jobId) : undefined;
+        ? this.executionQueryPollingGuard(input.originSessionId, resolvedJobId) : undefined;
       if (reminder) {
         // A short-circuited read still counts as an explicit read for the job's polling backoff.
         if (raw) this.resetRefreshBackoff(raw);
-        return { ...this.ledgerView(input.originSessionId, input.jobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined),
+        return { ...this.ledgerView(input.originSessionId, resolvedJobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined),
+          ...(clientRequestId ? { clientRequestId, requestLookup: this.findJobByClientRequestId(input.originSessionId, clientRequestId) } : {}),
           pollingReminder: reminder };
       }
       let outcome: 'progress' | 'unchanged' | 'failed' | undefined;
       if (raw) { this.resetRefreshBackoff(raw); outcome = await this.refresh(raw); }
-      const view = this.ledgerView(input.originSessionId, input.jobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined);
+      const view = this.ledgerView(input.originSessionId, resolvedJobId, input.includeDelegationMirror ? { delegationMirror: true } : undefined);
       // Failed refreshes never open a courtesy window: the next query must be able to retry at once.
       if (options?.executionQueryPollingGuard === true && outcome !== 'failed') {
-        this.rememberExecutionQuery(input.originSessionId, input.jobId);
+        this.rememberExecutionQuery(input.originSessionId, resolvedJobId);
       }
-      return view;
+      return {
+        ...view,
+        ...(clientRequestId ? { clientRequestId, requestLookup: this.findJobByClientRequestId(input.originSessionId, clientRequestId) } : {}),
+      };
     }
     // Private worktree-isolation management; intentionally absent from the public manifest.
     if (method === 'isolation_get') {
@@ -7994,9 +8385,17 @@ export class RemoteAgentGateway {
       return this.cancelExecution(input.originSessionId, input.jobId, input.cascade);
     }
     if (method === 'execution_list') {
-      const input = executionListSchema.parse(params);
-      const jobs = this.ledger.list(input.originSessionId).filter(job => (!input.targetId || job.targetId === input.targetId) && (!input.executionStatus || job.executionStatus === input.executionStatus));
-      return { jobs: jobs.slice(input.offset, input.offset + input.limit), total: jobs.length, offset: input.offset, limit: input.limit };
+      const rawList = params && typeof params === 'object' && !Array.isArray(params) ? params as Record<string, unknown> : {};
+      const clientRequestId = typeof rawList.clientRequestId === 'string' ? rawList.clientRequestId : undefined;
+      const { clientRequestId: _ignored, ...schemaParams } = rawList;
+      const input = executionListSchema.parse(schemaParams);
+      let jobs = this.ledger.list(input.originSessionId).filter(job => (!input.targetId || job.targetId === input.targetId) && (!input.executionStatus || job.executionStatus === input.executionStatus));
+      if (clientRequestId) {
+        const hit = this.findJobByClientRequestId(input.originSessionId, clientRequestId);
+        jobs = hit ? jobs.filter(job => job.jobId === hit.jobId) : [];
+      }
+      return { jobs: jobs.slice(input.offset, input.offset + input.limit), total: jobs.length, offset: input.offset, limit: input.limit,
+        ...(clientRequestId ? { clientRequestId, requestLookup: this.findJobByClientRequestId(input.originSessionId, clientRequestId) } : {}) };
     }
     if (method === 'execution_events') {
       const input = executionEventsSchema.parse(params);
@@ -8017,6 +8416,7 @@ export class RemoteAgentGateway {
         ...(input.resultDigest ? { resultDigest: input.resultDigest } : {}),
         ...(input.note ? { note: input.note } : {}) } as StepDecision);
       this.emitStepJobProgressIfActive(input.originSessionId, input.jobId);
+      this.emitAttemptFailedNoticeForLedgerJob(input.originSessionId, input.jobId);
       this.emitStepJobTerminalNoticeIfReady(input.originSessionId, input.jobId);
       this.flush();
       return this.ledgerView(input.originSessionId, input.jobId);
@@ -8036,6 +8436,7 @@ export class RemoteAgentGateway {
         ...(input.frozenArtifacts ? { frozenArtifacts: input.frozenArtifacts } : {}),
         ...(input.note ? { note: input.note } : {}) } as StepRecovery);
       this.emitStepJobProgressIfActive(input.originSessionId, input.jobId);
+      this.emitAttemptFailedNoticeForLedgerJob(input.originSessionId, input.jobId);
       this.emitStepJobTerminalNoticeIfReady(input.originSessionId, input.jobId);
       this.flush();
       return this.ledgerView(input.originSessionId, input.jobId);
@@ -8215,6 +8616,14 @@ export class RemoteAgentGateway {
       this.state.reviewerSessionBindings = bindings;
       this.save();
       this.flush();
+      const startupLedger = this.ledger.readonlyState();
+      for (const job of Object.values(startupLedger.jobs)) {
+        if (!job.steps?.length || ledgerTerminalStatuses.has(job.executionStatus)) continue;
+        const current = startupLedger.attempts[job.currentAttemptId];
+        if (current && ['failed', 'rejected'].includes(current.executionStatus)) {
+          this.preExistingFailedCurrentAttempts.add(`${job.jobId}:${current.attemptId}`);
+        }
+      }
       return binding;
     }
     if (method === 'reviewer_session_get') {
@@ -8562,10 +8971,16 @@ export class RemoteAgentGateway {
     const next = items.slice();
     if (index < 0) next.push(request); else next[index] = request;
     this.state.processRequests = next;
-    const { requestId, kind, toolTitle, status, answer } = request;
-    this.ledger.processEvent(request.jobId, request.attemptId, index < 0 ? 'process.opened' : status === 'expired' ? 'process.expired' : 'process.answered', {
-      requestId, kind, ...(toolTitle ? { toolTitle } : {}), status,
-      ...(answer ? { outcome: answer.outcome, ...(answer.note ? { note: answer.note } : {}), ...(answer.stopTask ? { stopTask: true } : {}), ...(answer.decidedBy ? { decidedBy: answer.decidedBy } : {}) } : {}) });
+    // T1: the timeline audit is redacted metadata only. Never persist raw toolDetail, argv or a person's
+    // note here; the workbench card itself keeps the text a person must see to decide.
+    const status = request.status;
+    this.ledger.processEvent(request.jobId, request.attemptId, index < 0 ? 'process.opened' : status === 'expired' ? 'process.expired' : 'process.answered',
+      redactPermissionAudit({
+        requestId: request.requestId, jobId: request.jobId, attemptId: request.attemptId, kind: request.kind,
+        toolTitle: request.toolTitle, toolDetail: request.toolDetail, toolKind: request.toolKind, argv: request.argv,
+        paths: request.paths, risk: request.risk, escalation: request.escalation,
+        outcome: request.answer?.outcome, decidedBy: request.answer?.decidedBy, note: request.answer?.note,
+      }, this.auditRootForAttempt(request.attemptId)));
     this.save();
     // A process request (open/answer/expire) is a strong-persistence approval fact: land it before returning.
     this.flush();
@@ -8737,7 +9152,10 @@ export class RemoteAgentGateway {
   private asyncTodoFactsLookupOf(state: LedgerState, originSessionId: string): (jobId: string) => ReturnType<typeof todoJobFactsOf> | undefined {
     return (jobId: string) => {
       const job = Object.hasOwn(state.jobs, jobId) ? state.jobs[jobId] : undefined;
-      return !job || job.originSessionId !== originSessionId ? undefined : todoJobFactsOf(job);
+      if (!job || job.originSessionId !== originSessionId) return undefined;
+      const attempt = Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined;
+      const raw = attempt ? this.state.jobs.find(item => item.attemptId === attempt.attemptId) : undefined;
+      return todoJobFactsOf(job, attempt?.result, attempt, { awaitingOptions: Boolean(raw?.awaitingOptions) });
     };
   }
   /** Publish one job's current facts unless the last published signature already described them. */
@@ -10038,6 +10456,7 @@ export class RemoteAgentGateway {
         ...(parsed.note ? { note: parsed.note } : {}) });
       this.recordHumanWait(scope.currentAttemptId, awaitingSince);
       this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
+      this.emitAttemptFailedNoticeForLedgerJob(scope.originSessionId, jobId);
       this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
       this.flush();
       return this.workbenchTask(jobId);
@@ -10067,6 +10486,7 @@ export class RemoteAgentGateway {
         ...(parsed.frozenArtifacts ? { frozenArtifacts: parsed.frozenArtifacts } : {}),
         ...(parsed.note ? { note: parsed.note } : {}) });
       this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
+      this.emitAttemptFailedNoticeForLedgerJob(scope.originSessionId, jobId);
       this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
       this.flush();
       return this.workbenchTask(jobId);
@@ -10080,6 +10500,7 @@ export class RemoteAgentGateway {
       const reviewer = this.config.workbench!.reviewerId;
       await rollbackStepTo(this.ledger, this.stepAdapter(), scope.originSessionId, jobId, stepId, { kind: 'person', id: reviewer, via }, parsed.note);
       this.emitStepJobProgressIfActive(scope.originSessionId, jobId);
+      this.emitAttemptFailedNoticeForLedgerJob(scope.originSessionId, jobId);
       this.emitStepJobTerminalNoticeIfReady(scope.originSessionId, jobId);
       this.flush();
       return this.workbenchTask(jobId);
@@ -11102,6 +11523,40 @@ export class RemoteAgentGateway {
       return this.workbenchTask(jobId);
     });
   }
+  /**
+   * T2: the feature flag and dry-run are off unless explicitly enabled in the process environment.
+   * Roots are the attempting job's own cwd plus the owner-declared readOnlyPaths; no project-wide
+   * allow-rules file and no ambient filesystem roots are consulted.
+   */
+  private readonlyPolicyConfigFor(attempt: { input: unknown; targetSnapshot?: unknown }): ReadOnlyPolicyConfig {
+    const flag = (value: string | undefined) => value === '1' || value?.toLowerCase() === 'true';
+    const input = attempt.input;
+    const snapshot = attempt.targetSnapshot as { cwd?: unknown } | undefined;
+    const snapshotCwd = typeof snapshot?.cwd === 'string' ? snapshot.cwd : undefined;
+    const inputCwd = input && typeof input === 'object' && typeof (input as { cwd?: unknown }).cwd === 'string'
+      ? (input as { cwd: string }).cwd : undefined;
+    const cwd = snapshotCwd ?? inputCwd;
+    return {
+      enabled: flag(process.env.ONEAGENTS_A2A_READONLY_AUTO_ALLOW),
+      dryRun: flag(process.env.ONEAGENTS_A2A_READONLY_DRY_RUN),
+      roots: [...(cwd ? [cwd] : []), ...declaredReadOnlyPaths(input)],
+    };
+  }
+  /**
+   * The audit root for one attempt: the attempt's own cwd (target snapshot, else its declared
+   * input), never the gateway process cwd. A relative audit path must be relative to the
+   * workspace the request actually ran in.
+   */
+  private auditRootForAttempt(attemptId: string): string {
+    try {
+      const attempt = this.ledger.getAttempt(attemptId);
+      const snapshot = attempt.targetSnapshot as { cwd?: unknown } | undefined;
+      if (typeof snapshot?.cwd === 'string' && snapshot.cwd) return snapshot.cwd;
+      const input = attempt.input as { cwd?: unknown } | undefined;
+      if (typeof input?.cwd === 'string' && input.cwd) return input.cwd;
+    } catch { /* The attempt may be pruned; fall back to the gateway's own cwd. */ }
+    return process.cwd();
+  }
   /** Records a question or plan approval against the running attempt. The workbench token never travels in A2A metadata. */
   async openProcessRequest(jobId: string, input: unknown, options?: { isAborted?: () => boolean }) {
     return this.workbench(async () => {
@@ -11114,11 +11569,42 @@ export class RemoteAgentGateway {
       catch { throw new ProcessRequestError('invalid', 'Process request attempt was not found'); }
       if (attempt.jobId !== jobId || attempt.attemptId !== scope.currentAttemptId) throw new ProcessRequestError('invalid', 'Process request attempt is not current');
       if (['completed', 'failed', 'canceled', 'rejected'].includes(scope.executionStatus)) throw new ProcessRequestError('already_decided', 'Task is no longer running');
+      // Idempotency FIRST: a replayed requestId must resolve to the recorded request, and a
+      // conflicting requestId must be refused BEFORE the policy layer can decide anything.
       if (parsed.requestId) {
         const existing = this.state.processRequests?.find(item => item.requestId === parsed.requestId);
         if (existing) {
           if (!sameProcessRequest(existing, parsed)) throw new ProcessRequestError('idempotency_conflict', 'requestId conflicts with a recorded process request');
           return projectProcessRequest(existing);
+        }
+        const auto = this.autoDecisions.get(parsed.requestId);
+        if (auto && auto.request.jobId === jobId && auto.expiresAt > Date.now()) {
+          if (!sameProcessRequest(auto.request, parsed)) throw new ProcessRequestError('idempotency_conflict', 'requestId conflicts with a recorded policy decision');
+          return auto.request;
+        }
+      }
+      // T2: evaluate before any card, notification or coach notice is created. A policy decision writes
+      // only a redacted ledger audit (never a pending process request) and returns an already-answered
+      // view so the waiting caller can resolve locally. Every failure branch stays on the human path.
+      if (parsed.kind === 'permission') {
+        const preliminary = createProcessRequest(parsed);
+        const decision = await evaluateReadOnlyPermission(preliminary, this.readonlyPolicyConfigFor(attempt));
+        if (decision.action !== 'escalate') {
+          this.ledger.processEvent(jobId, attempt.attemptId, decision.action === 'allow' ? 'process.auto_allowed' : 'process.auto_allow_dry_run',
+            { ...redactPermissionAudit({
+              requestId: preliminary.requestId, jobId, attemptId: attempt.attemptId, kind: 'permission',
+              toolTitle: preliminary.toolTitle, toolDetail: preliminary.toolDetail, toolKind: preliminary.toolKind,
+              argv: preliminary.argv, paths: preliminary.paths, risk: preliminary.risk, escalation: preliminary.escalation,
+              outcome: decision.action === 'allow' ? 'approved' : undefined,
+              decidedBy: decision.action === 'allow' ? { kind: 'policy' } : undefined,
+            }, this.auditRootForAttempt(attempt.attemptId)), reason: decision.reason });
+          if (decision.action === 'allow') {
+            const answered = answerProcessRequest(preliminary, {
+              clientRequestId: `auto-policy:${preliminary.requestId}`, outcome: 'approved', decidedBy: { kind: 'policy' },
+            }).request;
+            this.rememberAutoDecision(answered);
+            return answered;
+          }
         }
       }
       const config = this.config.workbench;
@@ -11139,7 +11625,7 @@ export class RemoteAgentGateway {
         title: scope.title,
         kind: created.kind,
         ...(created.toolTitle ? { toolTitle: created.toolTitle } : {}),
-        ...(created.toolDetail ? { toolDetail: created.toolDetail } : {}),
+        ...(created.toolDetail ? { toolDetail: redactEventText(created.toolDetail) } : {}),
         ...(created.escalation ? { escalation: true } : {}),
         ...(created.planContent ? { planContent: created.planContent } : {}),
         ...(created.questions ? { questions: created.questions } : {}),
@@ -11226,7 +11712,32 @@ export class RemoteAgentGateway {
       return created;
     });
   }
+  /**
+   * Remember one policy decision. The map is deliberately bounded: it lives only for the
+   * lifetime of the waiting caller (the same window as the request it answers), and it is
+   * capped so a long-lived gateway cannot grow it without limit. It is NOT persisted: a
+   * restart drops the answered views and the caller falls back to the durable ledger audit.
+   */
+  private rememberAutoDecision(request: ProcessRequest): void {
+    const now = Date.now();
+    for (const [key, entry] of this.autoDecisions) {
+      if (entry.expiresAt <= now) this.autoDecisions.delete(key);
+    }
+    while (this.autoDecisions.size >= AUTO_DECISION_LIMIT) {
+      const oldest = this.autoDecisions.keys().next();
+      if (oldest.done) break;
+      this.autoDecisions.delete(oldest.value);
+    }
+    this.autoDecisions.set(request.requestId, { request, expiresAt: now + AUTO_DECISION_TTL_MS });
+  }
   processRequest(jobId: string, requestId: string) {
+    // A policy-approved request deliberately skipped the pending-card queue; its answered view is
+    // served from memory so a caller that polls after `open` resolves without a human decision.
+    const auto = this.autoDecisions.get(requestId);
+    if (auto && auto.request.jobId === jobId) {
+      if (auto.expiresAt <= Date.now()) { this.autoDecisions.delete(requestId); }
+      else return auto.request;
+    }
     const request = this.workbenchTask(jobId).processRequests.find(item => item.requestId === requestId);
     if (!request) throw new ProcessRequestError('not_found', 'Process request not found in authorized task');
     return request;
@@ -12793,8 +13304,8 @@ export async function serveA2AGateway(input: A2AGatewayConfig, options: { report
             // or it could self-approve a sandbox-bypass gate. Omitted `decidedBy` or `kind === 'coach'` is fine.
             if (!asPerson) {
               const claimed = input && typeof input === 'object' ? (input as { decidedBy?: { kind?: unknown } }).decidedBy : undefined;
-              if (claimed && typeof claimed === 'object' && claimed.kind === 'person') {
-                throw new ProcessRequestError('forbidden', 'Only the workbench page or page relay can answer as a person');
+              if (claimed && typeof claimed === 'object' && (claimed.kind === 'person' || claimed.kind === 'policy' || claimed.kind === 'system')) {
+                throw new ProcessRequestError('forbidden', 'Only the workbench page or page relay can answer as a person, and policy/system identities are gateway-internal');
               }
               return reply(200, await gateway.answerProcessRequest(jobId, decodeURIComponent(answer[1]!), input));
             }

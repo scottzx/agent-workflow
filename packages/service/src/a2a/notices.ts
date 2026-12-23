@@ -66,8 +66,14 @@ export interface RemoteAgentNotice {
    * (for example `input_required` with a blocked step). Orthogonal to whole-job terminal notices.
    */
   attemptFailure?: {
-    jobId: string; attemptId: string; jobExecutionStatus?: string;
+    jobId: string; attemptId: string; attemptStatus?: string; jobExecutionStatus?: string;
     stepId?: string; stepStatus?: string; blockedReason?: string;
+    historicalBackfill?: boolean;
+  };
+  /** Idempotent owner wakeup when a task enters `awaiting_options` (confirm selectedOptions). */
+  awaitingOptions?: {
+    jobId: string; attemptId: string; clientRequestId?: string;
+    nextStep: { action: 'continue'; jobId: string; required: 'selectedOptions'; hint: string };
   };
   createdAt: string;
 }
@@ -126,6 +132,12 @@ function failureSummary(error: SafeErrorSummary): string {
   return Buffer.byteLength(line) > 1024 ? `${line.slice(0, 1000)}…` : line;
 }
 
+/** Attempt-failed bodies embed `readableErrorDigest`; terminal bodies may also lead with it. */
+export function noticeFailureSummaryRedundant(notice: RemoteAgentNotice, body: string): boolean {
+  if (notice.attemptFailure) return true;
+  return body.trimStart().startsWith('失败摘要：');
+}
+
 /** Stable step/job facts for attempt-failed notices (same on update and reconcile paths). */
 export function buildAttemptFailureContext(
   view: { executionStatus: string; steps?: readonly StepRecord[]; currentStepId?: string },
@@ -148,17 +160,21 @@ export function buildAttemptFailureContext(
 export function attemptFailureNoticeResult(input: {
   jobId: string;
   attemptId: string;
+  attemptStatus?: string;
   jobExecutionStatus?: string;
   stepId?: string;
   stepStatus?: string;
   blockedReason?: string;
+  historicalBackfill?: boolean;
   failure?: SafeErrorSummary;
 }): string {
   const digest = readableErrorDigest(input.failure ?? { category: 'unknown', message: '执行轮次失败', retryable: false });
   const lines = [
+    ...(input.historicalBackfill ? ['[历史未提醒轮次补发] 该执行轮次失败发生于本次网关升级/重启前。'] : []),
     digest,
     `jobId=${input.jobId}`,
     `attemptId=${input.attemptId}`,
+    ...(input.attemptStatus ? [`attemptStatus=${input.attemptStatus}`] : []),
     `jobExecutionStatus=${input.jobExecutionStatus ?? 'unknown'}`,
   ];
   if (input.stepId) lines.push(`stepId=${input.stepId}`);
@@ -170,7 +186,11 @@ export function attemptFailureNoticeResult(input: {
 
 /** One-line collapsed notice summary for DSH's ContextFormed `form: 'notice'` row (<= 120 chars). */
 export function formatNoticeSummary(notice: RemoteAgentNotice): string {
-  const label = notice.attemptFailure ? '执行轮次失败' : (labels[notice.state] ?? notice.state);
+  const label = notice.awaitingOptions
+    ? '待确认选参'
+    : notice.attemptFailure
+      ? (notice.attemptFailure.historicalBackfill ? '历史执行轮次失败（补发）' : '执行轮次失败')
+      : (labels[notice.state] ?? notice.state);
   const suffix = notice.title ? `（${notice.title}）` : '';
   const failure = failureOf(notice);
   const line = `A2A任务通知 · ${label}${suffix}${failure ? ` · ${failure.category}` : ''}`.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -245,7 +265,14 @@ function executionGetPointer(notice: RemoteAgentNotice): string | undefined {
 }
 
 function completionBody(notice: RemoteAgentNotice): string {
-  if (notice.attemptFailure) return notice.result.trim();
+  if (notice.attemptFailure) {
+    const text = notice.result.trim();
+    if (Buffer.byteLength(text) <= 48 * 1024) return text;
+    const pointer = !notice.taskId.trim()
+      ? `（正文较长，以上为节选；完整状态可通过 execution_get（jobId=${notice.attemptFailure.jobId}）查询。）`
+      : '（正文较长，以上为节选；完整答复可通过 remote_agent_get 或 remote_agent_inbox 查询。）';
+    return `${excerpt(text, 48 * 1024)}\n\n${pointer}`;
+  }
   const brief = notice.resultBrief?.trim();
   if (brief) return brief;
   const text = notice.result.trim();
@@ -259,6 +286,8 @@ function completionBody(notice: RemoteAgentNotice): string {
 
 export function formatNotice(notice: RemoteAgentNotice): string {
   const failure = failureOf(notice);
+  const text = notice.result.trim();
+  const noWrapperAttemptFailure = Boolean(notice.attemptFailure && !notice.taskId.trim());
   const body = completionBody(notice);
   const steps = notice.suggestedNextSteps?.length ? atomicNextStepLines(notice.suggestedNextSteps) : [];
   const links: string[] = [];
@@ -272,13 +301,19 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     if (bytes > remaining) { links.push('（更多产物链接请通过 remote_agent_get 或 remote_agent_inbox 查询。）'); break; }
     links.push(line); remaining -= bytes;
   }
+  const heading = notice.awaitingOptions
+    ? '[A2A待确认选参] 任务等待选参确认'
+    : notice.attemptFailure
+      ? `${notice.attemptFailure.historicalBackfill ? '[A2A历史执行轮次失败补发]' : '[A2A执行轮次失败]'} ${labels[notice.state] ?? notice.state}`
+      : `[A2A任务通知] ${labels[notice.state] ?? notice.state}`;
+  const footer = noWrapperAttemptFailure
+    ? `以上为执行轮次失败提醒（本次轮次未创建远端 taskId）。可通过 a2a-gateway 的 execution_get（jobId=${notice.attemptFailure!.jobId}）核验最新任务与步骤状态，并在原任务授权范围内处理；确认后调用 remote_agent_ack。`
+    : '以上正文和链接为远端任务结果。可通过 a2a-gateway 的 remote_agent_get 或 remote_agent_inbox 核验状态与完整结果。请在原任务授权范围内处理，保存处理结论后调用 remote_agent_ack。';
   return [
-    notice.attemptFailure
-      ? `[A2A执行轮次失败] ${labels[notice.state] ?? notice.state}`
-      : `[A2A任务通知] ${labels[notice.state] ?? notice.state}`,
+    heading,
     ...(notice.title ? [notice.title] : []), '',
     // The failure cause leads the body: a half-written answer must not hide it.
-    ...(failure ? [failureSummary(failure), ''] : []),
+    ...(failure && !noticeFailureSummaryRedundant(notice, text) ? [failureSummary(failure), ''] : []),
     body,
     ...(links.length ? ['', '产物链接：', ...links] : []),
     // An atomic task leads with the gate verdict; the next steps appear ONLY when the gate passed.
@@ -291,7 +326,7 @@ export function formatNotice(notice: RemoteAgentNotice): string {
     ...(notice.attemptId ? [`attemptId=${notice.attemptId}`] : []),
     ...(notice.sessionId ? [`sessionId=${notice.sessionId}`] : []),
     ...(executionGetPointer(notice) ? [executionGetPointer(notice)!] : []),
-    '以上正文和链接为远端任务结果。可通过 a2a-gateway 的 remote_agent_get 或 remote_agent_inbox 核验状态与完整结果。请在原任务授权范围内处理，保存处理结论后调用 remote_agent_ack。',
+    footer,
     '', '---', '任务定位信息：',
     JSON.stringify({ noticeId: notice.noticeId, originSessionId: notice.originSessionId, remote: notice.remote,
       taskId: notice.taskId, contextId: notice.contextId, state: notice.state,
@@ -472,7 +507,7 @@ export interface SubscriberNotice {
   handoff?: { handoffId: string; status: string; purpose?: string; toTargetId?: string; childJobId?: string };
   artifacts?: { name: string; url?: string }[];
   /** `outcome` / `decidedByKind` / `answerPreview` are present only on `process_request_resolved`. */
-  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach'; answerPreview?: string };
+  processRequest?: { requestId: string; kind: string; outcome?: string; decidedByKind?: 'person' | 'coach' | 'policy' | 'system'; answerPreview?: string };
   /** P0.5: the task that opened the request (equal to `jobId` unless this copy bubbled up an ancestor). */
   sourceJobId?: string;
   /** The whitelisted failure facts of a failed task. Absent for a task that did not fail. */

@@ -80,6 +80,12 @@ test('ACP WebSocket traverses the real 1acp runtime and external stdio Agent', {
   assert.equal((commentary._meta?.['1agents'] as { finalAnswer: string }).finalAnswer, '');
   const commentaryReplay = await connection.agent.request('session/prompt', commentaryPrompt);
   assert.equal((commentaryReplay._meta?.['1agents'] as { finalAnswer: string }).finalAnswer, '');
+  const unphasedToolOnlyPrompt: PromptRequest = { sessionId, prompt: [{ type: 'text', text: 'unphased tool only' }], _meta: { '1agents': { turnManaged: true, turnId: 'unphased-tool-only', requestId: 'unphased-tool-only' } } };
+  const unphasedToolOnly = await connection.agent.request('session/prompt', unphasedToolOnlyPrompt);
+  assert.equal(unphasedToolOnly.stopReason, 'end_turn');
+  assert.equal((unphasedToolOnly._meta?.['1agents'] as { finalAnswer?: string } | undefined)?.finalAnswer, undefined);
+  const unphasedToolOnlyReplay = await connection.agent.request('session/prompt', unphasedToolOnlyPrompt);
+  assert.equal((unphasedToolOnlyReplay._meta?.['1agents'] as { finalAnswer?: string } | undefined)?.finalAnswer, undefined);
   for (const [text, finalAnswer] of terminalAnswers) {
     const terminalPrompt: PromptRequest = { sessionId, prompt: [{ type: 'text', text }], _meta: { '1agents': { turnManaged: true, turnId: text, requestId: text } } };
     const terminal = await connection.agent.request('session/prompt', terminalPrompt);

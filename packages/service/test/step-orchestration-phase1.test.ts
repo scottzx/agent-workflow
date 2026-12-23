@@ -196,6 +196,9 @@ test('foldStepsToExecutionStatus maps every branch (completed / canceled / input
   assert.equal(foldStepsToExecutionStatus(make(['locked', 'locked'])), 'submitted');
   assert.equal(foldStepsToExecutionStatus(make(['running', 'locked']), { hasPendingProcessRequest: true }), 'input_required');
   assert.equal(foldStepsToExecutionStatus([]), 'submitted');
+  assert.equal(foldStepsToExecutionStatus(make(['running', 'locked']), {
+    currentAttempt: { submissionStatus: 'submission_unknown', executionStatus: 'unknown' },
+  }), 'input_required');
 });
 
 test('isMultiStepJob distinguishes a step-bearing job from a legacy single-step job', () => {

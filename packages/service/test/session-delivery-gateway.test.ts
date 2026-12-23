@@ -164,9 +164,13 @@ test('bound A2A completion queues to the existing host session and remains in in
   assert.ok(request.body.payload.args.request.content[0].text.includes(task.taskId));
   assert.match(request.body.payload.args.request.content[0].text, /remote_agent_get|remote_agent_inbox/);
   const deliveredText = request.body.payload.args.request.content[0].text;
-  assert.ok(deliveredText.includes(finalAnswer));
-  assert.ok(deliveredText.indexOf(finalAnswer) < deliveredText.indexOf(notice.noticeId));
-  assert.equal(JSON.parse(deliveredText.split('\n').at(-1)).taskId, task.taskId);
+  const expectedBrief = 'Synthetic PPT output is ready [Download PPT](https://example.test/synthetic.pptx)';
+  assert.equal(notice.resultBrief, expectedBrief);
+  assert.ok(deliveredText.includes(expectedBrief));
+  assert.ok(deliveredText.indexOf(expectedBrief) < deliveredText.indexOf(notice.noticeId));
+  const locator = JSON.parse(deliveredText.split('\n').at(-1));
+  assert.equal(locator.taskId, task.taskId);
+  assert.equal(locator.resultBrief, expectedBrief);
   assert.equal(notice.taskId, task.taskId);
   assert.equal(notice.result, finalAnswer);
   assert.deepEqual(await gateway.invoke('remote_agent_inbox', { originSessionId }), inbox);

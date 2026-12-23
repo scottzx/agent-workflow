@@ -1,5 +1,6 @@
 /** The whitelisted failure facts a remote task, ledger record or notice may carry. */
 import type { SafeErrorCategory, SafeErrorOrigin } from '@1agents/acp-service/runtime';
+import { redactTodoText } from './execution/async-todo.js';
 
 /**
  * A bounded projection of the runtime's SafeError. Only these fields are
@@ -14,8 +15,6 @@ export interface SafeErrorSummary {
   code?: string;
   detailCode?: string;
   origin?: SafeErrorOrigin;
-  /** Optional execution stage hint from structured metadata (whitelisted short id). */
-  stage?: string;
 }
 
 const categories: ReadonlySet<string> = new Set<SafeErrorCategory>([
@@ -31,10 +30,31 @@ const identifier = /^[A-Za-z0-9._:-]{1,64}$/u;
 /** Control characters and line breaks never belong in a rendered field. */
 const control = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/gu;
 
-/** Strip control characters, collapse whitespace and bound the length of a rendered text. */
+const GENERIC_FAILURE_MESSAGE = 'ACP execution failed.';
+
+const CODE_FALLBACK_MESSAGES: Readonly<Record<string, string>> = {
+  UNKNOWN_MODEL_OR_GROUP: 'Unknown model or routing group.',
+  MODEL_UNAVAILABLE: 'The requested model is not in the DSH model catalog.',
+  MODEL_SELECTION_UNSUPPORTED: 'provider and model apply only to standard presets',
+  PRESET_UNSUPPORTED: 'The requested agent preset is not supported by this host.',
+  OPTION_UNAVAILABLE: 'The requested ACP option is not advertised by this agent.',
+  OPTION_KIND_MISMATCH: 'The requested ACP option does not match this agent preset.',
+};
+
+/** Static human-readable fallback message for whitelisted host validation codes. */
+export function fallbackErrorMessageForCode(code: string | undefined): string | undefined {
+  return code && Object.hasOwn(CODE_FALLBACK_MESSAGES, code) ? CODE_FALLBACK_MESSAGES[code] : undefined;
+}
+
+/** Validate a whitelisted short machine error code identifier. */
+export function safeErrorCode(value: unknown): string | undefined {
+  return optionalIdentifier(value);
+}
+
+/** Strip control characters, redact secrets/local paths, collapse whitespace and bound the length of a rendered text. */
 export function safeErrorText(value: unknown, limit = 512): string {
   if (typeof value !== 'string') return '';
-  return value.replace(control, ' ').replace(/\s+/gu, ' ').trim().slice(0, limit);
+  return redactTodoText(value.replace(control, ' ')).replace(control, ' ').replace(/\s+/gu, ' ').trim().slice(0, limit);
 }
 
 function optionalIdentifier(value: unknown): string | undefined {
@@ -62,17 +82,18 @@ export function safeErrorSummary(value: unknown): SafeErrorSummary | undefined {
   const providerCode = optionalIdentifier(record.providerCode);
   const code = optionalIdentifier(record.code);
   const detailCode = optionalIdentifier(record.detailCode);
-  const stage = optionalIdentifier(record.stage);
   const origin = optionalString(record.origin, origins);
+  const rawMessage = safeErrorText(record.message);
+  const fallback = fallbackErrorMessageForCode(code);
+  const message = fallback && (!rawMessage || rawMessage === GENERIC_FAILURE_MESSAGE) ? fallback : rawMessage;
   return {
     category: category as SafeErrorCategory,
-    message: safeErrorText(record.message),
+    message,
     retryable,
     ...(outcomeUnknown ? { outcomeUnknown } : {}),
     ...(providerCode ? { providerCode } : {}),
     ...(code ? { code } : {}),
     ...(detailCode ? { detailCode } : {}),
-    ...(stage ? { stage } : {}),
     ...(origin ? { origin: origin as SafeErrorOrigin } : {}),
   };
 }
@@ -100,6 +121,5 @@ export function noticeErrorSummary(value: unknown): SafeErrorSummary | undefined
     ...(summary.providerCode ? { providerCode: summary.providerCode } : {}),
     ...(summary.code ? { code: summary.code } : {}),
     ...(summary.detailCode ? { detailCode: summary.detailCode } : {}),
-    ...(summary.stage ? { stage: summary.stage } : {}),
   };
 }

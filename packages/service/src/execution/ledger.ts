@@ -70,6 +70,13 @@ import {
 import type { LedgerBackend, LedgerDelta } from '../a2a/gateway-storage.js';
 import { hostCostUsd } from '../a2a/result-metadata.js';
 import type { AcceptanceLock, MountedSkill } from '../roles/skill-pack.js';
+import {
+  canConvergeAwaitingOptionsSubmissionUnknown,
+  projectExecutionFields,
+  resetAwaitingOptionsUnknownAttempt,
+  type ExecutionProjectionHints,
+  type JobAttemptByClientRequestId,
+} from './execution-projection.js';
 
 export type ExecutionStatus = 'not_started' | 'submitted' | 'working' | 'input_required' | 'auth_required' | 'completed' | 'failed' | 'canceled' | 'rejected' | 'unknown';
 export type SubmissionStatus = 'prepared' | 'dispatching' | 'accepted' | 'known_not_submitted' | 'submission_unknown';
@@ -359,6 +366,11 @@ export interface LedgerPrepareInput {
     expectedBoardRevision?: number;
     expectedTodoRevision?: number;
   };
+  /**
+   * Trusted adapter only: converge a no-remote-ref `submission_unknown` on an options-pause round when
+   * continuing or replaying under the same `clientRequestId`, without creating a duplicate attempt.
+   */
+  submissionUnknownConvergence?: 'awaiting_options';
 }
 export interface LedgerObservation {
   executionStatus?: ExecutionStatus; providerState?: string; phase?: string; checkedAt?: string; stale?: boolean;
@@ -388,6 +400,9 @@ export interface LedgerJobView extends LedgerJob {
   businessAcceptance?: BusinessAcceptance; acceptanceHistory: BusinessAcceptance[];
   /** The whitelisted failure facts of the current round. */
   error?: SafeErrorSummary;
+  submissionStatus?: SubmissionStatus;
+  awaitingOptions?: true;
+  optionSelection?: unknown;
 }
 /** Terminal job facts moved out of the hot ledger into the gateway archive file, read back on demand. */
 export interface ArchivedLedgerRecords {
@@ -623,6 +638,19 @@ function canonical(value: unknown): string {
   }
   throw new Error('Ledger request must contain JSON values');
 }
+
+/** Canonical idempotency key for a clientRequestId within one origin + operation (shared with gateway replay). */
+export function ledgerRequestKey(sourceId: string, originSessionId: string, operation: string, clientRequestId: string): string {
+  return canonical([sourceId, originSessionId, operation, clientRequestId]);
+}
+
+/** Dedup identity for queue-delivery artifact aggregation; NUL cannot appear in normalized artifact paths. */
+export function queueDeliveryArtifactDedupKey(path: string, digest: string): string {
+  return `${path}\0${digest}`;
+}
+
+export { type ExecutionProjectionHints, type JobAttemptByClientRequestId };
+
 /** A frozen workflow reference: a 64-hex digest names exactly the bytes the job runs. */
 function validatedWorkflowRef(ref: WorkflowRef): WorkflowRef {
   if (!ref || typeof ref !== 'object') throw new Error('workflowRef must be an object');
@@ -1315,7 +1343,7 @@ export class JobLedger {
     for (const step of job.steps ?? []) {
       if (step.status !== 'passed') continue;
       for (const artifact of step.frozenArtifacts ?? []) {
-        const key = `${artifact.path}\0${artifact.digest}`;
+        const key = queueDeliveryArtifactDedupKey(artifact.path, artifact.digest);
         if (seenArtifacts.has(key)) continue;
         seenArtifacts.add(key);
         artifacts.push(clone(artifact));
@@ -1458,7 +1486,7 @@ export class JobLedger {
       const attempt = overlay
         ? overlay.attemptsForJob(jobId).find(item => item.attemptId === job.currentAttemptId)
         : (Object.hasOwn(state.attempts, job.currentAttemptId) ? state.attempts[job.currentAttemptId] : undefined);
-      return todoJobFactsOf(job, attempt?.result);
+      return todoJobFactsOf(job, attempt?.result, attempt);
     };
   }
 
@@ -2907,7 +2935,10 @@ export class JobLedger {
       const stepsAllTerminal = stepFlowIsTerminal(job.steps);
       job.executionStatus = stepsAllTerminal && current?.operation === 'continue'
         ? current.executionStatus
-        : foldStepsToExecutionStatus(job.steps, { hasPendingProcessRequest });
+        : foldStepsToExecutionStatus(job.steps, {
+          hasPendingProcessRequest,
+          ...(current ? { currentAttempt: current } : {}),
+        });
     } else {
       if (!current) throw new Error('Current attempt not found for job');
       job.executionStatus = current.executionStatus;
@@ -2977,6 +3008,36 @@ export class JobLedger {
     }
     return undefined;
   }
+
+  private convergeAwaitingOptionsUnknown(
+    state: LedgerState,
+    originSessionId: string,
+    job: LedgerJob,
+    attempt: LedgerAttempt,
+  ): LedgerAttempt {
+    if (!canConvergeAwaitingOptionsSubmissionUnknown(attempt)) {
+      throw new Error('Attempt is not eligible for awaiting-options submission_unknown convergence');
+    }
+    resetAwaitingOptionsUnknownAttempt(attempt);
+    attempt.updatedAt = now();
+    this.event(state, job, attempt.attemptId, 'attempt.submission_unknown_converged', { kind: 'awaiting_options' });
+    return attempt;
+  }
+
+  private tryAwaitingOptionsConvergence(
+    state: LedgerState,
+    input: LedgerPrepareInput,
+  ): { job: LedgerJob; attempt: LedgerAttempt; idempotent: true } | undefined {
+    if (!input.jobId || input.submissionUnknownConvergence !== 'awaiting_options' || !input.clientRequestId) return undefined;
+    this.rehydrateInto(state, input.jobId);
+    const job = this.job(state, input.originSessionId, input.jobId);
+    const match = this.attemptsOf(state, job.jobId).find(attempt => attempt.clientRequestId === input.clientRequestId
+      && canConvergeAwaitingOptionsSubmissionUnknown(attempt));
+    if (!match) return undefined;
+    this.convergeAwaitingOptionsUnknown(state, input.originSessionId, job, match);
+    return { job: clone(job), attempt: clone(match), idempotent: true };
+  }
+
   prepare(input: LedgerPrepareInput): { job: LedgerJob; attempt: LedgerAttempt; idempotent: boolean } {
     safeSnapshot(input.targetSnapshot);
     let autoCase: CaseRecord | undefined;
@@ -2996,9 +3057,25 @@ export class JobLedger {
     const mountedSkills = input.mountedSkills === undefined ? undefined : validatedMountedSkills(input.mountedSkills);
     const acceptanceLock = input.acceptanceLock === undefined ? undefined : validatedAcceptanceLock(input.acceptanceLock);
     const replay = this.replay(input);
-    if (replay) return replay;
+    if (replay) {
+      if (input.submissionUnknownConvergence === 'awaiting_options'
+        && canConvergeAwaitingOptionsSubmissionUnknown(replay.attempt)) {
+        return this.mutate(state => {
+          this.rehydrateInto(state, replay.job.jobId);
+          const job = this.job(state, input.originSessionId, replay.job.jobId);
+          const attempt = this.attempt(state, replay.attempt.attemptId);
+          this.convergeAwaitingOptionsUnknown(state, input.originSessionId, job, attempt);
+          return { job: clone(job), attempt: clone(attempt), idempotent: true };
+        });
+      }
+      return replay;
+    }
     const { operation, digest, requestKey } = this.requestIdentity(input);
     return this.mutate(state => {
+      if (input.jobId) {
+        const converged = this.tryAwaitingOptionsConvergence(state, input);
+        if (converged) return { ...converged, idempotent: true };
+      }
       const timestamp = now();
       let job: LedgerJob;
       let seededSteps: StepRecord[] | undefined;
@@ -3014,7 +3091,18 @@ export class JobLedger {
         } else if (acceptanceLock) job.acceptanceLock = clone(acceptanceLock);
         if (mountedSkills) job.mountedSkills = clone(mountedSkills);
         if (this.attemptsOf(state, job.jobId).some(attempt => attempt.submissionStatus === 'submission_unknown')) {
-          throw new Error('Job has submission_unknown; reconcile before dispatching another attempt');
+          const converging = input.submissionUnknownConvergence === 'awaiting_options' && input.clientRequestId;
+          if (converging) {
+            const pendingUnknown = this.attemptsOf(state, job.jobId)
+              .filter(attempt => canConvergeAwaitingOptionsSubmissionUnknown(attempt));
+            const match = pendingUnknown.find(attempt => attempt.clientRequestId === input.clientRequestId)
+              ?? (pendingUnknown.length === 1 && pendingUnknown[0]!.attemptId === job.currentAttemptId
+                ? pendingUnknown[0] : undefined);
+            if (!match) throw new Error('Job has submission_unknown; reconcile before dispatching another attempt');
+            this.convergeAwaitingOptionsUnknown(state, input.originSessionId, job, match);
+          } else {
+            throw new Error('Job has submission_unknown; reconcile before dispatching another attempt');
+          }
         }
         if (input.parentJobRef && canonical(input.parentJobRef) !== canonical(job.parentJobRef ?? null)
           || input.parentAttemptId && input.parentAttemptId !== job.parentAttemptId) throw new Error('A job cannot change its parent');
@@ -3406,11 +3494,48 @@ export class JobLedger {
     const history = Object.hasOwn(this.state.acceptances, jobId) ? this.state.acceptances[jobId]! : [];
     const acceptance = current?.executionStatus === 'completed' && current.result?.resultAvailable && [...history].reverse().find(item => item.attemptId === current.attemptId
       && item.resultRevision === current.result?.resultRevision && item.resultDigest === current.result?.resultDigest);
-    return clone({ ...job, attempts,
+    const projected = projectExecutionFields(job, current);
+    return clone({ ...job, ...projected, attempts,
       children: Object.values(this.state.jobs).filter(item => item.parentJobRef?.sourceId === this.sourceId && item.parentJobRef.jobId === jobId),
       ...(current?.result ? { result: current.result } : {}), resultHistory: current?.resultHistory ?? [],
       ...(current?.error ? { error: current.error } : {}),
       ...(acceptance ? { businessAcceptance: acceptance } : {}), acceptanceHistory: history });
+  }
+
+  /**
+   * Read-only reverse lookup for a prior prepare/continue idempotency key (hot or archived/SQLite requests).
+   */
+  findJobAttemptByClientRequestId(
+    originSessionId: string,
+    clientRequestId: string,
+    operation = 'continue',
+    hints?: ExecutionProjectionHints,
+  ): JobAttemptByClientRequestId | undefined {
+    nonempty(originSessionId, 'originSessionId');
+    nonempty(clientRequestId, 'clientRequestId');
+    nonempty(operation, 'operation');
+    const requestKey = ledgerRequestKey(this.sourceId, originSessionId, operation, clientRequestId);
+    const record = this.state.requests[requestKey] ?? this.externalRequest(requestKey);
+    if (!record) return undefined;
+    const job = this.hotJob(record.jobId) ?? this.externalJob(record.jobId);
+    if (!job || job.originSessionId !== originSessionId) return undefined;
+    const attempt = this.hotAttempt(record.attemptId) ?? this.externalAttempt(record.attemptId);
+    if (!attempt) return undefined;
+    const projected = projectExecutionFields(job, attempt, hints);
+    return {
+      jobId: job.jobId,
+      attemptId: attempt.attemptId,
+      executionStatus: job.executionStatus,
+      submissionStatus: attempt.submissionStatus,
+      ...(projected.awaitingOptions ? { awaitingOptions: true as const } : {}),
+    };
+  }
+
+  /** `execution_get`-style read-only view with optional gateway-owned options hints. */
+  getExecutionView(originSessionId: string, jobId: string, hints?: ExecutionProjectionHints): LedgerJobView {
+    const view = this.get(originSessionId, jobId);
+    const current = view.attempts.find(item => item.attemptId === view.currentAttemptId);
+    return { ...view, ...projectExecutionFields(view, current, hints) };
   }
   list(originSessionId: string): LedgerJobView[] {
     return Object.values(this.state.jobs).filter(job => job.originSessionId === originSessionId).map(job => this.get(originSessionId, job.jobId));

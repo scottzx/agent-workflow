@@ -23,7 +23,9 @@ export function describeTrail(job: LedgerJobView, requests: WorkbenchProcessRequ
   }
   lines.push('', `过程审批（${requests.length} 条）：`);
   for (const { requestId, kind, toolTitle, status, answer } of requests) {
-    lines.push(`- ${requestId} ${toolTitle ?? kind}：${answer ? `${answer.outcome}，${actor(answer.decidedBy)}${answer.note ? `：${answer.note}` : ''}` : status}`);
+    // Gateway policy/system identities are valid process-request decisions but are not ledger actors;
+    // render them as the decision identity rather than widening the ledger actor vocabulary.
+    lines.push(`- ${requestId} ${toolTitle ?? kind}：${answer ? `${answer.outcome}，${answer.decidedBy?.kind === 'policy' || answer.decidedBy?.kind === 'system' ? `策略 ${answer.decidedBy.kind}` : actor(answer.decidedBy as LedgerActor | undefined)}${answer.note ? `：${answer.note}` : ''}` : status}`);
   }
   lines.push('', `验收（${job.acceptanceHistory.length} 条）：`);
   for (const item of job.acceptanceHistory) {
