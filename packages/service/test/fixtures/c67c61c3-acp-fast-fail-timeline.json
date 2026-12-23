@@ -1,0 +1,22 @@
+{
+  "jobId": "c67c61c3-f0e0-484e-aefc-9b2bce02c900",
+  "attemptId": "37fd7d1e-cf0e-4f8f-a2ee-b0236f7660d8",
+  "originSessionId": "owner-session-c67c61c3",
+  "events": [
+    {"at": "2026-03-23T07:27:00.577Z", "type": "job.created"},
+    {"at": "2026-03-23T07:27:00.663Z", "type": "attempt.dispatching"},
+    {"at": "2026-03-23T07:27:00.716Z", "type": "attempt.accepted", "taskState": "TASK_STATE_FAILED"},
+    {"at": "2026-03-23T07:27:01.428Z", "type": "step.blocked", "reason": "session_lost", "message": "ACP execution failed."}
+  ],
+  "foldedJobExecutionStatus": "input_required",
+  "attemptExecutionStatus": "failed",
+  "structuredError": {
+    "category": "unknown",
+    "message": "ACP execution failed.",
+    "origin": "a2a",
+    "retryable": false,
+    "code": "ACP_DISPATCH_FAILED",
+    "detailCode": "SESSION_LOST",
+    "stage": "executor_turn"
+  }
+}

@@ -24,7 +24,7 @@ import { A2AAutomation, automationConfigSchema, createAutomationServer } from '.
 import { sessionHostSchema } from './session-hosts.js';
 import { formatSessionMessageMetadata, messagePreview, isReservedMessageId, RESERVED_MESSAGE_ID_PREFIXES, SessionDelivery, sessionBindSchema, sessionCapabilityDeclareSchema, sessionCapabilityGetSchema, sessionOriginSchema, sessionSendSchema, sessionMessageSchema, sessionResolveSchema, sessionHostMigrateSchema } from './session-delivery.js';
 import { messageCorrelationSchema, normalizeCorrelation, SESSION_DELIVERY_MODES, type MessageCorrelation } from './session-hosts.js';
-import { artifactLinks, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
+import { artifactLinks, attemptFailureNoticeResult, formatNotice, formatNoticeSummary, formatProcessRequestNotice, formatProcessRequestSummary, formatSubscriberNotice, formatSubscriberNoticeSummary, formatTodoSnapshotBlock, type RemoteAgentNotice, type SubscriberNotice } from './notices.js';
 import { materializeSubscription, notificationListSchema, notificationSubscribeSchema, notificationSubscriptionSchema, notificationUnsubscribeSchema, notifySubscriptionInputSchema, subscriberMessageId, subscriberTargetKey, type NotificationSubscription, type NotifySubscriptionInput } from './notifications.js';
 import { a2aModelCatalogSchema } from './model-catalog.js';
 import { a2aPreflightInputSchema, a2aPreflightRequirementsSchema, a2aPreflightReportSchema, validateReadOnlyPaths } from './preflight.js';
@@ -33,7 +33,7 @@ import { ARTIFACT_CONTENT_LIMIT } from './artifact-content.js';
 import { deliveryInstructions, deliveryModeSchema, resolveDefaultJobDirectory, snapshotInstructions, spaceInstructions, type DeliveryMode } from './job-directory.js';
 import { WORKBENCH_UI_PATH, WorkbenchUi } from './workbench-ui.js';
 import { notifyDesktop } from './desktop-notify.js';
-import { noticeErrorSummary, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
+import { noticeErrorSummary, readableErrorDigest, safeErrorSummary, safeErrorText, type SafeErrorSummary } from '../safe-error-summary.js';
 import { isAcpAgentPreset, legacyLifecycle, normalizeLifecycle, oneShotShouldClose, type CloseReason, type SessionLifecycle, sessionLifecycleSchema } from './session-lifecycle.js';
 import { CapacityGovernor, type CapacityInspection } from '../capacity.js';
 import { CapacityQueue } from '../capacity-queue.js';
@@ -5947,8 +5947,13 @@ export class RemoteAgentGateway {
         ...(usage.sampledAt !== undefined ? { sampledAt: usage.sampledAt } : {}),
       }
       : undefined;
+    const bodyText = resultText(task);
+    const resultSummary = failure
+      ? (bodyText && bodyText !== failure.message && bodyText !== 'ACP execution failed.'
+        ? `${readableErrorDigest(failure)}\n${bodyText}` : readableErrorDigest(failure))
+      : bodyText;
     return { executionStatus: this.standardState(state), providerState: state,
-      resultSummary: resultText(task), artifactLinks: artifactLinks(task),
+      resultSummary, artifactLinks: artifactLinks(task),
       resultArtifacts: metadata?.artifacts ?? [], ...(metadata?.recordPath ? { structuredResultRef: metadata.recordPath } : {}),
       ...(metrics && Object.keys(metrics).length > 0 ? { metrics } : {}),
       ...(backendSessionId ? { backendSessionId } : {}),
@@ -5982,6 +5987,7 @@ export class RemoteAgentGateway {
     const state = taskState(job);
     // A job that has just entered a terminal state has nothing left to back off for.
     if (terminal.has(state)) this.refreshBackoff.delete(this.jobRefreshKey(job));
+    if (job.awaitingOptions && failedStates.has(state)) { job.awaitingOptions = false; dirty = true; }
     const stepIncomplete = this.stepJobIncomplete(job);
     /** A newly persisted, owner-bound notice that must be queued on the main path, not left to `reconcile()`. */
     let immediateDelivery: { notice: RemoteAgentNotice; deliveryId: string } | undefined;
@@ -6026,6 +6032,11 @@ export class RemoteAgentGateway {
         { provider: 'a2a', remote: job.remote, endpoint: job.remoteEndpoint, taskId: task.id, contextId: task.contextId, sessionId: job.sessionId ?? task.metadata?.['1agents']?.sessionId }, observed);
       else this.ledger.observe(job.attemptId, observed);
       if (job.ledgerJobId) this.safeReconcileCaseNodeForJob(job.originSessionId, job.ledgerJobId);
+      const attemptFailedDelivery = this.emitAttemptFailedNoticeIfNeeded(job, task, { enqueue: false });
+      if (attemptFailedDelivery) {
+        immediateDelivery = attemptFailedDelivery;
+        dirty = true;
+      }
     }
     // Persist the wrapper job row whenever it changed. Two independent gaps make an unconditional save necessary:
     // the task snapshot can change without any core attempt fact changing (so `observe` skipped its write), and in
@@ -6075,6 +6086,64 @@ export class RemoteAgentGateway {
           && currentAttempt?.operation === 'continue') return false;
       return true;
     } catch { return false; }
+  }
+  /**
+   * Owner wakeup when the CURRENT attempt folds to `failed`/`rejected` while the ledger job remains
+   * non-terminal (for example a blocked step folding to `input_required`). Orthogonal to the single
+   * whole-job terminal notice; deduped by `['attempt-failed', sourceId, jobId, attemptId]`.
+   */
+  private emitAttemptFailedNoticeIfNeeded(job: Job, task: Task, options: { enqueue?: boolean } = {}): { notice: RemoteAgentNotice; deliveryId: string } | undefined {
+    if (!job.ledgerJobId || !job.attemptId || !this.stepJobIncomplete(job)) return undefined;
+    let view: ReturnType<JobLedger['get']>;
+    try { view = this.ledger.get(job.originSessionId, job.ledgerJobId); } catch { return undefined; }
+    if (ledgerTerminalStatuses.has(view.executionStatus)) return undefined;
+    const attempt = view.attempts.find(item => item.attemptId === job.attemptId);
+    if (!attempt || !['failed', 'rejected'].includes(attempt.executionStatus)) return undefined;
+    const noticeId = createHash('sha256').update(JSON.stringify(['attempt-failed', this.ledger.sourceId, job.ledgerJobId, job.attemptId])).digest('hex');
+    if (this.state.notices.some(record => record.notice.noticeId === noticeId)) return undefined;
+    const failure = failureOf(task) ?? noticeErrorSummary(attempt.error);
+    const step = view.steps?.find(item => item.stepId === view.currentStepId)
+      ?? view.steps?.find(item => item.status === 'blocked' || item.status === 'running');
+    const attemptFailure = {
+      jobId: job.ledgerJobId, attemptId: job.attemptId,
+      ...(step?.stepId ? { stepId: step.stepId } : {}),
+      ...(step?.blockedReason ? { blockedReason: step.blockedReason } : {}),
+    };
+    const notice: RemoteAgentNotice = {
+      noticeId, originSessionId: job.originSessionId, remote: job.remote, taskId: job.taskId, contextId: job.contextId,
+      cwd: job.cwd, ...(job.agentPreset ? { agentPreset: job.agentPreset } : {}),
+      ...(view.title ? { title: view.title } : {}),
+      state: 'TASK_STATE_FAILED',
+      result: attemptFailureNoticeResult({ ...attemptFailure, ...(failure ? { failure } : {}) }),
+      attemptFailure,
+      ...(failure ? { error: noticeErrorSummary(failure) } : {}),
+      createdAt: new Date().toISOString(),
+    };
+    const deliveryId = `a2a-notice:${noticeId}`;
+    const ownerBound = this.sessions.hasBinding(job.originSessionId);
+    this.state.notices.push({ ...(ownerBound ? { sessionDeliveryId: deliveryId } : (job.notificationTarget ? { target: job.notificationTarget } : {})), notice });
+    if (ownerBound) this.ledger.recordAsyncTodoOwnerWake(job.originSessionId, new Date(this.now()).toISOString());
+    this.save();
+    const enqueue = options.enqueue !== false;
+    if (enqueue && this.sessions.healthy && ownerBound) {
+      try {
+        if (!this.sessions.hasDelivery(job.originSessionId, deliveryId)) {
+          this.sessions.enqueue({ originSessionId: job.originSessionId, messageId: deliveryId,
+            notice: { form: 'notice', summary: formatNoticeSummary(notice) }, text: formatNotice(notice) });
+        }
+      } catch { /* durable notice remains; reconcile() backfills */ }
+      void this.sessions.reconcile().catch(() => {});
+    }
+    return ownerBound ? { notice, deliveryId } : undefined;
+  }
+  /** Reconcile backfill: locate the current wrapper job for a ledger job and emit attempt-failed once. */
+  private emitAttemptFailedNoticeForLedgerJob(originSessionId: string, jobId: string): void {
+    let view: ReturnType<JobLedger['get']>;
+    try { view = this.ledger.get(originSessionId, jobId); } catch { return; }
+    const wrapper = this.state.jobs.find(item => item.ledgerJobId === jobId && item.attemptId === view.currentAttemptId)
+      ?? this.state.jobs.find(item => item.ledgerJobId === jobId && item.originSessionId === originSessionId);
+    if (!wrapper) return;
+    this.emitAttemptFailedNoticeIfNeeded(wrapper, Task.fromJSON(wrapper.task));
   }
   /**
    * Emit the integer-job terminal notice for a multi-step job EXACTLY ONCE (deterministic noticeId dedupe),
@@ -6431,6 +6500,7 @@ export class RemoteAgentGateway {
             }
             await advanceStepJob(this.ledger, this.stepAdapter(), row.originSessionId, row.jobId);
             this.emitStepJobProgressIfActive(row.originSessionId, row.jobId);
+            this.emitAttemptFailedNoticeForLedgerJob(row.originSessionId, row.jobId);
             this.emitStepJobTerminalNoticeIfReady(row.originSessionId, row.jobId);
           } catch (error) {
             console.error(`[a2a-gateway] step advance failed for job ${row.jobId}: ${error instanceof Error ? error.message : String(error)}`);
